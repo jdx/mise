@@ -668,10 +668,7 @@ fn parse_registry_idiomatic_file(value: &toml::Value) -> Result<RegistryIdiomati
 /// A backend as the baked registry stores it: build.rs writes `pipx:` as
 /// `pypi:`, the name registry filtering looks for.
 fn registry_backend_full(full: &str) -> &'static str {
-    match full.strip_prefix("pipx:") {
-        Some(name) => leak_string(format!("pypi:{name}")),
-        None => leak_string(full.to_string()),
-    }
+    leak_string(crate::backend::canonical_backend_full(full).into_owned())
 }
 
 fn parse_registry_backend(value: &toml::Value) -> Result<RegistryBackend> {
@@ -1025,6 +1022,8 @@ impl RegistryTool {
     /// when none is for this platform.
     fn entries_for(&self, full: &str) -> Vec<&'static RegistryBackend> {
         let settings = Settings::get();
+        // the registry stores `pipx:` as `pypi:`, so a `pipx:` request finds its entry too
+        let full = crate::backend::canonical_backend_full(full);
         let entries: Vec<_> = self.backends.iter().filter(|rb| rb.full == full).collect();
         let here: Vec<_> = entries
             .iter()
@@ -1301,6 +1300,23 @@ pub(crate) fn shorts_for_full(full: &str) -> &'static Vec<&'static str> {
     FULL_TO_SHORT.get(full).unwrap_or(&EMPTY)
 }
 
+/// The remote of a registry asdf or vfox plugin that mise trusts. An asdf
+/// plugin counts only when jdx or mise-plugins hosts it: the baked registry
+/// lists no other, but a floating registry cache written by an older registry
+/// still can, and a third-party account can be renamed and its name claimed.
+fn trusted_registry_plugin_remote(full: &str) -> Option<String> {
+    if !full.starts_with("asdf:") && !full.starts_with("vfox:") {
+        return None;
+    }
+    let remote = normalize_remote(&full_to_url(full)).ok()?;
+    (!full.starts_with("asdf:") || is_first_party_remote(&remote)).then_some(remote)
+}
+
+fn is_first_party_remote(normalized_remote: &str) -> bool {
+    normalized_remote.starts_with("github.com/jdx/")
+        || normalized_remote.starts_with("github.com/mise-plugins/")
+}
+
 pub(crate) fn is_trusted_plugin(name: &str, remote: &str) -> bool {
     let Ok(normalized_url) = normalize_remote(remote) else {
         return false;
@@ -1314,8 +1330,7 @@ pub(crate) fn is_trusted_plugin(name: &str, remote: &str) -> bool {
             REGISTRY
                 .values()
                 .flat_map(|tool| tool.backends.iter().map(|backend| backend.full))
-                .filter(|full| full.starts_with("asdf:") || full.starts_with("vfox:"))
-                .filter_map(|full| normalize_remote(&full_to_url(full)).ok())
+                .filter_map(trusted_registry_plugin_remote)
                 .collect()
         });
         &*REMOTES
@@ -1325,8 +1340,7 @@ pub(crate) fn is_trusted_plugin(name: &str, remote: &str) -> bool {
         tool.backends
             .iter()
             .map(|backend| backend.full)
-            .filter(|full| full.starts_with("asdf:") || full.starts_with("vfox:"))
-            .filter_map(|full| normalize_remote(&full_to_url(full)).ok())
+            .filter_map(trusted_registry_plugin_remote)
             .any(|official_remote| official_remote == normalized_url)
     });
 
@@ -1974,7 +1988,12 @@ version_order = "source"
         let tool = registry.get("copier").unwrap();
         let fulls: Vec<_> = tool.backends.iter().map(|b| b.full).collect();
         assert_eq!(fulls, ["pypi:copier", "pypi:copier-cli"]);
-        assert_eq!(tool.backends().first().copied(), Some("pypi:copier"));
+        // not `backends()`, which a MISE_BACKENDS_COPIER override would answer
+        assert_eq!(
+            tool.registry_backends_where(|_| true).first().copied(),
+            Some("pypi:copier")
+        );
+        assert_eq!(tool.entries_for("pipx:copier").len(), 1);
     }
 
     fn registry_archive(entries: &[(&str, &str)]) -> tempfile::NamedTempFile {
@@ -2701,16 +2720,39 @@ url = "https://example.com/tool-{{ version }}.tar.gz"
             .flat_map(|tool| tool.backends.iter().map(|backend| backend.full))
             .filter(|full| full.starts_with("asdf:"))
             .filter(|full| {
-                !normalize_remote(&full_to_url(full)).is_ok_and(|remote| {
-                    remote.starts_with("github.com/jdx/")
-                        || remote.starts_with("github.com/mise-plugins/")
-                })
+                !normalize_remote(&full_to_url(full)).is_ok_and(|r| is_first_party_remote(&r))
             })
             .collect();
         assert!(
             third_party.is_empty(),
             "registry lists third-party asdf plugins: {third_party:?}"
         );
+    }
+
+    /// A floating registry cache can still list a third-party asdf plugin; it
+    /// is never trusted through the registry.
+    #[test]
+    fn test_registry_trusts_only_first_party_asdf_plugins() {
+        use super::*;
+
+        assert_eq!(
+            trusted_registry_plugin_remote("asdf:someone/asdf-tool"),
+            None
+        );
+        assert_eq!(
+            trusted_registry_plugin_remote("asdf:https://gitlab.com/someone/asdf-tool"),
+            None
+        );
+        assert_eq!(
+            trusted_registry_plugin_remote("asdf:jdx/mise-julia").as_deref(),
+            Some("github.com/jdx/mise-julia")
+        );
+        assert_eq!(
+            trusted_registry_plugin_remote("asdf:mise-plugins/asdf-jq").as_deref(),
+            Some("github.com/mise-plugins/asdf-jq")
+        );
+        assert!(trusted_registry_plugin_remote("vfox:someone/vfox-tool").is_some());
+        assert_eq!(trusted_registry_plugin_remote("aqua:jqlang/jq"), None);
     }
 
     #[test]
