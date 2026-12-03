@@ -335,7 +335,7 @@ fn repoint_opt_aliases(candidates: &[PruneCandidate]) -> Result<()> {
         let Some((current, _)) = linked_keg(&opt.join(&candidate.name)) else {
             continue;
         };
-        file::remove_file(&link)?;
+        // replaces the link atomically, so a failure leaves the old one
         file::make_symlink(
             &Path::new("../Cellar").join(&candidate.name).join(current),
             &link,
