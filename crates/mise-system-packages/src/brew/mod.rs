@@ -28,7 +28,7 @@ use crate::options::ManagerPackageOptions;
 use eyre::Result;
 use mise_settings::Settings;
 use mise_ui::multi_progress_report::MultiProgressReport;
-use mise_ui::progress_report::{ProgressIcon, SingleReport};
+use mise_ui::progress_report::{ProgressIcon, QuietReport, SingleReport};
 
 mod api;
 mod bulk;
@@ -164,12 +164,41 @@ impl BrewManager {
         Ok(repaired)
     }
 
+    /// Pour core and tapped formulae, then remove the versions they replaced.
+    /// If either group fails, the old versions stay to fall back on.
+    async fn pour_all(
+        &self,
+        pkgs: &[PackageRequest],
+        opts: &InstallOpts,
+        tap_urls: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let mut poured = vec![];
+        let (tapped, core) = self.split_tapped(pkgs);
+        if !core.is_empty() {
+            let core = core
+                .into_iter()
+                .map(normalize_core_request)
+                .collect::<Vec<_>>();
+            self.install_via_pour(&core, opts, tap_urls, &mut poured)
+                .await?;
+        }
+        if !tapped.is_empty() {
+            let tapped = tapped.into_iter().cloned().collect::<Vec<_>>();
+            self.install_via_pour(&tapped, opts, tap_urls, &mut poured)
+                .await?;
+        }
+        // only once every dependent is in place, and after ld.so has moved
+        maintenance::remove_superseded_kegs(&poured, &QuietReport::new());
+        Ok(())
+    }
+
     /// Prefetch bottles concurrently, then install the closure in dependency order.
     async fn install_via_pour(
         &self,
         pkgs: &[PackageRequest],
         opts: &InstallOpts,
         tap_urls: &BTreeMap<String, String>,
+        poured: &mut Vec<(String, Option<String>)>,
     ) -> Result<()> {
         // bottles only exist for a formula's current version — versioning is
         // expressed in the formula name itself (postgresql@17); the CLI
@@ -421,6 +450,14 @@ impl BrewManager {
             };
             pr.finish_with_message(version);
             completed.insert(index);
+            if !maintenance::cleanup_excluded(&rf.formula) {
+                // marked at once, so that nothing failing from here on can
+                // make a later pour forget the old keg
+                if let Some(previous) = &previous[index] {
+                    maintenance::mark_replaced_keg(&rf.formula.name, previous);
+                }
+                poured.push((rf.formula.name.clone(), previous[index].clone()));
+            }
             mpr.footer_inc(1);
             // A bottle may have failed while this source build was already
             // running. Let that in-flight build finish, but do not start any
@@ -445,16 +482,6 @@ impl BrewManager {
                 }
             }
         }
-        // the finished formulae whose old versions may go
-        let poured: Vec<_> = to_pour
-            .iter()
-            .zip(previous)
-            .enumerate()
-            .filter(|(index, (rf, _))| {
-                completed.contains(index) && !maintenance::cleanup_excluded(&rf.formula)
-            })
-            .map(|(_, (rf, previous))| (rf.formula.name.clone(), previous))
-            .collect();
         if let Some((failed, err)) = failure {
             for (index, pending) in reports.iter().enumerate() {
                 if index != failed && !completed.contains(&index) {
@@ -464,8 +491,6 @@ impl BrewManager {
             // Render the final progress state so the propagated error is not
             // masked by live jobs.
             mpr.footer_finish();
-            // keep the old versions to fall back on, but remember them
-            maintenance::mark_replaced_kegs(&poured);
             if let Err(runtime_err) = prefix::setup_linux_runtime() {
                 return Err(err.wrap_err(format!(
                     "failed to finish Linux runtime setup after a partial brew install: {runtime_err:#}"
@@ -476,10 +501,6 @@ impl BrewManager {
         mpr.footer_finish();
         // a glibc poured in this run repoints <prefix>/lib/ld.so at it
         prefix::setup_linux_runtime()?;
-        // only once every dependent is in place, and after ld.so has moved
-        if let Some(report) = reports.last() {
-            maintenance::remove_superseded_kegs(&poured, &**report);
-        }
         Ok(())
     }
 }
@@ -544,19 +565,7 @@ impl SystemPackageManager for BrewManager {
             .filter(|request| !repaired.contains(request))
             .cloned()
             .collect::<Vec<_>>();
-        let (tapped, core) = self.split_tapped(&remaining);
-        if !core.is_empty() {
-            let core = core
-                .into_iter()
-                .map(normalize_core_request)
-                .collect::<Vec<_>>();
-            self.install_via_pour(&core, opts, tap_urls).await?;
-        }
-        if !tapped.is_empty() {
-            let tapped = tapped.into_iter().cloned().collect::<Vec<_>>();
-            self.install_via_pour(&tapped, opts, tap_urls).await?;
-        }
-        Ok(())
+        self.pour_all(&remaining, opts, tap_urls).await
     }
 
     async fn upgrade(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
@@ -578,19 +587,7 @@ impl SystemPackageManager for BrewManager {
             .filter(|request| request.version.is_none() || !repaired.contains(request))
             .cloned()
             .collect::<Vec<_>>();
-        let (tapped, core) = self.split_tapped(&remaining);
-        if !core.is_empty() {
-            let core = core
-                .into_iter()
-                .map(normalize_core_request)
-                .collect::<Vec<_>>();
-            self.install_via_pour(&core, opts, tap_urls).await?;
-        }
-        if !tapped.is_empty() {
-            let tapped = tapped.into_iter().cloned().collect::<Vec<_>>();
-            self.install_via_pour(&tapped, opts, tap_urls).await?;
-        }
-        Ok(())
+        self.pour_all(&remaining, opts, tap_urls).await
     }
 }
 

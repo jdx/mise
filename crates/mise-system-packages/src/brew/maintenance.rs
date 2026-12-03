@@ -181,42 +181,35 @@ pub fn apply_prune_plan(plan: &PrunePlan, dry_run: bool) -> Result<()> {
 /// tell it apart from one that is left to Homebrew.
 const SUPERSEDED_MARKER: &str = ".mise-superseded";
 
-pub(super) fn mark_replaced_kegs(poured: &[(String, Option<String>)]) {
-    if env_is_set("HOMEBREW_NO_INSTALL_CLEANUP") {
+pub(super) fn mark_replaced_keg(name: &str, previous: &str) {
+    if env_is_set("HOMEBREW_NO_INSTALL_CLEANUP")
+        || pour::linked_version(name).as_deref() == Some(previous)
+    {
         return;
     }
-    for (name, previous) in poured {
-        let Some(previous) = previous else {
-            continue;
-        };
-        if pour::linked_version(name).as_ref() == Some(previous) {
-            continue;
-        }
-        let keg = pour::keg_path(name, previous);
-        if keg.is_dir()
-            && let Err(err) = file::write(keg.join(SUPERSEDED_MARKER), "")
-        {
-            debug!(
-                "brew: failed to mark {} as superseded: {err:#}",
-                keg.display()
-            );
-        }
+    let keg = pour::keg_path(name, previous);
+    if keg.is_dir()
+        && let Err(err) = file::write(keg.join(SUPERSEDED_MARKER), "")
+    {
+        debug!(
+            "brew: failed to mark {} as superseded: {err:#}",
+            keg.display()
+        );
     }
 }
 
-/// After a pour, remove the kegs it superseded, as the cleanup in
+/// After a run's pours, remove the kegs they superseded, as the cleanup in
 /// `brew upgrade` does. `poured` pairs each formula just installed with the
 /// version its `opt` link pointed to before. A failure here is only a warning:
 /// the new kegs are already installed and linked.
 pub(super) fn remove_superseded_kegs(poured: &[(String, Option<String>)], pr: &dyn SingleReport) {
-    if env_is_set("HOMEBREW_NO_INSTALL_CLEANUP") {
+    if poured.is_empty() || env_is_set("HOMEBREW_NO_INSTALL_CLEANUP") {
         return;
     }
     let running = std::env::current_exe()
         .ok()
         .map(|exe| file::desymlink_path(&exe));
     let removed = pour::commit_lock(pr).and_then(|_lock| {
-        mark_replaced_kegs(poured);
         let kegs = superseded_kegs(poured, running.as_deref())?;
         remove_unlinked_kegs(&kegs)
     });
@@ -1162,7 +1155,7 @@ mod tests {
         )?;
 
         // a run that replaced 1.0 but removed nothing
-        mark_replaced_kegs(&[("jq".to_string(), Some("1.0".to_string()))]);
+        mark_replaced_keg("jq", "1.0");
 
         let later = [("jq".to_string(), Some("2.0".to_string()))];
         assert_eq!(
