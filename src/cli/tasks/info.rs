@@ -251,8 +251,13 @@ pub(super) async fn matching_tasks(config: &Arc<Config>, name: &str) -> Result<V
     let tasks_with_aliases = crate::task::build_task_ref_map(tasks.iter());
 
     use crate::task::GetMatchingExt;
-    let matching = tasks_with_aliases
+    let mut matching = tasks_with_aliases
         .get_matching(&task_name)
         .unwrap_or_default();
+    // A bare name that a monorepo scoped to this directory may still be one that is not
+    // scoped, such as another project's alias or a global task, which `mise run` falls back to.
+    if matching.is_empty() && task_name != name && !name.starts_with(':') {
+        matching = tasks_with_aliases.get_matching(name).unwrap_or_default();
+    }
     Ok(matching.into_iter().map(|t| Task::clone(t)).collect())
 }

@@ -46,10 +46,14 @@ TOML
 export MISE_EXPERIMENTAL=1
 mkdir -p pkg/mise-tasks
 touch pkg/mise.toml
-printf '#!/usr/bin/env bash\necho lint\n' >pkg/mise-tasks/lint.sh
+printf '#!/usr/bin/env bash\n#MISE alias="pl"\necho lint\n' >pkg/mise-tasks/lint.sh
 chmod +x pkg/mise-tasks/lint.sh
 assert "mise tasks edit --path //pkg:lint" "$PWD/pkg/mise-tasks/lint.sh"
 assert "cd pkg && mise tasks edit --path :lint" "$PWD/pkg/mise-tasks/lint.sh"
 assert "cd pkg && mise tasks edit --path lint" "$PWD/pkg/mise-tasks/lint.sh"
 assert_fail_contains "cd pkg && mise tasks edit --path :nope 2>&1" "task not found: :nope"
+# As "mise run" does, the root finds a project's task by its unscoped alias.
+assert "mise run pl" "lint"
+assert "mise tasks edit --path pl" "$PWD/pkg/mise-tasks/lint.sh"
+assert_fail "test -e mise-tasks/pl"
 assert "mise tasks edit --path fresh" "$PWD/mise-tasks/fresh"
