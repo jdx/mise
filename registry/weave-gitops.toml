@@ -3,6 +3,3 @@ version_order = "semver"
 
 [[backends]]
 full = "github:weaveworks/weave-gitops"
-
-[[backends]]
-full = "asdf:deas/asdf-weave-gitops"

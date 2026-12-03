@@ -1,4 +1,4 @@
-backends = ["github:apollographql/router", "asdf:safx/asdf-apollo-router"]
+backends = ["github:apollographql/router"]
 bins = ["router"]
 description = "A configurable, high-performance routing runtime for Apollo Federation"
 test = { cmd = "router --version", expected = "{{version}}" }

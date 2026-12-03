@@ -1,4 +1,4 @@
-backends = ["github:MystenLabs/sui", "asdf:placeholder-soft/asdf-sui"]
+backends = ["github:MystenLabs/sui"]
 bins = [
   "move-analyzer",
   "sui",

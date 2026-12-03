@@ -75,13 +75,13 @@ assert_contains "cd proj && MISE_YES=0 mise tool shfmt --backend 2>/dev/null" "a
 assert_contains "MISE_YES=0 mise -C proj trust --show" "untrusted"
 
 # nor onto a backend the registry only lists behind the one it selects, such as
-# a fallback asdf plugin that mise would clone and run
+# the go module it falls back to
 cat <<'EOF' >proj/mise.lock
 [[tools.shfmt]]
 version = "3.10.0"
-backend = "asdf:luizm/asdf-shfmt"
+backend = "go:mvdan.cc/sh/v3/cmd/shfmt"
 EOF
-assert_contains "cd proj && MISE_YES=0 mise tool shfmt --backend 2>&1" "locks shfmt@3.10.0 to asdf:luizm/asdf-shfmt, which needs its config to be trusted"
+assert_contains "cd proj && MISE_YES=0 mise tool shfmt --backend 2>&1" "locks shfmt@3.10.0 to go:mvdan.cc/sh/v3/cmd/shfmt, which needs its config to be trusted"
 assert_contains "cd proj && MISE_YES=0 mise tool shfmt --backend 2>/dev/null" "aqua:mvdan/sh"
 
 # a backend that names no tool is ignored too, instead of crashing every prompt

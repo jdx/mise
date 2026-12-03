@@ -5,6 +5,3 @@ version_order = "semver"
 bins = ["bb"]
 [[backends]]
 full = "github:babashka/babashka"
-
-[[backends]]
-full = "asdf:pitch-io/asdf-babashka"

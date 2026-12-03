@@ -8,6 +8,3 @@ full = "github:ocaml/opam"
 
 [backends.options]
 asset_pattern = "opam-*-{gnu_arch}-{os}"
-
-[[backends]]
-full = "asdf:asdf-community/asdf-opam"

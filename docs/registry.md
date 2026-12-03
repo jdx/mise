@@ -24,7 +24,7 @@ layout or package format.
 
 ```sh
 mise registry           # every shorthand and its backends, preferred first
-mise registry aws-cli   # aqua:aws/aws-cli asdf:MetricMike/asdf-awscli
+mise registry ripgrep   # aqua:BurntSushi/ripgrep cargo:ripgrep
 mise search jq          # fuzzy-match names and show descriptions
 mise tool aws-cli       # the backend and options mise uses for this tool
 ```

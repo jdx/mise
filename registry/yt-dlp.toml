@@ -8,6 +8,3 @@ full = "github:yt-dlp/yt-dlp"
 
 [backends.options]
 rename_exe = "yt-dlp"
-
-[[backends]]
-full = "asdf:duhow/asdf-yt-dlp"

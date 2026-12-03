@@ -1,3 +1,3 @@
-backends = ["aqua:microsoft/kiota", "asdf:asdf-community/asdf-kiota"]
+backends = ["aqua:microsoft/kiota"]
 description = "OpenAPI based HTTP Client code generator"
 version_order = "semver"

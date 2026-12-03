@@ -5,6 +5,3 @@ version_order = "semver"
 bins = ["tsuru"]
 [[backends]]
 full = "github:tsuru/tsuru-client"
-
-[[backends]]
-full = "asdf:virtualstaticvoid/asdf-tsuru"

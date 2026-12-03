@@ -150,7 +150,7 @@ order:
 mise tool ripgrep --backend
 # aqua:BurntSushi/ripgrep
 mise registry ripgrep
-# aqua:BurntSushi/ripgrep asdf:https://gitlab.com/wt0f/asdf-ripgrep cargo:ripgrep
+# aqua:BurntSushi/ripgrep cargo:ripgrep
 ```
 
 When the registry moves a tool to another backend, a lockfile keeps the tool on

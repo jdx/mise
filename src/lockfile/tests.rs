@@ -910,9 +910,9 @@ fn untrusted_lockfile_may_confirm_a_backend_but_not_choose_one() {
     ));
     // a backend the registry lists for the tool behind the one it selects
     assert!(locked_backend_needs_trust(
-        "shfmt",
-        "asdf:luizm/asdf-shfmt",
-        "3.10.0"
+        "jq",
+        "asdf:mise-plugins/asdf-jq",
+        "1.7.1"
     ));
     assert!(locked_backend_needs_trust(
         "shfmt",

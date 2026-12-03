@@ -1,3 +1,3 @@
-backends = ["aqua:flux-iac/tofu-controller/tfctl", "asdf:deas/asdf-tfctl"]
+backends = ["aqua:flux-iac/tofu-controller/tfctl"]
 description = "A GitOps OpenTofu and Terraform controller for Flux"
 version_order = "semver"
