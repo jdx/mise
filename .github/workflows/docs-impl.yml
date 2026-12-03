@@ -74,6 +74,9 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: read
+      # Only to find and download an earlier run's showreel artifact when the
+      # volume has no render (the step after the fallback).
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -152,6 +155,57 @@ jobs:
         env:
           SHOWREEL_FALLBACK_REASON: the showreel step failed or timed out
         run: mise run docs:showreel -- --cache "$HOME/.cache/mise-showreel" --fallback
+      # The volume is often mounted empty or with an old snapshot, so the
+      # fallback above can find no last good render while a recording keeps
+      # failing. Then take the showreel artifact of the newest successful run
+      # outside pull requests: its docs job built the site with that render,
+      # and the artifact already holds the files and facts the stage takes.
+      - name: Fetch the last published showreel
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ -s docs/public/showreel.mp4 ] && [ -s docs/public/showreel-poster.jpg ]; then
+            echo "docs/public has a showreel"
+            exit 0
+          fi
+          api() {
+            curl -fsSL --connect-timeout 10 --max-time 300 --retry 3 --retry-all-errors \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" "$@"
+          }
+          # Only trusted runs outside pull requests have a showreel job, so
+          # every showreel artifact comes from one; keep those whose run
+          # succeeded, which means its docs job built the site with it.
+          candidates=$(api "https://api.github.com/repos/$REPO/actions/artifacts?name=showreel&per_page=30" |
+            jq -r '.artifacts[] | select(.expired | not) | "\(.workflow_run.id) \(.id)"')
+          dir="$RUNNER_TEMP/showreel-last"
+          tries=0
+          while read -r run artifact; do
+            [ -n "$artifact" ] || continue
+            [ "$run" != "$GITHUB_RUN_ID" ] || continue
+            conclusion=$(api "https://api.github.com/repos/$REPO/actions/runs/$run" | jq -r '.conclusion // empty')
+            [ "$conclusion" = success ] || continue
+            # Each artifact is about 60 MB; three downloads are enough.
+            tries=$((tries + 1))
+            [ "$tries" -le 3 ] || break
+            rm -rf "$dir" && mkdir -p "$dir"
+            api -o "$dir.zip" "https://api.github.com/repos/$REPO/actions/artifacts/$artifact/zip" || continue
+            unzip -q -o "$dir.zip" -d "$dir" || continue
+            rm -f "$dir.zip"
+            if ! [ -s "$dir/showreel.mp4" ] || ! [ -s "$dir/showreel-poster.jpg" ]; then continue; fi
+            for f in showreel-120.mp4 showreel.mp4 showreel-poster.jpg showreel-chapters.vtt showreel-overview.mp4 showreel-overview-chapters.vtt; do
+              if [ -s "$dir/$f" ]; then cp "$dir/$f" "docs/public/$f"; fi
+            done
+            if [ -f "$dir/captures/versions.json" ]; then echo "SHOWREEL_CAPTURES=$dir/captures" >>"$GITHUB_ENV"; fi
+            if [ -s "$dir/chapters.json" ]; then echo "SHOWREEL_CHAPTERS=$dir/chapters.json" >>"$GITHUB_ENV"; fi
+            if [ -s "$dir/overview-chapters.json" ]; then echo "SHOWREEL_OVERVIEW_CHAPTERS=$dir/overview-chapters.json" >>"$GITHUB_ENV"; fi
+            echo "::warning title=Showreel::No render here or on the cache volume, so the site keeps the showreel of run $run"
+            exit 0
+          done <<<"$candidates"
+          echo "::warning title=Showreel::No earlier run has a showreel artifact left to keep"
       # Only the files the page serves and the facts it quotes, by name.
       - name: Stage the showreel for the site
         id: stage
@@ -185,7 +239,9 @@ jobs:
           name: showreel
           path: ${{ runner.temp }}/showreel
           if-no-files-found: ignore
-          retention-days: 1
+          # Long enough that a later run, after a quiet week, can still keep
+          # this render when it has none of its own (see the fetch above).
+          retention-days: 7
 
   docs:
     needs: [showreel]
