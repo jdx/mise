@@ -312,7 +312,7 @@ pub struct DeclaredFetch {
 /// is reported and left for the next run; one that is not what a lockfile says
 /// is an error.
 pub async fn fetch_declared(config: &Arc<Config>, dry_run: bool) -> Result<DeclaredFetch> {
-    // A project and the global config may declare one name; each links its own.
+    // A project and the global config may declare one name, and each links its own.
     let mut wanted = declarations(config, SkillsScope::Project)?;
     wanted.extend(declarations(config, SkillsScope::Global)?);
     let declarations = wanted;

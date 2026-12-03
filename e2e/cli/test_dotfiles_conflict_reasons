@@ -50,3 +50,27 @@ rm -rf "$second/.one"
 echo b-one >"$second/.one"
 assert_succeed 'b dot pull --take-remote-all --yes'
 assert "cat $second/.one" a-one
+
+# ---- an invalid incoming setup holds every incoming file, and the advice must
+# not offer a resolution that cannot clear it
+assert_succeed 'mise dot track ~/.config/mise/config.toml --yes'
+assert_succeed 'mise dot sync'
+assert_succeed 'b dot sync --fetch-only'
+assert_succeed 'b dot pull --yes'
+echo a-two >~/.one
+assert_succeed 'mise dot save'
+assert_succeed 'mise dot sync'
+# committed straight into the repository, as no mise would save it
+git clone -q "$origin" "$PWD/broken-client"
+echo 'not = = toml' >>"$PWD/broken-client/config/config.toml"
+git -C "$PWD/broken-client" -c user.name=test -c user.email=test@example.com commit -qam 'invalid config'
+git -C "$PWD/broken-client" push -q origin main
+assert_succeed 'b dot sync --fetch-only'
+assert_contains 'b dot status' 'incoming configuration is invalid'
+assert_contains 'b dot status' '--take-remote cannot apply an invalid setup'
+assert_not_contains 'b dot status' 'mise dot pull --take-remote ~/.one'
+assert_contains "b dot pull --yes --take-remote $second/.one 2>&1" 'conflict(s) remain'
+assert "cat $second/.one" a-one
+# keeping this machine's version of the cause lets the rest apply
+assert_succeed "b dot pull --yes --take-remote $second/.one --keep-local $second/.config/mise/config.toml"
+assert "cat $second/.one" a-two

@@ -243,7 +243,9 @@ here Cargo forwards `--verbose` to the `core` program. Configure the readiness
 check on `[daemons.core]`, not on the task.
 
 `task` cannot be combined with `run` or `preset`, and `args` requires `task`.
-The task must exist when the daemon is registered.
+The task must exist when the daemon is registered. In a monorepo, name it as
+you would for `mise run` in the daemon's project: `dev:core` or `:dev:core`
+for that project's own task, or `//other/project:dev:core` for another's.
 
 The daemon runs the task with `mise run`, so the task gets its tool environment
 and its `depends` run first, as on the command line. mise starts the task

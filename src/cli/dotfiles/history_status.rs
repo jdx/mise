@@ -424,6 +424,9 @@ fn print_conflicts(sync: &SyncReport, next: &mut Vec<String>) -> Result<()> {
         miseprintln!("    {advice}");
     }
     miseprintln!("  Sharing is paused for the entire setup; local history continues.");
+    miseprintln!(
+        "  Once every conflict is decided, a pull applies all incoming changes, not only the paths you named; add `--dry-run` to preview them."
+    );
     next.insert(
         0,
         format!(

@@ -2074,7 +2074,12 @@ pub fn make_executable<P: AsRef<Path>>(path: P) -> Result<()> {
     trace!("chmod +x {}", display_path(&path));
     let path = path.as_ref();
     let mut perms = path.metadata()?.permissions();
-    perms.set_mode(executable_mode(perms.mode()));
+    let mode = executable_mode(perms.mode());
+    // A chmod fails on a read-only filesystem even when it would change nothing.
+    if mode == perms.mode() {
+        return Ok(());
+    }
+    perms.set_mode(mode);
     fs::set_permissions(path, perms)
         .wrap_err_with(|| format!("failed to chmod +x: {}", display_path(path)))?;
     Ok(())

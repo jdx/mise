@@ -12037,11 +12037,13 @@
           },
           "path": {
             "type": "string",
-            "description": "the skill's directory in the repository, the one that holds SKILL.md; `skills/<name>` when omitted"
+            "description": "the skill's directory in the repository, the one that holds SKILL.md; `skills/<name>` when omitted",
+            "pattern": "^(?!.*(^|/)\\.{0,2}(/|$))[^\\\\:]+$"
           },
           "ref": {
             "type": "string",
-            "description": "a branch, tag or commit; the repository's default branch when omitted"
+            "description": "a branch, tag or commit; the repository's default branch when omitted",
+            "pattern": "^(?!-)(?!HEAD$)(?!.*(^|/)\\.{0,2}(/|$))\\S+$"
           }
         },
         "required": ["source"]

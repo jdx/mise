@@ -26,6 +26,7 @@ use crate::task::task_source_checker::{
     remove_auto_output, save_checksum, sources_are_fresh, task_cwd,
 };
 use crate::task::task_sources::TaskOutputsExt;
+use crate::task::workspace::git::WorkspaceGitRevisions;
 use crate::task::{
     Deps, FailedTasks, GetMatchingExt, Task, TaskCacheAudit, TaskCacheMode, TaskCacheOutput,
 };
@@ -517,6 +518,8 @@ pub struct TaskExecutorConfig {
     pub secrets_denied: Option<SecretsDenied>,
     /// `mise run --secrets` and `--secrets-all`: what the tasks named on the command line get.
     pub cli_secrets: Option<crate::secrets::CliSecretGrant>,
+    /// The revisions `mise run --affected` compares, passed on to every task of the run.
+    pub affected: Option<WorkspaceGitRevisions>,
 }
 
 /// Executes tasks with proper context, environment, and output handling
@@ -546,6 +549,7 @@ pub struct TaskExecutor {
     secrets_file_dir: PathBuf,
     secrets_denied: Option<SecretsDenied>,
     cli_secrets: Option<crate::secrets::CliSecretGrant>,
+    affected: Option<WorkspaceGitRevisions>,
     /// Forwards task stdout/stderr to the OTEL log pipeline (when enabled).
     pub output_forwarder: Option<crate::otel::TaskOutputForwarder>,
     /// What `mise run --report-file` writes; tasks a `run` entry injects are listed in it.
@@ -610,6 +614,7 @@ impl TaskExecutor {
             secrets_file_dir: config.secrets_file_dir,
             secrets_denied: Self::secrets_denied_from(config.secrets_denied),
             cli_secrets: config.cli_secrets,
+            affected: config.affected,
             output_forwarder: None,
             run_report: None,
         }
@@ -3621,6 +3626,22 @@ impl TaskExecutor {
             // The name `mise tasks ls` shows, so a file task `build.sh` sees `build`.
             task.shown_name().to_string(),
         );
+        // Outside `--affected` these are left as inherited, so a `mise run` that an affected
+        // task starts passes them on. Its own `--affected` reads the base and head.
+        if let Some(revisions) = &self.affected {
+            for (key, value) in [
+                ("MISE_AFFECTED", "1"),
+                ("MISE_AFFECTED_BASE", revisions.base.as_str()),
+                ("MISE_AFFECTED_HEAD", revisions.head.as_str()),
+            ] {
+                Self::insert_env_excluded_from_nested_mise_diff(
+                    &mut env,
+                    &mut nested_mise_diff_exclude_keys,
+                    key,
+                    value.to_string(),
+                );
+            }
+        }
         let task_color = self.output_handler.task_prefix_color(task);
         Self::insert_env_excluded_from_nested_mise_diff(
             &mut env,

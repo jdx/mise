@@ -1969,19 +1969,37 @@ fn has_linked_version(ba: &BackendArg, version: &str) -> bool {
     };
     let backend = ba.backend().ok();
     for entry in entries.flatten() {
+        // The name and the listing's own file type cost nothing; reading a link
+        // opens it. On Windows every alias (`latest`, `lts`, `26`) is a junction,
+        // and inside a packaged app's process tree each open of one leaks kernel
+        // memory (#16387), so only a link the request could select is read, once.
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir()
+            || !linked_name_satisfies(
+                &entry.file_name().to_string_lossy(),
+                version,
+                backend.as_deref(),
+            )
+        {
+            continue;
+        }
         let path = entry.path();
-        if let Ok(Some(target)) = crate::file::resolve_symlink(&path) {
-            // Runtime symlinks start with "./" (e.g., latest -> ./1.35.0)
-            // User-linked symlinks point to absolute paths (e.g., brew -> /opt/homebrew/opt/hk)
-            if target.is_absolute()
-                && !is_mise_managed_symlink_target(&target)
-                && !is_rustup_install(ba, &path, &target)
-                && path.file_name().is_some_and(|name| {
-                    linked_name_satisfies(&name.to_string_lossy(), version, backend.as_deref())
-                })
-            {
-                return true;
-            }
+        let target = if file_type.is_symlink() {
+            std::fs::read_link(&path).ok()
+        } else {
+            // A link mise could not make as a symlink is a file holding its target.
+            crate::file::resolve_symlink(&path).ok().flatten()
+        };
+        // Runtime symlinks start with "./" (e.g., latest -> ./1.35.0)
+        // User-linked symlinks point to absolute paths (e.g., brew -> /opt/homebrew/opt/hk)
+        if let Some(target) = target
+            && target.is_absolute()
+            && !is_mise_managed_symlink_target(&target)
+            && !is_rustup_install(ba, &path, &target)
+        {
+            return true;
         }
     }
     false

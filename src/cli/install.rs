@@ -855,8 +855,11 @@ impl Install {
                 )
             })
         };
-        // With nothing to install, no install syncs the skills
-        if !has_work && skills.declared && !self.is_dry_run() {
+        // With nothing to install, no install syncs the skills,
+        // or once the last `[skills]` entry has gone, prunes its link.
+        let settings = Settings::get();
+        let prunes = settings.skills.auto_sync && settings.skills.prune;
+        if !has_work && (skills.declared || prunes) && !self.is_dry_run() {
             crate::skills::auto_sync_skills(&install_config).await;
         }
         if self.is_dry_run() {

@@ -19,9 +19,11 @@ pub struct SkillDecl {
     pub source: String,
     /// the skill's directory in the repository, the one that holds SKILL.md; `skills/<name>` when omitted
     #[serde(default, deserialize_with = "deserialize_path")]
+    #[schemars(regex(pattern = r"^(?!.*(^|/)\.{0,2}(/|$))[^\\:]+$"))]
     pub path: Option<String>,
     /// a branch, tag or commit; the repository's default branch when omitted
     #[serde(default, rename = "ref", deserialize_with = "deserialize_ref")]
+    #[schemars(regex(pattern = r"^(?!-)(?!HEAD$)(?!.*(^|/)\.{0,2}(/|$))\S+$"))]
     pub git_ref: Option<String>,
 }
 
@@ -47,7 +49,8 @@ const GITHUB_PREFIX: &str = "github:";
 fn is_skill_name(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('.')
-        && !name.contains(['/', '\\', ':'])
+        && !name.ends_with(['.', ' '])
+        && !name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
         && !name.chars().any(char::is_control)
 }
 
@@ -119,7 +122,7 @@ pub fn deserialize_skills<'de, D: Deserializer<'de>>(
     let skills = IndexMap::<String, SkillDecl>::deserialize(deserializer)?;
     if let Some(name) = skills.keys().find(|name| !is_skill_name(name)) {
         return Err(D::Error::custom(format!(
-            "invalid skill name {name:?}: it is the name of the link, so it cannot start with `.` or hold `/`, `\\` or `:`"
+            "invalid skill name {name:?}: it is the name of the link, so it cannot start or end with `.`, end with a space, or hold any of `/ \\ : < > \" | ? *`"
         )));
     }
     Ok(skills)
@@ -172,6 +175,8 @@ mod tests {
             "[skills.web]\nsource = \"github:o/r\"\nref = \"a/../b\"\n",
             "[skills.\"a/b\"]\nsource = \"github:o/r\"\n",
             "[skills.\".hidden\"]\nsource = \"github:o/r\"\n",
+            "[skills.\"web?\"]\nsource = \"github:o/r\"\n",
+            "[skills.\"web.\"]\nsource = \"github:o/r\"\n",
             "[skills.web]\nsource = \"github:o/r\"\nbranch = \"main\"\n",
         ] {
             assert!(parse(body).is_err(), "{body}");

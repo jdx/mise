@@ -70,7 +70,12 @@ echo local >"$second/.one"
 echo local >"$second/.two"
 chmod 600 "$second/.one"
 assert_contains "b dot pull --yes --take-remote $second/.one 2>&1" "1 conflict(s) remain"
-assert_contains "b dot pull --yes --take-remote $second/.one 2>&1" "1 conflict(s) remain"
+assert_contains "b dot pull --yes --take-remote $second/.one 2>&1" "a pull applies every incoming change, not only the paths you named"
+assert_contains "b dot status 2>&1" "a pull applies all incoming changes, not only the paths you named"
+# deciding the last conflict writes the one decided earlier too, and a dry run
+# shows that without writing either
+assert_contains "b dot pull --dry-run --take-remote $second/.two 2>&1" "~/.one  write"
+assert "cat $second/.one" "local"
 assert_contains "b dot pull --yes --take-remote $second/.two 2>&1" "applied 2 incoming change(s)"
 assert "cat $second/.one" "remote"
 assert "cat $second/.two" "remote"
