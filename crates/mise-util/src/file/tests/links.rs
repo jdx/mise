@@ -41,6 +41,30 @@ fn un_dmg_detaches_image_left_attached_by_interrupted_run() -> Result<()> {
     check_dmg_extraction_with("ordinary.dmg", true)
 }
 
+/// Records the progress calls a copy makes, in order.
+#[cfg(unix)]
+#[derive(Debug, Default)]
+struct CopyReport(std::sync::Mutex<Vec<String>>);
+
+#[cfg(unix)]
+impl crate::progress::SingleReport for CopyReport {
+    fn set_message(&self, message: String) {
+        self.0.lock().unwrap().push(format!("message {message}"));
+    }
+
+    fn set_position(&self, position: u64) {
+        self.0.lock().unwrap().push(format!("position {position}"));
+    }
+
+    fn set_length(&self, length: u64) {
+        self.0.lock().unwrap().push(format!("length {length}"));
+    }
+
+    fn inc(&self, delta: u64) {
+        self.0.lock().unwrap().push(format!("inc {delta}"));
+    }
+}
+
 #[cfg(unix)]
 fn check_dmg_extraction(archive: &str) -> Result<()> {
     check_dmg_extraction_with(archive, false)
@@ -74,6 +98,7 @@ if [[ "$6" == *licensed.dmg ]]; then
 fi
 mkdir -p "$5/Example.app/Contents"
 printf 'app payload' > "$5/Example.app/Contents/payload"
+printf 'volume metadata' > "$5/.DS_Store"
 ln -s payload "$5/Example.app/Contents/link"
 ;;
   detach)
@@ -103,11 +128,18 @@ esac
         )?;
     }
 
-    let report = crate::testing::RecordingReport::default();
+    let report = CopyReport::default();
     un_dmg(&tmp.path().join(archive), &dest, Some(&report))?;
+    // Neither the symlink nor the volume metadata counts toward the bytes.
     assert_eq!(
         *report.0.lock().unwrap(),
-        ["open disk image", "copy 11 B from disk image"]
+        [
+            "message open disk image",
+            "message copy 11 B from disk image",
+            "position 0",
+            "length 11",
+            "inc 11",
+        ]
     );
 
     assert_eq!(
