@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+
+# A conda channel or mirror that needs a login takes it from netrc for
+# repodata requests, as for package downloads (#16406). In safe mode a project
+# tool sends none to a channel it names itself.
+
+CHANNEL_ROOT="$TMPDIR/conda-netrc"
+AUTH_LOG="$TMPDIR/conda-netrc-requests"
+mkdir -p "$CHANNEL_ROOT/mirror/noarch"
+
+start_http_server --dir "$CHANNEL_ROOT" --handler - "$AUTH_LOG" <<'PY'
+import base64
+import hashlib
+import io
+import json
+import sys
+import tarfile
+from pathlib import Path
+
+auth_log = Path(sys.argv[1])
+subdir = Path("mirror") / "noarch"
+
+name = "netrc-fixture"
+version = "1.0.0"
+archive_name = f"{name}-{version}-0.tar.bz2"
+files = {f"bin/{name}": b"#!/bin/sh\nprintf 'conda-netrc-ok\\n'\n"}
+index = {
+    "name": name,
+    "version": version,
+    "build": "0",
+    "build_number": 0,
+    "depends": [],
+    "subdir": "noarch",
+}
+paths = [{
+    "_path": path,
+    "path_type": "hardlink",
+    "sha256": hashlib.sha256(content).hexdigest(),
+    "size_in_bytes": len(content),
+} for path, content in files.items()]
+metadata = {
+    "info/index.json": json.dumps(index).encode(),
+    "info/paths.json": json.dumps({"paths_version": 1, "paths": paths}).encode(),
+    "info/files": ("\n".join(files) + "\n").encode(),
+}
+archive_path = subdir / archive_name
+with tarfile.open(archive_path, "w:bz2") as archive:
+    for path, content in {**files, **metadata}.items():
+        info = tarfile.TarInfo(path)
+        info.size = len(content)
+        info.mode = 0o755 if path.startswith("bin/") else 0o644
+        archive.addfile(info, io.BytesIO(content))
+
+data = archive_path.read_bytes()
+package = {**index, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+(subdir / "repodata.json").write_text(json.dumps({
+    "info": {"subdir": "noarch"},
+    "packages": {archive_name: package},
+    "packages.conda": {},
+    "removed": [],
+    "repodata_version": 1,
+}))
+
+expected = "Basic " + base64.b64encode(b"netrc-user:netrc-secret").decode()
+
+
+class Handler(TestHandler):
+    def authorized(self):
+        auth = self.headers.get("Authorization")
+        with auth_log.open("a") as log:
+            log.write(f"{self.command} {self.path} {'login' if auth else 'anonymous'}\n")
+        # /public serves the same files to anyone, but refuses a login it does
+        # not know, as a public mirror does with a stale netrc entry.
+        if self.path.startswith("/public/"):
+            ok = auth is None
+            self.path = "/mirror/" + self.path[len("/public/"):]
+        else:
+            ok = auth == expected
+        if not ok:
+            self.send_response(401)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        return ok
+
+    def do_GET(self):
+        if self.authorized():
+            super().do_GET()
+
+    def do_HEAD(self):
+        if self.authorized():
+            super().do_HEAD()
+PY
+SERVER="http://127.0.0.1:$HTTP_PORT"
+
+printf 'machine 127.0.0.1\nlogin netrc-user\npassword netrc-secret\n' >"$HOME/.netrc"
+chmod 600 "$HOME/.netrc"
+
+reset_state() {
+  mise uninstall -a conda:netrc-fixture
+  mise cache clear
+  rm -rf "$MISE_CACHE_DIR/conda" "$MISE_DATA_DIR/conda-packages"
+  : >"$AUTH_LOG"
+}
+
+# A channel that is the authenticated server itself
+cat <<EOF >mise.toml
+[tools]
+"conda:netrc-fixture" = { version = "1.0.0", channel = "$SERVER/mirror" }
+EOF
+assert_contains "mise ls-remote conda:netrc-fixture" "1.0.0"
+mise install
+assert "mise exec -- netrc-fixture" "conda-netrc-ok"
+
+# In safe mode the project's own channel gets no login
+reset_state
+assert_fail "MISE_SAFE=1 mise install"
+assert_succeed "grep -q '/mirror/noarch/repodata' '$AUTH_LOG'"
+assert_fail "grep -q ' login\$' '$AUTH_LOG'"
+
+# A mirror that url_replacements chose
+export MISE_URL_REPLACEMENTS="{\"http://conda.invalid/upstream\": \"$SERVER/mirror\"}"
+cat <<EOF >mise.toml
+[tools]
+"conda:netrc-fixture" = { version = "1.0.0", channel = "http://conda.invalid/upstream" }
+EOF
+reset_state
+mise install
+assert "mise exec -- netrc-fixture" "conda-netrc-ok"
+assert_succeed "grep -q '/mirror/noarch/repodata.* login\$' '$AUTH_LOG'"
+
+# The operator chose that mirror, so it keeps its login in safe mode
+reset_state
+assert_succeed "MISE_SAFE=1 mise install"
+assert "mise exec -- netrc-fixture" "conda-netrc-ok"
+
+# A public mirror that rejects a stale netrc login is asked again without it
+export MISE_URL_REPLACEMENTS="{\"http://conda.invalid/upstream\": \"$SERVER/public\"}"
+reset_state
+mise install
+assert "mise exec -- netrc-fixture" "conda-netrc-ok"
+assert_succeed "grep -q '/public/noarch/repodata.* login\$' '$AUTH_LOG'"
+assert_succeed "grep -q '/public/noarch/repodata.* anonymous\$' '$AUTH_LOG'"
+
+# A login written in the replacement itself is sent for repodata too
+rm "$HOME/.netrc"
+export MISE_URL_REPLACEMENTS="{\"http://conda.invalid/upstream\": \"http://netrc-user:netrc-secret@127.0.0.1:$HTTP_PORT/mirror\"}"
+reset_state
+mise install
+assert "mise exec -- netrc-fixture" "conda-netrc-ok"

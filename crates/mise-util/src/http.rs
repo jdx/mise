@@ -3029,17 +3029,7 @@ impl Client {
             && !(options.netrc_replacement_only && url.host() == original_url.host())
         {
             let before = final_headers.get(AUTHORIZATION).cloned();
-            // In safe mode a project tool gets netrc credentials only on a host that
-            // an operator's replacement rule sent the request to.
-            let netrc = || {
-                if url.host() == original_url.host() {
-                    netrc_headers(&url)
-                } else {
-                    replacement_netrc_headers(&url)
-                }
-            };
-            final_headers =
-                replacement_netrc_credentials(final_headers, &original_url, &url, netrc)?;
+            final_headers = with_netrc_fallback(final_headers, &original_url, &url)?;
             netrc_fallback_used = final_headers.get(AUTHORIZATION) != before.as_ref();
         }
 
@@ -4067,6 +4057,23 @@ pub fn clear_cross_host_credentials(headers: &mut HeaderMap, original_url: &Url,
     for name in credential_headers {
         headers.remove(name);
     }
+}
+
+/// The headers of a request for `original_url` that the URL replacements sent
+/// to `url` (the same URL when no rule applied), with the netrc login for `url`
+/// added where netrc applies ([`replacement_netrc_credentials`]). For
+/// [`Client`] and for a library that drives a client of its own.
+pub fn with_netrc_fallback(headers: HeaderMap, original_url: &Url, url: &Url) -> Result<HeaderMap> {
+    // In safe mode a project tool gets netrc credentials only on a host that
+    // an operator's replacement rule sent the request to.
+    let netrc = || {
+        if url.host() == original_url.host() {
+            netrc_headers(url)
+        } else {
+            replacement_netrc_headers(url)
+        }
+    };
+    replacement_netrc_credentials(headers, original_url, url, netrc)
 }
 
 /// Add the netrc credentials `netrc` looks up to a request rewritten from

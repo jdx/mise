@@ -246,6 +246,16 @@ pub fn current_tool_scope() -> Option<bool> {
     TRUSTED_TOOL.try_with(|trusted| *trusted).ok()
 }
 
+/// Runs `f` in the tool scope `scope`, as [`current_tool_scope`] read it earlier:
+/// for a callback that a library runs on a task of its own, which the scope does
+/// not pass to. Without a scope, `f` runs in whatever scope the caller is in.
+pub fn in_tool_scope<T>(scope: Option<bool>, f: impl FnOnce() -> T) -> T {
+    match scope {
+        Some(trusted) => TRUSTED_TOOL.sync_scope(trusted, f),
+        None => f(),
+    }
+}
+
 /// Whether netrc credentials must not be sent with a request for `url`. The
 /// work for a tool that global or system config declares keeps them. The work
 /// for a tool that project config declares gets none, whatever the host, since
