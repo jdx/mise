@@ -1,5 +1,45 @@
 # Changelog
 
+## [2026.12.2](https://github.com/jdx/mise/releases/tag/v2026.12.2) - 2026-12-03
+
+### 🚀 Features
+
+- **(audit)** add SARIF output for GitHub code scanning by @jdx in [#16400](https://github.com/jdx/mise/pull/16400)
+- **(bootstrap)** keep the existing pin when pull install runs again by @jdx in [#16382](https://github.com/jdx/mise/pull/16382)
+- **(bootstrap)** show what the last pull run did in pull status by @jdx in [#16383](https://github.com/jdx/mise/pull/16383)
+- **(bootstrap)** let [bootstrap.tools.<account>] name the mise the account runs by @jdx in [#16381](https://github.com/jdx/mise/pull/16381)
+- **(bootstrap)** let pull mode update mise without a new commit by @jdx in [#16384](https://github.com/jdx/mise/pull/16384)
+- **(shim)** add shims.untrusted_config to skip untrusted configs by @jdx in [#16397](https://github.com/jdx/mise/pull/16397)
+- **(vfox)** add a shell option to cmd.exec and cmd.stream by @jdx in [#16379](https://github.com/jdx/mise/pull/16379)
+
+### 🐛 Bug Fixes
+
+- **(backend)** don't recommend a registry backend that can't install on this platform by @jdx in [#16399](https://github.com/jdx/mise/pull/16399)
+- **(backend)** use netrc credentials for conda repodata requests by @jdx in [#16412](https://github.com/jdx/mise/pull/16412)
+- **(bootstrap)** fail when a repeat block's template does not render by @jdx in [#16380](https://github.com/jdx/mise/pull/16380)
+- **(bootstrap)** refuse root-only paths that macOS ACLs let others change by @jdx in [#16386](https://github.com/jdx/mise/pull/16386)
+- **(bootstrap)** ignore macOS and linux sections silently on other platforms by @jdx in [#16401](https://github.com/jdx/mise/pull/16401)
+- **(bootstrap)** keep the last-applied record write off the terminal by @jdx in [#16407](https://github.com/jdx/mise/pull/16407)
+- **(brew)** remove superseded kegs after an upgrade by @jdx in [#16411](https://github.com/jdx/mise/pull/16411)
+- **(config)** load global env files for environments a project .miserc.toml selects by @jdx in [#16377](https://github.com/jdx/mise/pull/16377)
+- **(deactivate)** remove the mise directory that activate added to PATH by @jdx in [#16385](https://github.com/jdx/mise/pull/16385)
+- **(env)** read post-quantum age keys from age 1.4 by @jdx in [#16389](https://github.com/jdx/mise/pull/16389)
+- **(env)** keep PATH off alias junctions inside Windows MSIX apps by @jdx in [#16388](https://github.com/jdx/mise/pull/16388)
+- **(env)** read secrets from fnox's user-scope daemon by @jdx in [#16396](https://github.com/jdx/mise/pull/16396)
+- **(hook-env)** keep runtime overrides of templates and defaults across refreshes by @jdx in [#16375](https://github.com/jdx/mise/pull/16375)
+- **(http)** use rustls on macOS so native-tls builds can reach TLS 1.3 servers by @jdx in [#16410](https://github.com/jdx/mise/pull/16410)
+- **(install)** don't fail or elevate over unusable versions in the system installs dir by @jdx in [#16398](https://github.com/jdx/mise/pull/16398)
+- **(packslip)** keep a new release when install refreshes the version list by @jdx in [#16408](https://github.com/jdx/mise/pull/16408)
+- **(task)** select every uv project for a lockfile change only the workspace root reaches by @jdx in [#16405](https://github.com/jdx/mise/pull/16405)
+
+### 📦️ Dependency Updates
+
+- lock file maintenance by @renovate[bot] in [#16370](https://github.com/jdx/mise/pull/16370)
+
+### 📦 Registry
+
+- add roc by @jdx in [#16376](https://github.com/jdx/mise/pull/16376)
+
 ## [2026.12.1](https://github.com/jdx/mise/releases/tag/v2026.12.1) - 2026-12-02
 
 ### 🚀 Features
