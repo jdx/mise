@@ -738,9 +738,9 @@ pub(crate) enum ToolsFilter {
     ToolsOnlyVals,
 }
 
-/// Set on the `mise run` of an uninstall task hook whose parent could not evaluate the
-/// `tools = true` env directives, so the child leaves them out too instead of failing before
-/// the cleanup. Inherited, so a `mise` the task starts follows it.
+/// Set on an uninstall hook whose `tools = true` env directives could not be evaluated, so a
+/// `mise` it starts, such as the `mise run` of a task hook, leaves them out too instead of
+/// failing before the cleanup.
 pub(crate) const SKIP_TOOLS_ENV_ENV: &str = "__MISE_SKIP_TOOLS_ENV";
 
 static SKIP_TOOLS_ENV: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
