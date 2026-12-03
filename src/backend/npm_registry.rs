@@ -200,6 +200,43 @@ pub(crate) fn is_public_registry(registry: &str) -> bool {
     registry.trim_end_matches('/') == "https://registry.npmjs.org"
 }
 
+/// Whether `npm.provenance_mirrors` lists `registry` as a mirror of the public
+/// registry, attestations included.
+pub(crate) fn is_provenance_mirror(registry: &str) -> bool {
+    is_listed_registry(registry, &Settings::get().npm.provenance_mirrors)
+}
+
+fn is_listed_registry(registry: &str, listed: &[String]) -> bool {
+    let registry = registry.trim_end_matches('/');
+    listed
+        .iter()
+        .any(|entry| entry.trim_end_matches('/') == registry)
+}
+
+/// GET `url` from the registry `.npmrc` routes `name` to, with the TLS, proxy
+/// and credentials it gives that registry, as aube sends its metadata and
+/// tarball requests. An HTTP error status is returned as the
+/// [`reqwest::Error`] that carries it.
+pub(crate) async fn get_text_for_package(name: &str, url: &str) -> Result<String> {
+    eyre::ensure!(!Settings::get().offline(), "offline mode is enabled");
+    let mut response = client()?
+        .authed_request_for_package(reqwest::Method::GET, url, CONFIG.registry_for(name), name)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        body.extend_from_slice(&chunk);
+        eyre::ensure!(
+            body.len() <= mise_util::http::MAX_BODY_BYTES,
+            "the response from {url} is larger than {} bytes",
+            mise_util::http::MAX_BODY_BYTES
+        );
+    }
+    Ok(String::from_utf8(body)?)
+}
+
 /// Download the exact npm registry tarball for a package version, honoring
 /// user npm registry and authentication configuration.
 pub(crate) async fn download_tarball(name: &str, version: &str, path: &Path) -> Result<()> {
@@ -216,7 +253,25 @@ pub(crate) async fn download_tarball(name: &str, version: &str, path: &Path) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::sort_versions;
+    use super::{is_listed_registry, sort_versions};
+
+    #[test]
+    fn a_listed_registry_matches_with_or_without_a_trailing_slash() {
+        let listed = ["https://npm.example.com/api/npm/remote/".to_string()];
+        assert!(is_listed_registry(
+            "https://npm.example.com/api/npm/remote",
+            &listed
+        ));
+        assert!(is_listed_registry(
+            "https://npm.example.com/api/npm/remote/",
+            &listed
+        ));
+        assert!(!is_listed_registry(
+            "https://npm.example.com/api/npm/",
+            &listed
+        ));
+        assert!(!is_listed_registry("https://registry.npmjs.org/", &[]));
+    }
 
     #[test]
     fn sort_versions_supports_npm_safe_integer_components() {

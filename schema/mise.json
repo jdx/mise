@@ -2785,6 +2785,14 @@
               "description": "Verify the Sigstore provenance npm publishes for an `npm:` tool's own package.",
               "type": "boolean"
             },
+            "provenance_mirrors": {
+              "default": [],
+              "description": "npm registries that mirror registry.npmjs.org, attestations included, so mise verifies provenance through them.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
             "shell_out": {
               "default": false,
               "description": "Use the npm CLI instead of mise's built-in client for `npm:` version metadata and default installs.",
