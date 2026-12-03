@@ -383,8 +383,6 @@ fn check(h: &History, obs: &Observation) -> Result<(), Violation> {
 /// The event log, relative to the project: tasks run there, and a relative
 /// name needs no quoting whatever the temporary directory is called.
 const LOG: &str = "events.log";
-/// The pids of the tasks' shells, one per line, relative to the project.
-const PIDS: &str = "task.pids";
 
 fn mise_toml(h: &History) -> String {
     let list = |xs: &[usize]| {
@@ -418,11 +416,9 @@ fn mise_toml(h: &History) -> String {
             (String::new(), format!("sleep {secs:.3};"))
         };
         writeln!(toml, "[tasks.{n}]").unwrap();
-        // Each task records its shell's pid, which leads the task's process
-        // group, so a hung run's tasks can be stopped without mise's help.
         writeln!(
             toml,
-            "run = \"{trap}echo $$ >> {PIDS}; printf 'S {n}\\\\n' >> {LOG}; {sleep}{wait} printf 'E {n}\\\\n' >> {LOG}; exit {code}\""
+            "run = \"{trap}printf 'S {n}\\\\n' >> {LOG}; {sleep}{wait} printf 'E {n}\\\\n' >> {LOG}; exit {code}\""
         )
         .unwrap();
         for (key, xs) in [
@@ -490,7 +486,7 @@ fn run(h: &History) -> Observation {
             break status;
         }
         if Instant::now() > deadline {
-            stop(&mut child, &project);
+            stop(&mut child);
             panic!("mise run hung for 60s on:\n{}", mise_toml(h));
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -512,9 +508,9 @@ fn run(h: &History) -> Observation {
 
 /// Stop a hung `mise` and the tasks it started, then reap it. SIGTERM lets mise
 /// take down its tasks, which run in process groups of their own. If mise does
-/// not exit, the tasks' groups are killed from the pids they recorded while
-/// mise, still alive, keeps those pids from being reused, and then mise.
-fn stop(child: &mut std::process::Child, project: &std::path::Path) {
+/// not exit, its children, which can only be its task shells while it lives,
+/// are killed with their groups, and then mise.
+fn stop(child: &mut std::process::Child) {
     use nix::sys::signal::{SIGKILL, SIGTERM, kill, killpg};
     use nix::unistd::Pid;
     let _ = kill(Pid::from_raw(child.id() as i32), SIGTERM);
@@ -525,8 +521,15 @@ fn stop(child: &mut std::process::Child, project: &std::path::Path) {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let pids = fs::read_to_string(project.join(PIDS)).unwrap_or_default();
-    for pid in pids.lines().filter_map(|l| l.trim().parse::<i32>().ok()) {
+    let children = Command::new("pgrep")
+        .args(["-P", &child.id().to_string()])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
+    for pid in children
+        .lines()
+        .filter_map(|l| l.trim().parse::<i32>().ok())
+    {
         let pid = Pid::from_raw(pid);
         if killpg(pid, SIGKILL).is_err() {
             let _ = kill(pid, SIGKILL);
@@ -905,9 +908,10 @@ fn a_cleanup_task_whose_dependency_failed_does_not_start() {
 
 #[test]
 fn a_failure_does_not_stop_owed_cleanup() {
-    // t1 passes at once; its cleanup t2 starts, then t0 fails. t3, a long task
-    // beside them, logs its end only when mise's failure kill reaches it, and
-    // t2 ends only after that, so t2 ran through the kill and was spared.
+    // t3, a long task beside the others, logs its end only when mise's
+    // failure kill reaches it; it starts logging after its trap is set. t1
+    // passes once t3 has started, its cleanup t2 starts, then t0 fails. t2
+    // ends only after t3's end, so t2 ran through the kill and was spared.
     let mut h = graph(
         &[
             (true, 0, NONE, NONE, NONE),
@@ -919,6 +923,7 @@ fn a_failure_does_not_stop_owed_cleanup() {
         false,
     );
     h.tasks[0].end_after = Some((Mark::Start, 2));
+    h.tasks[1].end_after = Some((Mark::Start, 3));
     h.tasks[2].end_after = Some((Mark::End, 3));
     h.tasks[3].logs_end_on_term = true;
     for _ in 0..3 {
