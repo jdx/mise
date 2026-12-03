@@ -2457,6 +2457,10 @@ machine artifactory.example.com
   login myuser
   password mytoken
 ```
+
+A `machine` can also name a port, such as `machine mirror.example.com:8443`.
+mise uses that entry for requests to that port, ahead of an entry for the bare
+host.
 """
 env = "MISE_NETRC"
 type = "Bool"

@@ -309,4 +309,37 @@ fi
 rm -f mise.toml
 mise uninstall --all >/dev/null 2>&1 || true
 
+# Test 14: Verify a `machine host:port` entry is used for that port, ahead of
+# the bare host entry (a mirror on a non-default port keeps its own login)
+cat >"$HOME/.netrc" <<EOF
+machine 127.0.0.1
+  login host-user
+  password host-pass
+machine 127.0.0.1:$HTTP_PORT
+  login port-user
+  password port-pass
+EOF
+chmod 600 "$HOME/.netrc"
+
+rm -f "$HEADERS_LOG_DIR"/request_*.json
+
+cat >mise.toml <<EOF
+[tools]
+"http:netrc-port-test" = { version = "1.0.0", url = "http://127.0.0.1:$HTTP_PORT/tool.tar.gz" }
+EOF
+
+mise install >/dev/null 2>&1 || true
+
+expected_auth="Basic $(printf '%s' 'port-user:port-pass' | base64)"
+if grep -qF "\"authorization\": \"$expected_auth\"" "$HEADERS_LOG_DIR"/request_*.json 2>/dev/null; then
+  echo "PASS: netrc entry for host:port was used"
+else
+  echo "FAIL: Expected the netrc entry for 127.0.0.1:$HTTP_PORT"
+  cat "$HEADERS_LOG_DIR"/request_*.json 2>/dev/null || echo "No request logs found"
+  exit 1
+fi
+
+rm -f mise.toml
+mise uninstall --all >/dev/null 2>&1 || true
+
 echo "All netrc tests passed!"
