@@ -807,6 +807,8 @@ pub struct MiseToml {
     custom: Option<toml::Value>,
     min_version: Option<MinVersionSpec>,
     context: TeraContext,
+    /// See [`ConfigFile::set_template_vars`].
+    template_vars: std::sync::OnceLock<IndexMap<String, String>>,
     path: PathBuf,
     /// Hash of the text this config was parsed from, so a command can tell that the
     /// file changed after it was loaded.
@@ -1831,7 +1833,7 @@ impl MiseToml {
             );
             context.insert("env", &env_vars);
         }
-        Self::insert_resolved_vars(&mut context);
+        self.insert_resolved_vars(&mut context);
         context
     }
 
@@ -2017,11 +2019,15 @@ impl MiseToml {
 
     fn template_context(&self) -> TeraContext {
         let mut context = self.context.clone();
-        Self::insert_resolved_vars(&mut context);
+        self.insert_resolved_vars(&mut context);
         context
     }
 
-    fn insert_resolved_vars(context: &mut TeraContext) {
+    fn insert_resolved_vars(&self, context: &mut TeraContext) {
+        if let Some(vars) = self.template_vars.get() {
+            context.insert("vars", vars);
+            return;
+        }
         if context.get("vars").is_some() {
             return;
         }
@@ -2728,6 +2734,10 @@ impl ConfigFile for MiseToml {
 
     fn source(&self) -> ToolSource {
         ToolSource::MiseToml(self.path.clone())
+    }
+
+    fn set_template_vars(&self, vars: &IndexMap<String, String>) {
+        let _ = self.template_vars.set(vars.clone());
     }
 
     fn loaded_hash(&self) -> Option<String> {
@@ -3485,6 +3495,7 @@ impl Debug for MiseToml {
 impl Clone for MiseToml {
     fn clone(&self) -> Self {
         Self {
+            template_vars: self.template_vars.clone(),
             custom: self.custom.clone(),
             min_version: self.min_version.clone(),
             context: self.context.clone(),

@@ -80,6 +80,44 @@ pinned = "4.17.20"
 EOF
 assert "mise audit --monorepo npm:lodash --json 2>/dev/null | jq -r '[.vulnerabilities[].version] | unique | join(\",\")'" "4.17.15,4.17.20"
 
+# Version templates render with each directory's vars, also those of a file
+# the directory inherits.
+cat <<EOF >>mise.toml
+
+[vars]
+release = "4.17.21"
+EOF
+cat <<EOF >a/mise.toml
+[vars]
+release = "4.17.15"
+
+[tools]
+"npm:lodash" = "{{ vars.release }}"
+EOF
+cat <<EOF >b/mise.toml
+[tools]
+"npm:lodash" = "{{ vars.release }}"
+EOF
+assert "mise audit --monorepo npm:lodash --json 2>/dev/null | jq -r '[.vulnerabilities[].version] | unique | join(\",\")'" "4.17.15,4.17.21"
+cat <<EOF >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["a", "b"]
+
+[vars]
+release = "4.17.21"
+
+[tools]
+"npm:lodash" = "{{ vars.release }}"
+EOF
+echo "" >b/mise.toml
+cat <<EOF >a/mise.toml
+[vars]
+release = "4.17.15"
+EOF
+assert "mise audit --monorepo npm:lodash --json 2>/dev/null | jq -r '[.vulnerabilities[].version] | unique | join(\",\")'" "4.17.15,4.17.21"
+
 # A directory with only an idiomatic version file counts by its own settings,
 # even when mise runs in a directory that disables those files.
 cat <<EOF >mise.toml

@@ -1235,7 +1235,7 @@ impl Config {
     }
 
     /// The config of the monorepo root and of each of `[monorepo].config_roots`,
-    /// with that directory's config files and aliases, as if mise ran there.
+    /// with that directory's config files, vars and aliases.
     /// Unlike [`Self::monorepo_union`], a request stays with the directory
     /// that sees it. The result does not depend on which directory of the
     /// monorepo mise runs in.
@@ -1247,8 +1247,24 @@ impl Config {
         let mut hierarchies = vec![];
         for dir in self.monorepo_root().into_iter().chain(roots).unique() {
             let config_files = load_config_hierarchy(&dir, &idiomatic_filenames).await?;
+            // The directory's vars, resolved without those of the current one.
+            let mut vars_config = self.with_config_files(config_files.clone());
+            let own = Arc::get_mut(&mut vars_config).expect("a new config is not shared");
+            own.tera_ctx.remove("vars");
+            own.vars.clear();
+            let vars: IndexMap<String, String> = load_vars(&vars_config)
+                .await?
+                .vars
+                .into_iter()
+                .map(|(key, (value, _))| (key, value))
+                .collect();
+            for cf in config_files.values() {
+                cf.set_template_vars(&vars);
+            }
             let mut config = self.with_config_files(config_files);
             let own = Arc::get_mut(&mut config).expect("a new config is not shared");
+            own.tera_ctx.insert("vars", &vars);
+            own.vars = vars;
             own.aliases = load_aliases(&own.config_files)?;
             own.all_aliases = own.load_all_aliases();
             hierarchies.push(config);
