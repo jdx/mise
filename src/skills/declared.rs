@@ -36,13 +36,14 @@ impl Declaration {
     }
 
     /// Where the commit a branch or tag resolved to is remembered, so that a
-    /// fetched skill needs no network until its entry changes. Each config file
-    /// remembers its own: what another project resolved, under settings of its
-    /// own, is not this one's choice.
+    /// fetched skill needs no network until its entry changes. Each entry of
+    /// each config file remembers its own: what another resolved, perhaps under
+    /// other settings, is not this one's choice.
     fn resolution_file(&self) -> PathBuf {
         let key = format!(
-            "{}\0{}\0{}",
+            "{}\0{}\0{}\0{}",
             self.config.display(),
+            self.name,
             self.decl.git_ref.as_deref().unwrap_or("HEAD"),
             self.decl.path_for(&self.name)
         );
