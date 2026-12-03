@@ -1147,35 +1147,33 @@ impl Toolset {
             return true;
         };
         for (backend, tvl) in self.list_versions_by_plugin() {
-            let requests = tvl
-                .requests
-                .iter()
-                .map(|request| (request, static_selector(config, &backend, request)))
-                .collect_vec();
             // A `path:` version lives outside the installs directory, so nothing lists it.
-            let linked = requests.iter().filter_map(|(request, selector)| {
+            let linked = tvl.requests.iter().filter_map(|request| {
+                let selector = static_selector(config, &backend, request);
                 selector.strip_prefix("path:")?;
-                let path =
-                    ToolRequest::new(request.ba().clone(), selector, request.source().clone())
-                        .ok()?;
-                Some(ToolVersion::new(path, selector.clone()))
+                let path = match request {
+                    ToolRequest::Path { .. } => request.clone(),
+                    _ => ToolRequest::new_with_options(
+                        request.ba().clone(),
+                        &selector,
+                        request.options(),
+                        request.source().clone(),
+                    )
+                    .ok()?,
+                };
+                Some(ToolVersion::new(path, selector))
             });
             let mut candidates = linked.collect_vec();
             for (_, tv) in installed.iter().filter(|(p, _)| p.ba() == backend.ba()) {
                 candidates.push(tv.clone());
-                // Read it with the options (`bin_path`, say) of the requests that select it
-                // too, which the listing above lacks.
-                for (request, selector) in &requests {
-                    let query = selector.strip_prefix("prefix:").unwrap_or(selector);
-                    if tv.version == query
-                        || backend
-                            .list_installed_versions_matching(query)
-                            .contains(&tv.version)
-                    {
-                        let mut selected = ToolVersion::new((*request).clone(), tv.version.clone());
-                        selected.install_path = tv.install_path.clone();
-                        candidates.push(selected);
-                    }
+                // And with each request's options (`bin_path`, say), which the listing above
+                // lacks. Which version a request selects can take resolving (`sub-1:2`), so
+                // every pairing is tried: no options lead to a command that isn't there.
+                for request in &tvl.requests {
+                    let mut selected = tv.clone();
+                    selected.install_path = Some(tv.install_path());
+                    *selected.request.options_mut() = request.options();
+                    candidates.push(selected);
                 }
             }
             for tv in candidates {
