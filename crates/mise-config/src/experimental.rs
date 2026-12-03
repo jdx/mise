@@ -53,7 +53,7 @@ experimental! {
     OCI = "mise oci build";
     /// `[secrets]` and a task's `secrets`.
     SECRETS = "mise secrets";
-    /// `[skills]`.
+    /// `[skills]`. Revisit in 2027.12.0.
     SKILLS = "declared skills";
     /// Tools of the `spinel:` backend.
     SPINEL = "the spinel backend";
