@@ -6686,12 +6686,28 @@ pub async fn untrusted_task_reached(
 }
 
 pub(crate) fn is_global_task_include_path(path: &Path) -> bool {
+    global_task_include_dirs()
+        .iter()
+        .any(|dir| path_is_spelled_in_dir(path, dir))
+}
+
+fn global_task_include_dirs() -> [PathBuf; 2] {
     [
         dirs::CONFIG.join("tasks"),
         dirs::SYSTEM_CONFIG.join("tasks"),
     ]
-    .iter()
-    .any(|dir| path_is_spelled_in_dir(path, dir))
+}
+
+/// Every way of writing the global and system task directories ([`dir_spellings`]), for a caller
+/// that asks [`path_is_spelled_among`] about one path after another. Working them out reads
+/// every directory above each of the two as a link, which [`is_global_task_include_path`] does
+/// again for each path.
+pub(crate) fn global_task_include_dir_spellings() -> Vec<PathBuf> {
+    global_task_include_dirs()
+        .iter()
+        .filter_map(|dir| dir.absolutize().ok())
+        .flat_map(|dir| dir_spellings(&dir))
+        .collect()
 }
 
 /// Whether `path`, as written, names something inside `dir`. Links on the way to `dir` itself are
@@ -6703,10 +6719,7 @@ pub(crate) fn is_global_task_include_path(path: &Path) -> bool {
 /// beside where the link leads, while its components, once the `..` is dropped by name, can spell
 /// `dir`. A project's `linked/../../.config/mise/tasks` is not the global task directory.
 fn path_is_spelled_in_dir(path: &Path, dir: &Path) -> bool {
-    if !matches!(config_file::link_left_through_parent_dir(path), Ok(None)) {
-        return false;
-    }
-    let Ok(path) = path.absolutize() else {
+    let Some(path) = spelled_path(path) else {
         return false;
     };
     let Ok(dir) = dir.absolutize() else {
@@ -6715,6 +6728,21 @@ fn path_is_spelled_in_dir(path: &Path, dir: &Path) -> bool {
     dir_spellings(&dir)
         .iter()
         .any(|spelling| path.starts_with(spelling))
+}
+
+/// [`path_is_spelled_in_dir`] for a directory whose `spellings` the caller holds.
+pub(crate) fn path_is_spelled_among(path: &Path, spellings: &[PathBuf]) -> bool {
+    spelled_path(path)
+        .is_some_and(|path| spellings.iter().any(|spelling| path.starts_with(spelling)))
+}
+
+/// `path` made absolute, unless a `..` in it goes up from a link, when its components do not
+/// spell the file it names.
+fn spelled_path(path: &Path) -> Option<PathBuf> {
+    if !matches!(config_file::link_left_through_parent_dir(path), Ok(None)) {
+        return None;
+    }
+    Some(path.absolutize().ok()?.to_path_buf())
 }
 
 /// The ways of writing `dir`: as given, with any set of the links on the way to it followed,

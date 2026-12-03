@@ -2272,17 +2272,22 @@ pub fn which_non_pristine<P: AsRef<Path>>(name: P) -> Option<PathBuf> {
 /// Use this for repeated comparisons against stable roots or PATH entries. Failed
 /// canonicalizations are not cached because many callers handle paths that may be
 /// created later in the same process.
+///
+/// A directory resolved earlier answers for the names below it too: see
+/// [`resolve_below_cached_ancestor`].
 pub fn canonicalize_cached(path: &Path) -> Option<PathBuf> {
-    static CACHE: Lazy<Mutex<HashMap<PathBuf, PathBuf>>> = Lazy::new(Default::default);
-
     if !path.is_absolute() {
         return path.canonicalize().ok();
     }
-    if let Some(path) = CACHE.lock().unwrap().get(path).cloned() {
+    if let Some(path) = CANONICALIZE_CACHE.lock().unwrap().get(path).cloned() {
         return Some(path);
     }
-    let canonicalized = path.canonicalize().ok()?;
-    let mut cache = CACHE.lock().unwrap();
+    let steps = resolve_below_cached_ancestor(path);
+    let canonicalized = match steps.last() {
+        Some((_, resolved)) => resolved.clone(),
+        None => path.canonicalize().ok()?,
+    };
+    let mut cache = CANONICALIZE_CACHE.lock().unwrap();
     // No component of a resolved path is a symlink, so each of its ancestors is
     // its own canonical form. Remembering them means a walk up from the cwd
     // (config discovery asks about every ancestor) resolves one path, not one
@@ -2293,8 +2298,69 @@ pub fn canonicalize_cached(path: &Path) -> Option<PathBuf> {
         }
         cache.insert(ancestor.to_path_buf(), ancestor.to_path_buf());
     }
+    cache.extend(steps);
     cache.insert(path.to_path_buf(), canonicalized.clone());
     Some(canonicalized)
+}
+
+static CANONICALIZE_CACHE: Lazy<Mutex<HashMap<PathBuf, PathBuf>>> = Lazy::new(Default::default);
+
+/// Resolves `path` from the nearest directory above it that [`canonicalize_cached`] has
+/// resolved already, looking only at the names below that directory. Returns each of
+/// those names as written with its resolution, `path` itself last, or nothing when the
+/// system has to resolve the whole path.
+///
+/// The system resolves a path by reading every component as a link, the ones it has
+/// resolved before included. The PATH entries of thirty installed tools share the eight
+/// or so directories above the installs directory, and each entry read all of them
+/// again.
+///
+/// Only names that are not links are resolved here, where the resolution is the
+/// resolved parent with the name added. That holds on Linux alone: macOS and Windows
+/// also correct the case of each name. A link, a name that is missing, a `..` (it can
+/// step out of a link's target) and a spelling with `.`, a doubled or a trailing
+/// separator (the last name then has to be a directory) are all left to the system.
+#[cfg(target_os = "linux")]
+fn resolve_below_cached_ancestor(path: &Path) -> Vec<(PathBuf, PathBuf)> {
+    use std::path::Component;
+
+    let plain = path
+        .components()
+        .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+        && path.components().collect::<PathBuf>().as_os_str() == path.as_os_str();
+    if !plain {
+        return vec![];
+    }
+    let cached = {
+        let cache = CANONICALIZE_CACHE.lock().unwrap();
+        path.ancestors()
+            .skip(1)
+            .find_map(|ancestor| Some((ancestor, cache.get(ancestor)?.clone())))
+    };
+    let Some((ancestor, mut resolved)) = cached else {
+        return vec![];
+    };
+    let Ok(below) = path.strip_prefix(ancestor) else {
+        return vec![];
+    };
+    let mut written = ancestor.to_path_buf();
+    let mut steps = vec![];
+    for name in below {
+        written.push(name);
+        resolved.push(name);
+        match resolved.symlink_metadata() {
+            Ok(metadata) if !metadata.file_type().is_symlink() => {
+                steps.push((written.clone(), resolved.clone()));
+            }
+            _ => return vec![],
+        }
+    }
+    steps
+}
+
+#[cfg(not(target_os = "linux"))]
+fn resolve_below_cached_ancestor(_path: &Path) -> Vec<(PathBuf, PathBuf)> {
+    vec![]
 }
 
 /// Canonicalize a PATH entry for comparison against mise-managed directories.
