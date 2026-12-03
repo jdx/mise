@@ -159,6 +159,17 @@ mod tests {
             .is_ok_and(|status| status.success())
     }
 
+    /// Removes every ACL entry under a directory when dropped. A deny entry
+    /// left behind stops the temporary directory from deleting the file, and
+    /// that failure is silent, so it would pile up on a shared runner.
+    struct ClearAcls<'a>(&'a Path);
+
+    impl Drop for ClearAcls<'_> {
+        fn drop(&mut self) {
+            let _ = Command::new("/bin/chmod").arg("-RN").arg(self.0).status();
+        }
+    }
+
     #[test]
     fn plain_paths_have_no_entries() {
         let dir = tempfile::tempdir().unwrap();
@@ -169,6 +180,7 @@ mod tests {
     #[test]
     fn entries_that_grant_changes_are_found() {
         let dir = tempfile::tempdir().unwrap();
+        let _clear = ClearAcls(dir.path());
         let file = dir.path().join("pin.toml");
         std::fs::write(&file, "").unwrap();
         // a deny entry and a read-only grant change nothing

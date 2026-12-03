@@ -683,6 +683,18 @@ fn delete_state_dir(dir: &Path, lock: super::ProjectLock) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// Makes a directory a test locked down removable again when dropped.
+    #[cfg(unix)]
+    struct RestoreMode<'a>(&'a Path);
+
+    #[cfg(unix)]
+    impl Drop for RestoreMode<'_> {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
     fn write_state(base: &Path, name: &str, root: &Path, data: &[(&str, usize)]) -> PathBuf {
         // Named by the hash of the canonical root, as `state_dir` names it.
         let dir = base.join(mise_util::hash::hash_to_str(
@@ -827,6 +839,10 @@ mod tests {
         let mut perms = std::fs::metadata(&busy).unwrap().permissions();
         perms.set_mode(0o000);
         std::fs::set_permissions(&busy, perms).unwrap();
+        // The temporary directory cannot remove what its owner cannot read,
+        // and fails silently, leaving it behind for the next job on a shared
+        // runner. Give access back however the test ends.
+        let _restore = RestoreMode(&busy);
 
         let lock = super::super::ProjectLock::try_acquire(&dir)
             .unwrap()
