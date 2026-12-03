@@ -1885,7 +1885,11 @@ impl Config {
     /// caller reaches this directly, not through the `OnceCell`) and the
     /// on-disk `CachedNonToolEnv`, in either direction.
     async fn load_env(self: &Arc<Self>, use_cache: bool) -> Result<EnvResults> {
-        if Settings::no_env() || Settings::get().no_env.unwrap_or(false) {
+        let dotenv = self
+            .dir_view
+            .clone()
+            .unwrap_or_else(settings::DirView::current);
+        if Settings::no_env() || dotenv.no_env {
             return Ok(EnvResults::default());
         }
         time!("load_env start");
@@ -2006,10 +2010,6 @@ impl Config {
                 .env_paths
                 .insert(0, dirs::COMMAND_WRAPPERS.clone());
         }
-        let dotenv = self
-            .dir_view
-            .clone()
-            .unwrap_or_else(settings::DirView::current);
         for env_file in dotenv.files {
             if env_results.env_files.contains(&env_file) {
                 continue;
