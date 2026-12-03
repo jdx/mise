@@ -1,7 +1,9 @@
 mod bounded;
 #[cfg(windows)]
 pub mod ctrl_c_group;
-use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(unix)]
+use std::collections::HashSet;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fmt::{Debug, Display, Formatter};
 use std::io::{BufRead, BufReader, Write};

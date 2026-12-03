@@ -81,3 +81,25 @@ for _ in 1 2 3; do
   [[ $output == *"cleanup-ran"* ]] || fail "cleanup of a task in a run entry did not run: $output"
 done
 ok "a task in a run entry gets its depends_post cleanup when it fails"
+
+# The orchestrator's own cleanup waits until the cleanup its run entry owes
+# has finished, as it would for any task still running.
+cat <<EOF >mise.toml
+[tasks.main]
+run = [{ task = "child" }]
+depends_post = ["outer-cleanup"]
+
+[tasks.child]
+run = "exit 1"
+depends_post = ["inner-cleanup"]
+
+[tasks.inner-cleanup]
+run = "rm -f inner-done; sleep 1; touch inner-done"
+
+[tasks.outer-cleanup]
+run = "if [ -f inner-done ]; then echo outer-after-inner; else echo outer-too-soon; fi"
+EOF
+
+output="$(mise run main 2>&1)" && fail "mise run main should fail"
+[[ $output == *"outer-after-inner"* ]] || fail "outer cleanup did not wait for the inner cleanup: $output"
+ok "an orchestrator's cleanup waits for its run entry's cleanup"
