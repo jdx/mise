@@ -50,6 +50,19 @@ cat <<'EOF' >../location.jq
 EOF
 assert "jq -r -f ../location.jq ../audit.sarif | sort | paste -sd, -" "a/mise.toml:2,b/mise.toml:3"
 
+# A version the projects get from a file they include is reported where that
+# file asks for it, once.
+mkdir toolsets
+cat <<EOF >toolsets/lodash.toml
+# shared by every project
+[tools]
+"npm:lodash" = "4.17.15"
+EOF
+echo 'include = ["../toolsets/lodash.toml"]' >a/mise.toml
+echo 'include = ["../toolsets/lodash.toml"]' >b/mise.toml
+mise audit --monorepo --format sarif >../audit.sarif 2>/dev/null || true
+assert "jq -r -f ../location.jq ../audit.sarif | paste -sd, -" "toolsets/lodash.toml:3"
+
 # The global go is checked unless --no-global leaves it out.
 assert_fail_contains "mise audit --monorepo" "GO-2024-2887"
 assert_not_contains "mise audit --monorepo --no-global 2>&1 || true" "GO-2024-2887"
