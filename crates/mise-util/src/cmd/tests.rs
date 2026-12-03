@@ -995,12 +995,12 @@ async fn test_macos_sandbox_preserves_piped_stdin() {
 #[test]
 fn test_running_pid_guard_removes_pid() {
     let pid = 424_242;
-    assert!(!super::RUNNING_PIDS.lock().unwrap().contains(&pid));
+    assert!(!super::RUNNING_PIDS.lock().unwrap().contains_key(&pid));
     {
         let _guard = super::RunningPidGuard::new(Some(pid));
-        assert!(super::RUNNING_PIDS.lock().unwrap().contains(&pid));
+        assert!(super::RUNNING_PIDS.lock().unwrap().contains_key(&pid));
     }
-    assert!(!super::RUNNING_PIDS.lock().unwrap().contains(&pid));
+    assert!(!super::RUNNING_PIDS.lock().unwrap().contains_key(&pid));
 }
 
 /// Raw mode hands the child mise's own stdout, which is why nothing passes

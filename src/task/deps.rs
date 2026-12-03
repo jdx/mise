@@ -88,6 +88,9 @@ pub struct TaskDependencyState {
 /// Completed task state that can be propagated into a nested task graph.
 pub struct TaskCompletionState {
     completed: HashSet<TaskKey>,
+    /// The completed tasks that finished without an error, so a nested graph
+    /// that prunes them still counts them as passed dependencies.
+    succeeded: HashSet<TaskKey>,
     did_work: HashSet<TaskKey>,
     cache_keys: HashMap<TaskKey, String>,
 }
@@ -96,6 +99,7 @@ impl TaskCompletionState {
     /// Merge state returned by a completed nested task graph.
     pub(crate) fn merge(&mut self, other: Self) {
         self.completed.extend(other.completed);
+        self.succeeded.extend(other.succeeded);
         self.did_work.extend(other.did_work);
         self.cache_keys.extend(other.cache_keys);
     }
@@ -384,6 +388,7 @@ impl Deps {
         completed: &TaskCompletionState,
     ) -> eyre::Result<Self> {
         let mut deps = Self::new(config, tasks).await?;
+        deps.succeeded.extend(completed.succeeded.iter().cloned());
         deps.did_work.extend(completed.did_work.iter().cloned());
         deps.cache_keys.extend(completed.cache_keys.clone());
         let mut to_remove = vec![];
@@ -450,6 +455,7 @@ impl Deps {
     pub fn completion_state(&self) -> TaskCompletionState {
         TaskCompletionState {
             completed: self.removed.clone(),
+            succeeded: self.succeeded.clone(),
             did_work: self.did_work.clone(),
             cache_keys: self.cache_keys.clone(),
         }
@@ -843,6 +849,31 @@ mod tests {
         assert!(deps.is_runnable_post_dep(&cleanup));
     }
 
+    /// A nested graph prunes a dependency that already passed in the caller's
+    /// graph; it still counts as passed for the cleanup that depends on it.
+    #[tokio::test]
+    async fn new_pruned_keeps_dependencies_that_succeeded() {
+        let shared = task("shared");
+        let failed = task("failed");
+        let config = Config::get().await.unwrap();
+        let mut parent = Deps::new(&config, vec![]).await.unwrap();
+        parent.mark_succeeded(&shared);
+        let mut completion_state = parent.completion_state();
+        completion_state.completed = HashSet::from([task_key(&shared), task_key(&failed)]);
+
+        let deps = Deps::new_pruned(&config, vec![], &completion_state)
+            .await
+            .unwrap();
+
+        assert!(deps.succeeded.contains(&task_key(&shared)));
+        assert!(!deps.succeeded.contains(&task_key(&failed)));
+        assert!(
+            deps.completion_state()
+                .succeeded
+                .contains(&task_key(&shared))
+        );
+    }
+
     #[test]
     fn dependency_state_tracks_direct_artifact_identity_and_unkeyed_work() {
         let a = task("a");
@@ -904,6 +935,7 @@ mod tests {
             completed: HashSet::from([key.clone()]),
             did_work: HashSet::from([key.clone()]),
             cache_keys: HashMap::from([(key.clone(), "completed-key".to_string())]),
+            ..Default::default()
         };
         let config = Config::get().await.unwrap();
 

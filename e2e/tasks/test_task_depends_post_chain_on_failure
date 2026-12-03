@@ -53,3 +53,31 @@ for _ in 1 2 3; do
   done
 done
 ok "the whole depends_post chain runs when the task is cancelled"
+
+# A task named in a `run` entry gets its cleanup too, and a dependency that
+# passed in an earlier entry still counts as passed.
+cat <<EOF >mise.toml
+[tasks.main]
+run = [{ task = "first" }, { task = "second" }]
+
+[tasks.first]
+run = "echo first-ran"
+depends_post = ["shared"]
+
+[tasks.shared]
+run = "echo shared-ran"
+
+[tasks.second]
+run = "echo second-failed && exit 1"
+depends_post = ["cleanup"]
+
+[tasks.cleanup]
+depends = ["shared"]
+run = "echo cleanup-ran"
+EOF
+
+for _ in 1 2 3; do
+  output="$(mise run main 2>&1)" && fail "mise run main should fail"
+  [[ $output == *"cleanup-ran"* ]] || fail "cleanup of a task in a run entry did not run: $output"
+done
+ok "a task in a run entry gets its depends_post cleanup when it fails"

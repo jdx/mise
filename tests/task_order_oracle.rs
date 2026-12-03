@@ -42,7 +42,9 @@
 //! only orders: in a run that is not stopping, a task starts after each
 //! `wait_for` task in the closure has ended. Law 4, cleanup follows its owner: in a run that is not
 //! stopping, after each run of a task, each of its `depends_post` tasks and
-//! their own dependencies start. Law 5, a failing run finishes its cleanup:
+//! their own dependencies start, and in any run a task the named tasks reach
+//! only through `depends_post` starts only after one of its owners started.
+//! Law 5, a failing run finishes its cleanup:
 //! when the run stops, every task that started is still owed law 4's cleanup
 //! at any depth, whether it passed, failed or was cancelled; the stop does not
 //! kill that cleanup, which runs to its end; and the run exits non-zero
@@ -63,9 +65,10 @@
 //! Limits. The driver cannot see the moment mise notices a failure, so it
 //! does not check that no unrelated task starts in the window right after it.
 //! How many times a task runs when it is reached both through `depends` and
-//! through a `depends_post` link is not decided (today `x` and its cleanup
-//! `p` sharing a dependency `d` run `d` twice), so law 1 counts runs only for
-//! tasks reached through `depends` alone, and the generator never makes a
+//! through a `depends_post` link is decided only for a task its owner lists
+//! in both, which runs twice and has a constructed test; for the other
+//! overlaps (today `x` and its cleanup `p` sharing a dependency `d` run `d`
+//! twice) law 1 counts runs only for tasks reached through `depends` alone, and the generator never makes a
 //! task its owner's dependency and its cleanup's dependency at once. Whether
 //! `wait_for` also waits for the cleanup of the task it names is not decided,
 //! and the generator never points `wait_for` at a task that runs as cleanup.
@@ -90,6 +93,9 @@ struct TaskSpec {
     depends: Vec<usize>,
     depends_post: Vec<usize>,
     wait_for: Vec<usize>,
+    /// Before it ends, the task waits until this task has started. Only the
+    /// constructed histories set it, to pin a failure to a moment.
+    end_after_start_of: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -155,6 +161,8 @@ struct Model {
     reached: Vec<bool>,
     /// Reached through at least one depends_post link.
     reached_as_cleanup: Vec<bool>,
+    /// Reached through depends alone, so it needs no owner to start.
+    reached_directly: Vec<bool>,
 }
 
 fn model(h: &History) -> Model {
@@ -175,6 +183,7 @@ fn model(h: &History) -> Model {
     Model {
         reached: seen.iter().map(|s| s[0] || s[1]).collect(),
         reached_as_cleanup: seen.iter().map(|s| s[1]).collect(),
+        reached_directly: seen.iter().map(|s| s[0]).collect(),
     }
 }
 
@@ -287,6 +296,25 @@ fn check(h: &History, obs: &Observation) -> Result<(), Violation> {
         }
     }
 
+    // Law 4: a task reached only as cleanup needs an owner that started.
+    for t in (0..n).filter(|&t| !m.reached_directly[t]) {
+        for &s in &starts[t] {
+            let owned = (0..n).any(|owner| {
+                starts[owner].iter().any(|&o| o < s)
+                    && h.tasks[owner]
+                        .depends_post
+                        .iter()
+                        .any(|&p| p == t || depends_closure(h, p).contains(&t))
+            });
+            if !owned {
+                return fail(
+                    LAW4,
+                    format!("{} ran as cleanup, but none of its owners started", name(t)),
+                );
+            }
+        }
+    }
+
     // Laws 4 and 5: the cleanup owed to every run that started.
     let law = if stopping { LAW5 } else { LAW4 };
     for owner in 0..n {
@@ -341,7 +369,11 @@ fn check(h: &History, obs: &Observation) -> Result<(), Violation> {
 // Driver: write the graph as a mise.toml, run the real binary, read the log.
 // ---------------------------------------------------------------------------
 
-fn mise_toml(h: &History, log: &str) -> String {
+/// The event log, relative to the project: tasks run there, and a relative
+/// name needs no quoting whatever the temporary directory is called.
+const LOG: &str = "events.log";
+
+fn mise_toml(h: &History) -> String {
     let list = |xs: &[usize]| {
         xs.iter()
             .map(|&t| format!("\"{}\"", name(t)))
@@ -353,10 +385,19 @@ fn mise_toml(h: &History, log: &str) -> String {
         let n = name(t);
         let code = u8::from(spec.fail);
         let secs = f64::from(spec.sleep_ms) / 1000.0;
+        let wait = spec
+            .end_after_start_of
+            .map(|w| {
+                format!(
+                    " until grep -qx 'S {}' {LOG}; do sleep 0.01; done;",
+                    name(w)
+                )
+            })
+            .unwrap_or_default();
         writeln!(toml, "[tasks.{n}]").unwrap();
         writeln!(
             toml,
-            "run = \"printf 'S {n}\\\\n' >> '{log}'; sleep {secs:.3}; printf 'E {n}\\\\n' >> '{log}'; exit {code}\""
+            "run = \"printf 'S {n}\\\\n' >> {LOG}; sleep {secs:.3};{wait} printf 'E {n}\\\\n' >> {LOG}; exit {code}\""
         )
         .unwrap();
         for (key, xs) in [
@@ -394,12 +435,7 @@ fn run(h: &History) -> Observation {
         d
     };
     let project = dir("project");
-    let log = root.path().join("events.log");
-    fs::write(
-        project.join("mise.toml"),
-        mise_toml(h, log.to_str().unwrap()),
-    )
-    .unwrap();
+    fs::write(project.join("mise.toml"), mise_toml(h)).unwrap();
     let out = fs::File::create(root.path().join("output")).unwrap();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_mise"))
@@ -429,12 +465,12 @@ fn run(h: &History) -> Observation {
             break status;
         }
         if Instant::now() > deadline {
-            let _ = child.kill();
-            panic!("mise run hung for 60s on:\n{}", mise_toml(h, "LOG"));
+            stop(&mut child);
+            panic!("mise run hung for 60s on:\n{}", mise_toml(h));
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    let events = fs::read_to_string(&log)
+    let events = fs::read_to_string(project.join(LOG))
         .unwrap_or_default()
         .lines()
         .map(|line| {
@@ -449,24 +485,52 @@ fn run(h: &History) -> Observation {
     }
 }
 
-fn assert_laws(h: &History) {
+/// Stop a hung `mise` and the tasks it started, then reap it. SIGTERM lets mise
+/// take down its tasks, which run in process groups of their own; SIGKILL
+/// follows if it does not exit.
+fn stop(child: &mut std::process::Child) {
+    let pid = nix::unistd::Pid::from_raw(child.id() as i32);
+    let _ = nix::sys::signal::kill(pid, nix::sys::signal::SIGTERM);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn event_names(obs: &Observation) -> String {
+    obs.events
+        .iter()
+        .map(|&(mark, t)| format!("{}{}", if mark == Mark::Start { "S" } else { "E" }, name(t)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Run the history and check it against the laws; returns the run for
+/// assertions of its own.
+fn assert_laws(h: &History) -> Observation {
     let obs = run(h);
     if let Err(v) = check(h, &obs) {
-        let events: Vec<String> = obs
-            .events
-            .iter()
-            .map(|&(mark, t)| format!("{}{}", if mark == Mark::Start { "S" } else { "E" }, name(t)))
-            .collect();
         panic!(
             "{}: {}\n\nmise {}\n\n{}\nevents: {}\nexit success: {}",
             v.law,
             v.detail,
             command_line(h).join(" "),
-            mise_toml(h, "LOG"),
-            events.join(" "),
+            mise_toml(h),
+            event_names(&obs),
             obs.success
         );
     }
+    obs
+}
+
+/// The index in `obs` of the first `mark` of task `t`.
+fn first(obs: &Observation, mark: Mark, t: usize) -> Option<usize> {
+    obs.events.iter().position(|&e| e == (mark, t))
 }
 
 // ---------------------------------------------------------------------------
@@ -641,7 +705,7 @@ fn cases() -> u32 {
 }
 
 proptest! {
-    #![proptest_config(Config { cases: cases(), failure_persistence: None, max_shrink_iters: 200, ..Config::default() })]
+    #![proptest_config(Config { cases: cases(), failure_persistence: None, max_shrink_iters: 200, max_shrink_time: 60_000, ..Config::default() })]
 
     #[test]
     fn generated_task_graphs_follow_the_laws(h in history()) {
@@ -663,6 +727,7 @@ fn graph(tasks: &[Node], named: &[usize], continue_on_error: bool) -> History {
                 depends: d.to_vec(),
                 depends_post: p.to_vec(),
                 wait_for: w.to_vec(),
+                end_after_start_of: None,
             })
             .collect(),
         named: named.to_vec(),
@@ -697,10 +762,11 @@ fn a_failing_task_gets_its_whole_cleanup_chain() {
 
 #[test]
 fn a_cancelled_task_gets_its_whole_cleanup_chain() {
-    // t0 fails while t1 is still running; t1's cleanup chain is t2 → t3.
-    let h = graph(
+    // t0 fails once t1 has started, while t1 still runs; t1's cleanup chain
+    // is t2 → t3.
+    let mut h = graph(
         &[
-            (true, 100, NONE, NONE, NONE),
+            (true, 0, NONE, NONE, NONE),
             (false, 3000, NONE, &[2], NONE),
             (false, 0, NONE, &[3], NONE),
             (false, 0, NONE, NONE, NONE),
@@ -708,8 +774,14 @@ fn a_cancelled_task_gets_its_whole_cleanup_chain() {
         &[0, 1],
         false,
     );
+    h.tasks[0].end_after_start_of = Some(1);
     for _ in 0..3 {
-        assert_laws(&h);
+        let obs = assert_laws(&h);
+        assert!(
+            first(&obs, Mark::Start, 1).is_some() && first(&obs, Mark::End, 1).is_none(),
+            "t1 was not cancelled: {}",
+            event_names(&obs)
+        );
     }
 }
 
@@ -736,7 +808,9 @@ fn a_task_in_depends_and_depends_post_runs_before_and_after() {
         &[1],
         false,
     );
-    assert_laws(&h);
+    // "A task listed in both `depends` and `depends_post` runs twice"
+    let obs = assert_laws(&h);
+    assert_eq!(event_names(&obs), "St0 Et0 St1 Et1 St0 Et0");
 }
 
 #[test]
@@ -788,18 +862,30 @@ fn a_cleanup_task_whose_dependency_failed_does_not_start() {
 
 #[test]
 fn a_failure_does_not_stop_owed_cleanup() {
-    // t1 passes at once; its cleanup t2 is still running when t0 fails.
-    let h = graph(
+    // t1 passes at once; t0 fails once t1's cleanup t2 has started, and t2
+    // keeps running well past the failure.
+    let mut h = graph(
         &[
-            (true, 150, NONE, NONE, NONE),
+            (true, 0, NONE, NONE, NONE),
             (false, 0, NONE, &[2], NONE),
             (false, 600, NONE, NONE, NONE),
         ],
         &[0, 1],
         false,
     );
+    h.tasks[0].end_after_start_of = Some(2);
     for _ in 0..3 {
-        assert_laws(&h);
+        let obs = assert_laws(&h);
+        let (start, failed, end) = (
+            first(&obs, Mark::Start, 2),
+            first(&obs, Mark::End, 0),
+            first(&obs, Mark::End, 2),
+        );
+        assert!(
+            matches!((start, failed, end), (Some(s), Some(f), Some(e)) if s < f && f < e),
+            "t2 was not running when t0 failed, or did not finish: {}",
+            event_names(&obs)
+        );
     }
 }
 
@@ -895,4 +981,14 @@ fn calibration_rejects_a_wrong_run_for_each_law() {
         false,
     );
     assert_eq!(rejected_by(&skipped, "St0 Et0 St1 Et1", false), LAW2); // started although its dependency failed
+    let orphan = graph(
+        &[
+            (true, 0, NONE, NONE, NONE),
+            (false, 0, NONE, NONE, NONE),
+            (false, 0, &[0], &[1], NONE),
+        ],
+        &[2],
+        false,
+    );
+    assert_eq!(rejected_by(&orphan, "St0 Et0 St1 Et1", false), LAW4); // cleanup ran, but its owner never started
 }

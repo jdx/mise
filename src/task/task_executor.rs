@@ -1022,7 +1022,7 @@ impl TaskExecutor {
                 }
                 Some(prepared) => {
                     let command_inputs = self
-                        .resolve_cache_command_inputs(task, config, &env)
+                        .resolve_cache_command_inputs(task, config, &env, allow_during_interruption)
                         .await?;
                     let sandbox =
                         Box::pin(task_cache_sandbox::key(task, config, &self.sandbox)).await?;
@@ -2076,43 +2076,43 @@ impl TaskExecutor {
         }
 
         // Wait for completion with a check for early stopping
+        let mut stop_cleanup_done = false;
         loop {
             // Check if we should stop early due to failure
             if self.is_stopping() && !self.continue_on_error && !allow_during_interruption {
-                trace!("inject_and_wait: stopping early due to failure");
-                // Clean up the dependency graph to ensure completion
                 let mut deps = sub_deps.lock().await;
-                let tasks_to_remove: Vec<Task> = deps.all().cloned().collect();
-                // These tasks are abandoned here, without ever reaching the
-                // scheduler, so nothing else retires the keep-order slots they
-                // were given -- and a slot left behind is an anchor holding the
-                // front of the buffer map.
-                //
-                // Only the ones that never started. A task that did start either
-                // retires its own slot when it ends or is still producing
-                // output, and this path returns after waiting just 100ms for the
-                // subgraph to drain, so one may well still be alive. Retiring a
-                // live task's slot would strand every line it prints afterwards
-                // at the tail of the map.
-                let never_started: Vec<Task> = tasks_to_remove
-                    .iter()
-                    .filter(|t| !deps.has_executed(t))
-                    .cloned()
-                    .collect();
-                for task in tasks_to_remove {
-                    deps.remove(&task);
+                if !stop_cleanup_done {
+                    stop_cleanup_done = true;
+                    trace!("inject_and_wait: stopping early due to failure");
+                    // Drop what never started, except the cleanup this sub-graph
+                    // still owes: the `depends_post` chains of its tasks that
+                    // started, as the run's own graph keeps them when it stops.
+                    // A task already running removes itself when it ends.
+                    //
+                    // The dropped tasks never reach the scheduler, so nothing else
+                    // retires the keep-order slots they were given -- and a slot
+                    // left behind is an anchor holding the front of the buffer map.
+                    let never_started: Vec<Task> = deps
+                        .all()
+                        .filter(|t| !deps.has_executed(t) && !deps.is_owed_as_cleanup(t))
+                        .cloned()
+                        .collect();
+                    deps.remove_batch(&never_started);
+                    for task in &never_started {
+                        self.output_handler
+                            .keep_order_state
+                            .lock()
+                            .unwrap()
+                            .retire_unused_slot(task);
+                    }
                 }
-                drop(deps);
-                for task in &never_started {
-                    self.output_handler
-                        .keep_order_state
-                        .lock()
-                        .unwrap()
-                        .retire_unused_slot(task);
+                if deps.is_empty() {
+                    drop(deps);
+                    // Give a short time for the spawned task to finish cleanly
+                    let _ = tokio::time::timeout(Duration::from_millis(100), done_rx).await;
+                    return Err(crate::errors::Error::TaskSequenceAborted.into());
                 }
-                // Give a short time for the spawned task to finish cleanly
-                let _ = tokio::time::timeout(Duration::from_millis(100), done_rx).await;
-                return Err(crate::errors::Error::TaskSequenceAborted.into());
+                // Owed cleanup is still pending or running: wait for it below.
             }
 
             // Try to receive the done signal with a short timeout
@@ -2342,6 +2342,8 @@ impl TaskExecutor {
         task: &Task,
         config: &Arc<Config>,
         resolved_env: &BTreeMap<String, String>,
+        // A cleanup task's probes are part of it: the failure kill spares them too.
+        allow_during_interruption: bool,
     ) -> Result<Vec<CommandInput>> {
         let cache = task.cache.as_ref().expect("cache must be configured");
         if cache.command_inputs.is_empty() {
@@ -2414,6 +2416,7 @@ impl TaskExecutor {
                 .envs(&filtered_env)
                 .with_timeout(timeout)
                 .with_sandbox(sandbox.clone())
+                .spare_from_failure_kill(allow_during_interruption)
                 .optimize_inline(command, &[], self.implicit_inline_shell(task));
             runner.apply_sandbox().await?;
             let (stdout_hash, stderr_hash) = runner

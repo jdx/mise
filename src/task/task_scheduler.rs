@@ -364,12 +364,11 @@ impl Scheduler {
                     on_task_dropped(task);
                 }
                 deps.remove_batch(&tasks_to_remove);
-                if deps.is_empty() {
-                    drop(deps);
-                    break;
-                }
                 drop(deps);
-                // Don't break — continue loop to process remaining post-dep tasks
+                // Don't break, even when that emptied the graph: a task still
+                // running can be waiting on a sub-graph of its own (a `run`
+                // entry that names a task) whose owed cleanup has yet to come
+                // through here. The drain check below exits once nothing runs.
             }
 
             // Exit if main deps finished and nothing is running/queued
