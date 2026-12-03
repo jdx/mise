@@ -13,9 +13,12 @@ use crate::toolset::{ToolVersion, ToolVersionOptions};
 use crate::{backend::Backend, dirs, parallel};
 use crate::{file, hash};
 use async_trait::async_trait;
+use base64::{Engine, prelude::BASE64_STANDARD};
 use eyre::{Result, WrapErr};
-use http::Extensions;
+use http::header::{AUTHORIZATION, HeaderValue};
+use http::{Extensions, StatusCode};
 use itertools::Itertools;
+use mise_util::untrusted_hosts::{current_tool_scope, in_tool_scope};
 use rattler::install::{InstallDriver, InstallOptions, PythonInfo, link_package};
 use rattler_conda_types::package::{
     IndexJson, LinkJson, NoArchLinks, PackageFile, PathType, PathsJson, PythonEntryPoints,
@@ -81,10 +84,16 @@ struct CondaOptions<'a> {
     values: BackendOptions<'a>,
 }
 
+/// Does for rattler's repodata requests what [`crate::http::Client`] does for mise's
+/// own: applies `url_replacements`, then netrc.
 #[derive(Debug)]
-struct UrlReplacementMiddleware;
+struct HttpPolicyMiddleware {
+    /// The safe mode scope of the tool the gateway was made for. rattler fetches on
+    /// tasks it spawns, which the scope does not pass to.
+    tool_scope: Option<bool>,
+}
 
-/// A `url_replacements` rewrite that [`UrlReplacementMiddleware`] refused to send.
+/// A `url_replacements` rewrite that [`HttpPolicyMiddleware`] refused to send.
 ///
 /// `reqwest_middleware` wants a `std::error::Error`, which `eyre::Report` is not.
 #[derive(Debug, thiserror::Error)]
@@ -110,18 +119,76 @@ fn rewrite_request_url(
     Ok(())
 }
 
+/// Add the netrc login for the URL `request` goes to, which
+/// [`rewrite_request_url`] may have moved from `original`. Returns the request as it
+/// was when a login was added, to send if the server rejects that login.
+fn add_netrc_login(
+    request: &mut reqwest::Request,
+    original: &url::Url,
+) -> Result<Option<reqwest::Request>> {
+    let url = request.url().clone();
+    let headers = crate::http::with_netrc_fallback(request.headers().clone(), original, &url)?;
+    if headers.get(AUTHORIZATION) == request.headers().get(AUTHORIZATION) {
+        return Ok(None);
+    }
+    let anonymous = request.try_clone();
+    *request.headers_mut() = headers;
+    Ok(anonymous)
+}
+
+/// Send the login in the request's URL, such as one a `url_replacements` rule wrote,
+/// unless the request already has an `Authorization` header. reqwest reads a URL's
+/// login only when it builds a request, so one a rewrite added would not be sent.
+fn add_url_login(request: &mut reqwest::Request) -> Result<()> {
+    let url = request.url();
+    if request.headers().contains_key(AUTHORIZATION)
+        || (url.username().is_empty() && url.password().is_none())
+    {
+        return Ok(());
+    }
+    let decode = |part: &str| urlencoding::decode(part).map(Cow::into_owned);
+    let login = format!(
+        "{}:{}",
+        decode(url.username())?,
+        decode(url.password().unwrap_or_default())?
+    );
+    let mut value = HeaderValue::from_str(&format!("Basic {}", BASE64_STANDARD.encode(login)))?;
+    value.set_sensitive(true);
+    request.headers_mut().insert(AUTHORIZATION, value);
+    Ok(())
+}
+
 #[async_trait]
-impl Middleware for UrlReplacementMiddleware {
+impl Middleware for HttpPolicyMiddleware {
     async fn handle(
         &self,
         mut request: reqwest::Request,
         extensions: &mut Extensions,
         next: Next<'_>,
     ) -> reqwest_middleware::Result<reqwest::Response> {
-        rewrite_request_url(&mut request, apply_url_replacements).map_err(|err| {
+        let original = request.url().clone();
+        let refused = |err: eyre::Report| {
             reqwest_middleware::Error::middleware(UrlReplacementRefused(format!("{err:#}")))
-        })?;
-        next.run(request, extensions).await
+        };
+        rewrite_request_url(&mut request, apply_url_replacements).map_err(refused)?;
+        let anonymous = in_tool_scope(self.tool_scope, || add_netrc_login(&mut request, &original))
+            .map_err(refused)?;
+        add_url_login(&mut request).map_err(refused)?;
+        let url = request.url().clone();
+        let response = next.clone().run(request, extensions).await?;
+        // As in `crate::http::Client`: a stale netrc login earns a 401 even from a
+        // server that serves the channel anonymously, so try once without it. A
+        // response from another origin after a redirect never saw the login.
+        match anonymous {
+            Some(anonymous)
+                if response.status() == StatusCode::UNAUTHORIZED
+                    && response.url().origin() == url.origin() =>
+            {
+                debug!("retrying conda request without netrc credentials after 401");
+                next.run(anonymous, extensions).await
+            }
+            _ => Ok(response),
+        }
     }
 }
 
@@ -172,7 +239,9 @@ impl CondaBackend {
 
     fn create_gateway() -> Result<Gateway> {
         let client = MiddlewareClientBuilder::new(HTTP.reqwest()?.clone())
-            .with(UrlReplacementMiddleware)
+            .with(HttpPolicyMiddleware {
+                tool_scope: current_tool_scope(),
+            })
             .build();
         Ok(Gateway::builder()
             .with_client(client)

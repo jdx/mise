@@ -80,6 +80,11 @@ To fetch conda-forge or another channel through a mirror, map its URL with
 channel metadata and package downloads, and refuses a replacement that would
 send credentials from an `https://` URL to an `http://` one.
 
+A private channel or mirror can take its login from
+[netrc](/url-replacements.html#netrc): add an entry for the host mise sends the
+request to, after any replacement. As with other downloads, if the server answers
+that login with a 401, mise tries once more without it.
+
 ## Tool options
 
 Set these on the tool's entry in `[tools]`, or inline, as in
