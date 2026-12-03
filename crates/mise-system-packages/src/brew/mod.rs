@@ -445,13 +445,6 @@ impl BrewManager {
                 }
             }
         }
-        let poured: Vec<_> = to_pour
-            .iter()
-            .zip(previous)
-            .enumerate()
-            .filter(|(index, _)| completed.contains(index))
-            .map(|(_, (rf, previous))| (rf.formula.name.clone(), previous))
-            .collect();
         if let Some((failed, err)) = failure {
             for (index, pending) in reports.iter().enumerate() {
                 if index != failed && !completed.contains(&index) {
@@ -466,13 +459,19 @@ impl BrewManager {
                     "failed to finish Linux runtime setup after a partial brew install: {runtime_err:#}"
                 )));
             }
-            maintenance::remove_superseded_kegs(&poured, &*reports[failed]);
             return Err(err);
         }
         mpr.footer_finish();
         // a glibc poured in this run repoints <prefix>/lib/ld.so at it
         prefix::setup_linux_runtime()?;
-        // only once every dependent is in place, and after ld.so has moved
+        // Only once every dependent is in place, and after ld.so has moved. A
+        // failed run returns above and keeps the old versions to fall back on.
+        let poured: Vec<_> = to_pour
+            .iter()
+            .zip(previous)
+            .filter(|(rf, _)| !maintenance::cleanup_excluded(&rf.formula))
+            .map(|(rf, previous)| (rf.formula.name.clone(), previous))
+            .collect();
         if let Some(report) = reports.last() {
             maintenance::remove_superseded_kegs(&poured, &**report);
         }

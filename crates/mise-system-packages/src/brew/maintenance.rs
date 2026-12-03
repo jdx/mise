@@ -184,23 +184,30 @@ pub(super) fn remove_superseded_kegs(poured: &[(String, Option<String>)], pr: &d
     if env_is_set("HOMEBREW_NO_INSTALL_CLEANUP") {
         return;
     }
-    let skipped = mise_util::env::var("HOMEBREW_NO_CLEANUP_FORMULAE").unwrap_or_default();
-    let skipped: HashSet<&str> = skipped.split(',').map(str::trim).collect();
-    let poured: Vec<_> = poured
-        .iter()
-        .filter(|(name, _)| !skipped.contains(name.as_str()))
-        .cloned()
-        .collect();
     let running = std::env::current_exe()
         .ok()
         .map(|exe| file::desymlink_path(&exe));
     let removed = pour::commit_lock(pr).and_then(|_lock| {
-        let kegs = superseded_kegs(&poured, running.as_deref())?;
+        let kegs = superseded_kegs(poured, running.as_deref())?;
         remove_unlinked_kegs(&kegs)
     });
     if let Err(err) = removed {
         warn!("brew: failed to remove superseded kegs: {err:#}");
     }
+}
+
+/// Does `HOMEBREW_NO_CLEANUP_FORMULAE` list this formula? It may be named
+/// as Homebrew names it, by its full `owner/tap/name`, or by an alias.
+pub(super) fn cleanup_excluded(formula: &api::Formula) -> bool {
+    let list = mise_util::env::var("HOMEBREW_NO_CLEANUP_FORMULAE").unwrap_or_default();
+    let tap = formula.tap.as_deref().unwrap_or("homebrew/core");
+    list.split(',').map(str::trim).any(|entry| {
+        let entry = entry
+            .strip_prefix(tap)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .unwrap_or(entry);
+        formula.names().any(|name| name == entry)
+    })
 }
 
 fn env_is_set(key: &str) -> bool {
@@ -281,6 +288,7 @@ fn remove_unlinked_kegs(candidates: &[PruneCandidate]) -> Result<()> {
         return Ok(());
     }
     let prefix_path = prefix::prefix();
+    repoint_opt_aliases(candidates)?;
     // walk the prefix once, however many kegs there are
     for dir in pour::LINK_DIRS {
         let root = prefix_path.join(dir);
@@ -309,6 +317,29 @@ fn remove_unlinked_kegs(candidates: &[PruneCandidate]) -> Result<()> {
             "brew: removed superseded {} {}",
             candidate.name, candidate.version
         );
+    }
+    Ok(())
+}
+
+/// Homebrew also gives a keg `opt` links under its aliases and old names.
+/// Move those that lead to a superseded keg on to the current one.
+fn repoint_opt_aliases(candidates: &[PruneCandidate]) -> Result<()> {
+    let opt = prefix::prefix().join("opt");
+    for link in file::ls(&opt)? {
+        let Some((_, target)) = linked_keg(&link) else {
+            continue;
+        };
+        let Some(candidate) = candidates.iter().find(|c| c.keg == target) else {
+            continue;
+        };
+        let Some((current, _)) = linked_keg(&opt.join(&candidate.name)) else {
+            continue;
+        };
+        file::remove_file(&link)?;
+        file::make_symlink(
+            &Path::new("../Cellar").join(&candidate.name).join(current),
+            &link,
+        )?;
     }
     Ok(())
 }
@@ -1066,6 +1097,9 @@ mod tests {
         file::write(rack.join("1.0/bin/gone"), "")?;
         let gone = tmp.path().join("bin/gone");
         file::make_symlink(Path::new("../Cellar/jq/1.0/bin/gone"), &gone)?;
+        // an `opt` link Homebrew made for an alias of the formula
+        let alias = tmp.path().join("opt/jq-alias");
+        file::make_symlink(Path::new("../Cellar/jq/1.0"), &alias)?;
 
         remove_superseded_kegs(
             &[("jq".to_string(), Some("1.0".to_string()))],
@@ -1077,6 +1111,34 @@ mod tests {
         assert!(gone.symlink_metadata().is_err());
         assert!(tmp.path().join("bin/jq").exists());
         assert!(tmp.path().join("opt/jq").exists());
+        assert_eq!(std::fs::read_link(&alias)?, Path::new("../Cellar/jq/2.0"));
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_exclusions_match_short_full_and_alias_names() -> Result<()> {
+        let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+        let formula: api::Formula = serde_json::from_value(serde_json::json!({
+            "name": "widget",
+            "tap": "acme/tools",
+            "aliases": ["gadget"],
+            "versions": {"stable": "1.0"},
+        }))?;
+        let previous = mise_util::env::var("HOMEBREW_NO_CLEANUP_FORMULAE").ok();
+        for (list, excluded) in [
+            ("widget", true),
+            ("jq, acme/tools/widget", true),
+            ("gadget", true),
+            ("other/tools/widget", false),
+            ("", false),
+        ] {
+            mise_util::env::set_var("HOMEBREW_NO_CLEANUP_FORMULAE", list);
+            assert_eq!(cleanup_excluded(&formula), excluded, "{list}");
+        }
+        match previous {
+            Some(list) => mise_util::env::set_var("HOMEBREW_NO_CLEANUP_FORMULAE", list),
+            None => mise_util::env::remove_var("HOMEBREW_NO_CLEANUP_FORMULAE"),
+        }
         Ok(())
     }
 

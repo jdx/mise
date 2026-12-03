@@ -126,9 +126,11 @@ then repoints the links to it, as `brew upgrade` does.
 Like `brew upgrade`, mise removes the version it replaced once the new one is
 installed and linked. This also happens when `apply` upgrades an outdated
 dependency. Older versions of that formula that mise installed earlier go at the
-same time. mise keeps a keg that is pinned or linked, a keg with a `.keepme`
-file, the keg the running `mise` belongs to, and older kegs that Homebrew
-installed, other than the one just replaced.
+same time. mise keeps a keg that is pinned or linked, a keg with a non-empty
+`.keepme` file, `HEAD` kegs, the keg the running `mise` belongs to, and older kegs that Homebrew
+installed, other than the one just replaced. If any formula in the run fails,
+mise removes nothing. `opt` links for a formula's aliases and old names move to
+the new version.
 
 To keep old versions, set `HOMEBREW_NO_INSTALL_CLEANUP=1` in your environment,
 or list formulae in `HOMEBREW_NO_CLEANUP_FORMULAE` separated by commas.
