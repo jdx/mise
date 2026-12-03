@@ -117,8 +117,8 @@ fn routed_api_url(
 /// Route the public-good TUF repository through an explicit URL replacement.
 type TufMirror = (String, Option<reqwest::header::HeaderValue>);
 
-fn configure_tuf_mirror() {
-    mise_sigstore::set_tuf_mirror(routed_tuf_mirror(tuf_netrc_authorization));
+async fn verify_with_tuf_mirror<F: std::future::Future>(verification: F) -> F::Output {
+    mise_sigstore::with_tuf_mirror(routed_tuf_mirror(tuf_netrc_authorization), verification).await
 }
 
 fn tuf_netrc_authorization(
@@ -234,7 +234,6 @@ async fn verify_attestation_uncached(
     api_url: Option<&str>,
     use_versions_host: bool,
 ) -> AttestationResult<bool> {
-    configure_tuf_mirror();
     let mut digest = None;
     let mut mirror_err = None;
     let mut rejected = None;
@@ -273,18 +272,20 @@ async fn verify_attestation_uncached(
         api_url.unwrap_or(crate::github::API_URL),
         resolve_token_for_wrapper(api_url),
     )?;
-    let result = mise_sigstore::verify_github_attestation_with_base_url_and_digest(
-        mise_sigstore::GithubAttestationRequest {
-            artifact_path,
-            owner,
-            repo,
-            tags,
-            token: token.as_deref(),
-            signer_workflow: expected_workflow,
-            base_url: Some(&base_url),
-            digest: digest.as_deref(),
-            retry_config: mise_retry_config(),
-        },
+    let result = verify_with_tuf_mirror(
+        mise_sigstore::verify_github_attestation_with_base_url_and_digest(
+            mise_sigstore::GithubAttestationRequest {
+                artifact_path,
+                owner,
+                repo,
+                tags,
+                token: token.as_deref(),
+                signer_workflow: expected_workflow,
+                base_url: Some(&base_url),
+                digest: digest.as_deref(),
+                retry_config: mise_retry_config(),
+            },
+        ),
     )
     .await;
     let result = accept_renamed_repository(owner, repo, api_url, result).await;
@@ -352,7 +353,6 @@ pub async fn verify_attestation_with_predicate_type(
         api_url,
         use_versions_host,
     } = request;
-    configure_tuf_mirror();
     let Some(predicate_type) = predicate_type else {
         return verify_attestation(
             artifact_path,
@@ -409,15 +409,16 @@ pub async fn verify_attestation_with_predicate_type(
         .await
     {
         Ok(attestations) => {
-            let result = mise_sigstore::verify_github_attestation_with_attestations(
-                artifact_path,
-                &attestations,
-                owner,
-                repo,
-                tags,
-                expected_workflow,
-            )
-            .await;
+            let result =
+                verify_with_tuf_mirror(mise_sigstore::verify_github_attestation_with_attestations(
+                    artifact_path,
+                    &attestations,
+                    owner,
+                    repo,
+                    tags,
+                    expected_workflow,
+                ))
+                .await;
             accept_renamed_repository(owner, repo, api_url, result).await
         }
         Err(err) => Err(rejection_stands(
@@ -1372,12 +1373,12 @@ async fn verify_with_mirror(
                 continue;
             }
             match classify_cached_attestation_verification(
-                mise_sigstore::verify_github_attestation_sources(
+                verify_with_tuf_mirror(mise_sigstore::verify_github_attestation_sources(
                     artifact_path,
                     &selected,
                     tags,
                     expected_workflow,
-                )
+                ))
                 .await,
             ) {
                 // Anyone can attest any digest from their own repository;
@@ -1654,18 +1655,17 @@ pub async fn verify_slsa_provenance(
     min_level: u8,
     signer: SlsaSignerIdentity<'_>,
 ) -> AttestationResult<bool> {
-    configure_tuf_mirror();
     let verify = async {
-        let result = mise_sigstore::verify_slsa_provenance(
+        let result = verify_with_tuf_mirror(mise_sigstore::verify_slsa_provenance(
             artifact_path,
             provenance_path,
             min_level,
             signer,
-        )
+        ))
         .await;
         match renamed_slsa_source(&result, provenance_path, signer, None).await {
             Some(renamed) => {
-                mise_sigstore::verify_slsa_provenance(
+                verify_with_tuf_mirror(mise_sigstore::verify_slsa_provenance(
                     artifact_path,
                     provenance_path,
                     min_level,
@@ -1673,7 +1673,7 @@ pub async fn verify_slsa_provenance(
                         source_repository: Some(&renamed),
                         ..signer
                     },
-                )
+                ))
                 .await
             }
             None => result,
@@ -1710,17 +1710,16 @@ async fn verify_slsa_provenance_artifacts_with(
     signer: SlsaSignerIdentity<'_>,
     confirm: ConfirmRename<'_>,
 ) -> AttestationResult<bool> {
-    configure_tuf_mirror();
-    let result = mise_sigstore::verify_slsa_provenance_artifacts(
+    let result = verify_with_tuf_mirror(mise_sigstore::verify_slsa_provenance_artifacts(
         provenance_path,
         artifacts,
         min_level,
         signer,
-    )
+    ))
     .await;
     match renamed_slsa_source(&result, provenance_path, signer, confirm).await {
         Some(renamed) => {
-            mise_sigstore::verify_slsa_provenance_artifacts(
+            verify_with_tuf_mirror(mise_sigstore::verify_slsa_provenance_artifacts(
                 provenance_path,
                 artifacts,
                 min_level,
@@ -1728,7 +1727,7 @@ async fn verify_slsa_provenance_artifacts_with(
                     source_repository: Some(&renamed),
                     ..signer
                 },
-            )
+            ))
             .await
         }
         None => result,
@@ -1793,10 +1792,13 @@ pub async fn verify_cosign_signature(
     sig_or_bundle_path: &Path,
     identity: &CosignIdentity,
 ) -> AttestationResult<bool> {
-    configure_tuf_mirror();
     if !mise_settings::Settings::get().generate_lockfiles() {
-        return mise_sigstore::verify_cosign_signature(artifact_path, sig_or_bundle_path, identity)
-            .await;
+        return verify_with_tuf_mirror(mise_sigstore::verify_cosign_signature(
+            artifact_path,
+            sig_or_bundle_path,
+            identity,
+        ))
+        .await;
     }
     let artifact_digest = mise_sigstore::calculate_file_digest(artifact_path).await?;
     let signature_digest = mise_sigstore::calculate_file_digest(sig_or_bundle_path).await?;
@@ -1805,7 +1807,11 @@ pub async fn verify_cosign_signature(
     let key = format!("cosign:{artifact_digest}:{signature_digest}:{identity:?}");
     shared_verification(
         key,
-        mise_sigstore::verify_cosign_signature(artifact_path, sig_or_bundle_path, identity),
+        verify_with_tuf_mirror(mise_sigstore::verify_cosign_signature(
+            artifact_path,
+            sig_or_bundle_path,
+            identity,
+        )),
     )
     .await
 }
@@ -1816,12 +1822,11 @@ pub async fn verify_cosign_signature_with_key(
     sig_or_bundle_path: &Path,
     public_key_path: &Path,
 ) -> AttestationResult<bool> {
-    configure_tuf_mirror();
-    mise_sigstore::verify_cosign_signature_with_key(
+    verify_with_tuf_mirror(mise_sigstore::verify_cosign_signature_with_key(
         artifact_path,
         sig_or_bundle_path,
         public_key_path,
-    )
+    ))
     .await
 }
 
@@ -1833,12 +1838,11 @@ pub async fn verify_github_attestation_sources_for_sha512(
     attestations: &[Attestation],
     signer_workflow: Option<&str>,
 ) -> AttestationResult<Vec<String>> {
-    configure_tuf_mirror();
-    mise_sigstore::verify_github_attestation_sources_for_sha512(
+    verify_with_tuf_mirror(mise_sigstore::verify_github_attestation_sources_for_sha512(
         sha512,
         attestations,
         signer_workflow,
-    )
+    ))
     .await
 }
 
@@ -1849,8 +1853,11 @@ pub async fn verify_forge_attestation_sources_for_sha512(
     sha512: &[u8],
     attestations: &[Attestation],
 ) -> AttestationResult<Vec<String>> {
-    configure_tuf_mirror();
-    mise_sigstore::verify_forge_attestation_sources_for_sha512(sha512, attestations).await
+    verify_with_tuf_mirror(mise_sigstore::verify_forge_attestation_sources_for_sha512(
+        sha512,
+        attestations,
+    ))
+    .await
 }
 
 #[cfg(test)]

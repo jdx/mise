@@ -1,12 +1,12 @@
 use super::*;
 
-struct TufMirror {
-    url: String,
-    authorization: Option<HeaderValue>,
-}
+type TufMirror = (String, Option<HeaderValue>);
 
-// Keep the route and its credentials together across concurrent readers.
-static TUF_MIRROR: std::sync::RwLock<Option<TufMirror>> = std::sync::RwLock::new(None);
+static TUF_URL_OVERRIDE: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+tokio::task_local! {
+    static TUF_MIRROR: Option<TufMirror>;
+}
 
 /// Override the Sigstore public-good TUF URL (e.g. a mirror derived from mise's
 /// `settings.url_replacements`). Passing a mirror URL still bootstraps from the
@@ -14,14 +14,26 @@ static TUF_MIRROR: std::sync::RwLock<Option<TufMirror>> = std::sync::RwLock::new
 /// the chain of trust — TUF verifies all fetched metadata against that pinned
 /// root. Passing `None` restores the default behavior.
 pub fn set_tuf_url(url: Option<String>) {
-    set_tuf_mirror(url.map(|url| (url, None)));
+    *TUF_URL_OVERRIDE.write().unwrap_or_else(|e| e.into_inner()) = url;
 }
 
-/// Set the public-good TUF route and optional mirror-only authorization header.
-/// Explicit URL credentials take precedence over the supplied fallback.
-pub fn set_tuf_mirror(mirror: Option<(String, Option<HeaderValue>)>) {
-    let mut guard = TUF_MIRROR.write().unwrap_or_else(|e| e.into_inner());
-    *guard = mirror.map(|(url, authorization)| TufMirror { url, authorization });
+/// Bind the public-good TUF route and mirror-only authorization to one future.
+/// A scoped `None` uses the default rather than the legacy URL override.
+pub async fn with_tuf_mirror<F: Future>(
+    mirror: Option<(String, Option<HeaderValue>)>,
+    verification: F,
+) -> F::Output {
+    TUF_MIRROR.scope(mirror, verification).await
+}
+
+fn current_tuf_mirror() -> Option<TufMirror> {
+    TUF_MIRROR.try_with(Clone::clone).unwrap_or_else(|_| {
+        TUF_URL_OVERRIDE
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|url| (url.clone(), None))
+    })
 }
 
 /// Build the [`TufConfig`] for the Sigstore public-good root, honoring an
@@ -124,12 +136,7 @@ fn tuf_http_client(credentials: Option<HeaderValue>) -> Result<reqwest::Client> 
 }
 
 pub(crate) async fn production_trusted_root() -> Result<TrustedRoot> {
-    let mirror = TUF_MIRROR
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|mirror| (mirror.url.clone(), mirror.authorization.clone()));
-    TrustedRoot::from_tuf(select_tuf_config(mirror)?)
+    TrustedRoot::from_tuf(select_tuf_config(current_tuf_mirror())?)
         .await
         .map_err(|e| AttestationError::TrustRoot(e.to_string()))
 }
@@ -250,4 +257,25 @@ fn identity_ends_with_workflow(identity: &str, expected: &str) -> bool {
         return false;
     };
     prefix.is_empty() || prefix.ends_with('/') || expected.starts_with('/')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn overlapping_tuf_verifications_keep_their_own_mirror_authorization() {
+        let url = "https://mirror.example.test/tuf".to_string();
+        let authorized = Some(HeaderValue::from_static("Basic dGVzdDp0ZXN0"));
+        let check = |authorization: Option<HeaderValue>| {
+            let mirror = (url.clone(), authorization);
+            with_tuf_mirror(Some(mirror.clone()), async move {
+                assert_eq!(current_tuf_mirror(), Some(mirror.clone()));
+                tokio::task::yield_now().await;
+                assert_eq!(current_tuf_mirror(), Some(mirror));
+            })
+        };
+        tokio::join!(check(authorized), check(None));
+        assert!(TUF_MIRROR.try_with(|_| ()).is_err());
+    }
 }
