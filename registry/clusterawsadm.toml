@@ -9,6 +9,3 @@ full = "github:kubernetes-sigs/cluster-api-provider-aws"
 [backends.options]
 asset_pattern = "clusterawsadm-{darwin_os}-{amd64_arch}"
 bin = "clusterawsadm"
-
-[[backends]]
-full = "asdf:kahun/asdf-clusterawsadm"

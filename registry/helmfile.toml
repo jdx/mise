@@ -1,7 +1,6 @@
 backends = [
   { full = "packslip:github.com/helmfile/helmfile", min_version = "1.8.1", options = { workflow = "releaser.yaml" } },
   "aqua:helmfile/helmfile",
-  "asdf:feniix/asdf-helmfile",
 ]
 bins = ["helmfile"]
 description = "Declaratively deploy your Kubernetes manifests, Kustomize configs, and Charts as Helm releases. Generate all-in-one manifests for use with ArgoCD"

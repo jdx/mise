@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use eyre::Result;
 use eyre::WrapErr;
-use indexmap::IndexSet;
+use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
 use tokio::sync::OnceCell;
 use tokio::sync::{Mutex, Semaphore};
@@ -29,6 +29,33 @@ use crate::toolset::tool_version::{ResolveOptions, ToolVersion};
 use crate::ui::install_progress::{InstallProgress, ToolProgress, install_progress};
 use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::{backend, config, hooks, runtime_symlinks, shims};
+
+/// The options of `request` that can change where its commands are found, such as `bin_path`,
+/// `filter_bins` or a `platforms` table.
+fn bin_layout_options(request: &ToolRequest) -> IndexMap<String, toml::Value> {
+    request
+        .options()
+        .opts
+        .iter()
+        .filter(|(key, _)| {
+            key.contains("bin") || key.starts_with("platforms") || *key == "rename_exe"
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+/// What `request` asks for, with any alias that needs no network expanded.
+fn static_selector(
+    config: &Config,
+    backend: &crate::backend::ABackend,
+    request: &ToolRequest,
+) -> String {
+    let version = request.version();
+    match config.resolve_static_alias(backend, &version) {
+        Ok(Some(alias)) => alias,
+        _ => version,
+    }
+}
 
 impl Toolset {
     async fn missing_lazy_bin_provider(
@@ -629,7 +656,7 @@ impl Toolset {
                 &hook_ts,
                 Hooks::Postinstall,
                 None,
-                Some(&installed_tools),
+                Some(hooks::HookTools::Installed(&installed_tools)),
                 opts.dry_run,
                 opts.global_hooks_only,
             )
@@ -1113,6 +1140,70 @@ impl Toolset {
     ) -> bool {
         let installed = self.list_current_installed_versions(config);
         installed_version_ships_bin(config, &installed, tv, bin_name).await
+    }
+
+    /// Whether [`Self::install_missing_bin`] could find a provider of `bin_name` once these
+    /// tools are resolved. It reads only the registry and what is installed, so it answers for
+    /// an unresolved toolset, and a command nothing configured provides (a typo, usually)
+    /// costs no version lookup. `false` means there is nothing to install; `true` is no
+    /// promise that there is.
+    pub async fn may_provide_bin(&self, config: &Arc<Config>, bin_name: &str) -> bool {
+        let registry_provides = self.versions.keys().any(|ba| {
+            REGISTRY
+                .get(&ba.short)
+                .is_some_and(|tool| tool.provides_bin(bin_name))
+        });
+        if registry_provides {
+            return true;
+        }
+        let Ok(installed) = self.list_installed_versions(config).await else {
+            // Unknown is not "no": let the caller resolve and report the error.
+            return true;
+        };
+        for (backend, tvl) in self.list_versions_by_plugin() {
+            // A `path:` version lives outside the installs directory, so nothing lists it.
+            let linked = tvl.requests.iter().filter_map(|request| {
+                let selector = static_selector(config, &backend, request);
+                selector.strip_prefix("path:")?;
+                let path = match request {
+                    ToolRequest::Path { .. } => request.clone(),
+                    _ => ToolRequest::new_with_options(
+                        request.ba().clone(),
+                        &selector,
+                        request.options(),
+                        request.source().clone(),
+                    )
+                    .ok()?,
+                };
+                Some(ToolVersion::new(path, selector))
+            });
+            let mut candidates = linked.collect_vec();
+            let listed = installed
+                .iter()
+                .filter(|(p, _)| p.ba() == backend.ba())
+                .map(|(_, tv)| tv);
+            // With several requests, one that selects an installed version may lend it options
+            // (`bin_path`, say) the listing lacks. Which version that is takes resolving, and
+            // `which` under any other request's options can rewrite an install's links
+            // (`filter_bins`), so that case is left to resolution.
+            if tvl.requests.len() > 1
+                && listed.clone().any(|tv| {
+                    let listed_layout = bin_layout_options(&tv.request);
+                    tvl.requests
+                        .iter()
+                        .any(|request| bin_layout_options(request) != listed_layout)
+                })
+            {
+                return true;
+            }
+            candidates.extend(listed.cloned());
+            for tv in candidates {
+                if let Ok(Some(_bin)) = backend.which(config, &tv, bin_name).await {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Installs the missing configured versions of the tools that provide `bin_name`. `typed`

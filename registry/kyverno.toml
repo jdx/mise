@@ -1,6 +1,3 @@
-backends = [
-  "aqua:kyverno/kyverno",
-  "asdf:https://github.com/hobaen/asdf-kyverno-cli.git",
-]
+backends = ["aqua:kyverno/kyverno"]
 description = "Cloud Native Policy Management"
 version_order = "semver"

@@ -1,4 +1,4 @@
-backends = ["github:traefik/traefik", "asdf:Dabolus/asdf-traefik"]
+backends = ["github:traefik/traefik"]
 bins = ["traefik"]
 description = "The Cloud Native Application Proxy"
 version_order = "semver"

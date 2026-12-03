@@ -21,6 +21,7 @@ use toml_edit::{
 
 use crate::args::BackendArg;
 use crate::backend::unalias_backend;
+use crate::config::EnvResults;
 use crate::config::config_file::config_root;
 use crate::config::config_file::{
     ConfigFile, TaskConfig, ToolConfig, ToolOptionTemplate, config_trust_root,
@@ -807,6 +808,10 @@ pub struct MiseToml {
     custom: Option<toml::Value>,
     min_version: Option<MinVersionSpec>,
     context: TeraContext,
+    /// See [`ConfigFile::set_template_view`].
+    template_view: std::sync::OnceLock<(PathBuf, IndexMap<String, String>)>,
+    /// See [`ConfigFile::set_template_env`].
+    template_env: std::sync::OnceLock<EnvResults>,
     path: PathBuf,
     /// Hash of the text this config was parsed from, so a command can tell that the
     /// file changed after it was loaded.
@@ -1809,9 +1814,17 @@ impl MiseToml {
     /// The context a tool's version and options are rendered with.
     fn tool_template_context(&self) -> TeraContext {
         let mut context = self.context.clone();
-        if let Some(config) = Config::maybe_get()
-            && let Some(env_results) = config.env_results_cached()
-        {
+        // A file that sees another directory's config takes that directory's
+        // env, never the current one's.
+        let current = Config::maybe_get();
+        let env_results = if self.template_view.get().is_some() {
+            self.template_env.get()
+        } else {
+            current
+                .as_ref()
+                .and_then(|config| config.env_results_cached())
+        };
+        if let Some(env_results) = env_results {
             let mut env_vars: EnvMap =
                 if let Some(existing_env) = context.get("env").and_then(|v| v.as_map()) {
                     existing_env
@@ -1832,7 +1845,7 @@ impl MiseToml {
             );
             context.insert("env", &env_vars);
         }
-        Self::insert_resolved_vars(&mut context);
+        self.insert_resolved_vars(&mut context);
         context
     }
 
@@ -2018,11 +2031,16 @@ impl MiseToml {
 
     fn template_context(&self) -> TeraContext {
         let mut context = self.context.clone();
-        Self::insert_resolved_vars(&mut context);
+        self.insert_resolved_vars(&mut context);
         context
     }
 
-    fn insert_resolved_vars(context: &mut TeraContext) {
+    fn insert_resolved_vars(&self, context: &mut TeraContext) {
+        if let Some((cwd, vars)) = self.template_view.get() {
+            context.insert("cwd", &cwd.to_string_lossy());
+            context.insert("vars", vars);
+            return;
+        }
         if context.get("vars").is_some() {
             return;
         }
@@ -2729,6 +2747,14 @@ impl ConfigFile for MiseToml {
 
     fn source(&self) -> ToolSource {
         ToolSource::MiseToml(self.path.clone())
+    }
+
+    fn set_template_view(&self, cwd: &Path, vars: &IndexMap<String, String>) {
+        let _ = self.template_view.set((cwd.to_path_buf(), vars.clone()));
+    }
+
+    fn set_template_env(&self, env: &EnvResults) {
+        let _ = self.template_env.set(env.clone());
     }
 
     fn loaded_hash(&self) -> Option<String> {
@@ -3502,6 +3528,8 @@ impl Debug for MiseToml {
 impl Clone for MiseToml {
     fn clone(&self) -> Self {
         Self {
+            template_view: self.template_view.clone(),
+            template_env: self.template_env.clone(),
             custom: self.custom.clone(),
             min_version: self.min_version.clone(),
             context: self.context.clone(),

@@ -1,3 +1,3 @@
-backends = ["aqua:fission/fission", "asdf:virtualstaticvoid/asdf-fission"]
+backends = ["aqua:fission/fission"]
 description = "Fast and Simple Serverless Functions for Kubernetes"
 version_order = "source"

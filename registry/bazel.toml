@@ -1,4 +1,4 @@
-backends = ["aqua:bazelbuild/bazel", "asdf:rajatvig/asdf-bazel"]
+backends = ["aqua:bazelbuild/bazel"]
 description = "a fast, scalable, multi-language and extensible build system"
 # `.bazelversion` is bazelisk's pin of the exact Bazel release a project builds with.
 # Bazelisk also accepts values that name no particular release (`latest`, `latest-1`,

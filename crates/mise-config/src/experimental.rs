@@ -7,7 +7,11 @@
 //! `Settings::experimental_enabled(&experimental::SECRETS)`). The tests at the end of this file
 //! fail when one of the two is missing, and when a description says "experimental" on its own.
 //!
-//! The `[settings]` schema is not covered here: it takes its labels from `settings.toml`.
+//! The `[settings]` schema takes its labels from `settings.toml`, not from here.
+//!
+//! Every experimental feature has a version to revisit it by: a field of its constant, or an
+//! entry of [`OTHERS`] where it has none. A test in mise fails once mise reaches that version,
+//! so that someone decides whether the feature graduates, goes away or stays experimental.
 
 use schemars::Schema;
 use schemars::transform::Transform;
@@ -22,15 +26,18 @@ pub struct Experimental {
     pub name: &'static str,
     /// What `Settings::ensure_experimental` says is experimental.
     pub what: &'static str,
+    /// The mise version to revisit it by.
+    pub revisit: &'static str,
 }
 
 macro_rules! experimental {
-    ($($(#[$doc:meta])* $name:ident = $what:literal;)*) => {
+    ($($(#[$doc:meta])* $name:ident = $what:literal, revisit $revisit:literal;)*) => {
         $(
             $(#[$doc])*
             pub const $name: Experimental = Experimental {
                 name: stringify!($name),
                 what: $what,
+                revisit: $revisit,
             };
         )*
 
@@ -41,30 +48,47 @@ macro_rules! experimental {
 
 experimental! {
     /// `age` values in `[env]` and `[vars]`.
-    AGE = "age encryption";
+    AGE = "age encryption", revisit "2027.3.0";
     /// `[bootstrap.settings]`.
-    BOOTSTRAP_SETTINGS = "bootstrap settings plugins";
+    BOOTSTRAP_SETTINGS = "bootstrap settings plugins", revisit "2027.12.0";
     /// `[daemons]`, `[daemon_providers]`, `[daemons_settings]`, `[daemon_groups]` and a task's
     /// `daemons`.
-    DAEMONS = "mise daemons";
+    DAEMONS = "mise daemons", revisit "2027.12.0";
     /// `[deps]`.
-    DEPS = "deps";
+    DEPS = "deps", revisit "2027.3.0";
     /// `[oci]`.
-    OCI = "mise oci build";
+    OCI = "mise oci build", revisit "2027.6.0";
     /// `[secrets]` and a task's `secrets`.
-    SECRETS = "mise secrets";
-    /// `[skills]`. Revisit in 2027.12.0.
-    SKILLS = "declared skills";
+    SECRETS = "mise secrets", revisit "2027.12.0";
+    /// `[skills]`.
+    SKILLS = "declared skills", revisit "2027.12.0";
     /// Tools of the `spinel:` backend.
-    SPINEL = "the spinel backend";
+    SPINEL = "the spinel backend", revisit "2027.12.0";
     /// A task's `cache` and `[task_config].cache`.
-    TASK_CACHE = "task artifact caching";
+    TASK_CACHE = "task artifact caching", revisit "2027.6.0";
     /// `[task_config].global_env` and `global_pass_through_env`.
-    TASK_GLOBAL_ENV = "global task environment configuration";
+    TASK_GLOBAL_ENV = "global task environment configuration", revisit "2027.6.0";
     /// `[task_config].global_inputs` and `input_groups`.
-    TASK_INPUT_GROUPS = "task input groups";
+    TASK_INPUT_GROUPS = "task input groups", revisit "2027.6.0";
     /// A task's `pass_through_env`.
-    TASK_PASS_THROUGH_ENV = "task environment pass-through";
+    TASK_PASS_THROUGH_ENV = "task environment pass-through", revisit "2027.6.0";
+}
+
+/// The experimental features with no constant above, since the config schema has no key of
+/// their own, with the mise version to revisit each by.
+pub const OTHERS: &[(&str, &str)] = &[
+    ("OpenTelemetry export", "2027.12.0"),
+    ("environment cache", "2027.6.0"),
+    ("identity install layout", "2027.12.0"),
+    ("remote task sources", "2027.3.0"),
+];
+
+/// Every experimental feature, by the name of its constant or its entry in [`OTHERS`], and
+/// the mise version to revisit it by.
+pub fn revisits() -> impl Iterator<Item = (&'static str, &'static str)> {
+    ALL.iter()
+        .map(|feature| (feature.name, feature.revisit))
+        .chain(OTHERS.iter().copied())
 }
 
 impl Experimental {
@@ -104,18 +128,53 @@ mod tests {
     pub(super) static LABELLED: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
 
     /// What `ensure_experimental` is called with for something the config schema has no key
-    /// for. A check that is not named here has to use a constant of this module.
-    const NOT_IN_THE_SCHEMA: &[(&str, &str)] = &[
-        ("OpenTelemetry export", "the `otel` settings"),
-        ("daemon presets", "`mise daemons init`"),
+    /// for, why, and the feature of [`revisits`] it belongs to. A check that is not named here
+    /// has to use a constant of this module.
+    const NOT_IN_THE_SCHEMA: &[(&str, &str, &str)] = &[
+        (
+            "OpenTelemetry export",
+            "the `otel` settings",
+            "OpenTelemetry export",
+        ),
+        ("daemon presets", "`mise daemons init`", "DAEMONS"),
         (
             "loading task `{}` from a `git::` file",
             "one form of a task's `file`, which is not experimental otherwise",
+            "remote task sources",
         ),
-        ("mise installs", "the `mise installs` command"),
-        ("mise oci push", "the `mise oci push` command"),
-        ("mise oci run", "the `mise oci run` command"),
+        (
+            "mise installs",
+            "the `mise installs` command",
+            "identity install layout",
+        ),
+        ("mise oci push", "the `mise oci push` command", "OCI"),
+        ("mise oci run", "the `mise oci run` command", "OCI"),
     ];
+
+    /// The settings `settings.toml` labels experimental, by the start of their name, and the
+    /// feature of [`revisits`] they belong to.
+    const SETTINGS: &[(&str, &str)] = &[
+        ("env_cache", "environment cache"),
+        ("install_layout", "identity install layout"),
+        ("oci.", "OCI"),
+        ("otel.", "OpenTelemetry export"),
+        ("task.cache", "TASK_CACHE"),
+    ];
+
+    /// The names of the settings in `table`, below `prefix`, labelled experimental.
+    fn experimental_settings(table: &toml::Table, prefix: &str, out: &mut Vec<String>) {
+        for (key, value) in table {
+            let Some(value) = value.as_table() else {
+                continue;
+            };
+            let name = format!("{prefix}{key}");
+            match value.get("description").and_then(|d| d.as_str()) {
+                Some(description) if description.starts_with(LABEL) => out.push(name),
+                Some(_) => {}
+                None => experimental_settings(value, &format!("{name}."), out),
+            }
+        }
+    }
 
     fn render() -> Vec<(&'static str, Value)> {
         let settings = std::fs::read_to_string(format!("{ROOT}/settings.toml")).unwrap();
@@ -285,7 +344,7 @@ mod tests {
                 if let Some(literal) = argument.strip_prefix('"') {
                     let literal = &literal[..literal.find('"').unwrap()];
                     seen.insert(literal.to_string());
-                    if !NOT_IN_THE_SCHEMA.iter().any(|(what, _)| *what == literal) {
+                    if !NOT_IN_THE_SCHEMA.iter().any(|(what, ..)| *what == literal) {
                         unknown.insert(format!("{path}: {literal:?}"));
                     }
                 } else if !ALL.iter().any(|feature| {
@@ -307,10 +366,56 @@ mod tests {
              NOT_IN_THE_SCHEMA (for everything else):\n{}",
             unknown.into_iter().collect::<Vec<_>>().join("\n")
         );
-        for (what, _) in NOT_IN_THE_SCHEMA {
+        for (what, ..) in NOT_IN_THE_SCHEMA {
             assert!(
                 seen.contains(*what),
                 "NOT_IN_THE_SCHEMA lists {what:?}, which no `ensure_experimental` call uses"
+            );
+        }
+    }
+
+    #[test]
+    fn every_experimental_feature_has_a_version_to_revisit_it_by() {
+        for (name, revisit) in revisits() {
+            let parts: Vec<_> = revisit.split('.').collect();
+            assert!(
+                parts.len() == 3 && parts.iter().all(|part| part.parse::<u32>().is_ok()),
+                "{name}: {revisit:?} is not a mise version"
+            );
+        }
+        let settings = std::fs::read_to_string(format!("{ROOT}/settings.toml")).unwrap();
+        let mut experimental = vec![];
+        experimental_settings(&toml::from_str(&settings).unwrap(), "", &mut experimental);
+        for setting in &experimental {
+            assert!(
+                SETTINGS.iter().any(|(start, _)| setting.starts_with(start)),
+                "the setting {setting} is experimental: add it to SETTINGS with the feature \
+                 it belongs to, which needs a version to revisit it by"
+            );
+        }
+        for (start, _) in SETTINGS {
+            assert!(
+                experimental
+                    .iter()
+                    .any(|setting| setting.starts_with(start)),
+                "SETTINGS lists {start:?}, which starts no experimental setting"
+            );
+        }
+        let used: BTreeSet<_> = NOT_IN_THE_SCHEMA
+            .iter()
+            .map(|(.., feature)| *feature)
+            .chain(SETTINGS.iter().map(|(_, feature)| *feature))
+            .collect();
+        for feature in &used {
+            assert!(
+                revisits().any(|(name, _)| name == *feature),
+                "{feature:?} has no version to revisit it by: it is neither a constant nor in OTHERS"
+            );
+        }
+        for (name, _) in OTHERS {
+            assert!(
+                used.contains(name),
+                "OTHERS lists {name:?}, which no check or setting belongs to"
             );
         }
     }

@@ -26,13 +26,18 @@ pub fn source_root() -> Result<PathBuf> {
 
 /// The log for `report`, with paths relative to `root`.
 pub fn log(report: &Report, root: &Path) -> Value {
-    let mut rules: IndexMap<&str, Value> = IndexMap::new();
+    let mut rules: IndexMap<String, Value> = IndexMap::new();
     let mut results = vec![];
     let mut notifications = vec![];
     let mut files = HashMap::new();
     let root = file::desymlink_path(root);
-    for finding in &report.findings {
-        let Some(path) = finding.source.path() else {
+    // One result for each source that asks for the finding's version.
+    let asked = report
+        .findings
+        .iter()
+        .flat_map(|f| askers(f).map(move |asker| (f, asker)));
+    for (finding, asker) in asked {
+        let Some(path) = asker.0.path() else {
             // A result needs a location, and code scanning rejects a whole
             // upload over one without.
             let text = format!("{} No file asks for this version.", message(finding));
@@ -41,10 +46,12 @@ pub fn log(report: &Report, root: &Path) -> Value {
             continue;
         };
         let text = files
-            .entry(path)
+            .entry(path.to_path_buf())
             .or_insert_with(|| std::fs::read_to_string(path).unwrap_or_default());
-        let line = source_line(finding, text);
-        let rule = rules.entry(&finding.id).or_insert_with(|| rule(finding));
+        let line = source_line(finding, asker, text);
+        let rule = rules
+            .entry(finding.id.clone())
+            .or_insert_with(|| rule(finding));
         let level = rule["defaultConfiguration"]["level"].clone();
         let index = rules.get_index_of(finding.id.as_str());
         results.push(json!({
@@ -95,6 +102,21 @@ pub fn log(report: &Report, root: &Path) -> Value {
             "results": results,
         }],
     })
+}
+
+/// A source that asks for a version, the tool as it names it and the version as
+/// it asks for it.
+type Asker<'a> = (&'a ToolSource, &'a BackendArg, &'a str);
+
+fn askers(finding: &Finding) -> impl Iterator<Item = Asker<'_>> {
+    let first = (
+        &finding.source,
+        &*finding.requested,
+        finding.requested_version.as_str(),
+    );
+    let others = finding.also_asked_by.iter();
+    std::iter::once(first)
+        .chain(others.map(|a| (&a.source, &*a.requested, a.requested_version.as_str())))
 }
 
 fn notification(level: &str, text: String) -> Value {
@@ -179,11 +201,10 @@ fn artifact_location(path: &Path, root: &Path) -> Value {
     }
 }
 
-/// The line, counted from 1, of the file `text` where the finding's source
-/// asks for its tool. The first line when there is no telling.
-fn source_line(finding: &Finding, text: &str) -> usize {
-    let tool = &*finding.requested;
-    let line = match &finding.source {
+/// The line, counted from 1, of the file `text` where the asker asks for the
+/// finding's tool. The first line when there is no telling.
+fn source_line(finding: &Finding, (source, tool, requested_version): Asker, text: &str) -> usize {
+    let line = match source {
         ToolSource::MiseToml(_) => mise_toml_line(text, tool),
         ToolSource::MiseTomlDaemon(_) => daemon_line(text, tool),
         ToolSource::ToolVersions(_) => text.lines().position(|line| {
@@ -199,7 +220,7 @@ fn source_line(finding: &Finding, text: &str) -> usize {
             go_directive_line(text)
         }
         ToolSource::IdiomaticVersionFile(_) => {
-            idiomatic_line(text, &[&finding.requested_version, &finding.version])
+            idiomatic_line(text, &[requested_version, &finding.version])
         }
         _ => None,
     };
@@ -291,6 +312,7 @@ mod tests {
     fn finding(id: &str, tool: &str, source: ToolSource) -> Finding {
         let ba = std::sync::Arc::new(BackendArg::from(tool));
         Finding {
+            also_asked_by: vec![],
             ba: ba.clone(),
             tool: tool.to_string(),
             version: "20.0.0".to_string(),
@@ -308,7 +330,10 @@ mod tests {
     }
 
     fn line(source: ToolSource, text: &str, tool: &str) -> usize {
-        source_line(&finding("X", tool, source), text)
+        {
+            let finding = finding("X", tool, source);
+            source_line(&finding, askers(&finding).next().unwrap(), text)
+        }
     }
 
     #[test]

@@ -26,5 +26,5 @@ assert_fail "MISE_ENABLE_BACKENDS=aqua mise install fnox@1.48.0" "enable_backend
 assert_fail "MISE_ENABLE_BACKENDS=aqua mise install-into fnox@1.48.0 fnox-dest" "enable_backends allows only aqua"
 
 # disable_backends still applies to the listed backends
-assert "MISE_ENABLE_BACKENDS=aqua,asdf MISE_DISABLE_BACKENDS=aqua mise tool age --backend" "asdf:threkk/asdf-age"
+assert "MISE_ENABLE_BACKENDS=aqua,asdf MISE_DISABLE_BACKENDS=aqua mise tool jq --backend" "asdf:mise-plugins/asdf-jq"
 assert_fail "MISE_ENABLE_BACKENDS=aqua MISE_DISABLE_BACKENDS=aqua mise install aqua:FiloSottile/age@1.2.1" "backend aqua is disabled by disable_backends"

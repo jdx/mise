@@ -1,4 +1,4 @@
-backends = ["aqua:spacelift-io/spacectl", "asdf:bodgit/asdf-spacectl"]
+backends = ["aqua:spacelift-io/spacectl"]
 bins = ["spacectl"]
 description = "Spacelift client and CLI"
 version_order = "semver"

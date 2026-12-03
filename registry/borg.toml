@@ -1,4 +1,4 @@
-backends = ["aqua:borgbackup/borg", "asdf:lwiechec/asdf-borg"]
+backends = ["aqua:borgbackup/borg"]
 description = "Deduplicating archiver with compression and authenticated encryption"
 test = { cmd = "borg --version", expected = "borg {{version}}" }
 version_order = "source"

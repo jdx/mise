@@ -1256,7 +1256,7 @@
         },
         {
           "type": "array",
-          "description": "install hooks to run",
+          "description": "install or uninstall hooks to run",
           "items": {
             "$ref": "#/$defs/hook_install_definition_item"
           }
@@ -1287,13 +1287,13 @@
       "deprecated": true,
       "properties": {
         "script": {
-          "description": "deprecated alias for run in preinstall/postinstall hooks; executes in a subprocess",
+          "description": "deprecated alias for run in install/uninstall hooks; executes in a subprocess",
           "$ref": "#/$defs/hook_script_value",
           "deprecated": true
         },
         "shell": {
           "type": "string",
-          "description": "ignored for preinstall/postinstall hooks that use script; use a run hook to select an inline shell",
+          "description": "ignored for install/uninstall hooks that use script; use a run hook to select an inline shell",
           "deprecated": true
         }
       },
@@ -1305,13 +1305,13 @@
       "deprecated": true,
       "properties": {
         "scripts": {
-          "description": "deprecated alias for run in preinstall/postinstall hooks; joins the scripts and executes them in a subprocess",
+          "description": "deprecated alias for run in install/uninstall hooks; joins the scripts and executes them in a subprocess",
           "$ref": "#/$defs/hook_scripts_value",
           "deprecated": true
         },
         "shell": {
           "type": "string",
-          "description": "ignored for preinstall/postinstall hooks that use scripts; use a run hook to select an inline shell",
+          "description": "ignored for install/uninstall hooks that use scripts; use a run hook to select an inline shell",
           "deprecated": true
         }
       },
@@ -1427,6 +1427,14 @@
         },
         "postinstall": {
           "description": "hooks to run after mise installs tools",
+          "$ref": "#/$defs/hook_install_definition"
+        },
+        "preuninstall": {
+          "description": "hooks to run before mise removes installed tool versions",
+          "$ref": "#/$defs/hook_install_definition"
+        },
+        "postuninstall": {
+          "description": "hooks to run after mise removes installed tool versions",
           "$ref": "#/$defs/hook_install_definition"
         }
       }
@@ -2784,6 +2792,14 @@
               "default": true,
               "description": "Verify the Sigstore provenance npm publishes for an `npm:` tool's own package.",
               "type": "boolean"
+            },
+            "provenance_mirrors": {
+              "default": [],
+              "description": "npm registries that mirror registry.npmjs.org, attestations included, so mise verifies provenance through them.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
             },
             "shell_out": {
               "default": false,

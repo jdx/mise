@@ -1,4 +1,5 @@
 use super::*;
+use crate::unzip::extract_zip;
 
 impl Vfox {
     pub async fn install<ID: AsRef<Path>>(
@@ -472,10 +473,10 @@ impl Vfox {
             xx::archive::untar_bz2(file, tmp.path())?;
             move_to_install()?;
         } else if filename.ends_with(".zip") {
-            // `ZipArchive::extract` creates symlink entries (rejecting ones that escape the
+            // `extract_zip` creates symlink entries (rejecting ones that escape the
             // destination); `xx::archive::unzip` would write them as regular files.
             zip::ZipArchive::new(std::fs::File::open(file)?)
-                .and_then(|mut archive| archive.extract(tmp.path()))
+                .and_then(|mut archive| extract_zip(&mut archive, tmp.path()))
                 .map_err(|err| format!("failed to extract {file:?}: {err}"))?;
             move_to_install()?;
         } else {

@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+
+# A command that no configured tool provides must not wait on version lookups for
+# the configured tools that are not installed.
+# https://github.com/jdx/mise/issues/16420
+
+cat >mise.toml <<EOF
+[tools]
+node = "lts"
+dotnet = "lts"
+python = "3.12"
+jq = "latest"
+"github:cli/cli" = "latest"
+EOF
+
+# Stands in for a network that hangs: any lookup fails at once, and says so.
+export HTTPS_PROXY=http://127.0.0.1:1 HTTP_PROXY=http://127.0.0.1:1
+export https_proxy=$HTTPS_PROXY http_proxy=$HTTP_PROXY
+
+# A typo resolves nothing, so there is no failed lookup to report.
+assert_empty 'mise hook-not-found -s bash -- zzz-not-a-command 2>&1 || [ $? -eq 127 ]'
+
+# A command the uninstalled tool provides is still looked up, once and without retries.
+output="$(mise hook-not-found -s bash -- node 2>&1 || true)"
+assert_contains_text "$output" "node@lts"
+assert_not_contains_text "$output" "retrying"
+
+# A failed lookup leaves the config's choice standing: the registry fallback does not
+# answer it by adding some other version of the tool to global config.
+export MISE_NOT_FOUND_AUTO_INSTALL_REGISTRY=1
+status=0
+output="$(mise hook-not-found -s bash -- node 2>&1)" || status=$?
+assert "echo $status" "127"
+assert_not_contains_text "$output" "node@latest"
+
+# Several versions of a tool, with options and one of them installed, still cost a typo
+# no lookup.
+unset MISE_NOT_FOUND_AUTO_INSTALL_REGISTRY
+mkdir -p "$MISE_DATA_DIR/installs/node/1.0.0/bin"
+cat >mise.toml <<EOF
+[tools]
+node = [{ version = "1.0.0", postinstall = "true" }, "lts"]
+EOF
+assert_empty 'mise hook-not-found -s bash -- zzz-not-a-command 2>&1 || [ $? -eq 127 ]'

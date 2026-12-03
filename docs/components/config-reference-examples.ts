@@ -872,6 +872,18 @@ postinstall = "npm install -g corepack"
 # [hooks.postinstall]
 # task = "setup"
 `,
+  "hooks.preuninstall": toml`
+[hooks]
+preuninstall = "echo 'about to remove tools'"
+`,
+  "hooks.postuninstall": toml`
+[hooks]
+postuninstall = 'echo "removed: $MISE_UNINSTALLED_TOOLS"'
+
+# or run a task:
+# [hooks.postuninstall]
+# task = "cleanup"
+`,
   watch_files: toml`
 [[watch_files]]
 patterns = ["package.json", "package-lock.json"]

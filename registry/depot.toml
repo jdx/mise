@@ -5,6 +5,3 @@ version_order = "semver"
 bins = ["depot"]
 [[backends]]
 full = "github:depot/cli"
-
-[[backends]]
-full = "asdf:depot/asdf-depot"

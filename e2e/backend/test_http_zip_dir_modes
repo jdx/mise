@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Directories a zip has no entry of their own for must not end up owner-only,
+# or other users cannot run a tool installed from it.
+# https://github.com/jdx/mise/issues/16436
+
+FIXTURES="$TMPDIR/http-zip-dir-modes-fixtures"
+mkdir -p "$FIXTURES"
+
+python3 - "$FIXTURES/tool.zip" <<'PY'
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[1], "w") as archive:
+    for name, mode, body in [
+        ("bin/zip-tool", 0o755, "#!/usr/bin/env bash\necho zip-tool-ok\n"),
+        ("share/zip-tool/README", 0o644, "readme\n"),
+    ]:
+        info = zipfile.ZipInfo(name)
+        info.external_attr = (0o100000 | mode) << 16
+        archive.writestr(info, body)
+PY
+
+start_http_server --dir "$FIXTURES"
+
+cat >mise.toml <<EOF
+[tools."http:zip-tool"]
+version = "1.0.0"
+url = "http://127.0.0.1:$HTTP_PORT/tool.zip"
+bin_path = "bin"
+EOF
+
+umask 022
+mise install
+assert_contains "mise x -- zip-tool" "zip-tool-ok"
+
+INSTALL="$(mise where http:zip-tool)"
+for dir in bin share share/zip-tool; do
+  assert "find '$INSTALL/$dir' -prune -perm 755 | wc -l | tr -d ' '" "1"
+done

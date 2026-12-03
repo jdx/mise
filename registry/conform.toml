@@ -8,9 +8,3 @@ full = "aqua:siderolabs/conform"
 
 [backends.options]
 prerelease = true
-
-[[backends]]
-full = "asdf:skyzyx/asdf-conform"
-
-[backends.options]
-prerelease = true
