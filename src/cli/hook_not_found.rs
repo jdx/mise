@@ -46,13 +46,18 @@ impl HookNotFound {
             // Most commands that reach here are typos. Resolving versions can wait on the
             // network, even offline resolution for aliases such as `dotnet@lts`, so nothing
             // is resolved unless a configured tool could provide the command (#16420).
-            let may_provide = ToolsetBuilder::new()
+            let unresolved = ToolsetBuilder::new()
                 .with_config_files(trusted.clone())
-                .build_unresolved(&config)?
-                .may_provide_bin(&config, &self.bin)
-                .await;
-            let mut configured = vec![];
-            if may_provide {
+                .build_unresolved(&config)?;
+            // Read off the requests: a version whose lookup fails is still the config's
+            // choice of that tool, which the registry fallback must not answer.
+            let configured: Vec<&str> = unresolved
+                .versions
+                .iter()
+                .filter(|(_, tvl)| tvl.requests.iter().any(|r| r.is_os_supported()))
+                .map(|(ba, _)| ba.short.as_str())
+                .collect();
+            if unresolved.may_provide_bin(&config, &self.bin).await {
                 let mut ts = ToolsetBuilder::new()
                     .with_config_files(trusted)
                     .build(&config)
@@ -64,15 +69,10 @@ impl HookNotFound {
                 {
                     return Ok(());
                 }
-                configured = ts
-                    .list_current_versions()
-                    .into_iter()
-                    .map(|(_, version)| version.ba().short.clone())
-                    .collect();
             }
             if settings.not_found_auto_install_registry
                 && let Some(tool) = registry_bin_provider(&self.bin, &settings)
-                && !configured.iter().any(|short| short == tool)
+                && !configured.contains(&tool)
                 && !untrusted_config_may_request(&config, tool)
             {
                 // The user asked for this install, so it gets the network budget of

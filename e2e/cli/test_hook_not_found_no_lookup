@@ -24,3 +24,11 @@ assert_empty 'mise hook-not-found -s bash -- zzz-not-a-command 2>&1 || [ $? -eq 
 output="$(mise hook-not-found -s bash -- node 2>&1 || true)"
 assert_contains_text "$output" "node@lts"
 assert_not_contains_text "$output" "retrying"
+
+# A failed lookup leaves the config's choice standing: the registry fallback does not
+# answer it by adding some other version of the tool to global config.
+export MISE_NOT_FOUND_AUTO_INSTALL_REGISTRY=1
+status=0
+output="$(mise hook-not-found -s bash -- node 2>&1)" || status=$?
+assert "echo $status" "127"
+assert_not_contains_text "$output" "node@latest"
