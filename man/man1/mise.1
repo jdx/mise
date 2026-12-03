@@ -1415,7 +1415,9 @@ has `tool`, `version`, `id`, `aliases`, `severity`, `cvss`, `summary`,
 
 `\-\-format sarif` prints a SARIF 2.1.0 log, which GitHub code scanning
 accepts. Each result points at the line of the config file that asks for
-the tool, relative to the root of the git repository. An advisory for a
+the tool, relative to the root of the git repository. For a tool a config
+gets from a local file in its `include`, that is the line of the included
+file. An advisory for a
 version that no file asks for, such as one named on the command line, has
 no location to report, so it is listed as a notification instead of a
 result. Nothing is printed when a version does not resolve, so a partial
