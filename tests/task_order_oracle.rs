@@ -301,8 +301,12 @@ fn check(h: &History, obs: &Observation) -> Result<(), Violation> {
     }
 
     // Law 4: each start of a task reached only as cleanup follows a run of one
-    // of its owners: after that run's end, or after its start when the stop
-    // killed it and it has no end.
+    // of its owners: after that run's end, or, for a run with no end, which only
+    // the stop can kill, after the end of the failure that stopped the run.
+    let first_failure_end = (0..n)
+        .filter(|&t| h.tasks[t].fail)
+        .flat_map(|t| ends[t].iter().copied())
+        .min();
     for t in (0..n).filter(|&t| !m.reached_directly[t]) {
         for &s in &starts[t] {
             let owned = (0..n).any(|owner| {
@@ -311,7 +315,11 @@ fn check(h: &History, obs: &Observation) -> Result<(), Violation> {
                     .iter()
                     .any(|&p| p == t || depends_closure(h, p).contains(&t))
                     && starts[owner].iter().any(|&o| {
-                        o < s && ends[owner].iter().find(|&&e| e > o).is_none_or(|&e| e < s)
+                        o < s
+                            && match ends[owner].iter().find(|&&e| e > o) {
+                                Some(&e) => e < s,
+                                None => first_failure_end.is_some_and(|f| f < s),
+                            }
                     })
             });
             if !owned {
@@ -521,15 +529,20 @@ fn stop(child: &mut std::process::Child) {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let children = Command::new("pgrep")
-        .args(["-P", &child.id().to_string()])
+    // POSIX `ps`, rather than `pgrep`, which POSIX does not require.
+    let table = Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid="])
         .output()
         .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
         .unwrap_or_default();
-    for pid in children
-        .lines()
-        .filter_map(|l| l.trim().parse::<i32>().ok())
-    {
+    let children = table.lines().filter_map(|line| {
+        let mut cols = line.split_whitespace().map(str::parse::<i32>);
+        match (cols.next(), cols.next()) {
+            (Some(Ok(pid)), Some(Ok(ppid))) if ppid == child.id() as i32 => Some(pid),
+            _ => None,
+        }
+    });
+    for pid in children {
         let pid = Pid::from_raw(pid);
         if killpg(pid, SIGKILL).is_err() {
             let _ = kill(pid, SIGKILL);
@@ -1021,6 +1034,19 @@ fn calibration_rejects_a_wrong_run_for_each_law() {
     );
     assert_eq!(rejected_by(&post, "St1 St0 Et0 Et1", true), LAW4); // cleanup started before its owner ended
     assert_eq!(rejected_by(&post, "St1 St0 Et0 Et1 St0 Et0", true), LAW4); // an early run, then a proper one
+    let post_and_failure = graph(
+        &[
+            (false, 0, NONE, NONE, NONE),
+            (false, 0, NONE, &[0], NONE),
+            (true, 0, NONE, NONE, NONE),
+        ],
+        &[1, 2],
+        false,
+    );
+    assert_eq!(
+        rejected_by(&post_and_failure, "St1 St0 Et0 St2 Et2", false),
+        LAW4
+    ); // cleanup of an owner with no end, before anything failed
     assert!(
         check(
             &post,
