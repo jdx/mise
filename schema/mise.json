@@ -3295,7 +3295,7 @@
             },
             "fetch": {
               "default": true,
-              "description": "Fetch the agent skills a tool's packslip declares when installing it.",
+              "description": "Fetch the agent skills a tool's packslip or `[skills]` declares.",
               "type": "boolean"
             },
             "prune": {
@@ -12040,6 +12040,36 @@
       "description": "task templates that can be extended by tasks via extends",
       "additionalProperties": {
         "$ref": "#/$defs/task_template"
+      }
+    },
+    "skills": {
+      "type": "object",
+      "description": "[experimental] agent skills mise fetches from a GitHub repository and links with `mise skills sync`, keyed by the name each is linked under",
+      "additionalProperties": {
+        "type": "object",
+        "description": "A skill directory in a GitHub repository.",
+        "additionalProperties": false,
+        "properties": {
+          "source": {
+            "type": "string",
+            "description": "the repository that holds the skill, as `github:owner/repo`",
+            "pattern": "^github:(?!\\.\\.?/)[A-Za-z0-9_.-]+/(?!\\.\\.?$)[A-Za-z0-9_.-]+$"
+          },
+          "path": {
+            "type": "string",
+            "description": "the skill's directory in the repository, the one that holds SKILL.md; `skills/<name>` when omitted",
+            "pattern": "^(?!.*(^|/)\\.{0,2}(/|$))[^\\\\:\\x00-\\x1f\\x7f-\\x9f]+$"
+          },
+          "ref": {
+            "type": "string",
+            "description": "a branch, tag or commit; the repository's default branch when omitted",
+            "pattern": "^(?!-)(?!HEAD$)(?!.*(^|/)\\.{0,2}(/|$))[^\\s\\x00-\\x1f\\x7f-\\x9f]+$"
+          }
+        },
+        "required": ["source"]
+      },
+      "propertyNames": {
+        "pattern": "^(?!\\.)(?!.*[. ]$)(?!([Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|([Cc][Oo][Mm]|[Ll][Pp][Tt])[1-9¹²³]) *(\\.|$))[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f-\\x9f]+$"
       }
     },
     "tools": {

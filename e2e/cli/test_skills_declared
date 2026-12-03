@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+
+# Skills `[skills]` declares are fetched by `mise install` and linked like the
+# ones tools ship. The fixture is a skill this repository held at a release.
+sha=0fcd81954543cce79e4777fda01ad3d32872efcf
+skill=.agents/skills/registry-submission
+
+mkdir project
+cd project || exit 1
+git init -q .
+cat >mise.toml <<EOF
+[skills.registry-submission]
+source = "github:jdx/mise"
+path = "$skill"
+ref = "v2026.12.2"
+EOF
+
+# Experimental: without it the table is ignored.
+assert_contains "MISE_EXPERIMENTAL=0 mise skills ls 2>&1" "[skills] is experimental"
+
+assert_contains "mise skills ls 2>&1" "is not installed"
+assert_contains "mise install --dry-run 2>&1" "would fetch skill registry-submission"
+assert_fail "mise install --dry-run-code"
+assert_contains "MISE_SKILLS_FETCH=0 mise install 2>&1 && MISE_SKILLS_FETCH=0 mise skills ls 2>&1" "skills.fetch is off"
+
+# A tag resolves to its commit, once.
+assert_contains "mise install 2>&1" "fetched ${sha:0:12}"
+assert_not_contains "mise install 2>&1" "fetched"
+assert_contains "mise skills ls" "${sha:0:12}"
+assert_contains "MISE_OFFLINE=1 mise skills ls" "registry-submission"
+
+assert_contains "mise skills sync" "linked"
+assert_contains "head -5 .agents/skills/registry-submission/SKILL.md" "name: registry-submission"
+assert_contains "mise skills sync" "already linked"
+assert "git status --porcelain" "?? mise.toml"
+
+# Safe mode ignores a project's skills.
+assert_contains "MISE_SAFE=1 mise skills ls" "no skills declared"
+
+# Paranoid config trust requires the ref to name the content.
+assert "mise trust --quiet mise.toml"
+assert_fail "MISE_PARANOID=config mise skills ls" "set to a full commit SHA"
+sed -i.bak "s/v2026.12.2/$sha/" mise.toml && rm mise.toml.bak
+assert "mise trust --quiet mise.toml"
+assert_contains "MISE_PARANOID=config mise install 2>&1 && MISE_PARANOID=config mise skills ls" "registry-submission"
+
+# Removing the entry leaves a stale link until pruned.
+: >mise.toml
+assert_contains "mise skills sync --prune" "removed ~/workdir/project/.agents/skills/registry-submission"
+assert_fail "test -e .agents/skills/registry-submission"
+
+# A global skill links under home, and `skills.auto_sync` links a project's
+# when there is no tool to install.
+mkdir -p "$MISE_CONFIG_DIR"
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[skills.global-skill]
+source = "github:jdx/mise"
+path = "$skill"
+ref = "$sha"
+EOF
+cat >mise.toml <<EOF
+[skills.registry-submission]
+source = "github:jdx/mise"
+path = "$skill"
+ref = "$sha"
+EOF
+MISE_SKILLS_AUTO_SYNC=1 assert_succeed "mise install"
+assert_contains "head -5 .agents/skills/registry-submission/SKILL.md" "name: registry-submission"
+assert_contains "head -5 $HOME/.agents/skills/global-skill/SKILL.md" "name: registry-submission"
+assert_fail "test -e .agents/skills/global-skill"
+assert_fail "test -e $HOME/.agents/skills/registry-submission"
+
+# A name both configs declare is fetched for each, as each links its own.
+rm -rf "$MISE_DATA_DIR/skills" .agents "$HOME/.agents"
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[skills.shared]
+source = "github:jdx/mise"
+path = ".agents/skills/pr-description"
+ref = "$sha"
+EOF
+cat >mise.toml <<EOF
+[skills.shared]
+source = "github:jdx/mise"
+path = "$skill"
+ref = "$sha"
+EOF
+MISE_SKILLS_AUTO_SYNC=1 assert_succeed "mise install"
+assert_contains "head -5 .agents/skills/shared/SKILL.md" "name: registry-submission"
+assert_contains "head -5 $HOME/.agents/skills/shared/SKILL.md" "name: pr-description"
+
+# With pruning on, an install drops the link of the last entry to leave.
+: >mise.toml
+MISE_SKILLS_AUTO_SYNC=1 MISE_SKILLS_PRUNE=1 assert_succeed "mise install"
+assert_fail "test -e .agents/skills/shared"
+assert_succeed "test -e $HOME/.agents/skills/shared"
+
+# Each entry remembers its own resolution, even of the same files.
+rm -rf "$MISE_DATA_DIR/skills"
+cat >mise.toml <<EOF
+[skills.one]
+source = "github:jdx/mise"
+path = "$skill"
+ref = "v2026.12.2"
+
+[skills.two]
+source = "github:jdx/mise"
+path = "$skill"
+ref = "v2026.12.2"
+EOF
+assert_succeed "mise install"
+assert "ls $MISE_DATA_DIR/skills/github.com/jdx/mise/refs | grep -c '^[0-9a-f]*$'" "2"
+
+# A directory without SKILL.md is not a skill.
+cat >mise.toml <<EOF
+[skills.not-a-skill]
+source = "github:jdx/mise"
+path = ".agents"
+ref = "$sha"
+EOF
+assert_contains "mise install 2>&1" "holds no SKILL.md"

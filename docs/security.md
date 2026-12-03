@@ -566,6 +566,8 @@ These are skipped without an error, so resolution commands keep working:
   with `--include-global`, the `[oci]` in global config still apply.
 - Project daemon declarations. Daemons also do not start or stop when you change
   directories.
+- Project [`[skills]`](/dev-tools/packslip-resources.html#declared-skills), so a
+  repository cannot have mise download instructions for your coding agent.
 - Project `[bootstrap]`, `[dotfiles]` and `[dotfile_groups]`, and the
   `[bootstrap] config_roots` a project selects, because applying them writes
   files into your home directory, clones repositories and installs packages.

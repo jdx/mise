@@ -480,6 +480,11 @@ pub trait ConfigFile: Debug + Send + Sync {
         None
     }
 
+    /// The skills this file's `[skills]` declares.
+    fn skills_config(&self) -> indexmap::IndexMap<String, mise_config::skills::SkillDecl> {
+        Default::default()
+    }
+
     fn dotfiles_config(&self) -> Option<mise_config::dotfiles::DotfilesTomlConfig> {
         None
     }

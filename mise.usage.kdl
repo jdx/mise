@@ -7559,27 +7559,29 @@ defined in a project's mise.toml has to be removed there.
         example "mise shell-alias unset ll" help="Remove ll from the global config"
     }
 }
-cmd skills help="List and link the agent skills that active tools ship" effect=read {
+cmd skills help="List and link agent skills" effect=read {
     alias skill
     long_help #"""
-List and link the agent skills that active tools ship
+List and link agent skills
 
-A tool installed with the `packslip:` backend may declare an agent skill: a
-directory holding `SKILL.md` and whatever it references, in the Agent Skills
-format. mise knows which version of each tool is active here, so it can hand
-an agent the skill for exactly that version.
+An agent skill is a directory holding `SKILL.md` and whatever it references,
+in the Agent Skills format. A tool installed with the `packslip:` backend may
+ship one, and mise knows which version of each tool is active here, so it can
+hand an agent the skill for exactly that version. `[skills]` in `mise.toml`
+declares others, from GitHub repositories.
 
 With no subcommand, lists the skills (same as `mise skills ls`).
 See https://mise.jdx.dev/dev-tools/packslip-resources.html#skills
 """#
     flag "-h --help" help="Print help" action=help builtin=#true
-    cmd ls help="List the skills the active tools declare" effect=read {
+    cmd ls help="List the skills of the active tools and of `[skills]`" effect=read {
         alias list
         long_help #"""
-List the skills the active tools declare
+List the skills of the active tools and of `[skills]`
 
 Each line is a skill of a tool that is installed and active in the current
-directory, with the version it belongs to and the directory holding its
+directory, or one `[skills]` declares that `mise install` has fetched, with
+the version or commit it belongs to and the directory holding its
 `SKILL.md`.
 """#
         flag "-J --json" help="Output in JSON format"
@@ -7591,12 +7593,13 @@ hk-configure  packslip:github.com/jdx/hk  2.5.0    ~/.local/share/mise/installs/
 hk-debug      packslip:github.com/jdx/hk  2.5.0    ~/.local/share/mise/installs/packslip-github-com-jdx-hk/2.5.0/skills/hk-debug
 """# help="List the skills of the active tools"
     }
-    cmd sync help="Link the active tools' skills where an agent looks for them" effect=write {
+    cmd sync help="Link skills where an agent looks for them" effect=write {
         long_help #"""
-Link the active tools' skills where an agent looks for them
+Link skills where an agent looks for them
 
 Writes one symlink per skill into DIR, named after the skill and pointing
-at the directory of the version that is active here. DIR defaults to the
+at the directory of the tool version that is active here, or at the fetched
+copy of a skill `[skills]` declares. DIR defaults to the
 `skills.dir` setting under the project root: the directory of the nearest
 mise config. Unset, that is `.agents/skills` if it exists, then
 `.claude/skills` if it exists; with neither, mise creates `.agents/skills`
@@ -7604,8 +7607,9 @@ and a `.claude/skills` symlink to it. Run it again after `mise use` changes
 a version and the links follow, or set `skills.auto_sync` to have mise do
 that after every install and `mise use`.
 
-mise replaces only the links it made, which point into its installs
-directory, and removes them only with --prune or the `skills.prune` setting.
+mise replaces only the links it made, which point into its installs and
+skills directories, and removes them only with --prune or the `skills.prune`
+setting.
 A real directory or a link of your own at a skill's name is left alone and
 reported.
 """#

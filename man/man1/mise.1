@@ -957,19 +957,19 @@ Remove a shell alias from the global config
 .RE
 .TP
 \fBskills\fR
-List and link the agent skills that active tools ship
+List and link agent skills
 .RS
 \fIAliases: \fRskill
 .RE
 .TP
 \fBskills ls\fR
-List the skills the active tools declare
+List the skills of the active tools and of `[skills]`
 .RS
 \fIAliases: \fRlist
 .RE
 .TP
 \fBskills sync\fR
-Link the active tools' skills where an agent looks for them
+Link skills where an agent looks for them
 .TP
 \fBsponsors\fR
 Show the companies sponsoring mise and the jdx.dev open source tools
@@ -11104,12 +11104,13 @@ Remove ll from the global config
 mise shell\-alias unset ll
 .RE
 .SH "MISE SKILLS"
-List and link the agent skills that active tools ship
+List and link agent skills
 
-A tool installed with the `packslip:` backend may declare an agent skill: a
-directory holding `SKILL.md` and whatever it references, in the Agent Skills
-format. mise knows which version of each tool is active here, so it can hand
-an agent the skill for exactly that version.
+An agent skill is a directory holding `SKILL.md` and whatever it references,
+in the Agent Skills format. A tool installed with the `packslip:` backend may
+ship one, and mise knows which version of each tool is active here, so it can
+hand an agent the skill for exactly that version. `[skills]` in `mise.toml`
+declares others, from GitHub repositories.
 
 With no subcommand, lists the skills (same as `mise skills ls`).
 See https://mise.jdx.dev/dev\-tools/packslip\-resources.html#skills
@@ -11122,10 +11123,11 @@ See https://mise.jdx.dev/dev\-tools/packslip\-resources.html#skills
 \fB\-h, \-\-help\fR
 Print help
 .SH "MISE SKILLS LS"
-List the skills the active tools declare
+List the skills of the active tools and of `[skills]`
 
 Each line is a skill of a tool that is installed and active in the current
-directory, with the version it belongs to and the directory holding its
+directory, or one `[skills]` declares that `mise install` has fetched, with
+the version or commit it belongs to and the directory holding its
 `SKILL.md`.
 .PP
 \fBUsage:\fR mise skills ls [OPTIONS]
@@ -11149,10 +11151,11 @@ hk\-configure  packslip:github.com/jdx/hk  2.5.0    ~/.local/share/mise/installs
 hk\-debug      packslip:github.com/jdx/hk  2.5.0    ~/.local/share/mise/installs/packslip\-github\-com\-jdx\-hk/2.5.0/skills/hk\-debug
 .RE
 .SH "MISE SKILLS SYNC"
-Link the active tools' skills where an agent looks for them
+Link skills where an agent looks for them
 
 Writes one symlink per skill into DIR, named after the skill and pointing
-at the directory of the version that is active here. DIR defaults to the
+at the directory of the tool version that is active here, or at the fetched
+copy of a skill `[skills]` declares. DIR defaults to the
 `skills.dir` setting under the project root: the directory of the nearest
 mise config. Unset, that is `.agents/skills` if it exists, then
 `.claude/skills` if it exists; with neither, mise creates `.agents/skills`
@@ -11160,8 +11163,9 @@ and a `.claude/skills` symlink to it. Run it again after `mise use` changes
 a version and the links follow, or set `skills.auto_sync` to have mise do
 that after every install and `mise use`.
 
-mise replaces only the links it made, which point into its installs
-directory, and removes them only with \-\-prune or the `skills.prune` setting.
+mise replaces only the links it made, which point into its installs and
+skills directories, and removes them only with \-\-prune or the `skills.prune`
+setting.
 A real directory or a link of your own at a skill's name is left alone and
 reported.
 .PP

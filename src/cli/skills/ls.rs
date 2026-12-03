@@ -4,10 +4,11 @@ use tabled::{Table, Tabled};
 use crate::config::Config;
 use crate::ui::table;
 
-/// List the skills the active tools declare
+/// List the skills of the active tools and of `[skills]`
 ///
 /// Each line is a skill of a tool that is installed and active in the current
-/// directory, with the version it belongs to and the directory holding its
+/// directory, or one `[skills]` declares that `mise install` has fetched, with
+/// the version or commit it belongs to and the directory holding its
 /// `SKILL.md`.
 #[derive(Debug, Default, usage_rs::Args)]
 #[usage(
@@ -48,13 +49,16 @@ impl SkillsLs {
         for missing in &skills.missing {
             warn!("{missing}");
         }
+        let declared = skills.missing.iter().any(|missing| missing.from_config);
         if self.json {
             miseprintln!("{}", serde_json::to_string_pretty(&skills.found)?);
             return Ok(());
         }
         if skills.found.is_empty() {
             if skills.missing.is_empty() {
-                miseprintln!("no skills declared by the active tools");
+                miseprintln!("no skills declared by the active tools or [skills]");
+            } else if declared {
+                miseprintln!("skills are declared, but none are installed");
             } else {
                 miseprintln!("the active tools declare skills, but none are installed");
             }

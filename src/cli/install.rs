@@ -749,6 +749,8 @@ impl Install {
             // This will error with a proper message like "tool not found in mise tool registry"
             ba.backend()?;
         }
+        // Before the tools, so the sync that follows their install links these
+        let skills = crate::skills::fetch_declared(&install_config, self.is_dry_run()).await?;
         let opts = self.install_opts()?;
         let install_candidates = install_candidates
             .into_iter()
@@ -853,10 +855,17 @@ impl Install {
                 )
             })
         };
+        // With nothing to install, no install syncs the skills,
+        // or once the last `[skills]` entry has gone, prunes its link.
+        let settings = Settings::get();
+        let prunes = settings.skills.auto_sync && settings.skills.prune;
+        if !has_work && (skills.declared || prunes) && !self.is_dry_run() {
+            crate::skills::auto_sync_skills(&install_config).await;
+        }
         if self.is_dry_run() {
             if self.dry_run_code
-                && has_work
-                && versions.iter().any(|tv| tv.install_satisfied != Some(true))
+                && (skills.pending
+                    || has_work && versions.iter().any(|tv| tv.install_satisfied != Some(true)))
             {
                 return Err(exit::request(1));
             }

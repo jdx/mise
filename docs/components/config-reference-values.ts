@@ -14,6 +14,11 @@ const under = (prefix: string, entries: Record<string, string>) =>
   Object.fromEntries(Object.entries(entries).map(([k, v]) => [prefix + k, v]));
 
 export const values: Record<string, string> = {
+  // ---------------------------------------------------------------- skills
+  "skills.<key>.source": '"github:vercel-labs/agent-skills"',
+  "skills.<key>.path": '"skills/web-design-guidelines"',
+  "skills.<key>.ref": '"main"',
+
   // ---------------------------------------------------------------- tools
   "tools.<tool>.ref": '"main"',
   "tools.<tool>.prefix": '"20"',

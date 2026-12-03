@@ -458,9 +458,9 @@
 - [mise shell-alias ls](https://mise.jdx.dev/cli/shell-alias/ls.html): List shell aliases
 - [mise shell-alias set](https://mise.jdx.dev/cli/shell-alias/set.html): Set a shell alias in the global config
 - [mise shell-alias unset](https://mise.jdx.dev/cli/shell-alias/unset.html): Remove a shell alias from the global config
-- [mise skills](https://mise.jdx.dev/cli/skills.html): List and link the agent skills that active tools ship
-- [mise skills ls](https://mise.jdx.dev/cli/skills/ls.html): List the skills the active tools declare
-- [mise skills sync](https://mise.jdx.dev/cli/skills/sync.html): Link the active tools' skills where an agent looks for them
+- [mise skills](https://mise.jdx.dev/cli/skills.html): List and link agent skills
+- [mise skills ls](https://mise.jdx.dev/cli/skills/ls.html): List the skills of the active tools and of [skills]
+- [mise skills sync](https://mise.jdx.dev/cli/skills/sync.html): Link skills where an agent looks for them
 - [mise sponsors](https://mise.jdx.dev/cli/sponsors.html): Show the companies sponsoring mise and the jdx.dev open source tools
 - [mise ssh](https://mise.jdx.dev/cli/ssh.html): Open an SSH session, optionally borrowing read-only GitHub access
 - [mise sync](https://mise.jdx.dev/cli/sync.html): Use tool versions installed by other version managers

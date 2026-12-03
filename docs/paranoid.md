@@ -95,6 +95,8 @@ in these ways:
 - CI does not make config trusted, and `--yes`, `MISE_YES=1` and `CI` do not
   answer the trust prompt. In a terminal, mise still asks: a command you type
   there does not [trust the project for you](/security.html#typed-in-a-terminal).
+- A [`[skills]`](/dev-tools/packslip-resources.html#declared-skills) entry must
+  set `ref` to a full commit SHA, so that the trusted file names the content.
 - Trust is not shared between git worktrees.
 - Trusting a monorepo root trusts only that file. Trust each subproject's config
   separately.

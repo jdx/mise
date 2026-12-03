@@ -669,7 +669,7 @@ fn unpack_skill(archive: &Path, dir: &Path, pr: &dyn SingleReport) -> Result<()>
 /// A fresh sibling directory to build a skill in, so `dir` only ever
 /// exists once it is complete and an interrupted attempt cannot pass for
 /// a finished one on the next install.
-fn staging_dir(dir: &Path) -> Result<PathBuf> {
+pub(crate) fn staging_dir(dir: &Path) -> Result<PathBuf> {
     let name = dir.file_name().unwrap_or_default().to_string_lossy();
     let staging = dir.with_file_name(format!(".{name}.partial"));
     if staging.exists() {
@@ -681,7 +681,7 @@ fn staging_dir(dir: &Path) -> Result<PathBuf> {
 
 /// Move a finished staging directory to where it belongs, or clean it up
 /// when building it failed.
-fn into_place(staging: &Path, dir: &Path, built: Result<()>) -> Result<()> {
+pub(crate) fn into_place(staging: &Path, dir: &Path, built: Result<()>) -> Result<()> {
     if let Err(err) = built {
         let _ = file::remove_all(staging);
         return Err(err);
@@ -712,7 +712,7 @@ fn into_place(staging: &Path, dir: &Path, built: Result<()>) -> Result<()> {
 /// futures would all be polled on one stack. They do not decide how long
 /// the walk runs: it fails once they name more than
 /// [`MAX_REPO_DIR_ENTRIES`] entries.
-async fn fetch_repo_dir(
+pub(crate) async fn fetch_repo_dir(
     repo: &str,
     commit: &str,
     rel: &str,
@@ -734,6 +734,10 @@ async fn fetch_repo_dir(
 /// keeps answering. A genuine skill is a handful of files.
 const MAX_REPO_DIR_ENTRIES: usize = 1024;
 
+/// The most entries GitHub's contents API lists for one directory. It leaves
+/// out the rest without saying so.
+const CONTENTS_API_LIMIT: usize = 1000;
+
 /// One directory of [`fetch_repo_dir`]: its files are downloaded into
 /// `dest`, and its subdirectories added to `dirs`. `listed` counts the
 /// entries of every directory listed so far.
@@ -747,6 +751,12 @@ async fn fetch_repo_dir_entries(
     listed: &mut usize,
 ) -> Result<()> {
     let listing = github::list_repo_dir(repo, commit, rel).await?;
+    if listing.entries.len() >= CONTENTS_API_LIMIT {
+        bail!(
+            "{rel} in {repo} lists {} entries, as many as GitHub returns for a directory, so some may be missing",
+            listing.entries.len()
+        );
+    }
     *listed += listing.entries.len();
     if *listed > MAX_REPO_DIR_ENTRIES {
         bail!("the listings of {repo} name more than {MAX_REPO_DIR_ENTRIES} files and directories");
@@ -1029,6 +1039,7 @@ pub(crate) fn skills_of(
                 tool: tool.to_string(),
                 version: version.to_string(),
                 why: why_missing(&group),
+                from_config: false,
             }),
         }
     }

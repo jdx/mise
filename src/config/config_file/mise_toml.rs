@@ -844,6 +844,7 @@ pub struct MiseToml {
     tasks: Tasks,
     task_templates: TaskTemplates,
     watch_files: Vec<WatchFile>,
+    skills: IndexMap<String, mise_config::skills::SkillDecl>,
     deps: Option<crate::deps::DepsDecl>,
     oci: Option<OciConfig>,
     bootstrap: Option<BootstrapTomlConfig>,
@@ -3111,6 +3112,22 @@ impl ConfigFile for MiseToml {
         self.secrets.clone()
     }
 
+    fn skills_config(&self) -> IndexMap<String, mise_config::skills::SkillDecl> {
+        if self.skills.is_empty() {
+            return Default::default();
+        }
+        // Stricter than `[bootstrap]`: a root that global config selected for
+        // bootstrapping is still a project as far as its skills go.
+        if Settings::safe_mode() && !is_global_config(&self.path) {
+            debug!(
+                "ignoring [skills] in {}: safe mode (MISE_SAFE=1)",
+                display_path(&self.path)
+            );
+            return Default::default();
+        }
+        self.skills.clone()
+    }
+
     fn dotfiles_config(&self) -> Option<DotfilesTomlConfig> {
         self.dotfiles
             .as_ref()
@@ -3544,6 +3561,7 @@ impl Clone for MiseToml {
             tool_config: self.tool_config.clone(),
             settings: self.settings.clone(),
             watch_files: self.watch_files.clone(),
+            skills: self.skills.clone(),
             deps: self.deps.clone(),
             oci: self.oci.clone(),
             bootstrap: self.bootstrap.clone(),
@@ -3715,6 +3733,7 @@ impl MiseToml {
             tasks: decl.tasks.into(),
             task_templates: TaskTemplates(decl.task_templates.0),
             watch_files: decl.watch_files,
+            skills: decl.skills,
             deps: decl.deps,
             oci: decl.oci,
             bootstrap: decl.bootstrap,
