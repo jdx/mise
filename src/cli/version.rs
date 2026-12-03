@@ -478,8 +478,12 @@ pub(crate) async fn eligible_self_update_version(
 
 async fn fetch_release_index(source: &SelfUpdateSource) -> Result<String> {
     if source.is_default() {
+        // Marked in CI like mise-versions requests, so mise.jdx.dev's logs can
+        // leave CI out of usage counts.
         crate::http::HTTP
-            .get_text("https://mise.jdx.dev/releases.tsv")
+            .get_text_request("https://mise.jdx.dev/releases.tsv")
+            .headers(&mise_util::versions_host::VERSIONS_HOST_HEADERS)
+            .send()
             .await
     } else {
         // Fetch every page: an age cutoff can reach beyond the first 100 releases.
