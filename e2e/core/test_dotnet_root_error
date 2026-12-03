@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+
+# A shared root that cannot be created names where the path came from.
+touch "$HOME/blocker"
+
+assert_fail_contains "DOTNET_ROOT='$HOME/blocker/dotnet' mise install dotnet@8.0.408" \
+  "cannot create the shared .NET root set by the DOTNET_ROOT environment variable"
+
+assert_fail_contains "MISE_DOTNET_ROOT='$HOME/blocker/dotnet' mise install dotnet@8.0.408" \
+  "cannot create the shared .NET root set by the dotnet.dotnet_root setting or MISE_DOTNET_ROOT"
