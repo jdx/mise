@@ -2665,7 +2665,8 @@ url = "https://example.com/tool-{{ version }}.tar.gz"
     fn test_registry_asdf_plugins_are_first_party() {
         use super::*;
 
-        let third_party: Vec<_> = REGISTRY
+        // the registry this commit ships, not a floating registry cache
+        let third_party: Vec<_> = BAKED_REGISTRY
             .values()
             .flat_map(|tool| tool.backends.iter().map(|backend| backend.full))
             .filter(|full| full.starts_with("asdf:"))
