@@ -35,6 +35,11 @@ rm -rf "$MISE_DATA_DIR/skills"
 assert_contains "mise install 2>&1" "fetched ${sha:0:12}"
 assert_contains "mise skills ls" "${sha:0:12}"
 
+# `--bump` works on a machine that never resolved the ref itself.
+rm -rf "$MISE_DATA_DIR/skills"
+assert_succeed "mise lock --bump"
+assert "mise lock --check"
+
 # Other files than the locked ones are refused.
 cp mise.lock mise.lock.good
 sed -i.bak 's/checksum = "blake3:.*"/checksum = "blake3:00"/' mise.lock && rm mise.lock.bak
