@@ -451,9 +451,9 @@ impl Use {
             )
             .await?;
             if self.global {
-                crate::packslip::auto_sync_global_skills(&config).await;
+                crate::skills::auto_sync_global_skills(&config).await;
             } else {
-                crate::packslip::auto_sync_skills(&config).await;
+                crate::skills::auto_sync_skills(&config).await;
             }
         }
 

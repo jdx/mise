@@ -539,7 +539,7 @@ impl Toolset {
             }
         }
         if !opts.dry_run {
-            crate::packslip::auto_sync_skills(config).await;
+            crate::skills::auto_sync_skills(config).await;
         }
 
         // Debug logging for successful installations
