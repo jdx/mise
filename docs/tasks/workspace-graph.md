@@ -370,9 +370,10 @@ passes `--affected` it compares the same base and head by default.
 ::: warning
 [`sources`](/tasks/caching.html) and the artifact cache cannot tell that a
 script narrowed its work: a successful narrowed run counts as a full one, so a
-later full run can be skipped. For a task that narrows its work, leave out
-`sources`, or enable the [artifact cache](/tasks/caching.html) with
-`MISE_AFFECTED` and `MISE_AFFECTED_BASE` in `cache.env`.
+later full run can be skipped. Leave `sources` and the artifact cache off a task
+that narrows its work. Listing these variables in `cache.env` is not enough: it
+keys on a name such as `origin/main`, which stays the same when the commit it
+points to changes.
 :::
 
 ### Files that select no project {#affected-ignore}
