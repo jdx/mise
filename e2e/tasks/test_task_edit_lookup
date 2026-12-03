@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+
+# "mise tasks edit" finds a task by the same names "mise tasks info" does, and
+# creates a script only for a name that refers to no task.
+
+mkdir -p mise-tasks/r
+cat <<'SH' >mise-tasks/r/tag.sh
+#!/usr/bin/env bash
+#MISE alias="rt"
+echo real
+SH
+chmod +x mise-tasks/r/tag.sh
+
+assert "mise tasks edit --path r:tag" "$PWD/mise-tasks/r/tag.sh"
+assert "mise tasks edit --path r:tag.sh" "$PWD/mise-tasks/r/tag.sh"
+assert "mise tasks edit --path rt" "$PWD/mise-tasks/r/tag.sh"
+assert "EDITOR=echo mise tasks edit r:tag" "$PWD/mise-tasks/r/tag.sh"
+assert_fail "test -e mise-tasks/r/tag"
+assert "mise run r:tag" "real"
+
+# A name two scripts share is not guessed at, and creates no third one.
+printf '#!/usr/bin/env bash\necho sh\n' >mise-tasks/build.sh
+printf '#!/usr/bin/env bash\necho py\n' >mise-tasks/build.py
+chmod +x mise-tasks/build.sh mise-tasks/build.py
+assert_fail_contains "mise tasks edit --path build 2>&1" "matches more than one task, give the full name of one: build.py, build.sh"
+assert_fail "test -e mise-tasks/build"
+assert "mise tasks edit --path build.sh" "$PWD/mise-tasks/build.sh"
+
+assert_fail_contains "mise tasks edit --path 'nope:*' 2>&1" "no task matches the pattern: nope:*"
+assert_fail "test -e mise-tasks/nope"
+assert_fail_contains "mise tasks edit --path :nope 2>&1" "without a monorepo root"
+assert_fail_contains "mise tasks edit --path //nope:task 2>&1" "task not found: //nope:task"
+assert_fail_contains "mise tasks edit --path /nope 2>&1" "task not found: /nope"
+
+# A new task is still created.
+assert "mise tasks edit --path r:new" "$PWD/mise-tasks/r/new"
+assert "test -x mise-tasks/r/new"
+
+# In a monorepo, a project's script is found by its relative and full names.
+cat <<'TOML' >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["pkg"]
+TOML
+export MISE_EXPERIMENTAL=1
+mkdir -p pkg/mise-tasks
+touch pkg/mise.toml
+printf '#!/usr/bin/env bash\necho lint\n' >pkg/mise-tasks/lint.sh
+chmod +x pkg/mise-tasks/lint.sh
+assert "mise tasks edit --path //pkg:lint" "$PWD/pkg/mise-tasks/lint.sh"
+assert "cd pkg && mise tasks edit --path :lint" "$PWD/pkg/mise-tasks/lint.sh"
+assert "cd pkg && mise tasks edit --path lint" "$PWD/pkg/mise-tasks/lint.sh"
+assert_fail_contains "cd pkg && mise tasks edit --path :nope 2>&1" "task not found: :nope"
+assert "mise tasks edit --path fresh" "$PWD/mise-tasks/fresh"
