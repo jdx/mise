@@ -11,7 +11,13 @@ fn select_tuf_config_default_uses_production_url() {
 fn select_tuf_config_override_uses_mirror_url() {
     // Override → the mirror URL, while still pinning the production root.
     let mirror = "https://tuf-mirror.example.com/".to_string();
-    assert!(format!("{:?}", select_tuf_config(Some(mirror.clone())).unwrap()).contains(&mirror));
+    assert!(
+        format!(
+            "{:?}",
+            select_tuf_config(Some((mirror.clone(), None))).unwrap()
+        )
+        .contains(&mirror)
+    );
 }
 
 #[tokio::test]
@@ -30,7 +36,11 @@ async fn select_tuf_config_sends_mirror_credentials_as_a_header() {
 
     // The TUF client names its cache directory after the URL it is given and
     // repeats it in errors, so it must never see the userinfo.
-    let config = select_tuf_config(Some(format!("http://user:p%40ss@{addr}/tuf"))).unwrap();
+    let config = select_tuf_config(Some((
+        format!("http://user:p%40ss@{addr}/tuf"),
+        Some(HeaderValue::from_static("Basic ZmFsbGJhY2s6Y29udHJvbA==")),
+    )))
+    .unwrap();
     let debug = format!("{config:?}");
     assert!(debug.contains(&format!("\"http://{addr}/tuf\"")), "{debug}");
     assert!(!debug.contains("p%40ss"), "{debug}");
@@ -50,6 +60,48 @@ async fn select_tuf_config_sends_mirror_credentials_as_a_header() {
         request.contains("authorization: Basic dXNlcjpwQHNz\r\n"),
         "{request}"
     );
+}
+
+#[tokio::test]
+async fn tuf_mirror_sends_fallback_header_but_does_not_follow_cross_origin_redirect() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let mirror = TcpListener::bind("127.0.0.1:0").unwrap();
+    let other_origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mirror_addr = mirror.local_addr().unwrap();
+    let redirect_location = format!("http://{}/root.json", other_origin.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = mirror.accept().unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut request = String::new();
+        while reader.read_line(&mut request).unwrap() != 0 && !request.ends_with("\r\n\r\n") {}
+        write!(
+            stream,
+            "HTTP/1.1 302 Found\r\nLocation: {redirect_location}\r\nContent-Length: 0\r\n\r\n"
+        )
+        .unwrap();
+        request
+    });
+
+    let config = select_tuf_config(Some((
+        format!("http://{mirror_addr}/tuf"),
+        Some(HeaderValue::from_static("Basic ZmFsbGJhY2s6Y29udHJvbA==")),
+    )))
+    .unwrap();
+    let result = TrustedRoot::from_tuf(config.without_cache()).await;
+    assert!(result.is_err());
+    assert!(
+        server
+            .join()
+            .unwrap()
+            .contains("authorization: Basic ZmFsbGJhY2s6Y29udHJvbA==\r\n")
+    );
+    other_origin.set_nonblocking(true).unwrap();
+    assert!(matches!(
+        other_origin.accept(),
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock
+    ));
 }
 
 #[test]

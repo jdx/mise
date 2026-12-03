@@ -56,7 +56,7 @@ pub use slsa::{
     is_slsa_subject_mismatch, slsa_provenance_unaccepted_source_repositories,
     verify_slsa_provenance, verify_slsa_provenance_artifacts,
 };
-pub use trust::set_tuf_url;
+pub use trust::{set_tuf_mirror, set_tuf_url};
 
 use bundle::*;
 use certificate::*;

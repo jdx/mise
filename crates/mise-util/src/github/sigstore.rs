@@ -114,27 +114,38 @@ fn routed_api_url(
     }
 }
 
-/// Apply mise's `url_replacements` to the Sigstore public-good TUF URL.
-///
-/// Returns `Some(replaced)` only when a replacement actually changed the URL,
-/// otherwise `None` (meaning: keep the sigstore crate's default behavior). The
-/// result is pushed into `mise-sigstore` via [`mise_sigstore::set_tuf_url`] so
-/// the TUF root fetch follows the same mirror as the rest of mise's traffic.
-fn routed_tuf_url() -> Option<String> {
-    let Ok(mut url) = url::Url::parse(mise_sigstore::DEFAULT_TUF_URL) else {
-        debug!(
-            "invalid Sigstore TUF URL, skipping url_replacements: {}",
-            mise_sigstore::DEFAULT_TUF_URL
-        );
-        return None;
-    };
-    let original = url.clone();
+/// Route the public-good TUF repository through an explicit URL replacement.
+type TufMirror = (String, Option<reqwest::header::HeaderValue>);
+
+fn configure_tuf_mirror() {
+    mise_sigstore::set_tuf_mirror(routed_tuf_mirror(|url| {
+        crate::http::netrc_headers(url).remove(reqwest::header::AUTHORIZATION)
+    }));
+}
+
+fn routed_tuf_mirror(
+    netrc_authorization: impl FnOnce(&url::Url) -> Option<reqwest::header::HeaderValue>,
+) -> Option<TufMirror> {
+    let original = url::Url::parse(mise_sigstore::DEFAULT_TUF_URL).ok()?;
+    let mut url = original.clone();
     crate::http::apply_url_replacements(&mut url);
+    if url == original {
+        return None;
+    }
+
+    // Resolve credentials only after rewriting and only for HTTPS. Explicit
+    // mirror userinfo keeps precedence, as it does in the shared HTTP client.
     if let Err(err) = crate::http::ensure_secure_url_replacement(&original, &url, false) {
         warn!("{err}; ignoring insecure Sigstore TUF URL replacement");
         return None;
     }
-    (url != original).then(|| url.to_string())
+    let authorization =
+        if url.scheme() == "https" && url.username().is_empty() && url.password().is_none() {
+            netrc_authorization(&url)
+        } else {
+            None
+        };
+    Some((url.to_string(), authorization))
 }
 
 /// Build a [`RetryConfig`] from mise's HTTP settings so attestation requests
@@ -217,7 +228,7 @@ async fn verify_attestation_uncached(
     api_url: Option<&str>,
     use_versions_host: bool,
 ) -> AttestationResult<bool> {
-    mise_sigstore::set_tuf_url(routed_tuf_url());
+    configure_tuf_mirror();
     let mut digest = None;
     let mut mirror_err = None;
     let mut rejected = None;
@@ -335,7 +346,7 @@ pub async fn verify_attestation_with_predicate_type(
         api_url,
         use_versions_host,
     } = request;
-    mise_sigstore::set_tuf_url(routed_tuf_url());
+    configure_tuf_mirror();
     let Some(predicate_type) = predicate_type else {
         return verify_attestation(
             artifact_path,
@@ -1637,7 +1648,7 @@ pub async fn verify_slsa_provenance(
     min_level: u8,
     signer: SlsaSignerIdentity<'_>,
 ) -> AttestationResult<bool> {
-    mise_sigstore::set_tuf_url(routed_tuf_url());
+    configure_tuf_mirror();
     let verify = async {
         let result = mise_sigstore::verify_slsa_provenance(
             artifact_path,
@@ -1693,7 +1704,7 @@ async fn verify_slsa_provenance_artifacts_with(
     signer: SlsaSignerIdentity<'_>,
     confirm: ConfirmRename<'_>,
 ) -> AttestationResult<bool> {
-    mise_sigstore::set_tuf_url(routed_tuf_url());
+    configure_tuf_mirror();
     let result = mise_sigstore::verify_slsa_provenance_artifacts(
         provenance_path,
         artifacts,
@@ -1776,7 +1787,7 @@ pub async fn verify_cosign_signature(
     sig_or_bundle_path: &Path,
     identity: &CosignIdentity,
 ) -> AttestationResult<bool> {
-    mise_sigstore::set_tuf_url(routed_tuf_url());
+    configure_tuf_mirror();
     if !mise_settings::Settings::get().generate_lockfiles() {
         return mise_sigstore::verify_cosign_signature(artifact_path, sig_or_bundle_path, identity)
             .await;
@@ -1799,7 +1810,7 @@ pub async fn verify_cosign_signature_with_key(
     sig_or_bundle_path: &Path,
     public_key_path: &Path,
 ) -> AttestationResult<bool> {
-    mise_sigstore::set_tuf_url(routed_tuf_url());
+    configure_tuf_mirror();
     mise_sigstore::verify_cosign_signature_with_key(
         artifact_path,
         sig_or_bundle_path,
@@ -1816,7 +1827,7 @@ pub async fn verify_github_attestation_sources_for_sha512(
     attestations: &[Attestation],
     signer_workflow: Option<&str>,
 ) -> AttestationResult<Vec<String>> {
-    mise_sigstore::set_tuf_url(routed_tuf_url());
+    configure_tuf_mirror();
     mise_sigstore::verify_github_attestation_sources_for_sha512(
         sha512,
         attestations,
@@ -1832,7 +1843,7 @@ pub async fn verify_forge_attestation_sources_for_sha512(
     sha512: &[u8],
     attestations: &[Attestation],
 ) -> AttestationResult<Vec<String>> {
-    mise_sigstore::set_tuf_url(routed_tuf_url());
+    configure_tuf_mirror();
     mise_sigstore::verify_forge_attestation_sources_for_sha512(sha512, attestations).await
 }
 
@@ -2560,16 +2571,29 @@ mod tests {
                 => "https://tuf-mirror.example.com".to_string(),
         }));
 
-        let routed = routed_tuf_url();
+        let expected = reqwest::header::HeaderValue::from_static("Basic dGVzdDp0ZXN0");
+        let routed = routed_tuf_mirror(|url| {
+            assert_eq!(url.host_str(), Some("tuf-mirror.example.com"));
+            Some(expected.clone())
+        });
 
-        assert_eq!(routed.as_deref(), Some("https://tuf-mirror.example.com/"));
+        assert_eq!(
+            routed,
+            Some((
+                "https://tuf-mirror.example.com/".to_string(),
+                Some(expected)
+            ))
+        );
     }
 
     #[test]
     fn test_routed_tuf_url_none_without_replacement() {
         let _settings = SettingsGuard::new(None);
 
-        assert_eq!(routed_tuf_url(), None);
+        assert_eq!(
+            routed_tuf_mirror(|_| panic!("must not look up credentials")),
+            None
+        );
     }
 
     #[test]
@@ -2579,7 +2603,26 @@ mod tests {
                 => "http://user:password@tuf-mirror.example.com".to_string(),
         }));
 
-        assert_eq!(routed_tuf_url(), None);
+        assert_eq!(
+            routed_tuf_mirror(|_| panic!("must not look up credentials")),
+            None
+        );
+    }
+
+    #[test]
+    fn test_routed_tuf_url_does_not_add_netrc_for_http_or_explicit_credentials() {
+        for replacement in [
+            "http://tuf-mirror.example.com/",
+            "https://explicit:password@tuf-mirror.example.com/",
+        ] {
+            let _settings = SettingsGuard::new(Some(indexmap::indexmap! {
+                mise_sigstore::DEFAULT_TUF_URL.to_string() => replacement.to_string(),
+            }));
+            assert_eq!(
+                routed_tuf_mirror(|_| panic!("must not look up credentials")),
+                Some((replacement.to_string(), None)),
+            );
+        }
     }
 
     #[test]
