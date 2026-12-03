@@ -53,13 +53,20 @@ pub struct UninstalledToolInfo {
     pub backend: String,
     /// The installation directory being removed
     pub install_path: String,
+    /// `install_path` as the file system spells it, which a JSON string may not
+    #[serde(skip)]
+    path: PathBuf,
 }
 
 impl UninstalledToolInfo {
     /// Whether the installation was removed. An uninstall can fail after that, while
     /// cleaning up the download or cache, and a retry would find nothing to uninstall.
     pub fn is_removed(&self) -> bool {
-        !crate::file::entry_exists(&self.install_path)
+        // Only a missing entry counts: one that cannot be inspected may still be there.
+        matches!(
+            std::fs::symlink_metadata(&self.path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        )
     }
 }
 
@@ -72,6 +79,7 @@ impl From<&ToolVersion> for UninstalledToolInfo {
             version: installed.version,
             backend: installed.backend,
             install_path: installed.install_path,
+            path: tv.install_path(),
         }
     }
 }
