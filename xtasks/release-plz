@@ -38,13 +38,16 @@ if [[ -n $latest_tag ]]; then
 	fi
 fi
 
+# crates.io answers 403 to requests without a descriptive User-Agent.
+CRATES_IO_USER_AGENT="mise-release-plz (https://github.com/jdx/mise)"
+
 exists_on_crates() {
 	crate="$1"
 	version="$2"
 	if cargo info --registry "crates-io" --color never --quiet "$crate@$version" 2>/dev/null | grep -qE "^version:\s+$version\b"; then
 		return 0
 	fi
-	if curl -fsSL "https://crates.io/api/v1/crates/$crate/$version" >/dev/null 2>&1; then
+	if curl -fsSL -A "$CRATES_IO_USER_AGENT" "https://crates.io/api/v1/crates/$crate/$version" >/dev/null 2>&1; then
 		return 0
 	fi
 	return 1
@@ -119,10 +122,18 @@ has_crate_changes() {
 	fi
 }
 
-# Get the latest published version of a crate from crates.io
+# Get the latest published version of a crate from crates.io. Prints nothing
+# when the crate is unpublished or both lookups fail. cargo info gives up when
+# the sparse index stalls, so fall back to the crates.io API like
+# exists_on_crates does.
 get_latest_crates_version() {
 	local crate="$1"
-	cargo info --registry "crates-io" --color never --quiet "$crate" 2>/dev/null | grep "^version:" | cut -d' ' -f2 || echo ""
+	local version
+	version=$(cargo info --registry "crates-io" --color never --quiet "$crate" 2>/dev/null | grep "^version:" | cut -d' ' -f2 || true)
+	if [[ -z $version ]]; then
+		version=$(curl -fsSL --retry 3 -A "$CRATES_IO_USER_AGENT" "https://crates.io/api/v1/crates/$crate" 2>/dev/null | jq -r '.crate.max_version // empty' || true)
+	fi
+	echo "$version"
 }
 
 package_version() {
@@ -309,13 +320,18 @@ bump_and_publish_subcrate() {
 		# No changes - use the current published version
 		local published_version
 		published_version=$(get_latest_crates_version "$crate_name")
-		if [[ -n $published_version ]]; then
-			echo "Using existing $crate_name@$published_version (no changes)"
-			eval "$var_name=$published_version"
-		else
-			echo "Warning: $crate_name not found on crates.io, using current version"
-			eval "$var_name=$cur_version"
+		if [[ -z $published_version ]]; then
+			# has_crate_changes only reports no changes when a release tag
+			# exists, and tags are created after a successful publish, so the
+			# tag's version is on crates.io even when the lookup failed.
+			# Cargo.toml's version may be an unpublished placeholder.
+			local latest_tag
+			latest_tag=$(git tag --list "${crate_name}-v*" --sort=-v:refname | head -1 || true)
+			published_version="${latest_tag#"${crate_name}"-v}"
+			echo "Warning: could not read $crate_name from crates.io, using $published_version from $latest_tag"
 		fi
+		echo "Using existing $crate_name@$published_version (no changes)"
+		eval "$var_name=$published_version"
 		return
 	fi
 
