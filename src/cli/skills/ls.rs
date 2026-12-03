@@ -42,7 +42,7 @@ struct Row {
 impl SkillsLs {
     pub(super) async fn run(self) -> Result<()> {
         let config = Config::get().await?;
-        let skills = crate::packslip::active_skills(&config).await?;
+        let skills = crate::skills::active_skills(&config).await?;
         // A declared skill that is not on disk is the one case an empty
         // listing cannot explain by itself, so say it before the listing.
         for missing in &skills.missing {

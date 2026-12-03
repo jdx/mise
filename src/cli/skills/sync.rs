@@ -53,9 +53,9 @@ impl SkillsSync {
     pub(super) async fn run(self) -> Result<()> {
         let config = Config::get().await?;
         let target = match (&self.dir, self.global) {
-            (Some(dir), _) => crate::packslip::SkillsTarget::at(dir.clone()),
-            (None, true) => crate::packslip::skills_target(&dirs::HOME),
-            (None, false) => crate::packslip::skills_target(
+            (Some(dir), _) => crate::skills::SkillsTarget::at(dir.clone()),
+            (None, true) => crate::skills::skills_target(&dirs::HOME),
+            (None, false) => crate::skills::skills_target(
                 &config
                     .project_root
                     .clone()
@@ -68,16 +68,13 @@ impl SkillsSync {
         // the two would be the same directory, whether a project root is
         // loaded or not, it takes both.
         let skills = if self.global {
-            crate::packslip::global_skills(&config).await?
+            crate::skills::global_skills(&config).await?
         } else if self.dir.is_none()
-            && !crate::packslip::same_dir(
-                &target.dir,
-                &crate::packslip::skills_target(&dirs::HOME).dir,
-            )
+            && !crate::skills::same_dir(&target.dir, &crate::skills::skills_target(&dirs::HOME).dir)
         {
-            crate::packslip::project_skills(&config).await?
+            crate::skills::project_skills(&config).await?
         } else {
-            crate::packslip::active_skills(&config).await?
+            crate::skills::active_skills(&config).await?
         };
         for missing in &skills.missing {
             warn!("{missing}");
@@ -95,7 +92,7 @@ impl SkillsSync {
             }
             return Ok(());
         }
-        let report = crate::packslip::sync_skills(
+        let report = crate::skills::sync_skills(
             &dir,
             &skills,
             &[*dirs::INSTALLS, *dirs::INSTALL_STORE],

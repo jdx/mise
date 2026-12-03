@@ -786,7 +786,7 @@ impl Upgrade {
                     .await?;
                     // The bump moved the active version without an install,
                     // so nothing else relinks the skills.
-                    crate::packslip::auto_sync_skills(&config).await;
+                    crate::skills::auto_sync_skills(&config).await;
                 }
             }
             let bump_outdated = if self.bump {
@@ -1706,7 +1706,7 @@ impl Upgrade {
         // the version just replaced.
         if Settings::get().skills.auto_sync {
             *config = Config::reset().await?;
-            crate::packslip::auto_sync_skills(config).await;
+            crate::skills::auto_sync_skills(config).await;
         }
 
         if successful_versions.iter().any(|v| v.short() == "python") {
