@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock as Lazy};
 
 use async_trait::async_trait;
-use eyre::Result;
+use eyre::{Result, WrapErr};
 use serde::{Deserialize, Serialize};
 use versions::Versioning;
 
@@ -311,11 +311,15 @@ impl Backend for DotnetPlugin {
     async fn install_version_(&self, ctx: &InstallContext, tv: ToolVersion) -> Result<ToolVersion> {
         let isolated = Self::is_isolated();
         let install_dir = if isolated {
-            tv.install_path()
+            let install_dir = tv.install_path();
+            file::create_dir_all(&install_dir)?;
+            install_dir
         } else {
-            dotnet_root()
+            let (shared_root, source) = dotnet_root_with_source();
+            file::create_dir_all(&shared_root)
+                .wrap_err_with(|| format!("cannot create the shared .NET root set by {source}"))?;
+            shared_root
         };
-        file::create_dir_all(&install_dir)?;
 
         // Read and validate runtime options
         let raw_opts = tv.request.options().literal();
@@ -501,12 +505,18 @@ fn default_dotnet_root() -> PathBuf {
 }
 
 fn dotnet_root() -> PathBuf {
-    Settings::get()
-        .dotnet
-        .dotnet_root
-        .clone()
-        .or(env::var_path("DOTNET_ROOT"))
-        .unwrap_or_else(default_dotnet_root)
+    dotnet_root_with_source().0
+}
+
+/// The shared root, and what chose it, for error messages.
+fn dotnet_root_with_source() -> (PathBuf, &'static str) {
+    if let Some(root) = Settings::get().dotnet.dotnet_root.clone() {
+        (root, "the dotnet.dotnet_root setting or MISE_DOTNET_ROOT")
+    } else if let Some(root) = env::var_path("DOTNET_ROOT") {
+        (root, "the DOTNET_ROOT environment variable")
+    } else {
+        (default_dotnet_root(), "mise's default")
+    }
 }
 
 fn install_script_path() -> PathBuf {
