@@ -72,6 +72,7 @@ The top level can contain:
 | `[conda-packages.<platform>]` | Conda dependency packages, keyed per channel, each with `url` and `checksum`; platform entries refer to them through `conda_deps`    |
 | `[package-pins]`              | The [source repository](#npm-package-provenance) an npm package stays pinned to once none of its entries names one, keyed by backend |
 | `[[tools.<name>]]`            | One locked version of a tool                                                                                                         |
+| `[[skills.<name>]]`           | The commit and content a [declared skill](/dev-tools/packslip-resources.html#locking-declared-skills) is locked to                   |
 
 A `[conda-packages]` key is the package's file name without its extension, then
 `@` and a hash of the channel subdir that serves it, as in
@@ -98,9 +99,12 @@ checksum.
 | 3                  | `repository_ids` for packslip tools                                                  |
 | 4                  | `provenance`, the [source repository](#npm-package-provenance) of an npm tool        |
 | 5                  | `[package-pins]`, which keeps an npm package's pin once its pinned entries are gone  |
+| 6                  | `[[skills.<name>]]`, the pins of [declared skills](#declared-skills)                 |
 
-New lockfiles use version 5. mise keeps an existing lockfile at its version
-during ordinary updates, so teammates on an older mise can still read it. A
+New lockfiles use version 5. Version 6 is only for a lockfile that records a
+[declared skill](#declared-skills): recording one moves a version 5 lockfile
+there, and removing the last one moves it back. Otherwise mise keeps an existing
+lockfile at its version during ordinary updates, so teammates on an older mise can still read it. A
 lockfile older than version 3 omits packslip repository IDs, one older than
 version 4 omits npm source repositories, and one older than version 5 drops an
 npm package's pin when its pinned entries are pruned; mise warns when a release
@@ -271,6 +275,23 @@ package's entries as they are and warns until the stale pins are removed or the
 lockfile is upgraded with `mise lock --upgrade`. A lock that does not replace
 any of the package's entries, such as one limited to other tools, records
 nothing.
+
+## Declared skills {#declared-skills}
+
+Each `[[skills.<name>]]` entry pins one
+[declared skill](/dev-tools/packslip-resources.html#locking-declared-skills):
+
+| Field      | Meaning                                                      |
+| ---------- | ------------------------------------------------------------ |
+| `source`   | The repository, as the config names it                       |
+| `path`     | The skill's directory in the repository                      |
+| `ref`      | The config's `ref`; absent for the default branch            |
+| `commit`   | The commit mise fetches                                      |
+| `checksum` | A digest of the names and contents of the files mise fetched |
+
+An entry is read only while the declaration's `source`, `path` and `ref` equal
+its own. A name has more than one entry when the subprojects of a
+[monorepo](/dev-tools/mise-lock.html#monorepos) declare it differently.
 
 ## Platform keys
 

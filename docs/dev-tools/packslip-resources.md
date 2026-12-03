@@ -246,12 +246,46 @@ home directory, the same as tool skills with
 [`skills.auto_sync`](#keep-project-links-up-to-date) or `mise skills sync`. Where
 a tool ships a skill of the same name, the declared one is linked.
 
-`mise install` without a tool argument fetches the skills. mise remembers the
-commit a branch or tag first resolved to and keeps using it, with no network
-access, until the entry's `ref` or `path` changes; to move to a newer commit,
-set `ref` to it. The commit is not recorded in `mise.lock`, so another machine
-resolves a branch for itself. Set `ref` to a full commit SHA where everyone must
-get the same content.
+`mise install` without a tool argument fetches the skills.
+
+#### Locking declared skills {#locking-declared-skills}
+
+A branch or tag can move, so [`mise.lock`](/dev-tools/mise-lock.html) pins each
+declared skill to a commit and to a digest of the files mise fetched:
+
+<!-- schema: skip -->
+
+```toml
+[[skills.web-design-guidelines]]
+source = "github:vercel-labs/agent-skills"
+path = "skills/web-design-guidelines"
+ref = "main"
+commit = "<the commit main named>"
+checksum = "blake3:<digest of the files>"
+```
+
+```sh
+mise lock            # lock tools and skills
+mise lock --global   # the skills of your global config
+mise lock --check    # fail if a declared skill is not locked as configured
+mise lock --bump     # move every tool and skill to the newest its config allows
+```
+
+`mise install` also adds skills to a lockfile that exists, and creates one for a
+project that sets [`lockfile = true`](/dev-tools/mise-lock.html#enabling-lockfiles).
+With an entry, mise fetches that commit and fails the install if the files do not
+match the digest. An entry stands while the config's `source`, `path` and `ref`
+stay as they were; after a change the skill is locked afresh. With
+[`locked`](/dev-tools/mise-lock.html#strict-lockfile-mode), a declared skill with
+no entry is an error.
+
+A lockfile that records a skill has `lockfile_version = 6`. Older mise releases
+cannot read it, so update everyone who shares the file first. A lockfile in an
+earlier format than 5 needs `mise lock --upgrade` before it can record skills.
+
+Without a lockfile, mise remembers the commit a branch or tag first resolved to
+and keeps using it, with no network access, until the entry's `ref` or `path`
+changes. Another machine resolves the branch for itself.
 
 A skill is instructions, and often scripts, that your coding agent acts on, so
 read what you declare. mise downloads files and links them; it runs nothing from

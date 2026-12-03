@@ -1,5 +1,6 @@
 pub mod generate;
 mod graph;
+pub mod skills;
 pub mod write;
 
 pub use graph::sidecar_root;
@@ -275,9 +276,9 @@ impl LockfileEntries {
             .map(|value| value.try_into())
             .transpose()?
             .unwrap_or(0);
-        if lockfile_version > CURRENT_LOCKFILE_VERSION {
+        if lockfile_version > SKILLS_LOCKFILE_VERSION {
             bail!(
-                "unsupported lockfile version {lockfile_version}; this mise supports up to version {CURRENT_LOCKFILE_VERSION}"
+                "unsupported lockfile version {lockfile_version}; this mise supports up to version {SKILLS_LOCKFILE_VERSION}"
             );
         }
         let tools_table = table
@@ -798,6 +799,11 @@ pub const CURRENT_LOCKFILE_VERSION: u32 = 5;
 const FORGE_IDS_LOCKFILE_VERSION: u32 = 3;
 const PACKAGE_PROVENANCE_LOCKFILE_VERSION: u32 = 4;
 const PACKAGE_PINS_LOCKFILE_VERSION: u32 = 5;
+/// A lockfile that records declared skills is written as this revision, so that
+/// an older mise, which would drop them when it rewrites the file, refuses it
+/// instead. It is not a newer format: in memory such a lockfile is
+/// [`CURRENT_LOCKFILE_VERSION`], and one with no skills is written as that.
+const SKILLS_LOCKFILE_VERSION: u32 = 6;
 // Keep the dates format bumps entered mise here. An older format gets a
 // warning six calendar months after the first newer format was introduced.
 const LOCKFILE_VERSION_DATES: &[(u32, jiff::civil::Date)] = &[
@@ -1163,6 +1169,9 @@ pub struct Lockfile {
     /// is the reverse link that lets `mise lock` keep those entries current.
     #[serde(skip)]
     tool_stubs: BTreeSet<String>,
+    /// What each skill `[skills]` declares is locked to, by name.
+    #[serde(skip)]
+    skills: skills::LockedSkills,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1279,6 +1288,7 @@ impl Default for Lockfile {
             package_pin_conflicts: BTreeMap::new(),
             entry_lockfile_versions: BTreeMap::new(),
             tool_stubs: BTreeSet::new(),
+            skills: BTreeMap::new(),
         }
     }
 }
@@ -2921,7 +2931,7 @@ impl Lockfile {
         }
 
         let mut lockfile = Lockfile {
-            lockfile_version,
+            lockfile_version: lockfile_version.min(CURRENT_LOCKFILE_VERSION),
             generated_header_url,
             ..Default::default()
         };
@@ -3034,6 +3044,10 @@ impl Lockfile {
             bail!(
                 "Python dependency graphs require lockfile revision 2; run `mise lock --upgrade`"
             );
+        }
+
+        if let Some(locked) = table.remove("skills") {
+            lockfile.skills = skills::parse(locked)?;
         }
 
         if let Some(tool_stubs) = table.remove("tool-stubs") {
@@ -3190,11 +3204,21 @@ impl Lockfile {
             }
         }
 
-        if self.lockfile_version > 0 {
-            lockfile.insert(
-                "lockfile_version".to_string(),
-                i64::from(self.lockfile_version).into(),
+        let write_skills = !self.skills.is_empty() && self.can_record_skills();
+        if !self.skills.is_empty() && !write_skills {
+            warn!(
+                "locking skills requires lockfile revision {CURRENT_LOCKFILE_VERSION}; omitting them from revision {}. Run `mise lock --upgrade` to record them",
+                self.lockfile_version
             );
+        }
+
+        if self.lockfile_version > 0 {
+            let version = if write_skills {
+                SKILLS_LOCKFILE_VERSION
+            } else {
+                self.lockfile_version
+            };
+            lockfile.insert("lockfile_version".to_string(), i64::from(version).into());
         }
 
         if !self.tool_stubs.is_empty() {
@@ -3202,6 +3226,10 @@ impl Lockfile {
                 "tool-stubs".to_string(),
                 self.tool_stubs.iter().cloned().collect::<Vec<_>>().into(),
             );
+        }
+
+        if write_skills {
+            lockfile.insert("skills".to_string(), toml::Value::try_from(&self.skills)?);
         }
 
         // Write conda-packages section first (before tools for nicer ordering)
@@ -5023,6 +5051,8 @@ fn merge_lockfile_preserving_root(root: &mut Lockfile, other: Lockfile) {
             }
         }
     }
+
+    skills::merge(&mut root.skills, other.skills);
 
     for (platform, packages) in other.conda_packages {
         let root_packages = root.conda_packages.entry(platform).or_default();

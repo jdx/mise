@@ -1054,10 +1054,29 @@ impl Lock {
             effective_config_files,
             tasks: &tasks,
         };
-        // The generation locks stay held until the command finishes.
-        let (inputs, _generation_locks) = self.snapshot_inputs(&setup)?;
+        // The generation locks stay held until the tools are locked.
+        let (inputs, generation_locks) = self.snapshot_inputs(&setup)?;
+        // `[skills]` entries are locked by a run over every tool; an install
+        // records its own.
+        let locks_skills = installed.is_none() && self.tool.is_empty();
         if self.check {
-            return self.check_lockfiles(&setup, &inputs).await;
+            let skill_problems = if locks_skills {
+                crate::skills::check_declared(
+                    &config,
+                    effective_config_files,
+                    &inputs.lockfile_targets,
+                )?
+            } else {
+                vec![]
+            };
+            for problem in &skill_problems {
+                warn!("{problem}");
+            }
+            self.check_lockfiles(&setup, &inputs).await?;
+            if !skill_problems.is_empty() {
+                bail!("`[skills]` is not locked as configured; run `mise lock`");
+            }
+            return Ok(());
         }
 
         let ts_owned;
@@ -1098,7 +1117,15 @@ impl Lock {
             self.lock_target(&run, &mut outcome, target).await?;
         }
 
-        self.report_no_lock_targets(&run, &outcome)?;
+        let has_skills = locks_skills
+            && crate::skills::declares_skills(
+                &config,
+                effective_config_files,
+                &run.inputs.lockfile_targets,
+            )?;
+        if !has_skills {
+            self.report_no_lock_targets(&run, &outcome)?;
+        }
         let deferred_config_bumps = self.plan_config_bumps(&run)?;
 
         let LockOutcome {
@@ -1118,6 +1145,19 @@ impl Lock {
         // lockfiles untouched on failure.
         if !self.dry_run && atomic {
             self.publish_staged_writes(&run, &staged_writes, &deferred_config_bumps)?;
+        }
+
+        if locks_skills {
+            // Writing skills takes each lockfile's lock for itself.
+            drop(generation_locks);
+            crate::skills::lock_declared(
+                &config,
+                effective_config_files,
+                &run.inputs.lockfile_targets,
+                self.bump,
+                self.dry_run,
+            )
+            .await?;
         }
 
         if self.json && installed.is_none() {
