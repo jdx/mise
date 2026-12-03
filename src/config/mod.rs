@@ -205,6 +205,9 @@ pub struct Config {
     /// needs something a dry run must not do, such as running `exec()`.
     bootstrap_dry_run_unresolved_vars: IndexSet<String>,
     pub project_root: Option<PathBuf>,
+    /// The dotenv files of another directory, for a config that views it.
+    /// `None` uses the current directory's.
+    dir_env_files: Option<settings::DirEnvFiles>,
     pub all_aliases: AliasMap,
     pub repo_urls: HashMap<String, String>,
     pub vars: IndexMap<String, String>,
@@ -371,6 +374,7 @@ impl Config {
             project_root,
             repo_urls,
             shell_aliases: self.shell_aliases.clone(),
+            dir_env_files: self.dir_env_files.clone(),
             tera_files: self.tera_files.clone(),
             vars: self.vars.clone(),
             vars_results: OnceCell::new(),
@@ -440,6 +444,7 @@ impl Config {
             tool_request_set: OnceCell::new(),
             toolset: OnceCell::new(),
             all_aliases: Default::default(),
+            dir_env_files: None,
             aliases: Default::default(),
             project_root: Default::default(),
             repo_urls: Default::default(),
@@ -466,6 +471,7 @@ impl Config {
             tool_request_set: OnceCell::new(),
             toolset: OnceCell::new(),
             all_aliases: config.all_aliases.clone(),
+            dir_env_files: config.dir_env_files.clone(),
             aliases: config.aliases.clone(),
             project_root: config.project_root.clone(),
             repo_urls: config.repo_urls.clone(),
@@ -1267,9 +1273,11 @@ impl Config {
             own.vars = vars;
             own.aliases = load_aliases(&own.config_files)?;
             own.all_aliases = own.load_all_aliases();
-            let env = config.env_results().await?;
+            own.dir_env_files = Some(settings::DirEnvFiles::resolve_from(&dir)?);
+            // Not from the env cache, whose key does not tell directories apart.
+            let env = config.load_env(false).await?;
             for cf in config.config_files.values() {
-                cf.set_template_env(env);
+                cf.set_template_env(&env);
             }
             hierarchies.push(config);
         }
@@ -1988,18 +1996,20 @@ impl Config {
                 .env_paths
                 .insert(0, dirs::COMMAND_WRAPPERS.clone());
         }
-        let settings = Settings::get();
-        for env_file in settings.env_files() {
+        let dotenv = self
+            .dir_env_files
+            .clone()
+            .unwrap_or_else(settings::DirEnvFiles::current);
+        for env_file in dotenv.files {
             if env_results.env_files.contains(&env_file) {
                 continue;
             }
             // An absolute entry names one file the operator chose, which safe mode keeps. A
             // relative one is searched for upward from the working directory, so it can be a
             // file a repository supplies.
-            let named = settings
-                .env_file
+            let named = dotenv
+                .names
                 .iter()
-                .flatten()
                 .any(|name| name.is_absolute() && *name == env_file);
             let allowed = if named {
                 config_file::named_env_file_trust_check(&env_file, None)?
