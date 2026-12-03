@@ -40,7 +40,8 @@ assert_contains "mise audit --monorepo zig 2>&1" "not checked, no known advisory
 assert_fail_contains "cd b && mise audit --monorepo" "GHSA-35jh-r3h4-6jhm"
 assert_fail_contains "MISE_MONOREPO=1 mise audit npm:lodash" "GHSA-35jh-r3h4-6jhm"
 
-# A version two projects ask for is listed once, and SARIF has a result for each.
+# A version two projects ask for is listed once, and SARIF has a result for each
+# line that asks.
 assert "mise audit --monorepo npm:lodash --json 2>/dev/null | jq '[.vulnerabilities[] | select(.id == \"GHSA-35jh-r3h4-6jhm\")] | length'" "1"
 mise audit --monorepo --format sarif >../audit.sarif 2>/dev/null || true
 cat <<'EOF' >../location.jq

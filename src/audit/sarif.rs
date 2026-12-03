@@ -40,7 +40,7 @@ pub fn log(report: &Report, root: &Path, includes: &HashMap<PathBuf, Vec<Include
     let mut files = Files::default();
     let mut located = HashSet::new();
     let root = file::desymlink_path(root);
-    // One result for each source that asks for the finding's version.
+    // Each source that asks for the finding's version.
     let asked = report
         .findings
         .iter()
