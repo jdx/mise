@@ -250,7 +250,9 @@ Neither mode accepts "none" for a release the mise registry says must have
 attestations: a `github:` backend, or an `aqua:` backend whose recipe declares
 them, at or after the backend's
 [`attestations_since`](/contributing/registry.html#required-attestations)
-version. There a missing attestation fails the install and `mise lock`. A
+version. A `github:` tool can ask for the same with its own
+[`attestations_since`](/dev-tools/backends/github.html#attestations-since)
+option. There a missing attestation fails the install and `mise lock`. A
 release named by numbers alone (`v0.72`) is compared by those numbers; a channel
 or ref such as `nightly` is not compared and stays unaffected.
 

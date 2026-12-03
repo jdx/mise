@@ -193,36 +193,41 @@ fn padded_numbers<'a>(parts: &[&'a str], len: usize) -> Vec<(usize, &'a str)> {
         .collect()
 }
 
+/// Whether `version` is at or after an `attestations_since` boundary. A
+/// semantic version is compared with it, and so is a version made only of
+/// dot-separated numbers (`0.72`, `2.50.0.1`), a missing number counting as 0.
+/// Anything else (a ref, a channel, a pre-release the boundary can't place) is
+/// not: the boundary never orders opaque versions.
+pub(crate) fn version_requires_attestations(since: &semver::Version, version: &str) -> bool {
+    let version = version.trim_start_matches(['v', 'V']);
+    if let Ok(version) = semver::Version::parse(version) {
+        return !version.cmp_precedence(since).is_lt();
+    }
+    let parts: Vec<&str> = version.split('.').collect();
+    if !parts
+        .iter()
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    // A pre-release boundary sorts before its release, and a list of numbers
+    // equal to that release is required either way, so only the three numbers
+    // of the boundary matter.
+    let since = [since.major, since.minor, since.patch].map(|n| n.to_string());
+    let since: Vec<&str> = since.iter().map(String::as_str).collect();
+    let len = parts.len().max(since.len());
+    padded_numbers(&parts, len) >= padded_numbers(&since, len)
+}
+
 impl RegistryBackend {
     /// Whether the concrete, installed `version` must carry GitHub artifact
-    /// attestations. A semantic version is compared with the boundary, and
-    /// so is a version made only of dot-separated numbers (`0.72`,
-    /// `2.50.0.1`), a missing number counting as 0. Anything else (a ref, a
-    /// channel, a pre-release the boundary can't place) is not required:
-    /// the boundary never orders opaque versions.
+    /// attestations (see [`version_requires_attestations`]).
     fn requires_github_attestations(&self, version: &str) -> bool {
         let Some(since) = self.attestations_since else {
             return false;
         };
         let since = semver::Version::parse(since).expect("validated registry attestations_since");
-        let version = version.trim_start_matches(['v', 'V']);
-        if let Ok(version) = semver::Version::parse(version) {
-            return !version.cmp_precedence(&since).is_lt();
-        }
-        let parts: Vec<&str> = version.split('.').collect();
-        if !parts
-            .iter()
-            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-        {
-            return false;
-        }
-        // A pre-release boundary sorts before its release, and a list of
-        // numbers equal to that release is required either way, so only the
-        // three numbers of the boundary matter.
-        let since = [since.major, since.minor, since.patch].map(|n| n.to_string());
-        let since: Vec<&str> = since.iter().map(String::as_str).collect();
-        let len = parts.len().max(since.len());
-        padded_numbers(&parts, len) >= padded_numbers(&since, len)
+        version_requires_attestations(&since, version)
     }
 
     /// Whether this entry's version range shares any version with `other`'s.

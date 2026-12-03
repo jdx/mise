@@ -1053,9 +1053,14 @@ pub(crate) fn install_time_option_keys_for_type(backend_type: &BackendType) -> V
     match backend_type {
         BackendType::Http => http::install_time_option_keys(),
         BackendType::S3 => s3::install_time_option_keys(),
-        BackendType::Github | BackendType::Gitlab | BackendType::Forgejo => {
-            github::install_time_option_keys()
+        BackendType::Github => {
+            let mut keys = github::install_time_option_keys();
+            // Not part of the artifact's identity, but a requirement removed
+            // from config must not come back from cached install options.
+            keys.push("attestations_since".into());
+            keys
         }
+        BackendType::Gitlab | BackendType::Forgejo => github::install_time_option_keys(),
         BackendType::Cargo => cargo::install_time_option_keys(),
         BackendType::Go => go::install_time_option_keys(),
         BackendType::Npm => npm::install_time_option_keys(),

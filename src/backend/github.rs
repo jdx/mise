@@ -161,6 +161,27 @@ impl<'a> GitBackendOptions<'a> {
         self.values.bool_with_default("github_attestations", true)
     }
 
+    /// The per-tool `attestations_since` option: the first version that must
+    /// carry GitHub attestations. A value mise can't read is an error rather
+    /// than a requirement silently dropped.
+    fn attestations_since(&self) -> Result<Option<semver::Version>> {
+        let Some(value) = self.values.raw().opts.get("attestations_since") else {
+            return Ok(None);
+        };
+        value
+            .as_str()
+            .and_then(|since| {
+                semver::Version::parse(&crate::tera::unescape_template_syntax(since)).ok()
+            })
+            .map(Some)
+            .ok_or_else(|| {
+                eyre::eyre!(
+                    "invalid attestations_since {value}: expected a complete semantic version \
+                     in quotes, such as \"1.2.0\""
+                )
+            })
+    }
+
     fn slsa_signer(&self) -> Option<crate::github::sigstore::SlsaSignerIdentity<'a>> {
         let identity = self
             .values
@@ -464,7 +485,7 @@ fn expected_install_provenance(
 }
 
 /// Whether a lockfile's recorded provenance lets an install skip
-/// verification: only when it is what the registry requires, if anything.
+/// verification: only when it is what is required, if anything.
 fn locked_provenance_satisfies(
     locked: Option<&ProvenanceType>,
     required: Option<&ProvenanceType>,
@@ -473,15 +494,15 @@ fn locked_provenance_satisfies(
 }
 
 /// Fail `mise lock` when verification settled on anything other than the
-/// provenance the registry requires (SLSA, or nothing at all).
-fn ensure_registry_provenance(
+/// required provenance (SLSA, or nothing at all).
+fn ensure_required_provenance(
     tv: &ToolVersion,
     required: Option<&ProvenanceType>,
     verified: Option<&ProvenanceType>,
 ) -> Result<()> {
     match required {
         Some(required) if verified != Some(required) => Err(eyre::eyre!(
-            "mise registry requires {required} provenance for {tv} but {}. \
+            "mise registry or attestations_since requires {required} provenance for {tv} but {}. \
              This may indicate a downgrade attack.",
             verified.map_or_else(
                 || "none was verified".to_string(),
@@ -1770,6 +1791,7 @@ impl Backend for UnifiedGitBackend {
         // Fail here rather than drop the option: an entry locked without `libc` would
         // otherwise still match, and the install would reuse its URL.
         opts.libc()?;
+        opts.attestations_since()?;
         Ok(opts.lockfile_options(target))
     }
 
@@ -1814,9 +1836,9 @@ impl Backend for UnifiedGitBackend {
                 .await?;
                 let primary_explicit_pattern = opts.asset_pattern_for_target(target).is_some();
                 // Detect provenance availability from release assets and attestation API
-                // A registry requirement is recorded without asking anyone;
+                // A required provenance is recorded without asking anyone;
                 // the lock-time verification below still has to pass.
-                let required = self.registry_required_provenance(tv, &opts);
+                let required = self.required_provenance(tv, &opts)?;
                 let mut provenance = if let Some(required) = required.clone() {
                     Some(required)
                 } else if !self.is_gitlab() && !self.is_forgejo() {
@@ -1848,7 +1870,7 @@ impl Backend for UnifiedGitBackend {
                         }
                     }
                 }
-                ensure_registry_provenance(tv, required.as_ref(), provenance.as_ref())?;
+                ensure_required_provenance(tv, required.as_ref(), provenance.as_ref())?;
                 let mut additional_artifacts = Vec::new();
                 for pattern in opts.additional_asset_patterns_for_target(target) {
                     let additional = self
@@ -1865,7 +1887,7 @@ impl Backend for UnifiedGitBackend {
                             self.forge_headers(url, &opts.api_url())
                         })
                         .await?;
-                    // The registry's requirement covers every asset of the release.
+                    // A requirement covers every asset of the release.
                     let mut additional_provenance = if let Some(required) = required.clone() {
                         Some(required)
                     } else if !self.is_gitlab() && !self.is_forgejo() {
@@ -1886,7 +1908,7 @@ impl Backend for UnifiedGitBackend {
                             )
                             .await?;
                     }
-                    ensure_registry_provenance(
+                    ensure_required_provenance(
                         tv,
                         required.as_ref(),
                         additional_provenance.as_ref(),
@@ -1997,28 +2019,53 @@ impl UnifiedGitBackend {
         }
     }
 
-    /// The provenance the mise registry requires for `tv`'s primary asset:
-    /// GitHub attestations, for a tool the registry says publishes them from
-    /// this version on. Without this, "no attestations" (from mise-versions,
-    /// or a lockfile written after it) just skips verification. Off whenever
-    /// the user has turned GitHub attestations off.
-    fn registry_required_provenance(
+    /// The provenance required for `tv`'s assets: GitHub attestations, from the
+    /// version the mise registry or the tool's `attestations_since` option says
+    /// publishes them. Without this, "no attestations" (from mise-versions, or
+    /// a lockfile written after it) just skips verification. Off whenever the
+    /// user has turned GitHub attestations off. The option can add to the
+    /// registry's requirement but never lift it.
+    fn required_provenance(
         &self,
         tv: &ToolVersion,
         opts: &GitBackendOptions<'_>,
-    ) -> Option<ProvenanceType> {
+    ) -> Result<Option<ProvenanceType>> {
+        let since = opts.attestations_since()?;
         let settings = Settings::get();
-        (!self.is_gitlab()
-            && !self.is_forgejo()
-            && settings.github_attestations
-            && settings.github.github_attestations
-            && opts.github_attestations()
-            && attestations_supported(&opts.api_url())
-            && crate::registry::tool_version_requires_github_attestations(
+        if self.is_gitlab()
+            || self.is_forgejo()
+            || !settings.github_attestations
+            || !settings.github.github_attestations
+            || !opts.github_attestations()
+        {
+            return Ok(None);
+        }
+        // The requested version counts as well as the resolved one, as for the
+        // registry's requirement.
+        let configured = since.is_some_and(|since| {
+            [tv.version.clone(), tv.request.version()]
+                .iter()
+                .any(|version| crate::registry::version_requires_attestations(&since, version))
+        });
+        let api_url = opts.api_url();
+        if !attestations_supported(&api_url) {
+            // The registry describes releases on github.com, but the option was
+            // set for this tool: refuse rather than install unchecked.
+            if configured {
+                return Err(eyre::eyre!(
+                    "attestations_since requires GitHub artifact attestations for {tv} but the \
+                     configured api_url ({api_url}) does not serve attestations. Remove \
+                     attestations_since or the custom api_url."
+                ));
+            }
+            return Ok(None);
+        }
+        let required = configured
+            || crate::registry::tool_version_requires_github_attestations(
                 &self.ba.full_without_opts(),
                 tv,
-            ))
-        .then_some(ProvenanceType::GithubAttestations)
+            );
+        Ok(required.then_some(ProvenanceType::GithubAttestations))
     }
 
     /// Whether `--locked` refuses the additional artifacts the lockfile
@@ -2637,7 +2684,7 @@ impl UnifiedGitBackend {
             .lock_platforms
             .get(&platform_key)
             .and_then(|platform| platform.provenance.clone());
-        let required = self.registry_required_provenance(tv, opts);
+        let required = self.required_provenance(tv, opts)?;
         let has_lockfile_integrity = tv
             .lock_platforms
             .get(&platform_key)
@@ -2748,7 +2795,7 @@ impl UnifiedGitBackend {
         // Read before the URL is recorded below: a lockfile that is not trusted
         // keeps the checksum without it, as a pin that replaces no check.
         let lockfile_vouches = artifact_info.has_vouched_checksum();
-        let required = self.registry_required_provenance(tv, opts);
+        let required = self.required_provenance(tv, opts)?;
         let has_lockfile_integrity = lockfile_vouches
             && artifact_info.has_checksum_and_provenance()
             && locked_provenance_satisfies(artifact_info.provenance.as_ref(), required.as_ref());
@@ -3994,11 +4041,11 @@ impl UnifiedGitBackend {
             }
         }
 
-        // If the lockfile or the registry expects provenance but no verification
+        // If the lockfile, the registry or the tool expects provenance but no verification
         // succeeded, it's a downgrade attack
         if let Some(expected) = expected_provenance {
             return Err(eyre::eyre!(
-                "Lockfile or mise registry requires {expected} provenance for {tv} but verification \
+                "Lockfile, mise registry or attestations_since requires {expected} provenance for {tv} but verification \
                  was not performed. This may indicate a downgrade attack. Enable the corresponding \
                  verification setting or update the lockfile."
             ));
@@ -5133,6 +5180,82 @@ mod tests {
     }
 
     #[test]
+    fn test_attestations_since_option_requires_attestations() {
+        let tv = |since: toml::Value, request: &str, version: &str| {
+            let mut request = crate::toolset::ToolRequest::new(
+                std::sync::Arc::new(BackendArg::from("github:example/unlisted")),
+                request,
+                crate::toolset::ToolSource::Argument,
+            )
+            .unwrap();
+            let mut opts = ToolVersionOptions::default();
+            opts.opts.insert("attestations_since".into(), since);
+            request.set_options(opts);
+            ToolVersion::new(request, version.into())
+        };
+        let required = |tv: &ToolVersion| {
+            let backend = UnifiedGitBackend::from_arg(BackendArg::from("github:example/unlisted"));
+            let raw = tv.request.options();
+            backend.required_provenance(tv, &backend.options(&raw))
+        };
+        let since = || toml::Value::String("1.0.1".into());
+        for (request, version) in [("latest", "1.0.1"), ("latest", "1.2"), ("1.0.1", "0.9.0")] {
+            assert_eq!(
+                required(&tv(since(), request, version)).unwrap(),
+                Some(crate::lockfile::ProvenanceType::GithubAttestations),
+                "{request} {version}"
+            );
+        }
+        for (request, version) in [("1.0.0", "1.0.0"), ("latest", "nightly")] {
+            assert_eq!(
+                required(&tv(since(), request, version)).unwrap(),
+                None,
+                "{request} {version}"
+            );
+        }
+        for invalid in [
+            toml::Value::String("1.0".into()),
+            toml::Value::String("v1.0.1".into()),
+            toml::Value::String("".into()),
+            toml::Value::Float(1.0),
+        ] {
+            let err = required(&tv(invalid.clone(), "1.0.1", "1.0.1")).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid attestations_since"),
+                "{invalid}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_attestations_since_is_a_github_only_install_time_key() {
+        let is_key = |backend_type| {
+            crate::backend::is_install_time_option_key_for_type(&backend_type, "attestations_since")
+        };
+        assert!(is_key(BackendType::Github));
+        // Listed for gitlab or forgejo, it would count as an option they read
+        // and the requirement would be ignored without a word.
+        assert!(!is_key(BackendType::Gitlab));
+        assert!(!is_key(BackendType::Forgejo));
+        for full in ["gitlab:example/tool", "forgejo:example/tool"] {
+            let backend = UnifiedGitBackend::from_arg(BackendArg::from(full));
+            let mut opts = ToolVersionOptions::default();
+            opts.opts.insert(
+                "attestations_since".into(),
+                toml::Value::String("1.0.0".into()),
+            );
+            assert_eq!(
+                backend
+                    .option_spec()
+                    .unwrap()
+                    .unknown_keys(&backend.ba.backend_type(), &opts),
+                ["attestations_since"],
+                "{full}"
+            );
+        }
+    }
+
+    #[test]
     fn test_lock_rejects_anything_but_the_required_provenance() {
         use crate::lockfile::ProvenanceType as P;
         let tv = ToolVersion::new(
@@ -5146,18 +5269,18 @@ mod tests {
         );
         let required = Some(P::GithubAttestations);
         assert!(
-            ensure_registry_provenance(&tv, required.as_ref(), Some(&P::GithubAttestations))
+            ensure_required_provenance(&tv, required.as_ref(), Some(&P::GithubAttestations))
                 .is_ok()
         );
-        let slsa = ensure_registry_provenance(&tv, required.as_ref(), Some(&P::Slsa { url: None }))
+        let slsa = ensure_required_provenance(&tv, required.as_ref(), Some(&P::Slsa { url: None }))
             .unwrap_err()
             .to_string();
         assert!(slsa.contains("only slsa was verified"), "{slsa}");
-        let none = ensure_registry_provenance(&tv, required.as_ref(), None)
+        let none = ensure_required_provenance(&tv, required.as_ref(), None)
             .unwrap_err()
             .to_string();
         assert!(none.contains("none was verified"), "{none}");
-        assert!(ensure_registry_provenance(&tv, None, None).is_ok());
+        assert!(ensure_required_provenance(&tv, None, None).is_ok());
     }
 
     #[test]
