@@ -46,8 +46,8 @@ slow-timeout = { period = "1s", terminate-after = 3 }
 # This oracle runs the real `mise run` on dozens of generated task graphs, so
 # it takes several seconds. It also checks scheduling that used to depend on
 # timing: a retry could pass a run that the first attempt caught failing, so
-# it is never retried. A hung case takes 60s to time out and shrinking stops
-# after another 60s, so the limit leaves room for proptest to report the graph.
+# it is never retried. The generated test starts no case after 200s of its
+# 300s, so a hung case (60s to time out, 10s to stop) is still reported.
 [[profile.default.overrides]]
 filter = 'binary(task_order_oracle)'
 slow-timeout = { period = "60s", terminate-after = 5 }

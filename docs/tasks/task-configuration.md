@@ -525,7 +525,10 @@ Post-dependencies run whether this task succeeds or fails, as long as it
 started. If one of its `depends` fails first, they are skipped. Their own
 dependencies also wait for this task, so a whole cleanup chain runs after the
 main work. A post-dependency's own `depends` work like any other: if one of
-them fails, that post-dependency is skipped, and the others still run. A task
+them fails, that post-dependency is skipped, and the others still run. With
+`--continue-on-error`, it still runs, as any task does after a failed
+dependency (see
+[When a task fails](/tasks/running-tasks.html#when-a-task-fails)). A task
 listed in both `depends` and `depends_post` runs twice, once before and once
 after. Entries accept the same arguments, environment variables, and
 `optional` flag as `depends`.

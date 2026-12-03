@@ -103,3 +103,21 @@ EOF
 output="$(mise run main 2>&1)" && fail "mise run main should fail"
 [[ $output == *"outer-after-inner"* ]] || fail "outer cleanup did not wait for the inner cleanup: $output"
 ok "an orchestrator's cleanup waits for its run entry's cleanup"
+
+# A failure elsewhere does not kill an owed cleanup's skip_if check either.
+cat <<EOF >mise.toml
+[tasks.broken]
+run = "sleep 0.3; exit 1"
+
+[tasks.deploy]
+run = "echo deploying"
+depends_post = ["cleanup"]
+
+[tasks.cleanup]
+skip_if = "sleep 1; false"
+run = "echo cleanup-ran"
+EOF
+
+output="$(mise run broken ::: deploy 2>&1)" && fail "mise run should fail"
+[[ $output == *"cleanup-ran"* ]] || fail "the failure killed the cleanup's skip_if check: $output"
+ok "an owed cleanup's skip_if check survives a failure elsewhere"

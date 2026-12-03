@@ -963,7 +963,9 @@ impl TaskExecutor {
                     );
                 }
             } else {
-                let met = self.skip_if_met(config, task, &env).await;
+                let met = self
+                    .skip_if_met(config, task, &env, allow_during_interruption)
+                    .await;
                 // A Ctrl-C can end the check with an ordinary exit status (a shell reports
                 // 130, Windows reports STATUS_CONTROL_C_EXIT), which would read as "run the
                 // task". Stop here instead, before confirmation or a cache restore.
@@ -3116,6 +3118,8 @@ impl TaskExecutor {
         config: &Arc<Config>,
         task: &Task,
         env: &BTreeMap<String, String>,
+        // A cleanup task's check is part of it: the failure kill spares it too.
+        allow_during_interruption: bool,
     ) -> Result<bool> {
         let Some(command) = &task.skip_if else {
             return Ok(false);
@@ -3170,6 +3174,7 @@ impl TaskExecutor {
             .env_clear()
             .envs(&filtered_env)
             .with_sandbox(sandbox)
+            .spare_from_failure_kill(allow_during_interruption)
             .optimize_inline(&command, &[], self.implicit_inline_shell(task))
             .stdin(Stdio::null())
             .stdout(Stdio::null())

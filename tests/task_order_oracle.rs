@@ -81,6 +81,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
@@ -742,6 +743,14 @@ proptest! {
 
     #[test]
     fn generated_task_graphs_follow_the_laws(h in history()) {
+        // Nextest stops this test at 300s (see .config/nextest.toml). A run can
+        // take 60s to time out and 10s to stop, so after 200s no case or shrink
+        // candidate starts: it counts as passing, and proptest reports the
+        // failure it already has instead of being cut off.
+        static STARTED: OnceLock<Instant> = OnceLock::new();
+        if STARTED.get_or_init(Instant::now).elapsed() > Duration::from_secs(200) {
+            return Ok(());
+        }
         assert_laws(&h);
     }
 }
