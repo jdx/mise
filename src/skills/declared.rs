@@ -230,15 +230,9 @@ impl Declaration {
         if !self.pins_a_name() {
             return Ok(());
         }
-        let resolution = self.resolution_file();
-        if let Some(parent) = resolution.parent() {
-            file::create_dir_all(parent)?;
-        }
-        let _lock = LockFile::new(&resolution).lock()?;
-        if replace || self.resolved_commit().is_none() {
-            file::write_atomic(&resolution, commit)?;
-        }
-        Ok(())
+        write_resolution(&self.resolution_file(), commit, || {
+            replace || self.resolved_commit().is_none()
+        })
     }
 
     fn lock_entry(&self, fetched: &Fetched) -> LockedSkill {
@@ -760,6 +754,19 @@ pub struct SkillLocks {
     writes: Vec<SkillWrite>,
 }
 
+/// Put `commit` in the resolution file at `path`, if it is still `wanted` once
+/// no other run is writing it.
+fn write_resolution(path: &Path, commit: &str, wanted: impl FnOnce() -> bool) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        file::create_dir_all(parent)?;
+    }
+    let _lock = LockFile::new(path).lock()?;
+    if wanted() {
+        file::write_atomic(path, commit)?;
+    }
+    Ok(())
+}
+
 struct SkillWrite {
     target: Target,
     /// The entries to write, by skill name.
@@ -792,7 +799,7 @@ impl SkillLocks {
                 }
             })?;
             for (resolution, commit) in bumped {
-                file::write_atomic(resolution, commit)?;
+                write_resolution(&resolution, &commit, || true)?;
             }
         }
         Ok(())
