@@ -1113,17 +1113,31 @@ impl Lock {
         if generate && installed.is_none() {
             self.reject_unconfigured_tool_args(&run, &prepared_targets)?;
         }
+        // Skills are fetched before anything is written, so that one that cannot
+        // be leaves every lockfile as it was.
+        let skill_locks = if locks_skills {
+            Some(
+                crate::skills::lock_declared(
+                    &config,
+                    run.setup.effective_config_files,
+                    &run.inputs.lockfile_targets,
+                    self.bump,
+                    self.get_before_date()?,
+                    self.dry_run,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         for target in prepared_targets {
             self.lock_target(&run, &mut outcome, target).await?;
         }
 
-        let has_skills = locks_skills
-            && crate::skills::declares_skills(
-                &config,
-                effective_config_files,
-                &run.inputs.lockfile_targets,
-            )?;
-        if !has_skills {
+        if !skill_locks
+            .as_ref()
+            .is_some_and(crate::skills::SkillLocks::declares)
+        {
             self.report_no_lock_targets(&run, &outcome)?;
         }
         let deferred_config_bumps = self.plan_config_bumps(&run)?;
@@ -1147,18 +1161,10 @@ impl Lock {
             self.publish_staged_writes(&run, &staged_writes, &deferred_config_bumps)?;
         }
 
-        if locks_skills {
+        if let Some(skill_locks) = skill_locks {
             // Writing skills takes each lockfile's lock for itself.
             drop(generation_locks);
-            crate::skills::lock_declared(
-                &config,
-                effective_config_files,
-                &run.inputs.lockfile_targets,
-                self.bump,
-                self.get_before_date()?,
-                self.dry_run,
-            )
-            .await?;
+            skill_locks.write()?;
         }
 
         if self.json && installed.is_none() {

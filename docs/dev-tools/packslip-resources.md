@@ -315,7 +315,8 @@ is. Pass `--minimum-release-age 0s` to take the newest commit now, or list
 A skill is instructions, and often scripts, that your coding agent acts on, so
 read what you declare. mise downloads files and links them; it runs nothing from
 a skill. Symbolic links and submodules are left out, downloaded files are not
-marked executable, and a skill directory may hold at most 1024 entries. A
+marked executable, and a skill directory may hold at most 1024 entries, with
+fewer than 1000 in any one directory. A
 private repository is read with your [GitHub token](/dev-tools/github-tokens.html).
 [Safe mode](/security.html#safe-mode) ignores a project's `[skills]`, and the
 `config` category of [paranoid mode](/paranoid.html#config) requires `ref` to be

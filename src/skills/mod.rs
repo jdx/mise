@@ -16,7 +16,7 @@ use crate::packslip::skills_of_toolset;
 use crate::toolset::{ConfigScope, ToolSource, ToolsetBuilder};
 
 pub use declared::{
-    DeclaredFetch, DeclaredUpgrade, LockTargets, check_declared, declares_skills, fetch_declared,
+    DeclaredFetch, DeclaredUpgrade, LockTargets, SkillLocks, check_declared, fetch_declared,
     lock_declared, upgrade_declared,
 };
 
