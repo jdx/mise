@@ -7,6 +7,7 @@ start_http_server --dir server --handler - <<'PY'
 class Handler(TestHandler):
     def do_GET(self):
         indexes = {
+            "/public/de/mo/demo-tool": ["0.9.0"],
             "/mirror/de/mo/demo-tool": ["0.1.0", "0.1.1"],
             "/corp/de/mo/demo-tool": ["0.2.0", "0.2.5", "0.3.0"],
         }
@@ -97,6 +98,22 @@ EOF2
 assert "mise latest cargo:demo-tool" "0.3.0"
 mise install
 assert_contains "cat ~/cargo-install.log" "demo-tool@0.3.0 --locked --registry=corp"
+
+# without a token mise can read, the setting still lists from crates.io, since
+# Cargo may authenticate to a mirror in a way mise does not
+mv "$CARGO_HOME/credentials.toml" "$CARGO_HOME/credentials.bak"
+cat >mise.toml <<'EOF2'
+[settings]
+cargo.registry_name = "corp"
+
+[tools]
+"cargo:demo-tool" = "latest"
+EOF2
+assert "MISE_URL_REPLACEMENTS='{\"https://index.crates.io\":\"http://127.0.0.1:$HTTP_PORT/public\"}' mise ls-remote cargo:demo-tool" "0.9.0"
+mv "$CARGO_HOME/credentials.bak" "$CARGO_HOME/credentials.toml"
+assert "mise ls-remote cargo:demo-tool" "0.2.0
+0.2.5
+0.3.0"
 
 # `crates-io` opts one tool out of the setting
 cat >mise.toml <<'EOF2'

@@ -232,8 +232,11 @@ impl Backend for CargoBackend {
             return Ok(None);
         };
         let env = self.listing_env(config, &opts).await?;
-        let index = registry::index(&selected.name, &env, self.ba.installs_path())?;
-        Ok(Some(hash::hash_to_str(&(selected.name, index))))
+        let cwd = self.ba.installs_path();
+        let index = registry::index(&selected.name, &env, cwd)?;
+        // Adding a token can change which list mise is able to read.
+        let has_token = registry::token(&selected.name, &env, cwd)?.is_some();
+        Ok(Some(hash::hash_to_str(&(selected.name, index, has_token))))
     }
 
     async fn _list_remote_versions(&self, config: &Arc<Config>) -> eyre::Result<Vec<VersionInfo>> {
@@ -495,7 +498,8 @@ impl CargoBackend {
 
     /// Versions from the sparse index of `selected`. `None` means crates.io's
     /// list stands in: `cargo.registry_name` has long been used for crates.io
-    /// mirrors, including ones whose index mise cannot read.
+    /// mirrors, including ones whose index mise cannot read, such as a git
+    /// index or one that only another Cargo credential provider can open.
     async fn list_registry_versions(
         &self,
         selected: &registry::SelectedRegistry,
@@ -527,7 +531,14 @@ impl CargoBackend {
         let url = base.join(&crate_index_path(&self.tool_name())?)?;
         let response = match HTTP_FETCH.get_text_request(url.clone()).send().await {
             Err(err) if error_code(&err) == Some(401) => {
-                let headers = registry::auth_headers(name, &url, env, cwd)?;
+                let Some(headers) = registry::auth_headers(name, &url, env, cwd)? else {
+                    let message = registry::missing_token_message(name);
+                    if selected.from_option {
+                        bail!(message);
+                    }
+                    warn!("{message}; listing versions from crates.io instead");
+                    return Ok(None);
+                };
                 HTTP_FETCH
                     .get_text_request(url)
                     .headers(&headers)

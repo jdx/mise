@@ -238,8 +238,11 @@ index = "sparse+https://cargo.example.com/index/"
 mise lists versions from a sparse index. If the registry requires authentication,
 mise sends the token from `CARGO_REGISTRIES_<NAME>_TOKEN` or from
 `$CARGO_HOME/credentials.toml` (written by `cargo login --registry <name>`). It
-does not run other Cargo credential providers. With a git index, mise cannot list
-versions, so request an exact version such as `"0.2.1"`.
+does not run other Cargo credential providers. With a git index, or when it finds
+no token for a registry that requires one, mise cannot list the versions of a tool
+that has the `registry` option, so request an exact version such as `"0.2.1"`. For
+a registry selected by `cargo.registry_name`, it lists them from crates.io in
+both cases.
 
 ## Settings
 

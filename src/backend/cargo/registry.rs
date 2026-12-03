@@ -119,7 +119,11 @@ pub(super) fn index(
 }
 
 /// The token Cargo's built-in `cargo:token` provider would send to `name`.
-fn token(name: &str, env: &BTreeMap<String, String>, cwd: &Path) -> Result<Option<String>> {
+pub(super) fn token(
+    name: &str,
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+) -> Result<Option<String>> {
     if let Some(token) = env_var(env, &env_key(name, "TOKEN")) {
         return Ok(Some(token.clone()));
     }
@@ -149,18 +153,16 @@ pub(super) fn sparse_url(index: &str) -> Result<Option<Url>> {
     Ok(Some(url))
 }
 
-/// The `Authorization` header for a registry that refused an anonymous request.
+/// The `Authorization` header for a registry that refused an anonymous request,
+/// or `None` when there is no token mise can read.
 pub(super) fn auth_headers(
     name: &str,
     url: &Url,
     env: &BTreeMap<String, String>,
     cwd: &Path,
-) -> Result<HeaderMap> {
+) -> Result<Option<HeaderMap>> {
     let Some(token) = token(name, env, cwd)? else {
-        bail!(
-            "cargo registry {name} requires authentication: set {} or add a token with `cargo login --registry {name}`",
-            env_key(name, "TOKEN")
-        );
+        return Ok(None);
     };
     let loopback = match url.host() {
         Some(url::Host::Domain(host)) => host == "localhost",
@@ -175,7 +177,14 @@ pub(super) fn auth_headers(
         bail!("the token for cargo registry {name} is not a valid HTTP header value");
     };
     value.set_sensitive(true);
-    Ok(HeaderMap::from_iter([(AUTHORIZATION, value)]))
+    Ok(Some(HeaderMap::from_iter([(AUTHORIZATION, value)])))
+}
+
+pub(super) fn missing_token_message(name: &str) -> String {
+    format!(
+        "cargo registry {name} requires authentication: set {} or add a token with `cargo login --registry {name}`",
+        env_key(name, "TOKEN")
+    )
 }
 
 #[cfg(test)]
@@ -224,16 +233,24 @@ mod tests {
         let mut vars = env(&[("CARGO_HOME", root.path().to_str().unwrap())]);
         let url = Url::parse("https://registry.example.test/").unwrap();
 
-        assert!(auth_headers("corp", &url, &vars, root.path()).is_err());
+        assert!(
+            auth_headers("corp", &url, &vars, root.path())
+                .unwrap()
+                .is_none()
+        );
         fs::write(
             root.path().join("credentials.toml"),
             "[registries.corp]\ntoken = \"from-file\"\n",
         )
         .unwrap();
-        let headers = auth_headers("corp", &url, &vars, root.path()).unwrap();
+        let headers = auth_headers("corp", &url, &vars, root.path())
+            .unwrap()
+            .unwrap();
         assert_eq!(headers[AUTHORIZATION].as_bytes(), b"from-file");
         vars.insert("CARGO_REGISTRIES_CORP_TOKEN".into(), "from-env".into());
-        let headers = auth_headers("corp", &url, &vars, root.path()).unwrap();
+        let headers = auth_headers("corp", &url, &vars, root.path())
+            .unwrap()
+            .unwrap();
         assert_eq!(headers[AUTHORIZATION].as_bytes(), b"from-env");
 
         let plain = Url::parse("http://registry.example.test/").unwrap();

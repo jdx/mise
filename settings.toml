@@ -420,7 +420,8 @@ own prebuilt-binary installer while it is set. A tool's
 [`registry`](/dev-tools/backends/cargo.html#registry) option overrides it.
 
 mise lists versions from the registry's index when it is a sparse index. For
-other indexes it lists them from crates.io, which suits a crates.io mirror.
+other indexes, and for a registry that requires authentication when mise finds
+no token, it lists them from crates.io, which suits a crates.io mirror.
 """
 env = "MISE_CARGO_REGISTRY_NAME"
 optional = true
