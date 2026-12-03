@@ -176,6 +176,34 @@ pub fn apply_prune_plan(plan: &PrunePlan, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
+/// Marks a keg a pour replaced, so that a later pour can still remove it if
+/// this run does not. Without it, only the receipt of a keg mise poured would
+/// tell it apart from one that is left to Homebrew.
+const SUPERSEDED_MARKER: &str = ".mise-superseded";
+
+pub(super) fn mark_replaced_kegs(poured: &[(String, Option<String>)]) {
+    if env_is_set("HOMEBREW_NO_INSTALL_CLEANUP") {
+        return;
+    }
+    for (name, previous) in poured {
+        let Some(previous) = previous else {
+            continue;
+        };
+        if pour::linked_version(name).as_ref() == Some(previous) {
+            continue;
+        }
+        let keg = pour::keg_path(name, previous);
+        if keg.is_dir()
+            && let Err(err) = file::write(keg.join(SUPERSEDED_MARKER), "")
+        {
+            debug!(
+                "brew: failed to mark {} as superseded: {err:#}",
+                keg.display()
+            );
+        }
+    }
+}
+
 /// After a pour, remove the kegs it superseded, as the cleanup in
 /// `brew upgrade` does. `poured` pairs each formula just installed with the
 /// version its `opt` link pointed to before. A failure here is only a warning:
@@ -188,6 +216,7 @@ pub(super) fn remove_superseded_kegs(poured: &[(String, Option<String>)], pr: &d
         .ok()
         .map(|exe| file::desymlink_path(&exe));
     let removed = pour::commit_lock(pr).and_then(|_lock| {
+        mark_replaced_kegs(poured);
         let kegs = superseded_kegs(poured, running.as_deref())?;
         remove_unlinked_kegs(&kegs)
     });
@@ -215,8 +244,8 @@ fn env_is_set(key: &str) -> bool {
 }
 
 /// The kegs in each poured formula's rack that nothing uses any more: the one
-/// the pour replaced, and older ones mise installed and left behind. A keg
-/// Homebrew installed that was not just replaced is left to Homebrew. Versions
+/// the pour replaced, ones an earlier pour replaced but did not remove, and
+/// older ones mise installed. Any other keg is left to Homebrew. Versions
 /// are never ordered; `opt` says which keg is current.
 fn superseded_kegs(
     poured: &[(String, Option<String>)],
@@ -261,7 +290,7 @@ fn superseded_kegs(
                 continue;
             }
             let replaced = previous.as_deref() == Some(version);
-            if replaced || poured_by_mise(&keg) {
+            if replaced || keg.join(SUPERSEDED_MARKER).exists() || poured_by_mise(&keg) {
                 superseded.push(PruneCandidate {
                     name: name.clone(),
                     version: version.to_string(),
@@ -289,27 +318,38 @@ fn remove_unlinked_kegs(candidates: &[PruneCandidate]) -> Result<()> {
     }
     let prefix_path = prefix::prefix();
     repoint_opt_aliases(candidates)?;
+    let kegs: Vec<PathBuf> = candidates
+        .iter()
+        .map(|c| c.keg.canonicalize())
+        .collect::<std::io::Result<_>>()?;
     // walk the prefix once, however many kegs there are
+    let mut stale = vec![];
     for dir in pour::LINK_DIRS {
         let root = prefix_path.join(dir);
         if !root.exists() {
             continue;
         }
-        let mut stale = vec![];
         for entry in WalkDir::new(&root).follow_links(false) {
             let entry = entry?;
-            if entry.file_type().is_symlink()
-                && candidates
-                    .iter()
-                    .any(|c| symlink_points_into(entry.path(), &c.keg))
+            if !entry.file_type().is_symlink() {
+                continue;
+            }
+            // either the link itself leads into a keg, or it gets there
+            // through other links
+            let end = entry.path().canonicalize().ok();
+            if candidates
+                .iter()
+                .any(|c| symlink_points_into(entry.path(), &c.keg))
+                || end.is_some_and(|end| kegs.iter().any(|keg| end.starts_with(keg)))
             {
                 stale.push(entry.into_path());
             }
         }
-        for link in stale {
-            file::remove_file(&link)?;
-            remove_empty_parents(&link, &prefix_path)?;
-        }
+    }
+    // only once every chain has been followed to its end
+    for link in stale {
+        file::remove_file(&link)?;
+        remove_empty_parents(&link, &prefix_path)?;
     }
     for candidate in candidates {
         file::remove_all(&candidate.keg)?;
@@ -1110,6 +1150,29 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_homebrew_keg_stays_eligible_for_a_later_pour() -> Result<()> {
+        let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+        let tmp = tempfile::tempdir()?;
+        let _guard = BrewPrefixGuard::set(tmp.path());
+        let _cleanup = EnvGuard::set("HOMEBREW_NO_INSTALL_CLEANUP", None);
+        write_rack(
+            tmp.path(),
+            "jq",
+            &[("1.0", BREW_RECEIPT), ("2.0", MISE_RECEIPT)],
+        )?;
+
+        // a run that replaced 1.0 but removed nothing
+        mark_replaced_kegs(&[("jq".to_string(), Some("1.0".to_string()))]);
+
+        let later = [("jq".to_string(), Some("2.0".to_string()))];
+        assert_eq!(
+            versions(&superseded_kegs(&later, None)?),
+            BTreeSet::from(["1.0"])
+        );
+        Ok(())
+    }
+
+    #[test]
     fn remove_superseded_kegs_removes_the_old_keg_and_its_leftover_links() -> Result<()> {
         let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
         let tmp = tempfile::tempdir()?;
@@ -1126,6 +1189,9 @@ mod tests {
         file::write(rack.join("1.0/bin/gone"), "")?;
         let gone = tmp.path().join("bin/gone");
         file::make_symlink(Path::new("../Cellar/jq/1.0/bin/gone"), &gone)?;
+        // and a link that reaches it through that one
+        let chained = tmp.path().join("bin/chained");
+        file::make_symlink(Path::new("gone"), &chained)?;
         // an `opt` link Homebrew made for an alias of the formula
         let alias = tmp.path().join("opt/jq-alias");
         file::make_symlink(Path::new("../Cellar/jq/1.0"), &alias)?;
@@ -1138,6 +1204,7 @@ mod tests {
         assert!(!rack.join("1.0").exists());
         assert!(rack.join("2.0").exists());
         assert!(gone.symlink_metadata().is_err());
+        assert!(chained.symlink_metadata().is_err());
         assert!(tmp.path().join("bin/jq").exists());
         assert!(tmp.path().join("opt/jq").exists());
         assert_eq!(std::fs::read_link(&alias)?, Path::new("../Cellar/jq/2.0"));

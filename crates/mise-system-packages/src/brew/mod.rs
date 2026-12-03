@@ -445,6 +445,16 @@ impl BrewManager {
                 }
             }
         }
+        // the finished formulae whose old versions may go
+        let poured: Vec<_> = to_pour
+            .iter()
+            .zip(previous)
+            .enumerate()
+            .filter(|(index, (rf, _))| {
+                completed.contains(index) && !maintenance::cleanup_excluded(&rf.formula)
+            })
+            .map(|(_, (rf, previous))| (rf.formula.name.clone(), previous))
+            .collect();
         if let Some((failed, err)) = failure {
             for (index, pending) in reports.iter().enumerate() {
                 if index != failed && !completed.contains(&index) {
@@ -454,6 +464,8 @@ impl BrewManager {
             // Render the final progress state so the propagated error is not
             // masked by live jobs.
             mpr.footer_finish();
+            // keep the old versions to fall back on, but remember them
+            maintenance::mark_replaced_kegs(&poured);
             if let Err(runtime_err) = prefix::setup_linux_runtime() {
                 return Err(err.wrap_err(format!(
                     "failed to finish Linux runtime setup after a partial brew install: {runtime_err:#}"
@@ -464,14 +476,7 @@ impl BrewManager {
         mpr.footer_finish();
         // a glibc poured in this run repoints <prefix>/lib/ld.so at it
         prefix::setup_linux_runtime()?;
-        // Only once every dependent is in place, and after ld.so has moved. A
-        // failed run returns above and keeps the old versions to fall back on.
-        let poured: Vec<_> = to_pour
-            .iter()
-            .zip(previous)
-            .filter(|(rf, _)| !maintenance::cleanup_excluded(&rf.formula))
-            .map(|(rf, previous)| (rf.formula.name.clone(), previous))
-            .collect();
+        // only once every dependent is in place, and after ld.so has moved
         if let Some(report) = reports.last() {
             maintenance::remove_superseded_kegs(&poured, &**report);
         }

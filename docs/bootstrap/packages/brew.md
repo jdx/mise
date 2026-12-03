@@ -129,7 +129,8 @@ dependency. Older versions of that formula that mise installed earlier go at the
 same time. mise keeps a keg that is pinned or linked, a keg with a non-empty
 `.keepme` file, `HEAD` kegs, the keg the running `mise` belongs to, and older kegs that Homebrew
 installed, other than the one just replaced. If any formula in the run fails,
-mise removes nothing. `opt` links for a formula's aliases and old names move to
+mise removes nothing; the versions it replaced go the next time mise installs a
+newer version of their formula. `opt` links for a formula's aliases and old names move to
 the new version.
 
 To keep old versions, set `HOMEBREW_NO_INSTALL_CLEANUP=1` in your environment,
