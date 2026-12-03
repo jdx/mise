@@ -392,6 +392,42 @@ fn latest_candidates(
     versions
 }
 
+/// `listing` with the versions only `catalog` has, both oldest first. Each of
+/// those goes after the version it follows in `catalog`, so no order between
+/// versions is guessed at; one that follows none `listing` has goes first.
+/// A version both have keeps the entry of `listing`, whose release is the one
+/// known to carry the packslip.
+fn merge_listings(mut listing: Vec<VersionInfo>, catalog: Vec<VersionInfo>) -> Vec<VersionInfo> {
+    let mut next = 0;
+    for info in catalog {
+        match listing.iter().position(|v| v.version == info.version) {
+            Some(index) => next = index + 1,
+            None => {
+                listing.insert(next, info);
+                next += 1;
+            }
+        }
+    }
+    listing
+}
+
+/// Why `latest` passes over the release its vendor recommends, when that is
+/// not among the candidates. `published` is the vendor's versions once the
+/// ones in `withdrawn` are gone, prereleases included.
+fn recommendation_skip_reason(
+    preferred: &str,
+    published: &[VersionInfo],
+    withdrawn: &[String],
+) -> &'static str {
+    if withdrawn.iter().any(|v| v == preferred) {
+        "its vendor withdrew it"
+    } else if published.iter().any(|v| v.version == preferred) {
+        "it is a prerelease"
+    } else {
+        "the version listing does not have it yet"
+    }
+}
+
 /// Policy exclusions can fall back; integrity errors stop resolution.
 async fn first_eligible<F, Fut>(candidates: Vec<String>, mut check: F) -> Result<Option<String>>
 where
@@ -1554,7 +1590,9 @@ impl PackslipBackend {
     /// `fetch_remote_versions_cache`. What is done with it is not: the signed
     /// list and the stamps are applied fresh on every resolution, and every
     /// manifest is verified, so a stale copy can only hold back a new release,
-    /// never admit one that policy refuses.
+    /// never admit one that policy refuses. A `refresh` replaces the copy with
+    /// every release the catalog or the asset listing names now, so it never
+    /// loses one a plain read made at the same time would have found.
     async fn vendor_listing(
         &self,
         project: &str,
@@ -1590,9 +1628,12 @@ impl PackslipBackend {
         repo: &str,
         refresh: bool,
     ) -> Result<Vec<VersionInfo>> {
-        // A refresh is asked for because the registry catalog lacked a
-        // release, so it reads the asset listing instead.
-        if !refresh && let Some(versions) = self.mirrored_versions().await? {
+        // A refresh is asked for because the listing at hand may lack a
+        // release, so it reads the asset listing as well as the registry
+        // catalog. mise-versions updates the two apart, and either can be the
+        // one that has a new release first, so neither stands in for both.
+        let catalog = self.mirrored_versions().await?;
+        if !refresh && let Some(versions) = catalog {
             return Ok(versions);
         }
         let asset_name = bundle_name(project);
@@ -1616,7 +1657,10 @@ impl PackslipBackend {
             })
             .collect();
         versions.reverse();
-        Ok(versions)
+        Ok(match catalog {
+            Some(catalog) => merge_listings(versions, catalog),
+            None => versions,
+        })
     }
 
     async fn release_list(
@@ -2227,9 +2271,20 @@ impl PackslipBackend {
         raw_opts: &ToolVersionOptions,
         refresh: bool,
     ) -> Result<Vec<VersionInfo>> {
+        Ok(self.vendor_releases(raw_opts, refresh).await?.versions)
+    }
+
+    /// [`Self::vendor_versions`], and the versions the vendor's signed list
+    /// withdrew, for a caller that says why a version is not among them.
+    async fn vendor_releases(
+        &self,
+        raw_opts: &ToolVersionOptions,
+        refresh: bool,
+    ) -> Result<VendorReleases> {
         let project = self.project()?;
         let opts = PackslipOptions::new(raw_opts);
         let pin = pin(&project, &opts)?;
+        let mut withdrawn = Vec::new();
         if let Some(repo) = Self::repo(&project) {
             let mut versions = self.vendor_listing(&project, &repo, refresh).await?;
             // The repository's own signed list, when it keeps one, is the
@@ -2239,6 +2294,7 @@ impl PackslipBackend {
                 for entry in &list.predicate.releases {
                     if entry.is_yanked() {
                         versions.retain(|v| v.version != entry.version);
+                        withdrawn.push(entry.version.clone());
                     } else if !versions.iter().any(|v| v.version == entry.version)
                         && let Some(info) = version_info(
                             Some(entry.version.clone()),
@@ -2250,12 +2306,20 @@ impl PackslipBackend {
                     }
                 }
             }
-            return Ok(versions);
+            return Ok(VendorReleases {
+                versions,
+                withdrawn,
+            });
         }
         let list = self.release_list(&project, &pin, &opts, &[]).await?;
-        let mut versions: Vec<VersionInfo> = list
-            .predicate
-            .releases
+        let releases = &list.predicate.releases;
+        withdrawn.extend(
+            releases
+                .iter()
+                .filter(|r| r.is_yanked())
+                .map(|r| r.version.clone()),
+        );
+        let mut versions: Vec<VersionInfo> = releases
             .iter()
             .filter(|r| !r.is_yanked())
             .filter_map(|r| {
@@ -2263,8 +2327,18 @@ impl PackslipBackend {
             })
             .collect();
         versions.reverse();
-        Ok(versions)
+        Ok(VendorReleases {
+            versions,
+            withdrawn,
+        })
     }
+}
+
+/// What a vendor has published: its versions, oldest first, without the ones
+/// its signed list withdrew, which are named apart.
+struct VendorReleases {
+    versions: Vec<VersionInfo>,
+    withdrawn: Vec<String>,
 }
 
 /// Verified signer evidence whose pin is committed only after installation.
@@ -2820,8 +2894,14 @@ impl Backend for PackslipBackend {
         let opts = PackslipOptions::new(&literal_opts);
         let pin = pin(&project, &opts)?;
         let recommendation = self.recommendation(&project, &opts, &pin).await?;
-        let versions = self.vendor_versions(&literal_opts, refresh).await?;
+        let VendorReleases {
+            versions,
+            withdrawn,
+        } = self.vendor_releases(&literal_opts, refresh).await?;
         let stamps = crate::packslip_stamps::fetch(&project, &literal_opts).await?;
+        let skip_reason = recommendation
+            .as_deref()
+            .map(|preferred| recommendation_skip_reason(preferred, &versions, &withdrawn));
         let candidates = latest_candidates(
             versions,
             recommendation.as_deref(),
@@ -2829,11 +2909,11 @@ impl Backend for PackslipBackend {
             self.version_order(selection_opts)?,
         );
         if let Some(preferred) = &recommendation
+            && let Some(reason) = skip_reason
             && !candidates.iter().any(|v| v == preferred)
         {
-            warn!(
-                "packslip:{project}: skipping recommended {preferred}: absent, withdrawn, or excluded prerelease"
-            );
+            // Once per run: installing resolves `latest` more than once.
+            warn_once!("packslip:{project}: skipping recommended {preferred}: {reason}");
         }
         let stamps = stamps.as_ref();
         first_eligible(candidates, |version| {
@@ -3494,6 +3574,94 @@ mod tests {
             assert!(located.list_missing);
             exact.assert_async().await;
         }
+    }
+
+    /// A refresh reads the asset listing, which mise-versions updates apart
+    /// from the catalog a plain read takes. It used to replace the cached
+    /// listing with that alone, so a release only the catalog had so far was
+    /// lost and `latest` went back a version.
+    #[tokio::test]
+    async fn a_refresh_keeps_a_release_only_the_catalog_lists() {
+        let _settings = crate::test::SettingsGuard::lock();
+        let _config = Config::get().await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+        mirror_at(&server);
+        server
+            .mock("GET", "/data/fnox.toml")
+            .with_body(
+                r#"
+[versions."1.50.0"]
+created_at = 2026-11-20T00:00:00Z
+
+[versions."1.51.0"]
+created_at = 2026-12-02T16:14:00Z
+release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
+"#,
+            )
+            .create_async()
+            .await;
+        // Read from GitHub before 1.51.0 was published. It reaches further back
+        // than the catalog does, and has the release of 1.50.0, which the
+        // catalog does not name.
+        let asset_listing = server
+            .mock(
+                "GET",
+                "/data/github/jdx/fnox/assets/packslip.sigstore.json/releases.json",
+            )
+            .with_body(
+                serde_json::json!({
+                    "source": "releases",
+                    "fetched_at": "2026-12-02T15:30:42Z",
+                    "releases": [
+                        {"tag": "v1.50.0", "date": "2026-11-20T00:00:00Z", "prerelease": false, "asset_count": 9},
+                        {"tag": "v1.49.0", "date": "2026-11-10T00:00:00Z", "prerelease": false, "asset_count": 9},
+                    ],
+                })
+                .to_string(),
+            )
+            .expect(1)
+            .create_async()
+            .await;
+
+        let project = "github.com/jdx/fnox".to_string();
+        let ba = Arc::new(BackendArg::new_raw(
+            format!("packslip:{project}"),
+            Some(format!("packslip:{project}")),
+            project.clone(),
+            None,
+            BackendResolution::new(true),
+        ));
+        let _cache_cleanup = RetryLifecycleCacheCleanup(ba.cache_path().to_path_buf());
+        let backend = PackslipBackend::from_arg((*ba).clone());
+        let releases = |listing: Vec<VersionInfo>| {
+            listing
+                .into_iter()
+                .map(|v| {
+                    (
+                        v.version,
+                        v.release_url.as_deref().and_then(release_url_tag),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = [
+            ("1.49.0".to_string(), Some("v1.49.0".to_string())),
+            ("1.50.0".to_string(), Some("v1.50.0".to_string())),
+            ("1.51.0".to_string(), Some("v1.51.0".to_string())),
+        ];
+
+        let refreshed = backend
+            .vendor_listing(&project, "jdx/fnox", true)
+            .await
+            .unwrap();
+        assert_eq!(releases(refreshed), expected);
+        asset_listing.assert_async().await;
+        // which is what a plain read is then served from the cache
+        let cached = backend
+            .vendor_listing(&project, "jdx/fnox", false)
+            .await
+            .unwrap();
+        assert_eq!(releases(cached), expected);
     }
 
     #[tokio::test]
@@ -4685,6 +4853,65 @@ list_identity_prefix = "https://github.com/jdx/packslip/.github/workflows/packsl
             .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn a_merged_listing_keeps_each_listing_in_its_own_order() {
+        let listing = |versions: &[&str]| -> Vec<VersionInfo> {
+            versions
+                .iter()
+                .map(|v| version_info(Some(v.to_string()), None, None).unwrap())
+                .collect()
+        };
+        let merged = |asset_listing: &[&str], catalog: &[&str]| -> Vec<String> {
+            merge_listings(listing(asset_listing), listing(catalog))
+                .into_iter()
+                .map(|v| v.version)
+                .collect()
+        };
+        // the catalog is ahead, the usual case right after a release
+        assert_eq!(
+            merged(&["1.0.0", "1.1.0"], &["1.0.0", "1.1.0", "1.2.0"]),
+            ["1.0.0", "1.1.0", "1.2.0"]
+        );
+        // the catalog is ahead, reaches further back, and fills a gap
+        assert_eq!(
+            merged(
+                &["1.0.0", "1.2.0"],
+                &["0.9.0", "1.0.0", "1.1.0", "1.2.0", "1.3.0"]
+            ),
+            ["0.9.0", "1.0.0", "1.1.0", "1.2.0", "1.3.0"]
+        );
+        // the asset listing is ahead, and the catalog adds nothing
+        assert_eq!(
+            merged(&["1.0.0", "1.1.0", "1.2.0"], &["1.0.0", "1.1.0"]),
+            ["1.0.0", "1.1.0", "1.2.0"]
+        );
+        assert_eq!(merged(&[], &["1.0.0", "1.1.0"]), ["1.0.0", "1.1.0"]);
+        // a version both have keeps the asset listing's entry, and with it the
+        // release that carries the packslip, whatever the catalog says of it
+        let entry = |release_url: Option<&str>| VersionInfo {
+            release_url: release_url.map(str::to_string),
+            ..version_info(Some("1.0.0".into()), None, None).unwrap()
+        };
+        for catalog in [entry(None), entry(Some("catalog"))] {
+            let merged = merge_listings(vec![entry(Some("asset listing"))], vec![catalog]);
+            assert_eq!(merged.len(), 1);
+            assert_eq!(merged[0].release_url.as_deref(), Some("asset listing"));
+        }
+    }
+
+    #[test]
+    fn a_skipped_recommendation_says_which_reason_applies() {
+        let published: Vec<VersionInfo> = ["1.0.0", "2.0.0-rc.1"]
+            .into_iter()
+            .map(|v| version_info(Some(v.into()), None, None).unwrap())
+            .collect();
+        let withdrawn = ["1.1.0".to_string()];
+        let reason = |preferred| recommendation_skip_reason(preferred, &published, &withdrawn);
+        assert_eq!(reason("1.1.0"), "its vendor withdrew it");
+        assert_eq!(reason("2.0.0-rc.1"), "it is a prerelease");
+        assert_eq!(reason("1.2.0"), "the version listing does not have it yet");
     }
 
     #[test]
