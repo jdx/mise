@@ -249,6 +249,47 @@ fn test_extract_archive_zip() {
     assert_eq!(content, "hello world");
 }
 
+/// Directories with no entry of their own get the mode of any new directory,
+/// not the 0700 the zip crate creates them with.
+#[test]
+#[cfg(unix)]
+fn test_unzip_directories_without_entries_are_not_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("tool.zip");
+    let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    zip.add_directory("lib/app/ebin", options.unix_permissions(0o750))
+        .unwrap();
+    zip.start_file("lib/app/ebin/mod.beam", options).unwrap();
+    zip.start_file("share/doc/README", options).unwrap();
+    zip.start_file("kept/file", options).unwrap();
+    zip.finish().unwrap();
+
+    let dest = dir.path().join("out");
+    let kept = dest.join("kept");
+    std::fs::create_dir_all(&kept).unwrap();
+    std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    unzip(&archive, &dest, &ExtractOptions::default()).unwrap();
+
+    let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o7777;
+    let reference = dir.path().join("reference");
+    std::fs::create_dir(&reference).unwrap();
+    for implicit in ["lib", "lib/app", "share", "share/doc"] {
+        assert_eq!(mode(&dest.join(implicit)), mode(&reference), "{implicit}");
+    }
+    // Stored modes and directories that were already there are left alone.
+    assert_eq!(mode(&dest.join("lib/app/ebin")), 0o750);
+    assert_eq!(mode(&kept), 0o700);
+    assert_eq!(
+        ls(&dest).unwrap().len(),
+        3,
+        "the probe directory is removed"
+    );
+}
+
 #[test]
 fn test_extract_archive_7z_dest_with_parent_dir() {
     use tempfile::tempdir;
