@@ -3086,9 +3086,9 @@ docs = """
 Unlike [`offline`](#offline), network requests stay possible: when nothing
 cached answers a request, mise fetches once, with a short timeout and no
 retries. The [versions host](#use_versions_host) is skipped. mise turns this on
-by itself for shims and for `mise activate`, `mise hook-env`, `mise env`,
-`mise exec`, `mise direnv`, `mise ls`, `mise current`, `mise where` and
-`mise which`.
+by itself for shims, for the command-not-found handler and for `mise activate`,
+`mise hook-env`, `mise env`, `mise exec`, `mise direnv`, `mise ls`,
+`mise current`, `mise where` and `mise which`.
 """
 env = "MISE_PREFER_OFFLINE"
 type = "Bool"
