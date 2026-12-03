@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# A sandbox may only let mise read its state and cache directories. A trusted project whose
+# git:: tasks are already cached must still run there: nothing needs to be written.
+# https://github.com/jdx/mise/issues/16421
+
+PORT_FILE="$TMPDIR/mise_git_http_port"
+READY_FILE="$TMPDIR/mise_git_http_ready"
+INFO_FILE="$TMPDIR/mise_git_http_info"
+
+rm -f "$PORT_FILE" "$READY_FILE" "$INFO_FILE"
+
+MISE_GIT_HTTP_PORT_FILE="$PORT_FILE" \
+  MISE_GIT_HTTP_READY_FILE="$READY_FILE" \
+  MISE_GIT_HTTP_INFO_FILE="$INFO_FILE" \
+  python3 "${TEST_ROOT}/helpers/scripts/git_http_backend_server.py" 0 &
+SERVER_PID=$!
+
+cleanup() {
+  chmod -R u+w "$MISE_STATE_DIR" "$MISE_CACHE_DIR" 2>/dev/null || true
+  kill "$SERVER_PID" 2>/dev/null || true
+  rm -f "$PORT_FILE" "$READY_FILE" "$INFO_FILE"
+}
+trap cleanup EXIT
+
+for _ in $(seq 30); do
+  [ -f "$READY_FILE" ] && [ -f "$PORT_FILE" ] && break
+  sleep 1
+done
+[ -f "$READY_FILE" ] || fail "git HTTP server did not start"
+
+LOCAL_GIT_URL="http://localhost:$(cat "$PORT_FILE")/repo.git"
+
+git init
+
+# a directory include, as the issue has, and a single-file task, which mise makes executable
+cat <<TOML >mise.toml
+[task_config]
+includes = ["git::${LOCAL_GIT_URL}//xtasks/lint"]
+
+[tasks.single]
+file = "git::${LOCAL_GIT_URL}//xtasks/snapshot/child/snapshot_child"
+TOML
+
+# what a developer does in a terminal before the sandboxed build runs
+assert_succeed "mise trust"
+assert_succeed "mise run remote-task"
+assert_succeed "mise run single"
+
+export MISE_OFFLINE=1
+export MISE_TASK_HISTORY=0
+
+chmod -R a-w "$MISE_STATE_DIR"
+assert "mise run remote-task" "remote task executed"
+chmod -R u+w "$MISE_STATE_DIR"
+
+chmod -R a-w "$MISE_CACHE_DIR"
+assert_contains "mise tasks ls" "remote-task"
+assert "mise run remote-task" "remote task executed"
+
+chmod -R a-w "$MISE_STATE_DIR"
+assert "mise run remote-task" "remote task executed"
+assert_contains "mise run single" "snapshot child checkout"

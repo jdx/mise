@@ -161,14 +161,29 @@ impl RemoteTaskGit {
 
         debug!("Repo structure: {:?}", repo_structure);
 
-        let _lock = LockFile::new(destination)
+        let lock = LockFile::new(destination)
             .with_callback(|l| {
                 debug!(
                     "waiting for lock on remote git task cache: {}",
                     display_path(l)
                 );
             })
-            .lock()?;
+            .lock();
+        let _lock = match lock {
+            Ok(lock) => lock,
+            // The lock is a file in the cache directory, which a sandbox may only let mise
+            // read. A checkout that is already there can still be used.
+            Err(err) if reuse_existing && full_path.exists() => {
+                debug!(
+                    "Using cached file without a lock ({err:#}): {:?}",
+                    full_path
+                );
+                // Not `prepare_cached_path`: only the lock holder may remove the checkout.
+                Self::prepare_remote_path(destination, &full_path)?;
+                return Ok(full_path);
+            }
+            Err(err) => return Err(err),
+        };
 
         if reuse_existing && full_path.exists() {
             debug!("Using cached file: {:?}", full_path);
