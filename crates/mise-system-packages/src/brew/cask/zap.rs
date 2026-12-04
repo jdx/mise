@@ -200,6 +200,30 @@ impl ZapHome {
     /// As [`Self::expand`], but returning what matched along with the
     /// directories that could not be searched
     fn search(&self, pattern: &str, usage: ZapUse) -> Result<(Vec<PathBuf>, Vec<glob::GlobError>)> {
+        match usage {
+            ZapUse::Remove => self.search_one(pattern, usage),
+            // Each alternative an installed cask lists is protected as if it
+            // had listed it on its own.
+            ZapUse::Protect => {
+                let mut matches = Vec::new();
+                let mut unreadable = Vec::new();
+                for alternative in expand_braces(pattern) {
+                    // One that names nothing mise can compare spoils no other.
+                    if let Ok(found) = self.search_one(&alternative, usage) {
+                        matches.extend(found.0);
+                        unreadable.extend(found.1);
+                    }
+                }
+                Ok((matches, unreadable))
+            }
+        }
+    }
+
+    fn search_one(
+        &self,
+        pattern: &str,
+        usage: ZapUse,
+    ) -> Result<(Vec<PathBuf>, Vec<glob::GlobError>)> {
         let Some(relative) = pattern
             .strip_prefix("~/")
             .or_else(|| pattern.strip_prefix("$HOME/"))
@@ -228,16 +252,6 @@ impl ZapHome {
                 if relative.contains('{') || !relative.split('/').all(wildcard_is_specific) {
                     bail!("its wildcard could match unrelated files");
                 }
-            }
-            // Braces are not expanded here, so everything below the plain part
-            // of the path counts as a match.
-            ZapUse::Protect if relative.contains('{') => {
-                let plain = relative
-                    .split('/')
-                    .take_while(|component| !component.contains(['*', '?', '[', '{']));
-                let mut path = self.root.clone();
-                path.extend(plain);
-                return Ok((vec![path], Vec::new()));
             }
             // However broad, a wildcard of an installed cask only keeps files.
             ZapUse::Protect => {}

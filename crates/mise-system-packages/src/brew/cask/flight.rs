@@ -1264,21 +1264,36 @@ pub(super) fn expand_cask_template(
     value
 }
 
+/// The patterns `{a,b}` groups in `pattern` stand for. A brace that is never
+/// closed is an ordinary character.
 pub(super) fn expand_braces(pattern: &str) -> Vec<String> {
-    let Some(start) = pattern.find('{') else {
-        return vec![pattern.to_string()];
-    };
-    let Some(end_offset) = pattern[start + 1..].find('}') else {
-        return vec![pattern.to_string()];
-    };
-    let end = start + 1 + end_offset;
-    let prefix = &pattern[..start];
-    let suffix = &pattern[end + 1..];
-    let mut expanded = Vec::new();
-    for alternative in pattern[start + 1..end].split(',') {
-        for suffix in expand_braces(suffix) {
-            expanded.push(format!("{prefix}{alternative}{suffix}"));
+    let mut open = None;
+    let mut depth = 0;
+    let mut commas = Vec::new();
+    for (i, c) in pattern.char_indices() {
+        match c {
+            '{' => {
+                open.get_or_insert(i);
+                depth += 1;
+            }
+            ',' if depth == 1 => commas.push(i),
+            '}' if depth > 0 => {
+                depth -= 1;
+                let Some(start) = open.filter(|_| depth == 0) else {
+                    continue;
+                };
+                let starts = std::iter::once(start).chain(commas.iter().copied());
+                let ends = commas.iter().copied().chain([i]);
+                return starts
+                    .zip(ends)
+                    .flat_map(|(from, to)| {
+                        let (head, tail) = (&pattern[..start], &pattern[i + 1..]);
+                        expand_braces(&format!("{head}{}{tail}", &pattern[from + 1..to]))
+                    })
+                    .collect();
+            }
+            _ => {}
         }
     }
-    expanded
+    vec![pattern.to_string()]
 }

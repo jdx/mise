@@ -12732,3 +12732,64 @@ fn cask_zap_resolves_reserved_directories_again_when_applying() -> Result<()> {
     assert!(home.join("new-data").exists());
     Ok(())
 }
+
+#[test]
+fn cask_zap_expands_brace_alternatives() {
+    assert_eq!(expand_braces("~/a/{b,c}/d"), ["~/a/b/d", "~/a/c/d"]);
+    assert_eq!(expand_braces("~/{a,b{1,2}}"), ["~/a", "~/b1", "~/b2"]);
+    assert_eq!(expand_braces("~/x{,-beta}"), ["~/x", "~/x-beta"]);
+    assert_eq!(expand_braces("~/{open"), ["~/{open"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn cask_zap_protects_each_brace_alternative_like_a_listed_path() -> Result<()> {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let tmp = trusted_tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let prefix = root.join("prefix");
+    let home = root.join("home");
+    let _guard = BrewPrefixGuard::set(&prefix);
+    file::create_dir_all(home.join("real/example"))?;
+    file::create_dir_all(home.join("Library/Logs/example"))?;
+    file::create_dir_all(home.join("Library/Logs/unrelated"))?;
+    std::os::unix::fs::symlink(home.join("real"), home.join("alias"))?;
+    write_zap_test_cask(
+        &prefix.join("Caskroom"),
+        "example",
+        Some(CaskZapRecord {
+            delete: [
+                "~/real/example",
+                "~/Library/Logs/example",
+                "~/Library/Logs/unrelated",
+            ]
+            .map(str::to_string)
+            .to_vec(),
+            ..Default::default()
+        }),
+    )?;
+    write_zap_test_cask(
+        &prefix.join("Caskroom"),
+        "keeper",
+        Some(CaskZapRecord {
+            trash: vec!["~/alias/{example,other}".to_string()],
+            rmdir: vec!["~/Library/Logs/{example,other}".to_string()],
+            ..Default::default()
+        }),
+    )?;
+    let state_dir = root.join("state");
+    let keep = BTreeSet::from(["keeper".to_string()]);
+    let mut plan = cask_prune_plan_from_tokens(&keep, &state_dir, false)?;
+
+    plan_cask_zap_in(&mut plan, &home, &state_dir, &[])?;
+
+    let zap = plan.remove[0].zap.as_ref().unwrap();
+    assert_eq!(
+        zap.describe().collect::<Vec<_>>(),
+        [format!(
+            "delete {}",
+            home.join("Library/Logs/unrelated").display()
+        )]
+    );
+    Ok(())
+}
