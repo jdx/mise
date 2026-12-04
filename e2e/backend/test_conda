@@ -17,11 +17,6 @@ assert_contains "mise x conda:jq@1.7.1 -- jq --version" "jq-1.7.1"
 # This tests that hardcoded library paths are correctly patched
 assert_contains "mise x conda:postgresql@17.2 -- psql --version" "17.2"
 
-# conda-forge splits psql and pg_isready out of postgresql 19 into a
-# postgresql-client dependency; they are still the requested tool's commands
-assert_contains "mise x conda:postgresql@19.0 -- which psql" ".mise-bins/psql"
-assert_contains "mise x conda:postgresql@19.0 -- pg_isready --version" "19.0"
-
 # A borrowed runtime pin must also select the owning conda dependency table.
 export MISE_LOCKFILE=1
 detect_platform

@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+
+# A package split out of the requested one, as conda-forge's postgresql-client is
+# out of postgresql, is part of the tool: its commands go on PATH. Those of other
+# dependencies do not.
+
+CHANNEL_ROOT="$TMPDIR/conda-channel"
+mkdir -p "$CHANNEL_ROOT"
+
+# Builds the channel, then serves it
+start_http_server --dir "$CHANNEL_ROOT" --handler - <<'PY'
+import hashlib
+import io
+import json
+import tarfile
+from pathlib import Path
+
+subdir = Path("noarch")
+subdir.mkdir(parents=True)
+
+
+def package(name, command, depends=None):
+    path = f"bin/{command}"
+    content = f"#!/bin/sh\nprintf {command}-output\n".encode()
+    index = {
+        "name": name,
+        "version": "1.0.0",
+        "build": "0",
+        "build_number": 0,
+        "depends": depends or [],
+        "subdir": "noarch",
+    }
+    paths = [{
+        "_path": path,
+        "path_type": "hardlink",
+        "sha256": hashlib.sha256(content).hexdigest(),
+        "size_in_bytes": len(content),
+    }]
+    files = {
+        path: content,
+        "info/index.json": json.dumps(index).encode(),
+        "info/paths.json": json.dumps({"paths_version": 1, "paths": paths}).encode(),
+        "info/files": f"{path}\n".encode(),
+    }
+    archive_name = f"{name}-1.0.0-0.tar.bz2"
+    archive_path = subdir / archive_name
+    with tarfile.open(archive_path, "w:bz2") as archive:
+        for member, data in files.items():
+            info = tarfile.TarInfo(member)
+            info.size = len(data)
+            info.mode = 0o755 if member.startswith("bin/") else 0o644
+            archive.addfile(info, io.BytesIO(data))
+
+    data = archive_path.read_bytes()
+    return archive_name, {
+        **index,
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "size": len(data),
+    }
+
+
+packages = dict([
+    package("fixture-db", "fixture-server",
+            ["fixture-db-client 1.0.0 0", "fixture-library 1.0.0 0"]),
+    package("fixture-db-client", "fixture-client"),
+    package("fixture-library", "fixture-library-command"),
+])
+(subdir / "repodata.json").write_text(json.dumps({
+    "info": {"subdir": "noarch"},
+    "packages": packages,
+    "packages.conda": {},
+    "removed": [],
+    "repodata_version": 1,
+}))
+
+
+Handler = TestHandler
+PY
+
+cat >mise.toml <<EOF
+[settings]
+lockfile = true
+
+[tools]
+"conda:fixture-db" = { version = "1.0.0", channel = "http://127.0.0.1:$HTTP_PORT" }
+EOF
+
+bins="$MISE_DATA_DIR/installs/conda-fixture-db/1.0.0/.mise-bins"
+check_commands() {
+  assert "mise exec -- fixture-server" "fixture-server-output"
+  assert "mise exec -- fixture-client" "fixture-client-output"
+  assert_succeed "test -e '$bins/fixture-client'"
+  assert_succeed "test ! -e '$bins/fixture-library-command'"
+}
+
+mise install
+check_commands
+
+# A locked install reads the split package out of the archives mise.lock names.
+assert_contains "cat mise.lock" "fixture-db-client-1.0.0-0"
+mise uninstall -a conda:fixture-db
+assert_succeed "MISE_LOCKED=1 mise install"
+check_commands
