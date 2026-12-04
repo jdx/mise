@@ -24,12 +24,14 @@ use rattler_conda_types::package::{
     IndexJson, LinkJson, NoArchLinks, PackageFile, PathType, PathsJson, PythonEntryPoints,
 };
 use rattler_conda_types::{
-    Channel, ChannelConfig, GenericVirtualPackage, MatchSpec, PackageRecord, ParseStrictness,
-    RepoDataRecord, Subdir as CondaPlatform, prefix::Prefix, prefix_record::PathsEntry,
+    Channel, ChannelConfig, GenericVirtualPackage, MatchSpec, Matches, PackageRecord,
+    ParseStrictness, RepoDataRecord, Subdir as CondaPlatform, prefix::Prefix,
+    prefix_record::PathsEntry,
 };
 use rattler_repodata_gateway::{Gateway, RepoData};
 use rattler_solve::{
-    ChannelPriority, SolveStrategy, SolverImpl, SolverTask, resolvo::Solver as ResolvoSolver,
+    ChannelPriority, RepoDataIter, SolveError, SolveStrategy, SolverImpl, SolverTask,
+    resolvo::Solver as ResolvoSolver,
 };
 use rattler_virtual_packages::{VirtualPackageOverrides, VirtualPackages};
 use reqwest_middleware::{ClientBuilder as MiddlewareClientBuilder, Middleware, Next};
@@ -317,36 +319,44 @@ impl CondaBackend {
             .filter(|t| t.as_second() > 0)
     }
 
-    /// The records the solver may choose from under the `minimum_release_age`
-    /// cutoff `before`: none released after it, whether a build of the tool or of
-    /// a dependency. A record with no release date is kept, as it is when versions
-    /// are listed.
-    fn released_before(
-        records: Vec<RepoDataRecord>,
-        before: Option<jiff::Timestamp>,
-    ) -> Vec<RepoDataRecord> {
-        let Some(before) = before else {
-            return records;
+    /// The records a solve under the `minimum_release_age` `cutoff` starts with:
+    /// none released after it, whether a build of the tool or of a dependency. A
+    /// record with no release date is kept, as it is when versions are listed.
+    ///
+    /// The exception is a version the request names exactly that has no build
+    /// old enough: naming it asks for it whatever its age, so its builds are
+    /// kept. A pattern such as `3.12.*` names no version.
+    fn released_before<'a>(
+        records: &'a [RepoDataRecord],
+        specs: &[MatchSpec],
+        cutoff: Option<ReleaseCutoff>,
+    ) -> Vec<&'a RepoDataRecord> {
+        let Some(cutoff) = cutoff else {
+            return records.iter().collect();
         };
+        let old_enough = |record: &RepoDataRecord| cutoff.is_old_enough(&record.package_record);
+        let newer_builds = cutoff.exact_version
+            && specs.iter().all(names_one_version)
+            && !records
+                .iter()
+                .any(|record| is_requested(specs, record) && old_enough(record));
         records
-            .into_iter()
-            .filter(|record| {
-                Self::record_released_at(&record.package_record).is_none_or(|t| t <= before)
-            })
+            .iter()
+            .filter(|record| old_enough(record) || newer_builds && is_requested(specs, record))
             .collect()
     }
 
     /// Fetch repodata and solve the conda environment for the given specs and platform,
-    /// choosing only from packages released by `before` (the `minimum_release_age` cutoff).
+    /// choosing from the packages the `minimum_release_age` `cutoff` admits.
     async fn solve_packages(
         &self,
         specs: Vec<MatchSpec>,
         platform: CondaPlatform,
         opts: CondaOptions<'_>,
-        before: Option<jiff::Timestamp>,
+        cutoff: Option<ReleaseCutoff>,
     ) -> Result<Vec<RepoDataRecord>> {
         let records = Self::fetch_records(&specs, platform, opts).await?;
-        Self::solve_records(records, specs, platform, before)
+        Self::solve_records(records, specs, platform, cutoff)
     }
 
     /// Fetch the channel's repodata for `specs` and their dependencies on
@@ -369,7 +379,7 @@ impl CondaBackend {
     }
 
     /// The records `mise lock` locks: those `fetch` returns, solved for `specs` on
-    /// `platform` under the `before` cutoff. Each failure says which step failed. The
+    /// `platform` under the `minimum_release_age` `cutoff`. Each failure says which step failed. The
     /// fetch's and the solver's own errors can quote a channel URL with a token in it,
     /// so they are dropped, chain and all, rather than masked.
     async fn lock_records(
@@ -378,30 +388,119 @@ impl CondaBackend {
         platform: CondaPlatform,
         tool_name: &str,
         target: &str,
-        before: Option<jiff::Timestamp>,
+        cutoff: Option<ReleaseCutoff>,
     ) -> Result<Vec<RepoDataRecord>> {
         let fetched = fetch.await.map_err(|_| {
             eyre::eyre!("failed to fetch conda repodata for {tool_name} for {target}")
         })?;
-        Self::solve_records(fetched, specs, platform, before)
-            .map_err(|_| eyre::eyre!("{}", lock_solve_failure(tool_name, target, before)))
+        Self::solve_records(fetched, specs, platform, cutoff).map_err(|_| {
+            let before = cutoff.map(|c| c.before);
+            eyre::eyre!("{}", lock_solve_failure(tool_name, target, before))
+        })
     }
 
     /// Solve the conda environment for `specs` on `platform` from `records`,
-    /// choosing only from packages released by `before`.
+    /// choosing from the packages [`Self::released_before`] keeps. Where those
+    /// include newer builds of an exact version and they cannot be solved, newer
+    /// dependencies are let in as far as the solve cannot do without them.
     fn solve_records(
         records: Vec<RepoDataRecord>,
         specs: Vec<MatchSpec>,
         platform: CondaPlatform,
-        before: Option<jiff::Timestamp>,
+        cutoff: Option<ReleaseCutoff>,
     ) -> Result<Vec<RepoDataRecord>> {
-        let flat_records = Self::released_before(records, before);
         let virtual_packages = Self::detect_virtual_packages(platform)?;
+        let start = Self::released_before(&records, &specs, cutoff);
+        let Some(cutoff) = cutoff else {
+            return Self::solve_available(start, &specs, &virtual_packages)
+                .map_err(|e| eyre::eyre!("conda solve failed: {}", e));
+        };
+        let has_newer_builds = start
+            .iter()
+            .any(|record| !cutoff.is_old_enough(&record.package_record));
+        let failed = |e: SolveError| {
+            eyre::eyre!(
+                "conda solve failed under the minimum_release_age cutoff {}: {e}",
+                cutoff.before
+            )
+        };
+        match Self::solve_available(start, &specs, &virtual_packages) {
+            Ok(solved) => Ok(solved),
+            // The error of the solve that could take newer dependencies says
+            // what stands in the way even with them.
+            Err(_) if has_newer_builds => {
+                Self::solve_with_newer_dependencies(&records, &specs, &virtual_packages, cutoff)
+                    .map_err(failed)
+            }
+            Err(e) => Err(failed(e)),
+        }
+    }
 
+    /// Solves with newer dependencies allowed, then takes away the newer records
+    /// of one package after another for as long as a solve without them exists.
+    /// Each newer dependency left is one the others cannot be solved without, so
+    /// the solver, which knows every rule a package sets, decides what is needed.
+    /// A package may only be given up, never traded for other newer ones.
+    fn solve_with_newer_dependencies(
+        records: &[RepoDataRecord],
+        specs: &[MatchSpec],
+        virtual_packages: &[GenericVirtualPackage],
+        cutoff: ReleaseCutoff,
+    ) -> std::result::Result<Vec<RepoDataRecord>, SolveError> {
+        let newer_dependency = |record: &RepoDataRecord| {
+            !cutoff.is_old_enough(&record.package_record) && !is_requested(specs, record)
+        };
+        // `allowed` names the packages whose newer records may be chosen; all
+        // of them may when it is `None`.
+        let solve = |allowed: Option<&BTreeSet<String>>| {
+            let available = records
+                .iter()
+                .filter(|record| {
+                    !newer_dependency(record)
+                        || allowed.is_none_or(|allowed| {
+                            allowed.contains(record.package_record.name.as_normalized())
+                        })
+                })
+                .collect();
+            Self::solve_available(available, specs, virtual_packages)
+        };
+        let taken = |solved: &[RepoDataRecord]| -> BTreeSet<String> {
+            solved
+                .iter()
+                .filter(|record| newer_dependency(record))
+                .map(|record| record.package_record.name.as_normalized().to_string())
+                .collect()
+        };
+        let mut solved = solve(None)?;
+        let mut allowed = taken(&solved);
+        let mut needed = BTreeSet::new();
+        // Each pass finds one more package needed or allows fewer, so this ends.
+        while let Some(name) = allowed.difference(&needed).next().cloned() {
+            let mut without = allowed.clone();
+            without.remove(&name);
+            match solve(Some(&without)) {
+                Ok(fewer) => {
+                    allowed = taken(&fewer);
+                    solved = fewer;
+                }
+                Err(_) => {
+                    needed.insert(name);
+                }
+            }
+        }
+        Ok(solved)
+    }
+
+    /// One solve of `specs` choosing from `available`.
+    fn solve_available(
+        available: Vec<&RepoDataRecord>,
+        specs: &[MatchSpec],
+        virtual_packages: &[GenericVirtualPackage],
+    ) -> std::result::Result<Vec<RepoDataRecord>, SolveError> {
         let task = SolverTask {
-            available_packages: [flat_records.as_slice()],
-            specs,
-            virtual_packages,
+            available_packages: [RepoDataIter(available)],
+            specs: specs.to_vec(),
+            virtual_packages: virtual_packages.to_vec(),
             locked_packages: vec![],
             pinned_packages: vec![],
             additional_packages: vec![],
@@ -416,14 +515,7 @@ impl CondaBackend {
         };
 
         let mut solver = ResolvoSolver;
-        let result = solver.solve(task).map_err(|e| match before {
-            Some(before) => eyre::eyre!(
-                "conda solve failed with only packages released before {before} (minimum_release_age): {e}"
-            ),
-            None => eyre::eyre!("conda solve failed: {}", e),
-        })?;
-
-        Ok(result.records)
+        Ok(solver.solve(task)?.records)
     }
 
     /// Shared data dir for all conda package archives (shared across tools)
@@ -1021,14 +1113,14 @@ impl CondaBackend {
         let raw_opts = tv.request.options().literal();
         let opts = CondaOptions::new(&raw_opts);
         // The tool's cutoff, not `ctx.before_date`, which an exact pin clears: an exact
-        // version names no build, so its builds are held back like any other package,
-        // and the install solves the same packages as `mise lock`.
+        // version names no build, so a newer one is still held back where an older one
+        // exists, and the install solves the same packages as `mise lock`.
         let records = self
             .solve_packages(
                 vec![match_spec],
                 Self::current_conda_platform()?,
                 opts,
-                tv.before_date,
+                ReleaseCutoff::of(tv),
             )
             .await?;
 
@@ -1766,7 +1858,7 @@ impl CondaBackend {
             platform,
             &tool_name,
             &target.to_key(),
-            tv.before_date,
+            ReleaseCutoff::of(tv),
         )
         .await?;
 
@@ -1816,12 +1908,51 @@ impl CondaBackend {
     }
 }
 
+/// The `minimum_release_age` cutoff a solve chooses under.
+#[derive(Debug, Clone, Copy)]
+struct ReleaseCutoff {
+    before: jiff::Timestamp,
+    /// The request names the version being solved, rather than the cutoff
+    /// having chosen it from a prefix or `latest`.
+    exact_version: bool,
+}
+
+impl ReleaseCutoff {
+    /// Whether `record` was released by the cutoff, or has no release date.
+    fn is_old_enough(&self, record: &PackageRecord) -> bool {
+        CondaBackend::record_released_at(record).is_none_or(|t| t <= self.before)
+    }
+
+    fn of(tv: &ToolVersion) -> Option<Self> {
+        tv.before_date.map(|before| Self {
+            before,
+            exact_version: tv.request_pinned_this_version(),
+        })
+    }
+}
+
+/// Whether `record` is one of those `specs` ask for.
+fn is_requested(specs: &[MatchSpec], record: &RepoDataRecord) -> bool {
+    specs
+        .iter()
+        .any(|spec| spec.matches(&record.package_record))
+}
+
+/// Whether `spec` asks for one version, rather than any that starts like it.
+fn names_one_version(spec: &MatchSpec) -> bool {
+    use rattler_conda_types::{EqualityOperator, VersionSpec};
+    matches!(
+        spec.version,
+        Some(VersionSpec::Exact(EqualityOperator::Equals, _))
+    )
+}
+
 /// The message `mise lock` shows when solving `tool_name` for `target` fails:
 /// it names the `minimum_release_age` cutoff the solver chose under, if any.
 fn lock_solve_failure(tool_name: &str, target: &str, before: Option<jiff::Timestamp>) -> String {
     match before {
         Some(before) => format!(
-            "failed to solve {tool_name} for {target} with packages released before {before} (minimum_release_age)"
+            "failed to solve {tool_name} for {target} under the minimum_release_age cutoff {before}"
         ),
         None => format!("failed to solve {tool_name} for {target}"),
     }
@@ -2068,7 +2199,7 @@ impl Backend for CondaBackend {
             platform,
             &tool_name,
             &target.to_key(),
-            tv.before_date,
+            ReleaseCutoff::of(tv),
         )
         .await?;
 
@@ -2199,6 +2330,7 @@ mod tests {
     #[cfg(unix)]
     use crate::file;
     use crate::toolset::ToolVersionOptions;
+    use itertools::Itertools;
     use rattler_conda_types::package::{
         ArchiveIdentifier, CondaArchiveType, DistArchiveType, IndexJson,
     };
@@ -2492,14 +2624,17 @@ mod tests {
         new.package_record.subdir = "noarch".to_string();
         let cutoff: jiff::Timestamp = "2024-06-01T00:00:00Z".parse().unwrap();
         let spec = || vec![exact_match_spec("vim", "9.2.0").unwrap()];
-        let lock = |fetched: eyre::Result<Vec<_>>, before| {
+        let lock = |fetched: eyre::Result<Vec<_>>, before: Option<jiff::Timestamp>| {
             CondaBackend::lock_records(
                 async { fetched },
                 spec(),
                 CondaPlatform::NoArch,
                 "vim",
                 "linux-x64",
-                before,
+                before.map(|before| super::ReleaseCutoff {
+                    before,
+                    exact_version: false,
+                }),
             )
         };
 
@@ -2507,7 +2642,7 @@ mod tests {
         let err = lock(Ok(vec![new.clone()]), Some(cutoff)).await.unwrap_err();
         assert_eq!(
             format!("{err:#}"),
-            "failed to solve vim for linux-x64 with packages released before 2024-06-01T00:00:00Z (minimum_release_age)"
+            "failed to solve vim for linux-x64 under the minimum_release_age cutoff 2024-06-01T00:00:00Z"
         );
         // A fetch failure says so, with nothing of the fetch's own error, chain
         // included, left to print a channel token.
@@ -2542,19 +2677,179 @@ mod tests {
         let records = vec![old_build, new_build, new_dep, undated];
 
         let cutoff: jiff::Timestamp = "2024-06-01T00:00:00Z".parse().unwrap();
-        let builds = |kept: Vec<RepoDataRecord>| {
+        let builds = |kept: Vec<&RepoDataRecord>| {
             kept.iter()
                 .map(|r| r.package_record.build.to_string())
                 .collect::<Vec<_>>()
         };
+        let spec = [super::exact_match_spec("vim", "9.1.0").unwrap()];
+        // An exact request with a build old enough takes that one.
+        for exact_version in [false, true] {
+            let cutoff = Some(super::ReleaseCutoff {
+                before: cutoff,
+                exact_version,
+            });
+            assert_eq!(
+                builds(CondaBackend::released_before(&records, &spec, cutoff)),
+                ["a_0", "h_0"]
+            );
+        }
         assert_eq!(
-            builds(CondaBackend::released_before(records.clone(), Some(cutoff))),
-            ["a_0", "h_0"]
-        );
-        assert_eq!(
-            builds(CondaBackend::released_before(records, None)).len(),
+            builds(CondaBackend::released_before(&records, &spec, None)).len(),
             4
         );
+    }
+
+    const OLD: &str = "2024-01-01T00:00:00Z";
+    const NEW: &str = "2024-06-10T00:00:00Z";
+
+    /// A noarch record `name-version-build` released at `released`.
+    fn released(package: &str, released: &str, depends: &[&str]) -> RepoDataRecord {
+        use rattler_conda_types::utils::TimestampMs;
+        let mut parts = package.rsplitn(3, '-');
+        let (build, version, name) = (
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+        );
+        let url = format!("https://conda.anaconda.org/conda-forge/noarch/{package}.conda");
+        let mut record = make_record(name, version, build, &url);
+        record.package_record.subdir = "noarch".to_string();
+        record.package_record.timestamp = Some(TimestampMs::from_timestamp_millis(
+            released.parse().unwrap(),
+        ));
+        record.package_record.depends = depends.iter().map(|d| d.to_string()).collect();
+        record
+    }
+
+    /// What an exact request for `vim` `version` solves to from `records`, under
+    /// a cutoff between [`OLD`] and [`NEW`].
+    fn solve_exact(records: Vec<RepoDataRecord>, version: &str) -> eyre::Result<Vec<String>> {
+        let solved = CondaBackend::solve_records(
+            records,
+            vec![super::exact_match_spec("vim", version).unwrap()],
+            super::CondaPlatform::NoArch,
+            Some(super::ReleaseCutoff {
+                before: "2024-06-01T00:00:00Z".parse().unwrap(),
+                exact_version: true,
+            }),
+        )?;
+        Ok(solved
+            .iter()
+            .map(|r| r.url.path().rsplit('/').next().unwrap().to_string())
+            .map(|file| file.trim_end_matches(".conda").to_string())
+            .sorted()
+            .collect())
+    }
+
+    #[test]
+    fn an_exact_version_with_no_old_build_takes_only_the_newer_packages_it_needs() {
+        let records = vec![
+            released(
+                "vim-9.2-a_0",
+                NEW,
+                &["libfoo >=2", "readline >=8", "bridge"],
+            ),
+            released("libfoo-1.0-h_0", OLD, &[]),
+            released("libfoo-2.0-h_0", NEW, &[]),
+            released("readline-8.2-h_0", OLD, &[]),
+            released("readline-8.3-h_0", NEW, &[]),
+            // an old package can be what needs a newer one
+            released("bridge-1.0-h_0", OLD, &["leaf"]),
+            released("leaf-1.0-h_0", NEW, &[]),
+        ];
+        assert_eq!(
+            solve_exact(records, "9.2").unwrap(),
+            [
+                "bridge-1.0-h_0",
+                "leaf-1.0-h_0",
+                "libfoo-2.0-h_0",
+                "readline-8.2-h_0",
+                "vim-9.2-a_0",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_build_the_solve_does_not_choose_lets_no_newer_dependency_in() {
+        let mut unusable = released("vim-9.2-b_1", NEW, &["libfoo >=2", "absent"]);
+        unusable.package_record.build_number = 1;
+        let records = vec![
+            released("vim-9.2-a_0", NEW, &["libfoo >=1"]),
+            unusable,
+            released("libfoo-1.0-h_0", OLD, &[]),
+            released("libfoo-2.0-h_0", NEW, &[]),
+        ];
+        assert_eq!(
+            solve_exact(records, "9.2").unwrap(),
+            ["libfoo-1.0-h_0", "vim-9.2-a_0"]
+        );
+    }
+
+    #[test]
+    fn a_newer_package_is_kept_where_the_old_one_that_would_do_cannot_be_installed() {
+        let mut preferred = released("helper-1.0-a_1", NEW, &["libfoo >=1"]);
+        preferred.package_record.build_number = 1;
+        let records = vec![
+            released("vim-9.2-a_0", NEW, &["helper"]),
+            preferred,
+            released("helper-1.0-b_0", NEW, &["libfoo >=2"]),
+            released("libfoo-1.0-h_0", OLD, &["absent"]),
+            released("libfoo-2.0-h_0", NEW, &[]),
+        ];
+        assert_eq!(
+            solve_exact(records, "9.2").unwrap(),
+            ["helper-1.0-a_1", "libfoo-2.0-h_0", "vim-9.2-a_0"]
+        );
+    }
+
+    #[test]
+    fn a_constraint_no_old_package_meets_lets_a_newer_one_in() {
+        let mut main = released("vim-9.2-a_0", NEW, &["libfoo"]);
+        main.package_record.constrains = vec!["libfoo >=2".to_string()];
+        let records = vec![
+            main,
+            released("libfoo-1.0-h_0", OLD, &[]),
+            released("libfoo-2.0-h_0", NEW, &[]),
+        ];
+        assert_eq!(
+            solve_exact(records, "9.2").unwrap(),
+            ["libfoo-2.0-h_0", "vim-9.2-a_0"]
+        );
+    }
+
+    #[test]
+    fn dropping_a_newer_package_brings_in_no_other() {
+        let records = vec![
+            released("vim-9.2-a_0", NEW, &["helper"]),
+            released("helper-2.0-h_0", NEW, &["x"]),
+            // would do without x, at the price of two other newer packages
+            released("helper-1.0-h_0", NEW, &["y", "z"]),
+            released("x-1.0-h_0", NEW, &[]),
+            released("y-1.0-h_0", NEW, &[]),
+            released("z-1.0-h_0", NEW, &[]),
+        ];
+        assert_eq!(
+            solve_exact(records, "9.2").unwrap(),
+            ["helper-2.0-h_0", "vim-9.2-a_0", "x-1.0-h_0"]
+        );
+    }
+
+    #[test]
+    fn a_failed_exact_solve_names_what_blocked_it_with_newer_dependencies() {
+        let records = vec![
+            released("vim-9.2-a_0", NEW, &["bridge"]),
+            released("bridge-1.0-h_0", NEW, &["leaf"]),
+        ];
+        let err = solve_exact(records, "9.2").unwrap_err();
+        assert!(err.to_string().contains("leaf"), "{err}");
+    }
+
+    #[test]
+    fn a_version_pattern_gets_no_newer_builds() {
+        let records = vec![released("vim-9.2.1-a_0", NEW, &[])];
+        let err = solve_exact(records, "9.2.*").unwrap_err();
+        assert!(err.to_string().contains("minimum_release_age"), "{err}");
     }
 
     #[test]

@@ -2,6 +2,8 @@
 
 # An exact conda version names no build: a build the channel listed within
 # minimum_release_age is held back, and install and lock pick the same build.
+# A version with no build that old is installed when named exactly, with newer
+# dependencies only where no old enough package satisfies it.
 
 CHANNEL_ROOT="$TMPDIR/conda-channel"
 mkdir -p "$CHANNEL_ROOT/channel/noarch"
@@ -18,15 +20,24 @@ subdir = Path("channel") / "noarch"
 name = "release-age-fixture"
 version = "1.0.0"
 now_ms = int(time.time() * 1000)
-builds = {
+year_ago_ms = now_ms - 365 * 24 * 3600 * 1000
+builds = [
     # listed a year ago
-    0: (now_ms - 365 * 24 * 3600 * 1000, "old-build"),
+    (name, version, 0, year_ago_ms, "old-build", []),
     # listed just now
-    1: (now_ms, "new-build"),
-}
+    (name, version, 1, now_ms, "new-build", []),
+    # versions with no build listed before now
+    (name, "2.0.0", 0, now_ms, "new-version", []),
+    (name, "3.0.0", 0, now_ms, "needs-new-dep",
+     ["release-age-dep >=2", "release-age-other >=1"]),
+    ("release-age-dep", "1.0.0", 0, year_ago_ms, "dep-1", []),
+    ("release-age-dep", "2.0.0", 0, now_ms, "dep-2", []),
+    ("release-age-other", "1.0.0", 0, year_ago_ms, "other-1", []),
+    ("release-age-other", "2.0.0", 0, now_ms, "other-2", []),
+]
 
 packages = {}
-for build_number, (timestamp, output) in builds.items():
+for name, version, build_number, timestamp, output, depends in builds:
     archive_name = f"{name}-{version}-{build_number}.tar.bz2"
     files = {f"bin/{name}": f"#!/bin/sh\nprintf '{output}\\n'\n".encode()}
     index = {
@@ -34,7 +45,7 @@ for build_number, (timestamp, output) in builds.items():
         "version": version,
         "build": str(build_number),
         "build_number": build_number,
-        "depends": [],
+        "depends": depends,
         "subdir": "noarch",
         "timestamp": timestamp,
     }
@@ -96,9 +107,30 @@ mise lock --platform linux-x64
 assert_succeed "grep -q 'release-age-fixture-1.0.0-0.tar.bz2' mise.lock"
 assert_fail "grep -q 'release-age-fixture-1.0.0-1.tar.bz2' mise.lock"
 
+# `latest` does not choose a version inside the cutoff.
+assert "mise latest 'conda:release-age-fixture[channel=$CHANNEL]'" "1.0.0"
+
+# Naming such a version installs and locks it.
+mise install "conda:release-age-fixture[channel=$CHANNEL]@2.0.0"
+assert "mise exec 'conda:release-age-fixture[channel=$CHANNEL]@2.0.0' -- release-age-fixture" "new-version"
+sed -i.bak 's|version = "1.0.0"|version = "2.0.0"|' mise.toml
+rm mise.lock
+mise lock --platform linux-x64
+assert_succeed "grep -q 'release-age-fixture-2.0.0-0.tar.bz2' mise.lock"
+
+# A dependency is newer only where nothing old enough satisfies the version.
+sed -i.bak 's|version = "2.0.0"|version = "3.0.0"|' mise.toml
+rm mise.lock
+mise install
+assert "mise exec -- release-age-fixture" "needs-new-dep"
+assert_succeed "grep -q 'release-age-dep-2.0.0-0.tar.bz2' mise.lock"
+assert_succeed "grep -q 'release-age-other-1.0.0-0.tar.bz2' mise.lock"
+assert_fail "grep -q 'release-age-other-2.0.0-0.tar.bz2' mise.lock"
+sed -i.bak 's|version = "3.0.0"|version = "1.0.0"|' mise.toml
+
 # Without a cutoff the newest build is chosen.
 mise uninstall -a conda:release-age-fixture
 rm mise.lock
-sed -i 's|minimum_release_age = "7d"|minimum_release_age = "0s"|' mise.toml
+sed -i.bak 's|minimum_release_age = "7d"|minimum_release_age = "0s"|' mise.toml
 mise install
 assert "mise exec -- release-age-fixture" "new-build"
