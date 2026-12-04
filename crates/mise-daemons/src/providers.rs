@@ -588,12 +588,19 @@ fn postgres_identity_guard(execution: &Execution, owned: &OwnedResource) -> Resu
         .data_dir
         .canonicalize()
         .unwrap_or_else(|_| execution.data_dir.clone());
+    // PostgreSQL reports the path it was started with, cleaned up lexically
+    // but with its symlinks left alone; the canonical spelling covers a server
+    // started through the resolved path.
+    let spellings = [
+        literal(&execution.data_dir),
+        literal(&lexically_clean(&execution.data_dir)),
+        literal(&canonical),
+    ]
+    .join(", ");
     let body = format!(
-        "BEGIN IF current_setting('data_directory') NOT IN ({}, {}) THEN \
+        "BEGIN IF current_setting('data_directory') NOT IN ({spellings}) THEN \
          RAISE EXCEPTION 'the server on this port does not serve the data of provider {}'; \
          END IF; END",
-        literal(&execution.data_dir),
-        literal(&canonical),
         owned.provider
     );
     // A dollar quote ends at the first copy of its delimiter, quoted path or
@@ -603,6 +610,28 @@ fn postgres_identity_guard(execution: &Execution, owned: &OwnedResource) -> Resu
         .find(|delimiter| !body.contains(delimiter.as_str()))
         .expect("a body of finite length leaves some delimiter unused");
     Ok(format!("DO {delimiter} {body} {delimiter}"))
+}
+
+/// A path the way PostgreSQL's `canonicalize_path` writes it: no `.`, no
+/// repeated or trailing separators, and each `..` taken out with the component
+/// before it, without looking at the filesystem.
+fn lexically_clean(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(clean.components().next_back(), Some(Component::Normal(_))) {
+                    clean.pop();
+                } else {
+                    clean.push("..");
+                }
+            }
+            other => clean.push(other.as_os_str()),
+        }
+    }
+    clean
 }
 
 /// Runs one statement against a PostgreSQL or CockroachDB provider as its local
@@ -1045,6 +1074,17 @@ mod tests {
         assert!(
             guard.contains(&quoted.to_string_lossy().replace('\'', "''")),
             "{guard}"
+        );
+
+        // The spelling PostgreSQL reports for a path given with `.`, `..`,
+        // and doubled or trailing separators.
+        assert_eq!(
+            lexically_clean(Path::new("/var/run/./pg//data/../data/")),
+            PathBuf::from("/var/run/pg/data")
+        );
+        assert_eq!(
+            lexically_clean(Path::new("../pg/data")),
+            PathBuf::from("../pg/data")
         );
 
         // So does a dollar quote: the block's delimiter is one the path lacks.

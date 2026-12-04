@@ -147,7 +147,8 @@ state directory.
 Pruning requires pitchfork. mise keeps a project's state, and says why, when it
 cannot read the project path or state file, take the project lock, confirm that
 the daemons have stopped, unregister their config, or drop the project's
-database on a provider that is stopped or still has clients connected. It also
+database on a provider that is stopped or, for PostgreSQL, still has clients
+connected; CockroachDB drops a database even with clients connected. It also
 keeps state if the project directory reappears before removal.
 
 A database's PID or lock file can also block removal. A PID file naming a live
