@@ -1472,8 +1472,42 @@ impl GitPlumbing {
         if let Some(parent) = self.git_dir.parent() {
             crate::file::create_dir_all(parent)?;
         }
+        self.create_bare(None)
+    }
+
+    /// The hash algorithm of the repository's objects: `sha1` or `sha256`.
+    pub fn object_format(&self) -> Result<String> {
+        self.output_str(PlumbingCall::new(["rev-parse", "--show-object-format"]))
+    }
+
+    /// Replaces the repository with an empty one in `object_format`. Every
+    /// object and ref is discarded, so only call this on a repository that
+    /// holds nothing worth keeping. The old repository stays if the new one
+    /// cannot be created.
+    pub fn reinit_bare(&self, object_format: &str) -> Result<()> {
+        let parent = self
+            .git_dir
+            .parent()
+            .ok_or_else(|| eyre!("a repository needs a parent directory"))?;
+        let staging = tempfile::tempdir_in(parent)?;
+        let fresh = Self::new(staging.path().join("repo.git"));
+        fresh.create_bare(Some(object_format))?;
+        let old = staging.path().join("old.git");
+        std::fs::rename(&self.git_dir, &old)?;
+        if let Err(err) = std::fs::rename(&fresh.git_dir, &self.git_dir) {
+            std::fs::rename(&old, &self.git_dir)?;
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    fn create_bare(&self, object_format: Option<&str>) -> Result<()> {
         let mut cmd = self.base_command()?;
-        cmd.args(["init", "--bare", "--quiet"]).arg(&self.git_dir);
+        cmd.args(["init", "--bare", "--quiet"]);
+        if let Some(object_format) = object_format {
+            cmd.arg(format!("--object-format={object_format}"));
+        }
+        cmd.arg(&self.git_dir);
         run_plumbing(cmd, None)?;
         for (key, value) in [
             ("core.autocrlf", "false"),

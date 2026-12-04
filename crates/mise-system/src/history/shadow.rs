@@ -340,6 +340,51 @@ impl HistoryRepo {
         self.git.git_dir()
     }
 
+    /// `sha1` or `sha256`.
+    pub(crate) fn object_format(&self) -> Result<String> {
+        self.git.object_format()
+    }
+
+    /// Gives this history the object format of the repository at `url`: Git
+    /// cannot fetch or push between `sha1` and `sha256`. Only a history with
+    /// nothing recorded can change; `Ok(true)` says this one did.
+    pub(crate) fn match_object_format(&self, format: &str, url: &str) -> Result<bool> {
+        if self.git.object_format()? == format {
+            return Ok(false);
+        }
+        let store = self
+            .dir()
+            .parent()
+            .ok_or_else(|| eyre::eyre!("the history repository has no parent directory"))?;
+        let _lock = mise_util::lock_file::LockFile::at(&store.join("store")).lock()?;
+        // another process may have changed it while this one waited
+        let current = self.git.object_format()?;
+        if current == format {
+            return Ok(true);
+        }
+        if !self.list_refs("refs/")?.is_empty() {
+            bail!(
+                "{url} uses Git's {format} object format, but the local history ({}) uses {current} and already holds commits; Git cannot synchronize the two. Connect a {current} repository, or start a new history: stop the history watcher, move {} aside, then run `mise dot origin set {url}`. The old checkpoints stay in the moved directory.",
+                display_path(self.dir()),
+                display_path(store),
+            );
+        }
+        self.git.reinit_bare(format).wrap_err_with(|| {
+            format!("recreating the local history in the {format} object format of {url}")
+        })?;
+        // cached ciphertext ids name objects in the old format
+        match std::fs::remove_file(store.join("index/encryption.json")) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+        *self
+            .transient
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Default::default();
+        debug!("history: the local history now uses the {format} object format of {url}");
+        Ok(true)
+    }
+
     /// The tracked set as a tree to commit: a local-only path keeps what
     /// this history already held for it ([`Self::carry_local`]).
     pub(crate) fn capture_tracked(

@@ -4,6 +4,7 @@
 //! never `--mirror`, never `--all`.
 
 use eyre::{Result, bail};
+use mise_util::git::GitPlumbing;
 
 use crate::history::shadow::HistoryRepo;
 
@@ -113,15 +114,57 @@ impl<'a> Remote<'a> {
         let output = self.repo.network(args)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if stderr.contains("couldn't find remote ref")
-                || stderr.contains("Couldn't find remote ref")
+            let missing = stderr.contains("couldn't find remote ref")
+                || stderr.contains("Couldn't find remote ref");
+            // Git reports a missing branch for an empty repository of either
+            // object format, so check before a push that could never work.
+            if (missing || stderr.contains("mismatched algorithms"))
+                && let Some(format) = self.object_format()?
+                && self.repo.match_object_format(format, &self.url)?
             {
+                return self.fetch_with_depth(branch, shallow);
+            }
+            if missing {
                 // an empty repository, or a branch not yet created
                 return Ok(false);
             }
             return Err(NetworkError(format!("fetching {}: {}", self.url, stderr.trim())).into());
         }
         Ok(true)
+    }
+
+    /// The repository's object format, or `None` when it cannot be told.
+    fn object_format(&self) -> Result<Option<&'static str>> {
+        if let Some((oid, _)) = self.ls_remote()?.first() {
+            return Ok(match oid.len() {
+                40 => Some("sha1"),
+                64 => Some("sha256"),
+                _ => None,
+            });
+        }
+        // An empty repository lists no object id, but a clone of it is
+        // created in its format.
+        let temp = tempfile::tempdir()?;
+        let clone = temp.path().join("empty.git");
+        let Some(path) = clone.to_str() else {
+            return Ok(None);
+        };
+        let output = self
+            .repo
+            .network(["clone", "--bare", "--quiet", "--", &self.url, path])?;
+        if !output.status.success() {
+            debug!(
+                "history: cannot tell the object format of {}: {}",
+                self.url,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            return Ok(None);
+        }
+        Ok(match GitPlumbing::new(clone).object_format()?.as_str() {
+            "sha1" => Some("sha1"),
+            "sha256" => Some("sha256"),
+            _ => None,
+        })
     }
 
     /// Pushes without force. Check the observed branch before attempting the

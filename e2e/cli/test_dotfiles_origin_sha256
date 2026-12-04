@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2016
+# A SHA-256 setup repository: a history with nothing recorded takes its object
+# format, and one that already holds SHA-1 checkpoints is refused up front.
+require_cmd git
+
+origin="$PWD/sha256.git"
+git init -q --bare -b main --object-format=sha256 "$origin"
+repo="$MISE_STATE_DIR/history/repo.git"
+
+# Checkpoints recorded before connecting are SHA-1, which Git cannot push to a
+# SHA-256 repository: connecting says so and leaves no connection behind.
+echo local >~/.native
+assert_succeed "mise bootstrap dotfiles track ~/.native"
+head="$(git --git-dir="$repo" rev-parse refs/heads/main)"
+assert_fail "mise bootstrap dotfiles origin set file://$origin --sync manual --yes" "uses Git's sha256 object format"
+assert "git --git-dir=$repo rev-parse refs/heads/main" "$head"
+assert_not_contains "cat $MISE_CONFIG_DIR/config.local.toml 2>/dev/null || true" "history.origin"
+
+# The recovery the error names: with the old history moved aside, the new one
+# takes the empty repository's format and publishes to it.
+mv "$MISE_STATE_DIR/history" "$PWD/old-history"
+assert_succeed "mise bootstrap dotfiles origin set file://$origin --sync manual --yes"
+assert "git --git-dir=$repo rev-parse --show-object-format" "sha256"
+assert_succeed "mise bootstrap dotfiles sync"
+assert "git --git-dir=$origin rev-parse refs/heads/main" "$(git --git-dir="$repo" rev-parse refs/heads/main)"
+
+# A second machine takes the published SHA-256 repository.
+export HOME="$PWD/second"
+export MISE_CONFIG_DIR="$HOME/.config/mise" MISE_STATE_DIR="$HOME/.local/state/mise"
+mkdir -p "$MISE_CONFIG_DIR"
+assert_succeed "mise bootstrap --adopt file://$origin --yes"
+assert "cat $HOME/.native" "local"
+assert "git --git-dir=$MISE_STATE_DIR/history/repo.git rev-parse --show-object-format" "sha256"
+
+# An ordinary SHA-256 repository is probed, found unmarked, and cloned as before.
+plain="$PWD/plain-sha256"
+git init -q -b main --object-format=sha256 "$plain"
+echo '[env]' >"$plain/config.toml"
+git -C "$plain" add config.toml
+git -C "$plain" -c user.name=t -c user.email=t@example.com commit -qm config
+export HOME="$PWD/third"
+export MISE_CONFIG_DIR="$HOME/.config/mise" MISE_STATE_DIR="$HOME/.local/state/mise"
+mkdir -p "$HOME"
+assert_succeed "mise bootstrap --adopt file://$plain --yes"
+assert "cat $MISE_CONFIG_DIR/config.toml" "[env]"

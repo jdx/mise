@@ -74,6 +74,7 @@ fn preview_store(store: &Store) -> Result<(tempfile::TempDir, Store)> {
         .ok_or_else(|| eyre::eyre!("preview requires git"))?;
     let url = url::Url::from_file_path(source.dir())
         .map_err(|_| eyre::eyre!("cannot address the local history repository"))?;
+    destination.match_object_format(&source.object_format()?, url.as_str())?;
     let copied = destination.network(["fetch", "--no-tags", url.as_str(), "+refs/*:refs/*"])?;
     if !copied.status.success() {
         bail!("could not snapshot the local history repository for preview");
@@ -522,6 +523,7 @@ fn seed_confirmed_fetch_locked(store: &Store, preview: &Store) -> Result<()> {
         .ok_or_else(|| eyre::eyre!("setup requires git"))?;
     let url = url::Url::from_file_path(source.dir())
         .map_err(|_| eyre::eyre!("cannot address the preview repository"))?;
+    destination.match_object_format(&source.object_format()?, url.as_str())?;
     let refspec = format!("+{UPSTREAM_REF}:{UPSTREAM_REF}");
     let copied = destination.network(["fetch", "--no-tags", "--", url.as_str(), &refspec])?;
     // git reports success while refusing some updates (from a shallow
