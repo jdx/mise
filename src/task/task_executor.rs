@@ -79,6 +79,8 @@ pub struct TaskRunContext<'a> {
     pub allow_during_interruption: bool,
     /// Context of this task's live OpenTelemetry span, when trace export is on.
     pub otel_span_cx: Option<opentelemetry::trace::SpanContext>,
+    /// Collects what the task's commands used, for its span.
+    pub usage: Option<Arc<crate::cmd::UsageRecorder>>,
     /// A task another task's run entry started. It never receives a command-line grant.
     pub injected: bool,
     /// Started by a run entry of a task that holds task locks: it runs under that task's
@@ -101,6 +103,8 @@ struct TaskExecContext<'a> {
     /// Context of this task's live OpenTelemetry span, used to correlate
     /// exported log records with the task that produced them.
     otel_span_cx: Option<&'a opentelemetry::trace::SpanContext>,
+    /// Collects what the task's run entries used, for its span.
+    usage: Option<&'a Arc<crate::cmd::UsageRecorder>>,
     /// The values this task was granted. Added to the child's env only inside `exec_program`,
     /// after every render and after `__MISE_DIFF` was computed.
     secrets: Option<&'a SpawnSecrets>,
@@ -868,6 +872,7 @@ impl TaskExecutor {
             permit,
             allow_during_interruption,
             otel_span_cx,
+            usage,
             injected,
             covered,
             env_resolved,
@@ -1406,6 +1411,7 @@ impl TaskExecutor {
             run_log: &run_log,
             allow_during_interruption,
             otel_span_cx: otel_span_cx.as_ref(),
+            usage: usage.as_ref(),
             secrets: spawn_secrets.as_ref(),
             covered,
             sandbox_tmp: sandbox_tmp.as_ref(),
@@ -2532,6 +2538,7 @@ impl TaskExecutor {
             run_log,
             allow_during_interruption,
             otel_span_cx,
+            usage,
             secrets,
             covered: _,
             sandbox_tmp,
@@ -3036,6 +3043,9 @@ impl TaskExecutor {
                 });
         if let Some(timeout) = effective_timeout {
             cmd = cmd.with_timeout(timeout);
+        }
+        if let Some(usage) = usage {
+            cmd = cmd.record_usage(usage.clone());
         }
         // Apply sandbox async (DNS resolution for macOS) before spawning.
         cmd.apply_sandbox().await?;

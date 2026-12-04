@@ -33,8 +33,6 @@ use bytesize::ByteSize;
 use eyre::{Context, Result, bail, eyre};
 use futures_util::FutureExt;
 use itertools::Itertools;
-// Brings `Span::span_context` into scope for the live task spans.
-use opentelemetry::trace::Span as _;
 use serde::Serialize;
 use std::panic::AssertUnwindSafe;
 use tokio::sync::Mutex;
@@ -1989,6 +1987,7 @@ impl Run {
                 .as_ref()
                 .map(|t| t.start_task(&task, &otel_args, ctx.config.project_root.as_ref()));
             let otel_span_cx = otel_span.as_ref().map(|span| span.span_context().clone());
+            let usage = otel_span.as_ref().map(|span| span.usage_recorder());
             let report_id = this.run_report.as_ref().map(|report| report.start(&task));
             let env_resolved = this
                 .task_history
@@ -2009,6 +2008,7 @@ impl Run {
                 permit: &mut permit,
                 allow_during_interruption,
                 otel_span_cx,
+                usage,
                 injected,
                 covered,
                 env_resolved,

@@ -1141,3 +1141,31 @@ fn test_spawn_error_does_not_blame_a_program_that_exists() {
     assert!(!message.contains("not found"), "{message:?}");
     assert!(message.contains("No such file or directory"), "{message:?}");
 }
+
+/// A piped stdin nothing writes to must be closed, or a command that reads it
+/// never exits. `measured` covers the path that reaps with `wait4`.
+#[cfg(unix)]
+#[tokio::test]
+async fn execute_async_closes_an_unwritten_stdin_pipe() {
+    use super::CmdLineRunner;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    for measured in [false, true] {
+        let piped = CmdLineRunner::new("cat").stdin(Stdio::piped());
+        // Raw mode inherits stdin unless a string was given, which it then
+        // doesn't write.
+        let raw = CmdLineRunner::new("cat")
+            .stdin_string("unwritten")
+            .raw(true);
+        for mut runner in [piped, raw] {
+            if measured {
+                runner = runner.record_usage(Default::default());
+            }
+            tokio::time::timeout(Duration::from_secs(10), runner.execute_async())
+                .await
+                .expect("cat should see the end of its input")
+                .unwrap();
+        }
+    }
+}

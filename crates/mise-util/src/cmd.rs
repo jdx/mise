@@ -1,6 +1,9 @@
 mod bounded;
 #[cfg(windows)]
 pub mod ctrl_c_group;
+mod resource_usage;
+
+pub use resource_usage::{ResourceUsage, UsageRecorder};
 #[cfg(unix)]
 use std::collections::HashSet;
 use std::collections::{HashMap, VecDeque};
@@ -8,6 +11,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt::{Debug, Display, Formatter};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
 #[cfg(panic = "abort")]
 use std::sync::TryLockError;
@@ -318,6 +322,58 @@ fn chain_observers<'a, F: Fn(&str) + Send + 'a>(
     }
 }
 
+/// A spawned child, split into its pipes and the future of its exit.
+struct WaitableChild {
+    id: u32,
+    stdin: Option<tokio::process::ChildStdin>,
+    stdout: Option<tokio::process::ChildStdout>,
+    stderr: Option<tokio::process::ChildStderr>,
+    wait: Pin<Box<dyn Future<Output = std::io::Result<ExitStatus>> + Send>>,
+}
+
+impl From<tokio::process::Child> for WaitableChild {
+    fn from(mut child: tokio::process::Child) -> Self {
+        Self {
+            id: child.id().unwrap_or_default(),
+            stdin: child.stdin.take(),
+            stdout: child.stdout.take(),
+            stderr: child.stderr.take(),
+            wait: Box::pin(async move { child.wait().await }),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl WaitableChild {
+    /// Wait on a thread of its own, which also reaps the process if the
+    /// future is dropped first.
+    fn measured(
+        mut child: std::process::Child,
+        recorder: Arc<UsageRecorder>,
+    ) -> std::io::Result<Self> {
+        use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
+        let id = child.id();
+        let stdin = child.stdin.take().map(ChildStdin::from_std).transpose()?;
+        let stdout = child.stdout.take().map(ChildStdout::from_std).transpose()?;
+        let stderr = child.stderr.take().map(ChildStderr::from_std).transpose()?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        thread::spawn(move || {
+            let result = resource_usage::wait4(&child).map(|(status, usage)| {
+                recorder.record(usage);
+                status
+            });
+            let _ = tx.send(result);
+        });
+        Ok(Self {
+            id,
+            stdin,
+            stdout,
+            stderr,
+            wait: Box::pin(async move { rx.await.map_err(std::io::Error::other)? }),
+        })
+    }
+}
+
 pub struct CmdLineRunner<'a> {
     cmd: Command,
     pr: Option<&'a dyn SingleReport>,
@@ -340,6 +396,9 @@ pub struct CmdLineRunner<'a> {
     inherit_env: bool,
     stdio: PendingStdio,
     kill_on_drop: bool,
+    /// Receives what the process used, see [`Self::record_usage`].
+    #[cfg(unix)]
+    usage: Option<Arc<UsageRecorder>>,
     /// Left running by [`Self::kill_unspared`], see [`Self::spare_from_failure_kill`].
     spared: bool,
     /// The arguments to show in place of the real ones, see [`Self::display_args`].
@@ -1121,6 +1180,8 @@ impl<'a> CmdLineRunner<'a> {
             inherit_env: true,
             stdio: PendingStdio::defaults(),
             kill_on_drop: false,
+            #[cfg(unix)]
+            usage: None,
             spared: false,
             display_args: None,
             #[cfg(windows)]
@@ -1560,6 +1621,22 @@ impl<'a> CmdLineRunner<'a> {
         self
     }
 
+    /// Report the process's CPU time and peak memory to `recorder` once it
+    /// exits, successfully or not. Only the `execute_async` methods do this,
+    /// and only on Unix.
+    pub fn record_usage(self, recorder: Arc<UsageRecorder>) -> Self {
+        #[cfg(unix)]
+        return Self {
+            usage: Some(recorder),
+            ..self
+        };
+        #[cfg(not(unix))]
+        {
+            drop(recorder);
+            self
+        }
+    }
+
     pub fn execute(mut self) -> Result<()> {
         let read_lock = raw_read_lock_blocking();
         debug!("$ {self}");
@@ -1773,11 +1850,11 @@ impl<'a> CmdLineRunner<'a> {
         prepare_execute_child(self.cmd.as_std_mut());
         self.interrupt_on_timeout();
         let mut cp = self
-            .spawn_async_with_etxtbsy_retry()
+            .spawn_waitable()
             .await
             .map_err(|err| self.name_missing_program(err))
             .wrap_err_with(|| format!("failed to execute command: {self}"))?;
-        let id = cp.id().unwrap_or_default();
+        let id = cp.id;
         register_running_pid(id, self.spared);
         if is_cancelled() {
             #[cfg(unix)]
@@ -1835,6 +1912,8 @@ impl<'a> CmdLineRunner<'a> {
                 let _ = stdin.write_all(text.as_bytes()).await;
             });
         }
+        // Close a pipe nothing writes to, so a command reading it sees the end.
+        drop(cp.stdin.take());
         #[cfg(not(target_os = "windows"))]
         let mut sighandle = None;
         #[cfg(not(target_os = "windows"))]
@@ -1860,7 +1939,7 @@ impl<'a> CmdLineRunner<'a> {
         // `--quiet` it was never printed at all.
         let mut last_stderr: Option<String> = None;
         let mut status = None;
-        let mut wait = Box::pin(cp.wait());
+        let mut wait = cp.wait;
         loop {
             tokio::select! {
                 result = &mut wait, if status.is_none() => {
@@ -2376,10 +2455,12 @@ impl<'a> CmdLineRunner<'a> {
         self.stdio.stderr = Some(Stdio::inherit());
         self.interrupt_on_timeout();
         let mut cp = self
-            .spawn_async_with_etxtbsy_retry()
+            .spawn_waitable()
             .await
             .map_err(|err| self.name_missing_program(err))?;
-        let id = cp.id().unwrap_or_default();
+        // Nothing writes to a piped stdin here; close it as above.
+        drop(cp.stdin.take());
+        let id = cp.id;
         if is_cancelled() {
             #[cfg(unix)]
             signal_process_tree(id, nix::sys::signal::SIGINT);
@@ -2389,7 +2470,7 @@ impl<'a> CmdLineRunner<'a> {
         let timeout_guard = self
             .timeout
             .map(|t| TimeoutGuard::new(t, id, self.interruptible()));
-        let status = cp.wait().await?;
+        let status = cp.wait.await?;
         #[cfg(windows)]
         forget_job(id);
         let timed_out_by_exit = timed_out_at_exit(timeout_guard.as_ref());
@@ -2483,15 +2564,50 @@ impl<'a> CmdLineRunner<'a> {
                 }
                 #[cfg(not(windows))]
                 Ok(child) => return Ok(child),
-                Err(err) if Self::is_etxtbsy(&err) && attempt < 3 => {
-                    attempt += 1;
-                    trace!("retrying spawn after ETXTBSY (attempt {}/3)", attempt);
-                    // Exponential backoff: 50ms, 100ms, 200ms
-                    std::thread::sleep(std::time::Duration::from_millis(50 * (1 << (attempt - 1))));
-                }
-                Err(err) => return Err(err),
+                Err(err) => match Self::etxtbsy_backoff(&err, &mut attempt) {
+                    Some(delay) => std::thread::sleep(delay),
+                    None => return Err(err),
+                },
             }
         }
+    }
+
+    /// Spawns the command for the `execute_async` methods. With a usage
+    /// recorder on Unix, mise reaps the process itself: tokio's reaper discards
+    /// what `wait4` reports.
+    async fn spawn_waitable(&mut self) -> std::io::Result<WaitableChild> {
+        #[cfg(unix)]
+        if let Some(recorder) = self.usage.clone()
+            && !self.kill_on_drop
+        {
+            let child = self.spawn_std_child_with_async_etxtbsy_retry().await?;
+            return WaitableChild::measured(child, recorder);
+        }
+        let child = self.spawn_async_with_etxtbsy_retry().await?;
+        Ok(WaitableChild::from(child))
+    }
+
+    /// [`Self::spawn_with_etxtbsy_retry`] for async callers: it yields to the
+    /// runtime between attempts.
+    #[cfg(unix)]
+    async fn spawn_std_child_with_async_etxtbsy_retry(
+        &mut self,
+    ) -> std::io::Result<std::process::Child> {
+        self.prepare_spawn();
+        let mut attempt = 0;
+        let child = loop {
+            match self.cmd.as_std_mut().spawn() {
+                Ok(child) => break child,
+                Err(err) => match Self::etxtbsy_backoff(&err, &mut attempt) {
+                    Some(delay) => tokio::time::sleep(delay).await,
+                    None => return Err(err),
+                },
+            }
+        };
+        if let Some(on_spawn) = self.on_spawn.take() {
+            on_spawn();
+        }
+        Ok(child)
     }
 
     /// Spawns the command, then runs the [`Self::with_on_spawn`] callback once it started.
@@ -2530,13 +2646,10 @@ impl<'a> CmdLineRunner<'a> {
                 }
                 #[cfg(not(windows))]
                 Ok(child) => return Ok(child),
-                Err(err) if Self::is_etxtbsy(&err) && attempt < 3 => {
-                    attempt += 1;
-                    trace!("retrying spawn after ETXTBSY (attempt {}/3)", attempt);
-                    tokio::time::sleep(std::time::Duration::from_millis(50 * (1 << (attempt - 1))))
-                        .await;
-                }
-                Err(err) => return Err(err),
+                Err(err) => match Self::etxtbsy_backoff(&err, &mut attempt) {
+                    Some(delay) => tokio::time::sleep(delay).await,
+                    None => return Err(err),
+                },
             }
         }
     }
@@ -2671,6 +2784,17 @@ impl<'a> CmdLineRunner<'a> {
             );
         }
         Ok(())
+    }
+
+    /// How long to wait before spawning again after `err`, or `None` to give
+    /// up: three retries of a busy executable, at 50ms, 100ms and 200ms.
+    fn etxtbsy_backoff(err: &std::io::Error, attempt: &mut u32) -> Option<Duration> {
+        if !Self::is_etxtbsy(err) || *attempt >= 3 {
+            return None;
+        }
+        *attempt += 1;
+        trace!("retrying spawn after ETXTBSY (attempt {attempt}/3)");
+        Some(Duration::from_millis(50 * (1 << (*attempt - 1))))
     }
 
     #[cfg(unix)]
