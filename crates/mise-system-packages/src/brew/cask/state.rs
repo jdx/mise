@@ -755,6 +755,7 @@ pub(super) fn write_receipt_with_flight_targets(
         targets,
         prune_safe: prune_blocker.is_none(),
         prune_blocker,
+        zap: Some(CaskZapRecord::from_cask(cask)),
     };
     let body = toml::to_string_pretty(&receipt)?;
     write_durable_file(&caskroom.join(".mise-cask.toml"), body.as_bytes())?;
@@ -1528,6 +1529,7 @@ pub(super) fn cask_prune_plan_from_tokens(
             token,
             version,
             forced: None,
+            zap: None,
             version_dir,
             receipt,
         };
@@ -1638,6 +1640,9 @@ pub(super) fn apply_cask_prune_plan_in(
     if dry_run {
         for candidate in &plan.remove {
             miseprintln!("remove brew-cask:{}@{}", candidate.token, candidate.version);
+            for action in candidate.zap.iter().flat_map(CaskZapPlan::describe) {
+                miseprintln!("  zap: {action}");
+            }
         }
         return Ok(0);
     }
@@ -1707,7 +1712,12 @@ pub(super) fn apply_cask_prune_plan_in(
             remove_cask_journals_in(state_dir, CaskManager::BrewCask, &candidate.token)
         };
         match remove() {
-            Ok(()) => removed += 1,
+            Ok(()) => {
+                removed += 1;
+                if let Some(zap) = &candidate.zap {
+                    apply_cask_zap(&candidate.token, zap);
+                }
+            }
             Err(err) => warn!(
                 "brew-cask:{}: failed to apply planned removal; continuing: {err:#}",
                 candidate.token
@@ -1846,6 +1856,23 @@ impl CaskClaims {
             }
         }
         Ok(Self(claims))
+    }
+
+    /// Whether a `brew-cask` token outside `removing`, or any `macos-app`,
+    /// claims a path at or below `root`
+    pub(super) fn claimed_within(&self, removing: &BTreeSet<String>, root: &Path) -> bool {
+        self.0
+            .iter()
+            .filter(|claim| {
+                claim.manager != CaskManager::BrewCask || !removing.contains(&claim.token)
+            })
+            .any(|claim| {
+                claim.path.starts_with(root)
+                    || claim
+                        .canonical
+                        .as_ref()
+                        .is_some_and(|path| path.starts_with(root))
+            })
     }
 
     /// Whether a cask other than `manager:token` claims `target`, with the

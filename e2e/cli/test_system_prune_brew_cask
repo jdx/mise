@@ -47,3 +47,42 @@ assert_contains "$hint" "remove brew-cask:example@1.0.0"
 assert_succeed "mise bootstrap packages prune --manager brew-cask --yes"
 assert_fail "test -e $target"
 assert_fail "test -e $prefix/Caskroom/example"
+
+assert_fail "mise bootstrap packages prune --manager brew --zap" "--zap only applies to --manager brew-cask"
+
+# --zap removes the files the receipt's zap stanza lists, on macOS only.
+if [[ "$(uname -s)" != Darwin ]]; then
+  assert_fail "mise bootstrap packages prune --manager brew-cask --zap" "only supported on macOS"
+else
+  mkdir -p "$version_dir/bin" "$HOME/Library/Caches/example" "$HOME/Library/Preferences"
+  printf '#!/bin/sh\n' >"$binary"
+  ln -s "$binary" "$target"
+  touch "$HOME/Library/Preferences/com.example.app.plist"
+  cat >"$version_dir/.mise-cask.toml" <<EOF
+schema_version = 3
+version = "1.0.0"
+binaries = ["$target"]
+prune_safe = true
+
+[[targets]]
+path = "$target"
+
+[targets.fingerprint]
+kind = "symlink"
+digest = "$digest"
+
+[zap]
+trash = ["~/Library/Caches/example"]
+delete = ["~/Library/Preferences/com.example.app.plist"]
+unsupported = ["launchctl"]
+EOF
+  zap='mise bootstrap packages prune --manager brew-cask --zap'
+  assert_contains "$zap --dry-run 2>&1" "zap: trash"
+  assert_contains "$zap --dry-run 2>&1" "launchctl"
+  assert_succeed "test -d $HOME/Library/Caches/example"
+  assert_succeed "$zap --yes"
+  assert_fail "test -e $target"
+  assert_fail "test -e $HOME/Library/Caches/example"
+  assert_fail "test -e $HOME/Library/Preferences/com.example.app.plist"
+  assert_succeed "ls -d $HOME/.Trash/mise-zap-example-*/example"
+fi

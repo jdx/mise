@@ -2611,6 +2611,7 @@ fn interrupted_new_flight_target_preserves_completed_receipt() -> Result<()> {
         }],
         prune_safe: false,
         prune_blocker: None,
+        zap: None,
     };
     file::write(
         caskroom.join(".mise-cask.toml"),
@@ -2871,6 +2872,7 @@ fn receipt_flight_symlinks_exclude_standard_and_drifted_targets() -> Result<()> 
         targets: records,
         prune_safe: false,
         prune_blocker: None,
+        zap: None,
     };
 
     assert_eq!(receipt_flight_symlink_targets(&receipt)?, vec![flight]);
@@ -6942,6 +6944,7 @@ fn installed_cask_version_uses_only_recorded_legacy_targets() -> Result<()> {
         targets: Vec::new(),
         prune_safe: false,
         prune_blocker: None,
+        zap: None,
     };
     mise_util::file::write(
         caskroom.join(".mise-cask.toml"),
@@ -6978,6 +6981,7 @@ fn installed_cask_version_rejects_unknown_receipt_schema() -> Result<()> {
         targets: Vec::new(),
         prune_safe: false,
         prune_blocker: None,
+        zap: None,
     };
     file::write(
         caskroom.join(".mise-cask.toml"),
@@ -7141,6 +7145,7 @@ fn cask_prune_skips_configured_drifted_and_legacy_casks() -> Result<()> {
             targets: Vec::new(),
             prune_safe: false,
             prune_blocker: None,
+            zap: None,
         })?,
     )?;
 
@@ -7623,6 +7628,7 @@ fn write_macos_app_claim(state_dir: &Path, token: &str, app: &Path) -> Result<()
             targets: Vec::new(),
             prune_safe: false,
             prune_blocker: None,
+            zap: None,
         })?,
     )
 }
@@ -7832,6 +7838,7 @@ fn installed_cask_version_does_not_invent_wrapper_from_current_api() -> Result<(
         targets: Vec::new(),
         prune_safe: false,
         prune_blocker: None,
+        zap: None,
     };
     file::write(
         caskroom.join(".mise-cask.toml"),
@@ -9302,6 +9309,7 @@ fn appdir_upgrade_removes_the_unchanged_previously_owned_app() -> Result<()> {
         }],
         prune_safe: true,
         prune_blocker: None,
+        zap: None,
     };
 
     remove_obsolete_app_targets(&cask, Some(&receipt), &[root.join("new/Example.app")]);
@@ -9340,6 +9348,7 @@ fn appdir_upgrade_keeps_a_previously_owned_app_that_changed() -> Result<()> {
         }],
         prune_safe: true,
         prune_blocker: None,
+        zap: None,
     };
     file::write(old_target.join("Contents/version"), "changed")?;
 
@@ -9379,6 +9388,7 @@ fn appdir_upgrade_keeps_an_app_now_claimed_by_another_cask() -> Result<()> {
         }],
         prune_safe: true,
         prune_blocker: None,
+        zap: None,
     };
     let other = caskroom_version_dir(CaskManager::BrewCask, "other", "1.0.0");
     file::create_dir_all(&other)?;
@@ -9565,6 +9575,7 @@ fn installed_cask_version_does_not_invent_pkg_ids_from_current_api() -> Result<(
         targets: Vec::new(),
         prune_safe: false,
         prune_blocker: None,
+        zap: None,
     };
     mise_util::file::write(
         caskroom.join(".mise-cask.toml"),
@@ -9665,6 +9676,7 @@ fn installed_cask_version_uses_metadata_token() -> Result<()> {
         targets: Vec::new(),
         prune_safe: false,
         prune_blocker: None,
+        zap: None,
     };
     file::write(
         caskroom.join(".mise-cask.toml"),
@@ -10224,6 +10236,7 @@ fn auto_updates_pkg_cask_upgrade_consults_package_receipts() -> Result<()> {
         targets: Vec::new(),
         prune_safe: false,
         prune_blocker: None,
+        zap: None,
     };
 
     let reason = installed_skip_reason(
@@ -10329,6 +10342,7 @@ fn brew_cask_auto_update_appdir_relocation_checks_old_owned_bundle() -> Result<(
         targets: Vec::new(),
         prune_safe: false,
         prune_blocker: None,
+        zap: None,
     };
 
     assert_eq!(
@@ -10405,6 +10419,7 @@ fn brew_cask_install_preserves_same_version_when_appdir_changes() -> Result<()> 
         targets: Vec::new(),
         prune_safe: false,
         prune_blocker: None,
+        zap: None,
     };
     assert_eq!(
         installed_skip_reason(
@@ -11330,6 +11345,7 @@ fn cask_ownership_does_not_follow_a_changed_target() -> Result<()> {
         targets: Vec::new(),
         prune_safe: true,
         prune_blocker: None,
+        zap: None,
     };
 
     // The recorded target may be replaced: that is an ordinary upgrade.
@@ -11435,6 +11451,7 @@ fn app_target_ownership_does_not_follow_a_replaced_bundle_symlink() -> Result<()
         targets: Vec::new(),
         prune_safe: false,
         prune_blocker: None,
+        zap: None,
     };
     file::create_dir_all(new.parent().unwrap())?;
     file::remove_all(&old)?;
@@ -11661,6 +11678,7 @@ fn macos_app_same_version_retarget_is_not_already_installed() -> Result<()> {
         targets: Vec::new(),
         prune_safe: true,
         prune_blocker: None,
+        zap: None,
     };
 
     // The declaration now names Other.app, which that receipt does not cover.
@@ -11980,6 +11998,7 @@ fn adopt_is_suggested_only_for_a_first_install_over_an_unowned_app() -> Result<(
         targets: Vec::new(),
         prune_safe: false,
         prune_blocker: None,
+        zap: None,
     };
     let owned = receipt(vec![target.to_path_buf()]);
     let elsewhere = receipt(vec![tmp.path().join("Other.app")]);
@@ -12027,5 +12046,250 @@ fn adopt_is_suggested_only_for_a_first_install_over_an_unowned_app() -> Result<(
         None,
         target
     ));
+    Ok(())
+}
+
+#[test]
+fn cask_zap_record_keeps_file_directives_and_names_the_rest() {
+    let mut cask = test_cask("example", "1.0.0");
+    cask.artifacts = vec![
+        serde_json::json!({"uninstall": [{"trash": "~/not-zap"}]}),
+        serde_json::json!({"zap": [{
+            "trash": ["~/Library/Caches/example", "~/.example"],
+            "delete": "~/Library/Logs/example",
+            "rmdir": "~/Library/Application Support/Example",
+            "pkgutil": "com.example.pkg",
+            "script": {"executable": "cleanup"},
+        }]}),
+    ];
+
+    let record = CaskZapRecord::from_cask(&cask);
+
+    assert_eq!(record.trash, ["~/Library/Caches/example", "~/.example"]);
+    assert_eq!(record.delete, ["~/Library/Logs/example"]);
+    assert_eq!(record.rmdir, ["~/Library/Application Support/Example"]);
+    assert_eq!(record.unsupported, ["pkgutil", "script"]);
+}
+
+#[test]
+fn cask_zap_wildcards_must_name_one_app() {
+    for specific in [
+        "com.example.*",
+        "*.com.example.app",
+        "com.example.app.sfl*",
+        ".example*",
+    ] {
+        assert!(wildcard_is_specific(specific), "{specific}");
+    }
+    for broad in ["*", "com.*", "*.plist", "*.savedState", "*.com.apple", "a*"] {
+        assert!(!wildcard_is_specific(broad), "{broad}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cask_zap_checks_the_listed_path_behind_a_symlinked_parent() -> Result<()> {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let tmp = trusted_tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let prefix = root.join("prefix");
+    let home = root.join("home");
+    let _guard = BrewPrefixGuard::set(&prefix);
+    file::create_dir_all(home.join("real/Preferences"))?;
+    std::os::unix::fs::symlink(home.join("real"), home.join("Library"))?;
+    write_zap_test_cask(
+        &prefix.join("Caskroom"),
+        "example",
+        Some(CaskZapRecord {
+            trash: vec!["~/Library/Preferences".to_string()],
+            ..Default::default()
+        }),
+    )?;
+    let state_dir = root.join("state");
+    let mut plan = cask_prune_plan_from_tokens(&BTreeSet::new(), &state_dir, false)?;
+
+    plan_cask_zap_in(&mut plan, &home, &state_dir, &[])?;
+
+    let zap = plan.remove[0].zap.as_ref().unwrap();
+    assert!(zap.actions.is_empty());
+    assert!(zap.notes[0].contains("it is shared by many apps"));
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_zap_test_cask(caskroom: &Path, token: &str, zap: Option<CaskZapRecord>) -> Result<()> {
+    let mut cask = test_cask(token, "1.0.0");
+    cask.artifacts = Vec::new();
+    let version_dir = caskroom.join(token).join("1.0.0");
+    file::create_dir_all(&version_dir)?;
+    let target = caskroom.parent().unwrap().join("bin").join(token);
+    file::create_dir_all(target.parent().unwrap())?;
+    let staged = version_dir.join(token);
+    file::write(&staged, token)?;
+    std::os::unix::fs::symlink(&staged, &target)?;
+    let receipt = CaskReceipt {
+        schema_version: 3,
+        version: cask.version.clone(),
+        auto_updates: false,
+        metadata_only_apps: Vec::new(),
+        apps: Vec::new(),
+        binaries: vec![target.clone()],
+        fonts: Vec::new(),
+        completions: Vec::new(),
+        flight_directories: Vec::new(),
+        generic: Vec::new(),
+        pkg_ids: Vec::new(),
+        targets: vec![CaskTargetRecord {
+            fingerprint: cask_target_fingerprint(&target)?,
+            path: target,
+            uninstall: None,
+        }],
+        prune_safe: true,
+        prune_blocker: None,
+        zap,
+    };
+    file::write(
+        version_dir.join(".mise-cask.toml"),
+        toml::to_string_pretty(&receipt)?,
+    )?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cask_zap_removes_only_what_is_safely_the_casks_own() -> Result<()> {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let tmp = trusted_tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let prefix = root.join("prefix");
+    let home = root.join("home");
+    let outside = root.join("outside");
+    let _guard = BrewPrefixGuard::set(&prefix);
+    for dir in [
+        "Library/Caches/example",
+        "Library/Caches/shared",
+        "Library/Application Support/Example",
+        "Library/Preferences",
+        "Documents",
+        ".ssh",
+    ] {
+        file::create_dir_all(home.join(dir))?;
+    }
+    file::create_dir_all(outside.join("victim"))?;
+    std::os::unix::fs::symlink(&outside, home.join("escape"))?;
+    file::write(home.join("Library/Preferences/com.example.app.plist"), "a")?;
+    file::write(home.join("Library/Preferences/com.other.app.plist"), "b")?;
+    file::write(
+        home.join("Library/Application Support/Example/.DS_Store"),
+        "",
+    )?;
+    file::write(home.join(".ssh/id"), "key")?;
+    let strings = |values: &[&str]| values.iter().map(ToString::to_string).collect::<Vec<_>>();
+    write_zap_test_cask(
+        &prefix.join("Caskroom"),
+        "example",
+        Some(CaskZapRecord {
+            delete: strings(&["~/Library/Preferences/com.example.*"]),
+            trash: strings(&[
+                "~/Library/Caches/example",
+                "~/Library/Caches/shared",
+                "~/Library/Caches/missing",
+                "~/Library/Preferences/*.plist",
+                "~/Documents",
+                "~/.ssh/id",
+                "~/escape/victim",
+                "/Library/Caches/system",
+                "~/../outside/victim",
+            ]),
+            rmdir: strings(&["~/Library/Application Support/Example"]),
+            unsupported: strings(&["launchctl"]),
+        }),
+    )?;
+    write_zap_test_cask(
+        &prefix.join("Caskroom"),
+        "keeper",
+        Some(CaskZapRecord {
+            trash: strings(&["~/library/caches/Shared"]),
+            ..Default::default()
+        }),
+    )?;
+    let state_dir = root.join("state");
+    let keep = BTreeSet::from(["keeper".to_string()]);
+    let mut plan = cask_prune_plan_from_tokens(&keep, &state_dir, false)?;
+
+    plan_cask_zap_in(&mut plan, &home, &state_dir, std::slice::from_ref(&prefix))?;
+
+    let zap = plan.remove[0].zap.clone().unwrap();
+    let described = zap.describe().collect::<Vec<_>>();
+    assert_eq!(
+        described,
+        [
+            format!(
+                "delete {}",
+                home.join("Library/Preferences/com.example.app.plist")
+                    .display()
+            ),
+            format!("trash {}", home.join("Library/Caches/example").display()),
+            format!(
+                "rmdir if empty {}",
+                home.join("Library/Application Support/Example").display()
+            ),
+        ]
+    );
+    let notes = zap.notes.join("\n");
+    for expected in [
+        "launchctl",
+        "the installed cask keeper also lists it",
+        "its wildcard could match unrelated files",
+        "it is shared by many apps",
+        "it holds keys or credentials",
+        "it leads outside your home directory",
+        "it is not inside your home directory",
+        "it is not a plain path",
+    ] {
+        assert!(notes.contains(expected), "missing {expected:?} in {notes}");
+    }
+
+    assert_eq!(apply_cask_prune_plan_in(&plan, false, &state_dir)?, 1);
+
+    assert!(
+        !home
+            .join("Library/Preferences/com.example.app.plist")
+            .exists()
+    );
+    assert!(
+        home.join("Library/Preferences/com.other.app.plist")
+            .exists()
+    );
+    assert!(!home.join("Library/Caches/example").exists());
+    assert!(home.join("Library/Caches/shared").exists());
+    assert!(!home.join("Library/Application Support/Example").exists());
+    assert!(home.join(".ssh/id").exists());
+    assert!(outside.join("victim").exists());
+    let trashed = std::fs::read_dir(home.join(".Trash"))?
+        .next()
+        .unwrap()?
+        .path();
+    assert!(trashed.join("example").is_dir());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cask_zap_reports_receipts_without_a_recorded_stanza() -> Result<()> {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let tmp = trusted_tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let prefix = root.join("prefix");
+    let _guard = BrewPrefixGuard::set(&prefix);
+    write_zap_test_cask(&prefix.join("Caskroom"), "example", None)?;
+    let state_dir = root.join("state");
+    let mut plan = cask_prune_plan_from_tokens(&BTreeSet::new(), &state_dir, false)?;
+
+    plan_cask_zap_in(&mut plan, &root, &state_dir, &[])?;
+
+    let zap = plan.remove[0].zap.as_ref().unwrap();
+    assert!(zap.actions.is_empty());
+    assert!(zap.notes[0].contains("before mise recorded zap steps"));
     Ok(())
 }

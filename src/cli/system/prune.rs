@@ -38,6 +38,10 @@ use crate::ui::prompt;
         help = "Preview which casks would be removed"
     ),
     example(
+        "mise bootstrap packages prune --manager brew-cask --zap --dry-run",
+        help = "Preview which casks and `zap` files would be removed"
+    ),
+    example(
         "mise bootstrap packages prune --manager vscode --dry-run",
         help = "Preview removals for a package plugin named vscode"
     )
@@ -63,6 +67,14 @@ pub(crate) struct SystemPrune {
     /// but not what a cask's own install scripts created.
     #[usage(long)]
     force: bool,
+
+    /// Also remove the preferences, caches and other files each pruned
+    /// `brew-cask` cask lists in its `zap` stanza (macOS only)
+    ///
+    /// Only files inside your home directory are removed, and no scripts or
+    /// system changes run. Use `--dry-run` to see every path first.
+    #[usage(long)]
+    zap: bool,
 }
 
 impl SystemPrune {
@@ -84,6 +96,12 @@ impl SystemPrune {
         }
         if self.force && self.manager != "brew-cask" {
             bail!("--force only applies to --manager brew-cask");
+        }
+        if self.zap && self.manager != "brew-cask" {
+            bail!("--zap only applies to --manager brew-cask");
+        }
+        if self.zap && !cfg!(target_os = "macos") {
+            bail!("--zap is only supported on macOS");
         }
         match self.manager.as_str() {
             "brew" => self.run_brew().await,
@@ -229,7 +247,10 @@ impl SystemPrune {
             .find(|mp| mp.manager.name() == "brew-cask")
             .map(|mp| mp.requests)
             .unwrap_or_default();
-        let plan = brew::cask_prune_plan(&configured, self.force).await?;
+        let mut plan = brew::cask_prune_plan(&configured, self.force).await?;
+        if self.zap {
+            brew::plan_cask_zap(&mut plan)?;
+        }
         for skipped in &plan.skipped {
             warn!("brew-cask:{}: skipped: {}", skipped.token, skipped.reason);
         }
@@ -249,6 +270,9 @@ impl SystemPrune {
             if let Some(reason) = &candidate.forced {
                 warn!("brew-cask:{}: forcing removal: {reason}", candidate.token);
             }
+            for note in candidate.zap.iter().flat_map(|zap| &zap.notes) {
+                warn!("brew-cask:{}: {note}", candidate.token);
+            }
         }
         if plan.is_empty() {
             info!("brew-cask: nothing to prune");
@@ -264,6 +288,10 @@ impl SystemPrune {
             .map(|candidate| format!("{}@{}", candidate.token, candidate.version))
             .collect::<Vec<_>>();
         if !self.yes && !Settings::get().yes && console::user_attended_stderr() {
+            if self.zap {
+                // Show every path before asking.
+                brew::apply_cask_prune_plan(&plan, true)?;
+            }
             let msg = format!("brew-cask: prune {}?", remove.join(", "));
             if !prompt::confirm(msg)?.is_yes() {
                 info!("brew-cask: skipped");
