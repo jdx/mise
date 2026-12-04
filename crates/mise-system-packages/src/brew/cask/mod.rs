@@ -188,6 +188,11 @@ fn installed_skip_reason(
             return Ok(Some("skipped: app target differs from ownership record"));
         }
     };
+    // A suite is a plain folder with no version of its own. Replacing it
+    // blindly could downgrade it or drop what the app added to it.
+    if is_suite_cask(cask) {
+        return Ok(Some("skipped: installed app suite updates itself"));
+    }
     let Ok(live) = read_app_version(&live_path) else {
         return Ok(Some(unreadable_app_version_reason(&live_path)));
     };
@@ -205,6 +210,14 @@ fn installed_skip_reason(
         return Ok(Some("skipped: installed app is running and updates itself"));
     }
     Ok(None)
+}
+
+/// Whether the cask installs a `suite`, which [`cask_artifacts`] lists among
+/// its apps.
+fn is_suite_cask(cask: &Cask) -> bool {
+    cask.artifacts
+        .iter()
+        .any(|artifact| artifact_type(artifact) == "suite")
 }
 
 /// Whether any app bundle a pkg cask's receipts installed is running.
@@ -1593,11 +1606,7 @@ fn app_cask_from_homebrew(name: &str, cask: Cask) -> Result<Cask> {
     let artifacts = cask_artifacts(&cask)?;
     // `cask_artifacts` counts a suite among the apps, but only `app` entries are
     // carried over below.
-    if cask
-        .artifacts
-        .iter()
-        .any(|artifact| artifact_type(artifact) == "suite")
-    {
+    if is_suite_cask(&cask) {
         return Err(refuse("installs an app suite, not an app bundle"));
     }
     let mut extras = Vec::new();

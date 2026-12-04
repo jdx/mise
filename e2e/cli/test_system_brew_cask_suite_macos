@@ -41,6 +41,7 @@ def payload_for(version):
 
 payloads = {version: payload_for(version) for version in ("1", "2")}
 current = "1"
+auto_updates = False
 # The hook runner loads the whole cask file, `suite` stanza included.
 ruby = f'''cask "widget-suite" do
   suite "{suite}"
@@ -59,6 +60,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/cask/widget-suite.json":
             body = json.dumps({
                 "token": "widget-suite", "version": current,
+                "auto_updates": auto_updates,
                 "sha256": hashlib.sha256(payloads[current]).hexdigest(),
                 "url": f"{base}/{current}.tar.gz",
                 "artifacts": [
@@ -127,6 +129,12 @@ try:
     assert binary.resolve() == installed / "bin/widget"
     assert (prefix / "Caskroom/widget-suite/2/postflight-ran").is_file()
     assert sorted(p.name for p in appdir.iterdir()) == [suite], "staging left behind"
+
+    # A self-updating suite has no version to compare, so upgrade leaves it to
+    # its own updater.
+    auto_updates, current = True, "1"
+    assert "app suite updates itself" in mise("upgrade", "--yes", "brew-cask:widget-suite")
+    assert subprocess.check_output([str(binary)], text=True) == "2\n"
 
     (root / "mise.toml").write_text("[bootstrap.packages]\n")
     # Without --force, prune keeps any cask that links a binary into $APPDIR,
