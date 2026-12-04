@@ -12607,3 +12607,48 @@ fn cask_zap_keeps_what_a_retained_cask_may_reach() -> Result<()> {
     assert!(zap.actions.is_empty(), "{:?}", zap.actions);
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn cask_zap_honors_broad_patterns_of_a_retained_cask() -> Result<()> {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let tmp = trusted_tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let prefix = root.join("prefix");
+    let home = root.join("home");
+    let _guard = BrewPrefixGuard::set(&prefix);
+    file::create_dir_all(home.join("Library/Preferences"))?;
+    file::create_dir_all(home.join("Library/Logs/example"))?;
+    file::write(home.join("Library/Preferences/com.example.app.plist"), "a")?;
+    write_zap_test_cask(
+        &prefix.join("Caskroom"),
+        "example",
+        Some(CaskZapRecord {
+            delete: vec![
+                "~/Library/Preferences/com.example.app.plist".to_string(),
+                "~/Library/Logs/example".to_string(),
+            ],
+            ..Default::default()
+        }),
+    )?;
+    write_zap_test_cask(
+        &prefix.join("Caskroom"),
+        "keeper",
+        Some(CaskZapRecord {
+            trash: vec![
+                "~/Library/Preferences/*com.*example.*app.plist".to_string(),
+                "~/Library/Logs/{example,other}".to_string(),
+            ],
+            ..Default::default()
+        }),
+    )?;
+    let state_dir = root.join("state");
+    let keep = BTreeSet::from(["keeper".to_string()]);
+    let mut plan = cask_prune_plan_from_tokens(&keep, &state_dir, false)?;
+
+    plan_cask_zap_in(&mut plan, &home, &state_dir, &[])?;
+
+    let zap = plan.remove[0].zap.as_ref().unwrap();
+    assert!(zap.actions.is_empty(), "{:?}", zap.actions);
+    Ok(())
+}

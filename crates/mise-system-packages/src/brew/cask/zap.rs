@@ -162,6 +162,14 @@ const SHARED_DIRS: &[&str] = &[
 /// Directories nothing inside of which a cask may remove
 const PRIVATE_DIRS: &[&str] = &[".gnupg", ".ssh", "library/keychains"];
 
+/// What the paths a `zap` pattern matches are wanted for
+#[derive(Clone, Copy)]
+enum ZapUse {
+    Remove,
+    /// Keeping what an installed cask lists
+    Protect,
+}
+
 struct ZapHome {
     /// The home directory with symlinks resolved
     root: PathBuf,
@@ -182,7 +190,7 @@ impl ZapHome {
 
     /// The paths in the home directory that `pattern` currently matches
     fn expand(&self, pattern: &str) -> Result<Vec<PathBuf>> {
-        let (matches, mut unreadable) = self.search(pattern)?;
+        let (matches, mut unreadable) = self.search(pattern, ZapUse::Remove)?;
         match unreadable.pop() {
             Some(err) => Err(err.into()),
             None => Ok(matches),
@@ -191,7 +199,7 @@ impl ZapHome {
 
     /// As [`Self::expand`], but returning what matched along with the
     /// directories that could not be searched
-    fn search(&self, pattern: &str) -> Result<(Vec<PathBuf>, Vec<glob::GlobError>)> {
+    fn search(&self, pattern: &str, usage: ZapUse) -> Result<(Vec<PathBuf>, Vec<glob::GlobError>)> {
         let Some(relative) = pattern
             .strip_prefix("~/")
             .or_else(|| pattern.strip_prefix("$HOME/"))
@@ -212,8 +220,24 @@ impl ZapHome {
         if !relative.contains(['*', '?', '[', '{']) {
             return Ok((vec![self.root.join(relative)], Vec::new()));
         }
-        if relative.contains('{') || !relative.split('/').all(wildcard_is_specific) {
-            bail!("its wildcard could match unrelated files");
+        match usage {
+            ZapUse::Remove => {
+                if relative.contains('{') || !relative.split('/').all(wildcard_is_specific) {
+                    bail!("its wildcard could match unrelated files");
+                }
+            }
+            // Braces are not expanded here, so everything below the plain part
+            // of the path counts as a match.
+            ZapUse::Protect if relative.contains('{') => {
+                let plain = relative
+                    .split('/')
+                    .take_while(|component| !component.contains(['*', '?', '[', '{']));
+                let mut path = self.root.clone();
+                path.extend(plain);
+                return Ok((vec![path], Vec::new()));
+            }
+            // However broad, a wildcard of an installed cask only keeps files.
+            ZapUse::Protect => {}
         }
         let root = self
             .root
@@ -493,16 +517,23 @@ pub(super) fn plan_cask_zap_in(
                             return Ok(None);
                         };
                         home.check(&path, &resolved)?;
-                        if kind == CaskZapKind::Rmdir && !resolved.symlink_metadata()?.is_dir() {
+                        let directory = match resolved.symlink_metadata() {
+                            Ok(metadata) => metadata.is_dir(),
+                            // An app may clear its caches while mise looks.
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                return Ok(None);
+                            }
+                            Err(err) => return Err(err.into()),
+                        };
+                        if kind == CaskZapKind::Rmdir && !directory {
                             return Ok(None);
                         }
                         installed.check(&resolved)?;
-                        Ok(Some(resolved))
+                        Ok(Some((resolved, directory)))
                     });
                     match checked {
-                        Ok(Some(path)) => {
+                        Ok(Some((path, directory))) => {
                             if seen.insert(path.clone()) {
-                                let directory = path.symlink_metadata()?.is_dir();
                                 zap.actions.push(CaskZapAction {
                                     kind,
                                     path,
@@ -605,7 +636,7 @@ fn retained_zap_paths(
             };
             for (kind, pattern) in record.patterns() {
                 // A pattern mise refuses to expand names nothing to compare.
-                let Ok((matches, unreadable)) = home.search(pattern) else {
+                let Ok((matches, unreadable)) = home.search(pattern, ZapUse::Protect) else {
                     continue;
                 };
                 // Anything could be in a directory that cannot be searched.
