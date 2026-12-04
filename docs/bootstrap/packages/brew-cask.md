@@ -166,6 +166,7 @@ bring an app you installed by hand under mise without replacing it,
 | Cask artifact                     | macOS                                                             | Linux                  |
 | --------------------------------- | ----------------------------------------------------------------- | ---------------------- |
 | App bundles (`app`)               | Installed into the application directory                          | No                     |
+| App suites (`suite`)              | Installed into the application directory as one folder            | No                     |
 | Binaries and command wrappers     | Linked into `<prefix>/bin`                                        | No                     |
 | Fonts (`font`)                    | Installed into `~/Library/Fonts`                                  | `$XDG_DATA_HOME/fonts` |
 | Installer packages (`pkg`)        | Installed with `installer`, when the cask lists its `pkgutil` IDs | No                     |

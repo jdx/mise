@@ -57,6 +57,23 @@ mod tests {
     }
 
     #[test]
+    fn parses_a_suite_as_an_app_directory() {
+        let cask = cask_with_artifacts(serde_json::json!([
+            {"suite": ["Example v1.0"], "target": "/Applications/Example v1.0"},
+            {"binary": ["$APPDIR/Example v1.0/bin/example"]}
+        ]));
+
+        let artifacts = cask_artifacts(&cask).unwrap();
+        assert_eq!(
+            artifacts.apps,
+            [AppArtifact {
+                source: "Example v1.0".to_string(),
+                target: Some("/Applications/Example v1.0".to_string()),
+            }]
+        );
+    }
+
+    #[test]
     fn rejects_unknown_artifacts() {
         let cask = cask_with_artifacts(serde_json::json!([{"mystery": "item"}]));
         let err = cask_artifacts(&cask).unwrap_err();

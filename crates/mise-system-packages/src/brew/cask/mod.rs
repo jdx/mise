@@ -1591,6 +1591,15 @@ fn app_cask_from_homebrew(name: &str, cask: Cask) -> Result<Cask> {
         eyre!("macos-app:{name}: cask '{token}' {reason}; install it with brew-cask instead")
     };
     let artifacts = cask_artifacts(&cask)?;
+    // `cask_artifacts` counts a suite among the apps, but only `app` entries are
+    // carried over below.
+    if cask
+        .artifacts
+        .iter()
+        .any(|artifact| artifact_type(artifact) == "suite")
+    {
+        return Err(refuse("installs an app suite, not an app bundle"));
+    }
     let mut extras = Vec::new();
     if !artifacts.binaries.is_empty() || !artifacts.command_wrappers.is_empty() {
         extras.push("binaries");
