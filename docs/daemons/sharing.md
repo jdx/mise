@@ -279,15 +279,19 @@ Prune drops only databases that mise named after a deleted checkout. It keeps:
 
 The provider has to be running for prune to drop a database. If it is stopped,
 or mise cannot ask its supervisor, prune keeps the deleted checkout's state,
-says which provider to start, and drops the database on a later run. A database
-that a client is still connected to is not dropped either: close the connection
-and prune again.
+says which provider to start, and drops the database on a later run. PostgreSQL
+refuses to drop a database that a client is still connected to, so prune keeps
+the state then too: close the connection and prune again. CockroachDB drops the
+database even while a client is connected to it.
 
 If the provider's state directory, `$MISE_STATE_DIR/daemon-providers/<name>`,
-no longer exists, its data went with it, so prune removes the checkout's state
-without contacting a server. If you removed only the provider from your global
-config, its state and data remain; start it again to let prune finish, or
-delete that directory once you no longer need any of its databases.
+no longer exists, prune removes the checkout's state without contacting a
+server. With the default `data_dir`, the provider's data went with that
+directory. A provider with a `data_dir` outside it keeps its data there, and
+prune no longer tracks the databases in it, so drop those with the server's own
+client. If you removed only the provider from your global config, its state and
+data remain; start it again to let prune finish, or delete its state directory
+once you no longer need any of its databases.
 
 ### Share NATS without sharing messages
 

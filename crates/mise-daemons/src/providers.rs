@@ -482,9 +482,25 @@ pub async fn drop_owned(owned: &OwnedResource, still_gone: impl Fn() -> bool) ->
         bail!("invalid provider name {:?}", owned.provider);
     }
     let root = directory(&owned.provider);
+    // Only the provider's whole state directory being gone counts as its data
+    // being gone. One that exists without its execution metadata may still
+    // hold a server's data, so that is a question for a later run.
+    match std::fs::symlink_metadata(&root) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+        Ok(_) => {}
+    }
+    let start_it = format!(
+        "start it with `mise daemons providers start {}`, then prune again",
+        owned.provider
+    );
     let execution: Execution = match std::fs::read(root.join("execution.json")) {
         Ok(bytes) => serde_json::from_slice(&bytes)?,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => bail!(
+            "provider {} has no execution metadata, so database {} cannot be dropped; {start_it}",
+            owned.provider,
+            owned.resource
+        ),
         Err(err) => return Err(err.into()),
     };
     if !DROPPED_BY_PRUNE.contains(&execution.preset.as_str()) || execution.port == 0 {
@@ -494,10 +510,17 @@ pub async fn drop_owned(owned: &OwnedResource, still_gone: impl Fn() -> bool) ->
             owned.provider
         );
     }
-    let start_it = format!(
-        "start it with `mise daemons providers start {}`, then prune again",
-        owned.provider
-    );
+    // Everything from here to the drop happens under the lock that provisioning
+    // takes, so waiting for it cannot leave a stale answer behind: each check is
+    // made after the wait, as close to the statement as it can be.
+    let _lock = mise_util::lock_file::LockFile::at(&root.join("resources.lock")).lock()?;
+    if !still_gone() {
+        bail!(
+            "its checkout exists again, so database {} on provider {} was kept",
+            owned.resource,
+            owned.provider
+        );
+    }
     // Something answering on the port is not enough: a fixed port is free while
     // its provider is stopped, and another server there would take the drop.
     // The provider's own supervisor saying its server runs is, because that
@@ -525,15 +548,10 @@ pub async fn drop_owned(owned: &OwnedResource, still_gone: impl Fn() -> bool) ->
             owned.resource
         );
     }
-    let _lock = mise_util::lock_file::LockFile::at(&root.join("resources.lock")).lock()?;
-    if !still_gone() {
-        bail!(
-            "its checkout exists again, so database {} on provider {} was kept",
-            owned.resource,
-            owned.provider
-        );
-    }
     let statement = if execution.preset == "postgres" {
+        // PostgreSQL can also say which data it serves, which settles whose
+        // server is on the port outright.
+        confirm_postgres_data(&execution, owned).await?;
         format!("DROP DATABASE IF EXISTS \"{}\"", owned.resource)
     } else {
         format!("DROP DATABASE IF EXISTS \"{}\" CASCADE", owned.resource)
@@ -544,6 +562,24 @@ pub async fn drop_owned(owned: &OwnedResource, still_gone: impl Fn() -> bool) ->
             owned.resource, owned.provider
         ))
     })?;
+    Ok(())
+}
+
+/// Fails unless the PostgreSQL server on the provider's port serves the
+/// provider's own data directory.
+async fn confirm_postgres_data(execution: &Execution, owned: &OwnedResource) -> Result<()> {
+    let served = sql(execution, "SHOW data_directory").await?;
+    let served = PathBuf::from(served.trim());
+    let same = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if execution.data_dir.as_os_str().is_empty() || same(&served) != same(&execution.data_dir) {
+        bail!(
+            "the server on port {} serves {}, not provider {}'s data, so database {} was not dropped",
+            execution.port,
+            served.display(),
+            owned.provider,
+            owned.resource
+        );
+    }
     Ok(())
 }
 
@@ -954,6 +990,27 @@ mod tests {
         drop_owned(&owned("prune-test-never-ran"), || true)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_provider_directory_without_metadata_keeps_the_record() {
+        std::fs::create_dir_all(directory("prune-test-no-metadata")).unwrap();
+        let error = drop_owned(&owned("prune-test-no-metadata"), || true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no execution metadata"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_restored_checkout_keeps_its_database() {
+        let data = tempfile::tempdir().unwrap();
+        write_execution("prune-test-restored", 1, data.path());
+        let error = drop_owned(&owned("prune-test-restored"), || false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("exists again"), "{error}");
     }
 
     #[tokio::test]
