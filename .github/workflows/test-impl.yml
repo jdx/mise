@@ -242,6 +242,10 @@ jobs:
       # Keep the binary at target/debug/mise, where the steps below copy it from,
       # with either backend.
       MBX_TARGET_VIEWS: "0"
+      # mbx's default store budget is 5% of the cache disk with a floor of 5 GiB.
+      # This job stores 7.8 GiB, so on a volume under 156 GB mbx's cleanup would
+      # evict objects the next run needs.
+      MBX_GC_MAX_SIZE: 20GiB
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
