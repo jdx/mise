@@ -246,10 +246,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      # Trusted runs other than pushes to main use the local backend below, which
-      # keeps mbx's store and Cargo's downloads on these Namespace volumes.
+      # Every trusted run keeps mbx's store on a Namespace volume. Only pushes to
+      # main can save a volume and other runs read the copy main saved, so main
+      # has to mount it too. Cargo's downloads come from a volume except on
+      # main, where the github backend below restores them.
       - name: Cache mbx objects on Namespace
-        if: inputs.trusted && !(github.event_name == 'push' && github.ref == 'refs/heads/main')
+        if: inputs.trusted
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         with:
           path: ~/.cache/mbx
