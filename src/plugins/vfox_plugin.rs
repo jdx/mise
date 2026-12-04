@@ -245,7 +245,7 @@ impl VfoxPlugin {
         embedded_plugins::get_embedded_plugin(&self.name).is_some()
     }
 
-    fn has_repo_url_override(&self) -> bool {
+    pub(crate) fn has_repo_url_override(&self) -> bool {
         self.repo_url.lock().unwrap().is_some()
             || self
                 .full
