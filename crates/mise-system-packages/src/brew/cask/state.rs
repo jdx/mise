@@ -560,8 +560,13 @@ pub(super) fn remove_obsolete_binary_links(
         let Ok(link_target) = std::fs::read_link(target) else {
             continue;
         };
-        let resolved = resolve_symlink_target(target, link_target);
-        if file::desymlink_path(&resolved).starts_with(&token_dir) {
+        // Only the link mise made is read: an `$APPDIR` binary's Caskroom entry
+        // is itself a link, into the installed app.
+        let entry = resolve_symlink_target(target, link_target);
+        let (Ok(parent), Some(name)) = (resolved_parent(&entry), entry.file_name()) else {
+            continue;
+        };
+        if path_is_below(&parent.join(name), &token_dir) {
             remove_artifact_target_elevating(target)?;
         }
     }
