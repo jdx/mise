@@ -236,7 +236,7 @@ jobs:
           done
 
   build-ubuntu:
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64-large;overrides.cache-tag=mise-build-ubuntu' }}
+    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache' }}
     timeout-minutes: 60
     env:
       # Keep the binary at target/debug/mise, where the steps below copy it from,
