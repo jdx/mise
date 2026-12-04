@@ -43,6 +43,10 @@ fn parse_cask_artifacts(cask: &Cask) -> Result<CaskArtifacts> {
             artifacts.apps.push(app);
             continue;
         }
+        if let Some(suite) = parse_suite_artifact(artifact) {
+            artifacts.apps.push(suite);
+            continue;
+        }
         if let Some(binary) = parse_binary_artifact(artifact) {
             artifacts.binaries.push(binary);
             continue;
@@ -144,6 +148,17 @@ fn artifact_source_target(value: &Value, artifact: &Value) -> Option<(String, Op
 pub fn parse_app_artifact(value: &Value) -> Option<AppArtifact> {
     let (source, target) = artifact_source_target(value, value.as_object()?.get("app")?)?;
     Some(AppArtifact { source, target })
+}
+
+/// A `suite` is a directory of apps and their support files, such as Racket's.
+/// Homebrew moves it into the application directory as one unit, exactly as it
+/// does an app bundle, so mise installs and owns it as an app.
+fn parse_suite_artifact(value: &Value) -> Option<AppArtifact> {
+    let (source, target) = artifact_source_target(value, value.as_object()?.get("suite")?)?;
+    Some(AppArtifact {
+        source,
+        target: target.or_else(|| declared_target(value)),
+    })
 }
 
 pub fn parse_binary_artifact(value: &Value) -> Option<BinaryArtifact> {
