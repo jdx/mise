@@ -1653,7 +1653,7 @@ pub(super) fn apply_cask_prune_plan_in(
     let _app_lock = lock_app_mutations()?;
     let _caskroom_lock = lock_caskroom(CaskManager::BrewCask)?;
     let all_claims = CaskClaims::read_in(state_dir)?;
-    let mut removed = 0;
+    let mut removed = Vec::new();
     for candidate in &plan.remove {
         let validated = if candidate.forced.is_some() {
             validate_cask_prune_ownership(candidate)
@@ -1712,19 +1712,20 @@ pub(super) fn apply_cask_prune_plan_in(
             remove_cask_journals_in(state_dir, CaskManager::BrewCask, &candidate.token)
         };
         match remove() {
-            Ok(()) => {
-                removed += 1;
-                if let Some(zap) = &candidate.zap {
-                    apply_cask_zap(&candidate.token, zap);
-                }
-            }
+            Ok(()) => removed.push(candidate),
             Err(err) => warn!(
                 "brew-cask:{}: failed to apply planned removal; continuing: {err:#}",
                 candidate.token
             ),
         }
     }
-    Ok(removed)
+    // Only now is it known which casks stayed, and so what they share.
+    for candidate in &removed {
+        if let Some(zap) = &candidate.zap {
+            apply_cask_zap(&candidate.token, zap, state_dir);
+        }
+    }
+    Ok(removed.len())
 }
 
 /// Serialize every app-directory mutation, across managers.
@@ -1859,19 +1860,19 @@ impl CaskClaims {
     }
 
     /// Whether a `brew-cask` token outside `removing`, or any `macos-app`,
-    /// claims a path at or below `root`
-    pub(super) fn claimed_within(&self, removing: &BTreeSet<String>, root: &Path) -> bool {
+    /// claims `path`, something inside it, or a directory around it
+    pub(super) fn overlaps_other(&self, removing: &BTreeSet<String>, path: &Path) -> bool {
         self.0
             .iter()
             .filter(|claim| {
                 claim.manager != CaskManager::BrewCask || !removing.contains(&claim.token)
             })
             .any(|claim| {
-                claim.path.starts_with(root)
+                paths_overlap(&claim.path, path)
                     || claim
                         .canonical
                         .as_ref()
-                        .is_some_and(|path| path.starts_with(root))
+                        .is_some_and(|claimed| paths_overlap(claimed, path))
             })
     }
 

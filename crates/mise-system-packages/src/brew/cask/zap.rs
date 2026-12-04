@@ -293,7 +293,7 @@ pub(super) fn wildcard_is_specific(component: &str) -> bool {
 
 /// Whether one path is, or contains, the other. Case is ignored because the
 /// default macOS filesystem ignores it.
-fn paths_overlap(a: &Path, b: &Path) -> bool {
+pub(super) fn paths_overlap(a: &Path, b: &Path) -> bool {
     let fold = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
     let (a, b) = (fold(a), fold(b));
     a.starts_with(&b) || b.starts_with(&a)
@@ -329,8 +329,7 @@ pub(super) fn plan_cask_zap_in(
         .iter()
         .map(|candidate| candidate.token.clone())
         .collect::<BTreeSet<_>>();
-    let kept = retained_zap_paths(&home, &removing)?;
-    let claims = CaskClaims::read_in(state_dir)?;
+    let installed = InstalledCasks::read(&home, state_dir, removing)?;
     for candidate in &mut plan.remove {
         let Some(record) = &candidate.receipt.zap else {
             candidate.zap = Some(CaskZapPlan {
@@ -372,21 +371,10 @@ pub(super) fn plan_cask_zap_in(
                             return Ok(None);
                         };
                         home.check(&path, &resolved)?;
-                        if kind == CaskZapKind::Rmdir {
-                            return Ok(resolved.symlink_metadata()?.is_dir().then_some(resolved));
+                        if kind == CaskZapKind::Rmdir && !resolved.symlink_metadata()?.is_dir() {
+                            return Ok(None);
                         }
-                        // `rmdir` only takes empty directories, so it cannot
-                        // lose anything another cask relies on.
-                        if let Some(token) = kept
-                            .iter()
-                            .find(|(_, other)| paths_overlap(&resolved, other))
-                            .map(|(token, _)| token)
-                        {
-                            bail!("the installed cask {token} also lists it");
-                        }
-                        if claims.claimed_within(&removing, &resolved) {
-                            bail!("it holds files of another installed cask");
-                        }
+                        installed.check(kind, &resolved)?;
                         Ok(Some(resolved))
                     });
                     match checked {
@@ -415,6 +403,42 @@ pub(super) fn plan_cask_zap_in(
         candidate.zap = Some(zap);
     }
     Ok(())
+}
+
+/// What the casks staying installed still need
+struct InstalledCasks {
+    /// Casks the plan expects to be gone
+    removing: BTreeSet<String>,
+    zap_paths: Vec<(String, PathBuf)>,
+    claims: CaskClaims,
+}
+
+impl InstalledCasks {
+    fn read(home: &ZapHome, state_dir: &Path, removing: BTreeSet<String>) -> Result<Self> {
+        Ok(Self {
+            zap_paths: retained_zap_paths(home, &removing)?,
+            claims: CaskClaims::read_in(state_dir)?,
+            removing,
+        })
+    }
+
+    /// Fail when removing `path` would take something from one of these casks
+    fn check(&self, kind: CaskZapKind, path: &Path) -> Result<()> {
+        // `rmdir` only takes empty directories, so it cannot lose anything
+        // another cask's `zap` would also remove.
+        if kind != CaskZapKind::Rmdir
+            && let Some((token, _)) = self
+                .zap_paths
+                .iter()
+                .find(|(_, other)| paths_overlap(path, other))
+        {
+            bail!("the installed cask {token} also lists it");
+        }
+        if self.claims.overlaps_other(&self.removing, path) {
+            bail!("it holds or is part of another installed cask's files");
+        }
+        Ok(())
+    }
 }
 
 /// The paths that casks staying installed list for removal in their own `zap`
@@ -452,11 +476,20 @@ fn retained_zap_paths(
     Ok(paths)
 }
 
-/// Run one cask's zap plan. The cask is already gone, so a path that cannot be
-/// removed is reported and the rest still run.
-pub(super) fn apply_cask_zap(token: &str, zap: &CaskZapPlan) {
-    let home = match ZapHome::new(&zap.home, &[]) {
-        Ok(home) => home,
+/// Run the zap plan of a cask that has been removed. The cask is already gone,
+/// so a path that cannot be removed is reported and the rest still run.
+///
+/// The plan assumed every cask it lists would be removed. Callers run this
+/// after the removals, holding the same locks, so that a cask which stayed
+/// after all keeps what it shares.
+pub(super) fn apply_cask_zap(token: &str, zap: &CaskZapPlan, state_dir: &Path) {
+    let read = || -> Result<_> {
+        let home = ZapHome::new(&zap.home, &[])?;
+        let installed = InstalledCasks::read(&home, state_dir, BTreeSet::new())?;
+        Ok((home, installed))
+    };
+    let (home, installed) = match read() {
+        Ok(read) => read,
         Err(err) => {
             warn!("brew-cask:{token}: zap skipped: {err:#}");
             return;
@@ -466,7 +499,7 @@ pub(super) fn apply_cask_zap(token: &str, zap: &CaskZapPlan) {
     for action in &zap.actions {
         let result = home.resolve(&action.path).and_then(|resolved| {
             let Some(resolved) = resolved else {
-                return Ok(());
+                return Ok(false);
             };
             // A parent that became a symlink since planning would redirect the
             // removal somewhere the user never saw.
@@ -474,24 +507,26 @@ pub(super) fn apply_cask_zap(token: &str, zap: &CaskZapPlan) {
                 bail!("it moved after planning");
             }
             home.check(&action.path, &resolved)?;
+            installed.check(action.kind, &resolved)?;
             let is_dir = resolved.symlink_metadata()?.is_dir();
             match action.kind {
                 CaskZapKind::Delete if is_dir => file::remove_all(&resolved)?,
                 CaskZapKind::Delete => file::remove_file(&resolved)?,
                 CaskZapKind::Trash => move_to_trash(&home.root, token, &mut trash, &resolved)?,
-                CaskZapKind::Rmdir if is_dir => remove_if_empty(&resolved)?,
-                CaskZapKind::Rmdir => {}
+                CaskZapKind::Rmdir if is_dir => return remove_if_empty(&resolved),
+                CaskZapKind::Rmdir => return Ok(false),
             }
-            Ok(())
+            Ok(true)
         });
         match result {
-            Ok(()) => info!(
+            Ok(true) => info!(
                 "brew-cask:{token}: zap {} {}",
                 action.kind.label(),
                 action.path.display()
             ),
+            Ok(false) => {}
             Err(err) => warn!(
-                "brew-cask:{token}: zap could not remove {}: {err:#}",
+                "brew-cask:{token}: zap left {}: {err:#}",
                 action.path.display()
             ),
         }
@@ -537,8 +572,9 @@ fn move_to_trash(
     Ok(())
 }
 
-/// Remove a directory that holds nothing but Finder's `.DS_Store`
-fn remove_if_empty(path: &Path) -> Result<()> {
+/// Remove a directory that holds nothing but Finder's `.DS_Store`, and say
+/// whether it did
+fn remove_if_empty(path: &Path) -> Result<bool> {
     let mut only_ds_store = true;
     for entry in std::fs::read_dir(path)? {
         only_ds_store &= entry?.file_name() == ".DS_Store";
@@ -550,5 +586,5 @@ fn remove_if_empty(path: &Path) -> Result<()> {
         }
         std::fs::remove_dir(path)?;
     }
-    Ok(())
+    Ok(only_ds_store)
 }

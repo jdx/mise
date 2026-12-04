@@ -309,8 +309,9 @@ It is narrower than `brew uninstall --zap`:
   directories that many apps share, such as `~/Library/Preferences`, along with
   `~/.ssh`, `~/.gnupg`, and `~/Library/Keychains`, and wildcards broad enough to
   match other apps' files.
-- It keeps a path that another cask installed by mise also lists for removal in
-  its `zap` stanza. It cannot tell this for casks Homebrew installed.
+- It keeps a path that overlaps the files of another installed cask, or that a
+  cask staying installed also lists for removal in its `zap` stanza. It cannot
+  read that stanza for casks Homebrew installed.
 - It uses the stanza recorded when mise installed the cask. A cask installed by
   an older mise version is pruned without zapping.
 

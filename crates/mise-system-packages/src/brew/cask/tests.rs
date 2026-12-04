@@ -12072,6 +12072,18 @@ fn cask_zap_record_keeps_file_directives_and_names_the_rest() {
 }
 
 #[test]
+fn cask_zap_overlap_ignores_case_and_goes_both_ways() {
+    let dir = Path::new("/Users/me/Library/Caches/Example");
+    let inside = Path::new("/Users/me/library/caches/example/db");
+    assert!(paths_overlap(dir, inside));
+    assert!(paths_overlap(inside, dir));
+    assert!(!paths_overlap(
+        dir,
+        Path::new("/Users/me/Library/Caches/Example2")
+    ));
+}
+
+#[test]
 fn cask_zap_wildcards_must_name_one_app() {
     for specific in [
         "com.example.*",
@@ -12209,7 +12221,7 @@ fn cask_zap_removes_only_what_is_safely_the_casks_own() -> Result<()> {
         &prefix.join("Caskroom"),
         "keeper",
         Some(CaskZapRecord {
-            trash: strings(&["~/library/caches/Shared"]),
+            trash: strings(&["~/Library/Caches/shared"]),
             ..Default::default()
         }),
     )?;
@@ -12291,5 +12303,88 @@ fn cask_zap_reports_receipts_without_a_recorded_stanza() -> Result<()> {
     let zap = plan.remove[0].zap.as_ref().unwrap();
     assert!(zap.actions.is_empty());
     assert!(zap.notes[0].contains("before mise recorded zap steps"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cask_zap_keeps_what_a_cask_that_was_not_removed_shares() -> Result<()> {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let tmp = trusted_tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let prefix = root.join("prefix");
+    let home = root.join("home");
+    let _guard = BrewPrefixGuard::set(&prefix);
+    file::create_dir_all(home.join("Library/Caches/shared"))?;
+    file::create_dir_all(home.join("Library/Caches/first"))?;
+    for (token, paths) in [
+        (
+            "first",
+            vec!["~/Library/Caches/first", "~/Library/Caches/shared"],
+        ),
+        ("second", vec!["~/Library/Caches/shared"]),
+    ] {
+        write_zap_test_cask(
+            &prefix.join("Caskroom"),
+            token,
+            Some(CaskZapRecord {
+                trash: paths.into_iter().map(str::to_string).collect(),
+                ..Default::default()
+            }),
+        )?;
+    }
+    let state_dir = root.join("state");
+    let mut plan = cask_prune_plan_from_tokens(&BTreeSet::new(), &state_dir, false)?;
+    plan_cask_zap_in(&mut plan, &home, &state_dir, &[])?;
+    assert_eq!(plan.remove[0].zap.as_ref().unwrap().actions.len(), 2);
+    // `second` changes after planning, so only `first` is removed.
+    let target = prefix.join("bin/second");
+    std::fs::remove_file(&target)?;
+    file::write(&target, "replaced")?;
+
+    assert_eq!(apply_cask_prune_plan_in(&plan, false, &state_dir)?, 1);
+
+    assert!(!home.join("Library/Caches/first").exists());
+    assert!(home.join("Library/Caches/shared").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cask_zap_keeps_files_inside_another_casks_app() -> Result<()> {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let tmp = trusted_tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let prefix = root.join("prefix");
+    let home = root.join("home");
+    let _guard = BrewPrefixGuard::set(&prefix);
+    let app = home.join("Applications/Keeper.app");
+    file::create_dir_all(app.join("Contents"))?;
+    file::write(app.join("Contents/settings"), "keep")?;
+    write_zap_test_cask(
+        &prefix.join("Caskroom"),
+        "example",
+        Some(CaskZapRecord {
+            delete: vec!["~/Applications/Keeper.app/Contents/settings".to_string()],
+            ..Default::default()
+        }),
+    )?;
+    write_zap_test_cask(&prefix.join("Caskroom"), "keeper", None)?;
+    let receipt_dir = prefix.join("Caskroom/keeper/1.0.0");
+    let mut receipt = read_receipt(&receipt_dir)?.unwrap();
+    receipt.apps = vec![app.clone()];
+    file::write(
+        receipt_dir.join(".mise-cask.toml"),
+        toml::to_string_pretty(&receipt)?,
+    )?;
+    let state_dir = root.join("state");
+    let keep = BTreeSet::from(["keeper".to_string()]);
+    let mut plan = cask_prune_plan_from_tokens(&keep, &state_dir, false)?;
+
+    plan_cask_zap_in(&mut plan, &home, &state_dir, &[])?;
+
+    let zap = plan.remove[0].zap.as_ref().unwrap();
+    assert!(zap.actions.is_empty());
+    assert!(zap.notes[0].contains("another installed cask's files"));
     Ok(())
 }
