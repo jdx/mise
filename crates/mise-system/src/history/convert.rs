@@ -75,7 +75,7 @@ impl Store {
                     format: format.to_string(),
                     backup: backup.clone(),
                     map: map.clone(),
-                    status_moved: false,
+                    status: Some(plan_status(state_dir, map, format)?),
                     checkpoints: std::mem::take(&mut checkpoints),
                 },
             )
@@ -113,9 +113,9 @@ struct Pending {
     /// place.
     backup: std::path::PathBuf,
     map: ObjectMap,
-    /// Whether the sync status was moved, which must happen only once.
+    /// The sync status to write; `None` leaves it alone.
     #[serde(default)]
-    status_moved: bool,
+    status: Option<StatusMove>,
     /// The index cache's records, already moved to the new ids.
     checkpoints: Vec<Checkpoint>,
 }
@@ -179,11 +179,8 @@ pub(crate) fn finish_locked(store: &Store) -> Result<()> {
         let state_dir = store.state_dir();
         remap_state(store, &pending.map, &pending.checkpoints)
             .wrap_err("finishing a conversion of the history's object format")?;
-        if !pending.status_moved {
-            move_status(state_dir, &pending.map, &pending.format)?;
-            let mut pending = pending;
-            pending.status_moved = true;
-            store::write_json(&path, &pending)?;
+        if let Some(plan) = &pending.status {
+            write_status_move(state_dir, &pending.format, plan)?;
         }
         if repo
             .ref_oid(super::shadow::HistoryRepo::HISTORY_REF)?
@@ -257,9 +254,18 @@ fn remap_state(store: &Store, map: &ObjectMap, checkpoints: &[Checkpoint]) -> Re
     Ok(())
 }
 
-/// Moves the sync status to the converted ids, once: it sets decisions
-/// aside and takes back ones set aside for `to`.
-fn move_status(state_dir: &std::path::Path, map: &ObjectMap, to: &str) -> Result<()> {
+/// The sync status as the conversion leaves it, decided before the swap
+/// and written as it is however often finishing is repeated.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StatusMove {
+    status: run::SyncStatus,
+    /// Decisions set aside, for the format converted from.
+    set_aside: Decisions,
+    from: String,
+}
+
+/// Plans moving the sync status to the converted ids.
+fn plan_status(state_dir: &std::path::Path, map: &ObjectMap, to: &str) -> Result<StatusMove> {
     let id = |old: &str| map.get(old).cloned().unwrap_or_else(|| old.to_string());
     // Conflicts and pending applications are found again by the next sync.
     // A decision names the versions it chose by id, some of them only ever
@@ -273,25 +279,32 @@ fn move_status(state_dir: &std::path::Path, map: &ObjectMap, to: &str) -> Result
     };
     status.pending_applications.clear();
     status.upstream_commit = status.upstream_commit.as_deref().map(id);
-    let from = if to == "sha256" { "sha1" } else { "sha256" };
-    let returning = decisions_path(state_dir, to);
-    if let Ok(bytes) = std::fs::read(&returning)
+    if let Ok(bytes) = std::fs::read(decisions_path(state_dir, to))
         && let Ok(decisions) = serde_json::from_slice::<Decisions>(&bytes)
     {
         status.resolutions = decisions.resolutions;
         status.conflicts = decisions.conflicts;
     }
-    if !set_aside.resolutions.is_empty() || !set_aside.conflicts.is_empty() {
-        if !set_aside.resolutions.is_empty() {
-            warn!(
-                "history: {} conflict decision(s) were made before the conversion; `mise dot status` lists the conflicts to decide again",
-                set_aside.resolutions.len()
-            );
-        }
-        store::write_json(&decisions_path(state_dir, from), &set_aside)?;
+    if !set_aside.resolutions.is_empty() {
+        warn!(
+            "history: {} conflict decision(s) were made before the conversion; `mise dot status` lists the conflicts to decide again",
+            set_aside.resolutions.len()
+        );
     }
-    run::write_status(state_dir, &status)?;
-    match std::fs::remove_file(&returning) {
+    Ok(StatusMove {
+        status,
+        set_aside,
+        from: if to == "sha256" { "sha1" } else { "sha256" }.to_string(),
+    })
+}
+
+/// Writes a planned status move. Repeating it changes nothing more.
+fn write_status_move(state_dir: &std::path::Path, to: &str, plan: &StatusMove) -> Result<()> {
+    if !plan.set_aside.resolutions.is_empty() || !plan.set_aside.conflicts.is_empty() {
+        store::write_json(&decisions_path(state_dir, &plan.from), &plan.set_aside)?;
+    }
+    run::write_status(state_dir, &plan.status)?;
+    match std::fs::remove_file(decisions_path(state_dir, to)) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
         _ => Ok(()),
     }
@@ -458,7 +471,7 @@ mod tests {
                     format: "sha256".into(),
                     backup: backup.clone(),
                     map: map.clone(),
-                    status_moved: false,
+                    status: None,
                     checkpoints: vec![],
                 },
             )
@@ -484,7 +497,7 @@ mod tests {
                 format: "sha256".into(),
                 backup: backup.clone(),
                 map: ObjectMap::new(),
-                status_moved: false,
+                status: None,
                 checkpoints: vec![],
             },
         )?;
@@ -514,7 +527,7 @@ mod tests {
                     format: "sha256".into(),
                     backup: temp.path().join("backup.git"),
                     map: map.clone(),
-                    status_moved: false,
+                    status: None,
                     checkpoints: vec![],
                 },
             )
@@ -557,6 +570,82 @@ mod tests {
         assert_eq!(status.resolutions.len(), 1);
         assert!(status.resolutions["home/.file"].take_remote);
         assert!(!decisions_path(state_dir, "sha1").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn finishing_a_status_move_again_changes_nothing() -> Result<()> {
+        let Some((_temp, store)) = store_with_checkpoints()? else {
+            return Ok(());
+        };
+        let state_dir = store.state_dir();
+        let mut status = run::read_status(state_dir)?;
+        status.resolutions.insert(
+            "home/.file".into(),
+            run::Resolution {
+                local: Some(("100644".into(), "a".repeat(40))),
+                remote: None,
+                live: None,
+                take_remote: false,
+                local_mode: None,
+                remote_mode: None,
+                live_mode: None,
+            },
+        );
+        run::write_status(state_dir, &status)?;
+        store.convert_object_format("sha256", "file:///new.git")?;
+        // converting back restores them; then the journal is replayed, as
+        // after a stop between writing the status and removing the journal
+        let repo = store.repo().unwrap();
+        let backup = store::store_dir_in(state_dir).join("back.git");
+        let _lock = store.lock()?;
+        repo.convert("sha1", &backup, |map| {
+            store::write_json(
+                &pending_path(state_dir),
+                &Pending {
+                    format: "sha1".into(),
+                    backup: backup.clone(),
+                    map: map.clone(),
+                    status: Some(plan_status(state_dir, map, "sha1")?),
+                    checkpoints: vec![],
+                },
+            )
+        })?;
+        let journal = std::fs::read(pending_path(state_dir))?;
+        for _ in 0..2 {
+            std::fs::write(pending_path(state_dir), &journal)?;
+            finish_locked(&store)?;
+            let status = run::read_status(state_dir)?;
+            assert_eq!(status.resolutions.len(), 1);
+            assert!(!decisions_path(state_dir, "sha1").exists());
+            assert!(!decisions_path(state_dir, "sha256").exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_open_during_the_swap_waits_and_creates_nothing() -> Result<()> {
+        let Some((temp, store)) = store_with_checkpoints()? else {
+            return Ok(());
+        };
+        let before = numbered(&store)?;
+        let repo = HistoryRepo::path_in(temp.path());
+        let aside = store::store_dir_in(temp.path()).join("aside.git");
+        // a conversion between its renames, holding the store lock
+        let lock = store.lock()?;
+        std::fs::rename(&repo, &aside)?;
+        let state_dir = temp.path().to_path_buf();
+        let opener = std::thread::spawn(move || Store::open_in(&state_dir).map(|_| ()));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(
+            !repo.exists(),
+            "an open created a repository during the swap"
+        );
+        assert!(!opener.is_finished());
+        std::fs::rename(&aside, &repo)?;
+        drop(lock);
+        opener.join().unwrap()?;
+        assert_eq!(numbered(&Store::open_in(temp.path())?)?, before);
         Ok(())
     }
 
