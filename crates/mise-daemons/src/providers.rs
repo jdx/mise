@@ -409,9 +409,15 @@ pub fn validate_resource(resource: &str) -> Result<()> {
     Ok(())
 }
 
+/// Starts every resource name mise derives, and no name a project may choose.
+const GENERATED_PREFIX: &str = "mise_";
+
 fn resource_name(root: &Path, name: &str) -> String {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    format!("mise_{}", mise_util::hash::hash_to_str(&(root, name)))
+    format!(
+        "{GENERATED_PREFIX}{}",
+        mise_util::hash::hash_to_str(&(root, name))
+    )
 }
 
 /// A database on a shared server that belongs to one checkout, recorded in that
@@ -429,10 +435,11 @@ const DROPPED_BY_PRUNE: [&str; 2] = ["postgres", "cockroachdb"];
 /// The resources in `set` that belong to `root` and nothing else.
 ///
 /// Only a name mise derived from `root` qualifies. That name is a hash of the
-/// checkout's canonical path, so no other checkout can be using it. An explicit
-/// `resource` is how consumers share a database on purpose, so the checkout
-/// that names one does not own it, and neither does a daemon from another root
-/// that happens to be in this set.
+/// checkout's canonical path, and an explicit `resource` may not use the prefix
+/// generated names start with, so no other checkout can be using it. An
+/// explicit `resource` is how consumers share a database on purpose, so the
+/// checkout that names one does not own it, and neither does a daemon from
+/// another root that happens to be in this set.
 pub(crate) fn owned_resources(root: &Path, set: &DaemonSet) -> Vec<OwnedResource> {
     set.daemons
         .values()
@@ -455,12 +462,16 @@ pub(crate) fn owned_resources(root: &Path, set: &DaemonSet) -> Vec<OwnedResource
 
 /// Drops a database recorded as an [`OwnedResource`], for `mise daemons prune`.
 ///
-/// Nothing needs dropping when the provider never ran or its data directory
-/// is gone, since the database went with it. Any other failure is returned,
-/// so the caller keeps the record for a later run: a server that is not
-/// running, or one that refuses because a client is still connected. The
-/// server is never started here, and connections are never forced closed.
-pub async fn drop_owned(owned: &OwnedResource) -> Result<()> {
+/// Nothing needs dropping when the provider has no state at all: it never ran,
+/// or its state directory was removed along with the data in it. Every other
+/// case needs the server to answer, and any failure is returned so the caller
+/// keeps the record for a later run: a provider that is not running, or a
+/// server that refuses because a client is still connected. The server is never
+/// started here, and connections are never forced closed.
+///
+/// `still_gone` is asked last, right before the statement runs, so a checkout
+/// restored while prune was stopping its daemons keeps its database.
+pub async fn drop_owned(owned: &OwnedResource, still_gone: impl Fn() -> bool) -> Result<()> {
     validate_resource(&owned.resource)?;
     if owned.provider.is_empty()
         || !owned
@@ -483,20 +494,41 @@ pub async fn drop_owned(owned: &OwnedResource) -> Result<()> {
             owned.provider
         );
     }
-    if !execution.data_dir.as_os_str().is_empty() && !execution.data_dir.exists() {
-        return Ok(());
+    let start_it = format!(
+        "start it with `mise daemons providers start {}`, then prune again",
+        owned.provider
+    );
+    // Something answering on the port is not enough: a fixed port is free while
+    // its provider is stopped, and another server there would take the drop.
+    // The provider's own supervisor saying its server runs is, because that
+    // server holds the port for as long as it does.
+    let provider = Provider {
+        name: owned.provider.clone(),
+        source: super::host::global_config_path(),
+        declaration: toml::Table::new(),
+    };
+    let status = match provider.runtime().await {
+        Ok(rt) => rt.status(&root, &provider.id()).await,
+        Err(err) => Err(err),
+    }
+    .map_err(|err| {
+        eyre::eyre!(
+            "cannot tell whether provider {} is running, so database {} was not dropped; {start_it}: {err:#}",
+            owned.provider,
+            owned.resource
+        )
+    })?;
+    if status["status"].as_str() != Some("running") {
+        bail!(
+            "provider {} is not running, so database {} cannot be dropped; {start_it}",
+            owned.provider,
+            owned.resource
+        );
     }
     let _lock = mise_util::lock_file::LockFile::at(&root.join("resources.lock")).lock()?;
-    let reachable = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        tokio::net::TcpStream::connect(("127.0.0.1", execution.port)),
-    )
-    .await
-    .is_ok_and(|connected| connected.is_ok());
-    if !reachable {
+    if !still_gone() {
         bail!(
-            "provider {} is not running, so database {} cannot be dropped; start it with `mise daemons providers start {}`, then prune again",
-            owned.provider,
+            "its checkout exists again, so database {} on provider {} was kept",
             owned.resource,
             owned.provider
         );
@@ -581,8 +613,16 @@ pub fn binding(
 ) -> Result<Daemon> {
     let provider_name = super::take_string(&mut table, "provider")?
         .ok_or_else(|| eyre::eyre!("provider must be a string"))?;
-    let resource =
-        super::take_string(&mut table, "resource")?.unwrap_or_else(|| resource_name(&root, name));
+    let resource = match super::take_string(&mut table, "resource")? {
+        // The prefix belongs to generated names. `mise daemons prune` drops a
+        // generated database once its checkout is gone, so one selected here by
+        // name would be dropped under the other checkouts sharing it.
+        Some(explicit) if explicit.starts_with(GENERATED_PREFIX) => bail!(
+            "[daemons.{name}] resource {explicit:?}: names starting with {GENERATED_PREFIX:?} are reserved for the databases mise names after each checkout"
+        ),
+        Some(explicit) => explicit,
+        None => resource_name(&root, name),
+    };
     validate_resource(&resource)?;
     if let Some(key) = table.keys().next() {
         bail!(
@@ -910,43 +950,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_database_whose_provider_or_data_is_gone_needs_no_drop() {
-        drop_owned(&owned("prune-test-never-ran")).await.unwrap();
-        let data = tempfile::tempdir().unwrap();
-        let removed = data.path().join("data");
-        write_execution("prune-test-data-removed", 1, &removed);
-        drop_owned(&owned("prune-test-data-removed")).await.unwrap();
+    async fn a_database_whose_provider_never_ran_needs_no_drop() {
+        drop_owned(&owned("prune-test-never-ran"), || true)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
-    async fn a_database_on_a_stopped_provider_is_kept_for_a_later_prune() {
+    async fn a_database_is_kept_unless_its_provider_says_it_runs() {
+        // A missing data directory proves nothing: it may be on a volume that
+        // is not mounted. A free port proves nothing either. Both are kept
+        // until the provider's own supervisor answers.
         let data = tempfile::tempdir().unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap()
             .port();
-        write_execution("prune-test-stopped", port, data.path());
-        let error = drop_owned(&owned("prune-test-stopped"))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("is not running"), "{error}");
-        assert!(
-            error.contains("mise daemons providers start prune-test-stopped"),
-            "{error}"
-        );
+        for (name, data_dir) in [
+            ("prune-test-stopped", data.path().to_path_buf()),
+            ("prune-test-data-missing", data.path().join("unmounted")),
+        ] {
+            write_execution(name, port, &data_dir);
+            let error = drop_owned(&owned(name), || true)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("mise daemons providers start {name}")),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_explicit_resource_cannot_take_a_generated_name() {
+        let root = tempfile::tempdir().unwrap();
+        let generated = resource_name(root.path(), "db");
+        let providers = IndexMap::from([("pg".to_string(), provider("pg", toml::Table::new()))]);
+        let mut table = toml::toml! { provider = "pg" };
+        table.insert("resource".into(), generated.into());
+        let error = binding(
+            &providers,
+            "db",
+            table,
+            root.path().join("mise.toml"),
+            root.path().into(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("reserved"), "{error}");
     }
 
     #[tokio::test]
     async fn a_recorded_name_is_checked_before_it_reaches_a_path_or_statement() {
         for provider in ["", "../pg", "PG"] {
-            assert!(drop_owned(&owned(provider)).await.is_err(), "{provider}");
+            assert!(
+                drop_owned(&owned(provider), || true).await.is_err(),
+                "{provider}"
+            );
         }
         let injected = OwnedResource {
             provider: "pg".into(),
             resource: "x\"; DROP DATABASE postgres; --".into(),
         };
-        assert!(drop_owned(&injected).await.is_err());
+        assert!(drop_owned(&injected, || true).await.is_err());
     }
 }

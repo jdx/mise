@@ -410,9 +410,13 @@ pub async fn remove(entry: &Entry, runtime: Option<&Runtime>) -> Result<Outcome>
     // The databases this root owned on shared servers go before its state does,
     // because the state is the only record of them. One that cannot be dropped
     // keeps everything for a later run, and dropping is idempotent, so the ones
-    // already gone cost nothing then.
+    // already gone cost nothing then. Whether the root is still gone is asked
+    // again right before each drop: stopping the daemons above can take a
+    // while, and a restored checkout has the same path, so the same database.
+    // Nothing can close that window entirely, since restoring a checkout takes
+    // no lock of mise's.
     for owned in &entry.state.resources {
-        if let Err(err) = super::providers::drop_owned(owned).await {
+        if let Err(err) = super::providers::drop_owned(owned, || entry.orphaned()).await {
             warn!("keeping {}: {err:#}", display_path(cwd));
             return Ok(Outcome::Kept);
         }

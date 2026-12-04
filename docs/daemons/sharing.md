@@ -215,8 +215,9 @@ version, options, and storage belong in the global config.
 mise derives a database name from the checkout's canonical path and the
 daemon's name, so each worktree or unrelated project gets its own database on
 the same server. Symlinked paths to the same checkout keep the same database.
-Moving the checkout changes the name; the old database stays on the provider
-until [`mise daemons prune`](#clean-up-after-deleted-checkouts) drops it.
+Moving the checkout changes the name. The old database stays on the provider
+until [`mise daemons prune`](#clean-up-after-deleted-checkouts) drops it, if
+this version of mise prepared the checkout's daemons before the move.
 
 To share the database too, use the same `resource` name in each consumer:
 
@@ -227,7 +228,10 @@ resource = "shared_app"
 ```
 
 Resource names start with a lowercase letter and contain at most 63 lowercase
-letters, digits, or underscores. This keeps trusted local projects apart during
+letters, digits, or underscores. Names starting with `mise_` are reserved for
+the databases mise names after each checkout, which prune drops with their
+checkout, so an explicit `resource` cannot select one. To share such a
+database, rename it with the server's own client and use the new name. This keeps trusted local projects apart during
 development. It is not a security boundary: SQL clients use the preset's local
 superuser authentication.
 
@@ -274,9 +278,16 @@ Prune drops only databases that mise named after a deleted checkout. It keeps:
   version recorded them
 
 The provider has to be running for prune to drop a database. If it is stopped,
-prune keeps the deleted checkout's state, says which provider to start, and
-drops the database on a later run. A database that a client is still connected
-to is not dropped either: close the connection and prune again.
+or mise cannot ask its supervisor, prune keeps the deleted checkout's state,
+says which provider to start, and drops the database on a later run. A database
+that a client is still connected to is not dropped either: close the connection
+and prune again.
+
+If the provider's state directory, `$MISE_STATE_DIR/daemon-providers/<name>`,
+no longer exists, its data went with it, so prune removes the checkout's state
+without contacting a server. If you removed only the provider from your global
+config, its state and data remain; start it again to let prune finish, or
+delete that directory once you no longer need any of its databases.
 
 ### Share NATS without sharing messages
 
