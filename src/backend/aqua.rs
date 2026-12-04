@@ -4397,7 +4397,6 @@ impl AquaBackend {
         }
 
         if link.hard || (cfg!(windows) && link.explicit_link) {
-            trace!("ln {} {}", link.src.display(), link.dst.display());
             if link.dst.is_dir() {
                 return Err(eyre!(
                     "destination is a directory, cannot create hard link: {}",
@@ -4407,9 +4406,11 @@ impl AquaBackend {
             if link.dst.is_file() || link.dst.is_symlink() {
                 fs::remove_file(&link.dst)?;
             }
-            fs::hard_link(&link.src, &link.dst).wrap_err_with(|| {
+            // A copy keeps the name a tool dispatches on, so it stands in
+            // where the filesystem refuses hard links, as on Android.
+            file::hard_link_or_copy(&link.src, &link.dst).wrap_err_with(|| {
                 format!(
-                    "failed to hard link {} {}",
+                    "failed to hard link or copy {} {}",
                     link.src.display(),
                     link.dst.display()
                 )
