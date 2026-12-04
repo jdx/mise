@@ -461,7 +461,75 @@ impl CondaBackend {
 
     /// Solve the conda environment for `specs` on `platform` from `records`,
     /// choosing from the packages the `cutoff` admits.
+    ///
+    /// Where an exact version has only newer builds, they are first offered
+    /// together, so that the solver picks among them. If that fails, each is
+    /// tried on its own: what one build let in, or what dropping it from the
+    /// solve took away, then has no say over another.
     fn solve_records(
+        records: Vec<RepoDataRecord>,
+        specs: Vec<MatchSpec>,
+        platform: CondaPlatform,
+        cutoff: Option<ReleaseCutoff>,
+    ) -> Result<Vec<RepoDataRecord>> {
+        let builds = cutoff.map_or_else(Vec::new, |cutoff| {
+            Self::newer_builds(&records, &specs, cutoff)
+        });
+        if builds.len() < 2 {
+            return Self::solve_admitted(records, specs, platform, cutoff);
+        }
+        let error = match Self::solve_admitted(records.clone(), specs.clone(), platform, cutoff) {
+            Ok(solved) => return Ok(solved),
+            Err(error) => error,
+        };
+        for &build in &builds {
+            let alone = records
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i == build || !builds.contains(&i))
+                .map(|(_, record)| record.clone())
+                .collect();
+            if let Ok(solved) = Self::solve_admitted(alone, specs.clone(), platform, cutoff) {
+                return Ok(solved);
+            }
+        }
+        Err(error)
+    }
+
+    /// Where `cutoff` lets an exact request take newer builds, their positions
+    /// in `records`, those with the highest build number and then the latest
+    /// release first.
+    fn newer_builds(
+        records: &[RepoDataRecord],
+        specs: &[MatchSpec],
+        cutoff: ReleaseCutoff,
+    ) -> Vec<usize> {
+        if !cutoff.exact_version {
+            return Vec::new();
+        }
+        let mut builds: Vec<usize> = (0..records.len())
+            .filter(|&i| {
+                specs
+                    .iter()
+                    .any(|spec| spec.matches(&records[i].package_record))
+            })
+            .collect();
+        if builds
+            .iter()
+            .any(|&i| cutoff.is_old_enough(&records[i].package_record))
+        {
+            return Vec::new();
+        }
+        builds.sort_by_key(|&i| {
+            let record = &records[i].package_record;
+            std::cmp::Reverse((record.build_number, Self::record_released_at(record)))
+        });
+        builds
+    }
+
+    /// One solve of `specs` from the records of `records` the `cutoff` admits,
+    /// repeated while it takes newer packages it does not need.
+    fn solve_admitted(
         records: Vec<RepoDataRecord>,
         specs: Vec<MatchSpec>,
         platform: CondaPlatform,
@@ -2892,6 +2960,48 @@ mod tests {
             .sorted()
             .collect();
         assert_eq!(versions, ["2.0", "9.2.0"]);
+    }
+
+    #[test]
+    fn another_build_is_tried_when_the_preferred_one_cannot_keep_to_the_cutoff() {
+        use rattler_conda_types::utils::TimestampMs;
+        let channel = "https://conda.anaconda.org/conda-forge/noarch";
+        let record = |name: &str, version: &str, build: &str, released: &str, depends: &[&str]| {
+            let url = format!("{channel}/{name}-{version}-{build}.conda");
+            let mut record = make_record(name, version, build, &url);
+            record.package_record.subdir = "noarch".to_string();
+            record.package_record.timestamp = Some(TimestampMs::from_timestamp_millis(
+                released.parse().unwrap(),
+            ));
+            record.package_record.depends = depends.iter().map(|d| d.to_string()).collect();
+            record
+        };
+        let (old, new) = ("2024-01-01T00:00:00Z", "2024-06-10T00:00:00Z");
+        // Preferred, but the old libfoo that meets it cannot be installed.
+        let mut preferred = record("vim", "9.2.0", "a_1", new, &["libfoo >=1"]);
+        preferred.package_record.build_number = 1;
+        let records = vec![
+            preferred,
+            record("vim", "9.2.0", "b_0", new, &["libfoo >=2"]),
+            record("libfoo", "1.0", "o_0", old, &["absent"]),
+            record("libfoo", "2.0", "n_0", new, &[]),
+        ];
+        let solved = CondaBackend::solve_records(
+            records,
+            vec![super::exact_match_spec("vim", "9.2.0").unwrap()],
+            super::CondaPlatform::NoArch,
+            Some(super::ReleaseCutoff {
+                before: "2024-06-01T00:00:00Z".parse().unwrap(),
+                exact_version: true,
+            }),
+        )
+        .unwrap();
+        let builds: Vec<_> = solved
+            .iter()
+            .map(|r| r.package_record.build.to_string())
+            .sorted()
+            .collect();
+        assert_eq!(builds, ["b_0", "n_0"]);
     }
 
     #[test]
