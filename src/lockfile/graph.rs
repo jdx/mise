@@ -4,8 +4,9 @@ use eyre::{Result, bail, eyre};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 pub trait NativeGraph: Clone + std::fmt::Debug + Serialize + DeserializeOwned {
     const GRAPH_FILE: &'static str;
@@ -400,55 +401,60 @@ impl GraphRef<UvLock> {
     }
 }
 
-/// The [`GraphRef::install_identity`] of a sidecar, remembered by the digest of
-/// its text. Finding the identity parses the whole graph, which every `hook-env`
-/// process would otherwise repeat; the text behind a digest never changes, so
-/// the answer is kept in the process and in the cache directory.
+/// The [`GraphRef::install_identity`] of a sidecar, read and checked against
+/// `digest` once per process. Comparing, hashing and locating a tool version
+/// each ask for it, so a command asks many times per tool, and reading and
+/// hashing large graphs every time dominates its run.
 ///
-/// The sidecar is still read and checked against `digest` first, so an edited
-/// graph is never answered from the cache. `None` when it cannot be read or does
-/// not match, and the caller falls back to parsing it.
+/// A new process reads the sidecar again, so an edited graph is never answered
+/// from the cache. Within one process the first verified answer stands: it is
+/// the identity of the graph `digest` names, whatever happens to the file later.
+/// `None` when the sidecar cannot be read or does not match, which is not
+/// remembered, and the caller falls back to parsing it.
 fn cached_install_identity(base: &Path, dir: &Path, digest: &str) -> Option<String> {
-    static MEMO: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> =
-        std::sync::Mutex::new(None);
+    type Sidecar = (PathBuf, PathBuf, String);
+    static VERIFIED: LazyLock<Mutex<HashMap<Sidecar, String>>> = LazyLock::new(Default::default);
+    let sidecar = (base.to_path_buf(), dir.to_path_buf(), digest.to_string());
+    if let Some(identity) = VERIFIED.lock().ok()?.get(&sidecar) {
+        return Some(identity.clone());
+    }
+    let identity = read_install_identity(base, dir, digest)?;
+    VERIFIED.lock().ok()?.insert(sidecar, identity.clone());
+    Some(identity)
+}
+
+/// Read the sidecar for [`cached_install_identity`]. Finding the identity parses
+/// the whole graph, which every `hook-env` process would otherwise repeat; the
+/// text behind a digest never changes, so the answer is kept in the cache
+/// directory.
+fn read_install_identity(base: &Path, dir: &Path, digest: &str) -> Option<String> {
     let raw = read_sidecar_file(base, &dir.join(UvLock::GRAPH_FILE)).ok()?;
     let text = normalize_newlines(&raw);
-    if digest_bytes(text.as_bytes()) != digest && digest_bytes(raw.as_bytes()) != digest {
+    // The entry is named by the digest of the normalized text, which is the
+    // recorded one except in a lockfile that recorded CRLF bytes.
+    let key = digest_bytes(text.as_bytes());
+    if key != digest && digest_bytes(raw.as_bytes()) != digest {
         return None;
     }
-    let key = digest_text(&text);
-    let remembered = MEMO
-        .lock()
-        .ok()
-        .and_then(|memo| memo.as_ref()?.get(&key).cloned());
-    let cutoff_free = if let Some(identity) = remembered {
-        identity
-    } else {
-        let path = crate::dirs::CACHE
-            .join("uv-install-identity")
-            // The answer depends on how this mise removes the cutoff, so a
-            // new release starts a new set instead of trusting the old one.
-            .join(env!("CARGO_PKG_VERSION"))
-            .join(key.trim_start_matches("sha256:"));
-        let identity = match std::fs::read_to_string(&path) {
-            Ok(identity) if identity == NO_CUTOFF || identity.starts_with("sha256:") => identity,
-            _ => {
-                let identity = UvLock::identity_of_text(&text)
-                    .ok()?
-                    .unwrap_or_else(|| NO_CUTOFF.to_string());
-                if let Err(err) = crate::file::create_dir_all(path.parent().unwrap_or(&path))
-                    .and_then(|()| crate::file::write_atomic_unsynced(&path, &identity))
-                {
-                    debug!("could not cache uv install identity: {err:#}");
-                }
-                identity
+    let path = crate::dirs::CACHE
+        .join("uv-install-identity")
+        // The answer depends on how this mise removes the cutoff, so a
+        // new release starts a new set instead of trusting the old one.
+        .join(env!("CARGO_PKG_VERSION"))
+        .join(key.trim_start_matches("sha256:"));
+    let cutoff_free = match std::fs::read_to_string(&path) {
+        Ok(identity) if identity == NO_CUTOFF || identity.starts_with("sha256:") => identity,
+        _ => {
+            let identity = UvLock::identity_of_text(&text)
+                .ok()?
+                .unwrap_or_else(|| NO_CUTOFF.to_string());
+            if let Err(err) = crate::file::create_dir_all(path.parent().unwrap_or(&path))
+                .and_then(|()| crate::file::write_atomic_unsynced(&path, &identity))
+            {
+                debug!("could not cache uv install identity: {err:#}");
             }
-        };
-        if let Ok(mut memo) = MEMO.lock() {
-            memo.get_or_insert_with(Default::default)
-                .insert(key, identity.clone());
+            identity
         }
-        identity
     };
     // A graph without a cutoff keeps its digest, in whichever form its lockfile records it.
     Some(if cutoff_free == NO_CUTOFF {
@@ -1382,6 +1388,32 @@ wheels = [
         std::fs::remove_file(saved).unwrap();
     }
     #[test]
+    fn uv_install_identity_of_a_sidecar_is_read_once_per_process() {
+        let temp = tempfile::tempdir().unwrap();
+        let graph = uv_with_cutoff(Some("2026-10-26T09:00:00Z"));
+        let text = graph.graph_text().unwrap();
+        let dir = temp.path().join("locks/pypi-fixture");
+        std::fs::create_dir_all(&dir).unwrap();
+        let sidecar = || -> GraphRef<UvLock> {
+            GraphRef::Sidecar {
+                dir: dir.clone(),
+                base: temp.path().to_path_buf(),
+                digest: digest_text(&text),
+                cell: OnceLock::new(),
+            }
+        };
+        // A sidecar that fails the check is not remembered.
+        std::fs::write(dir.join("uv.lock"), "version = 1\n").unwrap();
+        assert_eq!(sidecar().install_identity(), digest_text(&text));
+        std::fs::write(dir.join("uv.lock"), &text).unwrap();
+        let identity = sidecar().install_identity();
+        assert_eq!(identity, GraphRef::from(graph).install_identity());
+        assert_ne!(identity, digest_text(&text));
+        // Once verified, it is answered without opening the file again.
+        std::fs::remove_file(dir.join("uv.lock")).unwrap();
+        assert_eq!(sidecar().install_identity(), identity);
+    }
+    #[test]
     fn uv_install_identity_is_the_same_for_a_sidecar_graph() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("mise.lock");
@@ -1413,9 +1445,13 @@ wheels = [
             cell: OnceLock::new(),
         };
         assert_eq!(sidecar.install_identity(), identities[0].1);
-        // An edited sidecar is not answered from what was remembered.
+        // An edited sidecar fails the check a new process makes, whatever the
+        // cache directory remembers.
         std::fs::write(again.join("uv.lock"), "version = 1\n").unwrap();
-        assert_eq!(sidecar.install_identity(), sidecar.identity());
+        assert_eq!(
+            read_install_identity(temp.path(), &again, &sidecar.identity()),
+            None
+        );
         assert_eq!(
             identities[0].1,
             GraphRef::from(uv_with_cutoff(Some("2030-01-01T00:00:00Z"))).install_identity()
