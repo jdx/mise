@@ -58,7 +58,8 @@ untracking or excluding a file later keeps its earlier versions in history.
 Git cannot synchronize repositories with different
 [object formats](https://git-scm.com/docs/hash-function-transition), and a local
 history is SHA-1 unless it was created for a SHA-256 repository. A history with
-nothing recorded yet takes the origin's format. Once it holds checkpoints,
+nothing recorded yet takes the origin's format; for an empty origin this needs
+Git 2.41 or later. Once it holds checkpoints,
 connect a SHA-1 repository, or stop the watcher, move
 `$MISE_STATE_DIR/history` aside, and connect the SHA-256 repository to start a
 new history. The old checkpoints stay in the directory you moved.

@@ -33,6 +33,14 @@ assert_succeed "mise bootstrap --adopt file://$origin --yes"
 assert "cat $HOME/.native" "local"
 assert "git --git-dir=$MISE_STATE_DIR/history/repo.git rev-parse --show-object-format" "sha256"
 
+# Protocol v0 words the mismatch differently; the history still takes the format.
+export HOME="$PWD/v0"
+export MISE_CONFIG_DIR="$HOME/.config/mise" MISE_STATE_DIR="$HOME/.local/state/mise"
+mkdir -p "$MISE_CONFIG_DIR"
+git config --file "$HOME/.gitconfig" protocol.version 0
+assert_succeed "mise bootstrap --adopt file://$origin --yes"
+assert "git --git-dir=$MISE_STATE_DIR/history/repo.git rev-parse --show-object-format" "sha256"
+
 # An ordinary SHA-256 repository is probed, found unmarked, and cloned as before.
 plain="$PWD/plain-sha256"
 git init -q -b main --object-format=sha256 "$plain"

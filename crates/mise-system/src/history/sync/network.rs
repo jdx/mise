@@ -118,7 +118,10 @@ impl<'a> Remote<'a> {
                 || stderr.contains("Couldn't find remote ref");
             // Git reports a missing branch for an empty repository of either
             // object format, so check before a push that could never work.
-            if (missing || stderr.contains("mismatched algorithms"))
+            // Protocol v2 and v0 word a populated mismatch differently.
+            if (missing
+                || stderr.contains("mismatched algorithms")
+                || stderr.contains("does not support this repository's object format"))
                 && let Some(format) = self.object_format()?
                 && self.repo.match_object_format(format, &self.url)?
             {
@@ -143,7 +146,11 @@ impl<'a> Remote<'a> {
             });
         }
         // An empty repository lists no object id, but a clone of it is
-        // created in its format.
+        // created in its format. Older Git clones every one as SHA-1.
+        let version = self.repo.network(["version"])?;
+        if !clones_empty_format(&String::from_utf8_lossy(&version.stdout)) {
+            return Ok(None);
+        }
         let temp = tempfile::tempdir()?;
         let clone = temp.path().join("empty.git");
         let Some(path) = clone.to_str() else {
@@ -198,6 +205,15 @@ impl<'a> Remote<'a> {
             return Ok(PushOutcome::Done);
         }
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        // Only Git older than 2.41 gets this far with an empty repository
+        // of the other format.
+        if stderr.contains("does not support this repository's hash algorithm") {
+            return Err(NetworkError(format!(
+                "pushing to {}: {stderr}\nThe repository and the local history use different Git object formats. Git 2.41 or later lets mise detect an empty repository's format; see https://mise.jdx.dev/dotfiles/sync.html#before-you-connect",
+                self.url
+            ))
+            .into());
+        }
         if stderr.contains("stale info")
             || stderr.contains("rejected")
             || stderr.contains("fetch first")
@@ -257,9 +273,34 @@ impl<'a> Remote<'a> {
     }
 }
 
+/// Whether the Git that printed this `git version` output creates a clone of
+/// an empty repository in that repository's object format (2.41 and later).
+fn clones_empty_format(output: &str) -> bool {
+    let Some(version) = output.split_whitespace().nth(2) else {
+        return false;
+    };
+    let mut parts = version.split('.').map(str::parse::<u32>);
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(Ok(major)), Some(Ok(minor))) if (major, minor) >= (2, 41)
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{HistoryRepo, PushOutcome, Remote, UPSTREAM_REF, validate_url};
+    use super::{
+        HistoryRepo, PushOutcome, Remote, UPSTREAM_REF, clones_empty_format, validate_url,
+    };
+
+    #[test]
+    fn only_git_2_41_and_later_tells_an_empty_repository_format() {
+        assert!(clones_empty_format("git version 2.41.0\n"));
+        assert!(clones_empty_format("git version 2.53.0.windows.1\n"));
+        assert!(clones_empty_format("git version 3.0.0\n"));
+        assert!(!clones_empty_format("git version 2.40.1\n"));
+        assert!(!clones_empty_format("git version 2.39.5 (Apple Git-154)\n"));
+        assert!(!clones_empty_format(""));
+    }
 
     #[test]
     fn disposable_tip_probe_is_shallow_but_ordinary_fetch_keeps_ancestry() {
