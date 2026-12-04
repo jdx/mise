@@ -214,6 +214,9 @@ impl ZapHome {
         {
             bail!("it is not a plain path inside your home directory");
         }
+        // Rebuilt from its components, which drops any `.` or doubled `/`, so
+        // that the pattern's segments line up with those of what it matches.
+        let relative = relative.components().collect::<PathBuf>();
         let relative = relative
             .to_str()
             .ok_or_else(|| eyre!("it is not valid UTF-8"))?;

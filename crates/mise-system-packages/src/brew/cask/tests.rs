@@ -12522,7 +12522,8 @@ fn cask_zap_apply_keeps_a_replaced_target_and_changed_types() -> Result<()> {
                 "~/prefix/bin/example".to_string(),
                 "~/Library/Caches/example".to_string(),
                 "~/.example*".to_string(),
-                "~/*.com.example.app".to_string(),
+                // The `.` segment must not shift the hidden-name check.
+                "~/./*.com.example.app".to_string(),
             ],
             ..Default::default()
         }),
