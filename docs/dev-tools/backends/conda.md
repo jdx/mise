@@ -57,7 +57,11 @@ Run `mise ls-remote conda:ffmpeg` to list versions, and pin one with
 
 Each package is installed into its own conda prefix with its dependencies. Only
 the requested package's commands reach your `PATH`; its dependencies' commands
-do not.
+do not. A package split out of the requested one counts as part of it: one named
+`<package>-…`, with the same version, whose exact build the requested package
+depends on. conda-forge ships `psql` and `pg_isready` for `conda:postgresql` 19
+in such a `postgresql-client` package. A version installed before mise did this
+needs `mise install --force` to gain those commands.
 
 If the prefix needs activating (the package ships `etc/conda/activate.d`
 scripts, the prefix's `bin` directory holds executables from its dependencies,

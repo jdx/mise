@@ -74,6 +74,12 @@ impl PartialEq for CondaPackageInfo {
     }
 }
 
+/// A package linked into the prefix: what it is and the files it put there.
+struct InstalledPackage {
+    index: IndexJson,
+    paths: Vec<PathsEntry>,
+}
+
 #[derive(Debug)]
 pub(crate) struct CondaBackend {
     ba: Arc<BackendArg>,
@@ -845,7 +851,7 @@ impl CondaBackend {
         prefix: &Prefix,
         driver: &InstallDriver,
         python_info: Option<PythonInfo>,
-    ) -> Result<Vec<PathsEntry>> {
+    ) -> Result<InstalledPackage> {
         let temp_dir = tempfile::tempdir()?;
         let package_dir = temp_dir.path();
         Self::extract_package(archive, package_dir).await?;
@@ -905,7 +911,7 @@ impl CondaBackend {
         }
         let install_options = InstallOptions {
             python_info,
-            index_json: Some(index_json),
+            index_json: Some(index_json.clone()),
             paths_json: Some(PathsJson {
                 paths: files,
                 paths_version,
@@ -916,7 +922,42 @@ impl CondaBackend {
             .await
             .map_err(|e| eyre::eyre!("failed to link {}: {}", archive.display(), e))?;
         paths.extend(files);
-        Ok(paths)
+        Ok(InstalledPackage {
+            index: index_json,
+            paths,
+        })
+    }
+
+    /// Whether `package` was split out of `main`: `main` names it `<main>-...`, gives it
+    /// its own version and depends on that exact build. conda-forge moved `psql` and
+    /// `pg_isready` out of `postgresql` into such a `postgresql-client`.
+    fn is_split_package(main: &IndexJson, package: &IndexJson) -> bool {
+        let name = package.name.as_normalized();
+        let version = package.version.as_str();
+        package.version == main.version
+            && name
+                .strip_prefix(main.name.as_normalized())
+                .is_some_and(|rest| rest.starts_with('-'))
+            && main.depends.iter().any(|spec| {
+                spec.split_whitespace()
+                    .map(|part| part.trim_start_matches('='))
+                    .eq([name, &*version, package.build.as_str()])
+            })
+    }
+
+    /// The files of the requested tool: those of its own package, which is installed
+    /// last, and of the packages split out of it. Other dependencies are left out.
+    fn requested_paths(mut packages: Vec<InstalledPackage>) -> Vec<PathsEntry> {
+        let Some(main) = packages.pop() else {
+            return Vec::new();
+        };
+        let mut paths = main.paths;
+        for package in packages {
+            if Self::is_split_package(&main.index, &package.index) {
+                paths.extend(package.paths);
+            }
+        }
+        paths
     }
 
     /// Extract PythonInfo from the solved records if a python package is present.
@@ -1028,20 +1069,16 @@ impl CondaBackend {
             .map_err(|e| eyre::eyre!("failed to create conda prefix: {}", e))?;
         let driver = InstallDriver::default();
 
-        let mut main_paths = Vec::new();
+        let mut packages = Vec::new();
         for (record, archive) in all_records.iter().zip(downloaded.iter()) {
             let name = record.package_record.name.as_normalized();
-            let is_main = name == tool_name_norm;
             ctx.pr.set_message(format!("installing {name}"));
-            let paths =
-                Self::install_package(archive, &prefix, &driver, python_info.clone()).await?;
-            if is_main {
-                main_paths = paths;
-            }
+            packages
+                .push(Self::install_package(archive, &prefix, &driver, python_info.clone()).await?);
         }
 
         Self::make_bins_executable(&install_path)?;
-        self.create_bin_launcher_dir(tv, &main_paths)?;
+        self.create_bin_launcher_dir(tv, &Self::requested_paths(packages))?;
 
         // Store lockfile info
         let n_deps = all_records.len() - 1; // all except main
@@ -1222,17 +1259,16 @@ impl CondaBackend {
             .map_err(|e| eyre::eyre!("failed to create conda prefix: {}", e))?;
         let driver = InstallDriver::default();
 
-        let mut main_paths = Vec::new();
+        let mut packages = Vec::new();
         for archive in &downloaded {
             let filename = archive.file_name().and_then(|n| n.to_str()).unwrap_or("?");
             ctx.pr.set_message(format!("installing {filename}"));
-            // main package is always last, so main_paths ends up with its entries
-            main_paths =
-                Self::install_package(archive, &prefix, &driver, python_info.clone()).await?;
+            packages
+                .push(Self::install_package(archive, &prefix, &driver, python_info.clone()).await?);
         }
 
         Self::make_bins_executable(&install_path)?;
-        self.create_bin_launcher_dir(tv, &main_paths)?;
+        self.create_bin_launcher_dir(tv, &Self::requested_paths(packages))?;
 
         // Repopulate tv.conda_packages from lockfile so downstream lockfile update preserves entries
         for ((basename, url), archive) in dep_basenames.iter().zip(&download_urls).zip(&downloaded)
@@ -1327,9 +1363,10 @@ impl CondaBackend {
         Ok(())
     }
 
-    /// Creates a `.mise-bins` directory with entries only for binaries from the main package.
-    /// Uses the PathsEntry list returned by rattler's link_package to identify which files
-    /// belong to the main package (excluding transitive dependency binaries). Commands that
+    /// Creates a `.mise-bins` directory with entries only for binaries from the requested
+    /// tool: the main package and the packages split out of it (see `requested_paths`).
+    /// Uses the PathsEntry lists returned by rattler's link_package to identify which files
+    /// belong to them (excluding other transitive dependency binaries). Commands that
     /// need the package prefix get a launcher that activates it only for the command they
     /// start, so dependencies are available to that command without exposing their binaries
     /// on the user's PATH; the rest are plain symlinks. See `package_needs_activation`.
@@ -2162,7 +2199,9 @@ mod tests {
     #[cfg(unix)]
     use crate::file;
     use crate::toolset::ToolVersionOptions;
-    use rattler_conda_types::package::{ArchiveIdentifier, CondaArchiveType, DistArchiveType};
+    use rattler_conda_types::package::{
+        ArchiveIdentifier, CondaArchiveType, DistArchiveType, IndexJson,
+    };
     use rattler_conda_types::{
         PackageName, PackageRecord, RepoDataRecord, Version, package::DistArchiveIdentifier,
     };
@@ -2907,6 +2946,46 @@ mod tests {
             "\x7fELF-ish binary",
             &["libxml2-split_activate.sh"]
         ));
+    }
+
+    fn index_json(name: &str, version: &str, build: &str, depends: &[&str]) -> IndexJson {
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "version": version,
+            "build": build,
+            "build_number": 0,
+            "depends": depends,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn split_package_is_part_of_the_requested_tool() {
+        let main = index_json(
+            "postgresql",
+            "19.0",
+            "hd68c0a2_4",
+            &[
+                "libpq 19.0 hf93e2bc_4",
+                "postgresql-client 19.0 h14bf09d_4",
+                "postgresql-pinned >=19.0",
+                "readline >=8.3,<9.0a0",
+            ],
+        );
+        let split = |name, version, build| {
+            CondaBackend::is_split_package(&main, &index_json(name, version, build, &[]))
+        };
+        assert!(split("postgresql-client", "19.0", "h14bf09d_4"));
+        // not named after the tool
+        assert!(!split("libpq", "19.0", "hf93e2bc_4"));
+        assert!(!split("readline", "8.3", "h853b02a_0"));
+        // not pinned to one build
+        assert!(!split("postgresql-pinned", "19.0", "h14bf09d_4"));
+        // not the build or version the tool depends on
+        assert!(!split("postgresql-client", "19.0", "h14bf09d_3"));
+        assert!(!split("postgresql-client", "18.6", "h14bf09d_4"));
+        // not a dependency of the tool
+        assert!(!split("postgresql-devel", "19.0", "h14bf09d_4"));
     }
 
     /// Only `.sh` scripts are sourced by the unix launcher, so a stray `.bat` beside them
