@@ -12512,7 +12512,9 @@ fn cask_zap_apply_keeps_a_replaced_target_and_changed_types() -> Result<()> {
     file::create_dir_all(home.join("Library/Caches/example"))?;
     file::write(home.join("Library/Caches/log"), "file")?;
     file::write(home.join(".example-cache"), "hidden")?;
-    file::write(home.join(".x.com.example.app"), "hidden")?;
+    file::create_dir_all(home.join("dir"))?;
+    file::write(home.join("dir/x.com.example.app"), "visible")?;
+    file::write(home.join("dir/.x.com.example.app"), "hidden")?;
     write_zap_test_cask(
         &prefix.join("Caskroom"),
         "example",
@@ -12523,7 +12525,7 @@ fn cask_zap_apply_keeps_a_replaced_target_and_changed_types() -> Result<()> {
                 "~/Library/Caches/example".to_string(),
                 "~/.example*".to_string(),
                 // The `.` segment must not shift the hidden-name check.
-                "~/./*.com.example.app".to_string(),
+                "~/dir/./*.com.example.app".to_string(),
             ],
             ..Default::default()
         }),
@@ -12538,7 +12540,7 @@ fn cask_zap_apply_keeps_a_replaced_target_and_changed_types() -> Result<()> {
     let state_dir = home.join("state");
     let mut plan = cask_prune_plan_from_tokens(&BTreeSet::new(), &state_dir, true)?;
     plan_cask_zap_in(&mut plan, &home, &state_dir, &[])?;
-    assert_eq!(plan.remove[0].zap.as_ref().unwrap().actions.len(), 4);
+    assert_eq!(plan.remove[0].zap.as_ref().unwrap().actions.len(), 5);
 
     // After the preview, the binary is replaced and a file becomes a directory.
     let target = prefix.join("bin/example");
@@ -12553,7 +12555,8 @@ fn cask_zap_apply_keeps_a_replaced_target_and_changed_types() -> Result<()> {
     assert!(home.join("Library/Caches/log/data").exists());
     assert!(!home.join("Library/Caches/example").exists());
     assert!(!home.join(".example-cache").exists());
-    assert!(home.join(".x.com.example.app").exists());
+    assert!(!home.join("dir/x.com.example.app").exists());
+    assert!(home.join("dir/.x.com.example.app").exists());
     Ok(())
 }
 
