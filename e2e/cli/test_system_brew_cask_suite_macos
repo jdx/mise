@@ -41,6 +41,14 @@ def payload_for(version):
 
 payloads = {version: payload_for(version) for version in ("1", "2")}
 current = "1"
+# The hook runner loads the whole cask file, `suite` stanza included.
+ruby = f'''cask "widget-suite" do
+  suite "{suite}"
+  postflight do
+    File.write("#{{staged_path}}/postflight-ran", "ran")
+  end
+end
+'''.encode()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -59,8 +67,14 @@ class Handler(BaseHTTPRequestHandler):
                      "target": "$HOMEBREW_PREFIX/bin/widget"},
                     {"manpage": [f"$APPDIR/{suite}/man/man1/widget.1"],
                      "target": "$HOMEBREW_PREFIX/share/man/man1/widget.1"},
+                    {"postflight": None},
                 ],
+                "ruby_source_path": "Casks/widget-suite.rb",
+                "ruby_source_checksum": {"sha256": hashlib.sha256(ruby).hexdigest()},
+                "tap_git_head": "fixture",
             }).encode()
+        elif self.path == "/Homebrew/homebrew-cask/fixture/Casks/widget-suite.rb":
+            body = ruby
         elif self.path in ("/1.tar.gz", "/2.tar.gz"):
             body = payloads[self.path[1]]
         else:
@@ -76,7 +90,10 @@ server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 base = f"http://127.0.0.1:{server.server_port}"
 env = dict(os.environ, MISE_SYSTEM_BREW_PREFIX=str(prefix),
            MISE_BREW_CASK_OPT_APPDIR=str(appdir),
-           MISE_URL_REPLACEMENTS=json.dumps({"https://formulae.brew.sh": base}))
+           MISE_URL_REPLACEMENTS=json.dumps({
+               "https://formulae.brew.sh": base,
+               "https://raw.githubusercontent.com": base,
+           }))
 thread = threading.Thread(target=server.serve_forever, daemon=True)
 thread.start()
 
@@ -101,12 +118,14 @@ try:
     assert (prefix / "Caskroom/widget-suite/1" / suite).resolve() == installed
     assert binary.resolve() == installed / "bin/widget"
     assert subprocess.check_output([str(binary)], text=True) == "1\n"
+    assert (prefix / "Caskroom/widget-suite/1/postflight-ran").is_file()
     assert "already installed" in mise("apply", "--yes")
 
     current = "2"
     mise("upgrade", "--yes", "brew-cask:widget-suite")
     assert subprocess.check_output([str(binary)], text=True) == "2\n"
     assert binary.resolve() == installed / "bin/widget"
+    assert (prefix / "Caskroom/widget-suite/2/postflight-ran").is_file()
     assert sorted(p.name for p in appdir.iterdir()) == [suite], "staging left behind"
 
     (root / "mise.toml").write_text("[bootstrap.packages]\n")
