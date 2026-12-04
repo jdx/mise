@@ -527,4 +527,7 @@ pub struct DaemonProviderDecl {
     pub data_dir: Option<String>,
     /// Tool to install the server from, in place of the preset's default.
     pub tool: Option<String>,
+    /// How long to wait for the server's readiness check before stopping it and failing the start, for example "15m". The wait includes first-start initialization. Defaults to "5m".
+    #[schemars(regex(pattern = r"^\s*[0-9]"))]
+    pub ready_timeout: Option<String>,
 }

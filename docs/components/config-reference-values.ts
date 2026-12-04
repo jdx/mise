@@ -325,6 +325,7 @@ export const values: Record<string, string> = {
   "daemons.<name>.resource": '"app"',
   "daemon_providers.<name>.preset": '"postgres"',
   "daemon_providers.<name>.port": '"auto"',
+  "daemon_providers.<name>.ready_timeout": '"15m"',
   "daemon_providers.<name>.tool": '"postgres"',
   "doctor.checks.<key>.run": '"pg_isready --quiet"',
   "doctor.checks.<key>.description": '"PostgreSQL accepts connections"',

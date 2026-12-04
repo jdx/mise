@@ -941,11 +941,9 @@ pub fn render_probes(
     vars: &IndexMap<String, String>,
 ) -> Result<()> {
     for key in ["ready_cmd", "health_cmd"] {
-        let command = match table.get_mut(key) {
-            Some(toml::Value::Table(fields)) => fields.get_mut("run"),
-            command => command,
+        let Some(command) = super::presets::probe_command(table, key) else {
+            continue;
         };
-        let Some(command) = command else { continue };
         // `runtime` is a shell expression, and an argv probe runs without a shell:
         // only the script of `sh -c "..."` evaluates it, anywhere else it would reach
         // a program as a literal name.
