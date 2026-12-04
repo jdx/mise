@@ -42,6 +42,8 @@ releases = {
           ("kept", "old", "gone", "unlinked")),
     "2": (("kept", "new", "unlinked"), ("kept", "new")),
 }
+# Built once: the gzip header holds a timestamp, and the digest has to match.
+archives = {version: payload(*shipped) for version, (shipped, _) in releases.items()}
 current = "1"
 
 
@@ -50,8 +52,8 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        shipped, declared = releases[current]
-        archive = payload(*shipped)
+        _, declared = releases[current]
+        archive = archives[current]
         if self.path == "/api/cask/widget.json":
             body = json.dumps({
                 "token": "widget", "version": current,
