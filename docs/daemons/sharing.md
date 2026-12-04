@@ -290,8 +290,9 @@ server. With the default `data_dir`, the provider's data went with that
 directory. A provider with a `data_dir` outside it keeps its data there, and
 prune no longer tracks the databases in it, so drop those with the server's own
 client. If you removed only the provider from your global config, its state and
-data remain; start it again to let prune finish, or delete its state directory
-once you no longer need any of its databases.
+data remain. Put its `[daemon_providers]` entry back and start it to let prune
+finish, or delete its state directory once you no longer need any of its
+databases.
 
 ### Share NATS without sharing messages
 

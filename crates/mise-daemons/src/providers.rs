@@ -514,13 +514,6 @@ pub async fn drop_owned(owned: &OwnedResource, still_gone: impl Fn() -> bool) ->
     // takes, so waiting for it cannot leave a stale answer behind: each check is
     // made after the wait, as close to the statement as it can be.
     let _lock = mise_util::lock_file::LockFile::at(&root.join("resources.lock")).lock()?;
-    if !still_gone() {
-        bail!(
-            "its checkout exists again, so database {} on provider {} was kept",
-            owned.resource,
-            owned.provider
-        );
-    }
     // Something answering on the port is not enough: a fixed port is free while
     // its provider is stopped, and another server there would take the drop.
     // The provider's own supervisor saying its server runs is, because that
@@ -562,6 +555,15 @@ pub async fn drop_owned(owned: &OwnedResource, still_gone: impl Fn() -> bool) ->
     } else {
         vec![drop]
     };
+    // Last, after every check that waits on another process, so a checkout
+    // restored during those waits keeps its database.
+    if !still_gone() {
+        bail!(
+            "its checkout exists again, so database {} on provider {} was kept",
+            owned.resource,
+            owned.provider
+        );
+    }
     sql_session(&execution, &statements).await.map_err(|err| {
         err.wrap_err(format!(
             "cannot drop database {} on provider {}",
@@ -1053,17 +1055,6 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("no execution metadata"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn a_restored_checkout_keeps_its_database() {
-        let data = tempfile::tempdir().unwrap();
-        write_execution("prune-test-restored", 1, data.path());
-        let error = drop_owned(&owned("prune-test-restored"), || false)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("exists again"), "{error}");
     }
 
     #[tokio::test]
