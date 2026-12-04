@@ -2060,10 +2060,18 @@ Remove `brew-cask` casks that mise installed even when it cannot prove they are 
 mise removes the files it recorded installing that are still in place, but not what a cask's own install scripts created.
 """#
             }
+            flag --zap help="Also move to the Trash the preferences, caches and other files each pruned `brew-cask` cask lists in its `zap` stanza (macOS only)" {
+                long_help #"""
+Also move to the Trash the preferences, caches and other files each pruned `brew-cask` cask lists in its `zap` stanza (macOS only)
+
+Only files inside your home directory are touched, empty directories are removed, and no scripts or system changes run. Use `--dry-run` to see every path first.
+"""#
+            }
             flag "-h --help" help="Print help" action=help builtin=#true
             example "mise bootstrap packages prune --dry-run" help="Preview which Homebrew formulae would be removed"
             example "mise bootstrap packages prune --yes" help="Remove them without a prompt"
             example "mise bootstrap packages prune --manager brew-cask --dry-run" help="Preview which casks would be removed"
+            example "mise bootstrap packages prune --manager brew-cask --zap --dry-run" help="Preview which casks and `zap` files would be removed"
             example "mise bootstrap packages prune --manager vscode --dry-run" help="Preview removals for a package plugin named vscode"
         }
         cmd status help="Show the state of packages from `[bootstrap.packages]`" effect=read {

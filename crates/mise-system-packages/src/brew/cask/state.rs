@@ -755,6 +755,7 @@ pub(super) fn write_receipt_with_flight_targets(
         targets,
         prune_safe: prune_blocker.is_none(),
         prune_blocker,
+        zap: Some(CaskZapRecord::from_cask(cask)),
     };
     let body = toml::to_string_pretty(&receipt)?;
     write_durable_file(&caskroom.join(".mise-cask.toml"), body.as_bytes())?;
@@ -1528,6 +1529,7 @@ pub(super) fn cask_prune_plan_from_tokens(
             token,
             version,
             forced: None,
+            zap: None,
             version_dir,
             receipt,
         };
@@ -1638,6 +1640,9 @@ pub(super) fn apply_cask_prune_plan_in(
     if dry_run {
         for candidate in &plan.remove {
             miseprintln!("remove brew-cask:{}@{}", candidate.token, candidate.version);
+            for action in candidate.zap.iter().flat_map(CaskZapPlan::describe) {
+                miseprintln!("  zap: {action}");
+            }
         }
         return Ok(0);
     }
@@ -1648,7 +1653,8 @@ pub(super) fn apply_cask_prune_plan_in(
     let _app_lock = lock_app_mutations()?;
     let _caskroom_lock = lock_caskroom(CaskManager::BrewCask)?;
     let all_claims = CaskClaims::read_in(state_dir)?;
-    let mut removed = 0;
+    let mut removed = Vec::new();
+    let mut left = Vec::new();
     for candidate in &plan.remove {
         let validated = if candidate.forced.is_some() {
             validate_cask_prune_ownership(candidate)
@@ -1664,7 +1670,7 @@ pub(super) fn apply_cask_prune_plan_in(
             );
             continue;
         }
-        let remove = || -> Result<()> {
+        let mut remove = || -> Result<()> {
             let mut journal = CaskTransactionJournal {
                 schema_version: 1,
                 token: &candidate.token,
@@ -1681,6 +1687,7 @@ pub(super) fn apply_cask_prune_plan_in(
                         candidate.token,
                         target.path.display()
                     );
+                    left.push(target.path.clone());
                 }
                 record_cask_action_in(
                     state_dir,
@@ -1707,14 +1714,20 @@ pub(super) fn apply_cask_prune_plan_in(
             remove_cask_journals_in(state_dir, CaskManager::BrewCask, &candidate.token)
         };
         match remove() {
-            Ok(()) => removed += 1,
+            Ok(()) => removed.push(candidate),
             Err(err) => warn!(
                 "brew-cask:{}: failed to apply planned removal; continuing: {err:#}",
                 candidate.token
             ),
         }
     }
-    Ok(removed)
+    // Only now is it known which casks stayed, and so what they share.
+    for candidate in &removed {
+        if let Some(zap) = &candidate.zap {
+            apply_cask_zap(&candidate.token, zap, state_dir, &left);
+        }
+    }
+    Ok(removed.len())
 }
 
 /// Serialize every app-directory mutation, across managers.
@@ -1848,6 +1861,23 @@ impl CaskClaims {
         Ok(Self(claims))
     }
 
+    /// Whether a `brew-cask` token outside `removing`, or any `macos-app`,
+    /// claims `path`, something inside it, or a directory around it
+    pub(super) fn overlaps_other(&self, removing: &BTreeSet<String>, path: &Path) -> bool {
+        self.0
+            .iter()
+            .filter(|claim| {
+                claim.manager != CaskManager::BrewCask || !removing.contains(&claim.token)
+            })
+            .any(|claim| {
+                overlaps_file(path, &claim.path)
+                    || claim
+                        .canonical
+                        .as_ref()
+                        .is_some_and(|claimed| paths_overlap(claimed, path))
+            })
+    }
+
     /// Whether a cask other than `manager:token` claims `target`, with the
     /// same matching as [`paths_resolve_to_same_target`].
     pub(super) fn claimed_by_another(
@@ -1885,7 +1915,7 @@ pub(super) fn validate_cask_prune_ownership(candidate: &CaskPruneCandidate) -> R
 /// binary or completion link must still point where mise left it. Targets a
 /// cask's install scripts recorded are never removed, because mise cannot
 /// tell what they are.
-fn forced_prune_target_removable(
+pub(super) fn forced_prune_target_removable(
     candidate: &CaskPruneCandidate,
     record: &CaskTargetRecord,
 ) -> Result<bool> {

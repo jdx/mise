@@ -41,6 +41,7 @@ mod flight;
 pub mod paths;
 mod running;
 mod state;
+mod zap;
 
 use app_version::*;
 use artifacts::*;
@@ -51,6 +52,8 @@ use paths::*;
 use running::*;
 use state::*;
 pub use state::{apply_cask_prune_plan, cask_formula_dependencies, cask_prune_plan};
+use zap::*;
+pub use zap::{CaskZapPlan, plan_cask_zap};
 
 const API_BASE: &str = "https://formulae.brew.sh/api";
 const HOMEBREW_CASK_RAW: &str = "https://raw.githubusercontent.com/Homebrew/homebrew-cask";
@@ -463,6 +466,9 @@ struct CaskReceipt {
     prune_safe: bool,
     #[serde(default)]
     prune_blocker: Option<String>,
+    /// Absent from receipts written before mise recorded `zap` stanzas
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    zap: Option<CaskZapRecord>,
 }
 
 impl CaskReceipt {
@@ -514,6 +520,8 @@ pub struct CaskPruneCandidate {
     /// it. A forced removal deletes only the recorded targets mise can still
     /// attribute to the cask, so anything the cask's own scripts set up stays.
     pub forced: Option<String>,
+    /// What `--zap` removes besides the cask, set by [`plan_cask_zap`]
+    pub zap: Option<CaskZapPlan>,
     version_dir: PathBuf,
     receipt: CaskReceipt,
 }

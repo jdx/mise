@@ -2713,6 +2713,11 @@ Remove `brew\-cask` casks that mise installed even when it cannot prove they are
 
 mise removes the files it recorded installing that are still in place, but not what a cask's own install scripts created.
 .TP
+\fB\-\-zap\fR
+Also move to the Trash the preferences, caches and other files each pruned `brew\-cask` cask lists in its `zap` stanza (macOS only)
+
+Only files inside your home directory are touched, empty directories are removed, and no scripts or system changes run. Use `\-\-dry\-run` to see every path first.
+.TP
 \fB\-h, \-\-help\fR
 Print help
 \fBExamples:\fR
@@ -2733,6 +2738,12 @@ Preview which casks would be removed
 .PP
 .RS 4
 mise bootstrap packages prune \-\-manager brew\-cask \-\-dry\-run
+.RE
+.PP
+Preview which casks and `zap` files would be removed
+.PP
+.RS 4
+mise bootstrap packages prune \-\-manager brew\-cask \-\-zap \-\-dry\-run
 .RE
 .PP
 Preview removals for a package plugin named vscode

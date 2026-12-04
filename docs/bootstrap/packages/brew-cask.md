@@ -265,8 +265,7 @@ installed; adopted and self-updating apps; casks with pkg installers, script
 installers, command wrappers, or generic artifacts; casks with install or
 uninstall steps; casks whose files changed or are shared with another cask;
 interrupted installs; and casks installed by a mise version that did not record
-prune information, until an upgrade refreshes them. Prune never runs a cask's
-`zap` cleanup. Casks cannot be imported.
+prune information, until an upgrade refreshes them. Casks cannot be imported.
 
 To remove a cask that prune skipped only because mise cannot prove it is
 unchanged, such as a self-updating app or a cask with install steps, pass
@@ -289,6 +288,41 @@ eligible casks.
 
 Prune keeps casks installed from a `.pkg`, including with `--force`. Follow
 the vendor's uninstall instructions to remove the installed software.
+
+### Zap {#prune-zap}
+
+By default, prune leaves a cask's preferences, caches, and other data in place.
+On macOS, `--zap` also removes the files each pruned cask lists in its
+[`zap` stanza](https://docs.brew.sh/Cask-Cookbook#stanza-zap). Preview every
+path first:
+
+```sh
+mise bootstrap packages prune --manager brew-cask --zap --dry-run
+```
+
+It is narrower than `brew uninstall --zap`:
+
+- It runs only `trash`, `delete`, and `rmdir`. Both `trash` and `delete` move
+  files into a new folder in `~/.Trash`, so you can put them back; Homebrew
+  removes `delete` paths permanently. A path that cannot be moved there, such as
+  one on another volume, stays in place. `rmdir` removes only empty
+  directories. Other directives, such as `script`, `pkgutil`, and `launchctl`,
+  are listed and not run.
+- It removes only paths inside your home directory, without `sudo`. It leaves
+  directories that many apps share, such as `~/Library/Preferences`, along with
+  `~/.ssh`, `~/.gnupg`, and `~/Library/Keychains`, and wildcards broad enough to
+  match other apps' files.
+- It keeps a path that overlaps the files of another installed cask, or that a
+  cask staying installed also lists for removal in its `zap` stanza. It cannot
+  read that stanza for casks Homebrew installed.
+- It uses the stanza recorded when mise installed the cask. A cask installed by
+  an older mise version is pruned without zapping.
+
+`--zap` does not make more casks prunable. Combine it with `--force` for a cask
+that needs it. To zap a cask Homebrew installed, run
+`brew uninstall --cask --zap <token>` while Homebrew is still installed. macOS
+may refuse to remove some app containers unless your terminal has Full Disk
+Access; mise reports those and removes the rest.
 
 ## Troubleshooting
 
