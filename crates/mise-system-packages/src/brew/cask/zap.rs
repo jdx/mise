@@ -644,7 +644,10 @@ fn retained_zap_paths(
                 };
                 // Anything could be in a directory that cannot be searched.
                 for err in unreadable {
-                    paths.push((token.clone(), CaskZapKind::Trash, err.path().to_path_buf()));
+                    // The pattern may have reached it through a symlink.
+                    for path in [err.path().to_path_buf(), resolve_appdir(err.path())] {
+                        paths.push((token.clone(), CaskZapKind::Trash, path));
+                    }
                 }
                 for listed in matches {
                     let resolved = match home.resolve(&listed) {
