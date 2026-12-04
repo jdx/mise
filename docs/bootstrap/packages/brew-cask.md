@@ -144,7 +144,7 @@ and leaves the app alone on `apply`.
 
 `upgrade` replaces such an app only when the installed app reports an older
 version than the cask and the app is not running. Otherwise it skips the app
-and leaves it to its own updater. For pkg-based casks such as `tailscale-app`,
+and leaves it to its own updater. For pkg-only casks such as `tailscale-app`,
 mise compares the installed package receipts instead. An app suite, such as
 `fiji`, has no version to compare, so `upgrade` always skips a self-updating
 one. The cask definition decides this; you cannot override it per entry.
