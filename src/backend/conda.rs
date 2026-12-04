@@ -24,8 +24,8 @@ use rattler_conda_types::package::{
     IndexJson, LinkJson, NoArchLinks, PackageFile, PathType, PathsJson, PythonEntryPoints,
 };
 use rattler_conda_types::{
-    Channel, ChannelConfig, GenericVirtualPackage, MatchSpec, Matches, PackageName, PackageRecord,
-    ParseStrictness, RepoDataRecord, Subdir as CondaPlatform, VersionWithSource, prefix::Prefix,
+    Channel, ChannelConfig, GenericVirtualPackage, MatchSpec, Matches, PackageNameMatcher,
+    PackageRecord, ParseStrictness, RepoDataRecord, Subdir as CondaPlatform, prefix::Prefix,
     prefix_record::PathsEntry,
 };
 use rattler_repodata_gateway::{Gateway, RepoData};
@@ -36,7 +36,7 @@ use rattler_virtual_packages::{VirtualPackageOverrides, VirtualPackages};
 use reqwest_middleware::{ClientBuilder as MiddlewareClientBuilder, Middleware, Next};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -325,7 +325,9 @@ impl CondaBackend {
     ///
     /// The exception is a version the request names exactly that has no build
     /// old enough: naming it asks for it whatever its age, so its builds are
-    /// kept, with the packages split out of them. Its dependencies are not.
+    /// admitted. So is what those cannot do without: where no old enough record
+    /// satisfies a dependency of a record admitted this way, the newer records
+    /// that do are admitted too, and so on down their own dependencies.
     fn released_before(
         records: Vec<RepoDataRecord>,
         specs: &[MatchSpec],
@@ -334,35 +336,78 @@ impl CondaBackend {
         let Some(cutoff) = cutoff else {
             return records;
         };
-        let (mut kept, held): (Vec<_>, Vec<_>) = records.into_iter().partition(|record| {
-            Self::record_released_at(&record.package_record).is_none_or(|t| t <= cutoff.before)
-        });
-        if !cutoff.exact_version {
-            return kept;
-        }
-        let requested = |record: &RepoDataRecord| {
-            specs
-                .iter()
-                .any(|spec| spec.matches(&record.package_record))
-        };
-        if kept.iter().any(&requested) {
-            return kept;
-        }
-        let (mains, others): (Vec<_>, Vec<_>) = held.into_iter().partition(&requested);
-        let splits: Vec<_> = others
-            .into_iter()
-            .filter(|other| {
-                mains.iter().any(|main| {
-                    Self::is_split_package(
-                        (&main.package_record).into(),
-                        (&other.package_record).into(),
-                    )
-                })
+        let mut admitted: Vec<bool> = records
+            .iter()
+            .map(|record| {
+                Self::record_released_at(&record.package_record).is_none_or(|t| t <= cutoff.before)
             })
             .collect();
-        kept.extend(mains);
-        kept.extend(splits);
-        kept
+        if cutoff.exact_version {
+            Self::admit_exact_version(&records, specs, &mut admitted);
+        }
+        records
+            .into_iter()
+            .zip(admitted)
+            .filter_map(|(record, admitted)| admitted.then_some(record))
+            .collect()
+    }
+
+    /// Adds to `admitted`, which marks the records old enough, those newer ones
+    /// an exact request for `specs` needs; see [`Self::released_before`].
+    fn admit_exact_version(records: &[RepoDataRecord], specs: &[MatchSpec], admitted: &mut [bool]) {
+        let requested: Vec<usize> = (0..records.len())
+            .filter(|&i| {
+                specs
+                    .iter()
+                    .any(|spec| spec.matches(&records[i].package_record))
+            })
+            .collect();
+        if requested.iter().any(|&i| admitted[i]) {
+            return;
+        }
+        let old_enough = admitted.to_vec();
+        let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, record) in records.iter().enumerate() {
+            by_name
+                .entry(record.package_record.name.as_normalized())
+                .or_default()
+                .push(i);
+        }
+        for &i in &requested {
+            admitted[i] = true;
+        }
+        let mut pending = requested;
+        let mut seen = HashSet::new();
+        while let Some(i) = pending.pop() {
+            for depends in &records[i].package_record.depends {
+                if !seen.insert(depends.as_str()) {
+                    continue;
+                }
+                // A dependency mise cannot read admits nothing.
+                let Ok(spec) = MatchSpec::from_str(depends, ParseStrictness::Lenient) else {
+                    continue;
+                };
+                let PackageNameMatcher::Exact(name) = &spec.name else {
+                    continue;
+                };
+                let matching: Vec<usize> = by_name
+                    .get(name.as_normalized())
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&c| spec.matches(&records[c].package_record))
+                    .collect();
+                if matching.iter().any(|&c| old_enough[c]) {
+                    continue;
+                }
+                for c in matching {
+                    if !admitted[c] {
+                        admitted[c] = true;
+                        pending.push(c);
+                    }
+                }
+            }
+        }
     }
 
     /// Fetch repodata and solve the conda environment for the given specs and platform,
@@ -963,7 +1008,7 @@ impl CondaBackend {
     /// Whether `package` was split out of `main`: `main` names it `<main>-...`, gives it
     /// its own version and depends on that exact build. conda-forge moved `psql` and
     /// `pg_isready` out of `postgresql` into such a `postgresql-client`.
-    fn is_split_package(main: PackageIdentity<'_>, package: PackageIdentity<'_>) -> bool {
+    fn is_split_package(main: &IndexJson, package: &IndexJson) -> bool {
         let name = package.name.as_normalized();
         let version = package.version.as_str();
         package.version == main.version
@@ -973,7 +1018,7 @@ impl CondaBackend {
             && main.depends.iter().any(|spec| {
                 spec.split_whitespace()
                     .map(|part| part.trim_start_matches('='))
-                    .eq([name, &*version, package.build])
+                    .eq([name, &*version, package.build.as_str()])
             })
     }
 
@@ -985,7 +1030,7 @@ impl CondaBackend {
         };
         let mut paths = main.paths;
         for package in packages {
-            if Self::is_split_package((&main.index).into(), (&package.index).into()) {
+            if Self::is_split_package(&main.index, &package.index) {
                 paths.extend(package.paths);
             }
         }
@@ -1053,8 +1098,8 @@ impl CondaBackend {
         let raw_opts = tv.request.options().literal();
         let opts = CondaOptions::new(&raw_opts);
         // The tool's cutoff, not `ctx.before_date`, which an exact pin clears: an exact
-        // version names no build and no dependency, so they are still held back, and
-        // the install solves the same packages as `mise lock`.
+        // version names no build, so a newer one is still held back where an older one
+        // exists, and the install solves the same packages as `mise lock`.
         let records = self
             .solve_packages(
                 vec![match_spec],
@@ -1866,38 +1911,6 @@ impl ReleaseCutoff {
     }
 }
 
-/// What tells whether one package was split out of another, as a channel record
-/// and an installed package's `index.json` both give it.
-#[derive(Clone, Copy)]
-struct PackageIdentity<'a> {
-    name: &'a PackageName,
-    version: &'a VersionWithSource,
-    build: &'a str,
-    depends: &'a [String],
-}
-
-impl<'a> From<&'a IndexJson> for PackageIdentity<'a> {
-    fn from(index: &'a IndexJson) -> Self {
-        Self {
-            name: &index.name,
-            version: &index.version,
-            build: index.build.as_str(),
-            depends: &index.depends,
-        }
-    }
-}
-
-impl<'a> From<&'a PackageRecord> for PackageIdentity<'a> {
-    fn from(record: &'a PackageRecord) -> Self {
-        Self {
-            name: &record.name,
-            version: &record.version,
-            build: record.build.as_str(),
-            depends: &record.depends,
-        }
-    }
-}
-
 /// The message `mise lock` shows when solving `tool_name` for `target` fails:
 /// it names the `minimum_release_age` cutoff the solver chose under, if any.
 fn lock_solve_failure(tool_name: &str, target: &str, before: Option<jiff::Timestamp>) -> String {
@@ -2656,7 +2669,7 @@ mod tests {
     }
 
     #[test]
-    fn an_exact_version_with_no_old_build_is_kept_without_its_dependencies() {
+    fn an_exact_version_with_no_old_build_admits_only_what_it_needs() {
         use rattler_conda_types::utils::TimestampMs;
         let channel = "https://conda.anaconda.org/conda-forge/linux-64";
         let record = |name: &str, version: &str, build: &str, released: &str| {
@@ -2668,17 +2681,25 @@ mod tests {
             record
         };
         let (old, new) = ("2024-01-01T00:00:00Z", "2024-06-10T00:00:00Z");
-        let mut main = record("postgresql", "19.0", "a_0", new);
-        main.package_record.depends = vec![
-            "libpq 19.0 l_0".to_string(),
-            "postgresql-client 19.0 c_0".to_string(),
-        ];
+        let depending = |mut r: RepoDataRecord, depends: &[&str]| {
+            r.package_record.depends = depends.iter().map(|d| d.to_string()).collect();
+            r
+        };
         let records = vec![
-            main,
+            depending(
+                record("postgresql", "19.0", "a_0", new),
+                &["libpq 19.0 l_0", "readline >=8", "__glibc >=2.17"],
+            ),
             record("postgresql", "18.0", "z_0", new),
-            record("postgresql-client", "19.0", "c_0", new),
-            record("libpq", "19.0", "l_0", new),
-            record("readline", "8.3", "r_0", old),
+            // only a new build satisfies the tool, and its own dependency
+            depending(record("libpq", "19.0", "l_0", new), &["openssl >=4"]),
+            record("openssl", "4.0", "s_0", new),
+            record("openssl", "3.0", "t_0", old),
+            // an old enough build satisfies the requirement
+            record("readline", "8.2", "r_0", old),
+            record("readline", "8.3", "q_0", new),
+            // nothing admitted requires it
+            record("zlib", "2.0", "y_0", new),
         ];
         let spec = [super::exact_match_spec("postgresql", "19.0").unwrap()];
         let kept = |exact_version| {
@@ -2692,8 +2713,8 @@ mod tests {
                 .sorted()
                 .collect::<Vec<_>>()
         };
-        assert_eq!(kept(true), ["a_0", "c_0", "r_0"]);
-        assert_eq!(kept(false), ["r_0"]);
+        assert_eq!(kept(true), ["a_0", "l_0", "r_0", "s_0", "t_0"]);
+        assert_eq!(kept(false), ["r_0", "t_0"]);
     }
 
     #[test]
@@ -3112,8 +3133,7 @@ mod tests {
             ],
         );
         let split = |name, version, build| {
-            let package = index_json(name, version, build, &[]);
-            CondaBackend::is_split_package((&main).into(), (&package).into())
+            CondaBackend::is_split_package(&main, &index_json(name, version, build, &[]))
         };
         assert!(split("postgresql-client", "19.0", "h14bf09d_4"));
         // not named after the tool

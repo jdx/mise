@@ -720,12 +720,13 @@ The cutoff applies when mise has to choose a version, for a prefix such as
 `node@24` or for `latest`. These are not filtered:
 
 - An exact version such as `node@24.0.0`. For `conda:`, an exact version names
-  no build and no dependency, so its solve still leaves out dependencies
-  released after the cutoff, and newer builds of a version that has an older
-  one. A version with no build that old is installed from its newer builds,
-  along with the packages
-  [split out of it](/dev-tools/backends/conda.html#how-commands-run). The
-  install fails when its dependencies cannot be solved from older packages.
+  no build and no dependency, so its solve still leaves out packages released
+  after the cutoff where older ones do. A version that has an older build is
+  installed from it. A version with none is installed from its newer builds,
+  and where no older package satisfies one of their dependencies, newer
+  packages that do are allowed, and so on for their dependencies. The install
+  can still fail when older packages meet two requirements separately but no
+  single one meets both.
 - A version recorded in [`mise.lock`](/dev-tools/mise-lock.html), so a reviewed
   selection stays reproducible while the release is inside the window. `npm:`
   and `pypi:` still apply the cutoff to transitive dependencies that the lockfile
