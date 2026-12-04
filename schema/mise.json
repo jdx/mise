@@ -3269,6 +3269,11 @@
               "description": "What a shim does when it cannot load a config because it is not trusted: `error` or `skip`.",
               "type": "string",
               "enum": ["error", "skip"]
+            },
+            "wrapper_cache": {
+              "default": true,
+              "description": "Let a command wrapper in an activated shell run again without loading the config.",
+              "type": "boolean"
             }
           }
         },

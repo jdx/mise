@@ -328,7 +328,9 @@ done
 Run it as `mise exec -- bash benchmark.sh` to resolve the environment once.
 Child processes then find the real tool directories ahead of the shim
 directory. A program launched by a shim passes the resolved environment on to
-its children in the same way. See
+its children in the same way. A command wrapper in an activated shell pays the
+cost once, see
+[wrappers in an activated shell](#wrappers-in-an-activated-shell). See
 [slow shell prompts](/troubleshooting.html#slow-shell-prompts) to diagnose
 activation overhead.
 
@@ -633,3 +635,36 @@ lookups of `pnpm` reach the real tool. mise records the running wrappers in the
 Tool shims on `PATH` stay available to wrapped commands. For example, with Cargo
 wrapped by mbx, `cargo mutants` can install `cargo-mutants` on first use when it
 is configured as a lazy tool.
+
+### Wrappers in an activated shell {#wrappers-in-an-activated-shell}
+
+A wrapper is a shim, so a call loads the config and resolves every tool before
+it runs its command. In a shell with `mise activate` the prompt has already done
+that work. The first call of a wrapper there remembers the command it ran, and
+later calls run it directly with the same arguments and environment. A call
+loads the config again when any of these changed:
+
+- a config file, a lockfile, a `[[watch_files]]` file or the installed tools,
+  even before the next prompt
+- a `MISE_*` environment variable
+- the directory: only calls from the prompt's directory are remembered
+- `PATH`, or a variable the config sets, as in `FOO=bar cargo build`
+
+Some wrappers are never remembered, and load the config on every call:
+
+- a wrapper whose `command`, `args` or `env` is a template
+- a wrapper in a config that sets a variable to a value the shell does not
+  hold, such as an `[env]` template that renders differently each time
+- a wrapper called while a configured tool version is not installed, unless
+  that tool is [lazy](#lazy-tools), while a tool has `auto_update` on, or with
+  a [sandbox](/sandboxing.html) setting
+
+A remembered call gives the command the environment the prompt built. An `[env]`
+template that reads another variable is therefore not rendered again when you
+change that variable by hand, as for any other command in an activated shell.
+It also runs the same file as before, so a program of the same name added to
+an earlier `PATH` directory is found once something above changes.
+
+Set [`shims.wrapper_cache`](/configuration/settings.html#shims.wrapper_cache) to
+`false` to load the config on every call. `mise cache clear` forgets what was
+remembered. This does not apply on Windows or with `mise activate --shims`.

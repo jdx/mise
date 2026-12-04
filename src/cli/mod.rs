@@ -1160,6 +1160,14 @@ impl Cli {
         true
     }
 
+    /// Runs the command a wrapper shim ran last time, before `main` starts the
+    /// async runtime, when the shell's session shows nothing has changed since.
+    /// Returns when it cannot, and `run` then handles the shim in full.
+    #[cfg(unix)]
+    pub(crate) fn replay_command_wrapper(args: &[String]) {
+        shim::replay::try_exec(args);
+    }
+
     pub(crate) async fn run(args: &Vec<String>) -> Result<()> {
         // Boxed: a command's future is some 80 KB, and held inline it is copied
         // into the `select!` here and again, twice that size, as `main` hands
