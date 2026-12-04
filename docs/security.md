@@ -723,8 +723,9 @@ The cutoff applies when mise has to choose a version, for a prefix such as
   no build and no dependency, so its solve still leaves out packages released
   after the cutoff where older ones do. A version that has an older build is
   installed from it. A version with none is installed from its newer builds,
-  and where no older package satisfies one of their dependencies, newer
-  packages that do are allowed, and so on for their dependencies. A newer
+  and where no older package satisfies one of their dependencies or
+  constraints, newer packages that do are allowed, and so on for those
+  packages. A newer
   dependency is installed only when what is installed needs it that way, not
   because another build of the version would. The install
   can still fail when older packages meet two requirements separately but no
@@ -732,7 +733,10 @@ The cutoff applies when mise has to choose a version, for a prefix such as
 - A version recorded in [`mise.lock`](/dev-tools/mise-lock.html), so a reviewed
   selection stays reproducible while the release is inside the window. `npm:`
   and `pypi:` still apply the cutoff to transitive dependencies that the lockfile
-  does not record.
+  does not record. Installing a platform recorded in the lockfile does not solve
+  again, but `conda:` does solve for `mise lock` and for a platform the lockfile
+  lacks. A `latest` or prefix request gets no exception there, so that solve can
+  fail if the platform only has builds of the recorded version inside the cutoff.
 - An installed version that matches the request. The cutoff limits which new
   versions mise downloads; it does not deactivate one you have. `mise lock` with
   a configured cutoff, rather than the default, re-checks installed matches.

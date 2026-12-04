@@ -326,8 +326,9 @@ impl CondaBackend {
     /// The exception is a version the request names exactly that has no build
     /// old enough: naming it asks for it whatever its age, so its builds are
     /// admitted. So is what those cannot do without: where no old enough record
-    /// satisfies a dependency of a record admitted this way, the newer records
-    /// that do are admitted too, and so on down their own dependencies.
+    /// satisfies a requirement of a record admitted this way, a dependency or a
+    /// constraint, the newer records that do are admitted too, and so on down
+    /// their own requirements.
     fn released_before(
         records: Vec<RepoDataRecord>,
         specs: &[MatchSpec],
@@ -377,8 +378,8 @@ impl CondaBackend {
         let mut pending = requested;
         let mut seen = HashSet::new();
         while let Some(i) = pending.pop() {
-            for depends in &records[i].package_record.depends {
-                if !seen.insert(depends.as_str()) {
+            for depends in requirements(&records[i].package_record) {
+                if !seen.insert(depends) {
                     continue;
                 }
                 // A dependency mise cannot read admits nothing.
@@ -515,8 +516,8 @@ impl CondaBackend {
     /// need. [`Self::released_before`] admits what any build of an exact version
     /// could need, so the solver can take for one build a newer package that
     /// only another asked for. A newer package is needed when it is the
-    /// requested one, or when a needed one has a dependency on it that no old
-    /// enough record in `available` satisfies.
+    /// requested one, or when a needed one depends on or constrains it in a way
+    /// that no old enough record in `available` satisfies.
     fn unneeded_newer(
         solved: &[RepoDataRecord],
         available: &[RepoDataRecord],
@@ -549,7 +550,7 @@ impl CondaBackend {
             .map(|record| record.package_record.name.as_normalized())
             .collect();
         while let Some(record) = pending.pop() {
-            for depends in &record.package_record.depends {
+            for depends in requirements(&record.package_record) {
                 let Some((name, spec)) = dependency_spec(depends) else {
                     continue;
                 };
@@ -1986,7 +1987,17 @@ impl ReleaseCutoff {
     }
 }
 
-/// A record's dependency as the name of the package it asks for and what it
+/// What `record` asks of other packages: those it depends on, and those it
+/// constrains should they be installed. The solver holds it to both.
+fn requirements(record: &PackageRecord) -> impl Iterator<Item = &str> {
+    record
+        .depends
+        .iter()
+        .chain(&record.constrains)
+        .map(String::as_str)
+}
+
+/// A record's dependency or constraint as the name of the package it asks for and what it
 /// asks of it.
 fn dependency_spec(depends: &str) -> Option<(String, MatchSpec)> {
     let spec = MatchSpec::from_str(depends, ParseStrictness::Lenient).ok()?;
@@ -2841,6 +2852,46 @@ mod tests {
             .sorted()
             .collect();
         assert_eq!(builds, ["a_0", "o_0"]);
+    }
+
+    #[test]
+    fn a_constraint_no_old_package_meets_lets_a_newer_one_in() {
+        use rattler_conda_types::utils::TimestampMs;
+        let channel = "https://conda.anaconda.org/conda-forge/noarch";
+        let record = |name: &str, version: &str, released: &str| {
+            let url = format!("{channel}/{name}-{version}-h_0.conda");
+            let mut record = make_record(name, version, "h_0", &url);
+            record.package_record.subdir = "noarch".to_string();
+            record.package_record.timestamp = Some(TimestampMs::from_timestamp_millis(
+                released.parse().unwrap(),
+            ));
+            record
+        };
+        let (old, new) = ("2024-01-01T00:00:00Z", "2024-06-10T00:00:00Z");
+        let mut main = record("vim", "9.2.0", new);
+        main.package_record.depends = vec!["libfoo".to_string()];
+        main.package_record.constrains = vec!["libfoo >=2".to_string()];
+        let records = vec![
+            main,
+            record("libfoo", "1.0", old),
+            record("libfoo", "2.0", new),
+        ];
+        let solved = CondaBackend::solve_records(
+            records,
+            vec![super::exact_match_spec("vim", "9.2.0").unwrap()],
+            super::CondaPlatform::NoArch,
+            Some(super::ReleaseCutoff {
+                before: "2024-06-01T00:00:00Z".parse().unwrap(),
+                exact_version: true,
+            }),
+        )
+        .unwrap();
+        let versions: Vec<_> = solved
+            .iter()
+            .map(|r| r.package_record.version.to_string())
+            .sorted()
+            .collect();
+        assert_eq!(versions, ["2.0", "9.2.0"]);
     }
 
     #[test]
