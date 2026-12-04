@@ -2455,27 +2455,51 @@ pub fn canonicalize_or_self(path: &Path) -> PathBuf {
 /// so symlinked roots (e.g. `/usr/local/share` → `/private/usr/local/share` on
 /// macOS) still match — the cached helper keeps this off the filesystem hot path.
 pub fn is_mise_shims_dir(path: &Path) -> bool {
-    let resolved = replace_path(path);
-    let user_shims = dirs::shims();
-    let sys_shims = dirs::system_shims();
-    if paths_eq(&resolved, &user_shims) || paths_eq(&resolved, &sys_shims) {
-        return true;
+    ShimsDirs::current().contains(path)
+}
+
+/// mise's shim directories, looked up once to compare many paths against.
+///
+/// [`is_mise_shims_dir`] asks the settings where they are, and the filesystem whether each
+/// exists, for every path it is given. Code that walks a whole `PATH` asks once here instead:
+/// an exec builds several, and each entry of each cost two `lstat` calls.
+pub struct ShimsDirs {
+    literal: [PathBuf; 2],
+    canonical: std::cell::OnceCell<Vec<PathBuf>>,
+}
+
+impl ShimsDirs {
+    /// The directories as the settings name them now. Hold it for one pass over a list, not
+    /// longer: a reshim can create a shims directory that did not exist.
+    pub fn current() -> Self {
+        Self {
+            literal: [dirs::shims(), dirs::system_shims()],
+            canonical: Default::default(),
+        }
     }
-    // A shims directory that does not exist has no other spelling, and the
-    // comparison above already covered its own. Asking for its canonical form
-    // would walk every parent only to fail, once for each `PATH` entry.
-    let canon_shims = [user_shims, sys_shims]
-        .into_iter()
-        .filter(|shims| shims.symlink_metadata().is_ok())
-        .map(|shims| canonicalize_or_self(&shims))
-        .collect::<Vec<_>>();
-    if canon_shims.is_empty() {
-        return false;
+
+    /// Whether `path` is one of the shim directories. See [`is_mise_shims_dir`].
+    pub fn contains(&self, path: &Path) -> bool {
+        let resolved = replace_path(path);
+        if self.literal.iter().any(|shims| paths_eq(&resolved, shims)) {
+            return true;
+        }
+        let canonical = self.canonical.get_or_init(|| {
+            // A shims directory that does not exist has no other spelling, and the
+            // comparison above already covered its own. Asking for its canonical form
+            // would walk every parent only to fail, once for each `PATH` entry.
+            self.literal
+                .iter()
+                .filter(|shims| shims.symlink_metadata().is_ok())
+                .map(|shims| canonicalize_or_self(shims))
+                .collect()
+        });
+        if canonical.is_empty() {
+            return false;
+        }
+        let canon_input = canonicalize_path_entry_or_self(&resolved);
+        canonical.iter().any(|shims| paths_eq(&canon_input, shims))
     }
-    let canon_input = canonicalize_path_entry_or_self(&resolved);
-    canon_shims
-        .iter()
-        .any(|shims| paths_eq(&canon_input, shims))
 }
 
 /// Returns true if `path` resolves to the shim that delegated to this mise
@@ -2555,12 +2579,13 @@ pub fn is_mise_dispatch_dir(path: &Path) -> bool {
 /// use this for internal tool lookups to avoid recursive shim invocations
 /// (shims call `mise exec`, which would re-enter the same code path)
 pub fn which_no_shims<P: AsRef<Path>>(name: P) -> Option<PathBuf> {
-    let paths: Vec<PathBuf> = env::PATH_NON_PRISTINE
-        .iter()
-        .filter(|p| !is_mise_dispatch_dir(p))
-        .cloned()
-        .collect();
-    _which(name, &paths)
+    let name = name.as_ref();
+    // Telling whether a directory is one of mise's resolves it, so that is asked only of a
+    // directory that holds the command, not of every `PATH` entry.
+    env::PATH_NON_PRISTINE.iter().find_map(|path| {
+        let bin = path.join(name);
+        (is_executable(&bin) && !is_mise_dispatch_dir(path)).then_some(bin)
+    })
 }
 
 fn _which<P: AsRef<Path>>(name: P, paths: &[PathBuf]) -> Option<PathBuf> {

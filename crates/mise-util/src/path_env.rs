@@ -134,11 +134,12 @@ impl FromIterator<PathBuf> for PathEnv {
         let settings = Settings::get();
 
         let mut path_env = Self::new();
+        let shims = crate::file::ShimsDirs::current();
 
         for path in paths {
             if path_env.seen_shims {
                 path_env.post.push(path);
-            } else if crate::file::is_mise_shims_dir(&path) && !settings.activate_aggressive {
+            } else if !settings.activate_aggressive && shims.contains(&path) {
                 path_env.seen_shims = true;
                 path_env.post.push(path);
             } else {

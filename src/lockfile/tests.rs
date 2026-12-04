@@ -2587,6 +2587,43 @@ fn test_lockfile_path_for_config() {
 }
 
 #[test]
+fn test_extract_env_from_config_path() {
+    let env = |name: &str| extract_env_from_config_path(&Path::new("/foo").join(name));
+    for (name, expected) in [
+        ("mise.test.toml", Some("test")),
+        (".mise.test.toml", Some("test")),
+        ("config.test.toml", Some("test")),
+        ("mise.test.local.toml", Some("test")),
+        (".mise.test.local.toml", Some("test")),
+        ("config.test.local.toml", Some("test")),
+        // base configs
+        ("mise.toml", None),
+        (".mise.toml", None),
+        ("config.toml", None),
+        // `local` is not an environment
+        ("mise.local.toml", None),
+        (".mise.local.toml", None),
+        ("config.local.toml", None),
+        ("mise.local.local.toml", None),
+        // not a config filename with one environment in it
+        ("mise.a.b.toml", None),
+        ("mise..toml", None),
+        ("mise..local.toml", None),
+        ("mise.test.local.local.toml", None),
+        ("mise.test.toml.bak", None),
+        ("mise.test", None),
+        ("other.test.toml", None),
+        ("xmise.test.toml", None),
+        ("..mise.test.toml", None),
+        (".config.test.toml", None),
+        ("misetest.toml", None),
+        (".tool-versions", None),
+    ] {
+        assert_eq!(env(name).as_deref(), expected, "{name}");
+    }
+}
+
+#[test]
 fn test_lockfile_path_for_config_monorepo_root_routing() {
     let monorepo_root = Path::new("/repo");
 
