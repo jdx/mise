@@ -1,5 +1,76 @@
 # Changelog
 
+## [2026.12.3](https://github.com/jdx/mise/releases/tag/v2026.12.3) - 2026-12-04
+
+### 🚀 Features
+
+- **(audit)** check every monorepo project with --monorepo and skip global tools with --no-global by @jdx in [#16437](https://github.com/jdx/mise/pull/16437)
+- **(backend)** add a per-tool registry option for cargo tools by @jdx in [#16451](https://github.com/jdx/mise/pull/16451)
+- **(bootstrap)** show brew-cask install steps and disk image copy progress by @jdx in [#16469](https://github.com/jdx/mise/pull/16469)
+- **(config)** add preuninstall and postuninstall hooks by @jdx in [#16441](https://github.com/jdx/mise/pull/16441)
+- **(config)** match netrc machine entries that name a port by @jdx in [#16449](https://github.com/jdx/mise/pull/16449)
+- **(github)** require attestations from a version on with the attestations_since tool option by @jdx in [#16467](https://github.com/jdx/mise/pull/16467)
+- **(lock)** pin declared skills in mise.lock by @jdx in [#16435](https://github.com/jdx/mise/pull/16435)
+- **(npm)** verify provenance through an authenticated npm registry mirror by @jdx in [#16450](https://github.com/jdx/mise/pull/16450)
+- **(skills)** declare skills from a GitHub repository in mise.toml by @jdx in [#16432](https://github.com/jdx/mise/pull/16432)
+- **(task)** expose MISE_AFFECTED and the affected revisions to tasks by @jdx in [#16425](https://github.com/jdx/mise/pull/16425)
+- **(upgrade)** move declared skills to the newest commit by @jdx in [#16439](https://github.com/jdx/mise/pull/16439)
+
+### 🐛 Bug Fixes
+
+- **(activate)** stop unknown commands waiting on version lookups by @jdx in [#16427](https://github.com/jdx/mise/pull/16427)
+- **(audit)** point SARIF results at the included file that sets a tool by @jdx in [#16466](https://github.com/jdx/mise/pull/16466)
+- **(backend)** extract GitLab archives whose link name has no extension by @jdx in [#16433](https://github.com/jdx/mise/pull/16433)
+- **(backend)** stop DMG installs printing hdiutil deprecation warnings on macOS 27 by @jdx in [#16465](https://github.com/jdx/mise/pull/16465)
+- **(backend)** put psql and pg_isready on PATH for conda:postgresql 19 by @jdx in [#16473](https://github.com/jdx/mise/pull/16473)
+- **(dotfiles)** say that deciding the last conflict pulls every incoming change by @jdx in [#16430](https://github.com/jdx/mise/pull/16430)
+- **(dotnet)** say what chose the shared .NET root when it cannot be created by @jdx in [#16457](https://github.com/jdx/mise/pull/16457)
+- **(install)** don't leave zip directories owner-only when they have no archive entry by @jdx in [#16438](https://github.com/jdx/mise/pull/16438)
+- **(java)** mark CI on java and release-index requests by @jdx in [#16453](https://github.com/jdx/mise/pull/16453)
+- **(sigstore)** authenticate configured TUF mirrors with netrc by @jdx in [#16447](https://github.com/jdx/mise/pull/16447)
+- **(task)** run cached tasks when the state and cache dirs are read-only by @jdx in [#16426](https://github.com/jdx/mise/pull/16426)
+- **(task)** resolve monorepo tasks for task-backed daemons by @jdx in [#16429](https://github.com/jdx/mise/pull/16429)
+- **(task)** open the existing script in tasks edit instead of creating a stub by @jdx in [#16458](https://github.com/jdx/mise/pull/16458)
+- **(task)** run the whole depends_post cleanup when a run fails by @jdx in [#16470](https://github.com/jdx/mise/pull/16470)
+
+### 🚜 Refactor
+
+- **(skills)** move skill linking out of packslip.rs by @jdx in [#16428](https://github.com/jdx/mise/pull/16428)
+
+### 📚 Documentation
+
+- **(showreel)** keep a slow recording inside each section's beats by @jdx in [#16455](https://github.com/jdx/mise/pull/16455)
+
+### ⚡ Performance
+
+- **(install)** open each Windows alias junction once when listing versions by @jdx in [#16422](https://github.com/jdx/mise/pull/16422)
+- **(install)** look up each old-layout install once per command in the identity layout by @jdx in [#16456](https://github.com/jdx/mise/pull/16456)
+- resolve the directories above PATH entries and task dirs once per command by @jdx in [#16459](https://github.com/jdx/mise/pull/16459)
+
+### 🧪 Testing
+
+- remove read-only and ACL-locked files tests leave in temp dirs by @jdx in [#16448](https://github.com/jdx/mise/pull/16448)
+
+### 📦️ Dependency Updates
+
+- update rust crate aube-store to v2.11.3 by @renovate[bot] in [#16472](https://github.com/jdx/mise/pull/16472)
+- update aube to v2.11.3 by @renovate[bot] in [#16363](https://github.com/jdx/mise/pull/16363)
+
+### 📦 Registry
+
+- drop third-party asdf plugin backends by @jdx in [#16424](https://github.com/jdx/mise/pull/16424)
+
+### Chore
+
+- **(ci)** keep the last published showreel when the docs cache volume has none by @jdx in [#16471](https://github.com/jdx/mise/pull/16471)
+- **(docs)** stop a hung showreel capture machine and record again by @jdx in [#16461](https://github.com/jdx/mise/pull/16461)
+- **(release)** keep a crates.io lookup timeout from failing release-plz by @jdx in [#16413](https://github.com/jdx/mise/pull/16413)
+- give every experimental feature a version to revisit it by by @jdx in [#16452](https://github.com/jdx/mise/pull/16452)
+
+### Ci
+
+- link discussions on push to main so merged pull requests update them again by @jdx in [#16460](https://github.com/jdx/mise/pull/16460)
+
 ## [2026.12.2](https://github.com/jdx/mise/releases/tag/v2026.12.2) - 2026-12-03
 
 ### 🚀 Features
