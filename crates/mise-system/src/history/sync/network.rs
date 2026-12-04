@@ -22,6 +22,12 @@ pub(crate) const PUSHING_REF: &str = "refs/mise/pushing";
 #[error("{0}")]
 pub struct NetworkError(pub String);
 
+/// The repository and the local history use different Git object formats,
+/// which no retry can change.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct FormatMismatch(pub(crate) String);
+
 /// Authentication belongs in a credential helper or SSH agent, never in
 /// persisted connection URLs or the errors recorded in history health.
 pub(crate) fn validate_url(value: &str) -> Result<()> {
@@ -208,7 +214,7 @@ impl<'a> Remote<'a> {
         // Only Git older than 2.41 gets this far with an empty repository
         // of the other format.
         if stderr.contains("does not support this repository's hash algorithm") {
-            return Err(NetworkError(format!(
+            return Err(FormatMismatch(format!(
                 "pushing to {}: {stderr}\nThe repository and the local history use different Git object formats. Git 2.41 or later lets mise detect an empty repository's format; see https://mise.jdx.dev/dotfiles/sync.html#before-you-connect",
                 self.url
             ))

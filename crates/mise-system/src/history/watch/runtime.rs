@@ -24,6 +24,7 @@ use crate::history::describe_command;
 use crate::history::health::{self, Health, ThrottledPath};
 use crate::history::store::{self, Trigger};
 use crate::history::sync::apply::{self, ApplyRequest};
+use crate::history::sync::network::FormatMismatch;
 use crate::history::sync::run::{self as sync_run, SyncOutcome, SyncRequest};
 use crate::history::sync::{Automatic, SyncMode};
 use crate::history::tracked::{
@@ -846,6 +847,17 @@ async fn finish_sync(
     let now = Instant::now();
     let outcome = match outcome {
         Ok(outcome) => outcome,
+        Err(err) if err.downcast_ref::<FormatMismatch>().is_some() => {
+            capture.sync_halted();
+            capture.out.emit(
+                "sync-error",
+                &format!(
+                    "could not synchronize: {err:#}; automatic synchronization is paused until the origin changes or the watcher restarts (saving continues meanwhile)"
+                ),
+                json!({ "message": format!("{err:#}") }),
+            );
+            return None;
+        }
         Err(err) => {
             let retry_in = capture.sync_failed(now);
             capture.out.emit(
@@ -940,6 +952,9 @@ struct SyncPlan {
     next_publish: Option<Instant>,
     next_fetch: Option<Instant>,
     backoff: Duration,
+    /// Synchronizing with this origin cannot succeed: nothing is scheduled
+    /// until another origin replaces this plan, or the watcher restarts.
+    halted: bool,
 }
 
 /// What `settings.history.sync` and `[history.origin]` say. Compared after a
@@ -1001,6 +1016,7 @@ impl SyncPlan {
                 .fetch
                 .then(|| now + SYNC_FIRST_FETCH.min(config.fetch_every)),
             backoff: SYNC_BACKOFF_MIN.min(config.fetch_every),
+            halted: false,
             config,
         }
     }
@@ -1038,6 +1054,9 @@ impl SyncPlan {
             self.next_fetch = Some(self.next_fetch.map_or(at, |due| due.min(at)));
         }
         self.backoff = self.backoff.min(SYNC_BACKOFF_MAX).max(self.backoff_floor());
+        if self.halted {
+            self.halt();
+        }
     }
 
     /// The shortest backoff: a minute, or the fetch interval when that is
@@ -1056,7 +1075,7 @@ impl SyncPlan {
     /// A checkpoint was saved: publish it soon, unless a publication is
     /// already due sooner.
     fn saved(&mut self, now: Instant) {
-        if !self.config.automatic.publish {
+        if self.halted || !self.config.automatic.publish {
             return;
         }
         let at = now + self.config.publish_after;
@@ -1065,6 +1084,9 @@ impl SyncPlan {
 
     /// An incoming configuration changed the tracked set: fetch again soon.
     fn follow_up(&mut self, now: Instant) {
+        if self.halted {
+            return;
+        }
         let at = now + SYNC_FOLLOW_UP;
         self.next_fetch = Some(self.next_fetch.map_or(at, |due| due.min(at)));
     }
@@ -1077,7 +1099,14 @@ impl SyncPlan {
         retry_in
     }
 
+    fn halt(&mut self) {
+        self.halted = true;
+        self.next_publish = None;
+        self.next_fetch = None;
+    }
+
     fn succeeded(&mut self, now: Instant) {
+        self.halted = false;
         self.backoff = self.backoff_floor();
         // start_sync consumed the old deadline. A new one belongs to a
         // checkpoint saved while that synchronization was in flight.
@@ -1809,6 +1838,12 @@ impl Capture {
         retry_in
     }
 
+    fn sync_halted(&mut self) {
+        if let Some(plan) = &mut self.sync {
+            plan.halt();
+        }
+    }
+
     fn sync_succeeded(&mut self, now: Instant) {
         if let Some(plan) = &mut self.sync {
             plan.succeeded(now);
@@ -2410,6 +2445,21 @@ mod sync_plan_tests {
         assert_eq!(plan.next_fetch, None);
         plan.reconfigure(config(SyncMode::Sync, 300, 900), start + secs(5));
         assert_eq!(plan.next_fetch, Some(start + secs(5) + SYNC_FIRST_FETCH));
+    }
+
+    #[test]
+    fn a_halted_plan_schedules_nothing_until_the_origin_changes() {
+        let start = Instant::now();
+        let mut plan = SyncPlan::new(config(SyncMode::Sync, 300, 900), start);
+        plan.halt();
+        plan.saved(start);
+        plan.follow_up(start);
+        plan.reconfigure(config(SyncMode::Sync, 10, 20), start);
+        assert_eq!(plan.deadline(), None);
+        let mut moved = config(SyncMode::Sync, 300, 900);
+        moved.origin.0 = "file:///other.git".to_string();
+        plan.reconfigure(moved, start);
+        assert_eq!(plan.next_fetch, Some(start + SYNC_FIRST_FETCH));
     }
 
     #[test]

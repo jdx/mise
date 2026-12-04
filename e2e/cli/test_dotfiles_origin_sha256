@@ -17,6 +17,29 @@ assert_fail "mise bootstrap dotfiles origin set file://$origin --sync manual --y
 assert "git --git-dir=$repo rev-parse refs/heads/main" "$head"
 assert_not_contains "cat $MISE_CONFIG_DIR/config.local.toml 2>/dev/null || true" "history.origin"
 
+# The watcher reports the mismatch once and stops synchronizing, rather than
+# retrying what can never work. The origin is connected while it is SHA-1, then
+# recreated as SHA-256.
+replaced="$PWD/replaced.git"
+git init -q --bare -b main "$replaced"
+assert_succeed "mise bootstrap dotfiles origin set file://$replaced --sync fetch-only --yes"
+rm -rf "$replaced"
+git init -q --bare -b main --object-format=sha256 "$replaced"
+MISE_HISTORY_FETCH_INTERVAL=1s mise bootstrap dotfiles watch --json >watch.log 2>&1 &
+watcher=$!
+trap 'kill "$watcher" 2>/dev/null || true' EXIT
+for _ in $(seq 1 150); do
+  grep -q '"event":"sync-error"' watch.log && break
+  sleep 0.2
+done
+# several fetch intervals pass without another attempt
+sleep 5
+kill "$watcher"
+wait "$watcher" 2>/dev/null || true
+assert "grep -c '\"event\":\"sync-error\"' watch.log" "1"
+assert_contains "cat watch.log" "automatic synchronization is paused"
+assert_succeed "mise bootstrap dotfiles origin --remove"
+
 # The recovery the error names: with the old history moved aside, the new one
 # takes the empty repository's format and publishes to it.
 mv "$MISE_STATE_DIR/history" "$PWD/old-history"

@@ -363,11 +363,12 @@ impl HistoryRepo {
             return Ok(true);
         }
         if !self.list_refs("refs/")?.is_empty() {
-            bail!(
+            return Err(super::sync::network::FormatMismatch(format!(
                 "{url} uses Git's {format} object format, but the local history ({}) uses {current} and already holds commits; Git cannot synchronize the two. Connect a {current} repository, or start a new history: stop the history watcher, move {} aside, then run `mise dot origin set {url}`. The old checkpoints stay in the moved directory.",
                 display_path(self.dir()),
                 display_path(store),
-            );
+            ))
+            .into());
         }
         self.git.reinit_bare(format).wrap_err_with(|| {
             format!("recreating the local history in the {format} object format of {url}")

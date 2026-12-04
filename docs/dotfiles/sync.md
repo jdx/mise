@@ -62,7 +62,9 @@ nothing recorded yet takes the origin's format; for an empty origin this needs
 Git 2.41 or later. Once it holds checkpoints,
 connect a SHA-1 repository, or stop the watcher, move
 `$MISE_STATE_DIR/history` aside, and connect the SHA-256 repository to start a
-new history. The old checkpoints stay in the directory you moved.
+new history. The old checkpoints stay in the directory you moved. After a format
+mismatch, the watcher stops synchronizing until you connect another origin or
+restart it; saving continues.
 
 ## Connect an origin {#sharing-across-machines}
 
