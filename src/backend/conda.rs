@@ -449,9 +449,9 @@ impl CondaBackend {
 
         let mut solver = ResolvoSolver;
         let result = solver.solve(task).map_err(|e| match before {
-            Some(before) => eyre::eyre!(
-                "conda solve failed with only packages released before {before} (minimum_release_age): {e}"
-            ),
+            Some(before) => {
+                eyre::eyre!("conda solve failed under the minimum_release_age cutoff {before}: {e}")
+            }
             None => eyre::eyre!("conda solve failed: {}", e),
         })?;
 
@@ -1903,7 +1903,7 @@ impl<'a> From<&'a PackageRecord> for PackageIdentity<'a> {
 fn lock_solve_failure(tool_name: &str, target: &str, before: Option<jiff::Timestamp>) -> String {
     match before {
         Some(before) => format!(
-            "failed to solve {tool_name} for {target} with packages released before {before} (minimum_release_age)"
+            "failed to solve {tool_name} for {target} under the minimum_release_age cutoff {before}"
         ),
         None => format!("failed to solve {tool_name} for {target}"),
     }
@@ -2593,7 +2593,7 @@ mod tests {
         let err = lock(Ok(vec![new.clone()]), Some(cutoff)).await.unwrap_err();
         assert_eq!(
             format!("{err:#}"),
-            "failed to solve vim for linux-x64 with packages released before 2024-06-01T00:00:00Z (minimum_release_age)"
+            "failed to solve vim for linux-x64 under the minimum_release_age cutoff 2024-06-01T00:00:00Z"
         );
         // A fetch failure says so, with nothing of the fetch's own error, chain
         // included, left to print a channel token.
