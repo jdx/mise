@@ -650,6 +650,81 @@ mod tests {
     }
 
     #[test]
+    fn a_capture_after_an_unfinished_conversion_keeps_checkpoint_numbers() -> Result<()> {
+        use crate::history::checkpoint::{Draft, Outcome};
+        use crate::history::store::Trigger;
+        use crate::history::tracked::TrackedSet;
+        let Some((temp, store)) = store_with_checkpoints()? else {
+            return Ok(());
+        };
+        let before: Vec<u64> = numbered(&store)?.iter().map(|(id, _)| *id).collect();
+        let repo = store.repo().unwrap();
+        // swapped, then the index write failed; the store stays open, as a
+        // watcher's does
+        repo.convert("sha256", &temp.path().join("backup.git"), |map| {
+            store::write_json(
+                &pending_path(store.state_dir()),
+                &Pending {
+                    format: "sha256".into(),
+                    backup: temp.path().join("backup.git"),
+                    map: map.clone(),
+                    status: None,
+                    checkpoints: vec![],
+                },
+            )
+        })?;
+        let mut draft = Draft::new(Trigger::Agent);
+        draft.description = Some("after the conversion".into());
+        let Outcome::Created(entry) = store.attempt(&TrackedSet::default(), draft)? else {
+            panic!("no checkpoint was created");
+        };
+        let after = numbered(&store)?;
+        assert_eq!(
+            after
+                .iter()
+                .map(|(id, _)| *id)
+                .take(before.len())
+                .collect::<Vec<_>>(),
+            before
+        );
+        assert!(after.iter().all(|(_, len)| *len == 64));
+        assert!(entry.id > *before.iter().max().unwrap());
+        assert!(!pending_path(store.state_dir()).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn opening_before_the_lock_never_creates_a_repository() -> Result<()> {
+        let Some((temp, store)) = store_with_checkpoints()? else {
+            return Ok(());
+        };
+        let repo = HistoryRepo::path_in(temp.path());
+        let aside = store::store_dir_in(temp.path()).join("aside.git");
+        let lock = store.lock()?;
+        // an open that found the repository and is probing it when the
+        // conversion moves it away
+        let found = mise_util::git::GitPlumbing::new(repo.clone());
+        std::fs::rename(&repo, &aside)?;
+        assert!(
+            found
+                .run(mise_util::git::PlumbingCall::new([
+                    "rev-parse",
+                    "--is-bare-repository"
+                ]))
+                .is_err()
+        );
+        // and one that starts once it is gone
+        assert!(HistoryRepo::open_existing_in(temp.path())?.is_none());
+        assert!(
+            !repo.exists(),
+            "opening created a repository during the swap"
+        );
+        std::fs::rename(&aside, &repo)?;
+        drop(lock);
+        Ok(())
+    }
+
+    #[test]
     fn a_running_operation_stops_the_conversion() -> Result<()> {
         let Some((_temp, store)) = store_with_checkpoints()? else {
             return Ok(());
