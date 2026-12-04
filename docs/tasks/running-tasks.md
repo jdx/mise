@@ -227,8 +227,12 @@ and the [artifact cache](/tasks/caching.html).
 
 By default, a failing task stops the run. mise stops the tasks that are still
 running (with SIGTERM on Unix) and starts no new tasks, except the
-[`depends_post`](/tasks/architecture.html#depends-post) tasks of tasks that
-already started. The run exits with the failed task's status.
+[`depends_post`](/tasks/architecture.html#depends-post) tasks the run owes: the
+cleanup of every task that already started, at any depth of the chain. That
+cleanup starts as usual and runs to its end, even when another task fails while
+it runs. A cleanup task still needs its own
+[`depends`](/tasks/task-configuration.html#depends-post) to succeed: if one of
+them fails, it is skipped. The run exits with the failed task's status.
 
 With `--continue-on-error`, running tasks finish and the remaining tasks still
 start, including tasks that depend on the failed one. At the end, mise lists the

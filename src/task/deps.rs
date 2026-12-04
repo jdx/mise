@@ -88,6 +88,9 @@ pub struct TaskDependencyState {
 /// Completed task state that can be propagated into a nested task graph.
 pub struct TaskCompletionState {
     completed: HashSet<TaskKey>,
+    /// The completed tasks that finished without an error, so a nested graph
+    /// that prunes them still counts them as passed dependencies.
+    succeeded: HashSet<TaskKey>,
     did_work: HashSet<TaskKey>,
     cache_keys: HashMap<TaskKey, String>,
 }
@@ -96,6 +99,7 @@ impl TaskCompletionState {
     /// Merge state returned by a completed nested task graph.
     pub(crate) fn merge(&mut self, other: Self) {
         self.completed.extend(other.completed);
+        self.succeeded.extend(other.succeeded);
         self.did_work.extend(other.did_work);
         self.cache_keys.extend(other.cache_keys);
     }
@@ -107,6 +111,7 @@ pub struct Deps {
     sent: HashSet<TaskKey>, // tasks that have already started so should not run again
     removed: HashSet<TaskKey>, // tasks that have already finished to track if we are in an infinite loop
     executed: HashSet<TaskKey>, // tasks that actually began executing (not just scheduled)
+    succeeded: HashSet<TaskKey>, // tasks that finished without an error
     did_work: HashSet<TaskKey>, // tasks that executed or restored outputs (not freshness-skipped)
     cache_keys: HashMap<TaskKey, String>, // stable artifact identities published by completed tasks
     dep_edges: HashMap<TaskKey, HashSet<TaskKey>>, // maps each task to its direct dependency task keys
@@ -348,6 +353,7 @@ impl Deps {
         let sent = HashSet::new();
         let removed = HashSet::new();
         let executed = HashSet::new();
+        let succeeded = HashSet::new();
         let did_work = HashSet::new();
         let cache_keys = HashMap::new();
         // Node indices are handed out by `add_idx` alone -- roots in the order
@@ -364,6 +370,7 @@ impl Deps {
             sent,
             removed,
             executed,
+            succeeded,
             did_work,
             cache_keys,
             dep_edges,
@@ -381,6 +388,7 @@ impl Deps {
         completed: &TaskCompletionState,
     ) -> eyre::Result<Self> {
         let mut deps = Self::new(config, tasks).await?;
+        deps.succeeded.extend(completed.succeeded.iter().cloned());
         deps.did_work.extend(completed.did_work.iter().cloned());
         deps.cache_keys.extend(completed.cache_keys.clone());
         let mut to_remove = vec![];
@@ -447,20 +455,54 @@ impl Deps {
     pub fn completion_state(&self) -> TaskCompletionState {
         TaskCompletionState {
             completed: self.removed.clone(),
+            succeeded: self.succeeded.clone(),
             did_work: self.did_work.clone(),
             cache_keys: self.cache_keys.clone(),
         }
     }
 
-    /// Check if a post-dep task should actually run: it must be a post-dependency
-    /// AND its parent must have actually started executing (not just been scheduled).
-    /// Returns false for non-post-dep tasks or post-deps whose parent was never executed.
+    /// Check if a post-dep task should actually run: it must be a post-dependency,
+    /// its parent must have actually started executing (not just been scheduled),
+    /// and, as for any task, each of its own dependencies must have succeeded.
+    /// Returns false for non-post-dep tasks, post-deps whose parent was never
+    /// executed, and post-deps with a dependency that failed or never ran.
     pub fn is_runnable_post_dep(&self, task: &Task) -> bool {
         let key = task_key(task);
-        match self.post_dep_parents.get(&key) {
+        let parent_started = match self.post_dep_parents.get(&key) {
             Some(parent_keys) => parent_keys.iter().any(|pk| self.executed.contains(pk)),
             None => false,
+        };
+        parent_started
+            && self
+                .dep_edges
+                .get(&key)
+                .into_iter()
+                .flatten()
+                .all(|dependency| self.succeeded.contains(dependency))
+    }
+
+    /// Whether a stopping run still owes this task as cleanup: a task that
+    /// started reaches it through `depends_post` links, directly or through
+    /// cleanup tasks that have not started yet but are owed themselves.
+    ///
+    /// `is_runnable_post_dep` looks only at the direct parents, which is right
+    /// once the task is ready to start, since its parents have finished by
+    /// then. When the run starts stopping, the post of a post usually has a
+    /// parent that has not started yet, and dropping it then cut the chain.
+    pub fn is_owed_as_cleanup(&self, task: &Task) -> bool {
+        let mut seen = HashSet::new();
+        let mut pending = vec![task_key(task)];
+        while let Some(key) = pending.pop() {
+            for parent in self.post_dep_parents.get(&key).into_iter().flatten() {
+                if self.executed.contains(parent) {
+                    return true;
+                }
+                if seen.insert(parent.clone()) {
+                    pending.push(parent.clone());
+                }
+            }
         }
+        false
     }
 
     /// Whether this task ever started executing. `mark_executed` runs
@@ -481,6 +523,11 @@ impl Deps {
     /// from reaching process startup.
     pub fn unmark_executed(&mut self, task: &Task) {
         self.executed.remove(&task_key(task));
+    }
+
+    /// Mark a task as having finished without an error.
+    pub fn mark_succeeded(&mut self, task: &Task) {
+        self.succeeded.insert(task_key(task));
     }
 
     /// Mark a task as having executed or restored outputs.
@@ -759,6 +806,7 @@ mod tests {
             sent: HashSet::new(),
             removed: HashSet::new(),
             executed: HashSet::new(),
+            succeeded: HashSet::new(),
             did_work: HashSet::new(),
             cache_keys: HashMap::new(),
             dep_edges,
@@ -782,6 +830,48 @@ mod tests {
 
         deps.unmark_executed(&parent);
         assert!(!deps.is_runnable_post_dep(&cleanup));
+    }
+
+    #[test]
+    fn post_dependency_waits_on_its_own_dependencies_succeeding() {
+        let parent = task("parent");
+        let cleanup = post_task("cleanup");
+        let prerequisite = post_task("prerequisite");
+        let mut deps = deps_with_relationships(
+            HashMap::from([(task_key(&cleanup), HashSet::from([task_key(&prerequisite)]))]),
+            HashMap::from([(task_key(&cleanup), HashSet::from([task_key(&parent)]))]),
+        );
+        deps.mark_executed(&parent);
+        deps.mark_executed(&prerequisite);
+        assert!(!deps.is_runnable_post_dep(&cleanup));
+
+        deps.mark_succeeded(&prerequisite);
+        assert!(deps.is_runnable_post_dep(&cleanup));
+    }
+
+    /// A nested graph prunes a dependency that already passed in the caller's
+    /// graph; it still counts as passed for the cleanup that depends on it.
+    #[tokio::test]
+    async fn new_pruned_keeps_dependencies_that_succeeded() {
+        let shared = task("shared");
+        let failed = task("failed");
+        let config = Config::get().await.unwrap();
+        let mut parent = Deps::new(&config, vec![]).await.unwrap();
+        parent.mark_succeeded(&shared);
+        let mut completion_state = parent.completion_state();
+        completion_state.completed = HashSet::from([task_key(&shared), task_key(&failed)]);
+
+        let deps = Deps::new_pruned(&config, vec![], &completion_state)
+            .await
+            .unwrap();
+
+        assert!(deps.succeeded.contains(&task_key(&shared)));
+        assert!(!deps.succeeded.contains(&task_key(&failed)));
+        assert!(
+            deps.completion_state()
+                .succeeded
+                .contains(&task_key(&shared))
+        );
     }
 
     #[test]
@@ -845,6 +935,7 @@ mod tests {
             completed: HashSet::from([key.clone()]),
             did_work: HashSet::from([key.clone()]),
             cache_keys: HashMap::from([(key.clone(), "completed-key".to_string())]),
+            ..Default::default()
         };
         let config = Config::get().await.unwrap();
 

@@ -47,3 +47,29 @@ EOF
 output="$(MISE_FRIENDLY_ERROR=1 RUST_BACKTRACE=0 mise run deploy 2>&1)" || true
 assert_contains "echo '$output'" "cleanup-ran"
 ok "depends_post correctly runs when main task itself fails"
+
+# A post-dependency's own depends work like any other: when one fails, that
+# post-dependency is skipped, and the owner's other post-dependencies still run.
+cat <<EOF >mise.toml
+[tasks.deploy]
+run = "echo deploying"
+depends_post = ["teardown", "notify"]
+
+[tasks.teardown]
+depends = ["load-credentials"]
+run = "echo teardown-should-not-run"
+
+[tasks.load-credentials]
+run = "echo credentials-failed && exit 1"
+
+[tasks.notify]
+run = "echo notify-ran"
+EOF
+
+output="$(MISE_FRIENDLY_ERROR=1 RUST_BACKTRACE=0 mise run deploy 2>&1)" && fail "mise run deploy should fail"
+if [[ $output == *"teardown-should-not-run"* ]]; then
+  fail "post-dependency ran even though its own dependency failed: $output"
+fi
+assert_contains "echo '$output'" "credentials-failed"
+assert_contains "echo '$output'" "notify-ran"
+ok "post-dependency skipped when its own dependency fails"

@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+
+# A failing run still runs the whole depends_post chain of every task that
+# started: the post of a post, and so on, not only the first level.
+
+# Whether task $1 printed the line $2. mise also prints each command before it
+# runs it, so a bare substring match would find text in the command itself.
+printed() {
+  grep -qxE "(\[$1\] )?$2" <<<"$output"
+}
+
+cat <<EOF >mise.toml
+[tasks.deploy]
+run = "echo deploying && exit 1"
+depends_post = ["cleanup"]
+
+[tasks.cleanup]
+run = "echo cleanup-ran"
+depends_post = ["notify"]
+
+[tasks.notify]
+run = "echo notify-ran"
+depends_post = ["audit"]
+
+[tasks.audit]
+run = "echo audit-ran"
+EOF
+
+# Whether the second level ran used to depend on timing, so try a few runs.
+# tests/task_order_oracle.rs repeats it more.
+for _ in 1 2 3; do
+  output="$(mise run deploy 2>&1)" && fail "mise run deploy should fail"
+  for step in cleanup notify audit; do
+    printed "$step" "$step-ran" || fail "depends_post chain stopped before $step: $output"
+  done
+done
+ok "the whole depends_post chain runs when the task fails"
+
+# The same chain, owned by a task that mise cancels because another task failed.
+cat <<EOF >mise.toml
+[tasks.broken]
+run = "sleep 0.2; exit 1"
+
+[tasks.server]
+run = "sleep 5"
+depends_post = ["cleanup"]
+
+[tasks.cleanup]
+run = "echo cleanup-ran"
+depends_post = ["notify"]
+
+[tasks.notify]
+run = "echo notify-ran"
+EOF
+
+for _ in 1 2; do
+  output="$(mise run broken ::: server 2>&1)" && fail "mise run should fail"
+  for step in cleanup notify; do
+    printed "$step" "$step-ran" || fail "depends_post chain of a cancelled task stopped before $step: $output"
+  done
+done
+ok "the whole depends_post chain runs when the task is cancelled"
+
+# A task named in a `run` entry gets its cleanup too, and a dependency that
+# passed in an earlier entry still counts as passed.
+cat <<EOF >mise.toml
+[tasks.main]
+run = [{ task = "first" }, { task = "second" }]
+
+[tasks.first]
+run = "echo first-ran"
+depends_post = ["shared"]
+
+[tasks.shared]
+run = "echo shared-ran"
+
+[tasks.second]
+run = "echo second-failed && exit 1"
+depends_post = ["cleanup"]
+
+[tasks.cleanup]
+depends = ["shared"]
+run = "echo cleanup-ran"
+EOF
+
+output="$(mise run main 2>&1)" && fail "mise run main should fail"
+printed cleanup cleanup-ran || fail "cleanup of a task in a run entry did not run: $output"
+ok "a task in a run entry gets its depends_post cleanup when it fails"
+
+# The orchestrator's own cleanup waits until the cleanup its run entry owes
+# has finished, as it would for any task still running.
+cat <<EOF >mise.toml
+[tasks.main]
+run = [{ task = "child" }]
+depends_post = ["outer-cleanup"]
+
+[tasks.child]
+run = "exit 1"
+depends_post = ["inner-cleanup"]
+
+[tasks.inner-cleanup]
+run = "rm -f inner-done; sleep 1; touch inner-done"
+
+[tasks.outer-cleanup]
+run = "test -f inner-done && echo outer-after-inner"
+EOF
+
+output="$(mise run main 2>&1)" && fail "mise run main should fail"
+printed outer-cleanup outer-after-inner || fail "outer cleanup did not wait for the inner cleanup: $output"
+ok "an orchestrator's cleanup waits for its run entry's cleanup"
+
+# A failure elsewhere does not kill an owed cleanup's skip_if check either.
+cat <<EOF >mise.toml
+[tasks.broken]
+run = "sleep 0.3; exit 1"
+
+[tasks.deploy]
+run = "echo deploying"
+depends_post = ["cleanup"]
+
+[tasks.cleanup]
+skip_if = "sleep 1; false"
+run = "echo cleanup-ran"
+EOF
+
+output="$(mise run broken ::: deploy 2>&1)" && fail "mise run should fail"
+printed cleanup cleanup-ran || fail "the failure killed the cleanup's skip_if check: $output"
+ok "an owed cleanup's skip_if check survives a failure elsewhere"

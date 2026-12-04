@@ -2044,6 +2044,7 @@ impl Run {
             // Tasks without sources always run and should not trigger invalidation.
             if let Ok(outcome) = &result {
                 let mut deps = deps_for_remove.lock().await;
+                deps.mark_succeeded(&task);
                 if outcome.did_work && !task.sources.is_empty() {
                     deps.mark_did_work(&task);
                 }
@@ -2130,9 +2131,9 @@ impl Run {
                 if !interrupted && !ctrlc::is_cancelled() && !this.continue_on_error {
                     debug!("task {} failed, killing siblings", task.name);
                     #[cfg(unix)]
-                    crate::cmd::CmdLineRunner::kill_all(nix::sys::signal::SIGTERM);
+                    crate::cmd::CmdLineRunner::kill_unspared(nix::sys::signal::SIGTERM);
                     #[cfg(windows)]
-                    crate::cmd::CmdLineRunner::kill_all();
+                    crate::cmd::CmdLineRunner::kill_unspared();
                 }
             }
             // After a Ctrl-C, a task that fails was stopped by it: many programs exit
@@ -2215,9 +2216,9 @@ impl Run {
         }
         if !self.continue_on_error {
             #[cfg(unix)]
-            crate::cmd::CmdLineRunner::kill_all(nix::sys::signal::SIGTERM);
+            crate::cmd::CmdLineRunner::kill_unspared(nix::sys::signal::SIGTERM);
             #[cfg(windows)]
-            crate::cmd::CmdLineRunner::kill_all();
+            crate::cmd::CmdLineRunner::kill_unspared();
         }
         self.retire_keep_order_slot(&task);
         if let Some(oh) = &self.output_handler

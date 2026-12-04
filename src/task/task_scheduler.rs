@@ -183,9 +183,9 @@ impl Scheduler {
             if task_failed && !continue_on_error && !killed {
                 killed = true;
                 #[cfg(unix)]
-                CmdLineRunner::kill_all(SIGTERM);
+                CmdLineRunner::kill_unspared(SIGTERM);
                 #[cfg(windows)]
-                CmdLineRunner::kill_all();
+                CmdLineRunner::kill_unspared();
             }
         }
         Ok(())
@@ -301,6 +301,9 @@ impl Scheduler {
         let mut sched_rx = self.take_receiver().expect("receiver already taken");
         let mut pending_jobs = FuturesUnordered::new();
         let mut stop_cleanup_done = false;
+        // The sender is dropped once the main graph empties; a closed watch
+        // would make `changed()` ready on every turn.
+        let mut main_done_open = true;
 
         loop {
             // Drain ready tasks without awaiting
@@ -347,28 +350,29 @@ impl Scheduler {
             if should_stop() && (!continue_on_error || was_interrupted()) && !stop_cleanup_done {
                 stop_cleanup_done = true;
                 trace!("scheduler: stopping early, cleaning up non-post-dep tasks");
-                // Clean up tasks that shouldn't run: non-post-deps and post-deps whose
-                // parent was never started. Use batch removal so intermediate emit_leaves
-                // calls don't schedule post-deps of never-started tasks.
+                // Drop the tasks that never started, except the cleanup chains
+                // of tasks that did, at any depth. Use batch removal so
+                // intermediate emit_leaves calls don't schedule post-deps of
+                // never-started tasks.
+                //
+                // A task already executing stays until it ends and removes
+                // itself, like any task. Removing it here would release its own
+                // cleanup while it still runs: an orchestrator whose `run` entry
+                // is still waiting on that entry's owed cleanup, say.
                 let mut deps = lock_driving(&main_deps, &mut pending_jobs).await?;
-                let tasks_to_remove: Vec<Task> = deps
+                let never_started: Vec<Task> = deps
                     .all()
-                    .filter(|t| !deps.is_runnable_post_dep(t))
+                    .filter(|t| !deps.has_executed(t) && !deps.is_owed_as_cleanup(t))
                     .cloned()
                     .collect();
-                // Only the ones that never started: a task already executing
-                // reports itself when it ends, and telling the caller twice
-                // would retire it while it is still producing output.
-                for task in tasks_to_remove.iter().filter(|t| !deps.has_executed(t)) {
+                for task in &never_started {
                     on_task_dropped(task);
                 }
-                deps.remove_batch(&tasks_to_remove);
-                if deps.is_empty() {
-                    drop(deps);
-                    break;
-                }
+                deps.remove_batch(&never_started);
                 drop(deps);
-                // Don't break — continue loop to process remaining post-dep tasks
+                // Don't break, even when that emptied the graph: a task still
+                // running, or the cleanup owed to it, ends through the loop.
+                // The drain check below exits once nothing runs.
             }
 
             // Exit if main deps finished and nothing is running/queued
@@ -421,9 +425,13 @@ impl Scheduler {
                         // channel closed; rely on main_done/in_flight to exit soon
                     }
                 }
-                _ = main_done_rx.changed() => {
+                changed = main_done_rx.changed(), if main_done_open => {
+                    main_done_open = changed.is_ok();
                     trace!("main_done changed: {}", *main_done_rx.borrow());
                 }
+                // Nothing announces the last in-flight task's end, so check the
+                // drain condition again on a short tick once the graph is done.
+                _ = tokio::time::sleep(std::time::Duration::from_millis(10)), if !main_done_open => {}
             }
         }
 
