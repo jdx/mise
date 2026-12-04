@@ -723,8 +723,8 @@ The cutoff applies when mise has to choose a version, for a prefix such as
   no build and no dependency, so its solve still leaves out packages released
   after the cutoff where older ones do. A version that has an older build is
   installed from it. A version with none is installed from its newer builds. If
-  those cannot be solved with older dependencies, newer ones are allowed, but
-  only for packages the solve cannot do without.
+  those cannot be solved with older dependencies, newer ones are allowed, and
+  mise then drops each one it can without bringing in another.
 - A version recorded in [`mise.lock`](/dev-tools/mise-lock.html), so a reviewed
   selection stays reproducible while the release is inside the window. `npm:`
   and `pypi:` still apply the cutoff to transitive dependencies that the lockfile

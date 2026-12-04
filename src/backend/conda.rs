@@ -432,10 +432,11 @@ impl CondaBackend {
             .ok_or(error)
     }
 
-    /// Solves with newer dependencies allowed, then bars the newer records of
-    /// one package after another for as long as a solve without them exists.
+    /// Solves with newer dependencies allowed, then takes away the newer records
+    /// of one package after another for as long as a solve without them exists.
     /// Each newer dependency left is one the others cannot be solved without, so
     /// the solver, which knows every rule a package sets, decides what is needed.
+    /// A package may only be given up, never traded for other newer ones.
     fn solve_with_newer_dependencies(
         records: &[RepoDataRecord],
         specs: &[MatchSpec],
@@ -445,40 +446,45 @@ impl CondaBackend {
         let newer_dependency = |record: &RepoDataRecord| {
             !cutoff.is_old_enough(&record.package_record) && !is_requested(specs, record)
         };
-        let solve = |barred: &HashSet<String>| {
+        // `allowed` names the packages whose newer records may be chosen; all
+        // of them may when it is `None`.
+        let solve = |allowed: Option<&BTreeSet<String>>| {
             let available = records
                 .iter()
                 .filter(|record| {
                     !newer_dependency(record)
-                        || !barred.contains(record.package_record.name.as_normalized())
+                        || allowed.is_none_or(|allowed| {
+                            allowed.contains(record.package_record.name.as_normalized())
+                        })
                 })
                 .collect();
             Self::solve_available(available, specs, virtual_packages).ok()
         };
-        let mut barred = HashSet::new();
-        let mut needed = HashSet::new();
-        let mut solved = solve(&barred)?;
-        // Each pass settles one more package name, so this ends.
-        loop {
-            let Some(name) = solved
+        let taken = |solved: &[RepoDataRecord]| -> BTreeSet<String> {
+            solved
                 .iter()
                 .filter(|record| newer_dependency(record))
-                .map(|record| record.package_record.name.as_normalized())
-                .filter(|name| !needed.contains(*name))
-                .min()
-                .map(str::to_string)
-            else {
-                return Some(solved);
-            };
-            barred.insert(name.clone());
-            match solve(&barred) {
-                Some(without) => solved = without,
+                .map(|record| record.package_record.name.as_normalized().to_string())
+                .collect()
+        };
+        let mut solved = solve(None)?;
+        let mut allowed = taken(&solved);
+        let mut needed = BTreeSet::new();
+        // Each pass finds one more package needed or allows fewer, so this ends.
+        while let Some(name) = allowed.difference(&needed).next().cloned() {
+            let mut without = allowed.clone();
+            without.remove(&name);
+            match solve(Some(&without)) {
+                Some(fewer) => {
+                    allowed = taken(&fewer);
+                    solved = fewer;
+                }
                 None => {
-                    barred.remove(&name);
                     needed.insert(name);
                 }
             }
         }
+        Some(solved)
     }
 
     /// One solve of `specs` choosing from `available`.
@@ -2805,6 +2811,23 @@ mod tests {
         assert_eq!(
             solve_exact(records, "9.2").unwrap(),
             ["libfoo-2.0-h_0", "vim-9.2-a_0"]
+        );
+    }
+
+    #[test]
+    fn dropping_a_newer_package_brings_in_no_other() {
+        let records = vec![
+            released("vim-9.2-a_0", NEW, &["helper"]),
+            released("helper-2.0-h_0", NEW, &["x"]),
+            // would do without x, at the price of two other newer packages
+            released("helper-1.0-h_0", NEW, &["y", "z"]),
+            released("x-1.0-h_0", NEW, &[]),
+            released("y-1.0-h_0", NEW, &[]),
+            released("z-1.0-h_0", NEW, &[]),
+        ];
+        assert_eq!(
+            solve_exact(records, "9.2").unwrap(),
+            ["helper-2.0-h_0", "vim-9.2-a_0", "x-1.0-h_0"]
         );
     }
 
