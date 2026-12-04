@@ -103,6 +103,56 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn from_rusage_converts_times_and_the_platform_memory_unit() {
+        // SAFETY: `rusage` is a plain C struct, for which all zeroes is valid.
+        let mut rusage: nix::libc::rusage = unsafe { std::mem::zeroed() };
+        rusage.ru_utime.tv_sec = 2;
+        rusage.ru_utime.tv_usec = 500_000;
+        rusage.ru_stime.tv_usec = 250;
+        rusage.ru_maxrss = 2048;
+        let peak = if cfg!(target_vendor = "apple") {
+            2048
+        } else {
+            2048 * 1024
+        };
+        assert_eq!(
+            from_rusage(&rusage),
+            ResourceUsage {
+                user_cpu: Duration::from_millis(2500),
+                system_cpu: Duration::from_micros(250),
+                peak_rss_bytes: peak,
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_measured_command_reports_what_it_used_even_when_it_fails() {
+        let recorder = std::sync::Arc::new(UsageRecorder::default());
+        let result = crate::cmd::CmdLineRunner::new("sh")
+            .args([
+                "-c",
+                "i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done; exit 3",
+            ])
+            .record_usage(recorder.clone())
+            .execute_async()
+            .await;
+        assert!(result.is_err());
+        let usage = recorder.total().unwrap();
+        assert!(
+            usage.user_cpu + usage.system_cpu >= Duration::from_millis(10),
+            "{usage:?}"
+        );
+        // Wide enough for any shell and for the Linux floor of the test
+        // binary's own memory, narrow enough to catch a unit off by 1024.
+        assert!(
+            (256 * 1024..2 * 1024 * 1024 * 1024).contains(&usage.peak_rss_bytes),
+            "{usage:?}"
+        );
+    }
+
     #[test]
     fn recorder_adds_cpu_time_and_keeps_the_larger_peak() {
         let recorder = UsageRecorder::default();

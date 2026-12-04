@@ -2560,13 +2560,10 @@ impl<'a> CmdLineRunner<'a> {
                 }
                 #[cfg(not(windows))]
                 Ok(child) => return Ok(child),
-                Err(err) if Self::is_etxtbsy(&err) && attempt < 3 => {
-                    attempt += 1;
-                    trace!("retrying spawn after ETXTBSY (attempt {}/3)", attempt);
-                    // Exponential backoff: 50ms, 100ms, 200ms
-                    std::thread::sleep(std::time::Duration::from_millis(50 * (1 << (attempt - 1))));
-                }
-                Err(err) => return Err(err),
+                Err(err) => match Self::etxtbsy_backoff(&err, &mut attempt) {
+                    Some(delay) => std::thread::sleep(delay),
+                    None => return Err(err),
+                },
             }
         }
     }
@@ -2579,10 +2576,34 @@ impl<'a> CmdLineRunner<'a> {
         if let Some(recorder) = self.usage.clone()
             && !self.kill_on_drop
         {
-            return WaitableChild::measured(self.spawn_with_etxtbsy_retry()?, recorder);
+            let child = self.spawn_std_child_with_async_etxtbsy_retry().await?;
+            return WaitableChild::measured(child, recorder);
         }
         let child = self.spawn_async_with_etxtbsy_retry().await?;
         Ok(WaitableChild::from(child))
+    }
+
+    /// [`Self::spawn_with_etxtbsy_retry`] for async callers: it yields to the
+    /// runtime between attempts.
+    #[cfg(unix)]
+    async fn spawn_std_child_with_async_etxtbsy_retry(
+        &mut self,
+    ) -> std::io::Result<std::process::Child> {
+        self.prepare_spawn();
+        let mut attempt = 0;
+        let child = loop {
+            match self.cmd.as_std_mut().spawn() {
+                Ok(child) => break child,
+                Err(err) => match Self::etxtbsy_backoff(&err, &mut attempt) {
+                    Some(delay) => tokio::time::sleep(delay).await,
+                    None => return Err(err),
+                },
+            }
+        };
+        if let Some(on_spawn) = self.on_spawn.take() {
+            on_spawn();
+        }
+        Ok(child)
     }
 
     /// Spawns the command, then runs the [`Self::with_on_spawn`] callback once it started.
@@ -2621,13 +2642,10 @@ impl<'a> CmdLineRunner<'a> {
                 }
                 #[cfg(not(windows))]
                 Ok(child) => return Ok(child),
-                Err(err) if Self::is_etxtbsy(&err) && attempt < 3 => {
-                    attempt += 1;
-                    trace!("retrying spawn after ETXTBSY (attempt {}/3)", attempt);
-                    tokio::time::sleep(std::time::Duration::from_millis(50 * (1 << (attempt - 1))))
-                        .await;
-                }
-                Err(err) => return Err(err),
+                Err(err) => match Self::etxtbsy_backoff(&err, &mut attempt) {
+                    Some(delay) => tokio::time::sleep(delay).await,
+                    None => return Err(err),
+                },
             }
         }
     }
@@ -2762,6 +2780,17 @@ impl<'a> CmdLineRunner<'a> {
             );
         }
         Ok(())
+    }
+
+    /// How long to wait before spawning again after `err`, or `None` to give
+    /// up: three retries of a busy executable, at 50ms, 100ms and 200ms.
+    fn etxtbsy_backoff(err: &std::io::Error, attempt: &mut u32) -> Option<Duration> {
+        if !Self::is_etxtbsy(err) || *attempt >= 3 {
+            return None;
+        }
+        *attempt += 1;
+        trace!("retrying spawn after ETXTBSY (attempt {attempt}/3)");
+        Some(Duration::from_millis(50 * (1 << (*attempt - 1))))
     }
 
     #[cfg(unix)]
