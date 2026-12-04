@@ -421,6 +421,15 @@ impl Exec {
             warn!("failed to create shims for lazy tools: {err:#}");
         }
 
+        // A replay of this dispatch would not repeat the warning about a missing tool. A
+        // missing lazy tool is the intended state until one of its commands runs.
+        #[cfg(unix)]
+        if missing
+            .iter()
+            .any(|tv| tv.request.options().lazy != Some(true))
+        {
+            super::shim::replay::disarm("a tool version is missing");
+        }
         let warned = warn_if_command_falls_back(&config, &ts, &opts, &missing, &program).await?;
         // Those were just named; the generic notice below would repeat them.
         missing.retain(|tv| !warned.contains(tv));
@@ -497,12 +506,9 @@ impl Exec {
         // Not mise-managed env: a hook-env in the child would revert it from the diff and the
         // child's descendants would apply the running wrapper again.
         let active_wrappers_marker = env.remove(crate::shims::ACTIVE_WRAPPERS_ENV);
-        let mut final_env = env::PRISTINE_ENV.clone();
-        for key in &env_remove {
-            final_env.remove(key);
-        }
-        final_env.extend(env.clone());
-        let serialized = EnvDiff::from_final_env(&env::PRISTINE_ENV, &final_env).serialize();
+        #[cfg(unix)]
+        super::shim::replay::note_child_env(&env, &env_remove);
+        let serialized = child_env_diff(&env::PRISTINE_ENV, &env_remove, &env);
         env.extend(removed_mise_env);
         if let Some(marker) = active_wrappers_marker {
             env.insert(crate::shims::ACTIVE_WRAPPERS_ENV.to_string(), marker);
@@ -555,6 +561,10 @@ impl Exec {
         )
         .await?;
 
+        #[cfg(unix)]
+        if sandbox.is_active() || secrets.is_some() {
+            super::shim::replay::disarm("the command runs sandboxed or with secrets");
+        }
         // A sandbox that denies env would drop the marker that makes a wrapper's command skip
         // that wrapper, so its descendants would reach the wrapper again. A wrapper dispatch sets
         // it; a command that skipped its wrapper only inherits it.
@@ -655,6 +665,21 @@ impl Exec {
     }
 }
 
+/// The `__MISE_DIFF` for a command whose environment is `pristine` without `env_remove` and
+/// with `env` set: what a mise the command starts takes back out to get `pristine` again.
+pub(crate) fn child_env_diff(
+    pristine: &BTreeMap<String, String>,
+    env_remove: &std::collections::BTreeSet<String>,
+    env: &BTreeMap<String, String>,
+) -> Result<String> {
+    let mut final_env = pristine.clone();
+    for key in env_remove {
+        final_env.remove(key);
+    }
+    final_env.extend(env.clone());
+    EnvDiff::from_final_env(pristine, &final_env).serialize()
+}
+
 /// The temporary variable that carries `key`'s value to fish. A key that is granted now, or was
 /// already marked secret by a parent mise (a sandbox may restore it from the live environment),
 /// gets the name a nested mise treats as a secret; plain values get the ordinary name.
@@ -678,7 +703,7 @@ fn fish_copy_name(
 /// Set by pitchfork when it passes a daemon command through unrendered because it
 /// uses variables only mise knows. Its value is pitchfork's template context as
 /// JSON.
-const PITCHFORK_TEMPLATE_CONTEXT_ENV: &str = "PITCHFORK_TEMPLATE_CONTEXT";
+pub(crate) const PITCHFORK_TEMPLATE_CONTEXT_ENV: &str = "PITCHFORK_TEMPLATE_CONTEXT";
 
 /// The template context for a daemon command: mise's own, with pitchfork's
 /// variables added. `env` is both: a value the daemon declares wins, as it does
@@ -1022,6 +1047,12 @@ where
         bail!("{} {err}", sandboxed.program);
     }
 
+    // The process now holds the environment the command gets. A name that was not found is
+    // not something to run again: the exec below fails, and a replay would look it up on a
+    // `PATH` mise did not order.
+    if !resolution_failed {
+        super::shim::replay::save(&program);
+    }
     let err = exec::Command::new(program.clone()).args(&args).exec();
     scrub_env(scrub_on_failure);
     let mut msg = format!("{:?} {err}", program.to_string_lossy());

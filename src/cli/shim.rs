@@ -22,6 +22,8 @@ use std::sync::atomic::Ordering;
 
 #[cfg(unix)]
 mod fallback;
+#[cfg(unix)]
+pub(crate) mod replay;
 
 enum ShimCommand {
     Tool(PathBuf),
@@ -121,6 +123,14 @@ pub(crate) async fn handle_shim() -> Result<()> {
     };
     time!("shim exec");
     if let Some(wrapper) = wrapper {
+        #[cfg(unix)]
+        replay::arm(
+            &config,
+            &ts,
+            shim_name,
+            &wrapper,
+            is_offline_completion(shim_name, &env::ARGS.read().unwrap()),
+        );
         exec.run_with_command_wrapper(
             config,
             ts,

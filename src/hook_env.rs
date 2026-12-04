@@ -304,53 +304,45 @@ fn check_exit_early_fast() -> bool {
         return true;
     }
 
-    // Every staleness check below returns via force_full_run() so the slow path
-    // knows this run must reach build_session and refresh the session.
+    // A stale session returns via force_full_run() so the slow path knows this
+    // run must reach build_session and refresh the session. A file moved in
+    // keeps its old mtime, so the slow path would not see it as modified;
+    // record it so its watch_files hook still runs.
+    if session_files_changed(watch_files::add_modified_file) {
+        return force_full_run();
+    }
+    // Filesystem checks passed - update the last check timestamp so subsequent
+    // prompts can benefit from the TTL cache without repeating these checks
+    if cache_ttl_ms > 0 {
+        write_last_full_check(now);
+    }
+    true
+}
+
+/// The files the session was built from: the loaded configs, the files a template read and
+/// the `[[watch_files]]` matches.
+pub fn session_files() -> impl Iterator<Item = &'static PathBuf> {
+    PREV_SESSION
+        .loaded_configs
+        .iter()
+        .chain(&PREV_SESSION.tera_files)
+        .chain(&PREV_SESSION.watch_files)
+}
+
+/// Whether the files the session was built from have changed since: a loaded
+/// config, a file a template read, a `[[watch_files]]` match, the trust state,
+/// the data directory, or a place a config file could appear. `new_watch_match`
+/// gets each file that now matches a `[[watch_files]]` pattern and did not
+/// when the session was written.
+fn session_files_changed(mut new_watch_match: impl FnMut(PathBuf)) -> bool {
     // A stale file must not skip the new-match check below, or a file moved in
     // at the same time would never be recorded for its hook.
-    let mut stale = false;
-    // Check if any loaded config files have been modified
-    for config_path in &PREV_SESSION.loaded_configs {
-        if let Ok(metadata) = config_path.metadata() {
-            if let Ok(modified) = metadata.modified()
-                && mtime_to_millis(modified) > PREV_SESSION.latest_update
-            {
-                stale = true;
-                break;
-            }
-        } else if !config_path.exists() {
-            stale = true;
-            break;
-        }
-    }
-    // Check if any files accessed by tera template functions have been modified
-    for path in &PREV_SESSION.tera_files {
-        if let Ok(metadata) = path.metadata() {
-            if let Ok(modified) = metadata.modified()
-                && mtime_to_millis(modified) > PREV_SESSION.latest_update
-            {
-                stale = true;
-                break;
-            }
-        } else if !path.exists() {
-            stale = true;
-            break;
-        }
-    }
-    // Check if any files from [[watch_files]] patterns have been modified
-    for path in &PREV_SESSION.watch_files {
-        if let Ok(metadata) = path.metadata() {
-            if let Ok(modified) = metadata.modified()
-                && mtime_to_millis(modified) > PREV_SESSION.latest_update
-            {
-                stale = true;
-                break;
-            }
-        } else if !path.exists() {
-            stale = true;
-            break;
-        }
-    }
+    let stale = session_files().any(|path| match path.metadata() {
+        Ok(metadata) => metadata
+            .modified()
+            .is_ok_and(|modified| mtime_to_millis(modified) > PREV_SESSION.latest_update),
+        Err(_) => !path.exists(),
+    });
     if !PREV_SESSION.watch_patterns.is_empty() {
         let known: HashSet<&PathBuf> = PREV_SESSION.watch_files.iter().collect();
         let new_matches: Vec<PathBuf> = PREV_SESSION
@@ -359,46 +351,46 @@ fn check_exit_early_fast() -> bool {
             .flat_map(|p| p.new_matches(&known))
             .collect();
         if !new_matches.is_empty() {
-            // A file moved in keeps its old mtime, so the slow path would not
-            // see it as modified; record it so its watch_files hook still runs.
-            for path in new_matches {
-                watch_files::add_modified_file(path);
-            }
-            return force_full_run();
+            new_matches.into_iter().for_each(&mut new_watch_match);
+            return true;
         }
     }
-    if stale {
-        return force_full_run();
-    }
-    if have_trust_state_dirs_been_modified() {
-        return force_full_run();
+    if stale || have_trust_state_dirs_been_modified() {
+        return true;
     }
     // Check if data dir has been modified (new tools installed, etc.)
     // Also check if it's been deleted - this requires a full update
     if !dirs::DATA.exists() {
-        return force_full_run();
+        return true;
     }
     if let Ok(metadata) = dirs::DATA.metadata()
         && let Ok(modified) = metadata.modified()
         && mtime_to_millis(modified) > PREV_SESSION.latest_update
     {
-        return force_full_run();
+        return true;
     }
     // Check if any directory in the config search path has been modified
     // This catches new config files created anywhere in the hierarchy.
     // The slow path has no equivalent check, which is exactly why the
     // FAST_PATH_FORCED_FULL_RUN handshake exists.
-    for modified in config_search_dir_mtimes() {
-        if mtime_to_millis(modified) > PREV_SESSION.latest_update {
-            return force_full_run();
-        }
-    }
-    // Filesystem checks passed - update the last check timestamp so subsequent
-    // prompts can benefit from the TTL cache without repeating these checks
-    if cache_ttl_ms > 0 {
-        write_last_full_check(now);
-    }
-    true
+    config_search_dir_mtimes()
+        .into_iter()
+        .any(|modified| mtime_to_millis(modified) > PREV_SESSION.latest_update)
+}
+
+/// Whether the session the shell exported still describes this process: the
+/// same directory, the same `MISE_*` variables, and nothing it was built from
+/// changed on disk. The environment `hook-env` gave the shell is then the one
+/// mise would build here. Unlike the `hook-env` fast path this always checks
+/// the files: `hook_env.chpwd_only` and `hook_env.cache_ttl` trade freshness
+/// for fewer stats at the prompt, and a caller that would otherwise load the
+/// whole config saves time either way.
+pub fn session_is_current() -> bool {
+    PREV_SESSION.dir.is_some()
+        && PREV_SESSION.dir == *dirs::CWD
+        && !have_mise_env_vars_been_modified()
+        && !has_untrusted_config_warning_marker()
+        && !session_files_changed(drop)
 }
 
 /// Check if hook-env can exit early after config is loaded.

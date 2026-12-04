@@ -91,6 +91,8 @@ fn main() -> ExitCode {
     if cli::Cli::exit_early_for_unchanged_hook_env(&early_args) {
         return ExitCode::SUCCESS;
     }
+    #[cfg(unix)]
+    cli::Cli::replay_command_wrapper(&early_args);
     let nprocs = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or_default();

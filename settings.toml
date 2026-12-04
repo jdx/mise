@@ -3924,6 +3924,28 @@ env = "MISE_SHIMS_UNTRUSTED_CONFIG"
 global_only = true
 type = "String"
 
+[shims.wrapper_cache]
+default = true
+description = "Let a command wrapper in an activated shell run again without loading the config."
+docs = """
+A [command wrapper](/dev-tools/shims.html#command-wrappers) such as `cargo`
+running `mbx` loads the config and resolves every tool each time it is called.
+In a shell with `mise activate` the prompt has already done that work, so mise
+remembers what the wrapper ran and runs it again directly while the shell's
+environment still matches the config. Set this to `false` to have every call
+load the config:
+
+```toml
+[settings.shims]
+wrapper_cache = false
+```
+
+See [Wrappers in an activated shell](/dev-tools/shims.html#wrappers-in-an-activated-shell)
+for when a call is remembered. Not used on Windows.
+"""
+env = "MISE_SHIMS_WRAPPER_CACHE"
+type = "Bool"
+
 [shims_dir]
 default_docs = "`$MISE_DATA_DIR/shims`"
 description = "Directory where mise writes user shims."

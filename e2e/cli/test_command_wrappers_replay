@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+
+# In an activated shell a command wrapper remembers what it ran and runs it again without
+# loading the config, for as long as the shell's session matches the config. A replay is told
+# apart here by editing the remembered plan: only a replay runs with the argument added to it.
+
+mkdir -p bin
+cat >bin/wrapped <<'EOF'
+#!/usr/bin/env bash
+echo "wrapped:${WRAPPED:-}:${FOO:-}:${__MISE_ACTIVE_WRAPPERS:-}:$*"
+EOF
+chmod +x bin/wrapped
+# Prints whether it was started with SIGINT ignored.
+cat >bin/sigint <<'EOF2'
+#!/usr/bin/env perl
+print(((($SIG{INT} // "") eq "IGNORE") ? "ignored" : "default"), ":", ($ENV{REPLAYED} // ""), "\n");
+EOF2
+chmod +x bin/sigint
+
+cat >mise.toml <<'EOF'
+[env]
+FOO = "from-config"
+_.path = "./bin"
+
+[wrappers.tool]
+command = "wrapped"
+env = { WRAPPED = "1" }
+
+[wrappers.tool-env]
+command = "env"
+env = { WRAPPED = "1" }
+
+[wrappers.tool-argv]
+command = "wrapped"
+args = ["{{ argv[0] }}"]
+
+[wrappers.tool-sigint]
+command = "sigint"
+EOF
+mise reshim
+
+plans="$MISE_CACHE_DIR/wrapper-plans"
+assert_plans() {
+  local count
+  count="$(find "$plans" -name '*.json' 2>/dev/null | wc -l | tr -d ' ' || true)"
+  if [[ $count == "$1" ]]; then
+    ok "$1 remembered plans"
+  else
+    fail "expected $1 remembered plans but found $count"
+  fi
+}
+# Adds an argument to every remembered plan, so a replay shows in the output.
+mark_plans() {
+  local plan
+  for plan in "$plans"/*.json; do
+    jq -c '.args = ["replayed"]' "$plan" >"$plan.new"
+    mv "$plan.new" "$plan"
+  done
+}
+
+# Gives every remembered plan a variable to set, so a replay shows in the environment.
+mark_plans_env() {
+  local plan
+  for plan in "$plans"/*.json; do
+    jq -c '.set.REPLAYED = "1"' "$plan" >"$plan.new"
+    mv "$plan.new" "$plan"
+  done
+}
+
+# Without an activated shell there is no session to check against, so nothing is remembered.
+assert "$MISE_DATA_DIR/command-wrappers/bin/tool a" 'wrapped:1:from-config:["tool"]:a'
+assert_plans 0
+
+eval "$(mise activate bash)"
+
+# The first call loads the config and remembers what it ran; the second replays it.
+assert "tool a b" 'wrapped:1:from-config:["tool"]:a b'
+assert_plans 1
+mark_plans
+assert "tool a b" 'wrapped:1:from-config:["tool"]:replayed a b'
+
+# A replay gives the command the environment the full dispatch gave it, `__MISE_DIFF` included.
+full="$(tool-env | sort)"
+assert_plans 2
+mark_plans_env
+replayed="$(tool-env | sort)"
+if grep -qx 'REPLAYED=1' <<<"$replayed"; then
+  ok "the second call was a replay"
+else
+  fail "the second call was not a replay"
+fi
+replayed="$(grep -vx 'REPLAYED=1' <<<"$replayed")"
+if [[ $full == "$replayed" ]]; then
+  ok "a replay gives the command the same environment"
+else
+  diff <(echo "$full") <(echo "$replayed") || true
+  fail "a replay changed the command's environment"
+fi
+
+# A wrapper whose arguments are a template depends on what the user typed.
+assert "tool-argv x" 'wrapped::from-config:["tool-argv"]:x x'
+assert "tool-argv y" 'wrapped::from-config:["tool-argv"]:y y'
+assert_plans 2
+
+# A shell starts a background command of a script with SIGINT ignored. The full dispatch
+# gives its command the default action, and so does a replay.
+assert "trap '' INT; sigint" "ignored:"
+assert "trap '' INT; tool-sigint" "default:"
+assert_plans 3
+mark_plans_env
+assert "trap '' INT; tool-sigint" "default:1"
+
+# A variable the config sets was changed by hand: the full dispatch sets it back.
+mark_plans
+assert "FOO=mine tool a" 'wrapped:1:from-config:["tool"]:a'
+assert "tool a" 'wrapped:1:from-config:["tool"]:replayed a'
+
+# Another directory is not the one the session describes.
+mkdir -p sub
+assert "cd sub && tool a" 'wrapped:1:from-config:["tool"]:a'
+
+# A config edited since the prompt applies at once, before the shell hook has run again.
+sleep 0.1 # ensure mtime difference
+sed -i.bak 's/WRAPPED = "1"/WRAPPED = "2"/' mise.toml
+rm mise.toml.bak
+assert "tool a" 'wrapped:2:from-config:["tool"]:a'
+assert "tool a" 'wrapped:2:from-config:["tool"]:a'
+# After the next prompt the new result is remembered.
+eval "$(mise hook-env -s bash)"
+assert "tool a" 'wrapped:2:from-config:["tool"]:a'
+mark_plans
+assert "tool a" 'wrapped:2:from-config:["tool"]:replayed a'
+
+# With the setting off every call loads the config, and the plan is dropped.
+assert "MISE_SHIMS_WRAPPER_CACHE=0 tool a" 'wrapped:2:from-config:["tool"]:a'
+assert "tool a" 'wrapped:2:from-config:["tool"]:a'
+
+# A remembered command that is gone is looked up again.
+mark_plans
+mkdir -p elsewhere
+mv bin/wrapped elsewhere/wrapped
+assert_fail "tool a" "wrapped"
+mv elsewhere/wrapped bin/wrapped
+assert "tool a" 'wrapped:2:from-config:["tool"]:replayed a'
+
+# Installing a tool touches the data directory, so the next call loads the config again.
+sleep 0.1 # ensure mtime difference
+mise install dummy@1.0.0
+assert "tool a" 'wrapped:2:from-config:["tool"]:a'
+eval "$(mise hook-env -s bash)"
+assert "tool a" 'wrapped:2:from-config:["tool"]:a'
+mark_plans
+assert "tool a" 'wrapped:2:from-config:["tool"]:replayed a'
+
+# A config put in place with an earlier modification time than the session has for it, as
+# `cp -p` or a restored backup does. No modification time check sees it; the plan was made
+# from the file that was there, and is not used for another.
+sed 's/WRAPPED = "2"/WRAPPED = "3"/' mise.toml >elsewhere/older.toml
+touch -t 202001010000 elsewhere/older.toml
+cp -p elsewhere/older.toml mise.toml
+assert "tool a" 'wrapped:3:from-config:["tool"]:a'
+mark_plans
+assert "tool a" 'wrapped:3:from-config:["tool"]:replayed a'
+
+# A parent mise that handed this process secrets marks them, and the dispatch withholds
+# them from the command. That is never replayed.
+assert "__MISE_SECRET_KEYS=TOKEN TOKEN=hunter2 tool a" 'wrapped:3:from-config:["tool"]:a'
+assert "tool a" 'wrapped:3:from-config:["tool"]:replayed a'
