@@ -71,6 +71,10 @@ if signal == "traces":
         status = s.get("status", {}).get("code", 0)
         extra = attrs(s, {"process.exit.code", "mise.task.cancelled", "mise.span_type"})
         print(f"{s['name']} parent={parent} status={status} {extra}".rstrip())
+        keys = {kv["key"] for kv in s.get("attributes", [])}
+        usage = {"mise.task.cpu.user_time", "mise.task.cpu.system_time", "mise.task.memory.peak_rss"}
+        if usage <= keys:
+            print(f"usage {s['name']}")
     print("traces=" + str(len({s["traceId"] for s in spans})))
 else:
     for batch in batches:
@@ -133,6 +137,10 @@ assert_contains "echo '$traces'" "b parent=mise run all status=1 process.exit.co
 assert_contains "echo '$traces'" "mise run inner parent=b status=1"
 assert_contains "echo '$traces'" "inner parent=mise run inner status=1 process.exit.code=0"
 assert_contains "echo '$traces'" "traces=1"
+# CPU time and peak memory come from wait4, on task spans only.
+assert_contains "echo '$traces'" "usage a"
+assert_not_contains "echo '$traces'" "usage mise run all"
+assert_not_contains "echo '$traces'" "usage install tools"
 # Task output is not exported unless otel.logs is also set.
 assert_fail "test -e logs.jsonl"
 
@@ -144,6 +152,9 @@ echo "$traces"
 assert_contains "echo '$traces'" "fail parent=mise run fail-fast status=2 process.exit.code=3"
 assert_contains "echo '$traces'" "slow parent=mise run fail-fast status=0 mise.task.cancelled=true"
 assert_contains "echo '$traces'" "mise run fail-fast parent=- status=2"
+# A failed task and one mise stopped report what they used, too.
+assert_contains "echo '$traces'" "usage fail"
+assert_contains "echo '$traces'" "usage slow"
 
 # With otel.logs, each line is exported once, against the task that printed it,
 # including output of the nested run that flows through the outer task.

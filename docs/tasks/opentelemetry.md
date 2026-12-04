@@ -142,17 +142,40 @@ still to come.
 
 ### Task span attributes
 
-| Attribute                | Value                                                                                                    |
-| ------------------------ | -------------------------------------------------------------------------------------------------------- |
-| `mise.task.name`         | The task name.                                                                                           |
-| `mise.task.display_name` | The task name plus its arguments, which is also the span name.                                           |
-| `mise.task.args`         | The arguments passed to the task, joined with spaces. Present only when there are arguments.             |
-| `mise.task.source`       | The path of the config file that defines the task.                                                       |
-| `mise.task.config_root`  | The config root of the task's config file.                                                               |
-| `mise.task.skipped`      | `true` when mise skipped the task because its sources were up to date.                                   |
-| `mise.task.cancelled`    | `true` when mise stopped the task because another task failed or the run was interrupted (Ctrl-C).       |
-| `process.command_args`   | The full argv as a string array (`["mise", task_name, ...args]`), per the OpenTelemetry CLI conventions. |
-| `process.exit.code`      | The task's exit code as an integer: `0` for success or a skipped task, otherwise the failed command's.   |
+| Attribute                   | Value                                                                                                         |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `mise.task.name`            | The task name.                                                                                                |
+| `mise.task.display_name`    | The task name plus its arguments, which is also the span name.                                                |
+| `mise.task.args`            | The arguments passed to the task, joined with spaces. Present only when there are arguments.                  |
+| `mise.task.source`          | The path of the config file that defines the task.                                                            |
+| `mise.task.config_root`     | The config root of the task's config file.                                                                    |
+| `mise.task.skipped`         | `true` when mise skipped the task because its sources were up to date.                                        |
+| `mise.task.cancelled`       | `true` when mise stopped the task because another task failed or the run was interrupted (Ctrl-C).            |
+| `mise.task.cpu.user_time`   | CPU time the task's commands spent in user mode, in seconds. See [CPU time and memory](#cpu-time-and-memory). |
+| `mise.task.cpu.system_time` | CPU time the kernel spent on their behalf, in seconds.                                                        |
+| `mise.task.memory.peak_rss` | The peak resident memory of the largest single process, in bytes.                                             |
+| `process.command_args`      | The full argv as a string array (`["mise", task_name, ...args]`), per the OpenTelemetry CLI conventions.      |
+| `process.exit.code`         | The task's exit code as an integer: `0` for success or a skipped task, otherwise the failed command's.        |
+
+### CPU time and memory
+
+On Linux and macOS, a task span records what the task's `run` commands used, as
+reported by `wait4` when each one exits. Compare CPU time with the span's
+duration: a task whose duration grew while its CPU time stayed flat spent the
+extra time waiting, not computing. CPU time above the duration means it used
+more than one core.
+
+- The figures cover each command and the child processes it waited for. A
+  process left running in the background, or one run by a daemon such as the
+  Docker engine, is not counted.
+- With several `run` entries, CPU times add up and the peak is the largest one.
+  A task that a `run` entry starts has its own span and figures.
+- `mise.task.memory.peak_rss` is not the sum of processes running at once, so
+  parallel compilers can use far more in total than it shows.
+- On Linux, a small command can report mise's own memory use at the moment it
+  started the command, so read low values as "at most this much".
+- Failed and cancelled tasks have the attributes too. A skipped task has none,
+  and neither does any task on Windows.
 
 ### Failed vs. cancelled tasks
 

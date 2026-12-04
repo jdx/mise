@@ -9,6 +9,7 @@
 //! span is alive while the task runs, its `SpanContext` is available for both
 //! W3C context propagation and log correlation.
 
+use crate::cmd::{ResourceUsage, UsageRecorder};
 use crate::config::Settings;
 use crate::otel::{LogClaim, TaskOutputForwarder, logs_enabled, traces_enabled};
 use crate::task::Task;
@@ -29,7 +30,21 @@ use std::time::SystemTime;
 
 /// A live span for a running task. Ended by [`TaskRunTelemetry::end_task`];
 /// if the task future is cancelled instead, the SDK ends it on drop.
-pub(crate) type TaskSpan = opentelemetry_sdk::trace::Span;
+pub struct TaskSpan {
+    span: opentelemetry_sdk::trace::Span,
+    /// Give this to every command the task runs; its total goes on the span.
+    usage: Arc<UsageRecorder>,
+}
+
+impl TaskSpan {
+    pub fn span_context(&self) -> &SpanContext {
+        self.span.span_context()
+    }
+
+    pub fn usage_recorder(&self) -> Arc<UsageRecorder> {
+        self.usage.clone()
+    }
+}
 
 /// All OpenTelemetry state attached to a single `mise run` invocation.
 ///
@@ -175,9 +190,13 @@ impl TaskRunTelemetry {
             Some(cr) if project_root.is_none_or(|pr| cr != pr) => self.group_cx(cr, project_root),
             _ => self.inner.root_cx.clone(),
         };
-        self.inner
-            .tracer
-            .start_with_context(task_span_name(task, args), &parent_cx)
+        TaskSpan {
+            span: self
+                .inner
+                .tracer
+                .start_with_context(task_span_name(task, args), &parent_cx),
+            usage: Arc::default(),
+        }
     }
 
     fn group_cx(&self, config_root: &Path, project_root: Option<&PathBuf>) -> Context {
@@ -214,13 +233,19 @@ impl TaskRunTelemetry {
     /// not the error reporting and sibling teardown that follow it.
     pub fn end_task(
         &self,
-        mut span: TaskSpan,
+        task_span: TaskSpan,
         task: &Task,
         args: &[String],
         end_time: SystemTime,
         result: &Result<TaskRunOutcome>,
         cancelled: bool,
     ) {
+        let TaskSpan { mut span, usage } = task_span;
+        if let Some(usage) = usage.total() {
+            for attr in usage_attributes(usage) {
+                span.set_attribute(attr);
+            }
+        }
         for attr in task_attributes(task, args) {
             span.set_attribute(attr);
         }
@@ -391,6 +416,18 @@ fn task_attributes(task: &Task, args: &[String]) -> Vec<KeyValue> {
         Value::Array(Array::String(argv)),
     ));
     attrs
+}
+
+/// What the task's commands used. Failed and cancelled tasks carry it too.
+fn usage_attributes(usage: ResourceUsage) -> [KeyValue; 3] {
+    [
+        KeyValue::new("mise.task.cpu.user_time", usage.user_cpu.as_secs_f64()),
+        KeyValue::new("mise.task.cpu.system_time", usage.system_cpu.as_secs_f64()),
+        KeyValue::new(
+            "mise.task.memory.peak_rss",
+            i64::try_from(usage.peak_rss_bytes).unwrap_or(i64::MAX),
+        ),
+    ]
 }
 
 /// Inject a task span's context into its env vars using the standard
@@ -864,6 +901,41 @@ mod tests {
         assert_eq!(span.status, Status::Ok);
         assert_eq!(attr(&span, "process.exit.code"), Some(&Value::I64(0)));
         assert!(attr(&span, "mise.task.cancelled").is_none());
+    }
+
+    #[test]
+    fn task_span_carries_the_usage_of_its_commands() {
+        let (telemetry, exporter) = test_telemetry("mise run build");
+        let task = task_for("build", "", &[]);
+        let span = telemetry.start_task(&task, &[], None);
+        span.usage_recorder().record(ResourceUsage {
+            user_cpu: std::time::Duration::from_millis(1500),
+            system_cpu: std::time::Duration::from_millis(250),
+            peak_rss_bytes: 4096,
+        });
+        telemetry.end_task(span, &task, &[], SystemTime::now(), &ran(), false);
+        telemetry.finish();
+        let spans = exporter.finished_spans();
+        let span = span_by_name(&spans, "build");
+        assert_eq!(
+            attr(span, "mise.task.cpu.user_time"),
+            Some(&Value::F64(1.5))
+        );
+        assert_eq!(
+            attr(span, "mise.task.cpu.system_time"),
+            Some(&Value::F64(0.25))
+        );
+        assert_eq!(
+            attr(span, "mise.task.memory.peak_rss"),
+            Some(&Value::I64(4096))
+        );
+    }
+
+    #[test]
+    fn task_span_without_commands_has_no_usage() {
+        let span = end_one_task(skipped(), false);
+        assert_eq!(attr(&span, "mise.task.cpu.user_time"), None);
+        assert_eq!(attr(&span, "mise.task.memory.peak_rss"), None);
     }
 
     #[test]
