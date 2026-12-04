@@ -1051,8 +1051,12 @@ where
         bail!("{} {err}", sandboxed.program);
     }
 
-    // The process now holds the environment the command gets.
-    super::shim::replay::save(&program);
+    // The process now holds the environment the command gets. A name that was not found is
+    // not something to run again: the exec below fails, and a replay would look it up on a
+    // `PATH` mise did not order.
+    if !resolution_failed {
+        super::shim::replay::save(&program);
+    }
     let err = exec::Command::new(program.clone()).args(&args).exec();
     scrub_env(scrub_on_failure);
     let mut msg = format!("{:?} {err}", program.to_string_lossy());

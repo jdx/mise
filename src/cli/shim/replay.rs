@@ -40,6 +40,8 @@ struct Inherited {
     cwd: PathBuf,
     /// Hash of `__MISE_SESSION`, which changes whenever the prompt hook rebuilds the environment.
     session: String,
+    /// [`session_file_signatures`], taken before this process read any of those files.
+    files: String,
 }
 
 static INHERITED: OnceLock<Inherited> = OnceLock::new();
@@ -83,6 +85,8 @@ struct Plan {
     /// Variables whose inherited values `fingerprint` covers.
     watched: Vec<String>,
     fingerprint: String,
+    /// [`session_file_signatures`] as the dispatch found them.
+    files: String,
 }
 
 /// The changes a plan makes to the environment a shim was given.
@@ -110,6 +114,51 @@ fn fingerprint(env: &EnvMap, keys: &[String]) -> String {
             .map(|key| (key, env.get(key)))
             .collect::<Vec<_>>(),
     )
+}
+
+/// The identity of each file the shell's session was built from, as it is now.
+///
+/// The session check knows an edited file by a modification time later than the session's.
+/// A file put in place with an earlier one (`cp -p`, a restored backup, an unpacked archive)
+/// passes that check, and the prompt would not load it either, but a full dispatch does. A plan
+/// is therefore tied to the files it was made from. The change time is included because
+/// writing a file always moves it, whatever the modification time is set to afterwards.
+fn session_file_signatures() -> String {
+    use std::os::unix::fs::MetadataExt;
+    hash_to_str(
+        &hook_env::session_files()
+            .map(|path| {
+                let stat = path.metadata().ok().map(|stat| {
+                    (
+                        stat.ino(),
+                        stat.size(),
+                        (stat.mtime(), stat.mtime_nsec()),
+                        (stat.ctime(), stat.ctime_nsec()),
+                    )
+                });
+                (path, stat)
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// Gives SIGINT its default action and returns what it was.
+///
+/// A shell starts `cargo build &` in a script with SIGINT ignored. The full dispatch runs
+/// under mise's own SIGINT handler, and a signal with a handler is back to its default action
+/// in the program that process execs, so its command never starts with SIGINT ignored. A
+/// replay hands its command the same.
+fn default_sigint() -> Option<nix::sys::signal::SigHandler> {
+    use nix::sys::signal::{SigHandler, Signal, signal};
+    // SAFETY: the default action runs no code in this process.
+    unsafe { signal(Signal::SIGINT, SigHandler::SigDfl) }.ok()
+}
+
+fn restore_sigint(previous: Option<nix::sys::signal::SigHandler>) {
+    if let Some(previous) = previous {
+        // SAFETY: this puts back the action the process had, which mise did not install.
+        let _ = unsafe { nix::sys::signal::signal(nix::sys::signal::Signal::SIGINT, previous) };
+    }
 }
 
 fn plan_path(cwd: &Path, shim: &str) -> PathBuf {
@@ -143,6 +192,7 @@ impl Plan {
             && self.session == inherited.session
             && self.cwd == inherited.cwd
             && self.shim == shim
+            && self.files == inherited.files
             && self.fingerprint == fingerprint(&inherited.env, &self.watched)
     }
 
@@ -187,11 +237,13 @@ pub(crate) fn try_exec(args: &[String]) {
         return;
     };
     // Each of these makes the dispatch depend on more than the session and the environment:
-    // a task's tools, a daemon command to render, a shim that is not this binary.
+    // a task's tools, a daemon command to render, a shim that is not this binary, secrets a
+    // parent mise handed down, which the dispatch withholds from the command.
     let dispatch_differs = [
         TASK_TOOL_ARGS_ENV,
         crate::cli::exec::PITCHFORK_TEMPLATE_CONTEXT_ENV,
         env::MISE_SHIM_PATH_ENV,
+        env::SECRET_KEYS_MARKER,
     ]
     .iter()
     .any(|key| std::env::var_os(key).is_some());
@@ -210,6 +262,7 @@ pub(crate) fn try_exec(args: &[String]) {
         env: env::vars_safe().collect(),
         cwd,
         session: hash_to_str(&session),
+        files: session_file_signatures(),
     });
     let shim = command_name_without_exe_suffix(bin_name);
     let Some(plan) = Plan::read(&plan_path(&inherited.cwd, shim)) else {
@@ -239,9 +292,11 @@ pub(crate) fn try_exec(args: &[String]) {
         .map(OsString::from)
         .chain(std::env::args_os().skip(1))
         .collect();
+    let sigint = default_sigint();
     // Returns only when the command could not start, such as after its tool was uninstalled.
     // Give mise the environment it was started with and let it report what is wrong.
     let _ = exec::Command::new(&plan.program).args(&argv).exec();
+    restore_sigint(sigint);
     for (key, value) in touched {
         match value {
             Some(value) => env::set_var(key, value),
@@ -386,9 +441,14 @@ fn plan_for(
         .filter(|(key, value)| inherited.env.get(*key) != Some(*value))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
+    // Every variable the config unsets is removed again, not only those the shell held when
+    // this was recorded. One whose value is not UTF-8 is in neither map here, so a later call
+    // that holds such a value looks the same as this one and still has to lose it.
+    let unset = recording.diff.iter().flat_map(|diff| &diff.remove);
     let remove: BTreeSet<String> = inherited
         .env
         .keys()
+        .chain(unset)
         .filter(|key| !now.contains_key(*key))
         .cloned()
         .collect();
@@ -426,6 +486,7 @@ fn plan_for(
         diff,
         fingerprint: fingerprint(&inherited.env, &watched),
         watched,
+        files: inherited.files.clone(),
     };
     // The plan is only good if replaying it gives the command exactly this environment.
     let replayed = plan
@@ -454,6 +515,7 @@ mod tests {
             env: env(pairs),
             cwd: std::env::current_dir().unwrap(),
             session: "session".into(),
+            files: "files".into(),
         }
     }
 
@@ -568,6 +630,12 @@ mod tests {
         let mut newer_format = plan();
         newer_format.v += 1;
         assert!(!newer_format.matches(&inherited, "cargo"));
+        // A config put back in place with an earlier modification time.
+        let replaced_file = Inherited {
+            files: "other files".into(),
+            ..self::inherited(SHELL)
+        };
+        assert!(!plan().matches(&replaced_file, "cargo"));
     }
 
     #[test]
@@ -593,6 +661,7 @@ mod tests {
             }),
             watched: vec![],
             fingerprint: String::new(),
+            files: String::new(),
         };
         let replayed = plan.child_env(&inherited.env, &pristine).unwrap();
         assert_eq!(replayed.set.get(DIFF_ENV), Some(&diff));
@@ -652,5 +721,29 @@ mod tests {
         );
         let child = plan.child_env(&inherited.env, &EnvMap::new()).unwrap();
         assert_eq!(child.applied_to(&inherited.env), now);
+    }
+
+    #[test]
+    fn a_variable_the_config_unsets_is_removed_whatever_the_shell_holds() {
+        // `[env] FOO = false`, recorded in a shell that has no FOO, or one whose value is not
+        // UTF-8 and so is not in the map.
+        let inherited = inherited(&[("PATH", "/usr/bin")]);
+        let now = inherited.env.clone();
+        let mut recording = recording(&[], &["FOO"]);
+        recording.diff = Some(DiffInputs {
+            keys: vec![],
+            remove: BTreeSet::from(["FOO".to_string()]),
+        });
+        let plan = plan_for(
+            recording,
+            &inherited,
+            &EnvMap::new(),
+            OsStr::new("/tools/mbx"),
+            &now,
+        )
+        .unwrap();
+        assert_eq!(plan.remove, BTreeSet::from(["FOO".to_string()]));
+        assert!(plan.matches(&inherited, "cargo"));
+        assert!(plan.watched.contains(&"FOO".to_string()));
     }
 }

@@ -10,6 +10,12 @@ cat >bin/wrapped <<'EOF'
 echo "wrapped:${WRAPPED:-}:${FOO:-}:${__MISE_ACTIVE_WRAPPERS:-}:$*"
 EOF
 chmod +x bin/wrapped
+# Prints whether it was started with SIGINT ignored.
+cat >bin/sigint <<'EOF2'
+#!/usr/bin/env perl
+print(((($SIG{INT} // "") eq "IGNORE") ? "ignored" : "default"), ":", ($ENV{REPLAYED} // ""), "\n");
+EOF2
+chmod +x bin/sigint
 
 cat >mise.toml <<'EOF'
 [env]
@@ -27,6 +33,9 @@ env = { WRAPPED = "1" }
 [wrappers.tool-argv]
 command = "wrapped"
 args = ["{{ argv[0] }}"]
+
+[wrappers.tool-sigint]
+command = "sigint"
 EOF
 mise reshim
 
@@ -49,6 +58,15 @@ mark_plans() {
   done
 }
 
+# Gives every remembered plan a variable to set, so a replay shows in the environment.
+mark_plans_env() {
+  local plan
+  for plan in "$plans"/*.json; do
+    jq -c '.set.REPLAYED = "1"' "$plan" >"$plan.new"
+    mv "$plan.new" "$plan"
+  done
+}
+
 # Without an activated shell there is no session to check against, so nothing is remembered.
 assert "$MISE_DATA_DIR/command-wrappers/bin/tool a" 'wrapped:1:from-config:["tool"]:a'
 assert_plans 0
@@ -64,7 +82,14 @@ assert "tool a b" 'wrapped:1:from-config:["tool"]:replayed a b'
 # A replay gives the command the environment the full dispatch gave it, `__MISE_DIFF` included.
 full="$(tool-env | sort)"
 assert_plans 2
+mark_plans_env
 replayed="$(tool-env | sort)"
+if grep -qx 'REPLAYED=1' <<<"$replayed"; then
+  ok "the second call was a replay"
+else
+  fail "the second call was not a replay"
+fi
+replayed="$(grep -vx 'REPLAYED=1' <<<"$replayed")"
 if [[ $full == "$replayed" ]]; then
   ok "a replay gives the command the same environment"
 else
@@ -76,6 +101,14 @@ fi
 assert "tool-argv x" 'wrapped::from-config:["tool-argv"]:x x'
 assert "tool-argv y" 'wrapped::from-config:["tool-argv"]:y y'
 assert_plans 2
+
+# A shell starts a background command of a script with SIGINT ignored. The full dispatch
+# gives its command the default action, and so does a replay.
+assert "trap '' INT; sigint" "ignored:"
+assert "trap '' INT; tool-sigint" "default:"
+assert_plans 3
+mark_plans_env
+assert "trap '' INT; tool-sigint" "default:1"
 
 # A variable the config sets was changed by hand: the full dispatch sets it back.
 mark_plans
@@ -109,3 +142,27 @@ mv bin/wrapped elsewhere/wrapped
 assert_fail "tool a" "wrapped"
 mv elsewhere/wrapped bin/wrapped
 assert "tool a" 'wrapped:2:from-config:["tool"]:replayed a'
+
+# Installing a tool touches the data directory, so the next call loads the config again.
+sleep 0.1 # ensure mtime difference
+mise install dummy@1.0.0
+assert "tool a" 'wrapped:2:from-config:["tool"]:a'
+eval "$(mise hook-env -s bash)"
+assert "tool a" 'wrapped:2:from-config:["tool"]:a'
+mark_plans
+assert "tool a" 'wrapped:2:from-config:["tool"]:replayed a'
+
+# A config put in place with an earlier modification time than the session has for it, as
+# `cp -p` or a restored backup does. No modification time check sees it; the plan was made
+# from the file that was there, and is not used for another.
+sed 's/WRAPPED = "2"/WRAPPED = "3"/' mise.toml >elsewhere/older.toml
+touch -t 202001010000 elsewhere/older.toml
+cp -p elsewhere/older.toml mise.toml
+assert "tool a" 'wrapped:3:from-config:["tool"]:a'
+mark_plans
+assert "tool a" 'wrapped:3:from-config:["tool"]:replayed a'
+
+# A parent mise that handed this process secrets marks them, and the dispatch withholds
+# them from the command. That is never replayed.
+assert "__MISE_SECRET_KEYS=TOKEN TOKEN=hunter2 tool a" 'wrapped:3:from-config:["tool"]:a'
+assert "tool a" 'wrapped:3:from-config:["tool"]:replayed a'

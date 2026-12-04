@@ -319,6 +319,16 @@ fn check_exit_early_fast() -> bool {
     true
 }
 
+/// The files the session was built from: the loaded configs, the files a template read and
+/// the `[[watch_files]]` matches.
+pub fn session_files() -> impl Iterator<Item = &'static PathBuf> {
+    PREV_SESSION
+        .loaded_configs
+        .iter()
+        .chain(&PREV_SESSION.tera_files)
+        .chain(&PREV_SESSION.watch_files)
+}
+
 /// Whether the files the session was built from have changed since: a loaded
 /// config, a file a template read, a `[[watch_files]]` match, the trust state,
 /// the data directory, or a place a config file could appear. `new_watch_match`
@@ -327,19 +337,12 @@ fn check_exit_early_fast() -> bool {
 fn session_files_changed(mut new_watch_match: impl FnMut(PathBuf)) -> bool {
     // A stale file must not skip the new-match check below, or a file moved in
     // at the same time would never be recorded for its hook.
-    let stale = PREV_SESSION
-        .loaded_configs
-        .iter()
-        // Files accessed by tera template functions
-        .chain(&PREV_SESSION.tera_files)
-        // Files from [[watch_files]] patterns
-        .chain(&PREV_SESSION.watch_files)
-        .any(|path| match path.metadata() {
-            Ok(metadata) => metadata
-                .modified()
-                .is_ok_and(|modified| mtime_to_millis(modified) > PREV_SESSION.latest_update),
-            Err(_) => !path.exists(),
-        });
+    let stale = session_files().any(|path| match path.metadata() {
+        Ok(metadata) => metadata
+            .modified()
+            .is_ok_and(|modified| mtime_to_millis(modified) > PREV_SESSION.latest_update),
+        Err(_) => !path.exists(),
+    });
     if !PREV_SESSION.watch_patterns.is_empty() {
         let known: HashSet<&PathBuf> = PREV_SESSION.watch_files.iter().collect();
         let new_matches: Vec<PathBuf> = PREV_SESSION
