@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, ChildStdin, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
 use eyre::{Result, WrapErr, bail, eyre};
 
@@ -71,6 +71,7 @@ impl GitPlumbing {
             output: import.stdin.take().expect("stdin was piped"),
             answers: BufReader::new(import.stdout.take().expect("stdout was piped")),
             map: ObjectMap::new(),
+            commits: vec![],
             pending: None,
             format: format.clone(),
         }
@@ -85,7 +86,7 @@ impl GitPlumbing {
         if !imported.success() {
             bail!("git fast-import failed: {}", import_errors.trim());
         }
-        let mut map = copied?;
+        let (mut map, commits) = copied?;
         // fast-export skips refs that name a blob or a tree
         for (name, kind, oid) in refs {
             let new = match kind.as_str() {
@@ -104,37 +105,68 @@ impl GitPlumbing {
                 bail!("{name} was copied as {copied}, not {new}");
             }
         }
-        self.pair_objects(dest, &mut map)?;
+        self.pair_trees(dest, &commits, &mut map)?;
         Ok(map)
     }
 
-    /// Adds the trees to `map`. Both repositories hold the same history, so
-    /// they list their objects in the same order: each old object pairs with
-    /// the new one at the same position, and every pair already known is
-    /// checked against it.
-    fn pair_objects(&self, dest: &GitPlumbing, map: &mut ObjectMap) -> Result<()> {
-        let list = |repo: &GitPlumbing| {
-            repo.output(PlumbingCall::new(["rev-list", "--objects", "--all"]))
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        };
-        let (old, new) = (list(self)?, list(dest)?);
-        let (old, new): (Vec<_>, Vec<_>) = (old.lines().collect(), new.lines().collect());
-        if old.len() != new.len() {
-            bail!("the copy holds {} objects, not {}", new.len(), old.len());
+    /// Adds the trees to `map` by walking each copied commit's tree beside
+    /// the original's, entry by entry, checking every pair already known.
+    ///
+    /// fast-import drops an empty directory (a tree entry naming the empty
+    /// tree), which holds no file, so the copy may lack one; every other
+    /// entry must be there.
+    fn pair_trees(
+        &self,
+        dest: &GitPlumbing,
+        commits: &[(String, String)],
+        map: &mut ObjectMap,
+    ) -> Result<()> {
+        // the original is only read; the copy gets the object written
+        let old_empty = self
+            .output_str(PlumbingCall::new(["hash-object", "-t", "tree", "--stdin"]).stdin(b""))?;
+        let new_empty = dest.output_str(PlumbingCall::new(["mktree"]).stdin(b""))?;
+        map.insert(old_empty.clone(), new_empty);
+        let (mut old_objects, mut new_objects) = (Batch::open(self)?, Batch::open(dest)?);
+        let mut trees = vec![];
+        for (old, new) in commits {
+            trees.push((old_objects.commit_tree(old)?, new_objects.commit_tree(new)?));
         }
-        for (old, new) in old.iter().zip(&new) {
-            let (old_id, old_path) = old.split_once(' ').unwrap_or((old, ""));
-            let (new_id, new_path) = new.split_once(' ').unwrap_or((new, ""));
-            if old_path != new_path {
-                bail!("the copy lists {new_path:?} where the original lists {old_path:?}");
-            }
-            match map.get(old_id) {
-                Some(known) if known != new_id => {
-                    bail!("the copy of {old_id} is {known}, but it is listed as {new_id}")
+        while let Some((old, new)) = trees.pop() {
+            match map.get(&old) {
+                Some(known) if *known != new => {
+                    bail!("the copy of {old} is {known}, but a copied commit holds {new}")
                 }
-                Some(_) => {}
+                Some(_) => continue,
                 None => {
-                    map.insert(old_id.to_string(), new_id.to_string());
+                    map.insert(old.clone(), new.clone());
+                }
+            }
+            let copied = new_objects.tree(&new)?;
+            for (mode, name, old_id) in old_objects.tree(&old)? {
+                let Some((_, _, new_id)) = copied.iter().find(|(_, other, _)| *other == name)
+                else {
+                    if mode == "40000" && old_id == old_empty {
+                        continue;
+                    }
+                    bail!(
+                        "the copy of tree {old} lacks {:?}",
+                        String::from_utf8_lossy(&name)
+                    );
+                };
+                match mode.as_str() {
+                    "160000" => {}
+                    "40000" => trees.push((old_id, new_id.clone())),
+                    _ => match map.get(&old_id) {
+                        Some(known) if known != new_id => {
+                            bail!(
+                                "the copy of {old_id} is {known}, but a copied tree holds {new_id}"
+                            )
+                        }
+                        Some(_) => {}
+                        None => {
+                            map.insert(old_id, new_id.clone());
+                        }
+                    },
                 }
             }
         }
@@ -210,6 +242,99 @@ impl GitPlumbing {
     }
 }
 
+/// A `git cat-file --batch` process, reading objects one at a time.
+struct Batch {
+    child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+}
+
+impl Batch {
+    fn open(repo: &GitPlumbing) -> Result<Self> {
+        let mut child = repo
+            .command(&PlumbingCall::new(["cat-file", "--batch"]))?
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .wrap_err("starting git cat-file")?;
+        let input = child.stdin.take().expect("stdin was piped");
+        let output = BufReader::new(child.stdout.take().expect("stdout was piped"));
+        Ok(Self {
+            child,
+            input,
+            output,
+        })
+    }
+
+    /// The object's type and content.
+    fn read(&mut self, id: &str) -> Result<(String, Vec<u8>)> {
+        writeln!(self.input, "{id}")?;
+        self.input.flush()?;
+        let mut header = String::new();
+        self.output.read_line(&mut header)?;
+        let mut fields = header.split_whitespace();
+        let (Some(_), Some(kind), Some(size)) = (fields.next(), fields.next(), fields.next())
+        else {
+            bail!("cannot read object {id}: {}", header.trim());
+        };
+        let size: usize = size.parse()?;
+        let mut content = vec![0; size + 1];
+        self.output.read_exact(&mut content)?;
+        content.pop();
+        Ok((kind.to_string(), content))
+    }
+
+    fn commit_tree(&mut self, commit: &str) -> Result<String> {
+        let (kind, content) = self.read(commit)?;
+        String::from_utf8_lossy(&content)
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("tree "))
+            .filter(|_| kind == "commit")
+            .map(str::to_string)
+            .ok_or_else(|| eyre!("{commit} is not a commit"))
+    }
+
+    /// A tree's entries as `(mode, name, id)`; a directory's mode is
+    /// `40000`, as git stores it.
+    fn tree(&mut self, tree: &str) -> Result<Vec<(String, Vec<u8>, String)>> {
+        let (kind, content) = self.read(tree)?;
+        if kind != "tree" {
+            bail!("{tree} is not a tree");
+        }
+        let id_len = tree.len() / 2;
+        let mut entries = vec![];
+        let mut rest = content.as_slice();
+        while !rest.is_empty() {
+            let malformed = || eyre!("malformed tree {tree}");
+            let space = rest.iter().position(|b| *b == b' ').ok_or_else(malformed)?;
+            let nul = rest.iter().position(|b| *b == 0).ok_or_else(malformed)?;
+            if nul < space || rest.len() < nul + 1 + id_len {
+                return Err(malformed());
+            }
+            let id: String = rest[nul + 1..nul + 1 + id_len]
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            entries.push((
+                String::from_utf8_lossy(&rest[..space]).into_owned(),
+                rest[space + 1..nul].to_vec(),
+                id,
+            ));
+            rest = &rest[nul + 1 + id_len..];
+        }
+        Ok(entries)
+    }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 fn drain(child: &mut Child) -> std::thread::JoinHandle<String> {
     let mut stderr = child.stderr.take().expect("stderr was piped");
     std::thread::spawn(move || {
@@ -226,15 +351,20 @@ struct Stream<R, A> {
     output: ChildStdin,
     answers: BufReader<A>,
     map: ObjectMap,
-    /// The mark and old id of the last object, resolved when the next
-    /// command starts and the object is complete.
-    pending: Option<(String, Option<String>)>,
+    /// Each commit's old and new id.
+    commits: Vec<(String, String)>,
+    /// The mark, old id and whether it is a commit, of the last object,
+    /// resolved when the next command starts and the object is complete.
+    pending: Option<(String, Option<String>, bool)>,
     /// The destination's object format, for gitlinks.
     format: String,
 }
 
 impl<R: Read, A: Read> Stream<R, A> {
-    fn copy(mut self, message: &mut impl FnMut(&[u8], &ObjectMap) -> Vec<u8>) -> Result<ObjectMap> {
+    fn copy(
+        mut self,
+        message: &mut impl FnMut(&[u8], &ObjectMap) -> Vec<u8>,
+    ) -> Result<(ObjectMap, Vec<(String, String)>)> {
         let mut in_commit = false;
         let mut line = Vec::new();
         loop {
@@ -260,20 +390,27 @@ impl<R: Read, A: Read> Stream<R, A> {
                 in_commit = command.starts_with("commit ");
             }
             if let Some(mark) = command.strip_prefix("mark ") {
-                self.pending = Some((mark.to_string(), None));
+                self.pending = Some((mark.to_string(), None, in_commit));
             } else if let Some(oid) = command.strip_prefix("original-oid ") {
-                if let Some((_, old)) = &mut self.pending {
+                if let Some((_, old, _)) = &mut self.pending {
                     *old = Some(oid.to_string());
                 }
                 // fast-import ignores it; nothing more to pass on
                 continue;
             } else if let Some(rest) = command.strip_prefix("M 160000 ") {
-                // a gitlink keeps its foreign commit id, which may not fit
-                let (commit, path) = rest
+                // a gitlink keeps its foreign commit id, which may not fit;
+                // the path after it is passed on as it is, in any encoding
+                let commit = rest
                     .split_once(' ')
+                    .map(|(commit, _)| commit)
                     .ok_or_else(|| eyre!("unexpected fast-export line {command:?}"))?;
-                let commit = gitlink_id(commit, &self.format);
-                writeln!(self.output, "M 160000 {commit} {path}")?;
+                let path = &line["M 160000 ".len() + commit.len() + 1..];
+                write!(
+                    self.output,
+                    "M 160000 {} ",
+                    gitlink_id(commit, &self.format)
+                )?;
+                self.output.write_all(path)?;
                 continue;
             } else if let Some(size) = command.strip_prefix("data ") {
                 let size: usize = size
@@ -295,11 +432,11 @@ impl<R: Read, A: Read> Stream<R, A> {
         self.resolve()?;
         self.output.flush()?;
         drop(self.output);
-        Ok(self.map)
+        Ok((self.map, self.commits))
     }
 
     fn resolve(&mut self) -> Result<()> {
-        let Some((mark, old)) = self.pending.take() else {
+        let Some((mark, old, commit)) = self.pending.take() else {
             return Ok(());
         };
         let Some(old) = old else {
@@ -312,6 +449,9 @@ impl<R: Read, A: Read> Stream<R, A> {
         let new = answer.trim();
         if new.is_empty() {
             bail!("git fast-import did not report the id of {old}");
+        }
+        if commit {
+            self.commits.push((old.clone(), new.to_string()));
         }
         self.map.insert(old, new.to_string());
         Ok(())

@@ -1501,13 +1501,16 @@ impl GitPlumbing {
 
     /// Rewrites the repository in `object_format`, keeping every ref and the
     /// history behind it, and moves the original to `backup`. Returns each
-    /// object's new id; see [`GitPlumbing::copy_into`] for `message`. The
-    /// original is untouched if the copy fails.
+    /// object's new id; see [`GitPlumbing::copy_into`] for `message`.
+    /// `before_swap` runs once the copy is complete, before the original is
+    /// replaced (to record the ids, say). The original is untouched if the
+    /// copy or `before_swap` fails.
     pub fn convert_bare(
         &self,
         object_format: &str,
         backup: &Path,
         message: impl FnMut(&[u8], &ObjectMap) -> Vec<u8>,
+        before_swap: impl FnOnce(&ObjectMap) -> Result<()>,
     ) -> Result<ObjectMap> {
         let parent = self
             .git_dir
@@ -1520,6 +1523,7 @@ impl GitPlumbing {
         let fresh = Self::new(staging.path().join("repo.git"));
         fresh.create_bare(Some(object_format))?;
         let map = self.copy_into(&fresh, message)?;
+        before_swap(&map)?;
         std::fs::rename(&self.git_dir, backup)?;
         if let Err(err) = std::fs::rename(&fresh.git_dir, &self.git_dir) {
             std::fs::rename(backup, &self.git_dir)?;

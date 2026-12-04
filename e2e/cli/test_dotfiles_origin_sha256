@@ -27,12 +27,30 @@ assert_succeed "mise bootstrap dotfiles sync"
 assert "git --git-dir=$origin rev-parse refs/heads/main" "$(git --git-dir="$repo" rev-parse refs/heads/main)"
 assert "git --git-dir=$origin show main:home/.native" "two"
 
+# Previewing an unrelated SHA-1 repository converts the history to SHA-1 before
+# refusing it; the connected origin's fetched branch is still restored, and the
+# next sync converts the history back.
+unrelated="$PWD/unrelated"
+git init -q -b main --object-format=sha1 "$unrelated"
+echo other >"$unrelated/file"
+git -C "$unrelated" add file
+git -C "$unrelated" -c user.name=t -c user.email=t@example.com commit -qm other
+assert_fail "mise bootstrap dotfiles origin set file://$unrelated --sync manual --yes"
+assert_contains "mise bootstrap dotfiles origin" "$origin"
+assert "git --git-dir=$repo rev-parse --show-object-format" "sha1"
+assert "git --git-dir=$repo log -1 --format=%s refs/remotes/origin/setup" "$(git --git-dir="$origin" log -1 --format=%s main)"
+echo three >~/.native
+assert_succeed "mise dot save"
+assert_succeed "mise bootstrap dotfiles sync"
+assert "git --git-dir=$repo rev-parse --show-object-format" "sha256"
+assert "git --git-dir=$origin show main:home/.native" "three"
+
 # A second machine takes the published SHA-256 repository.
 export HOME="$PWD/second"
 export MISE_CONFIG_DIR="$HOME/.config/mise" MISE_STATE_DIR="$HOME/.local/state/mise"
 mkdir -p "$MISE_CONFIG_DIR"
 assert_succeed "mise bootstrap --adopt file://$origin --yes"
-assert "cat $HOME/.native" "two"
+assert "cat $HOME/.native" "three"
 assert "git --git-dir=$MISE_STATE_DIR/history/repo.git rev-parse --show-object-format" "sha256"
 
 # Protocol v0 words the mismatch differently; the history still converts.

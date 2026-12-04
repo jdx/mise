@@ -169,11 +169,22 @@ impl Store {
     pub(crate) fn open_in(state_dir: &Path) -> Result<Self> {
         store::ensure_store_dir_in(state_dir)?;
         let machine = store::machine();
+        // A missing repository may be one a conversion moved aside, between
+        // its renames: wait for it under the store lock, and put back an
+        // original it left aside, before creating a new one.
+        let swapping = if HistoryRepo::path_in(state_dir).exists() {
+            None
+        } else {
+            let lock = LockFile::at(&store::store_lock_path_in(state_dir)).lock()?;
+            super::convert::restore_interrupted_swap(state_dir)?;
+            Some(lock)
+        };
         let (repo, unavailable) = match HistoryRepo::open_or_init_in(state_dir) {
             Ok(Some(repo)) => (Some(repo), None),
             Ok(None) => (None, Some(shadow::unavailable_reason())),
             Err(err) => (None, Some(format!("{err:#}"))),
         };
+        drop(swapping);
         let store = Self {
             state_dir: state_dir.to_path_buf(),
             repo,
@@ -181,6 +192,7 @@ impl Store {
             machine,
         };
         super::purge::recover_interrupted(&store)?;
+        super::convert::recover_interrupted(&store)?;
         // the index is a cache of the repository: rebuild it when it is
         // missing but checkpoints exist
         if !store::index_exists_in(state_dir)

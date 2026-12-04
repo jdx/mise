@@ -398,6 +398,17 @@ pub async fn run(store: &Store, onboarding: &Onboarding) -> Result<Outcome> {
     // Recompute after confirmation against current local files and remote
     // refs; never apply a stale preview or restore over a watcher's new state.
     refuse_other_connection(store, &onboarding.origin, &onboarding.branch)?;
+    // The preview took the setup repository's object format. Converting
+    // first, outside the operation, means what a failed replacement
+    // restores already has the new ids.
+    {
+        let _sync = run::lock(store)?;
+        let format = planning_store
+            .repo()
+            .ok_or_else(|| eyre::eyre!("preview requires git"))?
+            .object_format()?;
+        store.convert_object_format(&format, &onboarding.origin)?;
+    }
     let applied = if onboarding.replace_history {
         let operation = crate::history::scope::OperationScope::begin_replacement_apply().await?;
         let _sync = run::lock(store)?;
@@ -524,8 +535,6 @@ fn seed_confirmed_fetch_locked(store: &Store, preview: &Store) -> Result<()> {
         .ok_or_else(|| eyre::eyre!("setup requires git"))?;
     let url = url::Url::from_file_path(source.dir())
         .map_err(|_| eyre::eyre!("cannot address the preview repository"))?;
-    // the preview took the setup repository's format
-    store.convert_object_format(&source.object_format()?, url.as_str())?;
     let refspec = format!("+{UPSTREAM_REF}:{UPSTREAM_REF}");
     let copied = destination.network(["fetch", "--no-tags", "--", url.as_str(), &refspec])?;
     // git reports success while refusing some updates (from a shallow

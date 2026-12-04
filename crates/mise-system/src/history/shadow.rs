@@ -348,10 +348,15 @@ impl HistoryRepo {
     /// Rewrites this history in `format`, moving the original to `backup`,
     /// and returns each object's new id. Callers hold the store lock and
     /// move the bookkeeping that names objects ([`super::convert`]).
-    pub(crate) fn convert(&self, format: &str, backup: &Path) -> Result<mise_util::git::ObjectMap> {
-        let map = self
-            .git
-            .convert_bare(format, backup, super::convert::rewrite_ids)?;
+    pub(crate) fn convert(
+        &self,
+        format: &str,
+        backup: &Path,
+        before_swap: impl FnOnce(&mise_util::git::ObjectMap) -> Result<()>,
+    ) -> Result<mise_util::git::ObjectMap> {
+        let map =
+            self.git
+                .convert_bare(format, backup, super::convert::rewrite_message, before_swap)?;
         // remembered ids name objects of the old format
         *self
             .transient

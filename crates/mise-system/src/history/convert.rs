@@ -7,19 +7,21 @@
 //! that format, keeping every checkpoint and its number. The original
 //! repository is kept beside the converted one.
 
-use eyre::{Result, WrapErr};
+use eyre::{Result, WrapErr, bail};
 use mise_util::file::display_path;
 use mise_util::git::ObjectMap;
 
 use super::checkpoint::Store;
-use super::store::{self, Checkpoint};
+use super::shadow::HistoryRepo;
+use super::store::{self, Checkpoint, CommitRecord};
 use super::sync::network::{FormatDiffers, Remote};
 use super::sync::reconcile::Object;
 use super::sync::run;
 
 impl Store {
     /// Converts this history to `format`, the object format of the
-    /// repository at `url`. The caller holds the synchronization lock.
+    /// repository at `url`. The caller holds the synchronization lock and no
+    /// history operation of its own.
     pub(crate) fn convert_object_format(&self, format: &str, url: &str) -> Result<()> {
         let repo = self
             .repo()
@@ -31,6 +33,19 @@ impl Store {
             return Ok(());
         }
         let state_dir = self.state_dir();
+        // A running operation holds checkpoint ids in memory and commits
+        // them when it finishes, so it must finish first.
+        if let Some(marker) = store::read_marker_in(state_dir)? {
+            bail!(
+                "{url} uses Git's {format} object format, so the local history must be converted to it, but a history operation is running ({}); retry once it finishes",
+                marker.command
+            );
+        }
+        if !store::list_pending_in(state_dir)?.is_empty() {
+            bail!(
+                "{url} uses Git's {format} object format, so the local history must be converted to it, but an earlier history operation is unfinished; run `mise dot recover` first"
+            );
+        }
         let empty = repo.list_refs("refs/")?.is_empty();
         let backup = store::store_dir_in(state_dir).join(format!(
             "repo-{current}-{}.git",
@@ -41,7 +56,31 @@ impl Store {
                 "history: converting the local history from Git's {current} object format to {format}, the format of {url}"
             );
         }
-        let map = repo.convert(format, &backup).wrap_err_with(|| {
+        // Each record kept only in the index cache, read before the swap.
+        let mut checkpoints = vec![];
+        for entry in store::load_index_in(state_dir)?.entries {
+            if let Some(checkpoint) = store::read_meta_cache_in(state_dir, &entry.uuid)? {
+                checkpoints.push(checkpoint);
+            }
+        }
+        repo.convert(format, &backup, |map| {
+            for checkpoint in &mut checkpoints {
+                remap_checkpoint(checkpoint, map);
+            }
+            // recorded before the swap: an interrupted conversion is
+            // finished by whoever opens the store next
+            store::write_json(
+                &pending_path(state_dir),
+                &Pending {
+                    format: format.to_string(),
+                    backup: backup.clone(),
+                    map: map.clone(),
+                    checkpoints: std::mem::take(&mut checkpoints),
+                },
+            )
+        })
+        .wrap_err_with(|| {
+            let _ = std::fs::remove_file(pending_path(state_dir));
             format!("converting the local history to the {format} object format of {url}")
         })?;
         if empty {
@@ -52,12 +91,87 @@ impl Store {
                 display_path(&backup)
             );
         }
-        remap_state(self, &map)?;
-        if !empty {
-            self.rebuild_index_locked()?;
-        }
-        Ok(())
+        finish(self).wrap_err("moving the history's bookkeeping to the converted ids")
     }
+}
+
+/// What a conversion needs to finish once the repository is swapped.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Pending {
+    format: String,
+    /// Where the original repository is moved before the copy takes its
+    /// place.
+    backup: std::path::PathBuf,
+    map: ObjectMap,
+    /// The index cache's records, already moved to the new ids.
+    checkpoints: Vec<Checkpoint>,
+}
+
+fn pending_path(state_dir: &std::path::Path) -> std::path::PathBuf {
+    store::store_dir_in(state_dir).join("convert-pending.json")
+}
+
+/// Puts the original repository back when a conversion stopped after moving
+/// it aside and before the copy took its place, so the store is never opened
+/// without it. The conversion runs again when it is next needed. The caller
+/// holds the store lock and has found no repository.
+pub(crate) fn restore_interrupted_swap(state_dir: &std::path::Path) -> Result<()> {
+    let path = pending_path(state_dir);
+    let pending: Pending = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if !pending.backup.exists() {
+        return Ok(());
+    }
+    let repo = HistoryRepo::path_in(state_dir);
+    std::fs::rename(&pending.backup, &repo).wrap_err_with(|| {
+        format!(
+            "restoring {} from an interrupted conversion",
+            display_path(&repo)
+        )
+    })?;
+    std::fs::remove_file(&path)?;
+    warn!(
+        "history: a conversion of the history's object format was interrupted; the original history is restored"
+    );
+    Ok(())
+}
+
+/// Finishes a conversion that was interrupted, for whoever opens the store
+/// next. One that never replaced the repository is forgotten.
+pub(crate) fn recover_interrupted(store: &Store) -> Result<()> {
+    if store.repo().is_none() || !pending_path(store.state_dir()).exists() {
+        return Ok(());
+    }
+    let _lock = store.lock()?;
+    finish(store).wrap_err("finishing an interrupted conversion of the history's object format")
+}
+
+/// Moves the bookkeeping to the converted ids. Holds the store lock;
+/// repeating it changes nothing more.
+fn finish(store: &Store) -> Result<()> {
+    let path = pending_path(store.state_dir());
+    let pending: Pending = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let repo = store
+        .repo()
+        .ok_or_else(|| eyre::eyre!("converting the history requires git"))?;
+    if repo.object_format()? == pending.format {
+        remap_state(store, &pending.map, &pending.checkpoints)?;
+        if repo
+            .ref_oid(super::shadow::HistoryRepo::HISTORY_REF)?
+            .is_some()
+        {
+            store.rebuild_index_locked()?;
+        }
+    }
+    std::fs::remove_file(&path)?;
+    Ok(())
 }
 
 /// Fetches `branch` (only its tip with `tip`), converting the local history
@@ -84,32 +198,21 @@ pub(crate) fn fetch(store: &Store, remote: &Remote<'_>, branch: &str, tip: bool)
 }
 
 /// Moves the bookkeeping beside the repository to the converted ids.
-fn remap_state(store: &Store, map: &ObjectMap) -> Result<()> {
+fn remap_state(store: &Store, map: &ObjectMap, checkpoints: &[Checkpoint]) -> Result<()> {
     let state_dir = store.state_dir();
     let id = |old: &str| map.get(old).cloned().unwrap_or_else(|| old.to_string());
 
     // Checkpoint numbers are kept by uuid, which is the commit id; a record
     // made without git keeps its own uuid and exists only as its cache.
     let mut index = store::load_index_in(state_dir)?;
-    let mut checkpoints = vec![];
     for entry in &mut index.entries {
-        if let Some(mut checkpoint) = store::read_meta_cache_in(state_dir, &entry.uuid)? {
-            remap_checkpoint(&mut checkpoint, map);
-            checkpoints.push(checkpoint);
-        }
         entry.uuid = id(&entry.uuid);
         entry.commit = id(&entry.commit);
     }
     store::write_index_in(state_dir, &index)?;
     store::clear_meta_caches_in(state_dir)?;
-    for checkpoint in &checkpoints {
+    for checkpoint in checkpoints {
         store::write_meta_cache_in(state_dir, checkpoint)?;
-    }
-
-    // an operation in progress commits these later
-    for (_, mut pending) in store::list_pending_in(state_dir)? {
-        remap_checkpoint(&mut pending.checkpoint, map);
-        store::write_pending_in(state_dir, &pending)?;
     }
 
     if let Some(repo) = store.repo() {
@@ -186,56 +289,190 @@ fn format_of(map: &ObjectMap) -> &'static str {
     }
 }
 
-/// Replaces every id in `text` that `map` converts: the trailers of a
-/// commit message name the commits an operation or annotation refers to.
-pub(crate) fn rewrite_ids(text: &[u8], map: &ObjectMap) -> Vec<u8> {
-    let Some(len) = map.keys().next().map(String::len) else {
+/// Moves the references in a commit message's trailers to the converted
+/// ids: the commits an operation record or an annotation names. The rest of
+/// the message, a description included, is kept as it was written.
+pub(crate) fn rewrite_message(text: &[u8], map: &ObjectMap) -> Vec<u8> {
+    let Ok(message) = std::str::from_utf8(text) else {
         return text.to_vec();
     };
-    let mut out = Vec::with_capacity(text.len());
-    let mut start = 0;
-    while start < text.len() {
-        let run = text[start..]
-            .iter()
-            .take_while(|byte| byte.is_ascii_hexdigit())
-            .count();
-        if run == 0 {
-            out.push(text[start]);
-            start += 1;
-            continue;
+    let id = |old: &str| map.get(old).cloned().unwrap_or_else(|| old.to_string());
+    let record = HistoryRepo::RECORD_TRAILER;
+    let annotation = HistoryRepo::ANNOTATION_TRAILER;
+    let mut lines: Vec<String> = message.split('\n').map(str::to_owned).collect();
+    if let Some(position) = lines.iter().rposition(|line| line.starts_with(record))
+        && let Ok(mut parsed) =
+            serde_json::from_str::<CommitRecord>(&lines[position][record.len()..])
+        && let Some(operation) = parsed.operation.as_mut()
+    {
+        for field in [
+            &mut operation.before,
+            &mut operation.to,
+            &mut operation.undoes,
+            &mut operation.applied,
+        ] {
+            *field = field.as_deref().map(id);
         }
-        let token = &text[start..start + run];
-        match std::str::from_utf8(token)
-            .ok()
-            .and_then(|token| map.get(token))
-        {
-            Some(new) if run == len => out.extend_from_slice(new.as_bytes()),
-            _ => out.extend_from_slice(token),
+        for source in &mut operation.sources {
+            source.checkpoint = id(&source.checkpoint);
         }
-        start += run;
+        if let Ok(json) = serde_json::to_string(&parsed) {
+            lines[position] = format!("{record}{json}");
+        }
     }
-    out
+    if let Some(position) = lines.iter().rposition(|line| line.starts_with(annotation))
+        && let Ok(mut value) =
+            serde_json::from_str::<serde_json::Value>(&lines[position][annotation.len()..])
+        && let Some(target) = value.get_mut(0)
+        && let Some(old) = target.as_str()
+        && map.contains_key(old)
+    {
+        *target = serde_json::Value::String(id(old));
+        if let Ok(json) = serde_json::to_string(&value) {
+            lines[position] = format!("{annotation}{json}");
+        }
+    }
+    lines.join("\n").into_bytes()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A store with a few checkpoints, numbered by its index.
+    fn store_with_checkpoints() -> Result<Option<(tempfile::TempDir, Store)>> {
+        let temp = tempfile::tempdir()?;
+        let store = Store::open_in(temp.path())?;
+        let Some(repo) = store.repo() else {
+            return Ok(None);
+        };
+        if repo.object_format()? != "sha1" {
+            return Ok(None);
+        }
+        let tree = repo.empty_object("tree")?;
+        for i in 0..3 {
+            let checkpoint =
+                super::super::checkpoint::test_checkpoint(&format!("checkpoint-{i}"), Some(&tree));
+            repo.write_checkpoint(Some(&tree), &checkpoint)?;
+        }
+        store.rebuild_index()?;
+        Ok(Some((temp, store)))
+    }
+
+    fn numbered(store: &Store) -> Result<Vec<(u64, usize)>> {
+        Ok(store::load_index_in(store.state_dir())?
+            .entries
+            .iter()
+            .map(|entry| (entry.id, entry.uuid.len()))
+            .collect())
+    }
+
     #[test]
-    fn only_whole_known_ids_are_rewritten() {
+    fn conversion_keeps_checkpoint_numbers() -> Result<()> {
+        let Some((_temp, store)) = store_with_checkpoints()? else {
+            return Ok(());
+        };
+        let before = numbered(&store)?;
+        store.convert_object_format("sha256", "file:///origin.git")?;
+        let after = numbered(&store)?;
+        assert_eq!(after.len(), before.len());
+        for ((old_id, old_len), (new_id, new_len)) in before.iter().zip(&after) {
+            assert_eq!((old_id, *old_len, *new_len), (new_id, 40, 64));
+        }
+        assert!(!pending_path(store.state_dir()).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn an_interrupted_conversion_is_finished_by_the_next_open() -> Result<()> {
+        let Some((temp, store)) = store_with_checkpoints()? else {
+            return Ok(());
+        };
+        let repo = store.repo().unwrap();
+        let backup = temp.path().join("backup.git");
+        // swapped, then stopped before the bookkeeping moved
+        repo.convert("sha256", &backup, |map| {
+            store::write_json(
+                &pending_path(store.state_dir()),
+                &Pending {
+                    format: "sha256".into(),
+                    backup: backup.clone(),
+                    map: map.clone(),
+                    checkpoints: vec![],
+                },
+            )
+        })?;
+        assert!(numbered(&store)?.iter().all(|(_, len)| *len == 40));
+        let reopened = Store::open_in(temp.path())?;
+        assert!(numbered(&reopened)?.iter().all(|(_, len)| *len == 64));
+        assert!(!pending_path(temp.path()).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_conversion_stopped_between_its_renames_restores_the_original() -> Result<()> {
+        let Some((temp, store)) = store_with_checkpoints()? else {
+            return Ok(());
+        };
+        let before = numbered(&store)?;
+        let repo = HistoryRepo::path_in(temp.path());
+        let backup = store::store_dir_in(temp.path()).join("repo-sha1-backup.git");
+        store::write_json(
+            &pending_path(temp.path()),
+            &Pending {
+                format: "sha256".into(),
+                backup: backup.clone(),
+                map: ObjectMap::new(),
+                checkpoints: vec![],
+            },
+        )?;
+        // the original moved aside, the copy not yet in its place
+        std::fs::rename(&repo, &backup)?;
+        drop(store);
+        let reopened = Store::open_in(temp.path())?;
+        assert_eq!(reopened.repo().unwrap().object_format()?, "sha1");
+        assert_eq!(numbered(&reopened)?, before);
+        assert!(!backup.exists());
+        assert!(!pending_path(temp.path()).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_running_operation_stops_the_conversion() -> Result<()> {
+        let Some((_temp, store)) = store_with_checkpoints()? else {
+            return Ok(());
+        };
+        store::write_marker_in(
+            store.state_dir(),
+            &store::OperationMarker {
+                uuid: "operation".into(),
+                kind: store::OperationKind::Capture,
+                started_at: store::now_rfc3339(),
+                command: "dot capture -- make".into(),
+            },
+        )?;
+        let error = store
+            .convert_object_format("sha256", "file:///origin.git")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("dot capture -- make"), "{error}");
+        assert_eq!(store.repo().unwrap().object_format()?, "sha1");
+        Ok(())
+    }
+
+    #[test]
+    fn only_trailer_references_are_rewritten() {
         let old = "a".repeat(40);
-        let map = ObjectMap::from([(old.clone(), "b".repeat(64))]);
+        let new = "b".repeat(64);
+        let map = ObjectMap::from([(old.clone(), new.clone())]);
         let text = format!(
-            "Mise-Annotation: [\"{old}\",{{}}]\n{old}f {}",
-            "a".repeat(39)
+            "describes {old}\n\nMise-Annotation: [\"{old}\",{{\"description\":\"{old}\"}}]"
         );
-        let rewritten = String::from_utf8(rewrite_ids(text.as_bytes(), &map)).unwrap();
+        let rewritten = String::from_utf8(rewrite_message(text.as_bytes(), &map)).unwrap();
         assert_eq!(
             rewritten,
             format!(
-                "Mise-Annotation: [\"{}\",{{}}]\n{old}f {}",
-                "b".repeat(64),
-                "a".repeat(39)
+                "describes {old}\n\nMise-Annotation: [\"{new}\",{{\"description\":\"{old}\"}}]"
             )
         );
     }
