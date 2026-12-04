@@ -104,7 +104,7 @@ workflows:
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
-        - 'jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd'
+        - 'jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9'
         - 'jdx/workflows@5b19a61a1d7ef89cd1f66e08d3578fd78827e463'
         - 'namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9'
         - 'swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
@@ -203,9 +203,9 @@ dependencies:
         commit: 'sha1-7e2b3c3d1450331892809a84e22e30e3f52c1e92'
         owner_id: 216188
         repo_id: 738284564
-    'jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd':
-        ref: 'v1.7.4'
-        commit: 'sha1-b3ef673bd77c5426927fe8836c6185cdae04c2dd'
+    'jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9':
+        ref: 'v1.8.0'
+        commit: 'sha1-135272c4f3b4a44642b52dab5df66a49403b8dd9'
         owner_id: 216188
         repo_id: 1345301886
     'jdx/packslip@9d5b1c469ba90d26b6dbd0a0162e84a95da524d5':
