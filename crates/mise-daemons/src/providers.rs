@@ -548,15 +548,21 @@ pub async fn drop_owned(owned: &OwnedResource, still_gone: impl Fn() -> bool) ->
             owned.resource
         );
     }
-    let statement = if execution.preset == "postgres" {
-        // PostgreSQL can also say which data it serves, which settles whose
-        // server is on the port outright.
-        confirm_postgres_data(&execution, owned).await?;
+    let drop = if execution.preset == "postgres" {
         format!("DROP DATABASE IF EXISTS \"{}\"", owned.resource)
     } else {
         format!("DROP DATABASE IF EXISTS \"{}\" CASCADE", owned.resource)
     };
-    sql(&execution, &statement).await.map_err(|err| {
+    let statements = if execution.preset == "postgres" {
+        // PostgreSQL can also say which data it serves, and asking on the
+        // connection that runs the drop settles whose server takes it: one
+        // that replaced the provider on the port would have to be serving the
+        // provider's own data directory to get this far.
+        vec![postgres_identity_guard(&execution, owned)?, drop]
+    } else {
+        vec![drop]
+    };
+    sql_session(&execution, &statements).await.map_err(|err| {
         err.wrap_err(format!(
             "cannot drop database {} on provider {}",
             owned.resource, owned.provider
@@ -565,27 +571,40 @@ pub async fn drop_owned(owned: &OwnedResource, still_gone: impl Fn() -> bool) ->
     Ok(())
 }
 
-/// Fails unless the PostgreSQL server on the provider's port serves the
-/// provider's own data directory.
-async fn confirm_postgres_data(execution: &Execution, owned: &OwnedResource) -> Result<()> {
-    let served = sql(execution, "SHOW data_directory").await?;
-    let served = PathBuf::from(served.trim());
-    let same = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    if execution.data_dir.as_os_str().is_empty() || same(&served) != same(&execution.data_dir) {
+/// A statement that fails unless the server running it serves the provider's
+/// own data directory, under either spelling of its path: the one mise passed
+/// to the server, or the canonical one.
+fn postgres_identity_guard(execution: &Execution, owned: &OwnedResource) -> Result<String> {
+    if execution.data_dir.as_os_str().is_empty() {
         bail!(
-            "the server on port {} serves {}, not provider {}'s data, so database {} was not dropped",
-            execution.port,
-            served.display(),
-            owned.provider,
-            owned.resource
+            "provider {} has no recorded data directory, so the server on its port cannot be identified",
+            owned.provider
         );
     }
-    Ok(())
+    let literal = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', "''"));
+    let canonical = execution
+        .data_dir
+        .canonicalize()
+        .unwrap_or_else(|_| execution.data_dir.clone());
+    Ok(format!(
+        "DO $mise$ BEGIN IF current_setting('data_directory') NOT IN ({}, {}) THEN \
+         RAISE EXCEPTION 'the server on this port does not serve the data of provider {}'; \
+         END IF; END $mise$",
+        literal(&execution.data_dir),
+        literal(&canonical),
+        owned.provider
+    ))
 }
 
 /// Runs one statement against a PostgreSQL or CockroachDB provider as its local
 /// superuser and returns the rows, one per line.
 pub async fn sql(execution: &Execution, query: &str) -> Result<String> {
+    sql_session(execution, &[query.to_string()]).await
+}
+
+/// Runs statements in order on one connection, each in its own transaction,
+/// stopping at the first that fails.
+async fn sql_session(execution: &Execution, statements: &[String]) -> Result<String> {
     let postgres = execution.preset == "postgres";
     let port = execution.port.to_string();
     let mut cmd = tokio::process::Command::new(if postgres { "psql" } else { "cockroach" });
@@ -609,9 +628,10 @@ pub async fn sql(execution: &Execution, query: &str) -> Result<String> {
             "postgres",
             "-d",
             "postgres",
-            "-c",
-            query,
         ]);
+        for statement in statements {
+            cmd.args(["-c", statement]);
+        }
     } else {
         cmd.args([
             "sql",
@@ -619,9 +639,10 @@ pub async fn sql(execution: &Execution, query: &str) -> Result<String> {
             &format!("--host=127.0.0.1:{port}"),
             "--database=defaultdb",
             "--format=tsv",
-            "--execute",
-            query,
         ]);
+        for statement in statements {
+            cmd.args(["--execute", statement]);
+        }
     }
     let output = tokio::time::timeout(std::time::Duration::from_secs(40), cmd.output()).await??;
     if !output.status.success() {
@@ -990,6 +1011,38 @@ mod tests {
         drop_owned(&owned("prune-test-never-ran"), || true)
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn the_drop_runs_only_on_the_server_serving_the_providers_data() {
+        let data = tempfile::tempdir().unwrap();
+        let quoted = data.path().join("it's");
+        let execution = Execution {
+            preset: "postgres".into(),
+            port: 1,
+            env: EnvMap::new(),
+            commands: IndexMap::new(),
+            root: data.path().into(),
+            data_dir: quoted.clone(),
+            jetstream: false,
+        };
+        let guard = postgres_identity_guard(&execution, &owned("pg")).unwrap();
+        assert!(
+            guard.contains("current_setting('data_directory') NOT IN"),
+            "{guard}"
+        );
+        assert!(guard.contains("RAISE EXCEPTION"), "{guard}");
+        // A quote in the path stays inside its literal.
+        assert!(
+            guard.contains(&quoted.to_string_lossy().replace('\'', "''")),
+            "{guard}"
+        );
+
+        let unknown = Execution {
+            data_dir: PathBuf::new(),
+            ..execution
+        };
+        assert!(postgres_identity_guard(&unknown, &owned("pg")).is_err());
     }
 
     #[tokio::test]

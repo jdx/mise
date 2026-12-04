@@ -130,6 +130,12 @@ mise daemons providers stop pg
 assert_contains "mise --yes daemons prune 2>&1" 'provider pg is not running'
 assert_contains "mise daemons prune --dry-run 2>&1" "and database $first on provider pg"
 mise daemons providers start pg
+# A server that does not serve the provider's data never takes the drop.
+cp "$manifest" "$manifest.saved"
+jq '.data_dir = "/nonexistent/other-server"' "$manifest.saved" >"$manifest"
+assert_contains "mise --yes daemons prune 2>&1" 'does not serve the data of provider pg'
+assert_contains "query postgres \"SELECT count(*) FROM pg_database WHERE datname = '$first'\"" 1
+mv "$manifest.saved" "$manifest"
 mise --yes daemons prune
 assert_contains "query postgres \"SELECT count(*) FROM pg_database WHERE datname = '$first'\"" 0
 assert_contains "query '$second' 'SELECT n FROM proof'" 42
