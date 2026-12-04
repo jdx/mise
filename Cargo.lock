@@ -632,9 +632,9 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "aube"
-version = "2.11.2"
+version = "2.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5f97c036de06c2fcaf88595c5f9600f49900c4c36712b070730661af86904fd"
+checksum = "688b8f3732710314accd841b6862be5cbba450aa0d47836e95c70a54d92c3b9c"
 dependencies = [
  "aube-codes",
  "aube-linker",
@@ -699,9 +699,9 @@ dependencies = [
 
 [[package]]
 name = "aube-linker"
-version = "2.11.2"
+version = "2.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f8fda7fa42a71ef68c489e0d8a24b047764a370b699af7806df11897e5f9e2f"
+checksum = "586921675e2558991d5d9b5215acc11d90119caf3d47bb2a6f6208fc589c8079"
 dependencies = [
  "aube-codes",
  "aube-lockfile",
@@ -729,9 +729,9 @@ dependencies = [
 
 [[package]]
 name = "aube-lockfile"
-version = "2.11.2"
+version = "2.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b15f4d50da8e12f61d4eb129c24b507b09e3b45e8ffa01c6058244d65cd01c8"
+checksum = "7790295150321937cd611a9e6a2fb611caa458e15ddd28f78edeeccd6ec9c03a"
 dependencies = [
  "aube-codes",
  "aube-manifest",
@@ -757,9 +757,9 @@ dependencies = [
 
 [[package]]
 name = "aube-manifest"
-version = "2.11.2"
+version = "2.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d8120c99e013d4af91d8b87e5ed8741701842ca93c9970ba3a9426cb14b60e4"
+checksum = "ad7945225ddc8f57d774081cee5f5831dc4ce0065dc206e59f95decb963e8269"
 dependencies = [
  "aube-codes",
  "aube-util",
@@ -773,9 +773,9 @@ dependencies = [
 
 [[package]]
 name = "aube-registry"
-version = "2.11.2"
+version = "2.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "79e7abb3b775727fb59ca06fdab191020331d951b9d7f830fc90787660b3cbba"
+checksum = "175437130bd4a58392f80593855fd085d3bff3cecfc98014ad10b006b2dd5319"
 dependencies = [
  "aube-codes",
  "aube-manifest",
@@ -801,9 +801,9 @@ dependencies = [
 
 [[package]]
 name = "aube-resolver"
-version = "2.11.2"
+version = "2.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0727c1d479eb538661fe1dc439215471299f4d5aa9663a9196ce286214e75a4c"
+checksum = "72261e2be789eb3b1b619102f33572a62c4c727136f1fc0d3371fb1921735474"
 dependencies = [
  "aube-codes",
  "aube-lockfile",
@@ -831,9 +831,9 @@ dependencies = [
 
 [[package]]
 name = "aube-runtime"
-version = "2.11.2"
+version = "2.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae0ee37369cc3f499276b1dee97dc210afe3cf46f1bd1815e4ce35a83902bf7a"
+checksum = "a93985023743150d743ee49811636bab9c1503a66331acb861ce7389cca3a405"
 dependencies = [
  "aube-codes",
  "aube-manifest",
@@ -856,9 +856,9 @@ dependencies = [
 
 [[package]]
 name = "aube-scripts"
-version = "2.11.2"
+version = "2.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b63924dc122f427f833c9e3487f6e58a167d6b21b555550c2465512cd545cb9"
+checksum = "0d44c1be6b41791441cf393b4eef5d457ab280e758b41ec2d94b7f314ed65397"
 dependencies = [
  "aube-codes",
  "aube-manifest",
@@ -876,9 +876,9 @@ dependencies = [
 
 [[package]]
 name = "aube-settings"
-version = "2.11.2"
+version = "2.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "258ff3aaa9fdf95b32722172d2b8878acf272939274976a099572093bde0872e"
+checksum = "7b0755505d619a5adebf8f5f4897262da6a294fb77e9011c2a94ab3ddf8071f3"
 dependencies = [
  "aube-codes",
  "aube-util",
@@ -940,9 +940,9 @@ dependencies = [
 
 [[package]]
 name = "aube-workspace"
-version = "2.11.2"
+version = "2.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6db30bc610c3780c6216286e40556ed76f809191a0732b851f2af170f455cdbc"
+checksum = "ac7b9e681fa63d1e12b5abe0d1ee704d7356ace7343539823b35e050be93b131"
 dependencies = [
  "aube-codes",
  "aube-manifest",
@@ -9188,7 +9188,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.15.0",
+ "itertools 0.10.5",
  "proc-macro2",
  "quote",
  "syn 2.0.119",

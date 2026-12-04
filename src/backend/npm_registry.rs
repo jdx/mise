@@ -239,7 +239,7 @@ pub(crate) async fn download_tarball(name: &str, version: &str, path: &Path) -> 
     let dist = metadata
         .dist
         .ok_or_else(|| eyre::eyre!("npm package {name}@{version} has no dist metadata"))?;
-    let bytes = client()?.fetch_tarball_bytes(&dist.tarball).await?;
+    let bytes = client()?.fetch_tarball_bytes(&dist.tarball, false).await?;
     crate::file::write(path, bytes)?;
     Ok(())
 }
