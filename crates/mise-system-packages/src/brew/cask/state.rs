@@ -1870,7 +1870,7 @@ impl CaskClaims {
                 claim.manager != CaskManager::BrewCask || !removing.contains(&claim.token)
             })
             .any(|claim| {
-                paths_overlap(&claim.path, path)
+                overlaps_file(path, &claim.path)
                     || claim
                         .canonical
                         .as_ref()

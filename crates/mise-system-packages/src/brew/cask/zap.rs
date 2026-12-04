@@ -334,6 +334,23 @@ pub(super) fn paths_overlap(a: &Path, b: &Path) -> bool {
     path_contains(a, b) || path_contains(b, a)
 }
 
+/// Whether `path`, as [`ZapHome::resolve`] returns it, overlaps the recorded
+/// file `recorded`. A receipt may reach the file through symlinks, so it is
+/// compared as recorded, with its parents resolved, and fully resolved.
+pub(super) fn overlaps_file(path: &Path, recorded: &Path) -> bool {
+    if paths_overlap(path, recorded) {
+        return true;
+    }
+    let parent_resolved = match (recorded.parent(), recorded.file_name()) {
+        (Some(parent), Some(name)) => Some(resolve_appdir(parent).join(name)),
+        _ => None,
+    };
+    parent_resolved
+        .into_iter()
+        .chain(recorded.canonicalize())
+        .any(|resolved| paths_overlap(path, &resolved))
+}
+
 /// Whether `path` is `outer` or is inside it, ignoring case
 fn path_contains(outer: &Path, path: &Path) -> bool {
     let fold = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
@@ -498,7 +515,7 @@ impl InstalledCasks {
         if self.claims.overlaps_other(&self.removing, path) {
             bail!("it holds or is part of another installed cask's files");
         }
-        if self.left.iter().any(|left| paths_overlap(path, left)) {
+        if self.left.iter().any(|left| overlaps_file(path, left)) {
             bail!("it holds or is part of a file the forced prune keeps");
         }
         Ok(())

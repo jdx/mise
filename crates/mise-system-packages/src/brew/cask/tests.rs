@@ -12409,6 +12409,8 @@ fn cask_zap_keeps_what_a_forced_prune_keeps() -> Result<()> {
     let home = root.join("home");
     let _guard = BrewPrefixGuard::set(&prefix);
     file::create_dir_all(home.join("tool"))?;
+    // The receipt reaches the kept file through a symlinked parent.
+    std::os::unix::fs::symlink(home.join("tool"), home.join("link"))?;
     write_zap_test_cask(
         &prefix.join("Caskroom"),
         "example",
@@ -12418,7 +12420,7 @@ fn cask_zap_keeps_what_a_forced_prune_keeps() -> Result<()> {
         }),
     )?;
     // A target in no allowed root, which a forced prune leaves in place
-    let kept = home.join("tool/kept");
+    let kept = home.join("link/kept");
     file::write(&kept, "mine")?;
     let receipt_dir = prefix.join("Caskroom/example/1.0.0");
     let mut receipt = read_receipt(&receipt_dir)?.unwrap();
@@ -12473,5 +12475,26 @@ fn cask_zap_trash_stays_in_home_and_never_overwrites() -> Result<()> {
     assert!(move_to_trash(&home, "example", &mut None, &home.join("file")).is_err());
     assert!(home.join("file").exists());
     assert!(std::fs::read_dir(&outside)?.next().is_none());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cask_zap_sees_a_recorded_link_through_a_symlinked_parent() -> Result<()> {
+    let tmp = trusted_tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    file::create_dir_all(root.join("real"))?;
+    file::create_dir_all(root.join("elsewhere"))?;
+    std::os::unix::fs::symlink(root.join("real"), root.join("link"))?;
+    // The recorded file is itself a symlink, so resolving it fully would lead
+    // away from the directory that holds it.
+    std::os::unix::fs::symlink(root.join("elsewhere"), root.join("real/tool"))?;
+
+    assert!(overlaps_file(&root.join("real"), &root.join("link/tool")));
+    assert!(overlaps_file(
+        &root.join("elsewhere"),
+        &root.join("link/tool")
+    ));
+    assert!(!overlaps_file(&root.join("other"), &root.join("link/tool")));
     Ok(())
 }
