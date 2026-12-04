@@ -7039,6 +7039,114 @@ fn cask_prune_removes_only_receipt_owned_direct_artifacts() -> Result<()> {
     Ok(())
 }
 
+/// The links mise makes for a `$APPDIR` binary: `<prefix>/bin` to the
+/// Caskroom, and the Caskroom to the installed app.
+#[cfg(unix)]
+#[test]
+fn cask_prune_follows_an_appdir_binary_only_into_its_own_app() -> Result<()> {
+    let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+    let tmp = tempfile::tempdir()?;
+    let _guard = BrewPrefixGuard::set(tmp.path());
+    let state_dir = tmp.path().join("state");
+    let cask = test_cask("example", "1.0.0");
+    let app = AppArtifact {
+        source: "Example.app".to_string(),
+        target: Some("$HOMEBREW_PREFIX/Applications/Example.app".to_string()),
+    };
+    let app_target = app_target_path(app.target_name()?)?;
+    file::create_dir_all(app_target.join("Contents/MacOS"))?;
+    file::write(app_target.join("Contents/MacOS/real"), "#!/bin/sh\n")?;
+    // An app may ship the binary as a link that leaves the bundle.
+    let outside = tmp.path().join("outside");
+    file::write(&outside, "#!/bin/sh\n")?;
+    std::os::unix::fs::symlink(&outside, app_target.join("Contents/MacOS/linked"))?;
+    let version_dir = caskroom_version_dir(CaskManager::BrewCask, &cask.token, &cask.version);
+    file::create_dir_all(version_dir.join("bin"))?;
+    std::os::unix::fs::symlink(&app_target, version_dir.join("Example.app"))?;
+    let mut binaries = Vec::new();
+    for name in ["real", "linked"] {
+        let staged = version_dir.join("bin").join(name);
+        std::os::unix::fs::symlink(app_target.join("Contents/MacOS").join(name), &staged)?;
+        let target = prefix::prefix().join("bin").join(name);
+        file::create_dir_all(target.parent().unwrap())?;
+        std::os::unix::fs::symlink(&staged, &target)?;
+        binaries.push(BinaryArtifact {
+            source: format!("$APPDIR/Example.app/Contents/MacOS/{name}"),
+            target: Some(format!("$HOMEBREW_PREFIX/bin/{name}")),
+        });
+    }
+    write_receipt_with_flight_targets(
+        &version_dir,
+        &cask,
+        &CaskArtifacts {
+            apps: vec![app],
+            binaries,
+            ..Default::default()
+        },
+        &[],
+        &BTreeMap::new(),
+        &[],
+        &[],
+    )?;
+    let plan = cask_prune_plan_from_tokens(&BTreeSet::new(), &state_dir, false)?;
+    assert_eq!(plan.remove.len(), 1, "{:?}", plan.skipped);
+
+    // The Caskroom entry now leads somewhere the cask did not install.
+    let other_app = prefix::prefix().join("Applications/Other.app/real");
+    file::create_dir_all(other_app.parent().unwrap())?;
+    file::write(&other_app, "#!/bin/sh\n")?;
+    let staged = version_dir.join("bin/real");
+    for elsewhere in [
+        other_app,
+        outside.clone(),
+        app_target.join("../Other.app/real"),
+    ] {
+        std::fs::remove_file(&staged)?;
+        std::os::unix::fs::symlink(&elsewhere, &staged)?;
+        let refused = cask_prune_plan_from_tokens(&BTreeSet::new(), &state_dir, false)?;
+        assert!(refused.remove.is_empty(), "{}", elsewhere.display());
+        assert!(
+            refused.skipped[0]
+                .reason
+                .contains("binary target is not an owned Caskroom symlink"),
+            "{:?}",
+            refused.skipped
+        );
+    }
+    std::fs::remove_file(&staged)?;
+    std::os::unix::fs::symlink(app_target.join("Contents/MacOS/real"), &staged)?;
+
+    // A prefix link that skips the Caskroom is not the link mise made.
+    let target = prefix::prefix().join("bin/real");
+    std::fs::remove_file(&target)?;
+    std::os::unix::fs::symlink(app_target.join("Contents/MacOS/real"), &target)?;
+    assert!(!binary_link_is_owned(
+        &target,
+        &version_dir,
+        std::slice::from_ref(&app_target)
+    ));
+    std::fs::remove_file(&target)?;
+    std::os::unix::fs::symlink(&staged, &target)?;
+
+    assert_eq!(apply_cask_prune_plan_in(&plan, false, &state_dir)?, 1);
+    assert!(!app_target.exists());
+    assert!(
+        prefix::prefix()
+            .join("bin/real")
+            .symlink_metadata()
+            .is_err()
+    );
+    assert!(
+        prefix::prefix()
+            .join("bin/linked")
+            .symlink_metadata()
+            .is_err()
+    );
+    assert!(outside.exists());
+    assert!(!caskroom_token_dir(CaskManager::BrewCask, &cask.token).exists());
+    Ok(())
+}
+
 #[test]
 fn cask_prune_keeps_nonempty_token_directory_and_continues() -> Result<()> {
     let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);

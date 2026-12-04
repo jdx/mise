@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+
+if [[ "$(uname)" != "Darwin" ]]; then
+  exit 0
+fi
+
+# A cask that links a binary out of its installed app can be pruned without
+# --force, as long as every link still leads where mise left it.
+python3 - "$PWD" <<'PYTHON'
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+root = Path(sys.argv[1]).resolve()
+prefix = root / "brew-prefix"
+appdir = root / "Applications"
+
+archive = io.BytesIO()
+with tarfile.open(fileobj=archive, mode="w:gz") as tar:
+    for name, data, mode in (
+        ("Widget.app/Contents/MacOS/widget", b"#!/bin/sh\necho widget\n", 0o755),
+        ("Widget.app/Contents/Resources/widget.bash", b"complete -F _widget widget\n", 0o644),
+    ):
+        info = tarfile.TarInfo(name)
+        info.size = len(data)
+        info.mode = mode
+        tar.addfile(info, io.BytesIO(data))
+payload = archive.getvalue()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path == "/api/cask/widget.json":
+            body = json.dumps({
+                "token": "widget", "version": "1",
+                "sha256": hashlib.sha256(payload).hexdigest(),
+                "url": f"{base}/widget.tar.gz",
+                "artifacts": [
+                    {"app": ["Widget.app"]},
+                    {"binary": ["$APPDIR/Widget.app/Contents/MacOS/widget"]},
+                    {"bash_completion": ["$APPDIR/Widget.app/Contents/Resources/widget.bash",
+                                         {"target": "widget"}]},
+                ],
+            }).encode()
+        elif self.path == "/widget.tar.gz":
+            body = payload
+        else:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+base = f"http://127.0.0.1:{server.server_port}"
+env = dict(os.environ, MISE_SYSTEM_BREW_PREFIX=str(prefix),
+           MISE_BREW_CASK_OPT_APPDIR=str(appdir),
+           MISE_URL_REPLACEMENTS=json.dumps({"https://formulae.brew.sh": base}))
+thread = threading.Thread(target=server.serve_forever, daemon=True)
+thread.start()
+
+
+def mise(*args):
+    result = subprocess.run(["mise", "bootstrap", "packages", *args],
+                            env=env, text=True, capture_output=True, timeout=60)
+    output = result.stdout + result.stderr
+    print(output, end="", flush=True)
+    assert result.returncode == 0, output
+    return output
+
+
+try:
+    config = root / "mise.toml"
+    config.write_text('[bootstrap.packages]\n"brew-cask:widget" = "latest"\n')
+    installed = appdir / "Widget.app"
+    binary = prefix / "bin/widget"
+    completion = prefix / "etc/bash_completion.d/widget"
+
+    mise("apply", "--yes")
+    staged = Path(os.readlink(binary))
+    assert staged.is_relative_to(prefix / "Caskroom/widget/1"), staged
+    assert Path(os.readlink(staged)) == installed / "Contents/MacOS/widget"
+    assert completion.is_symlink()
+
+    config.write_text("[bootstrap.packages]\n")
+    prune = ("prune", "--yes", "--manager", "brew-cask")
+
+    # A Caskroom entry that leads into an app mise does not own is refused.
+    foreign = appdir / "Foreign.app/Contents/MacOS/widget"
+    foreign.parent.mkdir(parents=True)
+    foreign.write_text("#!/bin/sh\n")
+    original = os.readlink(staged)
+    staged.unlink()
+    staged.symlink_to(foreign)
+    assert "binary target is not an owned Caskroom symlink" in mise(*prune)
+    assert installed.is_dir() and binary.is_symlink()
+    staged.unlink()
+    staged.symlink_to(original)
+
+    # So is a prefix link that was pointed elsewhere.
+    binary.unlink()
+    binary.symlink_to(foreign)
+    assert "binary target is not an owned Caskroom symlink" in mise(*prune)
+    assert installed.is_dir() and os.readlink(binary) == str(foreign)
+    binary.unlink()
+    binary.symlink_to(staged)
+
+    mise(*prune)
+    assert not installed.exists(), "app survived prune"
+    assert not binary.is_symlink(), "binary link survived prune"
+    assert not completion.is_symlink(), "completion link survived prune"
+    assert not (prefix / "Caskroom/widget").exists()
+    assert foreign.is_file()
+finally:
+    server.shutdown()
+    thread.join()
+    server.server_close()
+PYTHON
