@@ -56,6 +56,18 @@ A preset installs its server from the tool in the table above. Set `tool` to
 install it from a different tool instead. See [Daemon keys](/daemons.html#daemon-keys)
 for every key a preset accepts.
 
+A preset waits up to 5 minutes for its `ready_cmd` to succeed, then stops the
+daemon and reports the start as failed, so a check that can never pass does not
+leave `mise daemons start` or a task waiting. The wait includes first-start
+initialization and `init` steps. Set a `timeout` to change it:
+
+```toml
+[daemons.postgres]
+preset = "postgres"
+version = "18"
+ready_cmd = { run = "pg_isready -h 127.0.0.1 -p {{ port }} -U postgres", timeout = "15m" }
+```
+
 Presets get no proxy hostname, because their clients do not speak HTTP. See
 [Per-daemon proxy settings](/daemons/worktrees.html#per-daemon-proxy-settings)
 to change that.

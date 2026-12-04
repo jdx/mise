@@ -123,7 +123,9 @@ command with `exec` so it receives stop signals directly.
 
 Set a readiness check that passes when the service can accept work, such as
 `ready_port` or `ready_cmd`; the example above waits for port 3000. Tasks and
-dependent daemons wait for it. Set `port` to a number for a fixed port. To
+dependent daemons wait for it. A check on a custom daemon has no deadline unless
+you give it one, as in `ready_cmd = { run = "curl -fsS localhost:3000", timeout = "2m" }`;
+[presets set their own](/daemons/presets.html#declare-a-preset). Set `port` to a number for a fixed port. To
 [give each worktree its own](/daemons/worktrees.html#automatic-ports), use
 `port = { auto = true, base = 3000 }` on a custom daemon; `port = "auto"` alone
 works only on a preset, which supplies the base.

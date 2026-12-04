@@ -31,7 +31,7 @@ const SOURCES: [&str; 6] = [
 
 /// Keys this crate reads from a declaration that belong to pitchfork, which receives them with
 /// every other key the declaration types leave out. `id` is the key of a `depends` entry.
-const PITCHFORK_KEYS: [&str; 4] = ["depends", "env", "id", "stop_signal"];
+const PITCHFORK_KEYS: [&str; 5] = ["depends", "env", "id", "ready_cmd", "stop_signal"];
 
 /// A key this crate reads on a form whose declaration type leaves it out.
 // docs/daemons.md lists `mise` for custom, task and container daemons only. A preset reads it

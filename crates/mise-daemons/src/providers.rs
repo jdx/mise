@@ -233,7 +233,9 @@ impl Provider {
         );
         let mut commands = IndexMap::new();
         for key in ["run", "ready_cmd", "health_cmd"] {
-            if let Some(command) = daemon.table.get(key).and_then(toml::Value::as_str) {
+            if let Some(command) =
+                presets::probe_command(&mut daemon.table, key).and_then(|v| v.as_str())
+            {
                 commands.insert(key.to_string(), command.to_string());
             }
         }
@@ -268,16 +270,15 @@ impl Provider {
         }
         runtime::write_if_changed(&manifest, &bytes)?;
         for key in execution.commands.keys() {
-            daemon.table.insert(
-                key.clone(),
-                format!(
-                    "{} daemons __provider-exec {} {}",
-                    presets::quote(mise_util::env::MISE_BIN.to_string_lossy()),
-                    presets::quote(manifest.to_string_lossy()),
-                    key
-                )
-                .into(),
-            );
+            let command = presets::probe_command(&mut daemon.table, key)
+                .expect("a command read from this table");
+            *command = format!(
+                "{} daemons __provider-exec {} {}",
+                presets::quote(mise_util::env::MISE_BIN.to_string_lossy()),
+                presets::quote(manifest.to_string_lossy()),
+                key
+            )
+            .into();
         }
         let set = DaemonSet {
             daemons: IndexMap::from([("server".into(), daemon)]),

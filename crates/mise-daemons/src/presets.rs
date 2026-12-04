@@ -34,6 +34,11 @@ const REAP_GRACE: Duration = Duration::from_secs(2);
 /// on a slow machine, but finite: a step whose server died mid-run would
 /// otherwise block the daemon start for ever with nothing to show for it.
 const STEP_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long pitchfork polls a preset's `ready_cmd` when the declaration sets no
+/// `timeout`, as pitchfork reads it. Without one, a check that can never succeed
+/// keeps `mise daemons start` waiting for ever. The wait includes first-start
+/// initialization and `init` steps, which run ahead of the server.
+const READY_CMD_TIMEOUT: &str = "5m";
 
 #[derive(Deserialize)]
 struct Preset {
@@ -630,11 +635,7 @@ pub fn in_tool_env(command: &str) -> String {
 /// An argv probe, which pitchfork starts without a shell, stays an argv.
 pub fn wrap_probe_commands(table: &mut toml::Table) {
     for key in ["ready_cmd", "health_cmd"] {
-        let command = match table.get_mut(key) {
-            Some(toml::Value::Table(fields)) => fields.get_mut("run"),
-            command => command,
-        };
-        match command {
+        match probe_command(table, key) {
             Some(toml::Value::String(command)) => *command = in_tool_env(command),
             Some(toml::Value::Array(argv)) => {
                 let mise = mise_util::env::MISE_BIN.to_string_lossy().into_owned();
@@ -643,6 +644,35 @@ pub fn wrap_probe_commands(table: &mut toml::Table) {
             }
             _ => {}
         }
+    }
+}
+
+/// Give a `ready_cmd` without a `timeout` the preset default, whether the command
+/// is the preset's or the declaration's.
+fn bound_ready_cmd(table: &mut toml::Table) {
+    let Some(ready) = table.get_mut("ready_cmd") else {
+        return;
+    };
+    if !ready.is_table() {
+        let run = ready.clone();
+        *ready = toml::Value::Table(toml::Table::from_iter([("run".to_string(), run)]));
+    }
+    if let toml::Value::Table(fields) = ready {
+        fields
+            .entry("timeout".to_string())
+            .or_insert_with(|| READY_CMD_TIMEOUT.into());
+    }
+}
+
+/// The command of a `ready_cmd` or `health_cmd`, in either of its forms: the
+/// value itself, or the `run` of a table that also sets probe options.
+pub(crate) fn probe_command<'a>(
+    table: &'a mut toml::Table,
+    key: &str,
+) -> Option<&'a mut toml::Value> {
+    match table.get_mut(key) {
+        Some(toml::Value::Table(fields)) => fields.get_mut("run"),
+        command => command,
     }
 }
 
@@ -872,6 +902,7 @@ pub fn expand(
     overrides.remove("proxy");
     overrides.remove("proxy_tls");
     table.extend(overrides);
+    bound_ready_cmd(&mut table);
     if table.get("mise").and_then(toml::Value::as_bool) != Some(false) {
         wrap_probe_commands(&mut table);
     }
@@ -1557,7 +1588,7 @@ mod tests {
             assert!(run.contains(" && postgres -D "), "{run}");
             assert!(!run.contains('\''), "{run}");
             assert_eq!(
-                daemon.table["ready_cmd"].as_str(),
+                daemon.table["ready_cmd"]["run"].as_str(),
                 Some(
                     format!("{mise} x -- cmd /c \"pg_isready -h 127.0.0.1 -p 5432 -U postgres\"")
                         .as_str()
@@ -1666,7 +1697,31 @@ mod tests {
                 ready_cmd = "custom-ready"
             },
         );
-        assert_eq!(unmanaged.table["ready_cmd"].as_str(), Some("custom-ready"));
+        assert_eq!(
+            unmanaged.table["ready_cmd"]["run"].as_str(),
+            Some("custom-ready")
+        );
+    }
+
+    #[test]
+    fn a_preset_ready_cmd_gives_up_unless_the_declaration_says_when() {
+        for overrides in [
+            toml::Table::new(),
+            toml::toml! { ready_cmd = "no-such-command" },
+            toml::toml! { ready_cmd = ["no-such-command", "--check"] },
+            toml::toml! { ready_cmd = { run = "no-such-command" } },
+        ] {
+            let daemon = render("postgres", overrides);
+            assert_eq!(
+                daemon.table["ready_cmd"]["timeout"].as_str(),
+                Some(READY_CMD_TIMEOUT)
+            );
+        }
+        let daemon = render(
+            "postgres",
+            toml::toml! { ready_cmd = { run = "pg_isready", timeout = "1h" } },
+        );
+        assert_eq!(daemon.table["ready_cmd"]["timeout"].as_str(), Some("1h"));
     }
 
     #[test]
@@ -1689,7 +1744,7 @@ mod tests {
         .unwrap();
         assert_eq!(daemon.exports["PGPORT"], "5433");
         assert_eq!(
-            daemon.table["ready_cmd"].as_str(),
+            daemon.table["ready_cmd"]["run"].as_str(),
             Some(in_tool_env("echo {{ env.FOO }}").as_str())
         );
         assert!(daemon.table["run"].as_str().unwrap().contains("analytics"));
