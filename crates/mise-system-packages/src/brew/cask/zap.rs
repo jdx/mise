@@ -1,7 +1,9 @@
 //! The part of a cask's `zap` stanza that `bootstrap packages prune --zap` runs.
 //!
 //! Only the file directives (`delete`, `trash` and `rmdir`) are supported, on
-//! paths inside the user's home directory and without sudo. Directives that run
+//! paths inside the user's home directory and without sudo. Unlike Homebrew,
+//! `delete` moves files to the Trash as `trash` does, so that a path mise should
+//! have kept can be put back. Directives that run
 //! code or touch the system are reported and left alone. The stanza is the one
 //! recorded in the receipt at install time, never the current definition.
 
@@ -62,7 +64,7 @@ impl CaskZapRecord {
 
     fn patterns(&self) -> impl Iterator<Item = (CaskZapKind, &String)> {
         [
-            (CaskZapKind::Delete, &self.delete),
+            (CaskZapKind::Trash, &self.delete),
             (CaskZapKind::Trash, &self.trash),
             (CaskZapKind::Rmdir, &self.rmdir),
         ]
@@ -73,7 +75,7 @@ impl CaskZapRecord {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CaskZapKind {
-    Delete,
+    /// A `trash` or `delete` directive
     Trash,
     Rmdir,
 }
@@ -81,7 +83,6 @@ pub(super) enum CaskZapKind {
 impl CaskZapKind {
     fn label(self) -> &'static str {
         match self {
-            Self::Delete => "delete",
             Self::Trash => "trash",
             Self::Rmdir => "rmdir if empty",
         }
@@ -516,7 +517,7 @@ pub(super) fn plan_cask_zap_in(
         }
         let mut seen = BTreeSet::new();
         for (kind, patterns) in [
-            (CaskZapKind::Delete, &record.delete),
+            (CaskZapKind::Trash, &record.delete),
             (CaskZapKind::Trash, &record.trash),
             (CaskZapKind::Rmdir, &record.rmdir),
         ] {
@@ -719,12 +720,10 @@ pub(super) fn apply_cask_zap(token: &str, zap: &CaskZapPlan, state_dir: &Path, l
             let is_dir = resolved.symlink_metadata()?.is_dir();
             // A file that became a directory would take contents the preview
             // never showed with it.
-            if action.kind == CaskZapKind::Delete && is_dir != action.directory {
+            if action.kind == CaskZapKind::Trash && is_dir != action.directory {
                 bail!("it changed type after planning");
             }
             match action.kind {
-                CaskZapKind::Delete if is_dir => file::remove_all(&resolved)?,
-                CaskZapKind::Delete => file::remove_file(&resolved)?,
                 CaskZapKind::Trash => move_to_trash(&home.root, token, &mut trash, &resolved)?,
                 CaskZapKind::Rmdir if is_dir => return remove_if_empty(&resolved),
                 CaskZapKind::Rmdir => return Ok(false),

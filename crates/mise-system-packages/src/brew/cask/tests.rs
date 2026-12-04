@@ -12249,7 +12249,7 @@ fn cask_zap_removes_only_what_is_safely_the_casks_own() -> Result<()> {
         described,
         [
             format!(
-                "delete {}",
+                "trash {}",
                 home.join("Library/Preferences/com.example.app.plist")
                     .display()
             ),
@@ -12787,7 +12787,7 @@ fn cask_zap_protects_each_brace_alternative_like_a_listed_path() -> Result<()> {
     assert_eq!(
         zap.describe().collect::<Vec<_>>(),
         [format!(
-            "delete {}",
+            "trash {}",
             home.join("Library/Logs/unrelated").display()
         )]
     );

@@ -302,9 +302,12 @@ mise bootstrap packages prune --manager brew-cask --zap --dry-run
 
 It is narrower than `brew uninstall --zap`:
 
-- It runs only `trash`, `delete`, and `rmdir`. `trash` moves files into a new
-  folder in `~/.Trash`; `delete` removes them permanently. Other directives, such
-  as `script`, `pkgutil`, and `launchctl`, are listed and not run.
+- It runs only `trash`, `delete`, and `rmdir`. Both `trash` and `delete` move
+  files into a new folder in `~/.Trash`, so you can put them back; Homebrew
+  removes `delete` paths permanently. A path that cannot be moved there, such as
+  one on another volume, stays in place. `rmdir` removes only empty
+  directories. Other directives, such as `script`, `pkgutil`, and `launchctl`,
+  are listed and not run.
 - It removes only paths inside your home directory, without `sudo`. It leaves
   directories that many apps share, such as `~/Library/Preferences`, along with
   `~/.ssh`, `~/.gnupg`, and `~/Library/Keychains`, and wildcards broad enough to

@@ -68,11 +68,12 @@ pub(crate) struct SystemPrune {
     #[usage(long)]
     force: bool,
 
-    /// Also remove the preferences, caches and other files each pruned
-    /// `brew-cask` cask lists in its `zap` stanza (macOS only)
+    /// Also move to the Trash the preferences, caches and other files each
+    /// pruned `brew-cask` cask lists in its `zap` stanza (macOS only)
     ///
-    /// Only files inside your home directory are removed, and no scripts or
-    /// system changes run. Use `--dry-run` to see every path first.
+    /// Only files inside your home directory are touched, empty directories
+    /// are removed, and no scripts or system changes run. Use `--dry-run` to
+    /// see every path first.
     #[usage(long)]
     zap: bool,
 }

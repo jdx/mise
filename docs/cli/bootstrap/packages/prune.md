@@ -30,9 +30,9 @@ trusted config mise has tracked, still declares it.
 - **`--force`** — Remove `brew-cask` casks that mise installed even when it cannot prove they are unchanged, such as self-updating apps or casks with install scripts
 
   mise removes the files it recorded installing that are still in place, but not what a cask's own install scripts created.
-- **`--zap`** — Also remove the preferences, caches and other files each pruned `brew-cask` cask lists in its `zap` stanza (macOS only)
+- **`--zap`** — Also move to the Trash the preferences, caches and other files each pruned `brew-cask` cask lists in its `zap` stanza (macOS only)
 
-  Only files inside your home directory are removed, and no scripts or system changes run. Use `--dry-run` to see every path first.
+  Only files inside your home directory are touched, empty directories are removed, and no scripts or system changes run. Use `--dry-run` to see every path first.
 - **`-h --help`** — Print help
 
 ## Examples

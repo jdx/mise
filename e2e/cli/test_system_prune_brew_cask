@@ -87,4 +87,6 @@ EOF
   assert_fail "test -e $HOME/Library/Caches/example"
   assert_fail "test -e $HOME/Library/Preferences/com.example.app.plist"
   assert_succeed "ls -d $HOME/.Trash/mise-zap-example-*/example"
+  # `delete` paths are recoverable too.
+  assert_succeed "ls $HOME/.Trash/mise-zap-example-*/com.example.app.plist"
 fi
