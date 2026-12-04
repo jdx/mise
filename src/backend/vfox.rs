@@ -1255,6 +1255,8 @@ impl VfoxBackend {
             || !plugin_path.exists()
             || self.plugin.has_repo_url_override()
             || config.configured_plugin_url(&self.pathname).is_some()
+            // A later run by bare name only has the saved state to go on.
+            || !matches!(crate::plugins::packslip::installed(&plugin_path), Ok(None))
         {
             return;
         }
