@@ -12090,6 +12090,7 @@ fn cask_zap_wildcards_must_name_one_app() {
         "*.com.example.app",
         "com.example.app.sfl*",
         "com.example*.plist",
+        "*.com.microsoft.office",
         ".example*",
     ] {
         assert!(wildcard_is_specific(specific), "{specific}");
@@ -12102,6 +12103,7 @@ fn cask_zap_wildcards_must_name_one_app() {
         "*.savedState",
         "*.com.apple",
         "*.com.apple.plist",
+        "*a*.*b*.*c*.plist",
         "a*",
     ] {
         assert!(!wildcard_is_specific(broad), "{broad}");
@@ -12496,5 +12498,112 @@ fn cask_zap_sees_a_recorded_link_through_a_symlinked_parent() -> Result<()> {
         &root.join("link/tool")
     ));
     assert!(!overlaps_file(&root.join("other"), &root.join("link/tool")));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cask_zap_apply_keeps_a_replaced_target_and_changed_types() -> Result<()> {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let tmp = trusted_tempdir()?;
+    let home = tmp.path().canonicalize()?;
+    let prefix = home.join("prefix");
+    let _guard = BrewPrefixGuard::set(&prefix);
+    file::create_dir_all(home.join("Library/Caches/example"))?;
+    file::write(home.join("Library/Caches/log"), "file")?;
+    file::write(home.join(".example-cache"), "hidden")?;
+    file::write(home.join(".x.com.example.app"), "hidden")?;
+    write_zap_test_cask(
+        &prefix.join("Caskroom"),
+        "example",
+        Some(CaskZapRecord {
+            delete: vec!["~/Library/Caches/log".to_string()],
+            trash: vec![
+                "~/prefix/bin/example".to_string(),
+                "~/Library/Caches/example".to_string(),
+                "~/.example*".to_string(),
+                "~/*.com.example.app".to_string(),
+            ],
+            ..Default::default()
+        }),
+    )?;
+    let receipt_dir = prefix.join("Caskroom/example/1.0.0");
+    let mut receipt = read_receipt(&receipt_dir)?.unwrap();
+    receipt.prune_safe = false;
+    file::write(
+        receipt_dir.join(".mise-cask.toml"),
+        toml::to_string_pretty(&receipt)?,
+    )?;
+    let state_dir = home.join("state");
+    let mut plan = cask_prune_plan_from_tokens(&BTreeSet::new(), &state_dir, true)?;
+    plan_cask_zap_in(&mut plan, &home, &state_dir, &[])?;
+    assert_eq!(plan.remove[0].zap.as_ref().unwrap().actions.len(), 4);
+
+    // After the preview, the binary is replaced and a file becomes a directory.
+    let target = prefix.join("bin/example");
+    std::fs::remove_file(&target)?;
+    file::write(&target, "replaced")?;
+    std::fs::remove_file(home.join("Library/Caches/log"))?;
+    file::create_dir_all(home.join("Library/Caches/log/data"))?;
+
+    assert_eq!(apply_cask_prune_plan_in(&plan, false, &state_dir)?, 1);
+
+    assert!(target.exists());
+    assert!(home.join("Library/Caches/log/data").exists());
+    assert!(!home.join("Library/Caches/example").exists());
+    assert!(!home.join(".example-cache").exists());
+    assert!(home.join(".x.com.example.app").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cask_zap_keeps_what_a_retained_cask_may_reach() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let _lock = ENV_LOCK.lock().unwrap();
+    let tmp = trusted_tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let prefix = root.join("prefix");
+    let home = root.join("home");
+    let _guard = BrewPrefixGuard::set(&prefix);
+    file::create_dir_all(home.join("real/cache"))?;
+    std::os::unix::fs::symlink(home.join("real"), home.join("alias"))?;
+    let caches = home.join("Library/Caches");
+    file::create_dir_all(caches.join("com.example.a/cache"))?;
+    let locked = caches.join("com.example.b");
+    file::create_dir_all(&locked)?;
+    write_zap_test_cask(
+        &prefix.join("Caskroom"),
+        "example",
+        Some(CaskZapRecord {
+            trash: vec![
+                "~/alias".to_string(),
+                "~/Library/Caches/com.example.a/cache".to_string(),
+            ],
+            ..Default::default()
+        }),
+    )?;
+    write_zap_test_cask(
+        &prefix.join("Caskroom"),
+        "keeper",
+        Some(CaskZapRecord {
+            trash: vec![
+                "~/alias/cache".to_string(),
+                "~/Library/Caches/com.example.*/cache*".to_string(),
+            ],
+            ..Default::default()
+        }),
+    )?;
+    let state_dir = root.join("state");
+    let keep = BTreeSet::from(["keeper".to_string()]);
+    let mut plan = cask_prune_plan_from_tokens(&keep, &state_dir, false)?;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))?;
+
+    let planned = plan_cask_zap_in(&mut plan, &home, &state_dir, &[]);
+
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))?;
+    planned?;
+    let zap = plan.remove[0].zap.as_ref().unwrap();
+    assert!(zap.actions.is_empty(), "{:?}", zap.actions);
     Ok(())
 }

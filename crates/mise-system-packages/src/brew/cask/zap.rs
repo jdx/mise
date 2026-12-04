@@ -93,6 +93,8 @@ pub(super) struct CaskZapAction {
     pub(super) kind: CaskZapKind,
     /// The path with the symlinks in its parent directories resolved
     pub(super) path: PathBuf,
+    /// Whether the preview found a directory there
+    pub(super) directory: bool,
 }
 
 /// What `--zap` will do for one cask.
@@ -100,7 +102,8 @@ pub(super) struct CaskZapAction {
 pub struct CaskZapPlan {
     /// The home directory the actions were planned in
     home: PathBuf,
-    /// Directories mise needs, as in [`ZapHome`]
+    /// Directories mise needs, as configured, so that applying the plan
+    /// resolves them again
     reserved: Vec<PathBuf>,
     pub(super) actions: Vec<CaskZapAction>,
     /// Parts of the stanza mise leaves alone, and why
@@ -179,6 +182,16 @@ impl ZapHome {
 
     /// The paths in the home directory that `pattern` currently matches
     fn expand(&self, pattern: &str) -> Result<Vec<PathBuf>> {
+        let (matches, mut unreadable) = self.search(pattern)?;
+        match unreadable.pop() {
+            Some(err) => Err(err.into()),
+            None => Ok(matches),
+        }
+    }
+
+    /// As [`Self::expand`], but returning what matched along with the
+    /// directories that could not be searched
+    fn search(&self, pattern: &str) -> Result<(Vec<PathBuf>, Vec<glob::GlobError>)> {
         let Some(relative) = pattern
             .strip_prefix("~/")
             .or_else(|| pattern.strip_prefix("$HOME/"))
@@ -197,7 +210,7 @@ impl ZapHome {
             .to_str()
             .ok_or_else(|| eyre!("it is not valid UTF-8"))?;
         if !relative.contains(['*', '?', '[', '{']) {
-            return Ok(vec![self.root.join(relative)]);
+            return Ok((vec![self.root.join(relative)], Vec::new()));
         }
         if relative.contains('{') || !relative.split('/').all(wildcard_is_specific) {
             bail!("its wildcard could match unrelated files");
@@ -206,13 +219,27 @@ impl ZapHome {
             .root
             .to_str()
             .ok_or_else(|| eyre!("the home directory is not valid UTF-8"))?;
+        // `require_literal_leading_dot` would drop hidden names even for a
+        // component that spells out the dot, so they are filtered here.
         let options = glob::MatchOptions {
             require_literal_separator: true,
-            require_literal_leading_dot: true,
             ..Default::default()
         };
-        let pattern = format!("{}/{relative}", glob::Pattern::escape(root));
-        Ok(glob::glob_with(&pattern, options)?.collect::<std::result::Result<_, _>>()?)
+        let mut matches = Vec::new();
+        let mut unreadable = Vec::new();
+        for found in glob::glob_with(
+            &format!("{}/{relative}", glob::Pattern::escape(root)),
+            options,
+        )? {
+            match found {
+                Ok(path) if hidden_names_are_spelled_out(&self.root, relative, &path) => {
+                    matches.push(path)
+                }
+                Ok(_) => {}
+                Err(err) => unreadable.push(err),
+            }
+        }
+        Ok((matches, unreadable))
     }
 
     /// `path` with the symlinks in its parent directories resolved, or `None`
@@ -279,24 +306,51 @@ pub(super) fn wildcard_is_specific(component: &str) -> bool {
         return names_something(&component[..first]);
     }
     // A leading wildcard has to be followed by something like a bundle
-    // identifier: `*.plist` or `*.savedState` would match every app's files.
-    let mut literal = String::new();
+    // identifier, in one piece: `*.plist` or `*a*.*b*` would match every app's
+    // files.
+    literal_spans(&component).iter().any(|span| {
+        let literal = span.trim_matches('.');
+        let literal = match literal.rsplit_once('.') {
+            Some((stem, extension)) if GENERIC_EXTENSIONS.contains(&extension) => stem,
+            _ => literal,
+        };
+        without_domain(literal).contains('.') && names_something(literal)
+    })
+}
+
+/// The runs of literal text between a pattern component's wildcards
+fn literal_spans(component: &str) -> Vec<String> {
+    let mut spans = vec![String::new()];
     let mut in_class = false;
     for c in component.chars() {
         match c {
             '[' => in_class = true,
             ']' => in_class = false,
             '*' | '?' => {}
-            c if !in_class => literal.push(c),
-            _ => {}
+            c if !in_class => {
+                if let Some(span) = spans.last_mut() {
+                    span.push(c);
+                }
+                continue;
+            }
+            _ => continue,
         }
+        spans.push(String::new());
     }
-    let literal = literal.trim_matches('.');
-    let literal = match literal.rsplit_once('.') {
-        Some((stem, extension)) if GENERIC_EXTENSIONS.contains(&extension) => stem,
-        _ => literal,
-    };
-    without_domain(literal).contains('.') && names_something(literal)
+    spans
+}
+
+/// Whether every hidden name in `found` is matched by a component of `pattern`
+/// that starts with a dot, as in a shell
+fn hidden_names_are_spelled_out(root: &Path, pattern: &str, found: &Path) -> bool {
+    found.strip_prefix(root).is_ok_and(|relative| {
+        relative
+            .components()
+            .zip(pattern.split('/'))
+            .all(|(name, component)| {
+                !name.as_os_str().to_string_lossy().starts_with('.') || component.starts_with('.')
+            })
+    })
 }
 
 /// File extensions that many apps' files share
@@ -400,7 +454,7 @@ pub(super) fn plan_cask_zap_in(
         let Some(record) = &candidate.receipt.zap else {
             candidate.zap = Some(CaskZapPlan {
                 home: home.root.clone(),
-                reserved: home.reserved.clone(),
+                reserved: reserved.to_vec(),
                 actions: Vec::new(),
                 notes: vec![
                     "nothing to zap: it was installed before mise recorded zap steps".to_string(),
@@ -410,7 +464,7 @@ pub(super) fn plan_cask_zap_in(
         };
         let mut zap = CaskZapPlan {
             home: home.root.clone(),
-            reserved: home.reserved.clone(),
+            reserved: reserved.to_vec(),
             ..Default::default()
         };
         if !record.unsupported.is_empty() {
@@ -448,7 +502,12 @@ pub(super) fn plan_cask_zap_in(
                     match checked {
                         Ok(Some(path)) => {
                             if seen.insert(path.clone()) {
-                                zap.actions.push(CaskZapAction { kind, path });
+                                let directory = path.symlink_metadata()?.is_dir();
+                                zap.actions.push(CaskZapAction {
+                                    kind,
+                                    path,
+                                    directory,
+                                });
                             }
                         }
                         Ok(None) => {}
@@ -545,11 +604,28 @@ fn retained_zap_paths(
                 continue;
             };
             for (kind, pattern) in record.patterns() {
-                // A pattern mise cannot expand is one it would not remove either.
-                for path in home.expand(pattern).unwrap_or_default() {
-                    if let Ok(Some(path)) = home.resolve(&path) {
-                        paths.push((token.clone(), kind, path));
-                    }
+                // A pattern mise refuses to expand names nothing to compare.
+                let Ok((matches, unreadable)) = home.search(pattern) else {
+                    continue;
+                };
+                // Anything could be in a directory that cannot be searched.
+                for err in unreadable {
+                    paths.push((token.clone(), CaskZapKind::Trash, err.path().to_path_buf()));
+                }
+                for listed in matches {
+                    let resolved = match home.resolve(&listed) {
+                        Ok(None) => continue,
+                        Ok(Some(resolved)) => Some(resolved),
+                        Err(_) => None,
+                    };
+                    // The listed spelling matters too: it may be how the cask
+                    // reaches the file, through a symlink another cask lists.
+                    paths.extend(
+                        resolved
+                            .into_iter()
+                            .chain([listed])
+                            .map(|path| (token.clone(), kind, path)),
+                    );
                 }
             }
         }
@@ -590,6 +666,11 @@ pub(super) fn apply_cask_zap(token: &str, zap: &CaskZapPlan, state_dir: &Path, l
             home.check(&action.path, &resolved)?;
             installed.check(&resolved)?;
             let is_dir = resolved.symlink_metadata()?.is_dir();
+            // A file that became a directory would take contents the preview
+            // never showed with it.
+            if action.kind == CaskZapKind::Delete && is_dir != action.directory {
+                bail!("it changed type after planning");
+            }
             match action.kind {
                 CaskZapKind::Delete if is_dir => file::remove_all(&resolved)?,
                 CaskZapKind::Delete => file::remove_file(&resolved)?,
