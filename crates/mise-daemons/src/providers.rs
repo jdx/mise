@@ -588,14 +588,21 @@ fn postgres_identity_guard(execution: &Execution, owned: &OwnedResource) -> Resu
         .data_dir
         .canonicalize()
         .unwrap_or_else(|_| execution.data_dir.clone());
-    Ok(format!(
-        "DO $mise$ BEGIN IF current_setting('data_directory') NOT IN ({}, {}) THEN \
+    let body = format!(
+        "BEGIN IF current_setting('data_directory') NOT IN ({}, {}) THEN \
          RAISE EXCEPTION 'the server on this port does not serve the data of provider {}'; \
-         END IF; END $mise$",
+         END IF; END",
         literal(&execution.data_dir),
         literal(&canonical),
         owned.provider
-    ))
+    );
+    // A dollar quote ends at the first copy of its delimiter, quoted path or
+    // not, so the delimiter has to be one the body does not contain.
+    let delimiter = (0..)
+        .map(|n| format!("$mise{n}$"))
+        .find(|delimiter| !body.contains(delimiter.as_str()))
+        .expect("a body of finite length leaves some delimiter unused");
+    Ok(format!("DO {delimiter} {body} {delimiter}"))
 }
 
 /// Runs one statement against a PostgreSQL or CockroachDB provider as its local
@@ -1039,6 +1046,20 @@ mod tests {
             guard.contains(&quoted.to_string_lossy().replace('\'', "''")),
             "{guard}"
         );
+
+        // So does a dollar quote: the block's delimiter is one the path lacks.
+        let dollars = Execution {
+            preset: "postgres".into(),
+            port: 1,
+            env: EnvMap::new(),
+            commands: IndexMap::new(),
+            root: data.path().into(),
+            data_dir: data.path().join("$mise0$").join("$mise1$"),
+            jetstream: false,
+        };
+        let guard = postgres_identity_guard(&dollars, &owned("pg")).unwrap();
+        assert!(guard.starts_with("DO $mise2$ "), "{guard}");
+        assert!(guard.ends_with(" $mise2$"), "{guard}");
 
         let unknown = Execution {
             data_dir: PathBuf::new(),
