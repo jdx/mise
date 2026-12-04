@@ -1912,6 +1912,8 @@ impl<'a> CmdLineRunner<'a> {
                 let _ = stdin.write_all(text.as_bytes()).await;
             });
         }
+        // Close a pipe nothing writes to, so a command reading it sees the end.
+        drop(cp.stdin.take());
         #[cfg(not(target_os = "windows"))]
         let mut sighandle = None;
         #[cfg(not(target_os = "windows"))]
@@ -2452,10 +2454,12 @@ impl<'a> CmdLineRunner<'a> {
         self.stdio.stdout = Some(Stdio::inherit());
         self.stdio.stderr = Some(Stdio::inherit());
         self.interrupt_on_timeout();
-        let cp = self
+        let mut cp = self
             .spawn_waitable()
             .await
             .map_err(|err| self.name_missing_program(err))?;
+        // Nothing writes to a piped stdin here; close it as above.
+        drop(cp.stdin.take());
         let id = cp.id;
         if is_cancelled() {
             #[cfg(unix)]
