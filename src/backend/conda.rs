@@ -338,9 +338,7 @@ impl CondaBackend {
         };
         let mut admitted: Vec<bool> = records
             .iter()
-            .map(|record| {
-                Self::record_released_at(&record.package_record).is_none_or(|t| t <= cutoff.before)
-            })
+            .map(|record| cutoff.is_old_enough(&record.package_record))
             .collect();
         if cutoff.exact_version {
             Self::admit_exact_version(&records, specs, &mut admitted);
@@ -384,14 +382,11 @@ impl CondaBackend {
                     continue;
                 }
                 // A dependency mise cannot read admits nothing.
-                let Ok(spec) = MatchSpec::from_str(depends, ParseStrictness::Lenient) else {
-                    continue;
-                };
-                let PackageNameMatcher::Exact(name) = &spec.name else {
+                let Some((name, spec)) = dependency_spec(depends) else {
                     continue;
                 };
                 let matching: Vec<usize> = by_name
-                    .get(name.as_normalized())
+                    .get(name.as_str())
                     .into_iter()
                     .flatten()
                     .copied()
@@ -471,36 +466,111 @@ impl CondaBackend {
         platform: CondaPlatform,
         cutoff: Option<ReleaseCutoff>,
     ) -> Result<Vec<RepoDataRecord>> {
-        let flat_records = Self::released_before(records, &specs, cutoff);
+        let mut available = Self::released_before(records, &specs, cutoff);
         let before = cutoff.map(|c| c.before);
         let virtual_packages = Self::detect_virtual_packages(platform)?;
 
-        let task = SolverTask {
-            available_packages: [flat_records.as_slice()],
-            specs,
-            virtual_packages,
-            locked_packages: vec![],
-            pinned_packages: vec![],
-            additional_packages: vec![],
-            constraints: vec![],
-            timeout: None,
-            channel_priority: ChannelPriority::Strict,
-            exclude_newer: None,
-            strategy: SolveStrategy::Highest,
-            dependency_overrides: vec![],
-            excluded_candidates: Default::default(),
-            cancellation_token: None,
-        };
+        loop {
+            let task = SolverTask {
+                available_packages: [available.as_slice()],
+                specs: specs.clone(),
+                virtual_packages: virtual_packages.clone(),
+                locked_packages: vec![],
+                pinned_packages: vec![],
+                additional_packages: vec![],
+                constraints: vec![],
+                timeout: None,
+                channel_priority: ChannelPriority::Strict,
+                exclude_newer: None,
+                strategy: SolveStrategy::Highest,
+                dependency_overrides: vec![],
+                excluded_candidates: Default::default(),
+                cancellation_token: None,
+            };
 
-        let mut solver = ResolvoSolver;
-        let result = solver.solve(task).map_err(|e| match before {
-            Some(before) => {
-                eyre::eyre!("conda solve failed under the minimum_release_age cutoff {before}: {e}")
+            let mut solver = ResolvoSolver;
+            let result = solver.solve(task).map_err(|e| match before {
+                Some(before) => eyre::eyre!(
+                    "conda solve failed under the minimum_release_age cutoff {before}: {e}"
+                ),
+                None => eyre::eyre!("conda solve failed: {}", e),
+            })?;
+
+            let Some(cutoff) = cutoff else {
+                return Ok(result.records);
+            };
+            let unneeded = Self::unneeded_newer(&result.records, &available, &specs, cutoff);
+            if unneeded.is_empty() {
+                return Ok(result.records);
             }
-            None => eyre::eyre!("conda solve failed: {}", e),
-        })?;
+            // Each pass drops newer records the solve chose, so this ends.
+            available.retain(|record| {
+                cutoff.is_old_enough(&record.package_record)
+                    || !unneeded.contains(record.package_record.name.as_normalized())
+            });
+        }
+    }
 
-        Ok(result.records)
+    /// The names of the newer packages in `solved` that its own choices do not
+    /// need. [`Self::released_before`] admits what any build of an exact version
+    /// could need, so the solver can take for one build a newer package that
+    /// only another asked for. A newer package is needed when it is the
+    /// requested one, or when a needed one has a dependency on it that no old
+    /// enough record in `available` satisfies.
+    fn unneeded_newer(
+        solved: &[RepoDataRecord],
+        available: &[RepoDataRecord],
+        specs: &[MatchSpec],
+        cutoff: ReleaseCutoff,
+    ) -> HashSet<String> {
+        let newer: HashMap<&str, &RepoDataRecord> = solved
+            .iter()
+            .filter(|record| !cutoff.is_old_enough(&record.package_record))
+            .map(|record| (record.package_record.name.as_normalized(), record))
+            .collect();
+        if newer.is_empty() {
+            return HashSet::new();
+        }
+        let old_enough: Vec<&RepoDataRecord> = available
+            .iter()
+            .filter(|record| cutoff.is_old_enough(&record.package_record))
+            .collect();
+        let mut pending: Vec<&RepoDataRecord> = newer
+            .values()
+            .copied()
+            .filter(|record| {
+                specs
+                    .iter()
+                    .any(|spec| spec.matches(&record.package_record))
+            })
+            .collect();
+        let mut needed: HashSet<&str> = pending
+            .iter()
+            .map(|record| record.package_record.name.as_normalized())
+            .collect();
+        while let Some(record) = pending.pop() {
+            for depends in &record.package_record.depends {
+                let Some((name, spec)) = dependency_spec(depends) else {
+                    continue;
+                };
+                let Some(&dependency) = newer.get(name.as_str()) else {
+                    continue;
+                };
+                if spec.matches(&dependency.package_record)
+                    && !old_enough
+                        .iter()
+                        .any(|old| spec.matches(&old.package_record))
+                    && needed.insert(dependency.package_record.name.as_normalized())
+                {
+                    pending.push(dependency);
+                }
+            }
+        }
+        newer
+            .into_keys()
+            .filter(|name| !needed.contains(name))
+            .map(str::to_string)
+            .collect()
     }
 
     /// Shared data dir for all conda package archives (shared across tools)
@@ -1903,12 +1973,27 @@ struct ReleaseCutoff {
 }
 
 impl ReleaseCutoff {
+    /// Whether `record` was released by the cutoff, or has no release date.
+    fn is_old_enough(&self, record: &PackageRecord) -> bool {
+        CondaBackend::record_released_at(record).is_none_or(|t| t <= self.before)
+    }
+
     fn of(tv: &ToolVersion) -> Option<Self> {
         tv.before_date.map(|before| Self {
             before,
             exact_version: tv.request_pinned_this_version(),
         })
     }
+}
+
+/// A record's dependency as the name of the package it asks for and what it
+/// asks of it.
+fn dependency_spec(depends: &str) -> Option<(String, MatchSpec)> {
+    let spec = MatchSpec::from_str(depends, ParseStrictness::Lenient).ok()?;
+    let PackageNameMatcher::Exact(name) = &spec.name else {
+        return None;
+    };
+    Some((name.as_normalized().to_string(), spec))
 }
 
 /// The message `mise lock` shows when solving `tool_name` for `target` fails:
@@ -2715,6 +2800,47 @@ mod tests {
         };
         assert_eq!(kept(true), ["a_0", "l_0", "r_0", "s_0", "t_0"]);
         assert_eq!(kept(false), ["r_0", "t_0"]);
+    }
+
+    #[test]
+    fn a_build_the_solve_does_not_choose_lets_no_newer_dependency_in() {
+        use rattler_conda_types::utils::TimestampMs;
+        let channel = "https://conda.anaconda.org/conda-forge/noarch";
+        let record = |name: &str, version: &str, build: &str, released: &str, depends: &[&str]| {
+            let url = format!("{channel}/{name}-{version}-{build}.conda");
+            let mut record = make_record(name, version, build, &url);
+            record.package_record.subdir = "noarch".to_string();
+            record.package_record.timestamp = Some(TimestampMs::from_timestamp_millis(
+                released.parse().unwrap(),
+            ));
+            record.package_record.depends = depends.iter().map(|d| d.to_string()).collect();
+            record
+        };
+        let (old, new) = ("2024-01-01T00:00:00Z", "2024-06-10T00:00:00Z");
+        let mut unusable = record("vim", "9.2.0", "b_1", new, &["libfoo >=2", "absent"]);
+        unusable.package_record.build_number = 1;
+        let records = vec![
+            record("vim", "9.2.0", "a_0", new, &["libfoo >=1"]),
+            unusable,
+            record("libfoo", "1.0", "o_0", old, &[]),
+            record("libfoo", "2.0", "n_0", new, &[]),
+        ];
+        let solved = CondaBackend::solve_records(
+            records,
+            vec![super::exact_match_spec("vim", "9.2.0").unwrap()],
+            super::CondaPlatform::NoArch,
+            Some(super::ReleaseCutoff {
+                before: "2024-06-01T00:00:00Z".parse().unwrap(),
+                exact_version: true,
+            }),
+        )
+        .unwrap();
+        let builds: Vec<_> = solved
+            .iter()
+            .map(|r| r.package_record.build.to_string())
+            .sorted()
+            .collect();
+        assert_eq!(builds, ["a_0", "o_0"]);
     }
 
     #[test]
