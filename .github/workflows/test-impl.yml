@@ -246,29 +246,26 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      # Every trusted run keeps mbx's store on a Namespace volume. Only pushes to
-      # main can save a volume and other runs read the copy main saved, so main
-      # has to mount it too. Cargo's downloads come from a volume except on
-      # main, where the github backend below restores them.
-      - name: Cache mbx objects on Namespace
+      # Every trusted run keeps mbx's store and Cargo's downloads on a Namespace
+      # volume. Only pushes to main can save a volume; other runs read the copy
+      # main saved.
+      - name: Cache mbx objects and Cargo downloads on Namespace
         if: inputs.trusted
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         with:
-          path: ~/.cache/mbx
-      - name: Cache Cargo downloads on Namespace
-        if: inputs.trusted && !(github.event_name == 'push' && github.ref == 'refs/heads/main')
-        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
-        with:
           path: |
+            ~/.cache/mbx
             ~/.cargo/registry
             ~/.cargo/git
             ~/.cargo/.global-cache
       - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
-      # Namespace builds reuse local objects. Main also publishes a target/registry
-      # archive so GitHub-hosted untrusted builds have a cache to restore.
+      # Trusted runs reuse the objects on the volume and upload nothing to
+      # GitHub's cache, which this repository already fills. Untrusted runs get
+      # the github backend, which has nothing to restore unless an untrusted
+      # push to main saved an entry, so they usually build cold.
       - uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
         with:
-          backend: ${{ inputs.trusted && !(github.event_name == 'push' && github.ref == 'refs/heads/main') && 'local' || 'github' }}
+          backend: ${{ inputs.trusted && 'local' || 'github' }}
           cache-generation: build-ubuntu-v1
       # mise is not installed yet, so call mbx directly: a plain `cargo` here
       # would bypass it.
