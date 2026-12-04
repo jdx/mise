@@ -545,9 +545,22 @@ pub fn lock(store: &Store) -> Result<fslock::LockFile> {
 }
 
 pub(crate) fn lock_in(state_dir: &Path) -> Result<fslock::LockFile> {
-    mise_util::lock_file::LockFile::at(&lock_path(state_dir))
+    let lock = mise_util::lock_file::LockFile::at(&lock_path(state_dir))
         .try_lock()?
-        .ok_or_else(|| eyre::eyre!("another setup sync or pull is running; retry shortly"))
+        .ok_or_else(|| eyre::eyre!("another setup sync or pull is running; retry shortly"))?;
+    finish_conversion(state_dir)?;
+    Ok(lock)
+}
+
+/// Finishes a conversion of the object format that stopped before its
+/// bookkeeping was done, so nothing reads or writes `sync.json` before the
+/// conversion's version of it is written. The caller holds the sync lock.
+fn finish_conversion(state_dir: &Path) -> Result<()> {
+    if crate::history::convert::is_pending(state_dir) {
+        // opening the store finishes it
+        Store::open_in(state_dir)?;
+    }
+    Ok(())
 }
 
 /// Changes one thing in `sync.json` under the sync lock, reading the record
@@ -569,6 +582,7 @@ pub(crate) fn lock_wait(state_dir: &Path, wait: Duration) -> Result<fslock::Lock
     let deadline = Instant::now() + wait;
     loop {
         if let Some(lock) = mise_util::lock_file::LockFile::at(&lock_path(state_dir)).try_lock()? {
+            finish_conversion(state_dir)?;
             return Ok(lock);
         }
         if Instant::now() >= deadline {

@@ -181,6 +181,11 @@ pub(crate) fn finish_locked(store: &Store) -> Result<()> {
             .wrap_err("finishing a conversion of the history's object format")?;
         if let Some(plan) = &pending.status {
             write_status_move(state_dir, &pending.format, plan)?;
+            // written once: a sync after this point records newer status,
+            // which finishing again must not replace
+            let mut done = pending;
+            done.status = None;
+            store::write_json(&path, &done)?;
         }
         if repo
             .ref_oid(super::shadow::HistoryRepo::HISTORY_REF)?
@@ -721,6 +726,46 @@ mod tests {
         );
         std::fs::rename(&aside, &repo)?;
         drop(lock);
+        Ok(())
+    }
+
+    #[test]
+    fn taking_the_sync_lock_finishes_a_recorded_conversion() -> Result<()> {
+        let Some((temp, store)) = store_with_checkpoints()? else {
+            return Ok(());
+        };
+        let state_dir = store.state_dir();
+        let mut status = run::read_status(state_dir)?;
+        status.last_error = Some("before".into());
+        run::write_status(state_dir, &status)?;
+        let repo = store.repo().unwrap();
+        repo.convert("sha256", &temp.path().join("backup.git"), |map| {
+            store::write_json(
+                &pending_path(state_dir),
+                &Pending {
+                    format: "sha256".into(),
+                    backup: temp.path().join("backup.git"),
+                    map: map.clone(),
+                    status: Some(plan_status(state_dir, map, "sha256")?),
+                    checkpoints: vec![],
+                },
+            )
+        })?;
+        // a sync or pull starting now sees the conversion's status first
+        let lock = run::lock_in(state_dir)?;
+        assert!(!pending_path(state_dir).exists());
+        assert!(numbered(&store)?.iter().all(|(_, len)| *len == 64));
+        let mut status = run::read_status(state_dir)?;
+        assert_eq!(status.last_error.as_deref(), Some("before"));
+        // what it then records is not replaced later
+        status.last_error = Some("newer".into());
+        run::write_status(state_dir, &status)?;
+        drop(lock);
+        drop(store.lock()?);
+        assert_eq!(
+            run::read_status(state_dir)?.last_error.as_deref(),
+            Some("newer")
+        );
         Ok(())
     }
 
