@@ -13,6 +13,8 @@ description: "[experimental] Remove daemon state left by deleted projects"
 
 Scans `$MISE_STATE_DIR/daemons/` for state that belongs to deleted projects, including removed Git worktrees. For each one, stops its daemons, unregisters its configuration, and deletes its state and data. Existing projects are not touched.
 
+A database that mise created for the deleted project on a shared PostgreSQL or CockroachDB provider is dropped too, unless the project set `resource` to share it. The provider must be running; otherwise the project's state is kept until a later prune can drop the database.
+
 Use `--dry-run` to preview the paths and sizes. Removal cannot be undone and asks for confirmation. Pass the global `--yes` flag to prune without a prompt; entries that may belong to an unmounted volume or a deleted symlink are then skipped and need a separate interactive confirmation.
 
 pitchfork must be available. State is kept when mise cannot confirm that the daemons have stopped or cannot unregister their configuration.

@@ -271,12 +271,19 @@ pub fn describe(entries: &[(Entry, u64)]) -> Vec<String> {
     entries
         .iter()
         .map(|(entry, size)| {
-            format!(
+            let mut line = format!(
                 "{} ({}) from deleted {}",
                 display_path(&entry.dir),
                 human_size(*size),
                 display_path(&entry.state.root)
-            )
+            );
+            for owned in &entry.state.resources {
+                line.push_str(&format!(
+                    ", and database {} on provider {}",
+                    owned.resource, owned.provider
+                ));
+            }
+            line
         })
         .collect()
 }
@@ -399,6 +406,16 @@ pub async fn remove(entry: &Entry, runtime: Option<&Runtime>) -> Result<Outcome>
             display_path(entry.config_file())
         );
         return Ok(Outcome::Kept);
+    }
+    // The databases this root owned on shared servers go before its state does,
+    // because the state is the only record of them. One that cannot be dropped
+    // keeps everything for a later run, and dropping is idempotent, so the ones
+    // already gone cost nothing then.
+    for owned in &entry.state.resources {
+        if let Err(err) = super::providers::drop_owned(owned).await {
+            warn!("keeping {}: {err:#}", display_path(cwd));
+            return Ok(Outcome::Kept);
+        }
     }
     // Last thing before anything goes: a database writes a lock file beside its
     // data while it is alive, and one still sitting there means a process may be
@@ -756,6 +773,19 @@ mod tests {
         assert!(lines[0].contains("from deleted"), "{}", lines[0]);
         assert!(
             lines[0].ends_with(&display_path(&deleted_root)),
+            "{}",
+            lines[0]
+        );
+
+        // A database it owned on a shared server is named in the same line.
+        let mut owner = orphans[0].clone();
+        owner.state.resources = vec![super::super::providers::OwnedResource {
+            provider: "pg".into(),
+            resource: "mise_abc".into(),
+        }];
+        let lines = describe(&[(owner, 0)]);
+        assert!(
+            lines[0].ends_with("and database mise_abc on provider pg"),
             "{}",
             lines[0]
         );

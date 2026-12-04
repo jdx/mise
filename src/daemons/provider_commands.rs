@@ -195,13 +195,11 @@ impl Resource {
             if execution.preset == "nats" {
                 super::providers_nats::provision(&execution, &self.resource).await?;
             } else {
-                let port = execution.port;
-                let postgres = execution.preset == "postgres";
                 // Concurrent starts can encounter a provider whose first start is
                 // still in flight. Check SQL readiness before provisioning.
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
                 loop {
-                    match sql(&execution, postgres, port, "SELECT 1").await {
+                    match sql(&execution, "SELECT 1").await {
                         Ok(_) => break,
                         Err(err) if tokio::time::Instant::now() >= deadline => return Err(err),
                         Err(_) => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
@@ -212,11 +210,9 @@ impl Resource {
                     "SELECT 1 FROM pg_database WHERE datname = '{}'",
                     self.resource
                 );
-                if sql(&execution, postgres, port, &query).await?.trim() != "1" {
+                if sql(&execution, &query).await?.trim() != "1" {
                     sql(
                         &execution,
-                        postgres,
-                        port,
                         &format!("CREATE DATABASE \"{}\"", self.resource),
                     )
                     .await?;
@@ -231,56 +227,4 @@ impl Resource {
         std::future::pending::<()>().await;
         Ok(())
     }
-}
-
-async fn sql(execution: &Execution, postgres: bool, port: u16, query: &str) -> Result<String> {
-    let mut cmd = tokio::process::Command::new(if postgres { "psql" } else { "cockroach" });
-    cmd.env_clear()
-        .envs(&execution.env)
-        .env("PGCONNECT_TIMEOUT", "5")
-        .current_dir(&execution.root)
-        .kill_on_drop(true);
-    if postgres {
-        cmd.env("PGOPTIONS", "-c statement_timeout=30000").args([
-            "-X",
-            "-A",
-            "-t",
-            "-v",
-            "ON_ERROR_STOP=1",
-            "-h",
-            "127.0.0.1",
-            "-p",
-            &port.to_string(),
-            "-U",
-            "postgres",
-            "-d",
-            "postgres",
-            "-c",
-            query,
-        ]);
-    } else {
-        cmd.args([
-            "sql",
-            "--insecure",
-            &format!("--host=127.0.0.1:{port}"),
-            "--database=defaultdb",
-            "--format=tsv",
-            "--execute",
-            query,
-        ]);
-    }
-    let output = tokio::time::timeout(std::time::Duration::from_secs(40), cmd.output()).await??;
-    if !output.status.success() {
-        bail!(
-            "resource provisioning failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    let output = String::from_utf8(output.stdout)?;
-    // Cockroach's TSV includes a column heading, unlike psql's tuples-only mode.
-    Ok(if postgres {
-        output
-    } else {
-        output.lines().skip(1).collect::<Vec<_>>().join("\n")
-    })
 }

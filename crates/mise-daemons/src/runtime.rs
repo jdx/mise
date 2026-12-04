@@ -203,6 +203,11 @@ pub struct State {
     /// by the qualified key.
     #[serde(default)]
     pub named_depends: bool,
+    /// Databases on shared server providers that mise named after this root.
+    /// Kept, like `ids`, after the configuration stops using them, so
+    /// `mise daemons prune` can drop them once the root is deleted.
+    #[serde(default)]
+    pub resources: Vec<super::providers::OwnedResource>,
 }
 
 /// Cheap summary of the other projects' state files: their names, sizes and
@@ -659,7 +664,13 @@ impl Runtime {
             label_detach_pending: false,
             named_depends_for: previous.named_depends_for.clone(),
             named_depends: previous.named_depends,
+            resources: previous.resources.clone(),
         };
+        for owned in super::providers::owned_resources(root, set) {
+            if !state.resources.contains(&owned) {
+                state.resources.push(owned);
+            }
+        }
         // Only a project that names a dependency needs to know, so the probe
         // is skipped for everyone else.
         let named_depends = if set

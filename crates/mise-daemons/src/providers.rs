@@ -414,6 +414,164 @@ fn resource_name(root: &Path, name: &str) -> String {
     format!("mise_{}", mise_util::hash::hash_to_str(&(root, name)))
 }
 
+/// A database on a shared server that belongs to one checkout, recorded in that
+/// checkout's daemon state so `mise daemons prune` can drop it with the rest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnedResource {
+    pub provider: String,
+    pub resource: String,
+}
+
+/// The presets whose resources prune drops. A NATS account is kept, as it
+/// always was: removing one means rewriting a running server's accounts.
+const DROPPED_BY_PRUNE: [&str; 2] = ["postgres", "cockroachdb"];
+
+/// The resources in `set` that belong to `root` and nothing else.
+///
+/// Only a name mise derived from `root` qualifies. That name is a hash of the
+/// checkout's canonical path, so no other checkout can be using it. An explicit
+/// `resource` is how consumers share a database on purpose, so the checkout
+/// that names one does not own it, and neither does a daemon from another root
+/// that happens to be in this set.
+pub(crate) fn owned_resources(root: &Path, set: &DaemonSet) -> Vec<OwnedResource> {
+    set.daemons
+        .values()
+        .filter_map(|daemon| {
+            let binding = daemon.provider.as_ref()?;
+            let preset = binding
+                .provider
+                .declaration
+                .get("preset")
+                .and_then(toml::Value::as_str)?;
+            (DROPPED_BY_PRUNE.contains(&preset)
+                && binding.resource == resource_name(root, &daemon.name))
+            .then(|| OwnedResource {
+                provider: binding.provider.name.clone(),
+                resource: binding.resource.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Drops a database recorded as an [`OwnedResource`], for `mise daemons prune`.
+///
+/// Nothing needs dropping when the provider never ran or its data directory
+/// is gone, since the database went with it. Any other failure is returned,
+/// so the caller keeps the record for a later run: a server that is not
+/// running, or one that refuses because a client is still connected. The
+/// server is never started here, and connections are never forced closed.
+pub async fn drop_owned(owned: &OwnedResource) -> Result<()> {
+    validate_resource(&owned.resource)?;
+    if owned.provider.is_empty()
+        || !owned
+            .provider
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        bail!("invalid provider name {:?}", owned.provider);
+    }
+    let root = directory(&owned.provider);
+    let execution: Execution = match std::fs::read(root.join("execution.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    if !DROPPED_BY_PRUNE.contains(&execution.preset.as_str()) || execution.port == 0 {
+        bail!(
+            "provider {} has metadata from an older mise; run `mise daemons providers restart {}`, then prune again",
+            owned.provider,
+            owned.provider
+        );
+    }
+    if !execution.data_dir.as_os_str().is_empty() && !execution.data_dir.exists() {
+        return Ok(());
+    }
+    let _lock = mise_util::lock_file::LockFile::at(&root.join("resources.lock")).lock()?;
+    let reachable = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::net::TcpStream::connect(("127.0.0.1", execution.port)),
+    )
+    .await
+    .is_ok_and(|connected| connected.is_ok());
+    if !reachable {
+        bail!(
+            "provider {} is not running, so database {} cannot be dropped; start it with `mise daemons providers start {}`, then prune again",
+            owned.provider,
+            owned.resource,
+            owned.provider
+        );
+    }
+    let statement = if execution.preset == "postgres" {
+        format!("DROP DATABASE IF EXISTS \"{}\"", owned.resource)
+    } else {
+        format!("DROP DATABASE IF EXISTS \"{}\" CASCADE", owned.resource)
+    };
+    sql(&execution, &statement).await.map_err(|err| {
+        err.wrap_err(format!(
+            "cannot drop database {} on provider {}",
+            owned.resource, owned.provider
+        ))
+    })?;
+    Ok(())
+}
+
+/// Runs one statement against a PostgreSQL or CockroachDB provider as its local
+/// superuser and returns the rows, one per line.
+pub async fn sql(execution: &Execution, query: &str) -> Result<String> {
+    let postgres = execution.preset == "postgres";
+    let port = execution.port.to_string();
+    let mut cmd = tokio::process::Command::new(if postgres { "psql" } else { "cockroach" });
+    cmd.env_clear()
+        .envs(&execution.env)
+        .env("PGCONNECT_TIMEOUT", "5")
+        .current_dir(&execution.root)
+        .kill_on_drop(true);
+    if postgres {
+        cmd.env("PGOPTIONS", "-c statement_timeout=30000").args([
+            "-X",
+            "-A",
+            "-t",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-h",
+            "127.0.0.1",
+            "-p",
+            &port,
+            "-U",
+            "postgres",
+            "-d",
+            "postgres",
+            "-c",
+            query,
+        ]);
+    } else {
+        cmd.args([
+            "sql",
+            "--insecure",
+            &format!("--host=127.0.0.1:{port}"),
+            "--database=defaultdb",
+            "--format=tsv",
+            "--execute",
+            query,
+        ]);
+    }
+    let output = tokio::time::timeout(std::time::Duration::from_secs(40), cmd.output()).await??;
+    if !output.status.success() {
+        bail!(
+            "{} failed: {}",
+            if postgres { "psql" } else { "cockroach sql" },
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let output = String::from_utf8(output.stdout)?;
+    // Cockroach's TSV includes a column heading, unlike psql's tuples-only mode.
+    Ok(if postgres {
+        output
+    } else {
+        output.lines().skip(1).collect::<Vec<_>>().join("\n")
+    })
+}
+
 pub fn binding(
     providers: &IndexMap<String, Provider>,
     name: &str,
@@ -642,5 +800,153 @@ mod tests {
         std::fs::create_dir(&real).unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
         assert_eq!(resource_name(&real, "db"), resource_name(&link, "db"));
+    }
+
+    fn consumers(root: &Path, declarations: &[(&str, toml::Table)]) -> DaemonSet {
+        let providers = IndexMap::from([
+            ("pg".to_string(), provider("pg", toml::Table::new())),
+            (
+                "crdb".to_string(),
+                Provider {
+                    name: "crdb".into(),
+                    source: crate::host::global_config_path(),
+                    declaration: toml::toml! { preset = "cockroachdb" version = "25" },
+                },
+            ),
+            (
+                "bus".to_string(),
+                Provider {
+                    name: "bus".into(),
+                    source: crate::host::global_config_path(),
+                    declaration: toml::toml! { preset = "nats" version = "2" },
+                },
+            ),
+        ]);
+        let daemons = declarations
+            .iter()
+            .map(|(name, table)| {
+                let daemon = binding(
+                    &providers,
+                    name,
+                    table.clone(),
+                    root.join("mise.toml"),
+                    root.into(),
+                )
+                .unwrap();
+                (name.to_string(), daemon)
+            })
+            .collect();
+        DaemonSet {
+            daemons,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_checkout_owns_only_the_databases_named_after_it() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let mut set = consumers(
+            root.path(),
+            &[
+                ("db", toml::toml! { provider = "pg" }),
+                ("analytics", toml::toml! { provider = "crdb" }),
+                // Shared on purpose: no single checkout owns it.
+                (
+                    "shared",
+                    toml::toml! { provider = "pg" resource = "shared_app" },
+                ),
+                // Prune does not remove NATS accounts.
+                ("messages", toml::toml! { provider = "bus" }),
+            ],
+        );
+        // A daemon from another root is that root's to clean up.
+        set.daemons.extend(
+            consumers(
+                elsewhere.path(),
+                &[("other", toml::toml! { provider = "pg" })],
+            )
+            .daemons,
+        );
+        assert_eq!(
+            owned_resources(root.path(), &set),
+            vec![
+                OwnedResource {
+                    provider: "pg".into(),
+                    resource: resource_name(root.path(), "db"),
+                },
+                OwnedResource {
+                    provider: "crdb".into(),
+                    resource: resource_name(root.path(), "analytics"),
+                },
+            ]
+        );
+    }
+
+    fn write_execution(name: &str, port: u16, data_dir: &Path) {
+        let root = directory(name);
+        std::fs::create_dir_all(&root).unwrap();
+        let execution = Execution {
+            preset: "postgres".into(),
+            port,
+            env: EnvMap::new(),
+            commands: IndexMap::new(),
+            root: root.clone(),
+            data_dir: data_dir.into(),
+            jetstream: false,
+        };
+        std::fs::write(
+            root.join("execution.json"),
+            serde_json::to_vec(&execution).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn owned(provider: &str) -> OwnedResource {
+        OwnedResource {
+            provider: provider.into(),
+            resource: "mise_abc".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_database_whose_provider_or_data_is_gone_needs_no_drop() {
+        drop_owned(&owned("prune-test-never-ran")).await.unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let removed = data.path().join("data");
+        write_execution("prune-test-data-removed", 1, &removed);
+        drop_owned(&owned("prune-test-data-removed")).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_database_on_a_stopped_provider_is_kept_for_a_later_prune() {
+        let data = tempfile::tempdir().unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        write_execution("prune-test-stopped", port, data.path());
+        let error = drop_owned(&owned("prune-test-stopped"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is not running"), "{error}");
+        assert!(
+            error.contains("mise daemons providers start prune-test-stopped"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recorded_name_is_checked_before_it_reaches_a_path_or_statement() {
+        for provider in ["", "../pg", "PG"] {
+            assert!(drop_owned(&owned(provider)).await.is_err(), "{provider}");
+        }
+        let injected = OwnedResource {
+            provider: "pg".into(),
+            resource: "x\"; DROP DATABASE postgres; --".into(),
+        };
+        assert!(drop_owned(&injected).await.is_err());
     }
 }

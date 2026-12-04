@@ -116,11 +116,29 @@ mise daemons providers restart pg
 assert_contains "query '$first' 'SELECT n FROM proof'" 41
 assert_contains "query '$second' 'SELECT n FROM proof'" 42
 assert_contains "query shared_app 'SELECT n FROM shared'" 73
-# Pruning a deleted consumer must not remove or stop its provider.
+# Pruning a deleted consumer drops the database mise named after it, and
+# keeps its provider, the other checkouts' databases, and shared ones.
 cd "$base"
 rm -rf one
 mkdir cleanup
 printf '[tools]\npitchfork = "system"\n' >cleanup/mise.toml
 cd cleanup
+assert_contains "mise daemons prune --dry-run 2>&1" "and database $first on provider pg"
+assert_contains "query postgres \"SELECT count(*) FROM pg_database WHERE datname = '$first'\"" 1
+# A stopped provider keeps the state until a later prune can drop the database.
+mise daemons providers stop pg
+assert_contains "mise --yes daemons prune 2>&1" 'provider pg is not running'
+assert_contains "mise daemons prune --dry-run 2>&1" "and database $first on provider pg"
+mise daemons providers start pg
 mise --yes daemons prune
+assert_contains "query postgres \"SELECT count(*) FROM pg_database WHERE datname = '$first'\"" 0
 assert_contains "query '$second' 'SELECT n FROM proof'" 42
+assert_contains "query shared_app 'SELECT n FROM shared'" 73
+assert_contains "mise daemons prune 2>&1" 'no daemon state'
+# Deleting a checkout that shares a database leaves the database alone.
+cd "$base"
+rm -rf four
+cd cleanup
+assert_not_contains "mise daemons prune --dry-run 2>&1" 'and database'
+mise --yes daemons prune
+assert_contains "query shared_app 'SELECT n FROM shared'" 73
