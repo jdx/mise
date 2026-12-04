@@ -924,32 +924,28 @@ where
                 .iter()
                 .filter(|p| !configured_paths.contains(p))
                 .collect();
-            let all_paths: Vec<_> = std::env::split_paths(&OsString::from(path_val)).collect();
-            let wrappers: Vec<_> = all_paths
-                .iter()
-                .filter(|p| !skip_wrapper_dirs && crate::file::is_command_wrapper_dir(p))
-                .cloned()
-                .collect();
+            // Each entry is sorted once: telling a wrapper or shims directory apart resolves
+            // the entry, and asking again for each of the three lists did that five times.
+            let shims = crate::file::ShimsDirs::current();
+            let mut wrappers = vec![];
             // Mise-added paths first (preserving relative order)
-            let mise_added: Vec<_> = all_paths
-                .iter()
-                .filter(|p| {
-                    !pristine.contains(p)
-                        && !crate::file::is_mise_shims_dir(p)
-                        && !crate::file::is_command_wrapper_dir(p)
-                })
-                .cloned()
-                .collect();
+            let mut mise_added = vec![];
             // Then original system paths (minus shims)
-            let original: Vec<_> = all_paths
-                .iter()
-                .filter(|p| {
-                    pristine.contains(p)
-                        && !crate::file::is_mise_shims_dir(p)
-                        && !crate::file::is_command_wrapper_dir(p)
-                })
-                .cloned()
-                .collect();
+            let mut original = vec![];
+            let all_paths: Vec<_> = std::env::split_paths(&OsString::from(path_val)).collect();
+            for p in &all_paths {
+                if crate::file::is_command_wrapper_dir(p) {
+                    if !skip_wrapper_dirs {
+                        wrappers.push(p);
+                    }
+                } else if shims.contains(p) {
+                    // never searched
+                } else if pristine.contains(&p) {
+                    original.push(p);
+                } else {
+                    mise_added.push(p);
+                }
+            }
             std::env::join_paths(
                 wrappers
                     .iter()

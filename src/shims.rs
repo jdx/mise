@@ -1077,6 +1077,20 @@ pub fn ensure_command_wrapper_shims_for(
     if wrappers.is_empty() {
         return Ok(());
     }
+    // Every `mise x`, task and shim comes through here, nearly always with nothing to write.
+    // Finding the mise executable walks `PATH`, so it waits until a shim is missing. Only
+    // Windows names a shim after the executable (its shim mode), so only there it comes first.
+    #[cfg(not(windows))]
+    if bootstrap_shims_current(
+        &dirs::COMMAND_WRAPPERS,
+        &wrappers
+            .keys()
+            .flat_map(|name| platform_shim_names(Path::new(""), name))
+            .collect(),
+        false,
+    ) {
+        return Ok(());
+    }
     let Some(mise_bin) = shim_target()? else {
         return Ok(());
     };

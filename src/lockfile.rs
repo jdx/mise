@@ -4636,11 +4636,15 @@ pub(crate) fn extract_env_from_config_path(path: &Path) -> Option<String> {
     // Does NOT match (returns None):
     // - mise.toml, .mise.toml, config.toml (base configs)
     // - mise.local.toml (local without env - filtered by "local" check)
-    let re = regex!(r"^(?:\.?mise|config)\.([^.]+)(?:\.local)?\.toml$");
-    re.captures(filename)
-        .and_then(|caps| caps.get(1))
-        .map(|m| m.as_str().to_string())
-        .filter(|s| s != "local")
+    //
+    // Split by hand: every command reads this for each config file, and compiling a regex for
+    // it cost more than the rest of finding the lockfiles.
+    let stem = filename.strip_suffix(".toml")?;
+    let stem = stem.strip_suffix(".local").unwrap_or(stem);
+    let env = ["mise.", ".mise.", "config."]
+        .iter()
+        .find_map(|prefix| stem.strip_prefix(prefix))?;
+    (!env.is_empty() && !env.contains('.') && env != "local").then(|| env.to_string())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

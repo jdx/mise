@@ -900,12 +900,7 @@ impl ToolVersion {
         // `latest` link skips prereleases, and any link is stale during an
         // upgrade until runtime symlinks are rebuilt.
         let install_path = self.install_path();
-        let names_install = |target: &Path| {
-            matches!(
-                (target.canonicalize(), install_path.canonicalize()),
-                (Ok(a), Ok(b)) if a == b
-            )
-        };
+        let names_install = |target: &Path| same_dir(target, &install_path);
         if path.is_dir() && is_runtime_symlink(&path) && names_install(&path) {
             return path;
         }
@@ -1957,6 +1952,25 @@ fn lock_query(version: &str) -> (&str, bool) {
     }
 }
 
+/// Whether two paths lead to the same directory, links followed.
+///
+/// This is asked for every tool each time a `PATH` is built. Two directories are one when the
+/// filesystem gives them the same identity, which takes a `stat` of each; resolving both to
+/// compare their spellings walks every component of both.
+#[cfg(unix)]
+fn same_dir(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    matches!(
+        (a.metadata(), b.metadata()),
+        (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino()
+    )
+}
+
+#[cfg(not(unix))]
+fn same_dir(a: &Path, b: &Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
 fn has_linked_version(ba: &BackendArg, version: &str) -> bool {
     if install_state::get_tool_full(&ba.short)
         .is_some_and(|installed| installed != ba.full_without_opts())
@@ -2745,6 +2759,29 @@ mod tests {
 
         assert!(!has_linked_version(&backend, "latest"));
 
+        Ok(())
+    }
+
+    #[test]
+    fn same_dir_follows_links_and_tells_directories_apart() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let install = temp_dir.path().join("1.2.3");
+        let other = temp_dir.path().join("1.2.4");
+        fs::create_dir_all(&install)?;
+        fs::create_dir_all(&other)?;
+        let link = temp_dir.path().join("latest");
+        crate::file::make_symlink_or_file(Path::new("./1.2.3"), &link)?;
+
+        assert!(same_dir(&install, &install));
+        assert!(!same_dir(&install, &other));
+        assert!(!same_dir(&temp_dir.path().join("missing"), &install));
+        // A file alias on Windows is not a link the filesystem follows.
+        if link.is_dir() {
+            assert!(same_dir(&link, &install));
+            assert!(!same_dir(&link, &other));
+            // The spelling does not matter, only where it leads.
+            assert!(same_dir(&link.join("..").join("latest"), &install));
+        }
         Ok(())
     }
 
