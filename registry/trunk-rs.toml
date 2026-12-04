@@ -1,0 +1,5 @@
+backends = ["github:trunk-rs/trunk"]
+bins = ["trunk"]
+description = "Build, bundle and ship Rust WASM applications to the web (for the trunk.io launcher, see trunk)"
+test = { cmd = "trunk --version", expected = "trunk {{version}}" }
+version_order = "semver"
