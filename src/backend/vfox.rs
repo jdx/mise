@@ -845,7 +845,8 @@ impl Backend for VfoxBackend {
                 tool_options.into_backend_options().into_map(),
             ),
         )
-        .await?;
+        .await
+        .inspect_err(|err| self.warn_if_overriding_embedded(&ctx.config, err))?;
 
         // Record provenance if attestation verification succeeded
         if let Some(att) = result.verified_attestation {
@@ -1241,6 +1242,29 @@ impl VfoxBackend {
             metadata_deps: OnceLock::new(),
             system_deps: OnceLock::new(),
         }
+    }
+
+    /// An installed plugin directory wins over the plugin built into mise and
+    /// is not updated automatically, so a failing hook may come from an old
+    /// copy the user does not know is there. Say so, unless the user configured
+    /// where that plugin comes from.
+    fn warn_if_overriding_embedded(&self, config: &Config, err: &vfox::VfoxError) {
+        let plugin_path = dirs::PLUGINS.join(&self.pathname);
+        if !matches!(err, vfox::VfoxError::LuaError(_))
+            || !self.plugin.is_embedded()
+            || !plugin_path.exists()
+            || self.plugin.has_repo_url_override()
+            || config.configured_plugin_url(&self.pathname).is_some()
+        {
+            return;
+        }
+        warn!(
+            "plugin:{name} at {path} overrides the plugin built into mise and may be outdated. \
+             Run `mise plugins uninstall {name}` to use the built-in plugin, \
+             or `mise plugins update {name}` to update this one.",
+            name = self.pathname,
+            path = crate::file::display_path(&plugin_path),
+        );
     }
 
     /// This plugin's metadata: idiomatic filenames, tool dependencies and

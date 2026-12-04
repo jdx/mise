@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+
+# A plugin directory that overrides a plugin built into mise is easy to forget
+# and goes stale, so mise points it out when one of its install hooks fails.
+
+plugin="$MISE_DATA_DIR/plugins/mysql"
+mkdir -p "$plugin/hooks"
+
+cat >"$plugin/metadata.lua" <<'LUA'
+PLUGIN = {}
+PLUGIN.name = "mysql"
+PLUGIN.version = "0.0.1"
+LUA
+
+cat >"$plugin/hooks/available.lua" <<'LUA'
+function PLUGIN:Available(ctx)
+  return { { version = "1.0.0" } }
+end
+LUA
+
+cat >"$plugin/hooks/pre_install.lua" <<'LUA'
+function PLUGIN:PreInstall(ctx)
+  error("no download for " .. ctx.version)
+end
+LUA
+
+assert_fail_contains "mise install mysql@1.0.0" "overrides the plugin built into mise"
+assert_fail_contains "mise install mysql@1.0.0" "mise plugins uninstall mysql"
+
+# A source the user configured is a deliberate override.
+cat >mise.toml <<'TOML'
+[plugins]
+mysql = "https://github.com/jdx/vfox-mysql"
+TOML
+assert_fail_contains "mise install mysql@1.0.0" "no download for 1.0.0"
+assert_not_contains "mise install mysql@1.0.0 2>&1 || true" "overrides the plugin built into mise"
