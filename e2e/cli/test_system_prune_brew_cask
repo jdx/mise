@@ -46,6 +46,7 @@ assert_not_contains "MISE_SYSTEM_PACKAGES_MANAGERS=brew mise bootstrap packages 
 assert_contains "$hint" "remove brew-cask:example@1.0.0"
 assert_succeed "mise bootstrap packages prune --manager brew-cask --yes"
 assert_fail "test -e $target"
+assert_fail "test -L $target"
 assert_fail "test -e $prefix/Caskroom/example"
 
 assert_fail "mise bootstrap packages prune --manager brew --zap" "--zap only applies to --manager brew-cask"
@@ -82,6 +83,7 @@ EOF
   assert_succeed "test -d $HOME/Library/Caches/example"
   assert_succeed "$zap --yes"
   assert_fail "test -e $target"
+  assert_fail "test -L $target"
   assert_fail "test -e $HOME/Library/Caches/example"
   assert_fail "test -e $HOME/Library/Preferences/com.example.app.plist"
   assert_succeed "ls -d $HOME/.Trash/mise-zap-example-*/example"

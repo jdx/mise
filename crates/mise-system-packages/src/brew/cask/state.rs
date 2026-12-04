@@ -1654,6 +1654,7 @@ pub(super) fn apply_cask_prune_plan_in(
     let _caskroom_lock = lock_caskroom(CaskManager::BrewCask)?;
     let all_claims = CaskClaims::read_in(state_dir)?;
     let mut removed = Vec::new();
+    let mut left = Vec::new();
     for candidate in &plan.remove {
         let validated = if candidate.forced.is_some() {
             validate_cask_prune_ownership(candidate)
@@ -1669,7 +1670,7 @@ pub(super) fn apply_cask_prune_plan_in(
             );
             continue;
         }
-        let remove = || -> Result<()> {
+        let mut remove = || -> Result<()> {
             let mut journal = CaskTransactionJournal {
                 schema_version: 1,
                 token: &candidate.token,
@@ -1686,6 +1687,7 @@ pub(super) fn apply_cask_prune_plan_in(
                         candidate.token,
                         target.path.display()
                     );
+                    left.push(target.path.clone());
                 }
                 record_cask_action_in(
                     state_dir,
@@ -1722,7 +1724,7 @@ pub(super) fn apply_cask_prune_plan_in(
     // Only now is it known which casks stayed, and so what they share.
     for candidate in &removed {
         if let Some(zap) = &candidate.zap {
-            apply_cask_zap(&candidate.token, zap, state_dir);
+            apply_cask_zap(&candidate.token, zap, state_dir, &left);
         }
     }
     Ok(removed.len())
@@ -1913,7 +1915,7 @@ pub(super) fn validate_cask_prune_ownership(candidate: &CaskPruneCandidate) -> R
 /// binary or completion link must still point where mise left it. Targets a
 /// cask's install scripts recorded are never removed, because mise cannot
 /// tell what they are.
-fn forced_prune_target_removable(
+pub(super) fn forced_prune_target_removable(
     candidate: &CaskPruneCandidate,
     record: &CaskTargetRecord,
 ) -> Result<bool> {

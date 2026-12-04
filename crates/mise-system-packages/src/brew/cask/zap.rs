@@ -60,8 +60,14 @@ impl CaskZapRecord {
         record
     }
 
-    fn removal_patterns(&self) -> impl Iterator<Item = &String> {
-        self.delete.iter().chain(&self.trash)
+    fn patterns(&self) -> impl Iterator<Item = (CaskZapKind, &String)> {
+        [
+            (CaskZapKind::Delete, &self.delete),
+            (CaskZapKind::Trash, &self.trash),
+            (CaskZapKind::Rmdir, &self.rmdir),
+        ]
+        .into_iter()
+        .flat_map(|(kind, patterns)| patterns.iter().map(move |pattern| (kind, pattern)))
     }
 }
 
@@ -94,6 +100,8 @@ pub(super) struct CaskZapAction {
 pub struct CaskZapPlan {
     /// The home directory the actions were planned in
     home: PathBuf,
+    /// Directories mise needs, as in [`ZapHome`]
+    reserved: Vec<PathBuf>,
     pub(super) actions: Vec<CaskZapAction>,
     /// Parts of the stanza mise leaves alone, and why
     pub notes: Vec<String>,
@@ -262,12 +270,19 @@ impl ZapHome {
 
 /// Whether a wildcard path component names enough to stay with one app
 pub(super) fn wildcard_is_specific(component: &str) -> bool {
-    if !component.contains(['*', '?', '[']) {
+    let component = component.to_lowercase();
+    let Some(first) = component.find(['*', '?', '[']) else {
         return true;
+    };
+    if first > 0 {
+        // What comes before the first wildcard has to name the app.
+        return names_something(&component[..first]);
     }
+    // A leading wildcard has to be followed by something like a bundle
+    // identifier: `*.plist` or `*.savedState` would match every app's files.
     let mut literal = String::new();
     let mut in_class = false;
-    for c in component.to_lowercase().chars() {
+    for c in component.chars() {
         match c {
             '[' => in_class = true,
             ']' => in_class = false,
@@ -276,27 +291,53 @@ pub(super) fn wildcard_is_specific(component: &str) -> bool {
             _ => {}
         }
     }
-    // The reverse-domain prefix of a bundle identifier names nobody.
+    let literal = literal.trim_matches('.');
+    let literal = match literal.rsplit_once('.') {
+        Some((stem, extension)) if GENERIC_EXTENSIONS.contains(&extension) => stem,
+        _ => literal,
+    };
+    without_domain(literal).contains('.') && names_something(literal)
+}
+
+/// File extensions that many apps' files share
+const GENERIC_EXTENSIONS: &[&str] = &[
+    "binarycookies",
+    "db",
+    "log",
+    "plist",
+    "savedstate",
+    "sfl",
+    "sfl2",
+    "sfl3",
+    "sfl4",
+];
+
+/// The reverse-domain prefix of a bundle identifier names nobody.
+fn without_domain(literal: &str) -> &str {
     let literal = literal.trim_start_matches('.');
-    let literal = ["com.", "org.", "net.", "io."]
+    ["com.", "org.", "net.", "io."]
         .iter()
         .find_map(|prefix| literal.strip_prefix(prefix))
         .unwrap_or(literal)
-        .trim_end_matches('.');
-    // A leading wildcard has to be followed by something like a bundle
-    // identifier: `*.plist` or `*.savedState` would match every app's files.
-    if component.starts_with(['*', '?', '[']) && !literal.contains('.') {
-        return false;
-    }
-    literal.chars().filter(|c| c.is_alphanumeric()).count() >= 3
+        .trim_end_matches('.')
+}
+
+fn names_something(literal: &str) -> bool {
+    let name = without_domain(literal);
+    !["com", "org", "net", "io"].contains(&name)
+        && name.chars().filter(|c| c.is_alphanumeric()).count() >= 3
 }
 
 /// Whether one path is, or contains, the other. Case is ignored because the
 /// default macOS filesystem ignores it.
 pub(super) fn paths_overlap(a: &Path, b: &Path) -> bool {
+    path_contains(a, b) || path_contains(b, a)
+}
+
+/// Whether `path` is `outer` or is inside it, ignoring case
+fn path_contains(outer: &Path, path: &Path) -> bool {
     let fold = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
-    let (a, b) = (fold(a), fold(b));
-    a.starts_with(&b) || b.starts_with(&a)
+    fold(path).starts_with(fold(outer))
 }
 
 /// Work out what `--zap` removes for every cask the prune plan removes.
@@ -329,11 +370,20 @@ pub(super) fn plan_cask_zap_in(
         .iter()
         .map(|candidate| candidate.token.clone())
         .collect::<BTreeSet<_>>();
-    let installed = InstalledCasks::read(&home, state_dir, removing)?;
+    let mut left = Vec::new();
+    for candidate in plan.remove.iter().filter(|c| c.forced.is_some()) {
+        for target in &candidate.receipt.targets {
+            if !forced_prune_target_removable(candidate, target)? {
+                left.push(target.path.clone());
+            }
+        }
+    }
+    let installed = InstalledCasks::read(&home, state_dir, removing, left)?;
     for candidate in &mut plan.remove {
         let Some(record) = &candidate.receipt.zap else {
             candidate.zap = Some(CaskZapPlan {
                 home: home.root.clone(),
+                reserved: home.reserved.clone(),
                 actions: Vec::new(),
                 notes: vec![
                     "nothing to zap: it was installed before mise recorded zap steps".to_string(),
@@ -343,6 +393,7 @@ pub(super) fn plan_cask_zap_in(
         };
         let mut zap = CaskZapPlan {
             home: home.root.clone(),
+            reserved: home.reserved.clone(),
             ..Default::default()
         };
         if !record.unsupported.is_empty() {
@@ -374,7 +425,7 @@ pub(super) fn plan_cask_zap_in(
                         if kind == CaskZapKind::Rmdir && !resolved.symlink_metadata()?.is_dir() {
                             return Ok(None);
                         }
-                        installed.check(kind, &resolved)?;
+                        installed.check(&resolved)?;
                         Ok(Some(resolved))
                     });
                     match checked {
@@ -409,43 +460,56 @@ pub(super) fn plan_cask_zap_in(
 struct InstalledCasks {
     /// Casks the plan expects to be gone
     removing: BTreeSet<String>,
-    zap_paths: Vec<(String, PathBuf)>,
+    zap_paths: Vec<(String, CaskZapKind, PathBuf)>,
     claims: CaskClaims,
+    /// Files of pruned casks that a forced prune does not remove
+    left: Vec<PathBuf>,
 }
 
 impl InstalledCasks {
-    fn read(home: &ZapHome, state_dir: &Path, removing: BTreeSet<String>) -> Result<Self> {
+    fn read(
+        home: &ZapHome,
+        state_dir: &Path,
+        removing: BTreeSet<String>,
+        left: Vec<PathBuf>,
+    ) -> Result<Self> {
         Ok(Self {
             zap_paths: retained_zap_paths(home, &removing)?,
             claims: CaskClaims::read_in(state_dir)?,
             removing,
+            left,
         })
     }
 
     /// Fail when removing `path` would take something from one of these casks
-    fn check(&self, kind: CaskZapKind, path: &Path) -> Result<()> {
-        // `rmdir` only takes empty directories, so it cannot lose anything
-        // another cask's `zap` would also remove.
-        if kind != CaskZapKind::Rmdir
-            && let Some((token, _)) = self
-                .zap_paths
-                .iter()
-                .find(|(_, other)| paths_overlap(path, other))
-        {
+    fn check(&self, path: &Path) -> Result<()> {
+        let shared = self.zap_paths.iter().find(|(_, kind, other)| {
+            if *kind == CaskZapKind::Rmdir {
+                // That cask only wants the directory itself gone once it is
+                // empty, which says nothing about what else is inside it.
+                path_contains(path, other)
+            } else {
+                paths_overlap(path, other)
+            }
+        });
+        if let Some((token, ..)) = shared {
             bail!("the installed cask {token} also lists it");
         }
         if self.claims.overlaps_other(&self.removing, path) {
             bail!("it holds or is part of another installed cask's files");
         }
+        if self.left.iter().any(|left| paths_overlap(path, left)) {
+            bail!("it holds or is part of a file the forced prune keeps");
+        }
         Ok(())
     }
 }
 
-/// The paths that casks staying installed list for removal in their own `zap`
+/// The paths that casks staying installed list in their own `zap`
 fn retained_zap_paths(
     home: &ZapHome,
     removing: &BTreeSet<String>,
-) -> Result<Vec<(String, PathBuf)>> {
+) -> Result<Vec<(String, CaskZapKind, PathBuf)>> {
     let mut paths = Vec::new();
     let caskroom = prefix::prefix().join("Caskroom");
     for entry in std::fs::read_dir(&caskroom)? {
@@ -463,11 +527,11 @@ fn retained_zap_paths(
             else {
                 continue;
             };
-            for pattern in record.removal_patterns() {
+            for (kind, pattern) in record.patterns() {
                 // A pattern mise cannot expand is one it would not remove either.
                 for path in home.expand(pattern).unwrap_or_default() {
                     if let Ok(Some(path)) = home.resolve(&path) {
-                        paths.push((token.clone(), path));
+                        paths.push((token.clone(), kind, path));
                     }
                 }
             }
@@ -482,10 +546,10 @@ fn retained_zap_paths(
 /// The plan assumed every cask it lists would be removed. Callers run this
 /// after the removals, holding the same locks, so that a cask which stayed
 /// after all keeps what it shares.
-pub(super) fn apply_cask_zap(token: &str, zap: &CaskZapPlan, state_dir: &Path) {
+pub(super) fn apply_cask_zap(token: &str, zap: &CaskZapPlan, state_dir: &Path, left: &[PathBuf]) {
     let read = || -> Result<_> {
-        let home = ZapHome::new(&zap.home, &[])?;
-        let installed = InstalledCasks::read(&home, state_dir, BTreeSet::new())?;
+        let home = ZapHome::new(&zap.home, &zap.reserved)?;
+        let installed = InstalledCasks::read(&home, state_dir, BTreeSet::new(), left.to_vec())?;
         Ok((home, installed))
     };
     let (home, installed) = match read() {
@@ -507,7 +571,7 @@ pub(super) fn apply_cask_zap(token: &str, zap: &CaskZapPlan, state_dir: &Path) {
                 bail!("it moved after planning");
             }
             home.check(&action.path, &resolved)?;
-            installed.check(action.kind, &resolved)?;
+            installed.check(&resolved)?;
             let is_dir = resolved.symlink_metadata()?.is_dir();
             match action.kind {
                 CaskZapKind::Delete if is_dir => file::remove_all(&resolved)?,
@@ -540,7 +604,7 @@ pub(super) fn apply_cask_zap(token: &str, zap: &CaskZapPlan, state_dir: &Path) {
 }
 
 /// Move `path` into a new folder in the Trash, so nothing there is overwritten.
-fn move_to_trash(
+pub(super) fn move_to_trash(
     home: &Path,
     token: &str,
     folder: &mut Option<PathBuf>,
@@ -551,6 +615,9 @@ fn move_to_trash(
         None => {
             let root = home.join(".Trash");
             file::create_dir_all(&root)?;
+            if !path_is_below(&root.canonicalize()?, home) {
+                bail!("{} leads outside your home directory", root.display());
+            }
             let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S%.6f");
             let new = root.join(format!("mise-zap-{token}-{stamp}"));
             std::fs::create_dir(&new)?;
@@ -563,10 +630,15 @@ fn move_to_trash(
     let mut destination = folder.join(name);
     let mut index = 1;
     while destination.symlink_metadata().is_ok() {
+        // Only a directory created here is free: a trashed file may itself be
+        // named like a number.
         index += 1;
         let numbered = folder.join(index.to_string());
-        file::create_dir_all(&numbered)?;
-        destination = numbered.join(name);
+        match std::fs::create_dir(&numbered) {
+            Ok(()) => destination = numbered.join(name),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err.into()),
+        }
     }
     std::fs::rename(path, &destination)?;
     Ok(())

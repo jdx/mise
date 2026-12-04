@@ -12089,11 +12089,21 @@ fn cask_zap_wildcards_must_name_one_app() {
         "com.example.*",
         "*.com.example.app",
         "com.example.app.sfl*",
+        "com.example*.plist",
         ".example*",
     ] {
         assert!(wildcard_is_specific(specific), "{specific}");
     }
-    for broad in ["*", "com.*", "*.plist", "*.savedState", "*.com.apple", "a*"] {
+    for broad in [
+        "*",
+        "com.*",
+        "com.*.plist",
+        "*.plist",
+        "*.savedState",
+        "*.com.apple",
+        "*.com.apple.plist",
+        "a*",
+    ] {
         assert!(!wildcard_is_specific(broad), "{broad}");
     }
 }
@@ -12386,5 +12396,82 @@ fn cask_zap_keeps_files_inside_another_casks_app() -> Result<()> {
     let zap = plan.remove[0].zap.as_ref().unwrap();
     assert!(zap.actions.is_empty());
     assert!(zap.notes[0].contains("another installed cask's files"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cask_zap_keeps_what_a_forced_prune_keeps() -> Result<()> {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let tmp = trusted_tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let prefix = root.join("prefix");
+    let home = root.join("home");
+    let _guard = BrewPrefixGuard::set(&prefix);
+    file::create_dir_all(home.join("tool"))?;
+    write_zap_test_cask(
+        &prefix.join("Caskroom"),
+        "example",
+        Some(CaskZapRecord {
+            trash: vec!["~/tool".to_string()],
+            ..Default::default()
+        }),
+    )?;
+    // A target in no allowed root, which a forced prune leaves in place
+    let kept = home.join("tool/kept");
+    file::write(&kept, "mine")?;
+    let receipt_dir = prefix.join("Caskroom/example/1.0.0");
+    let mut receipt = read_receipt(&receipt_dir)?.unwrap();
+    receipt.targets[0] = CaskTargetRecord {
+        fingerprint: cask_target_fingerprint(&kept)?,
+        path: kept.clone(),
+        uninstall: None,
+    };
+    receipt.binaries = Vec::new();
+    receipt.prune_safe = false;
+    file::write(
+        receipt_dir.join(".mise-cask.toml"),
+        toml::to_string_pretty(&receipt)?,
+    )?;
+    let state_dir = root.join("state");
+    let mut plan = cask_prune_plan_from_tokens(&BTreeSet::new(), &state_dir, true)?;
+
+    plan_cask_zap_in(&mut plan, &home, &state_dir, &[])?;
+
+    let zap = plan.remove[0].zap.as_ref().unwrap();
+    assert!(zap.actions.is_empty());
+    assert!(zap.notes[0].contains("the forced prune keeps"));
+    assert_eq!(apply_cask_prune_plan_in(&plan, false, &state_dir)?, 1);
+    assert!(kept.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cask_zap_trash_stays_in_home_and_never_overwrites() -> Result<()> {
+    let tmp = trusted_tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let home = root.join("home");
+    let outside = root.join("outside");
+    file::create_dir_all(&home)?;
+    file::create_dir_all(&outside)?;
+    for (path, body) in [("a/2", "two"), ("a/name", "first"), ("b/name", "second")] {
+        file::create_dir_all(home.join(path).parent().unwrap())?;
+        file::write(home.join(path), body)?;
+    }
+    let mut folder = None;
+    for path in ["a/2", "a/name", "b/name"] {
+        move_to_trash(&home, "example", &mut folder, &home.join(path))?;
+    }
+    let folder = folder.unwrap();
+    assert_eq!(file::read_to_string(folder.join("name"))?, "first");
+    assert_eq!(file::read_to_string(folder.join("3/name"))?, "second");
+
+    std::fs::remove_dir_all(home.join(".Trash"))?;
+    std::os::unix::fs::symlink(&outside, home.join(".Trash"))?;
+    file::write(home.join("file"), "stay")?;
+    assert!(move_to_trash(&home, "example", &mut None, &home.join("file")).is_err());
+    assert!(home.join("file").exists());
+    assert!(std::fs::read_dir(&outside)?.next().is_none());
     Ok(())
 }
