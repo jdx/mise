@@ -2005,7 +2005,7 @@ pub(super) fn validate_cask_prune_candidate(candidate: &CaskPruneCandidate) -> R
             || !allowed_binary_target_roots()
                 .iter()
                 .any(|root| path_is_below(path, root))
-            || !symlink_resolves_below(path, &candidate.version_dir)
+            || !binary_link_is_owned(path, &candidate.version_dir, &receipt.apps)
         {
             bail!(
                 "binary target is not an owned Caskroom symlink: {}",
@@ -2088,16 +2088,40 @@ pub(super) fn staged_app_matches_target(record: &CaskTargetRecord, staged: &Path
         .unwrap_or(false)
 }
 
-pub(super) fn symlink_resolves_below(path: &Path, root: &Path) -> bool {
-    let Ok(target) = std::fs::read_link(path) else {
+/// Whether a binary link leads to something the cask installed.
+///
+/// Either the whole chain stays in the versioned Caskroom directory, or it is
+/// the two links mise makes for an `$APPDIR` binary: the target points to an
+/// entry in that directory, and the entry points into one of the receipt's own
+/// apps, which the caller verifies separately. The second link is read rather
+/// than resolved, because an app may ship the binary as a link of its own.
+pub(super) fn binary_link_is_owned(path: &Path, version_dir: &Path, apps: &[PathBuf]) -> bool {
+    if symlink_resolves_below(path, version_dir) {
+        return true;
+    }
+    let Some(staged) = symlink_destination(path) else {
         return false;
     };
-    let target = if target.is_absolute() {
-        target
-    } else {
-        path.parent().unwrap_or_else(|| Path::new("/")).join(target)
-    };
-    path_starts_with_resolved_root(&target, root)
+    if !path_is_below(&staged, version_dir)
+        || !staged
+            .parent()
+            .is_some_and(|parent| path_starts_with_resolved_root(parent, version_dir))
+    {
+        return false;
+    }
+    symlink_destination(&staged)
+        .is_some_and(|source| apps.iter().any(|app| path_is_below(&source, app)))
+}
+
+/// Where the link at `path` points, following only that one link.
+fn symlink_destination(path: &Path) -> Option<PathBuf> {
+    std::fs::read_link(path)
+        .ok()
+        .map(|target| resolve_symlink_target(path, target))
+}
+
+pub(super) fn symlink_resolves_below(path: &Path, root: &Path) -> bool {
+    symlink_destination(path).is_some_and(|target| path_starts_with_resolved_root(&target, root))
 }
 
 /// Root holding `manager`'s per-token install records.
