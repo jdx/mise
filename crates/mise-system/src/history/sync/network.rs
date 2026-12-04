@@ -22,6 +22,16 @@ pub(crate) const PUSHING_REF: &str = "refs/mise/pushing";
 #[error("{0}")]
 pub struct NetworkError(pub String);
 
+/// The repository uses the other Git object format than the local history,
+/// which must be converted to it ([`crate::history::convert`]) before
+/// anything can be fetched.
+#[derive(Debug, thiserror::Error)]
+#[error("{url} uses Git's {format} object format")]
+pub(crate) struct FormatDiffers {
+    pub(crate) url: String,
+    pub(crate) format: &'static str,
+}
+
 /// The repository and the local history use different Git object formats,
 /// which no retry can change.
 #[derive(Debug, thiserror::Error)]
@@ -133,9 +143,13 @@ impl<'a> Remote<'a> {
                 || stderr.contains("mismatched algorithms")
                 || stderr.contains("does not support this repository's object format"))
                 && let Some(format) = self.object_format()?
-                && self.repo.match_object_format(format, &self.url)?
+                && self.repo.object_format()? != format
             {
-                return self.fetch_with_depth(branch, shallow);
+                return Err(FormatDiffers {
+                    url: self.url.clone(),
+                    format,
+                }
+                .into());
             }
             if missing {
                 // an empty repository, or a branch not yet created

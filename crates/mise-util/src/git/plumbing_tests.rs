@@ -114,3 +114,98 @@ fn network_commands_override_hooks_with_a_private_directory() {
         "temporary hooks directory was not cleaned up"
     );
 }
+
+#[test]
+fn copying_into_another_object_format_keeps_refs_and_rewrites_messages() {
+    if plumbing_binary().is_none() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let source = GitPlumbing::new(temp.path().join("sha1.git"));
+    source.create_bare(Some("sha1")).unwrap();
+    let nested = "a".repeat(40);
+    let blob = source
+        .output_str(PlumbingCall::new(["hash-object", "-w", "--stdin"]).stdin(b"hello\n"))
+        .unwrap();
+    let tree = source
+        .output_str(PlumbingCall::new(["mktree"]).stdin(
+            format!("100644 blob {blob}\tfile\n160000 commit {nested}\tnested\n").as_bytes(),
+        ))
+        .unwrap();
+    let first = source
+        .output_str(PlumbingCall::new(["commit-tree", &tree, "-m", "first"]))
+        .unwrap();
+    let second = source
+        .output_str(PlumbingCall::new([
+            "commit-tree",
+            &tree,
+            "-p",
+            &first,
+            "-m",
+            &format!("points at {first}"),
+        ]))
+        .unwrap();
+    for (name, oid) in [
+        ("refs/heads/main", &second),
+        ("refs/remotes/origin/setup", &first),
+        ("refs/loose/blob", &blob),
+        ("refs/loose/tree", &tree),
+    ] {
+        source
+            .run(PlumbingCall::new(["update-ref", name, oid]))
+            .unwrap();
+    }
+
+    let dest = GitPlumbing::new(temp.path().join("sha256.git"));
+    dest.create_bare(Some("sha256")).unwrap();
+    let map = source
+        .copy_into(&dest, |message, map| {
+            let mut text = String::from_utf8_lossy(message).to_string();
+            for (old, new) in map {
+                text = text.replace(old, new);
+            }
+            text.into_bytes()
+        })
+        .unwrap();
+    assert_eq!(dest.object_format().unwrap(), "sha256");
+    assert_eq!(gitlink_id(&map[&second], "sha1").len(), 40);
+    for old in [&first, &second, &blob, &tree] {
+        assert_eq!(map[old.as_str()].len(), 64, "{old} was not mapped");
+    }
+    let head = dest
+        .output_str(PlumbingCall::new(["rev-parse", "refs/heads/main"]))
+        .unwrap();
+    assert_eq!(head, map[&second]);
+    assert_eq!(
+        dest.output_str(PlumbingCall::new([
+            "rev-parse",
+            "refs/remotes/origin/setup"
+        ]))
+        .unwrap(),
+        map[&first]
+    );
+    assert_eq!(
+        dest.output_str(PlumbingCall::new(["log", "-1", "--format=%s", &head]))
+            .unwrap(),
+        format!("points at {}", map[&first])
+    );
+    assert_eq!(
+        dest.output_str(PlumbingCall::new(["rev-parse", &format!("{head}:nested")]))
+            .unwrap(),
+        gitlink_id(&nested, "sha256")
+    );
+    assert_eq!(
+        dest.output_str(PlumbingCall::new(["rev-parse", "refs/loose/tree"]))
+            .unwrap(),
+        dest.output_str(PlumbingCall::new([
+            "rev-parse",
+            &format!("{head}^{{tree}}")
+        ]))
+        .unwrap()
+    );
+    assert_eq!(
+        dest.output(PlumbingCall::new(["cat-file", "blob", "refs/loose/blob"]))
+            .unwrap(),
+        b"hello\n"
+    );
+}

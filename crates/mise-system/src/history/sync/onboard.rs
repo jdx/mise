@@ -74,7 +74,8 @@ fn preview_store(store: &Store) -> Result<(tempfile::TempDir, Store)> {
         .ok_or_else(|| eyre::eyre!("preview requires git"))?;
     let url = url::Url::from_file_path(source.dir())
         .map_err(|_| eyre::eyre!("cannot address the local history repository"))?;
-    destination.match_object_format(&source.object_format()?, url.as_str())?;
+    // an empty store takes the local history's format, to copy it
+    preview.convert_object_format(&source.object_format()?, url.as_str())?;
     let copied = destination.network(["fetch", "--no-tags", url.as_str(), "+refs/*:refs/*"])?;
     if !copied.status.success() {
         bail!("could not snapshot the local history repository for preview");
@@ -258,7 +259,7 @@ fn probe(store: &Store, fetch_from: &str, branch: &str) -> Result<RepoState> {
     let repo = store
         .repo()
         .ok_or_else(|| eyre::eyre!("probing a setup repository requires git"))?;
-    Remote::new(repo, fetch_from).fetch_tip(branch)?;
+    crate::history::convert::fetch(store, &Remote::new(repo, fetch_from), branch, true)?;
     let upstream = repo.ref_oid(UPSTREAM_REF)?;
     let state = format::detect(repo, upstream.as_deref())?;
     state.check()?;
@@ -274,7 +275,7 @@ fn fetch_complete(store: &Store, fetch_from: &str, branch: &str) -> Result<()> {
     let repo = store
         .repo()
         .ok_or_else(|| eyre::eyre!("fetching a setup repository requires git"))?;
-    Remote::new(repo, fetch_from).fetch(branch)?;
+    crate::history::convert::fetch(store, &Remote::new(repo, fetch_from), branch, false)?;
     format::detect(repo, repo.ref_oid(UPSTREAM_REF)?.as_deref())?.check()
 }
 
@@ -523,7 +524,8 @@ fn seed_confirmed_fetch_locked(store: &Store, preview: &Store) -> Result<()> {
         .ok_or_else(|| eyre::eyre!("setup requires git"))?;
     let url = url::Url::from_file_path(source.dir())
         .map_err(|_| eyre::eyre!("cannot address the preview repository"))?;
-    destination.match_object_format(&source.object_format()?, url.as_str())?;
+    // the preview took the setup repository's format
+    store.convert_object_format(&source.object_format()?, url.as_str())?;
     let refspec = format!("+{UPSTREAM_REF}:{UPSTREAM_REF}");
     let copied = destination.network(["fetch", "--no-tags", "--", url.as_str(), &refspec])?;
     // git reports success while refusing some updates (from a shallow

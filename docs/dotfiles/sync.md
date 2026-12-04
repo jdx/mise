@@ -56,15 +56,16 @@ needs it. To keep a file out of the shared history, do not track it;
 untracking or excluding a file later keeps its earlier versions in history.
 
 Git cannot synchronize repositories with different
-[object formats](https://git-scm.com/docs/hash-function-transition), and a local
-history is SHA-1 unless it was created for a SHA-256 repository. A history with
-nothing recorded yet takes the origin's format; for an empty origin this needs
-Git 2.41 or later. Once it holds checkpoints,
-connect a SHA-1 repository, or stop the watcher, move
-`$MISE_STATE_DIR/history` aside, and connect the SHA-256 repository to start a
-new history. The old checkpoints stay in the directory you moved. After a format
-mismatch, the watcher stops synchronizing until you connect another origin or
-restart it; saving continues.
+[object formats](https://git-scm.com/docs/hash-function-transition) (SHA-1 and
+SHA-256). A new local history uses the format Git gives any new repository,
+which `init.defaultObjectFormat` in your Git config can choose. When you connect
+an origin of the other format, mise converts the local history to it, keeping
+every checkpoint and its number, and keeps the original repository beside it in
+`$MISE_STATE_DIR/history/` as `repo-<format>-<time>.git`, which you may delete.
+Conflict decisions not yet applied are asked again after a conversion. To tell
+the format of an empty origin, mise needs Git 2.41 or later; with older Git,
+publishing to an empty origin of the other format fails, and the watcher stops
+synchronizing until you connect another origin or restart it.
 
 ## Connect an origin {#sharing-across-machines}
 

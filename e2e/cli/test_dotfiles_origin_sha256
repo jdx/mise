@@ -1,68 +1,63 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2016
-# A SHA-256 setup repository: a history with nothing recorded takes its object
-# format, and one that already holds SHA-1 checkpoints is refused up front.
+# Git object formats: a new history takes the format Git gives new
+# repositories, and connecting a setup repository of the other format converts
+# the history, keeping every checkpoint and its number.
 require_cmd git
 
 origin="$PWD/sha256.git"
 git init -q --bare -b main --object-format=sha256 "$origin"
 repo="$MISE_STATE_DIR/history/repo.git"
 
-# Checkpoints recorded before connecting are SHA-1, which Git cannot push to a
-# SHA-256 repository: connecting says so and leaves no connection behind.
-echo local >~/.native
+# Checkpoints recorded before connecting are SHA-1, Git's default here.
+echo one >~/.native
 assert_succeed "mise bootstrap dotfiles track ~/.native"
-head="$(git --git-dir="$repo" rev-parse refs/heads/main)"
-assert_fail "mise bootstrap dotfiles origin set file://$origin --sync manual --yes" "uses Git's sha256 object format"
-assert "git --git-dir=$repo rev-parse refs/heads/main" "$head"
-assert_not_contains "cat $MISE_CONFIG_DIR/config.local.toml 2>/dev/null || true" "history.origin"
+echo two >~/.native
+assert_succeed "mise dot save"
+assert_succeed 'mise dot history describe latest "the second version"'
+assert "git --git-dir=$repo rev-parse --show-object-format" "sha1"
+before="$(mise dot history ls --json | jq -c '[.[] | {id, description}]')"
 
-# The watcher reports the mismatch once and stops synchronizing, rather than
-# retrying what can never work. The origin is connected while it is SHA-1, then
-# recreated as SHA-256.
-replaced="$PWD/replaced.git"
-git init -q --bare -b main "$replaced"
-assert_succeed "mise bootstrap dotfiles origin set file://$replaced --sync fetch-only --yes"
-rm -rf "$replaced"
-git init -q --bare -b main --object-format=sha256 "$replaced"
-MISE_HISTORY_FETCH_INTERVAL=1s mise bootstrap dotfiles watch --json >watch.log 2>&1 &
-watcher=$!
-trap 'kill "$watcher" 2>/dev/null || true' EXIT
-for _ in $(seq 1 150); do
-  grep -q '"event":"sync-error"' watch.log && break
-  sleep 0.2
-done
-# several fetch intervals pass without another attempt
-sleep 5
-kill "$watcher"
-wait "$watcher" 2>/dev/null || true
-assert "grep -c '\"event\":\"sync-error\"' watch.log" "1"
-assert_contains "cat watch.log" "automatic synchronization is paused"
-assert_succeed "mise bootstrap dotfiles origin --remove"
-
-# The recovery the error names: with the old history moved aside, the new one
-# takes the empty repository's format and publishes to it.
-mv "$MISE_STATE_DIR/history" "$PWD/old-history"
+# Connecting the SHA-256 repository converts the history and publishes it.
 assert_succeed "mise bootstrap dotfiles origin set file://$origin --sync manual --yes"
 assert "git --git-dir=$repo rev-parse --show-object-format" "sha256"
+assert "mise dot history ls --json | jq -c '[.[] | {id, description}]'" "$before"
+assert "ls -d $MISE_STATE_DIR/history/repo-sha1-*.git | wc -l | tr -d ' '" "1"
 assert_succeed "mise bootstrap dotfiles sync"
 assert "git --git-dir=$origin rev-parse refs/heads/main" "$(git --git-dir="$repo" rev-parse refs/heads/main)"
+assert "git --git-dir=$origin show main:home/.native" "two"
 
 # A second machine takes the published SHA-256 repository.
 export HOME="$PWD/second"
 export MISE_CONFIG_DIR="$HOME/.config/mise" MISE_STATE_DIR="$HOME/.local/state/mise"
 mkdir -p "$MISE_CONFIG_DIR"
 assert_succeed "mise bootstrap --adopt file://$origin --yes"
-assert "cat $HOME/.native" "local"
+assert "cat $HOME/.native" "two"
 assert "git --git-dir=$MISE_STATE_DIR/history/repo.git rev-parse --show-object-format" "sha256"
 
-# Protocol v0 words the mismatch differently; the history still takes the format.
+# Protocol v0 words the mismatch differently; the history still converts.
 export HOME="$PWD/v0"
 export MISE_CONFIG_DIR="$HOME/.config/mise" MISE_STATE_DIR="$HOME/.local/state/mise"
 mkdir -p "$MISE_CONFIG_DIR"
 git config --file "$HOME/.gitconfig" protocol.version 0
 assert_succeed "mise bootstrap --adopt file://$origin --yes"
 assert "git --git-dir=$MISE_STATE_DIR/history/repo.git rev-parse --show-object-format" "sha256"
+
+# The user's Git default applies to a new history, and a SHA-1 repository
+# converts it back.
+export HOME="$PWD/default"
+export MISE_CONFIG_DIR="$HOME/.config/mise" MISE_STATE_DIR="$HOME/.local/state/mise"
+mkdir -p "$MISE_CONFIG_DIR"
+git config --file "$HOME/.gitconfig" init.defaultObjectFormat sha256
+echo three >~/.native
+assert_succeed "mise bootstrap dotfiles track ~/.native"
+assert "git --git-dir=$MISE_STATE_DIR/history/repo.git rev-parse --show-object-format" "sha256"
+sha1="$PWD/sha1.git"
+git init -q --bare -b main --object-format=sha1 "$sha1"
+assert_succeed "mise bootstrap dotfiles origin set file://$sha1 --sync manual --yes"
+assert_succeed "mise bootstrap dotfiles sync"
+assert "git --git-dir=$MISE_STATE_DIR/history/repo.git rev-parse --show-object-format" "sha1"
+assert "git --git-dir=$sha1 show main:home/.native" "three"
 
 # An ordinary SHA-256 repository is probed, found unmarked, and cloned as before.
 plain="$PWD/plain-sha256"

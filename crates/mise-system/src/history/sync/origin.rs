@@ -94,7 +94,7 @@ async fn set_inner(
     .then_some(status_before.origin_branch.as_deref())
     .flatten();
     let branch = resolve_branch(&remote, opts.branch.as_deref(), connected)?;
-    if !remote.fetch(&branch)? {
+    if !crate::history::convert::fetch(store, &remote, &branch, false)? {
         refuse_missing_branch(&remote, &branch, &opts.url)?;
         if repo.ref_oid(UPSTREAM_REF)?.is_some() {
             repo.delete_ref(UPSTREAM_REF)?;

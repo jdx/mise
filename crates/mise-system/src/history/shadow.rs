@@ -345,48 +345,19 @@ impl HistoryRepo {
         self.git.object_format()
     }
 
-    /// Gives this history the object format of the repository at `url`: Git
-    /// cannot fetch or push between `sha1` and `sha256`. Only a history with
-    /// nothing recorded can change; `Ok(true)` says this one did.
-    pub(crate) fn match_object_format(&self, format: &str, url: &str) -> Result<bool> {
-        if self.git.object_format()? == format {
-            return Ok(false);
-        }
-        let store = self
-            .dir()
-            .parent()
-            .ok_or_else(|| eyre::eyre!("the history repository has no parent directory"))?;
-        let _lock = mise_util::lock_file::LockFile::at(&store.join("store")).lock()?;
-        // another process may have changed it while this one waited
-        let current = self.git.object_format()?;
-        if current == format {
-            return Ok(true);
-        }
-        if !self.list_refs("refs/")?.is_empty() {
-            return Err(super::sync::network::FormatMismatch {
-                url: url.to_string(),
-                message: format!(
-                    "{url} uses Git's {format} object format, but the local history ({}) uses {current} and already holds commits; Git cannot synchronize the two. Connect a {current} repository, or start a new history: stop the history watcher, move {} aside, then run `mise dot origin set {url}`. The old checkpoints stay in the moved directory.",
-                    display_path(self.dir()),
-                    display_path(store),
-                ),
-            }
-            .into());
-        }
-        self.git.reinit_bare(format).wrap_err_with(|| {
-            format!("recreating the local history in the {format} object format of {url}")
-        })?;
-        // cached ciphertext ids name objects in the old format
-        match std::fs::remove_file(store.join("index/encryption.json")) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
-            _ => {}
-        }
+    /// Rewrites this history in `format`, moving the original to `backup`,
+    /// and returns each object's new id. Callers hold the store lock and
+    /// move the bookkeeping that names objects ([`super::convert`]).
+    pub(crate) fn convert(&self, format: &str, backup: &Path) -> Result<mise_util::git::ObjectMap> {
+        let map = self
+            .git
+            .convert_bare(format, backup, super::convert::rewrite_ids)?;
+        // remembered ids name objects of the old format
         *self
             .transient
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Default::default();
-        debug!("history: the local history now uses the {format} object format of {url}");
-        Ok(true)
+        Ok(map)
     }
 
     /// The tracked set as a tree to commit: a local-only path keeps what
@@ -710,7 +681,14 @@ impl HistoryRepo {
                         self.hash_blob(path_bytes(&std::fs::read_link(&live)?).as_ref())?,
                     )
                 } else if meta.is_dir() {
-                    ("160000", mise_util::git::Git::new(&live).current_sha()?)
+                    // a nested repository may use the other object format
+                    (
+                        "160000",
+                        mise_util::git::gitlink_id(
+                            &mise_util::git::Git::new(&live).current_sha()?,
+                            self.gix()?.object_hash().to_string().as_str(),
+                        ),
+                    )
                 } else if meta.is_file() {
                     #[cfg(unix)]
                     let executable = {

@@ -293,7 +293,7 @@ pub(crate) fn sync_locked(
             // a branch that vanished from a repository this machine had
             // synced with is not an empty upstream: reading it as one would
             // queue the deletion of every file it held
-            let found = remote.fetch(&origin.branch)?;
+            let found = crate::history::convert::fetch(store, &remote, &origin.branch, false)?;
             if !found && status.upstream_commit.is_some() {
                 bail!(
                     "the setup branch `{}` is not at {} any more (renamed, or deleted?); nothing was changed. `mise dot origin set {} --branch <name>` follows a renamed branch",
