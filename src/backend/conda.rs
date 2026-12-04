@@ -24,8 +24,9 @@ use rattler_conda_types::package::{
     IndexJson, LinkJson, NoArchLinks, PackageFile, PathType, PathsJson, PythonEntryPoints,
 };
 use rattler_conda_types::{
-    Channel, ChannelConfig, GenericVirtualPackage, MatchSpec, PackageRecord, ParseStrictness,
-    RepoDataRecord, Subdir as CondaPlatform, prefix::Prefix, prefix_record::PathsEntry,
+    Channel, ChannelConfig, GenericVirtualPackage, MatchSpec, Matches, PackageName, PackageRecord,
+    ParseStrictness, RepoDataRecord, Subdir as CondaPlatform, VersionWithSource, prefix::Prefix,
+    prefix_record::PathsEntry,
 };
 use rattler_repodata_gateway::{Gateway, RepoData};
 use rattler_solve::{
@@ -318,35 +319,63 @@ impl CondaBackend {
     }
 
     /// The records the solver may choose from under the `minimum_release_age`
-    /// cutoff `before`: none released after it, whether a build of the tool or of
-    /// a dependency. A record with no release date is kept, as it is when versions
+    /// `cutoff`: none released after it, whether a build of the tool or of a
+    /// dependency. A record with no release date is kept, as it is when versions
     /// are listed.
+    ///
+    /// The exception is a version the request names exactly that has no build
+    /// old enough: naming it asks for it whatever its age, so its builds are
+    /// kept, with the packages split out of them. Its dependencies are not.
     fn released_before(
         records: Vec<RepoDataRecord>,
-        before: Option<jiff::Timestamp>,
+        specs: &[MatchSpec],
+        cutoff: Option<ReleaseCutoff>,
     ) -> Vec<RepoDataRecord> {
-        let Some(before) = before else {
+        let Some(cutoff) = cutoff else {
             return records;
         };
-        records
+        let (mut kept, held): (Vec<_>, Vec<_>) = records.into_iter().partition(|record| {
+            Self::record_released_at(&record.package_record).is_none_or(|t| t <= cutoff.before)
+        });
+        if !cutoff.exact_version {
+            return kept;
+        }
+        let requested = |record: &RepoDataRecord| {
+            specs
+                .iter()
+                .any(|spec| spec.matches(&record.package_record))
+        };
+        if kept.iter().any(&requested) {
+            return kept;
+        }
+        let (mains, others): (Vec<_>, Vec<_>) = held.into_iter().partition(&requested);
+        let splits: Vec<_> = others
             .into_iter()
-            .filter(|record| {
-                Self::record_released_at(&record.package_record).is_none_or(|t| t <= before)
+            .filter(|other| {
+                mains.iter().any(|main| {
+                    Self::is_split_package(
+                        (&main.package_record).into(),
+                        (&other.package_record).into(),
+                    )
+                })
             })
-            .collect()
+            .collect();
+        kept.extend(mains);
+        kept.extend(splits);
+        kept
     }
 
     /// Fetch repodata and solve the conda environment for the given specs and platform,
-    /// choosing only from packages released by `before` (the `minimum_release_age` cutoff).
+    /// choosing from the packages the `minimum_release_age` `cutoff` admits.
     async fn solve_packages(
         &self,
         specs: Vec<MatchSpec>,
         platform: CondaPlatform,
         opts: CondaOptions<'_>,
-        before: Option<jiff::Timestamp>,
+        cutoff: Option<ReleaseCutoff>,
     ) -> Result<Vec<RepoDataRecord>> {
         let records = Self::fetch_records(&specs, platform, opts).await?;
-        Self::solve_records(records, specs, platform, before)
+        Self::solve_records(records, specs, platform, cutoff)
     }
 
     /// Fetch the channel's repodata for `specs` and their dependencies on
@@ -369,7 +398,7 @@ impl CondaBackend {
     }
 
     /// The records `mise lock` locks: those `fetch` returns, solved for `specs` on
-    /// `platform` under the `before` cutoff. Each failure says which step failed. The
+    /// `platform` under the `minimum_release_age` `cutoff`. Each failure says which step failed. The
     /// fetch's and the solver's own errors can quote a channel URL with a token in it,
     /// so they are dropped, chain and all, rather than masked.
     async fn lock_records(
@@ -378,24 +407,27 @@ impl CondaBackend {
         platform: CondaPlatform,
         tool_name: &str,
         target: &str,
-        before: Option<jiff::Timestamp>,
+        cutoff: Option<ReleaseCutoff>,
     ) -> Result<Vec<RepoDataRecord>> {
         let fetched = fetch.await.map_err(|_| {
             eyre::eyre!("failed to fetch conda repodata for {tool_name} for {target}")
         })?;
-        Self::solve_records(fetched, specs, platform, before)
-            .map_err(|_| eyre::eyre!("{}", lock_solve_failure(tool_name, target, before)))
+        Self::solve_records(fetched, specs, platform, cutoff).map_err(|_| {
+            let before = cutoff.map(|c| c.before);
+            eyre::eyre!("{}", lock_solve_failure(tool_name, target, before))
+        })
     }
 
     /// Solve the conda environment for `specs` on `platform` from `records`,
-    /// choosing only from packages released by `before`.
+    /// choosing from the packages the `cutoff` admits.
     fn solve_records(
         records: Vec<RepoDataRecord>,
         specs: Vec<MatchSpec>,
         platform: CondaPlatform,
-        before: Option<jiff::Timestamp>,
+        cutoff: Option<ReleaseCutoff>,
     ) -> Result<Vec<RepoDataRecord>> {
-        let flat_records = Self::released_before(records, before);
+        let flat_records = Self::released_before(records, &specs, cutoff);
+        let before = cutoff.map(|c| c.before);
         let virtual_packages = Self::detect_virtual_packages(platform)?;
 
         let task = SolverTask {
@@ -931,7 +963,7 @@ impl CondaBackend {
     /// Whether `package` was split out of `main`: `main` names it `<main>-...`, gives it
     /// its own version and depends on that exact build. conda-forge moved `psql` and
     /// `pg_isready` out of `postgresql` into such a `postgresql-client`.
-    fn is_split_package(main: &IndexJson, package: &IndexJson) -> bool {
+    fn is_split_package(main: PackageIdentity<'_>, package: PackageIdentity<'_>) -> bool {
         let name = package.name.as_normalized();
         let version = package.version.as_str();
         package.version == main.version
@@ -941,7 +973,7 @@ impl CondaBackend {
             && main.depends.iter().any(|spec| {
                 spec.split_whitespace()
                     .map(|part| part.trim_start_matches('='))
-                    .eq([name, &*version, package.build.as_str()])
+                    .eq([name, &*version, package.build])
             })
     }
 
@@ -953,7 +985,7 @@ impl CondaBackend {
         };
         let mut paths = main.paths;
         for package in packages {
-            if Self::is_split_package(&main.index, &package.index) {
+            if Self::is_split_package((&main.index).into(), (&package.index).into()) {
                 paths.extend(package.paths);
             }
         }
@@ -1021,14 +1053,14 @@ impl CondaBackend {
         let raw_opts = tv.request.options().literal();
         let opts = CondaOptions::new(&raw_opts);
         // The tool's cutoff, not `ctx.before_date`, which an exact pin clears: an exact
-        // version names no build, so its builds are held back like any other package,
-        // and the install solves the same packages as `mise lock`.
+        // version names no build and no dependency, so they are still held back, and
+        // the install solves the same packages as `mise lock`.
         let records = self
             .solve_packages(
                 vec![match_spec],
                 Self::current_conda_platform()?,
                 opts,
-                tv.before_date,
+                ReleaseCutoff::of(tv),
             )
             .await?;
 
@@ -1766,7 +1798,7 @@ impl CondaBackend {
             platform,
             &tool_name,
             &target.to_key(),
-            tv.before_date,
+            ReleaseCutoff::of(tv),
         )
         .await?;
 
@@ -1813,6 +1845,56 @@ impl CondaBackend {
             "sha256:{}",
             hash::file_hash_sha256(&archive, None)?
         ))
+    }
+}
+
+/// The `minimum_release_age` cutoff a solve chooses under.
+#[derive(Debug, Clone, Copy)]
+struct ReleaseCutoff {
+    before: jiff::Timestamp,
+    /// The request names the version being solved, rather than the cutoff
+    /// having chosen it from a prefix or `latest`.
+    exact_version: bool,
+}
+
+impl ReleaseCutoff {
+    fn of(tv: &ToolVersion) -> Option<Self> {
+        tv.before_date.map(|before| Self {
+            before,
+            exact_version: tv.request_pinned_this_version(),
+        })
+    }
+}
+
+/// What tells whether one package was split out of another, as a channel record
+/// and an installed package's `index.json` both give it.
+#[derive(Clone, Copy)]
+struct PackageIdentity<'a> {
+    name: &'a PackageName,
+    version: &'a VersionWithSource,
+    build: &'a str,
+    depends: &'a [String],
+}
+
+impl<'a> From<&'a IndexJson> for PackageIdentity<'a> {
+    fn from(index: &'a IndexJson) -> Self {
+        Self {
+            name: &index.name,
+            version: &index.version,
+            build: index.build.as_str(),
+            depends: &index.depends,
+        }
+    }
+}
+
+impl<'a> From<&'a PackageRecord> for PackageIdentity<'a> {
+    fn from(record: &'a PackageRecord) -> Self {
+        Self {
+            name: &record.name,
+            version: &record.version,
+            build: record.build.as_str(),
+            depends: &record.depends,
+        }
     }
 }
 
@@ -2068,7 +2150,7 @@ impl Backend for CondaBackend {
             platform,
             &tool_name,
             &target.to_key(),
-            tv.before_date,
+            ReleaseCutoff::of(tv),
         )
         .await?;
 
@@ -2199,6 +2281,7 @@ mod tests {
     #[cfg(unix)]
     use crate::file;
     use crate::toolset::ToolVersionOptions;
+    use itertools::Itertools;
     use rattler_conda_types::package::{
         ArchiveIdentifier, CondaArchiveType, DistArchiveType, IndexJson,
     };
@@ -2492,14 +2575,17 @@ mod tests {
         new.package_record.subdir = "noarch".to_string();
         let cutoff: jiff::Timestamp = "2024-06-01T00:00:00Z".parse().unwrap();
         let spec = || vec![exact_match_spec("vim", "9.2.0").unwrap()];
-        let lock = |fetched: eyre::Result<Vec<_>>, before| {
+        let lock = |fetched: eyre::Result<Vec<_>>, before: Option<jiff::Timestamp>| {
             CondaBackend::lock_records(
                 async { fetched },
                 spec(),
                 CondaPlatform::NoArch,
                 "vim",
                 "linux-x64",
-                before,
+                before.map(|before| super::ReleaseCutoff {
+                    before,
+                    exact_version: false,
+                }),
             )
         };
 
@@ -2547,14 +2633,67 @@ mod tests {
                 .map(|r| r.package_record.build.to_string())
                 .collect::<Vec<_>>()
         };
+        let spec = [super::exact_match_spec("vim", "9.1.0").unwrap()];
+        // An exact request with a build old enough takes that one.
+        for exact_version in [false, true] {
+            let cutoff = Some(super::ReleaseCutoff {
+                before: cutoff,
+                exact_version,
+            });
+            assert_eq!(
+                builds(CondaBackend::released_before(
+                    records.clone(),
+                    &spec,
+                    cutoff
+                )),
+                ["a_0", "h_0"]
+            );
+        }
         assert_eq!(
-            builds(CondaBackend::released_before(records.clone(), Some(cutoff))),
-            ["a_0", "h_0"]
-        );
-        assert_eq!(
-            builds(CondaBackend::released_before(records, None)).len(),
+            builds(CondaBackend::released_before(records, &spec, None)).len(),
             4
         );
+    }
+
+    #[test]
+    fn an_exact_version_with_no_old_build_is_kept_without_its_dependencies() {
+        use rattler_conda_types::utils::TimestampMs;
+        let channel = "https://conda.anaconda.org/conda-forge/linux-64";
+        let record = |name: &str, version: &str, build: &str, released: &str| {
+            let url = format!("{channel}/{name}-{version}-{build}.conda");
+            let mut record = make_record(name, version, build, &url);
+            record.package_record.timestamp = Some(TimestampMs::from_timestamp_millis(
+                released.parse().unwrap(),
+            ));
+            record
+        };
+        let (old, new) = ("2024-01-01T00:00:00Z", "2024-06-10T00:00:00Z");
+        let mut main = record("postgresql", "19.0", "a_0", new);
+        main.package_record.depends = vec![
+            "libpq 19.0 l_0".to_string(),
+            "postgresql-client 19.0 c_0".to_string(),
+        ];
+        let records = vec![
+            main,
+            record("postgresql", "18.0", "z_0", new),
+            record("postgresql-client", "19.0", "c_0", new),
+            record("libpq", "19.0", "l_0", new),
+            record("readline", "8.3", "r_0", old),
+        ];
+        let spec = [super::exact_match_spec("postgresql", "19.0").unwrap()];
+        let kept = |exact_version| {
+            let cutoff = Some(super::ReleaseCutoff {
+                before: "2024-06-01T00:00:00Z".parse().unwrap(),
+                exact_version,
+            });
+            CondaBackend::released_before(records.clone(), &spec, cutoff)
+                .iter()
+                .map(|r| r.package_record.build.to_string())
+                .sorted()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kept(true), ["a_0", "c_0", "r_0"]);
+        assert_eq!(kept(false), ["r_0"]);
     }
 
     #[test]
@@ -2973,7 +3112,8 @@ mod tests {
             ],
         );
         let split = |name, version, build| {
-            CondaBackend::is_split_package(&main, &index_json(name, version, build, &[]))
+            let package = index_json(name, version, build, &[]);
+            CondaBackend::is_split_package((&main).into(), (&package).into())
         };
         assert!(split("postgresql-client", "19.0", "h14bf09d_4"));
         // not named after the tool

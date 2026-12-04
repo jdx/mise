@@ -708,7 +708,8 @@ version, but not the dependencies its installer or compiler fetches. See the
 [npm](/dev-tools/backends/npm.html) and [PyPI](/dev-tools/backends/pypi.html)
 backend pages for how they pass the cutoff to their package managers. `conda:`
 solves the environment without the packages released after the cutoff, so a new
-build of an older version of the tool or of a dependency is held back too. A
+build of an older version of the tool or of a dependency is held back too (see
+[the exception for exact versions](#what-the-cutoff-applies-to)). A
 package's release date is when the channel indexed it, or, when the channel does
 not record that, the build time its builder recorded. A package with neither is
 kept.
@@ -718,9 +719,13 @@ kept.
 The cutoff applies when mise has to choose a version, for a prefix such as
 `node@24` or for `latest`. These are not filtered:
 
-- An exact version such as `node@24.0.0`. `conda:` is the exception: an exact
-  version names no build, so its solve still leaves out builds and dependencies
-  released after the cutoff, and fails when nothing older solves.
+- An exact version such as `node@24.0.0`. For `conda:`, an exact version names
+  no build and no dependency, so its solve still leaves out dependencies
+  released after the cutoff, and newer builds of a version that has an older
+  one. A version with no build that old is installed from its newer builds,
+  along with the packages
+  [split out of it](/dev-tools/backends/conda.html#how-commands-run). The
+  install fails when its dependencies cannot be solved from older packages.
 - A version recorded in [`mise.lock`](/dev-tools/mise-lock.html), so a reviewed
   selection stays reproducible while the release is inside the window. `npm:`
   and `pypi:` still apply the cutoff to transitive dependencies that the lockfile
