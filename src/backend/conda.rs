@@ -30,7 +30,7 @@ use rattler_conda_types::{
 };
 use rattler_repodata_gateway::{Gateway, RepoData};
 use rattler_solve::{
-    ChannelPriority, RepoDataIter, SolveStrategy, SolverImpl, SolverTask,
+    ChannelPriority, RepoDataIter, SolveError, SolveStrategy, SolverImpl, SolverTask,
     resolvo::Solver as ResolvoSolver,
 };
 use rattler_virtual_packages::{VirtualPackageOverrides, VirtualPackages};
@@ -418,18 +418,22 @@ impl CondaBackend {
         let has_newer_builds = start
             .iter()
             .any(|record| !cutoff.is_old_enough(&record.package_record));
-        let error = match Self::solve_available(start, &specs, &virtual_packages) {
-            Ok(solved) => return Ok(solved),
-            Err(e) => eyre::eyre!(
+        let failed = |e: SolveError| {
+            eyre::eyre!(
                 "conda solve failed under the minimum_release_age cutoff {}: {e}",
                 cutoff.before
-            ),
+            )
         };
-        if !has_newer_builds {
-            return Err(error);
+        match Self::solve_available(start, &specs, &virtual_packages) {
+            Ok(solved) => Ok(solved),
+            // The error of the solve that could take newer dependencies says
+            // what stands in the way even with them.
+            Err(_) if has_newer_builds => {
+                Self::solve_with_newer_dependencies(&records, &specs, &virtual_packages, cutoff)
+                    .map_err(failed)
+            }
+            Err(e) => Err(failed(e)),
         }
-        Self::solve_with_newer_dependencies(&records, &specs, &virtual_packages, cutoff)
-            .ok_or(error)
     }
 
     /// Solves with newer dependencies allowed, then takes away the newer records
@@ -442,7 +446,7 @@ impl CondaBackend {
         specs: &[MatchSpec],
         virtual_packages: &[GenericVirtualPackage],
         cutoff: ReleaseCutoff,
-    ) -> Option<Vec<RepoDataRecord>> {
+    ) -> std::result::Result<Vec<RepoDataRecord>, SolveError> {
         let newer_dependency = |record: &RepoDataRecord| {
             !cutoff.is_old_enough(&record.package_record) && !is_requested(specs, record)
         };
@@ -458,7 +462,7 @@ impl CondaBackend {
                         })
                 })
                 .collect();
-            Self::solve_available(available, specs, virtual_packages).ok()
+            Self::solve_available(available, specs, virtual_packages)
         };
         let taken = |solved: &[RepoDataRecord]| -> BTreeSet<String> {
             solved
@@ -475,16 +479,16 @@ impl CondaBackend {
             let mut without = allowed.clone();
             without.remove(&name);
             match solve(Some(&without)) {
-                Some(fewer) => {
+                Ok(fewer) => {
                     allowed = taken(&fewer);
                     solved = fewer;
                 }
-                None => {
+                Err(_) => {
                     needed.insert(name);
                 }
             }
         }
-        Some(solved)
+        Ok(solved)
     }
 
     /// One solve of `specs` choosing from `available`.
@@ -492,7 +496,7 @@ impl CondaBackend {
         available: Vec<&RepoDataRecord>,
         specs: &[MatchSpec],
         virtual_packages: &[GenericVirtualPackage],
-    ) -> std::result::Result<Vec<RepoDataRecord>, rattler_solve::SolveError> {
+    ) -> std::result::Result<Vec<RepoDataRecord>, SolveError> {
         let task = SolverTask {
             available_packages: [RepoDataIter(available)],
             specs: specs.to_vec(),
@@ -2829,6 +2833,16 @@ mod tests {
             solve_exact(records, "9.2").unwrap(),
             ["helper-2.0-h_0", "vim-9.2-a_0", "x-1.0-h_0"]
         );
+    }
+
+    #[test]
+    fn a_failed_exact_solve_names_what_blocked_it_with_newer_dependencies() {
+        let records = vec![
+            released("vim-9.2-a_0", NEW, &["bridge"]),
+            released("bridge-1.0-h_0", NEW, &["leaf"]),
+        ];
+        let err = solve_exact(records, "9.2").unwrap_err();
+        assert!(err.to_string().contains("leaf"), "{err}");
     }
 
     #[test]
