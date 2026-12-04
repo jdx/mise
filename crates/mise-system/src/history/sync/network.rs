@@ -25,8 +25,12 @@ pub struct NetworkError(pub String);
 /// The repository and the local history use different Git object formats,
 /// which no retry can change.
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub(crate) struct FormatMismatch(pub(crate) String);
+#[error("{message}")]
+pub(crate) struct FormatMismatch {
+    /// The repository the failed synchronization used.
+    pub(crate) url: String,
+    pub(crate) message: String,
+}
 
 /// Authentication belongs in a credential helper or SSH agent, never in
 /// persisted connection URLs or the errors recorded in history health.
@@ -214,10 +218,13 @@ impl<'a> Remote<'a> {
         // Only Git older than 2.41 gets this far with an empty repository
         // of the other format.
         if stderr.contains("does not support this repository's hash algorithm") {
-            return Err(FormatMismatch(format!(
-                "pushing to {}: {stderr}\nThe repository and the local history use different Git object formats. Git 2.41 or later lets mise detect an empty repository's format; see https://mise.jdx.dev/dotfiles/sync.html#before-you-connect",
-                self.url
-            ))
+            return Err(FormatMismatch {
+                url: self.url.clone(),
+                message: format!(
+                    "pushing to {}: {stderr}\nThe repository and the local history use different Git object formats. Git 2.41 or later lets mise detect an empty repository's format; see https://mise.jdx.dev/dotfiles/sync.html#before-you-connect",
+                    self.url
+                ),
+            }
             .into());
         }
         if stderr.contains("stale info")

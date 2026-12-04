@@ -847,18 +847,20 @@ async fn finish_sync(
     let now = Instant::now();
     let outcome = match outcome {
         Ok(outcome) => outcome,
-        Err(err) if err.downcast_ref::<FormatMismatch>().is_some() => {
-            capture.sync_halted();
-            capture.out.emit(
-                "sync-error",
-                &format!(
-                    "could not synchronize: {err:#}; automatic synchronization is paused until the origin changes or the watcher restarts (saving continues meanwhile)"
-                ),
-                json!({ "message": format!("{err:#}") }),
-            );
-            return None;
-        }
         Err(err) => {
+            if let Some(mismatch) = err.downcast_ref::<FormatMismatch>() {
+                let next = if capture.sync_halted(&mismatch.url) {
+                    "automatic synchronization is paused until the origin changes or the watcher restarts"
+                } else {
+                    "the origin has changed since"
+                };
+                capture.out.emit(
+                    "sync-error",
+                    &format!("could not synchronize: {err:#}; {next} (saving continues meanwhile)"),
+                    json!({ "message": format!("{err:#}") }),
+                );
+                return None;
+            }
             let retry_in = capture.sync_failed(now);
             capture.out.emit(
                 "sync-error",
@@ -1097,6 +1099,17 @@ impl SyncPlan {
         self.next_fetch = Some(now + retry_in);
         self.backoff = (self.backoff * 2).min(SYNC_BACKOFF_MAX);
         retry_in
+    }
+
+    /// Halts the plan after a failure no retry can change with the
+    /// repository at `url`. A synchronization that was still running when
+    /// another origin was connected leaves the new plan alone.
+    fn halt_for(&mut self, url: &str) -> bool {
+        let current = self.config.origin.0 == url;
+        if current {
+            self.halt();
+        }
+        current
     }
 
     fn halt(&mut self) {
@@ -1838,10 +1851,8 @@ impl Capture {
         retry_in
     }
 
-    fn sync_halted(&mut self) {
-        if let Some(plan) = &mut self.sync {
-            plan.halt();
-        }
+    fn sync_halted(&mut self, url: &str) -> bool {
+        self.sync.as_mut().is_some_and(|plan| plan.halt_for(url))
     }
 
     fn sync_succeeded(&mut self, now: Instant) {
@@ -2451,7 +2462,7 @@ mod sync_plan_tests {
     fn a_halted_plan_schedules_nothing_until_the_origin_changes() {
         let start = Instant::now();
         let mut plan = SyncPlan::new(config(SyncMode::Sync, 300, 900), start);
-        plan.halt();
+        assert!(plan.halt_for("file:///setup.git"));
         plan.saved(start);
         plan.follow_up(start);
         plan.reconfigure(config(SyncMode::Sync, 10, 20), start);
@@ -2459,6 +2470,9 @@ mod sync_plan_tests {
         let mut moved = config(SyncMode::Sync, 300, 900);
         moved.origin.0 = "file:///other.git".to_string();
         plan.reconfigure(moved, start);
+        assert_eq!(plan.next_fetch, Some(start + SYNC_FIRST_FETCH));
+        // the previous origin's synchronization finishes late
+        assert!(!plan.halt_for("file:///setup.git"));
         assert_eq!(plan.next_fetch, Some(start + SYNC_FIRST_FETCH));
     }
 
