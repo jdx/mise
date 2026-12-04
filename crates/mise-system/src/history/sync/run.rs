@@ -557,8 +557,16 @@ pub(crate) fn lock_in(state_dir: &Path) -> Result<fslock::LockFile> {
 /// conversion's version of it is written. The caller holds the sync lock.
 fn finish_conversion(state_dir: &Path) -> Result<()> {
     if crate::history::convert::is_pending(state_dir) {
-        // opening the store finishes it
-        Store::open_in(state_dir)?;
+        // opening the store finishes it, unless its repository is unusable
+        let store = Store::open_in(state_dir)?;
+        if crate::history::convert::is_pending(state_dir) {
+            bail!(
+                "a conversion of the history's object format is unfinished, and the history cannot be opened to finish it: {}",
+                store
+                    .unavailable()
+                    .unwrap_or("the repository is unavailable")
+            );
+        }
     }
     Ok(())
 }

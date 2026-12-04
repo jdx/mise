@@ -770,6 +770,35 @@ mod tests {
     }
 
     #[test]
+    fn a_sync_waits_for_a_conversion_it_cannot_finish() -> Result<()> {
+        let Some((temp, store)) = store_with_checkpoints()? else {
+            return Ok(());
+        };
+        let state_dir = store.state_dir();
+        // recorded for a format the repository does not have, as when the
+        // repository could not be opened to finish it
+        store::write_json(
+            &pending_path(state_dir),
+            &Pending {
+                format: "sha256".into(),
+                backup: temp.path().join("backup.git"),
+                map: ObjectMap::new(),
+                status: None,
+                checkpoints: vec![],
+            },
+        )?;
+        let repo = HistoryRepo::path_in(state_dir);
+        let aside = temp.path().join("aside.git");
+        std::fs::rename(&repo, &aside)?;
+        // an unusable repository: a file where the directory belongs
+        std::fs::write(&repo, "")?;
+        let error = run::lock_in(state_dir).unwrap_err().to_string();
+        assert!(error.contains("unfinished"), "{error}");
+        assert!(pending_path(state_dir).exists());
+        Ok(())
+    }
+
+    #[test]
     fn a_running_operation_stops_the_conversion() -> Result<()> {
         let Some((_temp, store)) = store_with_checkpoints()? else {
             return Ok(());
