@@ -9552,6 +9552,60 @@ fn remove_obsolete_binary_links_removes_only_caskroom_symlinks() -> Result<()> {
     Ok(())
 }
 
+/// An `$APPDIR` binary is two links: `<prefix>/bin` to the Caskroom, and the
+/// Caskroom to the installed app. Only the first decides ownership.
+#[cfg(unix)]
+#[test]
+fn remove_obsolete_binary_links_follows_only_the_prefix_link() -> Result<()> {
+    let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+    let tmp = tempfile::tempdir()?;
+    let _guard = BrewPrefixGuard::set(tmp.path());
+    let cask = test_cask("example", "2.0.0");
+    let token_dir = caskroom_token_dir(CaskManager::BrewCask, &cask.token);
+    let old_bin = token_dir.join("1.0.0/bin");
+    file::create_dir_all(&old_bin)?;
+    let app_bin = tmp.path().join("Applications/Example.app/Contents/MacOS");
+    file::create_dir_all(&app_bin)?;
+    mise_util::file::write(app_bin.join("kept"), "kept")?;
+    let bin = tmp.path().join("bin");
+    file::create_dir_all(&bin)?;
+
+    // The new app version may or may not still ship what the old entry named.
+    let mut owned = Vec::new();
+    for name in ["kept", "gone"] {
+        file::make_symlink(&app_bin.join(name), &old_bin.join(name))?;
+        file::make_symlink(&old_bin.join(name), &bin.join(name))?;
+        owned.push(bin.join(name));
+    }
+    // A reinstall of the same version has already replaced the entry.
+    file::make_symlink(&old_bin.join("replaced"), &bin.join("replaced"))?;
+    owned.push(bin.join("replaced"));
+
+    // Links that were pointed elsewhere since the install.
+    let elsewhere = [
+        ("direct", app_bin.join("kept")),
+        ("indirect", bin.join("direct")),
+        ("escape", token_dir.join("missing/../../outside")),
+    ];
+    let mut foreign = Vec::new();
+    for (name, destination) in elsewhere {
+        file::make_symlink(&destination, &bin.join(name))?;
+        foreign.push(bin.join(name));
+    }
+
+    let previous = [owned.clone(), foreign.clone()].concat();
+    remove_obsolete_binary_links(&cask, &previous, &[])?;
+
+    for target in owned {
+        assert!(target.symlink_metadata().is_err(), "{}", target.display());
+    }
+    for target in foreign {
+        assert!(target.symlink_metadata().is_ok(), "{}", target.display());
+    }
+    assert!(app_bin.join("kept").is_file());
+    Ok(())
+}
+
 #[test]
 fn installed_cask_version_does_not_invent_pkg_ids_from_current_api() -> Result<()> {
     let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
