@@ -115,6 +115,7 @@ fn sample(form: &str, key: &str) -> toml::Value {
         (_, "proxy") => "v = 'web'",
         (_, "proxy_idle_timeout") => "v = '30m'",
         (_, "proxy_tls") => "v = 'passthrough'",
+        (_, "ready_timeout") => "v = '15m'",
         (_, "resource") => "v = 'app_db'",
         (_, "run") => "v = 'exec other-server'",
         (_, "runtime") => "v = 'podman'",

@@ -68,6 +68,9 @@ version = "18"
 ready_cmd = { run = "pg_isready -h 127.0.0.1 -p {{ port }} -U postgres", timeout = "15m" }
 ```
 
+[Shared server providers](/daemons/sharing.html#shared-server-providers) set
+`ready_timeout` instead.
+
 Presets get no proxy hostname, because their clients do not speak HTTP. See
 [Per-daemon proxy settings](/daemons/worktrees.html#per-daemon-proxy-settings)
 to change that.

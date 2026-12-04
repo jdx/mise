@@ -140,10 +140,23 @@ version = "18"
 ```
 
 A provider accepts `preset`, `version`, `port`, `ports`, `options`, `data_dir`,
-and `tool` (to install the server from a different tool than the preset's
-default). Provider names use lowercase letters, digits, and hyphens.
+`tool` (to install the server from a different tool than the preset's
+default), and `ready_timeout`. Provider names use lowercase letters, digits, and
+hyphens.
 mise rejects a `[daemon_providers]` entry from any other config file when the
 entry is used, by `mise daemons providers` or by a daemon that selects it.
+
+A start waits up to 5 minutes for the server's readiness check, including
+first-start initialization, then stops the server and fails. A server that
+needs longer, for example to recover a large database, can set
+`ready_timeout`:
+
+```toml
+[daemon_providers.local-postgres]
+preset = "postgres"
+version = "18"
+ready_timeout = "15m"
+```
 
 A provider's `port` defaults to `"auto"`. For a provider, that always offsets
 the preset's default port by a slot derived from the provider's state

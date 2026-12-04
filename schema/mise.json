@@ -13012,6 +13012,11 @@
           "tool": {
             "type": "string",
             "description": "Tool to install the server from, in place of the preset's default."
+          },
+          "ready_timeout": {
+            "type": "string",
+            "description": "How long to wait for the server's readiness check before stopping it and failing the start, for example \"15m\". The wait includes first-start initialization. Defaults to \"5m\".",
+            "pattern": "^\\s*[0-9]"
           }
         },
         "required": ["preset", "version"]

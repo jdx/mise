@@ -18,7 +18,14 @@ pub struct Provider {
 pub(crate) const PROVIDER_PRESETS: [&str; 3] = ["postgres", "cockroachdb", "nats"];
 
 /// The keys a provider takes besides `preset` and `version`.
-pub(crate) const PROVIDER_KEYS: [&str; 5] = ["port", "ports", "options", "data_dir", "tool"];
+pub(crate) const PROVIDER_KEYS: [&str; 6] = [
+    "port",
+    "ports",
+    "options",
+    "data_dir",
+    "tool",
+    "ready_timeout",
+];
 
 pub fn directory(name: &str) -> PathBuf {
     mise_util::dirs::STATE.join("daemon-providers").join(name)
@@ -105,6 +112,7 @@ impl Provider {
                 );
             }
         }
+        let ready_timeout = take_ready_timeout(&self.name, &mut table)?;
         let root = directory(&self.name);
         if preset == "nats" {
             super::providers_nats::configure(&mut table, &root)?;
@@ -148,7 +156,7 @@ impl Provider {
 
         table.insert("proxy_idle_timeout".into(), false.into());
         table.insert("auto".into(), toml::Value::Array(vec![]));
-        presets::expand(
+        let mut daemon = presets::expand(
             "server",
             &preset,
             &version,
@@ -161,7 +169,14 @@ impl Provider {
             },
             &self.source,
             &root,
-        )
+        )?;
+        // The readiness command is mise's; only its deadline is the user's.
+        if let Some(timeout) = ready_timeout
+            && let Some(toml::Value::Table(ready)) = daemon.table.get_mut("ready_cmd")
+        {
+            ready.insert("timeout".into(), timeout.into());
+        }
+        Ok(daemon)
     }
 
     /// Management follows the user's global configuration, never a consumer's
@@ -288,6 +303,24 @@ impl Provider {
         Box::pin(rt.prepare(&root, &set, force_registration, true, &["server".into()])).await?;
         runtime::write_if_changed(&path, &desired)?;
         Ok(())
+    }
+}
+
+/// Pitchfork parses the duration; this only refuses what it would reject later
+/// with an error that does not name the provider.
+fn take_ready_timeout(name: &str, table: &mut toml::Table) -> Result<Option<String>> {
+    match table.remove("ready_timeout") {
+        None => Ok(None),
+        Some(toml::Value::String(duration))
+            if duration
+                .trim_start()
+                .starts_with(|c: char| c.is_ascii_digit()) =>
+        {
+            Ok(Some(duration))
+        }
+        Some(other) => bail!(
+            "provider {name}: ready_timeout must be a duration string such as \"15m\"; got {other}"
+        ),
     }
 }
 
@@ -505,6 +538,28 @@ mod tests {
         assert!(!base_env().contains_key("MISE_ENV"));
         assert!(!base_env().contains_key("DATABASE_URL"));
         assert!(!base_env().contains_key("GITHUB_TOKEN"));
+    }
+
+    #[test]
+    fn a_provider_sets_only_the_deadline_of_its_readiness_check() {
+        let check = |extra| provider("test", extra).daemon().unwrap().table["ready_cmd"].clone();
+        let default = check(toml::Table::new());
+        let longer = check(toml::toml! { ready_timeout = "15m" });
+        assert_eq!(default["timeout"].as_str(), Some("5m"));
+        assert_eq!(longer["timeout"].as_str(), Some("15m"));
+        assert_eq!(longer["run"], default["run"]);
+
+        for invalid in [toml::Value::from(900), "soon".into()] {
+            let p = provider(
+                "test",
+                toml::Table::from_iter([("ready_timeout".into(), invalid)]),
+            );
+            let error = p.daemon().unwrap_err().to_string();
+            assert!(
+                error.contains("ready_timeout must be a duration"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

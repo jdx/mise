@@ -85,3 +85,4 @@ port = "auto"
 ready_cmd = { run = "mise-no-such-probe", timeout = "5s" }
 TOML
 assert_fail_contains "mise daemons start bus 2>&1" "mise-no-such-probe"
+assert_not_contains "mise daemons ls --json" '"status": "running"'
