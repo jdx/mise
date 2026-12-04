@@ -112,9 +112,9 @@ impl GitPlumbing {
     /// Adds the trees to `map` by walking each copied commit's tree beside
     /// the original's, entry by entry, checking every pair already known.
     ///
-    /// fast-import drops an empty directory (a tree entry naming the empty
-    /// tree), which holds no file, so the copy may lack one; every other
-    /// entry must be there.
+    /// fast-import drops a directory that holds no file at any depth (an
+    /// empty tree, or one holding only such directories), so the copy may
+    /// lack one; every other entry must be there.
     fn pair_trees(
         &self,
         dest: &GitPlumbing,
@@ -145,7 +145,9 @@ impl GitPlumbing {
             for (mode, name, old_id) in old_objects.tree(&old)? {
                 let Some((_, _, new_id)) = copied.iter().find(|(_, other, _)| *other == name)
                 else {
-                    if mode == "40000" && old_id == old_empty {
+                    if mode == "40000"
+                        && (old_id == old_empty || old_objects.holds_no_file(&old_id)?)
+                    {
                         continue;
                     }
                     bail!(
@@ -294,6 +296,17 @@ impl Batch {
             .filter(|_| kind == "commit")
             .map(str::to_string)
             .ok_or_else(|| eyre!("{commit} is not a commit"))
+    }
+
+    /// Whether a tree holds no file, nor a link to another repository, at
+    /// any depth.
+    fn holds_no_file(&mut self, tree: &str) -> Result<bool> {
+        for (mode, _, id) in self.tree(tree)? {
+            if mode != "40000" || !self.holds_no_file(&id)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// A tree's entries as `(mode, name, id)`; a directory's mode is

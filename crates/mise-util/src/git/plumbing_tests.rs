@@ -228,7 +228,12 @@ fn copying_keeps_raw_gitlink_paths_and_survives_empty_directories() {
         .unwrap();
     let empty = mktree(b"");
     let dir = mktree(format!("100644 blob {blob}\tfile\0").as_bytes());
-    let mut listing = format!("040000 tree {dir}\tdir\0040000 tree {empty}\tempty\0").into_bytes();
+    // directories that hold no file, at any depth
+    let nested = mktree(format!("040000 tree {empty}\tinner\0").as_bytes());
+    let mut listing = format!(
+        "040000 tree {dir}\tdir\0040000 tree {empty}\tempty\0040000 tree {nested}\tnested\0"
+    )
+    .into_bytes();
     // a gitlink whose name is not UTF-8
     listing.extend_from_slice(format!("160000 commit {}\tn", "a".repeat(40)).as_bytes());
     listing.extend_from_slice(b"\xffst\0");

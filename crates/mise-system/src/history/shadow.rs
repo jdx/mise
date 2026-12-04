@@ -314,12 +314,26 @@ impl HistoryRepo {
     /// Opens the repository, creating it on first use. `Ok(None)` means no
     /// git binary mise is willing to run is available.
     pub(crate) fn open_or_init_in(state_dir: &Path) -> Result<Option<Self>> {
+        Self::open_with(state_dir, true)
+    }
+
+    /// Opens the repository only if it exists; `Ok(None)` when it does not,
+    /// or when git is unavailable.
+    pub(crate) fn open_existing_in(state_dir: &Path) -> Result<Option<Self>> {
+        Self::open_with(state_dir, false)
+    }
+
+    fn open_with(state_dir: &Path, create: bool) -> Result<Option<Self>> {
         if mise_util::git::plumbing_binary().is_none() {
             return Ok(None);
         }
         let git = GitPlumbing::new(Self::path_in(state_dir));
-        git.init_bare()
-            .wrap_err_with(|| format!("initializing {}", display_path(git.git_dir())))?;
+        if create {
+            git.init_bare()
+                .wrap_err_with(|| format!("initializing {}", display_path(git.git_dir())))?;
+        } else if !git.exists() {
+            return Ok(None);
+        }
         // the binary may exist and still be unusable (a stub, a broken
         // install): probe it once so callers can say capture is unavailable
         git.run(PlumbingCall::new(["rev-parse", "--is-bare-repository"]))

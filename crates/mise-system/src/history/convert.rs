@@ -75,12 +75,17 @@ impl Store {
                     format: format.to_string(),
                     backup: backup.clone(),
                     map: map.clone(),
+                    status_moved: false,
                     checkpoints: std::mem::take(&mut checkpoints),
                 },
             )
         })
         .wrap_err_with(|| {
-            let _ = std::fs::remove_file(pending_path(state_dir));
+            // Forgotten only while a repository is in place: an original
+            // that could not be moved back is found from it on the next open.
+            if HistoryRepo::path_in(state_dir).exists() {
+                let _ = std::fs::remove_file(pending_path(state_dir));
+            }
             format!("converting the local history to the {format} object format of {url}")
         })?;
         if empty {
@@ -91,8 +96,13 @@ impl Store {
                 display_path(&backup)
             );
         }
-        finish(self).wrap_err("moving the history's bookkeeping to the converted ids")
+        finish_locked(self).wrap_err("moving the history's bookkeeping to the converted ids")
     }
+}
+
+/// Whether a conversion has recorded what is left to do.
+pub(crate) fn is_pending(state_dir: &std::path::Path) -> bool {
+    pending_path(state_dir).exists()
 }
 
 /// What a conversion needs to finish once the repository is swapped.
@@ -103,6 +113,9 @@ struct Pending {
     /// place.
     backup: std::path::PathBuf,
     map: ObjectMap,
+    /// Whether the sync status was moved, which must happen only once.
+    #[serde(default)]
+    status_moved: bool,
     /// The index cache's records, already moved to the new ids.
     checkpoints: Vec<Checkpoint>,
 }
@@ -145,13 +158,14 @@ pub(crate) fn recover_interrupted(store: &Store) -> Result<()> {
     if store.repo().is_none() || !pending_path(store.state_dir()).exists() {
         return Ok(());
     }
-    let _lock = store.lock()?;
-    finish(store).wrap_err("finishing an interrupted conversion of the history's object format")
+    // taking the lock finishes it
+    store.lock().map(drop)
 }
 
-/// Moves the bookkeeping to the converted ids. Holds the store lock;
-/// repeating it changes nothing more.
-fn finish(store: &Store) -> Result<()> {
+/// Moves the bookkeeping to the converted ids, for a conversion that
+/// recorded it. The caller holds the store lock; repeating it changes
+/// nothing more.
+pub(crate) fn finish_locked(store: &Store) -> Result<()> {
     let path = pending_path(store.state_dir());
     let pending: Pending = match std::fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes)?,
@@ -162,7 +176,15 @@ fn finish(store: &Store) -> Result<()> {
         .repo()
         .ok_or_else(|| eyre::eyre!("converting the history requires git"))?;
     if repo.object_format()? == pending.format {
-        remap_state(store, &pending.map, &pending.checkpoints)?;
+        let state_dir = store.state_dir();
+        remap_state(store, &pending.map, &pending.checkpoints)
+            .wrap_err("finishing a conversion of the history's object format")?;
+        if !pending.status_moved {
+            move_status(state_dir, &pending.map, &pending.format)?;
+            let mut pending = pending;
+            pending.status_moved = true;
+            store::write_json(&path, &pending)?;
+        }
         if repo
             .ref_oid(super::shadow::HistoryRepo::HISTORY_REF)?
             .is_some()
@@ -232,21 +254,59 @@ fn remap_state(store: &Store, map: &ObjectMap, checkpoints: &[Checkpoint]) -> Re
         }
     }
 
+    Ok(())
+}
+
+/// Moves the sync status to the converted ids, once: it sets decisions
+/// aside and takes back ones set aside for `to`.
+fn move_status(state_dir: &std::path::Path, map: &ObjectMap, to: &str) -> Result<()> {
+    let id = |old: &str| map.get(old).cloned().unwrap_or_else(|| old.to_string());
     // Conflicts and pending applications are found again by the next sync.
     // A decision names the versions it chose by id, some of them only ever
-    // computed (an encrypted file's plaintext), so it is asked again.
+    // computed (an encrypted file's plaintext), so it cannot be moved. It is
+    // set aside instead, and valid again if the history returns to the
+    // format it was made in, as when a new origin is refused.
     let mut status = run::read_status(state_dir)?;
-    if !status.resolutions.is_empty() {
-        warn!(
-            "history: {} conflict decision(s) were made before the conversion; `mise dot status` lists the conflicts to decide again",
-            status.resolutions.len()
-        );
-    }
-    status.resolutions.clear();
-    status.conflicts.clear();
+    let set_aside = Decisions {
+        resolutions: std::mem::take(&mut status.resolutions),
+        conflicts: std::mem::take(&mut status.conflicts),
+    };
     status.pending_applications.clear();
     status.upstream_commit = status.upstream_commit.as_deref().map(id);
-    run::write_status(state_dir, &status)
+    let from = if to == "sha256" { "sha1" } else { "sha256" };
+    let returning = decisions_path(state_dir, to);
+    if let Ok(bytes) = std::fs::read(&returning)
+        && let Ok(decisions) = serde_json::from_slice::<Decisions>(&bytes)
+    {
+        status.resolutions = decisions.resolutions;
+        status.conflicts = decisions.conflicts;
+    }
+    if !set_aside.resolutions.is_empty() || !set_aside.conflicts.is_empty() {
+        if !set_aside.resolutions.is_empty() {
+            warn!(
+                "history: {} conflict decision(s) were made before the conversion; `mise dot status` lists the conflicts to decide again",
+                set_aside.resolutions.len()
+            );
+        }
+        store::write_json(&decisions_path(state_dir, from), &set_aside)?;
+    }
+    run::write_status(state_dir, &status)?;
+    match std::fs::remove_file(&returning) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Conflict decisions set aside by a conversion, valid in the format they
+/// were made in.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Decisions {
+    resolutions: std::collections::BTreeMap<String, run::Resolution>,
+    conflicts: Vec<super::sync::reconcile::Conflict>,
+}
+
+fn decisions_path(state_dir: &std::path::Path, format: &str) -> std::path::PathBuf {
+    store::store_dir_in(state_dir).join(format!("decisions-{format}.json"))
 }
 
 fn remap_checkpoint(checkpoint: &mut Checkpoint, map: &ObjectMap) {
@@ -398,6 +458,7 @@ mod tests {
                     format: "sha256".into(),
                     backup: backup.clone(),
                     map: map.clone(),
+                    status_moved: false,
                     checkpoints: vec![],
                 },
             )
@@ -423,6 +484,7 @@ mod tests {
                 format: "sha256".into(),
                 backup: backup.clone(),
                 map: ObjectMap::new(),
+                status_moved: false,
                 checkpoints: vec![],
             },
         )?;
@@ -434,6 +496,67 @@ mod tests {
         assert_eq!(numbered(&reopened)?, before);
         assert!(!backup.exists());
         assert!(!pending_path(temp.path()).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn an_open_store_finishes_a_conversion_before_using_the_index() -> Result<()> {
+        let Some((temp, store)) = store_with_checkpoints()? else {
+            return Ok(());
+        };
+        let before = numbered(&store)?;
+        let repo = store.repo().unwrap();
+        // swapped by another store, which stopped before the bookkeeping
+        repo.convert("sha256", &temp.path().join("backup.git"), |map| {
+            store::write_json(
+                &pending_path(store.state_dir()),
+                &Pending {
+                    format: "sha256".into(),
+                    backup: temp.path().join("backup.git"),
+                    map: map.clone(),
+                    status_moved: false,
+                    checkpoints: vec![],
+                },
+            )
+        })?;
+        drop(store.lock()?);
+        let after = numbered(&store)?;
+        assert_eq!(
+            after.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            before.iter().map(|(id, _)| *id).collect::<Vec<_>>()
+        );
+        assert!(after.iter().all(|(_, len)| *len == 64));
+        Ok(())
+    }
+
+    #[test]
+    fn decisions_set_aside_return_with_their_format() -> Result<()> {
+        let Some((_temp, store)) = store_with_checkpoints()? else {
+            return Ok(());
+        };
+        let state_dir = store.state_dir();
+        let mut status = run::read_status(state_dir)?;
+        status.resolutions.insert(
+            "home/.file".into(),
+            run::Resolution {
+                local: Some(("100644".into(), "a".repeat(40))),
+                remote: None,
+                live: None,
+                take_remote: true,
+                local_mode: None,
+                remote_mode: None,
+                live_mode: None,
+            },
+        );
+        run::write_status(state_dir, &status)?;
+        // a new origin of the other format, then the previous one again
+        store.convert_object_format("sha256", "file:///new.git")?;
+        assert!(run::read_status(state_dir)?.resolutions.is_empty());
+        store.convert_object_format("sha1", "file:///previous.git")?;
+        let status = run::read_status(state_dir)?;
+        assert_eq!(status.resolutions.len(), 1);
+        assert!(status.resolutions["home/.file"].take_remote);
+        assert!(!decisions_path(state_dir, "sha1").exists());
         Ok(())
     }
 

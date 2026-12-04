@@ -287,6 +287,8 @@ pub(crate) fn sync_locked(
     let mut status = read_status(state_dir)?;
     let remote = Remote::new(repo, &origin.url);
     let mut outcome = SyncOutcome::default();
+    // set while the recorded status may be newer than `status`
+    let mut status_unread = false;
 
     let result = (|| -> Result<()> {
         if !request.offline {
@@ -294,11 +296,15 @@ pub(crate) fn sync_locked(
             // synced with is not an empty upstream: reading it as one would
             // queue the deletion of every file it held
             let format = repo.object_format()?;
-            let found = crate::history::convert::fetch(store, &remote, &origin.branch, false)?;
-            // a conversion moved the recorded status to the new ids
-            if repo.object_format()? != format {
+            let fetched = crate::history::convert::fetch(store, &remote, &origin.branch, false);
+            // a conversion moved the recorded status to the new ids, even
+            // when the fetch after it failed
+            if repo.object_format().map_or(true, |now| now != format) {
+                status_unread = true;
                 status = read_status(state_dir)?;
+                status_unread = false;
             }
+            let found = fetched?;
             if !found && status.upstream_commit.is_some() {
                 bail!(
                     "the setup branch `{}` is not at {} any more (renamed, or deleted?); nothing was changed. `mise dot origin set {} --branch <name>` follows a renamed branch",
@@ -485,6 +491,10 @@ pub(crate) fn sync_locked(
         }
         Ok(())
     })();
+    if status_unread {
+        // writing `status` would undo the conversion's
+        return result.map(|()| outcome);
+    }
     if let Err(err) = &result {
         status.pending_applications.clear();
         status.last_error = Some(format!("{err:#}"));

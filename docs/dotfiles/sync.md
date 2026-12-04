@@ -62,9 +62,10 @@ which `init.defaultObjectFormat` in your Git config can choose. When you connect
 an origin of the other format, mise converts the local history to it, keeping
 every checkpoint and its number, and keeps the original repository beside it in
 `$MISE_STATE_DIR/history/` as `repo-<format>-<time>.git`, which you may delete.
-Conflict decisions not yet applied are asked again after a conversion, and a
-conversion waits for a running history operation, such as `mise dot capture`,
-to finish. To tell
+Conflict decisions not yet applied are asked again after a conversion; they
+come back if the history returns to the format they were made in, as when a new
+origin is refused. A conversion waits for a running history operation, such as
+`mise dot capture`, to finish. To tell
 the format of an empty origin, mise needs Git 2.41 or later; with older Git,
 publishing to an empty origin of the other format fails, and the watcher stops
 synchronizing until you connect another origin or restart it.
