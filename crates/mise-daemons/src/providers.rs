@@ -621,13 +621,14 @@ fn lexically_clean(path: &Path) -> PathBuf {
     for component in path.components() {
         match component {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(clean.components().next_back(), Some(Component::Normal(_))) {
+            Component::ParentDir => match clean.components().next_back() {
+                Some(Component::Normal(_)) => {
                     clean.pop();
-                } else {
-                    clean.push("..");
                 }
-            }
+                // The parent of the root is the root.
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => clean.push(".."),
+            },
             other => clean.push(other.as_os_str()),
         }
     }
@@ -1085,6 +1086,10 @@ mod tests {
         assert_eq!(
             lexically_clean(Path::new("../pg/data")),
             PathBuf::from("../pg/data")
+        );
+        assert_eq!(
+            lexically_clean(Path::new("/missing/../../pg")),
+            PathBuf::from("/pg")
         );
 
         // So does a dollar quote: the block's delimiter is one the path lacks.
