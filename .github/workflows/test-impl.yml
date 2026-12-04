@@ -24,7 +24,6 @@ permissions:
   contents: read
 
 env:
-  MBX_DISABLE: "1"
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
@@ -237,19 +236,45 @@ jobs:
           done
 
   build-ubuntu:
-    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache' }}
+    runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64-large;overrides.cache-tag=mise-build-ubuntu' }}
     timeout-minutes: 60
+    env:
+      # Keep the binary at target/debug/mise, where the steps below copy it from,
+      # with either backend.
+      MBX_TARGET_VIEWS: "0"
+      # mbx's default store budget is 5% of the cache disk with a floor of 5 GiB.
+      # This job stores 7.8 GiB, so on a volume under 156 GB mbx's cleanup would
+      # evict objects the next run needs.
+      MBX_GC_MAX_SIZE: 20GiB
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # Every trusted run keeps mbx's store and Cargo's downloads on a Namespace
+      # volume. Only pushes to main can save a volume; other runs read the copy
+      # main saved.
+      - name: Cache mbx objects and Cargo downloads on Namespace
+        if: inputs.trusted
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         with:
-          shared-key: build
-          save-if: ${{ inputs.trusted && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release' || startsWith(github.ref, 'refs/tags/v')) }}
+          path: |
+            ~/.cache/mbx
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/.global-cache
+      - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
+      # Trusted runs reuse the objects on the volume and upload nothing to
+      # GitHub's cache, which this repository already fills. Untrusted runs get
+      # the github backend, which has nothing to restore unless an untrusted
+      # push to main saved an entry, so they usually build cold.
+      - uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+        with:
+          backend: ${{ inputs.trusted && 'local' || 'github' }}
+          cache-generation: build-ubuntu-v1
+      # mise is not installed yet, so call mbx directly: a plain `cargo` here
+      # would bypass it.
       - run: |
-          cargo build --all-features --ignore-rust-version
+          mbx build --all-features --ignore-rust-version
           echo "$PWD/target/debug" >> "$GITHUB_PATH"
       - run: mise -v
       # Downstream jobs only execute this binary. Compile with line tables
@@ -407,6 +432,9 @@ jobs:
     runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache' }}
     timeout-minutes: 80
     needs: [classify-changes, build-ubuntu]
+    env:
+      # Still on rust-cache: the mise Cargo wrapper stays off here.
+      MBX_DISABLE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -510,6 +538,8 @@ jobs:
     runs-on: ${{ !inputs.trusted && 'ubuntu-latest' || 'namespace-profile-endev-linux-amd64-large;overrides.cache-tag=cache' }}
     needs: [build-ubuntu, classify-changes]
     timeout-minutes: 125
+    env:
+      MBX_DISABLE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -614,6 +644,8 @@ jobs:
     timeout-minutes: 60
     needs: [classify-changes]
     if: needs.classify-changes.outputs.full-ci == 'true'
+    env:
+      MBX_DISABLE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -631,6 +663,8 @@ jobs:
     timeout-minutes: 20
     needs: [build-ubuntu, classify-changes]
     if: needs.classify-changes.outputs.full-ci == 'true'
+    env:
+      MBX_DISABLE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -738,6 +772,7 @@ jobs:
     needs: [build-windows, classify-changes]
     if: needs.classify-changes.outputs.full-ci == 'true'
     env:
+      MBX_DISABLE: "1"
       MISE_DATA_DIR: ~/.local/share/mise
       MISE_CACHE_DIR: ~/.cache/mise
     steps:
