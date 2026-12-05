@@ -1,7 +1,6 @@
 backends = [
-  { full = "npm:@opencode/cli", min_version = "2.0.0", options = { allow_builds = [
-    "@opencode/cli",
-  ] } },
+  # GitHub releases carry OpenCode 2 from 2.2.0; aqua serves 1.x and 2.0-2.1.
+  { full = "github:anomalyco/opencode", min_version = "2.2.0", attestations_since = "2.2.0", options = { version_prefix = "v" } },
   "aqua:anomalyco/opencode",
 ]
 bins = ["opencode"]
