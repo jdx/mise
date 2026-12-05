@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use eyre::{Result, WrapErr};
+use path_absolutize::Absolutize;
 
 use crate::config::{Config, Settings};
 use crate::file;
@@ -475,8 +476,9 @@ fn resolved(path: &Path, links: u8) -> PathBuf {
     out
 }
 
-/// How many dangling links [`resolved`] follows, so a loop of them ends.
-const MAX_LINKS: u8 = 16;
+/// How many links are followed along one path, so a loop of them ends. More
+/// than any supported system follows itself.
+const MAX_LINKS: u8 = 64;
 
 async fn auto_sync(config: &Arc<Config>, syncs: Vec<PlannedSync>) {
     let settings = Settings::get();
@@ -608,13 +610,23 @@ pub struct SyncReport {
 }
 
 /// Whether `link` points where `target` records. Windows reports a junction's
-/// target with a verbatim prefix, so both sides are simplified; a target that
-/// still exists is also matched by identity.
-fn points_at(link: &Path, target: &str) -> bool {
-    std::fs::read_link(link).is_ok_and(|t| {
-        dunce::simplified(&t) == dunce::simplified(Path::new(target))
-            || same_file::is_same_file(link, target).unwrap_or(false)
+/// target with a verbatim prefix, so both sides are simplified. A link into
+/// mise's own directories whose target still exists is also matched by
+/// identity. A `local` one is not: its target is anywhere, and a person's link
+/// that leads there by another way is theirs.
+fn points_at(link: &Path, target: &str, local: bool) -> bool {
+    let recorded = Path::new(target);
+    std::fs::read_link(link).is_ok_and(|actual| {
+        dunce::simplified(&actual) == dunce::simplified(recorded)
+            // a junction is made with its `.` and `..` already applied
+            || cfg!(windows) && normalized(&actual) == normalized(recorded)
+            || !local && same_file::is_same_file(link, recorded).unwrap_or(false)
     })
+}
+
+fn normalized(path: &Path) -> Option<PathBuf> {
+    let path = dunce::simplified(path).absolutize().ok()?;
+    Some(path.into_owned())
 }
 
 /// Link each skill into `dir` under its name. Only links mise made, which
@@ -654,7 +666,7 @@ pub fn sync_skills(
     let ours = |name: &str, link: &Path| {
         before.get(name).is_some_and(|target| {
             file::is_symlink_or_junction(link)
-                && points_at(link, target)
+                && points_at(link, target, before_local.contains(name))
                 && (before_local.contains(name)
                     || roots
                         .iter()
@@ -692,7 +704,15 @@ pub fn sync_skills(
         }
         // Already right, and mise's: a link a person made to the same place
         // is still theirs and is not adopted.
-        if ours(name, &link) && file::is_symlink_to(&link, &skill.path) {
+        let right = || {
+            if skill.local {
+                // as written: the record has to keep matching the link
+                points_at(&link, &skill.path.display().to_string(), true)
+            } else {
+                file::is_symlink_to(&link, &skill.path)
+            }
+        };
+        if ours(name, &link) && right() {
             report.unchanged.push(name.to_string());
             continue;
         }
@@ -746,7 +766,8 @@ pub fn sync_skills(
                 .iter()
                 .filter(|(name, target)| {
                     let link = dir.join(name);
-                    file::is_symlink_or_junction(&link) && points_at(&link, target)
+                    file::is_symlink_or_junction(&link)
+                        && points_at(&link, target, before_local.contains(*name))
                 })
                 .map(|(name, target)| (name.clone(), target.clone())),
         );
@@ -778,14 +799,23 @@ fn is_in_place(link: &Path, source: &Path) -> bool {
             && same_file::is_same_file(link, source).unwrap_or(false)
 }
 
-/// The first link mise made that looking `path` up goes through, in whichever
-/// directory it is. A `path:` source may not rest on one: a sync moves and
-/// prunes those, from wherever it runs, and one could end up leading to itself.
-fn mise_link_on(path: &Path) -> Option<PathBuf> {
-    link_on(path, 0)
+/// What keeps a `path:` source from being used, found on the way to it.
+#[derive(Debug, PartialEq, Eq)]
+enum Obstacle {
+    /// A link mise made, in whichever directory it is. A sync moves and prunes
+    /// those, from wherever it runs, and a source resting on one could be left
+    /// dangling or leading to itself.
+    MiseLink(PathBuf),
+    /// More links than are followed, so what lies beyond them is unknown.
+    TooManyLinks,
 }
 
-fn link_on(path: &Path, links: u8) -> Option<PathBuf> {
+/// The first [`Obstacle`] that looking `path` up meets.
+fn source_obstacle(path: &Path) -> Option<Obstacle> {
+    obstacle_after(path, 0)
+}
+
+fn obstacle_after(path: &Path, links: u8) -> Option<Obstacle> {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let mut at = PathBuf::new();
     let mut parts = path.components();
@@ -795,14 +825,15 @@ fn link_on(path: &Path, links: u8) -> Option<PathBuf> {
             continue;
         }
         at.push(part);
-        if links < MAX_LINKS
-            && let Ok(target) = std::fs::read_link(&at)
-        {
+        if let Ok(target) = std::fs::read_link(&at) {
             if is_recorded(&at) {
-                return Some(at);
+                return Some(Obstacle::MiseLink(at));
+            }
+            if links >= MAX_LINKS {
+                return Some(Obstacle::TooManyLinks);
             }
             at.pop();
-            return link_on(&at.join(target).join(parts.as_path()), links + 1);
+            return obstacle_after(&at.join(target).join(parts.as_path()), links + 1);
         }
     }
     None
@@ -818,7 +849,7 @@ fn is_recorded(link: &Path) -> bool {
         state
             .links
             .get(name)
-            .is_some_and(|target| points_at(link, target))
+            .is_some_and(|target| points_at(link, target, state.local.contains(name)))
     })
 }
 
@@ -1073,17 +1104,31 @@ mod tests {
         };
         sync_skills(&target, &[skill], &roots, false).unwrap();
         let web = target.join("web");
-        assert_eq!(mise_link_on(&web), Some(web.clone()));
-        assert_eq!(mise_link_on(&web.join("sub")), Some(web.clone()));
+        assert_eq!(source_obstacle(&web), Some(Obstacle::MiseLink(web.clone())));
+        assert_eq!(
+            source_obstacle(&web.join("sub")),
+            Some(Obstacle::MiseLink(web.clone()))
+        );
         // by way of a link that is not mise's
         let alias = dir.path().join("alias");
         file::make_symlink(&web.join("sub"), &alias).unwrap();
-        assert!(mise_link_on(&alias).is_some_and(|link| same_dir(&link, &web)));
+        assert!(matches!(
+            source_obstacle(&alias),
+            Some(Obstacle::MiseLink(link)) if same_dir(&link, &web)
+        ));
         // the directory itself, and a link a person made, are theirs to name
-        assert_eq!(mise_link_on(&fetched.join("sub")), None);
+        assert_eq!(source_obstacle(&fetched.join("sub")), None);
         let own = target.join("own");
         file::make_symlink(&fetched, &own).unwrap();
-        assert_eq!(mise_link_on(&own), None);
+        assert_eq!(source_obstacle(&own), None);
+        // a chain too long to see to its end is not taken on trust
+        let mut chain = web.clone();
+        for n in 0..=MAX_LINKS {
+            let next = dir.path().join(format!("chain{n}"));
+            file::make_symlink(&chain, &next).unwrap();
+            chain = next;
+        }
+        assert_eq!(source_obstacle(&chain), Some(Obstacle::TooManyLinks));
     }
 
     #[test]
@@ -1122,6 +1167,24 @@ mod tests {
         let report = sync_skills(&claude, &skills[..1], &roots, true).unwrap();
         assert_eq!(report.pruned, ["moved"]);
         assert!(moved.is_dir(), "only the link goes");
+
+        // A person's link that leads to a local source by another way is
+        // theirs: neither replaced nor pruned.
+        let alias = dir.path().join("alias");
+        file::make_symlink(&source, &alias).unwrap();
+        file::remove_all(claude.join("kept")).unwrap();
+        file::make_symlink(&alias, &claude.join("kept")).unwrap();
+        let report = sync_skills(&claude, &skills[..1], &roots, true).unwrap();
+        assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
+        let report = sync_skills(&claude, &[], &roots, true).unwrap();
+        assert_eq!(report.pruned, Vec::<String>::new());
+        assert!(file::is_symlink_to(&claude.join("kept"), &source));
+        file::remove_all(claude.join("kept")).unwrap();
+        let report = sync_skills(&claude, &skills[..1], &roots, false).unwrap();
+        assert_eq!(report.linked, ["kept"]);
+        // A source spelled another way moves the link, and it stays mise's.
+        let report = sync_skills(&claude, &[skill("kept", &alias)], &roots, false).unwrap();
+        assert_eq!(report.linked, ["kept"]);
 
         // A source that moved takes its link along, and one that is gone
         // can still be pruned.

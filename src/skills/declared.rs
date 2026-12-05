@@ -12,7 +12,7 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use mise_config::skills::SkillDecl;
 
-use super::{DeclaredSkills, MissingSkill, Skill, SkillsScope, mise_link_on};
+use super::{DeclaredSkills, MissingSkill, Obstacle, Skill, SkillsScope, source_obstacle};
 use crate::args::BackendArg;
 use crate::config::config_file::config_root::config_root;
 use crate::config::settings::SettingsExt;
@@ -701,14 +701,19 @@ pub async fn fetch_declared(
 
 /// Why the directory a `path:` source names cannot be linked, if it cannot.
 fn local_problem(dir: &Path) -> Option<String> {
-    if let Some(link) = mise_link_on(dir) {
-        return Some(format!(
+    match source_obstacle(dir) {
+        Some(Obstacle::MiseLink(link)) => Some(format!(
             "{} goes through {}, a link mise made; name the directory it leads to",
             display_path(dir),
             display_path(&link)
-        ));
+        )),
+        Some(Obstacle::TooManyLinks) => Some(format!(
+            "{} goes through too many links; name the directory they lead to",
+            display_path(dir)
+        )),
+        None => (!dir.join("SKILL.md").is_file())
+            .then(|| format!("{} holds no SKILL.md", display_path(dir))),
     }
-    (!dir.join("SKILL.md").is_file()).then(|| format!("{} holds no SKILL.md", display_path(dir)))
 }
 
 /// The `path:` skills with nothing to link, each reported. They fail an install
