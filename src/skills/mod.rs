@@ -644,15 +644,22 @@ fn same_normalized(a: &Path, b: &Path) -> bool {
 
 fn normalized(path: &Path) -> Option<PathBuf> {
     // `dunce` keeps the prefix of a path too long to do without it
-    let path = path
-        .to_str()
-        .and_then(|text| text.strip_prefix(r"\\?\"))
-        .filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
-        .map_or(path, Path::new);
+    let plain = path.to_str().and_then(without_verbatim_prefix);
+    let path = plain.as_deref().map_or(path, Path::new);
     if !path.is_absolute() {
         return None;
     }
     Some(path.absolutize().ok()?.into_owned())
+}
+
+/// A Windows verbatim path to a drive or a network share, as it is otherwise
+/// written; `None` for any other.
+fn without_verbatim_prefix(path: &str) -> Option<String> {
+    let rest = path.strip_prefix(r"\\?\")?;
+    if let Some(share) = rest.strip_prefix(r"UNC\") {
+        return Some(format!(r"\\{share}"));
+    }
+    (rest.as_bytes().get(1) == Some(&b':')).then(|| rest.to_string())
 }
 
 /// Link each skill into `dir` under its name. Only links mise made, which
@@ -1154,6 +1161,21 @@ mod tests {
             chain = next;
         }
         assert_eq!(source_obstacle(&chain), Some(Obstacle::TooManyLinks));
+    }
+
+    #[test]
+    fn verbatim_prefixes_are_dropped() {
+        let plain = |path| without_verbatim_prefix(path);
+        assert_eq!(
+            plain(r"\\?\C:\skills\web").as_deref(),
+            Some(r"C:\skills\web")
+        );
+        assert_eq!(
+            plain(r"\\?\UNC\host\share\web").as_deref(),
+            Some(r"\\host\share\web")
+        );
+        assert_eq!(plain(r"\\?\Volume{1}\web"), None);
+        assert_eq!(plain(r"C:\skills\web"), None);
     }
 
     #[test]
