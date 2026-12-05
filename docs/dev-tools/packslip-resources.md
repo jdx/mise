@@ -285,6 +285,14 @@ skills by the config that declares them, and a directory that sets
 [`tool_config.locked`](/dev-tools/mise-lock.html#locking-one-configuration-root)
 needs an entry for each of its skills.
 
+Every project that uses a skill at one commit links the same copy in mise's data
+directory, so mise makes its files read-only (on Linux and macOS). If they are
+changed anyway, mise no longer treats the copy as the skill: `mise skills ls`
+reports it as missing, and the next `mise install` fetches the commit again. It
+moves the changed files to `.<name>.edited-<n>` beside the new copy and prints
+that path. To keep your own version of a skill, copy it into your project as an
+ordinary directory and remove its `[skills]` entry.
+
 A lockfile that records a skill has `lockfile_version = 6`. Older mise releases
 cannot read it, so update everyone who shares the file first. A lockfile in an
 earlier format than 5 needs `mise lock --upgrade` before it can record skills.

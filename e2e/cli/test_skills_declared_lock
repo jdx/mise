@@ -48,6 +48,27 @@ assert_fail "mise install" "skills do not match their lockfile"
 mv mise.lock.good mise.lock
 assert_contains "mise install 2>&1 && mise skills ls" "${sha:0:12}"
 
+# Every project links the one copy in the store, so its files are read-only.
+assert_succeed "mise skills sync"
+linked=.agents/skills/registry-submission/SKILL.md
+assert_not_contains "ls -lL $linked | cut -c1-10" "w"
+
+# A copy changed anyway is not the locked skill. An install fetches it again and
+# keeps the change aside, and another project sharing the lockfile gets the
+# locked files.
+chmod u+w "$linked"
+echo '<!-- local edit -->' >>"$linked"
+assert_contains "mise skills ls 2>&1" "to fetch them again"
+assert_contains "MISE_SKILLS_FETCH=0 mise skills ls 2>&1" "skills.fetch is off, so mise does not fetch them again"
+mkdir ../other
+cp mise.toml mise.lock ../other/
+assert_contains "cd ../other && mise install 2>&1" "was changed after mise fetched it"
+assert_succeed "cd ../other && mise skills sync"
+assert_not_contains "cat ../other/$linked" "local edit"
+assert_not_contains "cat $linked" "local edit"
+assert_contains "cat $MISE_DATA_DIR/skills/github.com/jdx/mise/$sha/.agents*/.registry-submission.edited-1/SKILL.md" "local edit"
+assert_not_contains "mise install 2>&1" "fetched ${sha:0:12}"
+
 # A changed declaration is not answered by the old entry.
 declare_skill "$sha"
 assert_fail "mise lock --check" "is not locked"
