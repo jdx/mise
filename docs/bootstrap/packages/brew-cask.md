@@ -174,6 +174,7 @@ bring an app you installed by hand under mise without replacing it,
 | --------------------------------- | ----------------------------------------------------------------- | ---------------------- |
 | App bundles (`app`)               | Installed into the application directory                          | No                     |
 | App suites (`suite`)              | Installed into the application directory as one folder            | No                     |
+| Input methods (`input_method`)    | Installed into `~/Library/Input Methods`                          | No                     |
 | Binaries and command wrappers     | Linked into `<prefix>/bin`                                        | No                     |
 | Fonts (`font`)                    | Installed into `~/Library/Fonts`                                  | `$XDG_DATA_HOME/fonts` |
 | Installer packages (`pkg`)        | Installed with `installer`, when the cask lists its `pkgutil` IDs | No                     |
@@ -182,6 +183,12 @@ bring an app you installed by hand under mise without replacing it,
 | Generic `artifact` entries        | Copied to the target the cask names                               | No                     |
 | Manual pages (`manpage`)          | Not linked                                                        | Not linked             |
 | Services and other artifact types | Not supported                                                     | Not supported          |
+
+An input method always goes into `~/Library/Input Methods`, as with Homebrew,
+whatever the [application directory](#overriding-the-application-directory) is set to. Casks
+that install one system-wide, into `/Library/Input Methods`, are not supported.
+After the first install, add the input method in System Settings → Keyboard →
+Input Sources.
 
 mise installs a cask's formula and cask dependencies first, and a declared
 cask conflict fails before anything changes. It runs a cask's `preflight` and

@@ -169,10 +169,20 @@ impl Store {
     pub(crate) fn open_in(state_dir: &Path) -> Result<Self> {
         store::ensure_store_dir_in(state_dir)?;
         let machine = store::machine();
-        let (repo, unavailable) = match HistoryRepo::open_or_init_in(state_dir) {
+        // A repository is created only under the store lock: a missing one
+        // may be one a conversion is moving, between its renames, or one it
+        // left aside when it stopped there, which is put back.
+        let (repo, unavailable) = match HistoryRepo::open_existing_in(state_dir) {
             Ok(Some(repo)) => (Some(repo), None),
-            Ok(None) => (None, Some(shadow::unavailable_reason())),
-            Err(err) => (None, Some(format!("{err:#}"))),
+            _ => {
+                let _lock = LockFile::at(&store::store_lock_path_in(state_dir)).lock()?;
+                super::convert::restore_interrupted_swap(state_dir)?;
+                match HistoryRepo::open_or_init_in(state_dir) {
+                    Ok(Some(repo)) => (Some(repo), None),
+                    Ok(None) => (None, Some(shadow::unavailable_reason())),
+                    Err(err) => (None, Some(format!("{err:#}"))),
+                }
+            }
         };
         let store = Self {
             state_dir: state_dir.to_path_buf(),
@@ -181,6 +191,7 @@ impl Store {
             machine,
         };
         super::purge::recover_interrupted(&store)?;
+        super::convert::recover_interrupted(&store)?;
         // the index is a cache of the repository: rebuild it when it is
         // missing but checkpoints exist
         if !store::index_exists_in(state_dir)
@@ -215,12 +226,17 @@ impl Store {
     }
 
     /// Serializes captures and index writes.
+    /// Takes the store lock. A conversion of the object format that another
+    /// store left unfinished is finished first, so nothing reads the index
+    /// while it still names the old ids.
     pub(crate) fn lock(&self) -> Result<fslock::LockFile> {
-        LockFile::at(&store::store_lock_path_in(&self.state_dir))
+        let lock = LockFile::at(&store::store_lock_path_in(&self.state_dir))
             .with_callback(|path| {
                 debug!("waiting for the history store lock {}", display_path(path));
             })
-            .lock()
+            .lock()?;
+        super::convert::finish_locked(self)?;
+        Ok(lock)
     }
 
     pub(crate) fn list(&self) -> Result<Vec<Entry>> {

@@ -326,10 +326,16 @@ impl TrackedSet {
         let config = crate::host::config().await?;
         let declared = Self::from_config(&config)?;
         let root = super::local::root();
-        if !super::shadow::HistoryRepo::path_in(&root).is_dir() {
-            return Ok(declared);
+        // never creates the repository: a missing one may be one a
+        // conversion is moving, which the store's lock waits for
+        let mut repo = super::shadow::HistoryRepo::open_existing_in(&root)?;
+        if repo.is_none() && super::convert::is_pending(&root) {
+            let _lock =
+                mise_util::lock_file::LockFile::at(&super::store::store_lock_path_in(&root))
+                    .lock()?;
+            repo = super::shadow::HistoryRepo::open_existing_in(&root)?;
         }
-        match super::shadow::HistoryRepo::open_or_init_in(&root)? {
+        match repo {
             Some(repo) => super::enrollment::resolve(&root, &repo, &declared, &[], &[]),
             None => Ok(declared),
         }

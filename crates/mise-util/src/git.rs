@@ -1385,6 +1385,25 @@ pub fn plumbing_binary() -> Option<&'static Path> {
     BIN.as_deref()
 }
 
+/// The object format the user's Git gives a new repository, when their
+/// configuration names one. A repository mise owns otherwise ignores the
+/// user's configuration, but the format is the one setting it follows: Git
+/// changes its own default by release, and `GIT_DEFAULT_HASH` reaches the
+/// repository's `git init` directly.
+fn default_object_format() -> Option<String> {
+    if std::env::var_os("GIT_DEFAULT_HASH").is_some() {
+        return None;
+    }
+    let mut cmd = std::process::Command::new(plumbing_binary()?);
+    detach_git_command(&mut cmd);
+    cmd.args(["config", "--get", "init.defaultObjectFormat"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let output = cmd.output().ok()?;
+    let format = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (output.status.success() && !format.is_empty()).then_some(format)
+}
+
 /// One invocation of git plumbing against a [`GitPlumbing`] repository.
 #[derive(Debug, Default)]
 pub struct PlumbingCall<'a> {
@@ -1472,8 +1491,54 @@ impl GitPlumbing {
         if let Some(parent) = self.git_dir.parent() {
             crate::file::create_dir_all(parent)?;
         }
+        self.create_bare(default_object_format().as_deref())
+    }
+
+    /// The hash algorithm of the repository's objects: `sha1` or `sha256`.
+    pub fn object_format(&self) -> Result<String> {
+        self.output_str(PlumbingCall::new(["rev-parse", "--show-object-format"]))
+    }
+
+    /// Rewrites the repository in `object_format`, keeping every ref and the
+    /// history behind it, and moves the original to `backup`. Returns each
+    /// object's new id; see [`GitPlumbing::copy_into`] for `message`.
+    /// `before_swap` runs once the copy is complete, before the original is
+    /// replaced (to record the ids, say). The original is untouched if the
+    /// copy or `before_swap` fails.
+    pub fn convert_bare(
+        &self,
+        object_format: &str,
+        backup: &Path,
+        message: impl FnMut(&[u8], &ObjectMap) -> Vec<u8>,
+        before_swap: impl FnOnce(&ObjectMap) -> Result<()>,
+    ) -> Result<ObjectMap> {
+        let parent = self
+            .git_dir
+            .parent()
+            .ok_or_else(|| eyre!("a repository needs a parent directory"))?;
+        if backup.exists() {
+            eyre::bail!("{} already exists", crate::file::display_path(backup));
+        }
+        let staging = tempfile::tempdir_in(parent)?;
+        let fresh = Self::new(staging.path().join("repo.git"));
+        fresh.create_bare(Some(object_format))?;
+        let map = self.copy_into(&fresh, message)?;
+        before_swap(&map)?;
+        std::fs::rename(&self.git_dir, backup)?;
+        if let Err(err) = std::fs::rename(&fresh.git_dir, &self.git_dir) {
+            std::fs::rename(backup, &self.git_dir)?;
+            return Err(err.into());
+        }
+        Ok(map)
+    }
+
+    fn create_bare(&self, object_format: Option<&str>) -> Result<()> {
         let mut cmd = self.base_command()?;
-        cmd.args(["init", "--bare", "--quiet"]).arg(&self.git_dir);
+        cmd.args(["init", "--bare", "--quiet"]);
+        if let Some(object_format) = object_format {
+            cmd.arg(format!("--object-format={object_format}"));
+        }
+        cmd.arg(&self.git_dir);
         run_plumbing(cmd, None)?;
         for (key, value) in [
             ("core.autocrlf", "false"),
@@ -1751,6 +1816,9 @@ impl<'a> CloneOptions<'a> {
         self
     }
 }
+
+mod convert;
+pub use convert::{ObjectMap, gitlink_id};
 
 #[cfg(test)]
 mod tests;

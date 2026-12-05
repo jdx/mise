@@ -283,6 +283,7 @@ class CaskContext
   def caveats(*) nil end
   def app(*) nil end
   def suite(*) nil end
+  def input_method(*) nil end
   def binary(*) nil end
   def pkg(*) nil end
   def font(*) nil end

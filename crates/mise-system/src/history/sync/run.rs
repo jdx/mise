@@ -287,13 +287,24 @@ pub(crate) fn sync_locked(
     let mut status = read_status(state_dir)?;
     let remote = Remote::new(repo, &origin.url);
     let mut outcome = SyncOutcome::default();
+    // set while the recorded status may be newer than `status`
+    let mut status_unread = false;
 
     let result = (|| -> Result<()> {
         if !request.offline {
             // a branch that vanished from a repository this machine had
             // synced with is not an empty upstream: reading it as one would
             // queue the deletion of every file it held
-            let found = remote.fetch(&origin.branch)?;
+            let format = repo.object_format()?;
+            let fetched = crate::history::convert::fetch(store, &remote, &origin.branch, false);
+            // a conversion moved the recorded status to the new ids, even
+            // when the fetch after it failed
+            if repo.object_format().map_or(true, |now| now != format) {
+                status_unread = true;
+                status = read_status(state_dir)?;
+                status_unread = false;
+            }
+            let found = fetched?;
             if !found && status.upstream_commit.is_some() {
                 bail!(
                     "the setup branch `{}` is not at {} any more (renamed, or deleted?); nothing was changed. `mise dot origin set {} --branch <name>` follows a renamed branch",
@@ -480,6 +491,10 @@ pub(crate) fn sync_locked(
         }
         Ok(())
     })();
+    if status_unread {
+        // writing `status` would undo the conversion's
+        return result.map(|()| outcome);
+    }
     if let Err(err) = &result {
         status.pending_applications.clear();
         status.last_error = Some(format!("{err:#}"));
@@ -530,9 +545,30 @@ pub fn lock(store: &Store) -> Result<fslock::LockFile> {
 }
 
 pub(crate) fn lock_in(state_dir: &Path) -> Result<fslock::LockFile> {
-    mise_util::lock_file::LockFile::at(&lock_path(state_dir))
+    let lock = mise_util::lock_file::LockFile::at(&lock_path(state_dir))
         .try_lock()?
-        .ok_or_else(|| eyre::eyre!("another setup sync or pull is running; retry shortly"))
+        .ok_or_else(|| eyre::eyre!("another setup sync or pull is running; retry shortly"))?;
+    finish_conversion(state_dir)?;
+    Ok(lock)
+}
+
+/// Finishes a conversion of the object format that stopped before its
+/// bookkeeping was done, so nothing reads or writes `sync.json` before the
+/// conversion's version of it is written. The caller holds the sync lock.
+fn finish_conversion(state_dir: &Path) -> Result<()> {
+    if crate::history::convert::is_pending(state_dir) {
+        // opening the store finishes it, unless its repository is unusable
+        let store = Store::open_in(state_dir)?;
+        if crate::history::convert::is_pending(state_dir) {
+            bail!(
+                "a conversion of the history's object format is unfinished, and the history cannot be opened to finish it: {}",
+                store
+                    .unavailable()
+                    .unwrap_or("the repository is unavailable")
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Changes one thing in `sync.json` under the sync lock, reading the record
@@ -554,6 +590,7 @@ pub(crate) fn lock_wait(state_dir: &Path, wait: Duration) -> Result<fslock::Lock
     let deadline = Instant::now() + wait;
     loop {
         if let Some(lock) = mise_util::lock_file::LockFile::at(&lock_path(state_dir)).try_lock()? {
+            finish_conversion(state_dir)?;
             return Ok(lock);
         }
         if Instant::now() >= deadline {

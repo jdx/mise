@@ -47,6 +47,10 @@ fn parse_cask_artifacts(cask: &Cask) -> Result<CaskArtifacts> {
             artifacts.apps.push(suite);
             continue;
         }
+        if let Some(input_method) = parse_input_method_artifact(artifact)? {
+            artifacts.apps.push(input_method);
+            continue;
+        }
         if let Some(binary) = parse_binary_artifact(artifact) {
             artifacts.binaries.push(binary);
             continue;
@@ -159,6 +163,47 @@ fn parse_suite_artifact(value: &Value) -> Option<AppArtifact> {
         source,
         target: target.or_else(|| declared_target(value)),
     })
+}
+
+/// The prefix of the target mise records for an `input_method` artifact.
+pub const INPUT_METHOD_TARGET_PREFIX: &str = "$HOME/Library/Input Methods/";
+
+/// An `input_method` is an app bundle that Homebrew moves into
+/// `~/Library/Input Methods` instead of the application directory, so mise
+/// installs and owns it as an app with a target there.
+fn parse_input_method_artifact(value: &Value) -> Result<Option<AppArtifact>> {
+    let Some((source, target)) = value
+        .as_object()
+        .and_then(|object| object.get("input_method"))
+        .and_then(|artifact| artifact_source_target(value, artifact))
+    else {
+        return Ok(None);
+    };
+    let target = target.or_else(|| declared_target(value));
+    let name = match &target {
+        // A bare name is relative to the input method directory. The API
+        // spells the default target out as `/$HOME/Library/Input Methods/...`.
+        Some(target) if !target.contains('/') => Some(target.as_str()),
+        Some(target) => ["/$HOME/", "$HOME/", "~/"]
+            .iter()
+            .find_map(|home| target.strip_prefix(home))
+            .and_then(|rest| rest.strip_prefix("Library/Input Methods/")),
+        None => Path::new(&source)
+            .file_name()
+            .and_then(|name| name.to_str()),
+    };
+    let Some(name) = name.filter(|name| !matches!(*name, "" | "." | "..") && !name.contains('/'))
+    else {
+        // Some casks install system-wide, into `/Library/Input Methods`.
+        bail!(
+            "brew-cask: input_method target '{}' is not directly inside ~/Library/Input Methods, which mise does not support",
+            target.as_deref().unwrap_or(&source)
+        );
+    };
+    Ok(Some(AppArtifact {
+        target: Some(format!("{INPUT_METHOD_TARGET_PREFIX}{name}")),
+        source,
+    }))
 }
 
 pub fn parse_binary_artifact(value: &Value) -> Option<BinaryArtifact> {

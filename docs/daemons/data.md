@@ -115,9 +115,12 @@ mise daemons prune
 ```
 
 Pruning stops the affected daemons, unregisters their generated config, and
-deletes their config, state, and data. The confirmation prompt shows how many
-state directories it removes and their total size, and it defaults to no.
-Removal cannot be undone, so back up any data you want to keep.
+deletes their config, state, and data. It also drops the database each deleted
+project had on a [shared server provider](/daemons/sharing.html#clean-up-after-deleted-checkouts),
+unless the project shared it with an explicit `resource`. The confirmation
+prompt shows how many state directories it removes, their total size, and how
+many provider databases it drops, and it defaults to no. Removal cannot be
+undone, so back up any data you want to keep.
 
 State for projects that still exist is kept, even if they no longer declare any
 daemons. `mise daemons start` prints a reminder when it finds state that prune
@@ -143,8 +146,10 @@ state directory.
 
 Pruning requires pitchfork. mise keeps a project's state, and says why, when it
 cannot read the project path or state file, take the project lock, confirm that
-the daemons have stopped, or unregister their config. It also keeps state if
-the project directory reappears before removal.
+the daemons have stopped, unregister their config, or drop the project's
+database on a provider that is stopped or, for PostgreSQL, still has clients
+connected; CockroachDB drops a database even with clients connected. It also
+keeps state if the project directory reappears before removal.
 
 A database's PID or lock file can also block removal. A PID file naming a live
 process blocks pruning; a stale PID does not. An unreadable marker, or one

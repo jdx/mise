@@ -12956,6 +12956,18 @@ fn cask_zap_protects_each_brace_alternative_like_a_listed_path() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn input_methods_install_outside_the_app_directory() -> Result<()> {
+    let appdir = Path::new("/custom/Applications");
+    assert_eq!(
+        app_target_path_in(appdir, "$HOME/Library/Input Methods/Example.app")?,
+        input_method_dir().join("Example.app")
+    );
+    assert!(app_target_path_in(appdir, "$HOME/Library/Input Methods/../Example.app").is_err());
+    assert!(allowed_app_target_roots()?.contains(&input_method_dir()));
+    Ok(())
+}
+
 /// A `.tar.gz` cask whose archive is already in the download cache, so staging
 /// it ahead needs no network.
 #[cfg(unix)]

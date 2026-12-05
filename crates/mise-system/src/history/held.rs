@@ -151,6 +151,15 @@ impl Held {
         }
     }
 
+    /// Moves the recorded versions to new object ids.
+    pub(crate) fn remap(&mut self, mut remap: impl FnMut(&mut Object)) {
+        if let Some(record) = &mut self.record {
+            for object in record.frozen.values_mut().flatten() {
+                remap(object);
+            }
+        }
+    }
+
     pub(crate) fn save(&self, repo: &HistoryRepo) -> Result<()> {
         match &self.record {
             Some(record) => super::store::write_json(&path(repo), record),
