@@ -381,14 +381,25 @@ pub(super) fn extract_archive(
     pr: Option<&dyn SingleReport>,
 ) -> Result<PathBuf> {
     let extract_dir = cask_staging_dir(cask, "cask-extract");
-    file::remove_all(&extract_dir)?;
-    file::create_dir_all(&extract_dir)?;
+    extract_archive_into(cask, archive, &extract_dir, pr)?;
+    Ok(extract_dir)
+}
+
+/// Extracts `archive` into `extract_dir`, replacing whatever was there.
+pub(super) fn extract_archive_into(
+    cask: &Cask,
+    archive: &Path,
+    extract_dir: &Path,
+    pr: Option<&dyn SingleReport>,
+) -> Result<()> {
+    file::remove_all(extract_dir)?;
+    file::create_dir_all(extract_dir)?;
     let filename = archive
         .file_name()
         .and_then(|f| f.to_str())
         .unwrap_or_default();
     if is_dmg_archive(archive, filename)? {
-        file::un_dmg(archive, &extract_dir, pr)?;
+        file::un_dmg(archive, extract_dir, pr)?;
     } else {
         let format = ExtractionFormat::detect(archive, filename)?;
         if format == ExtractionFormat::Raw {
@@ -412,7 +423,7 @@ pub(super) fn extract_archive(
         } else {
             file::extract_archive(
                 archive,
-                &extract_dir,
+                extract_dir,
                 format,
                 &ExtractOptions {
                     pr,
@@ -421,9 +432,9 @@ pub(super) fn extract_archive(
             )?;
         }
     }
-    extract_nested_cask_archives(&extract_dir, pr)?;
-    clear_shared_write_bits(&extract_dir)?;
-    Ok(extract_dir)
+    extract_nested_cask_archives(extract_dir, pr)?;
+    clear_shared_write_bits(extract_dir)?;
+    Ok(())
 }
 
 /// Clears the group and other write bits on everything under `root`, which
