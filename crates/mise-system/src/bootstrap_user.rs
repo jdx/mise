@@ -81,7 +81,7 @@ impl BootstrapUser {
     #[cfg(unix)]
     pub fn lookup(name: &str) -> Result<Self> {
         validate_name(name)?;
-        let Some(user) = nix::unistd::User::from_name(name)? else {
+        let Some(user) = mise_util::unix_accounts::user_by_name(name)? else {
             bail!("the bootstrap user {name:?} does not exist on this host");
         };
         if user.uid.is_root() {
