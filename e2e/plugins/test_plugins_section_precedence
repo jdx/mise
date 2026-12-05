@@ -35,3 +35,66 @@ for plugin in same-key global-prefixed project-prefixed; do
   mise plugins install "$plugin"
   assert "readlink '$MISE_DATA_DIR/plugins/$plugin'" "$root/project-plugin"
 done
+
+# A prefixed project key supplies the backend over a bare global key, even for a
+# name the registry also has.
+for plugin_dir in "$root"/{global,project}-plugin; do
+  cat >"$plugin_dir/bin/install" <<'EOF'
+#!/usr/bin/env bash
+mkdir -p "$ASDF_INSTALL_PATH/bin"
+EOF
+  chmod +x "$plugin_dir/bin/install"
+done
+mkdir -p "$root/registry-name"
+cat >>"$MISE_CONFIG_DIR/conf.d/plugins.toml" <<EOF
+jq = "$root/global-plugin"
+EOF
+cat >"$root/registry-name/mise.toml" <<EOF
+[plugins]
+"asdf:jq" = "$root/project-plugin"
+
+[tools]
+jq = "2.0.0"
+EOF
+cd "$root/registry-name" || exit 1
+mise install
+assert "readlink '$MISE_DATA_DIR/plugins/jq'" "$root/project-plugin"
+assert "mise ls-remote jq" "2.0.0"
+assert_contains "mise tool jq --backend" "asdf:"
+
+# A monorepo root's entry replaces the global one, and a config root's replaces
+# both when installing from the monorepo root.
+export MISE_EXPERIMENTAL=1
+make_asdf_plugin "$root/root-plugin" "1.5.0"
+cp "$root/project-plugin/bin/install" "$root/root-plugin/bin/install"
+
+mkdir -p "$root/monorepo/packages/a"
+cat >>"$MISE_CONFIG_DIR/conf.d/plugins.toml" <<EOF
+in-child = "$root/global-plugin"
+in-root = "$root/global-plugin"
+EOF
+cat >"$root/monorepo/mise.toml" <<EOF
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+
+[plugins]
+in-child = "$root/root-plugin"
+in-root = "$root/root-plugin"
+
+[tools]
+in-root = "1.5.0"
+EOF
+cat >"$root/monorepo/packages/a/mise.toml" <<EOF
+[plugins]
+in-child = "$root/project-plugin"
+
+[tools]
+in-child = "2.0.0"
+EOF
+
+cd "$root/monorepo" || exit 1
+mise install --monorepo
+assert "readlink '$MISE_DATA_DIR/plugins/in-child'" "$root/project-plugin"
+assert "readlink '$MISE_DATA_DIR/plugins/in-root'" "$root/root-plugin"

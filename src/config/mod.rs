@@ -351,6 +351,20 @@ impl Config {
         Config::load().await
     }
 
+    /// [`Self::with_config_files`] for a [`MonorepoUnion`], whose `[plugins]`
+    /// precedence cannot be read from the order of its config files.
+    pub fn with_monorepo_config_files(
+        &self,
+        config_files: ConfigMap,
+        repo_urls: HashMap<String, String>,
+    ) -> Arc<Self> {
+        let mut config = self.with_config_files(config_files);
+        Arc::get_mut(&mut config)
+            .expect("a new config is not shared")
+            .repo_urls = repo_urls;
+        config
+    }
+
     pub fn with_config_files(&self, config_files: ConfigMap) -> Arc<Self> {
         let project_root = get_project_root(&config_files).or_else(|| self.project_root.clone());
         let repo_urls = load_plugins(&config_files).unwrap_or_else(|_| self.repo_urls.clone());
@@ -1333,11 +1347,20 @@ impl Config {
         });
 
         let mut union = ToolRequestSet::new();
+        // The union is not ordered by precedence (declared roots are appended
+        // after global config), so `[plugins]` is merged one hierarchy at a
+        // time: what a root adds replaces what this config already has.
+        let mut repo_urls = self.repo_urls.clone();
         for root in roots {
             let root_config_files = load_config_hierarchy(&root, &idiomatic_filenames).await?;
+            let mut added = ConfigMap::default();
             for (path, cf) in root_config_files.clone() {
-                config_files.entry(path).or_insert(cf);
+                if !config_files.contains_key(&path) {
+                    added.insert(path.clone(), cf.clone());
+                    config_files.insert(path, cf);
+                }
             }
+            overlay_plugins(&mut repo_urls, load_plugins(&added)?);
 
             let root_trs = ToolRequestSetBuilder::new()
                 .with_config_files(root_config_files)
@@ -1361,7 +1384,6 @@ impl Config {
         }
 
         union.unknown_tools = union.unknown_tools.into_iter().unique().collect();
-        let repo_urls = load_plugins(&config_files)?;
         Ok(MonorepoUnion {
             config_files,
             tool_request_set: union,
@@ -5698,6 +5720,17 @@ fn plugin_entry_to_url(entry: &str) -> String {
     }
 }
 
+/// Adds `entries` to `plugins`, replacing any entry for the same plugin whether
+/// or not either key has a type prefix.
+fn overlay_plugins(plugins: &mut HashMap<String, String>, entries: HashMap<String, String>) {
+    let names: HashSet<&str> = entries
+        .keys()
+        .map(|key| PluginType::plugin_entry_name(key))
+        .collect();
+    plugins.retain(|key, _| !names.contains(PluginType::plugin_entry_name(key)));
+    plugins.extend(entries);
+}
+
 /// The `[plugins]` entries of every config file, keyed as written. The closest
 /// config that names a plugin wins, whether or not either entry has a type
 /// prefix.
@@ -5705,13 +5738,7 @@ fn load_plugins(config_files: &ConfigMap) -> Result<HashMap<String, String>> {
     let mut plugins: HashMap<String, String> = HashMap::new();
     // Iterate in reverse order (global -> local) so the closest config wins.
     for config_file in config_files.values().rev() {
-        let entries = config_file.plugins()?;
-        let names: HashSet<&str> = entries
-            .keys()
-            .map(|key| PluginType::plugin_entry_name(key))
-            .collect();
-        plugins.retain(|key, _| !names.contains(PluginType::plugin_entry_name(key)));
-        plugins.extend(entries);
+        overlay_plugins(&mut plugins, config_file.plugins()?);
     }
     trace!("load_plugins: {}", plugins.len());
     Ok(plugins)
