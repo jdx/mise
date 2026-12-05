@@ -4717,6 +4717,15 @@ mod release_tag_tests {
     }
 
     #[test]
+    fn an_older_exact_release_wins_over_a_newer_longer_one() {
+        // as on a list long enough to put `v2` pages back
+        let releases = [release("v2.1.0", 8, false), release("v2", 2, false)];
+        let tag = UnifiedGitBackend::from_arg(BackendArg::from("github:o/r"))
+            .select_release_tag(&releases, "2", None, None, None);
+        assert_eq!(tag.unwrap(), "v2");
+    }
+
+    #[test]
     fn a_cutoff_holds_back_new_releases() {
         assert_eq!(select("2", Some(5), None).unwrap(), "v2.0.0");
         assert!(select("2", Some(3), None).is_err());
