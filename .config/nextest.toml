@@ -43,6 +43,12 @@ slow-timeout = { period = "500ms", terminate-after = 4 }
 filter = 'test(backend::static_helpers::tests::test_eval_checksum_expr_bounds_json_nested_in_the_body) | test(backend::expr_env::tests::rejects_a_large_document_nested_in_a_small_body)'
 slow-timeout = { period = "1s", terminate-after = 3 }
 
+# This test lets a health check time out after 0.2s and then waits 1.5s to see
+# that the check's child died with it, so it takes 1.7s by design.
+[[profile.default.overrides]]
+filter = 'package(mise-system) & test(remote_rollout::tests::a_timed_out_check_stops_its_children)'
+slow-timeout = { period = "1s", terminate-after = 4 }
+
 # This oracle runs the real `mise run` on dozens of generated task graphs, so
 # it takes several seconds. It also checks scheduling that used to depend on
 # timing: a retry could pass a run that the first attempt caught failing, so
