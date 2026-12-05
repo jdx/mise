@@ -17,9 +17,7 @@ use crate::config::Config;
 use crate::config::config_file::mise_toml::MiseToml;
 use crate::config::env_directive::EnvDirective;
 use crate::task::GetMatchingExt;
-use crate::toolset::{
-    ToolRequest, ToolRequestSet, ToolSource, ToolVersion, Toolset, ToolsetBuilder,
-};
+use crate::toolset::{ToolRequest, ToolRequestSet, ToolSource, Toolset, ToolsetBuilder};
 
 pub async fn config_for_root(config: &Arc<Config>, root: &Path) -> Result<Arc<Config>> {
     let (paths, idiomatic) = crate::config::load_config_hierarchy_from_dir(root).await?;
@@ -175,55 +173,50 @@ pub async fn toolset(
     let mut config = config.clone();
     let mut ts = toolset_resolved(&config).await?;
     if let Some(set) = install {
-        // pitchfork is installed even when declared `lazy = true`: the daemons
-        // are about to run it, and the runtime lookup passes over its bootstrap
-        // shim. It gets a pass of its own so that nothing else lazy comes along.
-        let pitchfork = install_scope(&ts, &DaemonSet::default());
-        let lazy = pitchfork
-            .iter()
-            .filter_map(|ba| ts.versions.get(ba))
-            .flat_map(|list| &list.requests)
-            .any(|request| request.options().lazy == Some(true));
-        if lazy {
-            install_only(&mut ts, &mut config, &pitchfork, true).await?;
-        }
         let wanted = install_scope(&ts, set);
-        let missing = install_only(&mut ts, &mut config, &wanted, false).await?;
+        let mut skip = crate::config::Settings::get()
+            .auto_install_disable_tools
+            .clone()
+            .unwrap_or_default();
+        skip.extend(
+            ts.versions
+                .keys()
+                .filter(|ba| !wanted.iter().any(|w| Arc::ptr_eq(w, ba)))
+                .map(|ba| ba.short.clone()),
+        );
+        // A `lazy = true` pitchfork is installed all the same, with whatever it
+        // needs to install: the daemons are about to run it, and the runtime
+        // lookup passes over its bootstrap shim. It shares the pass with the
+        // daemons' tools, so install hooks run once.
+        let own = crate::args::BackendArg::from("pitchfork");
+        let lazy_pitchfork = ts
+            .versions
+            .iter()
+            .filter(|(ba, _)| crate::install_context::backend_args_match(&own, ba))
+            .flat_map(|(_, list)| &list.requests)
+            .any(|request| request.options().lazy == Some(true));
+        let include_lazy_tools = if lazy_pitchfork {
+            install_scope(&ts, &DaemonSet::default())
+                .iter()
+                .map(|ba| ba.short.clone())
+                .collect()
+        } else {
+            vec![]
+        };
+        let (_, missing) = ts
+            .install_missing_versions(
+                &mut config,
+                &crate::toolset::InstallOptions {
+                    missing_args_only: false,
+                    include_lazy_tools,
+                    auto_install_disable_tools: Some(skip),
+                    ..Default::default()
+                },
+            )
+            .await?;
         ts.notify_missing_versions(missing);
     }
     Ok((config, ts))
-}
-
-/// Install the missing versions of the tools in `scope`, returning what is
-/// still missing.
-async fn install_only(
-    ts: &mut Toolset,
-    config: &mut Arc<Config>,
-    scope: &[Arc<crate::args::BackendArg>],
-    include_lazy: bool,
-) -> Result<Vec<ToolVersion>> {
-    let mut skip = crate::config::Settings::get()
-        .auto_install_disable_tools
-        .clone()
-        .unwrap_or_default();
-    skip.extend(
-        ts.versions
-            .keys()
-            .filter(|ba| !scope.iter().any(|s| Arc::ptr_eq(s, ba)))
-            .map(|ba| ba.short.clone()),
-    );
-    let (_, missing) = ts
-        .install_missing_versions(
-            config,
-            &crate::toolset::InstallOptions {
-                missing_args_only: false,
-                include_lazy,
-                auto_install_disable_tools: Some(skip),
-                ..Default::default()
-            },
-        )
-        .await?;
-    Ok(missing)
 }
 
 pub async fn validate_tools(set: &DaemonSet, config: &Arc<Config>, ts: &Toolset) -> Result<()> {
