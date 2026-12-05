@@ -247,7 +247,8 @@ home directory, the same as tool skills with
 a tool ships a skill of the same name, the declared one is linked, and the
 tool's is not linked in its place while the declared one cannot be fetched.
 
-`mise install` without a tool argument fetches the skills.
+`mise install` without a tool argument fetches the skills. A skill that cannot be
+fetched fails the command, after the tools and the other skills are installed.
 
 #### Locking declared skills {#locking-declared-skills}
 
