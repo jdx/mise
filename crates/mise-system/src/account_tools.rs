@@ -421,7 +421,7 @@ struct AccountCredentials {
 #[cfg(unix)]
 impl AccountCredentials {
     fn lookup(name: &str) -> Result<Self> {
-        let Some(user) = nix::unistd::User::from_name(name)? else {
+        let Some(user) = mise_util::unix_accounts::user_by_name(name)? else {
             bail!(
                 "account '{name}' does not exist; declare it in [bootstrap.users] or create it first"
             );
@@ -843,7 +843,7 @@ env = { HOME = "/tmp" }"#,
     #[cfg(unix)]
     #[test]
     fn the_current_account_belongs_to_its_primary_group() {
-        let user = nix::unistd::User::from_uid(nix::unistd::getuid())
+        let user = mise_util::unix_accounts::user_by_uid(nix::unistd::getuid())
             .unwrap()
             .unwrap();
         let groups = supplementary_groups(&user.name, user.gid.as_raw()).unwrap();

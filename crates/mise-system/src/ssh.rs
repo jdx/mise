@@ -820,7 +820,7 @@ fn inspect(requests: &mut SshRequests) -> Result<()> {
 
 #[cfg(unix)]
 fn lookup_account(name: &str) -> Result<Option<UserAccount>> {
-    let Some(user) = nix::unistd::User::from_name(name)
+    let Some(user) = mise_util::unix_accounts::user_by_name(name)
         .wrap_err_with(|| format!("failed to look up user '{name}'"))?
     else {
         return Ok(None);
@@ -831,7 +831,7 @@ fn lookup_account(name: &str) -> Result<Option<UserAccount>> {
     let (home, owner, group) = if user.uid == current {
         (own_home(&user.dir), None, None)
     } else {
-        let group = nix::unistd::Group::from_gid(user.gid)?
+        let group = mise_util::unix_accounts::group_by_gid(user.gid)?
             .map(|group| group.name)
             .ok_or_else(|| {
                 eyre::eyre!("user '{name}' has a primary group with no name; mise cannot set it")
@@ -863,7 +863,7 @@ fn own_home(passwd_home: &Path) -> PathBuf {
 /// The running user's home, as [`own_home`] picks it.
 fn current_home() -> PathBuf {
     #[cfg(unix)]
-    if let Ok(Some(user)) = nix::unistd::User::from_uid(nix::unistd::geteuid()) {
+    if let Ok(Some(user)) = mise_util::unix_accounts::user_by_uid(nix::unistd::geteuid()) {
         return own_home(&user.dir);
     }
     mise_util::dirs::HOME.to_path_buf()
@@ -884,7 +884,7 @@ fn login_user() -> Option<String> {
     {
         return Some(user);
     }
-    nix::unistd::User::from_uid(nix::unistd::geteuid())
+    mise_util::unix_accounts::user_by_uid(nix::unistd::geteuid())
         .ok()
         .flatten()
         .map(|user| user.name)
