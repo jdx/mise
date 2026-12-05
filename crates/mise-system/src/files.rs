@@ -7519,7 +7519,19 @@ fn print_link_conflict(config: &Config, source: &Path, target: &Path) -> Result<
         );
         return Ok(());
     }
-    let desired = file::read(source)?;
+    // a source the user cannot read can still be linked to
+    let desired = match file::read(source) {
+        Ok(desired) => desired,
+        Err(err) if is_permission_denied(&err) => {
+            miseprintln!(
+                "  conflict: {} is not a link, and {} is not readable to compare; apply replaces it only with --force",
+                target.display_user(),
+                source.display_user()
+            );
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
     if current == desired {
         miseprintln!(
             "  conflict: {} has the same content as {}; apply replaces it only with --force",
