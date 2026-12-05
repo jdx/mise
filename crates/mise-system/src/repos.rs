@@ -15,7 +15,7 @@
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use eyre::{Result, WrapErr, bail};
+use eyre::{Result, WrapErr, bail, eyre};
 use url::Url;
 
 pub use mise_config::repos::RepoTomlConfig;
@@ -468,7 +468,12 @@ fn unfinished_clone_marker(path: &Path) -> PathBuf {
 /// bring submodules to it.
 fn finish_clone(request: &RepoRequest) -> Result<()> {
     if let Some(git_ref) = checkout_after_clone_ref(request) {
-        git_run(&request.path, &["checkout", checkout_ref_for(git_ref)])?;
+        // Not a GitFailure: the checkout is left on the remote's default
+        // branch, and later steps such as dotfiles must not run against it
+        // as if it were `ref`, even for an optional repo.
+        git_run(&request.path, &["checkout", checkout_ref_for(git_ref)]).map_err(|err| {
+            eyre!("{err:#}; {request} was cloned but is not at {git_ref} yet, so the run stops")
+        })?;
         if request.submodules {
             let args = submodule_update_args(request);
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1527,11 +1532,11 @@ mod tests {
             ..Default::default()
         };
 
+        // the clone is on the default branch, not `ref`: the run stops, even
+        // though the repo is optional
         let statuses = status(std::slice::from_ref(&request)).await.unwrap();
-        assert_eq!(
-            apply_statuses(&statuses, false).unwrap(),
-            vec![target.clone()]
-        );
+        let err = apply_statuses(&statuses, false).unwrap_err();
+        assert!(err.to_string().contains("not at"), "{err:#}");
         assert!(unfinished_clone_marker(&target).exists());
         let statuses = status(std::slice::from_ref(&request)).await.unwrap();
         assert_eq!(statuses[0].state, RepoState::Differs);
@@ -1567,10 +1572,7 @@ mod tests {
         // a commit `ref` that does not exist leaves an unfinished clone
         let missing = "0123456789abcdef0123456789abcdef01234567";
         let statuses = status(&[request(missing)]).await.unwrap();
-        assert_eq!(
-            apply_statuses(&statuses, false).unwrap(),
-            vec![target.clone()]
-        );
+        assert!(apply_statuses(&statuses, false).is_err());
         assert!(unfinished_clone_marker(&target).exists());
 
         // local edits stop the run, even for an optional repo
