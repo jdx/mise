@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# The closest config's [plugins] entry wins over a global one.
+
+make_asdf_plugin() {
+  local plugin_dir=$1
+  local version=$2
+  mkdir -p "$plugin_dir/bin"
+  cat >"$plugin_dir/bin/list-all" <<EOF
+#!/usr/bin/env bash
+echo "$version"
+EOF
+  chmod +x "$plugin_dir/bin/list-all"
+}
+
+root=$PWD
+make_asdf_plugin "$root/global-plugin" "1.0.0"
+make_asdf_plugin "$root/project-plugin" "2.0.0"
+
+mkdir -p "$MISE_CONFIG_DIR/conf.d" project
+cat >"$MISE_CONFIG_DIR/conf.d/plugins.toml" <<EOF
+[plugins]
+same-key = "$root/global-plugin"
+"asdf:global-prefixed" = "$root/global-plugin"
+project-prefixed = "$root/global-plugin"
+EOF
+cat >project/mise.toml <<EOF
+[plugins]
+same-key = "$root/project-plugin"
+global-prefixed = "$root/project-plugin"
+"asdf:project-prefixed" = "$root/project-plugin"
+EOF
+
+cd project || exit 1
+for plugin in same-key global-prefixed project-prefixed; do
+  mise plugins install "$plugin"
+  assert "readlink '$MISE_DATA_DIR/plugins/$plugin'" "$root/project-plugin"
+done
+
+# A prefixed project key supplies the backend over a bare global key, even for a
+# name the registry also has.
+for plugin_dir in "$root"/{global,project}-plugin; do
+  cat >"$plugin_dir/bin/install" <<'EOF'
+#!/usr/bin/env bash
+mkdir -p "$ASDF_INSTALL_PATH/bin"
+EOF
+  chmod +x "$plugin_dir/bin/install"
+done
+mkdir -p "$root/registry-name"
+cat >>"$MISE_CONFIG_DIR/conf.d/plugins.toml" <<EOF
+jq = "$root/global-plugin"
+EOF
+cat >"$root/registry-name/mise.toml" <<EOF
+[plugins]
+"asdf:jq" = "$root/project-plugin"
+
+[tools]
+jq = "2.0.0"
+EOF
+cd "$root/registry-name" || exit 1
+mise install
+assert "readlink '$MISE_DATA_DIR/plugins/jq'" "$root/project-plugin"
+assert "mise ls-remote jq" "2.0.0"
+assert_contains "mise tool jq --backend" "asdf:"
+
+# A monorepo root's entry replaces the global one, and a config root's replaces
+# both when installing from the monorepo root.
+export MISE_EXPERIMENTAL=1
+make_asdf_plugin "$root/root-plugin" "1.5.0"
+cp "$root/project-plugin/bin/install" "$root/root-plugin/bin/install"
+
+mkdir -p "$root/monorepo/packages/a"
+cat >>"$MISE_CONFIG_DIR/conf.d/plugins.toml" <<EOF
+in-child = "$root/global-plugin"
+in-root = "$root/global-plugin"
+EOF
+# A global override file still beats a config root.
+cat >"$MISE_CONFIG_DIR/config.override.toml" <<EOF
+[plugins]
+overridden = "$root/root-plugin"
+EOF
+cat >"$root/monorepo/mise.toml" <<EOF
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+
+[plugins]
+in-child = "$root/root-plugin"
+in-root = "$root/root-plugin"
+
+[tools]
+in-root = "1.5.0"
+EOF
+cat >"$root/monorepo/packages/a/mise.toml" <<EOF
+[plugins]
+in-child = "$root/project-plugin"
+overridden = "$root/project-plugin"
+
+[tools]
+in-child = "2.0.0"
+overridden = "1.5.0"
+EOF
+
+cd "$root/monorepo" || exit 1
+mise install --monorepo
+assert "readlink '$MISE_DATA_DIR/plugins/in-child'" "$root/project-plugin"
+assert "readlink '$MISE_DATA_DIR/plugins/in-root'" "$root/root-plugin"
+assert "readlink '$MISE_DATA_DIR/plugins/overridden'" "$root/root-plugin"
+
+# Run inside a config root, its entry beats a sibling's.
+mkdir -p "$root/monorepo/packages/b"
+cat >"$root/monorepo/packages/a/mise.local.toml" <<EOF
+[plugins]
+contested = "$root/project-plugin"
+
+[tools]
+contested = "2.0.0"
+EOF
+cat >"$root/monorepo/packages/b/mise.toml" <<EOF
+[plugins]
+contested = "$root/root-plugin"
+
+[tools]
+contested = "1.5.0"
+EOF
+cd "$root/monorepo/packages/a" || exit 1
+mise install --monorepo
+assert "readlink '$MISE_DATA_DIR/plugins/contested'" "$root/project-plugin"

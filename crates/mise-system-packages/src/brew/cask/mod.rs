@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 use walkdir::WalkDir;
 
+use super::caveats::Caveats;
 use super::prefix;
 use crate::options::ManagerPackageOptions;
 use crate::{
@@ -83,16 +84,18 @@ struct InstallAncestry<'a> {
     /// still recorded as requested when it is installed as the parent's dependency.
     requested: &'a BTreeSet<String>,
     inherited_appdir: Option<&'a Path>,
+    caveats: &'a Caveats,
 }
 
 impl<'a> InstallAncestry<'a> {
-    fn root(requested: &'a BTreeSet<String>) -> Self {
+    fn root(requested: &'a BTreeSet<String>, caveats: &'a Caveats) -> Self {
         static ROOT: std::sync::LazyLock<BTreeSet<String>> =
             std::sync::LazyLock::new(BTreeSet::new);
         Self {
             tokens: &ROOT,
             requested,
             inherited_appdir: None,
+            caveats,
         }
     }
 }
@@ -215,9 +218,19 @@ fn installed_skip_reason(
 /// Whether the cask installs a `suite`, which [`cask_artifacts`] lists among
 /// its apps.
 fn is_suite_cask(cask: &Cask) -> bool {
+    has_artifact_type(cask, "suite")
+}
+
+/// Whether the cask installs an `input_method`, which [`cask_artifacts`] also
+/// lists among its apps.
+fn is_input_method_cask(cask: &Cask) -> bool {
+    has_artifact_type(cask, "input_method")
+}
+
+fn has_artifact_type(cask: &Cask, kind: &str) -> bool {
     cask.artifacts
         .iter()
-        .any(|artifact| artifact_type(artifact) == "suite")
+        .any(|artifact| artifact_type(artifact) == kind)
 }
 
 /// Whether any app bundle a pkg cask's receipts installed is running.
@@ -602,6 +615,8 @@ impl BrewCaskManager {
             bail!("brew casks are installed at their current version ('{p}')");
         }
         let requested = requested_tokens(pkgs);
+        // printed when this returns, below everything else
+        let caveats = Caveats::default();
         if opts.dry_run {
             // Gated like the real install: previewing a macos-app apply must
             // not create a Homebrew prefix that applying it never would.
@@ -609,7 +624,8 @@ impl BrewCaskManager {
                 prefix::bootstrap(true)?;
             }
             for pkg in pkgs {
-                self.install_one(pkg, opts, None, &requested, manager_options, mode)
+                let root = InstallAncestry::root(&requested, &caveats);
+                self.install_one_with_ancestors(pkg, opts, None, root, manager_options, mode)
                     .await?;
             }
             return Ok(());
@@ -620,8 +636,9 @@ impl BrewCaskManager {
         for pkg in pkgs {
             let pr: Box<dyn SingleReport> =
                 mpr.add(&format!("{}:{}", self.manager.label(), pkg.name));
+            let root = InstallAncestry::root(&requested, &caveats);
             match self
-                .install_one(pkg, opts, Some(&*pr), &requested, manager_options, mode)
+                .install_one_with_ancestors(pkg, opts, Some(&*pr), root, manager_options, mode)
                 .await
             {
                 Ok(version) => {
@@ -653,29 +670,8 @@ impl BrewCaskManager {
         resolve_cask_for(self.manager, req, manager_options, provision_ruby, None).await
     }
 
-    /// Starts a top-level cask operation with an empty dependency ancestry.
-    /// Returns the installed version or a message explaining why it was skipped.
-    async fn install_one(
-        &self,
-        req: &PackageRequest,
-        opts: &InstallOpts,
-        pr: Option<&dyn SingleReport>,
-        requested: &BTreeSet<String>,
-        manager_options: &ManagerPackageOptions,
-        mode: InstallMode,
-    ) -> Result<String> {
-        self.install_one_with_ancestors(
-            req,
-            opts,
-            pr,
-            InstallAncestry::root(requested),
-            manager_options,
-            mode,
-        )
-        .await
-    }
-
     /// Installs a cask while detecting dependency cycles and preserving ownership.
+    /// Returns the installed version or a message explaining why it was skipped.
     /// Dependencies use install mode. The requested cask's eligibility is checked
     /// before staging and again under the installation lock before replacement.
     async fn install_one_with_ancestors(
@@ -772,6 +768,7 @@ impl BrewCaskManager {
                     tokens: &ancestors,
                     requested: ancestry.requested,
                     inherited_appdir: cask.appdir.as_deref(),
+                    caveats: ancestry.caveats,
                 },
                 manager_options,
                 InstallMode::Install,
@@ -1140,6 +1137,12 @@ impl BrewCaskManager {
         )?;
         remove_stale_versions(&caskroom_token, &cask.version)?;
         remove_cask_journals(cask.manager, &cask.token)?;
+        // from here on a retry skips this cask, so nothing may fail first
+        ancestry.caveats.add(
+            format!("{}:{}", cask.label(), cask.token),
+            cask.caveats.as_deref(),
+            Some(&appdir),
+        );
         file::remove_all(stage)?;
         if manager_options.brew_cask_homebrew_metadata()
             && homebrew_handoff_applies(&cask, req)
@@ -1458,10 +1461,9 @@ impl SystemPackageManager for BrewCaskManager {
             // The current appdir setting says nothing about where an existing install
             // went; its receipt does. Homebrew would reinstall into /Applications.
             if previous_receipt(&cask)?.is_some_and(|receipt| {
-                receipt
-                    .apps
-                    .iter()
-                    .any(|app| !app.starts_with(DEFAULT_APP_DIR))
+                receipt.apps.iter().any(|app| {
+                    !app.starts_with(DEFAULT_APP_DIR) && !app.starts_with(input_method_dir())
+                })
             }) {
                 continue;
             }
@@ -1564,6 +1566,7 @@ fn declared_app_cask(name: &str, spec: &crate::options::AppSpec) -> Result<Cask>
         ruby_source_path: None,
         ruby_source_checksum: None,
         tap_git_head: None,
+        caveats: None,
         raw_base: None,
         manager: CaskManager::MacosApp,
         appdir: None,
@@ -1608,6 +1611,10 @@ fn app_cask_from_homebrew(name: &str, cask: Cask) -> Result<Cask> {
     // carried over below.
     if is_suite_cask(&cask) {
         return Err(refuse("installs an app suite, not an app bundle"));
+    }
+    // Likewise counted among the apps by `cask_artifacts`.
+    if is_input_method_cask(&cask) {
+        return Err(refuse("installs an input method, not an app bundle"));
     }
     let mut extras = Vec::new();
     if !artifacts.binaries.is_empty() || !artifacts.command_wrappers.is_empty() {
@@ -1688,6 +1695,7 @@ fn app_cask_from_homebrew(name: &str, cask: Cask) -> Result<Cask> {
         ruby_source_path: None,
         ruby_source_checksum: None,
         tap_git_head: None,
+        caveats: cask.caveats.clone(),
         raw_base: None,
         manager: CaskManager::MacosApp,
         appdir: None,
@@ -2551,7 +2559,7 @@ fn remove_app_at(parent: &TrustedOperationParent, name: &std::ffi::OsStr) -> Res
         Err(_) => {}
     }
 
-    let user = nix::unistd::User::from_uid(nix::unistd::geteuid())?
+    let user = mise_util::unix_accounts::user_by_uid(nix::unistd::geteuid())?
         .map(|user| user.name)
         .ok_or_else(|| eyre!("brew-cask: could not determine current user"))?;
     // Match Homebrew's final ownership-recovery step. Both the unprivileged and

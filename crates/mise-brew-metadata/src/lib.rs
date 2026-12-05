@@ -62,6 +62,10 @@ pub struct Formula {
     /// mise cannot evaluate, so it does not enforce them
     #[serde(default)]
     pub unsupported_requirements: Vec<String>,
+    /// setup notes brew prints after installing, with `$HOMEBREW_PREFIX`-style
+    /// placeholders
+    #[serde(default)]
+    pub caveats: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -112,6 +116,17 @@ pub struct Variation {
     pub build_dependencies: Option<Vec<String>>,
     #[serde(default)]
     pub uses_from_macos: Option<Vec<UsesFromMacos>>,
+    /// `Some(None)` is an explicit `null`: this tag has no caveats
+    #[serde(default, deserialize_with = "deserialize_present")]
+    pub caveats: Option<Option<String>>,
+}
+
+/// Tell a key that is present, even as `null`, from one that is absent.
+fn deserialize_present<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::deserialize(deserializer).map(Some)
 }
 
 /// Homebrew serializes untyped dependencies as names and typed ones as
@@ -238,6 +253,18 @@ impl Formula {
         &self.build_dependencies
     }
 
+    /// caveats for the given bottle tag, applying `variations`; with no tag the
+    /// top level applies
+    pub fn caveats_for(&self, tag: Option<&str>) -> Option<&str> {
+        match tag
+            .and_then(|tag| self.variations.get(tag))
+            .and_then(|v| v.caveats.as_ref())
+        {
+            Some(caveats) => caveats.as_deref(),
+            None => self.caveats.as_deref(),
+        }
+    }
+
     pub fn bottle_files(&self) -> Option<&HashMap<String, BottleFile>> {
         self.bottle.get("stable").map(|b| &b.files)
     }
@@ -358,6 +385,26 @@ mod tests {
         assert!(keg_only_formula(Some(":versioned_formula")).keg_only_for_target());
         assert!(keg_only_formula(Some("free-text reason")).keg_only_for_target());
         assert!(keg_only_formula(None).keg_only_for_target());
+    }
+
+    #[test]
+    fn caveats_follow_variations() {
+        let formula: Formula = serde_json::from_value(serde_json::json!({
+            "name": "example",
+            "versions": {"stable": "1.0"},
+            "caveats": "default",
+            "variations": {
+                "sonoma": {"caveats": "older"},
+                "x86_64_linux": {"caveats": null},
+                "arm64_linux": {"dependencies": []}
+            }
+        }))
+        .unwrap();
+        assert_eq!(formula.caveats_for(None), Some("default"));
+        assert_eq!(formula.caveats_for(Some("sonoma")), Some("older"));
+        assert_eq!(formula.caveats_for(Some("x86_64_linux")), None);
+        assert_eq!(formula.caveats_for(Some("arm64_linux")), Some("default"));
+        assert_eq!(formula.caveats_for(Some("arm64_tahoe")), Some("default"));
     }
 
     #[test]

@@ -26,6 +26,9 @@ pub struct SetOptions {
     pub mode: SyncMode,
 }
 
+/// The connected repository's fetched branch while another is previewed.
+const PREVIOUS_UPSTREAM_REF: &str = "refs/mise/previous-upstream";
+
 /// Only for a repository that lists no branches at all.
 const DEFAULT_BRANCH: &str = "main";
 
@@ -36,18 +39,26 @@ pub async fn set(store: &Store, tracked: &TrackedSet, opts: &SetOptions) -> Resu
     let repo = store
         .repo()
         .ok_or_else(|| eyre::eyre!("connecting requires git"))?;
-    let previous_upstream = repo.ref_oid(UPSTREAM_REF)?;
+    // Kept as a ref, so converting the history's object format while
+    // previewing carries it to its new id.
+    match repo.ref_oid(UPSTREAM_REF)? {
+        Some(oid) => repo.update_ref(PREVIOUS_UPSTREAM_REF, &oid, None)?,
+        None => repo.delete_ref(PREVIOUS_UPSTREAM_REF)?,
+    }
     let mut accepted = false;
     let result = set_inner(store, tracked, opts, &mut accepted, &mut preview_lock).await;
+    let previous_upstream = repo.ref_oid(PREVIOUS_UPSTREAM_REF);
+    let _ = repo.delete_ref(PREVIOUS_UPSTREAM_REF);
     if !accepted {
         // Preview fetches must not change the active connection, even when
         // validation or privacy checks fail before the prompt.
         let mut cleanup_errors = Vec::new();
         let restored = match previous_upstream {
-            Some(oid) => repo
+            Ok(Some(oid)) => repo
                 .ref_oid(UPSTREAM_REF)
                 .and_then(|current| repo.update_ref(UPSTREAM_REF, &oid, current.as_deref())),
-            None => repo.delete_ref(UPSTREAM_REF),
+            Ok(None) => repo.delete_ref(UPSTREAM_REF),
+            Err(err) => Err(err),
         };
         if let Err(err) = restored {
             cleanup_errors.push(format!("{UPSTREAM_REF}: {err:#}"));
@@ -94,7 +105,7 @@ async fn set_inner(
     .then_some(status_before.origin_branch.as_deref())
     .flatten();
     let branch = resolve_branch(&remote, opts.branch.as_deref(), connected)?;
-    if !remote.fetch(&branch)? {
+    if !crate::history::convert::fetch(store, &remote, &branch, false)? {
         refuse_missing_branch(&remote, &branch, &opts.url)?;
         if repo.ref_oid(UPSTREAM_REF)?.is_some() {
             repo.delete_ref(UPSTREAM_REF)?;

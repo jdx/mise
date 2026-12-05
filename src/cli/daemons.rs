@@ -199,6 +199,13 @@ struct List {
 /// its configuration, and deletes its state and data. Existing projects are not
 /// touched.
 ///
+/// A database that mise created for the deleted project on a shared PostgreSQL
+/// or CockroachDB provider is dropped too, unless the project set `resource` to
+/// share it. mise records these databases when it prepares a project's daemons,
+/// so one created by an older mise for a project deleted before upgrading is
+/// not found. The provider must be running; otherwise the project's state is
+/// kept until a later prune can drop the database.
+///
 /// Use `--dry-run` to preview the paths and sizes. Removal cannot be undone and
 /// asks for confirmation. Pass the global `--yes` flag to prune without a
 /// prompt; entries that may belong to an unmounted volume or a deleted symlink
@@ -903,12 +910,21 @@ impl Prune {
             return Ok(sized);
         }
         let total: u64 = sized.iter().map(|(_, size)| size).sum();
+        let databases: usize = sized
+            .iter()
+            .map(|(entry, _)| entry.state.resources.len())
+            .sum();
         let message = format!(
-            "remove {} daemon state director{}{} and {} of data?",
+            "remove {} daemon state director{}{} and {} of data{}?",
             sized.len(),
             if sized.len() == 1 { "y" } else { "ies" },
             caveat.map(|c| format!(" {c}")).unwrap_or_default(),
             daemons::prune::human_size(total),
+            match databases {
+                0 => String::new(),
+                1 => ", and drop 1 provider database".to_string(),
+                n => format!(", and drop {n} provider databases"),
+            },
         );
         // Defaults to no: the data is gone for good once this proceeds.
         match prompt::confirm_with_default(message, false)? {

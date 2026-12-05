@@ -833,7 +833,7 @@ mod macos {
         if let Some(home) = std::env::var_os("CFFIXED_USER_HOME").filter(|home| !home.is_empty()) {
             return home.into();
         }
-        nix::unistd::User::from_uid(nix::unistd::getuid())
+        mise_util::unix_accounts::user_by_uid(nix::unistd::getuid())
             .ok()
             .flatten()
             .map(|user| user.dir)

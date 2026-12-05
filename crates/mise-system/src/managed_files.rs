@@ -2671,7 +2671,7 @@ fn lookup_user(name: &str) -> Result<Option<u32>> {
     if is_numeric_id(name) {
         return Ok(numeric_id(name));
     }
-    Ok(nix::unistd::User::from_name(name)?.and_then(|user| usable_id(user.uid.as_raw())))
+    Ok(mise_util::unix_accounts::user_by_name(name)?.and_then(|user| usable_id(user.uid.as_raw())))
 }
 
 #[cfg(unix)]
@@ -2679,7 +2679,8 @@ fn lookup_group(name: &str) -> Result<Option<u32>> {
     if is_numeric_id(name) {
         return Ok(numeric_id(name));
     }
-    Ok(nix::unistd::Group::from_name(name)?.and_then(|group| usable_id(group.gid.as_raw())))
+    Ok(mise_util::unix_accounts::group_by_name(name)?
+        .and_then(|group| usable_id(group.gid.as_raw())))
 }
 
 #[cfg(unix)]
@@ -4509,7 +4510,7 @@ mod tests {
         if nix::unistd::geteuid().is_root() {
             return;
         }
-        let user = nix::unistd::User::from_uid(nix::unistd::geteuid())
+        let user = mise_util::unix_accounts::user_by_uid(nix::unistd::geteuid())
             .unwrap()
             .unwrap()
             .name;

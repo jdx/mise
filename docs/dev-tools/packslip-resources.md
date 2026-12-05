@@ -269,7 +269,8 @@ home directory, the same as tool skills with
 a tool ships a skill of the same name, the declared one is linked, and the
 tool's is not linked in its place while the declared one cannot be fetched.
 
-`mise install` without a tool argument fetches the skills.
+`mise install` without a tool argument fetches the skills. A skill that cannot be
+fetched fails the command, after the tools and the other skills are installed.
 
 #### Local skills {#local-skills}
 
@@ -290,6 +291,9 @@ The directory holds `SKILL.md`. A relative path starts at the
 that declares it, which for a project's `mise.toml` is the directory it is in,
 and for the global config is your home directory. Absolute paths and a leading
 `~` work too. It takes no `path` or `ref`.
+
+As with a skill that cannot be fetched, `mise install` fails when the directory
+holds no `SKILL.md`.
 
 Nothing is fetched or locked: the link points at the directory, so an agent sees
 your edits at once. Run `mise skills sync` after adding or renaming an entry. A
@@ -331,6 +335,14 @@ no entry is an error.
 skills by the config that declares them, and a directory that sets
 [`tool_config.locked`](/dev-tools/mise-lock.html#locking-one-configuration-root)
 needs an entry for each of its skills.
+
+Every project that uses a skill at one commit links the same copy in mise's data
+directory, so mise makes its files read-only (on Linux and macOS). If they are
+changed anyway, mise no longer treats the copy as the skill: `mise skills ls`
+reports it as missing, and the next `mise install` fetches the commit again. It
+moves the changed files to `.<name>.edited-<n>` beside the new copy and prints
+that path. To keep your own version of a skill, copy it into your project as an
+ordinary directory and remove its `[skills]` entry.
 
 A lockfile that records a skill has `lockfile_version = 6`. Older mise releases
 cannot read it, so update everyone who shares the file first. A lockfile in an

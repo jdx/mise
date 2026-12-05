@@ -168,6 +168,7 @@ bring an app you installed by hand under mise without replacing it,
 | --------------------------------- | ----------------------------------------------------------------- | ---------------------- |
 | App bundles (`app`)               | Installed into the application directory                          | No                     |
 | App suites (`suite`)              | Installed into the application directory as one folder            | No                     |
+| Input methods (`input_method`)    | Installed into `~/Library/Input Methods`                          | No                     |
 | Binaries and command wrappers     | Linked into `<prefix>/bin`                                        | No                     |
 | Fonts (`font`)                    | Installed into `~/Library/Fonts`                                  | `$XDG_DATA_HOME/fonts` |
 | Installer packages (`pkg`)        | Installed with `installer`, when the cask lists its `pkgutil` IDs | No                     |
@@ -177,6 +178,12 @@ bring an app you installed by hand under mise without replacing it,
 | Manual pages (`manpage`)          | Not linked                                                        | Not linked             |
 | Services and other artifact types | Not supported                                                     | Not supported          |
 
+An input method always goes into `~/Library/Input Methods`, as with Homebrew,
+whatever the [application directory](#overriding-the-application-directory) is set to. Casks
+that install one system-wide, into `/Library/Input Methods`, are not supported.
+After the first install, add the input method in System Settings → Keyboard →
+Input Sources.
+
 mise installs a cask's formula and cask dependencies first, and a declared
 cask conflict fails before anything changes. It runs a cask's `preflight` and
 `postflight` steps itself. Pkg installers and steps that need root go through
@@ -184,6 +191,14 @@ cask conflict fails before anything changes. It runs a cask's `preflight` and
 needs passwordless sudo or root, and fails instead of waiting for a password. A
 cask that needs an artifact type or step mise does not implement fails with an
 error; mise never falls back to running `brew`.
+
+## Caveats
+
+After installing or upgrading a cask, mise prints the setup notes ("caveats")
+in its Homebrew JSON metadata. A later run that finds the cask already
+installed does not repeat them. Notes that `brew` generates itself, such as the
+Rosetta 2 notice, and the caveats of a tap cask that mise reads from its Ruby
+source are not shown.
 
 ## Casks installed by Homebrew
 

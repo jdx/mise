@@ -409,9 +409,295 @@ pub fn validate_resource(resource: &str) -> Result<()> {
     Ok(())
 }
 
+/// Starts every resource name mise derives, and no name a project may choose.
+const GENERATED_PREFIX: &str = "mise_";
+
 fn resource_name(root: &Path, name: &str) -> String {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    format!("mise_{}", mise_util::hash::hash_to_str(&(root, name)))
+    format!(
+        "{GENERATED_PREFIX}{}",
+        mise_util::hash::hash_to_str(&(root, name))
+    )
+}
+
+/// A database on a shared server that belongs to one checkout, recorded in that
+/// checkout's daemon state so `mise daemons prune` can drop it with the rest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnedResource {
+    pub provider: String,
+    pub resource: String,
+}
+
+/// The presets whose resources prune drops. A NATS account is kept, as it
+/// always was: removing one means rewriting a running server's accounts.
+const DROPPED_BY_PRUNE: [&str; 2] = ["postgres", "cockroachdb"];
+
+/// The resources in `set` that belong to `root` and nothing else.
+///
+/// Only a name mise derived from `root` qualifies. That name is a hash of the
+/// checkout's canonical path, and an explicit `resource` may not use the prefix
+/// generated names start with, so no other checkout can be using it. An
+/// explicit `resource` is how consumers share a database on purpose, so the
+/// checkout that names one does not own it, and neither does a daemon from
+/// another root that happens to be in this set.
+pub(crate) fn owned_resources(root: &Path, set: &DaemonSet) -> Vec<OwnedResource> {
+    set.daemons
+        .values()
+        .filter_map(|daemon| {
+            let binding = daemon.provider.as_ref()?;
+            let preset = binding
+                .provider
+                .declaration
+                .get("preset")
+                .and_then(toml::Value::as_str)?;
+            (DROPPED_BY_PRUNE.contains(&preset)
+                && binding.resource == resource_name(root, &daemon.name))
+            .then(|| OwnedResource {
+                provider: binding.provider.name.clone(),
+                resource: binding.resource.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Drops a database recorded as an [`OwnedResource`], for `mise daemons prune`.
+///
+/// Nothing needs dropping when the provider has no state at all: it never ran,
+/// or its state directory was removed along with the data in it. Every other
+/// case needs the server to answer, and any failure is returned so the caller
+/// keeps the record for a later run: a provider that is not running, or a
+/// server that refuses because a client is still connected. The server is never
+/// started here, and connections are never forced closed.
+///
+/// `still_gone` is asked last, right before the statement runs, so a checkout
+/// restored while prune was stopping its daemons keeps its database.
+pub async fn drop_owned(owned: &OwnedResource, still_gone: impl Fn() -> bool) -> Result<()> {
+    validate_resource(&owned.resource)?;
+    if owned.provider.is_empty()
+        || !owned
+            .provider
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        bail!("invalid provider name {:?}", owned.provider);
+    }
+    let root = directory(&owned.provider);
+    // Only the provider's whole state directory being gone counts as its data
+    // being gone. One that exists without its execution metadata may still
+    // hold a server's data, so that is a question for a later run.
+    match std::fs::symlink_metadata(&root) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+        Ok(_) => {}
+    }
+    let start_it = format!(
+        "start it with `mise daemons providers start {}`, then prune again",
+        owned.provider
+    );
+    let execution: Execution = match std::fs::read(root.join("execution.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => bail!(
+            "provider {} has no execution metadata, so database {} cannot be dropped; {start_it}",
+            owned.provider,
+            owned.resource
+        ),
+        Err(err) => return Err(err.into()),
+    };
+    if !DROPPED_BY_PRUNE.contains(&execution.preset.as_str()) || execution.port == 0 {
+        bail!(
+            "provider {} has metadata from an older mise; run `mise daemons providers restart {}`, then prune again",
+            owned.provider,
+            owned.provider
+        );
+    }
+    // Everything from here to the drop happens under the lock that provisioning
+    // takes, so waiting for it cannot leave a stale answer behind: each check is
+    // made after the wait, as close to the statement as it can be.
+    let _lock = mise_util::lock_file::LockFile::at(&root.join("resources.lock")).lock()?;
+    // Something answering on the port is not enough: a fixed port is free while
+    // its provider is stopped, and another server there would take the drop.
+    // The provider's own supervisor saying its server runs is, because that
+    // server holds the port for as long as it does.
+    let provider = Provider {
+        name: owned.provider.clone(),
+        source: super::host::global_config_path(),
+        declaration: toml::Table::new(),
+    };
+    let status = match provider.runtime().await {
+        Ok(rt) => rt.status(&root, &provider.id()).await,
+        Err(err) => Err(err),
+    }
+    .map_err(|err| {
+        eyre::eyre!(
+            "cannot tell whether provider {} is running, so database {} was not dropped; {start_it}: {err:#}",
+            owned.provider,
+            owned.resource
+        )
+    })?;
+    if status["status"].as_str() != Some("running") {
+        bail!(
+            "provider {} is not running, so database {} cannot be dropped; {start_it}",
+            owned.provider,
+            owned.resource
+        );
+    }
+    let drop = if execution.preset == "postgres" {
+        format!("DROP DATABASE IF EXISTS \"{}\"", owned.resource)
+    } else {
+        format!("DROP DATABASE IF EXISTS \"{}\" CASCADE", owned.resource)
+    };
+    let statements = if execution.preset == "postgres" {
+        // PostgreSQL can also say which data it serves, and asking on the
+        // connection that runs the drop settles whose server takes it: one
+        // that replaced the provider on the port would have to be serving the
+        // provider's own data directory to get this far.
+        vec![postgres_identity_guard(&execution, owned)?, drop]
+    } else {
+        vec![drop]
+    };
+    // Last, after every check that waits on another process, so a checkout
+    // restored during those waits keeps its database.
+    if !still_gone() {
+        bail!(
+            "its checkout exists again, so database {} on provider {} was kept",
+            owned.resource,
+            owned.provider
+        );
+    }
+    sql_session(&execution, &statements).await.map_err(|err| {
+        err.wrap_err(format!(
+            "cannot drop database {} on provider {}",
+            owned.resource, owned.provider
+        ))
+    })?;
+    Ok(())
+}
+
+/// A statement that fails unless the server running it serves the provider's
+/// own data directory, under either spelling of its path: the one mise passed
+/// to the server, or the canonical one.
+fn postgres_identity_guard(execution: &Execution, owned: &OwnedResource) -> Result<String> {
+    if execution.data_dir.as_os_str().is_empty() {
+        bail!(
+            "provider {} has no recorded data directory, so the server on its port cannot be identified",
+            owned.provider
+        );
+    }
+    let literal = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', "''"));
+    let canonical = execution
+        .data_dir
+        .canonicalize()
+        .unwrap_or_else(|_| execution.data_dir.clone());
+    // PostgreSQL reports the path it was started with, cleaned up lexically
+    // but with its symlinks left alone; the canonical spelling covers a server
+    // started through the resolved path.
+    let spellings = [
+        literal(&execution.data_dir),
+        literal(&lexically_clean(&execution.data_dir)),
+        literal(&canonical),
+    ]
+    .join(", ");
+    let body = format!(
+        "BEGIN IF current_setting('data_directory') NOT IN ({spellings}) THEN \
+         RAISE EXCEPTION 'the server on this port does not serve the data of provider {}'; \
+         END IF; END",
+        owned.provider
+    );
+    // A dollar quote ends at the first copy of its delimiter, quoted path or
+    // not, so the delimiter has to be one the body does not contain.
+    let delimiter = (0..)
+        .map(|n| format!("$mise{n}$"))
+        .find(|delimiter| !body.contains(delimiter.as_str()))
+        .expect("a body of finite length leaves some delimiter unused");
+    Ok(format!("DO {delimiter} {body} {delimiter}"))
+}
+
+/// A path the way PostgreSQL's `canonicalize_path` writes it: no `.`, no
+/// repeated or trailing separators, and each `..` taken out with the component
+/// before it, without looking at the filesystem.
+fn lexically_clean(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match clean.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    clean.pop();
+                }
+                // The parent of the root is the root.
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => clean.push(".."),
+            },
+            other => clean.push(other.as_os_str()),
+        }
+    }
+    clean
+}
+
+/// Runs one statement against a PostgreSQL or CockroachDB provider as its local
+/// superuser and returns the rows, one per line.
+pub async fn sql(execution: &Execution, query: &str) -> Result<String> {
+    sql_session(execution, &[query.to_string()]).await
+}
+
+/// Runs statements in order on one connection, each in its own transaction,
+/// stopping at the first that fails.
+async fn sql_session(execution: &Execution, statements: &[String]) -> Result<String> {
+    let postgres = execution.preset == "postgres";
+    let port = execution.port.to_string();
+    let mut cmd = tokio::process::Command::new(if postgres { "psql" } else { "cockroach" });
+    cmd.env_clear()
+        .envs(&execution.env)
+        .env("PGCONNECT_TIMEOUT", "5")
+        .current_dir(&execution.root)
+        .kill_on_drop(true);
+    if postgres {
+        cmd.env("PGOPTIONS", "-c statement_timeout=30000").args([
+            "-X",
+            "-A",
+            "-t",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-h",
+            "127.0.0.1",
+            "-p",
+            &port,
+            "-U",
+            "postgres",
+            "-d",
+            "postgres",
+        ]);
+        for statement in statements {
+            cmd.args(["-c", statement]);
+        }
+    } else {
+        cmd.args([
+            "sql",
+            "--insecure",
+            &format!("--host=127.0.0.1:{port}"),
+            "--database=defaultdb",
+            "--format=tsv",
+        ]);
+        for statement in statements {
+            cmd.args(["--execute", statement]);
+        }
+    }
+    let output = tokio::time::timeout(std::time::Duration::from_secs(40), cmd.output()).await??;
+    if !output.status.success() {
+        bail!(
+            "{} failed: {}",
+            if postgres { "psql" } else { "cockroach sql" },
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let output = String::from_utf8(output.stdout)?;
+    // Cockroach's TSV includes a column heading, unlike psql's tuples-only mode.
+    Ok(if postgres {
+        output
+    } else {
+        output.lines().skip(1).collect::<Vec<_>>().join("\n")
+    })
 }
 
 pub fn binding(
@@ -423,8 +709,16 @@ pub fn binding(
 ) -> Result<Daemon> {
     let provider_name = super::take_string(&mut table, "provider")?
         .ok_or_else(|| eyre::eyre!("provider must be a string"))?;
-    let resource =
-        super::take_string(&mut table, "resource")?.unwrap_or_else(|| resource_name(&root, name));
+    let resource = match super::take_string(&mut table, "resource")? {
+        // The prefix belongs to generated names. `mise daemons prune` drops a
+        // generated database once its checkout is gone, so one selected here by
+        // name would be dropped under the other checkouts sharing it.
+        Some(explicit) if explicit.starts_with(GENERATED_PREFIX) => bail!(
+            "[daemons.{name}] resource {explicit:?}: names starting with {GENERATED_PREFIX:?} are reserved for the databases mise names after each checkout"
+        ),
+        Some(explicit) => explicit,
+        None => resource_name(&root, name),
+    };
     validate_resource(&resource)?;
     if let Some(key) = table.keys().next() {
         bail!(
@@ -642,5 +936,251 @@ mod tests {
         std::fs::create_dir(&real).unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
         assert_eq!(resource_name(&real, "db"), resource_name(&link, "db"));
+    }
+
+    fn consumers(root: &Path, declarations: &[(&str, toml::Table)]) -> DaemonSet {
+        let providers = IndexMap::from([
+            ("pg".to_string(), provider("pg", toml::Table::new())),
+            (
+                "crdb".to_string(),
+                Provider {
+                    name: "crdb".into(),
+                    source: crate::host::global_config_path(),
+                    declaration: toml::toml! { preset = "cockroachdb" version = "25" },
+                },
+            ),
+            (
+                "bus".to_string(),
+                Provider {
+                    name: "bus".into(),
+                    source: crate::host::global_config_path(),
+                    declaration: toml::toml! { preset = "nats" version = "2" },
+                },
+            ),
+        ]);
+        let daemons = declarations
+            .iter()
+            .map(|(name, table)| {
+                let daemon = binding(
+                    &providers,
+                    name,
+                    table.clone(),
+                    root.join("mise.toml"),
+                    root.into(),
+                )
+                .unwrap();
+                (name.to_string(), daemon)
+            })
+            .collect();
+        DaemonSet {
+            daemons,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_checkout_owns_only_the_databases_named_after_it() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let mut set = consumers(
+            root.path(),
+            &[
+                ("db", toml::toml! { provider = "pg" }),
+                ("analytics", toml::toml! { provider = "crdb" }),
+                // Shared on purpose: no single checkout owns it.
+                (
+                    "shared",
+                    toml::toml! { provider = "pg" resource = "shared_app" },
+                ),
+                // Prune does not remove NATS accounts.
+                ("messages", toml::toml! { provider = "bus" }),
+            ],
+        );
+        // A daemon from another root is that root's to clean up.
+        set.daemons.extend(
+            consumers(
+                elsewhere.path(),
+                &[("other", toml::toml! { provider = "pg" })],
+            )
+            .daemons,
+        );
+        assert_eq!(
+            owned_resources(root.path(), &set),
+            vec![
+                OwnedResource {
+                    provider: "pg".into(),
+                    resource: resource_name(root.path(), "db"),
+                },
+                OwnedResource {
+                    provider: "crdb".into(),
+                    resource: resource_name(root.path(), "analytics"),
+                },
+            ]
+        );
+    }
+
+    fn write_execution(name: &str, port: u16, data_dir: &Path) {
+        let root = directory(name);
+        std::fs::create_dir_all(&root).unwrap();
+        let execution = Execution {
+            preset: "postgres".into(),
+            port,
+            env: EnvMap::new(),
+            commands: IndexMap::new(),
+            root: root.clone(),
+            data_dir: data_dir.into(),
+            jetstream: false,
+        };
+        std::fs::write(
+            root.join("execution.json"),
+            serde_json::to_vec(&execution).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn owned(provider: &str) -> OwnedResource {
+        OwnedResource {
+            provider: provider.into(),
+            resource: "mise_abc".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_database_whose_provider_never_ran_needs_no_drop() {
+        drop_owned(&owned("prune-test-never-ran"), || true)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn the_drop_runs_only_on_the_server_serving_the_providers_data() {
+        let data = tempfile::tempdir().unwrap();
+        let quoted = data.path().join("it's");
+        let execution = Execution {
+            preset: "postgres".into(),
+            port: 1,
+            env: EnvMap::new(),
+            commands: IndexMap::new(),
+            root: data.path().into(),
+            data_dir: quoted.clone(),
+            jetstream: false,
+        };
+        let guard = postgres_identity_guard(&execution, &owned("pg")).unwrap();
+        assert!(
+            guard.contains("current_setting('data_directory') NOT IN"),
+            "{guard}"
+        );
+        assert!(guard.contains("RAISE EXCEPTION"), "{guard}");
+        // A quote in the path stays inside its literal.
+        assert!(
+            guard.contains(&quoted.to_string_lossy().replace('\'', "''")),
+            "{guard}"
+        );
+
+        // The spelling PostgreSQL reports for a path given with `.`, `..`,
+        // and doubled or trailing separators.
+        assert_eq!(
+            lexically_clean(Path::new("/var/run/./pg//data/../data/")),
+            PathBuf::from("/var/run/pg/data")
+        );
+        assert_eq!(
+            lexically_clean(Path::new("../pg/data")),
+            PathBuf::from("../pg/data")
+        );
+        assert_eq!(
+            lexically_clean(Path::new("/missing/../../pg")),
+            PathBuf::from("/pg")
+        );
+
+        // So does a dollar quote: the block's delimiter is one the path lacks.
+        let dollars = Execution {
+            preset: "postgres".into(),
+            port: 1,
+            env: EnvMap::new(),
+            commands: IndexMap::new(),
+            root: data.path().into(),
+            data_dir: data.path().join("$mise0$").join("$mise1$"),
+            jetstream: false,
+        };
+        let guard = postgres_identity_guard(&dollars, &owned("pg")).unwrap();
+        assert!(guard.starts_with("DO $mise2$ "), "{guard}");
+        assert!(guard.ends_with(" $mise2$"), "{guard}");
+
+        let unknown = Execution {
+            data_dir: PathBuf::new(),
+            ..execution
+        };
+        assert!(postgres_identity_guard(&unknown, &owned("pg")).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_provider_directory_without_metadata_keeps_the_record() {
+        std::fs::create_dir_all(directory("prune-test-no-metadata")).unwrap();
+        let error = drop_owned(&owned("prune-test-no-metadata"), || true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no execution metadata"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_database_is_kept_unless_its_provider_says_it_runs() {
+        // A missing data directory proves nothing: it may be on a volume that
+        // is not mounted. A free port proves nothing either. Both are kept
+        // until the provider's own supervisor answers.
+        let data = tempfile::tempdir().unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        for (name, data_dir) in [
+            ("prune-test-stopped", data.path().to_path_buf()),
+            ("prune-test-data-missing", data.path().join("unmounted")),
+        ] {
+            write_execution(name, port, &data_dir);
+            let error = drop_owned(&owned(name), || true)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("mise daemons providers start {name}")),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_explicit_resource_cannot_take_a_generated_name() {
+        let root = tempfile::tempdir().unwrap();
+        let generated = resource_name(root.path(), "db");
+        let providers = IndexMap::from([("pg".to_string(), provider("pg", toml::Table::new()))]);
+        let mut table = toml::toml! { provider = "pg" };
+        table.insert("resource".into(), generated.into());
+        let error = binding(
+            &providers,
+            "db",
+            table,
+            root.path().join("mise.toml"),
+            root.path().into(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("reserved"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_recorded_name_is_checked_before_it_reaches_a_path_or_statement() {
+        for provider in ["", "../pg", "PG"] {
+            assert!(
+                drop_owned(&owned(provider), || true).await.is_err(),
+                "{provider}"
+            );
+        }
+        let injected = OwnedResource {
+            provider: "pg".into(),
+            resource: "x\"; DROP DATABASE postgres; --".into(),
+        };
+        assert!(drop_owned(&injected, || true).await.is_err());
     }
 }

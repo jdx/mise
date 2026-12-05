@@ -108,6 +108,7 @@ fn test_cask(token: &str, version: &str) -> Cask {
         ruby_source_path: None,
         ruby_source_checksum: None,
         tap_git_head: None,
+        caveats: None,
         raw_base: None,
         manager: CaskManager::BrewCask,
         appdir: None,
@@ -10039,6 +10040,7 @@ fn fetch_git_clone_and_stage_clones_and_restructures_only_path() -> Result<()> {
         ruby_source_path: None,
         ruby_source_checksum: None,
         tap_git_head: None,
+        caveats: None,
         raw_base: None,
         manager: CaskManager::BrewCask,
         appdir: None,
@@ -12953,5 +12955,17 @@ fn cask_zap_protects_each_brace_alternative_like_a_listed_path() -> Result<()> {
             home.join("Library/Logs/unrelated").display()
         )]
     );
+    Ok(())
+}
+
+#[test]
+fn input_methods_install_outside_the_app_directory() -> Result<()> {
+    let appdir = Path::new("/custom/Applications");
+    assert_eq!(
+        app_target_path_in(appdir, "$HOME/Library/Input Methods/Example.app")?,
+        input_method_dir().join("Example.app")
+    );
+    assert!(app_target_path_in(appdir, "$HOME/Library/Input Methods/../Example.app").is_err());
+    assert!(allowed_app_target_roots()?.contains(&input_method_dir()));
     Ok(())
 }

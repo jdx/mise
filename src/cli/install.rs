@@ -875,7 +875,7 @@ impl Install {
             {
                 return Err(exit::request(1));
             }
-            return install_error;
+            return combine_with_skills(install_error, &skills.failed);
         }
 
         // An `always` postinstall on an existing tool is a successful request,
@@ -925,7 +925,10 @@ impl Install {
         } else {
             Ok(())
         };
-        combine_install_and_rebuild(install_error, rebuild_result)
+        combine_with_skills(
+            combine_install_and_rebuild(install_error, rebuild_result),
+            &skills.failed,
+        )
     }
 
     async fn effective_config(
@@ -936,11 +939,14 @@ impl Install {
         if !self.monorepo {
             return Ok(config.clone());
         }
-        let config_files = match monorepo_union {
-            Some(union) => union.config_files.clone(),
-            None => config.monorepo_union().await?.config_files,
+        let (config_files, repo_urls) = match monorepo_union {
+            Some(union) => (union.config_files.clone(), union.repo_urls.clone()),
+            None => {
+                let union = config.monorepo_union().await?;
+                (union.config_files, union.repo_urls)
+            }
         };
-        Ok(config.with_config_files(config_files))
+        Ok(config.with_monorepo_config_files(config_files, repo_urls))
     }
 
     async fn resolved_toolset_from_trs(
@@ -963,6 +969,22 @@ fn combine_install_and_rebuild(install: Result<()>, rebuild: Result<()>) -> Resu
         (Err(install), Err(rebuild)) => Err(eyre!("{install:#}\n{rebuild:#}")),
         (Err(install), Ok(())) => Err(install),
         (Ok(()), rebuild) => rebuild,
+    }
+}
+
+/// Fail an install that left declared skills unfetched, once everything else
+/// is installed, keeping the reason any tool failed ahead of it.
+fn combine_with_skills(install: Result<()>, failed: &[String]) -> Result<()> {
+    if failed.is_empty() {
+        return install;
+    }
+    let skills = format!("could not fetch skills: {}", failed.join(", "));
+    match install {
+        Err(install) => {
+            warn!("{skills}");
+            Err(install)
+        }
+        Ok(()) => Err(eyre!(skills)),
     }
 }
 

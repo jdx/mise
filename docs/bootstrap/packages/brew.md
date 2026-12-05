@@ -184,6 +184,19 @@ mise bootstrap packages brew tap acme/tools https://github.com/acme/tools.git --
 mise bootstrap packages brew untap acme/tools
 ```
 
+## Caveats
+
+When mise installs or upgrades a formula, it prints the setup notes ("caveats")
+published with it, such as a directory to add to `PATH`. This includes the
+formulae installed as dependencies. They are printed once, after the install;
+a later run that finds the formula already installed does not repeat them. To
+read them again, see the formula's page on
+[formulae.brew.sh](https://formulae.brew.sh/).
+
+mise shows the caveat text in Homebrew's JSON metadata. It does not show the
+notes `brew` generates itself, such as those about keg-only formulae or
+services, or the caveats of a tap formula that mise reads from its Ruby source.
+
 ## Keg-only formulae
 
 Keg-only formulae, such as `openssl@3`, are not linked into `<prefix>/bin` or

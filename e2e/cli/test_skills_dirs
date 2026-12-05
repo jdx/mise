@@ -26,6 +26,10 @@ EOF
 assert_contains "mise skills ls 2>&1" "holds no SKILL.md"
 assert_contains "mise skills ls" "local"
 
+# A directory that is not a skill fails the install, as a failed fetch does.
+assert_fail "mise install" "could not fetch skills: absent"
+sed -i.bak '/skills.absent/,+1d' mise.toml && rm mise.toml.bak
+
 # Nothing is fetched or locked.
 assert_succeed "mise install"
 assert_succeed "mise lock"

@@ -1612,6 +1612,15 @@ impl CondaBackend {
     /// commands, which this directory holds in full whenever it is symlinked. See
     /// `mise_bins_dir_sits_beside_bin`.
     ///
+    /// Not everything in `bin` is a command. `conda:clangxx` ships its clang configuration,
+    /// `arm64-apple-darwin-clang++.cfg`, beside the compiler, and clang reads that file from
+    /// the directory of the driver path it is given. A tool that reads `compile_commands.json`
+    /// (clang-tidy, clang-query, clang-check) takes that path as `.mise-bins/c++` and reads
+    /// the `.cfg` there, so a launcher in its place hands clang a shell script as options.
+    /// On unix a file that is neither a script nor a native executable therefore gets a
+    /// symlink even when the commands get launchers. Windows decides this in
+    /// `create_bin_launcher`, by extension.
+    ///
     /// `link` is the symlink step, taken as an argument so the fallback below can be tested.
     fn place_bin_entry(
         prefix: &Path,
@@ -1620,10 +1629,21 @@ impl CondaBackend {
         needs_launcher: bool,
         link: impl FnOnce(&Path, &Path) -> Result<()>,
     ) -> Result<()> {
-        if needs_launcher {
+        let is_command = cfg!(windows) || Self::is_unix_executable(src)?;
+        if needs_launcher && is_command {
             return Self::create_bin_launcher(prefix, src, dst);
         }
         if let Err(err) = link(src, dst) {
+            if !is_command {
+                // A launcher would turn the file into a script. A copy reads the same as
+                // the original, and anything it names relative to its own directory still
+                // resolves, because `.mise-bins` is as deep in the prefix as `bin`.
+                debug!(
+                    "conda: symlinking {} failed, copying it instead: {err:#}",
+                    file::display_path(dst)
+                );
+                return file::copy(src, dst);
+            }
             // A filesystem that refuses symlinks would otherwise fail an install that used
             // to work, since every command was a written file before. Fall back to the
             // launcher: for this package its activation is unnecessary rather than wrong,
@@ -1728,27 +1748,54 @@ impl CondaBackend {
 
     /// Whether `path` begins with a `#!` line.
     fn is_script(path: &Path) -> Result<bool> {
+        Ok(Self::magic(path)?.starts_with(b"#!"))
+    }
+
+    /// Whether unix can `exec` the file at `path`: a `#!` script, an ELF binary, or a
+    /// Mach-O binary, thin or universal.
+    fn is_unix_executable(path: &Path) -> Result<bool> {
+        const NATIVE: [[u8; 4]; 7] = [
+            *b"\x7fELF",
+            [0xfe, 0xed, 0xfa, 0xce],
+            [0xfe, 0xed, 0xfa, 0xcf],
+            [0xce, 0xfa, 0xed, 0xfe],
+            [0xcf, 0xfa, 0xed, 0xfe],
+            [0xca, 0xfe, 0xba, 0xbe],
+            [0xca, 0xfe, 0xba, 0xbf],
+        ];
+        let magic = Self::magic(path)?;
+        Ok(magic.starts_with(b"#!") || NATIVE.iter().any(|native| magic == native))
+    }
+
+    /// Up to the first four bytes of `path`, enough to tell scripts and native executables
+    /// from data. Empty for a dangling symlink or a directory (a `bin` entry can be a
+    /// symlink to one): neither is a command anyone can run, so the decision is left to
+    /// the other checks rather than failing an install over it.
+    fn magic(path: &Path) -> Result<Vec<u8>> {
         use std::io::Read;
 
-        let mut file = match std::fs::File::open(path) {
+        match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_dir() => return Ok(Vec::new()),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(err)
+                    .wrap_err_with(|| format!("failed to stat {}", file::display_path(path)));
+            }
+        }
+        let file = match std::fs::File::open(path) {
             Ok(file) => file,
-            // A dangling symlink is not a command anyone can run. Leave the decision to
-            // the other checks rather than failing an otherwise fine install over it.
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(err) => {
                 return Err(err)
                     .wrap_err_with(|| format!("failed to open {}", file::display_path(path)));
             }
         };
-        let mut magic = [0u8; 2];
-        match file.read_exact(&mut magic) {
-            Ok(()) => Ok(&magic == b"#!"),
-            // Too short to carry a shebang.
-            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
-            Err(err) => {
-                Err(err).wrap_err_with(|| format!("failed to read {}", file::display_path(path)))
-            }
-        }
+        let mut magic = Vec::with_capacity(4);
+        file.take(4)
+            .read_to_end(&mut magic)
+            .wrap_err_with(|| format!("failed to read {}", file::display_path(path)))?;
+        Ok(magic)
     }
 
     fn bin_launcher_path(
@@ -3145,6 +3192,122 @@ mod tests {
         let launcher = std::fs::read_to_string(&dst).unwrap();
         assert!(launcher.contains("export CONDA_PREFIX"));
         assert!(launcher.contains("exec '"));
+    }
+
+    /// Places `bin/<name>` holding `contents` in `.mise-bins` for a package whose commands
+    /// need launchers, and reports whether the entry became a launcher.
+    #[cfg(unix)]
+    fn gets_a_launcher(temp: &Path, name: &str, contents: &[u8]) -> bool {
+        let prefix = temp.join("prefix");
+        let src = prefix.join("bin").join(name);
+        let dst = prefix.join(MISE_BINS_DIR).join(name);
+        file::create_dir_all(src.parent().unwrap()).unwrap();
+        file::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::fs::write(&src, contents).unwrap();
+        file::make_executable(&src).unwrap();
+
+        CondaBackend::place_bin_entry(&prefix, &src, &dst, true, file::make_symlink_or_copy)
+            .unwrap();
+
+        if dst.is_symlink() {
+            assert_eq!(std::fs::read_link(&dst).unwrap(), src);
+            false
+        } else {
+            assert!(
+                std::fs::read_to_string(&dst)
+                    .unwrap()
+                    .contains("export CONDA_PREFIX")
+            );
+            true
+        }
+    }
+
+    /// https://github.com/jdx/mise/issues/16517: clang reads `<target>-clang++.cfg` from
+    /// the directory of the driver path. A tool that takes that path from
+    /// `compile_commands.json` reads it from `.mise-bins`, where a launcher in its place
+    /// fed clang a shell script as options.
+    #[cfg(unix)]
+    #[test]
+    fn a_data_file_beside_launchers_is_symlinked() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(!gets_a_launcher(
+            temp.path(),
+            "arm64-apple-darwin-clang++.cfg",
+            b"-isystem <CFGDIR>/../include\n"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scripts_and_native_executables_get_launchers() {
+        let cases: [(&str, &[u8]); 5] = [
+            ("script", b"#!/bin/sh\nexit 0\n"),
+            ("elf", b"\x7fELF\x02\x01\x01"),
+            (
+                "macho-arm64",
+                &[0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01],
+            ),
+            (
+                "macho-x86",
+                &[0xce, 0xfa, 0xed, 0xfe, 0x07, 0x00, 0x00, 0x00],
+            ),
+            (
+                "macho-universal",
+                &[0xca, 0xfe, 0xba, 0xbe, 0x00, 0x00, 0x00, 0x02],
+            ),
+        ];
+        for (name, contents) in cases {
+            let temp = tempfile::tempdir().unwrap();
+            assert!(gets_a_launcher(temp.path(), name, contents), "{name}");
+        }
+    }
+
+    /// On a filesystem that refuses symlinks, a data file is copied, not wrapped in a
+    /// launcher, so it still reads the same from `.mise-bins`.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_symlink_copies_a_data_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let prefix = temp.path().join("prefix");
+        let src = prefix.join("bin/clang++.cfg");
+        let dst = prefix.join(MISE_BINS_DIR).join("clang++.cfg");
+        file::create_dir_all(src.parent().unwrap()).unwrap();
+        file::create_dir_all(dst.parent().unwrap()).unwrap();
+        file::write(&src, "-isystem <CFGDIR>/../include\n").unwrap();
+
+        CondaBackend::place_bin_entry(&prefix, &src, &dst, true, |_, _| {
+            Err(eyre::eyre!("read-only or symlink-hostile filesystem"))
+        })
+        .unwrap();
+
+        assert!(!dst.is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&dst).unwrap(),
+            "-isystem <CFGDIR>/../include\n"
+        );
+    }
+
+    /// A `bin` entry that is a symlink to a directory is not a command, and reading it to
+    /// find out must not fail the install.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_symlink_in_bin_is_linked() {
+        let temp = tempfile::tempdir().unwrap();
+        let prefix = temp.path().join("prefix");
+        let resources = prefix.join("share/resources");
+        let src = prefix.join("bin/resources");
+        let dst = prefix.join(MISE_BINS_DIR).join("resources");
+        file::create_dir_all(&resources).unwrap();
+        file::create_dir_all(src.parent().unwrap()).unwrap();
+        file::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("../share/resources", &src).unwrap();
+
+        let main_bin_names = BTreeSet::from([std::ffi::OsString::from("resources")]);
+        assert!(!CondaBackend::package_needs_activation(&prefix, &main_bin_names).unwrap());
+        CondaBackend::place_bin_entry(&prefix, &src, &dst, true, file::make_symlink_or_copy)
+            .unwrap();
+
+        assert_eq!(std::fs::read_link(&dst).unwrap(), src);
     }
 
     /// A tool that resolves its resources relative to `argv[0]` without following the

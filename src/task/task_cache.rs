@@ -204,8 +204,9 @@ pub struct TaskArtifactCache {
     explanation: Option<TaskCacheKeyExplanation>,
     state_path: PathBuf,
     limits: TaskCacheLimits,
-    /// Absolute paths of the sources hashed into the key.
-    source_files: Vec<PathBuf>,
+    /// Absolute paths of the sources hashed into the key, with their content
+    /// hashes.
+    source_files: Vec<(PathBuf, String)>,
     /// When the key's inputs started being read. A source modified after this
     /// may differ from the content the key describes.
     inputs_read_at: SystemTime,
@@ -356,6 +357,7 @@ impl TaskArtifactCacheBuilder {
             .source_paths
             .iter()
             .map(|path| root.join(path))
+            .zip(inputs.content_hashes)
             .collect_vec();
         let source_paths = if explain {
             inputs.source_paths.clone()
@@ -471,8 +473,17 @@ impl TaskArtifactCacheBuilder {
     }
 }
 
-/// Digest of an env, var, or arg value as recorded in the cache action, so the
-/// action changes with the value without carrying the value itself.
+/// Whether `path` can be read and its content still hashes to `expected`.
+fn has_content_hash(path: &Path, expected: &str) -> bool {
+    // Anything but a regular file is refused from the opened handle, so a FIFO
+    // that replaced the source cannot block the read.
+    let Ok(source) = file::open_regular_file(path) else {
+        return false;
+    };
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(source).is_ok() && hasher.finalize().to_hex().as_str() == expected
+}
+
 fn source_changed_since(path: &Path, since: SystemTime) -> bool {
     // Sources are hashed through symlinks, so a write to a link's target must count
     // as well as a change to the link itself.
@@ -503,6 +514,8 @@ fn status_changed_since(_metadata: &fs::Metadata, _since: SystemTime) -> bool {
     false
 }
 
+/// Digest of an env, var, or arg value as recorded in the cache action, so the
+/// action changes with the value without carrying the value itself.
 fn value_digest(value: &str) -> String {
     format!("blake3:{}", hash::hash_blake3_to_str(value))
 }
@@ -569,21 +582,27 @@ impl TaskArtifactCache {
     /// time, so a result recorded under it could belong to different content.
     /// Comparing timestamps instead of hashing again also catches a file that
     /// was written and then restored, and a status change (ctime) cannot be set
-    /// back by a restore.
+    /// back by a restore. With `task.source_freshness_hash_contents`, a file
+    /// whose timestamps moved counts only if its content differs too, so
+    /// rewriting a source with the same bytes keeps the result cacheable.
     pub(crate) async fn source_changed_since_key(
         &self,
         task: &Task,
         config: &Arc<Config>,
     ) -> Option<PathBuf> {
-        if let Some(path) = self
-            .source_files
-            .iter()
-            .find(|path| source_changed_since(path, self.inputs_read_at))
-        {
+        let compare_contents = Settings::get().task.source_freshness_hash_contents;
+        if let Some((path, _)) = self.source_files.iter().find(|(path, hash)| {
+            source_changed_since(path, self.inputs_read_at)
+                && !(compare_contents && has_content_hash(path, hash))
+        }) {
             return Some(path.clone());
         }
         // A file that started matching a glob is not in the recorded set.
-        let known = self.source_files.iter().collect::<BTreeSet<_>>();
+        let known = self
+            .source_files
+            .iter()
+            .map(|(path, _)| path)
+            .collect::<BTreeSet<_>>();
         match task_source_paths(task, config).await {
             Ok(paths) => paths
                 .into_iter()
