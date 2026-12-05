@@ -258,6 +258,19 @@ fn skip_if_optional(
 ) -> Result<()> {
     match result {
         Err(err) if request.optional && err.downcast_ref::<GitFailure>().is_some() => {
+            // local changes stop the run even when git failed on something
+            // else first, such as a fetch
+            if request.path.join(".git").exists() {
+                match is_clean(&request.path) {
+                    Ok(true) => {}
+                    Ok(false) => bail!(
+                        "{err:#}; repos: {request} has local changes; commit, stash, or clean them before bootstrap"
+                    ),
+                    Err(clean) => {
+                        bail!("{err:#}; and checking {request} for local changes failed: {clean:#}")
+                    }
+                }
+            }
             warn!("repos: {request}: {err:#}; skipping it because it is optional");
             skipped.push(request.path.clone());
             Ok(())
@@ -1762,6 +1775,28 @@ mod tests {
         // and so do edits to the repository's own files
         fs::write(repo.join("version.txt"), "edited").unwrap();
         assert!(!is_clean(&repo).unwrap());
+    }
+
+    #[test]
+    fn optional_git_failure_with_local_changes_stops_the_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        let request = RepoRequest {
+            path_raw: repo.display().to_string(),
+            path: repo.clone(),
+            optional: true,
+            ..Default::default()
+        };
+        let fetch_failed = || Err(git_failure("git failed with status 128".to_string()));
+
+        let mut skipped = vec![];
+        skip_if_optional(&request, &mut skipped, fetch_failed()).unwrap();
+        assert_eq!(skipped, vec![repo.clone()]);
+
+        fs::write(repo.join("version.txt"), "edited").unwrap();
+        let err = skip_if_optional(&request, &mut vec![], fetch_failed()).unwrap_err();
+        assert!(err.to_string().contains("local changes"), "{err:#}");
     }
 
     #[tokio::test]

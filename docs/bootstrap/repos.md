@@ -142,7 +142,10 @@ while `update` first fetches and fast-forwards as usual. The mark is cleared onl
 once both steps succeed. When
 the clone succeeds but checking out a commit `ref` fails, the run stops even
 for an optional repository, because the checkout is still on the remote's
-default branch and later steps must not use it as `ref`.
+default branch and later steps must not use it as `ref`. The same holds for a
+later run that still cannot bring the unfinished clone to `ref`, for example
+because it is offline: unlike other failures of an optional repository, it stops
+the run instead of warning and continuing.
 
 ## Choose a ref {#choose-apply-or-update}
 
