@@ -309,6 +309,15 @@ impl VerifiableError for eyre::Report {
         {
             return false;
         }
+        // GitHub's answer after mise-versions failed. The status is in the
+        // cause, and the message quotes mise-versions' failure and the tag,
+        // either of which may hold "404".
+        if self
+            .chain()
+            .any(|cause| cause.is::<mise_util::versions_host::GithubRetryFailed>())
+        {
+            return mise_util::versions_host::is_not_found(self);
+        }
         if self.to_string().contains("404") {
             return true;
         }
@@ -4125,6 +4134,37 @@ bin = "tool.exe"
         file::make_executable(macos.join("tool")).unwrap();
         rename_executable_in_dir(&app, "mytool", Some("tool")).unwrap();
         assert!(app.join("mytool").is_file());
+    }
+
+    /// With mise-versions failing, GitHub's 404 for one spelling of a tag
+    /// must still let the next spelling be tried.
+    #[tokio::test]
+    async fn test_github_404_after_mirror_failure_tries_the_next_tag() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/missing")
+            .with_status(404)
+            .create_async()
+            .await;
+        let url = format!("{}/missing", server.url());
+
+        let tag = try_release_tags("0.3.2", None, None, None, None, async |tag| {
+            if tag != "v0.3.2" {
+                return Ok(tag);
+            }
+            let github = reqwest::get(&url).await?.error_for_status().unwrap_err();
+            let mirror = eyre::eyre!("HTTP status server error (502 Bad Gateway)");
+            Err(eyre::Report::from(
+                mise_util::versions_host::GithubRetryFailed::new(
+                    "GitHub release o/r@v0.3.2",
+                    &mirror,
+                    github.into(),
+                ),
+            ))
+        })
+        .await
+        .unwrap();
+        assert_eq!(tag, "0.3.2");
     }
 
     #[test]
