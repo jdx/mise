@@ -227,6 +227,11 @@ pub fn update_statuses(statuses: &[RepoStatus], dry_run: bool) -> Result<Vec<Pat
         let request = &status.request;
         let result = match &status.state {
             RepoState::Missing => clone_repo(request, dry_run),
+            // a Differs repo without a ref is an unfinished clone: finish it,
+            // then update it like any unpinned repo
+            RepoState::Differs if request.git_ref.is_none() => {
+                update_repo(request, dry_run).and_then(|()| update_unpinned_repo(request, dry_run))
+            }
             RepoState::Differs => update_repo(request, dry_run),
             RepoState::Current if request.git_ref.is_none() => {
                 update_unpinned_repo(request, dry_run)
@@ -447,15 +452,19 @@ fn clone_repo(request: &RepoRequest, dry_run: bool) -> Result<()> {
     for arg in clone_command_parts(request).into_iter().skip(1) {
         cmd.arg(arg);
     }
-    let result = run_command(&mut cmd).and_then(|()| finish_clone(request));
-    if result.is_err() && !had_git_dir && request.path.join(".git").is_dir() {
+    let Err(err) = run_command(&mut cmd).and_then(|()| finish_clone(request)) else {
+        return Ok(());
+    };
+    if !had_git_dir && request.path.join(".git").is_dir() {
         // A clone that fails partway, for example on a submodule, leaves a
         // checkout that looks current. Mark it, so the next run finishes it.
-        if let Err(err) = std::fs::write(unfinished_clone_marker(&request.path), "") {
-            warn!("repos: {request}: could not mark the clone as unfinished: {err}");
+        if let Err(mark) = std::fs::write(unfinished_clone_marker(&request.path), "") {
+            // not a GitFailure: without the mark, the next run would take the
+            // partial checkout for a finished one
+            bail!("{err:#}; and marking {request} as unfinished failed: {mark}");
         }
     }
-    result
+    Err(err)
 }
 
 /// Marks a checkout whose clone failed after git created it; status reports
@@ -570,21 +579,43 @@ fn update_to_ref(request: &RepoRequest, git_ref: &str, dry_run: bool) -> Result<
             Ok(())
         }
     });
-    let Err(err) = result else {
-        return Ok(());
-    };
-    // Return the checkout to where it was, so a failed update leaves it as it
-    // was. When that is not possible the error is not a GitFailure: an
-    // optional repo left on the new ref must not be skipped as if nothing
-    // changed.
+    match result {
+        Ok(()) => Ok(()),
+        Err(err) => Err(return_to_position(request, original, err)),
+    }
+}
+
+/// Returns a checkout whose update failed to where it was, so it is left as
+/// it was, and gives back the update's error. When that is not possible the
+/// error is not a GitFailure: an optional repo left on the new ref must not
+/// be skipped as if nothing changed.
+fn return_to_position(
+    request: &RepoRequest,
+    original: Option<Vec<String>>,
+    err: eyre::Report,
+) -> eyre::Report {
     let Some(original) = original else {
-        bail!("{err:#}; {request} had no commits, so it cannot be returned to where it was");
+        return eyre!(
+            "{err:#}; {request} had no commits, so it cannot be returned to where it was"
+        );
     };
+    // returning would carry local changes made meanwhile onto the old ref
+    match is_clean(&request.path) {
+        Ok(true) => {}
+        Ok(false) => {
+            return eyre!(
+                "{err:#}; repos: {request} has local changes; commit, stash, or clean them before bootstrap"
+            );
+        }
+        Err(clean) => {
+            return eyre!("{err:#}; and checking {request} for local changes failed: {clean:#}");
+        }
+    }
     let original: Vec<&str> = original.iter().map(String::as_str).collect();
     if let Err(restore) = git_run(&request.path, &original) {
-        bail!("{err:#}; and returning {request} to where it was failed: {restore:#}");
+        return eyre!("{err:#}; and returning {request} to where it was failed: {restore:#}");
     }
-    Err(err)
+    err
 }
 
 /// The `git` arguments that return a checkout to its current branch and
@@ -593,8 +624,15 @@ fn checkout_position(request: &RepoRequest) -> Result<Option<Vec<String>>> {
     let path = &request.path;
     let sha = match git_output(path, &["rev-parse", "-q", "--verify", "HEAD^{commit}"]) {
         Ok(sha) => sha,
-        // an unborn branch: HEAD names a branch that has no commit yet
-        Err(_) if git_success(path, &["symbolic-ref", "-q", "HEAD"])? => return Ok(None),
+        // a checkout whose local branches have no commits, such as a clone
+        // of an empty remote; any other HEAD that cannot be read stops the
+        // update
+        Err(_)
+            if git_success(path, &["symbolic-ref", "-q", "HEAD"])?
+                && git_output(path, &["rev-list", "-n", "1", "--branches"])?.is_empty() =>
+        {
+            return Ok(None);
+        }
         Err(err) => bail!("repos: {request}: could not read where the checkout is: {err:#}"),
     };
     // `-B` also moves the branch back, in case a failed pull had advanced it
@@ -630,7 +668,15 @@ fn update_unpinned_repo(request: &RepoRequest, dry_run: bool) -> Result<()> {
         print_git_command(&request.path, &["pull", "--ff-only", "origin", &branch])?;
         return Ok(());
     }
+    if !is_clean(&request.path)? {
+        bail!(
+            "repos: {} has local changes; commit, stash, or clean them before bootstrap",
+            request
+        );
+    }
+    let original = checkout_position(request)?;
     git_run(&request.path, &["pull", "--ff-only", "origin", &branch])
+        .map_err(|err| return_to_position(request, original, err))
 }
 
 fn ref_is_current(

@@ -136,7 +136,9 @@ origin is a different repository, still stops the run.
 A clone that fails partway, for example on a submodule or on checking out a
 commit `ref`, can leave a checkout that would otherwise look current. mise marks
 it as unfinished, status shows it as `differs`, and the next `apply` or `update`
-finishes it: it fetches, checks out `ref`, and initializes submodules. When
+finishes it: with a `ref`, it updates to `ref` as for any checkout (fetching
+first), and it initializes submodules. Without a `ref`, `apply` does not fetch,
+while `update` then fetches and fast-forwards as usual. When
 the clone succeeds but checking out a commit `ref` fails, the run stops even
 for an optional repository, because the checkout is still on the remote's
 default branch and later steps must not use it as `ref`.
