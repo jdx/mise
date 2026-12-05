@@ -130,14 +130,13 @@ checkout of the new ref can replace one, and returning does not bring it back.
 If mise cannot return the checkout, because returning fails or the checkout had
 no commits yet, the run stops.
 
-`optional` covers Git failures only. A checkout with local changes, a path that
-is no longer empty when mise clones into it, or one whose origin is a different
-repository still stops the run.
+`optional` covers Git failures only. A checkout with local changes, or one whose
+origin is a different repository, still stops the run.
 
-mise clones into a temporary directory inside the checkout path and moves the
-files into place only when the clone succeeds. A clone that fails partway, for
-example on a submodule, therefore leaves the repository missing, and the next
-run clones it again.
+A clone that fails partway, for example on a submodule or on checking out a
+commit `ref`, can leave a checkout that would otherwise look current. mise marks
+it as unfinished, status shows it as `differs`, and the next `apply` or `update`
+finishes it: it fetches, checks out `ref`, and initializes submodules.
 
 ## Choose a ref {#choose-apply-or-update}
 

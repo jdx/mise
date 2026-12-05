@@ -378,6 +378,7 @@ fn status_one(request: &RepoRequest) -> Result<RepoStatus> {
     }
 
     let state = match &request.git_ref {
+        _ if unfinished_clone_marker(&request.path).exists() => RepoState::Differs,
         None => RepoState::Current,
         Some(git_ref) => {
             if ref_is_current(
@@ -436,94 +437,69 @@ fn clone_repo(request: &RepoRequest, dry_run: bool) -> Result<()> {
     }
 
     refuse_untrusted_checkout_path(request)?;
-    let Some(parent) = request.path.parent() else {
-        return clone_and_checkout(request);
-    };
-    std::fs::create_dir_all(parent)?;
-    // A missing repo is an absent path or an empty directory, which may be a
-    // mount point or a symlink, so mise clones into a directory of its own
-    // inside it and moves the files out only when the clone succeeds. A clone
-    // that fails partway, for example on a submodule, goes away with that
-    // directory, so the repo stays missing and the next run clones it again,
-    // and nothing another process put at the path is touched.
-    let created = match std::fs::create_dir(&request.path) {
-        Ok(()) => true,
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => false,
-        Err(err) => return Err(err).wrap_err_with(|| format!("repos: could not create {request}")),
-    };
-    let result = clone_through_staging(request);
-    if result.is_err() && created {
-        // only removes it while it is still empty
-        let _ = std::fs::remove_dir(&request.path);
+    if let Some(parent) = request.path.parent() {
+        std::fs::create_dir_all(parent)?;
     }
-    result
-}
-
-fn clone_through_staging(request: &RepoRequest) -> Result<()> {
-    // not a GitFailure: files that appeared at the path since its status was
-    // read are a conflict for the user to resolve, even for an optional repo
-    if !is_dir_empty(&request.path)? {
-        bail!("repos: {request} is no longer empty; leaving it as it is");
-    }
-    let staging = tempfile::Builder::new()
-        .prefix(".mise-clone-")
-        .tempdir_in(&request.path)
-        .wrap_err_with(|| format!("repos: could not create a staging directory in {request}"))?;
-    let staged = RepoRequest {
-        path: staging.path().join("checkout"),
-        ..request.clone()
-    };
-    clone_and_checkout(&staged)?;
-    let staging_name = staging.path().file_name().map(|name| name.to_os_string());
-    for entry in std::fs::read_dir(&request.path)? {
-        if Some(entry?.file_name()) != staging_name {
-            bail!("repos: {request} is no longer empty; leaving it as it is");
-        }
-    }
-    let names = std::fs::read_dir(&staged.path)?
-        .map(|entry| entry.map(|entry| entry.file_name()))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    for (i, name) in names.iter().enumerate() {
-        if let Err(err) = move_no_replace(&staged.path.join(name), &request.path.join(name)) {
-            // move back what was moved, so the path is empty again and the
-            // next run clones anew instead of finding part of a checkout
-            for name in names[..i].iter().rev() {
-                let _ = move_no_replace(&request.path.join(name), &staged.path.join(name));
-            }
-            return Err(err)
-                .wrap_err_with(|| format!("repos: could not move the new clone into {request}"));
-        }
-    }
-    Ok(())
-}
-
-/// Moves `from` to `to` without replacing anything another process put at
-/// `to`. A file or symlink is hard-linked, which fails when `to` exists, and
-/// then unlinked; a directory is renamed, which fails on anything but an
-/// empty directory.
-fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
-    if from.symlink_metadata()?.is_dir() {
-        std::fs::rename(from, to)
-    } else {
-        std::fs::hard_link(from, to)?;
-        std::fs::remove_file(from)
-    }
-}
-
-fn clone_and_checkout(request: &RepoRequest) -> Result<()> {
+    // git refuses a path that is not empty, so a `.git` there after a failed
+    // clone is one this clone made
+    let had_git_dir = request.path.join(".git").exists();
     let mut cmd = Command::new("git");
     for arg in clone_command_parts(request).into_iter().skip(1) {
         cmd.arg(arg);
     }
-    run_command(&mut cmd)?;
-    if let Some(git_ref) = checkout_after_clone_ref(request) {
+    let result = run_command(&mut cmd).and_then(|()| finish_clone(request, false));
+    if result.is_err() && !had_git_dir && request.path.join(".git").is_dir() {
+        // A clone that fails partway, for example on a submodule, leaves a
+        // checkout that looks current. Mark it, so the next run finishes it.
+        if let Err(err) = std::fs::write(unfinished_clone_marker(&request.path), "") {
+            warn!("repos: {request}: could not mark the clone as unfinished: {err}");
+        }
+    }
+    result
+}
+
+/// Marks a checkout whose clone failed after git created it; status reports
+/// it as differing, and applying or updating it finishes the clone.
+fn unfinished_clone_marker(path: &Path) -> PathBuf {
+    path.join(".git").join("mise-unfinished-clone")
+}
+
+/// The steps after `git clone`: check out a ref the clone could not, and
+/// bring submodules to it. Resuming an unfinished clone also fetches first and
+/// initializes submodules, which a failed `--recurse-submodules` left out.
+fn finish_clone(request: &RepoRequest, resuming: bool) -> Result<()> {
+    let checkout = checkout_after_clone_ref(request);
+    if resuming {
+        git_run(&request.path, &["fetch", "--prune", "--tags", "origin"])?;
+    }
+    if let Some(git_ref) = checkout {
         git_run(&request.path, &["checkout", checkout_ref_for(git_ref)])?;
+    }
+    if request.submodules && (resuming || checkout.is_some()) {
+        let args = submodule_update_args(request);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        git_run(&request.path, &args)?;
+    }
+    Ok(())
+}
+
+fn finish_unfinished_clone(request: &RepoRequest, dry_run: bool) -> Result<()> {
+    if dry_run {
+        print_git_command(&request.path, &["fetch", "--prune", "--tags", "origin"])?;
+        if let Some(git_ref) = checkout_after_clone_ref(request) {
+            print_git_command(&request.path, &["checkout", checkout_ref_for(git_ref)])?;
+        }
         if request.submodules {
             let args = submodule_update_args(request);
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            git_run(&request.path, &args)?;
+            print_git_command(&request.path, &args)?;
         }
+        return Ok(());
     }
+    refuse_untrusted_checkout_path(request)?;
+    finish_clone(request, true)?;
+    std::fs::remove_file(unfinished_clone_marker(&request.path))
+        .wrap_err_with(|| format!("repos: {request}: could not clear the unfinished-clone mark"))?;
     Ok(())
 }
 
@@ -540,6 +516,9 @@ fn submodule_update_args(request: &RepoRequest) -> Vec<String> {
 }
 
 fn update_repo(request: &RepoRequest, dry_run: bool) -> Result<()> {
+    if unfinished_clone_marker(&request.path).exists() {
+        return finish_unfinished_clone(request, dry_run);
+    }
     let Some(git_ref) = &request.git_ref else {
         return Ok(());
     };
@@ -1484,7 +1463,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_submodule_clone_is_removed_so_the_next_run_retries() {
+    async fn failed_submodule_clone_is_marked_unfinished() {
         let tmp = tempfile::tempdir().unwrap();
         let source = tmp.path().join("source");
         let sub = tmp.path().join("sub");
@@ -1518,29 +1497,49 @@ mod tests {
         let statuses = status(std::slice::from_ref(&request)).await.unwrap();
         let skipped = apply_statuses(&statuses, false).unwrap();
         assert_eq!(skipped, vec![target.clone()]);
-        assert!(!target.exists());
-        let leftovers: Vec<_> = fs::read_dir(tmp.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .filter(|name| name.to_string_lossy().starts_with(".mise-clone-"))
-            .collect();
-        assert!(leftovers.is_empty(), "{leftovers:?}");
-        assert_eq!(
-            status(std::slice::from_ref(&request)).await.unwrap()[0].state,
-            RepoState::Missing
-        );
+        assert!(unfinished_clone_marker(&target).exists());
+        assert!(!target.join("sub/version.txt").exists());
+        let statuses = status(std::slice::from_ref(&request)).await.unwrap();
+        assert_eq!(statuses[0].state, RepoState::Differs);
+    }
 
-        // an empty directory made beforehand stays, empty
-        fs::create_dir(&target).unwrap();
+    #[tokio::test]
+    async fn unfinished_clone_is_finished_by_the_next_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        init_repo(&source);
+        // a commit the first clone cannot fetch: on a branch deleted before it
+        test_git(&source, &["checkout", "-q", "-b", "later"]);
+        commit_version(&source, "v2");
+        let sha = git_output(&source, &["rev-parse", "HEAD"]).unwrap();
+        test_git(&source, &["checkout", "-q", "main"]);
+        test_git(&source, &["branch", "-q", "-D", "later"]);
+        let target = tmp.path().join("target");
+        let request = RepoRequest {
+            path_raw: target.display().to_string(),
+            path: target.clone(),
+            url: format!("file://{}", source.display()),
+            git_ref: Some(sha.clone()),
+            optional: true,
+            ..Default::default()
+        };
+
         let statuses = status(std::slice::from_ref(&request)).await.unwrap();
         assert_eq!(
             apply_statuses(&statuses, false).unwrap(),
             vec![target.clone()]
         );
-        assert!(is_dir_empty(&target).unwrap());
+        assert!(unfinished_clone_marker(&target).exists());
+        let statuses = status(std::slice::from_ref(&request)).await.unwrap();
+        assert_eq!(statuses[0].state, RepoState::Differs);
+
+        test_git(&source, &["branch", "-q", "later", &sha]);
+        assert!(apply_statuses(&statuses, false).unwrap().is_empty());
+        assert!(!unfinished_clone_marker(&target).exists());
+        assert_eq!(current_sha(&target).unwrap(), sha);
         assert_eq!(
             status(&[request]).await.unwrap()[0].state,
-            RepoState::Missing
+            RepoState::Current
         );
     }
 
@@ -1563,9 +1562,13 @@ mod tests {
         fs::create_dir(&target).unwrap();
         fs::write(target.join("work.txt"), "mine").unwrap();
 
-        let err = apply_statuses(&statuses, false).unwrap_err();
-        assert!(err.to_string().contains("no longer empty"), "{err:#}");
+        // git refuses the path, which skips the optional repo
+        assert_eq!(
+            apply_statuses(&statuses, false).unwrap(),
+            vec![target.clone()]
+        );
         assert_eq!(fs::read_to_string(target.join("work.txt")).unwrap(), "mine");
+        assert!(!target.join(".git").exists());
     }
 
     #[tokio::test]
@@ -1630,32 +1633,6 @@ mod tests {
             fs::read_to_string(target.join("version.txt")).unwrap(),
             "v1"
         );
-    }
-
-    #[test]
-    fn move_no_replace_keeps_what_is_at_the_destination() {
-        let tmp = tempfile::tempdir().unwrap();
-        let from_file = tmp.path().join("from.txt");
-        let to_file = tmp.path().join("to.txt");
-        fs::write(&from_file, "clone").unwrap();
-        fs::write(&to_file, "mine").unwrap();
-        assert!(move_no_replace(&from_file, &to_file).is_err());
-        assert_eq!(fs::read_to_string(&to_file).unwrap(), "mine");
-        assert!(from_file.exists());
-
-        let from_dir = tmp.path().join("from");
-        let to_dir = tmp.path().join("to");
-        fs::create_dir(&from_dir).unwrap();
-        fs::write(from_dir.join("a"), "clone").unwrap();
-        fs::create_dir(&to_dir).unwrap();
-        fs::write(to_dir.join("b"), "mine").unwrap();
-        assert!(move_no_replace(&from_dir, &to_dir).is_err());
-        assert_eq!(fs::read_to_string(to_dir.join("b")).unwrap(), "mine");
-
-        let moved = tmp.path().join("moved.txt");
-        move_no_replace(&from_file, &moved).unwrap();
-        assert_eq!(fs::read_to_string(&moved).unwrap(), "clone");
-        assert!(!from_file.exists());
     }
 
     #[tokio::test]
