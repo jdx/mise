@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use eyre::{Result, bail, ensure, eyre};
+use eyre::{Report, Result, WrapErr, bail, ensure, eyre};
 use itertools::Itertools;
 use jiff::Timestamp;
 use mise_config::skills::SkillDecl;
@@ -14,8 +14,9 @@ use crate::config::config_file::mise_toml::MiseToml;
 use crate::config::config_file::{self, ConfigFile};
 use crate::config::{Config, Settings};
 use crate::file::display_path;
-use crate::github;
+use crate::lockfile::Lockfile;
 use crate::ui::multi_progress_report::MultiProgressReport;
+use crate::{github, http};
 
 /// What the command line asked to add.
 #[derive(Debug)]
@@ -164,12 +165,15 @@ fn candidates(request: &AddRequest) -> Result<(String, Vec<Candidate>)> {
         Skills::Tree(tail) => {
             let splits = match request.git_ref {
                 Some(git_ref) => {
-                    let length = git_ref.split('/').count();
-                    ensure!(
-                        tail.len() > length && tail[..length].join("/") == git_ref,
-                        "--ref {git_ref} is not the ref the URL names a skill directory under"
-                    );
-                    length..length + 1
+                    // by what the segments spell, as one may hold an encoded `/`
+                    let at = (1..tail.len())
+                        .find(|at| tail[..*at].join("/") == git_ref)
+                        .ok_or_else(|| {
+                            eyre!(
+                                "--ref {git_ref} is not the ref the URL names a skill directory under"
+                            )
+                        })?;
+                    at..at + 1
                 }
                 // a commit has no `/` to be mistaken about
                 None if tail.first().is_some_and(|s| github::is_full_commit_sha(s)) => {
@@ -211,31 +215,105 @@ fn check_policy(config: &Config, declaration: &Declaration) -> Result<()> {
     if declaration.held_by_locked_mode() {
         bail!("`locked` is on, so skill {name} cannot be added");
     }
-    if declaration.in_locked_root && declaration.maintained_lockfile(config).is_none() {
-        bail!(
-            "`tool_config.locked` needs a lock entry for skill {name}, and there is no lockfile \
-             to keep one in. Run `mise lock` first"
+    if declaration.in_locked_root {
+        let Some(lockfile) = declaration.maintained_lockfile(config) else {
+            bail!(
+                "`tool_config.locked` needs a lock entry for skill {name}, and there is no \
+                 lockfile to keep one in. Run `mise lock` first"
+            );
+        };
+        ensure!(
+            !lockfile.exists() || Lockfile::read(lockfile)?.can_record_skills(),
+            "`tool_config.locked` needs a lock entry for skill {name}, and {} cannot record \
+             skills in its revision. Run `mise lock --upgrade` first",
+            display_path(lockfile)
         );
     }
     Ok(())
 }
 
-/// Fetch the skills of one candidate, or with `dry_run` only resolve their ref.
-async fn try_candidate(
+/// Whether `err` says that what was asked for is not there.
+fn is_not_found(err: &Report) -> bool {
+    // GitHub answers 422 for a ref that names no commit
+    matches!(http::error_code(err), Some(404 | 422))
+}
+
+/// Why `candidate` is not what the repository holds, or `None` if its ref
+/// names a commit with each of its skills. Nothing is fetched or kept. A
+/// failure to find out is an error, so that it is never taken for an answer.
+async fn missing_from(
     config: &Config,
     path: &Path,
     candidate: &Candidate,
     cutoff: Option<Timestamp>,
-    dry_run: bool,
-) -> Result<Vec<Fetched>> {
-    let mut fetched = vec![];
+) -> Result<Option<String>> {
     for (name, decl) in candidate {
         let declaration = Declaration::new(config, path, name.clone(), decl.clone());
         check_policy(config, &declaration)?;
-        if dry_run {
-            declaration.resolve(cutoff, None, None).await?;
-            continue;
+        let repo = declaration.decl.repo();
+        let dir = declaration.path();
+        let git_ref = declaration.decl.git_ref.as_deref().unwrap_or("HEAD");
+        let found = async {
+            let commit = match declaration.known_commit() {
+                Some(commit) => commit,
+                None => declaration.resolve(cutoff, None, None).await?,
+            };
+            github::list_repo_dir(repo, &commit, &dir).await
         }
+        .await;
+        match found {
+            Ok(listing) => {
+                if !listing
+                    .entries
+                    .iter()
+                    .any(|entry| entry.name == "SKILL.md" && entry.kind == "file")
+                {
+                    return Ok(Some(format!("{dir} at {git_ref} holds no SKILL.md")));
+                }
+            }
+            Err(err) if is_not_found(&err) => {
+                return Ok(Some(format!("{dir} at {git_ref}: {err:#}")));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(None)
+}
+
+/// The candidate the repository holds. The only reading of a request is taken
+/// as it is, and fetching it says what is wrong with it, except in a dry run,
+/// which fetches nothing.
+async fn select(
+    config: &Config,
+    path: &Path,
+    mut candidates: Vec<Candidate>,
+    cutoff: Option<Timestamp>,
+    dry_run: bool,
+) -> Result<Candidate> {
+    if candidates.len() == 1 && !dry_run {
+        return Ok(candidates.remove(0));
+    }
+    let mut missing = vec![];
+    for candidate in candidates {
+        match missing_from(config, path, &candidate, cutoff).await? {
+            None => return Ok(candidate),
+            Some(why) => missing.push(why),
+        }
+    }
+    bail!("no skill found:\n{}", missing.join("\n"))
+}
+
+/// Fetch the skills of `entries` into the store.
+async fn fetch_all(
+    config: &Config,
+    path: &Path,
+    entries: &Candidate,
+    cutoff: Option<Timestamp>,
+) -> Result<Vec<Fetched>> {
+    let mut fetched = vec![];
+    for (name, decl) in entries {
+        let declaration = Declaration::new(config, path, name.clone(), decl.clone());
+        check_policy(config, &declaration)?;
         let expected = declaration.locked.as_ref().map(|l| l.checksum.as_str());
         let pr = MultiProgressReport::get().add(&format!("skill {name}"));
         let skill = fetch(
@@ -265,7 +343,7 @@ pub async fn add_declared(
     let settings = Settings::get();
     settings.ensure_experimental(mise_config::experimental::SKILLS.what)?;
     ensure!(
-        dry_run || settings.skills.fetch,
+        settings.skills.fetch,
         "skills.fetch is off, so mise cannot check that the skill is there"
     );
     config_file::ensure_writable_as_toml(path).await?;
@@ -274,24 +352,10 @@ pub async fn add_declared(
         config_file::symlink_check_before_write(path)?;
     }
     let (repo, candidates) = candidates(&request)?;
-    let mut first_error = None;
-    let mut found = None;
-    for candidate in candidates {
-        match try_candidate(config, path, &candidate, cutoff, dry_run).await {
-            Ok(fetched) => {
-                found = Some((candidate, fetched));
-                break;
-            }
-            Err(err) => {
-                debug!("not the skill in {repo}: {err:#}");
-                first_error.get_or_insert(err);
-            }
-        }
-    }
-    let Some((entries, fetched)) = found else {
-        let err = first_error.unwrap_or_else(|| eyre!("no skill found"));
-        return Err(err.wrap_err(format!("could not add a skill from {repo}")));
-    };
+    let from_repo = || format!("could not add a skill from {repo}");
+    let entries = select(config, path, candidates, cutoff, dry_run)
+        .await
+        .wrap_err_with(from_repo)?;
     if dry_run {
         for (name, decl) in &entries {
             miseprintln!(
@@ -307,19 +371,22 @@ pub async fn add_declared(
         }
         return Ok(());
     }
-    {
-        // re-read under the lock, as fetching leaves time for another write
-        let (_lock, _) = config_file::lock_and_parse_or_init(path).await?;
-        let mut cf = if path.exists() {
-            MiseToml::from_file(path)?
-        } else {
-            MiseToml::init(path)
-        };
-        for (name, decl) in &entries {
-            cf.set_skill(name, decl)?;
-        }
-        cf.save()?;
+    let fetched = fetch_all(config, path, &entries, cutoff)
+        .await
+        .wrap_err_with(from_repo)?;
+    // Re-read under the lock, as fetching leaves time for another write, and
+    // held until the pins are written: another run replacing an entry in
+    // between would have its pin replaced by ours.
+    let (_lock, _) = config_file::lock_and_parse_or_init(path).await?;
+    let mut cf = if path.exists() {
+        MiseToml::from_file(path)?
+    } else {
+        MiseToml::init(path)
+    };
+    for (name, decl) in &entries {
+        cf.set_skill(name, decl)?;
     }
+    cf.save()?;
     let config = Config::reset().await?;
     for ((name, decl), fetched) in entries.into_iter().zip(&fetched) {
         let declaration = Declaration::new(&config, path, name, decl);
@@ -375,6 +442,16 @@ mod tests {
         .unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0][0].1.git_ref.as_deref(), Some("release/1.x"));
+    }
+
+    #[test]
+    fn a_ref_may_be_encoded_in_the_url() {
+        let url = "https://github.com/o/r/tree/release%2F1.x/skills/pdf";
+        let found = read(url, &[], Some("release/1.x")).unwrap();
+        assert_eq!(
+            written(&found[0]),
+            vec![("pdf", "skills/pdf".to_string(), Some("release/1.x"))]
+        );
     }
 
     #[test]

@@ -18,6 +18,9 @@ EOF
 assert_fail "MISE_EXPERIMENTAL=0 mise skills add $url" "experimental"
 assert_contains "mise skills add --dry-run $url 2>&1" "Would add skill registry-submission"
 assert_not_contains "cat mise.toml" "skills"
+# a dry run says what a real one would, without keeping anything
+assert_fail "mise skills add --dry-run github:jdx/mise .agents/skills/nope --ref $sha" "no skill found"
+assert_fail "test -e $MISE_DATA_DIR/skills"
 
 assert_succeed "mise skills add $url"
 assert "cat mise.toml" '[settings]
@@ -66,3 +69,35 @@ assert_succeed "mise skills add -g github:jdx/mise $skill --name elsewhere --ref
 assert_contains "cat $MISE_CONFIG_DIR/conf.d/skills.toml" "path = \"$skill\" # kept"
 assert_contains "cat $MISE_CONFIG_DIR/conf.d/skills.toml" "ref = \"$sha\""
 assert_not_contains "cat $MISE_CONFIG_DIR/config.toml" "elsewhere"
+
+# A file in another project is added to under that project's settings, and is
+# linked there.
+mkdir -p ../other
+cat >../other/mise.toml <<EOF
+[settings]
+lockfile = true
+skills.auto_sync = true
+EOF
+cp mise.toml mise.toml.before
+assert_succeed "mise skills add --path ../other/mise.toml github:jdx/mise $skill --ref $sha"
+assert_contains "cat ../other/mise.lock" "commit = \"$sha\""
+assert_contains "head -5 ../other/.agents/skills/registry-submission/SKILL.md" "name: registry-submission"
+assert_fail "test -e .agents/skills/registry-submission"
+assert_succeed "cmp mise.toml mise.toml.before"
+
+# `--cd` does not bring the command back from there.
+assert_succeed "mise -C $PWD skills add --path ../other github:jdx/mise .agents/skills/pr-description --ref $sha"
+assert_contains "cat ../other/mise.lock" "[[skills.pr-description]]"
+assert_contains "head -5 ../other/.agents/skills/pr-description/SKILL.md" "name: pr-description"
+
+# A root that sets `tool_config.locked` takes no skill its lockfile has no room
+# to pin.
+mkdir -p ../locked
+cat >../locked/mise.toml <<EOF
+[tool_config]
+locked = true
+EOF
+echo "lockfile_version = 2" >../locked/mise.lock
+assert "mise trust --quiet ../locked/mise.toml"
+assert_fail "mise skills add --path ../locked/mise.toml github:jdx/mise $skill --ref $sha" "mise lock --upgrade"
+assert_not_contains "cat ../locked/mise.toml" "skills"

@@ -1,12 +1,16 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use eyre::{Result, bail};
 use itertools::Itertools;
 
+use crate::config::config_file::config_root::config_root;
+use crate::config::settings::SettingsExt;
 use crate::config::{
-    Config, ConfigPathOptions, global_config_path, is_global_config, is_override_config,
+    Config, ConfigPathOptions, Settings, global_config_path, is_global_config, is_override_config,
     is_system_config, resolve_target_config_path,
 };
+use crate::env;
 use crate::file::{self, display_path};
 use crate::install_before::resolve_cli_minimum_release_age;
 use crate::skills::AddRequest;
@@ -92,6 +96,11 @@ impl SkillsAdd {
         };
         let names = request.names()?;
         let path = self.config_path(&config, &names)?;
+        let config = if self.path.is_some() && !is_global_config(&path) {
+            enter_project_of(&path, config).await?
+        } else {
+            config
+        };
         crate::skills::add_declared(
             &config,
             &path,
@@ -129,6 +138,20 @@ impl SkillsAdd {
         }
         Ok(path)
     }
+}
+
+/// Run the rest as from the project of the config file at `path`, which
+/// `--path` may put elsewhere: its settings and the files beside it decide
+/// whether the skill may be added, where it is locked and where it is linked.
+async fn enter_project_of(path: &Path, config: Arc<Config>) -> Result<Arc<Config>> {
+    let root = config_root(path);
+    // a directory that is not there yet has nothing to say
+    if !root.is_dir() || file::same_file(&root, &env::current_dir()?) {
+        return Ok(config);
+    }
+    // as `--cd` does, over one the command line or `MISE_CD` gave
+    Settings::override_with(|settings| settings.cd = Some(root))?;
+    Config::reset().await
 }
 
 /// The global config file that declares one of `names`, or else `default`.
