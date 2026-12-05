@@ -73,6 +73,16 @@ MISE_SKILLS_DIRS="three:four" assert_succeed "mise skills sync --dir five"
 assert_fail "test -e three"
 assert "cat five/kept/SKILL.md" "# kept"
 
+# A relative --dir that climbs is not mistaken for the directory of a source.
+cp mise.toml mise.toml.keep
+cat >mise.toml <<EOF
+[skills.release-notes]
+source = "path:skills/release-notes"
+EOF
+assert_succeed "mise skills sync --dir ../skills"
+assert "cat ../skills/release-notes/SKILL.md" "# edited"
+mv mise.toml.keep mise.toml
+
 # A directory that cannot be written does not stop the others.
 : >blocked
 assert_fail "MISE_SKILLS_DIRS=blocked/skills:six mise skills sync" "could not sync skills into"

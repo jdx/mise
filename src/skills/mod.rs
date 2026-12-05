@@ -457,6 +457,8 @@ pub fn same_dir(a: &Path, b: &Path) -> bool {
 /// `path` with its links followed as far as it exists, and through those that
 /// lead to what does not yet.
 fn resolved(path: &Path, links: u8) -> PathBuf {
+    // a leading `..` climbs from the current directory, so start from it
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let mut out = PathBuf::new();
     for part in path.components() {
         if part == Component::ParentDir {
@@ -1028,6 +1030,10 @@ mod tests {
         std::fs::create_dir_all(root.join("a")).unwrap();
         assert!(same_dir(&root.join("a/../shared"), &root.join("shared")));
         assert!(!same_dir(&root.join("a/shared"), &root.join("shared")));
+        // a relative path that climbs starts from the current directory
+        let cwd = std::env::current_dir().unwrap();
+        assert!(!same_dir(Path::new("../src"), &cwd.join("src")));
+        assert!(same_dir(Path::new("src"), &cwd.join("src")));
         // through a link to a parent, and a link to the directory itself
         file::make_symlink(root, &root.join("alias")).unwrap();
         assert!(same_dir(&root.join("alias/shared"), &root.join("shared")));
