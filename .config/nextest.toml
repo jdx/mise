@@ -15,6 +15,13 @@ retries = { backoff = "exponential", count = 4, delay = "1s", max-delay = "10s" 
 filter = 'package(mise-cache-core) & test(tests::retries_wait_for_retry_after)'
 slow-timeout = { period = "1s", terminate-after = 3 }
 
+# This test lets a health check time out, then waits 1.5s to prove the child the
+# check started (which writes a marker after 1s) was stopped with it. That wait
+# is the point of the test, so it runs past the ordinary ceiling by design.
+[[profile.default.overrides]]
+filter = 'package(mise-system) & test(remote_rollout::tests::a_timed_out_check_stops_its_children)'
+slow-timeout = { period = "1s", terminate-after = 3 }
+
 # The first of these reads every Rust source file in the repository, the
 # second parses three lists of a few megabytes under a counting allocator, and
 # the third parses a body of `MAX_JSON_VALUES` numbers three times, so their
@@ -42,6 +49,12 @@ slow-timeout = { period = "500ms", terminate-after = 4 }
 [[profile.default.overrides]]
 filter = 'test(backend::static_helpers::tests::test_eval_checksum_expr_bounds_json_nested_in_the_body) | test(backend::expr_env::tests::rejects_a_large_document_nested_in_a_small_body)'
 slow-timeout = { period = "1s", terminate-after = 3 }
+
+# This test lets a health check time out after 0.2s and then waits 1.5s to see
+# that the check's child died with it, so it takes 1.7s by design.
+[[profile.default.overrides]]
+filter = 'package(mise-system) & test(remote_rollout::tests::a_timed_out_check_stops_its_children)'
+slow-timeout = { period = "1s", terminate-after = 4 }
 
 # This oracle runs the real `mise run` on dozens of generated task graphs, so
 # it takes several seconds. It also checks scheduling that used to depend on
@@ -133,6 +146,12 @@ slow-timeout = { period = "500ms", terminate-after = 4 }
 [[profile.ci.overrides]]
 filter = '(package(mise-system) & test(/^defaults::tests::test_(sandboxed_round_trip_writes_container|host_uuid_names_core_foundation_byhost_files)$/))'
 slow-timeout = { period = "1s", terminate-after = 3 }
+
+# This test waits out a 200ms health-check timeout and then 1.5s to see that the
+# check's child died with it, so it takes ~1.7s on any host.
+[[profile.ci.overrides]]
+filter = 'package(mise-system) & test(remote_rollout::tests::a_timed_out_check_stops_its_children)'
+slow-timeout = { period = "1s", terminate-after = 4 }
 
 # Trusted unit-macos jobs normally run on the self-hosted Mac minis (label
 # jdx-mac-trusted-v1), three jobs to a Mac. macOS scans every new executable

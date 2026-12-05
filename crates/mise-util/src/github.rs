@@ -650,17 +650,43 @@ pub async fn list_release_versions(
     .await
 }
 
-/// Every release `repo` has within the release mirror's page budget, newest
-/// first, for a lookup that [`list_release_versions`] may have stopped short
-/// of: from a repository mise-versions doesn't list, it reads no further than
-/// the first page holding a stable release. Not cached.
-pub async fn list_all_release_versions(repo: &str) -> Result<Vec<ReleaseVersion>> {
-    Ok(list_releases_page_budget(repo)
-        .await?
-        .into_iter()
-        .filter(|r| !r.draft)
-        .map(Into::into)
-        .collect())
+/// [`list_release_versions`] for a lookup that may name any release, older ones
+/// included: mise-versions' whole list when it applies, and otherwise every
+/// release within the release mirror's page budget, rather than stopping at the
+/// first page that holds a stable one. Cached the same way.
+pub async fn list_complete_release_versions(repo: &str) -> Result<Vec<ReleaseVersion>> {
+    let key = format!(
+        "{}-versions-complete-{}",
+        repo.to_kebab_case(),
+        crate::hash::hash_to_str(&(repo, RELEASE_LIST_CACHE_VERSION, mirror_source(repo)))
+    );
+    RELEASE_VERSIONS_CACHE
+        .write()
+        .await
+        .entry(key.clone())
+        .or_insert_with(|| {
+            CacheManagerBuilder::new(cache_dir().join(format!("{key}.msgpack.z")))
+                .with_fresh_duration(crate::network::fetch_remote_versions_cache(&Settings::get()))
+                .build()
+        });
+    let caches = RELEASE_VERSIONS_CACHE.read().await;
+    let cache = caches.get(&key).unwrap();
+    cached_or_stale(cache, async || {
+        if mirrors_github_metadata(API_URL, repo)
+            && let Some(list) = whole_list(repo, crate::versions_host::GithubList::Releases)
+                .await
+                .filter(all_releases_dated)
+        {
+            return Ok(list.releases.into_iter().map(Into::into).collect());
+        }
+        Ok(list_releases_page_budget(repo)
+            .await?
+            .into_iter()
+            .filter(|r| !r.draft)
+            .map(Into::into)
+            .collect())
+    })
+    .await
 }
 
 /// Every release `repo` has within the release mirror's page budget, from the

@@ -972,7 +972,7 @@ List the skills of the active tools and of `[skills]`
 Link skills where an agent looks for them
 .TP
 \fBskills upgrade\fR
-Move declared skills to the newest commit their `ref` names
+Move declared skills to the newest commit their `ref` or `version` names
 .TP
 \fBsponsors\fR
 Show the companies sponsoring mise and the jdx.dev open source tools
@@ -9023,6 +9023,9 @@ Lists tools whose installed version is older than the newest version their
 config request allows. For `node = "20"`, that is the newest 20.x release;
 pass `\-\-bump` to compare against the newest release overall instead. Run
 `mise upgrade` to install the newer versions.
+
+Without a tool argument, the skills `[skills]` declares that
+`mise upgrade` would move are listed too, as `skill:<name>`.
 .PP
 \fBUsage:\fR mise outdated [OPTIONS] [<TOOL@VERSION>] ...
 .PP
@@ -11220,13 +11223,14 @@ Link into .agents/skills and remove links for skills that are no longer active
 mise skills sync \-\-dir .agents/skills \-\-prune
 .RE
 .SH "MISE SKILLS UPGRADE"
-Move declared skills to the newest commit their `ref` names
+Move declared skills to the newest commit their `ref` or `version` names
 
-Re\-resolves the branch, tag or default branch of each `[skills]` entry,
-fetches the new commit, and records it in `mise.lock`. A `ref` that is a full
-commit SHA never moves. `minimum_release_age` holds back new commits of a
-branch. `mise upgrade` without a tool argument does the same for every skill.
-Skills that tools ship move with their tools.
+Re\-resolves the release `version`, branch, tag or default branch of each
+`[skills]` entry, fetches the new commit, and records it in `mise.lock`. A
+`ref` that is a full commit SHA never moves. `minimum_release_age` holds back
+new releases and new commits of a branch. `mise upgrade` without a tool
+argument does the same for every skill. Skills that tools ship move with
+their tools.
 
 See https://mise.jdx.dev/dev\-tools/packslip\-resources.html#declared\-skills
 .PP

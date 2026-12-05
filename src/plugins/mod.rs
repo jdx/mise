@@ -265,6 +265,11 @@ impl PluginType {
         })
     }
 
+    /// The plugin a `[plugins]` key names, without its type prefix.
+    pub(crate) fn plugin_entry_name(key: &str) -> &str {
+        Self::from_key_prefix(key).map_or(key, |(_, name)| name)
+    }
+
     fn from_key_prefix(key: &str) -> Option<(Self, &str)> {
         if let Some(name) = key.strip_prefix("vfox:") {
             Some((Self::Vfox, name))

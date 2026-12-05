@@ -939,11 +939,14 @@ impl Install {
         if !self.monorepo {
             return Ok(config.clone());
         }
-        let config_files = match monorepo_union {
-            Some(union) => union.config_files.clone(),
-            None => config.monorepo_union().await?.config_files,
+        let (config_files, repo_urls) = match monorepo_union {
+            Some(union) => (union.config_files.clone(), union.repo_urls.clone()),
+            None => {
+                let union = config.monorepo_union().await?;
+                (union.config_files, union.repo_urls)
+            }
         };
-        Ok(config.with_config_files(config_files))
+        Ok(config.with_monorepo_config_files(config_files, repo_urls))
     }
 
     async fn resolved_toolset_from_trs(

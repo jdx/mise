@@ -1190,7 +1190,8 @@ impl TagFilter<'_> {
 /// The tag of the release of `repo` that `query`, `latest` or a version or
 /// version prefix, selects, as for a `github:` tool. A release needs no assets,
 /// since what is taken from it is the source. `cutoff` holds back newer
-/// releases, but never moves back past `in_use`, the tag in use.
+/// releases, but never moves back past `in_use`, the tag in use, while that
+/// release is still listed: a withdrawn one holds nothing back.
 pub(crate) async fn resolve_release_tag(
     repo: &str,
     query: &str,
@@ -1198,7 +1199,9 @@ pub(crate) async fn resolve_release_tag(
     in_use: Option<&str>,
 ) -> Result<String> {
     let backend = UnifiedGitBackend::from_arg(BackendArg::from(format!("github:{repo}")));
-    let releases = github::list_release_versions(github::API_URL, repo, false).await?;
+    // every release, since a version may name an old one, and a newer match
+    // must not hide it
+    let mut releases = github::list_complete_release_versions(repo).await?;
     // the release the repository marks as latest, which is not always the one
     // published last
     let marked = if query == "latest" {
@@ -1206,21 +1209,18 @@ pub(crate) async fn resolve_release_tag(
             .await
             .inspect_err(|err| debug!("no release of {repo} is marked as latest: {err:#}"))
             .ok()
-            .map(|release| release.tag_name)
     } else {
         None
     };
-    let select = |releases: &[github::ReleaseVersion]| {
-        backend.select_release_tag(releases, query, cutoff, in_use, marked.as_deref())
-    };
-    match select(&releases) {
-        Ok(tag) => Ok(tag),
-        // the release asked for may be older than the first listing reaches
-        Err(err) => {
-            debug!("{err:#}; reading older releases of {repo}");
-            select(&github::list_all_release_versions(repo).await?)
+    let marked = marked.map(|release| {
+        let tag = release.tag_name.clone();
+        // older than the list reaches
+        if !releases.iter().any(|r| r.tag_name == tag) {
+            releases.push(release.into());
         }
-    }
+        tag
+    });
+    backend.select_release_tag(&releases, query, cutoff, in_use, marked.as_deref())
 }
 
 /// Whether a release has anything mise could install from.

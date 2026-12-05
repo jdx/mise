@@ -109,7 +109,9 @@ skips it while they are unchanged.
   compares BLAKE3 hashes of the source contents with those recorded after the
   last successful run, and ignores modification times. A task is also stale when
   its outputs changed since that run. The first run after you enable it always
-  runs the task.
+  runs the task. The artifact cache's check for
+  [sources that change while a task runs](#sources-changed-during-a-run)
+  compares contents too.
 - [`task.source_freshness_equal_mtime_is_fresh`](/configuration/settings.html#task.source_freshness_equal_mtime_is_fresh)
   treats a source and output with the same modification time as up to date.
   Enable it on filesystems with coarse timestamps.
@@ -261,6 +263,21 @@ When the task runs instead of restoring, mise prints the reason after
 - `forced execution`
 - `cache reads are disabled`
 - `dependency completed without a cache key`
+
+### Sources changed during a run
+
+A successful run is not stored when a source changed while the task ran, because
+the key describes the content from before the run. mise warns
+`input.txt changed while the task ran; not caching`, and tasks that depend on the
+result get no cache hit from it. A file that newly matches `sources`, or a source
+that was removed, counts as a change.
+
+By default a source also counts as changed when only its timestamps moved, even
+if its bytes are the same or were restored. With
+[`task.source_freshness_hash_contents`](/configuration/settings.html#task.source_freshness_hash_contents),
+mise then compares the file's contents with those in the key, so a code generator
+that rewrites a source with identical bytes does not prevent caching. A source
+that is changed and then restored during the run is accepted too.
 
 ## What goes into the cache key
 

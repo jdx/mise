@@ -695,6 +695,10 @@ because they cannot be fetched from the remote. The plugin type prefix, such as
 `asdf:`, `vfox:`, or `vfox-backend:`, is optional. Without it, mise clones the
 plugin and detects its type from the plugin's files.
 
+When more than one config file names the same plugin, the closest one wins, so a
+project's entry replaces a global one. This holds even if only one of the two
+keys has a type prefix.
+
 An entry applies only to new installs. When an installed plugin no longer
 matches its entry (a different URL, or a ref that is not checked out),
 `mise install`, `mise plugins install`, and `mise doctor` warn about it. Run
