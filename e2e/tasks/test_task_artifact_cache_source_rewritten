@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+
+# With source_freshness_hash_contents, rewriting a source with identical bytes
+# while a task runs (e.g. a code generator) must not stop the result from being
+# cached. A change of content still does.
+
+cat <<'TOML' >mise.toml
+[settings]
+experimental = true
+
+[tasks.same]
+run = "sleep 0.1; cp gen.txt tmp.txt && cat tmp.txt >gen.txt && mv tmp.txt gen.txt; echo generated"
+sources = ["gen.txt"]
+outputs = []
+cache = { enabled = true }
+
+[tasks.different]
+run = "sleep 0.1; echo more >>other.txt; echo generated"
+sources = ["other.txt"]
+outputs = []
+cache = { enabled = true }
+
+[tasks.raw]
+run = "sleep 0.1; cp raw.txt tmp.txt && mv tmp.txt raw.txt; echo generated"
+sources = ["raw.txt"]
+outputs = []
+cache = { enabled = true }
+raw = true
+TOML
+
+echo gen >gen.txt
+echo other >other.txt
+echo raw >raw.txt
+
+# By default the check goes by timestamps.
+assert_contains "mise run same 2>&1" "gen.txt changed while the task ran; not caching"
+assert "mise cache task same --json | jq '.[0].entries | length'" "0"
+
+export MISE_TASK_SOURCE_FRESHNESS_HASH_CONTENTS=1
+
+assert_not_contains "mise run same 2>&1" "changed while the task ran"
+assert "mise cache task same --json | jq '.[0].entries | length'" "1"
+assert_contains "mise run same 2>&1" "sources up-to-date, skipping"
+
+assert_not_contains "mise run raw 2>&1" "changed while the task ran"
+assert_contains "mise run raw 2>&1" "sources up-to-date, skipping"
+
+assert_contains "mise run different 2>&1" "other.txt changed while the task ran; not caching"
+assert "mise cache task different --json | jq '.[0].entries | length'" "0"
