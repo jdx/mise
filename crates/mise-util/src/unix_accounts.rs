@@ -24,11 +24,12 @@ pub fn group_by_gid(gid: Gid) -> nix::Result<Option<Group>> {
     absent_as_none(Group::from_gid(gid))
 }
 
-/// The errors getpwnam_r(3) lists as meaning "the name or ID was not found".
-/// Others, such as `EIO` or `EMFILE`, say the lookup itself failed.
+/// Errors getpwnam_r(3) lists as meaning "the name or ID was not found". It
+/// lists `EPERM` too, but that stays an error: a lookup this user is denied may
+/// succeed as root, and callers retry it with elevation.
 fn absent_as_none<T>(result: nix::Result<Option<T>>) -> nix::Result<Option<T>> {
     match result {
-        Err(Errno::ENOENT | Errno::ESRCH | Errno::EBADF | Errno::EPERM) => Ok(None),
+        Err(Errno::ENOENT | Errno::ESRCH | Errno::EBADF) => Ok(None),
         result => result,
     }
 }
@@ -39,14 +40,14 @@ mod tests {
 
     #[test]
     fn not_found_errors_are_none() {
-        for errno in [Errno::ENOENT, Errno::ESRCH, Errno::EBADF, Errno::EPERM] {
+        for errno in [Errno::ENOENT, Errno::ESRCH, Errno::EBADF] {
             assert_eq!(absent_as_none::<()>(Err(errno)), Ok(None), "{errno}");
         }
     }
 
     #[test]
     fn lookup_failures_stay_errors() {
-        for errno in [Errno::EIO, Errno::EINTR, Errno::EMFILE, Errno::ENOMEM] {
+        for errno in [Errno::EPERM, Errno::EACCES, Errno::EIO, Errno::EMFILE] {
             assert_eq!(absent_as_none::<()>(Err(errno)), Err(errno));
         }
     }
