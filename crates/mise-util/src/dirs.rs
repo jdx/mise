@@ -7,6 +7,8 @@ use crate::env;
 use mise_settings::Settings;
 
 pub static HOME: Lazy<&Path> = Lazy::new(|| &env::HOME);
+/// See [`env::TILDE_HOME`].
+pub static TILDE_HOME: Lazy<&Path> = Lazy::new(|| &env::TILDE_HOME);
 pub static CWD: Lazy<Option<PathBuf>> = Lazy::new(|| env::current_dir().ok());
 pub static DATA: Lazy<&Path> = Lazy::new(|| &env::MISE_DATA_DIR);
 pub static CACHE: Lazy<&Path> = Lazy::new(|| &env::MISE_CACHE_DIR);

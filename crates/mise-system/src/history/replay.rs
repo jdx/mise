@@ -1077,7 +1077,7 @@ fn plan(repo: &HistoryRepo, exec: &Execution, live: &str, local: &[PathBuf]) -> 
                 // yet, say) is one too
                 let abs_now = PathBuf::from(
                     tree_path_to_display(&file)
-                        .replace("~/", &format!("{}/", mise_util::dirs::HOME.display())),
+                        .replace("~/", &format!("{}/", mise_util::dirs::TILDE_HOME.display())),
                 );
                 // ancestors compared in the tracked set's form: with a
                 // symlinked home the raw path and the normalized named path
@@ -1092,7 +1092,7 @@ fn plan(repo: &HistoryRepo, exec: &Execution, live: &str, local: &[PathBuf]) -> 
                 }
                 let abs = PathBuf::from(
                     tree_path_to_display(&file)
-                        .replace("~/", &format!("{}/", mise_util::dirs::HOME.display())),
+                        .replace("~/", &format!("{}/", mise_util::dirs::TILDE_HOME.display())),
                 );
                 // the link itself, never its destination
                 let abs = normalize_target(&abs);
@@ -1225,7 +1225,7 @@ fn plan(repo: &HistoryRepo, exec: &Execution, live: &str, local: &[PathBuf]) -> 
                 }
                 let abs = normalize_target(&PathBuf::from(
                     tree_path_to_display(&dir)
-                        .replace("~/", &format!("{}/", mise_util::dirs::HOME.display())),
+                        .replace("~/", &format!("{}/", mise_util::dirs::TILDE_HOME.display())),
                 ));
                 if !abs.is_dir() || abs.is_symlink() {
                     continue;
@@ -2112,7 +2112,7 @@ pub fn run_reload(reload: &IndexMap<String, String>, touched: &[PathBuf]) {
         // touched paths are normalized (a symlinked `$HOME` resolved), so
         // the glob's home is too
         let expanded = match glob.strip_prefix("~/") {
-            Some(rest) => super::tracked::normalize(&mise_util::dirs::HOME).join(rest),
+            Some(rest) => super::tracked::normalize(&mise_util::dirs::TILDE_HOME).join(rest),
             None => file::replace_path(Path::new(glob)),
         };
         let Ok(pattern) = globset::Glob::new(&expanded.to_string_lossy()) else {
@@ -2147,8 +2147,8 @@ pub fn run_reload(reload: &IndexMap<String, String>, touched: &[PathBuf]) {
 /// resolved like the globs' home, the rest kept as written so a file behind a
 /// directory link mise itself created still matches a glob under the link.
 pub fn reload_path(path: &Path) -> PathBuf {
-    match path.strip_prefix(*mise_util::dirs::HOME) {
-        Ok(rest) => normalize(&mise_util::dirs::HOME).join(rest),
+    match path.strip_prefix(*mise_util::dirs::TILDE_HOME) {
+        Ok(rest) => normalize(&mise_util::dirs::TILDE_HOME).join(rest),
         Err(_) => path.to_path_buf(),
     }
 }

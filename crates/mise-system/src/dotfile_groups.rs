@@ -1425,7 +1425,7 @@ fn remove_empty_dirs(dir: &Path, root: &Path, created: &CreatedDirs) -> Result<(
     while let Some(d) = dir {
         if d == root
             || !d.starts_with(root)
-            || d == *dirs::HOME
+            || d == *dirs::TILDE_HOME
             || !created.may_remove(root, d)
             || !d.is_dir()
             || d.read_dir()?.next().is_some()

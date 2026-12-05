@@ -93,7 +93,7 @@ impl PathExt for Path {
     /// rather than merely shown.
     fn display_user(&self) -> String {
         let path = dunce::simplified(self);
-        let home = dirs::HOME.to_string_lossy();
+        let home = dirs::TILDE_HOME.to_string_lossy();
         let home_str: &str = home.as_ref();
         let shown = match cfg!(unix) && path.starts_with(home_str) && home != "/" {
             true => path.to_string_lossy().replacen(home_str, "~", 1),

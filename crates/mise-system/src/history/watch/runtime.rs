@@ -1350,7 +1350,10 @@ impl State {
                 .excluded_by_lists(&self.exclude, path, tracked::Asked::Possibly))
             || (self.tracked.entry_for(path).is_some_and(|entry| {
                 entry.policy.autosave
-                    && !tracked::is_refused_root(&entry.path, &normalize(&mise_util::dirs::HOME))
+                    && !tracked::is_refused_root(
+                        &entry.path,
+                        &normalize(&mise_util::dirs::TILDE_HOME),
+                    )
             }) && !self.tracked.excluded_by_lists(
                 &self.exclude,
                 path,
@@ -1383,7 +1386,7 @@ fn watched_set(tracked: &TrackedSet) -> Result<(TrackedSet, Vec<PathBuf>)> {
     // an entry the walker refuses (the home directory or above) captures
     // nothing, so it is not watched either: a watch there would schedule
     // the whole tree for captures that cannot store it
-    let home = normalize(&mise_util::dirs::HOME);
+    let home = normalize(&mise_util::dirs::TILDE_HOME);
     watched.entries = walk
         .entries
         .into_iter()

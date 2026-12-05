@@ -47,6 +47,29 @@ pub static HOME: Lazy<PathBuf> = Lazy::new(|| {
         .unwrap_or_else(|| PathBuf::from("/"))
 });
 
+/// The directory `~` stands for: what mise expands `~/` to in the paths it reads, abbreviates to
+/// `~` in the paths it shows, and the home root of `mise dot` and its tracking.
+///
+/// [`HOME`] unless `MISE_TILDE_HOME` names an absolute directory. On Windows `HOME` is always the
+/// user profile, which the shell's home under MSYS2 or Cygwin usually is not; the override lets
+/// `~` follow that shell. Locations mise builds from the home directory itself, such as the XDG
+/// defaults, `.netrc` and tool configuration, stay under [`HOME`].
+pub static TILDE_HOME: Lazy<PathBuf> = Lazy::new(|| {
+    let Some(value) = var_os("MISE_TILDE_HOME").filter(|v| !v.is_empty()) else {
+        return HOME.clone();
+    };
+    let path = PathBuf::from(value);
+    if path.is_absolute() {
+        path
+    } else {
+        warn!(
+            "MISE_TILDE_HOME must be an absolute path, ignoring {}",
+            path.display()
+        );
+        HOME.clone()
+    }
+});
+
 pub static EDITOR: Lazy<String> = Lazy::new(|| {
     var("VISUAL")
         .or_else(|_| var("EDITOR"))

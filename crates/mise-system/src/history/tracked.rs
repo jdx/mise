@@ -849,7 +849,7 @@ impl TrackedSet {
         let set = self;
         let exclude = set.exclude_set()?;
         let hard = hard_exclusions();
-        let home = normalize(&dirs::HOME);
+        let home = normalize(&dirs::TILDE_HOME);
         let mut walk = Walk {
             manifest: set.manifest.clone(),
             local: set.local.clone(),
@@ -1032,7 +1032,7 @@ fn walk_entry(
     hard: &[PathBuf],
     walk: &mut Walk,
 ) {
-    let home = normalize(&dirs::HOME);
+    let home = normalize(&dirs::TILDE_HOME);
     let display = entry.display();
     if is_refused_root(&entry.path, &home) {
         walk.omitted.push(PathReason {
@@ -2560,7 +2560,7 @@ fn portable_path(target: &Path) -> Option<String> {
                 .trim_end_matches('/')
                 .to_owned(),
         )
-    } else if let Ok(relative) = target.strip_prefix(normalize(&dirs::HOME)) {
+    } else if let Ok(relative) = target.strip_prefix(normalize(&dirs::TILDE_HOME)) {
         Some(format!(
             "home/{}",
             relative.to_string_lossy().replace('\\', "/")
@@ -2843,7 +2843,7 @@ pub fn ensure_portable_ancestors(path: &Path) -> Result<()> {
     );
     let roots = super::sync::layout::Roots::current();
     let bases = [
-        dirs::HOME.to_path_buf(),
+        dirs::TILDE_HOME.to_path_buf(),
         global_config_dir(),
         roots.home,
         roots.config_dir,
@@ -2901,7 +2901,7 @@ pub fn display_to_tree_path(path: &str) -> String {
             .trim_end_matches('/')
             .to_owned();
     }
-    let home = normalize(&dirs::HOME);
+    let home = normalize(&dirs::TILDE_HOME);
     match expanded.strip_prefix(&home) {
         Ok(rel) if !rel.as_os_str().is_empty() => {
             format!("home/{}", rel.to_string_lossy().replace('\\', "/"))
