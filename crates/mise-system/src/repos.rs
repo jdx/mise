@@ -953,14 +953,25 @@ fn is_dir_empty(path: &Path) -> Result<bool> {
 }
 
 fn is_clean(path: &Path) -> Result<bool> {
+    if !unfinished_clone_marker(path).exists() {
+        return Ok(git_output(path, &["status", "--porcelain=v1"])?.is_empty());
+    }
     // An unfinished clone's submodules are what finishing it brings up to
-    // date, including ones a pull since moved, so only its own files count.
-    let args: &[&str] = if unfinished_clone_marker(path).exists() {
-        &["status", "--porcelain=v1", "--ignore-submodules=all"]
-    } else {
-        &["status", "--porcelain=v1"]
-    };
-    Ok(git_output(path, args)?.is_empty())
+    // date, so a submodule at another commit than recorded, as after a pull
+    // moved it, does not count. Edits and untracked files inside one do.
+    Ok(git_output(path, &["status", "--porcelain=v2"])?
+        .lines()
+        .all(is_moved_submodule))
+}
+
+/// A `git status --porcelain=v2` line for a submodule whose only change is
+/// its commit: `1 .M SC.. ...`.
+fn is_moved_submodule(line: &str) -> bool {
+    let mut fields = line.split(' ');
+    matches!(
+        (fields.next(), fields.next(), fields.next()),
+        (Some("1"), Some(".M"), Some("SC.."))
+    )
 }
 
 fn current_ref(path: &Path) -> Result<String> {
@@ -1723,7 +1734,7 @@ mod tests {
     }
 
     #[test]
-    fn unfinished_clone_ignores_moved_submodules_but_not_edits() {
+    fn unfinished_clone_allows_moved_submodules_but_not_edits() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         init_repo(&repo);
@@ -1740,6 +1751,15 @@ mod tests {
 
         fs::write(unfinished_clone_marker(&repo), "").unwrap();
         assert!(is_clean(&repo).unwrap());
+        // edits inside the submodule still count
+        fs::write(sub.join("version.txt"), "edited").unwrap();
+        assert!(!is_clean(&repo).unwrap());
+        test_git(&sub, &["checkout", "-q", "--", "version.txt"]);
+        fs::write(sub.join("new.txt"), "untracked").unwrap();
+        assert!(!is_clean(&repo).unwrap());
+        fs::remove_file(sub.join("new.txt")).unwrap();
+        assert!(is_clean(&repo).unwrap());
+        // and so do edits to the repository's own files
         fs::write(repo.join("version.txt"), "edited").unwrap();
         assert!(!is_clean(&repo).unwrap());
     }
