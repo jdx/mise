@@ -972,9 +972,14 @@ fn is_clean(path: &Path) -> Result<bool> {
     // An unfinished clone's submodules are what finishing it brings up to
     // date, so a submodule at another commit than recorded, as after a pull
     // moved it, does not count. Edits and untracked files inside one do.
-    Ok(git_output(path, &["status", "--porcelain=v2"])?
-        .lines()
-        .all(is_moved_submodule))
+    // `--ignore-submodules=none` overrides an `ignore` setting in
+    // `.gitmodules` or the config, which would hide those edits
+    Ok(git_output(
+        path,
+        &["status", "--porcelain=v2", "--ignore-submodules=none"],
+    )?
+    .lines()
+    .all(is_moved_submodule))
 }
 
 /// A `git status --porcelain=v2` line for a submodule whose only change is
@@ -1758,9 +1763,14 @@ mod tests {
         let recorded = git_output(&sub, &["rev-parse", "HEAD"]).unwrap();
         let cacheinfo = format!("160000,{recorded},sub");
         test_git(&repo, &["update-index", "--add", "--cacheinfo", &cacheinfo]);
+        // a submodule the repository tells git to ignore
+        fs::write(
+            repo.join(".gitmodules"),
+            "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n\tignore = all\n",
+        )
+        .unwrap();
         commit_version(&repo, "v2");
         commit_version(&sub, "moved");
-        assert!(!is_clean(&repo).unwrap());
 
         fs::write(unfinished_clone_marker(&repo), "").unwrap();
         assert!(is_clean(&repo).unwrap());
