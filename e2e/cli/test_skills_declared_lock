@@ -51,14 +51,15 @@ assert_contains "mise install 2>&1 && mise skills ls" "${sha:0:12}"
 # Every project links the one copy in the store, so its files are read-only.
 assert_succeed "mise skills sync"
 linked=.agents/skills/registry-submission/SKILL.md
-assert_contains "ls -lL $linked" "-r--r--r--"
+assert_not_contains "ls -lL $linked | cut -c1-10" "w"
 
 # A copy changed anyway is not the locked skill. An install fetches it again and
 # keeps the change aside, and another project sharing the lockfile gets the
 # locked files.
 chmod u+w "$linked"
 echo '<!-- local edit -->' >>"$linked"
-assert_contains "mise skills ls 2>&1" "its files were changed after mise fetched them"
+assert_contains "mise skills ls 2>&1" "to fetch them again"
+assert_contains "MISE_SKILLS_FETCH=0 mise skills ls 2>&1" "skills.fetch is off, so mise does not fetch them again"
 mkdir ../other
 cp mise.toml mise.lock ../other/
 assert_contains "cd ../other && mise install 2>&1" "was changed after mise fetched it"

@@ -200,8 +200,12 @@ impl Declaration {
         } else if self.needs_lock() {
             "it is not in mise.lock; run `mise lock`".into()
         } else if self.edited() {
-            "its files were changed after mise fetched them; run `mise install` to fetch them again"
-                .into()
+            let next = if Settings::get().skills.fetch {
+                "run `mise install` to fetch them again"
+            } else {
+                "skills.fetch is off, so mise does not fetch them again"
+            };
+            format!("its files were changed after mise fetched them; {next}")
         } else if !Settings::get().skills.fetch {
             "skills.fetch is off, so mise does not fetch it".into()
         } else {
@@ -291,18 +295,37 @@ fn recorded_digest(skill_dir: &Path) -> Option<String> {
     Some(digest.trim().to_string())
 }
 
+/// Where the digest of a fetched skill without its [caches](is_left_behind) is
+/// recorded, for comparing one that has gained some.
+fn sources_digest_file(skill_dir: &Path) -> PathBuf {
+    let name = skill_dir.file_name().unwrap_or_default().to_string_lossy();
+    skill_dir.with_file_name(format!(".{name}.sources.blake3"))
+}
+
 /// Whether the files under `dir` are still the ones `recorded` is the digest
 /// of. A fetched skill holds no symlinks, so one that appeared is a change.
 /// What running or browsing a skill leaves behind is not.
 fn is_intact(dir: &Path, recorded: &str) -> bool {
-    let matches = |skip: fn(&str) -> bool| {
-        walkdir::WalkDir::new(dir)
-            .into_iter()
-            .all(|entry| entry.is_ok_and(|e| !e.path_is_symlink()))
-            && tree_digest_without(dir, skip).is_ok_and(|found| found == recorded)
-    };
-    // the second look is for a repository that ships such files itself
-    matches(|_| false) || matches(is_left_behind)
+    let has_symlink = walkdir::WalkDir::new(dir)
+        .into_iter()
+        .any(|entry| entry.map_or(true, |e| e.path_is_symlink()));
+    if has_symlink {
+        return false;
+    }
+    if tree_digest(dir).is_ok_and(|found| found == recorded) {
+        return true;
+    }
+    // Compared without the caches on both sides, as a repository may ship some
+    // of its own. A copy stored without that digest shipped none, or is
+    // fetched again.
+    let sources = file::read_to_string(sources_digest_file(dir));
+    let sources = sources.as_deref().map_or(recorded, str::trim);
+    sources_digest(dir).is_ok_and(|found| found == sources)
+}
+
+/// [`tree_digest`] without the [caches](is_left_behind).
+fn sources_digest(dir: &Path) -> Result<String> {
+    tree_digest_without(dir, is_left_behind)
 }
 
 /// Whether the file `name`, relative to a skill, is a cache that Python or
@@ -1159,6 +1182,7 @@ async fn fetch(
                         "{path} in {repo} at {commit} holds no SKILL.md"
                     );
                     let checksum = tree_digest(&staging)?;
+                    let sources = sources_digest(&staging)?;
                     // checked here, so that refused files never reach a
                     // directory a link may name
                     if let Some(expected) = expected.filter(|e| *e != checksum) {
@@ -1169,12 +1193,12 @@ async fn fetch(
                         }
                         .into());
                     }
-                    Ok(checksum)
+                    Ok((checksum, sources))
                 }
                 .await;
-                let (built, checksum) = match built {
-                    Ok(checksum) => (Ok(()), checksum),
-                    Err(err) => (Err(err), String::new()),
+                let (built, checksum, sources) = match built {
+                    Ok((checksum, sources)) => (Ok(()), checksum, sources),
+                    Err(err) => (Err(err), String::new(), String::new()),
                 };
                 if built.is_ok()
                     && let Some(aside) = set_aside(&dest)?
@@ -1192,6 +1216,8 @@ async fn fetch(
                     file::remove_file(&digest)?;
                 }
                 packslip::into_place(&staging, &dest, built)?;
+                // first, as the other is what marks the skill finished
+                file::write_atomic(sources_digest_file(&dest), &sources)?;
                 file::write_atomic(digest, &checksum)?;
                 write_protect(&dest);
                 Fetched {
@@ -1274,6 +1300,25 @@ mod tests {
         let second = set_aside(&dir).unwrap().unwrap();
         assert_ne!(first, second);
         assert!(first.join("SKILL.md").is_file());
+    }
+
+    #[test]
+    fn new_caches_beside_shipped_ones_are_not_a_change() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("pdf");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), "a").unwrap();
+        std::fs::write(dir.join(".DS_Store"), "shipped").unwrap();
+        std::fs::create_dir_all(dir.join("__pycache__")).unwrap();
+        std::fs::write(dir.join("__pycache__/shipped.pyc"), "x").unwrap();
+        let recorded = tree_digest(&dir).unwrap();
+        std::fs::write(digest_file(&dir), &recorded).unwrap();
+        std::fs::write(sources_digest_file(&dir), sources_digest(&dir).unwrap()).unwrap();
+
+        std::fs::write(dir.join("__pycache__/new.pyc"), "x").unwrap();
+        assert!(!is_edited(&dir));
+        std::fs::write(dir.join("SKILL.md"), "b").unwrap();
+        assert!(is_edited(&dir));
     }
 
     #[cfg(unix)]
