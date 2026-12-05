@@ -7197,6 +7197,9 @@ fn print_diff(config: &Config, req: &FileRequest, rendered: Option<&str>) -> Res
                 req.target.display_user(),
                 req.source.display_user()
             );
+            if !req.target.is_symlink() && req.target.is_file() {
+                print_link_conflict(config, &req.source, &req.target)?;
+            }
         }
         FileMode::SymlinkEach => {
             miseprintln!(
@@ -7204,6 +7207,7 @@ fn print_diff(config: &Config, req: &FileRequest, rendered: Option<&str>) -> Res
                 walk_source_files(req)?.len(),
                 req.source.display_user()
             );
+            print_symlink_each_diffs(config, req)?;
             for path in stale_links(req)? {
                 miseprintln!("  stale link to remove: {}", path.display_user());
             }
@@ -7401,6 +7405,112 @@ fn print_dir_entry_diffs(config: &Config, req: &FileRequest) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Per-file changes of a `symlink-each` entry, in the terms `find_conflicts`
+/// uses: a link that is missing or points elsewhere is named, and a file that
+/// apply would replace only with `--force` is shown against its source.
+fn print_symlink_each_diffs(config: &Config, req: &FileRequest) -> Result<()> {
+    // files seen through a folded link are the sources themselves, and files
+    // below a directory apply has to replace first are not what gets linked
+    let mut skipped = vec![];
+    for (link, _) in folded_source_links(req)? {
+        miseprintln!(
+            "  folded link: {} links to its source directory; apply replaces it with a directory of links",
+            link.display_user()
+        );
+        skipped.push(link);
+    }
+    for dir in needed_dirs(req)? {
+        if skipped.iter().any(|skip| dir.starts_with(skip)) {
+            continue;
+        }
+        if dir.exists() && !dir.is_dir() {
+            miseprintln!(
+                "  conflict: {} is a file where a directory belongs; apply replaces it only with --force",
+                dir.display_user()
+            );
+            skipped.push(dir);
+        } else if blocking_dir_link(req, &dir) {
+            miseprintln!(
+                "  conflict: {} is a link to a directory; apply replaces it with a directory of links only with --force",
+                dir.display_user()
+            );
+            skipped.push(dir);
+        }
+    }
+    for (source, target) in walk_source_files(req)? {
+        if skipped.iter().any(|skip| target.starts_with(skip)) {
+            continue;
+        }
+        let reason = match check_symlink(&source, &target, req.relative)? {
+            FileState::Applied => continue,
+            FileState::Differs(reason) => reason,
+            _ => String::new(),
+        };
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                miseprintln!("  link differs: {}: {reason}", target.display_user())
+            }
+            Ok(meta) if meta.is_dir() => miseprintln!(
+                "  conflict: {} is a directory; apply replaces it only with --force",
+                target.display_user()
+            ),
+            Ok(_) => print_link_conflict(config, &source, &target)?,
+            Err(err) => match err.kind() {
+                std::io::ErrorKind::NotFound => {
+                    miseprintln!("  missing: {}", target.display_user())
+                }
+                std::io::ErrorKind::NotADirectory => miseprintln!(
+                    "  file type differs: a parent of {} is a file",
+                    target.display_user()
+                ),
+                std::io::ErrorKind::PermissionDenied => {
+                    miseprintln!("  current: {} is not accessible", target.display_user())
+                }
+                _ => return Err(err.into()),
+            },
+        }
+    }
+    Ok(())
+}
+
+/// A regular file where a link belongs is a conflict: apply replaces it only
+/// with `--force`. Show how it differs from the source the link would reach.
+fn print_link_conflict(config: &Config, source: &Path, target: &Path) -> Result<()> {
+    let current = match file::read(target) {
+        Ok(current) => current,
+        Err(err) if is_permission_denied(&err) => {
+            miseprintln!(
+                "  conflict: {} is not a link and is not readable; apply replaces it only with --force",
+                target.display_user()
+            );
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
+    if !source.is_file() {
+        miseprintln!(
+            "  conflict: {} is a file, but {} is a directory; apply replaces it only with --force",
+            target.display_user(),
+            source.display_user()
+        );
+        return Ok(());
+    }
+    let desired = file::read(source)?;
+    if current == desired {
+        miseprintln!(
+            "  conflict: {} has the same content as {}; apply replaces it only with --force",
+            target.display_user(),
+            source.display_user()
+        );
+        return Ok(());
+    }
+    miseprintln!(
+        "  conflict: {} is not a link; apply replaces it only with --force",
+        target.display_user()
+    );
+    print_file_diff(config, target, Some(source), &current, &desired)
 }
 
 /// Print the changes required to converge whole-file dotfile entries.
