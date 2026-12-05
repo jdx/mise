@@ -39,6 +39,10 @@ pub struct Cask {
     pub ruby_source_checksum: Option<RubySourceChecksum>,
     #[serde(default)]
     pub tap_git_head: Option<String>,
+    /// Setup notes brew prints after installing, with `$HOMEBREW_PREFIX`-style
+    /// placeholders.
+    #[serde(default)]
+    pub caveats: Option<String>,
     #[serde(skip)]
     pub raw_base: Option<String>,
     /// Which manager is installing this cask. Never deserialized: API and tap

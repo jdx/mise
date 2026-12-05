@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 use walkdir::WalkDir;
 
+use super::caveats::Caveats;
 use super::prefix;
 use crate::options::ManagerPackageOptions;
 use crate::{
@@ -83,16 +84,18 @@ struct InstallAncestry<'a> {
     /// still recorded as requested when it is installed as the parent's dependency.
     requested: &'a BTreeSet<String>,
     inherited_appdir: Option<&'a Path>,
+    caveats: &'a Caveats,
 }
 
 impl<'a> InstallAncestry<'a> {
-    fn root(requested: &'a BTreeSet<String>) -> Self {
+    fn root(requested: &'a BTreeSet<String>, caveats: &'a Caveats) -> Self {
         static ROOT: std::sync::LazyLock<BTreeSet<String>> =
             std::sync::LazyLock::new(BTreeSet::new);
         Self {
             tokens: &ROOT,
             requested,
             inherited_appdir: None,
+            caveats,
         }
     }
 }
@@ -602,6 +605,8 @@ impl BrewCaskManager {
             bail!("brew casks are installed at their current version ('{p}')");
         }
         let requested = requested_tokens(pkgs);
+        // printed when this returns, below everything else
+        let caveats = Caveats::default();
         if opts.dry_run {
             // Gated like the real install: previewing a macos-app apply must
             // not create a Homebrew prefix that applying it never would.
@@ -609,7 +614,8 @@ impl BrewCaskManager {
                 prefix::bootstrap(true)?;
             }
             for pkg in pkgs {
-                self.install_one(pkg, opts, None, &requested, manager_options, mode)
+                let root = InstallAncestry::root(&requested, &caveats);
+                self.install_one_with_ancestors(pkg, opts, None, root, manager_options, mode)
                     .await?;
             }
             return Ok(());
@@ -620,8 +626,9 @@ impl BrewCaskManager {
         for pkg in pkgs {
             let pr: Box<dyn SingleReport> =
                 mpr.add(&format!("{}:{}", self.manager.label(), pkg.name));
+            let root = InstallAncestry::root(&requested, &caveats);
             match self
-                .install_one(pkg, opts, Some(&*pr), &requested, manager_options, mode)
+                .install_one_with_ancestors(pkg, opts, Some(&*pr), root, manager_options, mode)
                 .await
             {
                 Ok(version) => {
@@ -653,29 +660,8 @@ impl BrewCaskManager {
         resolve_cask_for(self.manager, req, manager_options, provision_ruby, None).await
     }
 
-    /// Starts a top-level cask operation with an empty dependency ancestry.
-    /// Returns the installed version or a message explaining why it was skipped.
-    async fn install_one(
-        &self,
-        req: &PackageRequest,
-        opts: &InstallOpts,
-        pr: Option<&dyn SingleReport>,
-        requested: &BTreeSet<String>,
-        manager_options: &ManagerPackageOptions,
-        mode: InstallMode,
-    ) -> Result<String> {
-        self.install_one_with_ancestors(
-            req,
-            opts,
-            pr,
-            InstallAncestry::root(requested),
-            manager_options,
-            mode,
-        )
-        .await
-    }
-
     /// Installs a cask while detecting dependency cycles and preserving ownership.
+    /// Returns the installed version or a message explaining why it was skipped.
     /// Dependencies use install mode. The requested cask's eligibility is checked
     /// before staging and again under the installation lock before replacement.
     async fn install_one_with_ancestors(
@@ -772,6 +758,7 @@ impl BrewCaskManager {
                     tokens: &ancestors,
                     requested: ancestry.requested,
                     inherited_appdir: cask.appdir.as_deref(),
+                    caveats: ancestry.caveats,
                 },
                 manager_options,
                 InstallMode::Install,
@@ -1155,6 +1142,11 @@ impl BrewCaskManager {
                 cask.token
             );
         }
+        ancestry.caveats.add(
+            format!("{}:{}", cask.label(), cask.token),
+            cask.caveats.as_deref(),
+            Some(&appdir),
+        );
         Ok(cask.version)
     }
 }
@@ -1564,6 +1556,7 @@ fn declared_app_cask(name: &str, spec: &crate::options::AppSpec) -> Result<Cask>
         ruby_source_path: None,
         ruby_source_checksum: None,
         tap_git_head: None,
+        caveats: None,
         raw_base: None,
         manager: CaskManager::MacosApp,
         appdir: None,
@@ -1688,6 +1681,7 @@ fn app_cask_from_homebrew(name: &str, cask: Cask) -> Result<Cask> {
         ruby_source_path: None,
         ruby_source_checksum: None,
         tap_git_head: None,
+        caveats: cask.caveats.clone(),
         raw_base: None,
         manager: CaskManager::MacosApp,
         appdir: None,
