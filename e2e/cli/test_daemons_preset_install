@@ -108,6 +108,24 @@ mise daemons start bus
 assert_contains "mise daemons ls --json" '"status": "running"'
 mise daemons stop
 
+# A tool listing a normal version and a lazy one still gets the normal one.
+mise uninstall --all nats-server
+mkdir ../mixed
+cd ../mixed
+cat >mise.toml <<'TOML'
+[tools]
+pitchfork = "system"
+nats-server = ["2.11.0", { version = "2.10.0", lazy = true, lazy_bins = ["nats-server"] }]
+[daemons.bus]
+preset = "nats"
+version = "2"
+port = "auto"
+TOML
+mise daemons start bus
+assert "test -d '$MISE_DATA_DIR/installs/nats-server/2.11.0'"
+assert_fail "test -d '$MISE_DATA_DIR/installs/nats-server/2.10.0'"
+mise daemons stop
+
 # A lazy pitchfork is installed to start the daemons: its bootstrap shim is the
 # only pitchfork there is until then.
 pitchfork supervisor stop

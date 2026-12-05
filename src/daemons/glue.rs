@@ -17,7 +17,9 @@ use crate::config::Config;
 use crate::config::config_file::mise_toml::MiseToml;
 use crate::config::env_directive::EnvDirective;
 use crate::task::GetMatchingExt;
-use crate::toolset::{ToolRequest, ToolRequestSet, ToolSource, Toolset, ToolsetBuilder};
+use crate::toolset::{
+    ToolRequest, ToolRequestSet, ToolSource, ToolVersion, Toolset, ToolsetBuilder,
+};
 
 pub async fn config_for_root(config: &Arc<Config>, root: &Path) -> Result<Arc<Config>> {
     let (paths, idiomatic) = crate::config::load_config_hierarchy_from_dir(root).await?;
@@ -173,41 +175,55 @@ pub async fn toolset(
     let mut config = config.clone();
     let mut ts = toolset_resolved(&config).await?;
     if let Some(set) = install {
-        let wanted = install_scope(&ts, set);
-        // pitchfork, with what it needs to install. These are installed even
-        // when declared `lazy = true`: the daemons are about to run it, and
-        // the runtime lookup passes over its bootstrap shim.
+        // pitchfork is installed even when declared `lazy = true`: the daemons
+        // are about to run it, and the runtime lookup passes over its bootstrap
+        // shim. It gets a pass of its own so that nothing else lazy comes along.
         let pitchfork = install_scope(&ts, &DaemonSet::default());
-        let mut skip = crate::config::Settings::get()
-            .auto_install_disable_tools
-            .clone()
-            .unwrap_or_default();
-        skip.extend(
-            ts.versions
-                .iter()
-                .filter(|(ba, list)| {
-                    let among = |scope: &[Arc<crate::args::BackendArg>]| {
-                        scope.iter().any(|s| Arc::ptr_eq(s, ba))
-                    };
-                    let lazy = list.requests.iter().any(|r| r.options().lazy == Some(true));
-                    !among(&wanted) || (lazy && !among(&pitchfork))
-                })
-                .map(|(ba, _)| ba.short.clone()),
-        );
-        let (_, missing) = ts
-            .install_missing_versions(
-                &mut config,
-                &crate::toolset::InstallOptions {
-                    missing_args_only: false,
-                    include_lazy: true,
-                    auto_install_disable_tools: Some(skip),
-                    ..Default::default()
-                },
-            )
-            .await?;
+        let lazy = pitchfork
+            .iter()
+            .filter_map(|ba| ts.versions.get(ba))
+            .flat_map(|list| &list.requests)
+            .any(|request| request.options().lazy == Some(true));
+        if lazy {
+            install_only(&mut ts, &mut config, &pitchfork, true).await?;
+        }
+        let wanted = install_scope(&ts, set);
+        let missing = install_only(&mut ts, &mut config, &wanted, false).await?;
         ts.notify_missing_versions(missing);
     }
     Ok((config, ts))
+}
+
+/// Install the missing versions of the tools in `scope`, returning what is
+/// still missing.
+async fn install_only(
+    ts: &mut Toolset,
+    config: &mut Arc<Config>,
+    scope: &[Arc<crate::args::BackendArg>],
+    include_lazy: bool,
+) -> Result<Vec<ToolVersion>> {
+    let mut skip = crate::config::Settings::get()
+        .auto_install_disable_tools
+        .clone()
+        .unwrap_or_default();
+    skip.extend(
+        ts.versions
+            .keys()
+            .filter(|ba| !scope.iter().any(|s| Arc::ptr_eq(s, ba)))
+            .map(|ba| ba.short.clone()),
+    );
+    let (_, missing) = ts
+        .install_missing_versions(
+            config,
+            &crate::toolset::InstallOptions {
+                missing_args_only: false,
+                include_lazy,
+                auto_install_disable_tools: Some(skip),
+                ..Default::default()
+            },
+        )
+        .await?;
+    Ok(missing)
 }
 
 pub async fn validate_tools(set: &DaemonSet, config: &Arc<Config>, ts: &Toolset) -> Result<()> {
