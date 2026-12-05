@@ -73,6 +73,11 @@ cat >>"$MISE_CONFIG_DIR/conf.d/plugins.toml" <<EOF
 in-child = "$root/global-plugin"
 in-root = "$root/global-plugin"
 EOF
+# A global override file still beats a config root.
+cat >"$MISE_CONFIG_DIR/config.override.toml" <<EOF
+[plugins]
+overridden = "$root/root-plugin"
+EOF
 cat >"$root/monorepo/mise.toml" <<EOF
 monorepo_root = true
 
@@ -89,12 +94,35 @@ EOF
 cat >"$root/monorepo/packages/a/mise.toml" <<EOF
 [plugins]
 in-child = "$root/project-plugin"
+overridden = "$root/project-plugin"
 
 [tools]
 in-child = "2.0.0"
+overridden = "1.5.0"
 EOF
 
 cd "$root/monorepo" || exit 1
 mise install --monorepo
 assert "readlink '$MISE_DATA_DIR/plugins/in-child'" "$root/project-plugin"
 assert "readlink '$MISE_DATA_DIR/plugins/in-root'" "$root/root-plugin"
+assert "readlink '$MISE_DATA_DIR/plugins/overridden'" "$root/root-plugin"
+
+# Run inside a config root, its entry beats a sibling's.
+mkdir -p "$root/monorepo/packages/b"
+cat >"$root/monorepo/packages/a/mise.local.toml" <<EOF
+[plugins]
+contested = "$root/project-plugin"
+
+[tools]
+contested = "2.0.0"
+EOF
+cat >"$root/monorepo/packages/b/mise.toml" <<EOF
+[plugins]
+contested = "$root/root-plugin"
+
+[tools]
+contested = "1.5.0"
+EOF
+cd "$root/monorepo/packages/a" || exit 1
+mise install --monorepo
+assert "readlink '$MISE_DATA_DIR/plugins/contested'" "$root/project-plugin"

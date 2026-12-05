@@ -1346,6 +1346,12 @@ impl Config {
             is_global_config(path) || !roots.iter().any(|root| path.starts_with(root))
         });
 
+        let current_roots = roots
+            .iter()
+            .filter(|root| dirs::CWD.as_ref().is_some_and(|cwd| cwd.starts_with(root)))
+            .cloned()
+            .collect_vec();
+
         let mut union = ToolRequestSet::new();
         // The union is not ordered by precedence (declared roots are appended
         // after global config), so `[plugins]` is merged one hierarchy at a
@@ -1382,6 +1388,18 @@ impl Config {
                 .await?;
             extend_monorepo_tool_request_set(&mut union, &root_trs);
         }
+
+        // No config root replaces an entry of a global override file, or of the
+        // config root mise runs in.
+        let closest: ConfigMap = self
+            .config_files
+            .iter()
+            .filter(|(path, _)| {
+                is_override_config(path) || current_roots.iter().any(|root| path.starts_with(root))
+            })
+            .map(|(path, cf)| (path.clone(), cf.clone()))
+            .collect();
+        overlay_plugins(&mut repo_urls, load_plugins(&closest)?);
 
         union.unknown_tools = union.unknown_tools.into_iter().unique().collect();
         Ok(MonorepoUnion {
