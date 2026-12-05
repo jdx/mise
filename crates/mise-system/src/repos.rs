@@ -480,10 +480,19 @@ fn clone_through_staging(request: &RepoRequest) -> Result<()> {
             bail!("repos: {request} is no longer empty; leaving it as it is");
         }
     }
-    for entry in std::fs::read_dir(&staged.path)? {
-        let entry = entry?;
-        move_no_replace(&entry.path(), &request.path.join(entry.file_name()))
-            .wrap_err_with(|| format!("repos: could not move the new clone into {request}"))?;
+    let names = std::fs::read_dir(&staged.path)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    for (i, name) in names.iter().enumerate() {
+        if let Err(err) = move_no_replace(&staged.path.join(name), &request.path.join(name)) {
+            // move back what was moved, so the path is empty again and the
+            // next run clones anew instead of finding part of a checkout
+            for name in names[..i].iter().rev() {
+                let _ = move_no_replace(&request.path.join(name), &staged.path.join(name));
+            }
+            return Err(err)
+                .wrap_err_with(|| format!("repos: could not move the new clone into {request}"));
+        }
     }
     Ok(())
 }
