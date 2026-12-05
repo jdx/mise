@@ -4,7 +4,7 @@ use std::sync::Arc;
 use eyre::{Result, bail};
 use itertools::Itertools;
 
-use crate::config::config_file::config_root::config_root;
+use crate::config::config_file::config_root::{config_root, nested_root_project};
 use crate::config::settings::SettingsExt;
 use crate::config::{
     Config, ConfigPathOptions, Settings, global_config_path, is_global_config, is_override_config,
@@ -144,7 +144,9 @@ impl SkillsAdd {
 /// `--path` may put elsewhere: its settings and the files beside it decide
 /// whether the skill may be added, where it is locked and where it is linked.
 async fn enter_project_of(path: &Path, config: Arc<Config>) -> Result<Arc<Config>> {
-    let root = config_root(path);
+    // `.config/mise/mise.toml` and a conf.d folder are roots of their own, and
+    // still part of the project around them
+    let root = nested_root_project(path).unwrap_or_else(|| config_root(path));
     // a directory that is not there yet has nothing to say
     if !root.is_dir() || file::same_file(&root, &env::current_dir()?) {
         return Ok(config);

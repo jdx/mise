@@ -101,3 +101,16 @@ echo "lockfile_version = 2" >../locked/mise.lock
 assert "mise trust --quiet ../locked/mise.toml"
 assert_fail "mise skills add --path ../locked/mise.toml github:jdx/mise $skill --ref $sha" "mise lock --upgrade"
 assert_not_contains "cat ../locked/mise.toml" "skills"
+
+# A config in a directory that is a root of its own still belongs to the project
+# around it.
+mkdir -p ../nested/.config/mise
+cat >../nested/mise.toml <<EOF
+[settings]
+lockfile = true
+skills.auto_sync = true
+EOF
+assert "mise trust --quiet ../nested/mise.toml"
+assert_succeed "mise skills add --path ../nested/.config/mise/mise.toml github:jdx/mise $skill --ref $sha"
+assert_contains "head -5 ../nested/.agents/skills/registry-submission/SKILL.md" "name: registry-submission"
+assert_fail "test -e ../nested/.config/mise/.agents"
