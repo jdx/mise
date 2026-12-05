@@ -15,7 +15,7 @@
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use eyre::{Result, bail, eyre};
+use eyre::{Result, bail};
 use url::Url;
 
 pub use mise_config::repos::RepoTomlConfig;
@@ -242,15 +242,16 @@ pub fn update_statuses(statuses: &[RepoStatus], dry_run: bool) -> Result<Vec<Pat
     Ok(skipped)
 }
 
-/// Turns the failure of an optional repo into a warning, so the run goes on
-/// and a later one tries again.
+/// Turns a git failure of an optional repo into a warning, so the run goes on
+/// and a later one tries again. Other errors, such as a checkout that gained
+/// local changes, still stop the run.
 fn skip_if_optional(
     request: &RepoRequest,
     skipped: &mut Vec<PathBuf>,
     result: Result<()>,
 ) -> Result<()> {
     match result {
-        Err(err) if request.optional => {
+        Err(err) if request.optional && err.downcast_ref::<GitFailure>().is_some() => {
             warn!("repos: {request}: {err:#}; skipping it because it is optional");
             skipped.push(request.path.clone());
             Ok(())
@@ -438,6 +439,17 @@ fn clone_repo(request: &RepoRequest, dry_run: bool) -> Result<()> {
     if let Some(parent) = request.path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    // A missing repo is an absent path or an empty directory, so everything
+    // under the path after a failed clone came from that clone.
+    let existed = request.path.exists();
+    let result = clone_and_checkout(request);
+    if result.is_err() {
+        remove_failed_clone(&request.path, existed);
+    }
+    result
+}
+
+fn clone_and_checkout(request: &RepoRequest) -> Result<()> {
     let mut cmd = Command::new("git");
     for arg in clone_command_parts(request).into_iter().skip(1) {
         cmd.arg(arg);
@@ -452,6 +464,34 @@ fn clone_repo(request: &RepoRequest, dry_run: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Removes what a failed clone left, such as a checkout whose submodules did
+/// not clone, so the repo is missing again and the next run clones it anew.
+/// A directory that was empty before the clone is kept, empty.
+fn remove_failed_clone(path: &Path, existed: bool) {
+    let result = if existed {
+        std::fs::read_dir(path).and_then(|mut entries| {
+            entries.try_for_each(|entry| {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    std::fs::remove_dir_all(entry.path())
+                } else {
+                    std::fs::remove_file(entry.path())
+                }
+            })
+        })
+    } else if path.symlink_metadata().is_ok() {
+        std::fs::remove_dir_all(path)
+    } else {
+        Ok(())
+    };
+    if let Err(err) = result {
+        warn!(
+            "repos: could not remove the failed clone at {}: {err}",
+            file::display_path(path)
+        );
+    }
 }
 
 /// Moves submodules to the commit a post-clone checkout selected, filtering
@@ -851,20 +891,37 @@ fn pull_ref_for(git_ref: &str) -> &str {
     git_ref.strip_prefix("refs/heads/").unwrap_or(git_ref)
 }
 
+/// A git command that could not start or exited with an error. Only these
+/// failures let an optional repo be skipped.
+#[derive(Debug)]
+struct GitFailure(String);
+
+impl std::fmt::Display for GitFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GitFailure {}
+
+fn git_failure(message: String) -> eyre::Report {
+    eyre::Report::new(GitFailure(message))
+}
+
 fn git_output(path: &Path, args: &[&str]) -> Result<String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(path)
         .args(args)
         .output()
-        .map_err(|err| eyre!("git failed: {err:#}"))?;
+        .map_err(|err| git_failure(format!("git failed: {err:#}")))?;
     if !output.status.success() {
-        bail!(
+        return Err(git_failure(format!(
             "git -C {} {} failed: {}",
             path.display(),
             shell_words::join(args),
             String::from_utf8_lossy(&output.stderr).trim()
-        );
+        )));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
@@ -875,7 +932,7 @@ fn git_success(path: &Path, args: &[&str]) -> Result<bool> {
         .arg(path)
         .args(args)
         .status()
-        .map_err(|err| eyre!("git failed: {err:#}"))?;
+        .map_err(|err| git_failure(format!("git failed: {err:#}")))?;
     Ok(status.success())
 }
 
@@ -885,9 +942,11 @@ fn git_run(path: &Path, args: &[&str]) -> Result<()> {
 
 fn run_command(cmd: &mut Command) -> Result<()> {
     debug!("$ {:?}", cmd);
-    let status = cmd.status().map_err(|err| eyre!("git failed: {err:#}"))?;
+    let status = cmd
+        .status()
+        .map_err(|err| git_failure(format!("git failed: {err:#}")))?;
     if !status.success() {
-        bail!("git failed with status {status}");
+        return Err(git_failure(format!("git failed with status {status}")));
     }
     Ok(())
 }
@@ -1342,6 +1401,74 @@ mod tests {
             .await
             .unwrap();
         assert!(apply_statuses(&statuses, false).is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_submodule_clone_is_removed_so_the_next_run_retries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let sub = tmp.path().join("sub");
+        init_repo(&sub);
+        init_repo(&source);
+        let sub_url = format!("file://{}", sub.display());
+        test_git(
+            &source,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                &sub_url,
+                "sub",
+            ],
+        );
+        commit_version(&source, "v2");
+        fs::remove_dir_all(&sub).unwrap();
+        let target = tmp.path().join("target");
+        let request = RepoRequest {
+            path_raw: target.display().to_string(),
+            path: target.clone(),
+            url: format!("file://{}", source.display()),
+            submodules: true,
+            optional: true,
+            ..Default::default()
+        };
+
+        let statuses = status(std::slice::from_ref(&request)).await.unwrap();
+        let skipped = apply_statuses(&statuses, false).unwrap();
+        assert_eq!(skipped, vec![target.clone()]);
+        assert!(!target.exists());
+        assert_eq!(
+            status(&[request]).await.unwrap()[0].state,
+            RepoState::Missing
+        );
+    }
+
+    #[tokio::test]
+    async fn optional_repo_still_fails_on_local_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let target = tmp.path().join("target");
+        init_repo(&source);
+        let url = format!("file://{}", source.display());
+        test_git(tmp.path(), &["clone", "-q", &url, target.to_str().unwrap()]);
+        commit_version(&source, "v2");
+        let request = RepoRequest {
+            path_raw: target.display().to_string(),
+            path: target.clone(),
+            url,
+            git_ref: Some("main".to_string()),
+            optional: true,
+            ..Default::default()
+        };
+        let statuses = status(&[request]).await.unwrap();
+        assert_eq!(statuses[0].state, RepoState::Differs);
+        // local changes made after the status check, as while a prompt is open
+        fs::write(target.join("local.txt"), "local").unwrap();
+
+        let err = apply_statuses(&statuses, false).unwrap_err();
+        assert!(err.to_string().contains("local changes"), "{err:#}");
     }
 
     #[tokio::test]
