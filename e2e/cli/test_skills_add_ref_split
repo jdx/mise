@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+
+# A URL does not say where its ref ends. `mise skills add` moves past a reading
+# the repository does not hold, and stops at one it cannot find out about. A
+# stand-in server plays GitHub.
+start_http_server --handler - <<'PY'
+import json
+
+SHA = {"release": "a" * 40, "release/1.x": "b" * 40}
+SKILL = [{"name": "SKILL.md", "type": "file"}]
+
+
+class Handler(TestHandler):
+    def do_GET(self):
+        path, _, query = self.path.partition("?")
+        owner, repo, kind, rest = path.lstrip("/").split("/", 3)
+        if repo == "denied" and kind == "contents":
+            return self.reply(401, {"message": "Bad credentials"})
+        if kind == "commits" and rest in SHA:
+            return self.reply(200, SHA[rest])
+        if kind == "contents" and rest == "1.x/pdf" and query.endswith(SHA["release"]):
+            # a file where the shorter ref would have the skill
+            return self.reply(200, {"name": "pdf", "type": "file"})
+        if kind == "contents" and rest == "pdf" and query.endswith(SHA["release/1.x"]):
+            return self.reply(200, SKILL)
+        return self.reply(404, {"message": "Not Found"})
+
+    def reply(self, status, body):
+        data = (body if isinstance(body, str) else json.dumps(body)).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+PY
+
+export MISE_USE_VERSIONS_HOST=0
+export MISE_URL_REPLACEMENTS="{\"https://api.github.com/repos/o/\": \"http://127.0.0.1:$HTTP_PORT/o/\"}"
+export MISE_MINIMUM_RELEASE_AGE_EXCLUDES=github:o/r,github:o/denied
+
+assert_contains "mise skills add --dry-run https://github.com/o/r/tree/release/1.x/pdf 2>&1" \
+  'path = "pdf", ref = "release/1.x"'
+
+# Not being let in says nothing about what the repository holds.
+assert_fail "mise skills add --dry-run https://github.com/o/denied/tree/release/1.x/pdf" "401"
+assert_not_contains "mise skills add --dry-run https://github.com/o/denied/tree/release/1.x/pdf 2>&1 || true" "no skill found"
