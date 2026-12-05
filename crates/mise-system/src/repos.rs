@@ -15,7 +15,7 @@
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use eyre::{Result, bail};
+use eyre::{Result, WrapErr, bail};
 use url::Url;
 
 pub use mise_config::repos::RepoTomlConfig;
@@ -436,17 +436,31 @@ fn clone_repo(request: &RepoRequest, dry_run: bool) -> Result<()> {
     }
 
     refuse_untrusted_checkout_path(request)?;
-    if let Some(parent) = request.path.parent() {
-        std::fs::create_dir_all(parent)?;
+    let Some(parent) = request.path.parent() else {
+        return clone_and_checkout(request);
+    };
+    std::fs::create_dir_all(parent)?;
+    if request.path.symlink_metadata().is_ok() {
+        // A missing repo whose path exists is an empty directory, which may be
+        // a mount point or a symlink, so it cannot be swapped for a staged
+        // clone: clone into it in place.
+        return clone_and_checkout(request);
     }
-    // A missing repo is an absent path or an empty directory, so everything
-    // under the path after a failed clone came from that clone.
-    let existed = request.path.exists();
-    let result = clone_and_checkout(request);
-    if result.is_err() {
-        remove_failed_clone(&request.path, existed);
-    }
-    result
+    // Clone into a directory this attempt owns, then move it into place. A
+    // clone that fails partway, for example on a submodule, goes away with
+    // that directory, so the repo stays missing and the next run clones it
+    // again, and nothing another process put at the path is touched.
+    let staging = tempfile::Builder::new()
+        .prefix(".mise-clone-")
+        .tempdir_in(parent)?;
+    let staged = RepoRequest {
+        path: staging.path().join("checkout"),
+        ..request.clone()
+    };
+    clone_and_checkout(&staged)?;
+    std::fs::rename(&staged.path, &request.path)
+        .wrap_err_with(|| format!("repos: could not move the new clone to {request}"))?;
+    Ok(())
 }
 
 fn clone_and_checkout(request: &RepoRequest) -> Result<()> {
@@ -464,34 +478,6 @@ fn clone_and_checkout(request: &RepoRequest) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Removes what a failed clone left, such as a checkout whose submodules did
-/// not clone, so the repo is missing again and the next run clones it anew.
-/// A directory that was empty before the clone is kept, empty.
-fn remove_failed_clone(path: &Path, existed: bool) {
-    let result = if existed {
-        std::fs::read_dir(path).and_then(|mut entries| {
-            entries.try_for_each(|entry| {
-                let entry = entry?;
-                if entry.file_type()?.is_dir() {
-                    std::fs::remove_dir_all(entry.path())
-                } else {
-                    std::fs::remove_file(entry.path())
-                }
-            })
-        })
-    } else if path.symlink_metadata().is_ok() {
-        std::fs::remove_dir_all(path)
-    } else {
-        Ok(())
-    };
-    if let Err(err) = result {
-        warn!(
-            "repos: could not remove the failed clone at {}: {err}",
-            file::display_path(path)
-        );
-    }
 }
 
 /// Moves submodules to the commit a post-clone checkout selected, filtering
@@ -528,13 +514,32 @@ fn update_repo(request: &RepoRequest, dry_run: bool) -> Result<()> {
             request
         );
     }
+    // where the checkout is now, to return to if the update fails after
+    // checking out the new ref, so a failed update leaves it as it was
+    let original = match current_ref(&request.path)? {
+        branch if branch != "HEAD" => vec!["checkout".to_string(), "-q".to_string(), branch],
+        _ => vec![
+            "checkout".to_string(),
+            "-q".to_string(),
+            "--detach".to_string(),
+            current_sha(&request.path)?,
+        ],
+    };
     git_run(&request.path, &["fetch", "--prune", "--tags", "origin"])?;
     git_run(&request.path, &["checkout", checkout_ref_for(git_ref)])?;
-    if should_pull_after_checkout(&request.path, git_ref) {
-        git_run(
+    if should_pull_after_checkout(&request.path, git_ref)
+        && let Err(err) = git_run(
             &request.path,
             &["pull", "--ff-only", "origin", pull_ref_for(git_ref)],
-        )?;
+        )
+    {
+        let original: Vec<&str> = original.iter().map(String::as_str).collect();
+        if let Err(restore) = git_run(&request.path, &original) {
+            // not a GitFailure: an optional repo left on the new ref must not
+            // be skipped as if nothing changed
+            bail!("{err:#}; and returning {request} to where it was failed: {restore:#}");
+        }
+        return Err(err);
     }
     Ok(())
 }
@@ -1439,9 +1444,75 @@ mod tests {
         let skipped = apply_statuses(&statuses, false).unwrap();
         assert_eq!(skipped, vec![target.clone()]);
         assert!(!target.exists());
+        let leftovers: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().starts_with(".mise-clone-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
         assert_eq!(
             status(&[request]).await.unwrap()[0].state,
             RepoState::Missing
+        );
+    }
+
+    #[tokio::test]
+    async fn clone_keeps_files_that_appear_at_the_path_after_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        init_repo(&source);
+        let target = tmp.path().join("target");
+        let request = RepoRequest {
+            path_raw: target.display().to_string(),
+            path: target.clone(),
+            url: format!("file://{}", source.display()),
+            optional: true,
+            ..Default::default()
+        };
+        let statuses = status(&[request]).await.unwrap();
+        assert_eq!(statuses[0].state, RepoState::Missing);
+        // filled in while the confirmation prompt is open
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("work.txt"), "mine").unwrap();
+
+        // git refuses the non-empty path, which skips the optional repo
+        let skipped = apply_statuses(&statuses, false).unwrap();
+        assert_eq!(skipped, vec![target.clone()]);
+        assert_eq!(fs::read_to_string(target.join("work.txt")).unwrap(), "mine");
+    }
+
+    #[tokio::test]
+    async fn failed_pull_returns_the_checkout_to_where_it_was() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let target = tmp.path().join("target");
+        init_repo(&source);
+        test_git(&source, &["branch", "work"]);
+        let url = format!("file://{}", source.display());
+        test_git(tmp.path(), &["clone", "-q", &url, target.to_str().unwrap()]);
+        // a local `work` that diverged from origin's, so `pull --ff-only` fails
+        test_git(&target, &["checkout", "-q", "-b", "work"]);
+        commit_version(&target, "local");
+        test_git(&target, &["checkout", "-q", "main"]);
+        test_git(&source, &["checkout", "-q", "work"]);
+        commit_version(&source, "v2");
+        let request = RepoRequest {
+            path_raw: target.display().to_string(),
+            path: target.clone(),
+            url,
+            git_ref: Some("work".to_string()),
+            optional: true,
+            ..Default::default()
+        };
+        let statuses = status(&[request]).await.unwrap();
+        assert_eq!(statuses[0].state, RepoState::Differs);
+
+        let skipped = apply_statuses(&statuses, false).unwrap();
+        assert_eq!(skipped, vec![target.clone()]);
+        assert_eq!(current_ref(&target).unwrap(), "main");
+        assert_eq!(
+            fs::read_to_string(target.join("version.txt")).unwrap(),
+            "v1"
         );
     }
 

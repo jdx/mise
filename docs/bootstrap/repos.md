@@ -121,15 +121,19 @@ identity_agent = "1password"
 [`[bootstrap.ssh]`](/bootstrap/ssh.html) runs before repositories, so the
 `IdentityAgent` line is already in `~/.ssh/config` when mise clones. Dotfiles
 whose source is inside a repository that was never cloned still fail, because
-the source does not exist yet. When an update of an existing checkout fails,
-its files stay as they were, and dotfiles apply from them.
+the source does not exist yet. When an update of an existing checkout fails
+after it checked out the new ref, mise returns the checkout to the branch or
+commit it was on, so dotfiles apply from the files it had before. If that also
+fails, the run stops.
 
 `optional` covers Git failures only. A checkout with local changes, or one whose
 origin is a different repository, still stops the run.
 
-When a clone fails partway, for example on a submodule, mise removes what it
-cloned, so the next run clones the repository again instead of treating the
-incomplete checkout as current.
+mise clones into a temporary directory next to the checkout path and moves the
+clone into place only when it succeeds. A clone that fails partway, for example
+on a submodule, therefore leaves the repository missing, and the next run clones
+it again. A checkout path that already exists as an empty directory is cloned
+into in place.
 
 ## Choose a ref {#choose-apply-or-update}
 
