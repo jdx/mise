@@ -2,6 +2,7 @@ use std::io::{Read, Seek, SeekFrom};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -39,6 +40,7 @@ mod bulk;
 mod fetch;
 mod flight;
 pub mod paths;
+mod prestage;
 mod running;
 mod state;
 mod zap;
@@ -49,6 +51,7 @@ use fetch::*;
 use flight::*;
 pub(super) use mise_brew_metadata::cask::*;
 use paths::*;
+use prestage::*;
 use running::*;
 use state::*;
 pub use state::{apply_cask_prune_plan, cask_formula_dependencies, cask_prune_plan};
@@ -83,16 +86,19 @@ struct InstallAncestry<'a> {
     /// still recorded as requested when it is installed as the parent's dependency.
     requested: &'a BTreeSet<String>,
     inherited_appdir: Option<&'a Path>,
+    /// Casks of this run that are already extracted.
+    prestaged: &'a Prestaged,
 }
 
 impl<'a> InstallAncestry<'a> {
-    fn root(requested: &'a BTreeSet<String>) -> Self {
+    fn root(requested: &'a BTreeSet<String>, prestaged: &'a Prestaged) -> Self {
         static ROOT: std::sync::LazyLock<BTreeSet<String>> =
             std::sync::LazyLock::new(BTreeSet::new);
         Self {
             tokens: &ROOT,
             requested,
             inherited_appdir: None,
+            prestaged,
         }
     }
 }
@@ -608,20 +614,23 @@ impl BrewCaskManager {
             if self.manager.uses_homebrew_caskroom() {
                 prefix::bootstrap(true)?;
             }
+            let prestaged = Prestaged::default();
             for pkg in pkgs {
-                self.install_one(pkg, opts, None, &requested, manager_options, mode)
+                let ancestry = InstallAncestry::root(&requested, &prestaged);
+                self.install_one_with_ancestors(pkg, opts, None, ancestry, manager_options, mode)
                     .await?;
             }
             return Ok(());
         }
         let mpr = MultiProgressReport::get();
         mpr.init_footer(false, "install", pkgs.len());
-        prewarm_downloads(pkgs, mode, &mpr, self.manager, manager_options).await;
+        let prestaged = prestage_archives(pkgs, mode, &mpr, self.manager, manager_options).await;
         for pkg in pkgs {
             let pr: Box<dyn SingleReport> =
                 mpr.add(&format!("{}:{}", self.manager.label(), pkg.name));
+            let ancestry = InstallAncestry::root(&requested, &prestaged);
             match self
-                .install_one(pkg, opts, Some(&*pr), &requested, manager_options, mode)
+                .install_one_with_ancestors(pkg, opts, Some(&*pr), ancestry, manager_options, mode)
                 .await
             {
                 Ok(version) => {
@@ -653,29 +662,8 @@ impl BrewCaskManager {
         resolve_cask_for(self.manager, req, manager_options, provision_ruby, None).await
     }
 
-    /// Starts a top-level cask operation with an empty dependency ancestry.
-    /// Returns the installed version or a message explaining why it was skipped.
-    async fn install_one(
-        &self,
-        req: &PackageRequest,
-        opts: &InstallOpts,
-        pr: Option<&dyn SingleReport>,
-        requested: &BTreeSet<String>,
-        manager_options: &ManagerPackageOptions,
-        mode: InstallMode,
-    ) -> Result<String> {
-        self.install_one_with_ancestors(
-            req,
-            opts,
-            pr,
-            InstallAncestry::root(requested),
-            manager_options,
-            mode,
-        )
-        .await
-    }
-
     /// Installs a cask while detecting dependency cycles and preserving ownership.
+    /// Returns the installed version or a message explaining why it was skipped.
     /// Dependencies use install mode. The requested cask's eligibility is checked
     /// before staging and again under the installation lock before replacement.
     async fn install_one_with_ancestors(
@@ -772,6 +760,7 @@ impl BrewCaskManager {
                     tokens: &ancestors,
                     requested: ancestry.requested,
                     inherited_appdir: cask.appdir.as_deref(),
+                    prestaged: ancestry.prestaged,
                 },
                 manager_options,
                 InstallMode::Install,
@@ -788,7 +777,12 @@ impl BrewCaskManager {
         if cask.manager.uses_homebrew_caskroom() {
             prefix::bootstrap(false)?;
         }
-        let stage = fetch_and_stage(&cask, pr).await?;
+        // Held until the install ends: it carries the stage's lock.
+        let prestaged = ancestry.prestaged.take(&cask);
+        let stage = match &prestaged {
+            Some(prestaged) => prestaged.path().to_path_buf(),
+            None => fetch_and_stage(&cask, pr).await?,
+        };
         // Keyed by the requested name, not `cask.token`. The two differ for a
         // tap-qualified name, a trusted alias, or an old token, and the request
         // is what the adoption opt-in was recorded against. Looking up the
@@ -1694,28 +1688,9 @@ fn app_cask_from_homebrew(name: &str, cask: Cask) -> Result<Cask> {
     })
 }
 
-/// Download cask archives concurrently before the serial install loop runs.
-///
-/// Placement cannot be parallelised: it mounts DMGs, writes into the app
-/// directory, and holds the caskroom lock. Downloading can be, and
-/// `fetch_archive` writes to a content-addressed cache keyed on the URL, so
-/// warming it first lets the serial pass find every artifact already present.
-/// This mirrors what the formula path does with bottles (see
-/// `super::fetch::concurrently` in brew/mod.rs) and what Homebrew's own
-/// `DownloadQueue` does: downloads in parallel, installs consuming them in
-/// order.
-///
-/// The same gates the install path applies are applied here, so an up-to-date
-/// cask is not downloaded just to be skipped a moment later. They are called
-/// rather than reimplemented; if a future gate is added and this pass misses
-/// it, the cost is a wasted download, never a wrong install, because the serial
-/// pass still decides what actually happens.
-///
-/// Every failure is swallowed. This is an optimisation, and the serial pass
-/// reports the real error with its proper context and progress reporting.
 /// Resolve where one request's metadata comes from.
 ///
-/// Free-standing so the prewarm pass resolves exactly as installation does.
+/// Free-standing so the prestage pass resolves exactly as installation does.
 /// Asking Homebrew for a `macos-app` token would download whatever unrelated
 /// cask happens to share the name, and report it under the wrong manager.
 async fn resolve_cask_for(
@@ -1756,16 +1731,35 @@ fn cask_appdir_for_request(
         .or_else(|| inherited_appdir.map(PathBuf::from))
 }
 
-async fn prewarm_downloads(
+/// Download and extract cask archives concurrently before the serial install
+/// loop runs.
+///
+/// Placement cannot be parallelised: it writes into the app directory and holds
+/// the caskroom lock. Downloading and extracting can be: `fetch_archive` writes
+/// to a content-addressed cache keyed on the URL, and each cask extracts into a
+/// directory of its own, which the serial pass then consumes. This follows
+/// Homebrew's `DownloadQueue`: downloads and extraction in parallel, installs
+/// consuming them in order. The `jobs` setting bounds both phases together.
+///
+/// The same gates the install path applies are applied here, so an up-to-date
+/// cask is not downloaded just to be skipped a moment later. They are called
+/// rather than reimplemented; if a future gate is added and this pass misses
+/// it, the cost is a wasted download, never a wrong install, because the serial
+/// pass still decides what actually happens.
+///
+/// Every failure is swallowed. This is an optimisation, and the serial pass
+/// reports the real error with its proper context and progress reporting.
+async fn prestage_archives(
     pkgs: &[PackageRequest],
     mode: InstallMode,
     mpr: &MultiProgressReport,
     manager: CaskManager,
     manager_options: &ManagerPackageOptions,
-) {
+) -> Prestaged {
+    let prestaged = Prestaged::default();
     let jobs = mise_util::jobs::normalize(mise_settings::Settings::get().jobs);
     if jobs <= 1 || pkgs.len() <= 1 {
-        return;
+        return prestaged;
     }
 
     // Resolve metadata first. `fetch_cask` reads a cached JSON document, and
@@ -1834,34 +1828,46 @@ async fn prewarm_downloads(
     }
 
     if candidates.len() <= 1 {
-        return;
+        return prestaged;
     }
 
-    // Report each download. Without this the footer sits at 0/N for the whole
+    // Report each cask. Without this the footer sits at 0/N for the whole
     // pass with no byte progress, which on a cold multi-cask run looks stalled
     // precisely when this optimisation is doing the most work.
-    let reports: Vec<Box<dyn SingleReport>> = candidates
+    let reports: Vec<Arc<dyn SingleReport>> = candidates
         .iter()
-        // Labelled from the cask, not hardcoded: prewarm resolves macos-app
+        // Labelled from the cask, not hardcoded: this pass resolves macos-app
         // declarations too, and reporting those under brew-cask names a
         // manager the download has nothing to do with.
-        .map(|cask| mpr.add(&format!("{}:{} (download)", cask.label(), cask.token)))
+        .map(|cask| Arc::from(mpr.add(&format!("{}:{} (prepare)", cask.label(), cask.token))))
         .collect();
 
     let futures: Vec<_> = candidates
         .iter()
-        .zip(reports.iter())
-        .map(|(cask, pr)| async move {
-            match fetch_archive(cask, Some(&**pr)).await {
-                Ok(_) => pr.finish_with_message("downloaded".to_string()),
-                // Swallowed on purpose: this is an optimisation, and the serial
-                // pass reports the real error with its full context.
-                Err(_) => pr.finish_with_message("deferred".to_string()),
+        .zip(reports)
+        .map(|(cask, pr)| {
+            let prestaged = &prestaged;
+            async move {
+                match prestage(cask, pr.clone()).await {
+                    Ok(Some(stage)) => {
+                        prestaged.insert(cask, stage);
+                        pr.finish_with_message("extracted".to_string());
+                    }
+                    Ok(None) => pr.finish_with_message("deferred".to_string()),
+                    // Swallowed on purpose: this is an optimisation, and the
+                    // serial pass reports the real error with its full context.
+                    Err(err) => {
+                        debug!("brew-cask:{}: not staged ahead: {err:#}", cask.token);
+                        pr.finish_with_message("deferred".to_string());
+                    }
+                }
             }
         })
         .collect();
     let mut running = super::fetch::concurrently(futures, jobs);
     while running.next().await.is_some() {}
+    drop(running);
+    prestaged
 }
 
 /// Abandons an upgrade whose self-updating app is running. Failing instead

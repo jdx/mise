@@ -9,6 +9,12 @@ without Homebrew. mise reads each cask from Homebrew's API, downloads its
 artifact, checks the sha256 when the cask provides one, and installs app
 bundles into `/Applications`.
 
+When several casks need installing, mise downloads and unpacks up to
+[`jobs`](/configuration/settings.html#jobs) of them at once, then installs them
+one at a time. The unpacked copies sit in mise's cache until their turn, so a
+large batch needs disk space for all of them. Set `jobs = 1` to download and
+unpack each cask only as it is installed.
+
 ```toml
 [bootstrap.packages]
 "brew-cask:firefox" = "latest"
