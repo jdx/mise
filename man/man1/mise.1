@@ -957,10 +957,13 @@ Remove a shell alias from the global config
 .RE
 .TP
 \fBskills\fR
-List and link agent skills
+Add, list and link agent skills
 .RS
 \fIAliases: \fRskill
 .RE
+.TP
+\fBskills add\fR
+Add skills from a GitHub repository to mise.toml
 .TP
 \fBskills ls\fR
 List the skills of the active tools and of `[skills]`
@@ -11126,13 +11129,15 @@ Remove ll from the global config
 mise shell\-alias unset ll
 .RE
 .SH "MISE SKILLS"
-List and link agent skills
+Add, list and link agent skills
 
 An agent skill is a directory holding `SKILL.md` and whatever it references,
 in the Agent Skills format. A tool installed with the `packslip:` backend may
 ship one, and mise knows which version of each tool is active here, so it can
 hand an agent the skill for exactly that version. `[skills]` in `mise.toml`
 declares others, from GitHub repositories.
+
+`mise skills add` writes such an entry from a GitHub URL.
 
 With no subcommand, lists the skills (same as `mise skills ls`).
 See https://mise.jdx.dev/dev\-tools/packslip\-resources.html#skills
@@ -11144,6 +11149,76 @@ See https://mise.jdx.dev/dev\-tools/packslip\-resources.html#skills
 .TP
 \fB\-h, \-\-help\fR
 Print help
+.SH "MISE SKILLS ADD"
+Add skills from a GitHub repository to mise.toml
+
+Takes the URL of a skill's directory (or of its SKILL.md) as the browser
+shows it, or a repository followed by the directories in it. Each skill is
+fetched, written to `[skills]` under its directory's name, and recorded in
+`mise.lock` as `mise install` would. Nothing is written if one of them
+cannot be fetched. An entry that already has the name is replaced.
+
+See https://mise.jdx.dev/dev\-tools/packslip\-resources.html#adding\-skills
+.PP
+\fBUsage:\fR mise skills add [OPTIONS] <SOURCE> [<PATH>] ...
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-g, \-\-global\fR
+Write to the global config file
+.TP
+\fB\-p, \-\-path\fR \fI<PATH>\fR
+Write to this config file, or to the config file in this directory
+.TP
+\fB\-e, \-\-env\fR \fI<ENV>\fR
+Write to the config file of this environment, `mise.<ENV>.toml`
+.TP
+\fB\-\-ref\fR \fI<REF>\fR
+The branch, tag or commit to write as `ref`
+
+Without it, a URL gives its own and `github:owner/repo` follows the default branch. With a URL whose branch name holds a `/`, it says where the name ends.
+.TP
+\fB\-\-name\fR \fI<NAME>\fR
+The name to add the skill under, over its directory's
+.TP
+\fB\-n, \-\-dry\-run\fR
+Show what would change without changing anything
+.TP
+\fB\-\-minimum\-release\-age\fR \fI<MINIMUM_RELEASE_AGE>\fR
+Only fetch commits made before this date or older than this duration
+
+Overrides the `minimum_release_age` setting. Supports absolute dates such as "2024\-06\-01" and relative durations such as "90d".
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBArguments:\fR
+.PP
+.TP
+\fB<SOURCE>\fR
+A GitHub URL, or a repository as `github:owner/repo`
+.TP
+\fB<PATH>\fR
+Directories of the repository that each hold a SKILL.md
+\fBExamples:\fR
+.PP
+Add the skill a URL points to
+.PP
+.RS 4
+mise skills add https://github.com/anthropics/skills/tree/main/skills/pdf
+.RE
+.PP
+Add several skills of one repository
+.PP
+.RS 4
+mise skills add github:jdx/hk skills/hk\-configure skills/hk\-debug
+.RE
+.PP
+Add a skill to the global config
+.PP
+.RS 4
+mise skills add \-g https://github.com/org/repo/tree/v1.2.0/skills/foo
+.RE
 .SH "MISE SKILLS LS"
 List the skills of the active tools and of `[skills]`
 

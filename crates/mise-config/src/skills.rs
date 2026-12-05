@@ -35,6 +35,30 @@ pub struct SkillDecl {
 }
 
 impl SkillDecl {
+    /// The entry `[skills.<name>]` would hold, checked as parsing it would be.
+    /// A `path` that is the default for `name` is left out.
+    pub fn new(
+        name: &str,
+        repo: &str,
+        path: &str,
+        git_ref: Option<&str>,
+    ) -> Result<Self, toml::de::Error> {
+        let mut entry = toml::Table::new();
+        entry.insert("source".into(), format!("{GITHUB_PREFIX}{repo}").into());
+        entry.insert("path".into(), path.into());
+        if let Some(git_ref) = git_ref {
+            entry.insert("ref".into(), git_ref.into());
+        }
+        let mut skills = toml::Table::new();
+        skills.insert(name.into(), entry.into());
+        let mut skills = deserialize_skills(toml::Value::Table(skills))?;
+        let mut decl = skills.swap_remove(name).expect("the entry just inserted");
+        if path == format!("skills/{name}") {
+            decl.path = None;
+        }
+        Ok(decl)
+    }
+
     /// `owner/repo` of the GitHub repository `source` names.
     pub fn repo(&self) -> &str {
         self.source
@@ -217,6 +241,19 @@ mod tests {
         let skills = parse("[skills.web]\nsource = \"github:o/r\"\nversion = \"2\"\n").unwrap();
         assert_eq!(skills["web"].version.as_deref(), Some("2"));
         assert_eq!(skills["web"].git_ref, None);
+    }
+
+    #[test]
+    fn a_new_entry_is_checked_and_omits_the_default_path() {
+        let decl = SkillDecl::new("web", "o/r", "skills/web", Some("main")).unwrap();
+        assert_eq!(decl.source, "github:o/r");
+        assert_eq!(decl.path, None);
+        assert_eq!(decl.git_ref.as_deref(), Some("main"));
+        let decl = SkillDecl::new("web", "o/r", "a/web", None).unwrap();
+        assert_eq!(decl.path.as_deref(), Some("a/web"));
+        assert!(SkillDecl::new("web", "o", "a/web", None).is_err());
+        assert!(SkillDecl::new("web", "o/r", "../web", None).is_err());
+        assert!(SkillDecl::new(".web", "o/r", "a/.web", None).is_err());
     }
 
     #[test]

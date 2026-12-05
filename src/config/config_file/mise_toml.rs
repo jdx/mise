@@ -1426,6 +1426,63 @@ impl MiseToml {
         Ok(())
     }
 
+    /// Set `[skills.<name>]` to `decl`, keeping what is written around an
+    /// entry that is already there.
+    pub fn set_skill(
+        &mut self,
+        name: &str,
+        decl: &mise_config::skills::SkillDecl,
+    ) -> eyre::Result<()> {
+        self.skills.insert(name.into(), decl.clone());
+        let name = name.to_string();
+        let decl = decl.clone();
+        self.edit_doc(move |doc| {
+            let skills = doc.entry("skills").or_insert_with(|| {
+                let mut skills = toml_edit::Table::new();
+                skills.set_implicit(true);
+                Item::Table(skills)
+            });
+            let inline = skills.is_inline_table();
+            let skills = skills
+                .as_table_like_mut()
+                .ok_or_else(|| eyre!("`skills` is not a table"))?;
+            let entry = skills.entry(&name).or_insert_with(|| {
+                if inline {
+                    value(InlineTable::new())
+                } else {
+                    table()
+                }
+            });
+            let entry = entry
+                .as_table_like_mut()
+                .ok_or_else(|| eyre!("`skills.{name}` is not a table"))?;
+            for (key, new) in [
+                ("source", Some(decl.source)),
+                ("path", decl.path),
+                ("ref", decl.git_ref),
+                ("version", decl.version),
+            ] {
+                match new {
+                    Some(new) => match entry.get_mut(key).and_then(Item::as_value_mut) {
+                        // the comment after the value stays with it
+                        Some(old) => {
+                            let decor = old.decor().clone();
+                            *old = new.into();
+                            *old.decor_mut() = decor;
+                        }
+                        None => {
+                            entry.insert(key, value(new));
+                        }
+                    },
+                    None => {
+                        entry.remove(key);
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn remove_shell_alias(&mut self, name: &str) -> eyre::Result<()> {
         self.shell_alias.shift_remove(name);
         let mut doc = self.doc_mut()?;

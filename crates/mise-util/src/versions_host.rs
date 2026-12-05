@@ -767,6 +767,9 @@ pub fn retries_on_github(err: &eyre::Report) -> bool {
 pub struct GithubRetryFailed {
     what: String,
     mirror: String,
+    /// GitHub's answer was a file. Noted here because boxing the report
+    /// leaves its type nothing to be found by.
+    not_a_directory: bool,
     #[source]
     github: Box<dyn std::error::Error + Send + Sync + 'static>,
 }
@@ -776,8 +779,15 @@ impl GithubRetryFailed {
         Self {
             what: what.to_string(),
             mirror: format!("{mirror:#}"),
+            not_a_directory: github
+                .downcast_ref::<crate::github::NotADirectory>()
+                .is_some(),
             github: github.into(),
         }
+    }
+
+    pub(crate) fn not_a_directory(&self) -> bool {
+        self.not_a_directory
     }
 }
 

@@ -68,6 +68,11 @@ assert_succeed "mise install"
 assert_contains "mise skills ls" "$old"
 unset MISE_LOCKFILE
 
+# adding the skill again replaces the entry, `version` included
+assert_succeed "mise skills add github:jdx/mise $skill"
+assert_not_contains "cat mise.toml" "version"
+assert_succeed "mise skills ls"
+
 # a skill never resolved here would move, unless its root locks its tools and
 # has no lockfile to record the move in
 declare_skill 2026.12

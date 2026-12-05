@@ -16,8 +16,9 @@ use crate::packslip::skills_of_toolset;
 use crate::toolset::{ConfigScope, ToolSource, ToolsetBuilder};
 
 pub use declared::{
-    DeclaredFetch, DeclaredOutdated, DeclaredUpgrade, LockTargets, OutdatedSkill, SkillLocks,
-    check_declared, fetch_declared, lock_declared, outdated_declared, upgrade_declared,
+    AddRequest, DeclaredFetch, DeclaredOutdated, DeclaredUpgrade, LockTargets, OutdatedSkill,
+    SkillLocks, add_declared, check_declared, fetch_declared, lock_declared, outdated_declared,
+    upgrade_declared,
 };
 
 /// A skill to link: a directory holding `SKILL.md`. For a tool's, `tool` and
@@ -313,6 +314,19 @@ pub async fn sync_upgraded_skills(config: &Arc<Config>, upgrade: &DeclaredUpgrad
             commands.push("`mise skills sync --global`");
         }
         info!("run {} to link the upgraded skills", commands.join(" and "));
+    }
+}
+
+/// Link the skills just added to a config file, `global` or a project's, or
+/// say how to.
+pub async fn sync_added_skills(config: &Arc<Config>, global: bool) {
+    if !Settings::get().skills.auto_sync {
+        let flag = if global { " --global" } else { "" };
+        info!("run `mise skills sync{flag}` to link them");
+    } else if global {
+        auto_sync_global_skills(config).await;
+    } else {
+        auto_sync_skills(config).await;
     }
 }
 
