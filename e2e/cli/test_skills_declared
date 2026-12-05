@@ -130,4 +130,5 @@ path = "$skill"
 ref = "$sha"
 EOF
 assert_fail "mise install" "could not fetch skills: not-a-skill"
-assert_contains "mise skills ls" "${sha:0:12}"
+# by name: the global config lists a skill at the same commit
+assert_contains "mise skills ls 2>/dev/null | grep '^registry-submission '" "${sha:0:12}"
