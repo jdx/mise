@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock as Lazy, Mutex};
 use tokio::sync::RwLock;
 use tokio::sync::RwLockReadGuard;
@@ -144,6 +145,9 @@ static DATED_TAGS_CACHE: Lazy<RwLock<CacheGroup<Vec<GithubTagWithDate>>>> =
     Lazy::new(Default::default);
 
 static RELEASE_VERSIONS_CACHE: Lazy<RwLock<CacheGroup<Vec<ReleaseVersion>>>> =
+    Lazy::new(Default::default);
+
+static COMPLETE_RELEASES_CACHE: Lazy<RwLock<CacheGroup<CompleteReleases>>> =
     Lazy::new(Default::default);
 
 static REPOSITORY_CACHE: Lazy<RwLock<CacheGroup<RepositoryIdentity>>> = Lazy::new(Default::default);
@@ -650,17 +654,27 @@ pub async fn list_release_versions(
     .await
 }
 
+/// A repository's releases as far as [`list_complete_release_versions`] lists
+/// them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompleteReleases {
+    /// Newest first, in GitHub's order, without drafts.
+    pub releases: Vec<ReleaseVersion>,
+    /// The listing stopped at its page budget, leaving older releases out.
+    pub cut_short: bool,
+}
+
 /// [`list_release_versions`] for a lookup that may name any release, older ones
 /// included: mise-versions' whole list when it applies, and otherwise every
 /// release within the release mirror's page budget, rather than stopping at the
 /// first page that holds a stable one. Cached the same way.
-pub async fn list_complete_release_versions(repo: &str) -> Result<Vec<ReleaseVersion>> {
+pub async fn list_complete_release_versions(repo: &str) -> Result<CompleteReleases> {
     let key = format!(
-        "{}-versions-complete-{}",
+        "{}-releases-complete-{}",
         repo.to_kebab_case(),
         crate::hash::hash_to_str(&(repo, RELEASE_LIST_CACHE_VERSION, mirror_source(repo)))
     );
-    RELEASE_VERSIONS_CACHE
+    COMPLETE_RELEASES_CACHE
         .write()
         .await
         .entry(key.clone())
@@ -669,7 +683,7 @@ pub async fn list_complete_release_versions(repo: &str) -> Result<Vec<ReleaseVer
                 .with_fresh_duration(crate::network::fetch_remote_versions_cache(&Settings::get()))
                 .build()
         });
-    let caches = RELEASE_VERSIONS_CACHE.read().await;
+    let caches = COMPLETE_RELEASES_CACHE.read().await;
     let cache = caches.get(&key).unwrap();
     cached_or_stale(cache, async || {
         if mirrors_github_metadata(API_URL, repo)
@@ -677,28 +691,48 @@ pub async fn list_complete_release_versions(repo: &str) -> Result<Vec<ReleaseVer
                 .await
                 .filter(all_releases_dated)
         {
-            return Ok(list.releases.into_iter().map(Into::into).collect());
+            return Ok(CompleteReleases {
+                releases: list.releases.into_iter().map(Into::into).collect(),
+                cut_short: false,
+            });
         }
-        Ok(list_releases_page_budget(repo)
-            .await?
-            .into_iter()
-            .filter(|r| !r.draft)
-            .map(Into::into)
-            .collect())
+        let (releases, cut_short) = list_releases_page_budget(repo).await?;
+        Ok(CompleteReleases {
+            releases: releases
+                .into_iter()
+                .filter(|r| !r.draft)
+                .map(Into::into)
+                .collect(),
+            cut_short,
+        })
     })
     .await
 }
 
 /// Every release `repo` has within the release mirror's page budget, from the
-/// paged mirror first and GitHub only when the mirror cannot answer. Unlike
-/// [`list_releases_`] it does not stop at the first stable release, which in a
-/// monorepo may belong to an unrelated component.
-async fn list_releases_page_budget(repo: &str) -> Result<Vec<GithubRelease>> {
+/// paged mirror first and GitHub only when the mirror cannot answer, and
+/// whether the budget left some out. Unlike [`list_releases_`] it does not stop
+/// at the first stable release, which in a monorepo may belong to an unrelated
+/// component.
+async fn list_releases_page_budget(repo: &str) -> Result<(Vec<GithubRelease>, bool)> {
     if mirrors_github_metadata(API_URL, repo) {
+        // whether the last page read says there are more
+        let more = AtomicBool::new(false);
         let mirrored = paginate_mirrored_releases(false, true, |page| {
-            crate::versions_host::github_releases(repo, page)
+            let more = &more;
+            async move {
+                let list = crate::versions_host::github_releases(repo, page).await?;
+                if let Some(list) = &list {
+                    more.store(
+                        list.next_page.is_some() || list.truncated,
+                        Ordering::Relaxed,
+                    );
+                }
+                Ok(list)
+            }
         })
-        .await;
+        .await
+        .map(|listed| listed.map(|releases| (releases, more.load(Ordering::Relaxed))));
         let listed = mirror_or_github(
             &format!("GitHub releases of {repo}"),
             mirrored,
@@ -716,12 +750,12 @@ async fn list_releases_page_budget(repo: &str) -> Result<Vec<GithubRelease>> {
 /// [`list_releases_page_budget`] from the GitHub API itself. GitHub's
 /// anonymous API rejects results beyond the first 1000 even when it supplies a
 /// next-page link, so the page count is always bounded, as the mirror's is.
-async fn list_release_pages_from_api(repo: &str) -> Result<Vec<GithubRelease>> {
+async fn list_release_pages_from_api(repo: &str) -> Result<(Vec<GithubRelease>, bool)> {
     let (mut url, mut releases, mut headers) = fetch_first_release_page(API_URL, repo).await?;
     let mut pages_fetched = 1;
     while let Some(next) = next_page(&headers) {
         if pages_fetched >= crate::versions_host::GITHUB_RELEASES_MAX_PAGES {
-            break;
+            return Ok((releases, true));
         }
         url = crate::http::resolve_pagination_url(&url, &next)?;
         let request_headers = get_headers(&url, API_URL)?;
@@ -732,7 +766,7 @@ async fn list_release_pages_from_api(repo: &str) -> Result<Vec<GithubRelease>> {
         headers = h;
         pages_fetched += 1;
     }
-    Ok(releases)
+    Ok((releases, false))
 }
 
 /// [`list_release_versions`] limited to the releases carrying an asset named
@@ -811,7 +845,7 @@ async fn fetch_release_versions_with_asset(repo: &str, asset: &str) -> Result<Ve
     // listing's bounded search for any stable release. Kept separate from
     // that listing and its cache, which may hold only the first page of a
     // busy monorepo.
-    let releases = list_releases_page_budget(repo).await?;
+    let (releases, _) = list_releases_page_budget(repo).await?;
     Ok(releases
         .into_iter()
         .filter(|r| !r.draft && r.assets.iter().any(|a| a.name == asset))
@@ -1968,7 +2002,7 @@ async fn find_unlisted_build_revision(
             .inspect_err(|err| debug!("failed to fetch release {tag} of {repo}: {err:#}"))
             .ok();
     }
-    let releases = list_releases_page_budget(repo)
+    let (releases, _) = list_releases_page_budget(repo)
         .await
         .inspect_err(|err| debug!("failed to list the releases of {repo}: {err:#}"))
         .ok()?;

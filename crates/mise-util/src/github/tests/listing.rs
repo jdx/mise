@@ -873,3 +873,69 @@ async fn test_refreshing_asset_versions_replaces_the_cached_listing() {
         .unwrap();
     assert_eq!(tags(&reread), ["pkg@2.0.0", "pkg@1.0.0"]);
 }
+
+#[tokio::test]
+async fn test_complete_release_versions_say_when_the_page_budget_cut_them_short() {
+    use confique::Layer;
+
+    struct SettingsGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+    impl Drop for SettingsGuard {
+        fn drop(&mut self) {
+            crate::testing::reset_settings(None);
+        }
+    }
+    let _settings = SettingsGuard {
+        _lock: crate::testing::lock_ignoring_poison(&crate::testing::SETTINGS_LOCK),
+    };
+    let mut server = mockito::Server::new_async().await;
+    let base = server.url();
+    let mut settings = mise_settings::SettingsPartial::empty();
+    settings.url_replacements = Some(indexmap::IndexMap::from([(
+        API_URL.to_string(),
+        base.clone(),
+    )]));
+    settings.http_retries = Some(0);
+    crate::testing::reset_settings(Some(settings));
+
+    let port = server.socket_address().port();
+    let max = crate::versions_host::GITHUB_RELEASES_MAX_PAGES;
+    for (name, pages, cut_short) in [("whole", max, false), ("long", max + 1, true)] {
+        let repo = format!("owner/{name}-drafts-{port}");
+        let mut mocks = vec![];
+        for page in 1..=pages {
+            let path = if page == 1 {
+                format!("/repos/{repo}/releases")
+            } else {
+                format!("/{name}/{page}")
+            };
+            // drafts leave far fewer releases than the pages hold
+            let body = vec![
+                make_release(&format!("v{page}")),
+                GithubRelease {
+                    draft: true,
+                    ..make_release("draft")
+                },
+            ];
+            let mut mock = server
+                .mock("GET", path.as_str())
+                .match_query(mockito::Matcher::Any)
+                .with_header("content-type", "application/json")
+                .with_body(serde_json::to_string(&body).unwrap())
+                .expect(usize::from(page <= max));
+            if page < pages {
+                let next = format!("<{base}/{name}/{}>; rel=\"next\"", page + 1);
+                mock = mock.with_header("link", &next);
+            }
+            mocks.push(mock.create_async().await);
+        }
+
+        let listing = list_complete_release_versions(&repo).await.unwrap();
+        assert_eq!(listing.releases.len(), max);
+        assert_eq!(listing.cut_short, cut_short);
+        for mock in mocks {
+            mock.assert_async().await;
+        }
+    }
+}

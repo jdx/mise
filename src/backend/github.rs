@@ -1201,24 +1201,17 @@ pub(crate) async fn resolve_release_tag(
     let backend = UnifiedGitBackend::from_arg(BackendArg::from(format!("github:{repo}")));
     // every release, since a version may name an old one, and a newer match
     // must not hide it
-    let mut releases = github::list_complete_release_versions(repo).await?;
-    for tag in unlisted_tags(repo, &releases, query, in_use) {
-        match github::get_release(repo, &tag).await {
-            Ok(release) => list_release(&mut releases, release.into()),
-            // no such release, which a mirror may say without a status
-            Err(err) if matches!(crate::http::error_code(&err), None | Some(404)) => {
-                debug!("no release {tag} of {repo}: {err:#}");
-            }
-            Err(err) => return Err(err),
+    let listing = github::list_complete_release_versions(repo).await?;
+    let mut releases = listing.releases;
+    for tag in unlisted_tags(repo, &releases, listing.cut_short, query, in_use) {
+        if let Some(release) = find_release(repo, &tag).await? {
+            list_release(&mut releases, release.into());
         }
     }
     // the release the repository marks as latest, which is not always the one
     // published last
     let marked = if query == "latest" {
-        github::get_release(repo, "latest")
-            .await
-            .inspect_err(|err| debug!("no release of {repo} is marked as latest: {err:#}"))
-            .ok()
+        find_release(repo, "latest").await?
     } else {
         None
     };
@@ -1230,26 +1223,45 @@ pub(crate) async fn resolve_release_tag(
     backend.select_release_tag(&releases, query, cutoff, in_use, marked.as_deref())
 }
 
-/// The fewest releases a listing that stopped at its page budget can hold:
-/// nine full pages of the smallest size GitHub is asked for.
-const CUT_SHORT_RELEASES: usize = 90;
+/// The release `repo` has for `tag`, or with `latest` the one it marks so.
+/// `None` only where there is none: any other failure is an error, as choosing
+/// without the release could pick a different one.
+async fn find_release(repo: &str, tag: &str) -> Result<Option<github::GithubRelease>> {
+    match github::get_release(repo, tag).await {
+        // listings drop drafts, so one found by its tag counts no more
+        Ok(release) => Ok(Some(release).filter(|r| !r.draft)),
+        Err(err) if crate::versions_host::is_not_found(&err) => {
+            debug!("no release {tag} of {repo}: {err:#}");
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
 
-/// Tags to ask for one by one, as a long listing stops at a page budget and may
-/// lack them: the release in use, and where no listed one is tagged as `query`
-/// in full, each tag that would be.
+/// `query` without the `v` a version may be written with, which tags are read
+/// without too.
+fn bare_query(query: &str) -> &str {
+    query
+        .strip_prefix('v')
+        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+        .unwrap_or(query)
+}
+
+/// Tags to ask for one by one because the listing lacks them: the release in
+/// use, and where the listing was cut short and has no release tagged as
+/// `query` in full, each tag that would be.
 fn unlisted_tags(
     repo: &str,
     releases: &[github::ReleaseVersion],
+    cut_short: bool,
     query: &str,
     in_use: Option<&str>,
 ) -> Vec<String> {
-    if releases.len() < CUT_SHORT_RELEASES {
-        return vec![];
-    }
     let listed = |tag: &str| releases.iter().any(|r| r.tag_name == tag);
     let mut tags = Vec::new();
-    if query != "latest" {
+    if cut_short && query != "latest" {
         let name = repo.rsplit('/').next().unwrap_or(repo);
+        let query = bare_query(query);
         let full = [
             query.to_string(),
             format!("v{query}"),
@@ -3807,10 +3819,12 @@ impl UnifiedGitBackend {
         let repo = self.repo();
         let raw_opts = ToolVersionOptions::default();
         let opts = self.options(&raw_opts);
+        let written = query;
+        let query = bare_query(query);
         // `latest` asks to follow releases, so it names none in full, not even a
         // rolling release tagged `latest`
         let names = |release: &github::ReleaseVersion, info: &VersionInfo| {
-            query != "latest" && (info.version == query || release.tag_name == query)
+            query != "latest" && (info.version == query || release.tag_name == written)
         };
         // oldest first, each by the version a `github:` tool would list it as
         let listed = releases
@@ -3861,7 +3875,7 @@ impl UnifiedGitBackend {
             .filter(|(release, info)| matching.contains(&info.version) || names(release, info))
             .collect::<Vec<_>>();
         if matched.is_empty() {
-            bail!("{repo} has no release matching version {query:?}");
+            bail!("{repo} has no release matching version {written:?}");
         }
         let eligible =
             |info: &VersionInfo| cutoff.is_none_or(|cutoff| !info.hidden_by_date(cutoff));
@@ -3869,23 +3883,23 @@ impl UnifiedGitBackend {
         let exact = matched
             .iter()
             .rposition(|(release, info)| names(release, info));
-        let selected = exact
-            .or_else(|| {
-                matched.iter().position(|(release, info)| {
-                    Some(release.tag_name.as_str()) == marked && eligible(info)
-                })
-            })
-            .or_else(|| matched.iter().rposition(|(_, info)| eligible(info)));
+        // the release in use, where it is too new to have been taken now:
+        // whatever is old enough was published before it
         let kept = matched.iter().position(|(release, info)| {
             Some(release.tag_name.as_str()) == in_use && !eligible(info)
         });
-        let index = match (selected, kept) {
-            (Some(selected), Some(kept)) if exact.is_none() => selected.max(kept),
-            (Some(selected), _) => selected,
-            (None, Some(kept)) => kept,
-            (None, None) => bail!(
-                "no release of {repo} matching version {query:?} is older than the minimum_release_age cutoff"
-            ),
+        let newest = || {
+            matched
+                .iter()
+                .position(|(release, info)| {
+                    Some(release.tag_name.as_str()) == marked && eligible(info)
+                })
+                .or_else(|| matched.iter().rposition(|(_, info)| eligible(info)))
+        };
+        let Some(index) = exact.or(kept).or_else(newest) else {
+            bail!(
+                "no release of {repo} matching version {written:?} is older than the minimum_release_age cutoff"
+            );
         };
         Ok(matched[index].0.tag_name.clone())
     }
@@ -4791,35 +4805,26 @@ mod release_tag_tests {
         assert_eq!(tag.unwrap(), "v2");
     }
 
-    /// A listing long enough to have stopped at its page budget.
-    fn long_listing() -> Vec<github::ReleaseVersion> {
-        (0..CUT_SHORT_RELEASES)
-            .rev()
-            .map(|n| release(&format!("v2.{n}.0"), 8, false))
-            .collect()
-    }
-
     #[test]
-    fn releases_past_a_long_listing_are_asked_for() {
-        let mut releases = long_listing();
-        let tags = unlisted_tags("o/r", &releases, "2", Some("v1.9.0"));
+    fn releases_a_cut_short_listing_lacks_are_asked_for() {
+        let mut releases = vec![release("v2.1.0", 8, false)];
+        let tags = unlisted_tags("o/r", &releases, true, "2", Some("v1.9.0"));
         assert_eq!(tags, ["2", "v2", "r@2", "v1.9.0"]);
         // what is found there then wins over the newer longer matches
         list_release(&mut releases, release("v2", 2, false));
         let tag = UnifiedGitBackend::from_arg(BackendArg::from("github:o/r"))
             .select_release_tag(&releases, "2", None, None, None);
         assert_eq!(tag.unwrap(), "v2");
-        assert!(unlisted_tags("o/r", &releases, "2", Some("v2")).is_empty());
+        assert!(unlisted_tags("o/r", &releases, true, "2", Some("v2")).is_empty());
     }
 
     #[test]
-    fn latest_keeps_a_release_in_use_from_past_a_long_listing() {
-        let mut releases = long_listing();
-        let tags = unlisted_tags("o/r", &releases, "latest", Some("dev-a"));
+    fn latest_keeps_a_release_in_use_that_the_listing_lacks() {
+        let mut releases = vec![release("v1.0.0", 2, false)];
+        let tags = unlisted_tags("o/r", &releases, false, "latest", Some("dev-a"));
         assert_eq!(tags, ["dev-a"]);
         list_release(&mut releases, release("dev-a", 6, false));
         // the marked release is older, and the one in use too new to take
-        list_release(&mut releases, release("v1.0.0", 2, false));
         let cutoff = "2026-01-03T00:00:00Z".parse::<Timestamp>().unwrap();
         let tag = UnifiedGitBackend::from_arg(BackendArg::from("github:o/r")).select_release_tag(
             &releases,
@@ -4832,9 +4837,36 @@ mod release_tag_tests {
     }
 
     #[test]
-    fn a_short_listing_is_taken_as_whole() {
+    fn a_version_written_with_a_v_names_the_same_releases() {
+        let releases = [release("r@2.1.0", 8, false), release("r@2", 2, false)];
+        let tag = UnifiedGitBackend::from_arg(BackendArg::from("github:o/r"))
+            .select_release_tag(&releases, "v2", None, None, None);
+        assert_eq!(tag.unwrap(), "r@2");
+        assert_eq!(select("v1", None, None).unwrap(), "v1.5.1");
+        let tags = unlisted_tags("o/r", &[], true, "v2", None);
+        assert_eq!(tags, ["2", "v2", "r@2"]);
+    }
+
+    #[test]
+    fn a_release_in_use_stays_however_the_list_is_ordered() {
+        // listed in an order its dates don't follow
+        let mut releases = vec![release("v2", 2, false), release("v3", 8, false)];
+        list_release(&mut releases, release("v1", 3, false));
+        let cutoff = "2026-01-05T00:00:00Z".parse::<Timestamp>().unwrap();
+        let tag = UnifiedGitBackend::from_arg(BackendArg::from("github:o/r")).select_release_tag(
+            &releases,
+            "latest",
+            Some(cutoff),
+            Some("v3"),
+            Some("v1"),
+        );
+        assert_eq!(tag.unwrap(), "v3");
+    }
+
+    #[test]
+    fn a_whole_listing_names_every_release() {
         let releases = [release("v2.1.0", 8, false)];
-        assert!(unlisted_tags("o/r", &releases, "2", Some("v1")).is_empty());
+        assert!(unlisted_tags("o/r", &releases, false, "2", Some("v2.1.0")).is_empty());
     }
 
     #[test]
