@@ -1210,7 +1210,17 @@ pub(crate) async fn resolve_release_tag(
     } else {
         None
     };
-    backend.select_release_tag(&releases, query, cutoff, in_use, marked.as_deref())
+    let select = |releases: &[github::ReleaseVersion]| {
+        backend.select_release_tag(releases, query, cutoff, in_use, marked.as_deref())
+    };
+    match select(&releases) {
+        Ok(tag) => Ok(tag),
+        // the release asked for may be older than the first listing reaches
+        Err(err) => {
+            debug!("{err:#}; reading older releases of {repo}");
+            select(&github::list_all_release_versions(repo).await?)
+        }
+    }
 }
 
 /// Whether a release has anything mise could install from.

@@ -650,6 +650,19 @@ pub async fn list_release_versions(
     .await
 }
 
+/// Every release `repo` has within the release mirror's page budget, newest
+/// first, for a lookup that [`list_release_versions`] may have stopped short
+/// of: from a repository mise-versions doesn't list, it reads no further than
+/// the first page holding a stable release. Not cached.
+pub async fn list_all_release_versions(repo: &str) -> Result<Vec<ReleaseVersion>> {
+    Ok(list_releases_page_budget(repo)
+        .await?
+        .into_iter()
+        .filter(|r| !r.draft)
+        .map(Into::into)
+        .collect())
+}
+
 /// Every release `repo` has within the release mirror's page budget, from the
 /// paged mirror first and GitHub only when the mirror cannot answer. Unlike
 /// [`list_releases_`] it does not stop at the first stable release, which in a

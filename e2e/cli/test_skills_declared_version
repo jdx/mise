@@ -68,6 +68,13 @@ assert_succeed "mise install"
 assert_contains "mise skills ls" "$old"
 unset MISE_LOCKFILE
 
+# a skill never resolved here would move, unless its root locks its tools and
+# has no lockfile to record the move in
+declare_skill 2026.12
+assert_contains "mise outdated" "skill:registry-submission"
+printf '\n[tool_config]\nlocked = true\n' >>mise.toml
+assert_not_contains "mise outdated 2>&1" "skill:registry-submission"
+
 # `ref` and `version` are one or the other
 # schema: invalid
 cat >mise.toml <<EOF

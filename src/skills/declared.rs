@@ -715,8 +715,11 @@ pub async fn outdated_declared(
         return Ok(found);
     }
     for declaration in every_declaration(config, scope, false)? {
-        // neither moves
-        if !declaration.pins_a_name() || declaration.held_by_locked_mode() {
+        // none of these moves, the last for want of a lockfile its root needs
+        if !declaration.pins_a_name()
+            || declaration.held_by_locked_mode()
+            || declaration.in_locked_root && declaration.maintained_lockfile(config).is_none()
+        {
             continue;
         }
         let current = declaration.known();
