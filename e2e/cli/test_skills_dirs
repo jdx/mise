@@ -105,3 +105,28 @@ assert_fail "test -e $HOME/.copilot/skills/kept"
 # Paranoid mode asks a commit only of sources that are fetched.
 assert "mise trust --quiet mise.toml"
 assert_contains "MISE_PARANOID=config mise skills ls" "kept"
+
+# A project rooted at home whose default directory gets a `.claude/skills`
+# alias that `global_dirs` names: the first sync already links both kinds.
+cd "$HOME" || exit 1
+rm -rf .agents .claude .copilot
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOF2
+[settings.skills]
+global_dirs = [".claude/skills"]
+
+[skills.everywhere]
+source = "path:mine/everywhere"
+EOF2
+mkdir -p at-home
+echo "# at home" >at-home/SKILL.md
+mkdir -p mise
+cat >mise/config.toml <<EOF2
+[skills.at-home]
+source = "path:at-home"
+EOF2
+MISE_SKILLS_AUTO_SYNC=1 assert_succeed "mise install"
+assert "cat .claude/skills/at-home/SKILL.md" "# at home"
+assert "cat .claude/skills/everywhere/SKILL.md" "# everywhere"
+rm -rf .agents .claude
+assert_succeed "mise skills sync"
+assert "cat .claude/skills/everywhere/SKILL.md" "# everywhere"
