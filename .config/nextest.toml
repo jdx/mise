@@ -134,6 +134,12 @@ slow-timeout = { period = "500ms", terminate-after = 4 }
 filter = '(package(mise-system) & test(/^defaults::tests::test_(sandboxed_round_trip_writes_container|host_uuid_names_core_foundation_byhost_files)$/))'
 slow-timeout = { period = "1s", terminate-after = 3 }
 
+# This test waits out a 200ms health-check timeout and then 1.5s to see that the
+# check's child died with it, so it takes ~1.7s on any host.
+[[profile.ci.overrides]]
+filter = 'package(mise-system) & test(remote_rollout::tests::a_timed_out_check_stops_its_children)'
+slow-timeout = { period = "1s", terminate-after = 4 }
+
 # Trusted unit-macos jobs normally run on the self-hosted Mac minis (label
 # jdx-mac-trusted-v1), three jobs to a Mac. macOS scans every new executable
 # before its first run, and tests that write and run their own scripts or
