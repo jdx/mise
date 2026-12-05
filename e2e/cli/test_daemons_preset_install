@@ -86,3 +86,24 @@ ready_cmd = { run = "mise-no-such-probe", timeout = "5s" }
 TOML
 assert_fail_contains "mise daemons start bus 2>&1" "mise-no-such-probe"
 assert_not_contains "mise daemons ls --json" '"status": "running"'
+
+# Looking for pitchfork on PATH comes before the install, so it must not run
+# `tools = true` scripts: this one needs the daemon's tool.
+mise daemons stop
+mise uninstall --all nats-server
+mkdir ../scripted
+cd ../scripted
+cat >needs-nats.sh <<'SH'
+command -v nats-server >/dev/null || exit 1
+SH
+cat >mise.toml <<'TOML'
+[env]
+_.source = { path = "needs-nats.sh", tools = true }
+[daemons.bus]
+preset = "nats"
+version = "latest"
+port = "auto"
+TOML
+mise daemons start bus
+assert_contains "mise daemons ls --json" '"status": "running"'
+mise daemons stop
