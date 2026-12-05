@@ -227,10 +227,11 @@ pub fn update_statuses(statuses: &[RepoStatus], dry_run: bool) -> Result<Vec<Pat
         let request = &status.request;
         let result = match &status.state {
             RepoState::Missing => clone_repo(request, dry_run),
-            // a Differs repo without a ref is an unfinished clone: finish it,
-            // then update it like any unpinned repo
+            // a Differs repo without a ref is an unfinished clone: update it
+            // like any unpinned repo, then finish its submodules at the new
+            // commit and clear its mark
             RepoState::Differs if request.git_ref.is_none() => {
-                update_repo(request, dry_run).and_then(|()| update_unpinned_repo(request, dry_run))
+                update_unpinned_repo(request, dry_run).and_then(|()| update_repo(request, dry_run))
             }
             RepoState::Differs => update_repo(request, dry_run),
             RepoState::Current if request.git_ref.is_none() => {
@@ -509,7 +510,17 @@ fn update_repo(request: &RepoRequest, dry_run: bool) -> Result<()> {
     // its local-change checks and its rollback, then gets its submodules.
     let unfinished = unfinished_clone_marker(&request.path).exists();
     if let Some(git_ref) = &request.git_ref {
-        update_to_ref(request, git_ref, dry_run)?;
+        if let Err(err) = update_to_ref(request, git_ref, dry_run) {
+            // Not a GitFailure while the unfinished clone is not at `ref`: it
+            // is still on the remote's default branch, and later steps must
+            // not use it as `ref`, even for an optional repo.
+            if unfinished && !dry_run && !checkout_is_at(&request.path, git_ref) {
+                bail!(
+                    "{err:#}; {request} was cloned but is not at {git_ref} yet, so the run stops"
+                );
+            }
+            return Err(err);
+        }
     } else if unfinished && !dry_run {
         refuse_untrusted_checkout_path(request)?;
         if !is_clean(&request.path)? {
@@ -618,9 +629,28 @@ fn return_to_position(
     err
 }
 
+/// Whether the checkout's `HEAD` is the commit `git_ref` names locally.
+fn checkout_is_at(path: &Path, git_ref: &str) -> bool {
+    let target = format!("{}^{{commit}}", checkout_ref_for(git_ref));
+    match (
+        git_output(path, &["rev-parse", "-q", "--verify", "HEAD^{commit}"]),
+        git_output(path, &["rev-parse", "-q", "--verify", &target]),
+    ) {
+        (Ok(head), Ok(target)) => head == target,
+        _ => false,
+    }
+}
+
 /// The `git` arguments that return a checkout to its current branch and
-/// commit, or `None` for a checkout with no commits yet.
+/// commit, or `None` for a checkout with no commits yet. Its errors are not
+/// GitFailures: an update that cannot tell where to return to must stop the
+/// run, even for an optional repo.
 fn checkout_position(request: &RepoRequest) -> Result<Option<Vec<String>>> {
+    read_checkout_position(request)
+        .map_err(|err| eyre!("repos: {request}: could not read where the checkout is: {err:#}"))
+}
+
+fn read_checkout_position(request: &RepoRequest) -> Result<Option<Vec<String>>> {
     let path = &request.path;
     let sha = match git_output(path, &["rev-parse", "-q", "--verify", "HEAD^{commit}"]) {
         Ok(sha) => sha,
@@ -633,7 +663,7 @@ fn checkout_position(request: &RepoRequest) -> Result<Option<Vec<String>>> {
         {
             return Ok(None);
         }
-        Err(err) => bail!("repos: {request}: could not read where the checkout is: {err:#}"),
+        Err(err) => return Err(err),
     };
     // `-B` also moves the branch back, in case a failed pull had advanced it
     Ok(Some(match current_ref(path)? {
@@ -1587,6 +1617,11 @@ mod tests {
         let statuses = status(std::slice::from_ref(&request)).await.unwrap();
         assert_eq!(statuses[0].state, RepoState::Differs);
 
+        // a second run that still cannot reach `ref` stops too
+        let err = apply_statuses(&statuses, false).unwrap_err();
+        assert!(err.to_string().contains("not at"), "{err:#}");
+        assert!(unfinished_clone_marker(&target).exists());
+
         test_git(&source, &["branch", "-q", "later", &sha]);
         assert!(apply_statuses(&statuses, false).unwrap().is_empty());
         assert!(!unfinished_clone_marker(&target).exists());
@@ -1637,6 +1672,46 @@ mod tests {
         assert_eq!(
             fs::read_to_string(target.join("version.txt")).unwrap(),
             "v3"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_pulls_an_unfinished_unpinned_clone_before_finishing_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let target = tmp.path().join("target");
+        init_repo(&source);
+        let url = format!("file://{}", source.display());
+        test_git(tmp.path(), &["clone", "-q", &url, target.to_str().unwrap()]);
+        // as a clone whose submodules failed would leave it
+        fs::write(unfinished_clone_marker(&target), "").unwrap();
+        // origin advances after the failed clone
+        commit_version(&source, "v2");
+        let request = RepoRequest {
+            path_raw: target.display().to_string(),
+            path: target.clone(),
+            url,
+            optional: true,
+            ..Default::default()
+        };
+        let statuses = status(&[request]).await.unwrap();
+        assert_eq!(statuses[0].state, RepoState::Differs);
+
+        // apply finishes it without fetching
+        assert!(apply_statuses(&statuses, false).unwrap().is_empty());
+        assert!(!unfinished_clone_marker(&target).exists());
+        assert_eq!(
+            fs::read_to_string(target.join("version.txt")).unwrap(),
+            "v1"
+        );
+
+        // update pulls first, then clears the mark
+        fs::write(unfinished_clone_marker(&target), "").unwrap();
+        assert!(update_statuses(&statuses, false).unwrap().is_empty());
+        assert!(!unfinished_clone_marker(&target).exists());
+        assert_eq!(
+            fs::read_to_string(target.join("version.txt")).unwrap(),
+            "v2"
         );
     }
 

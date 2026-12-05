@@ -138,7 +138,8 @@ commit `ref`, can leave a checkout that would otherwise look current. mise marks
 it as unfinished, status shows it as `differs`, and the next `apply` or `update`
 finishes it: with a `ref`, it updates to `ref` as for any checkout (fetching
 first), and it initializes submodules. Without a `ref`, `apply` does not fetch,
-while `update` then fetches and fast-forwards as usual. When
+while `update` first fetches and fast-forwards as usual. The mark is cleared only
+once both steps succeed. When
 the clone succeeds but checking out a commit `ref` fails, the run stops even
 for an optional repository, because the checkout is still on the remote's
 default branch and later steps must not use it as `ref`.
