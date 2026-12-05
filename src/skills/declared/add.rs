@@ -238,7 +238,7 @@ fn is_not_found(err: &Report) -> bool {
         // GitHub answers 422 for a ref that names no commit
         || matches!(http::error_code(err), Some(404 | 422))
         // mise-versions answers 404 for a file, GitHub with the file
-        || err.downcast_ref::<github::NotADirectory>().is_some()
+        || github::is_not_a_directory(err)
 }
 
 /// Why `candidate` is not what the repository holds, or `None` if its ref

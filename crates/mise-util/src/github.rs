@@ -1723,6 +1723,15 @@ pub struct NotADirectory {
     repo: String,
 }
 
+/// Whether `err` is [`NotADirectory`], including from api.github.com after
+/// mise-versions failed.
+pub fn is_not_a_directory(err: &eyre::Report) -> bool {
+    err.downcast_ref::<NotADirectory>().is_some()
+        || err
+            .downcast_ref::<crate::versions_host::GithubRetryFailed>()
+            .is_some_and(|failed| failed.not_a_directory())
+}
+
 /// [`list_repo_dir`] from the contents API `url`. The files are fetched
 /// through that API too ([`RepoDir::private`]).
 async fn repo_dir_from_api(url: &str, repo: &str, path: &str) -> Result<RepoDir> {
