@@ -1048,7 +1048,7 @@ impl CommitMetaContext {
         Self {
             version: COMMIT_META_CACHE_VERSION,
             schema_version: SCHEMA_VERSION,
-            home: mise_util::dirs::HOME.to_path_buf(),
+            home: mise_util::dirs::TILDE_HOME.to_path_buf(),
             config_dir: super::tracked::global_config_dir(),
             resolved_home: roots.home,
             resolved_config_dir: roots.config_dir,

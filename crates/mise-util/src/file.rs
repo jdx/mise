@@ -1106,14 +1106,14 @@ pub fn display_rel_path<P: AsRef<Path>>(path: P) -> String {
     }
 }
 
-/// replaces $HOME in a string with "~" and $PATH with "$PATH", generally used to clean up output
-/// after it is rendered
+/// replaces the `~` directory ([`env::TILDE_HOME`]) in a string with "~", generally used to clean
+/// up output after it is rendered
 pub fn replace_paths_in_string<S: Display>(input: S) -> String {
-    let home = env::HOME.to_string_lossy().to_string();
+    let home = env::TILDE_HOME.to_string_lossy().to_string();
     input.to_string().replace(&home, "~")
 }
 
-/// replaces "~" with $HOME
+/// replaces "~" with the `~` directory: `$HOME`, or `MISE_TILDE_HOME` ([`env::TILDE_HOME`])
 ///
 /// The remainder is re-joined one component at a time rather than pushed as a
 /// single slice. `Path::strip_prefix` returns a raw subslice of the input — it
@@ -1136,7 +1136,7 @@ pub fn replace_path<P: AsRef<Path>>(path: P) -> PathBuf {
     let path = path.as_ref();
     match path.strip_prefix("~/") {
         Ok(rest) => {
-            let mut expanded = dirs::HOME.to_path_buf();
+            let mut expanded = dirs::TILDE_HOME.to_path_buf();
             for component in rest.components() {
                 expanded.push(component.as_os_str());
             }

@@ -35,6 +35,28 @@ lists their defaults and what each one holds.
 | `MISE_SYSTEM_DATA_DIR`     | [System installs and shims](/directories.html#system-installs-and-shims)             |
 | `MISE_SYSTEM_PLUGINS_DIRS` | [System plugin directories](/directories.html#system-plugins), separated like `PATH` |
 
+### `MISE_TILDE_HOME` {#mise-tilde-home}
+
+The directory `~` stands for. mise expands `~/` in paths it reads, such as
+`[env]` paths, `[dotfiles]` targets, and directory variables like
+`MISE_DATA_DIR=~/mise`, to this directory, shows paths under it with `~`, and
+uses it as the home of [`mise dot`](/dotfiles.html) and its tracking. It must be
+an absolute path; mise warns and ignores any other value.
+
+By default `~` is your home directory: `$HOME` on Linux and macOS, and on
+Windows the user profile (`C:\Users\<user>`), whatever `HOME` says. Under
+MSYS2 or Cygwin the shell's home is usually somewhere else, such as
+`C:\msys64\home\<user>`; point `MISE_TILDE_HOME` there so `~` means the same
+directory in mise as in the shell:
+
+```sh
+export MISE_TILDE_HOME="$(cygpath -w "$HOME")"
+```
+
+Locations mise derives from the home directory itself stay where they are:
+the default config, data, cache, and state directories, `.netrc`, and the
+config files of other tools.
+
 ## Config files {#config-files}
 
 ### `MISE_<TOOL>_VERSION` {#mise-tool-version}

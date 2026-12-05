@@ -14,7 +14,7 @@ pub struct Roots {
 impl Roots {
     pub fn current() -> Self {
         Self {
-            home: normalize(&mise_util::dirs::HOME),
+            home: normalize(&mise_util::dirs::TILDE_HOME),
             config_dir: normalize(&global_config_dir()),
         }
     }

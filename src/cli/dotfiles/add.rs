@@ -880,7 +880,7 @@ fn config_relative_source(
 
 fn normalized_target_raw(target: &std::path::Path) -> String {
     let normalized = target.components().collect::<PathBuf>();
-    match normalized.strip_prefix(*dirs::HOME) {
+    match normalized.strip_prefix(*dirs::TILDE_HOME) {
         Ok(rel) if !rel.as_os_str().is_empty() => format!("~/{}", rel.display()),
         Ok(_) => "~".to_string(),
         Err(_) => normalized.to_string_lossy().to_string(),

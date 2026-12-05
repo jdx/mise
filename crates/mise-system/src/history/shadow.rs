@@ -1246,7 +1246,7 @@ impl HistoryRepo {
         }
         for root in &mut record.tree.roots {
             root.path = match root.label.split('@').next().unwrap_or_default() {
-                "home" => mise_util::dirs::HOME.to_path_buf(),
+                "home" => mise_util::dirs::TILDE_HOME.to_path_buf(),
                 "config" => super::tracked::global_config_dir(),
                 "fs" => PathBuf::from(std::path::MAIN_SEPARATOR.to_string()),
                 other => bail!("unknown history path root: {other}"),
