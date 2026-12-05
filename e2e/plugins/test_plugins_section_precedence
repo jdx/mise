@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# The closest config's [plugins] entry wins over a global one.
+
+make_asdf_plugin() {
+  local plugin_dir=$1
+  local version=$2
+  mkdir -p "$plugin_dir/bin"
+  cat >"$plugin_dir/bin/list-all" <<EOF
+#!/usr/bin/env bash
+echo "$version"
+EOF
+  chmod +x "$plugin_dir/bin/list-all"
+}
+
+root=$PWD
+make_asdf_plugin "$root/global-plugin" "1.0.0"
+make_asdf_plugin "$root/project-plugin" "2.0.0"
+
+mkdir -p "$MISE_CONFIG_DIR/conf.d" project
+cat >"$MISE_CONFIG_DIR/conf.d/plugins.toml" <<EOF
+[plugins]
+same-key = "$root/global-plugin"
+"asdf:global-prefixed" = "$root/global-plugin"
+project-prefixed = "$root/global-plugin"
+EOF
+cat >project/mise.toml <<EOF
+[plugins]
+same-key = "$root/project-plugin"
+global-prefixed = "$root/project-plugin"
+"asdf:project-prefixed" = "$root/project-plugin"
+EOF
+
+cd project || exit 1
+for plugin in same-key global-prefixed project-prefixed; do
+  mise plugins install "$plugin"
+  assert "readlink '$MISE_DATA_DIR/plugins/$plugin'" "$root/project-plugin"
+done

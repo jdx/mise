@@ -5698,12 +5698,20 @@ fn plugin_entry_to_url(entry: &str) -> String {
     }
 }
 
+/// The `[plugins]` entries of every config file, keyed as written. The closest
+/// config that names a plugin wins, whether or not either entry has a type
+/// prefix.
 fn load_plugins(config_files: &ConfigMap) -> Result<HashMap<String, String>> {
-    let mut plugins = HashMap::new();
-    for config_file in config_files.values() {
-        for (plugin, url) in config_file.plugins()? {
-            plugins.insert(plugin.clone(), url.clone());
-        }
+    let mut plugins: HashMap<String, String> = HashMap::new();
+    // Iterate in reverse order (global -> local) so the closest config wins.
+    for config_file in config_files.values().rev() {
+        let entries = config_file.plugins()?;
+        let names: HashSet<&str> = entries
+            .keys()
+            .map(|key| PluginType::plugin_entry_name(key))
+            .collect();
+        plugins.retain(|key, _| !names.contains(PluginType::plugin_entry_name(key)));
+        plugins.extend(entries);
     }
     trace!("load_plugins: {}", plugins.len());
     Ok(plugins)
