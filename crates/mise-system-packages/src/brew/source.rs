@@ -627,6 +627,7 @@ mod tests {
             tap: None,
             from_tap_source: false,
             unsupported_requirements: vec![],
+            caveats: None,
             aliases: vec![],
             oldnames: vec![],
             versions: Versions {
