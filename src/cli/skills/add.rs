@@ -112,6 +112,10 @@ impl SkillsAdd {
         if self.dry_run {
             return Ok(());
         }
+        // a directory the write has just made is a project now
+        if self.path.is_some() && !is_global_config(&path) {
+            enter_project_of(&path, Config::get().await?).await?;
+        }
         info!("{}: added skills {}", display_path(&path), names.join(", "));
         let config = Config::get().await?;
         warn_if_hidden(&config, &path, &names);
@@ -147,10 +151,14 @@ async fn enter_project_of(path: &Path, config: Arc<Config>) -> Result<Arc<Config
     // `.config/mise/mise.toml` and a conf.d folder are roots of their own, and
     // still part of the project around them
     let root = nested_root_project(path).unwrap_or_else(|| config_root(path));
-    // a directory that is not there yet has nothing to say
-    if !root.is_dir() || file::same_file(&root, &env::current_dir()?) {
+    // a directory still to be made takes what it will inherit
+    let Some(root) = root.ancestors().find(|dir| dir.is_dir()) else {
+        return Ok(config);
+    };
+    if file::same_file(root, &env::current_dir()?) {
         return Ok(config);
     }
+    let root = root.to_path_buf();
     // as `--cd` does, over one the command line or `MISE_CD` gave
     Settings::override_with(|settings| settings.cd = Some(root))?;
     Config::reset().await

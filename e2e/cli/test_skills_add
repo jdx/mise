@@ -114,3 +114,13 @@ assert "mise trust --quiet ../nested/mise.toml"
 assert_succeed "mise skills add --path ../nested/.config/mise/mise.toml github:jdx/mise $skill --ref $sha"
 assert_contains "head -5 ../nested/.agents/skills/registry-submission/SKILL.md" "name: registry-submission"
 assert_fail "test -e ../nested/.config/mise/.agents"
+
+# A file listed where a skill's directory should be is no skill, however GitHub
+# is asked.
+assert_fail "MISE_USE_VERSIONS_HOST=0 mise skills add --dry-run github:jdx/mise README.md --ref $sha" "no skill found"
+
+# A directory still to be made takes the settings it will inherit, and is linked
+# once it is there.
+assert_succeed "mise skills add --path ../nested/new/mise.toml github:jdx/mise $skill --ref $sha"
+assert_contains "cat ../nested/new/mise.lock" "commit = \"$sha\""
+assert_contains "head -5 ../nested/new/.agents/skills/registry-submission/SKILL.md" "name: registry-submission"

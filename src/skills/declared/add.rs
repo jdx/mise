@@ -16,7 +16,7 @@ use crate::config::{Config, Settings};
 use crate::file::display_path;
 use crate::lockfile::Lockfile;
 use crate::ui::multi_progress_report::MultiProgressReport;
-use crate::{github, http};
+use crate::{github, http, versions_host};
 
 /// What the command line asked to add.
 #[derive(Debug)]
@@ -234,8 +234,11 @@ fn check_policy(config: &Config, declaration: &Declaration) -> Result<()> {
 
 /// Whether `err` says that what was asked for is not there.
 fn is_not_found(err: &Report) -> bool {
-    // GitHub answers 422 for a ref that names no commit
-    matches!(http::error_code(err), Some(404 | 422))
+    versions_host::is_not_found(err)
+        // GitHub answers 422 for a ref that names no commit
+        || matches!(http::error_code(err), Some(404 | 422))
+        // mise-versions answers 404 for a file, GitHub with the file
+        || err.downcast_ref::<github::NotADirectory>().is_some()
 }
 
 /// Why `candidate` is not what the repository holds, or `None` if its ref

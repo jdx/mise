@@ -1715,6 +1715,14 @@ pub async fn list_repo_dir(repo: &str, commit: &str, path: &str) -> Result<RepoD
     repo_dir_from_api(&url, repo, path).await
 }
 
+/// What was listed as a directory is a file.
+#[derive(Debug, thiserror::Error)]
+#[error("{path} is not a directory of {repo}")]
+pub struct NotADirectory {
+    path: String,
+    repo: String,
+}
+
 /// [`list_repo_dir`] from the contents API `url`. The files are fetched
 /// through that API too ([`RepoDir::private`]).
 async fn repo_dir_from_api(url: &str, repo: &str, path: &str) -> Result<RepoDir> {
@@ -1729,7 +1737,11 @@ async fn repo_dir_from_api(url: &str, repo: &str, path: &str) -> Result<RepoDir>
         .json_with_headers(url, &headers)
         .await?;
     let Some(entries) = listing.as_array() else {
-        bail!("{path} is not a directory of {repo}");
+        return Err(NotADirectory {
+            path: path.to_string(),
+            repo: repo.to_string(),
+        }
+        .into());
     };
     Ok(RepoDir {
         entries: entries

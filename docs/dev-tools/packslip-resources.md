@@ -281,7 +281,8 @@ holding a `/` ends, so mise tries the shortest name first; `--ref` names it
 outright.
 
 With `--path` into another directory, mise runs the command as `--cd` there
-would: that project's settings apply, and the skill is locked and linked there.
+would: that project's settings apply, and the skill is locked and linked there. A
+directory that does not exist yet takes the settings it inherits.
 
 #### Locking declared skills {#locking-declared-skills}
 
