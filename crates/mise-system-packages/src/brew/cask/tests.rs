@@ -12955,3 +12955,82 @@ fn cask_zap_protects_each_brace_alternative_like_a_listed_path() -> Result<()> {
     );
     Ok(())
 }
+
+/// A `.tar.gz` cask whose archive is already in the download cache, so staging
+/// it ahead needs no network.
+#[cfg(unix)]
+fn cached_tarball_cask(token: &str, body: &[u8]) -> Result<Cask> {
+    let mut cask = test_cask(token, "1.0.0");
+    cask.url = format!("https://example.invalid/{token}.tar.gz");
+    let cache_dir = mise_util::dirs::CACHE.join("system-brew").join("casks");
+    file::create_dir_all(&cache_dir)?;
+    let url_hash = &mise_util::hash::hash_sha256_to_str(&cask.url)[..12];
+    let archive = cache_dir.join(format!("{token}-1.0.0-{url_hash}-{token}.tar.gz"));
+    let source = tempfile::tempdir()?;
+    std::fs::write(source.path().join("payload"), body)?;
+    let status = std::process::Command::new("tar")
+        .arg("-czf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(source.path())
+        .arg("payload")
+        .status()?;
+    assert!(status.success());
+    Ok(cask)
+}
+
+#[cfg(unix)]
+fn test_report() -> std::sync::Arc<dyn SingleReport> {
+    std::sync::Arc::from(MultiProgressReport::get().add("test"))
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn prestaged_cask_is_extracted_and_handed_over_once() -> Result<()> {
+    let cask = cached_tarball_cask("mise-test-prestage-take", b"payload")?;
+    let prestaged = Prestaged::default();
+    let stage = prestage(&cask, test_report())
+        .await?
+        .expect("stage is free");
+    let path = stage.path().to_path_buf();
+    assert_ne!(path, cask_staging_dir(&cask, "cask-extract"));
+    assert_eq!(std::fs::read(path.join("payload"))?, b"payload");
+    prestaged.insert(&cask, stage);
+
+    // Metadata that changed between the two resolutions is extracted afresh.
+    let mut changed = cask.clone();
+    changed.url.push_str("?changed");
+    assert!(prestaged.take(&changed).is_none());
+
+    let taken = prestaged.take(&cask).expect("stage for the same cask");
+    assert!(prestaged.take(&cask).is_none());
+    // A taken stage belongs to the install: dropping the rest leaves it alone,
+    // and its lock keeps others from extracting over it.
+    drop(prestaged);
+    assert!(path.join("payload").exists());
+    assert!(prestage(&cask, test_report()).await?.is_none());
+    drop(taken);
+    assert!(prestage(&cask, test_report()).await?.is_some());
+    file::remove_all(&path)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn unused_and_failed_prestages_leave_nothing_behind() -> Result<()> {
+    let cask = cached_tarball_cask("mise-test-prestage-unused", b"payload")?;
+    let prestaged = Prestaged::default();
+    let stage = prestage(&cask, test_report())
+        .await?
+        .expect("stage is free");
+    let path = stage.path().to_path_buf();
+    prestaged.insert(&cask, stage);
+    drop(prestaged);
+    assert!(!path.exists());
+
+    let mut broken = cached_tarball_cask("mise-test-prestage-broken", b"payload")?;
+    broken.sha256 = Some("0".repeat(64));
+    assert!(prestage(&broken, test_report()).await.is_err());
+    assert!(!cask_staging_dir(&broken, "cask-prestage").exists());
+    Ok(())
+}
