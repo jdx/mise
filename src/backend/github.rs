@@ -1214,13 +1214,31 @@ pub(crate) async fn resolve_release_tag(
     };
     let marked = marked.map(|release| {
         let tag = release.tag_name.clone();
-        // older than the list reaches
-        if !releases.iter().any(|r| r.tag_name == tag) {
-            releases.push(release.into());
-        }
+        list_release(&mut releases, release.into());
         tag
     });
     backend.select_release_tag(&releases, query, cutoff, in_use, marked.as_deref())
+}
+
+/// Add `release` to `releases`, listed newest first, if it is not there: one
+/// older than the list reaches, or published since the list was cached. Its
+/// date says where it goes.
+fn list_release(releases: &mut Vec<github::ReleaseVersion>, release: github::ReleaseVersion) {
+    if releases.iter().any(|r| r.tag_name == release.tag_name) {
+        return;
+    }
+    let published = |r: &github::ReleaseVersion| {
+        r.released_at
+            .as_deref()
+            .and_then(|date| date.parse::<Timestamp>().ok())
+    };
+    let at = match published(&release) {
+        Some(date) => releases
+            .iter()
+            .position(|r| published(r).is_some_and(|other| other < date)),
+        None => None,
+    };
+    releases.insert(at.unwrap_or(releases.len()), release);
 }
 
 /// Whether a release has anything mise could install from.
@@ -4723,6 +4741,16 @@ mod release_tag_tests {
         let tag = UnifiedGitBackend::from_arg(BackendArg::from("github:o/r"))
             .select_release_tag(&releases, "2", None, None, None);
         assert_eq!(tag.unwrap(), "v2");
+    }
+
+    #[test]
+    fn an_added_release_goes_where_its_date_puts_it() {
+        let mut releases = vec![release("v2", 4, false), release("v1", 2, false)];
+        for (tag, day) in [("v3", 8), ("v0", 1), ("v1.5", 3), ("v2", 4)] {
+            list_release(&mut releases, release(tag, day, false));
+        }
+        let tags = releases.iter().map(|r| r.tag_name.as_str());
+        assert_eq!(tags.collect::<Vec<_>>(), ["v3", "v2", "v1.5", "v1", "v0"]);
     }
 
     #[test]
