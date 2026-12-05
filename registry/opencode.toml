@@ -1,6 +1,10 @@
 backends = [
-  # GitHub releases carry OpenCode 2 from 2.2.0; aqua serves 1.x and 2.0-2.1.
+  # GitHub releases carry OpenCode 2 from 2.2.0. npm serves 2.0-2.1, because the
+  # aqua recipe has no musl build of them. aqua serves 1.x.
   { full = "github:anomalyco/opencode", min_version = "2.2.0", attestations_since = "2.2.0", options = { version_prefix = "v" } },
+  { full = "npm:@opencode/cli", min_version = "2.0.0", max_version = "2.2.0", options = { allow_builds = [
+    "@opencode/cli",
+  ] } },
   "aqua:anomalyco/opencode",
 ]
 bins = ["opencode"]
