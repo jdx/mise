@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+
+if [[ "$(uname)" != "Darwin" ]]; then
+  exit 0
+fi
+
+# An `input_method` cask installs its bundle into `~/Library/Input Methods`
+# rather than the application directory.
+python3 - "$PWD" <<'PYTHON'
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+root = Path(sys.argv[1]).resolve()
+prefix = root / "brew-prefix"
+appdir = root / "Applications"
+input_methods = Path(os.environ["HOME"]).resolve() / "Library/Input Methods"
+bundle = "Widget.app"
+
+
+def payload_for(version):
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:gz") as tar:
+        data = version.encode()
+        info = tarfile.TarInfo(f"{bundle}/Contents/version")
+        info.size = len(data)
+        info.mode = 0o644
+        tar.addfile(info, io.BytesIO(data))
+    return archive.getvalue()
+
+
+payloads = {version: payload_for(version) for version in ("1", "2")}
+current = "1"
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path == "/api/cask/widget-ime.json":
+            body = json.dumps({
+                "token": "widget-ime", "version": current,
+                "sha256": hashlib.sha256(payloads[current]).hexdigest(),
+                "url": f"{base}/{current}.tar.gz",
+                "artifacts": [
+                    {"input_method": [bundle],
+                     "target": f"/$HOME/Library/Input Methods/{bundle}"},
+                ],
+            }).encode()
+        elif self.path in ("/1.tar.gz", "/2.tar.gz"):
+            body = payloads[self.path[1]]
+        else:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+base = f"http://127.0.0.1:{server.server_port}"
+env = dict(os.environ, MISE_SYSTEM_BREW_PREFIX=str(prefix),
+           MISE_BREW_CASK_OPT_APPDIR=str(appdir),
+           MISE_URL_REPLACEMENTS=json.dumps({"https://formulae.brew.sh": base}))
+thread = threading.Thread(target=server.serve_forever, daemon=True)
+thread.start()
+
+
+def mise(*args):
+    result = subprocess.run(["mise", "bootstrap", "packages", *args],
+                            env=env, text=True, capture_output=True, timeout=60)
+    output = result.stdout + result.stderr
+    print(output, end="", flush=True)
+    assert result.returncode == 0, output
+    return output
+
+
+try:
+    (root / "mise.toml").write_text('[bootstrap.packages]\n"brew-cask:widget-ime" = "latest"\n')
+    installed = input_methods / bundle
+
+    mise("apply", "--yes")
+    assert installed.is_dir() and not installed.is_symlink()
+    assert (installed / "Contents/version").read_text() == "1"
+    assert (prefix / "Caskroom/widget-ime/1" / bundle).resolve() == installed
+    assert not (appdir / bundle).exists(), "installed into the application directory"
+    assert "already installed" in mise("apply", "--yes")
+
+    current = "2"
+    mise("upgrade", "--yes", "brew-cask:widget-ime")
+    assert (installed / "Contents/version").read_text() == "2"
+    assert sorted(p.name for p in input_methods.iterdir()) == [bundle], "staging left behind"
+
+    (root / "mise.toml").write_text("[bootstrap.packages]\n")
+    mise("prune", "--yes", "--manager", "brew-cask")
+    assert not installed.exists(), "input method survived prune"
+finally:
+    server.shutdown()
+    thread.join()
+    server.server_close()
+PYTHON

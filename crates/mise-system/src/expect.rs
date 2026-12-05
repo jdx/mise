@@ -449,7 +449,7 @@ fn current_user() -> Result<String> {
         return Ok(user.name);
     }
     let uid = nix::unistd::getuid();
-    nix::unistd::User::from_uid(uid)?
+    mise_util::unix_accounts::user_by_uid(uid)?
         .map(|user| user.name)
         .ok_or_else(|| eyre::eyre!("no user name for uid {uid}"))
 }

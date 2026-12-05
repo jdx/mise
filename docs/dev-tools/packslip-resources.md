@@ -247,7 +247,8 @@ home directory, the same as tool skills with
 a tool ships a skill of the same name, the declared one is linked, and the
 tool's is not linked in its place while the declared one cannot be fetched.
 
-`mise install` without a tool argument fetches the skills.
+`mise install` without a tool argument fetches the skills. A skill that cannot be
+fetched fails the command, after the tools and the other skills are installed.
 
 #### Following releases {#skill-releases}
 
@@ -264,10 +265,11 @@ version = "2"
 release as a [`github:`](/dev-tools/backends/github.html) tool's version does: a
 leading `v` is left off the tag, and prereleases are skipped unless named in
 full. As for a tool, a release whose version is exactly what you wrote wins over
-longer ones: `version = "2"` stays on a release tagged `v2` where the repository
-publishes one. The release needs no assets, because mise reads the skill from the source
-at its tag. A skill takes `ref` or `version`, not both. Tags with no GitHub
-release, and other tag prefixes such as `cli-2.0.0`, need `ref`.
+longer ones: where `v2` is the only release whose version is `2`, `version =
+"2"` stays on it, and of several such releases, such as `v2` and `2`, the one
+listed newest wins. The release needs no assets, because mise reads the skill
+from the source at its tag. A skill takes `ref` or `version`, not both. Tags
+with no GitHub release, and other tag prefixes such as `cli-2.0.0`, need `ref`.
 
 #### Locking declared skills {#locking-declared-skills}
 

@@ -303,7 +303,7 @@ fn resolve_primary_gids(groups: &[GroupRequest], users: &mut [UserRequest]) -> R
             // macOS stores the GID on the user, and mise writes only to the
             // local node, so a group found only through LDAP does not count.
             None if user.platform == Platform::Macos && !is_local_group(group)? => None,
-            None => nix::unistd::Group::from_name(group)?.map(|group| group.gid.as_raw()),
+            None => mise_util::unix_accounts::group_by_name(group)?.map(|group| group.gid.as_raw()),
         };
         if user.platform == Platform::Macos
             && let Some(wanted) = &user.groups
@@ -348,7 +348,7 @@ impl GroupRequest {
                 "bootstrap group '{name}' sets system, which mise does not support on macOS; pin the ID with gid instead"
             );
         }
-        let inspection = match nix::unistd::Group::from_name(&name)? {
+        let inspection = match mise_util::unix_accounts::group_by_name(&name)? {
             Some(_) if platform == Platform::Macos && !is_local_group(&name)? => {
                 GroupInspection::NotLocal
             }
@@ -356,7 +356,7 @@ impl GroupRequest {
                 let gid = group.gid.as_raw();
                 let desired_gid_owner = match config.gid.filter(|desired| *desired != gid) {
                     Some(desired) => {
-                        nix::unistd::Group::from_gid(nix::unistd::Gid::from_raw(desired))?
+                        mise_util::unix_accounts::group_by_gid(nix::unistd::Gid::from_raw(desired))?
                             .map(|group| group.name)
                     }
                     None => None,
@@ -367,13 +367,15 @@ impl GroupRequest {
                 }
             }
             None => match config.gid {
-                Some(gid) => match nix::unistd::Group::from_gid(nix::unistd::Gid::from_raw(gid))? {
-                    Some(group) => GroupInspection::IdCollision {
-                        gid,
-                        name: group.name,
-                    },
-                    None => GroupInspection::Missing,
-                },
+                Some(gid) => {
+                    match mise_util::unix_accounts::group_by_gid(nix::unistd::Gid::from_raw(gid))? {
+                        Some(group) => GroupInspection::IdCollision {
+                            gid,
+                            name: group.name,
+                        },
+                        None => GroupInspection::Missing,
+                    }
+                }
                 None => GroupInspection::Missing,
             },
         };
@@ -962,7 +964,7 @@ fn validate_requests(groups: &[GroupRequest], users: &[UserRequest]) -> Result<(
                     user.name
                 ),
                 Some(AccountState::Present) => {}
-                None if nix::unistd::Group::from_name(group)?.is_none() => bail!(
+                None if mise_util::unix_accounts::group_by_name(group)?.is_none() => bail!(
                     "bootstrap user '{}' requires undeclared group '{group}'",
                     user.name
                 ),
@@ -974,19 +976,21 @@ fn validate_requests(groups: &[GroupRequest], users: &[UserRequest]) -> Result<(
 }
 
 fn inspect_user(name: &str, desired_uid: Option<u32>) -> Result<UserInspection> {
-    let Some(user) = nix::unistd::User::from_name(name)? else {
+    let Some(user) = mise_util::unix_accounts::user_by_name(name)? else {
         return match desired_uid {
-            Some(uid) => match nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))? {
-                Some(user) => Ok(UserInspection::IdCollision {
-                    uid,
-                    name: user.name,
-                }),
-                None => Ok(UserInspection::Missing),
-            },
+            Some(uid) => {
+                match mise_util::unix_accounts::user_by_uid(nix::unistd::Uid::from_raw(uid))? {
+                    Some(user) => Ok(UserInspection::IdCollision {
+                        uid,
+                        name: user.name,
+                    }),
+                    None => Ok(UserInspection::Missing),
+                }
+            }
             None => Ok(UserInspection::Missing),
         };
     };
-    let primary_group = nix::unistd::Group::from_gid(user.gid)?
+    let primary_group = mise_util::unix_accounts::group_by_gid(user.gid)?
         .map(|group| group.name)
         .unwrap_or_else(|| format!("#{}", user.gid.as_raw()));
     let mut groups = supplementary_groups(name, user.gid)?;
@@ -998,7 +1002,8 @@ fn inspect_user(name: &str, desired_uid: Option<u32>) -> Result<UserInspection> 
     let uid = user.uid.as_raw();
     let desired_uid_owner = match desired_uid.filter(|desired| *desired != uid) {
         Some(desired) => {
-            nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(desired))?.map(|user| user.name)
+            mise_util::unix_accounts::user_by_uid(nix::unistd::Uid::from_raw(desired))?
+                .map(|user| user.name)
         }
         None => None,
     };
@@ -1023,7 +1028,7 @@ fn supplementary_groups(name: &str, primary_gid: nix::unistd::Gid) -> Result<BTr
             continue;
         }
         groups.insert(
-            nix::unistd::Group::from_gid(gid)?
+            mise_util::unix_accounts::group_by_gid(gid)?
                 .map(|group| group.name)
                 .unwrap_or_else(|| format!("#{}", gid.as_raw())),
         );
