@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
 use crate::options::ManagerPackageOptions;
+use caveats::Caveats;
 use eyre::Result;
 use mise_settings::Settings;
 use mise_ui::multi_progress_report::MultiProgressReport;
@@ -33,6 +34,7 @@ use mise_ui::progress_report::{ProgressIcon, QuietReport, SingleReport};
 mod api;
 mod bulk;
 mod cask;
+mod caveats;
 // For the test harness, which checks a test home as the cask walk would.
 #[cfg(all(test, unix))]
 pub(crate) use cask::current_process_groups;
@@ -174,18 +176,20 @@ impl BrewManager {
         tap_urls: &BTreeMap<String, String>,
     ) -> Result<()> {
         let mut poured = vec![];
+        // printed when this returns, below everything else
+        let caveats = Caveats::default();
         let (tapped, core) = self.split_tapped(pkgs);
         if !core.is_empty() {
             let core = core
                 .into_iter()
                 .map(normalize_core_request)
                 .collect::<Vec<_>>();
-            self.install_via_pour(&core, opts, tap_urls, &mut poured)
+            self.install_via_pour(&core, opts, tap_urls, &mut poured, &caveats)
                 .await?;
         }
         if !tapped.is_empty() {
             let tapped = tapped.into_iter().cloned().collect::<Vec<_>>();
-            self.install_via_pour(&tapped, opts, tap_urls, &mut poured)
+            self.install_via_pour(&tapped, opts, tap_urls, &mut poured, &caveats)
                 .await?;
         }
         // only once every dependent is in place, and after ld.so has moved
@@ -203,6 +207,7 @@ impl BrewManager {
         opts: &InstallOpts,
         tap_urls: &BTreeMap<String, String>,
         poured: &mut Vec<(String, Option<String>)>,
+        caveats: &Caveats,
     ) -> Result<()> {
         // bottles only exist for a formula's current version — versioning is
         // expressed in the formula name itself (postgresql@17); the CLI
@@ -454,6 +459,11 @@ impl BrewManager {
             };
             pr.finish_with_message(version);
             completed.insert(index);
+            caveats.add(
+                format!("brew:{}", rf.formula.name),
+                rf.formula.caveats_for(tag::cask_variation_tag().as_deref()),
+                None,
+            );
             if !maintenance::cleanup_excluded(&rf.formula) {
                 // marked at once, so that nothing failing from here on can
                 // make a later pour forget the old keg

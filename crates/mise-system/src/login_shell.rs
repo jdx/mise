@@ -195,18 +195,19 @@ pub fn apply(request: &LoginShellRequest, dry_run: bool) -> Result<()> {
 #[cfg(unix)]
 fn target_user() -> Result<nix::unistd::User> {
     use eyre::eyre;
-    use nix::unistd::{User, geteuid};
+    use nix::unistd::geteuid;
 
     if geteuid().is_root()
         && let Ok(sudo_user) = mise_util::env::var("SUDO_USER")
         && !sudo_user.is_empty()
         && sudo_user != "root"
     {
-        return User::from_name(&sudo_user)?
+        return mise_util::unix_accounts::user_by_name(&sudo_user)?
             .ok_or_else(|| eyre!("failed to find user from SUDO_USER={sudo_user}"));
     }
     let uid = geteuid();
-    User::from_uid(uid)?.ok_or_else(|| eyre!("failed to find user for uid {uid}"))
+    mise_util::unix_accounts::user_by_uid(uid)?
+        .ok_or_else(|| eyre!("failed to find user for uid {uid}"))
 }
 
 #[cfg(not(unix))]

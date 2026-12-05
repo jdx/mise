@@ -24,7 +24,7 @@ use crate::lockfile::skills::{LockedSkill, change_skills, update_skills};
 use crate::lockfile::{self, Lockfile};
 use crate::toolset::ToolSource;
 use crate::ui::multi_progress_report::MultiProgressReport;
-use crate::ui::progress_report::SingleReport;
+use crate::ui::progress_report::{ProgressIcon, SingleReport};
 use crate::{dirs, github, hash, packslip};
 
 /// Where fetched skills are kept, as
@@ -426,12 +426,15 @@ pub struct DeclaredFetch {
     pub declared: bool,
     /// A dry run found a skill it would fetch.
     pub pending: bool,
+    /// The skills that could not be fetched, each already reported.
+    pub failed: Vec<String>,
 }
 
 /// Fetch the declared skills that mise does not hold yet, and record in
 /// existing lockfiles the ones they do not name. A skill that cannot be fetched
-/// is reported and left for the next run; one that is not what a lockfile says
-/// is an error. With `monorepo`, `config` covers every project of one.
+/// is reported and listed in [`DeclaredFetch::failed`] so the others are still
+/// fetched; one that is not what a lockfile says is an error. With `monorepo`,
+/// `config` covers every project of one.
 pub async fn fetch_declared(
     config: &Arc<Config>,
     cutoff: Option<Timestamp>,
@@ -441,7 +444,7 @@ pub async fn fetch_declared(
     let declarations = every_declaration(config, SkillsScope::Active, monorepo)?;
     let mut outcome = DeclaredFetch {
         declared: !declarations.is_empty(),
-        pending: false,
+        ..Default::default()
     };
     if !Settings::get().skills.fetch {
         return Ok(outcome);
@@ -494,11 +497,12 @@ pub async fn fetch_declared(
                 pr.finish_with_message(format!("fetched {}", short(&fetched.commit)));
             }
             Err(err) if err.downcast_ref::<Mismatch>().is_some() => {
-                pr.finish_with_message("does not match mise.lock".into());
+                pr.finish_with_icon("does not match mise.lock".into(), ProgressIcon::Error);
                 mismatched.push(format!("{name}: {err:#}"));
             }
             Err(err) => {
-                pr.finish_with_message("not fetched".into());
+                pr.finish_with_icon("not fetched".into(), ProgressIcon::Error);
+                outcome.failed.push(name.clone());
                 warn!(
                     "could not fetch skill {name} from {}: {err:#}",
                     declaration.decl.source
@@ -704,7 +708,7 @@ async fn upgrade(
     let pr = MultiProgressReport::get().add(&format!("skill {name}"));
     let fetched = fetch(declaration, Some(commit), None, None, pr.as_ref())
         .await
-        .inspect_err(|_| pr.finish_with_message("not upgraded".into()))?;
+        .inspect_err(|_| pr.finish_with_icon("not upgraded".into(), ProgressIcon::Error))?;
     declaration.remember(&fetched.commit, true)?;
     // written even where `tool_config.locked` keeps installs from doing so
     if let Some(path) = declaration.maintained_lockfile(config) {
@@ -948,7 +952,7 @@ pub async fn lock_declared(
                 fetch(declaration, commit, cutoff, None, pr.as_ref()).await
             }
             .await
-            .inspect_err(|_| pr.finish_with_message("not locked".into()))
+            .inspect_err(|_| pr.finish_with_icon("not locked".into(), ProgressIcon::Error))
             .wrap_err_with(|| format!("could not lock skill {name}"))?;
             pr.finish_with_message(format!("locked {}", short(&skill.commit)));
             if bump && declaration.pins_a_name() {

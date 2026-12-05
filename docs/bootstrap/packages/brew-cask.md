@@ -198,6 +198,14 @@ needs passwordless sudo or root, and fails instead of waiting for a password. A
 cask that needs an artifact type or step mise does not implement fails with an
 error; mise never falls back to running `brew`.
 
+## Caveats
+
+After installing or upgrading a cask, mise prints the setup notes ("caveats")
+in its Homebrew JSON metadata. A later run that finds the cask already
+installed does not repeat them. Notes that `brew` generates itself, such as the
+Rosetta 2 notice, and the caveats of a tap cask that mise reads from its Ruby
+source are not shown.
+
 ## Casks installed by Homebrew
 
 If Homebrew installed a cask, mise counts it as installed and leaves it alone:
