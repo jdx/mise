@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+
+# `mise dot diff` shows how a file that stands where a link belongs differs
+# from its source, for `symlink` and `symlink-each` entries.
+
+DOTS="$HOME/.dotfiles"
+mkdir -p "$DOTS/home/dot-config/app" "$DOTS/single"
+echo "one" >"$DOTS/home/dot-zshrc"
+echo "alpha" >"$DOTS/home/dot-config/app/a.conf"
+echo "registry=example" >"$DOTS/home/dot-npmrc"
+echo "single" >"$DOTS/single/vimrc"
+
+cat <<EOF2 >mise.toml
+[dotfile_groups.home]
+root = "home"
+dot_prefix = true
+mode = "symlink-each"
+
+[dotfiles]
+"~/.vimrc" = { source = "$DOTS/single/vimrc", mode = "symlink" }
+EOF2
+
+# files that were there before mise: one edited, one identical, one missing
+mkdir -p "$HOME/.config/app"
+echo "local" >"$HOME/.config/app/a.conf"
+echo "registry=example" >"$HOME/.npmrc"
+echo "mine" >"$HOME/.vimrc"
+
+assert_contains "mise dot diff" "conflict: ~/.config/app/a.conf is not a link; apply replaces it only with --force"
+assert_contains "mise dot diff" "-local"
+assert_contains "mise dot diff" "+alpha"
+assert_contains "mise dot diff" "conflict: ~/.npmrc has the same content as"
+assert_not_contains "mise dot diff" ".npmrc (current)"
+assert_contains "mise dot diff" "missing: ~/.zshrc"
+
+# a plain symlink entry shows the same diff
+assert_contains "mise dot diff ~/.vimrc" "conflict: ~/.vimrc is not a link"
+assert_contains "mise dot diff ~/.vimrc" "-mine"
+assert_contains "mise dot diff ~/.vimrc" "+single"
+
+# once applied, nothing is reported; a link moved elsewhere is
+assert_succeed "mise dot apply --force --yes"
+assert_not_contains "mise dot diff" "conflict"
+ln -sfn "$HOME/elsewhere" "$HOME/.zshrc"
+assert_contains "mise dot diff" "link differs: ~/.zshrc: symlink points to ~/elsewhere"
+assert_not_contains "mise dot diff" "a.conf"
+
+# a file where a source subdirectory belongs hides the files beneath it
+rm -rf "$HOME/.config/app"
+echo "blocker" >"$HOME/.config/app"
+assert_contains "mise dot diff" "conflict: ~/.config/app is a file where a directory belongs"
+assert_not_contains "mise dot diff" "a.conf"
