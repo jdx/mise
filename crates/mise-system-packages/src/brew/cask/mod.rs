@@ -215,9 +215,19 @@ fn installed_skip_reason(
 /// Whether the cask installs a `suite`, which [`cask_artifacts`] lists among
 /// its apps.
 fn is_suite_cask(cask: &Cask) -> bool {
+    has_artifact_type(cask, "suite")
+}
+
+/// Whether the cask installs an `input_method`, which [`cask_artifacts`] also
+/// lists among its apps.
+fn is_input_method_cask(cask: &Cask) -> bool {
+    has_artifact_type(cask, "input_method")
+}
+
+fn has_artifact_type(cask: &Cask, kind: &str) -> bool {
     cask.artifacts
         .iter()
-        .any(|artifact| artifact_type(artifact) == "suite")
+        .any(|artifact| artifact_type(artifact) == kind)
 }
 
 /// Whether any app bundle a pkg cask's receipts installed is running.
@@ -1458,10 +1468,9 @@ impl SystemPackageManager for BrewCaskManager {
             // The current appdir setting says nothing about where an existing install
             // went; its receipt does. Homebrew would reinstall into /Applications.
             if previous_receipt(&cask)?.is_some_and(|receipt| {
-                receipt
-                    .apps
-                    .iter()
-                    .any(|app| !app.starts_with(DEFAULT_APP_DIR))
+                receipt.apps.iter().any(|app| {
+                    !app.starts_with(DEFAULT_APP_DIR) && !app.starts_with(input_method_dir())
+                })
             }) {
                 continue;
             }
@@ -1608,6 +1617,10 @@ fn app_cask_from_homebrew(name: &str, cask: Cask) -> Result<Cask> {
     // carried over below.
     if is_suite_cask(&cask) {
         return Err(refuse("installs an app suite, not an app bundle"));
+    }
+    // Likewise counted among the apps by `cask_artifacts`.
+    if is_input_method_cask(&cask) {
+        return Err(refuse("installs an input method, not an app bundle"));
     }
     let mut extras = Vec::new();
     if !artifacts.binaries.is_empty() || !artifacts.command_wrappers.is_empty() {
