@@ -515,15 +515,19 @@ fn update_repo(request: &RepoRequest, dry_run: bool) -> Result<()> {
         );
     }
     // where the checkout is now, to return to if the update fails after
-    // checking out the new ref, so a failed update leaves it as it was
-    let original = match current_ref(&request.path)? {
-        branch if branch != "HEAD" => vec!["checkout".to_string(), "-q".to_string(), branch],
-        _ => vec![
-            "checkout".to_string(),
-            "-q".to_string(),
-            "--detach".to_string(),
-            current_sha(&request.path)?,
-        ],
+    // checking out the new ref, so a failed update leaves it as it was. A
+    // checkout with no commits yet has nowhere to return to.
+    let original = match current_sha(&request.path) {
+        Err(_) => None,
+        Ok(sha) => Some(match current_ref(&request.path)? {
+            branch if branch != "HEAD" => vec!["checkout".to_string(), "-q".to_string(), branch],
+            _ => vec![
+                "checkout".to_string(),
+                "-q".to_string(),
+                "--detach".to_string(),
+                sha,
+            ],
+        }),
     };
     git_run(&request.path, &["fetch", "--prune", "--tags", "origin"])?;
     git_run(&request.path, &["checkout", checkout_ref_for(git_ref)])?;
@@ -533,6 +537,9 @@ fn update_repo(request: &RepoRequest, dry_run: bool) -> Result<()> {
             &["pull", "--ff-only", "origin", pull_ref_for(git_ref)],
         )
     {
+        let Some(original) = original else {
+            return Err(err);
+        };
         let original: Vec<&str> = original.iter().map(String::as_str).collect();
         if let Err(restore) = git_run(&request.path, &original) {
             // not a GitFailure: an optional repo left on the new ref must not
@@ -1510,6 +1517,35 @@ mod tests {
         let skipped = apply_statuses(&statuses, false).unwrap();
         assert_eq!(skipped, vec![target.clone()]);
         assert_eq!(current_ref(&target).unwrap(), "main");
+        assert_eq!(
+            fs::read_to_string(target.join("version.txt")).unwrap(),
+            "v1"
+        );
+    }
+
+    #[tokio::test]
+    async fn checkout_with_no_commits_updates_to_its_ref() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let target = tmp.path().join("target");
+        test_git(
+            tmp.path(),
+            &["init", "-q", "-b", "main", source.to_str().unwrap()],
+        );
+        let url = format!("file://{}", source.display());
+        test_git(tmp.path(), &["clone", "-q", &url, target.to_str().unwrap()]);
+        commit_version(&source, "v1");
+        let request = RepoRequest {
+            path_raw: target.display().to_string(),
+            path: target.clone(),
+            url,
+            git_ref: Some("main".to_string()),
+            ..Default::default()
+        };
+        let statuses = status(&[request]).await.unwrap();
+        assert_eq!(statuses[0].state, RepoState::Differs);
+
+        assert!(apply_statuses(&statuses, false).unwrap().is_empty());
         assert_eq!(
             fs::read_to_string(target.join("version.txt")).unwrap(),
             "v1"
