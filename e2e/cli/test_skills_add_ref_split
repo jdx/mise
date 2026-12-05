@@ -16,6 +16,10 @@ class Handler(TestHandler):
         owner, repo, kind, rest = path.lstrip("/").split("/", 3)
         if repo == "denied" and kind == "contents":
             return self.reply(401, {"message": "Bad credentials"})
+        if repo == "dropped" and kind == "contents":
+            # hang up without answering
+            self.close_connection = True
+            return None
         if kind == "commits" and rest in SHA:
             return self.reply(200, SHA[rest])
         if kind == "contents" and rest == "1.x/pdf" and query.endswith(SHA["release"]):
@@ -36,7 +40,7 @@ PY
 
 export MISE_USE_VERSIONS_HOST=0
 export MISE_URL_REPLACEMENTS="{\"https://api.github.com/repos/o/\": \"http://127.0.0.1:$HTTP_PORT/o/\"}"
-export MISE_MINIMUM_RELEASE_AGE_EXCLUDES=github:o/r,github:o/denied
+export MISE_MINIMUM_RELEASE_AGE_EXCLUDES=github:o/r,github:o/denied,github:o/dropped
 
 assert_contains "mise skills add --dry-run https://github.com/o/r/tree/release/1.x/pdf 2>&1" \
   'path = "pdf", ref = "release/1.x"'
@@ -44,3 +48,8 @@ assert_contains "mise skills add --dry-run https://github.com/o/r/tree/release/1
 # Not being let in says nothing about what the repository holds.
 assert_fail "mise skills add --dry-run https://github.com/o/denied/tree/release/1.x/pdf" "401"
 assert_not_contains "mise skills add --dry-run https://github.com/o/denied/tree/release/1.x/pdf 2>&1 || true" "no skill found"
+
+# Nor does a request that gets no answer.
+export MISE_HTTP_RETRIES=0
+assert_fail "mise skills add --dry-run https://github.com/o/dropped/tree/release/1.x/pdf" "could not add a skill from o/dropped"
+assert_not_contains "mise skills add --dry-run https://github.com/o/dropped/tree/release/1.x/pdf 2>&1 || true" "no skill found"
