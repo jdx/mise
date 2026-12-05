@@ -1768,11 +1768,21 @@ impl CondaBackend {
     }
 
     /// Up to the first four bytes of `path`, enough to tell scripts and native executables
-    /// from data. Empty for a dangling symlink: that is not a command anyone can run, so
-    /// the decision is left to the other checks rather than failing an install over it.
+    /// from data. Empty for a dangling symlink or a directory (a `bin` entry can be a
+    /// symlink to one): neither is a command anyone can run, so the decision is left to
+    /// the other checks rather than failing an install over it.
     fn magic(path: &Path) -> Result<Vec<u8>> {
         use std::io::Read;
 
+        match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_dir() => return Ok(Vec::new()),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(err)
+                    .wrap_err_with(|| format!("failed to stat {}", file::display_path(path)));
+            }
+        }
         let file = match std::fs::File::open(path) {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -3275,6 +3285,29 @@ mod tests {
             std::fs::read_to_string(&dst).unwrap(),
             "-isystem <CFGDIR>/../include\n"
         );
+    }
+
+    /// A `bin` entry that is a symlink to a directory is not a command, and reading it to
+    /// find out must not fail the install.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_symlink_in_bin_is_linked() {
+        let temp = tempfile::tempdir().unwrap();
+        let prefix = temp.path().join("prefix");
+        let resources = prefix.join("share/resources");
+        let src = prefix.join("bin/resources");
+        let dst = prefix.join(MISE_BINS_DIR).join("resources");
+        file::create_dir_all(&resources).unwrap();
+        file::create_dir_all(src.parent().unwrap()).unwrap();
+        file::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("../share/resources", &src).unwrap();
+
+        let main_bin_names = BTreeSet::from([std::ffi::OsString::from("resources")]);
+        assert!(!CondaBackend::package_needs_activation(&prefix, &main_bin_names).unwrap());
+        CondaBackend::place_bin_entry(&prefix, &src, &dst, true, file::make_symlink_or_copy)
+            .unwrap();
+
+        assert_eq!(std::fs::read_link(&dst).unwrap(), src);
     }
 
     /// A tool that resolves its resources relative to `argv[0]` without following the
