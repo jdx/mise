@@ -953,7 +953,14 @@ fn is_dir_empty(path: &Path) -> Result<bool> {
 }
 
 fn is_clean(path: &Path) -> Result<bool> {
-    Ok(git_output(path, &["status", "--porcelain=v1"])?.is_empty())
+    // An unfinished clone's submodules are what finishing it brings up to
+    // date, including ones a pull since moved, so only its own files count.
+    let args: &[&str] = if unfinished_clone_marker(path).exists() {
+        &["status", "--porcelain=v1", "--ignore-submodules=all"]
+    } else {
+        &["status", "--porcelain=v1"]
+    };
+    Ok(git_output(path, args)?.is_empty())
 }
 
 fn current_ref(path: &Path) -> Result<String> {
@@ -1713,6 +1720,28 @@ mod tests {
             fs::read_to_string(target.join("version.txt")).unwrap(),
             "v2"
         );
+    }
+
+    #[test]
+    fn unfinished_clone_ignores_moved_submodules_but_not_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        // a submodule checked out at a commit other than the recorded one, as
+        // after a pull moved it
+        let sub = repo.join("sub");
+        init_repo(&sub);
+        let recorded = git_output(&sub, &["rev-parse", "HEAD"]).unwrap();
+        let cacheinfo = format!("160000,{recorded},sub");
+        test_git(&repo, &["update-index", "--add", "--cacheinfo", &cacheinfo]);
+        commit_version(&repo, "v2");
+        commit_version(&sub, "moved");
+        assert!(!is_clean(&repo).unwrap());
+
+        fs::write(unfinished_clone_marker(&repo), "").unwrap();
+        assert!(is_clean(&repo).unwrap());
+        fs::write(repo.join("version.txt"), "edited").unwrap();
+        assert!(!is_clean(&repo).unwrap());
     }
 
     #[tokio::test]
