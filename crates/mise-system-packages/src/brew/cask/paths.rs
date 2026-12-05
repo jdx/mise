@@ -125,6 +125,13 @@ pub(super) fn app_target_path_in(app_dir: &Path, target_name: &str) -> Result<Pa
     if target_name.contains('\0') {
         bail!("brew-cask: app target contains NUL");
     }
+    if let Some(name) = target_name.strip_prefix(INPUT_METHOD_TARGET_PREFIX) {
+        // Homebrew's input method directory is separate from its appdir, so
+        // an appdir override leaves input methods where macOS looks for them.
+        let relative = Path::new(name);
+        reject_appdir_escape(relative, "input_method target", target_name)?;
+        return Ok(input_method_dir().join(relative));
+    }
     if target_name.contains('/') {
         let target = target_name.replace("$HOMEBREW_PREFIX", &prefix::prefix().to_string_lossy());
         let path = PathBuf::from(target);
@@ -245,6 +252,19 @@ pub(super) fn resolve_appdir(dir: &Path) -> PathBuf {
         }
     }
     dir.to_path_buf()
+}
+
+/// Where `input_method` artifacts are installed, resolved like an appdir
+/// override so that it is a symlink-free containment boundary.
+pub(super) fn input_method_dir() -> PathBuf {
+    resolve_appdir(&mise_util::env::HOME.join("Library").join("Input Methods"))
+}
+
+/// The directories a recorded app target may be removed from.
+pub(super) fn allowed_app_target_roots() -> Result<Vec<PathBuf>> {
+    let mut roots = allowed_appdir_roots()?;
+    roots.push(input_method_dir());
+    Ok(roots)
 }
 
 /// `kind` names what the path is, so the error reads e.g. "invalid app target".

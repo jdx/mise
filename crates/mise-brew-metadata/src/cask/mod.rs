@@ -7,9 +7,9 @@ mod model;
 mod types;
 
 pub use artifacts::{
-    cask_artifacts, parse_app_artifact, parse_binary_artifact, parse_command_wrapper_artifact,
-    parse_font_artifact, parse_generated_completion_artifact, parse_generic_artifact,
-    parse_pkg_artifact,
+    INPUT_METHOD_TARGET_PREFIX, cask_artifacts, parse_app_artifact, parse_binary_artifact,
+    parse_command_wrapper_artifact, parse_font_artifact, parse_generated_completion_artifact,
+    parse_generic_artifact, parse_pkg_artifact,
 };
 pub use flight::{parse_flight_step, parse_run_command};
 pub use helpers::{
@@ -71,6 +71,65 @@ mod tests {
                 target: Some("/Applications/Example v1.0".to_string()),
             }]
         );
+    }
+
+    #[test]
+    fn parses_an_input_method_as_an_app_in_the_input_method_directory() {
+        let expected = [AppArtifact {
+            source: "Example.app".to_string(),
+            target: Some("$HOME/Library/Input Methods/Example.app".to_string()),
+        }];
+        // The published API shape, then the one read from a tap's Ruby.
+        for artifact in [
+            serde_json::json!({
+                "input_method": ["Example.app"],
+                "target": "/$HOME/Library/Input Methods/Example.app"
+            }),
+            serde_json::json!({"input_method": ["Example.app"]}),
+        ] {
+            let cask = cask_with_artifacts(serde_json::json!([artifact]));
+            assert_eq!(cask_artifacts(&cask).unwrap().apps, expected);
+        }
+    }
+
+    #[test]
+    fn names_a_nested_or_renamed_input_method_by_its_target() {
+        for (artifact, name) in [
+            (
+                serde_json::json!({"input_method": ["Install X.app/Contents/MacOS/X.app"]}),
+                "X.app",
+            ),
+            (
+                serde_json::json!({"input_method": ["X.app", {"target": "Y.app"}]}),
+                "Y.app",
+            ),
+        ] {
+            let cask = cask_with_artifacts(serde_json::json!([artifact]));
+            assert_eq!(
+                cask_artifacts(&cask).unwrap().apps[0].target,
+                Some(format!("{INPUT_METHOD_TARGET_PREFIX}{name}"))
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_input_methods_outside_the_user_directory() {
+        for target in [
+            "/Library/Input Methods/Example.app",
+            "~/Library/Input Methods/../Example.app",
+            "~/Library/Input Methods/nested/Example.app",
+            "..",
+        ] {
+            let cask = cask_with_artifacts(serde_json::json!([
+                {"input_method": ["Example.app", {"target": target}]}
+            ]));
+            let err = cask_artifacts(&cask).unwrap_err();
+            assert!(
+                err.to_string()
+                    .starts_with("brew-cask:example: input_method target"),
+                "{err:#}"
+            );
+        }
     }
 
     #[test]
