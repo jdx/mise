@@ -7572,10 +7572,10 @@ defined in a project's mise.toml has to be removed there.
         example "mise shell-alias unset ll" help="Remove ll from the global config"
     }
 }
-cmd skills help="List and link agent skills" effect=read {
+cmd skills help="Add, list and link agent skills" effect=read {
     alias skill
     long_help #"""
-List and link agent skills
+Add, list and link agent skills
 
 An agent skill is a directory holding `SKILL.md` and whatever it references,
 in the Agent Skills format. A tool installed with the `packslip:` backend may
@@ -7583,10 +7583,61 @@ ship one, and mise knows which version of each tool is active here, so it can
 hand an agent the skill for exactly that version. `[skills]` in `mise.toml`
 declares others, from GitHub repositories.
 
+`mise skills add` writes such an entry from a GitHub URL.
+
 With no subcommand, lists the skills (same as `mise skills ls`).
 See https://mise.jdx.dev/dev-tools/packslip-resources.html#skills
 """#
     flag "-h --help" help="Print help" action=help builtin=#true
+    cmd add help="Add skills from a GitHub repository to mise.toml" effect=write {
+        long_help #"""
+Add skills from a GitHub repository to mise.toml
+
+Takes the URL of a skill's directory (or of its SKILL.md) as the browser
+shows it, or a repository followed by the directories in it. Each skill is
+fetched, written to `[skills]` under its directory's name, and recorded in
+`mise.lock` as `mise install` would. Nothing is written if one of them
+cannot be fetched. An entry that already has the name is replaced.
+
+See https://mise.jdx.dev/dev-tools/packslip-resources.html#adding-skills
+"""#
+        flag "-g --global" help="Write to the global config file" {
+            conflicts "--path" "--env"
+        }
+        flag "-p --path" help="Write to this config file, or to the config file in this directory" conflicts=--env {
+            arg <PATH>
+        }
+        flag "-e --env" help="Write to the config file of this environment, `mise.<ENV>.toml`" {
+            arg <ENV>
+        }
+        flag --ref help="The branch, tag or commit to write as `ref`" {
+            long_help #"""
+The branch, tag or commit to write as `ref`
+
+Without it, a URL gives its own and `github:owner/repo` follows the default branch. With a URL whose branch name holds a `/`, it says where the name ends.
+"""#
+            arg <REF>
+        }
+        flag --name help="The name to add the skill under, over its directory's" {
+            arg <NAME>
+        }
+        flag "-n --dry-run" help="Show what would change without changing anything"
+        flag --minimum-release-age help="Only fetch commits made before this date or older than this duration" {
+            long_help #"""
+Only fetch commits made before this date or older than this duration
+
+Overrides the `minimum_release_age` setting. Supports absolute dates such as "2024-06-01" and relative durations such as "90d".
+"""#
+            arg <MINIMUM_RELEASE_AGE>
+        }
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg <SOURCE> help="A GitHub URL, or a repository as `github:owner/repo`"
+        arg "[PATH]…" help="Directories of the repository that each hold a SKILL.md" required=#false var=#true
+        example "mise skills add https://github.com/anthropics/skills/tree/main/skills/pdf" help="Add the skill a URL points to"
+        example "mise skills add github:jdx/hk skills/hk-configure skills/hk-debug" help="Add several skills of one repository"
+        example "mise skills add -g https://github.com/org/repo/tree/v1.2.0/skills/foo" help="Add a skill to the global config"
+        complete path type=path
+    }
     cmd ls help="List the skills of the active tools and of `[skills]`" effect=read {
         alias list
         long_help #"""

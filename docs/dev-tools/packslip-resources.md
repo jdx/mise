@@ -272,6 +272,41 @@ tool's is not linked in its place while the declared one cannot be fetched.
 `mise install` without a tool argument fetches the skills. A skill that cannot be
 fetched fails the command, after the tools and the other skills are installed.
 
+#### Adding a skill from a URL {#adding-skills}
+
+`mise skills add` writes the entry from the URL of a skill's directory, or of
+its `SKILL.md`, as the browser shows it:
+
+```sh
+mise skills add https://github.com/anthropics/skills/tree/main/skills/pdf
+```
+
+```toml
+[skills.pdf]
+source = "github:anthropics/skills"
+ref = "main"
+```
+
+It also takes a repository followed by the directories to add, and writes to the
+global config with `--global`:
+
+```sh
+mise skills add github:jdx/hk skills/hk-configure skills/hk-debug
+mise skills add --global https://github.com/org/repo/tree/v1.2.0/skills/foo
+```
+
+Each skill is fetched before the file is written, so a path that holds no
+`SKILL.md` leaves the config as it was, and `mise.lock` records it as
+`mise install` would. The name is the directory's, or `--name`'s for a single
+skill; `path` is left out where it is `skills/<name>`. An entry that already has
+the name is replaced. `--ref` sets `ref`. A URL does not say where a branch name
+holding a `/` ends, so mise tries the shortest name first; `--ref` names it
+outright.
+
+With `--path` into another directory, mise runs the command as `--cd` there
+would: that project's settings apply, and the skill is locked and linked there. A
+directory that does not exist yet takes the settings it inherits.
+
 #### Local skills {#local-skills}
 
 A `path:` source links a directory where it is, so a skill kept in your

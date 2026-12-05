@@ -351,6 +351,7 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("shell-alias set", Write),
     ("shell-alias unset", Write),
     ("skills", Read),
+    ("skills add", Write),
     ("skills ls", Read),
     ("skills sync", Write),
     ("skills upgrade", Write),

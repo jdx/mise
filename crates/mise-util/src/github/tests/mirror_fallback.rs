@@ -87,3 +87,23 @@ async fn test_a_failed_retry_names_both_failures() {
     // Both sources failing still lets a copy cached earlier stand in.
     assert!(crate::versions_host::is_temporarily_unavailable(&err));
 }
+
+#[test]
+fn a_file_is_told_apart_after_the_mirror_failed_too() {
+    let file = || {
+        eyre::Report::from(NotADirectory {
+            path: "a".into(),
+            repo: "o/r".into(),
+        })
+    };
+    let mirror = eyre::eyre!("timed out");
+    let retried = |github| {
+        eyre::Report::from(crate::versions_host::GithubRetryFailed::new(
+            "a", &mirror, github,
+        ))
+        .wrap_err("could not list a")
+    };
+    assert!(is_not_a_directory(&file().wrap_err("could not list a")));
+    assert!(is_not_a_directory(&retried(file())));
+    assert!(!is_not_a_directory(&retried(eyre::eyre!("401"))));
+}

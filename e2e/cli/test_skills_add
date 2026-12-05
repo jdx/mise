@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+
+# `mise skills add` writes a `[skills]` entry from a GitHub URL, once the skill
+# it names has been fetched. The fixture is a skill this repository held at a
+# release.
+sha=0fcd81954543cce79e4777fda01ad3d32872efcf
+skill=.agents/skills/registry-submission
+url=https://github.com/jdx/mise/tree/v2026.12.2/$skill
+
+mkdir project
+cd project || exit 1
+git init -q .
+cat >mise.toml <<EOF
+[settings]
+lockfile = true
+EOF
+
+assert_fail "MISE_EXPERIMENTAL=0 mise skills add $url" "experimental"
+assert_contains "mise skills add --dry-run $url 2>&1" "Would add skill registry-submission"
+assert_not_contains "cat mise.toml" "skills"
+# a dry run says what a real one would, without keeping anything
+assert_fail "mise skills add --dry-run github:jdx/mise .agents/skills/nope --ref $sha" "no skill found"
+assert_fail "test -e $MISE_DATA_DIR/skills"
+
+assert_succeed "mise skills add $url"
+assert "cat mise.toml" '[settings]
+lockfile = true
+
+[skills.registry-submission]
+source = "github:jdx/mise"
+path = ".agents/skills/registry-submission"
+ref = "v2026.12.2"'
+assert_contains "cat mise.lock" "commit = \"$sha\""
+assert_contains "mise skills ls" "${sha:0:12}"
+
+# A skill that is not there leaves the file alone, even beside one that is.
+assert_fail "mise skills add github:jdx/mise $skill .agents/skills/nope --ref $sha" "could not add a skill from jdx/mise"
+assert_not_contains "cat mise.toml" "nope"
+assert_not_contains "cat mise.toml" "$sha"
+
+# Several paths of a repository, replacing the entry that has the name.
+assert_succeed "mise skills add github:jdx/mise $skill .agents/skills/pr-description/SKILL.md --ref $sha"
+assert_contains "cat mise.toml" "[skills.pr-description]"
+assert_contains "cat mise.toml" "ref = \"$sha\""
+assert_not_contains "cat mise.toml" "v2026.12.2"
+assert_not_contains "cat mise.lock" "v2026.12.2"
+assert_contains "cat mise.lock" "[[skills.pr-description]]"
+
+# Locked and paranoid modes refuse what they could not install.
+assert_fail "MISE_LOCKED=1 mise skills add $url" "cannot be added"
+assert "mise trust --quiet mise.toml"
+assert_fail "MISE_PARANOID=config mise skills add $url" "full commit SHA"
+
+# The global config, under another name, linked at once.
+MISE_SKILLS_AUTO_SYNC=1 assert_succeed "mise skills add --global https://github.com/jdx/mise/blob/$sha/$skill/SKILL.md --name global-skill"
+assert_contains "cat $MISE_CONFIG_DIR/config.toml" "[skills.global-skill]"
+assert_contains "head -5 $HOME/.agents/skills/global-skill/SKILL.md" "name: registry-submission"
+assert_not_contains "cat mise.toml" "global-skill"
+
+# A global entry is replaced in the file that holds it.
+mkdir -p "$MISE_CONFIG_DIR/conf.d"
+cat >"$MISE_CONFIG_DIR/conf.d/skills.toml" <<EOF
+[skills.elsewhere]
+source = "github:jdx/mise"
+path = "$skill" # kept
+ref = "v2026.12.2"
+EOF
+assert_succeed "mise skills add -g github:jdx/mise $skill --name elsewhere --ref $sha"
+assert_contains "cat $MISE_CONFIG_DIR/conf.d/skills.toml" "path = \"$skill\" # kept"
+assert_contains "cat $MISE_CONFIG_DIR/conf.d/skills.toml" "ref = \"$sha\""
+assert_not_contains "cat $MISE_CONFIG_DIR/config.toml" "elsewhere"
+
+# A file in another project is added to under that project's settings, and is
+# linked there.
+mkdir -p ../other
+cat >../other/mise.toml <<EOF
+[settings]
+lockfile = true
+skills.auto_sync = true
+EOF
+cp mise.toml mise.toml.before
+assert_succeed "mise skills add --path ../other/mise.toml github:jdx/mise $skill --ref $sha"
+assert_contains "cat ../other/mise.lock" "commit = \"$sha\""
+assert_contains "head -5 ../other/.agents/skills/registry-submission/SKILL.md" "name: registry-submission"
+assert_fail "test -e .agents/skills/registry-submission"
+assert_succeed "cmp mise.toml mise.toml.before"
+
+# `--cd` does not bring the command back from there.
+assert_succeed "mise -C $PWD skills add --path ../other github:jdx/mise .agents/skills/pr-description --ref $sha"
+assert_contains "cat ../other/mise.lock" "[[skills.pr-description]]"
+assert_contains "head -5 ../other/.agents/skills/pr-description/SKILL.md" "name: pr-description"
+
+# A root that sets `tool_config.locked` takes no skill its lockfile has no room
+# to pin.
+mkdir -p ../locked
+cat >../locked/mise.toml <<EOF
+[tool_config]
+locked = true
+EOF
+echo "lockfile_version = 2" >../locked/mise.lock
+assert "mise trust --quiet ../locked/mise.toml"
+assert_fail "mise skills add --path ../locked/mise.toml github:jdx/mise $skill --ref $sha" "mise lock --upgrade"
+assert_not_contains "cat ../locked/mise.toml" "skills"
+
+# A config in a directory that is a root of its own still belongs to the project
+# around it.
+mkdir -p ../nested/.config/mise
+cat >../nested/mise.toml <<EOF
+[settings]
+lockfile = true
+skills.auto_sync = true
+EOF
+assert "mise trust --quiet ../nested/mise.toml"
+assert_succeed "mise skills add --path ../nested/.config/mise/mise.toml github:jdx/mise $skill --ref $sha"
+assert_contains "head -5 ../nested/.agents/skills/registry-submission/SKILL.md" "name: registry-submission"
+assert_fail "test -e ../nested/.config/mise/.agents"
+
+# A file listed where a skill's directory should be is no skill, however GitHub
+# is asked.
+assert_fail "MISE_USE_VERSIONS_HOST=0 mise skills add --dry-run github:jdx/mise README.md --ref $sha" "no skill found"
+
+# A directory still to be made takes the settings it will inherit, and is linked
+# once it is there.
+assert_succeed "mise skills add --path ../nested/new/mise.toml github:jdx/mise $skill --ref $sha"
+assert_contains "cat ../nested/new/mise.lock" "commit = \"$sha\""
+assert_contains "head -5 ../nested/new/.agents/skills/registry-submission/SKILL.md" "name: registry-submission"
