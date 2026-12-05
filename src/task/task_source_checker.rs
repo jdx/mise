@@ -1394,6 +1394,8 @@ async fn compute_source_hash(
 pub(crate) struct TaskCacheInputs {
     pub source_hash: String,
     pub source_paths: Vec<PathBuf>,
+    /// The content hash of each file in `source_paths`, in the same order.
+    pub content_hashes: Vec<String>,
     pub root_identity: PathBuf,
 }
 
@@ -1421,6 +1423,7 @@ pub(crate) async fn task_cache_inputs(
     let mut next = ContentHashCache::new();
     let mut hasher = blake3::Hasher::new();
     let mut source_paths = Vec::with_capacity(source_metadatas.len());
+    let mut content_hashes = Vec::with_capacity(source_metadatas.len());
     for (path, metadata) in source_metadatas {
         let identity = match path.strip_prefix(&match_root) {
             Ok(relative) => format!("workspace\0{}", relative.to_string_lossy()),
@@ -1435,6 +1438,7 @@ pub(crate) async fn task_cache_inputs(
             _ => hash::file_hash_blake3(&path, None)?,
         };
         hasher.update(contents.as_bytes());
+        content_hashes.push(contents.clone());
         next.insert(path.clone(), make_cache_entry(&metadata, contents));
         source_paths.push(path.strip_prefix(&root).unwrap_or(&path).to_path_buf());
     }
@@ -1449,6 +1453,7 @@ pub(crate) async fn task_cache_inputs(
     Ok(Some(TaskCacheInputs {
         source_hash: hasher.finalize().to_hex().to_string(),
         source_paths,
+        content_hashes,
         root_identity,
     }))
 }
