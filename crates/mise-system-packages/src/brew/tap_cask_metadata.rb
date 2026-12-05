@@ -231,6 +231,7 @@ class CaskMetadata
 
   def app(source, target: nil) = add_artifact("app", source, target)
   def suite(source, target: nil) = add_artifact("suite", source, target)
+  def input_method(source, target: nil) = add_artifact("input_method", source, target)
   def binary(source, target: nil) = add_artifact("binary", source, target)
   # Keep pkg options such as `choices` so an install applies them instead of
   # silently installing every package component.

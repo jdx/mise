@@ -1931,7 +1931,7 @@ pub(super) fn forced_prune_target_removable(
     let receipt = &candidate.receipt;
     if receipt.apps.contains(path) {
         return Ok(metadata.is_dir()
-            && allowed_appdir_roots()?
+            && allowed_app_target_roots()?
                 .iter()
                 .any(|root| path_is_below(path, root)));
     }
@@ -1989,7 +1989,7 @@ pub(super) fn validate_cask_prune_candidate(candidate: &CaskPruneCandidate) -> R
             .get(path)
             .ok_or_else(|| eyre!("missing app target record"))?;
         if record.fingerprint.kind != CaskTargetKind::Directory
-            || !allowed_appdir_roots()?
+            || !allowed_app_target_roots()?
                 .iter()
                 .any(|root| path_is_below(path, root))
             || !path.file_name().is_some_and(|name| {
