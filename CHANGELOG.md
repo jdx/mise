@@ -1,5 +1,42 @@
 # Changelog
 
+## [2026.12.4](https://github.com/jdx/mise/releases/tag/v2026.12.4) - 2026-12-05
+
+### 🚀 Features
+
+- **(bootstrap)** add opt-in --zap to brew-cask prune by @jdx in [#16485](https://github.com/jdx/mise/pull/16485)
+- **(daemons)** drop a deleted checkout's provider database when pruning by @jdx in [#16501](https://github.com/jdx/mise/pull/16501)
+- **(task)** record CPU time and peak memory on task spans by @jdx in [#16484](https://github.com/jdx/mise/pull/16484)
+
+### 🐛 Bug Fixes
+
+- **(backend)** install aqua tools with hard-linked aliases where hard links are refused by @jdx in [#16482](https://github.com/jdx/mise/pull/16482)
+- **(backend)** install an exactly named conda version inside minimum_release_age by @jdx in [#16483](https://github.com/jdx/mise/pull/16483)
+- **(bootstrap)** install brew casks that ship an app suite, such as racket by @jdx in [#16491](https://github.com/jdx/mise/pull/16491)
+- **(bootstrap)** prune brew casks that link binaries into their installed app by @jdx in [#16492](https://github.com/jdx/mise/pull/16492)
+- **(bootstrap)** remove old binary links when a brew cask upgrade drops them by @jdx in [#16493](https://github.com/jdx/mise/pull/16493)
+- **(daemons)** stop waiting forever on a preset readiness check that cannot pass by @jdx in [#16475](https://github.com/jdx/mise/pull/16475)
+- **(dotfiles)** convert the history to a SHA-256 origin's object format by @jdx in [#16498](https://github.com/jdx/mise/pull/16498)
+- **(vfox)** point out an installed plugin overriding a built-in one when its install hook fails by @jdx in [#16487](https://github.com/jdx/mise/pull/16487)
+
+### ⚡ Performance
+
+- **(lockfile)** read each uv sidecar only once per mise process by @jdx in [#16476](https://github.com/jdx/mise/pull/16476)
+- **(shim)** trim repeated filesystem lookups from every shim and mise x call by @jdx in [#16489](https://github.com/jdx/mise/pull/16489)
+- **(shim)** replay command wrappers in an activated shell without loading the config by @jdx in [#16488](https://github.com/jdx/mise/pull/16488)
+
+### 📦️ Dependency Updates
+
+- bump mbx to 2.0.0 and the mbx action to 1.8.0 by @jdx in [#16495](https://github.com/jdx/mise/pull/16495)
+
+### 📦 Registry
+
+- add trunk-rs ([github:trunk-rs/trunk](https://github.com/trunk-rs/trunk)) by @jdx in [#16481](https://github.com/jdx/mise/pull/16481)
+
+### Ci
+
+- build mise with mbx in build-ubuntu instead of caching with rust-cache by @jdx in [#16496](https://github.com/jdx/mise/pull/16496)
+
 ## [2026.12.3](https://github.com/jdx/mise/releases/tag/v2026.12.3) - 2026-12-04
 
 ### 🚀 Features
