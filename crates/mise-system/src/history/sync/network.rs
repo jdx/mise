@@ -4,6 +4,7 @@
 //! never `--mirror`, never `--all`.
 
 use eyre::{Result, bail};
+use mise_util::git::GitPlumbing;
 
 use crate::history::shadow::HistoryRepo;
 
@@ -20,6 +21,26 @@ pub(crate) const PUSHING_REF: &str = "refs/mise/pushing";
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct NetworkError(pub String);
+
+/// The repository uses the other Git object format than the local history,
+/// which must be converted to it ([`crate::history::convert`]) before
+/// anything can be fetched.
+#[derive(Debug, thiserror::Error)]
+#[error("{url} uses Git's {format} object format")]
+pub(crate) struct FormatDiffers {
+    pub(crate) url: String,
+    pub(crate) format: &'static str,
+}
+
+/// The repository and the local history use different Git object formats,
+/// which no retry can change.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub(crate) struct FormatMismatch {
+    /// The repository the failed synchronization used.
+    pub(crate) url: String,
+    pub(crate) message: String,
+}
 
 /// Authentication belongs in a credential helper or SSH agent, never in
 /// persisted connection URLs or the errors recorded in history health.
@@ -113,15 +134,68 @@ impl<'a> Remote<'a> {
         let output = self.repo.network(args)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if stderr.contains("couldn't find remote ref")
-                || stderr.contains("Couldn't find remote ref")
+            let missing = stderr.contains("couldn't find remote ref")
+                || stderr.contains("Couldn't find remote ref");
+            // Git reports a missing branch for an empty repository of either
+            // object format, so check before a push that could never work.
+            // Protocol v2 and v0 word a populated mismatch differently.
+            if (missing
+                || stderr.contains("mismatched algorithms")
+                || stderr.contains("does not support this repository's object format"))
+                && let Some(format) = self.object_format()?
+                && self.repo.object_format()? != format
             {
+                return Err(FormatDiffers {
+                    url: self.url.clone(),
+                    format,
+                }
+                .into());
+            }
+            if missing {
                 // an empty repository, or a branch not yet created
                 return Ok(false);
             }
             return Err(NetworkError(format!("fetching {}: {}", self.url, stderr.trim())).into());
         }
         Ok(true)
+    }
+
+    /// The repository's object format, or `None` when it cannot be told.
+    fn object_format(&self) -> Result<Option<&'static str>> {
+        if let Some((oid, _)) = self.ls_remote()?.first() {
+            return Ok(match oid.len() {
+                40 => Some("sha1"),
+                64 => Some("sha256"),
+                _ => None,
+            });
+        }
+        // An empty repository lists no object id, but a clone of it is
+        // created in its format. Older Git clones every one as SHA-1.
+        let version = self.repo.network(["version"])?;
+        if !clones_empty_format(&String::from_utf8_lossy(&version.stdout)) {
+            return Ok(None);
+        }
+        let temp = tempfile::tempdir()?;
+        let clone = temp.path().join("empty.git");
+        let Some(path) = clone.to_str() else {
+            return Ok(None);
+        };
+        let output = self
+            .repo
+            .network(["clone", "--bare", "--quiet", "--", &self.url, path])?;
+        if !output.status.success() {
+            debug!(
+                "history: cannot tell the object format of {}: {}",
+                self.url,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            return Ok(None);
+        }
+        Ok(match GitPlumbing::new(clone).object_format()?.as_str() {
+            "sha1" => Some("sha1"),
+            "sha256" => Some("sha256"),
+            _ => None,
+        })
     }
 
     /// Pushes without force. Check the observed branch before attempting the
@@ -155,6 +229,18 @@ impl<'a> Remote<'a> {
             return Ok(PushOutcome::Done);
         }
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        // Only Git older than 2.41 gets this far with an empty repository
+        // of the other format.
+        if stderr.contains("does not support this repository's hash algorithm") {
+            return Err(FormatMismatch {
+                url: self.url.clone(),
+                message: format!(
+                    "pushing to {}: {stderr}\nThe repository and the local history use different Git object formats. Git 2.41 or later lets mise detect an empty repository's format; see https://mise.jdx.dev/dotfiles/sync.html#before-you-connect",
+                    self.url
+                ),
+            }
+            .into());
+        }
         if stderr.contains("stale info")
             || stderr.contains("rejected")
             || stderr.contains("fetch first")
@@ -214,9 +300,34 @@ impl<'a> Remote<'a> {
     }
 }
 
+/// Whether the Git that printed this `git version` output creates a clone of
+/// an empty repository in that repository's object format (2.41 and later).
+fn clones_empty_format(output: &str) -> bool {
+    let Some(version) = output.split_whitespace().nth(2) else {
+        return false;
+    };
+    let mut parts = version.split('.').map(str::parse::<u32>);
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(Ok(major)), Some(Ok(minor))) if (major, minor) >= (2, 41)
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{HistoryRepo, PushOutcome, Remote, UPSTREAM_REF, validate_url};
+    use super::{
+        HistoryRepo, PushOutcome, Remote, UPSTREAM_REF, clones_empty_format, validate_url,
+    };
+
+    #[test]
+    fn only_git_2_41_and_later_tells_an_empty_repository_format() {
+        assert!(clones_empty_format("git version 2.41.0\n"));
+        assert!(clones_empty_format("git version 2.53.0.windows.1\n"));
+        assert!(clones_empty_format("git version 3.0.0\n"));
+        assert!(!clones_empty_format("git version 2.40.1\n"));
+        assert!(!clones_empty_format("git version 2.39.5 (Apple Git-154)\n"));
+        assert!(!clones_empty_format(""));
+    }
 
     #[test]
     fn disposable_tip_probe_is_shallow_but_ordinary_fetch_keeps_ancestry() {

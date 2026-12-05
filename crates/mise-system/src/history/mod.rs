@@ -10,6 +10,7 @@
 
 pub mod checkpoint;
 pub mod config;
+pub(crate) mod convert;
 pub(crate) mod describe_command;
 pub(crate) mod enrollment;
 pub mod health;

@@ -314,12 +314,26 @@ impl HistoryRepo {
     /// Opens the repository, creating it on first use. `Ok(None)` means no
     /// git binary mise is willing to run is available.
     pub(crate) fn open_or_init_in(state_dir: &Path) -> Result<Option<Self>> {
+        Self::open_with(state_dir, true)
+    }
+
+    /// Opens the repository only if it exists; `Ok(None)` when it does not,
+    /// or when git is unavailable.
+    pub(crate) fn open_existing_in(state_dir: &Path) -> Result<Option<Self>> {
+        Self::open_with(state_dir, false)
+    }
+
+    fn open_with(state_dir: &Path, create: bool) -> Result<Option<Self>> {
         if mise_util::git::plumbing_binary().is_none() {
             return Ok(None);
         }
         let git = GitPlumbing::new(Self::path_in(state_dir));
-        git.init_bare()
-            .wrap_err_with(|| format!("initializing {}", display_path(git.git_dir())))?;
+        if create {
+            git.init_bare()
+                .wrap_err_with(|| format!("initializing {}", display_path(git.git_dir())))?;
+        } else if !git.exists() {
+            return Ok(None);
+        }
         // the binary may exist and still be unusable (a stub, a broken
         // install): probe it once so callers can say capture is unavailable
         git.run(PlumbingCall::new(["rev-parse", "--is-bare-repository"]))
@@ -338,6 +352,31 @@ impl HistoryRepo {
 
     pub fn dir(&self) -> &Path {
         self.git.git_dir()
+    }
+
+    /// `sha1` or `sha256`.
+    pub(crate) fn object_format(&self) -> Result<String> {
+        self.git.object_format()
+    }
+
+    /// Rewrites this history in `format`, moving the original to `backup`,
+    /// and returns each object's new id. Callers hold the store lock and
+    /// move the bookkeeping that names objects ([`super::convert`]).
+    pub(crate) fn convert(
+        &self,
+        format: &str,
+        backup: &Path,
+        before_swap: impl FnOnce(&mise_util::git::ObjectMap) -> Result<()>,
+    ) -> Result<mise_util::git::ObjectMap> {
+        let map =
+            self.git
+                .convert_bare(format, backup, super::convert::rewrite_message, before_swap)?;
+        // remembered ids name objects of the old format
+        *self
+            .transient
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Default::default();
+        Ok(map)
     }
 
     /// The tracked set as a tree to commit: a local-only path keeps what
@@ -661,7 +700,14 @@ impl HistoryRepo {
                         self.hash_blob(path_bytes(&std::fs::read_link(&live)?).as_ref())?,
                     )
                 } else if meta.is_dir() {
-                    ("160000", mise_util::git::Git::new(&live).current_sha()?)
+                    // a nested repository may use the other object format
+                    (
+                        "160000",
+                        mise_util::git::gitlink_id(
+                            &mise_util::git::Git::new(&live).current_sha()?,
+                            self.gix()?.object_hash().to_string().as_str(),
+                        ),
+                    )
                 } else if meta.is_file() {
                     #[cfg(unix)]
                     let executable = {

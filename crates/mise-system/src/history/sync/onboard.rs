@@ -74,6 +74,8 @@ fn preview_store(store: &Store) -> Result<(tempfile::TempDir, Store)> {
         .ok_or_else(|| eyre::eyre!("preview requires git"))?;
     let url = url::Url::from_file_path(source.dir())
         .map_err(|_| eyre::eyre!("cannot address the local history repository"))?;
+    // an empty store takes the local history's format, to copy it
+    preview.convert_object_format(&source.object_format()?, url.as_str())?;
     let copied = destination.network(["fetch", "--no-tags", url.as_str(), "+refs/*:refs/*"])?;
     if !copied.status.success() {
         bail!("could not snapshot the local history repository for preview");
@@ -257,7 +259,7 @@ fn probe(store: &Store, fetch_from: &str, branch: &str) -> Result<RepoState> {
     let repo = store
         .repo()
         .ok_or_else(|| eyre::eyre!("probing a setup repository requires git"))?;
-    Remote::new(repo, fetch_from).fetch_tip(branch)?;
+    crate::history::convert::fetch(store, &Remote::new(repo, fetch_from), branch, true)?;
     let upstream = repo.ref_oid(UPSTREAM_REF)?;
     let state = format::detect(repo, upstream.as_deref())?;
     state.check()?;
@@ -273,7 +275,7 @@ fn fetch_complete(store: &Store, fetch_from: &str, branch: &str) -> Result<()> {
     let repo = store
         .repo()
         .ok_or_else(|| eyre::eyre!("fetching a setup repository requires git"))?;
-    Remote::new(repo, fetch_from).fetch(branch)?;
+    crate::history::convert::fetch(store, &Remote::new(repo, fetch_from), branch, false)?;
     format::detect(repo, repo.ref_oid(UPSTREAM_REF)?.as_deref())?.check()
 }
 
@@ -396,6 +398,17 @@ pub async fn run(store: &Store, onboarding: &Onboarding) -> Result<Outcome> {
     // Recompute after confirmation against current local files and remote
     // refs; never apply a stale preview or restore over a watcher's new state.
     refuse_other_connection(store, &onboarding.origin, &onboarding.branch)?;
+    // The preview took the setup repository's object format. Converting
+    // first, outside the operation, means what a failed replacement
+    // restores already has the new ids.
+    {
+        let _sync = run::lock(store)?;
+        let format = planning_store
+            .repo()
+            .ok_or_else(|| eyre::eyre!("preview requires git"))?
+            .object_format()?;
+        store.convert_object_format(&format, &onboarding.origin)?;
+    }
     let applied = if onboarding.replace_history {
         let operation = crate::history::scope::OperationScope::begin_replacement_apply().await?;
         let _sync = run::lock(store)?;

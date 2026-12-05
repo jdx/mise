@@ -55,6 +55,21 @@ commits. Use a private repository, and set up
 needs it. To keep a file out of the shared history, do not track it;
 untracking or excluding a file later keeps its earlier versions in history.
 
+Git cannot synchronize repositories with different
+[object formats](https://git-scm.com/docs/hash-function-transition) (SHA-1 and
+SHA-256). A new local history uses the format Git gives any new repository,
+which `init.defaultObjectFormat` in your Git config can choose. When you connect
+an origin of the other format, mise converts the local history to it, keeping
+every checkpoint and its number, and keeps the original repository beside it in
+`$MISE_STATE_DIR/history/` as `repo-<format>-<time>.git`, which you may delete.
+Conflict decisions not yet applied are asked again after a conversion; they
+come back if the history returns to the format they were made in, as when a new
+origin is refused. A conversion waits for a running history operation, such as
+`mise dot capture`, to finish. To tell
+the format of an empty origin, mise needs Git 2.41 or later; with older Git,
+publishing to an empty origin of the other format fails, and the watcher stops
+synchronizing until you connect another origin or restart it.
+
 ## Connect an origin {#sharing-across-machines}
 
 Create an empty private repository, replace `you/setup` with its name, and
