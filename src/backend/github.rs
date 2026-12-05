@@ -3767,12 +3767,16 @@ impl UnifiedGitBackend {
             matching = versions.into_iter().collect();
         }
         // the release marked as latest counts whatever its tag looks like, as
-        // it does for a tool
+        // it does for a tool, and so does the one in use, which may have been
+        // marked before: a newer mark too new to take must not move past it
         if query == "latest" {
             matching.extend(
                 listed
                     .iter()
-                    .filter(|(release, _)| Some(release.tag_name.as_str()) == marked)
+                    .filter(|(release, _)| {
+                        let tag = Some(release.tag_name.as_str());
+                        tag == marked || tag == in_use
+                    })
                     .map(|(_, info)| info.version.clone()),
             );
         }
@@ -4678,6 +4682,28 @@ mod release_tag_tests {
         };
         assert_eq!(select(None).unwrap(), "dev-2026-01a");
         assert_eq!(select(Some("2026-01-05T00:00:00Z")).unwrap(), "v1.0.0");
+    }
+
+    #[test]
+    fn latest_keeps_a_release_in_use_while_the_new_mark_is_too_new() {
+        let releases = [
+            release("dev-2026-01b", 9, false),
+            release("dev-2026-01a", 4, false),
+            release("v1.0.0", 2, false),
+        ];
+        let select = |cutoff: &str| {
+            UnifiedGitBackend::from_arg(BackendArg::from("github:o/r")).select_release_tag(
+                &releases,
+                "latest",
+                Some(cutoff.parse::<Timestamp>().unwrap()),
+                Some("dev-2026-01a"),
+                Some("dev-2026-01b"),
+            )
+        };
+        assert_eq!(select("2026-01-05T00:00:00Z").unwrap(), "dev-2026-01a");
+        // even where the one in use is itself too new
+        assert_eq!(select("2026-01-03T00:00:00Z").unwrap(), "dev-2026-01a");
+        assert_eq!(select("2026-01-10T00:00:00Z").unwrap(), "dev-2026-01b");
     }
 
     #[test]
