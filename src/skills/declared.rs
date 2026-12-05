@@ -296,10 +296,12 @@ fn recorded_digest(skill_dir: &Path) -> Option<String> {
 }
 
 /// Where the digest of a fetched skill without its [caches](is_left_behind) is
-/// recorded, for comparing one that has gained some.
+/// recorded, for comparing one that has gained some. It does not end as
+/// [`digest_file`] does, so it is never the digest of a skill of another name
+/// kept beside this one.
 fn sources_digest_file(skill_dir: &Path) -> PathBuf {
     let name = skill_dir.file_name().unwrap_or_default().to_string_lossy();
-    skill_dir.with_file_name(format!(".{name}.sources.blake3"))
+    skill_dir.with_file_name(format!(".{name}.blake3-sources"))
 }
 
 /// Whether the files under `dir` are still the ones `recorded` is the digest
@@ -1300,6 +1302,18 @@ mod tests {
         let second = set_aside(&dir).unwrap().unwrap();
         assert_ne!(first, second);
         assert!(first.join("SKILL.md").is_file());
+    }
+
+    #[test]
+    fn no_two_names_share_a_digest_file() {
+        // names that may be kept side by side, as skills of one directory
+        let names = ["foo", "foo.sources", "foo.blake3", "foo.blake3-sources"];
+        let files: Vec<_> = names
+            .iter()
+            .map(|name| Path::new("store").join(name))
+            .flat_map(|dir| [digest_file(&dir), sources_digest_file(&dir)])
+            .collect();
+        assert_eq!(files.iter().unique().count(), files.len(), "{files:?}");
     }
 
     #[test]
