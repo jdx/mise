@@ -440,26 +440,51 @@ fn clone_repo(request: &RepoRequest, dry_run: bool) -> Result<()> {
         return clone_and_checkout(request);
     };
     std::fs::create_dir_all(parent)?;
-    if request.path.symlink_metadata().is_ok() {
-        // A missing repo whose path exists is an empty directory, which may be
-        // a mount point or a symlink, so it cannot be swapped for a staged
-        // clone: clone into it in place.
-        return clone_and_checkout(request);
+    // A missing repo is an absent path or an empty directory, which may be a
+    // mount point or a symlink, so mise clones into a directory of its own
+    // inside it and moves the files out only when the clone succeeds. A clone
+    // that fails partway, for example on a submodule, goes away with that
+    // directory, so the repo stays missing and the next run clones it again,
+    // and nothing another process put at the path is touched.
+    let created = match std::fs::create_dir(&request.path) {
+        Ok(()) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(err) => return Err(err).wrap_err_with(|| format!("repos: could not create {request}")),
+    };
+    let result = clone_through_staging(request);
+    if result.is_err() && created {
+        // only removes it while it is still empty
+        let _ = std::fs::remove_dir(&request.path);
     }
-    // Clone into a directory this attempt owns, then move it into place. A
-    // clone that fails partway, for example on a submodule, goes away with
-    // that directory, so the repo stays missing and the next run clones it
-    // again, and nothing another process put at the path is touched.
+    result
+}
+
+fn clone_through_staging(request: &RepoRequest) -> Result<()> {
+    // not a GitFailure: files that appeared at the path since its status was
+    // read are a conflict for the user to resolve, even for an optional repo
+    if !is_dir_empty(&request.path)? {
+        bail!("repos: {request} is no longer empty; leaving it as it is");
+    }
     let staging = tempfile::Builder::new()
         .prefix(".mise-clone-")
-        .tempdir_in(parent)?;
+        .tempdir_in(&request.path)
+        .wrap_err_with(|| format!("repos: could not create a staging directory in {request}"))?;
     let staged = RepoRequest {
         path: staging.path().join("checkout"),
         ..request.clone()
     };
     clone_and_checkout(&staged)?;
-    std::fs::rename(&staged.path, &request.path)
-        .wrap_err_with(|| format!("repos: could not move the new clone to {request}"))?;
+    let staging_name = staging.path().file_name().map(|name| name.to_os_string());
+    for entry in std::fs::read_dir(&request.path)? {
+        if Some(entry?.file_name()) != staging_name {
+            bail!("repos: {request} is no longer empty; leaving it as it is");
+        }
+    }
+    for entry in std::fs::read_dir(&staged.path)? {
+        let entry = entry?;
+        std::fs::rename(entry.path(), request.path.join(entry.file_name()))
+            .wrap_err_with(|| format!("repos: could not move the new clone into {request}"))?;
+    }
     Ok(())
 }
 
@@ -514,41 +539,60 @@ fn update_repo(request: &RepoRequest, dry_run: bool) -> Result<()> {
             request
         );
     }
-    // where the checkout is now, to return to if the update fails after
-    // checking out the new ref, so a failed update leaves it as it was. A
-    // checkout with no commits yet has nowhere to return to.
-    let original = match current_sha(&request.path) {
-        Err(_) => None,
-        Ok(sha) => Some(match current_ref(&request.path)? {
-            branch if branch != "HEAD" => vec!["checkout".to_string(), "-q".to_string(), branch],
-            _ => vec![
-                "checkout".to_string(),
-                "-q".to_string(),
-                "--detach".to_string(),
-                sha,
-            ],
-        }),
-    };
+    let original = checkout_position(request)?;
     git_run(&request.path, &["fetch", "--prune", "--tags", "origin"])?;
-    git_run(&request.path, &["checkout", checkout_ref_for(git_ref)])?;
-    if should_pull_after_checkout(&request.path, git_ref)
-        && let Err(err) = git_run(
-            &request.path,
-            &["pull", "--ff-only", "origin", pull_ref_for(git_ref)],
-        )
-    {
-        let Some(original) = original else {
-            return Err(err);
-        };
-        let original: Vec<&str> = original.iter().map(String::as_str).collect();
-        if let Err(restore) = git_run(&request.path, &original) {
-            // not a GitFailure: an optional repo left on the new ref must not
-            // be skipped as if nothing changed
-            bail!("{err:#}; and returning {request} to where it was failed: {restore:#}");
-        }
-        return Err(err);
+    // the fetch can take a while; local changes made meanwhile must stop the
+    // run, not show up as a failed checkout that an optional repo skips
+    if !is_clean(&request.path)? {
+        bail!(
+            "repos: {} has local changes; commit, stash, or clean them before bootstrap",
+            request
+        );
     }
-    Ok(())
+    let result = git_run(&request.path, &["checkout", checkout_ref_for(git_ref)]).and_then(|()| {
+        if should_pull_after_checkout(&request.path, git_ref) {
+            git_run(
+                &request.path,
+                &["pull", "--ff-only", "origin", pull_ref_for(git_ref)],
+            )
+        } else {
+            Ok(())
+        }
+    });
+    let Err(err) = result else {
+        return Ok(());
+    };
+    // Return the checkout to where it was, so a failed update leaves it as it
+    // was. When that is not possible the error is not a GitFailure: an
+    // optional repo left on the new ref must not be skipped as if nothing
+    // changed.
+    let Some(original) = original else {
+        bail!("{err:#}; {request} had no commits, so it cannot be returned to where it was");
+    };
+    let original: Vec<&str> = original.iter().map(String::as_str).collect();
+    if let Err(restore) = git_run(&request.path, &original) {
+        bail!("{err:#}; and returning {request} to where it was failed: {restore:#}");
+    }
+    Err(err)
+}
+
+/// The `git` arguments that return a checkout to its current branch and
+/// commit, or `None` for a checkout with no commits yet.
+fn checkout_position(request: &RepoRequest) -> Result<Option<Vec<String>>> {
+    let path = &request.path;
+    let sha = match git_output(path, &["rev-parse", "-q", "--verify", "HEAD^{commit}"]) {
+        Ok(sha) => sha,
+        // an unborn branch: HEAD names a branch that has no commit yet
+        Err(_) if git_success(path, &["symbolic-ref", "-q", "HEAD"])? => return Ok(None),
+        Err(err) => bail!("repos: {request}: could not read where the checkout is: {err:#}"),
+    };
+    // `-B` also moves the branch back, in case a failed pull had advanced it
+    Ok(Some(match current_ref(path)? {
+        branch if branch != "HEAD" => {
+            vec!["checkout".into(), "-q".into(), "-B".into(), branch, sha]
+        }
+        _ => vec!["checkout".into(), "-q".into(), "--detach".into(), sha],
+    }))
 }
 
 fn update_unpinned_repo(request: &RepoRequest, dry_run: bool) -> Result<()> {
@@ -1458,6 +1502,19 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
         assert_eq!(
+            status(std::slice::from_ref(&request)).await.unwrap()[0].state,
+            RepoState::Missing
+        );
+
+        // an empty directory made beforehand stays, empty
+        fs::create_dir(&target).unwrap();
+        let statuses = status(std::slice::from_ref(&request)).await.unwrap();
+        assert_eq!(
+            apply_statuses(&statuses, false).unwrap(),
+            vec![target.clone()]
+        );
+        assert!(is_dir_empty(&target).unwrap());
+        assert_eq!(
             status(&[request]).await.unwrap()[0].state,
             RepoState::Missing
         );
@@ -1482,9 +1539,8 @@ mod tests {
         fs::create_dir(&target).unwrap();
         fs::write(target.join("work.txt"), "mine").unwrap();
 
-        // git refuses the non-empty path, which skips the optional repo
-        let skipped = apply_statuses(&statuses, false).unwrap();
-        assert_eq!(skipped, vec![target.clone()]);
+        let err = apply_statuses(&statuses, false).unwrap_err();
+        assert!(err.to_string().contains("no longer empty"), "{err:#}");
         assert_eq!(fs::read_to_string(target.join("work.txt")).unwrap(), "mine");
     }
 
