@@ -609,18 +609,20 @@ pub struct SyncReport {
     pub skipped: Vec<(String, String)>,
 }
 
-/// Whether `link` points where `target` records. Windows reports a junction's
-/// target with a verbatim prefix, so both sides are simplified. A link into
-/// mise's own directories whose target still exists is also matched by
-/// identity. A `local` one is not: its target is anywhere, and a person's link
-/// that leads there by another way is theirs.
+/// Whether `link` reads as `target` records. A person's link that leads there
+/// by another way is theirs, so what the target resolves to does not count.
+/// Windows reports a junction's target with a verbatim prefix, so both sides
+/// are simplified, and may spell it otherwise than it was given: there a link
+/// into mise's own directories is also matched by identity. A `local` one is
+/// not, as its target is anywhere.
 fn points_at(link: &Path, target: &str, local: bool) -> bool {
     let recorded = Path::new(target);
     std::fs::read_link(link).is_ok_and(|actual| {
         dunce::simplified(&actual) == dunce::simplified(recorded)
             // a junction is made with its `.` and `..` already applied
-            || cfg!(windows) && normalized(&actual) == normalized(recorded)
-            || !local && same_file::is_same_file(link, recorded).unwrap_or(false)
+            || cfg!(windows)
+                && (normalized(&actual) == normalized(recorded)
+                    || !local && same_file::is_same_file(link, recorded).unwrap_or(false))
     })
 }
 
@@ -1129,6 +1131,33 @@ mod tests {
             chain = next;
         }
         assert_eq!(source_obstacle(&chain), Some(Obstacle::TooManyLinks));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_persons_alias_of_an_installed_skill_is_theirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let installs = dir.path().join("installs");
+        let installed = installs.join("tool/1/skill");
+        std::fs::create_dir_all(&installed).unwrap();
+        // another way to the same directory, itself inside the installs
+        let latest = installs.join("tool/latest");
+        file::make_symlink(Path::new("1"), &latest).unwrap();
+        let roots = [installs];
+        let skill = Skill {
+            name: "t".into(),
+            tool: "tool".into(),
+            version: "1".into(),
+            path: installed.clone(),
+            local: false,
+        };
+        let target = dir.path().join("skills");
+        sync_skills(&target, &[skill], &roots, false).unwrap();
+        file::remove_all(target.join("t")).unwrap();
+        file::make_symlink(&latest.join("skill"), &target.join("t")).unwrap();
+        let report = sync_skills(&target, &[], &roots, true).unwrap();
+        assert_eq!(report.pruned, Vec::<String>::new());
+        assert!(file::is_symlink_to(&target.join("t"), &installed));
     }
 
     #[test]
