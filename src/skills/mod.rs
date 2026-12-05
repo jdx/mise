@@ -758,9 +758,9 @@ pub fn sync_skills(
                 continue;
             };
             if !wanted.contains_key(name) && ours(name, &entry) {
-                let user = wanted.values().find(|skill| {
-                    skill.local && skill.path.ancestors().any(|at| is_slot(at, &entry))
-                });
+                let user = wanted
+                    .values()
+                    .find(|skill| skill.local && goes_through(&skill.path, &entry, 0));
                 if let Some(user) = user {
                     if let Some(target) = before.get(name) {
                         made.insert(name.to_string(), target.clone());
@@ -820,10 +820,35 @@ fn is_in_place(link: &Path, source: &Path) -> bool {
             && same_file::is_same_file(link, source).unwrap_or(false)
 }
 
-/// Whether the path to `source` goes through the link at `link`, to somewhere
-/// below it.
+/// Whether replacing the link at `link` would change what `source` leads to:
+/// whether following it goes through that link, as written or by way of other
+/// links.
 fn is_reached_through(source: &Path, link: &Path) -> bool {
-    file::is_symlink_or_junction(link) && source.ancestors().skip(1).any(|up| is_slot(up, link))
+    file::is_symlink_or_junction(link) && goes_through(source, link, 0)
+}
+
+/// Whether looking `path` up passes the entry `link`, or ends at it.
+fn goes_through(path: &Path, link: &Path, links: u8) -> bool {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut at = PathBuf::new();
+    let mut parts = path.components();
+    while let Some(part) = parts.next() {
+        if part == Component::ParentDir {
+            at.pop();
+            continue;
+        }
+        at.push(part);
+        if is_slot(&at, link) {
+            return true;
+        }
+        if links < MAX_LINKS
+            && let Ok(target) = std::fs::read_link(&at)
+        {
+            at.pop();
+            return goes_through(&at.join(target).join(parts.as_path()), link, links + 1);
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1082,6 +1107,12 @@ mod tests {
         assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
         assert!(file::is_symlink_to(&target.join("web"), &fetched));
         assert!(read_sync_state(&target).unwrap().links.contains_key("web"));
+        // nor when another link is what leads through it
+        let alias = dir.path().join("alias");
+        file::make_symlink(&target.join("web/sub"), &alias).unwrap();
+        let report = sync_skills(&target, &[skill(&alias, true)], &roots, true).unwrap();
+        assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
+        assert!(file::is_symlink_to(&target.join("web"), &fetched));
     }
 
     #[test]
@@ -1104,6 +1135,12 @@ mod tests {
         assert_eq!(report.linked, ["new"]);
         assert_eq!(report.pruned, Vec::<String>::new());
         assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
+        assert!(file::is_symlink_to(&target.join("old"), &source));
+        // so is one that only another link leads through
+        let alias = dir.path().join("alias");
+        file::make_symlink(&target.join("old"), &alias).unwrap();
+        let report = sync_skills(&target, &[skill("new", &alias)], &roots, true).unwrap();
+        assert_eq!(report.pruned, Vec::<String>::new());
         assert!(file::is_symlink_to(&target.join("old"), &source));
         // still mise's, so it goes once nothing goes through it
         let report = sync_skills(&target, &[], &roots, true).unwrap();
