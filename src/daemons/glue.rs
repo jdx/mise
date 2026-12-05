@@ -16,6 +16,7 @@ use crate::args::ToolArg;
 use crate::config::Config;
 use crate::config::config_file::mise_toml::MiseToml;
 use crate::config::env_directive::EnvDirective;
+use crate::env_diff::EnvMap;
 use crate::task::GetMatchingExt;
 use crate::toolset::{ToolRequest, ToolRequestSet, ToolSource, Toolset, ToolsetBuilder};
 
@@ -69,23 +70,30 @@ fn ensure_foreign_root_trusted(config: &Config, root: &Path, paths: &[PathBuf]) 
 /// caller inside a spawned task would not compile if this future contained it.
 pub async fn toolset_resolved(config: &Arc<Config>) -> Result<Toolset> {
     let pitchfork: ToolArg = "pitchfork".parse()?;
-    let args = if !config
+    let configured = config
         .get_tool_request_set()
         .await?
         .tools
         .keys()
-        .any(|ba| crate::install_context::backend_args_match(&pitchfork.ba, ba))
-    {
-        vec![pitchfork]
-    } else {
-        vec![]
-    };
+        .any(|ba| crate::install_context::backend_args_match(&pitchfork.ba, ba));
+    let ts = resolve_toolset(config, &[]).await?;
+    // A pitchfork the user installed themself (with cargo, brew, ...) is used
+    // as it is. Only when `[tools]` asks for none and there is none to be found
+    // does mise bring in the latest release. The search is over the PATH that
+    // `runtime_from_toolset` takes the binary from.
+    if configured || which_pitchfork(&ts.env_with_path(config).await?).is_some() {
+        return Ok(ts);
+    }
+    resolve_toolset(config, &[pitchfork]).await
+}
+
+async fn resolve_toolset(config: &Arc<Config>, args: &[ToolArg]) -> Result<Toolset> {
     // Resolve from what is on disk. `install_missing_versions` re-resolves the
     // specific requests it has to fetch, so an already-satisfied project costs
     // no network round trip -- which matters when this runs on every `mise run`
     // of a task that requires daemons.
     ToolsetBuilder::new()
-        .with_args(&args)
+        .with_args(args)
         .with_default_to_latest(true)
         .with_resolve_options(crate::toolset::ResolveOptions {
             offline: true,
@@ -93,6 +101,13 @@ pub async fn toolset_resolved(config: &Arc<Config>) -> Result<Toolset> {
         })
         .build(config)
         .await
+}
+
+/// The pitchfork on the PATH of `env`. Shim directories do not count: a shim
+/// re-enters mise rather than being a pitchfork of its own.
+fn which_pitchfork(env: &EnvMap) -> Option<PathBuf> {
+    let path = env.get(&*crate::env::PATH_KEY)?;
+    crate::backend::which_in_path_value_no_shims_spawnable("pitchfork", path.as_ref())
 }
 
 /// The tools of `ts` that installing for `set` needs: pitchfork, each daemon's
@@ -232,16 +247,13 @@ pub async fn runtime_from_toolset(
     fallback: Option<&Path>,
 ) -> Result<Runtime> {
     let env = ts.env_with_path(config).await?;
-    let bin = which::which_in(
-        "pitchfork",
-        env.get(&*crate::env::PATH_KEY),
-        crate::dirs::CWD.as_deref().unwrap_or(Path::new(".")),
-    )
-    .ok()
-    .or_else(|| fallback.filter(|p| p.is_file()).map(Path::to_path_buf))
-    .ok_or_else(|| {
-        eyre::eyre!("daemons require pitchfork; run `mise use pitchfork` or `mise daemons start`")
-    })?;
+    let bin = which_pitchfork(&env)
+        .or_else(|| fallback.filter(|p| p.is_file()).map(Path::to_path_buf))
+        .ok_or_else(|| {
+            eyre::eyre!(
+                "daemons require pitchfork; run `mise use pitchfork` or `mise daemons start`"
+            )
+        })?;
     Ok(Runtime { bin, env })
 }
 
