@@ -607,6 +607,16 @@ pub struct SyncReport {
     pub skipped: Vec<(String, String)>,
 }
 
+/// Whether `link` points where `target` records. Windows reports a junction's
+/// target with a verbatim prefix, so both sides are simplified; a target that
+/// still exists is also matched by identity.
+fn points_at(link: &Path, target: &str) -> bool {
+    std::fs::read_link(link).is_ok_and(|t| {
+        dunce::simplified(&t) == dunce::simplified(Path::new(target))
+            || same_file::is_same_file(link, target).unwrap_or(false)
+    })
+}
+
 /// Link each skill into `dir` under its name. Only links mise made, which
 /// it records in [`SYNC_STATE`] beside them and which point into one of
 /// `roots` (see [`link_roots`]), are ever
@@ -641,15 +651,6 @@ pub fn sync_skills(
     // Mise's own link: recorded under this name, still a link, still
     // pointing exactly where mise pointed it, and that is inside installs or
     // recorded as made for a `path:` source.
-    // Where a link points, as recorded. Windows reports a junction's target
-    // with a verbatim prefix, so both sides are simplified; a target that
-    // still exists is also matched by identity.
-    let points_at = |link: &Path, target: &str| {
-        std::fs::read_link(link).is_ok_and(|t| {
-            dunce::simplified(&t) == dunce::simplified(Path::new(target))
-                || same_file::is_same_file(link, target).unwrap_or(false)
-        })
-    };
     let ours = |name: &str, link: &Path| {
         before.get(name).is_some_and(|target| {
             file::is_symlink_or_junction(link)
@@ -681,38 +682,12 @@ pub fn sync_skills(
     if !wanted.is_empty() {
         file::create_dir_all(dir)?;
     }
-    // links mise made that a `path:` source has since named as itself
-    let mut held: BTreeMap<String, String> = BTreeMap::new();
     for (name, skill) in &wanted {
         let link = dir.join(name);
         // A `path:` source that already is what is at its name here, such as
         // one kept in `.agents/skills` and linked into other directories, has
         // nothing to link. Replacing a link there would point it at itself.
         if skill.local && is_in_place(&link, &skill.path) {
-            // still mise's, so that it can be pruned or replaced later
-            if ours(name, &link)
-                && let Some(target) = before.get(*name)
-            {
-                held.insert(name.to_string(), target.clone());
-            }
-            continue;
-        }
-        // Replacing a link the source is reached through would leave the two
-        // pointing at each other.
-        if skill.local && is_reached_through(&skill.path, &link) {
-            if ours(name, &link)
-                && let Some(target) = before.get(*name)
-            {
-                held.insert(name.to_string(), target.clone());
-            }
-            report.skipped.push((
-                name.to_string(),
-                format!(
-                    "its source {} is inside {}, which the link would replace",
-                    skill.path.display(),
-                    link.display()
-                ),
-            ));
             continue;
         }
         // Already right, and mise's: a link a person made to the same place
@@ -751,29 +726,12 @@ pub fn sync_skills(
                 .map(|skill| (name.clone(), skill.path.display().to_string()))
         })
         .collect();
-    made.extend(held);
     if prune && dir.is_dir() {
         for entry in file::ls(dir)? {
             let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
             if !wanted.contains_key(name) && ours(name, &entry) {
-                let user = wanted
-                    .values()
-                    .find(|skill| skill.local && goes_through(&skill.path, &entry, 0));
-                if let Some(user) = user {
-                    if let Some(target) = before.get(name) {
-                        made.insert(name.to_string(), target.clone());
-                    }
-                    report.skipped.push((
-                        name.to_string(),
-                        format!(
-                            "not removed, as the source of {} goes through it",
-                            user.name
-                        ),
-                    ));
-                    continue;
-                }
                 file::remove_all(&entry)?;
                 current.remove(name);
                 persist(&current, &local)?;
@@ -820,15 +778,14 @@ fn is_in_place(link: &Path, source: &Path) -> bool {
             && same_file::is_same_file(link, source).unwrap_or(false)
 }
 
-/// Whether replacing the link at `link` would change what `source` leads to:
-/// whether following it goes through that link, as written or by way of other
-/// links.
-fn is_reached_through(source: &Path, link: &Path) -> bool {
-    file::is_symlink_or_junction(link) && goes_through(source, link, 0)
+/// The first link mise made that looking `path` up goes through, in whichever
+/// directory it is. A `path:` source may not rest on one: a sync moves and
+/// prunes those, from wherever it runs, and one could end up leading to itself.
+fn mise_link_on(path: &Path) -> Option<PathBuf> {
+    link_on(path, 0)
 }
 
-/// Whether looking `path` up passes the entry `link`, or ends at it.
-fn goes_through(path: &Path, link: &Path, links: u8) -> bool {
+fn link_on(path: &Path, links: u8) -> Option<PathBuf> {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let mut at = PathBuf::new();
     let mut parts = path.components();
@@ -838,17 +795,31 @@ fn goes_through(path: &Path, link: &Path, links: u8) -> bool {
             continue;
         }
         at.push(part);
-        if is_slot(&at, link) {
-            return true;
-        }
         if links < MAX_LINKS
             && let Ok(target) = std::fs::read_link(&at)
         {
+            if is_recorded(&at) {
+                return Some(at);
+            }
             at.pop();
-            return goes_through(&at.join(target).join(parts.as_path()), link, links + 1);
+            return link_on(&at.join(target).join(parts.as_path()), links + 1);
         }
     }
-    false
+    None
+}
+
+/// Whether the state beside `link` records it as one mise made. A state that
+/// cannot be read records nothing here; syncing that directory reports it.
+fn is_recorded(link: &Path) -> bool {
+    let (Some(dir), Some(name)) = (link.parent(), link.file_name().and_then(|n| n.to_str())) else {
+        return false;
+    };
+    read_sync_state(dir).is_ok_and(|state| {
+        state
+            .links
+            .get(name)
+            .is_some_and(|target| points_at(link, target))
+    })
 }
 
 #[cfg(test)]
@@ -1087,64 +1058,32 @@ mod tests {
     }
 
     #[test]
-    fn a_source_reached_through_its_own_link_is_left_alone() {
+    fn a_source_through_a_link_mise_made_is_found() {
         let dir = tempfile::tempdir().unwrap();
         let roots = [dir.path().join("installs")];
         let fetched = roots[0].join("web");
         std::fs::create_dir_all(fetched.join("sub")).unwrap();
         let target = dir.path().join("skills");
-        let skill = |path: &Path, local| Skill {
+        let skill = Skill {
             name: "web".into(),
             tool: "tool".into(),
             version: "1".into(),
-            path: path.to_path_buf(),
-            local,
+            path: fetched.clone(),
+            local: false,
         };
-        sync_skills(&target, &[skill(&fetched, false)], &roots, false).unwrap();
-        let inside = skill(&target.join("web/sub"), true);
-        let report = sync_skills(&target, &[inside], &roots, true).unwrap();
-        assert_eq!(report.linked, Vec::<String>::new());
-        assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
-        assert!(file::is_symlink_to(&target.join("web"), &fetched));
-        assert!(read_sync_state(&target).unwrap().links.contains_key("web"));
-        // nor when another link is what leads through it
+        sync_skills(&target, &[skill], &roots, false).unwrap();
+        let web = target.join("web");
+        assert_eq!(mise_link_on(&web), Some(web.clone()));
+        assert_eq!(mise_link_on(&web.join("sub")), Some(web.clone()));
+        // by way of a link that is not mise's
         let alias = dir.path().join("alias");
-        file::make_symlink(&target.join("web/sub"), &alias).unwrap();
-        let report = sync_skills(&target, &[skill(&alias, true)], &roots, true).unwrap();
-        assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
-        assert!(file::is_symlink_to(&target.join("web"), &fetched));
-    }
-
-    #[test]
-    fn pruning_keeps_a_link_a_wanted_source_goes_through() {
-        let dir = tempfile::tempdir().unwrap();
-        let roots = [dir.path().join("installs")];
-        let source = dir.path().join("elsewhere");
-        std::fs::create_dir_all(&source).unwrap();
-        let target = dir.path().join("skills");
-        let skill = |name: &str, path: &Path| Skill {
-            name: name.into(),
-            tool: "path:x".into(),
-            version: "local".into(),
-            path: path.to_path_buf(),
-            local: true,
-        };
-        sync_skills(&target, &[skill("old", &source)], &roots, false).unwrap();
-        let new = skill("new", &target.join("old"));
-        let report = sync_skills(&target, std::slice::from_ref(&new), &roots, true).unwrap();
-        assert_eq!(report.linked, ["new"]);
-        assert_eq!(report.pruned, Vec::<String>::new());
-        assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
-        assert!(file::is_symlink_to(&target.join("old"), &source));
-        // so is one that only another link leads through
-        let alias = dir.path().join("alias");
-        file::make_symlink(&target.join("old"), &alias).unwrap();
-        let report = sync_skills(&target, &[skill("new", &alias)], &roots, true).unwrap();
-        assert_eq!(report.pruned, Vec::<String>::new());
-        assert!(file::is_symlink_to(&target.join("old"), &source));
-        // still mise's, so it goes once nothing goes through it
-        let report = sync_skills(&target, &[], &roots, true).unwrap();
-        assert_eq!(report.pruned, ["new", "old"]);
+        file::make_symlink(&web.join("sub"), &alias).unwrap();
+        assert!(mise_link_on(&alias).is_some_and(|link| same_dir(&link, &web)));
+        // the directory itself, and a link a person made, are theirs to name
+        assert_eq!(mise_link_on(&fetched.join("sub")), None);
+        let own = target.join("own");
+        file::make_symlink(&fetched, &own).unwrap();
+        assert_eq!(mise_link_on(&own), None);
     }
 
     #[test]
@@ -1183,19 +1122,6 @@ mod tests {
         let report = sync_skills(&claude, &skills[..1], &roots, true).unwrap();
         assert_eq!(report.pruned, ["moved"]);
         assert!(moved.is_dir(), "only the link goes");
-
-        // A link mise made stays mise's when the source comes to name it.
-        let report = sync_skills(&claude, &skills[..1], &roots, false).unwrap();
-        assert_eq!(report.unchanged, ["kept"]);
-        let report = sync_skills(
-            &claude,
-            &[skill("kept", &claude.join("kept"))],
-            &roots,
-            true,
-        )
-        .unwrap();
-        assert_eq!(report, SyncReport::default());
-        assert!(read_sync_state(&claude).unwrap().links.contains_key("kept"));
 
         // A source that moved takes its link along, and one that is gone
         // can still be pruned.

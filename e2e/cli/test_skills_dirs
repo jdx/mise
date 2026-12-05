@@ -54,6 +54,17 @@ assert "git status --porcelain --untracked-files=all" "?? .agents/skills/kept/SK
 ?? mise.toml
 ?? skills/release-notes/SKILL.md"
 
+# A source may not rest on a link mise made, which a sync may move or prune.
+cp mise.toml mise.toml.keep
+cat >>mise.toml <<EOF
+
+[skills.borrowed]
+source = "path:.claude/skills/release-notes"
+EOF
+assert_contains "mise skills ls 2>&1" "a link mise made"
+assert_fail "mise install" "could not fetch skills: borrowed"
+mv mise.toml.keep mise.toml
+
 # Pruning applies to each directory.
 cat >mise.toml <<EOF
 [settings.skills]

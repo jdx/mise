@@ -292,8 +292,10 @@ that declares it, which for a project's `mise.toml` is the directory it is in,
 and for the global config is your home directory. Absolute paths and a leading
 `~` work too. It takes no `path` or `ref`.
 
-As with a skill that cannot be fetched, `mise install` fails when the directory
-holds no `SKILL.md`.
+Name the directory itself: a source that goes through a link `mise skills sync`
+made is refused, since a later sync may move or prune that link. As with a skill
+that cannot be fetched, `mise install` fails when the directory cannot be used,
+for instance when it holds no `SKILL.md`.
 
 Nothing is fetched or locked: the link points at the directory, so an agent sees
 your edits at once. Run `mise skills sync` after adding or renaming an entry. A

@@ -12,7 +12,7 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use mise_config::skills::SkillDecl;
 
-use super::{DeclaredSkills, MissingSkill, Skill, SkillsScope};
+use super::{DeclaredSkills, MissingSkill, Skill, SkillsScope, mise_link_on};
 use crate::args::BackendArg;
 use crate::config::config_file::config_root::config_root;
 use crate::config::settings::SettingsExt;
@@ -548,22 +548,21 @@ pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkil
     let mut skills = DeclaredSkills::default();
     for declaration in declarations(config, scope)? {
         if let Some(dir) = declaration.local_dir() {
-            if dir.join("SKILL.md").is_file() {
-                skills.found.push(Skill {
+            match local_problem(&dir) {
+                None => skills.found.push(Skill {
                     name: declaration.name,
                     tool: declaration.decl.source,
                     version: LOCAL_VERSION.to_string(),
                     path: dir,
                     local: true,
-                });
-            } else {
-                skills.missing.push(MissingSkill {
+                }),
+                Some(why) => skills.missing.push(MissingSkill {
                     name: declaration.name,
                     tool: declaration.decl.source,
                     version: LOCAL_VERSION.to_string(),
-                    why: format!("{} holds no SKILL.md", display_path(&dir)),
+                    why,
                     from_config: true,
-                });
+                }),
             }
             continue;
         }
@@ -700,19 +699,27 @@ pub async fn fetch_declared(
     Ok(outcome)
 }
 
+/// Why the directory a `path:` source names cannot be linked, if it cannot.
+fn local_problem(dir: &Path) -> Option<String> {
+    if let Some(link) = mise_link_on(dir) {
+        return Some(format!(
+            "{} goes through {}, a link mise made; name the directory it leads to",
+            display_path(dir),
+            display_path(&link)
+        ));
+    }
+    (!dir.join("SKILL.md").is_file()).then(|| format!("{} holds no SKILL.md", display_path(dir)))
+}
+
 /// The `path:` skills with nothing to link, each reported. They fail an install
 /// as a skill that cannot be fetched does.
 fn absent_local_skills(declarations: &[Declaration]) -> Vec<String> {
     let mut absent = vec![];
     for declaration in declarations {
-        if let Some(dir) = declaration.local_dir()
-            && !dir.join("SKILL.md").is_file()
-        {
+        if let Some(why) = declaration.local_dir().and_then(|dir| local_problem(&dir)) {
             warn!(
-                "could not use skill {} from {}: {} holds no SKILL.md",
-                declaration.name,
-                declaration.decl.source,
-                display_path(&dir)
+                "could not use skill {} from {}: {why}",
+                declaration.name, declaration.decl.source
             );
             absent.push(declaration.name.clone());
         }
