@@ -475,9 +475,13 @@ impl TaskArtifactCacheBuilder {
 
 /// Whether `path` can be read and its content still hashes to `expected`.
 fn has_content_hash(path: &Path, expected: &str) -> bool {
-    // Only regular files: opening a FIFO that replaced a source would block.
-    fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
-        && hash::file_hash_blake3(path, None).is_ok_and(|actual| actual == expected)
+    // Anything but a regular file is refused from the opened handle, so a FIFO
+    // that replaced the source cannot block the read.
+    let Ok(source) = file::open_regular_file(path) else {
+        return false;
+    };
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(source).is_ok() && hasher.finalize().to_hex().as_str() == expected
 }
 
 fn source_changed_since(path: &Path, since: SystemTime) -> bool {
