@@ -140,3 +140,16 @@ assert "cat .claude/skills/everywhere/SKILL.md" "# everywhere"
 rm -rf .agents .claude
 assert_succeed "mise skills sync"
 assert "cat .claude/skills/everywhere/SKILL.md" "# everywhere"
+
+# When the project's pass over a shared directory fails, the global one still
+# reaches the directory the alias would have been.
+rm -rf .agents .claude
+: >.agents
+MISE_SKILLS_AUTO_SYNC=1 assert_succeed "mise install"
+assert "cat .claude/skills/everywhere/SKILL.md" "# everywhere"
+
+# Nor does a failure through a link stop another spelling of the directory.
+rm -rf .agents .claude
+ln -s "$HOME/real" "$HOME/alias"
+assert_fail "MISE_SKILLS_DIRS=alias/skills:real/skills mise skills sync"
+assert "cat real/skills/at-home/SKILL.md" "# at home"

@@ -110,7 +110,8 @@ impl SkillsSync {
         let mut done: Vec<PathBuf> = vec![];
         let mut failed = vec![];
         for (target, skills) in collected {
-            // two entries of `skills.dirs` can name one directory through a link
+            // two entries of `skills.dirs` can name one directory through a
+            // link. After one that failed, the other is still tried.
             if skills.is_empty() && !prune
                 || done
                     .iter()
@@ -118,9 +119,8 @@ impl SkillsSync {
             {
                 continue;
             }
-            done.push(target.dir.clone());
             match sync_one(&target, &skills, prune) {
-                Ok(()) => {}
+                Ok(()) => done.push(target.dir.clone()),
                 // the other directories are still synced
                 Err(err) if several => {
                     let dir = display_path(&target.dir);

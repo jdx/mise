@@ -385,13 +385,10 @@ pub async fn scoped_skills(config: &Arc<Config>, scope: SkillsScope) -> Result<D
 pub async fn auto_sync_skills(config: &Arc<Config>) {
     // Installing or upgrading a global tool moves its skills too. A directory
     // both the project and the home directory use (a project rooted at home,
-    // or an absolute `skills.dir`) is written once, with the tools of both.
+    // or an absolute `skills.dir`) is planned twice, each time with the tools
+    // of both, and written once.
     let mut syncs = project_root_syncs(config);
-    let rest: Vec<_> = global_syncs(config)
-        .into_iter()
-        .filter(|global| !syncs.iter().any(|sync| sync.target.meets(&global.target)))
-        .collect();
-    syncs.extend(rest);
+    syncs.extend(global_syncs(config));
     auto_sync(config, syncs).await;
 }
 
@@ -491,12 +488,14 @@ async fn auto_sync(config: &Arc<Config>, syncs: Vec<PlannedSync>) {
     }
     let mut done: Vec<PathBuf> = vec![];
     for PlannedSync { target, scope } in syncs {
-        // two entries of `skills.dirs` can name one directory through a link
+        // two plans can name one directory, perhaps through a link. After one
+        // that failed, the other is still tried.
         if done.iter().any(|dir| same_dir(dir, &target.dir)) {
             continue;
         }
-        done.push(target.dir.clone());
-        auto_sync_into(config, &target, scope).await;
+        if auto_sync_into(config, &target, scope).await {
+            done.push(target.dir.clone());
+        }
     }
 }
 
@@ -508,7 +507,8 @@ fn hint_scope(syncs: &[PlannedSync]) -> Option<SkillsScope> {
         .find(|scope| syncs.iter().any(|sync| sync.scope == *scope))
 }
 
-async fn auto_sync_into(config: &Arc<Config>, target: &SkillsTarget, scope: SkillsScope) {
+/// Sync one directory, reporting problems, and say whether it worked.
+async fn auto_sync_into(config: &Arc<Config>, target: &SkillsTarget, scope: SkillsScope) -> bool {
     let settings = Settings::get();
     let dir = &target.dir;
     let result = async {
@@ -551,11 +551,15 @@ async fn auto_sync_into(config: &Arc<Config>, target: &SkillsTarget, scope: Skil
             for (name, why) in &report.skipped {
                 warn!("skipped skill {name}: {why}");
             }
+            true
         }
-        Err(err) => warn!(
-            "could not sync skills into {}: {err:#}",
-            file::display_path(dir)
-        ),
+        Err(err) => {
+            warn!(
+                "could not sync skills into {}: {err:#}",
+                file::display_path(dir)
+            );
+            false
+        }
     }
 }
 
@@ -754,6 +758,22 @@ pub fn sync_skills(
                 continue;
             };
             if !wanted.contains_key(name) && ours(name, &entry) {
+                let user = wanted.values().find(|skill| {
+                    skill.local && skill.path.ancestors().any(|at| is_slot(at, &entry))
+                });
+                if let Some(user) = user {
+                    if let Some(target) = before.get(name) {
+                        made.insert(name.to_string(), target.clone());
+                    }
+                    report.skipped.push((
+                        name.to_string(),
+                        format!(
+                            "not removed, as the source of {} goes through it",
+                            user.name
+                        ),
+                    ));
+                    continue;
+                }
                 file::remove_all(&entry)?;
                 current.remove(name);
                 persist(&current, &local)?;
@@ -784,14 +804,18 @@ pub fn sync_skills(
     Ok(report)
 }
 
-/// Whether the skill at `source` is itself what `link` names.
-fn is_in_place(link: &Path, source: &Path) -> bool {
-    let names_the_slot = source.file_name() == link.file_name()
-        && source
+/// Whether `path` names the entry `link`, however its directory is spelled.
+fn is_slot(path: &Path, link: &Path) -> bool {
+    path.file_name() == link.file_name()
+        && path
             .parent()
             .zip(link.parent())
-            .is_some_and(|(a, b)| same_dir(a, b));
-    names_the_slot
+            .is_some_and(|(a, b)| same_dir(a, b))
+}
+
+/// Whether the skill at `source` is itself what `link` names.
+fn is_in_place(link: &Path, source: &Path) -> bool {
+    is_slot(source, link)
         || !file::is_symlink_or_junction(link)
             && same_file::is_same_file(link, source).unwrap_or(false)
 }
@@ -799,14 +823,7 @@ fn is_in_place(link: &Path, source: &Path) -> bool {
 /// Whether the path to `source` goes through the link at `link`, to somewhere
 /// below it.
 fn is_reached_through(source: &Path, link: &Path) -> bool {
-    file::is_symlink_or_junction(link)
-        && source.ancestors().skip(1).any(|up| {
-            up.file_name() == link.file_name()
-                && up
-                    .parent()
-                    .zip(link.parent())
-                    .is_some_and(|(a, b)| same_dir(a, b))
-        })
+    file::is_symlink_or_junction(link) && source.ancestors().skip(1).any(|up| is_slot(up, link))
 }
 
 #[cfg(test)]
@@ -1065,6 +1082,32 @@ mod tests {
         assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
         assert!(file::is_symlink_to(&target.join("web"), &fetched));
         assert!(read_sync_state(&target).unwrap().links.contains_key("web"));
+    }
+
+    #[test]
+    fn pruning_keeps_a_link_a_wanted_source_goes_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = [dir.path().join("installs")];
+        let source = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&source).unwrap();
+        let target = dir.path().join("skills");
+        let skill = |name: &str, path: &Path| Skill {
+            name: name.into(),
+            tool: "path:x".into(),
+            version: "local".into(),
+            path: path.to_path_buf(),
+            local: true,
+        };
+        sync_skills(&target, &[skill("old", &source)], &roots, false).unwrap();
+        let new = skill("new", &target.join("old"));
+        let report = sync_skills(&target, std::slice::from_ref(&new), &roots, true).unwrap();
+        assert_eq!(report.linked, ["new"]);
+        assert_eq!(report.pruned, Vec::<String>::new());
+        assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
+        assert!(file::is_symlink_to(&target.join("old"), &source));
+        // still mise's, so it goes once nothing goes through it
+        let report = sync_skills(&target, &[], &roots, true).unwrap();
+        assert_eq!(report.pruned, ["new", "old"]);
     }
 
     #[test]
