@@ -263,7 +263,9 @@ version = "2"
 `version` is `latest`, or a version or version prefix, and selects a GitHub
 release as a [`github:`](/dev-tools/backends/github.html) tool's version does: a
 leading `v` is left off the tag, and prereleases are skipped unless named in
-full. The release needs no assets, because mise reads the skill from the source
+full. As for a tool, a release whose version is exactly what you wrote wins over
+longer ones: `version = "2"` stays on a release tagged `v2` where the repository
+publishes one. The release needs no assets, because mise reads the skill from the source
 at its tag. A skill takes `ref` or `version`, not both. Tags with no GitHub
 release, and other tag prefixes such as `cli-2.0.0`, need `ref`.
 
@@ -325,7 +327,9 @@ mise outdated                      # tools and skills that would move
 
 [`mise outdated`](/cli/outdated.html) without a tool argument lists each skill an
 upgrade would move as `skill:<name>`, with release tags for a skill that has
-`version` and short commits otherwise.
+`version` and short commits otherwise. Where the project and the global config
+both declare a name that would move, `--json` keys the global one
+`skill:<name>:global`.
 
 An upgrade resolves each skill's `ref` or `version` again, fetches the commit it names, and
 records it in `mise.lock`. A `ref` that is a full commit SHA never moves, and

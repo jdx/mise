@@ -278,7 +278,13 @@ impl Outdated {
             map.insert(o.name.to_string(), serde_json::to_value(o)?);
         }
         for skill in skills {
-            map.insert(skill.name.to_string(), serde_json::to_value(skill)?);
+            // a project and the global config may declare one name, and the
+            // project's, listed first, keeps the plain key; no name holds a `:`
+            let mut key = skill.name.clone();
+            if map.contains_key(&key) {
+                key.push_str(":global");
+            }
+            map.insert(key, serde_json::to_value(skill)?);
         }
         miseprintln!("{}", serde_json::to_string_pretty(&map)?);
         Ok(())

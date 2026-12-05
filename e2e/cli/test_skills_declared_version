@@ -40,6 +40,17 @@ assert_contains "mise outdated --json" "\"current\": \"$old\""
 # naming tools leaves skills alone
 assert_not_contains "mise outdated tiny 2>&1" "skill:registry-submission"
 assert_not_contains "MISE_LOCKED=1 mise outdated 2>&1" "skill:registry-submission"
+# a project and the global config may each declare the name
+mkdir -p "$MISE_CONFIG_DIR"
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[skills.registry-submission]
+source = "github:jdx/mise"
+path = "$skill"
+version = "2026"
+EOF
+assert_contains "mise outdated --json" '"skill:registry-submission":'
+assert_contains "mise outdated --json" '"skill:registry-submission:global":'
+rm "$MISE_CONFIG_DIR/config.toml"
 # looking changes nothing
 assert_contains "cat mise.lock" "tag = \"$old\""
 

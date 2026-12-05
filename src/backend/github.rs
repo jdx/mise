@@ -3731,6 +3731,11 @@ impl UnifiedGitBackend {
         let repo = self.repo();
         let raw_opts = ToolVersionOptions::default();
         let opts = self.options(&raw_opts);
+        // `latest` asks to follow releases, so it names none in full, not even a
+        // rolling release tagged `latest`
+        let names = |release: &github::ReleaseVersion, info: &VersionInfo| {
+            query != "latest" && (info.version == query || release.tag_name == query)
+        };
         // oldest first, each by the version a `github:` tool would list it as
         let listed = releases
             .iter()
@@ -3744,9 +3749,7 @@ impl UnifiedGitBackend {
                 (release, info)
             })
             // a prerelease only when named in full
-            .filter(|(release, info)| {
-                !release.prerelease || info.version == query || release.tag_name == query
-            })
+            .filter(|(release, info)| !release.prerelease || names(release, info))
             .collect::<Vec<_>>();
         let versions = listed
             .iter()
@@ -3756,13 +3759,26 @@ impl UnifiedGitBackend {
             .fuzzy_match_filter(versions.clone(), query, true)
             .into_iter()
             .collect();
+        if query == "latest" {
+            matching.remove("latest");
+        }
         // releases tagged `nightly` and the like have no number to match
         if matching.is_empty() && query == "latest" {
             matching = versions.into_iter().collect();
         }
+        // the release marked as latest counts whatever its tag looks like, as
+        // it does for a tool
+        if query == "latest" {
+            matching.extend(
+                listed
+                    .iter()
+                    .filter(|(release, _)| Some(release.tag_name.as_str()) == marked)
+                    .map(|(_, info)| info.version.clone()),
+            );
+        }
         let matched = listed
             .into_iter()
-            .filter(|(release, info)| matching.contains(&info.version) || release.tag_name == query)
+            .filter(|(release, info)| matching.contains(&info.version) || names(release, info))
             .collect::<Vec<_>>();
         if matched.is_empty() {
             bail!("{repo} has no release matching version {query:?}");
@@ -3772,7 +3788,7 @@ impl UnifiedGitBackend {
         // a release named in full is the user's own choice, whatever its age
         let exact = matched
             .iter()
-            .rposition(|(release, info)| info.version == query || release.tag_name == query);
+            .rposition(|(release, info)| names(release, info));
         let selected = exact
             .or_else(|| {
                 matched.iter().position(|(release, info)| {
@@ -4615,6 +4631,53 @@ mod release_tag_tests {
         assert_eq!(select("1.5.0", None, None).unwrap(), "v1.5.0");
         assert_eq!(select("3.0.0-rc.1", None, None).unwrap(), "v3.0.0-rc.1");
         assert!(select("4", None, None).is_err());
+    }
+
+    #[test]
+    fn latest_does_not_name_a_release_tagged_latest() {
+        let releases = [
+            release("latest", 9, false),
+            release("v2.0.0", 4, false),
+            release("v1.0.0", 2, false),
+        ];
+        let select = |cutoff: Option<&str>, marked| {
+            UnifiedGitBackend::from_arg(BackendArg::from("github:o/r")).select_release_tag(
+                &releases,
+                "latest",
+                cutoff.map(|c| c.parse::<Timestamp>().unwrap()),
+                None,
+                marked,
+            )
+        };
+        assert_eq!(select(None, Some("v2.0.0")).unwrap(), "v2.0.0");
+        assert_eq!(select(None, None).unwrap(), "v2.0.0");
+        assert_eq!(
+            select(Some("2026-01-03T00:00:00Z"), None).unwrap(),
+            "v1.0.0"
+        );
+        // the repository's own choice stands, once old enough
+        assert_eq!(select(None, Some("latest")).unwrap(), "latest");
+        let held = select(Some("2026-01-05T00:00:00Z"), Some("latest"));
+        assert_eq!(held.unwrap(), "v2.0.0");
+    }
+
+    #[test]
+    fn latest_follows_a_marked_release_without_a_number() {
+        let releases = [
+            release("dev-2026-01a", 9, false),
+            release("v1.0.0", 2, false),
+        ];
+        let select = |cutoff: Option<&str>| {
+            UnifiedGitBackend::from_arg(BackendArg::from("github:o/r")).select_release_tag(
+                &releases,
+                "latest",
+                cutoff.map(|c| c.parse::<Timestamp>().unwrap()),
+                None,
+                Some("dev-2026-01a"),
+            )
+        };
+        assert_eq!(select(None).unwrap(), "dev-2026-01a");
+        assert_eq!(select(Some("2026-01-05T00:00:00Z")).unwrap(), "v1.0.0");
     }
 
     #[test]
