@@ -611,32 +611,31 @@ pub struct SyncReport {
 
 /// Whether `link` reads as `target` records. A person's link that leads there
 /// by another way is theirs, so what the target resolves to does not count.
-/// Windows reports a junction's target with a verbatim prefix, so both sides
-/// are simplified, and may spell it otherwise than it was given: there a link
-/// into mise's own directories is also matched by identity. A `local` one is
-/// not, as its target is anywhere.
-fn points_at(link: &Path, target: &str, local: bool) -> bool {
+/// Windows may report a junction's target with a verbatim prefix, and a
+/// junction is made with its `.` and `..` already applied, so there those
+/// differences in spelling are ignored.
+fn points_at(link: &Path, target: &str) -> bool {
     let recorded = Path::new(target);
     std::fs::read_link(link).is_ok_and(|actual| {
         dunce::simplified(&actual) == dunce::simplified(recorded)
-            // mise writes absolute targets, so a relative one is not its own.
-            // A junction is made with its `.` and `..` already applied.
-            || cfg!(windows)
-                && actual.is_absolute()
-                && (same_normalized(&actual, recorded)
-                    || !local && same_file::is_same_file(link, recorded).unwrap_or(false))
+            || cfg!(windows) && same_normalized(&actual, recorded)
     })
 }
 
-/// Whether two absolute paths are the same once their `.` and `..` are applied.
-/// A relative one, which would be read from the working directory, matches
-/// nothing.
+/// Whether two absolute paths are the same once any verbatim prefix is dropped
+/// and their `.` and `..` are applied. A relative one, which would be read
+/// from the working directory, matches nothing: mise writes no such link.
 fn same_normalized(a: &Path, b: &Path) -> bool {
     matches!((normalized(a), normalized(b)), (Some(a), Some(b)) if a == b)
 }
 
 fn normalized(path: &Path) -> Option<PathBuf> {
-    let path = dunce::simplified(path);
+    // `dunce` keeps the prefix of a path too long to do without it
+    let path = path
+        .to_str()
+        .and_then(|text| text.strip_prefix(r"\\?\"))
+        .filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
+        .map_or(path, Path::new);
     if !path.is_absolute() {
         return None;
     }
@@ -680,7 +679,7 @@ pub fn sync_skills(
     let ours = |name: &str, link: &Path| {
         before.get(name).is_some_and(|target| {
             file::is_symlink_or_junction(link)
-                && points_at(link, target, before_local.contains(name))
+                && points_at(link, target)
                 && (before_local.contains(name)
                     || roots
                         .iter()
@@ -721,7 +720,7 @@ pub fn sync_skills(
         let right = || {
             if skill.local {
                 // as written: the record has to keep matching the link
-                points_at(&link, &skill.path.display().to_string(), true)
+                points_at(&link, &skill.path.display().to_string())
             } else {
                 file::is_symlink_to(&link, &skill.path)
             }
@@ -780,8 +779,7 @@ pub fn sync_skills(
                 .iter()
                 .filter(|(name, target)| {
                     let link = dir.join(name);
-                    file::is_symlink_or_junction(&link)
-                        && points_at(&link, target, before_local.contains(*name))
+                    file::is_symlink_or_junction(&link) && points_at(&link, target)
                 })
                 .map(|(name, target)| (name.clone(), target.clone())),
         );
@@ -863,7 +861,7 @@ fn is_recorded(link: &Path) -> bool {
         state
             .links
             .get(name)
-            .is_some_and(|target| points_at(link, target, state.local.contains(name)))
+            .is_some_and(|target| points_at(link, target))
     })
 }
 
