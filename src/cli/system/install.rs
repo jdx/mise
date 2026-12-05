@@ -471,7 +471,7 @@ async fn mutate_repos(
     skip_dirty: bool,
     mutation: RepoMutation,
     is_target: impl Fn(&system::repos::RepoStatus) -> bool,
-    mutate: impl FnOnce(&[system::repos::RepoStatus], bool) -> Result<()>,
+    mutate: impl FnOnce(&[system::repos::RepoStatus], bool) -> Result<Vec<std::path::PathBuf>>,
 ) -> Result<()> {
     use crate::system::repos;
     if repos.is_empty() {
@@ -514,9 +514,14 @@ async fn mutate_repos(
             return Ok(());
         }
     }
-    mutate(&targets, dry_run)?;
-    if !dry_run {
-        info!("repos: {} {}", mutation.completed_verb, list.join(", "));
+    let skipped = mutate(&targets, dry_run)?;
+    let done = targets
+        .iter()
+        .filter(|s| !skipped.contains(&s.request.path))
+        .map(|s| s.request.to_string())
+        .collect::<Vec<_>>();
+    if !dry_run && !done.is_empty() {
+        info!("repos: {} {}", mutation.completed_verb, done.join(", "));
     }
     Ok(())
 }

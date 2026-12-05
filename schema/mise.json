@@ -10134,6 +10134,10 @@
               "submodules": {
                 "type": "boolean",
                 "description": "clone with `--recurse-submodules`; applies to the first clone only"
+              },
+              "optional": {
+                "type": "boolean",
+                "description": "when git cannot clone or update this repository, warn and go on with the run instead of stopping it"
               }
             },
             "required": ["url"],

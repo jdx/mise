@@ -33,6 +33,8 @@ pub struct RepoRequest {
     pub depth: Option<u32>,
     /// `git clone --recurse-submodules`; only applies to the first clone.
     pub submodules: bool,
+    /// A git failure while cloning or updating warns instead of failing.
+    pub optional: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +159,7 @@ impl RepoRequest {
             filter,
             depth: config.depth,
             submodules: config.submodules.unwrap_or(false),
+            optional: config.optional.unwrap_or(false),
         })
     }
 }
@@ -193,36 +196,67 @@ pub fn preflight_statuses(statuses: &[RepoStatus]) -> Result<()> {
 }
 
 /// Apply statuses previously validated with [`preflight_statuses`].
-pub fn apply_statuses(statuses: &[RepoStatus], dry_run: bool) -> Result<()> {
+///
+/// Returns the paths of optional repos that git could not clone or update.
+pub fn apply_statuses(statuses: &[RepoStatus], dry_run: bool) -> Result<Vec<PathBuf>> {
+    let mut skipped = vec![];
     for status in statuses {
+        let request = &status.request;
         match &status.state {
             RepoState::Current => {
-                info!("repos: {} already current", status.request);
+                info!("repos: {request} already current");
             }
-            RepoState::Missing => clone_repo(&status.request, dry_run)?,
-            RepoState::Differs => update_repo(&status.request, dry_run)?,
+            RepoState::Missing => {
+                skip_if_optional(request, &mut skipped, clone_repo(request, dry_run))?
+            }
+            RepoState::Differs => {
+                skip_if_optional(request, &mut skipped, update_repo(request, dry_run))?
+            }
             RepoState::Dirty | RepoState::Conflict(_) => unreachable!("preflighted above"),
         }
     }
-    Ok(())
+    Ok(skipped)
 }
 
 /// Update statuses previously validated with [`preflight_statuses`].
-pub fn update_statuses(statuses: &[RepoStatus], dry_run: bool) -> Result<()> {
+///
+/// Returns the paths of optional repos that git could not clone or update.
+pub fn update_statuses(statuses: &[RepoStatus], dry_run: bool) -> Result<Vec<PathBuf>> {
+    let mut skipped = vec![];
     for status in statuses {
-        match &status.state {
-            RepoState::Missing => clone_repo(&status.request, dry_run)?,
-            RepoState::Differs => update_repo(&status.request, dry_run)?,
-            RepoState::Current if status.request.git_ref.is_none() => {
-                update_unpinned_repo(&status.request, dry_run)?
+        let request = &status.request;
+        let result = match &status.state {
+            RepoState::Missing => clone_repo(request, dry_run),
+            RepoState::Differs => update_repo(request, dry_run),
+            RepoState::Current if request.git_ref.is_none() => {
+                update_unpinned_repo(request, dry_run)
             }
             RepoState::Current => {
-                info!("repos: {} already current", status.request);
+                info!("repos: {request} already current");
+                Ok(())
             }
             RepoState::Dirty | RepoState::Conflict(_) => unreachable!("preflighted above"),
-        }
+        };
+        skip_if_optional(request, &mut skipped, result)?;
     }
-    Ok(())
+    Ok(skipped)
+}
+
+/// Turns the failure of an optional repo into a warning, so the run goes on
+/// and a later one tries again.
+fn skip_if_optional(
+    request: &RepoRequest,
+    skipped: &mut Vec<PathBuf>,
+    result: Result<()>,
+) -> Result<()> {
+    match result {
+        Err(err) if request.optional => {
+            warn!("repos: {request}: {err:#}; skipping it because it is optional");
+            skipped.push(request.path.clone());
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 pub async fn exec(
@@ -1280,6 +1314,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn optional_repo_that_fails_to_clone_is_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        init_repo(&source);
+        let request = |name: &str, url: String, optional| RepoRequest {
+            path_raw: name.to_string(),
+            path: tmp.path().join(name),
+            url,
+            optional,
+            ..Default::default()
+        };
+        let unreachable = format!("file://{}", tmp.path().join("absent").display());
+        let reachable = format!("file://{}", source.display());
+
+        let statuses = status(&[
+            request("unreachable", unreachable.clone(), true),
+            request("reachable", reachable, false),
+        ])
+        .await
+        .unwrap();
+        let skipped = apply_statuses(&statuses, false).unwrap();
+        assert_eq!(skipped, vec![tmp.path().join("unreachable")]);
+        assert!(tmp.path().join("reachable/version.txt").exists());
+
+        let statuses = status(&[request("required", unreachable, false)])
+            .await
+            .unwrap();
+        assert!(apply_statuses(&statuses, false).is_err());
+    }
+
+    #[tokio::test]
     async fn ref_less_update_skips_detached_head() {
         let tmp = tempfile::tempdir().unwrap();
         let source = tmp.path().join("source");
@@ -1525,6 +1590,7 @@ mod tests {
             filter: None,
             depth: None,
             submodules: false,
+            optional: false,
         };
         assert_eq!(
             clone_command_parts(&request),

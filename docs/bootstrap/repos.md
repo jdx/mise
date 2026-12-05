@@ -97,6 +97,35 @@ no effect on an existing checkout, which keeps the shape it was cloned with.
 "~/src/large" = { url = "git@github.com:example/large.git", filter = "blob:none", depth = 1 }
 ```
 
+## Optional repositories {#optional}
+
+By default, a repository that Git cannot clone or update stops the run, and the
+steps after it, such as [dotfiles](/dotfiles.html), do not run. Set
+`optional = true` on a repository that may not be reachable yet. When Git fails
+on it, mise prints a warning, leaves it as it is, and continues. The next run
+tries again.
+
+This helps on a new machine where Git can reach a private repository only after
+something you do by hand, such as signing in to 1Password and turning on its SSH
+agent:
+
+```toml
+[bootstrap.ssh.config."*"]
+identity_agent = "1password"
+
+[bootstrap.repos]
+"~/src/dotfiles" = { url = "https://github.com/example/dotfiles.git" }
+"~/src/private" = { url = "git@github.com:example/private.git", optional = true }
+```
+
+[`[bootstrap.ssh]`](/bootstrap/ssh.html) runs before repositories, so the
+`IdentityAgent` line is already in `~/.ssh/config` when mise clones. Dotfiles
+whose source is inside a repository that was skipped still fail, because the
+source does not exist yet.
+
+`optional` covers Git failures only. A checkout with local changes, or one whose
+origin is a different repository, still stops the run.
+
 ## Choose a ref {#choose-apply-or-update}
 
 What `apply` and
