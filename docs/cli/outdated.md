@@ -16,6 +16,9 @@ config request allows. For `node = "20"`, that is the newest 20.x release;
 pass `--bump` to compare against the newest release overall instead. Run
 `mise upgrade` to install the newer versions.
 
+Without a tool argument, the skills `[skills]` declares that
+`mise upgrade` would move are listed too, as `skill:<name>`.
+
 ## Arguments
 - **`[TOOL@VERSION]…`** — Tools to check, such as `node@20 python@3.10`
 

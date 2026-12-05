@@ -286,11 +286,13 @@ Each `[[skills.<name>]]` entry pins one
 | `source`   | The repository, as the config names it                       |
 | `path`     | The skill's directory in the repository                      |
 | `ref`      | The config's `ref`; absent for the default branch            |
+| `version`  | The config's `version`, for a skill that follows releases    |
+| `tag`      | The tag of the release `version` selected                    |
 | `commit`   | The commit mise fetches                                      |
 | `checksum` | A digest of the names and contents of the files mise fetched |
 
-An entry is read only while the declaration's `source`, `path` and `ref` equal
-its own. A name has more than one entry when the subprojects of a
+An entry is read only while the declaration's `source`, `path`, `ref` and
+`version` equal its own. A name has more than one entry when the subprojects of a
 [monorepo](/dev-tools/mise-lock.html#monorepos) declare it differently.
 
 ## Platform keys

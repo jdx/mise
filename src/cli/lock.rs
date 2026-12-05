@@ -4421,6 +4421,8 @@ mod tests {
                     source: "github:o/r".into(),
                     path: "skills/web".into(),
                     git_ref: None,
+                    version: None,
+                    tag: None,
                     commit: "0".repeat(40),
                     checksum: "blake3:00".into(),
                 };

@@ -14,6 +14,7 @@ use mise_config::skills::SkillDecl;
 
 use super::{DeclaredSkills, MissingSkill, Skill, SkillsScope};
 use crate::args::BackendArg;
+use crate::backend::github::resolve_release_tag;
 use crate::config::config_file::config_root::config_root;
 use crate::config::settings::SettingsExt;
 use crate::config::{Config, ConfigMap, Settings, is_global_config};
@@ -51,9 +52,49 @@ struct Declaration {
     in_locked_root: bool,
 }
 
+/// The commit a skill stands at, and for one that follows releases the tag it
+/// came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Pin {
+    commit: String,
+    tag: Option<String>,
+}
+
+impl Pin {
+    fn of(commit: String) -> Self {
+        Self { commit, tag: None }
+    }
+
+    /// Read what [`Pin::record`] wrote.
+    fn parse(text: &str) -> Option<Self> {
+        let mut lines = text.lines().map(str::trim);
+        let commit = lines.next()?;
+        github::is_full_commit_sha(commit).then(|| Self {
+            commit: commit.to_string(),
+            tag: lines.next().filter(|t| !t.is_empty()).map(str::to_string),
+        })
+    }
+
+    fn record(&self) -> String {
+        match &self.tag {
+            Some(tag) => format!("{}\n{tag}", self.commit),
+            None => self.commit.clone(),
+        }
+    }
+
+    /// The name a person knows it by.
+    fn label(&self) -> &str {
+        self.tag.as_deref().unwrap_or_else(|| short(&self.commit))
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.commit.eq_ignore_ascii_case(&other.commit) && self.tag == other.tag
+    }
+}
+
 /// A skill in the store.
 struct Fetched {
-    commit: String,
+    pin: Pin,
     checksum: String,
     dir: PathBuf,
 }
@@ -77,6 +118,7 @@ impl Declaration {
                     &decl.source,
                     &decl.path_for(&name),
                     decl.git_ref.as_deref(),
+                    decl.version.as_deref(),
                 )
                 .cloned()
         });
@@ -96,11 +138,31 @@ impl Declaration {
         self.decl.path_for(&self.name)
     }
 
+    /// What the config asks for: its `version`, its `ref`, or the default
+    /// branch.
+    fn requested(&self) -> &str {
+        self.decl
+            .version
+            .as_deref()
+            .or(self.decl.git_ref.as_deref())
+            .unwrap_or("HEAD")
+    }
+
+    /// Whether `entry`, locked for this name, answers the declaration.
+    fn answered_by(&self, entry: &LockedSkill) -> bool {
+        entry.answers(
+            &self.decl.source,
+            &self.path(),
+            self.decl.git_ref.as_deref(),
+            self.decl.version.as_deref(),
+        )
+    }
+
     fn repo_dir(&self) -> PathBuf {
         store_dir().join("github.com").join(self.decl.repo())
     }
 
-    /// Where the commit a branch or tag resolved to is remembered, so that a
+    /// Where the commit a branch, tag or version resolved to is remembered, so that a
     /// fetched skill needs no network until its entry changes. Each entry of
     /// each config file remembers its own: what another resolved, perhaps under
     /// other settings, is not this one's choice.
@@ -109,7 +171,11 @@ impl Declaration {
             "{}\0{}\0{}\0{}",
             self.config.display(),
             self.name,
-            self.decl.git_ref.as_deref().unwrap_or("HEAD"),
+            match &self.decl.version {
+                // no ref holds a `:`, so a version is never taken for one
+                Some(version) => format!("version:{version}"),
+                None => self.requested().to_string(),
+            },
             self.path()
         );
         self.repo_dir()
@@ -119,22 +185,23 @@ impl Declaration {
 
     /// The commit this entry stands for without a lockfile, if mise knows it
     /// without asking.
-    fn resolved_commit(&self) -> Option<String> {
+    fn resolved(&self) -> Option<Pin> {
         if let Some(git_ref) = &self.decl.git_ref
             && github::is_full_commit_sha(git_ref)
         {
-            return Some(git_ref.to_ascii_lowercase());
+            return Some(Pin::of(git_ref.to_ascii_lowercase()));
         }
-        let commit = file::read_to_string(self.resolution_file()).ok()?;
-        let commit = commit.trim();
-        github::is_full_commit_sha(commit).then(|| commit.to_string())
+        Pin::parse(&file::read_to_string(self.resolution_file()).ok()?)
     }
 
     /// The commit to use: the locked one, or else the resolved one.
-    fn known_commit(&self) -> Option<String> {
+    fn known(&self) -> Option<Pin> {
         match &self.locked {
-            Some(locked) => Some(locked.commit.clone()),
-            None => self.resolved_commit(),
+            Some(locked) => Some(Pin {
+                commit: locked.commit.clone(),
+                tag: locked.tag.clone(),
+            }),
+            None => self.resolved(),
         }
     }
 
@@ -146,17 +213,17 @@ impl Declaration {
             .join(&self.name)
     }
 
-    /// The skill at `commit`, if it is in the store. A finished one holds
+    /// The skill at `pin`, if it is in the store. A finished one holds
     /// SKILL.md and has the digest of what was fetched recorded beside it,
     /// where nothing an agent writes into the skill changes it.
-    fn stored(&self, commit: &str) -> Option<Fetched> {
-        let dir = self.skill_dir(commit);
+    fn stored(&self, pin: &Pin) -> Option<Fetched> {
+        let dir = self.skill_dir(&pin.commit);
         if !dir.join("SKILL.md").is_file() {
             return None;
         }
         let checksum = file::read_to_string(digest_file(&dir)).ok()?;
         Some(Fetched {
-            commit: commit.to_string(),
+            pin: pin.clone(),
             checksum: checksum.trim().to_string(),
             dir,
         })
@@ -179,7 +246,7 @@ impl Declaration {
         if self.needs_lock() {
             return None;
         }
-        let fetched = self.stored(&self.known_commit()?)?;
+        let fetched = self.stored(&self.known()?)?;
         self.locked
             .as_ref()
             .is_none_or(|locked| locked.checksum == fetched.checksum)
@@ -198,7 +265,8 @@ impl Declaration {
         }
     }
 
-    /// Whether `ref` is a name that can move, and not a commit.
+    /// Whether the entry can move: it follows releases, or its `ref` is a name
+    /// and not a commit.
     fn pins_a_name(&self) -> bool {
         !self
             .decl
@@ -216,36 +284,48 @@ impl Declaration {
         maintained.then_some(path)
     }
 
-    /// The commit `ref` names now, held back by `minimum_release_age` as a
-    /// tool's versions are: `cutoff` is the command line's, and `keep` the
-    /// commit in use, which a cutoff never moves back past.
+    /// The commit `ref` or `version` names now, held back by
+    /// `minimum_release_age` as a tool's versions are: `cutoff` is the command
+    /// line's, and `keep` what is in use, which a cutoff never moves back past.
     async fn resolve(
         &self,
         cutoff: Option<Timestamp>,
-        keep: Option<&str>,
+        keep: Option<&Pin>,
         pr: Option<&dyn SingleReport>,
-    ) -> Result<String> {
-        let git_ref = self.decl.git_ref.as_deref().unwrap_or("HEAD");
+    ) -> Result<Pin> {
         if let Some(pr) = pr {
-            pr.set_message(format!("resolve {git_ref}"));
+            pr.set_message(format!("resolve {}", self.requested()));
         }
         let source = BackendArg::from(self.decl.source.as_str());
-        match resolve_before_date_for_tool(&source, cutoff, None)? {
-            Some(cutoff) => {
-                github::resolve_commit_before(self.decl.repo(), git_ref, cutoff, keep).await
-            }
-            None => github::resolve_commit(self.decl.repo(), git_ref).await,
+        let cutoff = resolve_before_date_for_tool(&source, cutoff, None)?;
+        let repo = self.decl.repo();
+        if let Some(version) = &self.decl.version {
+            let in_use = keep.and_then(|pin| pin.tag.as_deref());
+            let tag = resolve_release_tag(repo, version, cutoff, in_use).await?;
+            let commit = github::resolve_commit(repo, &format!("refs/tags/{tag}")).await?;
+            return Ok(Pin {
+                commit,
+                tag: Some(tag),
+            });
         }
+        let git_ref = self.requested();
+        let keep = keep.map(|pin| pin.commit.as_str());
+        let commit = match cutoff {
+            Some(cutoff) => github::resolve_commit_before(repo, git_ref, cutoff, keep).await?,
+            None => github::resolve_commit(repo, git_ref).await?,
+        };
+        Ok(Pin::of(commit))
     }
 
-    /// Remember what `ref` resolved to, for when no lockfile says. Of two runs
-    /// resolving at once the first to finish is kept, unless `replace` moves it.
-    fn remember(&self, commit: &str, replace: bool) -> Result<()> {
+    /// Remember what the entry resolved to, for when no lockfile says. Of two
+    /// runs resolving at once the first to finish is kept, unless `replace`
+    /// moves it.
+    fn remember(&self, pin: &Pin, replace: bool) -> Result<()> {
         if !self.pins_a_name() {
             return Ok(());
         }
-        write_resolution(&self.resolution_file(), commit, || {
-            replace || self.resolved_commit().is_none()
+        write_resolution(&self.resolution_file(), &pin.record(), || {
+            replace || self.resolved().is_none()
         })
     }
 
@@ -254,7 +334,9 @@ impl Declaration {
             source: self.decl.source.clone(),
             path: self.path(),
             git_ref: self.decl.git_ref.clone(),
-            commit: fetched.commit.clone(),
+            version: self.decl.version.clone(),
+            tag: fetched.pin.tag.clone(),
+            commit: fetched.pin.commit.clone(),
             checksum: fetched.checksum.clone(),
         }
     }
@@ -401,15 +483,16 @@ pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkil
             Some(fetched) => skills.found.push(Skill {
                 name: declaration.name,
                 tool: declaration.decl.source,
-                version: short(&fetched.commit).to_string(),
+                version: fetched.pin.label().to_string(),
                 path: fetched.dir,
             }),
             None => {
                 let why = declaration.why_missing();
+                let version = declaration.requested().to_string();
                 skills.missing.push(MissingSkill {
                     name: declaration.name,
                     tool: declaration.decl.source,
-                    version: declaration.decl.git_ref.unwrap_or_else(|| "HEAD".into()),
+                    version,
                     why,
                     from_config: true,
                 });
@@ -483,7 +566,7 @@ pub async fn fetch_declared(
         let pr = MultiProgressReport::get().add(&format!("skill {name}"));
         match fetch(
             declaration,
-            declaration.known_commit(),
+            declaration.known(),
             cutoff,
             expected,
             pr.as_ref(),
@@ -491,7 +574,7 @@ pub async fn fetch_declared(
         .await
         {
             Ok(fetched) => {
-                pr.finish_with_message(format!("fetched {}", short(&fetched.commit)));
+                pr.finish_with_message(format!("fetched {}", fetched.pin.label()));
             }
             Err(err) if err.downcast_ref::<Mismatch>().is_some() => {
                 pr.finish_with_message("does not match mise.lock".into());
@@ -560,7 +643,13 @@ fn write_entries(
     update_skills(path, |lockfile| {
         for (name, entry) in entries {
             let pinned = lockfile
-                .locked_skill(name, &entry.source, &entry.path, entry.git_ref.as_deref())
+                .locked_skill(
+                    name,
+                    &entry.source,
+                    &entry.path,
+                    entry.git_ref.as_deref(),
+                    entry.version.as_deref(),
+                )
                 .is_some();
             if keep_pins && pinned {
                 continue;
@@ -589,8 +678,71 @@ pub struct DeclaredUpgrade {
     pub global_moved: bool,
 }
 
+/// A skill that an upgrade would move.
+pub struct OutdatedSkill {
+    pub name: String,
+    /// The config file that declares it.
+    pub config: PathBuf,
+    /// Its `version`, its `ref`, or `HEAD`.
+    pub requested: String,
+    /// The tag or short commit in use, if mise knows one.
+    pub current: Option<String>,
+    /// The tag or short commit an upgrade would move to.
+    pub latest: String,
+}
+
+/// What [`outdated_declared`] found.
+#[derive(Default)]
+pub struct DeclaredOutdated {
+    pub outdated: Vec<OutdatedSkill>,
+    /// The skills that could not be checked, each already reported.
+    pub unchecked: Vec<String>,
+}
+
+/// The declared skills in `scope` that [`upgrade_declared`] would move,
+/// changing nothing.
+pub async fn outdated_declared(
+    config: &Arc<Config>,
+    scope: SkillsScope,
+) -> Result<DeclaredOutdated> {
+    let mut found = DeclaredOutdated::default();
+    let settings = Settings::get();
+    if !settings.skills.fetch || settings.offline() {
+        return Ok(found);
+    }
+    for declaration in every_declaration(config, scope, false)? {
+        // neither moves
+        if !declaration.pins_a_name() || declaration.held_by_locked_mode() {
+            continue;
+        }
+        let current = declaration.known();
+        match declaration.resolve(None, current.as_ref(), None).await {
+            Ok(latest) => {
+                if current.as_ref().is_some_and(|c| c.same(&latest)) {
+                    continue;
+                }
+                found.outdated.push(OutdatedSkill {
+                    requested: declaration.requested().to_string(),
+                    current: current.map(|pin| pin.label().to_string()),
+                    latest: latest.label().to_string(),
+                    name: declaration.name,
+                    config: declaration.config,
+                });
+            }
+            Err(err) => {
+                warn!(
+                    "could not check skill {} from {}: {err:#}",
+                    declaration.name, declaration.decl.source
+                );
+                found.unchecked.push(declaration.name);
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// Move the declared skills in `scope`, or the ones in `names`, to the commit
-/// their `ref` names now, in the store and in their lockfiles.
+/// their `ref` or `version` names now, in the store and in their lockfiles.
 pub async fn upgrade_declared(
     config: &Arc<Config>,
     scope: SkillsScope,
@@ -667,20 +819,15 @@ async fn upgrade(
     dry_run: bool,
 ) -> Result<bool> {
     let name = &declaration.name;
-    let current = declaration.known_commit();
-    let commit = declaration
-        .resolve(cutoff, current.as_deref(), None)
-        .await?;
-    if current
-        .as_deref()
-        .is_some_and(|c| c.eq_ignore_ascii_case(&commit))
-    {
+    let current = declaration.known();
+    let pin = declaration.resolve(cutoff, current.as_ref(), None).await?;
+    if current.as_ref().is_some_and(|c| c.same(&pin)) {
         return Ok(false);
     }
     let change = format!(
         "{}..{}",
-        current.as_deref().map_or("none", short),
-        short(&commit)
+        current.as_ref().map_or("none", Pin::label),
+        pin.label()
     );
     // moved without an entry, the skill could be neither linked nor installed
     if declaration.in_locked_root && declaration.maintained_lockfile(config).is_none() {
@@ -702,10 +849,10 @@ async fn upgrade(
         return Ok(true);
     }
     let pr = MultiProgressReport::get().add(&format!("skill {name}"));
-    let fetched = fetch(declaration, Some(commit), None, None, pr.as_ref())
+    let fetched = fetch(declaration, Some(pin), None, None, pr.as_ref())
         .await
         .inspect_err(|_| pr.finish_with_message("not upgraded".into()))?;
-    declaration.remember(&fetched.commit, true)?;
+    declaration.remember(&fetched.pin, true)?;
     // written even where `tool_config.locked` keeps installs from doing so
     if let Some(path) = declaration.maintained_lockfile(config) {
         write_entries(
@@ -749,14 +896,20 @@ impl Target {
             .iter()
             .chain(&self.writers)
             .filter(|d| d.name == name)
-            .any(|d| entry.answers(&d.decl.source, &d.path(), d.decl.git_ref.as_deref()))
+            .any(|d| d.answered_by(entry))
     }
 
     /// The declarations to lock, the same one in two projects only once.
     fn distinct(&self) -> impl Iterator<Item = &Declaration> {
-        self.declarations
-            .iter()
-            .unique_by(|d| (&d.name, &d.decl.source, d.path(), &d.decl.git_ref))
+        self.declarations.iter().unique_by(|d| {
+            (
+                &d.name,
+                &d.decl.source,
+                d.path(),
+                &d.decl.git_ref,
+                &d.decl.version,
+            )
+        })
     }
 
     fn stale(&self) -> Result<BTreeSet<String>> {
@@ -822,12 +975,12 @@ pub struct SkillLocks {
     writes: Vec<SkillWrite>,
 }
 
-/// Put `commit` in the resolution file at `path`, if it is still `wanted` once
+/// Put `record` in the resolution file at `path`, if it is still `wanted` once
 /// no other run is writing it.
-fn write_resolution(path: &Path, commit: &str, wanted: impl FnOnce() -> bool) -> Result<()> {
+fn write_resolution(path: &Path, record: &str, wanted: impl FnOnce() -> bool) -> Result<()> {
     let _lock = store_lock(path).lock()?;
     if wanted() {
-        file::write_atomic(path, commit)?;
+        file::write_atomic(path, record)?;
     }
     Ok(())
 }
@@ -887,8 +1040,8 @@ impl SkillLocks {
             if !write.staged {
                 update_skills(&write.target.lockfile, |lockfile| write.apply(lockfile))?;
             }
-            for (resolution, commit) in &write.bumped {
-                write_resolution(resolution, commit, || true)?;
+            for (resolution, record) in &write.bumped {
+                write_resolution(resolution, record, || true)?;
             }
         }
         Ok(())
@@ -936,23 +1089,23 @@ pub async fn lock_declared(
             }
             let pr = MultiProgressReport::get().add(&format!("skill {name}"));
             let skill = async {
-                let commit = if bump {
-                    let current = declaration.known_commit();
-                    let commit = declaration
-                        .resolve(cutoff, current.as_deref(), Some(pr.as_ref()))
+                let pin = if bump {
+                    let current = declaration.known();
+                    let pin = declaration
+                        .resolve(cutoff, current.as_ref(), Some(pr.as_ref()))
                         .await?;
-                    Some(commit)
+                    Some(pin)
                 } else {
-                    declaration.resolved_commit()
+                    declaration.resolved()
                 };
-                fetch(declaration, commit, cutoff, None, pr.as_ref()).await
+                fetch(declaration, pin, cutoff, None, pr.as_ref()).await
             }
             .await
             .inspect_err(|_| pr.finish_with_message("not locked".into()))
             .wrap_err_with(|| format!("could not lock skill {name}"))?;
-            pr.finish_with_message(format!("locked {}", short(&skill.commit)));
+            pr.finish_with_message(format!("locked {}", skill.pin.label()));
             if bump && declaration.pins_a_name() {
-                bumped.push((declaration.resolution_file(), skill.commit.clone()));
+                bumped.push((declaration.resolution_file(), skill.pin.record()));
             }
             fetched.push((name.clone(), declaration.lock_entry(&skill)));
         }
@@ -1013,28 +1166,29 @@ pub fn check_declared(
     Ok(problems)
 }
 
-/// Put the skill at `commit`, or at what its `ref` names now, into the store.
+/// Put the skill at `pin`, or at what its entry names now, into the store.
 /// A copy already there is kept unless `expected` says it is not the one
 /// wanted.
 async fn fetch(
     declaration: &Declaration,
-    commit: Option<String>,
+    pin: Option<Pin>,
     cutoff: Option<Timestamp>,
     expected: Option<&str>,
     pr: &dyn SingleReport,
 ) -> Result<Fetched> {
     let repo = declaration.decl.repo();
     let path = declaration.path();
-    let resolves = commit.is_none();
-    let commit = match commit {
-        Some(commit) => commit,
+    let resolves = pin.is_none();
+    let pin = match pin {
+        Some(pin) => pin,
         None => declaration.resolve(cutoff, None, Some(pr)).await?,
     };
+    let commit = pin.commit.clone();
     let dest = declaration.skill_dir(&commit);
     let fetched = {
         let _lock = store_lock(&dest).lock()?;
         let kept = declaration
-            .stored(&commit)
+            .stored(&pin)
             .filter(|f| expected.is_none_or(|e| e == f.checksum));
         match kept {
             Some(fetched) => fetched,
@@ -1075,7 +1229,7 @@ async fn fetch(
                 packslip::into_place(&staging, &dest, built)?;
                 file::write_atomic(digest, &checksum)?;
                 Fetched {
-                    commit: commit.clone(),
+                    pin: pin.clone(),
                     checksum,
                     dir: dest.clone(),
                 }
@@ -1086,7 +1240,7 @@ async fn fetch(
     // it yet is asked again. A lockfile's commit says nothing about where the
     // branch is, so it is not remembered.
     if resolves {
-        declaration.remember(&commit, false)?;
+        declaration.remember(&pin, false)?;
     }
     Ok(fetched)
 }
@@ -1105,6 +1259,19 @@ fn short(commit: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pin_reads_what_it_recorded() {
+        let commit = "0fcd81954543cce79e4777fda01ad3d32872efcf".to_string();
+        for tag in [None, Some("v2.0.0".to_string())] {
+            let pin = Pin {
+                commit: commit.clone(),
+                tag,
+            };
+            assert_eq!(Pin::parse(&pin.record()), Some(pin));
+        }
+        assert_eq!(Pin::parse("not a commit\nv2.0.0"), None);
+    }
 
     #[test]
     fn a_tree_digest_covers_names_and_contents() {

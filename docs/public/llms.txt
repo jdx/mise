@@ -461,7 +461,7 @@
 - [mise skills](https://mise.jdx.dev/cli/skills.html): List and link agent skills
 - [mise skills ls](https://mise.jdx.dev/cli/skills/ls.html): List the skills of the active tools and of [skills]
 - [mise skills sync](https://mise.jdx.dev/cli/skills/sync.html): Link skills where an agent looks for them
-- [mise skills upgrade](https://mise.jdx.dev/cli/skills/upgrade.html): Move declared skills to the newest commit their ref names
+- [mise skills upgrade](https://mise.jdx.dev/cli/skills/upgrade.html): Move declared skills to the newest commit their ref or version names
 - [mise sponsors](https://mise.jdx.dev/cli/sponsors.html): Show the companies sponsoring mise and the jdx.dev open source tools
 - [mise ssh](https://mise.jdx.dev/cli/ssh.html): Open an SSH session, optionally borrowing read-only GitHub access
 - [mise sync](https://mise.jdx.dev/cli/sync.html): Use tool versions installed by other version managers

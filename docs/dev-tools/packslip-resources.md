@@ -249,6 +249,24 @@ tool's is not linked in its place while the declared one cannot be fetched.
 
 `mise install` without a tool argument fetches the skills.
 
+#### Following releases {#skill-releases}
+
+A `ref` that names a tag stays on that tag. To move to newer releases, set
+`version` instead:
+
+```toml
+[skills.hk-configure]
+source = "github:jdx/hk"
+version = "2"
+```
+
+`version` is `latest`, or a version or version prefix, and selects a GitHub
+release as a [`github:`](/dev-tools/backends/github.html) tool's version does: a
+leading `v` is left off the tag, and prereleases are skipped unless named in
+full. The release needs no assets, because mise reads the skill from the source
+at its tag. A skill takes `ref` or `version`, not both. Tags with no GitHub
+release, and other tag prefixes such as `cli-2.0.0`, need `ref`.
+
 #### Locking declared skills {#locking-declared-skills}
 
 A branch or tag can move, so [`mise.lock`](/dev-tools/mise-lock.html) pins each
@@ -272,11 +290,14 @@ mise lock --check    # fail if a declared skill is not locked as configured
 mise lock --bump     # move every tool and skill to the newest its config allows
 ```
 
+For a skill with `version`, the entry also records the `version` and the `tag` of
+the release it selected.
+
 `mise install` also adds skills to a lockfile that exists, and creates one for a
 project that sets [`lockfile = true`](/dev-tools/mise-lock.html#enabling-lockfiles).
 With an entry, mise fetches that commit and fails the install if the files do not
-match the digest. An entry stands while the config's `source`, `path` and `ref`
-stay as they were; after a change the skill is locked afresh. With
+match the digest. An entry stands while the config's `source`, `path`, `ref` and
+`version` stay as they were; after a change the skill is locked afresh. With
 [`locked`](/dev-tools/mise-lock.html#strict-lockfile-mode), a declared skill with
 no entry is an error.
 [`locked_scopes`](/dev-tools/mise-lock.html#locking-selected-scopes) applies to
@@ -288,9 +309,9 @@ A lockfile that records a skill has `lockfile_version = 6`. Older mise releases
 cannot read it, so update everyone who shares the file first. A lockfile in an
 earlier format than 5 needs `mise lock --upgrade` before it can record skills.
 
-Without a lockfile, mise remembers the commit a branch or tag first resolved to
-and keeps using it, with no network access, until you upgrade the skill or its
-`ref` or `path` changes. Another machine resolves the branch for itself.
+Without a lockfile, mise remembers the commit a branch, tag or version first
+resolved to and keeps using it, with no network access, until you upgrade the
+skill or its `ref`, `version` or `path` changes. Another machine resolves the branch for itself.
 
 #### Upgrading declared skills {#upgrading-declared-skills}
 
@@ -299,9 +320,14 @@ mise upgrade                       # tools and skills
 mise skills upgrade                # every declared skill
 mise skills upgrade --dry-run      # name the commits it would move between
 mise skills upgrade web-design-guidelines
+mise outdated                      # tools and skills that would move
 ```
 
-An upgrade resolves each skill's `ref` again, fetches the commit it names, and
+[`mise outdated`](/cli/outdated.html) without a tool argument lists each skill an
+upgrade would move as `skill:<name>`, with release tags for a skill that has
+`version` and short commits otherwise.
+
+An upgrade resolves each skill's `ref` or `version` again, fetches the commit it names, and
 records it in `mise.lock`. A `ref` that is a full commit SHA never moves, and
 `mise upgrade` that names tools, or uses `--interactive` or `--vulnerable`,
 leaves skills alone. Links follow with
@@ -315,13 +341,15 @@ holds back installs and leaves upgrades to move them, given a lockfile to record
 the move in.
 
 [`minimum_release_age`](/security.html#minimum-release-age), 24 hours by
-default, holds back new commits of a branch or of the default branch: mise takes
-the newest commit on the branch that is old enough, by its commit date, and never
-moves back past the commit you already have. It reads at most 1000 commits of
-history, and a commit you have that is not among them no longer holds an upgrade
-back. A tag or a commit SHA is taken as it
-is. Pass `--minimum-release-age 0s` to take the newest commit now, or list
-`github:owner/repo` in
+default, holds back new releases for `version`, by their publish date, and new
+commits of a branch or of the default branch. A release named in full is taken
+whatever its age, and an upgrade never leaves the release you have for an older
+one because yours is too new. For a branch, mise takes the newest commit that is
+old enough, by its commit date, and never moves back past the commit you already
+have. It reads at most 1000 commits of history, and a commit you have that is not
+among them no longer holds an upgrade back. A `ref` that names a tag or a commit
+SHA is taken as it is. Pass `--minimum-release-age 0s` to take the newest now, or
+list `github:owner/repo` in
 [`minimum_release_age_excludes`](/configuration/settings.html#minimum_release_age_excludes).
 
 A skill is instructions, and often scripts, that your coding agent acts on, so
