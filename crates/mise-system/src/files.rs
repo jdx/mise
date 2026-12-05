@@ -7421,13 +7421,22 @@ fn print_symlink_each_diffs(config: &Config, req: &FileRequest) -> Result<()> {
         );
         skipped.push(link);
     }
-    for dir in needed_dirs(req)? {
+    // outermost first, as apply creates them, so a blocker hides the
+    // directories below it rather than being reported alongside them
+    let mut dirs = needed_dirs(req)?;
+    dirs.sort_by_key(|dir| dir.components().count());
+    for dir in dirs {
         if skipped.iter().any(|skip| dir.starts_with(skip)) {
             continue;
         }
         if dir.exists() && !dir.is_dir() {
+            let what = if dir.is_symlink() {
+                "a link to a file"
+            } else {
+                "a file"
+            };
             miseprintln!(
-                "  conflict: {} is a file where a directory belongs; apply replaces it only with --force",
+                "  conflict: {} is {what} where a directory belongs; apply replaces it only with --force",
                 dir.display_user()
             );
             skipped.push(dir);
@@ -7443,20 +7452,25 @@ fn print_symlink_each_diffs(config: &Config, req: &FileRequest) -> Result<()> {
         if skipped.iter().any(|skip| target.starts_with(skip)) {
             continue;
         }
-        let reason = match check_symlink(&source, &target, req.relative)? {
-            FileState::Applied => continue,
-            FileState::Differs(reason) => reason,
-            _ => String::new(),
-        };
+        // classified by what is on disk, as `find_conflicts` does: a regular
+        // file is a conflict even where Windows would accept it as the copy
+        // it makes in place of a link
         match std::fs::symlink_metadata(&target) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                miseprintln!("  link differs: {}: {reason}", target.display_user())
+                if let FileState::Differs(reason) = check_symlink(&source, &target, req.relative)? {
+                    miseprintln!("  link differs: {}: {reason}", target.display_user())
+                }
             }
             Ok(meta) if meta.is_dir() => miseprintln!(
                 "  conflict: {} is a directory; apply replaces it only with --force",
                 target.display_user()
             ),
-            Ok(_) => print_link_conflict(config, &source, &target)?,
+            Ok(meta) if meta.is_file() => print_link_conflict(config, &source, &target)?,
+            // a FIFO, socket or device is never opened: reading one can block
+            Ok(_) => miseprintln!(
+                "  conflict: {} is not a regular file; apply replaces it only with --force",
+                target.display_user()
+            ),
             Err(err) => match err.kind() {
                 std::io::ErrorKind::NotFound => {
                     miseprintln!("  missing: {}", target.display_user())
@@ -7490,8 +7504,16 @@ fn print_link_conflict(config: &Config, source: &Path, target: &Path) -> Result<
         Err(err) => return Err(err),
     };
     if !source.is_file() {
+        // `is_file` follows links, and a source may itself be one
+        let what = if source.is_symlink() {
+            "a link to something other than a file"
+        } else if source.is_dir() {
+            "a directory"
+        } else {
+            "not a regular file"
+        };
         miseprintln!(
-            "  conflict: {} is a file, but {} is a directory; apply replaces it only with --force",
+            "  conflict: {} is a file, but {} is {what}; apply replaces it only with --force",
             target.display_user(),
             source.display_user()
         );

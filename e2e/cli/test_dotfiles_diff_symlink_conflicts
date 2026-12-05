@@ -33,6 +33,11 @@ assert_contains "mise dot diff" "conflict: ~/.npmrc has the same content as"
 assert_not_contains "mise dot diff" ".npmrc (current)"
 assert_contains "mise dot diff" "missing: ~/.zshrc"
 
+# a named pipe is reported without being opened, which could block
+mkfifo "$HOME/.zshrc"
+assert_contains "mise dot diff" "conflict: ~/.zshrc is not a regular file"
+rm "$HOME/.zshrc"
+
 # a plain symlink entry shows the same diff
 assert_contains "mise dot diff ~/.vimrc" "conflict: ~/.vimrc is not a link"
 assert_contains "mise dot diff ~/.vimrc" "-mine"
@@ -50,3 +55,9 @@ rm -rf "$HOME/.config/app"
 echo "blocker" >"$HOME/.config/app"
 assert_contains "mise dot diff" "conflict: ~/.config/app is a file where a directory belongs"
 assert_not_contains "mise dot diff" "a.conf"
+
+# a link to a file in the same place is named as a link
+rm "$HOME/.config/app"
+echo "elsewhere" >"$HOME/plain-file"
+ln -s "$HOME/plain-file" "$HOME/.config/app"
+assert_contains "mise dot diff" "conflict: ~/.config/app is a link to a file where a directory belongs"
