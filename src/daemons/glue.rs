@@ -110,10 +110,9 @@ pub async fn toolset_resolved(config: &Arc<Config>) -> Result<Toolset> {
 /// starts it from a project root and records it for later commands.
 fn which_pitchfork(path: &str) -> Option<PathBuf> {
     let bin = crate::backend::which_in_path_value_no_shims_spawnable("pitchfork", path.as_ref())?;
-    Some(match crate::dirs::CWD.as_deref() {
-        Some(cwd) => cwd.join(bin),
-        None => bin,
-    })
+    // Against the process's directory now, which is what the lookup read:
+    // `dirs::CWD` keeps whichever directory was current when first asked.
+    Some(std::path::absolute(&bin).unwrap_or(bin))
 }
 
 /// The tools of `ts` that installing for `set` needs: pitchfork, each daemon's
