@@ -619,16 +619,28 @@ fn points_at(link: &Path, target: &str, local: bool) -> bool {
     let recorded = Path::new(target);
     std::fs::read_link(link).is_ok_and(|actual| {
         dunce::simplified(&actual) == dunce::simplified(recorded)
-            // a junction is made with its `.` and `..` already applied
+            // mise writes absolute targets, so a relative one is not its own.
+            // A junction is made with its `.` and `..` already applied.
             || cfg!(windows)
-                && (normalized(&actual) == normalized(recorded)
+                && actual.is_absolute()
+                && (same_normalized(&actual, recorded)
                     || !local && same_file::is_same_file(link, recorded).unwrap_or(false))
     })
 }
 
+/// Whether two absolute paths are the same once their `.` and `..` are applied.
+/// A relative one, which would be read from the working directory, matches
+/// nothing.
+fn same_normalized(a: &Path, b: &Path) -> bool {
+    matches!((normalized(a), normalized(b)), (Some(a), Some(b)) if a == b)
+}
+
 fn normalized(path: &Path) -> Option<PathBuf> {
-    let path = dunce::simplified(path).absolutize().ok()?;
-    Some(path.into_owned())
+    let path = dunce::simplified(path);
+    if !path.is_absolute() {
+        return None;
+    }
+    Some(path.absolutize().ok()?.into_owned())
 }
 
 /// Link each skill into `dir` under its name. Only links mise made, which
@@ -1131,6 +1143,15 @@ mod tests {
             chain = next;
         }
         assert_eq!(source_obstacle(&chain), Some(Obstacle::TooManyLinks));
+    }
+
+    #[test]
+    fn only_absolute_paths_match_once_normalized() {
+        let cwd = std::env::current_dir().unwrap();
+        let skill = cwd.join("skill");
+        assert!(same_normalized(&cwd.join("other/../skill"), &skill));
+        assert!(!same_normalized(Path::new("skill"), &skill));
+        assert!(!same_normalized(Path::new("skill"), Path::new("skill")));
     }
 
     #[cfg(unix)]
