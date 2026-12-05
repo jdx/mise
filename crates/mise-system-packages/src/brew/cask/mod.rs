@@ -2551,7 +2551,7 @@ fn remove_app_at(parent: &TrustedOperationParent, name: &std::ffi::OsStr) -> Res
         Err(_) => {}
     }
 
-    let user = nix::unistd::User::from_uid(nix::unistd::geteuid())?
+    let user = mise_util::unix_accounts::user_by_uid(nix::unistd::geteuid())?
         .map(|user| user.name)
         .ok_or_else(|| eyre!("brew-cask: could not determine current user"))?;
     // Match Homebrew's final ownership-recovery step. Both the unprivileged and
