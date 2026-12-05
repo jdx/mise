@@ -603,6 +603,11 @@ pub async fn github_attestations(
     Ok(response.map(|r| r.attestations))
 }
 
+/// Retries of a GitHub metadata request to the versions host: enough to get
+/// past a brief error without holding up the fallback to GitHub for the whole
+/// `http_retries` budget.
+const GITHUB_METADATA_RETRIES: i64 = 1;
+
 /// GET `url` from the versions host for data mise would otherwise ask
 /// api.github.com for. `Ok(None)` is a 404 and nothing else; every other
 /// failure is an error, so that it is never mistaken for "not found". Only
@@ -619,7 +624,7 @@ where
     }
     debug!("GET {url}");
     let resp = match HTTP_FETCH
-        .get_async_with_headers_allow_error_status(url, &VERSIONS_HOST_HEADERS)
+        .get_async_with_bounded_retries(url, &VERSIONS_HOST_HEADERS, GITHUB_METADATA_RETRIES)
         .await
     {
         Ok(resp) => resp,
@@ -1497,6 +1502,76 @@ mod tests {
         // A list with no text is a bad answer, not an absent list.
         let err = github_packslip_list("o/empty", None).await.unwrap_err();
         assert!(!retries_on_github(&err), "{err:#}");
+    }
+
+    /// A brief server error is retried once on the mirror, and a lasting one
+    /// does not use up the whole `http_retries` budget before GitHub is asked.
+    /// A 429 goes to GitHub at once.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_github_metadata_retries_are_bounded() {
+        use confique::Layer;
+
+        struct SettingsGuard {
+            _lock: std::sync::MutexGuard<'static, ()>,
+        }
+        impl Drop for SettingsGuard {
+            fn drop(&mut self) {
+                crate::testing::reset_settings(None);
+            }
+        }
+        let _settings = SettingsGuard {
+            _lock: crate::testing::lock_ignoring_poison(&crate::testing::SETTINGS_LOCK),
+        };
+        let mut settings = mise_settings::SettingsPartial::empty();
+        settings.http_retries = Some(5);
+        crate::testing::reset_settings(Some(settings));
+
+        let mut server = mockito::Server::new_async().await;
+        let blip = server
+            .mock("GET", "/blip")
+            .with_status(502)
+            .expect(1)
+            .create_async()
+            .await;
+        let recovered = server
+            .mock("GET", "/blip")
+            .with_body("{}")
+            .expect(1)
+            .create_async()
+            .await;
+        let down = server
+            .mock("GET", "/down")
+            .with_status(502)
+            .with_body("upstream is down")
+            .expect(2)
+            .create_async()
+            .await;
+        let limited = server
+            .mock("GET", "/limited")
+            .with_status(429)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let fetch = async |path: &str| {
+            fetch_json_unless_not_found::<serde_json::Value>(
+                &format!("{}{path}", server.url()),
+                VersionsHostLogContext::github_release("jdx/mise", "v1.0.0"),
+            )
+            .await
+        };
+        assert_eq!(fetch("/blip").await.unwrap(), Some(serde_json::json!({})));
+        let err = fetch("/down").await.unwrap_err();
+        assert!(retries_on_github(&err), "{err:#}");
+        // The last response is still the one reported, body and all.
+        assert!(err.to_string().contains("upstream is down"), "{err:#}");
+        let err = fetch("/limited").await.unwrap_err();
+        assert!(retries_on_github(&err), "{err:#}");
+
+        blip.assert_async().await;
+        recovered.assert_async().await;
+        down.assert_async().await;
+        limited.assert_async().await;
     }
 
     #[test]
