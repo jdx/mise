@@ -148,18 +148,26 @@ impl Declaration {
 
     /// The skill at `commit`, if it is in the store. A finished one holds
     /// SKILL.md and has the digest of what was fetched recorded beside it,
-    /// where nothing an agent writes into the skill changes it.
+    /// where nothing an agent writes into the skill changes it. Every project
+    /// links the same copy, so one whose files no longer have that digest is
+    /// not the skill.
     fn stored(&self, commit: &str) -> Option<Fetched> {
         let dir = self.skill_dir(commit);
         if !dir.join("SKILL.md").is_file() {
             return None;
         }
-        let checksum = file::read_to_string(digest_file(&dir)).ok()?;
-        Some(Fetched {
+        let checksum = recorded_digest(&dir)?;
+        is_intact(&dir, &checksum).then(|| Fetched {
             commit: commit.to_string(),
-            checksum: checksum.trim().to_string(),
+            checksum,
             dir,
         })
+    }
+
+    /// Whether the store's copy of the skill was changed after it was fetched.
+    fn edited(&self) -> bool {
+        self.known_commit()
+            .is_some_and(|commit| is_edited(&self.skill_dir(&commit)))
     }
 
     /// Whether locked mode is on for the skill, which keeps upgrades off it.
@@ -191,6 +199,9 @@ impl Declaration {
             "locked mode requires lockfile to be enabled".into()
         } else if self.needs_lock() {
             "it is not in mise.lock; run `mise lock`".into()
+        } else if self.edited() {
+            "its files were changed after mise fetched them; run `mise install` to fetch them again"
+                .into()
         } else if !Settings::get().skills.fetch {
             "skills.fetch is off, so mise does not fetch it".into()
         } else {
@@ -274,8 +285,101 @@ fn digest_file(skill_dir: &Path) -> PathBuf {
     skill_dir.with_file_name(format!(".{name}.blake3"))
 }
 
+/// The digest recorded when the skill at `skill_dir` was fetched.
+fn recorded_digest(skill_dir: &Path) -> Option<String> {
+    let digest = file::read_to_string(digest_file(skill_dir)).ok()?;
+    Some(digest.trim().to_string())
+}
+
+/// Whether the files under `dir` are still the ones `recorded` is the digest
+/// of. A fetched skill holds no symlinks, so one that appeared is a change.
+/// What running or browsing a skill leaves behind is not.
+fn is_intact(dir: &Path, recorded: &str) -> bool {
+    let matches = |skip: fn(&str) -> bool| {
+        walkdir::WalkDir::new(dir)
+            .into_iter()
+            .all(|entry| entry.is_ok_and(|e| !e.path_is_symlink()))
+            && tree_digest_without(dir, skip).is_ok_and(|found| found == recorded)
+    };
+    // the second look is for a repository that ships such files itself
+    matches(|_| false) || matches(is_left_behind)
+}
+
+/// Whether the file `name`, relative to a skill, is a cache that Python or
+/// Finder writes.
+fn is_left_behind(name: &str) -> bool {
+    let mut parts = name.rsplit('/');
+    let file = parts.next().unwrap_or_default();
+    file == ".DS_Store" || parts.any(|dir| dir == "__pycache__")
+}
+
+/// Whether the skill fetched to `skill_dir` has been changed since.
+fn is_edited(skill_dir: &Path) -> bool {
+    skill_dir.is_dir()
+        && recorded_digest(skill_dir).is_some_and(|recorded| !is_intact(skill_dir, &recorded))
+}
+
+/// Move a changed copy of a skill out of the way of a fresh one, returning
+/// where it went. What was written into it is someone's work.
+fn set_aside(skill_dir: &Path) -> Result<Option<PathBuf>> {
+    if !is_edited(skill_dir) {
+        return Ok(None);
+    }
+    let name = skill_dir.file_name().unwrap_or_default().to_string_lossy();
+    let mut n = 1;
+    let aside = loop {
+        let aside = skill_dir.with_file_name(format!(".{name}.edited-{n}"));
+        if !aside.exists() {
+            break aside;
+        }
+        n += 1;
+    };
+    file::rename(skill_dir, &aside)?;
+    Ok(Some(aside))
+}
+
+/// Make the files of a stored skill read-only, so that an edit through a
+/// project's link fails instead of reaching every project that links it. The
+/// directories stay writable, so removing the store needs nothing special.
+/// This is a precaution that the digest does not depend on: where it cannot be
+/// taken, a change is still found.
+#[cfg(unix)]
+fn write_protect(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    for entry in walkdir::WalkDir::new(dir).into_iter().flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let mode = metadata.permissions().mode();
+        if mode & 0o222 == 0 {
+            continue;
+        }
+        let permissions = std::fs::Permissions::from_mode(mode & !0o222);
+        if let Err(err) = std::fs::set_permissions(entry.path(), permissions) {
+            debug!(
+                "could not make {} read-only: {err}",
+                display_path(entry.path())
+            );
+        }
+    }
+}
+
+/// Windows refuses to remove read-only files in more places than mise can
+/// look after, so there only the digest guards the store.
+#[cfg(not(unix))]
+fn write_protect(_dir: &Path) {}
+
 /// A digest of the names and contents of the files under `dir`.
 fn tree_digest(dir: &Path) -> Result<String> {
+    tree_digest_without(dir, |_| false)
+}
+
+/// [`tree_digest`] of the files whose names `skip` does not accept.
+fn tree_digest_without(dir: &Path, skip: fn(&str) -> bool) -> Result<String> {
     let mut hasher = blake3::Hasher::new();
     let mut files = vec![];
     for entry in walkdir::WalkDir::new(dir) {
@@ -287,7 +391,9 @@ fn tree_digest(dir: &Path) -> Result<String> {
                 .components()
                 .map(|c| c.as_os_str().to_string_lossy())
                 .join("/");
-            files.push((name, entry.into_path()));
+            if !skip(&name) {
+                files.push((name, entry.into_path()));
+            }
         }
     }
     // by the names as recorded, which are the same on every platform
@@ -470,7 +576,11 @@ pub async fn fetch_declared(
     }
     let mut mismatched = vec![];
     for declaration in &declarations {
-        if declaration.fetched().is_some() {
+        if let Some(fetched) = declaration.fetched() {
+            // one that an older mise stored is still writable
+            if !dry_run {
+                write_protect(&fetched.dir);
+            }
             continue;
         }
         let name = &declaration.name;
@@ -1066,6 +1176,15 @@ async fn fetch(
                     Ok(checksum) => (Ok(()), checksum),
                     Err(err) => (Err(err), String::new()),
                 };
+                if built.is_ok()
+                    && let Some(aside) = set_aside(&dest)?
+                {
+                    warn!(
+                        "skill {} was changed after mise fetched it; moved the changed files to {}",
+                        declaration.name,
+                        display_path(&aside)
+                    );
+                }
                 // The digest is gone while the files are swapped, so an
                 // interrupted run leaves none that speaks for other files.
                 let digest = digest_file(&dest);
@@ -1074,6 +1193,7 @@ async fn fetch(
                 }
                 packslip::into_place(&staging, &dest, built)?;
                 file::write_atomic(digest, &checksum)?;
+                write_protect(&dest);
                 Fetched {
                     commit: commit.clone(),
                     checksum,
@@ -1122,6 +1242,49 @@ mod tests {
         assert_ne!(base, digest(&[("SKILL.md", "a"), ("refs/x.md", "c")]));
         assert_ne!(base, digest(&[("SKILL.md", "a"), ("refs/y.md", "b")]));
         assert_ne!(base, digest(&[("SKILL.md", "a")]));
+    }
+
+    #[test]
+    fn a_changed_skill_is_set_aside() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("pdf");
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::write(dir.join("SKILL.md"), "a").unwrap();
+        std::fs::write(digest_file(&dir), tree_digest(&dir).unwrap()).unwrap();
+        assert!(!is_edited(&dir));
+
+        std::fs::create_dir_all(dir.join("scripts/__pycache__")).unwrap();
+        std::fs::write(dir.join("scripts/__pycache__/x.pyc"), "x").unwrap();
+        std::fs::write(dir.join(".DS_Store"), "x").unwrap();
+        assert!(!is_edited(&dir));
+        assert_eq!(set_aside(&dir).unwrap(), None);
+
+        std::fs::write(dir.join("SKILL.md"), "b").unwrap();
+        assert!(is_edited(&dir));
+        let first = set_aside(&dir).unwrap().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(first.join("SKILL.md")).unwrap(),
+            "b"
+        );
+        assert!(!dir.exists());
+
+        // a second change does not overwrite the first one kept
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("notes.md"), "c").unwrap();
+        let second = set_aside(&dir).unwrap().unwrap();
+        assert_ne!(first, second);
+        assert!(first.join("SKILL.md").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_added_to_a_skill_is_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("SKILL.md"), "a").unwrap();
+        let recorded = tree_digest(dir.path()).unwrap();
+        assert!(is_intact(dir.path(), &recorded));
+        std::os::unix::fs::symlink("SKILL.md", dir.path().join("other.md")).unwrap();
+        assert!(!is_intact(dir.path(), &recorded));
     }
 
     #[test]
