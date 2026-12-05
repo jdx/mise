@@ -117,4 +117,18 @@ source = "github:jdx/mise"
 path = ".agents"
 ref = "$sha"
 EOF
-assert_contains "mise install 2>&1" "holds no SKILL.md"
+assert_fail "mise install" "holds no SKILL.md"
+assert_fail "mise install" "could not fetch skills: not-a-skill"
+
+# The failure comes after the other skills have been fetched.
+rm -rf "$MISE_DATA_DIR/skills"
+cat >>mise.toml <<EOF
+
+[skills.registry-submission]
+source = "github:jdx/mise"
+path = "$skill"
+ref = "$sha"
+EOF
+assert_fail "mise install" "could not fetch skills: not-a-skill"
+# by name: the global config lists a skill at the same commit
+assert_contains "mise skills ls 2>/dev/null | grep '^registry-submission '" "${sha:0:12}"
