@@ -1658,6 +1658,49 @@ impl Client {
             .await
     }
 
+    /// [`Self::get_async_with_headers_allow_error_status`] for a request the
+    /// caller can send elsewhere: at most `max_retries` retries, a 5xx among
+    /// what is retried. The last attempt's response is returned whatever its
+    /// status. A 429 is returned at once: another host beats waiting it out.
+    pub(crate) async fn get_async_with_bounded_retries<U: IntoUrl>(
+        &self,
+        url: U,
+        headers: &HeaderMap,
+        max_retries: i64,
+    ) -> Result<Response> {
+        let settings = Settings::get();
+        ensure!(
+            !crate::network::offline(&settings),
+            "offline mode is enabled"
+        );
+        let url = url.into_url()?;
+        let retries = crate::network::http_retries(&settings).min(max_retries);
+        let retry_state = new_retry_state(headers, false);
+        let mut retries_left = retries;
+        retry_async_with_retries("GET", &url, retries, || {
+            let may_retry = retries_left > 0;
+            retries_left -= 1;
+            let url = url.clone();
+            let (headers, options) = attempt_options(&retry_state, false);
+            async move {
+                let resp = self
+                    .send_once_with_https_fallback_with_retry_headers(
+                        Method::GET,
+                        url,
+                        &headers,
+                        "GET",
+                        options,
+                    )
+                    .await?;
+                if may_retry && resp.status().is_server_error() {
+                    check_status(&resp)?;
+                }
+                Ok(resp)
+            }
+        })
+        .await
+    }
+
     pub async fn head<U: IntoUrl>(&self, url: U) -> Result<Response> {
         let url = url.into_url()?;
         let headers = host_auth_headers(&url)?;
