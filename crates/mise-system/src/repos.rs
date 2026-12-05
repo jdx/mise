@@ -447,7 +447,7 @@ fn clone_repo(request: &RepoRequest, dry_run: bool) -> Result<()> {
     for arg in clone_command_parts(request).into_iter().skip(1) {
         cmd.arg(arg);
     }
-    let result = run_command(&mut cmd).and_then(|()| finish_clone(request, false));
+    let result = run_command(&mut cmd).and_then(|()| finish_clone(request));
     if result.is_err() && !had_git_dir && request.path.join(".git").is_dir() {
         // A clone that fails partway, for example on a submodule, leaves a
         // checkout that looks current. Mark it, so the next run finishes it.
@@ -465,41 +465,16 @@ fn unfinished_clone_marker(path: &Path) -> PathBuf {
 }
 
 /// The steps after `git clone`: check out a ref the clone could not, and
-/// bring submodules to it. Resuming an unfinished clone also fetches first and
-/// initializes submodules, which a failed `--recurse-submodules` left out.
-fn finish_clone(request: &RepoRequest, resuming: bool) -> Result<()> {
-    let checkout = checkout_after_clone_ref(request);
-    if resuming {
-        git_run(&request.path, &["fetch", "--prune", "--tags", "origin"])?;
-    }
-    if let Some(git_ref) = checkout {
+/// bring submodules to it.
+fn finish_clone(request: &RepoRequest) -> Result<()> {
+    if let Some(git_ref) = checkout_after_clone_ref(request) {
         git_run(&request.path, &["checkout", checkout_ref_for(git_ref)])?;
-    }
-    if request.submodules && (resuming || checkout.is_some()) {
-        let args = submodule_update_args(request);
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        git_run(&request.path, &args)?;
-    }
-    Ok(())
-}
-
-fn finish_unfinished_clone(request: &RepoRequest, dry_run: bool) -> Result<()> {
-    if dry_run {
-        print_git_command(&request.path, &["fetch", "--prune", "--tags", "origin"])?;
-        if let Some(git_ref) = checkout_after_clone_ref(request) {
-            print_git_command(&request.path, &["checkout", checkout_ref_for(git_ref)])?;
-        }
         if request.submodules {
             let args = submodule_update_args(request);
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            print_git_command(&request.path, &args)?;
+            git_run(&request.path, &args)?;
         }
-        return Ok(());
     }
-    refuse_untrusted_checkout_path(request)?;
-    finish_clone(request, true)?;
-    std::fs::remove_file(unfinished_clone_marker(&request.path))
-        .wrap_err_with(|| format!("repos: {request}: could not clear the unfinished-clone mark"))?;
     Ok(())
 }
 
@@ -516,12 +491,40 @@ fn submodule_update_args(request: &RepoRequest) -> Vec<String> {
 }
 
 fn update_repo(request: &RepoRequest, dry_run: bool) -> Result<()> {
-    if unfinished_clone_marker(&request.path).exists() {
-        return finish_unfinished_clone(request, dry_run);
+    // An unfinished clone goes through the same update as any checkout, with
+    // its local-change checks and its rollback, then gets its submodules.
+    let unfinished = unfinished_clone_marker(&request.path).exists();
+    if let Some(git_ref) = &request.git_ref {
+        update_to_ref(request, git_ref, dry_run)?;
+    } else if unfinished && !dry_run {
+        refuse_untrusted_checkout_path(request)?;
+        if !is_clean(&request.path)? {
+            bail!(
+                "repos: {} has local changes; commit, stash, or clean them before bootstrap",
+                request
+            );
+        }
     }
-    let Some(git_ref) = &request.git_ref else {
+    if !unfinished {
         return Ok(());
-    };
+    }
+    if request.submodules {
+        let args = submodule_update_args(request);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        if dry_run {
+            return print_git_command(&request.path, &args);
+        }
+        git_run(&request.path, &args)?;
+    }
+    if !dry_run {
+        std::fs::remove_file(unfinished_clone_marker(&request.path)).wrap_err_with(|| {
+            format!("repos: {request}: could not clear the unfinished-clone mark")
+        })?;
+    }
+    Ok(())
+}
+
+fn update_to_ref(request: &RepoRequest, git_ref: &str, dry_run: bool) -> Result<()> {
     if dry_run {
         print_git_command(&request.path, &["fetch", "--prune", "--tags", "origin"])?;
         print_git_command(&request.path, &["checkout", checkout_ref_for(git_ref)])?;
@@ -1540,6 +1543,52 @@ mod tests {
         assert_eq!(
             status(&[request]).await.unwrap()[0].state,
             RepoState::Current
+        );
+    }
+
+    #[tokio::test]
+    async fn unfinished_clone_resumes_through_the_update_checks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        init_repo(&source);
+        test_git(&source, &["checkout", "-q", "-b", "other"]);
+        commit_version(&source, "v3");
+        test_git(&source, &["checkout", "-q", "main"]);
+        let target = tmp.path().join("target");
+        let url = format!("file://{}", source.display());
+        let request = |git_ref: &str| RepoRequest {
+            path_raw: target.display().to_string(),
+            path: target.clone(),
+            url: url.clone(),
+            git_ref: Some(git_ref.to_string()),
+            optional: true,
+            ..Default::default()
+        };
+        // a commit `ref` that does not exist leaves an unfinished clone
+        let missing = "0123456789abcdef0123456789abcdef01234567";
+        let statuses = status(&[request(missing)]).await.unwrap();
+        assert_eq!(
+            apply_statuses(&statuses, false).unwrap(),
+            vec![target.clone()]
+        );
+        assert!(unfinished_clone_marker(&target).exists());
+
+        // local edits stop the run, even for an optional repo
+        let statuses = status(&[request("other")]).await.unwrap();
+        fs::write(target.join("version.txt"), "edited").unwrap();
+        let err = apply_statuses(&statuses, false).unwrap_err();
+        assert!(err.to_string().contains("local changes"), "{err:#}");
+        test_git(&target, &["checkout", "-q", "--", "version.txt"]);
+
+        // the configured branch is checked out, not left to the clone
+        let statuses = status(&[request("other")]).await.unwrap();
+        assert_eq!(statuses[0].state, RepoState::Differs);
+        assert!(apply_statuses(&statuses, false).unwrap().is_empty());
+        assert!(!unfinished_clone_marker(&target).exists());
+        assert_eq!(current_ref(&target).unwrap(), "other");
+        assert_eq!(
+            fs::read_to_string(target.join("version.txt")).unwrap(),
+            "v3"
         );
     }
 
