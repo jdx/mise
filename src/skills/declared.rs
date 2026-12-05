@@ -1202,6 +1202,12 @@ async fn fetch(
                     Ok((checksum, sources)) => (Ok(()), checksum, sources),
                     Err(err) => (Err(err), String::new(), String::new()),
                 };
+                // Written before anything moves, so that failing to leaves a
+                // changed copy where it is. The commit pins the files, so it
+                // is as true of the copy being replaced.
+                if built.is_ok() {
+                    file::write_atomic(sources_digest_file(&dest), &sources)?;
+                }
                 if built.is_ok()
                     && let Some(aside) = set_aside(&dest)?
                 {
@@ -1218,8 +1224,6 @@ async fn fetch(
                     file::remove_file(&digest)?;
                 }
                 packslip::into_place(&staging, &dest, built)?;
-                // first, as the other is what marks the skill finished
-                file::write_atomic(sources_digest_file(&dest), &sources)?;
                 file::write_atomic(digest, &checksum)?;
                 write_protect(&dest);
                 Fetched {
