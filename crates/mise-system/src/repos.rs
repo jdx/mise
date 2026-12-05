@@ -482,10 +482,23 @@ fn clone_through_staging(request: &RepoRequest) -> Result<()> {
     }
     for entry in std::fs::read_dir(&staged.path)? {
         let entry = entry?;
-        std::fs::rename(entry.path(), request.path.join(entry.file_name()))
+        move_no_replace(&entry.path(), &request.path.join(entry.file_name()))
             .wrap_err_with(|| format!("repos: could not move the new clone into {request}"))?;
     }
     Ok(())
+}
+
+/// Moves `from` to `to` without replacing anything another process put at
+/// `to`. A file or symlink is hard-linked, which fails when `to` exists, and
+/// then unlinked; a directory is renamed, which fails on anything but an
+/// empty directory.
+fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    if from.symlink_metadata()?.is_dir() {
+        std::fs::rename(from, to)
+    } else {
+        std::fs::hard_link(from, to)?;
+        std::fs::remove_file(from)
+    }
 }
 
 fn clone_and_checkout(request: &RepoRequest) -> Result<()> {
@@ -539,7 +552,6 @@ fn update_repo(request: &RepoRequest, dry_run: bool) -> Result<()> {
             request
         );
     }
-    let original = checkout_position(request)?;
     git_run(&request.path, &["fetch", "--prune", "--tags", "origin"])?;
     // the fetch can take a while; local changes made meanwhile must stop the
     // run, not show up as a failed checkout that an optional repo skips
@@ -549,6 +561,9 @@ fn update_repo(request: &RepoRequest, dry_run: bool) -> Result<()> {
             request
         );
     }
+    // read after the fetch, so a commit made while it ran is where a failed
+    // update returns to, not lost by returning to an older one
+    let original = checkout_position(request)?;
     let result = git_run(&request.path, &["checkout", checkout_ref_for(git_ref)]).and_then(|()| {
         if should_pull_after_checkout(&request.path, git_ref) {
             git_run(
@@ -1606,6 +1621,32 @@ mod tests {
             fs::read_to_string(target.join("version.txt")).unwrap(),
             "v1"
         );
+    }
+
+    #[test]
+    fn move_no_replace_keeps_what_is_at_the_destination() {
+        let tmp = tempfile::tempdir().unwrap();
+        let from_file = tmp.path().join("from.txt");
+        let to_file = tmp.path().join("to.txt");
+        fs::write(&from_file, "clone").unwrap();
+        fs::write(&to_file, "mine").unwrap();
+        assert!(move_no_replace(&from_file, &to_file).is_err());
+        assert_eq!(fs::read_to_string(&to_file).unwrap(), "mine");
+        assert!(from_file.exists());
+
+        let from_dir = tmp.path().join("from");
+        let to_dir = tmp.path().join("to");
+        fs::create_dir(&from_dir).unwrap();
+        fs::write(from_dir.join("a"), "clone").unwrap();
+        fs::create_dir(&to_dir).unwrap();
+        fs::write(to_dir.join("b"), "mine").unwrap();
+        assert!(move_no_replace(&from_dir, &to_dir).is_err());
+        assert_eq!(fs::read_to_string(to_dir.join("b")).unwrap(), "mine");
+
+        let moved = tmp.path().join("moved.txt");
+        move_no_replace(&from_file, &moved).unwrap();
+        assert_eq!(fs::read_to_string(&moved).unwrap(), "clone");
+        assert!(!from_file.exists());
     }
 
     #[tokio::test]
