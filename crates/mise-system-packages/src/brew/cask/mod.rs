@@ -1127,6 +1127,12 @@ impl BrewCaskManager {
         )?;
         remove_stale_versions(&caskroom_token, &cask.version)?;
         remove_cask_journals(cask.manager, &cask.token)?;
+        // from here on a retry skips this cask, so nothing may fail first
+        ancestry.caveats.add(
+            format!("{}:{}", cask.label(), cask.token),
+            cask.caveats.as_deref(),
+            Some(&appdir),
+        );
         file::remove_all(stage)?;
         if manager_options.brew_cask_homebrew_metadata()
             && homebrew_handoff_applies(&cask, req)
@@ -1142,11 +1148,6 @@ impl BrewCaskManager {
                 cask.token
             );
         }
-        ancestry.caveats.add(
-            format!("{}:{}", cask.label(), cask.token),
-            cask.caveats.as_deref(),
-            Some(&appdir),
-        );
         Ok(cask.version)
     }
 }
