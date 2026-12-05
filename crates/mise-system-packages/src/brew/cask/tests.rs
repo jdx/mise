@@ -13005,13 +13005,14 @@ async fn prestaged_cask_is_extracted_and_handed_over_once() -> Result<()> {
     let taken = prestaged.take(&cask).expect("stage for the same cask");
     assert!(prestaged.take(&cask).is_none());
     // A taken stage belongs to the install: dropping the rest leaves it alone,
-    // and its lock keeps others from extracting over it.
+    // and its lock keeps others from extracting over it. Letting go of it, as a
+    // failed install does, removes the tree.
     drop(prestaged);
     assert!(path.join("payload").exists());
     assert!(prestage(&cask, test_report()).await?.is_none());
     drop(taken);
+    assert!(!path.exists());
     assert!(prestage(&cask, test_report()).await?.is_some());
-    file::remove_all(&path)?;
     Ok(())
 }
 

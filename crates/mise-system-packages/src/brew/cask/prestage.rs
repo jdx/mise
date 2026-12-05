@@ -17,7 +17,9 @@ use mise_util::lock_file::LockFile;
 
 use super::{Cask, cask_staging_dir, extract_archive_into, fetch_archive};
 
-/// A cask extracted ahead of its install.
+/// A cask extracted ahead of its install. Dropping it removes the tree, since
+/// nothing else would: the serial pass extracts elsewhere, so a retry after a
+/// failed install might never come back to this directory.
 pub(super) struct Stage {
     path: PathBuf,
     /// Keeps another mise process from extracting over this tree while it
@@ -31,10 +33,19 @@ impl Stage {
     }
 }
 
+impl Drop for Stage {
+    // Runs before `_lock` is released.
+    fn drop(&mut self) {
+        if let Err(err) = file::remove_all(&self.path) {
+            debug!(
+                "brew-cask: failed to remove stage {}: {err:#}",
+                self.path.display()
+            );
+        }
+    }
+}
+
 /// The stages that are ready and not yet taken by an install.
-///
-/// Dropping this removes the ones nothing took, as when an earlier cask in the
-/// run failed. A taken stage belongs to the install, which removes it on success.
 #[derive(Default)]
 pub(super) struct Prestaged(Mutex<HashMap<String, Stage>>);
 
@@ -51,15 +62,6 @@ impl Prestaged {
     }
 }
 
-impl Drop for Prestaged {
-    fn drop(&mut self) {
-        let stages = self.0.get_mut().unwrap_or_else(|err| err.into_inner());
-        for (_, stage) in stages.drain() {
-            remove_stage(&stage.path);
-        }
-    }
-}
-
 fn key(cask: &Cask) -> String {
     serde_json::json!([
         cask.manager.label(),
@@ -70,15 +72,6 @@ fn key(cask: &Cask) -> String {
         cask.artifacts,
     ])
     .to_string()
-}
-
-fn remove_stage(path: &Path) {
-    if let Err(err) = file::remove_all(path) {
-        debug!(
-            "brew-cask: failed to remove unused stage {}: {err:#}",
-            path.display()
-        );
-    }
 }
 
 /// Downloads, verifies and extracts one cask. Returns `None` when another
@@ -97,13 +90,10 @@ pub(super) async fn prestage(cask: &Cask, pr: Arc<dyn SingleReport>) -> Result<O
     // Extraction blocks, so it needs its own thread for the other downloads and
     // extractions to keep going.
     tokio::task::spawn_blocking(move || {
-        match extract_archive_into(&cask, &archive, &path, Some(&*pr)) {
-            Ok(()) => Ok(Some(Stage { path, _lock: lock })),
-            Err(err) => {
-                remove_stage(&path);
-                Err(err)
-            }
-        }
+        // Made first, so a failed extraction leaves nothing behind.
+        let stage = Stage { path, _lock: lock };
+        extract_archive_into(&cask, &archive, &stage.path, Some(&*pr))?;
+        Ok::<_, eyre::Report>(Some(stage))
     })
     .await
     .wrap_err("brew-cask extraction task failed")?

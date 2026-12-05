@@ -777,7 +777,8 @@ impl BrewCaskManager {
         if cask.manager.uses_homebrew_caskroom() {
             prefix::bootstrap(false)?;
         }
-        // Held until the install ends: it carries the stage's lock.
+        // Held until the install ends, however it ends: dropping it removes the
+        // tree and releases its lock.
         let prestaged = ancestry.prestaged.take(&cask);
         let stage = match &prestaged {
             Some(prestaged) => prestaged.path().to_path_buf(),
