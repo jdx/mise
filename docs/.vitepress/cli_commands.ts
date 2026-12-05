@@ -975,6 +975,9 @@ export const commands: { [key: string]: Command } = {
   skills: {
     hide: false,
     subcommands: {
+      add: {
+        hide: false,
+      },
       ls: {
         hide: false,
       },

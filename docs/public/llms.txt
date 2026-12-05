@@ -458,7 +458,8 @@
 - [mise shell-alias ls](https://mise.jdx.dev/cli/shell-alias/ls.html): List shell aliases
 - [mise shell-alias set](https://mise.jdx.dev/cli/shell-alias/set.html): Set a shell alias in the global config
 - [mise shell-alias unset](https://mise.jdx.dev/cli/shell-alias/unset.html): Remove a shell alias from the global config
-- [mise skills](https://mise.jdx.dev/cli/skills.html): List and link agent skills
+- [mise skills](https://mise.jdx.dev/cli/skills.html): Add, list and link agent skills
+- [mise skills add](https://mise.jdx.dev/cli/skills/add.html): Add skills from a GitHub repository to mise.toml
 - [mise skills ls](https://mise.jdx.dev/cli/skills/ls.html): List the skills of the active tools and of [skills]
 - [mise skills sync](https://mise.jdx.dev/cli/skills/sync.html): Link skills where an agent looks for them
 - [mise skills upgrade](https://mise.jdx.dev/cli/skills/upgrade.html): Move declared skills to the newest commit their ref names
