@@ -184,18 +184,17 @@ pub async fn toolset(
                 .filter(|ba| !wanted.iter().any(|w| Arc::ptr_eq(w, ba)))
                 .map(|ba| ba.short.clone()),
         );
-        // A `lazy = true` pitchfork is installed all the same, with whatever it
-        // needs to install: the daemons are about to run it, and the runtime
-        // lookup passes over its bootstrap shim. It shares the pass with the
-        // daemons' tools, so install hooks run once.
+        // The daemons are about to run pitchfork, and the runtime lookup passes
+        // over a bootstrap shim. So a missing pitchfork is installed even when
+        // declared `lazy = true`, as is any lazy tool its install needs. They
+        // share the pass with the daemons' tools, so install hooks run once.
         let own = crate::args::BackendArg::from("pitchfork");
-        let lazy_pitchfork = ts
-            .versions
+        let missing_pitchfork = ts
+            .list_missing_versions(&config)
+            .await
             .iter()
-            .filter(|(ba, _)| crate::install_context::backend_args_match(&own, ba))
-            .flat_map(|(_, list)| &list.requests)
-            .any(|request| request.options().lazy == Some(true));
-        let include_lazy_tools = if lazy_pitchfork {
+            .any(|tv| crate::install_context::backend_args_match(&own, tv.ba()));
+        let include_lazy_tools = if missing_pitchfork {
             install_scope(&ts, &DaemonSet::default())
                 .iter()
                 .map(|ba| ba.short.clone())

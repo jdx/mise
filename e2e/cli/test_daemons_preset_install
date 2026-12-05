@@ -159,3 +159,21 @@ assert "cat hooks.log" "ran"
 assert_contains "mise daemons ls --json" '"status": "running"'
 mise daemons stop
 mise x -- pitchfork supervisor stop
+
+# A pitchfork that has to be installed brings the lazy tool its install needs.
+mise uninstall --all pitchfork
+mkdir ../needs
+cd ../needs
+cat >mise.toml <<'TOML'
+[tools]
+pitchfork = { version = "2.27.0", depends = ["jq"] }
+jq = { version = "1.7.1", lazy = true, lazy_bins = ["jq"] }
+[daemons.api]
+run = "exec sleep 600"
+ready_delay = 0
+TOML
+assert_fail "test -d '$MISE_DATA_DIR/installs/jq/1.7.1'"
+mise daemons start api
+assert "test -d '$MISE_DATA_DIR/installs/jq/1.7.1'"
+mise daemons stop
+mise x -- pitchfork supervisor stop
