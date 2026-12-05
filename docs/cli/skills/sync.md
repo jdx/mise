@@ -12,32 +12,33 @@ description: "Link skills where an agent looks for them"
 Link skills where an agent looks for them
 
 Writes one symlink per skill into DIR, named after the skill and pointing
-at the directory of the tool version that is active here, or at the fetched
-copy of a skill `[skills]` declares. DIR defaults to the
-`skills.dir` setting under the project root: the directory of the nearest
-mise config. Unset, that is `.agents/skills` if it exists, then
-`.claude/skills` if it exists; with neither, mise creates `.agents/skills`
-and a `.claude/skills` symlink to it. Run it again after `mise use` changes
-a version and the links follow, or set `skills.auto_sync` to have mise do
-that after every install and `mise use`.
+at the directory of the tool version that is active here, at the fetched
+copy of a skill `[skills]` declares, or at the directory of its `path:`
+source. DIR defaults to each directory of the `skills.dirs` setting, or to
+the `skills.dir` setting, under the project root: the directory of the
+nearest mise config. With both unset, that is `.agents/skills` if it
+exists, then `.claude/skills` if it exists. When neither exists, mise
+creates `.agents/skills` and a `.claude/skills` symlink to it. Run it again
+after `mise use` changes a version and the links follow, or set
+`skills.auto_sync` to have mise do that after every install and `mise use`.
 
-mise replaces only the links it made, which point into its installs and
-skills directories, and removes them only with --prune or the `skills.prune`
-setting.
+mise replaces only the links it made, which it records in
+`.mise-skills.json` beside them, and removes them only with --prune or the
+`skills.prune` setting.
 A real directory or a link of your own at a skill's name is left alone and
 reported.
 
 ## Flags
 - **`--dir <DIR>`** — The directory to link skills into
-- **`-g --global`** — Link into the skills.dir directory under your home directory instead of the project's
+- **`-g --global`** — Link into the skill directories under your home directory instead of the project's
 
-  With no skills.dir set, that follows the same rule as in a project.
+  Those are `skills.global_dirs`, or else what a project would use.
 - **`--prune`** — Remove links mise made for skills that are no longer active
 - **`-h --help`** — Print help
 
 ## Examples
 
-Link skills into the project's skills.dir (default .agents/skills)
+Link skills into the project's skill directories (default .agents/skills)
 
 ```
 mise skills sync

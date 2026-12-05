@@ -3298,10 +3298,24 @@
               "description": "Where `mise skills sync` links skills: a path under the project root, or under the home directory with `--global`.",
               "type": "string"
             },
+            "dirs": {
+              "description": "Several directories for `mise skills sync` to link skills into, in place of `skills.dir`.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
             "fetch": {
               "default": true,
               "description": "Fetch the agent skills a tool's packslip or `[skills]` declares.",
               "type": "boolean"
+            },
+            "global_dirs": {
+              "description": "The directories under your home directory for global skills, where they differ from a project's.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
             },
             "prune": {
               "default": false,
@@ -12053,16 +12067,16 @@
     },
     "skills": {
       "type": "object",
-      "description": "[experimental] agent skills mise fetches from a GitHub repository and links with `mise skills sync`, keyed by the name each is linked under",
+      "description": "[experimental] agent skills from a GitHub repository or a local directory, linked with `mise skills sync` and keyed by the name each is linked under",
       "additionalProperties": {
         "type": "object",
-        "description": "A skill directory in a GitHub repository.",
+        "description": "A skill directory, in a GitHub repository or on this machine.",
         "additionalProperties": false,
         "properties": {
           "source": {
             "type": "string",
-            "description": "the repository that holds the skill, as `github:owner/repo`",
-            "pattern": "^github:(?!\\.\\.?/)[A-Za-z0-9_.-]+/(?!\\.\\.?$)[A-Za-z0-9_.-]+$"
+            "description": "the repository that holds the skill, as `github:owner/repo`, or the skill's directory as `path:dir`, relative to the config root",
+            "pattern": "^(github:(?!\\.\\.?/)[A-Za-z0-9_.-]+/(?!\\.\\.?$)[A-Za-z0-9_.-]+|path:[^\\x00-\\x1f\\x7f-\\x9f]+)$"
           },
           "path": {
             "type": "string",
@@ -12075,7 +12089,22 @@
             "pattern": "^(?!-)(?!HEAD$)(?!.*(^|/)\\.{0,2}(/|$))[^\\s\\x00-\\x1f\\x7f-\\x9f]+$"
           }
         },
-        "required": ["source"]
+        "required": ["source"],
+        "if": {
+          "properties": {
+            "source": {
+              "type": "string",
+              "pattern": "^path:"
+            }
+          },
+          "required": ["source"]
+        },
+        "then": {
+          "properties": {
+            "path": false,
+            "ref": false
+          }
+        }
       },
       "propertyNames": {
         "pattern": "^(?!\\.)(?!.*[. ]$)(?!([Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|([Cc][Oo][Mm]|[Ll][Pp][Tt])[1-9¹²³]) *(\\.|$))[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f-\\x9f]+$"

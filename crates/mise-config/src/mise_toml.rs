@@ -144,7 +144,7 @@ pub struct MiseTomlDecl<T = ToolSpec, S = toml::Table> {
     #[serde(default)]
     #[schemars(schema_with = "task_template_map")]
     pub task_templates: TaskTemplateDecls,
-    /// agent skills mise fetches from a GitHub repository and links with `mise skills sync`, keyed by the name each is linked under
+    /// agent skills from a GitHub repository or a local directory, linked with `mise skills sync` and keyed by the name each is linked under
     #[serde(default, deserialize_with = "crate::skills::deserialize_skills")]
     #[schemars(transform = crate::experimental::SKILLS.labels())]
     #[schemars(extend("propertyNames" = {"pattern": crate::skills::SKILL_NAME_PATTERN}))]

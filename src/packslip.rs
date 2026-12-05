@@ -1029,6 +1029,7 @@ pub(crate) fn skills_of(
                     tool: tool.to_string(),
                     version: version.to_string(),
                     path,
+                    local: false,
                 },
             )),
             // Declared, and nothing on disk behind it. Silently dropping it

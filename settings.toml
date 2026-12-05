@@ -3992,7 +3992,9 @@ Set it to the directory the agents you use read, such as `.claude/skills`. An
 absolute path is used as written, a leading `~` means the home directory, and
 `--dir` overrides it for one run.
 
-Left unset, mise uses `.agents/skills` if it exists, then `.claude/skills` if it
+To link into more than one directory, use [`skills.dirs`](#skills.dirs).
+
+With both unset, mise uses `.agents/skills` if it exists, then `.claude/skills` if it
 exists. When neither exists it creates `.agents/skills` and a `.claude/skills`
 symlink to it, so agents that read either path find the skills. See
 [Choose a skill directory](/dev-tools/packslip-resources.html#choose-a-skill-directory).
@@ -4000,6 +4002,32 @@ symlink to it, so agents that read either path find the skills. See
 env = "MISE_SKILLS_DIR"
 optional = true
 type = "Path"
+
+[skills.dirs]
+description = "Several directories for `mise skills sync` to link skills into, in place of `skills.dir`."
+docs = """
+Use it when your team's agents read different directories. Each is a path under
+the project root, or under the home directory with `--global` unless
+[`skills.global_dirs`](#skills.global_dirs) is set. An absolute path is used as
+written, a leading `~` means the home directory, and `--dir` overrides the list
+for one run.
+
+```toml
+[settings.skills]
+dirs = [".agents/skills", ".claude/skills", ".github/skills"]
+```
+
+Each directory gets the same links, with its own record of them, and
+[`skills.prune`](#skills.prune) applies to each. A directory you take off the
+list keeps the links it has. When set, `skills.dirs` is used instead of
+[`skills.dir`](#skills.dir). The environment variable is a path list, separated
+like `PATH`.
+"""
+env = "MISE_SKILLS_DIRS"
+optional = true
+parse_env = "list_by_os_path_separator"
+rust_type = "Vec<PathBuf>"
+type = "ListPath"
 
 [skills.fetch]
 default = true
@@ -4013,6 +4041,28 @@ fetched or existing links. See [Skills](/dev-tools/packslip-resources.html#skill
 """
 env = "MISE_SKILLS_FETCH"
 type = "Bool"
+
+[skills.global_dirs]
+description = "The directories under your home directory for global skills, where they differ from a project's."
+docs = """
+Used by `mise skills sync --global` and by the automatic sync of global skills,
+in place of [`skills.dirs`](#skills.dirs) and [`skills.dir`](#skills.dir). Some
+agents read a different directory under home than under a project:
+
+```toml
+[settings.skills]
+dirs = [".agents/skills", ".claude/skills", ".github/skills"]
+global_dirs = [".agents/skills", ".claude/skills", ".copilot/skills"]
+```
+
+A relative path is under the home directory, and an absolute one is used as
+written. The environment variable is a path list, separated like `PATH`.
+"""
+env = "MISE_SKILLS_GLOBAL_DIRS"
+optional = true
+parse_env = "list_by_os_path_separator"
+rust_type = "Vec<PathBuf>"
+type = "ListPath"
 
 [skills.prune]
 default = false

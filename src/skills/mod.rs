@@ -4,7 +4,7 @@
 mod declared;
 mod exclude;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -22,13 +22,17 @@ pub use declared::{
 
 /// A skill to link: a directory holding `SKILL.md`. For a tool's, `tool` and
 /// `version` are the exact version that is active here; for one `[skills]`
-/// declares, its source and commit.
+/// declares, its source and commit, or `local` for a `path:` source.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Skill {
     pub name: String,
     pub tool: String,
     pub version: String,
     pub path: PathBuf,
+    /// Declared with a `path:` source, so `path` is wherever the config says
+    /// and not under one of [`link_roots`].
+    #[serde(skip)]
+    pub local: bool,
 }
 
 /// A declared skill that mise does not hold. Without this, a skill that never
@@ -96,6 +100,10 @@ struct SyncState {
     /// if it points into mise's installs.
     #[serde(default)]
     links: BTreeMap<String, String>,
+    /// The names in `links` made for a `path:` source, whose targets are
+    /// outside [`link_roots`].
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    local: BTreeSet<String>,
 }
 
 /// A missing state file means nothing was linked yet. A malformed one is
@@ -238,14 +246,41 @@ impl SkillsTarget {
     }
 }
 
-/// The directory under `root` to link skills into: the `skills.dir`
-/// setting, or that setting itself when it is absolute. Unset, an existing
-/// `.agents/skills` wins, then an existing `.claude/skills`; with neither,
-/// `.agents/skills` is used and `.claude/skills` is linked to it.
-pub fn skills_target(root: &Path) -> SkillsTarget {
-    if let Some(dir) = &Settings::get().skills.dir {
-        return SkillsTarget::at(root.join(file::replace_path(dir)));
+/// The directories under `root`, a project root, to link skills into: those of
+/// the `skills.dirs` setting, or else the one of `skills.dir`. Absolute ones
+/// are used as written. With neither set, an existing `.agents/skills` wins,
+/// then an existing `.claude/skills`; with neither, `.agents/skills` is used
+/// and `.claude/skills` is linked to it.
+pub fn project_targets(root: &Path) -> Vec<SkillsTarget> {
+    let skills = &Settings::get().skills;
+    targets_in(root, skills.dirs.as_deref(), skills.dir.as_deref())
+}
+
+/// [`project_targets`] for the home directory, where `skills.global_dirs`
+/// comes before the settings a project uses too.
+pub fn global_targets() -> Vec<SkillsTarget> {
+    let skills = &Settings::get().skills;
+    let dirs = non_empty(skills.global_dirs.as_deref()).or(skills.dirs.as_deref());
+    targets_in(&crate::dirs::HOME, dirs, skills.dir.as_deref())
+}
+
+/// An empty list is no choice of directories.
+fn non_empty(dirs: Option<&[PathBuf]>) -> Option<&[PathBuf]> {
+    dirs.filter(|dirs| !dirs.is_empty())
+}
+
+fn targets_in(root: &Path, dirs: Option<&[PathBuf]>, dir: Option<&Path>) -> Vec<SkillsTarget> {
+    let at = |dir: &Path| SkillsTarget::at(root.join(file::replace_path(dir)));
+    if let Some(dirs) = non_empty(dirs) {
+        return dirs.iter().map(|dir| at(dir)).collect();
     }
+    if let Some(dir) = dir {
+        return vec![at(dir)];
+    }
+    vec![default_target(root)]
+}
+
+fn default_target(root: &Path) -> SkillsTarget {
     let agents = root.join(".agents/skills");
     let claude = root.join(".claude/skills");
     if agents.is_dir() {
@@ -265,32 +300,93 @@ pub fn skills_target(root: &Path) -> SkillsTarget {
     }
 }
 
+/// Whether one of `targets` is the directory `dir`.
+fn holds_dir(targets: &[SkillsTarget], dir: &Path) -> bool {
+    targets.iter().any(|target| same_dir(&target.dir, dir))
+}
+
+/// A directory to sync, and the tools whose skills belong in it.
+pub struct PlannedSync {
+    pub target: SkillsTarget,
+    pub scope: SkillsScope,
+}
+
+/// The directories a sync of the project at `root` writes. Each takes the
+/// project's own skills, except one the home directory's sync writes too,
+/// which takes every active one: a second pass would undo or prune the first.
+pub fn project_syncs(root: &Path) -> Vec<PlannedSync> {
+    let home = global_targets();
+    project_targets(root)
+        .into_iter()
+        .map(|target| PlannedSync {
+            scope: if holds_dir(&home, &target.dir) {
+                SkillsScope::Active
+            } else {
+                SkillsScope::Project
+            },
+            target,
+        })
+        .collect()
+}
+
+/// The directories under home that the automatic sync of the global skills
+/// writes. One the project's sync writes too takes every active skill.
+pub fn global_syncs(config: &Config) -> Vec<PlannedSync> {
+    let project = config
+        .project_root
+        .as_deref()
+        .map(project_targets)
+        .unwrap_or_default();
+    global_targets()
+        .into_iter()
+        .map(|target| PlannedSync {
+            scope: if holds_dir(&project, &target.dir) {
+                SkillsScope::Active
+            } else {
+                SkillsScope::Global
+            },
+            target,
+        })
+        .collect()
+}
+
+/// The skills `scope` links.
+pub async fn scoped_skills(config: &Arc<Config>, scope: SkillsScope) -> Result<DeclaredSkills> {
+    match scope {
+        SkillsScope::Active => active_skills(config).await,
+        SkillsScope::Project => project_skills(config).await,
+        SkillsScope::Global => global_skills(config).await,
+    }
+}
+
 /// With `skills.auto_sync` on, link the active tools' skills into the
 /// project after an install or a version change, and the global tools' skills
 /// into the home directory. Nothing fails an install here: a problem is
 /// reported and the tools stay installed. Outside a project root only the
 /// global links are kept up to date.
 pub async fn auto_sync_skills(config: &Arc<Config>) {
-    // Installing or upgrading a global tool moves its skills too. Where the
-    // project and the home directory share one skills directory (a project
-    // rooted at home, or an absolute `skills.dir`), one pass writes there with
-    // the tools of both, and a second would undo or prune it.
-    auto_sync_project_skills(config).await;
-    if !project_shares_home_dir(config) {
-        auto_sync_global_skills(config).await;
-    }
+    // Installing or upgrading a global tool moves its skills too. A directory
+    // both the project and the home directory use (a project rooted at home,
+    // or an absolute `skills.dir`) is written once, with the tools of both.
+    let mut syncs = project_root_syncs(config);
+    let rest: Vec<_> = global_syncs(config)
+        .into_iter()
+        .filter(|global| {
+            !syncs
+                .iter()
+                .any(|sync| same_dir(&sync.target.dir, &global.target.dir))
+        })
+        .collect();
+    syncs.extend(rest);
+    auto_sync(config, syncs).await;
 }
 
-/// The project's part of [`auto_sync_skills`].
-async fn auto_sync_project_skills(config: &Arc<Config>) {
-    if let Some(root) = &config.project_root {
-        let scope = if project_shares_home_dir(config) {
-            SkillsScope::Active
-        } else {
-            SkillsScope::Project
-        };
-        auto_sync_skills_into(config, root, scope).await;
-    }
+fn project_root_syncs(config: &Config) -> Vec<PlannedSync> {
+    config
+        .project_root
+        .as_deref()
+        .map(project_syncs)
+        .unwrap_or_default()
 }
 
 /// Link what an upgrade of the declared skills moved: in the project for its
@@ -298,19 +394,23 @@ async fn auto_sync_project_skills(config: &Arc<Config>) {
 pub async fn sync_upgraded_skills(config: &Arc<Config>, upgrade: &DeclaredUpgrade) {
     match (upgrade.project_moved, upgrade.global_moved) {
         (true, true) => auto_sync_skills(config).await,
-        (true, false) => auto_sync_project_skills(config).await,
+        (true, false) => auto_sync(config, project_root_syncs(config)).await,
         (false, true) => auto_sync_global_skills(config).await,
         (false, false) => return,
     }
     if !Settings::get().skills.auto_sync {
-        // one directory for both takes both without a flag
-        let shared = project_shares_home_dir(config);
+        let home = global_syncs(config);
+        // a directory both use takes both without a flag
+        let shared = home.iter().any(|sync| sync.scope == SkillsScope::Active);
+        let apart = home.iter().any(|sync| sync.scope == SkillsScope::Global);
         let mut commands = vec![];
-        if upgrade.project_moved || shared {
+        if upgrade.project_moved || upgrade.global_moved && shared {
             commands.push("`mise skills sync`");
         }
-        if upgrade.global_moved && !shared {
-            commands.push("`mise skills sync --global`");
+        if upgrade.global_moved && apart {
+            // first, so that the plain sync has the last word where they meet
+            let at = if shared { 0 } else { commands.len() };
+            commands.insert(at, "`mise skills sync --global`");
         }
         info!("run {} to link the upgraded skills", commands.join(" and "));
     }
@@ -328,25 +428,9 @@ pub enum SkillsScope {
 }
 
 /// [`auto_sync_skills`] for a global change such as `mise use -g`: the links
-/// go under the home directory, as `mise skills sync --global` writes them.
+/// go under the home directory.
 pub async fn auto_sync_global_skills(config: &Arc<Config>) {
-    // A project whose directory is the home one has links for its own tools
-    // there too, which a global-only pass would replace or prune.
-    let scope = if project_shares_home_dir(config) {
-        SkillsScope::Active
-    } else {
-        SkillsScope::Global
-    };
-    auto_sync_skills_into(config, &crate::dirs::HOME, scope).await;
-}
-
-fn project_shares_home_dir(config: &Config) -> bool {
-    config.project_root.as_ref().is_some_and(|root| {
-        same_dir(
-            &skills_target(root).dir,
-            &skills_target(&crate::dirs::HOME).dir,
-        )
-    })
+    auto_sync(config, global_syncs(config)).await;
 }
 
 /// Whether two skills directories are the same one, through symlinks such as
@@ -359,23 +443,30 @@ pub fn same_dir(a: &Path, b: &Path) -> bool {
         }
 }
 
-async fn auto_sync_skills_into(config: &Arc<Config>, root: &Path, scope: SkillsScope) {
+async fn auto_sync(config: &Arc<Config>, syncs: Vec<PlannedSync>) {
     let settings = Settings::get();
     if !settings.skills.auto_sync {
-        if scope != SkillsScope::Global {
-            hint_skills(config, scope).await;
+        if let Some(sync) = syncs.iter().find(|s| s.scope != SkillsScope::Global) {
+            hint_skills(config, sync.scope).await;
         }
         return;
     }
-    let target = skills_target(root);
-    let dir = target.dir.clone();
+    let mut done: Vec<PathBuf> = vec![];
+    for PlannedSync { target, scope } in syncs {
+        // two entries of `skills.dirs` can name one directory through a link
+        if done.iter().any(|dir| same_dir(dir, &target.dir)) {
+            continue;
+        }
+        done.push(target.dir.clone());
+        auto_sync_into(config, &target, scope).await;
+    }
+}
+
+async fn auto_sync_into(config: &Arc<Config>, target: &SkillsTarget, scope: SkillsScope) {
+    let settings = Settings::get();
+    let dir = &target.dir;
     let result = async {
-        let collected = match scope {
-            SkillsScope::Global => global_skills(config).await,
-            SkillsScope::Project => project_skills(config).await,
-            SkillsScope::Active => active_skills(config).await,
-        };
-        let (skills, prune) = match collected {
+        let (skills, prune) = match scoped_skills(config, scope).await {
             Ok(skills) => (skills, settings.skills.prune),
             // Declared skills depend on no tool, so they are linked even when
             // the tools' cannot be listed. Nothing is pruned then.
@@ -397,7 +488,7 @@ async fn auto_sync_skills_into(config: &Arc<Config>, root: &Path, scope: SkillsS
         if skills.found.is_empty() && !prune {
             return Ok(SyncReport::default());
         }
-        sync_skills(&dir, &skills.found, &link_roots(), prune)
+        sync_skills(dir, &skills.found, &link_roots(), prune)
     }
     .await;
     match result {
@@ -406,21 +497,18 @@ async fn auto_sync_skills_into(config: &Arc<Config>, root: &Path, scope: SkillsS
                 warn!("could not link .claude/skills: {err}");
             }
             for name in &report.linked {
-                info!("linked skill {name} into {}", file::display_path(&dir));
+                info!("linked skill {name} into {}", file::display_path(dir));
             }
             for name in &report.pruned {
-                info!(
-                    "removed skill link {name} from {}",
-                    file::display_path(&dir)
-                );
+                info!("removed skill link {name} from {}", file::display_path(dir));
             }
             for (name, why) in &report.skipped {
                 warn!("skipped skill {name}: {why}");
             }
         }
         Err(err) => warn!(
-            "could not sync skills into {}: {err}",
-            file::display_path(&dir)
+            "could not sync skills into {}: {err:#}",
+            file::display_path(dir)
         ),
     }
 }
@@ -481,7 +569,10 @@ pub fn sync_skills(
     prune: bool,
 ) -> Result<SyncReport> {
     let mut report = SyncReport::default();
-    let before = read_sync_state(dir)?.links;
+    let SyncState {
+        links: before,
+        local: before_local,
+    } = read_sync_state(dir)?;
     let mut wanted: BTreeMap<&str, &Skill> = BTreeMap::new();
     for skill in skills {
         match wanted.get(skill.name.as_str()) {
@@ -498,7 +589,8 @@ pub fn sync_skills(
         }
     }
     // Mise's own link: recorded under this name, still a link, still
-    // pointing exactly where mise pointed it, and that is inside installs.
+    // pointing exactly where mise pointed it, and that is inside installs or
+    // recorded as made for a `path:` source.
     // Where a link points, as recorded. Windows reports a junction's target
     // with a verbatim prefix, so both sides are simplified; a target that
     // still exists is also matched by identity.
@@ -512,20 +604,27 @@ pub fn sync_skills(
         before.get(name).is_some_and(|target| {
             file::is_symlink_or_junction(link)
                 && points_at(link, target)
-                && roots
-                    .iter()
-                    .any(|dir| file::is_symlink_target_within(link, dir).unwrap_or(false))
+                && (before_local.contains(name)
+                    || roots
+                        .iter()
+                        .any(|dir| file::is_symlink_target_within(link, dir).unwrap_or(false)))
         })
     };
     // The record is written before a link is made and after one is
     // removed, so a sync cut short never leaves a link mise made that it
     // would not recognise as its own next time.
     let mut current = before.clone();
-    let persist = |links: &BTreeMap<String, String>| {
+    let mut local = before_local.clone();
+    let persist = |links: &BTreeMap<String, String>, local: &BTreeSet<String>| {
         write_sync_state(
             dir,
             &SyncState {
                 links: links.clone(),
+                local: local
+                    .iter()
+                    .filter(|name| links.contains_key(*name))
+                    .cloned()
+                    .collect(),
             },
         )
     };
@@ -534,6 +633,12 @@ pub fn sync_skills(
     }
     for (name, skill) in &wanted {
         let link = dir.join(name);
+        // A `path:` source that already is what is at its name here, such as
+        // one kept in `.agents/skills` and linked into other directories, has
+        // nothing to link. Replacing a link there would point it at itself.
+        if skill.local && is_in_place(&link, &skill.path) {
+            continue;
+        }
         // Already right, and mise's: a link a person made to the same place
         // is still theirs and is not adopted.
         if ours(name, &link) && file::is_symlink_to(&link, &skill.path) {
@@ -551,7 +656,12 @@ pub fn sync_skills(
             file::remove_all(&link)?;
         }
         current.insert(name.to_string(), skill.path.display().to_string());
-        persist(&current)?;
+        if skill.local {
+            local.insert(name.to_string());
+        } else {
+            local.remove(*name);
+        }
+        persist(&current, &local)?;
         file::make_symlink(&skill.path, &link)?;
         report.linked.push(name.to_string());
     }
@@ -573,7 +683,7 @@ pub fn sync_skills(
             if !wanted.contains_key(name) && ours(name, &entry) {
                 file::remove_all(&entry)?;
                 current.remove(name);
-                persist(&current)?;
+                persist(&current, &local)?;
                 report.pruned.push(name.to_string());
             }
         }
@@ -591,7 +701,7 @@ pub fn sync_skills(
         );
     }
     if made != current {
-        persist(&made)?;
+        persist(&made, &local)?;
     }
     if dir.is_dir()
         && let Err(err) = exclude::exclude_links(dir, made.keys().map(String::as_str), SYNC_STATE)
@@ -599,6 +709,18 @@ pub fn sync_skills(
         warn!("could not keep the skill links out of git: {err:#}");
     }
     Ok(report)
+}
+
+/// Whether the skill at `source` is itself what `link` names.
+fn is_in_place(link: &Path, source: &Path) -> bool {
+    let names_the_slot = source.file_name() == link.file_name()
+        && source
+            .parent()
+            .zip(link.parent())
+            .is_some_and(|(a, b)| same_dir(a, b));
+    names_the_slot
+        || !file::is_symlink_or_junction(link)
+            && same_file::is_same_file(link, source).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -612,6 +734,7 @@ mod tests {
             tool: "tool".into(),
             version: "1".into(),
             path: PathBuf::from(name),
+            local: false,
         };
         let mut skills = DeclaredSkills {
             found: vec![],
@@ -645,6 +768,7 @@ mod tests {
             tool: tool.into(),
             version: version.into(),
             path: path.to_path_buf(),
+            local: false,
         };
         let target = dir.path().join("project/.claude/skills");
 
@@ -796,5 +920,52 @@ mod tests {
         let report = sync_skills(&empty, &[], std::slice::from_ref(&installs), false).unwrap();
         assert_eq!(report, SyncReport::default());
         assert!(!empty.exists());
+    }
+
+    #[test]
+    fn a_local_skill_is_linked_where_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = [dir.path().join("installs")];
+        let agents = dir.path().join("project/.agents/skills");
+        let source = agents.join("kept");
+        let moved = dir.path().join("project/skills/moved");
+        for p in [&source, &moved] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let skill = |name: &str, path: &Path| Skill {
+            name: name.into(),
+            tool: "path:x".into(),
+            version: "local".into(),
+            path: path.to_path_buf(),
+            local: true,
+        };
+        let skills = [skill("kept", &source), skill("moved", &moved)];
+        let claude = dir.path().join("project/.claude/skills");
+
+        // Where one is kept there is nothing to link, and nothing to record.
+        let report = sync_skills(&agents, &skills, &roots, true).unwrap();
+        assert_eq!(report.linked, ["moved"]);
+        assert_eq!(report.skipped, vec![]);
+        assert!(source.is_dir() && !file::is_symlink_or_junction(&source));
+        let state = read_sync_state(&agents).unwrap();
+        assert_eq!(state.links.keys().collect::<Vec<_>>(), ["moved"]);
+
+        // Elsewhere both are links mise made, though outside the roots.
+        let report = sync_skills(&claude, &skills, &roots, false).unwrap();
+        assert_eq!(report.linked, ["kept", "moved"]);
+        let report = sync_skills(&claude, &skills, &roots, false).unwrap();
+        assert_eq!(report.unchanged, ["kept", "moved"]);
+        let report = sync_skills(&claude, &skills[..1], &roots, true).unwrap();
+        assert_eq!(report.pruned, ["moved"]);
+        assert!(moved.is_dir(), "only the link goes");
+
+        // A source that moved takes its link along, and one that is gone
+        // can still be pruned.
+        let report = sync_skills(&claude, &[skill("kept", &moved)], &roots, false).unwrap();
+        assert_eq!(report.linked, ["kept"]);
+        file::remove_all(&moved).unwrap();
+        let report = sync_skills(&claude, &[], &roots, true).unwrap();
+        assert_eq!(report.pruned, ["kept"]);
+        assert!(!claude.join(SYNC_STATE).exists());
     }
 }

@@ -1,5 +1,5 @@
-//! `[skills]`: agent skills mise fetches from a repository, keyed by the name
-//! each one is linked under.
+//! `[skills]`: agent skills mise fetches from a repository or links from a local
+//! directory, keyed by the name each one is linked under.
 
 use indexmap::IndexMap;
 use schemars::JsonSchema;
@@ -9,13 +9,19 @@ use serde::{Deserialize, Deserializer};
 // The doc comments on these types are their descriptions in schema/mise.json, which editors show
 // to users. Notes for Rust readers go in plain comments.
 
-/// A skill directory in a GitHub repository.
+/// A skill directory, in a GitHub repository or on this machine.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(extend(
+    "if" = {"properties": {"source": {"type": "string", "pattern": "^path:"}}, "required": ["source"]},
+    "then" = {"properties": {"path": false, "ref": false}}
+))]
 pub struct SkillDecl {
-    /// the repository that holds the skill, as `github:owner/repo`
+    /// the repository that holds the skill, as `github:owner/repo`, or the skill's directory as `path:dir`, relative to the config root
     #[serde(deserialize_with = "deserialize_source")]
-    #[schemars(regex(pattern = r"^github:(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?$)[A-Za-z0-9_.-]+$"))]
+    #[schemars(regex(
+        pattern = r"^(github:(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?$)[A-Za-z0-9_.-]+|path:[^\x00-\x1f\x7f-\x9f]+)$"
+    ))]
     pub source: String,
     /// the skill's directory in the repository, the one that holds SKILL.md; `skills/<name>` when omitted
     #[serde(default, deserialize_with = "deserialize_path")]
@@ -30,6 +36,11 @@ pub struct SkillDecl {
 }
 
 impl SkillDecl {
+    /// The directory a `path:` source names, as written.
+    pub fn local_dir(&self) -> Option<&str> {
+        self.source.strip_prefix(PATH_PREFIX)
+    }
+
     /// `owner/repo` of the GitHub repository `source` names.
     pub fn repo(&self) -> &str {
         self.source
@@ -46,6 +57,7 @@ impl SkillDecl {
 }
 
 const GITHUB_PREFIX: &str = "github:";
+const PATH_PREFIX: &str = "path:";
 
 /// The names of [`is_skill_name`], for the schema.
 pub(crate) const SKILL_NAME_PATTERN: &str = r#"^(?!\.)(?!.*[. ]$)(?!([Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|([Cc][Oo][Mm]|[Ll][Pp][Tt])[1-9¹²³]) *(\.|$))[^/\\:<>"|?*\x00-\x1f\x7f-\x9f]+$"#;
@@ -97,13 +109,16 @@ fn has_plain_segments(value: &str) -> bool {
 
 fn deserialize_source<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let source = String::deserialize(deserializer)?;
-    let valid = source
-        .strip_prefix(GITHUB_PREFIX)
-        .and_then(|repo| repo.split_once('/'))
-        .is_some_and(|(owner, repo)| is_repo_part(owner) && is_repo_part(repo));
+    let valid = match source.strip_prefix(PATH_PREFIX) {
+        Some(dir) => !dir.is_empty() && !dir.chars().any(char::is_control),
+        None => source
+            .strip_prefix(GITHUB_PREFIX)
+            .and_then(|repo| repo.split_once('/'))
+            .is_some_and(|(owner, repo)| is_repo_part(owner) && is_repo_part(repo)),
+    };
     if !valid {
         return Err(D::Error::custom(format!(
-            "invalid skill source {source:?}: expected github:owner/repo"
+            "invalid skill source {source:?}: expected github:owner/repo or path:dir"
         )));
     }
     Ok(source)
@@ -148,6 +163,14 @@ pub fn deserialize_skills<'de, D: Deserializer<'de>>(
             "invalid skill name {name:?}: it is the name of the link, so it cannot start or end with `.`, end with a space, be a Windows device name such as `CON` or `COM1`, or hold control characters or any of `/ \\ : < > \" | ? *`"
         )));
     }
+    if let Some((name, _)) = skills
+        .iter()
+        .find(|(_, s)| s.local_dir().is_some() && (s.path.is_some() || s.git_ref.is_some()))
+    {
+        return Err(D::Error::custom(format!(
+            "invalid skill {name:?}: a `path:` source is the skill's directory, so it takes no `path` or `ref`"
+        )));
+    }
     Ok(skills)
 }
 
@@ -183,6 +206,12 @@ mod tests {
     }
 
     #[test]
+    fn a_skill_can_be_a_local_directory() {
+        let skills = parse("[skills.web]\nsource = \"path:../skills/web\"\n").unwrap();
+        assert_eq!(skills["web"].local_dir(), Some("../skills/web"));
+    }
+
+    #[test]
     fn names_close_to_a_device_are_skills() {
         for name in ["console", "com10", "com", "a.con"] {
             let body = format!("[skills.\"{name}\"]\nsource = \"github:o/r\"\n");
@@ -194,6 +223,9 @@ mod tests {
     fn values_that_would_escape_are_refused() {
         for body in [
             "[skills.web]\nsource = \"o/r\"\n",
+            "[skills.web]\nsource = \"path:\"\n",
+            "[skills.web]\nsource = \"path:x\"\npath = \"y\"\n",
+            "[skills.web]\nsource = \"path:x\"\nref = \"main\"\n",
             "[skills.web]\nsource = \"github:o\"\n",
             "[skills.web]\nsource = \"github:o/r/s\"\n",
             "[skills.web]\nsource = \"github:../r\"\n",
