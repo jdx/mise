@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+
+# `mise skills add` writes a `[skills]` entry from a GitHub URL, once the skill
+# it names has been fetched. The fixture is a skill this repository held at a
+# release.
+sha=0fcd81954543cce79e4777fda01ad3d32872efcf
+skill=.agents/skills/registry-submission
+url=https://github.com/jdx/mise/tree/v2026.12.2/$skill
+
+mkdir project
+cd project || exit 1
+git init -q .
+cat >mise.toml <<EOF
+[settings]
+lockfile = true
+EOF
+
+assert_fail "MISE_EXPERIMENTAL=0 mise skills add $url" "experimental"
+assert_contains "mise skills add --dry-run $url 2>&1" "Would add skill registry-submission"
+assert_not_contains "cat mise.toml" "skills"
+
+assert_succeed "mise skills add $url"
+assert "cat mise.toml" '[settings]
+lockfile = true
+
+[skills.registry-submission]
+source = "github:jdx/mise"
+path = ".agents/skills/registry-submission"
+ref = "v2026.12.2"'
+assert_contains "cat mise.lock" "commit = \"$sha\""
+assert_contains "mise skills ls" "${sha:0:12}"
+
+# A skill that is not there leaves the file alone, even beside one that is.
+assert_fail "mise skills add github:jdx/mise $skill .agents/skills/nope --ref $sha" "could not add a skill from jdx/mise"
+assert_not_contains "cat mise.toml" "nope"
+assert_not_contains "cat mise.toml" "$sha"
+
+# Several paths of a repository, replacing the entry that has the name.
+assert_succeed "mise skills add github:jdx/mise $skill .agents/skills/pr-description/SKILL.md --ref $sha"
+assert_contains "cat mise.toml" "[skills.pr-description]"
+assert_contains "cat mise.toml" "ref = \"$sha\""
+assert_not_contains "cat mise.toml" "v2026.12.2"
+assert_not_contains "cat mise.lock" "v2026.12.2"
+assert_contains "cat mise.lock" "[[skills.pr-description]]"
+
+# Locked and paranoid modes refuse what they could not install.
+assert_fail "MISE_LOCKED=1 mise skills add $url" "cannot be added"
+assert "mise trust --quiet mise.toml"
+assert_fail "MISE_PARANOID=config mise skills add $url" "full commit SHA"
+
+# The global config, under another name, linked at once.
+MISE_SKILLS_AUTO_SYNC=1 assert_succeed "mise skills add --global https://github.com/jdx/mise/blob/$sha/$skill/SKILL.md --name global-skill"
+assert_contains "cat $MISE_CONFIG_DIR/config.toml" "[skills.global-skill]"
+assert_contains "head -5 $HOME/.agents/skills/global-skill/SKILL.md" "name: registry-submission"
+assert_not_contains "cat mise.toml" "global-skill"
+
+# A global entry is replaced in the file that holds it.
+mkdir -p "$MISE_CONFIG_DIR/conf.d"
+cat >"$MISE_CONFIG_DIR/conf.d/skills.toml" <<EOF
+[skills.elsewhere]
+source = "github:jdx/mise"
+path = "$skill" # kept
+ref = "v2026.12.2"
+EOF
+assert_succeed "mise skills add -g github:jdx/mise $skill --name elsewhere --ref $sha"
+assert_contains "cat $MISE_CONFIG_DIR/conf.d/skills.toml" "path = \"$skill\" # kept"
+assert_contains "cat $MISE_CONFIG_DIR/conf.d/skills.toml" "ref = \"$sha\""
+assert_not_contains "cat $MISE_CONFIG_DIR/config.toml" "elsewhere"

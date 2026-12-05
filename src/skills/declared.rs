@@ -12,6 +12,10 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use mise_config::skills::SkillDecl;
 
+mod add;
+
+pub use add::{AddRequest, add_declared};
+
 use super::{DeclaredSkills, MissingSkill, Skill, SkillsScope};
 use crate::args::BackendArg;
 use crate::config::config_file::config_root::config_root;
