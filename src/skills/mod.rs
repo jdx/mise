@@ -1163,6 +1163,23 @@ mod tests {
         assert_eq!(source_obstacle(&chain), Some(Obstacle::TooManyLinks));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_keeps_the_path_it_was_given() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("real/web")).unwrap();
+        file::make_symlink(&root.join("real"), &root.join("via")).unwrap();
+        // through another junction, in another case than on disk
+        let target = root.join("via/WEB");
+        file::make_symlink(&target, &root.join("own")).unwrap();
+        assert!(points_at(&root.join("own"), &target.display().to_string()));
+        assert!(!points_at(
+            &root.join("own"),
+            &root.join("real/web").display().to_string()
+        ));
+    }
+
     #[test]
     fn verbatim_prefixes_are_dropped() {
         let plain = |path| without_verbatim_prefix(path);
