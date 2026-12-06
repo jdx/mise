@@ -1,25 +1,28 @@
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use eyre::Result;
+use eyre::{Result, bail};
 
 use crate::config::{Config, Settings};
-use crate::dirs;
+use crate::file::display_path;
+use crate::skills::{PlannedSync, Skill, SkillsScope, SkillsTarget};
 
 /// Link skills where an agent looks for them
 ///
 /// Writes one symlink per skill into DIR, named after the skill and pointing
-/// at the directory of the tool version that is active here, or at the fetched
-/// copy of a skill `[skills]` declares. DIR defaults to the
-/// `skills.dir` setting under the project root: the directory of the nearest
-/// mise config. Unset, that is `.agents/skills` if it exists, then
-/// `.claude/skills` if it exists; with neither, mise creates `.agents/skills`
-/// and a `.claude/skills` symlink to it. Run it again after `mise use` changes
-/// a version and the links follow, or set `skills.auto_sync` to have mise do
-/// that after every install and `mise use`.
+/// at the directory of the tool version that is active here, at the fetched
+/// copy of a skill `[skills]` declares, or at the directory of its `path:`
+/// source. DIR defaults to each directory of the `skills.dirs` setting, or to
+/// the `skills.dir` setting, under the project root: the directory of the
+/// nearest mise config. With both unset, that is `.agents/skills` if it
+/// exists, then `.claude/skills` if it exists. When neither exists, mise
+/// creates `.agents/skills` and a `.claude/skills` symlink to it. Run it again
+/// after `mise use` changes a version and the links follow, or set
+/// `skills.auto_sync` to have mise do that after every install and `mise use`.
 ///
-/// mise replaces only the links it made, which point into its installs and
-/// skills directories, and removes them only with --prune or the `skills.prune`
-/// setting.
+/// mise replaces only the links it made, which it records in
+/// `.mise-skills.json` beside them, and removes them only with --prune or the
+/// `skills.prune` setting.
 /// A real directory or a link of your own at a skill's name is left alone and
 /// reported.
 #[derive(Debug, usage_rs::Args)]
@@ -27,7 +30,7 @@ use crate::dirs;
     verbatim_doc_comment,
     example(
         r###"mise skills sync"###,
-        help = r###"Link skills into the project's skills.dir (default .agents/skills)"###
+        help = r###"Link skills into the project's skill directories (default .agents/skills)"###
     ),
     example(
         r###"mise skills sync --dir .agents/skills --prune"###,
@@ -40,9 +43,9 @@ pub(super) struct SkillsSync {
     #[usage(long, value_hint = usage_rs::ValueHint::DirPath)]
     dir: Option<PathBuf>,
 
-    /// Link into the skills.dir directory under your home directory instead of the project's
+    /// Link into the skill directories under your home directory instead of the project's
     ///
-    /// With no skills.dir set, that follows the same rule as in a project.
+    /// Those are `skills.global_dirs`, or else what a project would use.
     #[usage(long, short, conflicts = "dir")]
     global: bool,
 
@@ -54,10 +57,25 @@ pub(super) struct SkillsSync {
 impl SkillsSync {
     pub(super) async fn run(self) -> Result<()> {
         let config = Config::get().await?;
-        let target = match (&self.dir, self.global) {
-            (Some(dir), _) => crate::skills::SkillsTarget::at(dir.clone()),
-            (None, true) => crate::skills::skills_target(&dirs::HOME),
-            (None, false) => crate::skills::skills_target(
+        let syncs = match (&self.dir, self.global) {
+            (Some(dir), _) => vec![PlannedSync {
+                target: SkillsTarget::at(dir.clone()),
+                scope: SkillsScope::Active,
+            }],
+            // asking for the global skills gets those, whatever the project
+            // shares the directory with
+            (None, true) => crate::skills::global_targets()
+                .into_iter()
+                .map(|target| PlannedSync {
+                    target,
+                    scope: SkillsScope::Global,
+                })
+                .collect(),
+            // A project's directory takes the project's own tools, and the
+            // global ones go to --global, as auto_sync does. Where the two
+            // would be the same directory, whether a project root is loaded or
+            // not, it takes both.
+            (None, false) => crate::skills::project_syncs(
                 &config
                     .project_root
                     .clone()
@@ -65,63 +83,87 @@ impl SkillsSync {
                     .unwrap_or_else(std::env::current_dir)?,
             ),
         };
-        // Without --dir, the project's directory takes the project's own
-        // tools, and the global ones go to --global, as auto_sync does. Where
-        // the two would be the same directory, whether a project root is
-        // loaded or not, it takes both.
-        let skills = if self.global {
-            crate::skills::global_skills(&config).await?
-        } else if self.dir.is_none()
-            && !crate::skills::same_dir(&target.dir, &crate::skills::skills_target(&dirs::HOME).dir)
-        {
-            crate::skills::project_skills(&config).await?
-        } else {
-            crate::skills::active_skills(&config).await?
-        };
-        for missing in &skills.missing {
-            warn!("{missing}");
-        }
-        let nothing_declared = skills.missing.is_empty();
-        let skills = skills.found;
         let settings = Settings::get();
-        let dir = target.dir.clone();
         let prune = self.prune || settings.skills.prune;
-        if skills.is_empty() && !prune {
-            if nothing_declared {
+        let mut collected = vec![];
+        let mut warned = BTreeSet::new();
+        for sync in syncs {
+            let skills = crate::skills::scoped_skills(&config, sync.scope).await?;
+            for missing in &skills.missing {
+                let missing = missing.to_string();
+                if !warned.contains(&missing) {
+                    warn!("{missing}");
+                    warned.insert(missing);
+                }
+            }
+            collected.push((sync.target, skills.found));
+        }
+        if !prune && collected.iter().all(|(_, skills)| skills.is_empty()) {
+            if warned.is_empty() {
                 miseprintln!("no skills declared by the active tools or [skills]; nothing to link");
             } else {
                 miseprintln!("no skills installed; nothing to link");
             }
             return Ok(());
         }
-        let report =
-            crate::skills::sync_skills(&dir, &skills, &crate::skills::link_roots(), prune)?;
-        if let Err(err) = target.link_alias() {
-            warn!("could not update .claude/skills: {err}");
+        let several = collected.len() > 1;
+        let mut done: Vec<PathBuf> = vec![];
+        let mut failed = vec![];
+        for (target, skills) in collected {
+            // two entries of `skills.dirs` can name one directory through a
+            // link. After one that failed, the other is still tried.
+            if skills.is_empty() && !prune
+                || done
+                    .iter()
+                    .any(|dir| crate::skills::same_dir(dir, &target.dir))
+            {
+                continue;
+            }
+            match sync_one(&target, &skills, prune) {
+                Ok(()) => done.push(target.dir.clone()),
+                // the other directories are still synced
+                Err(err) if several => {
+                    let dir = display_path(&target.dir);
+                    warn!("could not sync skills into {dir}: {err:#}");
+                    failed.push(dir);
+                }
+                Err(err) => return Err(err),
+            }
         }
-        for name in &report.linked {
-            let skill = skills.iter().find(|s| &s.name == name);
-            miseprintln!(
-                "linked {} -> {}",
-                crate::file::display_path(dir.join(name)),
-                skill
-                    .map(|s| crate::file::display_path(&s.path))
-                    .unwrap_or_default()
-            );
-        }
-        for name in &report.pruned {
-            miseprintln!("removed {}", crate::file::display_path(dir.join(name)));
-        }
-        for (name, why) in &report.skipped {
-            warn!("skipped {name}: {why}");
-        }
-        if report.linked.is_empty() && report.pruned.is_empty() {
-            miseprintln!(
-                "{} skill(s) already linked in {}",
-                report.unchanged.len(),
-                crate::file::display_path(&dir)
-            );
+        if !failed.is_empty() {
+            bail!("could not sync skills into {}", failed.join(", "));
         }
         Ok(())
     }
+}
+
+/// Link `skills` into one directory and say what changed.
+fn sync_one(target: &SkillsTarget, skills: &[Skill], prune: bool) -> Result<()> {
+    let dir = &target.dir;
+    let report = crate::skills::sync_skills(dir, skills, &crate::skills::link_roots(), prune)?;
+    if let Err(err) = target.link_alias() {
+        warn!("could not update .claude/skills: {err}");
+    }
+    for name in &report.linked {
+        let skill = skills.iter().find(|s| &s.name == name);
+        miseprintln!(
+            "linked {} -> {}",
+            display_path(dir.join(name)),
+            skill.map(|s| display_path(&s.path)).unwrap_or_default()
+        );
+    }
+    for name in &report.pruned {
+        miseprintln!("removed {}", display_path(dir.join(name)));
+    }
+    for (name, why) in &report.skipped {
+        warn!("skipped {name}: {why}");
+    }
+    if report.linked.is_empty() && report.pruned.is_empty() {
+        miseprintln!(
+            "{} skill(s) already linked in {}",
+            report.unchanged.len(),
+            display_path(dir)
+        );
+    }
+    Ok(())
 }

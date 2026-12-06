@@ -16,7 +16,7 @@ mod add;
 
 pub use add::{AddRequest, add_declared};
 
-use super::{DeclaredSkills, MissingSkill, Skill, SkillsScope};
+use super::{DeclaredSkills, MissingSkill, Obstacle, Skill, SkillsScope, source_obstacle};
 use crate::args::BackendArg;
 use crate::backend::github::resolve_release_tag;
 use crate::config::config_file::config_root::config_root;
@@ -38,6 +38,9 @@ use crate::{dirs, github, hash, packslip};
 pub(super) fn store_dir() -> PathBuf {
     dirs::DATA.join("skills")
 }
+
+/// What a `path:` skill shows where a fetched one shows its commit.
+const LOCAL_VERSION: &str = "local";
 
 /// One entry of `[skills]`, by the name it is linked under.
 struct Declaration {
@@ -105,8 +108,8 @@ struct Fetched {
 
 impl Declaration {
     fn new(config: &Config, path: &Path, name: String, decl: SkillDecl) -> Self {
-        let lockfile = Settings::get()
-            .lockfile_enabled()
+        // a `path:` skill is linked where it is, with nothing to pin
+        let lockfile = (decl.local_dir().is_none() && Settings::get().lockfile_enabled())
             .then(|| {
                 lockfile::lockfile_path_for_tool_source(
                     config,
@@ -136,6 +139,20 @@ impl Declaration {
                 .invocation_locked_for(&ToolSource::MiseToml(path.to_path_buf()), true),
             in_locked_root: config.tool_config_locked(&ToolSource::MiseToml(path.to_path_buf())),
         }
+    }
+
+    /// The directory a `path:` source names, relative to the config root of
+    /// the file that declares it.
+    fn local_dir(&self) -> Option<PathBuf> {
+        let dir = file::replace_path(self.decl.local_dir()?);
+        // drops the `.` segments, so the link names the directory plainly
+        Some(config_root(&self.config).join(dir).components().collect())
+    }
+
+    /// Whether mise fetches the skill, which is what there is to lock and
+    /// upgrade.
+    fn is_remote(&self) -> bool {
+        self.decl.local_dir().is_none()
     }
 
     fn path(&self) -> String {
@@ -250,7 +267,9 @@ impl Declaration {
     /// link nothing a lockfile does not name, which with lockfiles off is every
     /// skill they cover.
     fn needs_lock(&self) -> bool {
-        (self.held_by_locked_mode() || self.in_locked_root) && self.locked.is_none()
+        self.is_remote()
+            && (self.held_by_locked_mode() || self.in_locked_root)
+            && self.locked.is_none()
     }
 
     /// The skill to link, if it is in the store and is what is locked.
@@ -530,7 +549,7 @@ fn collect(
 ) -> Result<Vec<Declaration>> {
     let declarations = entries(config, config_files, by_project, keep);
     if Settings::get().paranoid.config() {
-        let unpinned = declarations.iter().find(|d| {
+        let unpinned = declarations.iter().filter(|d| d.is_remote()).find(|d| {
             !d.decl
                 .git_ref
                 .as_deref()
@@ -615,12 +634,32 @@ fn every_declaration(
 pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkills> {
     let mut skills = DeclaredSkills::default();
     for declaration in declarations(config, scope)? {
+        if let Some(dir) = declaration.local_dir() {
+            match local_problem(&dir) {
+                None => skills.found.push(Skill {
+                    name: declaration.name,
+                    tool: declaration.decl.source,
+                    version: LOCAL_VERSION.to_string(),
+                    path: dir,
+                    local: true,
+                }),
+                Some(why) => skills.missing.push(MissingSkill {
+                    name: declaration.name,
+                    tool: declaration.decl.source,
+                    version: LOCAL_VERSION.to_string(),
+                    why,
+                    from_config: true,
+                }),
+            }
+            continue;
+        }
         match declaration.fetched() {
             Some(fetched) => skills.found.push(Skill {
                 name: declaration.name,
                 tool: declaration.decl.source,
                 version: fetched.pin.label().to_string(),
                 path: fetched.dir,
+                local: false,
             }),
             None => {
                 let why = declaration.why_missing();
@@ -665,6 +704,9 @@ pub async fn fetch_declared(
         declared: !declarations.is_empty(),
         ..Default::default()
     };
+    if !dry_run {
+        outcome.failed = absent_local_skills(&declarations);
+    }
     if !Settings::get().skills.fetch {
         return Ok(outcome);
     }
@@ -691,7 +733,7 @@ pub async fn fetch_declared(
         );
     }
     let mut mismatched = vec![];
-    for declaration in &declarations {
+    for declaration in declarations.iter().filter(|d| d.is_remote()) {
         if let Some(fetched) = declaration.fetched() {
             // one that an older mise stored is still writable
             if !dry_run {
@@ -743,6 +785,39 @@ pub async fn fetch_declared(
         record(config, &declarations);
     }
     Ok(outcome)
+}
+
+/// Why the directory a `path:` source names cannot be linked, if it cannot.
+fn local_problem(dir: &Path) -> Option<String> {
+    match source_obstacle(dir) {
+        Some(Obstacle::MiseLink(link)) => Some(format!(
+            "{} goes through {}, a link mise made; name the directory it leads to",
+            display_path(dir),
+            display_path(&link)
+        )),
+        Some(Obstacle::TooManyLinks) => Some(format!(
+            "{} goes through too many links; name the directory they lead to",
+            display_path(dir)
+        )),
+        None => (!dir.join("SKILL.md").is_file())
+            .then(|| format!("{} holds no SKILL.md", display_path(dir))),
+    }
+}
+
+/// The `path:` skills with nothing to link, each reported. They fail an install
+/// as a skill that cannot be fetched does.
+fn absent_local_skills(declarations: &[Declaration]) -> Vec<String> {
+    let mut absent = vec![];
+    for declaration in declarations {
+        if let Some(why) = declaration.local_dir().and_then(|dir| local_problem(&dir)) {
+            warn!(
+                "could not use skill {} from {}: {why}",
+                declaration.name, declaration.decl.source
+            );
+            absent.push(declaration.name.clone());
+        }
+    }
+    absent
 }
 
 /// Add the fetched skills that have no lock entry to the lockfiles an install
@@ -856,7 +931,8 @@ pub async fn outdated_declared(
     }
     for declaration in every_declaration(config, scope, false)? {
         // none of these moves, the last for want of a lockfile its root needs
-        if !declaration.pins_a_name()
+        if !declaration.is_remote()
+            || !declaration.pins_a_name()
             || declaration.held_by_locked_mode()
             || declaration.in_locked_root && declaration.maintained_lockfile(config).is_none()
         {
@@ -915,7 +991,8 @@ pub async fn upgrade_declared(
         return Ok(outcome);
     }
     let settings = Settings::get();
-    if !settings.skills.fetch {
+    declarations.retain(Declaration::is_remote);
+    if !settings.skills.fetch && !declarations.is_empty() {
         warn!("skills.fetch is off, so declared skills are not upgraded");
         return Ok(outcome);
     }
@@ -1048,15 +1125,18 @@ impl Target {
 
     /// The declarations to lock, the same one in two projects only once.
     fn distinct(&self) -> impl Iterator<Item = &Declaration> {
-        self.declarations.iter().unique_by(|d| {
-            (
-                &d.name,
-                &d.decl.source,
-                d.path(),
-                &d.decl.git_ref,
-                &d.decl.version,
-            )
-        })
+        self.declarations
+            .iter()
+            .filter(|d| d.is_remote())
+            .unique_by(|d| {
+                (
+                    &d.name,
+                    &d.decl.source,
+                    d.path(),
+                    &d.decl.git_ref,
+                    &d.decl.version,
+                )
+            })
     }
 
     fn stale(&self) -> Result<BTreeSet<String>> {
@@ -1210,7 +1290,7 @@ pub async fn lock_declared(
     let prune = Settings::get().lockfile_auto_prune;
     let mut locks = SkillLocks::default();
     for target in targets(config, config_files, lockfiles)? {
-        locks.declares |= !target.declarations.is_empty();
+        locks.declares |= target.distinct().next().is_some();
         let stale = if prune {
             target.stale()?
         } else {

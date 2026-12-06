@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+
+# `skills.dirs` links into several directories, `skills.global_dirs` into
+# others under home, and a `path:` source links a directory where it is.
+
+mkdir project
+cd project || exit 1
+git init -q .
+mkdir -p skills/release-notes .agents/skills/kept
+echo "# release notes" >skills/release-notes/SKILL.md
+echo "# kept" >.agents/skills/kept/SKILL.md
+cat >mise.toml <<EOF
+[settings.skills]
+dirs = [".agents/skills", ".claude/skills", ".github/skills"]
+
+[skills.release-notes]
+source = "path:skills/release-notes"
+
+[skills.kept]
+source = "path:.agents/skills/kept"
+
+[skills.absent]
+source = "path:skills/absent"
+EOF
+
+assert_contains "mise skills ls 2>&1" "holds no SKILL.md"
+assert_contains "mise skills ls" "local"
+
+# A directory that is not a skill fails the install, as a failed fetch does.
+assert_fail "mise install" "could not fetch skills: absent"
+sed -i.bak '/skills.absent/,+1d' mise.toml && rm mise.toml.bak
+
+# Nothing is fetched or locked.
+assert_succeed "mise install"
+assert_succeed "mise lock"
+assert_fail "grep -q skills mise.lock"
+# Nor is a local skill ever checked for something newer.
+assert_not_contains "mise outdated 2>&1" "release-notes"
+
+assert_succeed "mise skills sync"
+for dir in .agents .claude .github; do
+  assert "cat $dir/skills/release-notes/SKILL.md" "# release notes"
+  assert "cat $dir/skills/kept/SKILL.md" "# kept"
+done
+# The one kept in a skill directory stays the real thing there.
+assert_fail "test -L .agents/skills/kept"
+assert_succeed "test -L .claude/skills/kept"
+assert_not_contains "mise skills sync 2>&1" "skipped"
+
+# Edits show through the link.
+echo "# edited" >skills/release-notes/SKILL.md
+assert "cat .github/skills/release-notes/SKILL.md" "# edited"
+
+# Each directory's links stay out of git, and the sources stay in it.
+assert "git status --porcelain --untracked-files=all" "?? .agents/skills/kept/SKILL.md
+?? mise.toml
+?? skills/release-notes/SKILL.md"
+
+# A source may not rest on a link mise made, which a sync may move or prune.
+cp mise.toml mise.toml.keep
+cat >>mise.toml <<EOF
+
+[skills.borrowed]
+source = "path:.claude/skills/release-notes"
+EOF
+assert_contains "mise skills ls 2>&1" "a link mise made"
+assert_fail "mise install" "could not fetch skills: borrowed"
+mv mise.toml.keep mise.toml
+
+# Pruning applies to each directory.
+cat >mise.toml <<EOF
+[settings.skills]
+dirs = [".agents/skills", ".claude/skills", ".github/skills"]
+
+[skills.kept]
+source = "path:.agents/skills/kept"
+EOF
+assert_succeed "mise skills sync --prune"
+for dir in .agents .claude .github; do
+  assert_fail "test -e $dir/skills/release-notes"
+done
+assert "cat .claude/skills/kept/SKILL.md" "# kept"
+assert "cat skills/release-notes/SKILL.md" "# edited"
+
+# The environment variable is a path list, and --dir overrides it.
+MISE_SKILLS_DIRS="one:two" assert_succeed "mise skills sync"
+assert "cat one/kept/SKILL.md" "# kept"
+assert "cat two/kept/SKILL.md" "# kept"
+MISE_SKILLS_DIRS="three:four" assert_succeed "mise skills sync --dir five"
+assert_fail "test -e three"
+assert "cat five/kept/SKILL.md" "# kept"
+
+# A relative --dir that climbs is not mistaken for the directory of a source.
+cp mise.toml mise.toml.keep
+cat >mise.toml <<EOF
+[skills.release-notes]
+source = "path:skills/release-notes"
+EOF
+assert_succeed "mise skills sync --dir ../skills"
+assert "cat ../skills/release-notes/SKILL.md" "# edited"
+mv mise.toml.keep mise.toml
+
+# A directory that cannot be written does not stop the others.
+: >blocked
+assert_fail "MISE_SKILLS_DIRS=blocked/skills:six mise skills sync" "could not sync skills into"
+assert "cat six/kept/SKILL.md" "# kept"
+
+# Global skills, relative to home, go to `global_dirs`, and a project's to
+# `dirs`.
+mkdir -p "$MISE_CONFIG_DIR" "$HOME/mine/everywhere"
+echo "# everywhere" >"$HOME/mine/everywhere/SKILL.md"
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[settings.skills]
+global_dirs = [".agents/skills", ".copilot/skills"]
+
+[skills.everywhere]
+source = "path:mine/everywhere"
+EOF
+assert_succeed "mise skills sync --global"
+assert "cat $HOME/.agents/skills/everywhere/SKILL.md" "# everywhere"
+assert "cat $HOME/.copilot/skills/everywhere/SKILL.md" "# everywhere"
+assert_fail "test -e $HOME/.claude/skills/everywhere"
+assert_fail "test -e .claude/skills/everywhere"
+
+rm -rf "$HOME/.agents" "$HOME/.copilot" .claude .github
+MISE_SKILLS_AUTO_SYNC=1 assert_succeed "mise install"
+assert "cat $HOME/.copilot/skills/everywhere/SKILL.md" "# everywhere"
+assert "cat .github/skills/kept/SKILL.md" "# kept"
+assert_fail "test -e .github/skills/everywhere"
+assert_fail "test -e $HOME/.copilot/skills/kept"
+
+# Paranoid mode asks a commit only of sources that are fetched.
+assert "mise trust --quiet mise.toml"
+assert_contains "MISE_PARANOID=config mise skills ls" "kept"
+
+# A project rooted at home whose default directory gets a `.claude/skills`
+# alias that `global_dirs` names: the first sync already links both kinds.
+cd "$HOME" || exit 1
+rm -rf .agents .claude .copilot
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOF2
+[settings.skills]
+global_dirs = [".claude/skills"]
+
+[skills.everywhere]
+source = "path:mine/everywhere"
+EOF2
+mkdir -p at-home
+echo "# at home" >at-home/SKILL.md
+mkdir -p mise
+cat >mise/config.toml <<EOF2
+[skills.at-home]
+source = "path:at-home"
+EOF2
+MISE_SKILLS_AUTO_SYNC=1 assert_succeed "mise install"
+assert "cat .claude/skills/at-home/SKILL.md" "# at home"
+assert "cat .claude/skills/everywhere/SKILL.md" "# everywhere"
+rm -rf .agents .claude
+assert_succeed "mise skills sync"
+assert "cat .claude/skills/everywhere/SKILL.md" "# everywhere"
+
+# When the project's pass over a shared directory fails, the global one still
+# reaches the directory the alias would have been.
+rm -rf .agents .claude
+: >.agents
+MISE_SKILLS_AUTO_SYNC=1 assert_succeed "mise install"
+assert "cat .claude/skills/everywhere/SKILL.md" "# everywhere"
+
+# Nor does a failure through a link stop another spelling of the directory.
+rm -rf .agents .claude
+ln -s "$HOME/real" "$HOME/alias"
+assert_fail "MISE_SKILLS_DIRS=alias/skills:real/skills mise skills sync"
+assert "cat real/skills/at-home/SKILL.md" "# at home"
