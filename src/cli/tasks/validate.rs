@@ -1105,10 +1105,11 @@ fn windows_inline_shell_is_cmd() -> bool {
 
 /// Masks Tera syntax, which is rendered before the shell sees the script: an expression becomes
 /// a placeholder word, and statements and comments disappear. The body of a block statement
-/// (`if`, `for`, ...) is dropped too, since whether it renders is only known at run time. The
-/// flag says a dropped body held a double quote, so which text is quoted is unknown.
+/// (`if`, `for`, `set`, ...) is dropped too, since whether it renders is only known at run time,
+/// and a `raw` body stays as written. The flag says a dropped part could add or remove a double
+/// quote, so which text is quoted is unknown.
 fn mask_templates(script: &str) -> (String, bool) {
-    const BLOCKS: [&str; 6] = ["if", "for", "macro", "block", "filter", "raw"];
+    const BLOCKS: [&str; 5] = ["if", "for", "macro", "block", "filter"];
     let mut out = String::with_capacity(script.len());
     let mut rest = script;
     let mut depth = 0usize;
@@ -1118,23 +1119,33 @@ fn mask_templates(script: &str) -> (String, bool) {
             if let Some(after) = rest.strip_prefix(open)
                 && let Some(end) = after.find(close)
             {
+                let mut next = &after[end + close.len()..];
                 match open {
                     "{{" if depth == 0 => out.push('x'),
+                    "{{" => quotes_unknown = true,
                     "{%" => {
                         let tag = after[..end].trim_matches(['-', '+', ' ', '\t', '\n', '\r']);
                         let name = tag.split_whitespace().next().unwrap_or_default();
-                        if BLOCKS.contains(&name) {
+                        if name == "raw" {
+                            let (body, after_raw) = split_raw_body(next);
+                            if depth == 0 {
+                                out.push_str(body);
+                            } else {
+                                quotes_unknown |= body.contains('"');
+                            }
+                            next = after_raw;
+                        } else if BLOCKS.contains(&name) || (name == "set" && !tag.contains('=')) {
                             depth += 1;
                         } else if name
                             .strip_prefix("end")
-                            .is_some_and(|n| BLOCKS.contains(&n))
+                            .is_some_and(|n| n == "set" || BLOCKS.contains(&n))
                         {
                             depth = depth.saturating_sub(1);
                         }
                     }
                     _ => {}
                 }
-                rest = &after[end + close.len()..];
+                rest = next;
                 continue 'outer;
             }
         }
@@ -1147,6 +1158,23 @@ fn mask_templates(script: &str) -> (String, bool) {
         rest = &rest[c.len_utf8()..];
     }
     (out, quotes_unknown)
+}
+
+/// Splits the text after `{% raw %}` into the body and what follows `{% endraw %}`.
+fn split_raw_body(text: &str) -> (&str, &str) {
+    let mut from = 0;
+    while let Some(start) = text[from..].find("{%").map(|i| from + i) {
+        if let Some(end) = text[start..].find("%}").map(|i| start + i) {
+            let tag = text[start + 2..end].trim_matches(['-', '+', ' ', '\t', '\n', '\r']);
+            if tag == "endraw" {
+                return (&text[..start], &text[end + 2..]);
+            }
+            from = end + 2;
+        } else {
+            break;
+        }
+    }
+    (text, "")
 }
 
 /// The POSIX-only constructs in a script that `cmd.exe` does not interpret.
@@ -1289,6 +1317,7 @@ mod tests {
             "echo ${A:?missing}",
             "echo ${A:=x}",
             "echo ${MODE:-auto} {% if false %}x{% endif %}",
+            "echo {% raw %}${A:-b}{% if %}{% endraw %}",
         ] {
             assert_eq!(posix_only_constructs(script), vec![expansion], "{script}");
         }
@@ -1326,6 +1355,8 @@ mod tests {
             r#"echo \"it's\" 'x"#,
             "echo {{ 'hello' }} {% if true %}x{% endif %} {# 'c' {% if %} #}",
             "python -c {% if true %}\"{% endif %}print( 'hi' ){% if true %}\"{% endif %}",
+            "python -c {% if true %}{{ '\"' }}{% endif %}print( 'hi' ){% if true %}{{ '\"' }}{% endif %}",
+            "echo {% set x %}'a' ${B:-c}{% endset %}ok {{ x }}",
             "echo {% if false %}'hi'{% endif %} {% for a in b %}{% if c %}'x'{% endif %}'y'{% endfor %}",
             "echo ${1:-x} ${#VAR} {{ get_env(name=\"A\", default=\"b\") }}",
         ] {
