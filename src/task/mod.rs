@@ -1261,11 +1261,13 @@ enum Ctx {
 /// at the start, after a separator or after a keyword such as `then`, but not as an argument.
 fn starts_command(before: &str) -> bool {
     let before = before.trim_end();
-    before.is_empty()
-        || before.ends_with(['(', ';', '&', '|', '{', '!'])
-        || before.rsplit([' ', '\t']).next().is_some_and(|word| {
-            ["then", "do", "else", "elif", "if", "while", "until"].contains(&word)
-        })
+    if before.is_empty() || before.ends_with(['(', ';', '&', '|', '{', '!']) {
+        return true;
+    }
+    // a keyword counts only where it is a command itself, not as an argument
+    let word = before.rsplit([' ', '\t']).next().unwrap_or(before);
+    ["then", "do", "else", "elif", "if", "while", "until"].contains(&word)
+        && starts_command(&before[..before.len() - word.len()])
 }
 
 /// The heredocs a line of shell opens, in order: how the terminator may be indented (`-` for
@@ -8643,6 +8645,10 @@ EOF
 #USAGE flag "--two"
 TWO
 echo "<<NEVER_CLOSED"
+v="$(echo then case)"
+cat <<THENARG
+#USAGE flag "--generated-thenarg"
+THENARG
 w="$(
   if true; then case "$mode" in
     generate)
