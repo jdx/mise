@@ -1830,15 +1830,37 @@ async fn dependency_fingerprint(
 /// artifact key. Without it, outputs stored under an unchanged key could be restored after
 /// such a dependency changed and ran on its own, or after the task's own sources moved on and
 /// came back.
+///
+/// A dependency is identified by its name, arguments and the content of its sources, which
+/// do not depend on the checkout. What it recorded about its own dependencies joins in only
+/// for a chain of such tasks, where its sources alone cannot show a change further up.
 pub(crate) async fn unkeyed_dependency_inputs(
     config: &Arc<Config>,
     dependencies: &[Task],
 ) -> Result<Vec<String>> {
-    Ok(dependency_entries(dependencies, config)
-        .await?
-        .into_iter()
-        .map(|entry| format!("dependency-sources\t{entry}"))
-        .collect())
+    let mut inputs = Vec::new();
+    for dep in dependencies {
+        if dep.sources.is_empty() {
+            continue;
+        }
+        let sources = task_cache_inputs(dep, config, false)
+            .await?
+            .map(|inputs| inputs.source_hash);
+        let root = task_cwd(dep, config).await?;
+        let upstream = file::read_to_string(dependencies_hash_path(dep, &root))
+            .map(|recorded| blake3::hash(recorded.as_bytes()).to_hex().to_string())
+            .ok();
+        inputs.push(format!(
+            "dependency-sources\t{}\t{}\t{}\t{}",
+            dep.name,
+            dep.args.join("\u{1f}"),
+            sources.as_deref().unwrap_or("none"),
+            upstream.as_deref().unwrap_or("none")
+        ));
+    }
+    inputs.sort();
+    inputs.dedup();
+    Ok(inputs)
 }
 
 /// Path to the stored output hash for a task.
