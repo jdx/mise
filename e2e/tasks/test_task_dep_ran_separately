@@ -129,6 +129,12 @@ depends = ["prepare"]
 run = "cat prepare-out.txt consume.txt > consume-out.txt && echo ran >> consume-runs.txt"
 sources = ["consume.txt"]
 outputs = ["consume-out.txt"]
+
+[tasks.check]
+depends = ["prepare"]
+run = "cat prepare-out.txt > /dev/null && echo ran >> check-runs.txt"
+sources = ["check.txt"]
+outputs = []
 EOF
 echo one >prepare.txt
 echo consume >consume.txt
@@ -143,3 +149,27 @@ assert "wc -l < consume-runs.txt | tr -d ' '" "2"
 assert "cat consume-out.txt" $'two\nconsume'
 mise run consume
 assert "wc -l < consume-runs.txt | tr -d ' '" "2"
+
+# Reverting the task's own sources does not restore outputs built against an older state of
+# the dependency.
+sleep 0.1
+echo three >prepare.txt
+mise run prepare
+echo alt >consume.txt
+mise run consume
+assert "cat consume-out.txt" $'three\nalt'
+echo consume >consume.txt
+mise run consume
+assert "cat consume-out.txt" $'three\nconsume'
+
+# A cached task with no outputs runs again too, rather than replaying its old result.
+echo check >check.txt
+mise run check
+assert "wc -l < check-runs.txt | tr -d ' '" "1"
+mise run check
+assert "wc -l < check-runs.txt | tr -d ' '" "1"
+sleep 0.1
+echo four >prepare.txt
+mise run prepare
+mise run check
+assert "wc -l < check-runs.txt | tr -d ' '" "2"

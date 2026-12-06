@@ -1826,24 +1826,19 @@ async fn dependency_fingerprint(
     Ok((!entries.is_empty()).then(|| entries.join("\n")))
 }
 
-/// Whether any of `dependencies` is in a state this task has not recorded. The artifact cache
-/// uses it for dependencies that publish no artifact key, which its key cannot follow: outputs
-/// stored under an unchanged key were built before such a dependency's current state.
-pub(crate) async fn dependencies_changed_since_recorded(
-    task: &Task,
+/// The state of the dependencies that publish no artifact key, as extra inputs to a task's
+/// artifact key. Without it, outputs stored under an unchanged key could be restored after
+/// such a dependency changed and ran on its own, or after the task's own sources moved on and
+/// came back.
+pub(crate) async fn unkeyed_dependency_inputs(
     config: &Arc<Config>,
     dependencies: &[Task],
-) -> Result<bool> {
-    let current = dependency_entries(dependencies, config).await?;
-    if current.is_empty() {
-        return Ok(false);
-    }
-    let root = task_cwd(task, config).await?;
-    let recorded = file::read_to_string(dependencies_hash_path(task, &root)).unwrap_or_default();
-    let recorded: std::collections::HashSet<&str> = recorded.lines().collect();
-    Ok(current
-        .iter()
-        .any(|entry| !recorded.contains(entry.as_str())))
+) -> Result<Vec<String>> {
+    Ok(dependency_entries(dependencies, config)
+        .await?
+        .into_iter()
+        .map(|entry| format!("dependency-sources\t{entry}"))
+        .collect())
 }
 
 /// Path to the stored output hash for a task.

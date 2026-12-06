@@ -23,8 +23,7 @@ use crate::task::task_run_log::TaskRunLog;
 use crate::task::task_scheduler::{Cover, SchedMsg};
 use crate::task::task_script_parser::subcommand_name_from_parse;
 use crate::task::task_source_checker::{
-    dependencies_changed_since_recorded, remove_auto_output, save_checksum, sources_are_fresh,
-    task_cwd,
+    remove_auto_output, save_checksum, sources_are_fresh, task_cwd, unkeyed_dependency_inputs,
 };
 use crate::task::task_sources::TaskOutputsExt;
 use crate::task::workspace::git::WorkspaceGitRevisions;
@@ -1034,6 +1033,16 @@ impl TaskExecutor {
                         .await?;
                     let sandbox =
                         Box::pin(task_cache_sandbox::key(task, config, &self.sandbox)).await?;
+                    // A dependency that publishes no key can only reach this task's key through
+                    // its recorded source state.
+                    let mut dependency_keys = dependency_state.cache_keys.clone();
+                    dependency_keys.extend(
+                        unkeyed_dependency_inputs(
+                            config,
+                            &dependency_state.unkeyed_source_dependencies,
+                        )
+                        .await?,
+                    );
                     let cache = prepared
                         .finish(TaskCacheContext {
                             task,
@@ -1041,7 +1050,7 @@ impl TaskExecutor {
                             toolset: &ts,
                             resolved_env: &env,
                             declared_env: &task_env,
-                            dependency_keys: &dependency_state.cache_keys,
+                            dependency_keys: &dependency_keys,
                             command_inputs,
                             sandbox,
                             explain: self.task_cache_explain || self.task_cache_explain_json,
@@ -1141,14 +1150,7 @@ impl TaskExecutor {
                             TaskCacheMissReason::ReadDisabled
                         } else if self.force {
                             TaskCacheMissReason::Forced
-                        } else if dependency_state.any_unkeyed_did_work
-                            || dependencies_changed_since_recorded(
-                                task,
-                                config,
-                                &dependency_state.unkeyed_source_dependencies,
-                            )
-                            .await?
-                        {
+                        } else if dependency_state.any_unkeyed_did_work {
                             TaskCacheMissReason::DependencyWithoutKey
                         } else {
                             Self::check_interruption(allow_during_interruption)?;
