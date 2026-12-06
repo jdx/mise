@@ -442,6 +442,8 @@ pub struct ToolPackslipOptions {
     #[serde(default)]
     #[schemars(schema_with = "refs::tool_bool")]
     pub allow_unlogged: Option<bool>,
+    /// path to the Sigstore trusted_root.json of the private instance that signs this tool's releases, in place of Sigstore's public trust root
+    pub trusted_root: Option<String>,
     /// install despite confirmed host requirement failures
     #[serde(default)]
     #[schemars(schema_with = "refs::tool_bool")]

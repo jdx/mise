@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::backend_type::BackendType;
 use crate::backend::packslip::{
-    Pin, fetch_policy_text, pinned_key, project_name, verify_release_list,
+    BundleChecks, Pin, fetch_policy_text, pinned_key, project_name, verify_release_list,
 };
 use crate::config::{Config, Settings, SettingsExt, is_global_config};
 use crate::dirs;
@@ -385,7 +385,7 @@ pub(crate) async fn fetch(project: &str, opts: &ToolVersionOptions) -> Result<Op
                 continue;
             }
         };
-        let list = verify_release_list(&text, &stamper.pin, true)
+        let list = verify_release_list(&text, &stamper.pin, &BundleChecks::public())
             .wrap_err_with(|| format!("verifying the stamp list from {}", stamper.host))?;
         if list.predicate.project != project {
             bail!(

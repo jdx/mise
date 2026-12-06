@@ -241,6 +241,7 @@ The `packslip.exec`, `packslip.stampers`, and `skills.*` settings go under
 | [`prerelease`](#prerelease)                                                 | `false`                         | Include prerelease versions.                                 |
 | [`trust`](#trust)                                                           | Apply configured stampers       | Use `"vendor"` to exempt this tool from stamp requirements.  |
 | [`allow_unlogged`](#allow-unlogged)                                         | `false`                         | Accept key-signed bundles without transparency-log evidence. |
+| [`trusted_root`](#trusted-root)                                             | Sigstore's public trust root    | Verify a vendor that signs with a private Sigstore instance. |
 | [`ignore_requirements`](#ignore-requirements)                               | `false`                         | Install despite confirmed host requirement failures.         |
 
 ### `variant`
@@ -391,6 +392,24 @@ config is not trusted there.
 
 Set to `true` only when your policy accepts key-signed bundles without
 transparency-log evidence. Signature and artifact verification still apply.
+
+### `trusted_root` {#trusted-root}
+
+The path of a Sigstore `trusted_root.json` to verify this tool's releases
+against, in place of Sigstore's public trust root. Use it for a vendor that
+signs with its own Sigstore instance, such as a company that keeps the names of
+its private repositories out of the public transparency log
+(`packslip create --signing-config`). The root certifies the instance's Fulcio
+and Rekor; the signer pin still decides who may sign.
+
+```toml
+[tools]
+"packslip:github.com/acme/internal-tool" = { version = "latest", trusted_root = "/etc/acme/sigstore/trusted_root.json" }
+```
+
+A relative path is read from the directory mise runs in. The vendor's release
+list is checked against the same root. [Stamps](/dev-tools/packslip-verification.html#stamps)
+are still checked against Sigstore's public trust root.
 
 ### `ignore_requirements` {#ignore-requirements}
 
