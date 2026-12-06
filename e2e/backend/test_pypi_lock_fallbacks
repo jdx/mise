@@ -177,11 +177,18 @@ p = Path('mise.toml')
 p.write_text(p.read_text().replace('uv = "0.12.10"\n', ''))
 PY_NO_UV
 mise uninstall uv
+# A uv on the host's PATH would satisfy the lock, so the checks below that need uv
+# missing run without one.
+no_uv_path=""
+IFS=: read -ra path_dirs <<<"$PATH"
+for dir in "${path_dirs[@]}"; do
+  [[ -x $dir/uv ]] || no_uv_path+="${no_uv_path:+:}$dir"
+done
 # A dangling pointer survives saves when uv is unavailable to repair it.
 cp first.lock mise.lock
 mkdir -p .mise/locks/pipx-mise-lock-cli/1.0.0
 printf 'invalid lock text' >.mise/locks/pipx-mise-lock-cli/1.0.0/uv.lock
-mise lock
+PATH="$no_uv_path" mise lock
 assert_contains "cat mise.lock" 'uv ='
 cat >mise.lock <<'EOF_NO_GRAPH'
 lockfile_version = 2
@@ -193,18 +200,13 @@ EOF_NO_GRAPH
 assert_fail 'mise install --locked pipx:mise-lock-cli' 'has no uv dependency graph'
 
 # uv in the config but not installed fails the lock instead of keeping a stale
-# graph; the same config without uv only warns (above). A uv on the host's PATH
-# would satisfy the lock, so run these without one.
-no_uv_path=""
-IFS=: read -ra path_dirs <<<"$PATH"
-for dir in "${path_dirs[@]}"; do
-  [[ -x $dir/uv ]] || no_uv_path+="${no_uv_path:+:}$dir"
-done
+# graph; the same config without uv only warns (above).
 cp original.toml mise.toml
 cp first.lock mise.lock
 assert_fail "PATH='$no_uv_path' mise lock --bump" 'mise install uv'
 assert_succeed 'cmp first.lock mise.lock'
 # A request with no installed version to resolve to counts as configured too.
-sed -i 's/^uv = "0.12.10"/uv = "latest"/' mise.toml
+sed 's/^uv = "0.12.10"/uv = "latest"/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
 assert_fail "PATH='$no_uv_path' mise lock --bump" 'mise install uv'
 assert_succeed 'cmp first.lock mise.lock'
