@@ -1068,7 +1068,7 @@ fn parse_task_script_text_usage(
         Err(err) => return Err(std::io::Error::new(err.kind(), err.to_string()).into()),
     };
     // Same reason as the `#MISE` header scan: `#USAGE` on line 1 is invisible behind a mark.
-    let mut raw = extract_usage_from_comments(crate::file::strip_utf8_bom(text));
+    let (mut raw, late) = scan_usage_comments(crate::file::strip_utf8_bom(text));
     if !preamble.trim().is_empty() {
         raw = format!("{}\n{raw}", preamble.trim_end());
     }
@@ -1081,6 +1081,13 @@ fn parse_task_script_text_usage(
             refuse_usage_file_reads(file, &raw)?;
         }
         return parse_usage_lib_raw(file, &raw);
+    }
+    // Not on the path above: there usage-lib's first block is the one that was read.
+    if let Some(line) = late {
+        warn_once!(
+            "{}:{line}: this #USAGE line is ignored. mise reads one block of #USAGE lines, which ends at the first line of code: move it into the first block.",
+            file::display_path(file)
+        );
     }
     let raw = hoist_root_usage_mounts(&raw).unwrap_or(raw);
     if !trusted {
@@ -1294,7 +1301,20 @@ fn parse_usage_lib_raw(file: &Path, raw: &str) -> usage::Result<usage::Spec> {
     Ok(spec)
 }
 
+#[cfg(test)]
 fn extract_usage_from_comments(full: &str) -> String {
+    scan_usage_comments(full).0
+}
+
+/// The usage spec text of a task script, and the 1-based line of the first `#USAGE` line
+/// that is not part of it.
+///
+/// The spec is one block of `#USAGE` lines, which ends at the first line of anything else. A
+/// script has nothing that separates its spec from its code, so a `#USAGE` further down may
+/// be the text of a heredoc or a string as easily as a declaration; it is not read, and the
+/// caller warns about it, because a declaration that is silently dropped is hard to find.
+/// Only `USAGE` followed by whitespace counts there: `# USAGE: build.sh <target>` is prose.
+fn scan_usage_comments(full: &str) -> (String, Option<usize>) {
     let usage_regex = regex!(r"^(?:#|//|::|--)\s*(?:(USAGE|MISE)|\[(USAGE|MISE)\])(.*)$");
     let blank_comment_regex = regex!(r"^(?:#|//|::|--)\s*$");
     // The same key path `scan_mise_header_entries` looks for. Both markers now
@@ -1312,6 +1332,8 @@ fn extract_usage_from_comments(full: &str) -> String {
     let mut next_entry = 0;
     let mut usage = vec![];
     let mut found = false;
+    let mut ended = false;
+    let mut late = None;
     for (i, line) in full.lines().enumerate() {
         while header_entries.get(next_entry).is_some_and(|e| e.end < i) {
             next_entry += 1;
@@ -1328,16 +1350,22 @@ fn extract_usage_from_comments(full: &str) -> String {
             if marker == "MISE" && mise_header_regex.is_match(content.trim()) {
                 continue;
             }
-            usage.push(content.trim());
-            found = true;
-        } else if found {
-            if blank_comment_regex.is_match(line) {
+            if ended {
+                let declares =
+                    content.starts_with(char::is_whitespace) && !content.trim().is_empty();
+                if marker == "USAGE" && declares {
+                    late = Some(i + 1);
+                    break;
+                }
                 continue;
             }
-            break;
+            usage.push(content.trim());
+            found = true;
+        } else if found && !blank_comment_regex.is_match(line) {
+            ended = true;
         }
     }
-    usage.join("\n")
+    (usage.join("\n"), late)
 }
 
 fn hoist_root_usage_mounts(raw: &str) -> Option<String> {
@@ -8408,6 +8436,22 @@ echo hi
         assert_eq!(
             super::extract_usage_from_comments(script),
             r#"flag "--verbose" help="Show extra output""#
+        );
+    }
+
+    #[test]
+    fn test_scan_usage_comments_reports_a_line_after_the_first_block() {
+        let script = "#!/usr/bin/env bash\n#USAGE flag \"--a\"\n#\n#USAGE flag \"--b\"\necho\n# USAGE: build.sh <target>\n#USAGE\n# MISE runs this\n#USAGE cmd \"late\"\n#USAGE cmd \"later\"\n";
+        assert_eq!(
+            super::scan_usage_comments(script),
+            ("flag \"--a\"\nflag \"--b\"".to_string(), Some(9))
+        );
+        // one block, wherever it starts, has nothing after it
+        let script =
+            "#!/usr/bin/env bash\n#MISE description=\"x\"\nset -e\n\n#USAGE flag \"--a\"\necho\n";
+        assert_eq!(
+            super::scan_usage_comments(script),
+            ("flag \"--a\"".to_string(), None)
         );
     }
 
