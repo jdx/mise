@@ -1838,12 +1838,20 @@ impl Config {
             });
             let mut parsed = match cached {
                 Some(parsed) => parsed,
-                None => config_file::parse_detected(&path, detection)
-                    .await
-                    .map_err(|err| TrackedFailure {
+                None => {
+                    // Its `include`d fragments are part of the config, as they are
+                    // wherever else the config loads (see `parse_config_file`): a tool
+                    // only a fragment declares is still needed.
+                    let parsed = async {
+                        remote_include::apply(config_file::parse_detected(&path, detection).await?)
+                            .await
+                    }
+                    .await;
+                    parsed.map_err(|err| TrackedFailure {
                         message: tracked_config_error_message(&path, &err),
                         reported: false,
-                    }),
+                    })
+                }
             };
             match &mut parsed {
                 Ok(cf) => {
@@ -1862,7 +1870,12 @@ impl Config {
                     skip_unread(&path);
                 }
             }
-            if let Some(stamp) = stamp {
+            // The stamp covers the file alone, so one that merged fragments is read again
+            // next time: an edit to a fragment must not go unseen.
+            let merged_fragments = parsed
+                .as_ref()
+                .is_ok_and(|cf| !cf.included_paths().is_empty());
+            if let Some(stamp) = stamp.filter(|_| !merged_fragments) {
                 TRACKED_PARSES.lock().unwrap().insert(path, (stamp, parsed));
             }
         }

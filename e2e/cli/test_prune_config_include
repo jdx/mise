@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# `mise prune` must keep versions of tools declared in a file a tracked config `include`s, as
+# `mise ls` resolves them. https://github.com/jdx/mise/issues/16553
+
+mkdir -p proj other
+cat >proj/mise.toml <<'TOML'
+include = ["tools.toml"]
+TOML
+cat >proj/tools.toml <<'TOML'
+[tools]
+tiny = "1.1.0"
+TOML
+assert "mise trust proj/mise.toml"
+assert "mise install -C proj tiny"
+assert_contains "mise ls -C proj tiny" "1.1.0"
+# an unreferenced version is the control: prune must list it
+assert "mise install tiny@1.0.0"
+
+cd other || exit 1
+assert_not_contains "mise prune --dry-run 2>&1" "tiny@1.1.0 is prunable"
+assert_contains "mise prune --dry-run 2>&1" "tiny@1.0.0"
+
+# the fragment is read again, so an edit to it takes effect
+cat >../proj/tools.toml <<'TOML'
+[tools]
+tiny = "1.0.0"
+TOML
+assert_not_contains "mise prune --dry-run 2>&1" "tiny@1.0.0 is prunable"
+assert_contains "mise prune --dry-run 2>&1" "tiny@1.1.0"
