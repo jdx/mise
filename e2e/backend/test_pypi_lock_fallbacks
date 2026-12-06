@@ -193,12 +193,18 @@ EOF_NO_GRAPH
 assert_fail 'mise install --locked pipx:mise-lock-cli' 'has no uv dependency graph'
 
 # uv in the config but not installed fails the lock instead of keeping a stale
-# graph; the same config without uv only warns (above).
+# graph; the same config without uv only warns (above). A uv on the host's PATH
+# would satisfy the lock, so run these without one.
+no_uv_path=""
+IFS=: read -ra path_dirs <<<"$PATH"
+for dir in "${path_dirs[@]}"; do
+  [[ -x $dir/uv ]] || no_uv_path+="${no_uv_path:+:}$dir"
+done
 cp original.toml mise.toml
 cp first.lock mise.lock
-assert_fail 'mise lock --bump' 'mise install uv'
+assert_fail "PATH='$no_uv_path' mise lock --bump" 'mise install uv'
 assert_succeed 'cmp first.lock mise.lock'
 # A request with no installed version to resolve to counts as configured too.
 sed -i 's/^uv = "0.12.10"/uv = "latest"/' mise.toml
-assert_fail 'mise lock --bump' 'mise install uv'
+assert_fail "PATH='$no_uv_path' mise lock --bump" 'mise install uv'
 assert_succeed 'cmp first.lock mise.lock'

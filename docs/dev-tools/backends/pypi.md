@@ -121,11 +121,12 @@ native `pyproject.toml` and `uv.lock`; see
 [dependency graphs](/dev-tools/mise-lock.html#dependency-graphs). Existing
 lockfiles keep version-only installs until you upgrade them.
 
-`mise lock` does not install uv. When uv is configured as a tool but is not
-installed, `mise lock` fails and leaves the lockfile as it is; run
-`mise install uv` first. When uv is not configured as a tool, `mise lock`
-warns and records the version only. A `depends = ["uv"]` entry on another tool
-does not count: it only orders installs.
+`mise lock` does not install uv. When it has to generate a graph and uv is
+configured as a tool but is not installed, `mise lock` fails and leaves the
+lockfile as it is; run `mise install uv` first. When uv is not configured as a
+tool, `mise lock` warns and records the version only. A `depends = ["uv"]`
+entry on another tool does not count: it only orders installs. A graph that is
+already recorded and still valid is reused without uv.
 
 ### Updating dependencies
 
