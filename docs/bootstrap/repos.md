@@ -97,6 +97,56 @@ no effect on an existing checkout, which keeps the shape it was cloned with.
 "~/src/large" = { url = "git@github.com:example/large.git", filter = "blob:none", depth = 1 }
 ```
 
+## Optional repositories {#optional}
+
+By default, a repository that Git cannot clone or update stops the run, and the
+steps after it, such as [dotfiles](/dotfiles.html), do not run. Set
+`optional = true` on a repository that may not be reachable yet. When Git fails
+on it, mise prints a warning, leaves it as it is, and continues. The next run
+tries again.
+
+This helps on a new machine where Git can reach a private repository only after
+something you do by hand, such as signing in to 1Password and turning on its SSH
+agent:
+
+```toml
+[bootstrap.ssh.config."*"]
+identity_agent = "1password"
+
+[bootstrap.repos]
+"~/src/dotfiles" = { url = "https://github.com/example/dotfiles.git" }
+"~/src/private" = { url = "git@github.com:example/private.git", optional = true }
+```
+
+[`[bootstrap.ssh]`](/bootstrap/ssh.html) runs before repositories, so the
+`IdentityAgent` line is already in `~/.ssh/config` when mise clones. Dotfiles
+whose source is inside a repository that was never cloned still fail, because
+the source does not exist yet.
+
+When an update of an existing checkout fails at its checkout or pull, mise
+returns the checkout to the branch and commit it was on, so dotfiles apply from
+the files they used before. Files that Git ignores are not part of this: a
+checkout of the new ref can replace one, and returning does not bring it back.
+If mise cannot return the checkout, because returning fails or the checkout had
+no commits yet, the run stops.
+
+`optional` covers Git failures only. A checkout with local changes, or one whose
+origin is a different repository, still stops the run.
+
+A clone that fails partway, for example on a submodule or on checking out a
+commit `ref`, can leave a checkout that would otherwise look current. mise marks
+it as unfinished, status shows it as `differs`, and the next `apply` or `update`
+finishes it: with a `ref`, it updates to `ref` as for any checkout (fetching
+first), and it initializes submodules. Without a `ref`, `apply` does not fetch,
+while `update` first fetches and fast-forwards as usual. The mark is cleared only
+once both steps succeed. When
+the clone succeeds but checking out a commit `ref` fails, the run stops even
+for an optional repository, because the checkout is still on the remote's
+default branch and later steps must not use it as `ref`. The same holds for a
+later run that still cannot bring the unfinished clone to `ref`, for example
+because it is offline: unlike other failures of an optional repository, it stops
+the run instead of warning and continuing.
+
 ## Choose a ref {#choose-apply-or-update}
 
 What `apply` and
