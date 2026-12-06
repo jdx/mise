@@ -678,3 +678,16 @@ fn test_safe_mode_hides_env_and_files() {
         "hunter2"
     );
 }
+
+#[test]
+fn test_canonicalize_has_no_verbatim_prefix() {
+    // std::fs::canonicalize returns `\\?\C:\...` on Windows; the filter must
+    // return a plain path, as the other path filters do.
+    for out in [
+        render_v1("{{ 'Cargo.toml' | canonicalize }}"),
+        render_v2("{{ 'Cargo.toml' | canonicalize }}"),
+    ] {
+        assert!(!out.starts_with(r"\\?\"), "{out}");
+        assert!(out.ends_with("Cargo.toml"), "{out}");
+    }
+}
