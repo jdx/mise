@@ -1507,7 +1507,9 @@ pub(crate) async fn sources_are_fresh(
 
         if let Some(current) = dependency_snapshot {
             let deps_hash_path = dependencies_hash_path(task, &root);
-            if file::read_to_string(&deps_hash_path).ok().as_deref() != Some(current) {
+            if current == UNREADABLE_SNAPSHOT
+                || file::read_to_string(&deps_hash_path).ok().as_deref() != Some(current)
+            {
                 debug!(
                     "dependency source state differs from {}",
                     deps_hash_path.display()
@@ -1686,7 +1688,7 @@ pub(crate) async fn save_checksum(
     // invocation notices a dependency that ran on its own since, including one that finished
     // while this task was running.
     let deps_hash_path = dependencies_hash_path(task, &root);
-    match dependency_snapshot {
+    match dependency_snapshot.filter(|snapshot| *snapshot != UNREADABLE_SNAPSHOT) {
         Some(fingerprint) => {
             if let Some(dir) = deps_hash_path.parent() {
                 file::create_dir_all(dir)?;
@@ -1786,13 +1788,9 @@ fn dependencies_hash_path(task: &Task, root: &Path) -> PathBuf {
         .join(format!("{}-dependencies", task_state_key(task, root)))
 }
 
-fn unique_suffix() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
-    format!("{}-{nanos}", std::process::id())
-}
+/// The snapshot of a task whose dependency state could not be read. It is not a state to
+/// compare against: the task is never fresh with it, and it is never saved as a baseline.
+const UNREADABLE_SNAPSHOT: &str = "unreadable";
 
 /// What `dependency` last recorded about its own dependencies. `Ok(None)` only when it has
 /// recorded nothing, so a record that exists but cannot be read is never taken for one.
@@ -1821,13 +1819,12 @@ async fn dependency_entries(
         }
         let root = task_cwd(dep, config).await?;
         let state = source_existing_hash(dep, &root, use_content_hash);
-        // An unreadable record is a state no other snapshot has, so what is saved from this
-        // one never matches a later check, even when the read fails again.
+        // An unreadable record invalidates the whole snapshot, see `UNREADABLE_SNAPSHOT`.
         let upstream = match recorded_dependency_state(dep, &root) {
             Ok(recorded) => {
                 recorded.map(|recorded| blake3::hash(recorded.as_bytes()).to_hex().to_string())
             }
-            Err(_) => Some(format!("unreadable-{}", unique_suffix())),
+            Err(_) => return Ok(vec![UNREADABLE_SNAPSHOT.to_string()]),
         };
         entries.push(format!(
             "{}\t{}\t{}",
