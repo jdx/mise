@@ -1836,22 +1836,34 @@ impl Config {
                     .filter(|(at, _)| at == stamp)
                     .map(|(_, parsed)| parsed.clone())
             });
+            // The stamp covers the file alone, so a config that merged fragments (or
+            // failed to) is read again next time: an edit to a fragment must not go unseen.
+            let mut uncacheable = false;
             let mut parsed = match cached {
                 Some(parsed) => parsed,
-                None => {
-                    // Its `include`d fragments are part of the config, as they are
-                    // wherever else the config loads (see `parse_config_file`): a tool
-                    // only a fragment declares is still needed.
-                    let parsed = async {
-                        remote_include::apply(config_file::parse_detected(&path, detection).await?)
-                            .await
-                    }
-                    .await;
-                    parsed.map_err(|err| TrackedFailure {
+                None => match config_file::parse_detected(&path, detection).await {
+                    // Its `include`d fragments are part of the config, as they are wherever
+                    // else the config loads (see `parse_config_file`): a tool only a
+                    // fragment declares is still needed.
+                    Ok(cf) => match remote_include::apply(cf.clone()).await {
+                        Ok(merged) => {
+                            uncacheable = !merged.included_paths().is_empty();
+                            Ok(merged)
+                        }
+                        // What the fragments declare is unknown, but the file's own tools
+                        // are still needed, so it is kept without them.
+                        Err(err) => {
+                            uncacheable = true;
+                            report_tracked_config_error(&path, &err);
+                            skip_unread(&path);
+                            Ok(cf)
+                        }
+                    },
+                    Err(err) => Err(TrackedFailure {
                         message: tracked_config_error_message(&path, &err),
                         reported: false,
-                    })
-                }
+                    }),
+                },
             };
             match &mut parsed {
                 Ok(cf) => {
@@ -1870,12 +1882,7 @@ impl Config {
                     skip_unread(&path);
                 }
             }
-            // The stamp covers the file alone, so one that merged fragments is read again
-            // next time: an edit to a fragment must not go unseen.
-            let merged_fragments = parsed
-                .as_ref()
-                .is_ok_and(|cf| !cf.included_paths().is_empty());
-            if let Some(stamp) = stamp.filter(|_| !merged_fragments) {
+            if let Some(stamp) = stamp.filter(|_| !uncacheable) {
                 TRACKED_PARSES.lock().unwrap().insert(path, (stamp, parsed));
             }
         }
