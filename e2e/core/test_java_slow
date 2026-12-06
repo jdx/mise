@@ -17,10 +17,11 @@ assert_contains "mise x java -- java -version 2>&1" 'openjdk version "17.0.2"'
 rm .java-version
 
 # Test installing EA version of Java
-# Extract EA major version from: Early access: <a href="/27/">JDK 27</a>
-EA_MAJOR=$(curl -sSL "https://jdk.java.net" | grep -o 'Early access:.*href="/[0-9]\+/"' | grep -oE '[0-9]+' | head -1)
-if [[ -z $EA_MAJOR ]]; then
-  EA_MAJOR=27
-fi
+# Pick the newest major from the versions mise can install. jdk.java.net announces
+# a new early access major before the metadata has any build of it. The newest
+# major is republished with every build, so the release age filter would hide it
+# and leave an older one whose early access download has been removed.
+EA_MAJOR=$(mise ls-remote 'java[release_type=ea]' openjdk- --minimum-release-age 0d | sed -n 's/^openjdk-\([0-9]\+\)\.0\.0-ea$/\1/p' | sort -n | tail -1)
+assert_not_empty "echo $EA_MAJOR"
 mise i "java[release_type=ea]@openjdk-${EA_MAJOR}.0.0-ea"
 assert_contains "mise x java@openjdk-${EA_MAJOR}.0.0-ea -- java -version 2>&1" "openjdk version \"${EA_MAJOR}-ea\""
