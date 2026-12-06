@@ -1890,8 +1890,9 @@ pub(crate) async fn dependency_snapshot(
 /// further up. That record is local to the checkout, so a task behind such a chain only shares
 /// cached results between runs that have the same record.
 ///
-/// `None` when a dependency's state cannot be read. The key would then lack it, so the task
-/// must not use the artifact cache at all.
+/// `None` when a dependency's state cannot be read, or the dependency is skipped and so
+/// never produced the outputs this task reads. The key would then lack it, so the task must
+/// not use the artifact cache at all.
 pub(crate) async fn unkeyed_dependency_inputs(
     config: &Arc<Config>,
     dependencies: &[Task],
@@ -1899,8 +1900,16 @@ pub(crate) async fn unkeyed_dependency_inputs(
 ) -> Option<Vec<String>> {
     let mut inputs = Vec::new();
     for dep in dependencies {
-        if dep.sources.is_empty() || matches!(dependency_root(dep, config).await, Ok(None)) {
+        if dep.sources.is_empty() {
             continue;
+        }
+        if dep.skipped_by_setting() {
+            // It does not run, so its sources say nothing about the outputs this task reads.
+            debug!(
+                "dependency {} is skipped; a task that depends on it will not use the artifact cache",
+                dep.name
+            );
+            return None;
         }
         let state = async {
             let sources = task_cache_inputs(dep, config, persist_content_hash_cache)

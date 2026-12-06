@@ -262,3 +262,37 @@ echo two >skippable.txt
 mise run skippable
 MISE_TASK_SKIP=skippable mise run after-skippable
 assert "wc -l < after-skippable-runs.txt | tr -d ' '" "2"
+
+# A cached task does not store a result under the sources of a dependency that was skipped
+# and so did not produce the outputs it read.
+cat <<'EOF' >mise.toml
+[settings]
+experimental = true
+
+[task_config.cache]
+enabled = true
+
+[tasks.base]
+run = "cp base.txt base-out.txt"
+sources = ["base.txt"]
+outputs = ["base-out.txt"]
+cache = { enabled = false }
+
+[tasks.derived]
+depends = ["base"]
+run = "cat base-out.txt > derived-out.txt && echo ran >> derived-runs.txt"
+sources = ["derived.txt"]
+outputs = ["derived-out.txt"]
+EOF
+echo old >base.txt
+echo d >derived.txt
+mise run derived
+assert "cat derived-out.txt" "old"
+sleep 0.1
+echo new >base.txt
+rm -f derived-out.txt
+MISE_TASK_SKIP=base mise run derived
+assert "cat derived-out.txt" "old"
+mise run base
+mise run derived
+assert "cat derived-out.txt" "new"
