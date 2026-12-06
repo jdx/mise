@@ -917,8 +917,13 @@ impl TaskExecutor {
         let parallel_script = task.run_phase == TaskRunPhase::Script;
         // The dependency state this run builds on, taken before anything runs so a dependency
         // that finishes in another invocation meanwhile is not recorded as consumed.
-        let dependency_snapshot =
-            dependency_snapshot(&dependency_state.source_dependencies, config).await?;
+        // Only a task with `sources` is judged by freshness or the artifact cache, so only it
+        // reads its dependencies' state.
+        let dependency_snapshot = if task.sources.is_empty() {
+            None
+        } else {
+            dependency_snapshot(&dependency_state.source_dependencies, config).await?
+        };
         let artifact_cache_enabled = self.task_cache.enabled()
             && task.cache.as_ref().is_some_and(|cache| cache.enabled)
             && grant.is_empty()

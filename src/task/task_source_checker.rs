@@ -1786,6 +1786,16 @@ fn dependencies_hash_path(task: &Task, root: &Path) -> PathBuf {
         .join(format!("{}-dependencies", task_state_key(task, root)))
 }
 
+/// What `dependency` last recorded about its own dependencies. `Ok(None)` only when it has
+/// recorded nothing, so a record that exists but cannot be read is never taken for one.
+fn recorded_dependency_state(dependency: &Task, root: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read_to_string(dependencies_hash_path(dependency, root)) {
+        Ok(recorded) => Ok(Some(recorded)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 /// One line per dependency with `sources`: the baseline its own freshness check compares
 /// against, and a digest of the dependency state it recorded, so a change further up a chain
 /// reaches this task even when the dependency's own sources did not change. A dependency with
@@ -1803,9 +1813,13 @@ async fn dependency_entries(
         }
         let root = task_cwd(dep, config).await?;
         let state = source_existing_hash(dep, &root, use_content_hash);
-        let upstream = file::read_to_string(dependencies_hash_path(dep, &root))
-            .map(|recorded| blake3::hash(recorded.as_bytes()).to_hex().to_string())
-            .ok();
+        // An unreadable record is its own state, so it never matches what was recorded.
+        let upstream = match recorded_dependency_state(dep, &root) {
+            Ok(recorded) => {
+                recorded.map(|recorded| blake3::hash(recorded.as_bytes()).to_hex().to_string())
+            }
+            Err(_) => Some("unreadable".to_string()),
+        };
         entries.push(format!(
             "{}\t{}\t{}",
             task_state_key(dep, &root),
@@ -1836,7 +1850,8 @@ pub(crate) async fn dependency_snapshot(
 /// A dependency is identified by its name, arguments, environment and the content of its
 /// sources, none of which depend on the checkout. What it recorded about its own dependencies
 /// joins in only for a chain of such tasks, where its sources alone cannot show a change
-/// further up.
+/// further up. That record is local to the checkout, so a task behind such a chain only shares
+/// cached results between runs that have the same record.
 ///
 /// `None` when a dependency's state cannot be read. The key would then lack it, so the task
 /// must not use the artifact cache at all.
@@ -1855,9 +1870,8 @@ pub(crate) async fn unkeyed_dependency_inputs(
                 .await?
                 .map(|inputs| inputs.source_hash);
             let root = task_cwd(dep, config).await?;
-            let upstream = file::read_to_string(dependencies_hash_path(dep, &root))
-                .map(|recorded| blake3::hash(recorded.as_bytes()).to_hex().to_string())
-                .ok();
+            let upstream = recorded_dependency_state(dep, &root)?
+                .map(|recorded| blake3::hash(recorded.as_bytes()).to_hex().to_string());
             Ok::<_, eyre::Report>((sources, upstream))
         }
         .await;
