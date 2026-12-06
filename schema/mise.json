@@ -10148,6 +10148,10 @@
               "submodules": {
                 "type": "boolean",
                 "description": "clone with `--recurse-submodules`; applies to the first clone only"
+              },
+              "optional": {
+                "type": "boolean",
+                "description": "when git cannot clone or update this repository, warn and go on with the run instead of stopping it"
               }
             },
             "required": ["url"],
@@ -12087,9 +12091,17 @@
             "type": "string",
             "description": "a branch, tag or commit; the repository's default branch when omitted",
             "pattern": "^(?!-)(?!HEAD$)(?!.*(^|/)\\.{0,2}(/|$))[^\\s\\x00-\\x1f\\x7f-\\x9f]+$"
+          },
+          "version": {
+            "type": "string",
+            "description": "a release to follow instead of a `ref`: `latest`, or a version or version prefix such as `2`, matched against the repository's GitHub releases as for a `github:` tool",
+            "pattern": "^(?!-)(?!system$)[^\\s:\\x00-\\x1f\\x7f-\\x9f]+$"
           }
         },
         "required": ["source"],
+        "not": {
+          "required": ["ref", "version"]
+        },
         "if": {
           "properties": {
             "source": {
@@ -12102,7 +12114,8 @@
         "then": {
           "properties": {
             "path": false,
-            "ref": false
+            "ref": false,
+            "version": false
           }
         }
       },

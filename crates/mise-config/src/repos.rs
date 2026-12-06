@@ -27,6 +27,9 @@ pub struct RepoTomlConfig {
     /// clone with `--recurse-submodules`; applies to the first clone only
     #[serde(default)]
     pub submodules: Option<bool>,
+    /// when git cannot clone or update this repository, warn and go on with the run instead of stopping it
+    #[serde(default)]
+    pub optional: Option<bool>,
     // Set by `[bootstrap.repeat]` expansion, never by the file: the key, `url`, and `ref` are
     // already rendered, and rendering them again would evaluate text they carry.
     #[serde(skip)]

@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+
+# A `[skills]` entry with `version` follows GitHub releases, and `mise outdated`
+# lists the skills an upgrade would move.
+skill=.agents/skills/registry-submission
+old=v2026.12.2
+
+mkdir project
+cd project || exit 1
+git init -q .
+
+declare_skill() {
+  cat >mise.toml <<EOF
+[skills.registry-submission]
+source = "github:jdx/mise"
+path = "$skill"
+version = "$1"
+EOF
+}
+
+# a release named in full is taken whatever its age
+declare_skill 2026.12.2
+assert_succeed "mise lock"
+assert_contains "cat mise.lock" 'version = "2026.12.2"'
+assert_contains "cat mise.lock" "tag = \"$old\""
+assert_succeed "mise install"
+assert_contains "mise skills ls" "$old"
+assert_contains "mise skills upgrade 2>&1" "up to date"
+assert_not_contains "mise outdated 2>&1" "skill:registry-submission"
+
+# the lock now says a version prefix selected the old release
+declare_skill 2026
+sed -i.bak 's/^version = "2026.12.2"/version = "2026"/' mise.lock && rm mise.lock.bak
+assert_succeed "mise install"
+assert_contains "mise skills ls" "$old"
+assert_contains "mise outdated" "skill:registry-submission"
+assert_contains "mise outdated" "$old"
+assert_contains "mise outdated --json" '"skill:registry-submission"'
+assert_contains "mise outdated --json" "\"current\": \"$old\""
+# naming tools leaves skills alone
+assert_not_contains "mise outdated tiny 2>&1" "skill:registry-submission"
+assert_not_contains "MISE_LOCKED=1 mise outdated 2>&1" "skill:registry-submission"
+# a project and the global config may each declare the name
+mkdir -p "$MISE_CONFIG_DIR"
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[skills.registry-submission]
+source = "github:jdx/mise"
+path = "$skill"
+version = "2026"
+EOF
+assert_contains "mise outdated --json" '"skill:registry-submission":'
+assert_contains "mise outdated --json" '"skill:registry-submission:global":'
+rm "$MISE_CONFIG_DIR/config.toml"
+# looking changes nothing
+assert_contains "cat mise.lock" "tag = \"$old\""
+
+assert_contains "mise skills upgrade --dry-run 2>&1" "Would upgrade skill registry-submission $old..v20"
+assert_contains "mise upgrade 2>&1" "upgraded $old..v20"
+assert_not_contains "cat mise.lock" "tag = \"$old\""
+assert_contains "cat mise.lock" 'version = "2026"'
+assert_not_contains "mise outdated 2>&1" "skill:registry-submission"
+
+# without a lockfile mise remembers the release
+rm mise.lock
+export MISE_LOCKFILE=0
+declare_skill 2026.12.2
+assert_succeed "mise install"
+assert_contains "mise skills ls" "$old"
+unset MISE_LOCKFILE
+
+# adding the skill again replaces the entry, `version` included
+assert_succeed "mise skills add github:jdx/mise $skill"
+assert_not_contains "cat mise.toml" "version"
+assert_succeed "mise skills ls"
+
+# a skill never resolved here would move, unless its root locks its tools and
+# has no lockfile to record the move in
+declare_skill 2026.12
+assert_contains "mise outdated" "skill:registry-submission"
+printf '\n[tool_config]\nlocked = true\n' >>mise.toml
+assert_not_contains "mise outdated 2>&1" "skill:registry-submission"
+
+# `ref` and `version` are one or the other
+# schema: invalid
+cat >mise.toml <<EOF
+[skills.registry-submission]
+source = "github:jdx/mise"
+ref = "main"
+version = "2026"
+EOF
+assert_fail "mise skills ls" "sets both"

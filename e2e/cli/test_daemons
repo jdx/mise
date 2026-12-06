@@ -133,6 +133,34 @@ assert_contains "cat '$generated'" 'mise = true'
 assert_not_contains "cat '$generated'" 'MISE_ENV = ""'
 assert_contains "cat '$generated'" '{{ env.SOMETHING }}'
 mise daemons stop
+
+# A project that does not list pitchfork in [tools] uses the one already on
+# PATH, here the fake in ~/bin, instead of installing the latest release. The
+# test runs offline, so an install attempt would fail the start. The project sits
+# outside this directory so it does not inherit the pitchfork request above.
+mkdir -p "$HOME/unlisted-pitchfork"
+(
+  cd "$HOME/unlisted-pitchfork"
+  cat >mise.toml <<'TOML'
+[daemons.api]
+run = "sleep 30"
+TOML
+  : >"$DAEMON_LOG"
+  mise daemons start
+  assert_contains "cat '$DAEMON_LOG'" 'config add'
+  assert "test ! -d '$MISE_DATA_DIR/installs/pitchfork'"
+  mise daemons stop
+
+  # A relative PATH entry is recorded as an absolute path, so the binary is
+  # still found from the project root and by later commands elsewhere.
+  mkdir -p sub/bin
+  cp ~/bin/pitchfork sub/bin/pitchfork
+  cd sub
+  PATH="bin:$PATH" mise daemons start
+  assert "jq -r .bin '$(daemon_state_dir "$HOME/unlisted-pitchfork")/state.json'" \
+    "$(pwd -P)/bin/pitchfork"
+  mise daemons stop
+)
 assert_contains "cat '$DAEMON_LOG'" 'args=stop '
 assert_fail "MISE_EXPERIMENTAL=0 mise daemons ls"
 assert_fail "MISE_SAFE=1 mise daemons start"

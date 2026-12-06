@@ -16,6 +16,9 @@ pub struct InstallOptions {
     pub missing_args_only: bool,
     /// install lazy declarations because the user explicitly named a tool
     pub include_lazy: bool,
+    /// tools, by short name, whose lazy declarations are installed too: ones a
+    /// command is about to run itself
+    pub include_lazy_tools: Vec<String>,
     /// completely disable auto-installation when auto_install setting is false
     pub skip_auto_install: bool,
     pub auto_install_disable_tools: Option<Vec<String>>,
@@ -61,6 +64,7 @@ impl Default for InstallOptions {
             force: false,
             missing_args_only: true,
             include_lazy: false,
+            include_lazy_tools: vec![],
             skip_auto_install: false,
             auto_install_disable_tools: Settings::get().auto_install_disable_tools.clone(),
             resolve_options: Default::default(),

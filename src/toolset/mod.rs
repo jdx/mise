@@ -53,6 +53,7 @@ pub use tool_version_options::{
     redact_tool_options, scalar_value_to_string, try_parse_tool_options,
 };
 pub use toolset_env::SplitEnv;
+pub(crate) use toolset_env::path_without_tools;
 
 mod builder;
 pub mod env_cache;

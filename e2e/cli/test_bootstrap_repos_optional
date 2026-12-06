@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+
+# An optional repository that git cannot clone warns, and the run goes on to
+# the other repositories and the dotfiles.
+
+SRC="$PWD/source-repo"
+mkdir -p "$SRC"
+git -C "$SRC" init -q -b main
+echo "v1" >"$SRC/version.txt"
+git -C "$SRC" add .
+git -C "$SRC" -c user.email=test@example.com -c user.name="Test User" commit -q -m v1
+
+ABSENT="file://$PWD/absent-repo"
+echo "from dotfiles" >"$PWD/zshrc"
+
+cat <<EOF >mise.toml
+[bootstrap.repos]
+"~/src/private" = { url = "$ABSENT", optional = true }
+"~/src/public" = { url = "file://$SRC" }
+
+[dotfiles]
+"~/.zshrc" = { source = "$PWD/zshrc", mode = "copy" }
+EOF
+
+assert_contains "mise bootstrap --only repos,dotfiles --yes 2>&1" "skipping it because it is optional"
+assert_directory_not_exists "$HOME/src/private"
+assert "cat ~/src/public/version.txt" "v1"
+assert "cat ~/.zshrc" "from dotfiles"
+assert_contains "mise bootstrap repos status" "missing"
+
+# once the repository is reachable, the next run clones it
+mkdir -p "$PWD/absent-repo"
+git -C "$PWD/absent-repo" init -q -b main
+git -C "$PWD/absent-repo" -c user.email=test@example.com -c user.name="Test User" commit -q --allow-empty -m init
+assert_succeed "mise bootstrap repos apply --yes"
+assert_directory_exists "$HOME/src/private/.git"
+
+# without optional, the same failure stops the run
+cat <<EOF >mise.toml
+[bootstrap.repos]
+"~/src/required" = { url = "file://$PWD/still-absent" }
+EOF
+assert_fail "mise bootstrap repos apply --yes"

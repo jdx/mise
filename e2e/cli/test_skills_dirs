@@ -34,6 +34,8 @@ sed -i.bak '/skills.absent/,+1d' mise.toml && rm mise.toml.bak
 assert_succeed "mise install"
 assert_succeed "mise lock"
 assert_fail "grep -q skills mise.lock"
+# Nor is a local skill ever checked for something newer.
+assert_not_contains "mise outdated 2>&1" "release-notes"
 
 assert_succeed "mise skills sync"
 for dir in .agents .claude .github; do

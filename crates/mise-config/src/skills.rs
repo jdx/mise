@@ -13,8 +13,9 @@ use serde::{Deserialize, Deserializer};
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend(
+    "not" = {"required": ["ref", "version"]},
     "if" = {"properties": {"source": {"type": "string", "pattern": "^path:"}}, "required": ["source"]},
-    "then" = {"properties": {"path": false, "ref": false}}
+    "then" = {"properties": {"path": false, "ref": false, "version": false}}
 ))]
 pub struct SkillDecl {
     /// the repository that holds the skill, as `github:owner/repo`, or the skill's directory as `path:dir`, relative to the config root
@@ -33,6 +34,10 @@ pub struct SkillDecl {
         pattern = r"^(?!-)(?!HEAD$)(?!.*(^|/)\.{0,2}(/|$))[^\s\x00-\x1f\x7f-\x9f]+$"
     ))]
     pub git_ref: Option<String>,
+    /// a release to follow instead of a `ref`: `latest`, or a version or version prefix such as `2`, matched against the repository's GitHub releases as for a `github:` tool
+    #[serde(default, deserialize_with = "deserialize_version")]
+    #[schemars(regex(pattern = r"^(?!-)(?!system$)[^\s:\x00-\x1f\x7f-\x9f]+$"))]
+    pub version: Option<String>,
 }
 
 impl SkillDecl {
@@ -177,6 +182,23 @@ fn deserialize_ref<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<
     Ok(git_ref)
 }
 
+fn deserialize_version<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let version = Option::<String>::deserialize(deserializer)?;
+    if let Some(version) = &version
+        && (version.is_empty()
+            || version == "system"
+            || version.starts_with('-')
+            || version.contains(|c: char| c == ':' || c.is_whitespace() || c.is_control()))
+    {
+        return Err(D::Error::custom(format!(
+            "invalid skill version {version:?}: expected `latest`, a version or a version prefix; use `ref` for a branch, tag or commit"
+        )));
+    }
+    Ok(version)
+}
+
 /// The `[skills]` table, refusing a name that could not be linked.
 pub fn deserialize_skills<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -187,12 +209,19 @@ pub fn deserialize_skills<'de, D: Deserializer<'de>>(
             "invalid skill name {name:?}: it is the name of the link, so it cannot start or end with `.`, end with a space, be a Windows device name such as `CON` or `COM1`, or hold control characters or any of `/ \\ : < > \" | ? *`"
         )));
     }
+    if let Some((name, _)) = skills.iter().find(|(_, s)| {
+        s.local_dir().is_some() && (s.path.is_some() || s.git_ref.is_some() || s.version.is_some())
+    }) {
+        return Err(D::Error::custom(format!(
+            "invalid skill {name:?}: a `path:` source is the skill's directory, so it takes no `path`, `ref` or `version`"
+        )));
+    }
     if let Some((name, _)) = skills
         .iter()
-        .find(|(_, s)| s.local_dir().is_some() && (s.path.is_some() || s.git_ref.is_some()))
+        .find(|(_, decl)| decl.git_ref.is_some() && decl.version.is_some())
     {
         return Err(D::Error::custom(format!(
-            "invalid skill {name:?}: a `path:` source is the skill's directory, so it takes no `path` or `ref`"
+            "skill {name:?} sets both `ref` and `version`: keep `ref` to pin it, or `version` to follow releases"
         )));
     }
     Ok(skills)
@@ -236,6 +265,13 @@ mod tests {
     }
 
     #[test]
+    fn a_skill_follows_releases() {
+        let skills = parse("[skills.web]\nsource = \"github:o/r\"\nversion = \"2\"\n").unwrap();
+        assert_eq!(skills["web"].version.as_deref(), Some("2"));
+        assert_eq!(skills["web"].git_ref, None);
+    }
+
+    #[test]
     fn a_new_entry_is_checked_and_omits_the_default_path() {
         let decl = SkillDecl::new("web", "o/r", "skills/web", Some("main")).unwrap();
         assert_eq!(decl.source, "github:o/r");
@@ -263,6 +299,7 @@ mod tests {
             "[skills.web]\nsource = \"path:\"\n",
             "[skills.web]\nsource = \"path:x\"\npath = \"y\"\n",
             "[skills.web]\nsource = \"path:x\"\nref = \"main\"\n",
+            "[skills.web]\nsource = \"path:x\"\nversion = \"2\"\n",
             "[skills.web]\nsource = \"github:o\"\n",
             "[skills.web]\nsource = \"github:o/r/s\"\n",
             "[skills.web]\nsource = \"github:../r\"\n",
@@ -282,6 +319,9 @@ mod tests {
             "[skills.lpt1]\nsource = \"github:o/r\"\n",
             "[skills.\"COM¹\"]\nsource = \"github:o/r\"\n",
             "[skills.web]\nsource = \"github:o/r\"\nbranch = \"main\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\nref = \"main\"\nversion = \"2\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\nversion = \"\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\nversion = \"ref:main\"\n",
         ] {
             assert!(parse(body).is_err(), "{body}");
         }

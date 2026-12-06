@@ -2,11 +2,15 @@ use std::collections::HashSet;
 
 use crate::args::ToolArg;
 use crate::config::Config;
+use crate::skills::{OutdatedSkill, SkillsScope};
 use crate::toolset::outdated_info::OutdatedInfo;
-use crate::toolset::{ConfigScope, OutdatedSelection, ResolveOptions, ToolsetBuilder};
+use crate::toolset::{ConfigScope, OutdatedSelection, ResolveOptions, ToolSource, ToolsetBuilder};
 use crate::ui::table;
 use eyre::Result;
 use indexmap::IndexMap;
+use serde::Serialize;
+use tabled::Tabled;
+use tabled::builder::Builder;
 use tabled::settings::Remove;
 use tabled::settings::location::ByColumnName;
 
@@ -16,6 +20,9 @@ use tabled::settings::location::ByColumnName;
 /// config request allows. For `node = "20"`, that is the newest 20.x release;
 /// pass `--bump` to compare against the newest release overall instead. Run
 /// `mise upgrade` to install the newer versions.
+///
+/// Without a tool argument, the skills `[skills]` declares that
+/// `mise upgrade` would move are listed too, as `skill:<name>`.
 #[derive(Debug, usage_rs::Args)]
 #[usage(verbatim_doc_comment, after_long_help = AFTER_LONG_HELP,
     example(r###"mise outdated
@@ -210,10 +217,22 @@ impl Outdated {
         } else {
             None
         };
-        let all_checked = checked.unchecked.is_empty();
+        // naming tools leaves skills alone, as `mise upgrade` does
+        let skills = if self.tool.is_empty() {
+            let scope = match scope {
+                ConfigScope::GlobalOnly | ConfigScope::SystemOnly => SkillsScope::Global,
+                ConfigScope::LocalOnly => SkillsScope::Project,
+                ConfigScope::All => SkillsScope::Active,
+            };
+            crate::skills::outdated_declared(&config, scope).await?
+        } else {
+            Default::default()
+        };
+        let all_checked = checked.unchecked.is_empty() && skills.unchecked.is_empty();
+        let skills = skills.outdated.into_iter().map(SkillRow::from).collect();
         match self.json {
-            true => self.display_json(outdated)?,
-            false => self.display_table(outdated, bump_available, all_checked)?,
+            true => self.display_json(outdated, skills)?,
+            false => self.display_table(outdated, skills, bump_available, all_checked)?,
         }
         checked.warn_unchecked();
         Ok(())
@@ -222,10 +241,11 @@ impl Outdated {
     fn display_table(
         &self,
         outdated: Vec<OutdatedInfo>,
+        skills: Vec<SkillRow>,
         bump_available: Option<String>,
         all_checked: bool,
     ) -> Result<()> {
-        if outdated.is_empty() {
+        if outdated.is_empty() && skills.is_empty() {
             if all_checked {
                 info!("All tools are up to date");
             }
@@ -236,7 +256,15 @@ impl Outdated {
             }
             return Ok(());
         }
-        let mut table = tabled::Table::new(outdated);
+        let mut rows = Builder::default();
+        rows.push_record(OutdatedInfo::headers());
+        for o in &outdated {
+            rows.push_record(o.fields());
+        }
+        for skill in &skills {
+            rows.push_record(skill.fields());
+        }
+        let mut table = rows.build();
         if !self.bump {
             table.with(Remove::column(ByColumnName::new("bump")));
         }
@@ -244,13 +272,58 @@ impl Outdated {
         Ok(())
     }
 
-    fn display_json(&self, outdated: Vec<OutdatedInfo>) -> Result<()> {
+    fn display_json(&self, outdated: Vec<OutdatedInfo>, skills: Vec<SkillRow>) -> Result<()> {
         let mut map = IndexMap::new();
         for o in outdated {
-            map.insert(o.name.to_string(), o);
+            map.insert(o.name.to_string(), serde_json::to_value(o)?);
+        }
+        for skill in skills {
+            // a project and the global config may declare one name, and the
+            // project's, listed first, keeps the plain key; no name holds a `:`
+            let mut key = skill.name.clone();
+            if map.contains_key(&key) {
+                key.push_str(":global");
+            }
+            map.insert(key, serde_json::to_value(skill)?);
         }
         miseprintln!("{}", serde_json::to_string_pretty(&map)?);
         Ok(())
+    }
+}
+
+/// A declared skill, in the columns of [`OutdatedInfo`].
+#[derive(Serialize, Tabled)]
+struct SkillRow {
+    name: String,
+    requested: String,
+    #[tabled(display("Self::display_current"))]
+    current: Option<String>,
+    #[tabled(display("Self::display_bump"))]
+    bump: Option<String>,
+    latest: String,
+    source: ToolSource,
+}
+
+impl SkillRow {
+    fn display_current(current: &Option<String>) -> String {
+        current.clone().unwrap_or_else(|| "[MISSING]".into())
+    }
+
+    fn display_bump(bump: &Option<String>) -> String {
+        bump.clone().unwrap_or_default()
+    }
+}
+
+impl From<OutdatedSkill> for SkillRow {
+    fn from(skill: OutdatedSkill) -> Self {
+        Self {
+            name: format!("skill:{}", skill.name),
+            requested: skill.requested,
+            current: skill.current,
+            bump: None,
+            latest: skill.latest,
+            source: ToolSource::MiseToml(skill.config),
+        }
     }
 }
 

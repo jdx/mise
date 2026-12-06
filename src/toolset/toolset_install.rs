@@ -326,7 +326,9 @@ impl Toolset {
     /// Whether `install_missing_versions` would install `tv` if it were missing.
     fn may_auto_install(&self, tv: &ToolVersion, opts: &InstallOptions) -> bool {
         !opts.skip_auto_install
-            && (tv.request.options().lazy != Some(true) || opts.include_lazy)
+            && (tv.request.options().lazy != Some(true)
+                || opts.include_lazy
+                || opts.include_lazy_tools.contains(&tv.ba().short))
             && (!opts.missing_args_only
                 || self
                     .versions

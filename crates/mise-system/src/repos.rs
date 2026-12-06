@@ -15,7 +15,7 @@
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use eyre::{Result, bail, eyre};
+use eyre::{Result, WrapErr, bail, eyre};
 use url::Url;
 
 pub use mise_config::repos::RepoTomlConfig;
@@ -33,6 +33,8 @@ pub struct RepoRequest {
     pub depth: Option<u32>,
     /// `git clone --recurse-submodules`; only applies to the first clone.
     pub submodules: bool,
+    /// A git failure while cloning or updating warns instead of failing.
+    pub optional: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +159,7 @@ impl RepoRequest {
             filter,
             depth: config.depth,
             submodules: config.submodules.unwrap_or(false),
+            optional: config.optional.unwrap_or(false),
         })
     }
 }
@@ -193,36 +196,87 @@ pub fn preflight_statuses(statuses: &[RepoStatus]) -> Result<()> {
 }
 
 /// Apply statuses previously validated with [`preflight_statuses`].
-pub fn apply_statuses(statuses: &[RepoStatus], dry_run: bool) -> Result<()> {
+///
+/// Returns the paths of optional repos that git could not clone or update.
+pub fn apply_statuses(statuses: &[RepoStatus], dry_run: bool) -> Result<Vec<PathBuf>> {
+    let mut skipped = vec![];
     for status in statuses {
+        let request = &status.request;
         match &status.state {
             RepoState::Current => {
-                info!("repos: {} already current", status.request);
+                info!("repos: {request} already current");
             }
-            RepoState::Missing => clone_repo(&status.request, dry_run)?,
-            RepoState::Differs => update_repo(&status.request, dry_run)?,
+            RepoState::Missing => {
+                skip_if_optional(request, &mut skipped, clone_repo(request, dry_run))?
+            }
+            RepoState::Differs => {
+                skip_if_optional(request, &mut skipped, update_repo(request, dry_run))?
+            }
             RepoState::Dirty | RepoState::Conflict(_) => unreachable!("preflighted above"),
         }
     }
-    Ok(())
+    Ok(skipped)
 }
 
 /// Update statuses previously validated with [`preflight_statuses`].
-pub fn update_statuses(statuses: &[RepoStatus], dry_run: bool) -> Result<()> {
+///
+/// Returns the paths of optional repos that git could not clone or update.
+pub fn update_statuses(statuses: &[RepoStatus], dry_run: bool) -> Result<Vec<PathBuf>> {
+    let mut skipped = vec![];
     for status in statuses {
-        match &status.state {
-            RepoState::Missing => clone_repo(&status.request, dry_run)?,
-            RepoState::Differs => update_repo(&status.request, dry_run)?,
-            RepoState::Current if status.request.git_ref.is_none() => {
-                update_unpinned_repo(&status.request, dry_run)?
+        let request = &status.request;
+        let result = match &status.state {
+            RepoState::Missing => clone_repo(request, dry_run),
+            // a Differs repo without a ref is an unfinished clone: update it
+            // like any unpinned repo, then finish its submodules at the new
+            // commit and clear its mark
+            RepoState::Differs if request.git_ref.is_none() => {
+                update_unpinned_repo(request, dry_run).and_then(|()| update_repo(request, dry_run))
+            }
+            RepoState::Differs => update_repo(request, dry_run),
+            RepoState::Current if request.git_ref.is_none() => {
+                update_unpinned_repo(request, dry_run)
             }
             RepoState::Current => {
-                info!("repos: {} already current", status.request);
+                info!("repos: {request} already current");
+                Ok(())
             }
             RepoState::Dirty | RepoState::Conflict(_) => unreachable!("preflighted above"),
-        }
+        };
+        skip_if_optional(request, &mut skipped, result)?;
     }
-    Ok(())
+    Ok(skipped)
+}
+
+/// Turns a git failure of an optional repo into a warning, so the run goes on
+/// and a later one tries again. Other errors, such as a checkout that gained
+/// local changes, still stop the run.
+fn skip_if_optional(
+    request: &RepoRequest,
+    skipped: &mut Vec<PathBuf>,
+    result: Result<()>,
+) -> Result<()> {
+    match result {
+        Err(err) if request.optional && err.downcast_ref::<GitFailure>().is_some() => {
+            // local changes stop the run even when git failed on something
+            // else first, such as a fetch
+            if request.path.join(".git").exists() {
+                match is_clean(&request.path) {
+                    Ok(true) => {}
+                    Ok(false) => bail!(
+                        "{err:#}; repos: {request} has local changes; commit, stash, or clean them before bootstrap"
+                    ),
+                    Err(clean) => {
+                        bail!("{err:#}; and checking {request} for local changes failed: {clean:#}")
+                    }
+                }
+            }
+            warn!("repos: {request}: {err:#}; skipping it because it is optional");
+            skipped.push(request.path.clone());
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 pub async fn exec(
@@ -343,6 +397,7 @@ fn status_one(request: &RepoRequest) -> Result<RepoStatus> {
     }
 
     let state = match &request.git_ref {
+        _ if unfinished_clone_marker(&request.path).exists() => RepoState::Differs,
         None => RepoState::Current,
         Some(git_ref) => {
             if ref_is_current(
@@ -404,13 +459,44 @@ fn clone_repo(request: &RepoRequest, dry_run: bool) -> Result<()> {
     if let Some(parent) = request.path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    // git refuses a path that is not empty, so a `.git` there after a failed
+    // clone is one this clone made
+    let had_git_dir = request.path.join(".git").exists();
     let mut cmd = Command::new("git");
     for arg in clone_command_parts(request).into_iter().skip(1) {
         cmd.arg(arg);
     }
-    run_command(&mut cmd)?;
+    let Err(err) = run_command(&mut cmd).and_then(|()| finish_clone(request)) else {
+        return Ok(());
+    };
+    if !had_git_dir && request.path.join(".git").is_dir() {
+        // A clone that fails partway, for example on a submodule, leaves a
+        // checkout that looks current. Mark it, so the next run finishes it.
+        if let Err(mark) = std::fs::write(unfinished_clone_marker(&request.path), "") {
+            // not a GitFailure: without the mark, the next run would take the
+            // partial checkout for a finished one
+            bail!("{err:#}; and marking {request} as unfinished failed: {mark}");
+        }
+    }
+    Err(err)
+}
+
+/// Marks a checkout whose clone failed after git created it; status reports
+/// it as differing, and applying or updating it finishes the clone.
+fn unfinished_clone_marker(path: &Path) -> PathBuf {
+    path.join(".git").join("mise-unfinished-clone")
+}
+
+/// The steps after `git clone`: check out a ref the clone could not, and
+/// bring submodules to it.
+fn finish_clone(request: &RepoRequest) -> Result<()> {
     if let Some(git_ref) = checkout_after_clone_ref(request) {
-        git_run(&request.path, &["checkout", checkout_ref_for(git_ref)])?;
+        // Not a GitFailure: the checkout is left on the remote's default
+        // branch, and later steps such as dotfiles must not run against it
+        // as if it were `ref`, even for an optional repo.
+        git_run(&request.path, &["checkout", checkout_ref_for(git_ref)]).map_err(|err| {
+            eyre!("{err:#}; {request} was cloned but is not at {git_ref} yet, so the run stops")
+        })?;
         if request.submodules {
             let args = submodule_update_args(request);
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -433,9 +519,50 @@ fn submodule_update_args(request: &RepoRequest) -> Vec<String> {
 }
 
 fn update_repo(request: &RepoRequest, dry_run: bool) -> Result<()> {
-    let Some(git_ref) = &request.git_ref else {
+    // An unfinished clone goes through the same update as any checkout, with
+    // its local-change checks and its rollback, then gets its submodules.
+    let unfinished = unfinished_clone_marker(&request.path).exists();
+    if let Some(git_ref) = &request.git_ref {
+        if let Err(err) = update_to_ref(request, git_ref, dry_run) {
+            // Not a GitFailure while the unfinished clone is not at `ref`: it
+            // is still on the remote's default branch, and later steps must
+            // not use it as `ref`, even for an optional repo.
+            if unfinished && !dry_run && !checkout_is_at(&request.path, git_ref) {
+                bail!(
+                    "{err:#}; {request} was cloned but is not at {git_ref} yet, so the run stops"
+                );
+            }
+            return Err(err);
+        }
+    } else if unfinished && !dry_run {
+        refuse_untrusted_checkout_path(request)?;
+        if !is_clean(&request.path)? {
+            bail!(
+                "repos: {} has local changes; commit, stash, or clean them before bootstrap",
+                request
+            );
+        }
+    }
+    if !unfinished {
         return Ok(());
-    };
+    }
+    if request.submodules {
+        let args = submodule_update_args(request);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        if dry_run {
+            return print_git_command(&request.path, &args);
+        }
+        git_run(&request.path, &args)?;
+    }
+    if !dry_run {
+        std::fs::remove_file(unfinished_clone_marker(&request.path)).wrap_err_with(|| {
+            format!("repos: {request}: could not clear the unfinished-clone mark")
+        })?;
+    }
+    Ok(())
+}
+
+fn update_to_ref(request: &RepoRequest, git_ref: &str, dry_run: bool) -> Result<()> {
     if dry_run {
         print_git_command(&request.path, &["fetch", "--prune", "--tags", "origin"])?;
         print_git_command(&request.path, &["checkout", checkout_ref_for(git_ref)])?;
@@ -455,14 +582,109 @@ fn update_repo(request: &RepoRequest, dry_run: bool) -> Result<()> {
         );
     }
     git_run(&request.path, &["fetch", "--prune", "--tags", "origin"])?;
-    git_run(&request.path, &["checkout", checkout_ref_for(git_ref)])?;
-    if should_pull_after_checkout(&request.path, git_ref) {
-        git_run(
-            &request.path,
-            &["pull", "--ff-only", "origin", pull_ref_for(git_ref)],
-        )?;
+    // the fetch can take a while; local changes made meanwhile must stop the
+    // run, not show up as a failed checkout that an optional repo skips
+    if !is_clean(&request.path)? {
+        bail!(
+            "repos: {} has local changes; commit, stash, or clean them before bootstrap",
+            request
+        );
     }
-    Ok(())
+    // read after the fetch, so a commit made while it ran is where a failed
+    // update returns to, not lost by returning to an older one
+    let original = checkout_position(request)?;
+    let result = git_run(&request.path, &["checkout", checkout_ref_for(git_ref)]).and_then(|()| {
+        if should_pull_after_checkout(&request.path, git_ref) {
+            git_run(
+                &request.path,
+                &["pull", "--ff-only", "origin", pull_ref_for(git_ref)],
+            )
+        } else {
+            Ok(())
+        }
+    });
+    match result {
+        Ok(()) => Ok(()),
+        Err(err) => Err(return_to_position(request, original, err)),
+    }
+}
+
+/// Returns a checkout whose update failed to where it was, so it is left as
+/// it was, and gives back the update's error. When that is not possible the
+/// error is not a GitFailure: an optional repo left on the new ref must not
+/// be skipped as if nothing changed.
+fn return_to_position(
+    request: &RepoRequest,
+    original: Option<Vec<String>>,
+    err: eyre::Report,
+) -> eyre::Report {
+    let Some(original) = original else {
+        return eyre!(
+            "{err:#}; {request} had no commits, so it cannot be returned to where it was"
+        );
+    };
+    // returning would carry local changes made meanwhile onto the old ref
+    match is_clean(&request.path) {
+        Ok(true) => {}
+        Ok(false) => {
+            return eyre!(
+                "{err:#}; repos: {request} has local changes; commit, stash, or clean them before bootstrap"
+            );
+        }
+        Err(clean) => {
+            return eyre!("{err:#}; and checking {request} for local changes failed: {clean:#}");
+        }
+    }
+    let original: Vec<&str> = original.iter().map(String::as_str).collect();
+    if let Err(restore) = git_run(&request.path, &original) {
+        return eyre!("{err:#}; and returning {request} to where it was failed: {restore:#}");
+    }
+    err
+}
+
+/// Whether the checkout's `HEAD` is the commit `git_ref` names locally.
+fn checkout_is_at(path: &Path, git_ref: &str) -> bool {
+    let target = format!("{}^{{commit}}", checkout_ref_for(git_ref));
+    match (
+        git_output(path, &["rev-parse", "-q", "--verify", "HEAD^{commit}"]),
+        git_output(path, &["rev-parse", "-q", "--verify", &target]),
+    ) {
+        (Ok(head), Ok(target)) => head == target,
+        _ => false,
+    }
+}
+
+/// The `git` arguments that return a checkout to its current branch and
+/// commit, or `None` for a checkout with no commits yet. Its errors are not
+/// GitFailures: an update that cannot tell where to return to must stop the
+/// run, even for an optional repo.
+fn checkout_position(request: &RepoRequest) -> Result<Option<Vec<String>>> {
+    read_checkout_position(request)
+        .map_err(|err| eyre!("repos: {request}: could not read where the checkout is: {err:#}"))
+}
+
+fn read_checkout_position(request: &RepoRequest) -> Result<Option<Vec<String>>> {
+    let path = &request.path;
+    let sha = match git_output(path, &["rev-parse", "-q", "--verify", "HEAD^{commit}"]) {
+        Ok(sha) => sha,
+        // a checkout whose local branches have no commits, such as a clone
+        // of an empty remote; any other HEAD that cannot be read stops the
+        // update
+        Err(_)
+            if git_success(path, &["symbolic-ref", "-q", "HEAD"])?
+                && git_output(path, &["rev-list", "-n", "1", "--branches"])?.is_empty() =>
+        {
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
+    };
+    // `-B` also moves the branch back, in case a failed pull had advanced it
+    Ok(Some(match current_ref(path)? {
+        branch if branch != "HEAD" => {
+            vec!["checkout".into(), "-q".into(), "-B".into(), branch, sha]
+        }
+        _ => vec!["checkout".into(), "-q".into(), "--detach".into(), sha],
+    }))
 }
 
 fn update_unpinned_repo(request: &RepoRequest, dry_run: bool) -> Result<()> {
@@ -489,7 +711,15 @@ fn update_unpinned_repo(request: &RepoRequest, dry_run: bool) -> Result<()> {
         print_git_command(&request.path, &["pull", "--ff-only", "origin", &branch])?;
         return Ok(());
     }
+    if !is_clean(&request.path)? {
+        bail!(
+            "repos: {} has local changes; commit, stash, or clean them before bootstrap",
+            request
+        );
+    }
+    let original = checkout_position(request)?;
     git_run(&request.path, &["pull", "--ff-only", "origin", &branch])
+        .map_err(|err| return_to_position(request, original, err))
 }
 
 fn ref_is_current(
@@ -736,7 +966,30 @@ fn is_dir_empty(path: &Path) -> Result<bool> {
 }
 
 fn is_clean(path: &Path) -> Result<bool> {
-    Ok(git_output(path, &["status", "--porcelain=v1"])?.is_empty())
+    if !unfinished_clone_marker(path).exists() {
+        return Ok(git_output(path, &["status", "--porcelain=v1"])?.is_empty());
+    }
+    // An unfinished clone's submodules are what finishing it brings up to
+    // date, so a submodule at another commit than recorded, as after a pull
+    // moved it, does not count. Edits and untracked files inside one do.
+    // `--ignore-submodules=none` overrides an `ignore` setting in
+    // `.gitmodules` or the config, which would hide those edits
+    Ok(git_output(
+        path,
+        &["status", "--porcelain=v2", "--ignore-submodules=none"],
+    )?
+    .lines()
+    .all(is_moved_submodule))
+}
+
+/// A `git status --porcelain=v2` line for a submodule whose only change is
+/// its commit: `1 .M SC.. ...`.
+fn is_moved_submodule(line: &str) -> bool {
+    let mut fields = line.split(' ');
+    matches!(
+        (fields.next(), fields.next(), fields.next()),
+        (Some("1"), Some(".M"), Some("SC.."))
+    )
 }
 
 fn current_ref(path: &Path) -> Result<String> {
@@ -817,20 +1070,37 @@ fn pull_ref_for(git_ref: &str) -> &str {
     git_ref.strip_prefix("refs/heads/").unwrap_or(git_ref)
 }
 
+/// A git command that could not start or exited with an error. Only these
+/// failures let an optional repo be skipped.
+#[derive(Debug)]
+struct GitFailure(String);
+
+impl std::fmt::Display for GitFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GitFailure {}
+
+fn git_failure(message: String) -> eyre::Report {
+    eyre::Report::new(GitFailure(message))
+}
+
 fn git_output(path: &Path, args: &[&str]) -> Result<String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(path)
         .args(args)
         .output()
-        .map_err(|err| eyre!("git failed: {err:#}"))?;
+        .map_err(|err| git_failure(format!("git failed: {err:#}")))?;
     if !output.status.success() {
-        bail!(
+        return Err(git_failure(format!(
             "git -C {} {} failed: {}",
             path.display(),
             shell_words::join(args),
             String::from_utf8_lossy(&output.stderr).trim()
-        );
+        )));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
@@ -841,7 +1111,7 @@ fn git_success(path: &Path, args: &[&str]) -> Result<bool> {
         .arg(path)
         .args(args)
         .status()
-        .map_err(|err| eyre!("git failed: {err:#}"))?;
+        .map_err(|err| git_failure(format!("git failed: {err:#}")))?;
     Ok(status.success())
 }
 
@@ -851,9 +1121,11 @@ fn git_run(path: &Path, args: &[&str]) -> Result<()> {
 
 fn run_command(cmd: &mut Command) -> Result<()> {
     debug!("$ {:?}", cmd);
-    let status = cmd.status().map_err(|err| eyre!("git failed: {err:#}"))?;
+    let status = cmd
+        .status()
+        .map_err(|err| git_failure(format!("git failed: {err:#}")))?;
     if !status.success() {
-        bail!("git failed with status {status}");
+        return Err(git_failure(format!("git failed with status {status}")));
     }
     Ok(())
 }
@@ -1280,6 +1552,382 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn optional_repo_that_fails_to_clone_is_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        init_repo(&source);
+        let request = |name: &str, url: String, optional| RepoRequest {
+            path_raw: name.to_string(),
+            path: tmp.path().join(name),
+            url,
+            optional,
+            ..Default::default()
+        };
+        let unreachable = format!("file://{}", tmp.path().join("absent").display());
+        let reachable = format!("file://{}", source.display());
+
+        let statuses = status(&[
+            request("unreachable", unreachable.clone(), true),
+            request("reachable", reachable, false),
+        ])
+        .await
+        .unwrap();
+        let skipped = apply_statuses(&statuses, false).unwrap();
+        assert_eq!(skipped, vec![tmp.path().join("unreachable")]);
+        assert!(tmp.path().join("reachable/version.txt").exists());
+
+        let statuses = status(&[request("required", unreachable, false)])
+            .await
+            .unwrap();
+        assert!(apply_statuses(&statuses, false).is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_submodule_clone_is_marked_unfinished() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let sub = tmp.path().join("sub");
+        init_repo(&sub);
+        init_repo(&source);
+        let sub_url = format!("file://{}", sub.display());
+        test_git(
+            &source,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                &sub_url,
+                "sub",
+            ],
+        );
+        commit_version(&source, "v2");
+        fs::remove_dir_all(&sub).unwrap();
+        let target = tmp.path().join("target");
+        let request = RepoRequest {
+            path_raw: target.display().to_string(),
+            path: target.clone(),
+            url: format!("file://{}", source.display()),
+            submodules: true,
+            optional: true,
+            ..Default::default()
+        };
+
+        let statuses = status(std::slice::from_ref(&request)).await.unwrap();
+        let skipped = apply_statuses(&statuses, false).unwrap();
+        assert_eq!(skipped, vec![target.clone()]);
+        assert!(unfinished_clone_marker(&target).exists());
+        assert!(!target.join("sub/version.txt").exists());
+        let statuses = status(std::slice::from_ref(&request)).await.unwrap();
+        assert_eq!(statuses[0].state, RepoState::Differs);
+    }
+
+    #[tokio::test]
+    async fn unfinished_clone_is_finished_by_the_next_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        init_repo(&source);
+        // a commit the first clone cannot fetch: on a branch deleted before it
+        test_git(&source, &["checkout", "-q", "-b", "later"]);
+        commit_version(&source, "v2");
+        let sha = git_output(&source, &["rev-parse", "HEAD"]).unwrap();
+        test_git(&source, &["checkout", "-q", "main"]);
+        test_git(&source, &["branch", "-q", "-D", "later"]);
+        let target = tmp.path().join("target");
+        let request = RepoRequest {
+            path_raw: target.display().to_string(),
+            path: target.clone(),
+            url: format!("file://{}", source.display()),
+            git_ref: Some(sha.clone()),
+            optional: true,
+            ..Default::default()
+        };
+
+        // the clone is on the default branch, not `ref`: the run stops, even
+        // though the repo is optional
+        let statuses = status(std::slice::from_ref(&request)).await.unwrap();
+        let err = apply_statuses(&statuses, false).unwrap_err();
+        assert!(err.to_string().contains("not at"), "{err:#}");
+        assert!(unfinished_clone_marker(&target).exists());
+        let statuses = status(std::slice::from_ref(&request)).await.unwrap();
+        assert_eq!(statuses[0].state, RepoState::Differs);
+
+        // a second run that still cannot reach `ref` stops too
+        let err = apply_statuses(&statuses, false).unwrap_err();
+        assert!(err.to_string().contains("not at"), "{err:#}");
+        assert!(unfinished_clone_marker(&target).exists());
+
+        test_git(&source, &["branch", "-q", "later", &sha]);
+        assert!(apply_statuses(&statuses, false).unwrap().is_empty());
+        assert!(!unfinished_clone_marker(&target).exists());
+        assert_eq!(current_sha(&target).unwrap(), sha);
+        assert_eq!(
+            status(&[request]).await.unwrap()[0].state,
+            RepoState::Current
+        );
+    }
+
+    #[tokio::test]
+    async fn unfinished_clone_resumes_through_the_update_checks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        init_repo(&source);
+        test_git(&source, &["checkout", "-q", "-b", "other"]);
+        commit_version(&source, "v3");
+        test_git(&source, &["checkout", "-q", "main"]);
+        let target = tmp.path().join("target");
+        let url = format!("file://{}", source.display());
+        let request = |git_ref: &str| RepoRequest {
+            path_raw: target.display().to_string(),
+            path: target.clone(),
+            url: url.clone(),
+            git_ref: Some(git_ref.to_string()),
+            optional: true,
+            ..Default::default()
+        };
+        // a commit `ref` that does not exist leaves an unfinished clone
+        let missing = "0123456789abcdef0123456789abcdef01234567";
+        let statuses = status(&[request(missing)]).await.unwrap();
+        assert!(apply_statuses(&statuses, false).is_err());
+        assert!(unfinished_clone_marker(&target).exists());
+
+        // local edits stop the run, even for an optional repo
+        let statuses = status(&[request("other")]).await.unwrap();
+        fs::write(target.join("version.txt"), "edited").unwrap();
+        let err = apply_statuses(&statuses, false).unwrap_err();
+        assert!(err.to_string().contains("local changes"), "{err:#}");
+        test_git(&target, &["checkout", "-q", "--", "version.txt"]);
+
+        // the configured branch is checked out, not left to the clone
+        let statuses = status(&[request("other")]).await.unwrap();
+        assert_eq!(statuses[0].state, RepoState::Differs);
+        assert!(apply_statuses(&statuses, false).unwrap().is_empty());
+        assert!(!unfinished_clone_marker(&target).exists());
+        assert_eq!(current_ref(&target).unwrap(), "other");
+        assert_eq!(
+            fs::read_to_string(target.join("version.txt")).unwrap(),
+            "v3"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_pulls_an_unfinished_unpinned_clone_before_finishing_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let target = tmp.path().join("target");
+        init_repo(&source);
+        let url = format!("file://{}", source.display());
+        test_git(tmp.path(), &["clone", "-q", &url, target.to_str().unwrap()]);
+        // as a clone whose submodules failed would leave it
+        fs::write(unfinished_clone_marker(&target), "").unwrap();
+        // origin advances after the failed clone
+        commit_version(&source, "v2");
+        let request = RepoRequest {
+            path_raw: target.display().to_string(),
+            path: target.clone(),
+            url,
+            optional: true,
+            ..Default::default()
+        };
+        let statuses = status(&[request]).await.unwrap();
+        assert_eq!(statuses[0].state, RepoState::Differs);
+
+        // apply finishes it without fetching
+        assert!(apply_statuses(&statuses, false).unwrap().is_empty());
+        assert!(!unfinished_clone_marker(&target).exists());
+        assert_eq!(
+            fs::read_to_string(target.join("version.txt")).unwrap(),
+            "v1"
+        );
+
+        // update pulls first, then clears the mark
+        fs::write(unfinished_clone_marker(&target), "").unwrap();
+        assert!(update_statuses(&statuses, false).unwrap().is_empty());
+        assert!(!unfinished_clone_marker(&target).exists());
+        assert_eq!(
+            fs::read_to_string(target.join("version.txt")).unwrap(),
+            "v2"
+        );
+    }
+
+    #[test]
+    fn unfinished_clone_allows_moved_submodules_but_not_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        // a submodule checked out at a commit other than the recorded one, as
+        // after a pull moved it
+        let sub = repo.join("sub");
+        init_repo(&sub);
+        let recorded = git_output(&sub, &["rev-parse", "HEAD"]).unwrap();
+        let cacheinfo = format!("160000,{recorded},sub");
+        test_git(&repo, &["update-index", "--add", "--cacheinfo", &cacheinfo]);
+        // a submodule the repository tells git to ignore
+        fs::write(
+            repo.join(".gitmodules"),
+            "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n\tignore = all\n",
+        )
+        .unwrap();
+        commit_version(&repo, "v2");
+        commit_version(&sub, "moved");
+
+        fs::write(unfinished_clone_marker(&repo), "").unwrap();
+        assert!(is_clean(&repo).unwrap());
+        // edits inside the submodule still count
+        fs::write(sub.join("version.txt"), "edited").unwrap();
+        assert!(!is_clean(&repo).unwrap());
+        test_git(&sub, &["checkout", "-q", "--", "version.txt"]);
+        fs::write(sub.join("new.txt"), "untracked").unwrap();
+        assert!(!is_clean(&repo).unwrap());
+        fs::remove_file(sub.join("new.txt")).unwrap();
+        assert!(is_clean(&repo).unwrap());
+        // and so do edits to the repository's own files
+        fs::write(repo.join("version.txt"), "edited").unwrap();
+        assert!(!is_clean(&repo).unwrap());
+    }
+
+    #[test]
+    fn optional_git_failure_with_local_changes_stops_the_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        let request = RepoRequest {
+            path_raw: repo.display().to_string(),
+            path: repo.clone(),
+            optional: true,
+            ..Default::default()
+        };
+        let fetch_failed = || Err(git_failure("git failed with status 128".to_string()));
+
+        let mut skipped = vec![];
+        skip_if_optional(&request, &mut skipped, fetch_failed()).unwrap();
+        assert_eq!(skipped, vec![repo.clone()]);
+
+        fs::write(repo.join("version.txt"), "edited").unwrap();
+        let err = skip_if_optional(&request, &mut vec![], fetch_failed()).unwrap_err();
+        assert!(err.to_string().contains("local changes"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn clone_keeps_files_that_appear_at_the_path_after_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        init_repo(&source);
+        let target = tmp.path().join("target");
+        let request = RepoRequest {
+            path_raw: target.display().to_string(),
+            path: target.clone(),
+            url: format!("file://{}", source.display()),
+            optional: true,
+            ..Default::default()
+        };
+        let statuses = status(&[request]).await.unwrap();
+        assert_eq!(statuses[0].state, RepoState::Missing);
+        // filled in while the confirmation prompt is open
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("work.txt"), "mine").unwrap();
+
+        // git refuses the path, which skips the optional repo
+        assert_eq!(
+            apply_statuses(&statuses, false).unwrap(),
+            vec![target.clone()]
+        );
+        assert_eq!(fs::read_to_string(target.join("work.txt")).unwrap(), "mine");
+        assert!(!target.join(".git").exists());
+    }
+
+    #[tokio::test]
+    async fn failed_pull_returns_the_checkout_to_where_it_was() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let target = tmp.path().join("target");
+        init_repo(&source);
+        test_git(&source, &["branch", "work"]);
+        let url = format!("file://{}", source.display());
+        test_git(tmp.path(), &["clone", "-q", &url, target.to_str().unwrap()]);
+        // a local `work` that diverged from origin's, so `pull --ff-only` fails
+        test_git(&target, &["checkout", "-q", "-b", "work"]);
+        commit_version(&target, "local");
+        test_git(&target, &["checkout", "-q", "main"]);
+        test_git(&source, &["checkout", "-q", "work"]);
+        commit_version(&source, "v2");
+        let request = RepoRequest {
+            path_raw: target.display().to_string(),
+            path: target.clone(),
+            url,
+            git_ref: Some("work".to_string()),
+            optional: true,
+            ..Default::default()
+        };
+        let statuses = status(&[request]).await.unwrap();
+        assert_eq!(statuses[0].state, RepoState::Differs);
+
+        let skipped = apply_statuses(&statuses, false).unwrap();
+        assert_eq!(skipped, vec![target.clone()]);
+        assert_eq!(current_ref(&target).unwrap(), "main");
+        assert_eq!(
+            fs::read_to_string(target.join("version.txt")).unwrap(),
+            "v1"
+        );
+    }
+
+    #[tokio::test]
+    async fn checkout_with_no_commits_updates_to_its_ref() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let target = tmp.path().join("target");
+        test_git(
+            tmp.path(),
+            &["init", "-q", "-b", "main", source.to_str().unwrap()],
+        );
+        let url = format!("file://{}", source.display());
+        test_git(tmp.path(), &["clone", "-q", &url, target.to_str().unwrap()]);
+        commit_version(&source, "v1");
+        let request = RepoRequest {
+            path_raw: target.display().to_string(),
+            path: target.clone(),
+            url,
+            git_ref: Some("main".to_string()),
+            ..Default::default()
+        };
+        let statuses = status(&[request]).await.unwrap();
+        assert_eq!(statuses[0].state, RepoState::Differs);
+
+        assert!(apply_statuses(&statuses, false).unwrap().is_empty());
+        assert_eq!(
+            fs::read_to_string(target.join("version.txt")).unwrap(),
+            "v1"
+        );
+    }
+
+    #[tokio::test]
+    async fn optional_repo_still_fails_on_local_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let target = tmp.path().join("target");
+        init_repo(&source);
+        let url = format!("file://{}", source.display());
+        test_git(tmp.path(), &["clone", "-q", &url, target.to_str().unwrap()]);
+        commit_version(&source, "v2");
+        let request = RepoRequest {
+            path_raw: target.display().to_string(),
+            path: target.clone(),
+            url,
+            git_ref: Some("main".to_string()),
+            optional: true,
+            ..Default::default()
+        };
+        let statuses = status(&[request]).await.unwrap();
+        assert_eq!(statuses[0].state, RepoState::Differs);
+        // local changes made after the status check, as while a prompt is open
+        fs::write(target.join("local.txt"), "local").unwrap();
+
+        let err = apply_statuses(&statuses, false).unwrap_err();
+        assert!(err.to_string().contains("local changes"), "{err:#}");
+    }
+
+    #[tokio::test]
     async fn ref_less_update_skips_detached_head() {
         let tmp = tempfile::tempdir().unwrap();
         let source = tmp.path().join("source");
@@ -1525,6 +2173,7 @@ mod tests {
             filter: None,
             depth: None,
             submodules: false,
+            optional: false,
         };
         assert_eq!(
             clone_command_parts(&request),

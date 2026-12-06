@@ -86,3 +86,94 @@ ready_cmd = { run = "mise-no-such-probe", timeout = "5s" }
 TOML
 assert_fail_contains "mise daemons start bus 2>&1" "mise-no-such-probe"
 assert_not_contains "mise daemons ls --json" '"status": "running"'
+
+# Looking for pitchfork on PATH comes before the install, so it must not run
+# `tools = true` scripts: this one needs the daemon's tool.
+mise daemons stop
+mise uninstall --all nats-server
+mkdir ../scripted
+cd ../scripted
+cat >needs-nats.sh <<'SH'
+command -v nats-server >/dev/null || exit 1
+SH
+cat >mise.toml <<'TOML'
+[env]
+_.source = { path = "needs-nats.sh", tools = true }
+[daemons.bus]
+preset = "nats"
+version = "latest"
+port = "auto"
+TOML
+mise daemons start bus
+assert_contains "mise daemons ls --json" '"status": "running"'
+mise daemons stop
+
+# A tool listing a normal version and a lazy one still gets the normal one, and
+# a lazy dependency of a pitchfork that is not lazy stays uninstalled.
+mise uninstall --all nats-server
+mkdir ../mixed
+cd ../mixed
+cat >mise.toml <<'TOML'
+[tools]
+pitchfork = { version = "system", depends = ["jq"] }
+jq = { version = "1.7.1", lazy = true, lazy_bins = ["jq"] }
+nats-server = ["2.11.0", { version = "2.10.0", lazy = true, lazy_bins = ["nats-server"] }]
+[daemons.bus]
+preset = "nats"
+version = "2"
+port = "auto"
+TOML
+mise daemons start bus
+assert "test -d '$MISE_DATA_DIR/installs/nats-server/2.11.0'"
+assert_fail "test -d '$MISE_DATA_DIR/installs/nats-server/2.10.0'"
+assert_fail "test -d '$MISE_DATA_DIR/installs/jq/1.7.1'"
+mise daemons stop
+
+# A lazy pitchfork is installed to start the daemons: its bootstrap shim is the
+# only pitchfork there is until then. It is installed together with the daemon's
+# tool, so the install hook runs once.
+pitchfork supervisor stop
+rm ~/bin/pitchfork
+mise uninstall --all pitchfork
+mise uninstall --all nats-server
+mkdir ../lazy
+cd ../lazy
+cat >mise.toml <<'TOML'
+[tools]
+pitchfork = { version = "2.27.0", lazy = true, lazy_bins = ["pitchfork"] }
+[hooks]
+postinstall = "echo ran >>hooks.log"
+[daemons.api]
+run = "exec sleep 600"
+ready_delay = 0
+[daemons.bus]
+preset = "nats"
+version = "latest"
+port = "auto"
+TOML
+mise reshim
+assert_fail "test -d '$MISE_DATA_DIR/installs/pitchfork/2.27.0'"
+mise daemons start
+assert "test -d '$MISE_DATA_DIR/installs/pitchfork/2.27.0'"
+assert "cat hooks.log" "ran"
+assert_contains "mise daemons ls --json" '"status": "running"'
+mise daemons stop
+mise x -- pitchfork supervisor stop
+
+# A pitchfork that has to be installed brings the lazy tool its install needs.
+mise uninstall --all pitchfork
+mkdir ../needs
+cd ../needs
+cat >mise.toml <<'TOML'
+[tools]
+pitchfork = { version = "2.27.0", depends = ["jq"] }
+jq = { version = "1.7.1", lazy = true, lazy_bins = ["jq"] }
+[daemons.api]
+run = "exec sleep 600"
+ready_delay = 0
+TOML
+assert_fail "test -d '$MISE_DATA_DIR/installs/jq/1.7.1'"
+mise daemons start api
+assert "test -d '$MISE_DATA_DIR/installs/jq/1.7.1'"
+mise daemons stop
+mise x -- pitchfork supervisor stop
