@@ -1246,67 +1246,94 @@ fn parse_task_usage_raw(
 /// The heredocs a line of shell opens, in order: how the terminator may be indented (`-` for
 /// tabs, `~` for any whitespace, nothing for not at all) and the delimiter word.
 ///
-/// A `<<` inside quotes, in a `<<<` here-string or in `((` arithmetic opens nothing.
+/// A `<<` inside quotes, in a `<<<` here-string, in `((` arithmetic or after a `#` comment
+/// opens nothing. A command substitution inside double quotes is code again.
 fn heredoc_openers(line: &str) -> Vec<(char, String)> {
+    #[derive(PartialEq)]
+    enum Ctx {
+        Single,
+        Double,
+        Sub,
+    }
     let b = line.as_bytes();
     let mut openers = vec![];
-    let mut quote = None;
+    // what the scan is inside of; empty is plain code
+    let mut stack: Vec<Ctx> = vec![];
+    let mut arithmetic = 0usize;
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
-        match (quote, c) {
-            (Some(q), _) if c == q => quote = None,
-            (Some(b'"'), b'\\') => i += 1,
-            (Some(_), _) => {}
-            (None, b'\'' | b'"') => quote = Some(c),
-            (None, b'\\') => i += 1,
-            (None, b'<') if b[i..].starts_with(b"<<") => {
-                let run = b[i..].iter().take_while(|&&x| x == b'<').count();
-                i += run;
-                if run != 2 || line[..i].contains("((") {
-                    continue;
-                }
-                let indent = match b.get(i) {
-                    Some(b'-') => '-',
-                    Some(b'~') => '~',
-                    _ => ' ',
-                };
-                if indent != ' ' {
-                    i += 1;
-                }
-                while matches!(b.get(i), Some(b' ' | b'\t')) {
-                    i += 1;
-                }
-                let start = i;
-                let mut word = String::new();
-                match b.get(i) {
-                    Some(&q @ (b'\'' | b'"')) => {
-                        i += 1;
-                        while i < b.len() && b[i] != q {
-                            i += 1;
-                        }
-                        word.push_str(&line[start + 1..i.min(b.len())]);
-                        i += 1;
-                    }
-                    _ => {
-                        while i < b.len() && !b" \t;|&()<>'\"".contains(&b[i]) {
-                            if b[i] == b'\\' {
-                                i += 1;
-                            }
-                            if i < b.len() {
-                                let ch = line[i..].chars().next().unwrap_or(' ');
-                                word.push(ch);
-                                i += ch.len_utf8();
-                            }
-                        }
-                    }
-                }
-                if !word.is_empty() {
-                    openers.push((indent, word));
-                }
+        let in_code = !matches!(stack.last(), Some(Ctx::Single | Ctx::Double));
+        if stack.last() == Some(&Ctx::Single) {
+            if c == b'\'' {
+                stack.pop();
+            }
+        } else if c == b'\\' {
+            i += 1;
+        } else if b[i..].starts_with(b"$((") || (in_code && b[i..].starts_with(b"((")) {
+            arithmetic += usize::from(in_code);
+            i += if c == b'$' { 2 } else { 1 };
+        } else if in_code && arithmetic > 0 && b[i..].starts_with(b"))") {
+            arithmetic -= 1;
+            i += 1;
+        } else if b[i..].starts_with(b"$(") {
+            stack.push(Ctx::Sub);
+            i += 1;
+        } else if stack.last() == Some(&Ctx::Double) {
+            if c == b'"' {
+                stack.pop();
+            }
+        } else if c == b'\'' {
+            stack.push(Ctx::Single);
+        } else if c == b'"' {
+            stack.push(Ctx::Double);
+        } else if c == b')' {
+            if stack.last() == Some(&Ctx::Sub) {
+                stack.pop();
+            }
+        } else if c == b'#' && (i == 0 || b[i - 1].is_ascii_whitespace()) {
+            break;
+        } else if c == b'<' && b[i..].starts_with(b"<<") {
+            let run = b[i..].iter().take_while(|&&x| x == b'<').count();
+            i += run;
+            if run != 2 || arithmetic > 0 {
                 continue;
             }
-            _ => {}
+            let indent = match b.get(i) {
+                Some(b'-') => '-',
+                Some(b'~') => '~',
+                _ => ' ',
+            };
+            if indent != ' ' {
+                i += 1;
+            }
+            while matches!(b.get(i), Some(b' ' | b'\t')) {
+                i += 1;
+            }
+            // the delimiter is one shell word, whatever mix of quoted and bare pieces it is
+            let mut word = String::new();
+            while i < b.len() && !b" \t;|&()<>".contains(&b[i]) {
+                match b[i] {
+                    q @ (b'\'' | b'"') => {
+                        let end = line[i + 1..].find(q as char).map_or(b.len(), |n| i + 1 + n);
+                        word.push_str(&line[i + 1..end]);
+                        i = end + 1;
+                    }
+                    _ => {
+                        if b[i] == b'\\' {
+                            i += 1;
+                        }
+                        if let Some(ch) = line.get(i..).and_then(|rest| rest.chars().next()) {
+                            word.push(ch);
+                            i += ch.len_utf8();
+                        }
+                    }
+                }
+            }
+            if !word.is_empty() {
+                openers.push((indent, word));
+            }
+            continue;
         }
         i += 1;
     }
@@ -8517,6 +8544,17 @@ EOF
 #USAGE flag "--two"
 TWO
 echo "<<NEVER_CLOSED"
+echo hi # <<COMMENTED
+echo "$((1 + 1))"; cat <<QUOTE"D"
+#USAGE flag "--generated-quoted"
+QUOTED
+x="$(cat <<SUB
+#USAGE flag "--generated-sub"
+SUB
+)"
+((n=1)); cat <<ARITH
+#USAGE flag "--generated-arith"
+ARITH
 printf '%s\n' 'cat <<QUOTED'
 #USAGE flag "--kept"
 echo $((1<<2))
