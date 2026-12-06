@@ -1805,6 +1805,17 @@ fn unique_suffix() -> String {
     format!("{}-{nanos}-{count}", std::process::id())
 }
 
+/// Where a dependency's own state is kept. `None` for a dependency that `task.skip` skips and
+/// whose directory cannot be resolved: it never runs, so there is no state to follow, and its
+/// settings must not fail the tasks that depend on it.
+async fn dependency_root(dep: &Task, config: &Arc<Config>) -> Result<Option<PathBuf>> {
+    match task_cwd(dep, config).await {
+        Ok(root) => Ok(Some(root)),
+        Err(_) if dep.skipped_by_setting() => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 /// The snapshot of a task whose dependency state could not be read. It is not a state to
 /// compare against: the task is never fresh with it, and what is saved in its place never
 /// equals a snapshot.
@@ -1835,7 +1846,9 @@ async fn dependency_entries(
         if dep.sources.is_empty() {
             continue;
         }
-        let root = task_cwd(dep, config).await?;
+        let Some(root) = dependency_root(dep, config).await? else {
+            continue;
+        };
         let state = source_existing_hash(dep, &root, use_content_hash);
         // An unreadable record invalidates the whole snapshot, see `UNREADABLE_SNAPSHOT`.
         let upstream = match recorded_dependency_state(dep, &root) {
@@ -1886,7 +1899,7 @@ pub(crate) async fn unkeyed_dependency_inputs(
 ) -> Option<Vec<String>> {
     let mut inputs = Vec::new();
     for dep in dependencies {
-        if dep.sources.is_empty() {
+        if dep.sources.is_empty() || matches!(dependency_root(dep, config).await, Ok(None)) {
             continue;
         }
         let state = async {

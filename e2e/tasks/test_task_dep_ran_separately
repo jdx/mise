@@ -238,3 +238,27 @@ EOF
 echo x >after-skipped.txt
 MISE_TASK_SKIP=skipped mise run after-skipped
 assert "wc -l < after-skipped-runs.txt | tr -d ' '" "1"
+
+# A dependency that `task.skip` skips still counts when it can run: what it did in an earlier
+# `mise run` is state the task builds on.
+cat <<'EOF' >mise.toml
+[tasks.skippable]
+run = "echo ran >> skippable-runs.txt"
+sources = ["skippable.txt"]
+outputs = ["skippable-out.txt"]
+
+[tasks.after-skippable]
+depends = ["skippable"]
+run = "echo ran >> after-skippable-runs.txt"
+sources = ["after-skippable.txt"]
+outputs = ["after-skippable-out.txt"]
+EOF
+echo one >skippable.txt
+echo x >after-skippable.txt
+mise run after-skippable
+assert "wc -l < after-skippable-runs.txt | tr -d ' '" "1"
+sleep 0.1
+echo two >skippable.txt
+mise run skippable
+MISE_TASK_SKIP=skippable mise run after-skippable
+assert "wc -l < after-skippable-runs.txt | tr -d ' '" "2"

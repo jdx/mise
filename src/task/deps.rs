@@ -573,14 +573,14 @@ impl Deps {
         let source_dependencies: Vec<Task> = deps
             .iter()
             .filter_map(|dep_key| self.tasks.get(dep_key))
-            .filter(|dep| !dep.sources.is_empty() && !dep.skipped_by_setting())
+            .filter(|dep| !dep.sources.is_empty())
             .cloned()
             .collect();
         let unkeyed_source_dependencies = deps
             .iter()
             .filter(|dep_key| !self.cache_keys.contains_key(*dep_key))
             .filter_map(|dep_key| self.tasks.get(dep_key))
-            .filter(|dep| !dep.sources.is_empty() && !dep.skipped_by_setting())
+            .filter(|dep| !dep.sources.is_empty())
             .cloned()
             .collect();
         TaskDependencyState {
