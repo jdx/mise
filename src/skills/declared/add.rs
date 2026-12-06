@@ -9,7 +9,7 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use mise_config::skills::SkillDecl;
 
-use super::{Declaration, Fetched, fetch, short, write_entries};
+use super::{Declaration, Fetched, fetch, write_entries};
 use crate::config::config_file::mise_toml::MiseToml;
 use crate::config::config_file::{self, ConfigFile};
 use crate::config::{Config, Settings};
@@ -257,10 +257,11 @@ async fn missing_from(
         let dir = declaration.path();
         let git_ref = declaration.decl.git_ref.as_deref().unwrap_or("HEAD");
         let found = async {
-            let commit = match declaration.known_commit() {
-                Some(commit) => commit,
+            let pin = match declaration.known() {
+                Some(pin) => pin,
                 None => declaration.resolve(cutoff, None, None).await?,
             };
+            let commit = pin.commit;
             github::list_repo_dir(repo, &commit, &dir).await
         }
         .await;
@@ -321,14 +322,14 @@ async fn fetch_all(
         let pr = MultiProgressReport::get().add(&format!("skill {name}"));
         let skill = fetch(
             &declaration,
-            declaration.known_commit(),
+            declaration.known(),
             cutoff,
             expected,
             pr.as_ref(),
         )
         .await
         .inspect_err(|_| pr.finish_with_message("not fetched".into()))?;
-        pr.finish_with_message(format!("fetched {}", short(&skill.commit)));
+        pr.finish_with_message(format!("fetched {}", skill.pin.label()));
         fetched.push(skill);
     }
     Ok(fetched)

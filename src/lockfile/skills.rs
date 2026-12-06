@@ -24,22 +24,45 @@ pub struct LockedSkill {
     /// The config's `ref`, absent for the default branch.
     #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
     pub git_ref: Option<String>,
+    /// The config's `version`, for a skill that follows releases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// The tag of the release `version` selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
     pub commit: String,
     /// A digest of the files mise fetched.
     pub checksum: String,
 }
 
 impl LockedSkill {
-    /// Whether this entry answers a declaration of `source`, `path` and
-    /// `git_ref`. A changed declaration is locked afresh, and a `ref` that
+    /// Whether this entry answers a declaration of `source`, `path`, `git_ref`
+    /// and `version`. A changed declaration is locked afresh, and a `ref` that
     /// names a commit is only answered by that commit.
-    pub fn answers(&self, source: &str, path: &str, git_ref: Option<&str>) -> bool {
+    pub fn answers(
+        &self,
+        source: &str,
+        path: &str,
+        git_ref: Option<&str>,
+        version: Option<&str>,
+    ) -> bool {
         self.source == source
             && self.path == path
+            && self.version.as_deref() == version
             && self.git_ref.as_deref() == git_ref
             && git_ref
                 .filter(|r| github::is_full_commit_sha(r))
                 .is_none_or(|sha| sha.eq_ignore_ascii_case(&self.commit))
+    }
+
+    /// Whether the two entries answer the same declaration.
+    fn answers_as(&self, other: &Self) -> bool {
+        self.answers(
+            &other.source,
+            &other.path,
+            other.git_ref.as_deref(),
+            other.version.as_deref(),
+        )
     }
 }
 
@@ -64,10 +87,7 @@ pub(super) fn merge(root: &mut LockedSkills, other: LockedSkills) {
     for (name, entries) in other {
         let kept = root.entry(name).or_default();
         for entry in entries {
-            if !kept
-                .iter()
-                .any(|k| k.answers(&entry.source, &entry.path, entry.git_ref.as_deref()))
-            {
+            if !kept.iter().any(|k| k.answers_as(&entry)) {
                 kept.push(entry);
             }
         }
@@ -87,21 +107,23 @@ impl Lockfile {
         source: &str,
         path: &str,
         git_ref: Option<&str>,
+        version: Option<&str>,
     ) -> Option<&LockedSkill> {
         self.skills
             .get(name)?
             .iter()
-            .find(|entry| entry.answers(source, path, git_ref))
+            .find(|entry| entry.answers(source, path, git_ref, version))
     }
 
     /// Record `entry` for `name`, in place of the one that answered the same
     /// declaration.
     pub fn lock_skill(&mut self, name: &str, entry: LockedSkill) {
         let entries = self.skills.entry(name.to_string()).or_default();
-        entries.retain(|e| !e.answers(&entry.source, &entry.path, entry.git_ref.as_deref()));
+        entries.retain(|e| !e.answers_as(&entry));
         entries.push(entry);
         entries.sort_by(|a, b| {
-            (&a.source, &a.path, &a.git_ref).cmp(&(&b.source, &b.path, &b.git_ref))
+            (&a.source, &a.path, &a.git_ref, &a.version)
+                .cmp(&(&b.source, &b.path, &b.git_ref, &b.version))
         });
     }
 
@@ -169,6 +191,8 @@ mod tests {
             source: "github:o/r".into(),
             path: "skills/web".into(),
             git_ref: git_ref.map(str::to_string),
+            version: None,
+            tag: None,
             commit: SHA.into(),
             checksum: "blake3:00".into(),
         }
@@ -186,12 +210,12 @@ mod tests {
         let lockfile = Lockfile::read(&path).unwrap();
         assert!(lockfile.can_record_skills());
         assert!(!lockfile.needs_upgrade());
-        let locked = lockfile.locked_skill("web", "github:o/r", "skills/web", Some("main"));
+        let locked = lockfile.locked_skill("web", "github:o/r", "skills/web", Some("main"), None);
         assert_eq!(locked, Some(&entry(Some("main"))));
         // a changed declaration is not answered
         assert!(
             lockfile
-                .locked_skill("web", "github:o/r", "skills/web", Some("v2"))
+                .locked_skill("web", "github:o/r", "skills/web", Some("v2"), None)
                 .is_none()
         );
 
@@ -216,8 +240,19 @@ mod tests {
     #[test]
     fn a_commit_ref_is_only_answered_by_that_commit() {
         let other = "1111111111111111111111111111111111111111";
-        assert!(entry(Some(SHA)).answers("github:o/r", "skills/web", Some(SHA)));
-        assert!(!entry(Some(other)).answers("github:o/r", "skills/web", Some(other)));
+        assert!(entry(Some(SHA)).answers("github:o/r", "skills/web", Some(SHA), None));
+        assert!(!entry(Some(other)).answers("github:o/r", "skills/web", Some(other), None));
+    }
+
+    #[test]
+    fn a_version_is_only_answered_by_the_same_version() {
+        let mut locked = entry(None);
+        locked.version = Some("2".into());
+        locked.tag = Some("v2.1.0".into());
+        let answers = |version| locked.answers("github:o/r", "skills/web", None, version);
+        assert!(answers(Some("2")));
+        assert!(!answers(Some("3")));
+        assert!(!answers(None));
     }
 
     #[test]

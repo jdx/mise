@@ -1460,6 +1460,7 @@ impl MiseToml {
                 ("source", Some(decl.source)),
                 ("path", decl.path),
                 ("ref", decl.git_ref),
+                ("version", decl.version),
             ] {
                 match new {
                     Some(new) => match entry.get_mut(key).and_then(Item::as_value_mut) {

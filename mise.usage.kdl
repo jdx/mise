@@ -6193,6 +6193,9 @@ Lists tools whose installed version is older than the newest version their
 config request allows. For `node = "20"`, that is the newest 20.x release;
 pass `--bump` to compare against the newest release overall instead. Run
 `mise upgrade` to install the newer versions.
+
+Without a tool argument, the skills `[skills]` declares that
+`mise upgrade` would move are listed too, as `skill:<name>`.
 """#
     after_long_help "\u{1b}[1m\u{1b}[4mDeprecation:\u{1b}[22m\u{1b}[24m\n\nThe `-l` shorthand for `--bump` is deprecated and will be removed in mise 2027.8.5.\nUse `-b` or `--bump` instead.\n\nThe `--local` flag is deprecated in favor of `--no-global`. mise warns about it from\n2027.1.0 and removes it in 2027.7.0."
     flag "-b --bump" help="Compare against the newest release overall, not only the configured range" {
@@ -7693,15 +7696,16 @@ With no skills.dir set, that follows the same rule as in a project.
         example "mise skills sync --dir .agents/skills --prune" help="Link into .agents/skills and remove links for skills that are no longer active"
         complete dir type=dir
     }
-    cmd upgrade help="Move declared skills to the newest commit their `ref` names" effect=write {
+    cmd upgrade help="Move declared skills to the newest commit their `ref` or `version` names" effect=write {
         long_help #"""
-Move declared skills to the newest commit their `ref` names
+Move declared skills to the newest commit their `ref` or `version` names
 
-Re-resolves the branch, tag or default branch of each `[skills]` entry,
-fetches the new commit, and records it in `mise.lock`. A `ref` that is a full
-commit SHA never moves. `minimum_release_age` holds back new commits of a
-branch. `mise upgrade` without a tool argument does the same for every skill.
-Skills that tools ship move with their tools.
+Re-resolves the release `version`, branch, tag or default branch of each
+`[skills]` entry, fetches the new commit, and records it in `mise.lock`. A
+`ref` that is a full commit SHA never moves. `minimum_release_age` holds back
+new releases and new commits of a branch. `mise upgrade` without a tool
+argument does the same for every skill. Skills that tools ship move with
+their tools.
 
 See https://mise.jdx.dev/dev-tools/packslip-resources.html#declared-skills
 """#

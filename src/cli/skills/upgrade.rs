@@ -4,13 +4,14 @@ use crate::config::Config;
 use crate::install_before::resolve_cli_minimum_release_age;
 use crate::skills::SkillsScope;
 
-/// Move declared skills to the newest commit their `ref` names
+/// Move declared skills to the newest commit their `ref` or `version` names
 ///
-/// Re-resolves the branch, tag or default branch of each `[skills]` entry,
-/// fetches the new commit, and records it in `mise.lock`. A `ref` that is a full
-/// commit SHA never moves. `minimum_release_age` holds back new commits of a
-/// branch. `mise upgrade` without a tool argument does the same for every skill.
-/// Skills that tools ship move with their tools.
+/// Re-resolves the release `version`, branch, tag or default branch of each
+/// `[skills]` entry, fetches the new commit, and records it in `mise.lock`. A
+/// `ref` that is a full commit SHA never moves. `minimum_release_age` holds back
+/// new releases and new commits of a branch. `mise upgrade` without a tool
+/// argument does the same for every skill. Skills that tools ship move with
+/// their tools.
 ///
 /// See https://mise.jdx.dev/dev-tools/packslip-resources.html#declared-skills
 #[derive(Debug, usage_rs::Args)]
