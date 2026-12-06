@@ -1,0 +1,3 @@
+backends = ["aqua:microsoft/tgrep"]
+description = "Trigram-indexed grep with a client/server architecture for fast regex search in large codebases locally"
+test = { cmd = "tgrep --version", expected = "tgrep {{version}}" }
