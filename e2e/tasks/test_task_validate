@@ -546,6 +546,12 @@ shell = "bash -c"
 [tasks.shebang]
 run = "#!/usr/bin/env bash\necho ${DEMO_MODE:-auto} 'x'"
 
+[tasks.indented_shebang]
+run = "\n  #!/usr/bin/env bash\necho ${DEMO_MODE:-auto}"
+
+[tasks.conditional]
+run = "echo {% if false %}'hi'{% endif %}"
+
 [tasks.templated]
 run = "echo {{ 'hello' }}"
 
@@ -560,8 +566,8 @@ EOF2
 assert_contains "mise tasks validate 2>&1" "windows-portability"
 assert_contains "mise tasks validate expansion 2>&1" "POSIX parameter expansion"
 assert_contains "mise tasks validate single_quotes 2>&1" "single-quoted arguments"
-assert_contains "mise tasks validate has_run_windows has_shell shebang templated portable 2>&1" "validated successfully"
-assert_not_contains "mise tasks validate has_run_windows has_shell shebang templated portable 2>&1" "windows-portability"
-assert "mise tasks validate --errors-only" "✓ All 8 task(s) validated successfully"
+assert_contains "mise tasks validate has_run_windows has_shell shebang indented_shebang conditional templated portable 2>&1" "validated successfully"
+assert_not_contains "mise tasks validate has_run_windows has_shell shebang indented_shebang conditional templated portable 2>&1" "windows-portability"
+assert "mise tasks validate --errors-only" "✓ All 10 task(s) validated successfully"
 assert_contains "mise tasks validate --json" '"warnings": 3'
 assert_contains "MISE_WINDOWS_DEFAULT_INLINE_SHELL_ARGS='pwsh -c' mise tasks validate expansion" "validated successfully"

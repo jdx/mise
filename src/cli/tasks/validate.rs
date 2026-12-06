@@ -818,8 +818,10 @@ impl TasksValidate {
         }
         let mut found: Vec<&'static str> = Vec::new();
         let mut check = |script: &str| {
-            // a script with a shebang runs under its own interpreter, not the inline shell
-            if script.starts_with("#!") {
+            // A script with a shebang runs under its own interpreter, not the inline shell; the
+            // runtime trims leading whitespace before it looks. Which branch of a template
+            // statement renders is unknown here, so those scripts are not scanned.
+            if script.trim_start().starts_with("#!") || script.contains("{%") {
                 return;
             }
             for construct in posix_only_constructs(script) {
@@ -1280,7 +1282,6 @@ mod tests {
             "python -c 'print(1)'&&echo done",
             "python -c 'print(1)'; echo done",
             "echo 'a'|more",
-            "python -c {% if 'x' == 'x' %}'print(1)'{% endif %}",
             "echo '${A:-b}'",
             "echo 'a'>out.txt",
             r#"echo "\\" 'hi'"#,
