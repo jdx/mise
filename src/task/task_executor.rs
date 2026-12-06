@@ -922,7 +922,7 @@ impl TaskExecutor {
             && !parallel_script
             && !self.force
             && !dependency_state.any_did_work
-            && sources_are_fresh(task, config).await?
+            && sources_are_fresh(task, config, &dependency_state.source_dependencies).await?
         {
             if !self.quiet(Some(task)) {
                 self.eprint(task, &prefix, "sources up-to-date, skipping");
@@ -1070,7 +1070,12 @@ impl TaskExecutor {
                             && !dependency_state.any_unkeyed_did_work
                             && cache.is_current()
                             && (task.outputs.is_no_files()
-                                || sources_are_fresh(task, config).await?)
+                                || sources_are_fresh(
+                                    task,
+                                    config,
+                                    &dependency_state.source_dependencies,
+                                )
+                                .await?)
                         {
                             if !self.quiet(Some(task)) {
                                 self.eprint(task, &prefix, "sources up-to-date, skipping");
@@ -1098,7 +1103,13 @@ impl TaskExecutor {
                         && self.task_cache.reads()
                         && !self.force
                         && !dependency_state.any_unkeyed_did_work
-                        && (task.outputs.is_no_files() || sources_are_fresh(task, config).await?)
+                        && (task.outputs.is_no_files()
+                            || sources_are_fresh(
+                                task,
+                                config,
+                                &dependency_state.source_dependencies,
+                            )
+                            .await?)
                     {
                         cache.current_output().await
                     } else {
@@ -1156,7 +1167,13 @@ impl TaskExecutor {
                                         &prefix,
                                         &hit.output,
                                     );
-                                    if let Err(err) = save_checksum(task, config).await {
+                                    if let Err(err) = save_checksum(
+                                        task,
+                                        config,
+                                        &dependency_state.source_dependencies,
+                                    )
+                                    .await
+                                    {
                                         warn!(
                                             "task {} artifact cache checksum update failed: {err}",
                                             task.name
@@ -1516,7 +1533,7 @@ impl TaskExecutor {
         }
 
         if !parallel_script {
-            save_checksum(task, config).await?;
+            save_checksum(task, config, &dependency_state.source_dependencies).await?;
         }
         // A raw or interactive run stores no artifact, but its key still identifies the
         // outputs it produced, so dependents include it in their own keys.

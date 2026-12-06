@@ -1469,7 +1469,14 @@ pub(crate) async fn task_source_paths(task: &Task, config: &Arc<Config>) -> Resu
 }
 
 /// Check if task sources are up to date (fresher than outputs)
-pub(crate) async fn sources_are_fresh(task: &Task, config: &Arc<Config>) -> Result<bool> {
+/// `source_dependencies` are the task's dependencies that declare `sources`. The state they
+/// last completed with is recorded alongside the task's own, so a dependency that ran in an
+/// earlier invocation still makes the task stale, as it does when both run together.
+pub(crate) async fn sources_are_fresh(
+    task: &Task,
+    config: &Arc<Config>,
+    source_dependencies: &[Task],
+) -> Result<bool> {
     if task.sources.is_empty() {
         return Ok(false);
     }
@@ -1496,6 +1503,17 @@ pub(crate) async fn sources_are_fresh(task: &Task, config: &Arc<Config>) -> Resu
         }
         if source_metadatas.is_empty() {
             return Ok(false);
+        }
+
+        if let Some(current) = dependency_fingerprint(source_dependencies, config).await? {
+            let deps_hash_path = dependencies_hash_path(task, &root);
+            if file::read_to_string(&deps_hash_path).ok().as_deref() != Some(current.as_str()) {
+                debug!(
+                    "dependency source state differs from {}",
+                    deps_hash_path.display()
+                );
+                return Ok(false);
+            }
         }
 
         // Check for epoch timestamps (files extracted from tarballs without preserved timestamps)
@@ -1605,7 +1623,11 @@ pub(crate) async fn sources_are_fresh(task: &Task, config: &Arc<Config>) -> Resu
 }
 
 /// Save a checksum file after a task completes successfully
-pub(crate) async fn save_checksum(task: &Task, config: &Arc<Config>) -> Result<()> {
+pub(crate) async fn save_checksum(
+    task: &Task,
+    config: &Arc<Config>,
+    source_dependencies: &[Task],
+) -> Result<()> {
     if task.sources.is_empty() {
         return Ok(());
     }
@@ -1659,6 +1681,20 @@ pub(crate) async fn save_checksum(task: &Task, config: &Arc<Config>) -> Result<(
             file::create_dir_all(dir)?;
         }
         file::write(&path, &hash)?;
+    }
+    // Persist the state each dependency with sources completed with, so a later
+    // invocation notices a dependency that ran on its own since this task did.
+    let deps_hash_path = dependencies_hash_path(task, &root);
+    match dependency_fingerprint(source_dependencies, config).await? {
+        Some(fingerprint) => {
+            if let Some(dir) = deps_hash_path.parent() {
+                file::create_dir_all(dir)?;
+            }
+            file::write(&deps_hash_path, &fingerprint)?;
+        }
+        None => {
+            let _ = std::fs::remove_file(&deps_hash_path);
+        }
     }
     // Persist the output hash so the next freshness check can detect missing
     // or incomplete outputs even when the source hash still matches.
@@ -1740,6 +1776,48 @@ fn source_existing_hash(task: &Task, root: &Path, content_hash: bool) -> Option<
     } else {
         None
     }
+}
+
+/// Path to the stored fingerprint of the dependencies a task last completed against.
+fn dependencies_hash_path(task: &Task, root: &Path) -> PathBuf {
+    dirs::STATE
+        .join("task-sources")
+        .join(format!("{}-dependencies", task_state_key(task, root)))
+}
+
+/// One digest of the source state each dependency with `sources` last completed with: the
+/// baseline its own freshness check compares against. A dependency with no baseline yet
+/// counts as its own state, so the task is not judged fresh against a dependency that never
+/// finished. `None` when no dependency declares `sources`.
+async fn dependency_fingerprint(
+    source_dependencies: &[Task],
+    config: &Arc<Config>,
+) -> Result<Option<String>> {
+    let use_content_hash = Settings::get().task.source_freshness_hash_contents;
+    let mut entries = Vec::new();
+    for dep in source_dependencies {
+        if dep.sources.is_empty() {
+            continue;
+        }
+        let root = task_cwd(dep, config).await?;
+        let state = source_existing_hash(dep, &root, use_content_hash);
+        entries.push(format!(
+            "{}\0{}",
+            task_state_key(dep, &root),
+            state.as_deref().unwrap_or("none")
+        ));
+    }
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    entries.sort();
+    entries.dedup();
+    let mut hasher = blake3::Hasher::new();
+    for entry in &entries {
+        hasher.update(&(entry.len() as u64).to_le_bytes());
+        hasher.update(entry.as_bytes());
+    }
+    Ok(Some(hasher.finalize().to_hex().to_string()))
 }
 
 /// Path to the stored output hash for a task.

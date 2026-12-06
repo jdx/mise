@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+
+# A task whose dependency ran in an earlier `mise run` is stale, as it is when both run in
+# one invocation. See: https://github.com/jdx/mise/issues/16555
+
+mkdir -p a b
+
+check_dependent_reruns() {
+  rm -f log.txt a/output.txt b/output.txt
+  echo 1 >a/input.txt
+  echo hello >b/input.txt
+
+  mise run b
+  assert_contains "cat log.txt" "ran a"
+  assert_contains "cat log.txt" "ran b"
+  rm -f log.txt
+
+  # Nothing changed: both are skipped.
+  mise run b
+  assert "cat log.txt 2>/dev/null || echo empty" "empty"
+
+  # `a` changes and runs on its own; `b` has not seen it yet.
+  sleep 0.1
+  echo 2 >a/input.txt
+  mise run a
+  assert "cat log.txt" "ran a"
+  rm -f log.txt
+
+  mise run b
+  assert_not_contains "cat log.txt" "ran a"
+  assert_contains "cat log.txt" "ran b"
+  assert "cat b/output.txt" "2
+hello"
+  rm -f log.txt
+
+  # `b` has now seen `a`'s state, so it is skipped again.
+  mise run b
+  assert "cat log.txt 2>/dev/null || echo empty" "empty"
+}
+
+write_config() {
+  cat <<EOF >mise.toml
+[settings.task]
+source_freshness_hash_contents = $1
+
+[tasks.a]
+dir = "a"
+run = "cp input.txt output.txt && echo 'ran a' >> ../log.txt"
+sources = ["input.txt"]
+outputs = ["output.txt"]
+
+[tasks.b]
+dir = "b"
+depends = ["a"]
+run = "cat ../a/output.txt input.txt > output.txt && echo 'ran b' >> ../log.txt"
+sources = ["input.txt"]
+outputs = ["output.txt"]
+EOF
+}
+
+write_config false
+check_dependent_reruns
+
+write_config true
+check_dependent_reruns

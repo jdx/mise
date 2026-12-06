@@ -95,6 +95,12 @@ A change in `packages/core/src/` runs both tasks. With no changes, both are
 skipped. A dependency without `sources` runs every time, so it does not
 invalidate the tasks that depend on it.
 
+The dependency does not have to run in the same `mise run`. mise records the
+state each dependency with `sources` had when a task last completed, so running
+`mise run core:build` on its own after a change still makes the next
+`mise run frontend:build` run `frontend:build`. The first run after upgrading
+from a mise version that did not record this runs such a task once.
+
 ### Inputs shared by every task
 
 [`task_config.global_inputs`](/tasks/task-configuration.html#task_config.global_inputs)
