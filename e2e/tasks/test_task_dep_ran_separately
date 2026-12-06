@@ -130,6 +130,18 @@ run = "cat prepare-out.txt consume.txt > consume-out.txt && echo ran >> consume-
 sources = ["consume.txt"]
 outputs = ["consume-out.txt"]
 
+[tasks.middle]
+depends = ["prepare"]
+run = "cat prepare-out.txt middle.txt > middle-out.txt && echo ran >> middle-runs.txt"
+sources = ["middle.txt"]
+outputs = ["middle-out.txt"]
+
+[tasks.top]
+depends = ["middle"]
+run = "cat middle-out.txt top.txt > top-out.txt && echo ran >> top-runs.txt"
+sources = ["top.txt"]
+outputs = ["top-out.txt"]
+
 [tasks.check]
 depends = ["prepare"]
 run = "cat prepare-out.txt > /dev/null && echo ran >> check-runs.txt"
@@ -173,3 +185,14 @@ echo four >prepare.txt
 mise run prepare
 mise run check
 assert "wc -l < check-runs.txt | tr -d ' '" "2"
+
+# A change reaches a cached task through a cached dependency whose own key it moved.
+echo middle >middle.txt
+echo top >top.txt
+mise run top
+assert "cat top-out.txt" $'four\nmiddle\ntop'
+sleep 0.1
+echo five >prepare.txt
+mise run prepare
+mise run top
+assert "cat top-out.txt" $'five\nmiddle\ntop'
