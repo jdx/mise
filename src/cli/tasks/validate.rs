@@ -808,7 +808,8 @@ impl TasksValidate {
     /// Warns when `run` relies on POSIX shell syntax that `cmd.exe` does not understand and the
     /// task gives Windows nothing else to run: no `run_windows` and no `shell`.
     fn validate_windows_portability(task: &Task) -> Vec<ValidationIssue> {
-        if task.shell.is_some()
+        // a blank `shell` is ignored at runtime, so the task still runs under cmd
+        if task.shell.as_deref().is_some_and(|s| !s.trim().is_empty())
             || task.run_windows_declared
             || !task.run_windows.is_empty()
             || !windows_inline_shell_is_cmd()
@@ -817,6 +818,10 @@ impl TasksValidate {
         }
         let mut found: Vec<&'static str> = Vec::new();
         let mut check = |script: &str| {
+            // a script with a shebang runs under its own interpreter, not the inline shell
+            if script.starts_with("#!") {
+                return;
+            }
             for construct in posix_only_constructs(script) {
                 if !found.contains(&construct) {
                     found.push(construct);
@@ -1097,17 +1102,40 @@ fn windows_inline_shell_is_cmd() -> bool {
     program.eq_ignore_ascii_case("cmd") || program.eq_ignore_ascii_case("cmd.exe")
 }
 
+/// Replaces Tera expressions, statements and comments with a placeholder word, since they are
+/// rendered before the shell sees the script.
+fn mask_templates(script: &str) -> String {
+    let mut out = String::with_capacity(script.len());
+    let mut rest = script;
+    'outer: while !rest.is_empty() {
+        for (open, close) in [("{{", "}}"), ("{%", "%}"), ("{#", "#}")] {
+            if let Some(after) = rest.strip_prefix(open)
+                && let Some(end) = after.find(close)
+            {
+                out.push('x');
+                rest = &after[end + close.len()..];
+                continue 'outer;
+            }
+        }
+        let c = rest.chars().next().unwrap_or_default();
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
 /// The POSIX-only constructs in a script that `cmd.exe` does not interpret.
 fn posix_only_constructs(script: &str) -> Vec<&'static str> {
     const PARAMETER_EXPANSION: &str = "POSIX parameter expansion (`${VAR:-default}`)";
     const SINGLE_QUOTES: &str = "single-quoted arguments (`'...'`)";
-    let chars: Vec<char> = script.chars().collect();
+    let chars: Vec<char> = mask_templates(script).chars().collect();
     let mut found = Vec::new();
     let mut in_double = false;
     let mut i = 0;
     while i < chars.len() {
         match chars[i] {
-            '\\' if chars.get(i + 1) == Some(&'"') => i += 1,
+            // a backslash escapes the next character, so `\\"` ends nothing
+            '\\' => i += 1,
             '"' => in_double = !in_double,
             '$' if chars.get(i + 1) == Some(&'{')
                 && !found.contains(&PARAMETER_EXPANSION)
@@ -1117,15 +1145,19 @@ fn posix_only_constructs(script: &str) -> Vec<&'static str> {
             }
             // Inside double quotes a `'` is a literal character for cmd and for the program,
             // so only a `'` that opens a word outside them is a delimiter the shell would strip.
+            // Nothing in a single-quoted span is expanded, so it is skipped whole.
             '\'' if !in_double
-                && !found.contains(&SINGLE_QUOTES)
                 && (i == 0 || chars[i - 1].is_whitespace() || chars[i - 1] == '=') =>
             {
-                let close = chars[i + 1..].iter().position(|&c| c == '\'');
-                if let Some(close) = close {
+                if let Some(close) = chars[i + 1..].iter().position(|&c| c == '\'') {
                     let end = i + 1 + close;
-                    if chars.get(end + 1).is_none_or(|c| c.is_whitespace()) {
-                        found.push(SINGLE_QUOTES);
+                    if chars.get(end + 1).is_none_or(|c| {
+                        c.is_whitespace() || matches!(c, '&' | '|' | ';' | '<' | '>' | ')')
+                    }) {
+                        if !found.contains(&SINGLE_QUOTES) {
+                            found.push(SINGLE_QUOTES);
+                        }
+                        i = end;
                     }
                 }
             }
@@ -1243,6 +1275,16 @@ mod tests {
             posix_only_constructs("echo 'a' ${B:-c}"),
             vec![single, expansion]
         );
+        for script in [
+            "python -c 'print(1)'&&echo done",
+            "python -c 'print(1)'; echo done",
+            "echo 'a'|more",
+            "echo '${A:-b}'",
+            "echo 'a'>out.txt",
+            r#"echo "\\" 'hi'"#,
+        ] {
+            assert_eq!(posix_only_constructs(script), vec![single], "{script}");
+        }
     }
 
     #[test]
@@ -1254,6 +1296,7 @@ mod tests {
             "echo it's fine",
             "echo don't 'quote",
             r#"echo \"it's\" 'x"#,
+            "echo {{ 'hello' }} {% if true %}x{% endif %} {# 'c' #}",
             "echo ${1:-x} ${#VAR} {{ get_env(name=\"A\", default=\"b\") }}",
         ] {
             assert!(posix_only_constructs(script).is_empty(), "{script}");
