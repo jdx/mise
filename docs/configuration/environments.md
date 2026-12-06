@@ -195,6 +195,13 @@ mise/conf.d/tools.development.toml        # MISE_ENV=development
 mise/conf.d/tools.development.local.toml  # MISE_ENV=development, usually gitignored
 ```
 
+Each kind takes the same place as the directory's other files of that kind, so
+`tools.local.toml` loads with `config.local.toml`: it overrides `tools.toml`,
+`config.toml`, and `tools.development.toml`, but not
+`tools.development.local.toml`. Without `env_conf_d`, every fragment loads in
+alphabetical order before the directory's own config, so `tools.toml` overrides
+`tools.local.toml`.
+
 Because this setting controls config discovery, set it in `miserc.toml` or the
 environment; in `mise.toml` it is too late. To keep the old behavior without the
 deprecation warning during the migration, set `env_conf_d = false` explicitly.

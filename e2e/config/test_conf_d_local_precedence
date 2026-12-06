@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+
+# With env_conf_d, `conf.d/<name>.local.toml` loads with the other `.local` files:
+# after the shared and environment files, just before `conf.d/<name>/mise.local.toml`
+# and `config.local.toml`, and below the `.<env>.local.toml` files.
+
+write_fragments() {
+  local dir="$1"
+  mkdir -p "$dir/conf.d/folder"
+  cat >"$dir/conf.d/tools.toml" <<'EOF'
+[env]
+SHARED = "tools"
+CONFIG = "tools"
+ENV = "tools"
+FOLDER_LOCAL = "tools"
+ENV_LOCAL = "tools"
+EOF
+  cat >"$dir/conf.d/tools.local.toml" <<'EOF'
+[env]
+SHARED = "tools.local"
+CONFIG = "tools.local"
+ENV = "tools.local"
+FOLDER_LOCAL = "tools.local"
+ENV_LOCAL = "tools.local"
+EOF
+  cat >"$dir/config.toml" <<'EOF'
+[env]
+CONFIG = "config"
+EOF
+  cat >"$dir/conf.d/tools.test.toml" <<'EOF'
+[env]
+ENV = "tools.test"
+EOF
+  cat >"$dir/conf.d/folder/mise.local.toml" <<'EOF'
+[env]
+FOLDER_LOCAL = "folder/mise.local"
+EOF
+  cat >"$dir/conf.d/tools.test.local.toml" <<'EOF'
+[env]
+ENV_LOCAL = "tools.test.local"
+EOF
+}
+
+query="mise env --json | jq -r '[.SHARED, .CONFIG, .ENV, .FOLDER_LOCAL, .ENV_LOCAL] | @tsv'"
+
+# Project config
+write_fragments .mise
+MISE_ENV_CONF_D=true MISE_ENV=test assert "$query" $'tools.local\ttools.local\ttools.local\tfolder/mise.local\ttools.test.local'
+MISE_ENV_CONF_D=true MISE_ENV=test assert "mise config ls --no-header | awk '{print \$1}' | grep -F .mise/" "~/workdir/.mise/conf.d/tools.toml
+~/workdir/.mise/config.toml
+~/workdir/.mise/conf.d/tools.test.toml
+~/workdir/.mise/conf.d/tools.local.toml
+~/workdir/.mise/conf.d/folder/mise.local.toml
+~/workdir/.mise/conf.d/tools.test.local.toml"
+
+# Without env_conf_d, every fragment is shared and loads alphabetically, as before.
+MISE_ENV_CONF_D=false MISE_ENV=test assert "$query" $'tools\tconfig\ttools\tfolder/mise.local\ttools'
+rm -rf .mise
+
+# Global config
+write_fragments "$MISE_CONFIG_DIR"
+MISE_ENV_CONF_D=true MISE_ENV=test assert "$query" $'tools.local\ttools.local\ttools.local\tfolder/mise.local\ttools.test.local'
+MISE_ENV_CONF_D=false MISE_ENV=test assert "$query" $'tools\tconfig\ttools\tfolder/mise.local\ttools'

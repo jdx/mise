@@ -2925,14 +2925,19 @@ const MISE_CONFIG_FILENAMES: [&str; 13] = [
     ".mise.toml",
 ];
 
-/// mise's own `.local` config filename patterns, lowest precedence first.
-const LOCAL_CONFIG_FILENAMES: [&str; 10] = [
+/// mise's own `.local` config filename patterns, lowest precedence first. The
+/// `conf.d/*.local.toml` patterns load only with `env_conf_d`; without it,
+/// `conf.d/*.toml` loads those fragments with the shared ones.
+const LOCAL_CONFIG_FILENAMES: [&str; 13] = [
+    ".config/mise/conf.d/*.local.toml",
     ".config/mise/conf.d/*/mise.local.toml",
     ".config/mise/config.local.toml",
     ".config/mise/mise.local.toml",
     ".config/mise.local.toml",
+    ".mise/conf.d/*.local.toml",
     ".mise/conf.d/*/mise.local.toml",
     ".mise/config.local.toml",
+    "mise/conf.d/*.local.toml",
     "mise/conf.d/*/mise.local.toml",
     "mise/config.local.toml",
     "mise.local.toml",
@@ -3361,9 +3366,17 @@ fn is_unconditional_conf_d_pattern(pattern: &str) -> bool {
     pattern.ends_with("conf.d/*.toml")
 }
 
+/// The `conf.d/*.local.toml` pattern, which names the fragments that load with the
+/// other `.local` files when `env_conf_d` is on.
+fn is_local_conf_d_pattern(pattern: &str) -> bool {
+    pattern.ends_with("conf.d/*.local.toml")
+}
+
 /// A pattern such as `conf.d/*.linux.toml`, which names environment fragments.
 fn is_environment_conf_d_pattern(pattern: &str) -> bool {
-    pattern.contains("conf.d/*.") && !is_unconditional_conf_d_pattern(pattern)
+    pattern.contains("conf.d/*.")
+        && !is_unconditional_conf_d_pattern(pattern)
+        && !is_local_conf_d_pattern(pattern)
 }
 
 /// Whether a conf.d fragment reserves a filename component for an environment.
@@ -3386,6 +3399,19 @@ fn conf_d_file_environment(path: &Path) -> Option<(&str, bool)> {
 
 fn is_environment_conf_d_file(path: &Path) -> bool {
     conf_d_file_environment(path).is_some()
+}
+
+/// Whether `path` is an unconditional local fragment such as `conf.d/tools.local.toml`.
+/// With `env_conf_d` on, these load with the directory's other `.local` files instead of
+/// with `conf.d/tools.toml`.
+fn is_local_conf_d_file(path: &Path) -> bool {
+    is_conf_d_file(path)
+        && !is_environment_conf_d_file(path)
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".local.toml"))
+            .is_some_and(|name| !name.is_empty())
 }
 
 /// Whether `path` is in the global or system config directory, whose `conf.d`
@@ -3426,7 +3452,7 @@ fn warn_on_dotted_conf_d_file(path: &Path) {
 fn load_config_glob(dir: &Path, pattern: &str) -> Vec<PathBuf> {
     // The walk from the home directory reaches `~/.config/mise/conf.d`.
     let env_conf_d = env_conf_d_for(&dir.join(pattern)).1;
-    if !env_conf_d && is_environment_conf_d_pattern(pattern) {
+    if !env_conf_d && (is_environment_conf_d_pattern(pattern) || is_local_conf_d_pattern(pattern)) {
         return vec![];
     }
     let paths = config_glob(dir, pattern);
@@ -3440,7 +3466,9 @@ fn load_config_glob(dir: &Path, pattern: &str) -> Vec<PathBuf> {
         .into_iter()
         .filter(|path| {
             if is_unconditional_conf_d_pattern(pattern) {
-                !is_environment_conf_d_file(path)
+                !is_environment_conf_d_file(path) && !is_local_conf_d_file(path)
+            } else if is_local_conf_d_pattern(pattern) {
+                is_local_conf_d_file(path)
             } else if let Some((environment, _)) = conf_d_file_environment(path) {
                 env::MISE_ENV_WITH_AUTO.iter().any(|env| env == environment)
             } else {
@@ -4747,7 +4775,7 @@ fn config_files_for_envs(
         if let Some(file_name) = p.file_name().map(|f| f.to_string_lossy().to_string())
             && !file_name.starts_with(".")
             && file_name.ends_with(".toml")
-            && (!env_conf_d || !is_environment_conf_d_file(p))
+            && (!env_conf_d || !(is_environment_conf_d_file(p) || is_local_conf_d_file(p)))
         {
             warn_on_dotted_conf_d_file(p);
             files.insert(p.clone());
@@ -4768,6 +4796,18 @@ fn config_files_for_envs(
             dir.join(format!("config.{environment}.toml")),
             dir.join(format!("mise.{environment}.toml")),
         ]);
+    }
+    if env_conf_d {
+        files.extend(
+            conf_files
+                .iter()
+                .filter(|p| {
+                    p.file_name()
+                        .is_some_and(|name| !name.to_string_lossy().starts_with('.'))
+                        && is_local_conf_d_file(p)
+                })
+                .cloned(),
+        );
     }
     files.extend(conf_folder_files("mise.local.toml"));
     files.extend([dir.join("config.local.toml"), dir.join("mise.local.toml")]);
