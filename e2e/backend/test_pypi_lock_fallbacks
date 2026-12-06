@@ -191,3 +191,10 @@ backend = "pipx:mise-lock-cli"
 specifiers = ["1.0.0"]
 EOF_NO_GRAPH
 assert_fail 'mise install --locked pipx:mise-lock-cli' 'has no uv dependency graph'
+
+# uv in the config but not installed fails the lock instead of keeping a stale
+# graph; the same config without uv only warns (above).
+cp original.toml mise.toml
+cp first.lock mise.lock
+assert_fail 'mise lock --bump' 'mise install uv'
+assert_succeed 'cmp first.lock mise.lock'
