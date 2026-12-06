@@ -308,8 +308,8 @@ Put mise's own flags before the task name, as in
 Everything after the task name goes to the task.
 
 Keep the `#USAGE` lines together in one block. The block ends at the first line
-that is neither a `#USAGE` line nor an empty comment such as `#`: a blank line,
-another comment or a line of code. mise ignores a `#USAGE` line after that, with
+that is not a `#USAGE` line, a `#MISE` line or an empty comment such as `#`: a
+blank line, another comment or a line of code. mise ignores a `#USAGE` line after that, with
 a warning that names it. A task with subcommands declares all of them in that
 block, above the functions that handle them.
 

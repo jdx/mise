@@ -1096,7 +1096,7 @@ fn parse_task_script_text_usage(
 fn warn_ignored_usage_line(file: &Path, line: Option<usize>) {
     if let Some(line) = line {
         warn_once!(
-            "{}:{line}: this #USAGE line is ignored. mise reads one block of #USAGE lines, which ends at the first line that is neither a #USAGE line nor an empty comment: move it into the first block.",
+            "{}:{line}: this #USAGE line is ignored. mise reads one block of #USAGE lines, which ends at the first line that is not a #USAGE line, a #MISE line or an empty comment: move it into the first block.",
             file::display_path(file)
         );
     }
