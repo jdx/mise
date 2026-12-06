@@ -1288,15 +1288,16 @@ fn usage_lib_script_text(text: &str) -> (String, Option<usize>) {
     let usage_regex = regex!(r"^(?:#|//|::)(?:USAGE| ?\[USAGE\])(.*)$");
     let blank_comment_regex = regex!(r"^(?:#|//|::)\s*$");
     let mut usage = vec![];
+    // After the block, a declaration in any spelling mise reads is one that was ignored.
+    let late_regex = regex!(r"^(?:#|//|::|--)\s*(?:USAGE|\[USAGE\])\s+\S");
     let mut ended = false;
     for (i, line) in text.lines().enumerate() {
-        if let Some(captures) = usage_regex.captures(line) {
-            let content = captures.get(1).map_or("", |m| m.as_str());
-            if !ended {
-                usage.push(content.trim());
-            } else if content.starts_with(char::is_whitespace) && !content.trim().is_empty() {
+        if ended {
+            if late_regex.is_match(line) {
                 return (usage.join("\n"), Some(i + 1));
             }
+        } else if let Some(captures) = usage_regex.captures(line) {
+            usage.push(captures.get(1).map_or("", |m| m.as_str()).trim());
         } else if !usage.is_empty() && !blank_comment_regex.is_match(line) {
             ended = true;
         }
@@ -8473,6 +8474,12 @@ echo hi
         assert_eq!(
             super::usage_lib_script_text("#MISE\ntrue\n#USAGE flag \"--late\"\n"),
             ("flag \"--late\"".to_string(), None)
+        );
+        assert_eq!(
+            super::usage_lib_script_text(
+                "#MISE\ntrue\n#USAGE flag \"--kept\"\ntrue\n# USAGE flag \"--lost\"\n"
+            ),
+            ("flag \"--kept\"".to_string(), Some(5))
         );
         // one block, wherever it starts, has nothing after it
         let script =
