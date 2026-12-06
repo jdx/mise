@@ -1,5 +1,65 @@
 # Changelog
 
+## [2026.12.4](https://github.com/jdx/mise/releases/tag/v2026.12.4) - 2026-12-06
+
+### 🚀 Features
+
+- **(bootstrap)** add opt-in --zap to brew-cask prune by @jdx in [#16485](https://github.com/jdx/mise/pull/16485)
+- **(bootstrap)** show Homebrew formula and cask caveats by @jdx in [#16532](https://github.com/jdx/mise/pull/16532)
+- **(bootstrap)** let an optional repository fail without stopping the run by @jdx in [#16534](https://github.com/jdx/mise/pull/16534)
+- **(daemons)** drop a deleted checkout's provider database when pruning by @jdx in [#16501](https://github.com/jdx/mise/pull/16501)
+- **(skills)** add `mise skills add` to declare skills from a GitHub URL by @jdx in [#16536](https://github.com/jdx/mise/pull/16536)
+- **(skills)** follow releases with a version key and list outdated skills by @jdx in [#16539](https://github.com/jdx/mise/pull/16539)
+- **(skills)** link into several directories and from local path: sources by @jdx in [#16540](https://github.com/jdx/mise/pull/16540)
+- **(task)** record CPU time and peak memory on task spans by @jdx in [#16484](https://github.com/jdx/mise/pull/16484)
+
+### 🐛 Bug Fixes
+
+- **(backend)** install aqua tools with hard-linked aliases where hard links are refused by @jdx in [#16482](https://github.com/jdx/mise/pull/16482)
+- **(backend)** install an exactly named conda version inside minimum_release_age by @jdx in [#16483](https://github.com/jdx/mise/pull/16483)
+- **(bootstrap)** install brew casks that ship an app suite, such as racket by @jdx in [#16491](https://github.com/jdx/mise/pull/16491)
+- **(bootstrap)** prune brew casks that link binaries into their installed app by @jdx in [#16492](https://github.com/jdx/mise/pull/16492)
+- **(bootstrap)** remove old binary links when a brew cask upgrade drops them by @jdx in [#16493](https://github.com/jdx/mise/pull/16493)
+- **(bootstrap)** install brew casks that ship an input method by @jdx in [#16529](https://github.com/jdx/mise/pull/16529)
+- **(bootstrap)** create missing users and groups on hosts with sss in nsswitch.conf by @jdx in [#16535](https://github.com/jdx/mise/pull/16535)
+- **(conda)** symlink clang .cfg files instead of wrapping them in launchers by @jdx in [#16523](https://github.com/jdx/mise/pull/16523)
+- **(config)** let the closest config win for [plugins] by @jdx in [#16526](https://github.com/jdx/mise/pull/16526)
+- **(config)** load conf.d/*.local.toml with the other local config files by @jdx in [#16546](https://github.com/jdx/mise/pull/16546)
+- **(daemons)** stop waiting forever on a preset readiness check that cannot pass by @jdx in [#16475](https://github.com/jdx/mise/pull/16475)
+- **(daemons)** use a pitchfork already on PATH instead of installing one by @jdx in [#16537](https://github.com/jdx/mise/pull/16537)
+- **(daemons)** let prune and upgrade find global daemon providers by @jdx in [#16547](https://github.com/jdx/mise/pull/16547)
+- **(dotfiles)** convert the history to a SHA-256 origin's object format by @jdx in [#16498](https://github.com/jdx/mise/pull/16498)
+- **(dotfiles)** show conflicting files in dot diff for symlink entries by @jdx in [#16524](https://github.com/jdx/mise/pull/16524)
+- **(github)** retry mise-versions once and try the next tag after a GitHub 404 by @jdx in [#16528](https://github.com/jdx/mise/pull/16528)
+- **(install)** fail when a declared skill cannot be fetched by @jdx in [#16530](https://github.com/jdx/mise/pull/16530)
+- **(skills)** fetch a declared skill again when its stored files were edited by @jdx in [#16533](https://github.com/jdx/mise/pull/16533)
+- **(task)** cache results when a source is rewritten unchanged with content hashing by @jdx in [#16525](https://github.com/jdx/mise/pull/16525)
+- **(vfox)** point out an installed plugin overriding a built-in one when its install hook fails by @jdx in [#16487](https://github.com/jdx/mise/pull/16487)
+
+### ⚡ Performance
+
+- **(bootstrap)** extract brew-cask archives while others download by @jdx in [#16531](https://github.com/jdx/mise/pull/16531)
+- **(lockfile)** read each uv sidecar only once per mise process by @jdx in [#16476](https://github.com/jdx/mise/pull/16476)
+- **(shim)** trim repeated filesystem lookups from every shim and mise x call by @jdx in [#16489](https://github.com/jdx/mise/pull/16489)
+- **(shim)** replay command wrappers in an activated shell without loading the config by @jdx in [#16488](https://github.com/jdx/mise/pull/16488)
+
+### 🧪 Testing
+
+- pick the Java early access version from mise's metadata by @jdx in [#16544](https://github.com/jdx/mise/pull/16544)
+
+### 📦️ Dependency Updates
+
+- bump mbx to 2.0.0 and the mbx action to 1.8.0 by @jdx in [#16495](https://github.com/jdx/mise/pull/16495)
+
+### 📦 Registry
+
+- add trunk-rs ([github:trunk-rs/trunk](https://github.com/trunk-rs/trunk)) by @jdx in [#16481](https://github.com/jdx/mise/pull/16481)
+- install opencode from GitHub releases by @jdx in [#16527](https://github.com/jdx/mise/pull/16527)
+
+### Ci
+
+- build mise with mbx in build-ubuntu instead of caching with rust-cache by @jdx in [#16496](https://github.com/jdx/mise/pull/16496)
+
 ## [2026.12.3](https://github.com/jdx/mise/releases/tag/v2026.12.3) - 2026-12-04
 
 ### 🚀 Features
