@@ -243,19 +243,22 @@ assert "wc -l < after-skipped-runs.txt | tr -d ' '" "1"
 # `mise run` is state the task builds on.
 cat <<'EOF' >mise.toml
 [tasks.skippable]
-run = "echo ran >> skippable-runs.txt"
+run = "echo ran >> skippable-runs.txt && touch skippable-out.txt"
 sources = ["skippable.txt"]
 outputs = ["skippable-out.txt"]
 
 [tasks.after-skippable]
 depends = ["skippable"]
-run = "echo ran >> after-skippable-runs.txt"
+run = "echo ran >> after-skippable-runs.txt && touch after-skippable-out.txt"
 sources = ["after-skippable.txt"]
 outputs = ["after-skippable-out.txt"]
 EOF
 echo one >skippable.txt
 echo x >after-skippable.txt
 mise run after-skippable
+assert "wc -l < after-skippable-runs.txt | tr -d ' '" "1"
+# With nothing changed it is fresh, so the rerun below is down to the skipped dependency.
+MISE_TASK_SKIP=skippable mise run after-skippable
 assert "wc -l < after-skippable-runs.txt | tr -d ' '" "1"
 sleep 0.1
 echo two >skippable.txt
