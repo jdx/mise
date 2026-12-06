@@ -63,3 +63,44 @@ check_dependent_reruns
 
 write_config true
 check_dependent_reruns
+
+# A change two levels up reaches a task through a dependency that ran on its own, even though
+# that dependency's own sources did not change.
+mkdir -p chain/a chain/b chain/c
+cat <<'EOF' >mise.toml
+[tasks.ca]
+dir = "chain/a"
+run = "cp input.txt output.txt && echo 'ran ca' >> ../../log.txt"
+sources = ["input.txt"]
+outputs = ["output.txt"]
+
+[tasks.cb]
+dir = "chain/b"
+depends = ["ca"]
+run = "cp input.txt output.txt && echo 'ran cb' >> ../../log.txt"
+sources = ["input.txt"]
+outputs = ["output.txt"]
+
+[tasks.cc]
+dir = "chain/c"
+depends = ["cb"]
+run = "cp input.txt output.txt && echo 'ran cc' >> ../../log.txt"
+sources = ["input.txt"]
+outputs = ["output.txt"]
+EOF
+for d in a b c; do echo 1 >chain/$d/input.txt; done
+rm -f log.txt
+mise run cc
+rm -f log.txt
+sleep 0.1
+echo 2 >chain/a/input.txt
+mise run cb
+assert_contains "cat log.txt" "ran ca"
+assert_contains "cat log.txt" "ran cb"
+rm -f log.txt
+mise run cc
+assert_not_contains "cat log.txt" "ran cb"
+assert_contains "cat log.txt" "ran cc"
+rm -f log.txt
+mise run cc
+assert "cat log.txt 2>/dev/null || echo empty" "empty"

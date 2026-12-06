@@ -1786,7 +1786,7 @@ fn dependencies_hash_path(task: &Task, root: &Path) -> PathBuf {
 }
 
 /// One digest of the source state each dependency with `sources` last completed with: the
-/// baseline its own freshness check compares against. A dependency with no baseline yet
+/// baseline its own freshness check compares against, and the dependency state it recorded. A dependency with no baseline yet
 /// counts as its own state, so the task is not judged fresh against a dependency that never
 /// finished. `None` when no dependency declares `sources`.
 async fn dependency_fingerprint(
@@ -1801,10 +1801,14 @@ async fn dependency_fingerprint(
         }
         let root = task_cwd(dep, config).await?;
         let state = source_existing_hash(dep, &root, use_content_hash);
+        // What the dependency itself last completed against, so a change further up the
+        // chain reaches this task even when the dependency's own sources did not change.
+        let upstream = file::read_to_string(dependencies_hash_path(dep, &root)).ok();
         entries.push(format!(
-            "{}\0{}",
+            "{}\0{}\0{}",
             task_state_key(dep, &root),
-            state.as_deref().unwrap_or("none")
+            state.as_deref().unwrap_or("none"),
+            upstream.as_deref().unwrap_or("none")
         ));
     }
     if entries.is_empty() {
