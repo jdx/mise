@@ -67,9 +67,13 @@ pub fn load_selected(
                 source: cf.get_path().into(),
                 declaration,
             };
-            provider.daemon()?;
             providers.insert(name, provider);
         }
+    }
+    // Only the definition that wins is checked: a broken lower-precedence copy
+    // of a provider is overridden, so it cannot be what runs.
+    for provider in providers.values() {
+        provider.daemon()?;
     }
     Ok(providers)
 }

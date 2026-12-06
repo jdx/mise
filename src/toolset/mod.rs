@@ -1307,36 +1307,29 @@ async fn keep_daemon_provider_tools(
     let files = crate::daemons::glue::view_map(&files);
     // One at a time, so an invalid provider doesn't leave the others unprotected.
     for name in names {
-        let selected = std::iter::once(name).collect();
-        let providers = match crate::daemons::providers::load_selected(&files, Some(&selected)) {
-            Ok(providers) => providers,
-            Err(err) => {
-                warn!("error loading daemon provider: {err:#}");
-                continue;
-            }
-        };
-        for provider in providers.values() {
-            let daemon = match provider.daemon() {
-                Ok(daemon) => daemon,
-                Err(err) => {
-                    warn!("error loading daemon provider {}: {err:#}", provider.name);
+        let selected = std::iter::once(name.clone()).collect();
+        let result: Result<()> = async {
+            let providers = crate::daemons::providers::load_selected(&files, Some(&selected))?;
+            for provider in providers.values() {
+                let daemon = provider.daemon()?;
+                if daemon.tool.is_none() {
                     continue;
                 }
-            };
-            let Some((tool, version)) = daemon.tool else {
-                continue;
-            };
-            let source = ToolSource::MiseTomlDaemon(provider.source.clone());
-            let ba: Arc<BackendArg> = Arc::new(tool.as_str().into());
-            let mut requests = ToolRequestSet::new();
-            requests.add_version(ToolRequest::new(ba, &version, source.clone())?, &source);
-            let mut ts = Toolset::from(requests);
-            let opts = ResolveOptions {
-                offline,
-                ..Default::default()
-            };
-            ts.resolve_with_opts(config, &opts).await?;
-            collect_needed_versions(config, &ts, offline, &provider.source, needed).await?;
+                // The provider installs and starts its tool against its own
+                // configuration, so a project's aliases don't change which version it needs.
+                let (provider_config, ts) =
+                    crate::daemons::glue::resolve_provider_tool(&name, &provider.source, &daemon)
+                        .await?;
+                collect_needed_versions(&provider_config, &ts, offline, &provider.source, needed)
+                    .await?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(err) = result {
+            crate::config::report_tracked_problem(&format!(
+                "error loading daemon provider {name}: {err:#}"
+            ));
         }
     }
     Ok(())

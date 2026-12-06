@@ -37,3 +37,18 @@ assert_not_contains 'mise prune --dry-run dummy 2>&1' 'dummy@1.0.0'
 echo >"$MISE_CONFIG_DIR/config.toml"
 assert_succeed 'mise prune --dry-run'
 assert_contains 'mise prune --dry-run 2>&1' 'unknown daemon provider'
+
+# A provider whose version cannot be a tool request affects only that provider.
+cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[daemon_providers.stand-in]
+preset = "postgres"
+tool = "dummy"
+version = "1"
+[daemon_providers.bad-version]
+preset = "postgres"
+tool = "dummy"
+version = "../16"
+TOML
+assert_succeed 'mise prune --dry-run dummy'
+assert_contains 'mise prune --dry-run dummy 2>&1' 'dummy@2.0.0'
+assert_not_contains 'mise prune --dry-run dummy 2>&1' 'dummy@1.0.0'
