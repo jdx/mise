@@ -1257,6 +1257,17 @@ enum Ctx {
     QuotedParam,
 }
 
+/// Whether a command can start right after `before`, the text that precedes it on its line:
+/// at the start, after a separator or after a keyword such as `then`, but not as an argument.
+fn starts_command(before: &str) -> bool {
+    let before = before.trim_end();
+    before.is_empty()
+        || before.ends_with(['(', ';', '&', '|', '{', '!'])
+        || before.rsplit([' ', '\t']).next().is_some_and(|word| {
+            ["then", "do", "else", "elif", "if", "while", "until"].contains(&word)
+        })
+}
+
 /// The heredocs a line of shell opens, in order: how the terminator may be indented (`-` for
 /// tabs, `~` for any whitespace, nothing for not at all) and the delimiter word.
 ///
@@ -1325,7 +1336,7 @@ fn heredoc_openers(line: &str, stack: &mut Vec<Ctx>) -> Vec<(char, String)> {
         } else if let Some(Ctx::Sub(_, cases)) = stack.last_mut()
             && c.is_ascii_alphabetic()
             // only where a command can start, not as an argument such as `echo case`
-            && (line[..i].trim().is_empty() || line[..i].trim_end().ends_with(['(', ';', '&', '|', '{']))
+            && starts_command(&line[..i])
             && let Some(word) = ["case", "esac"].into_iter().find(|w| {
                 rest.starts_with(w.as_bytes())
                     && !rest
@@ -8632,6 +8643,15 @@ EOF
 #USAGE flag "--two"
 TWO
 echo "<<NEVER_CLOSED"
+w="$(
+  if true; then case "$mode" in
+    generate)
+      cat <<THENCASE
+#USAGE flag "--generated-thencase"
+THENCASE
+      ;;
+  esac; fi
+)"
 z="$(echo case)"
 cat <<ARGCASE
 #USAGE flag "--generated-argcase"
