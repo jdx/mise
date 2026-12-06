@@ -23,7 +23,8 @@ use crate::task::task_run_log::TaskRunLog;
 use crate::task::task_scheduler::{Cover, SchedMsg};
 use crate::task::task_script_parser::subcommand_name_from_parse;
 use crate::task::task_source_checker::{
-    remove_auto_output, save_checksum, sources_are_fresh, task_cwd,
+    dependencies_changed_since_recorded, remove_auto_output, save_checksum, sources_are_fresh,
+    task_cwd,
 };
 use crate::task::task_sources::TaskOutputsExt;
 use crate::task::workspace::git::WorkspaceGitRevisions;
@@ -1140,7 +1141,14 @@ impl TaskExecutor {
                             TaskCacheMissReason::ReadDisabled
                         } else if self.force {
                             TaskCacheMissReason::Forced
-                        } else if dependency_state.any_unkeyed_did_work {
+                        } else if dependency_state.any_unkeyed_did_work
+                            || dependencies_changed_since_recorded(
+                                task,
+                                config,
+                                &dependency_state.unkeyed_source_dependencies,
+                            )
+                            .await?
+                        {
                             TaskCacheMissReason::DependencyWithoutKey
                         } else {
                             Self::check_interruption(allow_during_interruption)?;
@@ -1532,7 +1540,9 @@ impl TaskExecutor {
             );
         }
 
-        if !parallel_script {
+        // A dry run ran nothing, so it must not record that the task caught up with its
+        // dependencies.
+        if !parallel_script && !self.dry_run {
             save_checksum(task, config, &dependency_state.source_dependencies).await?;
         }
         // A raw or interactive run stores no artifact, but its key still identifies the

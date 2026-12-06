@@ -1785,14 +1785,15 @@ fn dependencies_hash_path(task: &Task, root: &Path) -> PathBuf {
         .join(format!("{}-dependencies", task_state_key(task, root)))
 }
 
-/// One digest of the source state each dependency with `sources` last completed with: the
-/// baseline its own freshness check compares against, and the dependency state it recorded. A dependency with no baseline yet
-/// counts as its own state, so the task is not judged fresh against a dependency that never
-/// finished. `None` when no dependency declares `sources`.
-async fn dependency_fingerprint(
+/// One line per dependency with `sources`: the baseline its own freshness check compares
+/// against, and a digest of the dependency state it recorded, so a change further up a chain
+/// reaches this task even when the dependency's own sources did not change. A dependency with
+/// no baseline yet counts as its own state, so the task is not judged fresh against a
+/// dependency that never finished.
+async fn dependency_entries(
     source_dependencies: &[Task],
     config: &Arc<Config>,
-) -> Result<Option<String>> {
+) -> Result<Vec<String>> {
     let use_content_hash = Settings::get().task.source_freshness_hash_contents;
     let mut entries = Vec::new();
     for dep in source_dependencies {
@@ -1801,27 +1802,48 @@ async fn dependency_fingerprint(
         }
         let root = task_cwd(dep, config).await?;
         let state = source_existing_hash(dep, &root, use_content_hash);
-        // What the dependency itself last completed against, so a change further up the
-        // chain reaches this task even when the dependency's own sources did not change.
-        let upstream = file::read_to_string(dependencies_hash_path(dep, &root)).ok();
+        let upstream = file::read_to_string(dependencies_hash_path(dep, &root))
+            .map(|recorded| blake3::hash(recorded.as_bytes()).to_hex().to_string())
+            .ok();
         entries.push(format!(
-            "{}\0{}\0{}",
+            "{}\t{}\t{}",
             task_state_key(dep, &root),
             state.as_deref().unwrap_or("none"),
             upstream.as_deref().unwrap_or("none")
         ));
     }
-    if entries.is_empty() {
-        return Ok(None);
-    }
     entries.sort();
     entries.dedup();
-    let mut hasher = blake3::Hasher::new();
-    for entry in &entries {
-        hasher.update(&(entry.len() as u64).to_le_bytes());
-        hasher.update(entry.as_bytes());
+    Ok(entries)
+}
+
+/// What a task records about its dependencies with `sources`. `None` when it has none.
+async fn dependency_fingerprint(
+    source_dependencies: &[Task],
+    config: &Arc<Config>,
+) -> Result<Option<String>> {
+    let entries = dependency_entries(source_dependencies, config).await?;
+    Ok((!entries.is_empty()).then(|| entries.join("\n")))
+}
+
+/// Whether any of `dependencies` is in a state this task has not recorded. The artifact cache
+/// uses it for dependencies that publish no artifact key, which its key cannot follow: outputs
+/// stored under an unchanged key were built before such a dependency's current state.
+pub(crate) async fn dependencies_changed_since_recorded(
+    task: &Task,
+    config: &Arc<Config>,
+    dependencies: &[Task],
+) -> Result<bool> {
+    let current = dependency_entries(dependencies, config).await?;
+    if current.is_empty() {
+        return Ok(false);
     }
-    Ok(Some(hasher.finalize().to_hex().to_string()))
+    let root = task_cwd(task, config).await?;
+    let recorded = file::read_to_string(dependencies_hash_path(task, &root)).unwrap_or_default();
+    let recorded: std::collections::HashSet<&str> = recorded.lines().collect();
+    Ok(current
+        .iter()
+        .any(|entry| !recorded.contains(entry.as_str())))
 }
 
 /// Path to the stored output hash for a task.

@@ -86,6 +86,9 @@ pub struct TaskDependencyState {
     /// the task's own freshness is judged against, so a dependency that ran in an earlier
     /// `mise run` still invalidates it.
     pub source_dependencies: Vec<Task>,
+    /// The `source_dependencies` that published no artifact identity, so a cache key cannot
+    /// follow them.
+    pub unkeyed_source_dependencies: Vec<Task>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -567,8 +570,15 @@ impl Deps {
             .collect::<Vec<_>>();
         cache_keys.sort();
         cache_keys.dedup();
-        let source_dependencies = deps
+        let source_dependencies: Vec<Task> = deps
             .iter()
+            .filter_map(|dep_key| self.tasks.get(dep_key))
+            .filter(|dep| !dep.sources.is_empty())
+            .cloned()
+            .collect();
+        let unkeyed_source_dependencies = deps
+            .iter()
+            .filter(|dep_key| !self.cache_keys.contains_key(*dep_key))
             .filter_map(|dep_key| self.tasks.get(dep_key))
             .filter(|dep| !dep.sources.is_empty())
             .cloned()
@@ -580,6 +590,7 @@ impl Deps {
                 self.did_work.contains(dep_key) && !self.cache_keys.contains_key(dep_key)
             }),
             source_dependencies,
+            unkeyed_source_dependencies,
         }
     }
 
@@ -911,6 +922,7 @@ mod tests {
                 any_did_work: true,
                 any_unkeyed_did_work: true,
                 source_dependencies: vec![],
+                unkeyed_source_dependencies: vec![],
             }
         );
 
@@ -922,6 +934,7 @@ mod tests {
                 any_did_work: true,
                 any_unkeyed_did_work: false,
                 source_dependencies: vec![],
+                unkeyed_source_dependencies: vec![],
             }
         );
     }
@@ -944,6 +957,7 @@ mod tests {
                 any_did_work: true,
                 any_unkeyed_did_work: false,
                 source_dependencies: vec![],
+                unkeyed_source_dependencies: vec![],
             }
         );
     }

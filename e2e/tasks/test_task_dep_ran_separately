@@ -26,6 +26,10 @@ check_dependent_reruns() {
   assert "cat log.txt" "ran a"
   rm -f log.txt
 
+  # A dry run does not catch `b` up with `a`.
+  mise run --dry-run b
+  assert "cat log.txt 2>/dev/null || echo empty" "empty"
+
   mise run b
   assert_not_contains "cat log.txt" "ran a"
   assert_contains "cat log.txt" "ran b"
@@ -104,3 +108,38 @@ assert_contains "cat log.txt" "ran cc"
 rm -f log.txt
 mise run cc
 assert "cat log.txt 2>/dev/null || echo empty" "empty"
+
+# A dependent cached as an artifact does not restore outputs built before a dependency that
+# publishes no cache key changed and ran on its own.
+cat <<'EOF' >mise.toml
+[settings]
+experimental = true
+
+[task_config.cache]
+enabled = true
+
+[tasks.prepare]
+run = "cp prepare.txt prepare-out.txt && echo ran >> prepare-runs.txt"
+sources = ["prepare.txt"]
+outputs = ["prepare-out.txt"]
+cache = { enabled = false }
+
+[tasks.consume]
+depends = ["prepare"]
+run = "cat prepare-out.txt consume.txt > consume-out.txt && echo ran >> consume-runs.txt"
+sources = ["consume.txt"]
+outputs = ["consume-out.txt"]
+EOF
+echo one >prepare.txt
+echo consume >consume.txt
+mise run consume
+assert "wc -l < consume-runs.txt | tr -d ' '" "1"
+sleep 0.1
+echo two >prepare.txt
+mise run prepare
+assert "wc -l < prepare-runs.txt | tr -d ' '" "2"
+mise run consume
+assert "wc -l < consume-runs.txt | tr -d ' '" "2"
+assert "cat consume-out.txt" $'two\nconsume'
+mise run consume
+assert "wc -l < consume-runs.txt | tr -d ' '" "2"
