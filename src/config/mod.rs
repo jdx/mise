@@ -1854,7 +1854,16 @@ impl Config {
                         // are still needed, so it is kept without them.
                         Err(err) => {
                             uncacheable = true;
-                            report_tracked_config_error(&path, &err);
+                            // The include is tried again on every read, the warning is not.
+                            if REPORTED_INCLUDE_FAILURES
+                                .lock()
+                                .unwrap()
+                                .insert(path.clone())
+                            {
+                                report_tracked_config_error(&path, &err);
+                            } else {
+                                debug!("{}", tracked_config_error_message(&path, &err));
+                            }
                             skip_unread(&path);
                             Ok(cf)
                         }
@@ -11904,6 +11913,9 @@ struct TrackedFailure {
     message: String,
     reported: bool,
 }
+/// Tracked configs whose failed `include` this process has already reported.
+static REPORTED_INCLUDE_FAILURES: Lazy<std::sync::Mutex<HashSet<PathBuf>>> =
+    Lazy::new(Default::default);
 static TRACKED_PARSES: Lazy<std::sync::Mutex<HashMap<PathBuf, TrackedParse>>> =
     Lazy::new(Default::default);
 
