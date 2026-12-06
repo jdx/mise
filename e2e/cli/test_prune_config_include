@@ -43,3 +43,26 @@ assert "mise install -C proj2 tiny"
 rm proj2/extra.toml
 cd other || exit 1
 assert_not_contains "mise prune --dry-run 2>&1" "tiny@3.1.0 is prunable"
+
+# a fragment's template that cannot render from here keeps the file's own tools, and every
+# installation of the templated tool
+cd .. || exit 1
+mkdir -p proj3
+cat >proj3/mise.toml <<'TOML'
+include = ["extra.toml"]
+
+[tools]
+tiny = "3.1.0"
+TOML
+cat >proj3/extra.toml <<'TOML'
+[vars]
+pick = "2.0.1"
+
+[tools]
+dummy = "{{ vars.pick }}"
+TOML
+assert "mise trust proj3/mise.toml"
+assert "mise install -C proj3 tiny"
+cd other || exit 1
+assert_contains "mise prune --dry-run 2>&1" "error loading tracked config file"
+assert_not_contains "mise prune --dry-run 2>&1" "tiny@3.1.0 is prunable"
