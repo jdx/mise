@@ -1102,17 +1102,18 @@ fn windows_inline_shell_is_cmd() -> bool {
     program.eq_ignore_ascii_case("cmd") || program.eq_ignore_ascii_case("cmd.exe")
 }
 
-/// Replaces Tera expressions, statements and comments with a placeholder word, since they are
-/// rendered before the shell sees the script.
+/// Masks Tera syntax, which is rendered before the shell sees the script: an expression becomes
+/// a placeholder word, and statements and comments disappear.
 fn mask_templates(script: &str) -> String {
     let mut out = String::with_capacity(script.len());
     let mut rest = script;
     'outer: while !rest.is_empty() {
-        for (open, close) in [("{{", "}}"), ("{%", "%}"), ("{#", "#}")] {
+        // an expression renders to a word; statements and comments render to nothing
+        for (open, close, replacement) in [("{{", "}}", "x"), ("{%", "%}", ""), ("{#", "#}", "")] {
             if let Some(after) = rest.strip_prefix(open)
                 && let Some(end) = after.find(close)
             {
-                out.push('x');
+                out.push_str(replacement);
                 rest = &after[end + close.len()..];
                 continue 'outer;
             }
@@ -1279,6 +1280,7 @@ mod tests {
             "python -c 'print(1)'&&echo done",
             "python -c 'print(1)'; echo done",
             "echo 'a'|more",
+            "python -c {% if 'x' == 'x' %}'print(1)'{% endif %}",
             "echo '${A:-b}'",
             "echo 'a'>out.txt",
             r#"echo "\\" 'hi'"#,
