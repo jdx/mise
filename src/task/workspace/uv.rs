@@ -306,9 +306,9 @@ pub(crate) fn scoped_content_hash(task_root: &Path, file: &Path) -> Option<Strin
     // The files the operating system opens, so that a link in either path cannot make the
     // hash cover a different file than the one the task reads. A file that is itself a link
     // to somewhere else leaves the task outside its directory, which hashes the file whole.
-    // (A platform whose canonical paths glob cannot match finds no members: also whole.)
-    let file = std::fs::canonicalize(file).ok()?;
-    let task_root = std::fs::canonicalize(task_root).ok()?;
+    // `dunce` drops the `\\?\` prefix of a Windows path, which `glob` reads as a wildcard.
+    let file = dunce::canonicalize(file).ok()?;
+    let task_root = dunce::canonicalize(task_root).ok()?;
     let name = file.file_name()?.to_str()?;
     if name != UV_LOCK && name != PYPROJECT_TOML {
         return None;
