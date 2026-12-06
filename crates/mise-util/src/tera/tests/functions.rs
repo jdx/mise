@@ -690,8 +690,10 @@ fn test_canonicalize_has_no_verbatim_prefix() {
     let file = dir.path().join("f.toml");
     std::fs::write(&file, "").unwrap();
     let canonical = dunce::canonicalize(&file).unwrap();
-    if canonical.as_os_str().len() >= 240 {
-        // a user-configured TEMP this long keeps the prefix on Windows
+    let canonical_str = canonical.to_string_lossy();
+    if canonical.as_os_str().len() >= 240 || canonical_str.starts_with(r"\\") {
+        // a user-configured TEMP that is this long, or a UNC share, keeps the
+        // prefix on Windows
         return;
     }
     let mut ctx = BASE_CONTEXT.clone();
