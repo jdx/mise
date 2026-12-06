@@ -225,6 +225,9 @@ folder's `mise.local.toml` loads just before the directory's own
 `config.local.toml`: it overrides the `.<env>.toml` files in the folder and the
 directory, but not their `.<env>.local.toml` files, following the
 [environment file order](/configuration/environments.html#file-names-and-precedence).
+With [`env_conf_d`](/configuration/environments.html#conf-d-environments) on,
+single-file `conf.d/<name>.local.toml` fragments load in the same place, before
+the folders' `mise.local.toml` files.
 Tools declared in a project folder fragment share the project's lockfile.
 
 For tasks, a folder is its own root. Its `[task_config]` applies only to the
