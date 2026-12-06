@@ -1263,6 +1263,8 @@ fn heredoc_openers(line: &str) -> Vec<(char, String)> {
     let mut openers = vec![];
     // empty is plain code
     let mut stack: Vec<Ctx> = vec![];
+    // the byte a backslash just escaped
+    let mut escaped = None;
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
@@ -1272,6 +1274,7 @@ fn heredoc_openers(line: &str) -> Vec<(char, String)> {
                 stack.pop();
             }
         } else if c == b'\\' {
+            escaped = Some(i + 1);
             i += 1;
         } else if rest.starts_with(b"$((") {
             stack.push(Ctx::Arith(0));
@@ -1295,6 +1298,8 @@ fn heredoc_openers(line: &str) -> Vec<(char, String)> {
         } else if matches!(stack.last(), Some(Ctx::QuotedParam)) {
             if c == b'}' {
                 stack.pop();
+            } else if c == b'"' {
+                stack.push(Ctx::Double);
             }
         } else if matches!(stack.last(), Some(Ctx::Double)) {
             if c == b'"' {
@@ -1321,7 +1326,9 @@ fn heredoc_openers(line: &str) -> Vec<(char, String)> {
             }
         } else if c == b'#'
             && !matches!(stack.last(), Some(Ctx::Param))
-            && (i == 0 || b[i - 1].is_ascii_whitespace() || b";|&(".contains(&b[i - 1]))
+            && (i == 0
+                || b[i - 1].is_ascii_whitespace()
+                || (b";|&(".contains(&b[i - 1]) && escaped != Some(i - 1)))
         {
             break;
         } else if rest.starts_with(b"<<") {
@@ -8590,6 +8597,12 @@ EOF
 #USAGE flag "--two"
 TWO
 echo "<<NEVER_CLOSED"
+printf '%s\n' "${value:-"{}"}"; cat <<NESTEDQ
+#USAGE flag "--generated-nestedq"
+NESTEDQ
+echo foo\;#; cat <<ESCAPED
+#USAGE flag "--generated-escaped-sep"
+ESCAPED
 echo hi;# <<SEMICOLON
 printf '%s\n' "${value:-cat <<QP }"
 #USAGE flag "--qp"
