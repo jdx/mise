@@ -1292,14 +1292,16 @@ fn usage_lib_script_text(text: &str) -> (String, Option<usize>) {
     let late_regex = regex!(r"^(?:#|//|::|--)\s*(?:USAGE|\[USAGE\])\s+\S");
     let mut ended = false;
     for (i, line) in text.lines().enumerate() {
-        if ended {
-            if late_regex.is_match(line) {
-                return (usage.join("\n"), Some(i + 1));
+        if !ended {
+            if let Some(captures) = usage_regex.captures(line) {
+                usage.push(captures.get(1).map_or("", |m| m.as_str()).trim());
+                continue;
             }
-        } else if let Some(captures) = usage_regex.captures(line) {
-            usage.push(captures.get(1).map_or("", |m| m.as_str()).trim());
-        } else if !usage.is_empty() && !blank_comment_regex.is_match(line) {
-            ended = true;
+            // the line that ends the block can itself be a declaration in another spelling
+            ended = !usage.is_empty() && !blank_comment_regex.is_match(line);
+        }
+        if ended && late_regex.is_match(line) {
+            return (usage.join("\n"), Some(i + 1));
         }
     }
     (usage.join("\n"), None)
@@ -8480,6 +8482,12 @@ echo hi
                 "#MISE\ntrue\n#USAGE flag \"--kept\"\ntrue\n# USAGE flag \"--lost\"\n"
             ),
             ("flag \"--kept\"".to_string(), Some(5))
+        );
+        assert_eq!(
+            super::usage_lib_script_text(
+                "#MISE\ntrue\n#USAGE flag \"--kept\"\n# USAGE flag \"--lost\"\n"
+            ),
+            ("flag \"--kept\"".to_string(), Some(4))
         );
         // one block, wherever it starts, has nothing after it
         let script =
