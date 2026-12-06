@@ -141,11 +141,21 @@ impl<'a> PackslipOptions<'a> {
     }
 
     /// The text of the file the `trusted_root` option names.
+    ///
+    /// The path must be absolute or start with `~/`. A relative one would be
+    /// read from wherever mise runs, so a checkout could put its own root in
+    /// place of the one global config means, even in safe mode.
     fn trusted_root_text(&self) -> Result<Option<String>> {
         let Some(path) = self.trusted_root() else {
             return Ok(None);
         };
-        file::read_to_string(&path)
+        let expanded = file::replace_path(&path);
+        if !expanded.is_absolute() {
+            bail!(
+                "the trusted_root option must be an absolute path or start with ~/, got {path:?}"
+            );
+        }
+        file::read_to_string(&expanded)
             .map(Some)
             .wrap_err_with(|| format!("reading the trusted_root option's file {path}"))
     }
@@ -2035,7 +2045,7 @@ impl PackslipBackend {
     ) -> Result<(Statement, Accepted)> {
         let vendor = self.vendor_entry(project, tv, pin, opts).await?;
         let checks = opts.checks(project).await?;
-        self.verified_vendor_release(project, tv, pin, opts, &checks, stamp, vendor)
+        self.verified_vendor_release(project, tv, pin, &checks, stamp, vendor)
             .await
     }
 
@@ -2045,7 +2055,6 @@ impl PackslipBackend {
         project: &str,
         tv: &ToolVersion,
         pin: &Pin,
-        opts: &PackslipOptions<'_>,
         checks: &BundleChecks,
         stamp: Option<&crate::packslip_stamps::Stamp>,
         vendor: Vendor,
@@ -2264,7 +2273,7 @@ impl PackslipBackend {
                 tv.version
             );
             let (statement, Accepted { verified, .. }) = self
-                .verified_vendor_release(project, tv, pin, opts, &checks, stamp, vendor.clone())
+                .verified_vendor_release(project, tv, pin, &checks, stamp, vendor.clone())
                 .await?;
             Ok(ResolutionVerification {
                 key: key.clone(),
@@ -4666,6 +4675,18 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
             .unwrap_err();
         assert!(
             format!("{err:#}").contains("trusted_root option"),
+            "{err:#}"
+        );
+
+        // A relative path would be read from wherever mise runs.
+        let raw: ToolVersionOptions =
+            toml::from_str(r#"trusted_root = "trusted_root.json""#).unwrap();
+        let err = PackslipOptions::new(&raw)
+            .checks("github.com/jdx/hk")
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("must be an absolute path"),
             "{err:#}"
         );
     }

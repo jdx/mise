@@ -407,7 +407,8 @@ and Rekor; the signer pin still decides who may sign.
 "packslip:github.com/acme/internal-tool" = { version = "latest", trusted_root = "/etc/acme/sigstore/trusted_root.json" }
 ```
 
-A relative path is read from the directory mise runs in. The vendor's release
+The path must be absolute or start with `~/`, so that it names the same file
+wherever mise runs. The vendor's release
 list is checked against the same root. [Stamps](/dev-tools/packslip-verification.html#stamps)
 are still checked against Sigstore's public trust root.
 
