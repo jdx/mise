@@ -1469,13 +1469,13 @@ pub(crate) async fn task_source_paths(task: &Task, config: &Arc<Config>) -> Resu
 }
 
 /// Check if task sources are up to date (fresher than outputs)
-/// `source_dependencies` are the task's dependencies that declare `sources`. The state they
+/// `dependency_snapshot` is [`dependency_snapshot`] of the task's dependencies. The state they
 /// last completed with is recorded alongside the task's own, so a dependency that ran in an
 /// earlier invocation still makes the task stale, as it does when both run together.
 pub(crate) async fn sources_are_fresh(
     task: &Task,
     config: &Arc<Config>,
-    source_dependencies: &[Task],
+    dependency_snapshot: Option<&str>,
 ) -> Result<bool> {
     if task.sources.is_empty() {
         return Ok(false);
@@ -1505,9 +1505,9 @@ pub(crate) async fn sources_are_fresh(
             return Ok(false);
         }
 
-        if let Some(current) = dependency_fingerprint(source_dependencies, config).await? {
+        if let Some(current) = dependency_snapshot {
             let deps_hash_path = dependencies_hash_path(task, &root);
-            if file::read_to_string(&deps_hash_path).ok().as_deref() != Some(current.as_str()) {
+            if file::read_to_string(&deps_hash_path).ok().as_deref() != Some(current) {
                 debug!(
                     "dependency source state differs from {}",
                     deps_hash_path.display()
@@ -1626,7 +1626,7 @@ pub(crate) async fn sources_are_fresh(
 pub(crate) async fn save_checksum(
     task: &Task,
     config: &Arc<Config>,
-    source_dependencies: &[Task],
+    dependency_snapshot: Option<&str>,
 ) -> Result<()> {
     if task.sources.is_empty() {
         return Ok(());
@@ -1682,15 +1682,16 @@ pub(crate) async fn save_checksum(
         }
         file::write(&path, &hash)?;
     }
-    // Persist the state each dependency with sources completed with, so a later
-    // invocation notices a dependency that ran on its own since this task did.
+    // Persist the state each dependency with sources had when this task started, so a later
+    // invocation notices a dependency that ran on its own since, including one that finished
+    // while this task was running.
     let deps_hash_path = dependencies_hash_path(task, &root);
-    match dependency_fingerprint(source_dependencies, config).await? {
+    match dependency_snapshot {
         Some(fingerprint) => {
             if let Some(dir) = deps_hash_path.parent() {
                 file::create_dir_all(dir)?;
             }
-            file::write(&deps_hash_path, &fingerprint)?;
+            file::write(&deps_hash_path, fingerprint)?;
         }
         None => {
             let _ = std::fs::remove_file(&deps_hash_path);
@@ -1817,8 +1818,9 @@ async fn dependency_entries(
     Ok(entries)
 }
 
-/// What a task records about its dependencies with `sources`. `None` when it has none.
-async fn dependency_fingerprint(
+/// What a task records about its dependencies with `sources`, taken when it starts. `None`
+/// when it has none.
+pub(crate) async fn dependency_snapshot(
     source_dependencies: &[Task],
     config: &Arc<Config>,
 ) -> Result<Option<String>> {
@@ -1837,19 +1839,35 @@ async fn dependency_fingerprint(
 pub(crate) async fn unkeyed_dependency_inputs(
     config: &Arc<Config>,
     dependencies: &[Task],
-) -> Result<Vec<String>> {
+    persist_content_hash_cache: bool,
+) -> Vec<String> {
     let mut inputs = Vec::new();
     for dep in dependencies {
         if dep.sources.is_empty() {
             continue;
         }
-        let sources = task_cache_inputs(dep, config, false)
-            .await?
-            .map(|inputs| inputs.source_hash);
-        let root = task_cwd(dep, config).await?;
-        let upstream = file::read_to_string(dependencies_hash_path(dep, &root))
-            .map(|recorded| blake3::hash(recorded.as_bytes()).to_hex().to_string())
-            .ok();
+        let sources = match task_cache_inputs(dep, config, persist_content_hash_cache).await {
+            Ok(inputs) => inputs.map(|inputs| inputs.source_hash),
+            Err(err) => {
+                // The task still has to run. A key no other run can produce keeps it from
+                // reusing or sharing outputs that were built without this dependency's state.
+                warn!(
+                    "sources of dependency {} could not be hashed; a task that depends on it will not reuse cached outputs: {err}",
+                    dep.name
+                );
+                inputs.push(format!("dependency-sources:unreadable:{}", unique_suffix()));
+                continue;
+            }
+        };
+        let upstream = match task_cwd(dep, config).await {
+            Ok(root) => file::read_to_string(dependencies_hash_path(dep, &root))
+                .map(|recorded| blake3::hash(recorded.as_bytes()).to_hex().to_string())
+                .ok(),
+            Err(_) => {
+                inputs.push(format!("dependency-sources:unreadable:{}", unique_suffix()));
+                continue;
+            }
+        };
         // Arguments and environment values may carry rendered secrets, and the key is
         // uploaded to remote caches, so only a digest of the entry goes in.
         let entry = format!(
@@ -1865,7 +1883,15 @@ pub(crate) async fn unkeyed_dependency_inputs(
     }
     inputs.sort();
     inputs.dedup();
-    Ok(inputs)
+    inputs
+}
+
+fn unique_suffix() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    format!("{}-{nanos}", std::process::id())
 }
 
 /// Path to the stored output hash for a task.

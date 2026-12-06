@@ -23,7 +23,8 @@ use crate::task::task_run_log::TaskRunLog;
 use crate::task::task_scheduler::{Cover, SchedMsg};
 use crate::task::task_script_parser::subcommand_name_from_parse;
 use crate::task::task_source_checker::{
-    remove_auto_output, save_checksum, sources_are_fresh, task_cwd, unkeyed_dependency_inputs,
+    dependency_snapshot, remove_auto_output, save_checksum, sources_are_fresh, task_cwd,
+    unkeyed_dependency_inputs,
 };
 use crate::task::task_sources::TaskOutputsExt;
 use crate::task::workspace::git::WorkspaceGitRevisions;
@@ -914,6 +915,10 @@ impl TaskExecutor {
         // A `{ parallel = [...] }` script is part of its task's run: the task's own sources
         // check and cache entry cover it, so it has none of its own.
         let parallel_script = task.run_phase == TaskRunPhase::Script;
+        // The dependency state this run builds on, taken before anything runs so a dependency
+        // that finishes in another invocation meanwhile is not recorded as consumed.
+        let dependency_snapshot =
+            dependency_snapshot(&dependency_state.source_dependencies, config).await?;
         let artifact_cache_enabled = self.task_cache.enabled()
             && task.cache.as_ref().is_some_and(|cache| cache.enabled)
             && grant.is_empty()
@@ -922,7 +927,7 @@ impl TaskExecutor {
             && !parallel_script
             && !self.force
             && !dependency_state.any_did_work
-            && sources_are_fresh(task, config, &dependency_state.source_dependencies).await?
+            && sources_are_fresh(task, config, dependency_snapshot.as_deref()).await?
         {
             if !self.quiet(Some(task)) {
                 self.eprint(task, &prefix, "sources up-to-date, skipping");
@@ -1040,8 +1045,9 @@ impl TaskExecutor {
                         unkeyed_dependency_inputs(
                             config,
                             &dependency_state.unkeyed_source_dependencies,
+                            !self.dry_run,
                         )
-                        .await?,
+                        .await,
                     );
                     let cache = prepared
                         .finish(TaskCacheContext {
@@ -1080,12 +1086,8 @@ impl TaskExecutor {
                             && !dependency_state.any_unkeyed_did_work
                             && cache.is_current()
                             && (task.outputs.is_no_files()
-                                || sources_are_fresh(
-                                    task,
-                                    config,
-                                    &dependency_state.source_dependencies,
-                                )
-                                .await?)
+                                || sources_are_fresh(task, config, dependency_snapshot.as_deref())
+                                    .await?)
                         {
                             if !self.quiet(Some(task)) {
                                 self.eprint(task, &prefix, "sources up-to-date, skipping");
@@ -1114,12 +1116,8 @@ impl TaskExecutor {
                         && !self.force
                         && !dependency_state.any_unkeyed_did_work
                         && (task.outputs.is_no_files()
-                            || sources_are_fresh(
-                                task,
-                                config,
-                                &dependency_state.source_dependencies,
-                            )
-                            .await?)
+                            || sources_are_fresh(task, config, dependency_snapshot.as_deref())
+                                .await?)
                     {
                         cache.current_output().await
                     } else {
@@ -1177,12 +1175,9 @@ impl TaskExecutor {
                                         &prefix,
                                         &hit.output,
                                     );
-                                    if let Err(err) = save_checksum(
-                                        task,
-                                        config,
-                                        &dependency_state.source_dependencies,
-                                    )
-                                    .await
+                                    if let Err(err) =
+                                        save_checksum(task, config, dependency_snapshot.as_deref())
+                                            .await
                                     {
                                         warn!(
                                             "task {} artifact cache checksum update failed: {err}",
@@ -1545,7 +1540,7 @@ impl TaskExecutor {
         // A dry run ran nothing, so it must not record that the task caught up with its
         // dependencies.
         if !parallel_script && !self.dry_run {
-            save_checksum(task, config, &dependency_state.source_dependencies).await?;
+            save_checksum(task, config, dependency_snapshot.as_deref()).await?;
         }
         // A raw or interactive run stores no artifact, but its key still identifies the
         // outputs it produced, so dependents include it in their own keys.
