@@ -43,6 +43,8 @@ assert "mise install -C proj2 tiny"
 rm proj2/extra.toml
 cd other || exit 1
 assert_not_contains "mise prune --dry-run 2>&1" "tiny@3.1.0 is prunable"
+# its fragment is back, so nothing below is about this project
+echo '[env]' >../proj2/extra.toml
 
 # a fragment's template that cannot render from here keeps the file's own tools, and every
 # installation of the templated tool
@@ -66,9 +68,10 @@ assert "mise install -C proj3 tiny"
 # the versions of the templated tool the fragment names are unknown from here
 assert "mise install dummy@1.0.0 dummy@2.0.0"
 cd other || exit 1
-prune=$(mise prune --dry-run 2>&1)
+prune=$(mise prune --dry-run 2>&1) || fail "mise prune --dry-run failed: $prune"
 assert_contains "echo '$prune'" "error loading tracked config file"
-assert_contains "echo '$prune'" "proj3/mise.toml"
+assert_contains "echo '$prune' | grep 'error loading tracked config file'" "proj3/mise.toml"
+assert_not_contains "echo '$prune' | grep 'error loading tracked config file'" "proj2"
 assert_not_contains "echo '$prune'" "tiny@2.0.1 is prunable"
 assert_not_contains "echo '$prune'" "dummy@1.0.0 is prunable"
 assert_not_contains "echo '$prune'" "dummy@2.0.0 is prunable"
