@@ -300,25 +300,40 @@ impl WorkspaceProvider for UvWorkspaceProvider {
 /// - the workspace root's `pyproject.toml`: everything counts except `members` and `exclude`.
 ///
 /// A task at the workspace root, a project the workspace's `members` and `exclude` do not
-/// currently select, a lockfile that does not list the member, and any file that does not
-/// parse are all hashed whole.
+/// currently select, a project the lockfile does not list (for either file), a path that is a
+/// link out of the workspace, and any file that does not parse are all hashed whole.
 pub(crate) fn scoped_content_hash(task_root: &Path, file: &Path) -> Option<String> {
+    // The files the operating system opens, so that a link in either path cannot make the
+    // hash cover a different file than the one the task reads. A file that is itself a link
+    // to somewhere else leaves the task outside its directory, which hashes the file whole.
+    // (A platform whose canonical paths glob cannot match finds no members: also whole.)
+    let file = std::fs::canonicalize(file).ok()?;
+    let task_root = std::fs::canonicalize(task_root).ok()?;
     let name = file.file_name()?.to_str()?;
     if name != UV_LOCK && name != PYPROJECT_TOML {
         return None;
     }
     let workspace_dir = file.parent()?;
-    let (project_dir, project) = owning_project(task_root, workspace_dir)?;
+    let (project_dir, project) = owning_project(&task_root, workspace_dir)?;
     // A project the workspace no longer lists, or one it excludes, has a different environment
     // than its entries say: hash the whole file so that change is not hidden.
     let manifest = project_dir.join(PYPROJECT_TOML);
     if !member_manifests(workspace_dir).contains(&manifest) {
         return None;
     }
-    let contents = std::fs::read_to_string(file).ok()?;
-    let view = if name == UV_LOCK {
-        toml_lockfile::parse_uv_lock(&contents)?.local_view(&project)?
+    // Both files are read for what the lockfile says about the project: a project it does not
+    // list may have just been added to `members`, which only a relock records.
+    let lock = if name == UV_LOCK {
+        file.clone()
     } else {
+        workspace_dir.join(UV_LOCK)
+    };
+    let locked =
+        toml_lockfile::parse_uv_lock(&std::fs::read_to_string(lock).ok()?)?.local_view(&project)?;
+    let view = if name == UV_LOCK {
+        locked
+    } else {
+        let contents = std::fs::read_to_string(&file).ok()?;
         let mut pyproject = toml::from_str::<toml::Table>(&contents).ok()?;
         let workspace = pyproject
             .get_mut("tool")?
@@ -920,6 +935,18 @@ source = { registry = "https://pypi.org/simple" }
         // a project the lockfile does not list
         project(&root.join("d"), "d", "");
         assert_eq!(scoped_content_hash(&root.join("d"), &lock), None);
+        // a lockfile that is a link to another workspace's
+        #[cfg(unix)]
+        {
+            let other = tempdir().unwrap();
+            write(&other.path().join(UV_LOCK), LOCK);
+            let link = root.join("link");
+            std::os::unix::fs::symlink(other.path(), &link).unwrap();
+            assert_eq!(
+                scoped_content_hash(&root.join("a"), &link.join(UV_LOCK)),
+                None
+            );
+        }
         // a lockfile that does not parse
         write(&lock, "not = [valid");
         assert_eq!(scoped_content_hash(&root.join("a"), &lock), None);
@@ -962,6 +989,14 @@ source = { registry = "https://pypi.org/simple" }
             "[tool.uv.workspace]\nmembers = [\"a\", \"b\"]\nexclude = [\"a\"]\n",
         );
         assert_eq!(scoped_content_hash(&root.join("a"), &manifest), None);
+
+        // a member the lockfile does not list yet
+        project(&root.join("d"), "d", "");
+        write(
+            &manifest,
+            "[tool.uv.workspace]\nmembers = [\"a\", \"b\", \"d\"]\n",
+        );
+        assert_eq!(scoped_content_hash(&root.join("d"), &manifest), None);
 
         // a manifest of a project that is not a workspace root
         assert_eq!(

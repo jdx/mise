@@ -74,14 +74,14 @@ assert_contains_text "$output" "ran cli"
 assert_not_contains "mise run test-web ::: test-cli 2>&1" "ran "
 
 # A package only cli reaches reruns cli alone.
-sed -i 's/1\.16\.0/1\.17\.0/' uv.lock
+sed -i.bak 's/1\.16\.0/1\.17\.0/' uv.lock
 output=$(mise run test-web ::: test-cli 2>&1)
 assert_contains_text "$output" "ran cli"
 assert_not_contains_text "$output" "ran web"
 assert_not_contains "mise run test-web ::: test-cli 2>&1" "ran "
 
 # A package web reaches reruns web alone.
-sed -i 's/2\.32\.0/2\.33\.0/' uv.lock
+sed -i.bak 's/2\.32\.0/2\.33\.0/' uv.lock
 output=$(mise run test-web ::: test-cli 2>&1)
 assert_contains_text "$output" "ran web"
 assert_not_contains_text "$output" "ran cli"
@@ -93,7 +93,7 @@ cat <<'EOF2' >py/extra/pyproject.toml
 name = "extra"
 version = "0.1.0"
 EOF2
-sed -i 's/members = \["cli", "web"\]/members = ["cli", "extra", "web"]/' uv.lock
+sed -i.bak 's/members = \["cli", "web"\]/members = ["cli", "extra", "web"]/' uv.lock
 cat <<'EOF2' >>uv.lock
 
 [[package]]
@@ -104,7 +104,7 @@ EOF2
 assert_not_contains "mise run test-web ::: test-cli 2>&1" "ran "
 
 # Anything else in the lockfile still reruns both.
-sed -i 's/>=3\.12/>=3.13/' uv.lock
+sed -i.bak 's/>=3\.12/>=3.13/' uv.lock
 output=$(mise run test-web ::: test-cli 2>&1)
 assert_contains_text "$output" "ran web"
 assert_contains_text "$output" "ran cli"

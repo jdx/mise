@@ -2096,11 +2096,10 @@ fn file_contents_to_hash(
     metadatas: &[(PathBuf, fs::Metadata)],
     cache: &mut ContentHashCache,
 ) -> Result<String> {
-    let root = lexical_normalize(root);
     let mut content_hashes: Vec<(&PathBuf, String)> = Vec::new();
     let mut next: ContentHashCache = BTreeMap::new();
     for (path, metadata) in metadatas {
-        if let Some(hash) = uv::scoped_content_hash(&root, &lexical_normalize(path)) {
+        if let Some(hash) = uv::scoped_content_hash(root, path) {
             content_hashes.push((path, hash));
             continue;
         }
