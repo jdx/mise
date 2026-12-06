@@ -1308,8 +1308,9 @@ async fn keep_daemon_provider_tools(
     // One at a time, so an invalid provider doesn't leave the others unprotected.
     for name in names {
         let selected = std::iter::once(name.clone()).collect();
-        let result: Result<()> = async {
+        let result: Result<Vec<_>> = async {
             let providers = crate::daemons::providers::load_selected(&files, Some(&selected))?;
+            let mut resolved = vec![];
             for provider in providers.values() {
                 let daemon = provider.daemon()?;
                 if daemon.tool.is_none() {
@@ -1317,19 +1318,27 @@ async fn keep_daemon_provider_tools(
                 }
                 // The provider installs and starts its tool against its own
                 // configuration, so a project's aliases don't change which version it needs.
-                let (provider_config, ts) =
+                resolved.push((
+                    provider.source.clone(),
                     crate::daemons::glue::resolve_provider_tool(&name, &provider.source, &daemon)
-                        .await?;
-                collect_needed_versions(&provider_config, &ts, offline, &provider.source, needed)
-                    .await?;
+                        .await?,
+                ));
             }
-            Ok(())
+            Ok(resolved)
         }
         .await;
-        if let Err(err) = result {
-            crate::config::report_tracked_problem(&format!(
+        match result {
+            // Collecting is not isolated: an error here means the inventory is
+            // incomplete, and prune must not remove anything on that basis.
+            Ok(resolved) => {
+                for (source, (provider_config, ts)) in resolved {
+                    collect_needed_versions(&provider_config, &ts, offline, &source, needed)
+                        .await?;
+                }
+            }
+            Err(err) => crate::config::report_tracked_problem(&format!(
                 "error loading daemon provider {name}: {err:#}"
-            ));
+            )),
         }
     }
     Ok(())
