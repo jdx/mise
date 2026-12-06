@@ -2487,7 +2487,8 @@ pub fn implied_source(target: &Path) -> Result<PathBuf> {
     let home: &Path = &dirs::TILDE_HOME;
     let rel = target.strip_prefix(home).map_err(|_| {
         eyre::eyre!(
-            "source is required for targets outside $HOME: {}",
+            "source is required for targets outside the home directory {}: {}",
+            home.display(),
             target.display_user()
         )
     })?;
@@ -4167,11 +4168,12 @@ fn records_created_dirs(req: &FileRequest) -> bool {
 /// over it. Only directories strictly inside `home` qualify: `home` itself,
 /// everything above it, and everything outside it (such as `/opt/app` for a
 /// target `/opt/app/file`) may be shared with other software, so they stay
-/// even when mise created them.
+/// even when mise created them. The user's own home directory stays too when
+/// `MISE_TILDE_HOME` puts it inside `home`.
 fn created_dirs_to_prune(target: &Path, created: &[PathBuf], home: &Path) -> Vec<PathBuf> {
     let mut chain = vec![];
     for dir in target.ancestors().skip(1) {
-        if dir == home || !dir.starts_with(home) {
+        if dir == home || dir == *dirs::HOME || !dir.starts_with(home) {
             break;
         }
         if created.iter().any(|c| c == dir) {

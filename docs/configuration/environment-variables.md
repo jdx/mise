@@ -57,6 +57,11 @@ Locations mise derives from the home directory itself stay where they are:
 the default config, data, cache, and state directories, `.netrc`, and the
 config files of other tools.
 
+If dotfiles history already has files saved under `~`, saves leave them
+unchanged after `~` moves, until you copy them into the new home and run
+`mise dot save --rehome`. See
+[After your home directory moves](/dotfiles/history.html#rehome).
+
 ## Config files {#config-files}
 
 ### `MISE_<TOOL>_VERSION` {#mise-tool-version}

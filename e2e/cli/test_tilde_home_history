@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# When `~` moves (MISE_TILDE_HOME), files history saved from the old home are
+# not deleted by the next save just because the new home lacks them: saves
+# carry them until `mise dot save --rehome` captures them from the new home.
+require_cmd git
+repository="$MISE_STATE_DIR/history/repo.git"
+
+echo one >~/.rehomerc
+assert_succeed "mise dotfiles track ~/.rehomerc"
+assert "git --git-dir=$repository show HEAD:home/.rehomerc" one
+
+alt="$TMPDIR/alt-home"
+mkdir -p "$alt"
+export MISE_TILDE_HOME="$alt"
+
+# the new home has no .rehomerc: saved, it would be a deletion
+assert_contains "mise dotfiles save 2>&1" "mise dot save --rehome"
+assert "git --git-dir=$repository show HEAD:home/.rehomerc" one
+
+# an edit there is not captured either until the move is confirmed
+echo two >"$alt/.rehomerc"
+assert_succeed "mise dotfiles save"
+assert "git --git-dir=$repository show HEAD:home/.rehomerc" one
+
+# a file tracked for the first time in the new home is saved at once
+echo fresh >"$alt/.freshrc"
+assert_succeed "mise dotfiles track $alt/.freshrc"
+assert "git --git-dir=$repository show HEAD:home/.freshrc" fresh
+assert "git --git-dir=$repository show HEAD:home/.rehomerc" one
+
+assert_succeed "mise dotfiles save --rehome"
+assert "git --git-dir=$repository show HEAD:home/.rehomerc" two
+
+# from then on saves read the new home
+echo three >"$alt/.rehomerc"
+assert_succeed "mise dotfiles save"
+assert "git --git-dir=$repository show HEAD:home/.rehomerc" three
+
+# moving `~` back is a move too
+unset MISE_TILDE_HOME
+rm ~/.rehomerc
+assert_contains "mise dotfiles save 2>&1" "mise dot save --rehome"
+assert "git --git-dir=$repository show HEAD:home/.rehomerc" three

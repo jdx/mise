@@ -130,6 +130,27 @@ Commands that change tracked files, such as `mise bootstrap`, `mise dot apply`,
 and `mise dot rollback`, save their own checkpoints before and after their
 work; see [operation checkpoints](/dotfiles/reference.html#operation-checkpoints).
 
+### After your home directory moves {#rehome}
+
+History saves files under `~` relative to your home directory, so a history
+can follow you to a machine whose home is elsewhere. On one machine, `~` can
+move when you set or change
+[`MISE_TILDE_HOME`](/configuration/environment-variables.html#mise-tilde-home).
+The files saved from the old home are not in the new one yet, and saving them
+from there would record them as deleted. So after a move, saves and the
+watcher leave every file saved under `~` unchanged, and `mise dot save` says
+so. Files you track for the first time in the new home are saved as usual.
+
+Copy the files into the new home, then save once with `--rehome` to capture
+them from there:
+
+```sh
+mise dot save --rehome
+```
+
+Later saves read the new home. Setting `MISE_TILDE_HOME` back instead resumes
+saving from the old home.
+
 ## Save automatically {#automatic-saves}
 
 The watcher is a background service that saves changes to tracked files,

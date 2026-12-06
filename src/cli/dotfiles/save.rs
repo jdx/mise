@@ -26,6 +26,11 @@ use crate::system::history::tracked::{display_to_tree_path, normalize_target};
 /// so a machine added to the list can read every file. This machine must be
 /// able to unlock each one; otherwise nothing is saved and the error lists
 /// each file it cannot unlock.
+///
+/// After `~` moves to another directory, for example when `MISE_TILDE_HOME`
+/// is set or changed, saves leave the files history saved under `~`
+/// unchanged instead of recording them as deleted in the new home. Copy them
+/// there, then save with `--rehome` to capture them from the new home.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     example("mise dot save", help = "Save every tracked file that changed"),
@@ -40,6 +45,10 @@ use crate::system::history::tracked::{display_to_tree_path, normalize_target};
     example(
         "mise dot save --re-encrypt",
         help = "Re-encrypt every encrypted file after changing recipients"
+    ),
+    example(
+        "mise dot save --rehome",
+        help = "Save the files under ~ from where it is now, after it moved"
     )
 )]
 pub(crate) struct DotfilesSave {
@@ -70,6 +79,11 @@ pub(crate) struct DotfilesSave {
     /// Re-encrypt every saved encrypted file to the current recipients
     #[usage(long)]
     re_encrypt: bool,
+
+    /// Save the files under ~ from where it is now, although history saved
+    /// them from another home directory
+    #[usage(long)]
+    rehome: bool,
 }
 
 impl DotfilesSave {
@@ -181,6 +195,9 @@ impl DotfilesSave {
         if self.re_encrypt {
             args.push("--re-encrypt".into());
         }
+        if self.rehome {
+            args.push("--rehome".into());
+        }
         args.push("--".into());
         args.extend(paths.iter().map(|path| path.clone().into_os_string()));
         args
@@ -235,6 +252,7 @@ impl DotfilesSave {
         draft.task = self.task.clone();
         draft.labels = self.label.clone();
         draft.re_encrypt = self.re_encrypt;
+        draft.rehome = self.rehome;
         tokio::task::spawn_blocking(move || self.save_checkpoint(&store, &tracked, draft)).await?
     }
 

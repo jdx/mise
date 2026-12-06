@@ -72,6 +72,9 @@ pub struct Draft {
     /// changes again files it changed: a run of edits to one file becomes
     /// one checkpoint. Set by the watcher.
     pub fold_within: Option<std::time::Duration>,
+    /// Capture the files under `~` from where it is now, although the
+    /// history saved them from another home: see `super::home_root`.
+    pub rehome: bool,
 }
 
 impl Draft {
@@ -389,12 +392,50 @@ impl Store {
             Some(repo) => Some(super::held::Held::load(repo)?),
             None => None,
         };
-        let streams = match (&self.repo, &held) {
+        let mut streams = match (&self.repo, &held) {
             (Some(repo), Some(held)) => {
                 super::held::streams(repo, held, parent_commit.as_deref(), &walk)?
             }
             _ => super::held::Streams::default(),
         };
+        // after `~` moved, what the history saved under it is carried, not
+        // compared with the new home: see `super::home_root`
+        let home_moved_from = match &self.repo {
+            Some(repo) if !draft.rehome => {
+                super::home_root::moved_from(repo, parent_commit.as_deref())?
+            }
+            _ => None,
+        };
+        if let (Some(previous), Some(repo), Some(parent)) =
+            (&home_moved_from, &self.repo, parent_commit.as_deref())
+        {
+            let mut moved = vec![];
+            for (index, entry) in walk.entries.iter().enumerate() {
+                let stream = entry.tree_path(&entry.path)?;
+                // an entry with nothing saved under the old home is new here
+                if super::home_root::is_home_stream(&stream)
+                    && repo.object_at(parent, &stream)?.is_some()
+                {
+                    if !streams.carry.contains(&index) {
+                        streams.carry.push(index);
+                    }
+                    moved.push(entry.display());
+                }
+            }
+            if !moved.is_empty() && !draft.protective && heard(&draft) {
+                self.deliver_capture_notices(
+                    &[format!(
+                        "history: ~ is now {}, but {} saved from {}; saves leave {} unchanged until you copy {} into the new home and run `mise dot save --rehome`, or set MISE_TILDE_HOME back",
+                        display_path(super::sync::layout::Roots::current().home),
+                        moved.join(", "),
+                        display_path(previous),
+                        if moved.len() == 1 { "it" } else { "them" },
+                        if moved.len() == 1 { "it" } else { "them" },
+                    )],
+                    true,
+                );
+            }
+        }
         // said to a save the user ran; a pull's own protective capture is
         // about to apply these, and the watcher's would repeat it on every
         // edit
@@ -615,6 +656,11 @@ impl Store {
             }
             if let (Some(repo), Some(held)) = (&self.repo, &mut held) {
                 observe_held(repo, held, streams, parent_commit.as_deref())?;
+            }
+            if let Some(repo) = &self.repo
+                && home_moved_from.is_none()
+            {
+                super::home_root::record(repo)?;
             }
             if draft.re_encrypt {
                 info!("history: {}", re_encrypt_report(&re_encrypted));
@@ -854,6 +900,9 @@ impl Store {
             super::enrollment::confirm(&self.state_dir, repo, tracked)?;
             if let Some(held) = &mut held {
                 observe_held(repo, held, streams, parent_commit.as_deref())?;
+            }
+            if home_moved_from.is_none() {
+                super::home_root::record(repo)?;
             }
         }
         if draft.re_encrypt && snapshot.is_some() {

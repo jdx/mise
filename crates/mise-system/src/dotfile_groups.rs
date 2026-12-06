@@ -1417,7 +1417,7 @@ fn remove_no_follow(root: &Path, target: &Path) -> Result<()> {
 }
 
 /// Remove empty directories from `dir` up to, but not including, `root`,
-/// and never the home directory. Under a root that records the directories
+/// and never the home directory (`~` or the user's own). Under a root that records the directories
 /// mise created there, only those go: an empty one of the user's stays.
 fn remove_empty_dirs(dir: &Path, root: &Path, created: &CreatedDirs) -> Result<()> {
     let mut removed = vec![];
@@ -1426,6 +1426,7 @@ fn remove_empty_dirs(dir: &Path, root: &Path, created: &CreatedDirs) -> Result<(
         if d == root
             || !d.starts_with(root)
             || d == *dirs::TILDE_HOME
+            || d == *dirs::HOME
             || !created.may_remove(root, d)
             || !d.is_dir()
             || d.read_dir()?.next().is_some()

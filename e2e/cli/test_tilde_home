@@ -41,5 +41,11 @@ TOML
 mise trust
 assert_contains "mise env -s bash" "$alt/bin"
 
+# a `path:` version saved as `~/…` reads back as the same directory
+mkdir -p "$alt/mydummy"
+mise use "dummy@path:$alt/mydummy"
+assert_contains "cat mise.toml" 'dummy = "path:~/mydummy"'
+assert "mise where dummy" "$alt/mydummy"
+
 # a relative value is ignored with a warning
 assert_contains "MISE_TILDE_HOME=relative mise dotfiles apply --dry-run 2>&1" "MISE_TILDE_HOME must be an absolute path"

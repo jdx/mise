@@ -446,14 +446,16 @@ fn quote_untrust_path(
         if windows {
             return shell_words::quote(&full).into_owned();
         }
-        let shown = mise_util::file::display_path(path);
-        // The home directory itself: `'~'` would name a directory called `~`.
-        if shown == "~" {
-            return shown;
-        }
-        match shown.strip_prefix("~/") {
-            Some(rest) => format!("~/{}", shell_words::quote(rest)),
-            None => shell_words::quote(&shown).into_owned(),
+        // The shell expands `~` to its own `$HOME`, so this is the home directory even when
+        // `MISE_TILDE_HOME` makes mise show another directory as `~`.
+        let home: &Path = &crate::dirs::HOME;
+        match path.strip_prefix(home) {
+            // The home directory itself: `'~'` would name a directory called `~`.
+            Ok(rest) if home != Path::new("/") && rest.as_os_str().is_empty() => "~".to_string(),
+            Ok(rest) if home != Path::new("/") => {
+                format!("~/{}", shell_words::quote(&rest.to_string_lossy()))
+            }
+            _ => shell_words::quote(&full).into_owned(),
         }
     };
     match shell {

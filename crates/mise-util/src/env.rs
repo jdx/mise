@@ -60,7 +60,7 @@ pub static TILDE_HOME: Lazy<PathBuf> = Lazy::new(|| {
     };
     let path = PathBuf::from(value);
     if path.is_absolute() {
-        path
+        tilde_home_from(&path)
     } else {
         warn!(
             "MISE_TILDE_HOME must be an absolute path, ignoring {}",
@@ -69,6 +69,33 @@ pub static TILDE_HOME: Lazy<PathBuf> = Lazy::new(|| {
         HOME.clone()
     }
 });
+
+/// `MISE_TILDE_HOME` as a root that paths can be compared with: `.`, `..` and a trailing
+/// separator are folded lexically, as targets are. On Windows, where a typed path can differ from
+/// the file system's spelling only in case, the directory's own spelling is used when it exists;
+/// a canonical form that differs in more than case (a junction resolved, say) is not taken, so
+/// paths under the directory as given still match.
+fn tilde_home_from(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            component => normalized.push(component.as_os_str()),
+        }
+    }
+    if cfg!(windows)
+        && let Ok(canonical) = dunce::canonicalize(&normalized)
+        && canonical
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&normalized.to_string_lossy())
+    {
+        return canonical;
+    }
+    normalized
+}
 
 pub static EDITOR: Lazy<String> = Lazy::new(|| {
     var("VISUAL")
