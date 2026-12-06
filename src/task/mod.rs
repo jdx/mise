@@ -1261,7 +1261,7 @@ enum Ctx {
 /// at the start, after a separator or after a keyword such as `then`, but not as an argument.
 fn starts_command(before: &str) -> bool {
     let before = before.trim_end();
-    if before.is_empty() || before.ends_with(['(', ';', '&', '|', '{', '!']) {
+    if before.is_empty() || before.ends_with(['(', ')', ';', '&', '|', '{', '!']) {
         return true;
     }
     // a keyword counts only where it is a command itself, not as an argument
@@ -8645,6 +8645,13 @@ EOF
 #USAGE flag "--two"
 TWO
 echo "<<NEVER_CLOSED"
+u="$(if (true) then case x in
+  x)
+    cat <<SUBCOND
+#USAGE flag "--generated-subcond"
+SUBCOND
+    ;;
+esac; fi)"
 v="$(echo then case)"
 cat <<THENARG
 #USAGE flag "--generated-thenarg"
