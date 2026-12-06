@@ -1535,6 +1535,7 @@ fn resolution_verification_key(
     project: &str,
     version: &str,
     opts: &PackslipOptions<'_>,
+    checks: &BundleChecks,
     stamp: Option<&crate::packslip_stamps::Stamp>,
     vendor: &Vendor,
     pins: String,
@@ -1558,8 +1559,10 @@ fn resolution_verification_key(
     {
         signer.insert("pubkey_file", text);
     }
-    if let Some(text) = opts.trusted_root_text()? {
-        signer.insert("trusted_root_file", trusted_root_digest(Some(&text)));
+    // The root the verification used, read once with it, so a file that
+    // changes in between cannot file one root's verdict under another's key.
+    if let Some(text) = &checks.trusted_root {
+        signer.insert("trusted_root_file", trusted_root_digest(Some(text)));
     }
     let key = ResolutionVerificationKey {
         project,
@@ -2031,7 +2034,8 @@ impl PackslipBackend {
         stamp: Option<&crate::packslip_stamps::Stamp>,
     ) -> Result<(Statement, Accepted)> {
         let vendor = self.vendor_entry(project, tv, pin, opts).await?;
-        self.verified_vendor_release(project, tv, pin, opts, stamp, vendor)
+        let checks = opts.checks(project).await?;
+        self.verified_vendor_release(project, tv, pin, opts, &checks, stamp, vendor)
             .await
     }
 
@@ -2042,6 +2046,7 @@ impl PackslipBackend {
         tv: &ToolVersion,
         pin: &Pin,
         opts: &PackslipOptions<'_>,
+        checks: &BundleChecks,
         stamp: Option<&crate::packslip_stamps::Stamp>,
         vendor: Vendor,
     ) -> Result<(Statement, Accepted)> {
@@ -2089,8 +2094,7 @@ impl PackslipBackend {
         let forge = pin
             .forge(project, tv.lock_platforms.values(), &text)
             .await?;
-        let checks = opts.checks(project).await?;
-        let accepted = verify_bundle(&text, pin, forge.as_ref(), &checks, &[])?;
+        let accepted = verify_bundle(&text, pin, forge.as_ref(), checks, &[])?;
         check_list_still_missing(project, &located, accepted.check.as_ref())?;
         let verified = &accepted.verified;
         if (verified.project != project && accepted.check.is_none())
@@ -2235,10 +2239,12 @@ impl PackslipBackend {
         stamp: Option<&crate::packslip_stamps::Stamp>,
     ) -> Result<ResolutionVerification> {
         let vendor = self.vendor_entry(project, tv, pin, opts).await?;
+        let checks = opts.checks(project).await?;
         let key = resolution_verification_key(
             project,
             &tv.version,
             opts,
+            &checks,
             stamp,
             &vendor,
             pins_digest()?,
@@ -2258,7 +2264,7 @@ impl PackslipBackend {
                 tv.version
             );
             let (statement, Accepted { verified, .. }) = self
-                .verified_vendor_release(project, tv, pin, opts, stamp, vendor.clone())
+                .verified_vendor_release(project, tv, pin, opts, &checks, stamp, vendor.clone())
                 .await?;
             Ok(ResolutionVerification {
                 key: key.clone(),
@@ -4171,6 +4177,7 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
                 project,
                 "1.0.0",
                 &PackslipOptions::new(raw),
+                &BundleChecks::public(),
                 None,
                 vendor,
                 "pins".into(),
@@ -4213,6 +4220,7 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
                 project,
                 "1.0.0",
                 &PackslipOptions::new(&opts(&[])),
+                &BundleChecks::public(),
                 Some(&stamp(digest)),
                 &Vendor::NoList,
                 "pins".into(),
@@ -4229,6 +4237,7 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
                 project,
                 "1.0.0",
                 &PackslipOptions::new(&opts(&[])),
+                &BundleChecks::public(),
                 None,
                 &Vendor::NoList,
                 pins.into(),
@@ -4237,6 +4246,25 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
         };
         assert_eq!(base, pinned("pins"));
         assert_ne!(base, pinned("other pins"));
+
+        // The key holds the trust root the verification read, by content.
+        let rooted = |root: &str| {
+            resolution_verification_key(
+                project,
+                "1.0.0",
+                &PackslipOptions::new(&opts(&[])),
+                &BundleChecks {
+                    require_log: true,
+                    trusted_root: Some(root.into()),
+                },
+                None,
+                &Vendor::NoList,
+                "pins".into(),
+            )
+            .unwrap()
+        };
+        assert_ne!(base, rooted("root a"));
+        assert_ne!(rooted("root a"), rooted("root b"));
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pins.toml");
         let none = pins_digest_at(&path).unwrap();
