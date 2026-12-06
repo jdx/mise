@@ -1076,7 +1076,13 @@ fn parse_task_script_text_usage(
     // mise's, in the text already read. An untrusted task's are checked like its own before
     // they are parsed.
     if raw.trim().is_empty() {
-        let (raw, late) = usage_lib_script_text(text);
+        let (raw, theirs) = usage_lib_script_text(text);
+        // When usage-lib's rules read nothing either, such as past a bare `--USAGE` whose
+        // marker they do not know, the line mise's own scan found is still an ignored one.
+        let late = match raw.trim().is_empty() {
+            true => theirs.or(late),
+            false => theirs,
+        };
         warn_ignored_usage_line(file, late);
         if !trusted {
             refuse_usage_file_reads(file, &raw)?;

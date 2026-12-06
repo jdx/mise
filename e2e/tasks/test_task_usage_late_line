@@ -38,3 +38,13 @@ TASK
 
 assert_not_contains "mise tasks info example 2>&1" "is ignored"
 assert_contains "mise run example bar" "ran-bar"
+
+# a first block that declares nothing still has lines after it
+cat <<'TASK' >mise-tasks/example
+#!/usr/bin/env bash
+# USAGE
+echo ran
+# USAGE flag "--late"
+TASK
+
+assert_contains "mise tasks info example 2>&1" "mise-tasks/example:4: this #USAGE line is ignored"
