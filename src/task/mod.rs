@@ -1243,35 +1243,38 @@ fn parse_task_usage_raw(
     Ok(spec)
 }
 
+/// What the scan is inside of; the numbers count the parentheses opened inside it.
+enum Ctx {
+    Single,
+    /// `$'...'`, where a backslash escapes the next byte
+    AnsiC,
+    Double,
+    Sub(usize),
+    Arith(usize),
+    Param,
+    /// a `${...}` inside double quotes, whose text is still quoted
+    QuotedParam,
+}
+
 /// The heredocs a line of shell opens, in order: how the terminator may be indented (`-` for
 /// tabs, `~` for any whitespace, nothing for not at all) and the delimiter word.
 ///
 /// A `<<` inside quotes, in a `<<<` here-string, in `((` arithmetic or after a `#` comment
 /// opens nothing. A command substitution is code again, even inside double quotes.
-fn heredoc_openers(line: &str) -> Vec<(char, String)> {
-    /// What the scan is inside of; the numbers count the parentheses opened inside it.
-    enum Ctx {
-        Single,
-        Double,
-        Sub(usize),
-        Arith(usize),
-        Param,
-        /// a `${...}` inside double quotes, whose text is still quoted
-        QuotedParam,
-    }
+fn heredoc_openers(line: &str, stack: &mut Vec<Ctx>) -> Vec<(char, String)> {
     let b = line.as_bytes();
     let mut openers = vec![];
-    // empty is plain code
-    let mut stack: Vec<Ctx> = vec![];
     // the byte a backslash just escaped
     let mut escaped = None;
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
         let rest = &b[i..];
-        if matches!(stack.last(), Some(Ctx::Single)) {
+        if matches!(stack.last(), Some(Ctx::Single | Ctx::AnsiC)) {
             if c == b'\'' {
                 stack.pop();
+            } else if c == b'\\' && matches!(stack.last(), Some(Ctx::AnsiC)) {
+                i += 1;
             }
         } else if c == b'\\' {
             escaped = Some(i + 1);
@@ -1306,7 +1309,11 @@ fn heredoc_openers(line: &str) -> Vec<(char, String)> {
                 stack.pop();
             }
         } else if c == b'\'' {
-            stack.push(Ctx::Single);
+            stack.push(if i > 0 && b[i - 1] == b'$' {
+                Ctx::AnsiC
+            } else {
+                Ctx::Single
+            });
         } else if c == b'"' {
             stack.push(Ctx::Double);
         } else if rest.starts_with(b"((") {
@@ -1414,14 +1421,17 @@ fn heredoc_lines(lines: &[&str]) -> HashSet<usize> {
     }
     let mut body = HashSet::new();
     let mut next = 0;
+    // what a line leaves open, such as a quote that ends on a later line
+    let mut stack = vec![];
     for (i, line) in lines.iter().enumerate() {
         let code = line.trim_start();
-        if i < next || code.starts_with('#') || code.starts_with("//") {
+        let comment = ["#", "//", "--", "::"].iter().any(|m| code.starts_with(m));
+        if i < next || (stack.is_empty() && comment) {
             continue;
         }
         // several heredocs opened on one line follow each other
         let mut end = i;
-        for (indent, word) in heredoc_openers(line) {
+        for (indent, word) in heredoc_openers(line, &mut stack) {
             let closers = match indent {
                 '-' => &tabs,
                 '~' => &spaces,
@@ -8597,6 +8607,16 @@ EOF
 #USAGE flag "--two"
 TWO
 echo "<<NEVER_CLOSED"
+x='first
+second'; cat <<MULTI
+#USAGE flag "--generated-multiline"
+MULTI
+printf '%s\n' $'it\'s #'; cat <<ANSI
+#USAGE flag "--generated-ansi"
+ANSI
+-- <<'--'
+#USAGE flag "--kept-lua"
+--
 printf '%s\n' "${value:-"{}"}"; cat <<NESTEDQ
 #USAGE flag "--generated-nestedq"
 NESTEDQ
@@ -8655,7 +8675,7 @@ QUOTED
 "#;
         assert_eq!(
             super::extract_usage_from_comments(script),
-            "arg \"<name>\"\nflag \"--qp\"\nflag \"--kept\"\nflag \"--also-kept\""
+            "arg \"<name>\"\nflag \"--kept-lua\"\nflag \"--qp\"\nflag \"--kept\"\nflag \"--also-kept\""
         );
     }
 
