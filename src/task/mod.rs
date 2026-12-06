@@ -1256,6 +1256,8 @@ fn heredoc_openers(line: &str) -> Vec<(char, String)> {
         Sub(usize),
         Arith(usize),
         Param,
+        /// a `${...}` inside double quotes, whose text is still quoted
+        QuotedParam,
     }
     let b = line.as_bytes();
     let mut openers = vec![];
@@ -1278,7 +1280,8 @@ fn heredoc_openers(line: &str) -> Vec<(char, String)> {
             stack.push(Ctx::Sub(0));
             i += 1;
         } else if rest.starts_with(b"${") {
-            stack.push(Ctx::Param);
+            let quoted = matches!(stack.last(), Some(Ctx::Double | Ctx::QuotedParam));
+            stack.push(if quoted { Ctx::QuotedParam } else { Ctx::Param });
             i += 1;
         } else if let Some(Ctx::Arith(depth)) = stack.last_mut() {
             if c == b'(' {
@@ -1288,6 +1291,10 @@ fn heredoc_openers(line: &str) -> Vec<(char, String)> {
             } else if rest.starts_with(b"))") {
                 stack.pop();
                 i += 1;
+            }
+        } else if matches!(stack.last(), Some(Ctx::QuotedParam)) {
+            if c == b'}' {
+                stack.pop();
             }
         } else if matches!(stack.last(), Some(Ctx::Double)) {
             if c == b'"' {
@@ -1314,7 +1321,7 @@ fn heredoc_openers(line: &str) -> Vec<(char, String)> {
             }
         } else if c == b'#'
             && !matches!(stack.last(), Some(Ctx::Param))
-            && (i == 0 || b[i - 1].is_ascii_whitespace())
+            && (i == 0 || b[i - 1].is_ascii_whitespace() || b";|&(".contains(&b[i - 1]))
         {
             break;
         } else if rest.starts_with(b"<<") {
@@ -8583,6 +8590,10 @@ EOF
 #USAGE flag "--two"
 TWO
 echo "<<NEVER_CLOSED"
+echo hi;# <<SEMICOLON
+printf '%s\n' "${value:-cat <<QP }"
+#USAGE flag "--qp"
+QP
 echo ${value:- # }; cat <<PARAM
 #USAGE flag "--generated-param"
 PARAM
@@ -8631,7 +8642,7 @@ QUOTED
 "#;
         assert_eq!(
             super::extract_usage_from_comments(script),
-            "arg \"<name>\"\nflag \"--kept\"\nflag \"--also-kept\""
+            "arg \"<name>\"\nflag \"--qp\"\nflag \"--kept\"\nflag \"--also-kept\""
         );
     }
 
