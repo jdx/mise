@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+
+# a `#USAGE` line after the first block is ignored, and mise says which line
+
+mkdir -p mise-tasks
+cat <<'TASK' >mise-tasks/example
+#!/usr/bin/env bash
+#USAGE cmd "foo"
+cmd_foo() {
+	echo ran-foo
+}
+
+#USAGE cmd "bar"
+cmd_bar() {
+	echo ran-bar
+}
+
+"cmd_${usage_cmd}"
+TASK
+chmod +x mise-tasks/example
+
+assert_contains "mise tasks info example 2>&1" "mise-tasks/example:7: this #USAGE line is ignored"
+assert_contains "mise run example foo" "ran-foo"
+
+cat <<'TASK' >mise-tasks/example
+#!/usr/bin/env bash
+#USAGE cmd "foo"
+#USAGE cmd "bar"
+cmd_foo() {
+	echo ran-foo
+}
+cmd_bar() {
+	echo ran-bar
+}
+
+"cmd_${usage_cmd}"
+TASK
+
+assert_not_contains "mise tasks info example 2>&1" "is ignored"
+assert_contains "mise run example bar" "ran-bar"
+
+# a first block that declares nothing still has lines after it
+cat <<'TASK' >mise-tasks/example
+#!/usr/bin/env bash
+# USAGE
+echo ran
+# USAGE flag "--late"
+TASK
+
+assert_contains "mise tasks info example 2>&1" "mise-tasks/example:4: this #USAGE line is ignored"
+
+# and the first of them is the one named
+cat <<'TASK' >mise-tasks/example
+#!/usr/bin/env bash
+# USAGE
+echo ran
+# USAGE flag "--a"
+#USAGE
+echo ran
+#USAGE flag "--b"
+TASK
+
+assert_contains "mise tasks info example 2>&1" "mise-tasks/example:4: this #USAGE line is ignored"
