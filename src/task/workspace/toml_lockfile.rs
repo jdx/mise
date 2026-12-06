@@ -135,6 +135,48 @@ impl LockedPackages {
     }
 }
 
+impl LockedPackages {
+    /// What the environment of the local package `name` is locked from: its
+    /// closure, plus the packages no local package reaches, which are locked
+    /// for the whole workspace (see [`affected_projects`]), plus everything
+    /// outside the package list except the workspace's member list. `None`
+    /// when `name` is not exactly one local package.
+    pub(super) fn local_view(&self, name: &str) -> Option<toml::Table> {
+        let mut locals = self
+            .packages
+            .iter()
+            .filter(|(_, package)| package.local && package.name == name);
+        let (key, _) = locals.next()?;
+        if locals.next().is_some() {
+            return None;
+        }
+        let mut keys = self.closure(key);
+        let mut reached = BTreeSet::new();
+        for (key, package) in &self.packages {
+            if package.local {
+                reached.extend(self.closure(key));
+            }
+        }
+        for key in self.packages.keys().filter(|key| !reached.contains(*key)) {
+            keys.extend(self.closure(key));
+        }
+        let mut view = self.other.clone();
+        if let Some(toml::Value::Table(manifest)) = view.get_mut("manifest") {
+            manifest.remove("members");
+        }
+        view.insert(
+            "package".to_string(),
+            toml::Value::Array(
+                keys.iter()
+                    .filter_map(|key| self.packages.get(key))
+                    .map(|package| package.entry.clone())
+                    .collect(),
+            ),
+        );
+        Some(view)
+    }
+}
+
 /// Projects of `provider` whose locked dependencies differ between `before` and
 /// `after`. Returns every project of `provider` when the change cannot be
 /// attributed: either side is missing or unparseable, something outside the

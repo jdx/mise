@@ -288,6 +288,69 @@ impl WorkspaceProvider for UvWorkspaceProvider {
     }
 }
 
+/// A content hash of `file`, a source of a task running in `task_root`, that leaves out what
+/// cannot change the task's uv environment, or `None` to hash the whole file.
+///
+/// It applies when the task runs inside a workspace member (the nearest `pyproject.toml` with a
+/// `[project]` table above `task_root` is below the file's directory) and `file` is
+///
+/// - the workspace's `uv.lock`: only the member's locked dependencies count, with the packages no
+///   member reaches (locked for the whole workspace) and everything outside the package list,
+///   but not `manifest.members`;
+/// - the workspace root's `pyproject.toml`: everything counts except `members` and `exclude`.
+///
+/// A task at the workspace root, a lockfile that does not list the member, and any file that
+/// does not parse are all hashed whole.
+pub(crate) fn scoped_content_hash(task_root: &Path, file: &Path) -> Option<String> {
+    let name = file.file_name()?.to_str()?;
+    if name != UV_LOCK && name != PYPROJECT_TOML {
+        return None;
+    }
+    let workspace_dir = file.parent()?;
+    let project = owning_project(task_root, workspace_dir)?;
+    let contents = std::fs::read_to_string(file).ok()?;
+    let view = if name == UV_LOCK {
+        toml_lockfile::parse_uv_lock(&contents)?.local_view(&project)?
+    } else {
+        let mut pyproject = toml::from_str::<toml::Table>(&contents).ok()?;
+        let workspace = pyproject
+            .get_mut("tool")?
+            .get_mut("uv")?
+            .get_mut("workspace")?
+            .as_table_mut()?;
+        workspace.remove("members");
+        workspace.remove("exclude");
+        pyproject
+    };
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(format!("mise uv {name}\0").as_bytes());
+    hasher.update(toml::to_string(&view).ok()?.as_bytes());
+    Some(hasher.finalize().to_hex().to_string())
+}
+
+/// The normalized name of the project `task_root` is in, when its directory is below
+/// `workspace_dir`.
+fn owning_project(task_root: &Path, workspace_dir: &Path) -> Option<String> {
+    if !task_root.starts_with(workspace_dir) {
+        return None;
+    }
+    for dir in task_root
+        .ancestors()
+        .take_while(|dir| *dir != workspace_dir)
+    {
+        let Ok(contents) = std::fs::read_to_string(dir.join(PYPROJECT_TOML)) else {
+            continue;
+        };
+        // A manifest that does not parse leaves the project unknown rather than
+        // handing the task to the one above it.
+        let pyproject = toml::from_str::<PyProject>(&contents).ok()?;
+        if let Some(project) = pyproject.project {
+            return (!project.name.is_empty()).then(|| normalize_package_name(&project.name));
+        }
+    }
+    None
+}
+
 /// Member `pyproject.toml` files of the uv workspace rooted at `workspace_root`.
 ///
 /// Returns an empty list when the root has no `[tool.uv.workspace]` table or the
@@ -727,6 +790,148 @@ mod tests {
             .unwrap();
 
         assert!(app.dependencies.is_empty());
+    }
+
+    const LOCK: &str = r#"version = 1
+requires-python = ">=3.12"
+
+[manifest]
+members = ["a", "b"]
+
+[[package]]
+name = "a"
+version = "0.1.0"
+source = { editable = "a" }
+dependencies = [{ name = "requests" }]
+
+[[package]]
+name = "b"
+version = "0.1.0"
+source = { editable = "b" }
+dependencies = [{ name = "six" }]
+
+[[package]]
+name = "requests"
+version = "2.32.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "six"
+version = "1.16.0"
+source = { registry = "https://pypi.org/simple" }
+"#;
+
+    fn workspace(root: &Path, lock: &str, members: &str) {
+        write(
+            &root.join(PYPROJECT_TOML),
+            &format!("[tool.uv.workspace]\nmembers = {members}\n\n[tool.uv.sources]\nx = 1\n"),
+        );
+        project(&root.join("a"), "a", "");
+        project(&root.join("b"), "B", "");
+        write(&root.join(UV_LOCK), lock);
+    }
+
+    #[test]
+    fn scoped_lock_hash_follows_the_members_dependencies() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        workspace(root, LOCK, "[\"a\", \"b\"]");
+        let (a, b) = (root.join("a"), root.join("b"));
+        let hash = |task: &Path| scoped_content_hash(task, &root.join(UV_LOCK));
+        let (a_before, b_before) = (hash(&a).unwrap(), hash(&b).unwrap());
+        assert_ne!(a_before, b_before);
+
+        // a package only b reaches
+        write(&root.join(UV_LOCK), &LOCK.replace("1.16.0", "1.17.0"));
+        assert_eq!(hash(&a).unwrap(), a_before);
+        assert_ne!(hash(&b).unwrap(), b_before);
+
+        // a package a reaches
+        write(&root.join(UV_LOCK), &LOCK.replace("2.32.0", "2.33.0"));
+        assert_ne!(hash(&a).unwrap(), a_before);
+        assert_eq!(hash(&b).unwrap(), b_before);
+
+        // a new member
+        write(
+            &root.join(UV_LOCK),
+            &format!(
+                "{}\n[[package]]\nname = \"c\"\nversion = \"0.1.0\"\nsource = {{ editable = \"c\" }}\n",
+                LOCK.replace("[\"a\", \"b\"]", "[\"a\", \"b\", \"c\"]")
+            ),
+        );
+        assert_eq!(hash(&a).unwrap(), a_before);
+        assert_eq!(hash(&b).unwrap(), b_before);
+
+        // anything outside the package list
+        write(&root.join(UV_LOCK), &LOCK.replace(">=3.12", ">=3.13"));
+        assert_ne!(hash(&a).unwrap(), a_before);
+        assert_ne!(hash(&b).unwrap(), b_before);
+    }
+
+    #[test]
+    fn scoped_lock_hash_covers_packages_only_the_workspace_locks() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        // A root without [project] locks its dependency groups for every member.
+        let lock = format!(
+            "{LOCK}\n[[package]]\nname = \"pytest\"\nversion = \"8.0.0\"\nsource = {{ registry = \"https://pypi.org/simple\" }}\ndependencies = [{{ name = \"six\" }}]\n"
+        );
+        workspace(root, &lock, "[\"a\", \"b\"]");
+        let hash = || scoped_content_hash(&root.join("a"), &root.join(UV_LOCK)).unwrap();
+        let before = hash();
+        write(&root.join(UV_LOCK), &lock.replace("8.0.0", "8.1.0"));
+        assert_ne!(hash(), before);
+    }
+
+    #[test]
+    fn scoped_lock_hash_falls_back_to_the_whole_file() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        workspace(root, LOCK, "[\"a\", \"b\"]");
+        let lock = root.join(UV_LOCK);
+        // the workspace root, not a member
+        assert_eq!(scoped_content_hash(root, &lock), None);
+        // a directory outside the workspace
+        assert_eq!(scoped_content_hash(&root.join("elsewhere"), &lock), None);
+        // a project the lockfile does not list
+        project(&root.join("d"), "d", "");
+        assert_eq!(scoped_content_hash(&root.join("d"), &lock), None);
+        // a lockfile that does not parse
+        write(&lock, "not = [valid");
+        assert_eq!(scoped_content_hash(&root.join("a"), &lock), None);
+        // some other file
+        assert_eq!(
+            scoped_content_hash(&root.join("a"), &root.join("a").join(PYPROJECT_TOML)),
+            None
+        );
+    }
+
+    #[test]
+    fn scoped_manifest_hash_ignores_the_member_list() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        workspace(root, LOCK, "[\"a\", \"b\"]");
+        let manifest = root.join(PYPROJECT_TOML);
+        let hash = || scoped_content_hash(&root.join("a"), &manifest).unwrap();
+        let before = hash();
+
+        write(
+            &manifest,
+            "[tool.uv.workspace]\nmembers = [\"a\", \"b\", \"c\"]\nexclude = [\"d\"]\n\n[tool.uv.sources]\nx = 1\n",
+        );
+        assert_eq!(hash(), before);
+
+        write(
+            &manifest,
+            "[tool.uv.workspace]\nmembers = [\"a\", \"b\"]\n\n[tool.uv.sources]\nx = 2\n",
+        );
+        assert_ne!(hash(), before);
+
+        // a manifest of a project that is not a workspace root
+        assert_eq!(
+            scoped_content_hash(&root.join("a"), &root.join("b").join(PYPROJECT_TOML)),
+            None
+        );
     }
 
     #[test]

@@ -357,6 +357,32 @@ The lockfile describes the resolved dependency graph, so do not list installed
 dependency directories such as `node_modules`. Resolved mise tools are already
 part of the key.
 
+### uv workspaces
+
+With [`task.source_freshness_hash_contents`](/configuration/settings.html#task.source_freshness_hash_contents),
+a task that runs in a uv workspace member and lists the workspace's `uv.lock` or
+root `pyproject.toml` in `sources` is not made stale by changes that cannot reach
+its environment:
+
+- From `uv.lock`, only the member's own entry and the packages it locks, directly or
+  through other members, count, together with the packages no member reaches (the
+  root's dependency groups) and everything outside the package list, such as
+  `requires-python`. Adding a dependency to another member leaves the task fresh.
+- From the root `pyproject.toml`, everything counts except `[tool.uv.workspace]`
+  `members` and `exclude`.
+
+```mise-toml
+[tasks.test]
+dir = "packages/api"
+run = "uv run pytest"
+sources = ["src/**", "tests/**", "../../uv.lock", "../../pyproject.toml"]
+```
+
+A task that runs at the workspace root, or whose project the lockfile does not list,
+hashes both files whole, as does a file that does not parse. Without
+`source_freshness_hash_contents`, any change to either file makes the task stale. The
+task cache key is unchanged: it still hashes both files whole.
+
 ### Command inputs
 
 Use `cache.command_inputs` for external state that committed files do not
