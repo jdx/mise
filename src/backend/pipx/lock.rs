@@ -217,12 +217,16 @@ impl PIPXBackend {
         })
     }
 
-    /// Whether the configuration asks for `uv`, as a tool of its own or as this
-    /// tool's dependency, whether or not it is installed.
+    /// Whether the configuration has a tool request for `uv`, whether or not it
+    /// is installed. The request is not resolved: `latest` or a prefix has no
+    /// installed version to resolve to yet, and still counts.
     pub(crate) async fn uv_configured(&self, config: &Arc<Config>) -> bool {
-        self.dependency_toolset_of(config, Some("uv"))
-            .await
-            .is_ok_and(|ts| !ts.versions.is_empty())
+        config.get_tool_request_set().await.is_ok_and(|requests| {
+            !requests
+                .filter_by_tool(["uv".to_string()].into())
+                .tools
+                .is_empty()
+        })
     }
 
     async fn lock_uv_program(&self, config: &Arc<Config>) -> Result<PathBuf> {

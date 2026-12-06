@@ -198,3 +198,7 @@ cp original.toml mise.toml
 cp first.lock mise.lock
 assert_fail 'mise lock --bump' 'mise install uv'
 assert_succeed 'cmp first.lock mise.lock'
+# A request with no installed version to resolve to counts as configured too.
+sed -i 's/^uv = "0.12.10"/uv = "latest"/' mise.toml
+assert_fail 'mise lock --bump' 'mise install uv'
+assert_succeed 'cmp first.lock mise.lock'
