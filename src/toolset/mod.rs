@@ -15,7 +15,7 @@ pub use builder::{ConfigScope, ToolsetBuilder};
 use console::truncate_str;
 use eyre::{Result, WrapErr, bail};
 use helpers::TVTuple;
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
 use outdated_info::OutdatedInfo;
 pub use outdated_info::is_outdated_version;
@@ -1263,7 +1263,13 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
             }
         }
         let files = [(path.clone(), cf.clone())].into_iter().collect();
-        crate::daemons::glue::load(&files)?.add_tool_requests(&mut requests)?;
+        // As with a tool version that no longer parses, daemons that no longer load,
+        // such as ones selecting a removed provider, are that project's problem.
+        if let Err(err) = crate::daemons::glue::load_among(&files, &config.config_files)
+            .and_then(|daemons| daemons.add_tool_requests(&mut requests))
+        {
+            crate::config::report_tracked_config_error(&path, &err);
+        }
         // Tools scoped to a task are still referenced by the config.
         let (task_requests, task_templated) =
             crate::config::task_tool_requests(config, &project, &cf, &mut workspace_graphs);
@@ -1277,7 +1283,63 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
         ts.resolve_with_opts(config, &opts).await?;
         collect_needed_versions(config, &ts, offline, &path, &mut needed).await?;
     }
+    keep_daemon_provider_tools(config, offline, &mut needed).await?;
     Ok(needed)
+}
+
+/// A shared server in global `[daemon_providers]` runs a tool that is in no
+/// `[tools]` table, and the projects selecting the server don't request it either.
+async fn keep_daemon_provider_tools(
+    config: &Arc<Config>,
+    offline: bool,
+    needed: &mut NeededVersions,
+) -> Result<()> {
+    let files: crate::config::ConfigMap = config
+        .config_files
+        .iter()
+        .filter(|(path, _)| crate::config::is_global_config(path))
+        .map(|(path, cf)| (path.clone(), cf.clone()))
+        .collect();
+    let names: IndexSet<String> = files
+        .values()
+        .flat_map(|cf| cf.daemon_providers().into_keys())
+        .collect();
+    let files = crate::daemons::glue::view_map(&files);
+    // One at a time, so an invalid provider doesn't leave the others unprotected.
+    for name in names {
+        let selected = std::iter::once(name).collect();
+        let providers = match crate::daemons::providers::load_selected(&files, Some(&selected)) {
+            Ok(providers) => providers,
+            Err(err) => {
+                warn!("error loading daemon provider: {err:#}");
+                continue;
+            }
+        };
+        for provider in providers.values() {
+            let daemon = match provider.daemon() {
+                Ok(daemon) => daemon,
+                Err(err) => {
+                    warn!("error loading daemon provider {}: {err:#}", provider.name);
+                    continue;
+                }
+            };
+            let Some((tool, version)) = daemon.tool else {
+                continue;
+            };
+            let source = ToolSource::MiseTomlDaemon(provider.source.clone());
+            let ba: Arc<BackendArg> = Arc::new(tool.as_str().into());
+            let mut requests = ToolRequestSet::new();
+            requests.add_version(ToolRequest::new(ba, &version, source.clone())?, &source);
+            let mut ts = Toolset::from(requests);
+            let opts = ResolveOptions {
+                offline,
+                ..Default::default()
+            };
+            ts.resolve_with_opts(config, &opts).await?;
+            collect_needed_versions(config, &ts, offline, &provider.source, needed).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Get all tool versions that are needed by tracked tool stub files.

@@ -553,6 +553,14 @@ pub fn load(files: &crate::config::ConfigMap) -> Result<DaemonSet> {
     super::load(&view_map(files))
 }
 
+/// [`super::load_among`] over mise's config files.
+pub fn load_among(
+    files: &crate::config::ConfigMap,
+    available: &crate::config::ConfigMap,
+) -> Result<DaemonSet> {
+    super::load_among(&view_map(files), &view_map(available))
+}
+
 pub fn register() {
     use crate::config::{self, Settings, SettingsExt};
     super::host::register(super::host::Host {

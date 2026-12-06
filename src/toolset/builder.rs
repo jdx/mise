@@ -215,7 +215,7 @@ impl ToolsetBuilder {
         let daemons = if self.config_files.is_none() && matches!(self.scope, ConfigScope::All) {
             config.daemons()?
         } else {
-            scoped_daemons = crate::daemons::glue::load(&scoped_files)?;
+            scoped_daemons = crate::daemons::glue::load_among(&scoped_files, &config.config_files)?;
             &scoped_daemons
         };
         if !daemons.daemons.values().any(|daemon| daemon.tool.is_some()) {

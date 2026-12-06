@@ -252,7 +252,8 @@ impl ToolRequestSetBuilder {
         if self.config_files.is_none() {
             config.daemons()?.add_tool_requests(&mut trs)?;
         } else {
-            crate::daemons::glue::load(config_files)?.add_tool_requests(&mut trs)?;
+            crate::daemons::glue::load_among(config_files, &config.config_files)?
+                .add_tool_requests(&mut trs)?;
         }
         Ok(trs)
     }

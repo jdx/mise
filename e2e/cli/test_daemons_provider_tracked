@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# https://github.com/jdx/mise/issues/16541
+# Tracked configs are read one at a time, and a provider they select lives in global config.
+export MISE_EXPERIMENTAL=1
+mkdir -p "$MISE_CONFIG_DIR" project elsewhere
+cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[daemon_providers.local-postgres]
+preset = "postgres"
+version = "18"
+TOML
+cd project
+cat >mise.toml <<'TOML'
+[daemons.postgres]
+provider = "local-postgres"
+TOML
+mise trust
+assert_contains 'mise daemons ls' 'postgres'
+# Reading only the project's own files still finds the global provider.
+assert_succeed 'mise ls --local'
+
+cd ../elsewhere
+assert_succeed 'mise prune --dry-run'
+assert_not_contains 'mise prune --dry-run 2>&1' 'unknown daemon provider'
+
+# The tool a global provider runs is kept, even though no [tools] table names it.
+cat >>"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[daemon_providers.stand-in]
+preset = "postgres"
+tool = "dummy"
+version = "1"
+TOML
+mise install dummy@1.0.0 dummy@2.0.0
+assert_contains 'mise prune --dry-run dummy 2>&1' 'dummy@2.0.0'
+assert_not_contains 'mise prune --dry-run dummy 2>&1' 'dummy@1.0.0'
+
+# A provider that no longer exists is that project's problem, not the whole prune's.
+echo >"$MISE_CONFIG_DIR/config.toml"
+assert_succeed 'mise prune --dry-run'
+assert_contains 'mise prune --dry-run 2>&1' 'unknown daemon provider'
