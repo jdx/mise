@@ -1243,20 +1243,94 @@ fn parse_task_usage_raw(
     Ok(spec)
 }
 
+/// The heredocs a line of shell opens, in order: how the terminator may be indented (`-` for
+/// tabs, `~` for any whitespace, nothing for not at all) and the delimiter word.
+///
+/// A `<<` inside quotes, in a `<<<` here-string or in `((` arithmetic opens nothing.
+fn heredoc_openers(line: &str) -> Vec<(char, String)> {
+    let b = line.as_bytes();
+    let mut openers = vec![];
+    let mut quote = None;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(b'"'), b'\\') => i += 1,
+            (Some(_), _) => {}
+            (None, b'\'' | b'"') => quote = Some(c),
+            (None, b'\\') => i += 1,
+            (None, b'<') if b[i..].starts_with(b"<<") => {
+                let run = b[i..].iter().take_while(|&&x| x == b'<').count();
+                i += run;
+                if run != 2 || line[..i].contains("((") {
+                    continue;
+                }
+                let indent = match b.get(i) {
+                    Some(b'-') => '-',
+                    Some(b'~') => '~',
+                    _ => ' ',
+                };
+                if indent != ' ' {
+                    i += 1;
+                }
+                while matches!(b.get(i), Some(b' ' | b'\t')) {
+                    i += 1;
+                }
+                let start = i;
+                let mut word = String::new();
+                match b.get(i) {
+                    Some(&q @ (b'\'' | b'"')) => {
+                        i += 1;
+                        while i < b.len() && b[i] != q {
+                            i += 1;
+                        }
+                        word.push_str(&line[start + 1..i.min(b.len())]);
+                        i += 1;
+                    }
+                    _ => {
+                        while i < b.len() && !b" \t;|&()<>'\"".contains(&b[i]) {
+                            if b[i] == b'\\' {
+                                i += 1;
+                            }
+                            if i < b.len() {
+                                let ch = line[i..].chars().next().unwrap_or(' ');
+                                word.push(ch);
+                                i += ch.len_utf8();
+                            }
+                        }
+                    }
+                }
+                if !word.is_empty() {
+                    openers.push((indent, word));
+                }
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    openers
+}
+
 /// The 0-based lines of `lines` that are the body or terminator of a shell heredoc, such as the
 /// text of a task that writes another task's script.
 ///
 /// This is a guess from the text, not a shell parse: a `<<WORD` only opens a heredoc when a
-/// later line closes it, so an arithmetic shift or a `<<` in a string hides nothing.
+/// later line closes it, so a `<<` that the opener scan does not recognise as quoted or
+/// arithmetic still hides nothing unless the word appears alone on a later line.
 fn heredoc_lines(lines: &[&str]) -> HashSet<usize> {
-    let opener_regex =
-        regex!(r#"(?:^|[^<])<<([-~]?)[ \t]*(?:'([^']+)'|"([^"]+)"|\\?([A-Za-z_][A-Za-z0-9_-]*))"#);
-    // where each line's text occurs, as written and without its indentation
-    let mut exact: HashMap<&str, Vec<usize>> = HashMap::new();
-    let mut unindented: HashMap<&str, Vec<usize>> = HashMap::new();
+    // where each line's text occurs: as written, without leading tabs, without any indentation
+    type Positions<'a> = HashMap<&'a str, Vec<usize>>;
+    let mut exact: Positions = HashMap::new();
+    let mut tabs: Positions = HashMap::new();
+    let mut spaces: Positions = HashMap::new();
     for (i, line) in lines.iter().copied().enumerate() {
         exact.entry(line).or_default().push(i);
-        unindented.entry(line.trim_start()).or_default().push(i);
+        tabs.entry(line.trim_start_matches('\t'))
+            .or_default()
+            .push(i);
+        spaces.entry(line.trim_start()).or_default().push(i);
     }
     let mut body = HashSet::new();
     let mut next = 0;
@@ -1267,13 +1341,11 @@ fn heredoc_lines(lines: &[&str]) -> HashSet<usize> {
         }
         // several heredocs opened on one line follow each other
         let mut end = i;
-        for captures in opener_regex.captures_iter(line) {
-            let Some(word) = captures.get(2).or(captures.get(3)).or(captures.get(4)) else {
-                continue;
-            };
-            let closers = match &captures[1] {
-                "" => &exact,
-                _ => &unindented,
+        for (indent, word) in heredoc_openers(line) {
+            let closers = match indent {
+                '-' => &tabs,
+                '~' => &spaces,
+                _ => &exact,
             };
             let Some(found) = closers.get(word.as_str()) else {
                 continue;
@@ -8445,11 +8517,27 @@ EOF
 #USAGE flag "--two"
 TWO
 echo "<<NEVER_CLOSED"
+printf '%s\n' 'cat <<QUOTED'
 #USAGE flag "--kept"
+echo $((1<<2))
+cat <<123 <<EOF.task<<ADJ
+#USAGE flag "--numeric"
+123
+#USAGE flag "--dotted"
+EOF.task
+#USAGE flag "--adjacent"
+ADJ
+cat <<-SPACED
+	#USAGE flag "--tabbed"
+  SPACED
+#USAGE flag "--after-spaced"
+	SPACED
+QUOTED
+#USAGE flag "--also-kept"
 "#;
         assert_eq!(
             super::extract_usage_from_comments(script),
-            "arg \"<name>\"\nflag \"--kept\""
+            "arg \"<name>\"\nflag \"--kept\"\nflag \"--also-kept\""
         );
     }
 
