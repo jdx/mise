@@ -220,3 +220,21 @@ mise run mode
 assert "cat mode-out.txt" "release"
 mise run use-mode
 assert "cat use-mode-out.txt" "release"
+
+# A dependency that `task.skip` skips does not take part, so its unusable settings do not
+# fail the task that depends on it.
+cat <<'EOF' >mise.toml
+[tasks.skipped]
+dir = "{{ nonexistent_var }}"
+run = "echo skipped"
+sources = ["skipped.txt"]
+
+[tasks.after-skipped]
+depends = ["skipped"]
+run = "echo ran >> after-skipped-runs.txt"
+sources = ["after-skipped.txt"]
+outputs = ["after-skipped-out.txt"]
+EOF
+echo x >after-skipped.txt
+MISE_TASK_SKIP=skipped mise run after-skipped
+assert "wc -l < after-skipped-runs.txt | tr -d ' '" "1"
