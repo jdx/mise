@@ -411,6 +411,12 @@ A relative path is read from the directory mise runs in. The vendor's release
 list is checked against the same root. [Stamps](/dev-tools/packslip-verification.html#stamps)
 are still checked against Sigstore's public trust root.
 
+A trust root decides which certificates are genuine, so a root a project names
+could vouch for a forged certificate of the signer mise already pinned. In
+[safe mode](/security.html#safe-mode) the option counts only where a `[tools]`
+entry of global or system config sets it for the tool. mise refuses the tool
+when its request names any other root.
+
 ### `ignore_requirements` {#ignore-requirements}
 
 Set to `true` to install despite a confirmed

@@ -140,18 +140,38 @@ impl<'a> PackslipOptions<'a> {
         self.raw.get_string("trusted_root")
     }
 
-    /// How the vendor's bundles are checked beyond the signer pin.
-    fn checks(&self) -> Result<BundleChecks> {
-        let trusted_root = match self.trusted_root() {
-            Some(path) => Some(
-                file::read_to_string(&path)
-                    .wrap_err_with(|| format!("reading the trusted_root option's file {path}"))?,
-            ),
-            None => None,
+    /// The text of the file the `trusted_root` option names.
+    fn trusted_root_text(&self) -> Result<Option<String>> {
+        let Some(path) = self.trusted_root() else {
+            return Ok(None);
         };
+        file::read_to_string(&path)
+            .map(Some)
+            .wrap_err_with(|| format!("reading the trusted_root option's file {path}"))
+    }
+
+    /// How the vendor's bundles are checked beyond the signer pin.
+    ///
+    /// A trust root decides which certificates and log entries are genuine,
+    /// so one a project names could vouch for a forged certificate of the
+    /// very signer this machine pinned. Safe mode therefore takes the option
+    /// only from a `[tools]` entry of global or system config, as it does
+    /// `trust = "vendor"`, and refuses a tool whose request sets another.
+    async fn checks(&self, project: &str) -> Result<BundleChecks> {
+        if let Some(path) = self.trusted_root()
+            && Settings::safe_mode()
+            && !crate::packslip_stamps::global_config_sets(project, "trusted_root", |opts| {
+                opts.get("trusted_root") == Some(path.as_str())
+            })
+            .await?
+        {
+            bail!(
+                "packslip:{project}: safe mode (MISE_SAFE=1) takes `trusted_root` only from the tool's `[tools]` entry in global config, and that does not set it to {path:?}"
+            );
+        }
         Ok(BundleChecks {
             require_log: !self.allow_unlogged(),
-            trusted_root,
+            trusted_root: self.trusted_root_text()?,
         })
     }
 
@@ -1116,14 +1136,19 @@ impl BundleChecks {
     /// What these checks add to a cache key: the log requirement and a
     /// digest of the trust root.
     fn cache_key(&self) -> String {
-        use sha2::{Digest, Sha256};
-        let root = self
-            .trusted_root
-            .as_ref()
-            .map(|text| hex::encode(Sha256::digest(text.as_bytes())))
-            .unwrap_or_default();
-        format!("{}\0{root}", self.require_log)
+        format!(
+            "{}\0{}",
+            self.require_log,
+            trusted_root_digest(self.trusted_root.as_deref())
+        )
     }
+}
+
+/// The sha256 of a trust root's text; empty for the built-in root.
+fn trusted_root_digest(text: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+    text.map(|text| hex::encode(Sha256::digest(text.as_bytes())))
+        .unwrap_or_default()
 }
 
 /// Verify a bundle and, for each artifact path given, its digest and size;
@@ -1533,9 +1558,8 @@ fn resolution_verification_key(
     {
         signer.insert("pubkey_file", text);
     }
-    let checks = opts.checks()?;
-    if checks.trusted_root.is_some() {
-        signer.insert("trusted_root_file", checks.cache_key());
+    if let Some(text) = opts.trusted_root_text()? {
+        signer.insert("trusted_root_file", trusted_root_digest(Some(&text)));
     }
     let key = ResolutionVerificationKey {
         project,
@@ -1745,7 +1769,7 @@ impl PackslipBackend {
                 format!("fetching the release list of packslip:{project} from {url}")
             })?;
         let (list, forge) =
-            verify_project_release_list(project, &text, &pin, &opts.checks()?, lock)
+            verify_project_release_list(project, &text, &pin, &opts.checks(project).await?, lock)
                 .await
                 .wrap_err_with(|| format!("verifying the release list of packslip:{project}"))?;
         if list.predicate.project != project && !matches!(pin, Pin::Forge(_)) {
@@ -1791,7 +1815,7 @@ impl PackslipBackend {
             return Ok(None);
         };
         let (list, forge) =
-            verify_project_release_list(project, &text, &pin, &opts.checks()?, lock)
+            verify_project_release_list(project, &text, &pin, &opts.checks(project).await?, lock)
                 .await
                 .wrap_err_with(|| format!("verifying the release list of packslip:{project}"))?;
         if list.predicate.project != project && !matches!(pin, Pin::Forge(_)) {
@@ -2065,7 +2089,8 @@ impl PackslipBackend {
         let forge = pin
             .forge(project, tv.lock_platforms.values(), &text)
             .await?;
-        let accepted = verify_bundle(&text, pin, forge.as_ref(), &opts.checks()?, &[])?;
+        let checks = opts.checks(project).await?;
+        let accepted = verify_bundle(&text, pin, forge.as_ref(), &checks, &[])?;
         check_list_still_missing(project, &located, accepted.check.as_ref())?;
         let verified = &accepted.verified;
         if (verified.project != project && accepted.check.is_none())
@@ -2484,7 +2509,7 @@ impl PackslipBackend {
         let raw_opts = tv.request.options().literal();
         let opts = PackslipOptions::new(&raw_opts);
         let pin = pin(&project, &opts)?;
-        let checks = opts.checks()?;
+        let checks = opts.checks(&project).await?;
 
         // A stamp first, when the settings ask for one: it says this exact
         // manifest is admitted, and points at it. Then the manifest: nothing
@@ -4590,7 +4615,7 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
         let raw: ToolVersionOptions =
             toml::from_str(&format!("trusted_root = {:?}", path.display().to_string())).unwrap();
         let opts = PackslipOptions::new(&raw);
-        let checks = opts.checks().unwrap();
+        let checks = opts.checks("github.com/jdx/hk").await.unwrap();
         assert_eq!(checks.trusted_root.as_deref(), Some(PRIVATE_ROOT));
         assert!(checks.require_log);
         assert_ne!(checks.cache_key(), BundleChecks::public().cache_key());
@@ -4607,7 +4632,10 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
 
         let raw: ToolVersionOptions =
             toml::from_str(r#"trusted_root = "/nonexistent/trusted_root.json""#).unwrap();
-        let err = PackslipOptions::new(&raw).checks().unwrap_err();
+        let err = PackslipOptions::new(&raw)
+            .checks("github.com/jdx/hk")
+            .await
+            .unwrap_err();
         assert!(
             format!("{err:#}").contains("trusted_root option"),
             "{err:#}"
