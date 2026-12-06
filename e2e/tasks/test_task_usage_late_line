@@ -48,3 +48,16 @@ echo ran
 TASK
 
 assert_contains "mise tasks info example 2>&1" "mise-tasks/example:4: this #USAGE line is ignored"
+
+# and the first of them is the one named
+cat <<'TASK' >mise-tasks/example
+#!/usr/bin/env bash
+# USAGE
+echo ran
+# USAGE flag "--a"
+#USAGE
+echo ran
+#USAGE flag "--b"
+TASK
+
+assert_contains "mise tasks info example 2>&1" "mise-tasks/example:4: this #USAGE line is ignored"

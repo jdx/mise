@@ -1080,7 +1080,7 @@ fn parse_task_script_text_usage(
         // When usage-lib's rules read nothing either, such as past a bare `--USAGE` whose
         // marker they do not know, the line mise's own scan found is still an ignored one.
         let late = match raw.trim().is_empty() {
-            true => theirs.or(late),
+            true => theirs.into_iter().chain(late).min(),
             false => theirs,
         };
         warn_ignored_usage_line(file, late);
