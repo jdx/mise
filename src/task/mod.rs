@@ -1249,7 +1249,8 @@ enum Ctx {
     /// `$'...'`, where a backslash escapes the next byte
     AnsiC,
     Double,
-    Sub(usize),
+    /// parentheses opened inside it, and `case` statements it has open, whose patterns end in `)`
+    Sub(usize, usize),
     Arith(usize),
     Param,
     /// a `${...}` inside double quotes, whose text is still quoted
@@ -1283,7 +1284,7 @@ fn heredoc_openers(line: &str, stack: &mut Vec<Ctx>) -> Vec<(char, String)> {
             stack.push(Ctx::Arith(0));
             i += 2;
         } else if rest.starts_with(b"$(") {
-            stack.push(Ctx::Sub(0));
+            stack.push(Ctx::Sub(0, 0));
             i += 1;
         } else if rest.starts_with(b"${") {
             let quoted = matches!(stack.last(), Some(Ctx::Double | Ctx::QuotedParam));
@@ -1309,7 +1310,7 @@ fn heredoc_openers(line: &str, stack: &mut Vec<Ctx>) -> Vec<(char, String)> {
                 stack.pop();
             }
         } else if c == b'\'' {
-            stack.push(if i > 0 && b[i - 1] == b'$' {
+            stack.push(if i > 0 && b[i - 1] == b'$' && escaped != Some(i - 1) {
                 Ctx::AnsiC
             } else {
                 Ctx::Single
@@ -1321,12 +1322,30 @@ fn heredoc_openers(line: &str, stack: &mut Vec<Ctx>) -> Vec<(char, String)> {
             i += 1;
         } else if c == b'}' && matches!(stack.last(), Some(Ctx::Param)) {
             stack.pop();
-        } else if let Some(Ctx::Sub(depth)) = stack.last_mut()
+        } else if let Some(Ctx::Sub(_, cases)) = stack.last_mut()
+            && c.is_ascii_alphabetic()
+            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+            && let Some(word) = ["case", "esac"].into_iter().find(|w| {
+                rest.starts_with(w.as_bytes())
+                    && !rest
+                        .get(w.len())
+                        .is_some_and(|n| n.is_ascii_alphanumeric() || *n == b'_')
+            })
+        {
+            *cases = if word == "case" {
+                *cases + 1
+            } else {
+                cases.saturating_sub(1)
+            };
+            i += word.len() - 1;
+        } else if let Some(Ctx::Sub(depth, cases)) = stack.last_mut()
             && (c == b'(' || c == b')')
         {
-            match (c, *depth) {
-                (b'(', _) => *depth += 1,
-                (_, 0) => {
+            match (c, *depth, *cases) {
+                (b'(', ..) => *depth += 1,
+                // the end of a `case` pattern, not of the substitution
+                (_, 0, 1..) => {}
+                (_, 0, 0) => {
                     stack.pop();
                 }
                 _ => *depth -= 1,
@@ -1423,10 +1442,13 @@ fn heredoc_lines(lines: &[&str]) -> HashSet<usize> {
     let mut next = 0;
     // what a line leaves open, such as a quote that ends on a later line
     let mut stack = vec![];
+    let mut continued = false;
     for (i, line) in lines.iter().enumerate() {
         let code = line.trim_start();
+        // a line after a backslash continues the command, so it is not a comment
+        let continues = std::mem::replace(&mut continued, line.ends_with('\\'));
         let comment = ["#", "//", "--", "::"].iter().any(|m| code.starts_with(m));
-        if i < next || (stack.is_empty() && comment) {
+        if i < next || (stack.is_empty() && comment && !continues) {
             continue;
         }
         // several heredocs opened on one line follow each other
@@ -8607,6 +8629,22 @@ EOF
 #USAGE flag "--two"
 TWO
 echo "<<NEVER_CLOSED"
+printf '%s\n' \$'ends with \'; cat <<ESCDOLLAR
+#USAGE flag "--generated-escdollar"
+ESCDOLLAR
+y="$(
+  case "$mode" in
+    generate)
+      cat <<CASEHERE
+#USAGE flag "--generated-case"
+CASEHERE
+      ;;
+  esac
+)"
+cat \
+-- <<CONTINUED
+#USAGE flag "--generated-continued"
+CONTINUED
 x='first
 second'; cat <<MULTI
 #USAGE flag "--generated-multiline"
