@@ -1834,38 +1834,41 @@ pub(crate) async fn dependency_snapshot(
 /// came back.
 ///
 /// A dependency is identified by its name, arguments, environment and the content of its
-/// sources, none of which depend on the checkout. What it recorded about its own dependencies joins in only
-/// for a chain of such tasks, where its sources alone cannot show a change further up.
+/// sources, none of which depend on the checkout. What it recorded about its own dependencies
+/// joins in only for a chain of such tasks, where its sources alone cannot show a change
+/// further up.
+///
+/// `None` when a dependency's state cannot be read. The key would then lack it, so the task
+/// must not use the artifact cache at all.
 pub(crate) async fn unkeyed_dependency_inputs(
     config: &Arc<Config>,
     dependencies: &[Task],
     persist_content_hash_cache: bool,
-) -> Vec<String> {
+) -> Option<Vec<String>> {
     let mut inputs = Vec::new();
     for dep in dependencies {
         if dep.sources.is_empty() {
             continue;
         }
-        let sources = match task_cache_inputs(dep, config, persist_content_hash_cache).await {
-            Ok(inputs) => inputs.map(|inputs| inputs.source_hash),
+        let state = async {
+            let sources = task_cache_inputs(dep, config, persist_content_hash_cache)
+                .await?
+                .map(|inputs| inputs.source_hash);
+            let root = task_cwd(dep, config).await?;
+            let upstream = file::read_to_string(dependencies_hash_path(dep, &root))
+                .map(|recorded| blake3::hash(recorded.as_bytes()).to_hex().to_string())
+                .ok();
+            Ok::<_, eyre::Report>((sources, upstream))
+        }
+        .await;
+        let (sources, upstream) = match state {
+            Ok(state) => state,
             Err(err) => {
-                // The task still has to run. A key no other run can produce keeps it from
-                // reusing or sharing outputs that were built without this dependency's state.
                 warn!(
-                    "sources of dependency {} could not be hashed; a task that depends on it will not reuse cached outputs: {err}",
+                    "sources of dependency {} could not be hashed; a task that depends on it will not use the artifact cache: {err}",
                     dep.name
                 );
-                inputs.push(format!("dependency-sources:unreadable:{}", unique_suffix()));
-                continue;
-            }
-        };
-        let upstream = match task_cwd(dep, config).await {
-            Ok(root) => file::read_to_string(dependencies_hash_path(dep, &root))
-                .map(|recorded| blake3::hash(recorded.as_bytes()).to_hex().to_string())
-                .ok(),
-            Err(_) => {
-                inputs.push(format!("dependency-sources:unreadable:{}", unique_suffix()));
-                continue;
+                return None;
             }
         };
         // Arguments and environment values may carry rendered secrets, and the key is
@@ -1883,15 +1886,7 @@ pub(crate) async fn unkeyed_dependency_inputs(
     }
     inputs.sort();
     inputs.dedup();
-    inputs
-}
-
-fn unique_suffix() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
-    format!("{}-{nanos}", std::process::id())
+    Some(inputs)
 }
 
 /// Path to the stored output hash for a task.

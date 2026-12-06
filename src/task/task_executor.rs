@@ -1010,7 +1010,20 @@ impl TaskExecutor {
         // Set for a raw or interactive task that runs with a cache key, so the key can be
         // marked current once the run succeeds.
         let mut raw_cache_state = None;
-        let artifact_cache = if !grant.is_empty()
+        let unkeyed_inputs = if artifact_cache_enabled {
+            unkeyed_dependency_inputs(
+                config,
+                &dependency_state.unkeyed_source_dependencies,
+                !self.dry_run,
+            )
+            .await
+        } else {
+            Some(Vec::new())
+        };
+        let artifact_cache = if artifact_cache_enabled && unkeyed_inputs.is_none() {
+            // No key can describe this run, so nothing is looked up, stored or published.
+            None
+        } else if !grant.is_empty()
             && self.task_cache.enabled()
             && task.cache.as_ref().is_some_and(|cache| cache.enabled)
             && !parallel_script
@@ -1041,14 +1054,7 @@ impl TaskExecutor {
                     // A dependency that publishes no key can only reach this task's key through
                     // its recorded source state.
                     let mut dependency_keys = dependency_state.cache_keys.clone();
-                    dependency_keys.extend(
-                        unkeyed_dependency_inputs(
-                            config,
-                            &dependency_state.unkeyed_source_dependencies,
-                            !self.dry_run,
-                        )
-                        .await,
-                    );
+                    dependency_keys.extend(unkeyed_inputs.iter().flatten().cloned());
                     let cache = prepared
                         .finish(TaskCacheContext {
                             task,
