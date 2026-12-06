@@ -295,19 +295,26 @@ impl WorkspaceProvider for UvWorkspaceProvider {
 /// `[project]` table above `task_root` is below the file's directory) and `file` is
 ///
 /// - the workspace's `uv.lock`: only the member's locked dependencies count, with the packages no
-///   member reaches (locked for the whole workspace) and everything outside the package list,
-///   but not `manifest.members`;
+///   member reaches or the root's dependency groups name (locked for the whole workspace) and
+///   everything outside the package list, but not `manifest.members`;
 /// - the workspace root's `pyproject.toml`: everything counts except `members` and `exclude`.
 ///
-/// A task at the workspace root, a lockfile that does not list the member, and any file that
-/// does not parse are all hashed whole.
+/// A task at the workspace root, a project the workspace's `members` and `exclude` do not
+/// currently select, a lockfile that does not list the member, and any file that does not
+/// parse are all hashed whole.
 pub(crate) fn scoped_content_hash(task_root: &Path, file: &Path) -> Option<String> {
     let name = file.file_name()?.to_str()?;
     if name != UV_LOCK && name != PYPROJECT_TOML {
         return None;
     }
     let workspace_dir = file.parent()?;
-    let project = owning_project(task_root, workspace_dir)?;
+    let (project_dir, project) = owning_project(task_root, workspace_dir)?;
+    // A project the workspace no longer lists, or one it excludes, has a different environment
+    // than its entries say: hash the whole file so that change is not hidden.
+    let manifest = project_dir.join(PYPROJECT_TOML);
+    if !member_manifests(workspace_dir).contains(&manifest) {
+        return None;
+    }
     let contents = std::fs::read_to_string(file).ok()?;
     let view = if name == UV_LOCK {
         toml_lockfile::parse_uv_lock(&contents)?.local_view(&project)?
@@ -328,9 +335,9 @@ pub(crate) fn scoped_content_hash(task_root: &Path, file: &Path) -> Option<Strin
     Some(hasher.finalize().to_hex().to_string())
 }
 
-/// The normalized name of the project `task_root` is in, when its directory is below
-/// `workspace_dir`.
-fn owning_project(task_root: &Path, workspace_dir: &Path) -> Option<String> {
+/// The directory and normalized name of the project `task_root` is in, when its directory is
+/// below `workspace_dir`.
+fn owning_project(task_root: &Path, workspace_dir: &Path) -> Option<(PathBuf, String)> {
     if !task_root.starts_with(workspace_dir) {
         return None;
     }
@@ -345,7 +352,8 @@ fn owning_project(task_root: &Path, workspace_dir: &Path) -> Option<String> {
         // handing the task to the one above it.
         let pyproject = toml::from_str::<PyProject>(&contents).ok()?;
         if let Some(project) = pyproject.project {
-            return (!project.name.is_empty()).then(|| normalize_package_name(&project.name));
+            return (!project.name.is_empty())
+                .then(|| (dir.to_path_buf(), normalize_package_name(&project.name)));
         }
     }
     None
@@ -884,6 +892,22 @@ source = { registry = "https://pypi.org/simple" }
     }
 
     #[test]
+    fn scoped_lock_hash_covers_root_group_packages_a_member_also_requires() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let lock = LOCK.replace(
+            "members = [\"a\", \"b\"]\n",
+            "members = [\"a\", \"b\"]\n\n[manifest.dependency-groups]\ndev = [{ name = \"six\" }]\n",
+        );
+        workspace(root, &lock, "[\"a\", \"b\"]");
+        // b requires six too, so a member reaches it, but a's environment holds it as well
+        let hash = || scoped_content_hash(&root.join("a"), &root.join(UV_LOCK)).unwrap();
+        let before = hash();
+        write(&root.join(UV_LOCK), &lock.replace("1.16.0", "1.17.0"));
+        assert_ne!(hash(), before);
+    }
+
+    #[test]
     fn scoped_lock_hash_falls_back_to_the_whole_file() {
         let temp = tempdir().unwrap();
         let root = temp.path();
@@ -926,6 +950,18 @@ source = { registry = "https://pypi.org/simple" }
             "[tool.uv.workspace]\nmembers = [\"a\", \"b\"]\n\n[tool.uv.sources]\nx = 2\n",
         );
         assert_ne!(hash(), before);
+
+        // a task whose own project leaves the workspace
+        write(
+            &manifest,
+            "[tool.uv.workspace]\nmembers = [\"b\"]\n\n[tool.uv.sources]\nx = 1\n",
+        );
+        assert_eq!(scoped_content_hash(&root.join("a"), &manifest), None);
+        write(
+            &manifest,
+            "[tool.uv.workspace]\nmembers = [\"a\", \"b\"]\nexclude = [\"a\"]\n",
+        );
+        assert_eq!(scoped_content_hash(&root.join("a"), &manifest), None);
 
         // a manifest of a project that is not a workspace root
         assert_eq!(

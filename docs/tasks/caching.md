@@ -365,8 +365,8 @@ root `pyproject.toml` in `sources` is not made stale by changes that cannot reac
 its environment:
 
 - From `uv.lock`, only the member's own entry and the packages it locks, directly or
-  through other members, count, together with the packages no member reaches (the
-  root's dependency groups) and everything outside the package list, such as
+  through other members, count, together with the packages the root's dependency
+  groups name or no member reaches, and everything outside the package list, such as
   `requires-python`. Adding a dependency to another member leaves the task fresh.
 - From the root `pyproject.toml`, everything counts except `[tool.uv.workspace]`
   `members` and `exclude`.
@@ -378,8 +378,8 @@ run = "uv run pytest"
 sources = ["src/**", "tests/**", "../../uv.lock", "../../pyproject.toml"]
 ```
 
-A task that runs at the workspace root, or whose project the lockfile does not list,
-hashes both files whole, as does a file that does not parse. Without
+A task that runs at the workspace root, or whose project the lockfile does not list or
+the workspace's `members` and `exclude` do not currently select, hashes both files whole, as does a file that does not parse. Without
 `source_freshness_hash_contents`, any change to either file makes the task stale. The
 task cache key is unchanged: it still hashes both files whole.
 
