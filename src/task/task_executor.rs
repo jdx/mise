@@ -1010,7 +1010,10 @@ impl TaskExecutor {
         // Set for a raw or interactive task that runs with a cache key, so the key can be
         // marked current once the run succeeds.
         let mut raw_cache_state = None;
-        let unkeyed_inputs = if artifact_cache_enabled {
+        // A dry run builds no key unless it was asked to explain one, so it hashes nothing.
+        let unkeyed_inputs = if artifact_cache_enabled
+            && (!self.dry_run || self.task_cache_explain || self.task_cache_explain_json)
+        {
             unkeyed_dependency_inputs(
                 config,
                 &dependency_state.unkeyed_source_dependencies,
@@ -1022,6 +1025,15 @@ impl TaskExecutor {
         };
         let artifact_cache = if artifact_cache_enabled && unkeyed_inputs.is_none() {
             // No key can describe this run, so nothing is looked up, stored or published.
+            // An earlier key must not keep approving the outputs this run may leave partial.
+            if !self.dry_run
+                && let Err(err) = TaskArtifactCache::forget_current(task, config).await
+            {
+                return Err(err.wrap_err(format!(
+                    "task {} artifact cache state update failed",
+                    task.name
+                )));
+            }
             None
         } else if !grant.is_empty()
             && self.task_cache.enabled()

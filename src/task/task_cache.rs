@@ -261,6 +261,13 @@ pub(crate) struct TaskCacheContext<'a> {
 }
 
 impl TaskArtifactCache {
+    /// Forget which key produced the task's outputs without needing a key, for a run that
+    /// cannot compute one and may change the outputs before failing.
+    pub(crate) async fn forget_current(task: &Task, config: &Arc<Config>) -> Result<()> {
+        let root = task_cwd(task, config).await?;
+        remove_cache_file(&task_cache_state_path(task, &root))
+    }
+
     pub(crate) async fn prepare(
         task: &Task,
         config: &Arc<Config>,
