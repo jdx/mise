@@ -1105,12 +1105,14 @@ fn windows_inline_shell_is_cmd() -> bool {
 
 /// Masks Tera syntax, which is rendered before the shell sees the script: an expression becomes
 /// a placeholder word, and statements and comments disappear. The body of a block statement
-/// (`if`, `for`, ...) is dropped too, since whether it renders is only known at run time.
-fn mask_templates(script: &str) -> String {
+/// (`if`, `for`, ...) is dropped too, since whether it renders is only known at run time. The
+/// flag says a dropped body held a double quote, so which text is quoted is unknown.
+fn mask_templates(script: &str) -> (String, bool) {
     const BLOCKS: [&str; 6] = ["if", "for", "macro", "block", "filter", "raw"];
     let mut out = String::with_capacity(script.len());
     let mut rest = script;
     let mut depth = 0usize;
+    let mut quotes_unknown = false;
     'outer: while !rest.is_empty() {
         for (open, close) in [("{{", "}}"), ("{%", "%}"), ("{#", "#}")] {
             if let Some(after) = rest.strip_prefix(open)
@@ -1139,17 +1141,20 @@ fn mask_templates(script: &str) -> String {
         let c = rest.chars().next().unwrap_or_default();
         if depth == 0 {
             out.push(c);
+        } else if c == '"' {
+            quotes_unknown = true;
         }
         rest = &rest[c.len_utf8()..];
     }
-    out
+    (out, quotes_unknown)
 }
 
 /// The POSIX-only constructs in a script that `cmd.exe` does not interpret.
 fn posix_only_constructs(script: &str) -> Vec<&'static str> {
     const PARAMETER_EXPANSION: &str = "POSIX parameter expansion (`${VAR:-default}`)";
     const SINGLE_QUOTES: &str = "single-quoted arguments (`'...'`)";
-    let chars: Vec<char> = mask_templates(script).chars().collect();
+    let (masked, quotes_unknown) = mask_templates(script);
+    let chars: Vec<char> = masked.chars().collect();
     let mut found = Vec::new();
     let mut in_double = false;
     let mut i = 0;
@@ -1168,6 +1173,7 @@ fn posix_only_constructs(script: &str) -> Vec<&'static str> {
             // so only a `'` that opens a word outside them is a delimiter the shell would strip.
             // Nothing in a single-quoted span is expanded, so it is skipped whole.
             '\'' if !in_double
+                && !quotes_unknown
                 && (i == 0 || chars[i - 1].is_whitespace() || chars[i - 1] == '=') =>
             {
                 if let Some(close) = chars[i + 1..].iter().position(|&c| c == '\'') {
@@ -1319,6 +1325,7 @@ mod tests {
             "echo don't 'quote",
             r#"echo \"it's\" 'x"#,
             "echo {{ 'hello' }} {% if true %}x{% endif %} {# 'c' {% if %} #}",
+            "python -c {% if true %}\"{% endif %}print( 'hi' ){% if true %}\"{% endif %}",
             "echo {% if false %}'hi'{% endif %} {% for a in b %}{% if c %}'x'{% endif %}'y'{% endfor %}",
             "echo ${1:-x} ${#VAR} {{ get_env(name=\"A\", default=\"b\") }}",
         ] {
