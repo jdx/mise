@@ -689,6 +689,11 @@ fn test_canonicalize_has_no_verbatim_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("f.toml");
     std::fs::write(&file, "").unwrap();
+    let canonical = dunce::canonicalize(&file).unwrap();
+    if canonical.as_os_str().len() >= 240 {
+        // a user-configured TEMP this long keeps the prefix on Windows
+        return;
+    }
     let mut ctx = BASE_CONTEXT.clone();
     ctx.insert("cwd", "/");
     ctx.insert("p", &file.to_string_lossy());
