@@ -29,8 +29,8 @@ install="$MISE_DATA_DIR/installs/packslip-mise-plugins-vfox-bfs/$version"
 refused="safe mode (MISE_SAFE=1) takes \`trusted_root\` only from the tool's \`[tools]\` entry in global config"
 # A private instance's root, which trusts none of the public instance's
 # services, so the fixture's publicly signed bundle fails against it.
-root="$PWD/trusted_root.json"
-cat >"$root" <<'EOF'
+root_file="$PWD/trusted_root.json"
+cat >"$root_file" <<'EOF'
 {
   "mediaType": "application/vnd.dev.sigstore.trustedroot+json;version=0.1",
   "tlogs": [],
@@ -52,7 +52,7 @@ mise uninstall "$tool@$version"
 echo "=== a project cannot replace the trust root in safe mode ==="
 cat <<EOF >mise.toml
 [tools]
-"$tool" = { version = "$version", trusted_root = "$root" }
+"$tool" = { version = "$version", trusted_root = "$root_file" }
 EOF
 assert_fail_contains "MISE_SAFE=1 mise install" "$refused"
 assert_directory_not_exists "$install"
@@ -68,7 +68,7 @@ assert_directory_not_exists "$install"
 echo "=== global config's root applies in safe mode ==="
 cat <<EOF >"$MISE_CONFIG_DIR/config.toml"
 [tools]
-"$tool" = { version = "$version", trusted_root = "$root" }
+"$tool" = { version = "$version", trusted_root = "$root_file" }
 EOF
 rm mise.toml
 assert_fail "MISE_SAFE=1 mise install >out 2>&1"
@@ -80,7 +80,7 @@ echo "=== without safe mode a trusted project's root is used ==="
 rm "$MISE_CONFIG_DIR/config.toml"
 cat <<EOF >mise.toml
 [tools]
-"$tool" = { version = "$version", trusted_root = "$root" }
+"$tool" = { version = "$version", trusted_root = "$root_file" }
 EOF
 assert_fail "mise install >out 2>&1"
 assert_not_contains "cat out" "$refused"
