@@ -681,6 +681,8 @@ fn test_safe_mode_hides_env_and_files() {
 
 #[test]
 fn test_canonicalize_has_no_verbatim_prefix() {
+    // render_v1/render_v2 read shared settings, which the safe-mode test changes
+    let _lock = crate::testing::lock_ignoring_poison(&crate::testing::SETTINGS_LOCK);
     // std::fs::canonicalize returns `\\?\C:\...` on Windows; the filter must
     // return a plain path, as the other path filters do.
     for out in [
