@@ -684,12 +684,20 @@ fn test_canonicalize_has_no_verbatim_prefix() {
     // render_v1/render_v2 read shared settings, which the safe-mode test changes
     let _lock = crate::testing::lock_ignoring_poison(&crate::testing::SETTINGS_LOCK);
     // std::fs::canonicalize returns `\\?\C:\...` on Windows; the filter must
-    // return a plain path, as the other path filters do.
-    for out in [
-        render_v1("{{ 'Cargo.toml' | canonicalize }}"),
-        render_v2("{{ 'Cargo.toml' | canonicalize }}"),
+    // return a plain path, as the other path filters do. Use a short temp path:
+    // a path over the legacy length limit legitimately keeps the prefix.
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("f.toml");
+    std::fs::write(&file, "").unwrap();
+    let mut ctx = BASE_CONTEXT.clone();
+    ctx.insert("cwd", "/");
+    ctx.insert("p", &file.to_string_lossy());
+    for mut tera in [
+        TeraEngine::V1(Box::new(get_tera_v1(None))),
+        TeraEngine::V2(Box::new(get_tera_v2(None))),
     ] {
+        let out = render_str(&mut tera, "{{ p | canonicalize }}", &ctx).unwrap();
         assert!(!out.starts_with(r"\\?\"), "{out}");
-        assert!(out.ends_with("Cargo.toml"), "{out}");
+        assert!(out.ends_with("f.toml"), "{out}");
     }
 }
