@@ -1164,7 +1164,8 @@ fn mask_templates(script: &str) -> (String, bool) {
 fn split_raw_body(text: &str) -> (&str, &str) {
     let mut from = 0;
     while let Some(start) = text[from..].find("{%").map(|i| from + i) {
-        if let Some(end) = text[start..].find("%}").map(|i| start + i) {
+        // look for the close after the open, so `{%}` is not read as a whole tag
+        if let Some(end) = text[start + 2..].find("%}").map(|i| start + 2 + i) {
             let tag = text[start + 2..end].trim_matches(['-', '+', ' ', '\t', '\n', '\r']);
             if tag == "endraw" {
                 return (&text[..start], &text[end + 2..]);
@@ -1318,6 +1319,7 @@ mod tests {
             "echo ${A:=x}",
             "echo ${MODE:-auto} {% if false %}x{% endif %}",
             "echo {% raw %}${A:-b}{% if %}{% endraw %}",
+            "echo {% raw %}{%}{% endraw %} ${A:-b}",
         ] {
             assert_eq!(posix_only_constructs(script), vec![expansion], "{script}");
         }
