@@ -32,6 +32,20 @@ fn pristine_path_without_install_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
+/// The part of `Toolset::env_with_path`'s PATH that does not depend on any tool:
+/// the `_.path` entries and the inherited PATH. For looking up a command before
+/// tools are installed, without running anything that may expect them.
+pub(crate) async fn path_without_tools(config: &Arc<Config>) -> Result<String> {
+    let mut path_env = PathEnv::from_iter(pristine_path_without_install_dirs());
+    let mut added = config.path_dirs().await?.clone();
+    added.extend(config.path_dirs_append().await?.clone());
+    // An entry may hold several PATH components, which `add` splits.
+    for part in added.iter().flat_map(std::env::split_paths) {
+        path_env.add(part);
+    }
+    Ok(path_env.to_string())
+}
+
 impl Toolset {
     /// PATH for an environment mise hands to a child process or prints (`mise x`,
     /// `mise run`, `mise env`): the pristine PATH with the given mise-managed paths

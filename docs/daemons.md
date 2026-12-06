@@ -67,9 +67,12 @@ PostgreSQL keeps running when the task exits, and later runs reuse it. Run
 ## Requirements
 
 - `experimental = true` under `[settings]`, or `MISE_EXPERIMENTAL=1`.
-- pitchfork 2.25.0 or later. `mise daemons start`, `restart`, and `register`,
-  and `mise run` for a task with `daemons`, install pitchfork when it is
-  missing: the version `[tools]` requests, otherwise the latest.
+- pitchfork 2.25.0 or later. When `[tools]` requests a version,
+  `mise daemons start`, `restart`, and `register`, and `mise run` for a task
+  with `daemons`, install that version if it is missing. Otherwise they use
+  the pitchfork on your `PATH`, such as one installed with `cargo install
+  pitchfork-cli` or Homebrew, and install the latest release only when there
+  is none.
 - A project config file. `mise daemons` commands run inside a project.
 - [Safe mode](/security.html#safe-mode) off. Safe mode ignores project daemon
   declarations, and `mise daemons` refuses to run in it.
