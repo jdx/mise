@@ -30,6 +30,10 @@ use serde::Serialize;
 /// `[env]`, or, when the config is trusted, that name keys missing from the
 /// secrets source.
 ///
+/// Warns when a task's `run` uses POSIX-only syntax, such as `${VAR:-default}` or
+/// single-quoted arguments, that Windows' default shell (`cmd`) does not
+/// understand and the task has neither `run_windows` nor `shell`.
+///
 /// Exits 1 if any error is found, so you can run it in CI. Warnings are
 /// reported but do not fail the command.
 #[derive(Debug, usage_rs::Args)]
@@ -350,6 +354,9 @@ impl TasksValidate {
 
         // 11. Validate secret grants
         issues.extend(Self::validate_secret_references(task, config, secrets_cache).await);
+
+        // 12. Warn about POSIX-only syntax that Windows' default shell does not understand
+        issues.extend(Self::validate_windows_portability(task));
 
         issues
     }
@@ -798,6 +805,53 @@ impl TasksValidate {
         issues
     }
 
+    /// Warns when `run` relies on POSIX shell syntax that `cmd.exe` does not understand and the
+    /// task gives Windows nothing else to run: no `run_windows` and no `shell`.
+    fn validate_windows_portability(task: &Task) -> Vec<ValidationIssue> {
+        if task.shell.is_some()
+            || task.run_windows_declared
+            || !task.run_windows.is_empty()
+            || !windows_inline_shell_is_cmd()
+        {
+            return vec![];
+        }
+        let mut found: Vec<&'static str> = Vec::new();
+        let mut check = |script: &str| {
+            for construct in posix_only_constructs(script) {
+                if !found.contains(&construct) {
+                    found.push(construct);
+                }
+            }
+        };
+        for entry in &task.run {
+            match entry {
+                crate::task::RunEntry::Script(script) => check(script),
+                crate::task::RunEntry::Parallel { parallel } => {
+                    parallel.iter().for_each(|script| check(script))
+                }
+                crate::task::RunEntry::SingleTask { .. }
+                | crate::task::RunEntry::TaskGroup { .. } => {}
+            }
+        }
+        if found.is_empty() {
+            return vec![];
+        }
+        vec![ValidationIssue {
+            task: task.name.clone(),
+            severity: Severity::Warning,
+            category: "windows-portability".to_string(),
+            message: format!(
+                "`run` uses {} that Windows' default shell (cmd) does not understand",
+                found.join(" and ")
+            ),
+            details: Some(
+                "Add `run_windows` or `shell`, or move the logic into the invoked program or a \
+                 template such as {{ get_env(name=\"VAR\", default=\"value\") }}"
+                    .to_string(),
+            ),
+        }]
+    }
+
     fn validate_source_patterns(&self, task: &Task) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
 
@@ -1030,6 +1084,70 @@ impl TasksValidate {
     }
 }
 
+/// Whether inline commands run under `cmd` on Windows, as they do by default.
+fn windows_inline_shell_is_cmd() -> bool {
+    let settings = crate::config::Settings::get();
+    let args = settings.windows_default_inline_shell_args.trim();
+    let Some(program) = args.split_whitespace().next() else {
+        // an empty setting falls back to the default, `cmd /c`
+        return true;
+    };
+    let program = program.trim_matches('"').replace('\\', "/");
+    let program = program.rsplit('/').next().unwrap_or_default();
+    program.eq_ignore_ascii_case("cmd") || program.eq_ignore_ascii_case("cmd.exe")
+}
+
+/// The POSIX-only constructs in a script that `cmd.exe` does not interpret.
+fn posix_only_constructs(script: &str) -> Vec<&'static str> {
+    const PARAMETER_EXPANSION: &str = "POSIX parameter expansion (`${VAR:-default}`)";
+    const SINGLE_QUOTES: &str = "single-quoted arguments (`'...'`)";
+    let chars: Vec<char> = script.chars().collect();
+    let mut found = Vec::new();
+    let mut in_double = false;
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' if chars.get(i + 1) == Some(&'"') => i += 1,
+            '"' => in_double = !in_double,
+            '$' if chars.get(i + 1) == Some(&'{')
+                && !found.contains(&PARAMETER_EXPANSION)
+                && is_parameter_expansion(&chars[i + 2..]) =>
+            {
+                found.push(PARAMETER_EXPANSION);
+            }
+            // Inside double quotes a `'` is a literal character for cmd and for the program,
+            // so only a `'` that opens a word outside them is a delimiter the shell would strip.
+            '\'' if !in_double
+                && !found.contains(&SINGLE_QUOTES)
+                && (i == 0 || chars[i - 1].is_whitespace() || chars[i - 1] == '=') =>
+            {
+                let close = chars[i + 1..].iter().position(|&c| c == '\'');
+                if let Some(close) = close {
+                    let end = i + 1 + close;
+                    if chars.get(end + 1).is_none_or(|c| c.is_whitespace()) {
+                        found.push(SINGLE_QUOTES);
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Whether `rest`, the text after `${`, is `NAME:-`, `NAME:+`, `NAME:?` or `NAME:=`.
+fn is_parameter_expansion(rest: &[char]) -> bool {
+    let name_len = rest
+        .iter()
+        .take_while(|c| c.is_ascii_alphanumeric() || **c == '_')
+        .count();
+    name_len > 0
+        && !rest[0].is_ascii_digit()
+        && rest.get(name_len) == Some(&':')
+        && matches!(rest.get(name_len + 1), Some('-' | '+' | '?' | '='))
+}
+
 fn cycle_issue(path: &[String]) -> ValidationIssue {
     let task = path
         .first()
@@ -1100,6 +1218,46 @@ mod tests {
             vec![("TARGET".to_string(), value.to_string())],
             crate::task::TaskRunPhase::Normal,
         )
+    }
+
+    #[test]
+    fn posix_only_constructs_are_found() {
+        let single = "single-quoted arguments (`'...'`)";
+        let expansion = "POSIX parameter expansion (`${VAR:-default}`)";
+        for script in [
+            "run --mode ${MODE:-auto}",
+            "echo ${A:+yes}",
+            "echo ${A:?missing}",
+            "echo ${A:=x}",
+        ] {
+            assert_eq!(posix_only_constructs(script), vec![expansion], "{script}");
+        }
+        for script in [
+            "python3 -c 'import sys; print(sys.argv[1:])' ok",
+            "echo 'hi'",
+            "FOO='a b' cmd",
+        ] {
+            assert_eq!(posix_only_constructs(script), vec![single], "{script}");
+        }
+        assert_eq!(
+            posix_only_constructs("echo 'a' ${B:-c}"),
+            vec![single, expansion]
+        );
+    }
+
+    #[test]
+    fn portable_scripts_are_not_flagged() {
+        for script in [
+            "echo hello",
+            "echo $HOME ${HOME} %HOME%",
+            r#"python -c "print('hi')""#,
+            "echo it's fine",
+            "echo don't 'quote",
+            r#"echo \"it's\" 'x"#,
+            "echo ${1:-x} ${#VAR} {{ get_env(name=\"A\", default=\"b\") }}",
+        ] {
+            assert!(posix_only_constructs(script).is_empty(), "{script}");
+        }
     }
 
     #[test]
