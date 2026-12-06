@@ -1688,12 +1688,19 @@ pub(crate) async fn save_checksum(
     // invocation notices a dependency that ran on its own since, including one that finished
     // while this task was running.
     let deps_hash_path = dependencies_hash_path(task, &root);
-    match dependency_snapshot.filter(|snapshot| *snapshot != UNREADABLE_SNAPSHOT) {
-        Some(fingerprint) => {
+    match dependency_snapshot {
+        Some(snapshot) => {
             if let Some(dir) = deps_hash_path.parent() {
                 file::create_dir_all(dir)?;
             }
-            file::write(&deps_hash_path, fingerprint)?;
+            if snapshot == UNREADABLE_SNAPSHOT {
+                // The record could not be trusted, so this run's dependents cannot either.
+                // The marker differs on every run and never equals a snapshot, so this task
+                // is never fresh against it and tasks that depend on it rerun too.
+                file::write(&deps_hash_path, format!("{snapshot}-{}", unique_suffix()))?;
+            } else {
+                file::write(&deps_hash_path, snapshot)?;
+            }
         }
         None => {
             let _ = std::fs::remove_file(&deps_hash_path);
@@ -1788,8 +1795,19 @@ fn dependencies_hash_path(task: &Task, root: &Path) -> PathBuf {
         .join(format!("{}-dependencies", task_state_key(task, root)))
 }
 
+fn unique_suffix() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let count = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-{nanos}-{count}", std::process::id())
+}
+
 /// The snapshot of a task whose dependency state could not be read. It is not a state to
-/// compare against: the task is never fresh with it, and it is never saved as a baseline.
+/// compare against: the task is never fresh with it, and what is saved in its place never
+/// equals a snapshot.
 const UNREADABLE_SNAPSHOT: &str = "unreadable";
 
 /// What `dependency` last recorded about its own dependencies. `Ok(None)` only when it has
