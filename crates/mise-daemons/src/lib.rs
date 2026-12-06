@@ -282,7 +282,30 @@ fn routed_claimant(imported: &[bool]) -> Option<usize> {
     }
 }
 
+/// `files` and the global files in `available`, highest precedence first. A file
+/// in both keeps its place in `available`.
+fn provider_files(files: &ConfigMap, available: &ConfigMap) -> ConfigMap {
+    files
+        .iter()
+        .filter(|(path, _)| !available.contains_key(*path))
+        .chain(
+            available
+                .iter()
+                .filter(|(path, _)| files.contains_key(*path) || host::is_global_config(path)),
+        )
+        .map(|(path, cf)| (path.clone(), cf.clone()))
+        .collect()
+}
+
 pub fn load(files: &ConfigMap) -> Result<DaemonSet> {
+    load_among(files, files)
+}
+
+/// [`load`] for `files` that are only part of a configuration, such as one tracked
+/// config read on its own. Daemons come from `files` alone, but a shared server
+/// is declared in global config, so the global files in `available` define the
+/// providers they select too.
+pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet> {
     let mut declarations = IndexMap::new();
     let mut settings: IndexMap<PathBuf, DaemonSettings> = IndexMap::new();
     let mut group_declarations = IndexMap::new();
@@ -352,7 +375,8 @@ pub fn load(files: &ConfigMap) -> Result<DaemonSet> {
             Declaration::Preset(_) => None,
         })
         .collect();
-    let providers = providers::load_selected(files, Some(&provider_names))?;
+    let providers =
+        providers::load_selected(&provider_files(files, available), Some(&provider_names))?;
     let mut set = DaemonSet::default();
     // Local name -> qualified ID, so `depends` can name an imported daemon short.
     // Keyed by the importing root: a name means an import only in the project

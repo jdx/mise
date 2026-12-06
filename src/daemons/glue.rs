@@ -362,12 +362,14 @@ pub async fn install_provider_tools(name: &str, source: &Path, daemon: &Daemon) 
     Ok(())
 }
 
-/// The bin paths of a provider's tool, after checking the installed version matches.
-pub async fn provider_tool_paths(
+/// A provider's tool resolved against the configuration that installs and runs it, and
+/// that configuration. Resolution is offline, so a version that is not installed stays
+/// unresolved.
+pub async fn resolve_provider_tool(
     name: &str,
     source: &Path,
     daemon: &Daemon,
-) -> Result<Vec<PathBuf>> {
+) -> Result<(Arc<Config>, Toolset)> {
     let config = provider_tool_config(name, source, daemon).await?;
     let mut ts = Toolset::default();
     for cf in config.config_files.values() {
@@ -381,6 +383,16 @@ pub async fn provider_tool_paths(
         },
     )
     .await?;
+    Ok((config, ts))
+}
+
+/// The bin paths of a provider's tool, after checking the installed version matches.
+pub async fn provider_tool_paths(
+    name: &str,
+    source: &Path,
+    daemon: &Daemon,
+) -> Result<Vec<PathBuf>> {
+    let (config, ts) = resolve_provider_tool(name, source, daemon).await?;
     validate_tools(
         &DaemonSet {
             daemons: IndexMap::from([("server".into(), daemon.clone())]),
@@ -551,6 +563,14 @@ pub fn view_map(files: &crate::config::ConfigMap) -> super::host::ConfigMap {
 /// [`super::load`] over mise's config files.
 pub fn load(files: &crate::config::ConfigMap) -> Result<DaemonSet> {
     super::load(&view_map(files))
+}
+
+/// [`super::load_among`] over mise's config files.
+pub fn load_among(
+    files: &crate::config::ConfigMap,
+    available: &crate::config::ConfigMap,
+) -> Result<DaemonSet> {
+    super::load_among(&view_map(files), &view_map(available))
 }
 
 pub fn register() {
