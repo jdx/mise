@@ -1446,9 +1446,11 @@ fn heredoc_lines(lines: &[&str]) -> HashSet<usize> {
     for (i, line) in lines.iter().enumerate() {
         let code = line.trim_start();
         // a line after a backslash continues the command, so it is not a comment
-        let continues = std::mem::replace(&mut continued, line.ends_with('\\'));
         let comment = ["#", "//", "--", "::"].iter().any(|m| code.starts_with(m));
-        if i < next || (stack.is_empty() && comment && !continues) {
+        let skipped = i < next || (stack.is_empty() && comment && !continued);
+        // a skipped comment or heredoc line continues nothing
+        continued = !skipped && line.ends_with('\\');
+        if skipped {
             continue;
         }
         // several heredocs opened on one line follow each other
@@ -8629,6 +8631,10 @@ EOF
 #USAGE flag "--two"
 TWO
 echo "<<NEVER_CLOSED"
+-- ends with a backslash \
+-- <<'LUACONT'
+#USAGE flag "--kept-lua-continued"
+LUACONT
 printf '%s\n' \$'ends with \'; cat <<ESCDOLLAR
 #USAGE flag "--generated-escdollar"
 ESCDOLLAR
@@ -8713,7 +8719,7 @@ QUOTED
 "#;
         assert_eq!(
             super::extract_usage_from_comments(script),
-            "arg \"<name>\"\nflag \"--kept-lua\"\nflag \"--qp\"\nflag \"--kept\"\nflag \"--also-kept\""
+            "arg \"<name>\"\nflag \"--kept-lua-continued\"\nflag \"--kept-lua\"\nflag \"--qp\"\nflag \"--kept\"\nflag \"--also-kept\""
         );
     }
 
