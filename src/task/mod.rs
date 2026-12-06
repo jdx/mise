@@ -1324,7 +1324,8 @@ fn heredoc_openers(line: &str, stack: &mut Vec<Ctx>) -> Vec<(char, String)> {
             stack.pop();
         } else if let Some(Ctx::Sub(_, cases)) = stack.last_mut()
             && c.is_ascii_alphabetic()
-            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+            // only where a command can start, not as an argument such as `echo case`
+            && (line[..i].trim().is_empty() || line[..i].trim_end().ends_with(['(', ';', '&', '|', '{']))
             && let Some(word) = ["case", "esac"].into_iter().find(|w| {
                 rest.starts_with(w.as_bytes())
                     && !rest
@@ -8631,6 +8632,10 @@ EOF
 #USAGE flag "--two"
 TWO
 echo "<<NEVER_CLOSED"
+z="$(echo case)"
+cat <<ARGCASE
+#USAGE flag "--generated-argcase"
+ARGCASE
 -- ends with a backslash \
 -- <<'LUACONT'
 #USAGE flag "--kept-lua-continued"
