@@ -2485,7 +2485,7 @@ pub(crate) fn dotfiles_root() -> PathBuf {
 
 pub fn implied_source(target: &Path) -> Result<PathBuf> {
     let home: &Path = &dirs::TILDE_HOME;
-    let rel = target.strip_prefix(home).map_err(|_| {
+    let rel = mise_util::path::strip_prefix_fs(target, home).ok_or_else(|| {
         eyre::eyre!(
             "source is required for targets outside the home directory {}: {}",
             home.display(),
@@ -2532,13 +2532,13 @@ pub fn target_arg_from_cwd(target: &str) -> Result<String> {
     // matched by its destination too
     let home: &Path = &dirs::TILDE_HOME;
     let resolved_home = dunce::canonicalize(home).ok();
-    let under_home = absolute.strip_prefix(home).or_else(|err| {
+    let under_home = mise_util::path::strip_prefix_fs(&absolute, home).or_else(|| {
         resolved_home
             .as_deref()
-            .map_or(Err(err), |resolved| absolute.strip_prefix(resolved))
+            .and_then(|resolved| mise_util::path::strip_prefix_fs(&absolute, resolved))
     });
     Ok(match under_home {
-        Ok(rest) if !rest.as_os_str().is_empty() => {
+        Some(rest) if !rest.as_os_str().is_empty() => {
             let rest = rest
                 .components()
                 .map(|c| c.as_os_str().to_string_lossy().into_owned())

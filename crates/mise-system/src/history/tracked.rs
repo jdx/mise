@@ -932,8 +932,8 @@ impl TrackedSet {
             }
             let (label, base, relative) = if let Ok(relative) = path.strip_prefix(&config) {
                 ("config", config.clone(), relative.to_path_buf())
-            } else if let Ok(relative) = path.strip_prefix(&home) {
-                ("home", home.clone(), relative.to_path_buf())
+            } else if let Some(relative) = mise_util::path::strip_prefix_fs(path, &home) {
+                ("home", home.clone(), relative)
             } else {
                 (
                     "fs",
@@ -2566,13 +2566,9 @@ fn portable_path(target: &Path) -> Option<String> {
                 .trim_end_matches('/')
                 .to_owned(),
         )
-    } else if let Ok(relative) = target.strip_prefix(normalize(&dirs::TILDE_HOME)) {
-        Some(format!(
-            "home/{}",
-            relative.to_string_lossy().replace('\\', "/")
-        ))
     } else {
-        None
+        mise_util::path::strip_prefix_fs(target, &normalize(&dirs::TILDE_HOME))
+            .map(|relative| format!("home/{}", relative.to_string_lossy().replace('\\', "/")))
     }
 }
 
@@ -2854,22 +2850,7 @@ pub fn ensure_portable_ancestors(path: &Path) -> Result<()> {
         roots.home,
         roots.config_dir,
     ];
-    let relative = |base: &Path| {
-        let mut components = path.components();
-        for expected in base.components() {
-            let actual = components.next()?;
-            if actual != expected
-                && !(cfg!(windows)
-                    && actual
-                        .as_os_str()
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case(&expected.as_os_str().to_string_lossy()))
-            {
-                return None;
-            }
-        }
-        Some(components.collect::<PathBuf>())
-    };
+    let relative = |base: &Path| mise_util::path::strip_prefix_fs(path, base);
     let Some((base, rest)) = bases
         .iter()
         .filter_map(|base| relative(base).map(|rest| (base, rest)))
@@ -2908,12 +2889,12 @@ pub fn display_to_tree_path(path: &str) -> String {
             .to_owned();
     }
     let home = normalize(&dirs::TILDE_HOME);
-    match expanded.strip_prefix(&home) {
-        Ok(rel) if !rel.as_os_str().is_empty() => {
+    match mise_util::path::strip_prefix_fs(&expanded, &home) {
+        Some(rel) if !rel.as_os_str().is_empty() => {
             format!("home/{}", rel.to_string_lossy().replace('\\', "/"))
         }
-        Ok(_) => "home".to_string(),
-        Err(_) => {
+        Some(_) => "home".to_string(),
+        None => {
             let rel: Vec<String> = expanded
                 .components()
                 .filter_map(|component| match component {

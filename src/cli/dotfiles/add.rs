@@ -9,7 +9,6 @@ use crate::config::config_file::mise_toml::MiseToml;
 use crate::config::{
     Config, ConfigPathOptions, GlobalWriteSection, is_global_config, resolve_target_config_path,
 };
-use crate::dirs;
 use crate::file;
 use crate::path::PathExt;
 use crate::system;
@@ -880,10 +879,10 @@ fn config_relative_source(
 
 fn normalized_target_raw(target: &std::path::Path) -> String {
     let normalized = target.components().collect::<PathBuf>();
-    match normalized.strip_prefix(*dirs::TILDE_HOME) {
-        Ok(rel) if !rel.as_os_str().is_empty() => format!("~/{}", rel.display()),
-        Ok(_) => "~".to_string(),
-        Err(_) => normalized.to_string_lossy().to_string(),
+    match mise_util::path::strip_tilde_home(&normalized) {
+        Some(rel) if !rel.as_os_str().is_empty() => format!("~/{}", rel.display()),
+        Some(_) => "~".to_string(),
+        None => normalized.to_string_lossy().to_string(),
     }
 }
 

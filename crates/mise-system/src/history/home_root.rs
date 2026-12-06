@@ -58,8 +58,7 @@ pub(crate) fn moved_from(repo: &HistoryRepo, parent: Option<&str>) -> Result<Opt
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
-    let previous =
-        recorded.unwrap_or_else(|| super::tracked::normalize(&mise_util::dirs::HOME));
+    let previous = recorded.unwrap_or_else(|| super::tracked::normalize(&mise_util::dirs::HOME));
     Ok((!same(&previous, &current())).then_some(previous))
 }
 

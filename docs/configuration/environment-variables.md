@@ -53,6 +53,19 @@ directory in mise as in the shell:
 export MISE_TILDE_HOME="$(cygpath -w "$HOME")"
 ```
 
+It also keeps `~` in one place when `HOME` changes in some shells, for
+example when a project's `[env]` sets `HOME` to a directory of its own. Set
+`MISE_TILDE_HOME` once in your login profile, such as
+`export MISE_TILDE_HOME="$HOME"` in `~/.profile`, and `mise dot` deploys to
+the same directory from every shell.
+
+`~` is one directory for a whole config. If one config deploys files that
+different shells read from different homes, such as `~/.bashrc` for MSYS2 and
+`~/Documents/PowerShell` for PowerShell, no single value suits both: write the
+other home's targets as absolute paths, or make the two homes one directory
+instead, such as with `db_home: windows` in MSYS2's or Cygwin's
+`/etc/nsswitch.conf`.
+
 Locations mise derives from the home directory itself stay where they are:
 the default config, data, cache, and state directories, `.netrc`, and the
 config files of other tools.

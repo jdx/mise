@@ -14,5 +14,6 @@ fn env_with_path(path: &str) -> std::collections::BTreeMap<String, String> {
 
 mod display_shell;
 mod split_paths;
+mod strip_prefix_fs;
 #[cfg(windows)]
 mod windows_resolution;
