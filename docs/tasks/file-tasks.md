@@ -307,6 +307,31 @@ Put mise's own flags before the task name, as in
 `mise run --dry-run build --profile release x86_64-unknown-linux-gnu`.
 Everything after the task name goes to the task.
 
+`#USAGE` lines can be anywhere in the file, and mise reads them in order as one
+spec. Each subcommand can sit next to the code that handles it:
+
+```bash [mise-tasks/db]
+#!/usr/bin/env bash
+#USAGE subcommand_required #true
+
+#USAGE cmd "migrate" help="Apply pending migrations"
+cmd_migrate() {
+  echo "migrating"
+}
+
+#USAGE cmd "seed" help="Load sample data"
+cmd_seed() {
+  echo "seeding"
+}
+
+"cmd_${usage_cmd?}"
+```
+
+After the first block, mise reads only `USAGE` markers followed by a space, so a
+comment such as `# USAGE: db.sh <command>` stays a comment, and it skips the
+contents of shell heredocs. The `usage` CLI, if you run a script with it
+directly, reads only the first block.
+
 [Task arguments](/tasks/task-arguments.html) covers the spec syntax,
 [reading values in Bash](/tasks/task-arguments.html#bash-variable-expansion), and
 [environment variable backing](/tasks/task-arguments.html#environment-variable-backing).

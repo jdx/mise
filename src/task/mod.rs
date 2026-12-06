@@ -1072,16 +1072,6 @@ fn parse_task_script_text_usage(
     if !preamble.trim().is_empty() {
         raw = format!("{}\n{raw}", preamble.trim_end());
     }
-    // Then the script's `#USAGE` lines are looked for by usage-lib's rules, which are not
-    // mise's, in the text already read. An untrusted task's are checked like its own before
-    // they are parsed.
-    if raw.trim().is_empty() {
-        let raw = usage_lib_script_text(text);
-        if !trusted {
-            refuse_usage_file_reads(file, &raw)?;
-        }
-        return parse_usage_lib_raw(file, &raw);
-    }
     let raw = hoist_root_usage_mounts(&raw).unwrap_or(raw);
     if !trusted {
         refuse_usage_file_reads(file, &raw)?;
@@ -1253,47 +1243,57 @@ fn parse_task_usage_raw(
     Ok(spec)
 }
 
-/// What `usage::Spec::parse_script` makes of `text` read from `file`, without reading the file
-/// again: the copy of the script that was checked is the one parsed.
+/// The 0-based lines of `lines` that are the body or terminator of a shell heredoc, such as the
+/// text of a task that writes another task's script.
 ///
-/// usage-lib does not export the rules it finds `#USAGE` lines by, so they are copied here, and
-/// a test compares the two.
-#[cfg(test)]
-fn parse_usage_lib_script(file: &Path, text: &str) -> usage::Result<usage::Spec> {
-    parse_usage_lib_raw(file, &usage_lib_script_text(text))
-}
-
-/// The usage text usage-lib's rules find in the script `text`: see [`parse_usage_lib_script`].
-fn usage_lib_script_text(text: &str) -> String {
-    let usage_regex = regex!(r"^(?:#|//|::)(?:USAGE| ?\[USAGE\])(.*)$");
-    let blank_comment_regex = regex!(r"^(?:#|//|::)\s*$");
-    let mut usage = vec![];
-    for line in text.lines() {
-        if let Some(captures) = usage_regex.captures(line) {
-            usage.push(captures.get(1).map_or("", |m| m.as_str()).trim());
-        } else if !usage.is_empty() && !blank_comment_regex.is_match(line) {
-            break;
+/// This is a guess from the text, not a shell parse: a `<<WORD` only opens a heredoc when a
+/// later line closes it, so an arithmetic shift or a `<<` in a string hides nothing.
+fn heredoc_lines(lines: &[&str]) -> HashSet<usize> {
+    let opener_regex =
+        regex!(r#"(?:^|[^<])<<([-~]?)[ \t]*(?:'([^']+)'|"([^"]+)"|\\?([A-Za-z_][A-Za-z0-9_-]*))"#);
+    // where each line's text occurs, as written and without its indentation
+    let mut exact: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut unindented: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, line) in lines.iter().copied().enumerate() {
+        exact.entry(line).or_default().push(i);
+        unindented.entry(line.trim_start()).or_default().push(i);
+    }
+    let mut body = HashSet::new();
+    let mut next = 0;
+    for (i, line) in lines.iter().enumerate() {
+        let code = line.trim_start();
+        if i < next || code.starts_with('#') || code.starts_with("//") {
+            continue;
         }
+        // several heredocs opened on one line follow each other
+        let mut end = i;
+        for captures in opener_regex.captures_iter(line) {
+            let Some(word) = captures.get(2).or(captures.get(3)).or(captures.get(4)) else {
+                continue;
+            };
+            let closers = match &captures[1] {
+                "" => &exact,
+                _ => &unindented,
+            };
+            let Some(found) = closers.get(word.as_str()) else {
+                continue;
+            };
+            if let Some(&close) = found.get(found.partition_point(|&l| l <= end)) {
+                body.extend(end + 1..=close);
+                end = close;
+            }
+        }
+        next = end + 1;
     }
-    usage.join("\n")
+    body
 }
 
-/// The spec usage-lib makes of `raw`, the usage text [`usage_lib_script_text`] found in `file`.
-fn parse_usage_lib_raw(file: &Path, raw: &str) -> usage::Result<usage::Spec> {
-    let mut spec = usage::Spec::parse_str_with_path(raw, file)?;
-    if spec.bin.is_empty() {
-        spec.bin = file
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| usage::error::UsageErr::InvalidPath(file.display().to_string()))?
-            .to_string();
-    }
-    if spec.name.is_empty() {
-        spec.name.clone_from(&spec.bin);
-    }
-    Ok(spec)
-}
-
+/// The usage spec text of a task script: its `#USAGE` lines, wherever in the file they are, so
+/// each can sit next to the code it describes.
+///
+/// The first block, up to the first line of anything else, is also where a `#MISE` line that is
+/// not a header entry counts as usage text. Further down only `USAGE` followed by a space does,
+/// outside heredocs: a `# USAGE: build.sh <target>` comment or a mention of mise is prose.
 fn extract_usage_from_comments(full: &str) -> String {
     let usage_regex = regex!(r"^(?:#|//|::|--)\s*(?:(USAGE|MISE)|\[(USAGE|MISE)\])(.*)$");
     let blank_comment_regex = regex!(r"^(?:#|//|::|--)\s*$");
@@ -1310,9 +1310,12 @@ fn extract_usage_from_comments(full: &str) -> String {
     // usage text, even though they don't look like `key=value` on their own.
     let header_entries = scan_mise_header_entries(full);
     let mut next_entry = 0;
+    let lines: Vec<&str> = full.lines().collect();
+    let heredocs = heredoc_lines(&lines);
     let mut usage = vec![];
     let mut found = false;
-    for (i, line) in full.lines().enumerate() {
+    let mut past_first_block = false;
+    for (i, line) in lines.iter().copied().enumerate() {
         while header_entries.get(next_entry).is_some_and(|e| e.end < i) {
             next_entry += 1;
         }
@@ -1328,13 +1331,16 @@ fn extract_usage_from_comments(full: &str) -> String {
             if marker == "MISE" && mise_header_regex.is_match(content.trim()) {
                 continue;
             }
-            usage.push(content.trim());
-            found = true;
-        } else if found {
-            if blank_comment_regex.is_match(line) {
+            let is_prose = marker != "USAGE"
+                || content.starts_with(|c: char| !c.is_whitespace())
+                || heredocs.contains(&i);
+            if past_first_block && is_prose {
                 continue;
             }
-            break;
+            usage.push(content.trim());
+            found = true;
+        } else if found && !blank_comment_regex.is_match(line) {
+            past_first_block = true;
         }
     }
     usage.join("\n")
@@ -6055,12 +6061,10 @@ exec shapeme "$@"
         assert_eq!(spec.cmd.flags[0].long, ["release"]);
     }
 
-    /// When mise finds no usage text, usage-lib is asked to look by its own rules. A bare
-    /// `#MISE` line is (empty) usage text to mise, which stops at the code after it, while
-    /// usage-lib reads on to the `#USAGE` line. What it finds is checked like mise's own: an
-    /// untrusted task keeps its flags, but not a file the spec names.
+    /// A `#USAGE` line after the first block is checked like the ones in it: an untrusted
+    /// task keeps its flags, but not a file the spec names.
     #[test]
-    fn test_untrusted_usage_spec_is_not_left_to_usage_lib() {
+    fn test_untrusted_usage_spec_checks_later_blocks() {
         let dir = tempfile::tempdir().unwrap();
         let secret = dir.path().join("netrc");
         let task = dir.path().join("build");
@@ -6085,27 +6089,6 @@ exec shapeme "$@"
         let spec = super::parse_task_script_usage_with_env(&task, None, "", false).unwrap();
         assert_eq!(spec.bin, "build");
         assert_eq!(spec.cmd.flags[0].long, ["late"]);
-    }
-
-    #[test]
-    fn test_usage_lib_script_rules_are_usage_libs() {
-        let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("build");
-        for text in [
-            "#!/usr/bin/env bash\n#MISE\ntrue\n#USAGE flag \"--late\"\n",
-            "#!/usr/bin/env bash\n#USAGE flag \"--a\"\n#\n#USAGE flag \"--b\"\necho\n#USAGE flag \"--c\"\n",
-            "#!/usr/bin/env node\n//USAGE arg \"<x>\"\n// [USAGE] flag \"--y\"\n",
-            ":: [USAGE] bin \"other\"\n::USAGE name \"n\"\n",
-            "#USAGE\n#USAGE flag \"--empty-first\"\n",
-            "#!/bin/sh\necho no usage here\n",
-            "",
-        ] {
-            std::fs::write(&script, text).unwrap();
-            let theirs = usage::Spec::parse_script(&script).unwrap();
-            let ours = super::parse_usage_lib_script(&script, text).unwrap();
-            assert_eq!(ours.to_string(), theirs.to_string(), "{text:?}");
-            assert_eq!((ours.bin, ours.name), (theirs.bin, theirs.name), "{text:?}");
-        }
     }
 
     #[tokio::test]
@@ -8408,6 +8391,65 @@ echo hi
         assert_eq!(
             super::extract_usage_from_comments(script),
             r#"flag "--verbose" help="Show extra output""#
+        );
+    }
+
+    #[test]
+    fn test_extract_usage_reads_every_block() {
+        let script = r#"#!/usr/bin/env bash
+#USAGE flag "--verbose"
+
+#USAGE cmd "foo" {
+cmd_foo() { :; }
+#USAGE   flag "--loud"
+x=1
+#USAGE }
+  echo $((1 << 2))
+#USAGE cmd "bar"
+cat <<<"here string"
+#USAGE cmd "baz"
+"#;
+        assert_eq!(
+            super::extract_usage_from_comments(script),
+            "flag \"--verbose\"\ncmd \"foo\" {\nflag \"--loud\"\n}\ncmd \"bar\"\ncmd \"baz\""
+        );
+    }
+
+    #[test]
+    fn test_extract_usage_ignores_prose_after_the_first_block() {
+        let script = r#"#!/usr/bin/env bash
+#USAGE flag "--verbose"
+echo hi
+# USAGE: build.sh <target>
+# MISE is what runs this
+#USAGEFUL notes
+# USAGE flag "--spaced"
+"#;
+        assert_eq!(
+            super::extract_usage_from_comments(script),
+            "flag \"--verbose\"\nflag \"--spaced\""
+        );
+    }
+
+    #[test]
+    fn test_extract_usage_ignores_later_heredocs() {
+        let script = r#"#!/usr/bin/env bash
+#USAGE arg "<name>"
+cat >"$usage_name" <<'EOF'
+#!/usr/bin/env bash
+#USAGE flag "--generated"
+EOF
+	cat <<-ONE <<TWO
+#USAGE flag "--one"
+	ONE
+#USAGE flag "--two"
+TWO
+echo "<<NEVER_CLOSED"
+#USAGE flag "--kept"
+"#;
+        assert_eq!(
+            super::extract_usage_from_comments(script),
+            "arg \"<name>\"\nflag \"--kept\""
         );
     }
 

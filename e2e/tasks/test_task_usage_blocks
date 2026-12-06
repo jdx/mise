@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+
+# `#USAGE` lines are read from the whole of a file task, not only its first block
+
+mkdir -p mise-tasks
+cat <<'TASK' >mise-tasks/example
+#!/usr/bin/env bash
+#USAGE subcommand_required #true
+
+#USAGE cmd "foo"
+cmd_foo() {
+	echo ran-foo
+}
+
+#USAGE cmd "bar"
+cmd_bar() {
+	echo ran-bar
+}
+
+"cmd_${usage_cmd}"
+TASK
+chmod +x mise-tasks/example
+
+assert_contains "mise tasks --usage" 'cmd foo'
+assert_contains "mise tasks --usage" 'cmd bar'
+assert_contains "mise run example foo" "ran-foo"
+assert_contains "mise run example bar" "ran-bar"
