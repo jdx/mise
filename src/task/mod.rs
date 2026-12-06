@@ -1076,24 +1076,30 @@ fn parse_task_script_text_usage(
     // mise's, in the text already read. An untrusted task's are checked like its own before
     // they are parsed.
     if raw.trim().is_empty() {
-        let raw = usage_lib_script_text(text);
+        let (raw, late) = usage_lib_script_text(text);
+        warn_ignored_usage_line(file, late);
         if !trusted {
             refuse_usage_file_reads(file, &raw)?;
         }
         return parse_usage_lib_raw(file, &raw);
     }
-    // Not on the path above: there usage-lib's first block is the one that was read.
-    if let Some(line) = late {
-        warn_once!(
-            "{}:{line}: this #USAGE line is ignored. mise reads one block of #USAGE lines, which ends at the first line of code: move it into the first block.",
-            file::display_path(file)
-        );
-    }
+    warn_ignored_usage_line(file, late);
     let raw = hoist_root_usage_mounts(&raw).unwrap_or(raw);
     if !trusted {
         refuse_usage_file_reads(file, &raw)?;
     }
     parse_task_usage_raw(file, &raw, env)
+}
+
+/// Say that the `#USAGE` line at `line` of `file` is not part of the spec, so a declaration is
+/// not dropped in silence.
+fn warn_ignored_usage_line(file: &Path, line: Option<usize>) {
+    if let Some(line) = line {
+        warn_once!(
+            "{}:{line}: this #USAGE line is ignored. mise reads one block of #USAGE lines, which ends at the first line that is neither a #USAGE line nor an empty comment: move it into the first block.",
+            file::display_path(file)
+        );
+    }
 }
 
 /// Refuse the nodes of a usage spec that make its parser read another file: `include`, and
@@ -1267,22 +1273,29 @@ fn parse_task_usage_raw(
 /// a test compares the two.
 #[cfg(test)]
 fn parse_usage_lib_script(file: &Path, text: &str) -> usage::Result<usage::Spec> {
-    parse_usage_lib_raw(file, &usage_lib_script_text(text))
+    parse_usage_lib_raw(file, &usage_lib_script_text(text).0)
 }
 
 /// The usage text usage-lib's rules find in the script `text`: see [`parse_usage_lib_script`].
-fn usage_lib_script_text(text: &str) -> String {
+/// With it, the 1-based line of the first `#USAGE` declaration after that text ended.
+fn usage_lib_script_text(text: &str) -> (String, Option<usize>) {
     let usage_regex = regex!(r"^(?:#|//|::)(?:USAGE| ?\[USAGE\])(.*)$");
     let blank_comment_regex = regex!(r"^(?:#|//|::)\s*$");
     let mut usage = vec![];
-    for line in text.lines() {
+    let mut ended = false;
+    for (i, line) in text.lines().enumerate() {
         if let Some(captures) = usage_regex.captures(line) {
-            usage.push(captures.get(1).map_or("", |m| m.as_str()).trim());
+            let content = captures.get(1).map_or("", |m| m.as_str());
+            if !ended {
+                usage.push(content.trim());
+            } else if content.starts_with(char::is_whitespace) && !content.trim().is_empty() {
+                return (usage.join("\n"), Some(i + 1));
+            }
         } else if !usage.is_empty() && !blank_comment_regex.is_match(line) {
-            break;
+            ended = true;
         }
     }
-    usage.join("\n")
+    (usage.join("\n"), None)
 }
 
 /// The spec usage-lib makes of `raw`, the usage text [`usage_lib_script_text`] found in `file`.
@@ -8445,6 +8458,15 @@ echo hi
         assert_eq!(
             super::scan_usage_comments(script),
             ("flag \"--a\"\nflag \"--b\"".to_string(), Some(9))
+        );
+        // usage-lib's rules, which read a script mise finds no usage text in
+        assert_eq!(
+            super::usage_lib_script_text("#USAGE\ntrue\n#USAGE flag \"--late\"\n"),
+            (String::new(), Some(3))
+        );
+        assert_eq!(
+            super::usage_lib_script_text("#MISE\ntrue\n#USAGE flag \"--late\"\n"),
+            ("flag \"--late\"".to_string(), None)
         );
         // one block, wherever it starts, has nothing after it
         let script =

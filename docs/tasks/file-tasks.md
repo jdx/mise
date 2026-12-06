@@ -308,10 +308,10 @@ Put mise's own flags before the task name, as in
 Everything after the task name goes to the task.
 
 Keep the `#USAGE` lines together in one block. The block ends at the first line
-of code, and mise ignores a `#USAGE` line after that, with a warning that names
-it. Blank lines and empty comment lines such as `#` do not end the block. A task
-with subcommands declares all of them in that block, above the functions that
-handle them.
+that is neither a `#USAGE` line nor an empty comment such as `#`: a blank line,
+another comment or a line of code. mise ignores a `#USAGE` line after that, with
+a warning that names it. A task with subcommands declares all of them in that
+block, above the functions that handle them.
 
 [Task arguments](/tasks/task-arguments.html) covers the spec syntax,
 [reading values in Bash](/tasks/task-arguments.html#bash-variable-expansion), and
