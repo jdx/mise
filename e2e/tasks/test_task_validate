@@ -552,6 +552,9 @@ run = "\n  #!/usr/bin/env bash\necho ${DEMO_MODE:-auto}"
 [tasks.conditional]
 run = "echo {% if false %}'hi'{% endif %}"
 
+[tasks.conditional_expansion]
+run = "echo ${DEMO_MODE:-auto} {% if false %}x{% endif %}"
+
 [tasks.templated]
 run = "echo {{ 'hello' }}"
 
@@ -568,6 +571,6 @@ assert_contains "mise tasks validate expansion 2>&1" "POSIX parameter expansion"
 assert_contains "mise tasks validate single_quotes 2>&1" "single-quoted arguments"
 assert_contains "mise tasks validate has_run_windows has_shell shebang indented_shebang conditional templated portable 2>&1" "validated successfully"
 assert_not_contains "mise tasks validate has_run_windows has_shell shebang indented_shebang conditional templated portable 2>&1" "windows-portability"
-assert "mise tasks validate --errors-only" "✓ All 10 task(s) validated successfully"
-assert_contains "mise tasks validate --json" '"warnings": 3'
+assert "mise tasks validate --errors-only" "✓ All 11 task(s) validated successfully"
+assert_contains "mise tasks validate --json" '"warnings": 4'
 assert_contains "MISE_WINDOWS_DEFAULT_INLINE_SHELL_ARGS='pwsh -c' mise tasks validate expansion" "validated successfully"

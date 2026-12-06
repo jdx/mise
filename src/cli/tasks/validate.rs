@@ -819,9 +819,8 @@ impl TasksValidate {
         let mut found: Vec<&'static str> = Vec::new();
         let mut check = |script: &str| {
             // A script with a shebang runs under its own interpreter, not the inline shell; the
-            // runtime trims leading whitespace before it looks. Which branch of a template
-            // statement renders is unknown here, so those scripts are not scanned.
-            if script.trim_start().starts_with("#!") || script.contains("{%") {
+            // runtime trims leading whitespace before it looks.
+            if script.trim_start().starts_with("#!") {
                 return;
             }
             for construct in posix_only_constructs(script) {
@@ -1105,23 +1104,42 @@ fn windows_inline_shell_is_cmd() -> bool {
 }
 
 /// Masks Tera syntax, which is rendered before the shell sees the script: an expression becomes
-/// a placeholder word, and statements and comments disappear.
+/// a placeholder word, and statements and comments disappear. The body of a block statement
+/// (`if`, `for`, ...) is dropped too, since whether it renders is only known at run time.
 fn mask_templates(script: &str) -> String {
+    const BLOCKS: [&str; 6] = ["if", "for", "macro", "block", "filter", "raw"];
     let mut out = String::with_capacity(script.len());
     let mut rest = script;
+    let mut depth = 0usize;
     'outer: while !rest.is_empty() {
-        // an expression renders to a word; statements and comments render to nothing
-        for (open, close, replacement) in [("{{", "}}", "x"), ("{%", "%}", ""), ("{#", "#}", "")] {
+        for (open, close) in [("{{", "}}"), ("{%", "%}"), ("{#", "#}")] {
             if let Some(after) = rest.strip_prefix(open)
                 && let Some(end) = after.find(close)
             {
-                out.push_str(replacement);
+                match open {
+                    "{{" if depth == 0 => out.push('x'),
+                    "{%" => {
+                        let tag = after[..end].trim_matches(['-', '+', ' ', '\t', '\n', '\r']);
+                        let name = tag.split_whitespace().next().unwrap_or_default();
+                        if BLOCKS.contains(&name) {
+                            depth += 1;
+                        } else if name
+                            .strip_prefix("end")
+                            .is_some_and(|n| BLOCKS.contains(&n))
+                        {
+                            depth = depth.saturating_sub(1);
+                        }
+                    }
+                    _ => {}
+                }
                 rest = &after[end + close.len()..];
                 continue 'outer;
             }
         }
         let c = rest.chars().next().unwrap_or_default();
-        out.push(c);
+        if depth == 0 {
+            out.push(c);
+        }
         rest = &rest[c.len_utf8()..];
     }
     out
@@ -1264,6 +1282,7 @@ mod tests {
             "echo ${A:+yes}",
             "echo ${A:?missing}",
             "echo ${A:=x}",
+            "echo ${MODE:-auto} {% if false %}x{% endif %}",
         ] {
             assert_eq!(posix_only_constructs(script), vec![expansion], "{script}");
         }
@@ -1299,7 +1318,8 @@ mod tests {
             "echo it's fine",
             "echo don't 'quote",
             r#"echo \"it's\" 'x"#,
-            "echo {{ 'hello' }} {% if true %}x{% endif %} {# 'c' #}",
+            "echo {{ 'hello' }} {% if true %}x{% endif %} {# 'c' {% if %} #}",
+            "echo {% if false %}'hi'{% endif %} {% for a in b %}{% if c %}'x'{% endif %}'y'{% endfor %}",
             "echo ${1:-x} ${#VAR} {{ get_env(name=\"A\", default=\"b\") }}",
         ] {
             assert!(posix_only_constructs(script).is_empty(), "{script}");
