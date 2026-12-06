@@ -1831,8 +1831,8 @@ async fn dependency_fingerprint(
 /// such a dependency changed and ran on its own, or after the task's own sources moved on and
 /// came back.
 ///
-/// A dependency is identified by its name, arguments and the content of its sources, which
-/// do not depend on the checkout. What it recorded about its own dependencies joins in only
+/// A dependency is identified by its name, arguments, environment and the content of its
+/// sources, none of which depend on the checkout. What it recorded about its own dependencies joins in only
 /// for a chain of such tasks, where its sources alone cannot show a change further up.
 pub(crate) async fn unkeyed_dependency_inputs(
     config: &Arc<Config>,
@@ -1850,12 +1850,17 @@ pub(crate) async fn unkeyed_dependency_inputs(
         let upstream = file::read_to_string(dependencies_hash_path(dep, &root))
             .map(|recorded| blake3::hash(recorded.as_bytes()).to_hex().to_string())
             .ok();
-        inputs.push(format!(
-            "dependency-sources\t{}\t{}\t{}\t{}",
-            dep.name,
-            dep.args.join("\u{1f}"),
+        // Arguments and environment values may carry rendered secrets, and the key is
+        // uploaded to remote caches, so only a digest of the entry goes in.
+        let entry = format!(
+            "{:?}\t{}\t{}",
+            crate::task::deps::task_key(dep),
             sources.as_deref().unwrap_or("none"),
             upstream.as_deref().unwrap_or("none")
+        );
+        inputs.push(format!(
+            "dependency-sources:blake3:{}",
+            blake3::hash(entry.as_bytes()).to_hex()
         ));
     }
     inputs.sort();

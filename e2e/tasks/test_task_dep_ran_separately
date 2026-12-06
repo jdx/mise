@@ -142,6 +142,19 @@ run = "cat middle-out.txt top.txt > top-out.txt && echo ran >> top-runs.txt"
 sources = ["top.txt"]
 outputs = ["top-out.txt"]
 
+[tasks.mode]
+env = { MODE = "debug" }
+run = "echo $MODE > mode-out.txt"
+sources = ["mode.txt"]
+outputs = ["mode-out.txt"]
+cache = { enabled = false }
+
+[tasks.use-mode]
+depends = ["mode"]
+run = "cat mode-out.txt > use-mode-out.txt"
+sources = ["use-mode.txt"]
+outputs = ["use-mode-out.txt"]
+
 [tasks.check]
 depends = ["prepare"]
 run = "cat prepare-out.txt > /dev/null && echo ran >> check-runs.txt"
@@ -196,3 +209,14 @@ echo five >prepare.txt
 mise run prepare
 mise run top
 assert "cat top-out.txt" $'five\nmiddle\ntop'
+
+# The environment a dependency ran with is part of what a cached task depends on.
+echo mode >mode.txt
+echo use >use-mode.txt
+mise run use-mode
+assert "cat use-mode-out.txt" "debug"
+sed -i.bak 's/MODE = "debug"/MODE = "release"/' mise.toml
+mise run mode
+assert "cat mode-out.txt" "release"
+mise run use-mode
+assert "cat use-mode-out.txt" "release"
