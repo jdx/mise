@@ -63,6 +63,12 @@ dummy = "{{ vars.pick }}"
 TOML
 assert "mise trust proj3/mise.toml"
 assert "mise install -C proj3 tiny"
+# the versions of the templated tool the fragment names are unknown from here
+assert "mise install dummy@1.0.0 dummy@2.0.0"
 cd other || exit 1
-assert_contains "mise prune --dry-run 2>&1" "error loading tracked config file"
-assert_not_contains "mise prune --dry-run 2>&1" "tiny@3.1.0 is prunable"
+prune=$(mise prune --dry-run 2>&1)
+assert_contains "echo '$prune'" "error loading tracked config file"
+assert_contains "echo '$prune'" "proj3/mise.toml"
+assert_not_contains "echo '$prune'" "tiny@3.1.0 is prunable"
+assert_not_contains "echo '$prune'" "dummy@1.0.0 is prunable"
+assert_not_contains "echo '$prune'" "dummy@2.0.0 is prunable"
