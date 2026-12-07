@@ -46,8 +46,11 @@ export MISE_URL_REPLACEMENTS="{\"https://api.github.com\":\"http://127.0.0.1:$HT
 # offline never downloads it
 assert_fail_contains "MISE_OFFLINE=1 mise x aqua:acme/acme-tool@1.0.0 -- acme-tool" "offline mode is enabled"
 
-# a server that does not answer is given up on after a few seconds
-assert_fail_contains "MISE_AQUA_REGISTRIES=http://127.0.0.1:$HTTP_PORT/stalled mise x aqua:acme/acme-tool@1.0.0 -- acme-tool" "stalled/registry.yaml: error sending request"
+# a server that does not answer is given up on after a few seconds, without
+# waiting again for the other file names
+output=$(MISE_AQUA_REGISTRIES="http://127.0.0.1:$HTTP_PORT/stalled" quiet_assert_fail "mise x aqua:acme/acme-tool@1.0.0 -- acme-tool")
+assert_contains "echo '$output'" "stalled/registry.yaml: error sending request"
+assert_not_contains_text "$output" "stalled/registry.yml"
 
 assert "mise x aqua:acme/acme-tool@1.0.0 -- acme-tool" "acme-tool-ran"
 

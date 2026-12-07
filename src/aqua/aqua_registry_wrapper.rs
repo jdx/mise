@@ -166,6 +166,15 @@ impl DownloadedRegistry {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SourceOrigin {
+    /// A `file://` registry, which is read in place.
+    File,
+    Cache,
+    /// Not cached yet.
+    Download,
+}
+
 #[derive(Debug)]
 enum ActiveRegistry {
     Compiled(CompiledRegistry),
@@ -231,7 +240,30 @@ impl DownloadedRegistry {
 
     async fn load_registry(&self) -> aqua_registry::Result<Arc<ActiveRegistry>> {
         let registry_url = self.registry_url.as_str();
-        let (source, downloaded) = self.registry_source(registry_url).await?;
+        let (source, origin) = self.registry_source(registry_url).await?;
+        let downloaded = origin == SourceOrigin::Download;
+        match self.activate(source, downloaded).await {
+            // A broken copy that an earlier mise cached would otherwise be read
+            // for good under prefer-offline. Download over it: deleting it could
+            // take away a good copy another process has just written.
+            Err(err) if origin == SourceOrigin::Cache => match self.download(registry_url).await {
+                Ok(source) => self.activate(source, true).await,
+                Err(download_err) => {
+                    log::debug!("{download_err}");
+                    Err(err)
+                }
+            },
+            result => result,
+        }
+    }
+
+    /// Compiles or parses `source`, and caches it if it was just downloaded.
+    async fn activate(
+        &self,
+        source: String,
+        downloaded: bool,
+    ) -> aqua_registry::Result<Arc<ActiveRegistry>> {
+        let registry_url = self.registry_url.as_str();
         let source_hash = RegistryCache::source_hash(&source);
 
         if let Some(registry) = self
@@ -297,19 +329,21 @@ impl DownloadedRegistry {
         }
     }
 
-    /// The registry's YAML, and whether it was just downloaded and is still to
-    /// be cached.
-    async fn registry_source(&self, registry_url: &str) -> aqua_registry::Result<(String, bool)> {
+    /// The registry's YAML and where it came from.
+    async fn registry_source(
+        &self,
+        registry_url: &str,
+    ) -> aqua_registry::Result<(String, SourceOrigin)> {
         if Url::parse(registry_url).is_ok_and(|url| url.scheme() == "file") {
             let source = download_registry_source(registry_url, &HTTP).await?;
-            return Ok((source, false));
+            return Ok((source, SourceOrigin::File));
         }
 
         if let Some(source) = self
             .cache
             .read_fresh_source(registry_url, self.source_cache_ttl)?
         {
-            return Ok((source, false));
+            return Ok((source, SourceOrigin::Cache));
         }
 
         // prefer-offline takes a cached copy however old it is. With none there is
@@ -319,9 +353,14 @@ impl DownloadedRegistry {
             && let Some(source) = self.cache.read_source(registry_url)?
         {
             trace!("using cached aqua registry source due to prefer-offline mode");
-            return Ok((source, false));
+            return Ok((source, SourceOrigin::Cache));
         }
 
+        let source = self.download(registry_url).await?;
+        Ok((source, SourceOrigin::Download))
+    }
+
+    async fn download(&self, registry_url: &str) -> aqua_registry::Result<String> {
         // A prefer-offline command gives up after a few seconds on a server that
         // is not answering, but lets a slow download that is still arriving
         // finish: the limit is on each wait, not on the whole transfer.
@@ -337,17 +376,12 @@ impl DownloadedRegistry {
                 &HTTP
             };
         let pr = MultiProgressReport::get().add("aqua registry");
-        let source = match download_registry_source(registry_url, client).await {
-            Ok(source) => {
-                pr.finish();
-                source
-            }
-            Err(err) => {
-                pr.abandon();
-                return Err(err);
-            }
-        };
-        Ok((source, true))
+        let source = download_registry_source(registry_url, client).await;
+        match &source {
+            Ok(_) => pr.finish(),
+            Err(_) => pr.abandon(),
+        }
+        source
     }
 }
 
@@ -357,13 +391,16 @@ async fn download_registry_source(
 ) -> aqua_registry::Result<String> {
     let mut errors = Vec::new();
     let github_repo = github_repo_slug(registry_url);
+    // A server that did not answer one file name will not answer the next.
+    let mut unanswered = false;
 
     for file_name in ["registry.yaml", "registry.yml"] {
         let source = if let Some((owner, repo)) = github_repo.as_ref() {
-            download_registry_url(&github_registry_file_url(owner, repo, file_name), client).await
+            let url = github_registry_file_url(owner, repo, file_name);
+            download_registry_url(&url, client, &mut unanswered).await
         } else {
             match registry_file_url(registry_url, file_name) {
-                Ok(url) => download_registry_url(url.as_str(), client).await,
+                Ok(url) => download_registry_url(url.as_str(), client, &mut unanswered).await,
                 Err(err) => Err(err),
             }
         };
@@ -372,10 +409,13 @@ async fn download_registry_source(
             Ok(source) => return Ok(source),
             Err(err) => errors.push(err.to_string()),
         }
+        if unanswered {
+            break;
+        }
     }
 
-    if github_repo.is_none() {
-        match download_registry_url(registry_url, client).await {
+    if github_repo.is_none() && !unanswered {
+        match download_registry_url(registry_url, client, &mut unanswered).await {
             Ok(source) => return Ok(source),
             Err(err) => errors.push(err.to_string()),
         }
@@ -388,7 +428,11 @@ async fn download_registry_source(
     )))
 }
 
-async fn download_registry_url(url: &str, client: &Client) -> aqua_registry::Result<String> {
+async fn download_registry_url(
+    url: &str,
+    client: &Client,
+    unanswered: &mut bool,
+) -> aqua_registry::Result<String> {
     let parsed = Url::parse(url).map_err(|err| {
         AquaRegistryError::RegistryNotAvailable(format!(
             "invalid aqua registry URL {}: {err}",
@@ -432,6 +476,7 @@ async fn download_registry_url(url: &str, client: &Client) -> aqua_registry::Res
     }
 
     client.get_text(parsed).await.map_err(|err| {
+        *unanswered = crate::http::is_unreachable(&err);
         AquaRegistryError::RegistryNotAvailable(format!(
             "failed to download aqua registry source {}: {err}",
             shown(url)
@@ -1040,6 +1085,32 @@ mod tests {
 
         mock.assert_async().await;
         assert!(!registry.cache.source_path(&registry_url).exists());
+    }
+
+    #[tokio::test]
+    async fn a_cached_source_that_does_not_parse_is_downloaded_again() {
+        let mut server = mockito::Server::new_async().await;
+        let body = "packages:\n  - name: example/tool\n    url: https://example.com/tool\n";
+        let mock = server
+            .mock("GET", "/registry.yaml")
+            .with_body(body)
+            .expect(1)
+            .create_async()
+            .await;
+        let temp = tempfile::tempdir().unwrap();
+        let registry_url = server.url();
+        let fetcher = test_registry(temp.path().to_path_buf(), vec![registry_url.clone()], false);
+        let registry = first_downloaded_registry(&fetcher);
+        registry
+            .cache
+            .write_source(&registry_url, "packages: [\n")
+            .unwrap();
+
+        registry.load_registry().await.unwrap();
+
+        mock.assert_async().await;
+        let cached = registry.cache.read_source(&registry_url).unwrap();
+        assert_eq!(cached.as_deref(), Some(body));
     }
 
     #[tokio::test]
