@@ -282,6 +282,22 @@ fn tool_changes(
         {
             continue;
         }
+        // An entry without platforms has no platform line to be removed on.
+        // One that gave way to new options is already reported as that.
+        let options_changed = || {
+            after_entries.iter().any(|entry| {
+                entry.version == before_entry.version
+                    && !before_entries.iter().any(|old| same(old, entry))
+            })
+        };
+        if before_entry.platforms.is_empty() && !options_changed() {
+            changes.push((
+                before_entry.version.clone(),
+                before_entry.options.clone(),
+                String::new(),
+                EntryChange::Removed,
+            ));
+        }
         for key in all_keys
             .iter()
             .filter(|key| before_entry.platforms.contains_key(*key))
@@ -771,11 +787,25 @@ mod tests {
             change(&before, &version_only("1.0.0", flavored), "1.0.0"),
             [EntryChange::OptionsChange]
         );
+        // A stale version is left to the prune message; any other is removed.
+        let after = version_only("1.1.0", "");
+        let replaced = EntryChange::VersionChange {
+            from: vec!["1.0.0".into()],
+        };
         assert_eq!(
-            change(&before, &version_only("1.1.0", ""), "1.1.0"),
-            [EntryChange::VersionChange {
-                from: vec!["1.0.0".into()]
-            }]
+            changes(&before, &after, &["1.1.0"], &["linux-x64"], &["1.0.0"]),
+            [line("1.1.0", "", replaced.clone())]
+        );
+        assert_eq!(
+            changes(&before, &after, &["1.1.0"], &["linux-x64"], &[]),
+            [
+                line("1.1.0", "", replaced),
+                line("1.0.0", "", EntryChange::Removed),
+            ]
+        );
+        assert_eq!(
+            change(&before, &Lockfile::default(), "1.0.0"),
+            [EntryChange::Removed]
         );
         assert_eq!(change(&before, &before, "1.0.0"), []);
     }

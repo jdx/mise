@@ -8387,6 +8387,7 @@ pub(crate) fn get_locked_version(
     // options, so its entries were recorded without them. Such a pin still
     // names its version; what was resolved for it without the defaults does not
     // apply anymore.
+    remove_by!("2027.12.0", "pipx-lock-without-registry-options");
     let recorded_without_defaults = |tool: &LockfileTool| -> Result<_> {
         if !tool
             .backend
