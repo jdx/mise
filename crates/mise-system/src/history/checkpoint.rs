@@ -401,49 +401,90 @@ impl Store {
         // after `~` moved, the files history saved under it are not where the
         // new home has them, so nothing is captured until the move is
         // confirmed: see `super::home_root`
-        let record_home_after = match &self.repo {
+        let home_after = match &self.repo {
             Some(repo) => {
                 let published = |uuid: &str| index.entries.iter().any(|entry| entry.uuid == uuid);
-                if !draft.rehome
-                    && let Some(previous) =
-                        super::home_root::moved_from(repo, parent_commit.as_deref(), &published)?
-                    && let Some(parent) = parent_commit.as_deref()
+                let home_state = super::home_root::state(repo, &published)?;
+                if let Some(parent) = parent_commit.as_deref()
+                    && !draft.rehome
+                {
                     // the saved tree decides, not this walk: a walk that
                     // failed or lists less must not confirm the move
-                    && super::home_root::has_home_streams(repo, parent)?
-                {
-                    let mut moved = vec![];
+                    let moved = match home_state.moved_from() {
+                        Some(previous) if super::home_root::has_home_streams(repo, parent)? => {
+                            Some(previous)
+                        }
+                        _ => None,
+                    };
+                    let mut held_elsewhere = vec![];
                     for entry in &walk.entries {
                         let stream = entry.tree_path(&entry.path)?;
-                        if super::home_root::is_home_stream(&stream)
-                            && repo.object_at(parent, &stream)?.is_some()
+                        if !super::home_root::is_home_stream(&stream)
+                            || repo.object_at(parent, &stream)?.is_none()
                         {
-                            moved.push(entry.display());
+                            continue;
+                        }
+                        // a stream a `--rehome` left out (an inactive
+                        // variant) keeps the home it was saved from
+                        let from = moved.or_else(|| {
+                            home_state.unconfirmed_from(super::home_root::root_of(&stream))
+                        });
+                        if let Some(from) = from {
+                            held_elsewhere.push((entry.display(), from.to_path_buf()));
                         }
                     }
-                    let (files, them) = match moved.as_slice() {
-                        [] => ("its files under ~".to_string(), "them"),
-                        [one] => (one.clone(), "it"),
-                        _ => (moved.join(", "), "them"),
-                    };
-                    eyre::bail!(
-                        "~ is now {}, but history saved {files} from {}; copy {them} into the new home and run `mise dot save --rehome`, or set MISE_TILDE_HOME back",
-                        display_path(super::sync::layout::Roots::current().home),
-                        display_path(&previous),
-                    );
+                    if let Some(previous) =
+                        moved.or_else(|| held_elsewhere.first().map(|(_, from)| from.as_path()))
+                    {
+                        let files: Vec<&str> = held_elsewhere
+                            .iter()
+                            .map(|(file, _)| file.as_str())
+                            .collect();
+                        let (files, them) = match files.as_slice() {
+                            [] => ("its files under ~".to_string(), "them"),
+                            [one] => (one.to_string(), "it"),
+                            _ => (files.join(", "), "them"),
+                        };
+                        eyre::bail!(
+                            "~ is now {}, but history saved {files} from {}; copy {them} into the new home and run `mise dot save --rehome`, or set MISE_TILDE_HOME back",
+                            display_path(super::sync::layout::Roots::current().home),
+                            display_path(previous),
+                        );
+                    }
                 }
                 if parent_commit.is_none() {
                     // a new history has nothing saved to protect, and an
                     // interrupted first capture must not leave it unrecorded
-                    super::home_root::record(repo)?;
-                    false
+                    super::home_root::record(repo, &Default::default())?;
+                    None
                 } else {
-                    // the new home is written once this capture succeeds,
-                    // so one that fails leaves a move unconfirmed
-                    true
+                    // the stream roots this capture takes from `~`; a carried
+                    // stream is not read here
+                    let mut captured = std::collections::BTreeSet::new();
+                    for (entry_index, entry) in walk.entries.iter().enumerate() {
+                        if streams.carry.contains(&entry_index) {
+                            continue;
+                        }
+                        let stream = entry.tree_path(&entry.path)?;
+                        if super::home_root::is_home_stream(&stream) {
+                            captured.insert(super::home_root::root_of(&stream).to_string());
+                        }
+                    }
+                    let unconfirmed =
+                        home_state.after_capture(
+                            draft.rehome,
+                            &captured,
+                            || match parent_commit.as_deref() {
+                                Some(parent) => super::home_root::home_roots(repo, parent),
+                                None => Ok(Default::default()),
+                            },
+                        )?;
+                    // written once this capture succeeds, so one that fails
+                    // leaves a move unconfirmed
+                    Some((home_state, unconfirmed))
                 }
             }
-            None => false,
+            None => None,
         };
         // said to a save the user ran; a pull's own protective capture is
         // about to apply these, and the watcher's would repeat it on every
@@ -630,7 +671,7 @@ impl Store {
         // a capture that saved the files moves the home to `~`: until the new
         // home is written below, the record names the checkpoint that makes
         // the move, so one interrupted after publishing still counts
-        if record_home_after
+        if let Some((home_state, unconfirmed)) = &home_after
             && available
             && snapshot.is_some()
             && let Some(repo) = &self.repo
@@ -638,8 +679,7 @@ impl Store {
             if draft.rehome {
                 rehome_read_everything(&walk, &coverage)?;
             }
-            let published = |uuid: &str| index.entries.iter().any(|entry| entry.uuid == uuid);
-            super::home_root::begin_move(repo, &uuid, &published)?;
+            super::home_root::begin_move(repo, &uuid, home_state, unconfirmed)?;
         }
         for (index, entry) in walk.entries.iter().enumerate() {
             if entry.policy.autosave {
@@ -676,8 +716,8 @@ impl Store {
             );
             if let Some(repo) = &self.repo {
                 super::enrollment::confirm(&self.state_dir, repo, tracked)?;
-                if record_home_after {
-                    super::home_root::record(repo)?;
+                if let Some((_, unconfirmed)) = &home_after {
+                    super::home_root::record(repo, unconfirmed)?;
                 }
             }
             if let (Some(repo), Some(held)) = (&self.repo, &mut held) {
@@ -922,8 +962,8 @@ impl Store {
             if let Some(held) = &mut held {
                 observe_held(repo, held, streams, parent_commit.as_deref())?;
             }
-            if record_home_after {
-                super::home_root::record(repo)?;
+            if let Some((_, unconfirmed)) = &home_after {
+                super::home_root::record(repo, unconfirmed)?;
             }
         }
         if draft.re_encrypt && snapshot.is_some() {

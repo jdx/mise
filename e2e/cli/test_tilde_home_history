@@ -11,6 +11,9 @@ assert "git --git-dir=$repository show HEAD:home/.rehomerc" one
 mkdir -p ~/.rehomedir
 echo inside >~/.rehomedir/file
 assert_succeed "mise dotfiles track ~/.rehomedir"
+echo work-one >~/.workrc
+assert_succeed "mise dotfiles track ~/.workrc --profile work --yes"
+assert "git --git-dir=$repository show HEAD:home@work/.workrc" work-one
 echo manual >~/.manualrc
 assert_succeed "mise dotfiles track --no-autosave ~/.manualrc"
 assert "git --git-dir=$repository show HEAD:home/.manualrc" manual
@@ -69,6 +72,14 @@ echo "manual two" >"$alt/.manualrc"
 assert_succeed "mise dotfiles save --rehome"
 assert "git --git-dir=$repository show HEAD:home/.rehomerc" two
 assert "git --git-dir=$repository show HEAD:home/.manualrc" "manual two"
+
+# a profile that was inactive during --rehome was not captured from the new
+# home, so it stays protected until a --rehome with it selected
+assert_fail "mise -E work dotfiles save" "mise dot save --rehome"
+assert "git --git-dir=$repository show HEAD:home@work/.workrc" work-one
+echo work-two >"$alt/.workrc"
+assert_succeed "mise -E work dotfiles save --rehome"
+assert "git --git-dir=$repository show HEAD:home@work/.workrc" work-two
 
 # a --rehome interrupted after publishing its checkpoint, before writing the
 # new home, still counts as moved: a save from the old home is refused

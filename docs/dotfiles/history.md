@@ -152,6 +152,11 @@ mise dot save --rehome
 Later saves read the new home. Setting `MISE_TILDE_HOME` back instead resumes
 saving from the old home.
 
+`--rehome` captures the files of the profiles selected when it runs. A
+profile that was not selected keeps what was saved from the old home, and its
+saves stay refused until you run `--rehome` with it selected, for example
+`mise -E work dot save --rehome`.
+
 The watcher reads `MISE_TILDE_HOME` when it starts, and a service does not get
 your shell's variables. Set the same value in the service's `environment` and
 run `mise bootstrap services apply`, which restarts the watcher with it; a
