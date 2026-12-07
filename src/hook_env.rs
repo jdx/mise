@@ -873,7 +873,7 @@ pub async fn build_session(
         watch_files: resolved_watch_files.into_iter().collect(),
         watch_patterns,
         deps_sources: (!deps_sources.is_empty()).then(|| DepsSources {
-            fingerprint: deps_sources.fingerprint(),
+            fingerprint: deps_sources.fingerprint,
             paths: deps_sources.paths.into_iter().collect(),
             patterns: deps_sources.patterns.into_iter().collect(),
         }),

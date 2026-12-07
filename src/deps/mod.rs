@@ -313,16 +313,41 @@ pub trait DepsProvider: Debug + Send + Sync {
 pub struct SourceWatch {
     pub(crate) paths: BTreeSet<PathBuf>,
     pub(crate) patterns: BTreeSet<String>,
+    /// The [`source_fingerprint`] of `paths` and `patterns`
+    pub(crate) fingerprint: String,
 }
 
 impl SourceWatch {
+    /// `sources` includes each glob's matches, which `globs` stand for, so
+    /// only the paths the providers name directly are kept.
+    fn new(sources: Vec<PathBuf>, globs: Vec<String>) -> Self {
+        let patterns: BTreeSet<String> = globs.into_iter().collect();
+        let matched: HashSet<PathBuf> = glob_matches(&patterns).collect();
+        let paths: BTreeSet<PathBuf> = sources
+            .into_iter()
+            .filter(|source| !matched.contains(source))
+            .collect();
+        let fingerprint = source_fingerprint(&paths, &patterns);
+        Self {
+            paths,
+            patterns,
+            fingerprint,
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.paths.is_empty() && self.patterns.is_empty()
     }
+}
 
-    pub(crate) fn fingerprint(&self) -> String {
-        source_fingerprint(&self.paths, &self.patterns)
-    }
+/// The paths the glob `patterns` match, matched as provider sources are.
+fn glob_matches<'a>(
+    patterns: impl IntoIterator<Item = &'a String>,
+) -> impl Iterator<Item = PathBuf> {
+    patterns
+        .into_iter()
+        .filter_map(|pattern| glob::glob(pattern).ok())
+        .flat_map(|matches| matches.flatten())
 }
 
 /// A digest of the files behind deps sources and their mtimes: each path, the
@@ -333,20 +358,15 @@ pub(crate) fn source_fingerprint<'a>(
     paths: impl IntoIterator<Item = &'a PathBuf>,
     patterns: impl IntoIterator<Item = &'a String>,
 ) -> String {
-    let matches = patterns
-        .into_iter()
-        .filter_map(|pattern| glob::glob(pattern).ok())
-        .flat_map(|matches| matches.flatten());
     let mut files = BTreeSet::new();
-    for path in paths.into_iter().cloned().chain(matches) {
+    for path in paths.into_iter().cloned().chain(glob_matches(patterns)) {
         add_source_files(&mut files, path, state::SOURCE_DIR_DEPTH);
     }
-    let mtimes: Vec<(PathBuf, Option<u128>)> = files
+    let mtimes: Vec<(PathBuf, Option<SystemTime>)> = files
         .into_iter()
         .map(|file| {
             let mtime = file.metadata().and_then(|m| m.modified()).ok();
-            let nanos = mtime.map(|t| t.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos());
-            (file, nanos)
+            (file, mtime)
         })
         .collect();
     hash_to_str(&mtimes)
@@ -393,30 +413,21 @@ pub fn notify_if_stale(
         return SourceWatch::default();
     };
 
-    let staleness = engine.check_staleness(effective_env);
-    if !staleness.stale.is_empty() {
-        let providers: Vec<String> = staleness
-            .stale
+    // Fingerprinted before the check, so a source that changes during it
+    // still differs at the next prompt.
+    let (sources, globs) = engine.auto_sources(effective_env);
+    let watch = SourceWatch::new(sources, globs);
+
+    let stale = engine.check_staleness(effective_env);
+    if !stale.is_empty() {
+        let providers: Vec<String> = stale
             .iter()
             .map(|(id, reason)| format!("{id} ({reason})"))
             .collect();
         let summary = providers.join(", ");
         warn!("deps: {summary}; run `mise deps`");
     }
-    // The checked sources include each glob's matches, which the patterns
-    // stand for: keep only the paths the providers name directly.
-    let patterns: BTreeSet<String> = staleness.source_globs.into_iter().collect();
-    let matched: HashSet<PathBuf> = patterns
-        .iter()
-        .filter_map(|pattern| glob::glob(pattern).ok())
-        .flat_map(|matches| matches.flatten())
-        .collect();
-    let paths = staleness
-        .sources
-        .into_iter()
-        .filter(|source| !matched.contains(source))
-        .collect();
-    SourceWatch { paths, patterns }
+    watch
 }
 
 /// Marker recording that mise created `path` (e.g. an auto-created venv). It

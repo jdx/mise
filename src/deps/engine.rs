@@ -205,17 +205,6 @@ impl DepsResult {
     }
 }
 
-/// What [`DepsEngine::check_staleness`] found
-#[derive(Default)]
-pub(crate) struct Staleness<'a> {
-    /// The IDs of the stale providers, each with the reason it is stale
-    pub(crate) stale: Vec<(&'a str, String)>,
-    /// The source paths of the providers it checked
-    pub(crate) sources: Vec<PathBuf>,
-    /// The glob patterns among those providers' sources
-    pub(crate) source_globs: Vec<String>,
-}
-
 /// Engine that discovers and runs deps providers
 pub struct DepsEngine {
     providers: Vec<Box<dyn DepsProvider>>,
@@ -557,35 +546,52 @@ impl DepsEngine {
         self.check_freshness(provider.as_ref(), &command_hash, &runtimes)
     }
 
-    /// Check if any auto-enabled provider has stale outputs (without running)
-    pub(crate) fn check_staleness(
-        &self,
-        effective_env: &BTreeMap<String, String>,
-    ) -> Staleness<'_> {
-        let mut staleness = Staleness::default();
-        for p in self
-            .providers
+    /// The providers [`Self::check_staleness`] checks
+    fn auto_providers(&self) -> impl Iterator<Item = &Box<dyn DepsProvider>> {
+        self.providers
             .iter()
             .filter(|p| p.is_auto())
             .filter(|p| matches!(p.applicability(), Applicable))
+    }
+
+    /// The sources of the providers [`Self::check_staleness`] checks, rendered
+    /// as it renders them: every source path, and the glob patterns among them.
+    pub(crate) fn auto_sources(
+        &self,
+        effective_env: &BTreeMap<String, String>,
+    ) -> (Vec<PathBuf>, Vec<String>) {
+        let mut sources = vec![];
+        let mut globs = vec![];
+        for rendered in self
+            .auto_providers()
+            .filter_map(|p| p.rendered(effective_env).ok())
         {
-            let result = p.rendered(effective_env).and_then(|rendered| {
-                staleness.sources.extend(rendered.sources());
-                staleness
-                    .source_globs
-                    .extend(rendered.base().source_globs());
-                let cmd = rendered.install_command()?;
-                let command_hash = cmd.freshness_hash();
-                let runtimes = runtimes::resolve(&rendered.runtimes(), effective_env, &cmd);
-                self.check_freshness(rendered.as_ref(), &command_hash, &runtimes)
-            });
-            if let Ok(r) = result
-                && !r.is_fresh()
-            {
-                staleness.stale.push((p.id(), r.reason().to_string()));
-            }
+            sources.extend(rendered.sources());
+            globs.extend(rendered.base().source_globs());
         }
-        staleness
+        (sources, globs)
+    }
+
+    /// Check if any auto-enabled provider has stale outputs (without running)
+    /// Returns the IDs and reasons of stale providers
+    pub(crate) fn check_staleness(
+        &self,
+        effective_env: &BTreeMap<String, String>,
+    ) -> Vec<(&str, String)> {
+        self.auto_providers()
+            .filter_map(|p| {
+                let result = p.rendered(effective_env).and_then(|rendered| {
+                    let cmd = rendered.install_command()?;
+                    let command_hash = cmd.freshness_hash();
+                    let runtimes = runtimes::resolve(&rendered.runtimes(), effective_env, &cmd);
+                    self.check_freshness(rendered.as_ref(), &command_hash, &runtimes)
+                });
+                match result {
+                    Ok(r) if !r.is_fresh() => Some((p.id(), r.reason().to_string())),
+                    _ => None,
+                }
+            })
+            .collect()
     }
 
     /// Reject explicitly selected providers that cannot run.
