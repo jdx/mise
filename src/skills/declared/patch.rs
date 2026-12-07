@@ -111,13 +111,6 @@ pub(super) fn apply(dir: &Path, patch: &[u8]) -> Result<()> {
         {
             from = None;
         }
-        ensure!(
-            !(plain_change
-                && from.is_some()
-                && !text.hunks().is_empty()
-                && text.hunks().iter().all(|h| h.new_range().is_empty())),
-            "{changed_file}: a plain diff that removes every line does not say whether to delete the file or leave it empty; write it with `git diff`"
-        );
         let original = match &from {
             Some(from) if from.is_file() => file::read(from)?,
             Some(from) => bail!("{} is not in the skill", name(from)),
@@ -125,6 +118,10 @@ pub(super) fn apply(dir: &Path, patch: &[u8]) -> Result<()> {
         };
         let content =
             diffy::apply_bytes(&original, text).map_err(|err| eyre!("{changed_file}: {err}"))?;
+        ensure!(
+            !(plain_change && !original.is_empty() && content.is_empty()),
+            "{changed_file}: a plain diff that removes every line does not say whether to delete the file or leave it empty; write it with `git diff`"
+        );
         let permissions = match &from {
             Some(from) if to.as_ref() != Some(from) => Some(std::fs::metadata(from)?.permissions()),
             _ => None,
@@ -368,6 +365,12 @@ diff -ruN orig/old.md changed/old.md
             "{err}"
         );
         assert_eq!(read(&dir, "old.md"), "gone\n");
+
+        // `diff -U0` takes lines out with no context, which empties nothing
+        std::fs::write(dir.path().join("old.md"), "first\nsecond\n").unwrap();
+        let patch = "--- orig/old.md\n+++ changed/old.md\n@@ -1 +0,0 @@\n-first\n";
+        apply(dir.path(), patch.as_bytes()).unwrap();
+        assert_eq!(read(&dir, "old.md"), "second\n");
 
         let patch = "\
 diff -ru orig/SKILL.md changed/SKILL.md
