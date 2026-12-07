@@ -1,5 +1,5 @@
 use crate::config::{Settings, SettingsExt};
-use crate::http::HTTP;
+use crate::http::{Client, HTTP, HTTP_FETCH};
 use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::{dirs, duration};
 use aqua_registry::{AquaRegistryError, CompiledRegistry, ParsedRegistry, RegistryCache};
@@ -288,7 +288,7 @@ impl DownloadedRegistry {
 
     async fn registry_source(&self, registry_url: &str) -> aqua_registry::Result<String> {
         if Url::parse(registry_url).is_ok_and(|url| url.scheme() == "file") {
-            return download_registry_source(registry_url).await;
+            return download_registry_source(registry_url, &HTTP).await;
         }
 
         if let Some(source) = self
@@ -308,8 +308,15 @@ impl DownloadedRegistry {
             return Ok(source);
         }
 
+        // The fetch client gives a prefer-offline command its short timeout, so a
+        // server that does not answer cannot hold up a shell prompt.
+        let client: &Client = if self.prefer_offline {
+            &HTTP_FETCH
+        } else {
+            &HTTP
+        };
         let pr = MultiProgressReport::get().add("aqua registry");
-        let source = match download_registry_source(registry_url).await {
+        let source = match download_registry_source(registry_url, client).await {
             Ok(source) => {
                 pr.finish();
                 source
@@ -324,16 +331,19 @@ impl DownloadedRegistry {
     }
 }
 
-async fn download_registry_source(registry_url: &str) -> aqua_registry::Result<String> {
+async fn download_registry_source(
+    registry_url: &str,
+    client: &Client,
+) -> aqua_registry::Result<String> {
     let mut errors = Vec::new();
     let github_repo = github_repo_slug(registry_url);
 
     for file_name in ["registry.yaml", "registry.yml"] {
         let source = if let Some((owner, repo)) = github_repo.as_ref() {
-            download_registry_url(&github_registry_file_url(owner, repo, file_name)).await
+            download_registry_url(&github_registry_file_url(owner, repo, file_name), client).await
         } else {
             match registry_file_url(registry_url, file_name) {
-                Ok(url) => download_registry_url(url.as_str()).await,
+                Ok(url) => download_registry_url(url.as_str(), client).await,
                 Err(err) => Err(err),
             }
         };
@@ -345,7 +355,7 @@ async fn download_registry_source(registry_url: &str) -> aqua_registry::Result<S
     }
 
     if github_repo.is_none() {
-        match download_registry_url(registry_url).await {
+        match download_registry_url(registry_url, client).await {
             Ok(source) => return Ok(source),
             Err(err) => errors.push(err.to_string()),
         }
@@ -358,7 +368,7 @@ async fn download_registry_source(registry_url: &str) -> aqua_registry::Result<S
     )))
 }
 
-async fn download_registry_url(url: &str) -> aqua_registry::Result<String> {
+async fn download_registry_url(url: &str, client: &Client) -> aqua_registry::Result<String> {
     let parsed = Url::parse(url).map_err(|err| {
         AquaRegistryError::RegistryNotAvailable(format!(
             "invalid aqua registry URL {}: {err}",
@@ -401,7 +411,7 @@ async fn download_registry_url(url: &str) -> aqua_registry::Result<String> {
         })?;
     }
 
-    HTTP.get_text(parsed).await.map_err(|err| {
+    client.get_text(parsed).await.map_err(|err| {
         AquaRegistryError::RegistryNotAvailable(format!(
             "failed to download aqua registry source {}: {err}",
             shown(url)
@@ -615,7 +625,10 @@ mod tests {
     #[tokio::test]
     async fn registry_download_error_hides_credentials() {
         let url = "http://user:pa55word@127.0.0.1:1/registry.yaml?token=s3cret";
-        let err = download_registry_source(url).await.unwrap_err().to_string();
+        let err = download_registry_source(url, &HTTP)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("127.0.0.1:1/registry.yaml"), "{err}");
         assert!(!err.contains("pa55word"), "{err}");
         assert!(!err.contains("s3cret"), "{err}");

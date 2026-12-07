@@ -8,7 +8,16 @@ export MISE_USE_VERSIONS_HOST=0
 
 mkdir -p server/registry
 printf '#!/bin/sh\necho acme-tool-ran\n' >server/acme-tool
-start_http_server --dir server
+start_http_server --dir server --handler - <<'PY'
+import time
+
+
+class Handler(TestHandler):
+    def do_GET(self):
+        if self.path.startswith("/stalled/"):
+            time.sleep(8)
+        super().do_GET()
+PY
 cat <<YAML >server/registry/registry.yaml
 packages:
   - type: http
@@ -23,6 +32,9 @@ export MISE_URL_REPLACEMENTS="{\"https://api.github.com\":\"http://127.0.0.1:$HT
 
 # offline never downloads it
 assert_fail_contains "MISE_OFFLINE=1 mise x aqua:acme/acme-tool@1.0.0 -- acme-tool" "offline mode is enabled"
+
+# a server that does not answer gets the short prefer-offline timeout
+assert_fail_contains "MISE_AQUA_REGISTRIES=http://127.0.0.1:$HTTP_PORT/stalled mise x aqua:acme/acme-tool@1.0.0 -- acme-tool" "stalled/registry.yaml: error sending request"
 
 assert "mise x aqua:acme/acme-tool@1.0.0 -- acme-tool" "acme-tool-ran"
 
