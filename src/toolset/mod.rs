@@ -1243,10 +1243,22 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
             Ok(requests) => {
                 crate::config::route_project_tool_aliases(config, &project, &cf, requests)
             }
-            Err(err) => {
-                crate::config::report_tracked_config_error(&path, &err);
-                continue;
-            }
+            // A template that cannot render here (a fragment's `vars` are not the ones of the
+            // directory prune runs in) must not hide the tools the file declares outright:
+            // they stay, and so does every installation of the tools whose version it is.
+            Err(err) => match cf.to_tool_request_set_skipping_templated() {
+                Ok(requests) => {
+                    crate::config::report_tracked_config_error(&path, &err);
+                    for short in cf.templated_tool_backends() {
+                        keep_every_installation(&short, &path, &mut needed);
+                    }
+                    crate::config::route_project_tool_aliases(config, &project, &cf, requests)
+                }
+                Err(_) => {
+                    crate::config::report_tracked_config_error(&path, &err);
+                    continue;
+                }
+            },
         };
         if templated {
             let current = crate::install_layout::snapshots::current(&path, &cf.source());
