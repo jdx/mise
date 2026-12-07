@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::backend_type::BackendType;
 use crate::backend::packslip::{
-    Pin, fetch_policy_text, pinned_key, project_name, verify_release_list,
+    BundleChecks, Pin, fetch_policy_text, pinned_key, project_name, verify_release_list,
 };
 use crate::config::{Config, Settings, SettingsExt, is_global_config};
 use crate::dirs;
@@ -107,18 +107,32 @@ pub(crate) fn trusts_vendor(opts: &ToolVersionOptions) -> bool {
 /// project as the forge resolves it ([`forge::same_project`]), so a github.com
 /// or gitlab.com repository matches in any letter case.
 async fn global_config_trusts_vendor(project: &str) -> Result<bool> {
+    global_config_sets(project, "trust", trusts_vendor).await
+}
+
+/// Whether a `[tools]` entry of global or system config for a project sets
+/// the option `key` itself, so that `sets` holds of its options. It
+/// names the project as the forge resolves it ([`forge::same_project`]).
+/// Safe mode takes options that lift or replace verification policy from
+/// such an entry only.
+pub(crate) async fn global_config_sets(
+    project: &str,
+    key: &str,
+    sets: impl Fn(&ToolVersionOptions) -> bool,
+) -> Result<bool> {
     let config = Config::get().await?;
     for cf in config.config_files.values() {
         if !is_global_config(cf.get_path()) {
             continue;
         }
         for tr in cf.to_tool_request_set()?.tools.values().flatten() {
+            let options = tr.options();
             let set_by_entry = matches!(
-                tr.option_source("trust"),
+                tr.option_source(key),
                 Some(ToolOptionSource::Request | ToolOptionSource::InlineBackendArg)
             );
             if set_by_entry
-                && trusts_vendor(&tr.options())
+                && sets(&options)
                 && tr.ba().backend_type() == BackendType::Packslip
                 && project_name(&tr.ba().tool_name())
                     .is_ok_and(|p| forge::same_project(&p, project))
@@ -385,7 +399,7 @@ pub(crate) async fn fetch(project: &str, opts: &ToolVersionOptions) -> Result<Op
                 continue;
             }
         };
-        let list = verify_release_list(&text, &stamper.pin, true)
+        let list = verify_release_list(&text, &stamper.pin, &BundleChecks::public())
             .wrap_err_with(|| format!("verifying the stamp list from {}", stamper.host))?;
         if list.predicate.project != project {
             bail!(

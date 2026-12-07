@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+
+# The tool option `trusted_root` replaces Sigstore's public trust root, which
+# decides what certificates are genuine: a root a project names could vouch
+# for a forged certificate of the signer mise pinned. In safe mode it counts
+# only when a `[tools]` entry of global or system config sets it.
+
+export MISE_MINIMUM_RELEASE_AGE=0
+export MISE_USE_VERSIONS_HOST=0
+unset GITHUB_TOKEN GITHUB_API_TOKEN MISE_GITHUB_TOKEN
+mkdir server-state
+# The repository ID the fixture's signing certificate records.
+cat >server-state/repos.json <<'EOF'
+{"mise-plugins/vfox-bfs": {"id": 1106235958, "full_name": "mise-plugins/vfox-bfs", "owner": {"id": 128710789}}}
+EOF
+python3 "$ROOT/test/fixtures/packslip-vfox/server.py" "$PWD/server-state" &
+server_pid=$!
+trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+for _ in {1..600}; do
+  [[ -f server-state/port ]] && break
+  sleep 0.1
+done
+server="http://127.0.0.1:$(cat server-state/port)"
+export MISE_URL_REPLACEMENTS="{\"https://api.github.com\":\"$server\",\"https://github.com\":\"$server\",\"https://raw.githubusercontent.com\":\"$server\"}"
+
+tool="packslip:mise-plugins/vfox-bfs"
+version="0.1.0-dev.2"
+install="$MISE_DATA_DIR/installs/packslip-mise-plugins-vfox-bfs/$version"
+refused="safe mode (MISE_SAFE=1) takes \`trusted_root\` only from the tool's \`[tools]\` entry in global config"
+# A private instance's root, which trusts none of the public instance's
+# services, so the fixture's publicly signed bundle fails against it.
+root_file="$PWD/trusted_root.json"
+cat >"$root_file" <<'EOF'
+{
+  "mediaType": "application/vnd.dev.sigstore.trustedroot+json;version=0.1",
+  "tlogs": [],
+  "certificateAuthorities": [],
+  "ctlogs": [],
+  "timestampAuthorities": []
+}
+EOF
+
+echo "=== the public root verifies the fixture ==="
+cat <<EOF >mise.toml
+[tools]
+"$tool" = "$version"
+EOF
+assert_succeed "MISE_SAFE=1 mise install"
+assert "test -f '$install/metadata.lua'"
+mise uninstall "$tool@$version"
+
+echo "=== a project cannot replace the trust root in safe mode ==="
+cat <<EOF >mise.toml
+[tools]
+"$tool" = { version = "$version", trusted_root = "$root_file" }
+EOF
+assert_fail_contains "MISE_SAFE=1 mise install" "$refused"
+assert_directory_not_exists "$install"
+
+echo "=== nor override the one global config sets ==="
+cat <<EOF >"$MISE_CONFIG_DIR/config.toml"
+[tools]
+"$tool" = { version = "$version", trusted_root = "$PWD/other_root.json" }
+EOF
+assert_fail_contains "MISE_SAFE=1 mise install" "$refused"
+assert_directory_not_exists "$install"
+
+echo "=== global config's root applies in safe mode ==="
+cat <<EOF >"$MISE_CONFIG_DIR/config.toml"
+[tools]
+"$tool" = { version = "$version", trusted_root = "$root_file" }
+EOF
+rm mise.toml
+assert_fail "MISE_SAFE=1 mise install >out 2>&1"
+assert_not_contains "cat out" "$refused"
+assert_contains "cat out" "bundle does not verify"
+assert_directory_not_exists "$install"
+
+echo "=== without safe mode a trusted project's root is used ==="
+rm "$MISE_CONFIG_DIR/config.toml"
+cat <<EOF >mise.toml
+[tools]
+"$tool" = { version = "$version", trusted_root = "$root_file" }
+EOF
+assert_fail "mise install >out 2>&1"
+assert_not_contains "cat out" "$refused"
+assert_contains "cat out" "bundle does not verify"
+assert_directory_not_exists "$install"

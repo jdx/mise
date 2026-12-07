@@ -133,6 +133,58 @@ impl<'a> PackslipOptions<'a> {
         matches!(self.raw.get("allow_unlogged"), Some("true"))
     }
 
+    /// The path of the Sigstore `trusted_root.json` the vendor's bundles are
+    /// checked against, for a vendor that signs with a private Sigstore
+    /// instance.
+    fn trusted_root(&self) -> Option<String> {
+        self.raw.get_string("trusted_root")
+    }
+
+    /// The text of the file the `trusted_root` option names.
+    ///
+    /// The path must be absolute or start with `~/`. A relative one would be
+    /// read from wherever mise runs, so a checkout could put its own root in
+    /// place of the one global config means, even in safe mode.
+    fn trusted_root_text(&self) -> Result<Option<String>> {
+        let Some(path) = self.trusted_root() else {
+            return Ok(None);
+        };
+        let expanded = file::replace_path(&path);
+        if !expanded.is_absolute() {
+            bail!(
+                "the trusted_root option must be an absolute path or start with ~/, got {path:?}"
+            );
+        }
+        file::read_to_string(&expanded)
+            .map(Some)
+            .wrap_err_with(|| format!("reading the trusted_root option's file {path}"))
+    }
+
+    /// How the vendor's bundles are checked beyond the signer pin.
+    ///
+    /// A trust root decides which certificates and log entries are genuine,
+    /// so one a project names could vouch for a forged certificate of the
+    /// very signer this machine pinned. Safe mode therefore takes the option
+    /// only from a `[tools]` entry of global or system config, as it does
+    /// `trust = "vendor"`, and refuses a tool whose request sets another.
+    async fn checks(&self, project: &str) -> Result<BundleChecks> {
+        if let Some(path) = self.trusted_root()
+            && Settings::safe_mode()
+            && !crate::packslip_stamps::global_config_sets(project, "trusted_root", |opts| {
+                opts.get("trusted_root") == Some(path.as_str())
+            })
+            .await?
+        {
+            bail!(
+                "packslip:{project}: safe mode (MISE_SAFE=1) takes `trusted_root` only from the tool's `[tools]` entry in global config, and that does not set it to {path:?}"
+            );
+        }
+        Ok(BundleChecks {
+            require_log: !self.allow_unlogged(),
+            trusted_root: self.trusted_root_text()?,
+        })
+    }
+
     /// `vendor` takes the vendor's own manifest with no stamp from the
     /// hosts `packslip.stampers` names.
     fn trust(&self) -> Option<String> {
@@ -151,6 +203,7 @@ pub(crate) fn install_time_option_keys() -> Vec<String> {
         "issuer",
         "workflow",
         "allow_unlogged",
+        "trusted_root",
         "ignore_requirements",
         "trust",
     ]
@@ -1070,6 +1123,44 @@ impl Accepted {
     }
 }
 
+/// How a vendor's bundles are checked beyond the signer pin: whether a
+/// transparency log entry is required, and the Sigstore trust root the
+/// certificate and the log entry are checked against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BundleChecks {
+    pub(crate) require_log: bool,
+    /// The text of the `trusted_root.json` the `trusted_root` option names;
+    /// none for the root built into packslip, Sigstore's public one.
+    pub(crate) trusted_root: Option<String>,
+}
+
+impl BundleChecks {
+    /// A logged bundle under Sigstore's public trust root.
+    pub(crate) fn public() -> Self {
+        Self {
+            require_log: true,
+            trusted_root: None,
+        }
+    }
+
+    /// What these checks add to a cache key: the log requirement and a
+    /// digest of the trust root.
+    fn cache_key(&self) -> String {
+        format!(
+            "{}\0{}",
+            self.require_log,
+            trusted_root_digest(self.trusted_root.as_deref())
+        )
+    }
+}
+
+/// The sha256 of a trust root's text; empty for the built-in root.
+fn trusted_root_digest(text: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+    text.map(|text| hex::encode(Sha256::digest(text.as_bytes())))
+        .unwrap_or_default()
+}
+
 /// Verify a bundle and, for each artifact path given, its digest and size;
 /// a forge project's by its repository ID. Blocks: packslip drives sigstore
 /// on a runtime of its own.
@@ -1077,13 +1168,14 @@ fn verify_bundle(
     bundle: &str,
     pin: &Pin,
     forge: Option<&ForgeExpect>,
-    require_log: bool,
+    checks: &BundleChecks,
     artifacts: &[&Path],
 ) -> Result<Accepted> {
     file::run_blocking(|| {
-        let root = packslip::sigstore::trusted_root(None).map_err(|e| eyre!("{e}"))?;
+        let root = packslip::sigstore::trusted_root(checks.trusted_root.as_deref())
+            .map_err(|e| eyre!("{e}"))?;
         let options = packslip::Options {
-            require_log,
+            require_log: checks.require_log,
             trusted_root: &root,
         };
         if let Some(forge) = forge
@@ -1130,7 +1222,7 @@ async fn verify_project_release_list(
     project: &str,
     bundle: &str,
     pin: &Pin,
-    require_log: bool,
+    checks: &BundleChecks,
     lock: &[&PlatformInfo],
 ) -> Result<(ReleaseListStatement, Option<ForgePin>)> {
     use sha2::{Digest, Sha256};
@@ -1142,7 +1234,7 @@ async fn verify_project_release_list(
     }
     static VERIFIED: std::sync::LazyLock<std::sync::Mutex<BTreeMap<String, Verified>>> =
         std::sync::LazyLock::new(Default::default);
-    let key = release_list_cache_key(project, pin, require_log, lock);
+    let key = release_list_cache_key(project, pin, checks, lock);
     let text = hex::encode(Sha256::digest(bundle.as_bytes()));
     let pins = pins_digest()?;
     if let Some(verified) = VERIFIED.lock().unwrap().get(&key)
@@ -1153,7 +1245,7 @@ async fn verify_project_release_list(
         return Ok((verified.list.clone(), verified.forge.clone()));
     }
     let (list, forge) =
-        verify_project_release_list_uncached(project, bundle, pin, require_log, lock).await?;
+        verify_project_release_list_uncached(project, bundle, pin, checks, lock).await?;
     let verified = Verified {
         text,
         pins,
@@ -1170,7 +1262,7 @@ async fn verify_project_release_list(
 fn release_list_cache_key(
     project: &str,
     pin: &Pin,
-    require_log: bool,
+    checks: &BundleChecks,
     lock: &[&PlatformInfo],
 ) -> String {
     let ids: std::collections::BTreeSet<String> = lock
@@ -1179,7 +1271,7 @@ fn release_list_cache_key(
         .map(|pin| pin.repository_id)
         .collect();
     let ids = ids.into_iter().join(",");
-    format!("{project}\0{pin:?}\0{require_log}\0{ids}")
+    format!("{project}\0{pin:?}\0{}\0{ids}", checks.cache_key())
 }
 
 /// A digest of this machine's signer pins, every project's: a pin left under a
@@ -1203,16 +1295,17 @@ async fn verify_project_release_list_uncached(
     project: &str,
     bundle: &str,
     pin: &Pin,
-    require_log: bool,
+    checks: &BundleChecks,
     lock: &[&PlatformInfo],
 ) -> Result<(ReleaseListStatement, Option<ForgePin>)> {
     let Some(forge) = pin.forge(project, lock.iter().copied(), bundle).await? else {
-        return Ok((verify_release_list(bundle, pin, require_log)?, None));
+        return Ok((verify_release_list(bundle, pin, checks)?, None));
     };
     file::run_blocking(|| {
-        let root = packslip::sigstore::trusted_root(None).map_err(|e| eyre!("{e}"))?;
+        let root = packslip::sigstore::trusted_root(checks.trusted_root.as_deref())
+            .map_err(|e| eyre!("{e}"))?;
         let options = packslip::Options {
-            require_log,
+            require_log: checks.require_log,
             trusted_root: &root,
         };
         // A workflow pin's list, or one a `list_identity_prefix` signs, is
@@ -1252,12 +1345,13 @@ fn check_list_current(list: &ReleaseListStatement) -> Result<()> {
 pub(crate) fn verify_release_list(
     bundle: &str,
     pin: &Pin,
-    require_log: bool,
+    checks: &BundleChecks,
 ) -> Result<ReleaseListStatement> {
     file::run_blocking(|| {
-        let root = packslip::sigstore::trusted_root(None).map_err(|e| eyre!("{e}"))?;
+        let root = packslip::sigstore::trusted_root(checks.trusted_root.as_deref())
+            .map_err(|e| eyre!("{e}"))?;
         let options = packslip::Options {
-            require_log,
+            require_log: checks.require_log,
             trusted_root: &root,
         };
         let verified = pin.verify_any(|trust| {
@@ -1432,8 +1526,9 @@ const RESOLUTION_VERIFICATION_TTL: std::time::Duration =
 struct ResolutionVerificationKey<'a> {
     project: &'a str,
     version: &'a str,
-    /// The tool options the signer pin comes from, with a key file's text
-    /// in place of its path.
+    /// The tool options the signer pin and the trust root come from, with a
+    /// key file's text in place of its path and a trust root file's digest
+    /// alongside its path.
     signer: BTreeMap<&'static str, String>,
     /// The stamp followed: its host, manifest URL and digest.
     stamp: Option<(&'a str, &'a str, Option<&'a str>)>,
@@ -1450,6 +1545,7 @@ fn resolution_verification_key(
     project: &str,
     version: &str,
     opts: &PackslipOptions<'_>,
+    checks: &BundleChecks,
     stamp: Option<&crate::packslip_stamps::Stamp>,
     vendor: &Vendor,
     pins: String,
@@ -1462,6 +1558,7 @@ fn resolution_verification_key(
         "issuer",
         "workflow",
         "allow_unlogged",
+        "trusted_root",
     ] {
         if let Some(value) = opts.raw.opts.get(key) {
             signer.insert(key, value.to_string());
@@ -1471,6 +1568,11 @@ fn resolution_verification_key(
         && let Some(text) = pubkey_file_text(&pubkey)?
     {
         signer.insert("pubkey_file", text);
+    }
+    // The root the verification used, read once with it, so a file that
+    // changes in between cannot file one root's verdict under another's key.
+    if let Some(text) = &checks.trusted_root {
+        signer.insert("trusted_root_file", trusted_root_digest(Some(text)));
     }
     let key = ResolutionVerificationKey {
         project,
@@ -1680,7 +1782,7 @@ impl PackslipBackend {
                 format!("fetching the release list of packslip:{project} from {url}")
             })?;
         let (list, forge) =
-            verify_project_release_list(project, &text, &pin, !opts.allow_unlogged(), lock)
+            verify_project_release_list(project, &text, &pin, &opts.checks(project).await?, lock)
                 .await
                 .wrap_err_with(|| format!("verifying the release list of packslip:{project}"))?;
         if list.predicate.project != project && !matches!(pin, Pin::Forge(_)) {
@@ -1726,7 +1828,7 @@ impl PackslipBackend {
             return Ok(None);
         };
         let (list, forge) =
-            verify_project_release_list(project, &text, &pin, !opts.allow_unlogged(), lock)
+            verify_project_release_list(project, &text, &pin, &opts.checks(project).await?, lock)
                 .await
                 .wrap_err_with(|| format!("verifying the release list of packslip:{project}"))?;
         if list.predicate.project != project && !matches!(pin, Pin::Forge(_)) {
@@ -1942,7 +2044,8 @@ impl PackslipBackend {
         stamp: Option<&crate::packslip_stamps::Stamp>,
     ) -> Result<(Statement, Accepted)> {
         let vendor = self.vendor_entry(project, tv, pin, opts).await?;
-        self.verified_vendor_release(project, tv, pin, opts, stamp, vendor)
+        let checks = opts.checks(project).await?;
+        self.verified_vendor_release(project, tv, pin, &checks, stamp, vendor)
             .await
     }
 
@@ -1952,7 +2055,7 @@ impl PackslipBackend {
         project: &str,
         tv: &ToolVersion,
         pin: &Pin,
-        opts: &PackslipOptions<'_>,
+        checks: &BundleChecks,
         stamp: Option<&crate::packslip_stamps::Stamp>,
         vendor: Vendor,
     ) -> Result<(Statement, Accepted)> {
@@ -2000,7 +2103,7 @@ impl PackslipBackend {
         let forge = pin
             .forge(project, tv.lock_platforms.values(), &text)
             .await?;
-        let accepted = verify_bundle(&text, pin, forge.as_ref(), !opts.allow_unlogged(), &[])?;
+        let accepted = verify_bundle(&text, pin, forge.as_ref(), checks, &[])?;
         check_list_still_missing(project, &located, accepted.check.as_ref())?;
         let verified = &accepted.verified;
         if (verified.project != project && accepted.check.is_none())
@@ -2145,10 +2248,12 @@ impl PackslipBackend {
         stamp: Option<&crate::packslip_stamps::Stamp>,
     ) -> Result<ResolutionVerification> {
         let vendor = self.vendor_entry(project, tv, pin, opts).await?;
+        let checks = opts.checks(project).await?;
         let key = resolution_verification_key(
             project,
             &tv.version,
             opts,
+            &checks,
             stamp,
             &vendor,
             pins_digest()?,
@@ -2168,7 +2273,7 @@ impl PackslipBackend {
                 tv.version
             );
             let (statement, Accepted { verified, .. }) = self
-                .verified_vendor_release(project, tv, pin, opts, stamp, vendor.clone())
+                .verified_vendor_release(project, tv, pin, &checks, stamp, vendor.clone())
                 .await?;
             Ok(ResolutionVerification {
                 key: key.clone(),
@@ -2419,7 +2524,7 @@ impl PackslipBackend {
         let raw_opts = tv.request.options().literal();
         let opts = PackslipOptions::new(&raw_opts);
         let pin = pin(&project, &opts)?;
-        let require_log = !opts.allow_unlogged();
+        let checks = opts.checks(&project).await?;
 
         // A stamp first, when the settings ask for one: it says this exact
         // manifest is admitted, and points at it. Then the manifest: nothing
@@ -2504,7 +2609,7 @@ impl PackslipBackend {
         let forge = pin
             .forge(&project, tv.lock_platforms.values(), &bundle)
             .await?;
-        let accepted = verify_bundle(&bundle, &pin, forge.as_ref(), require_log, &[])
+        let accepted = verify_bundle(&bundle, &pin, forge.as_ref(), &checks, &[])
             .wrap_err_with(|| format!("verifying the packslip of {}", tv.style()))?;
         let payload = packslip::sigstore::peek_statement(&bundle).map_err(|e| eyre!("{e}"))?;
         let statement: Statement = serde_json::from_slice(&payload)?;
@@ -2666,7 +2771,7 @@ impl PackslipBackend {
         // the project committed to. A fresh entry records the signed sha256.
         ctx.pr.next_operation();
         ctx.pr.set_message(format!("verify {}", artifact.name));
-        verify_bundle(&bundle, &pin, forge.as_ref(), require_log, &[&file_path])
+        verify_bundle(&bundle, &pin, forge.as_ref(), &checks, &[&file_path])
             .wrap_err_with(|| format!("verifying {} against its packslip", artifact.name))?;
         {
             let info = tv.lock_platforms.entry(platform_key).or_default();
@@ -2781,6 +2886,7 @@ impl Backend for PackslipBackend {
             "issuer",
             "workflow",
             "allow_unlogged",
+            "trusted_root",
             "trust",
         ]
     }
@@ -4080,6 +4186,7 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
                 project,
                 "1.0.0",
                 &PackslipOptions::new(raw),
+                &BundleChecks::public(),
                 None,
                 vendor,
                 "pins".into(),
@@ -4122,6 +4229,7 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
                 project,
                 "1.0.0",
                 &PackslipOptions::new(&opts(&[])),
+                &BundleChecks::public(),
                 Some(&stamp(digest)),
                 &Vendor::NoList,
                 "pins".into(),
@@ -4138,6 +4246,7 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
                 project,
                 "1.0.0",
                 &PackslipOptions::new(&opts(&[])),
+                &BundleChecks::public(),
                 None,
                 &Vendor::NoList,
                 pins.into(),
@@ -4146,6 +4255,25 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
         };
         assert_eq!(base, pinned("pins"));
         assert_ne!(base, pinned("other pins"));
+
+        // The key holds the trust root the verification read, by content.
+        let rooted = |root: &str| {
+            resolution_verification_key(
+                project,
+                "1.0.0",
+                &PackslipOptions::new(&opts(&[])),
+                &BundleChecks {
+                    require_log: true,
+                    trusted_root: Some(root.into()),
+                },
+                None,
+                &Vendor::NoList,
+                "pins".into(),
+            )
+            .unwrap()
+        };
+        assert_ne!(base, rooted("root a"));
+        assert_ne!(rooted("root a"), rooted("root b"));
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pins.toml");
         let none = pins_digest_at(&path).unwrap();
@@ -4490,7 +4618,9 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
             ..Default::default()
         };
         let (pinned, other, unpinned) = (entry(Some("922514152")), entry(Some("1")), entry(None));
-        let key = |lock: &[&PlatformInfo]| release_list_cache_key(project, &pin, true, lock);
+        let key = |lock: &[&PlatformInfo]| {
+            release_list_cache_key(project, &pin, &BundleChecks::public(), lock)
+        };
         // A list verified without the lockfile, or under one that pins
         // another repository, is not the verification a lockfile gets.
         assert_ne!(key(&[]), key(&[&pinned]));
@@ -4501,6 +4631,64 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
         assert_eq!(key(&[&pinned, &other]), key(&[&other, &pinned]));
         // An entry with no ID commits to no repository.
         assert_eq!(key(&[]), key(&[&unpinned]));
+    }
+
+    #[tokio::test]
+    async fn the_trusted_root_option_replaces_the_public_root() {
+        // jdx/hk's v2.3.0 packslip, signed through Sigstore's public instance.
+        const HK: &str = include_str!("../../test/fixtures/packslip-forge/hk-v2.3.0.sigstore.json");
+        // A private instance's root, which trusts none of the public
+        // instance's services.
+        const PRIVATE_ROOT: &str = r#"{
+            "mediaType": "application/vnd.dev.sigstore.trustedroot+json;version=0.1",
+            "tlogs": [],
+            "certificateAuthorities": [],
+            "ctlogs": [],
+            "timestampAuthorities": []
+        }"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trusted_root.json");
+        std::fs::write(&path, PRIVATE_ROOT).unwrap();
+        let raw: ToolVersionOptions =
+            toml::from_str(&format!("trusted_root = {:?}", path.display().to_string())).unwrap();
+        let opts = PackslipOptions::new(&raw);
+        let checks = opts.checks("github.com/jdx/hk").await.unwrap();
+        assert_eq!(checks.trusted_root.as_deref(), Some(PRIVATE_ROOT));
+        assert!(checks.require_log);
+        assert_ne!(checks.cache_key(), BundleChecks::public().cache_key());
+
+        let project = "github.com/jdx/hk";
+        let pin = pin(
+            project,
+            &PackslipOptions::new(&ToolVersionOptions::default()),
+        )
+        .unwrap();
+        let forge = pin.forge(project, [], HK).await.unwrap();
+        assert!(verify_bundle(HK, &pin, forge.as_ref(), &BundleChecks::public(), &[]).is_ok());
+        assert!(verify_bundle(HK, &pin, forge.as_ref(), &checks, &[]).is_err());
+
+        let raw: ToolVersionOptions =
+            toml::from_str(r#"trusted_root = "/nonexistent/trusted_root.json""#).unwrap();
+        let err = PackslipOptions::new(&raw)
+            .checks("github.com/jdx/hk")
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("trusted_root option"),
+            "{err:#}"
+        );
+
+        // A relative path would be read from wherever mise runs.
+        let raw: ToolVersionOptions =
+            toml::from_str(r#"trusted_root = "trusted_root.json""#).unwrap();
+        let err = PackslipOptions::new(&raw)
+            .checks("github.com/jdx/hk")
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("must be an absolute path"),
+            "{err:#}"
+        );
     }
 
     #[tokio::test]
@@ -4519,7 +4707,7 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
             ..Default::default()
         };
         let forge = pin.forge(project, [&recreated], HK).await.unwrap();
-        let err = verify_bundle(HK, &pin, forge.as_ref(), true, &[])
+        let err = verify_bundle(HK, &pin, forge.as_ref(), &BundleChecks::public(), &[])
             .err()
             .expect("a release from another repository under the pinned name");
         assert!(
@@ -4531,7 +4719,8 @@ release_url = "https://github.com/jdx/fnox/releases/tag/v1.51.0"
         // With no ID pinned yet, the release is accepted and its ID is what
         // the signer pin and lock entries record.
         let forge = pin.forge(project, [], HK).await.unwrap();
-        let accepted = verify_bundle(HK, &pin, forge.as_ref(), true, &[]).unwrap();
+        let accepted =
+            verify_bundle(HK, &pin, forge.as_ref(), &BundleChecks::public(), &[]).unwrap();
         let recorded = accepted.check.and_then(|check| check.pin);
         assert_eq!(
             recorded.map(|pin| pin.repository_id),

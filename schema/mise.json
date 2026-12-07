@@ -6318,6 +6318,10 @@
           "description": "accept key-signed bundles without transparency-log evidence",
           "$ref": "#/$defs/tool_bool"
         },
+        "trusted_root": {
+          "type": "string",
+          "description": "absolute path (or ~/ path) to the Sigstore trusted_root.json of the private instance that signs this tool's releases, in place of Sigstore's public trust root"
+        },
         "ignore_requirements": {
           "description": "install despite confirmed host requirement failures",
           "$ref": "#/$defs/tool_bool"
