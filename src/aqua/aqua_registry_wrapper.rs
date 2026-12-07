@@ -795,14 +795,18 @@ mod tests {
     #[tokio::test]
     async fn unavailable_floating_official_registry_uses_baked_fallback() {
         let temp = tempfile::tempdir().unwrap();
-        let registry = AquaRegistry::new(
-            temp.path().to_path_buf(),
-            vec![AQUA_DEFAULT_REGISTRY_URL.to_string()],
-            true,
-            true,
+        // A registry that is not there stands in for the official one, which this
+        // test must not download.
+        let missing = DownloadedRegistry::new(
+            file_registry_url(&temp.path().join("missing-registry")),
+            RegistryCache::new(temp.path().to_path_buf()),
+            false,
             DEFAULT_AQUA_REGISTRY_CACHE_TTL,
             true,
         );
+        let registry = AquaRegistry {
+            registries: vec![RegistrySource::Downloaded(missing), RegistrySource::Baked],
+        };
 
         let package = registry.fetch_package("01mf02/jaq").await.unwrap();
         assert_eq!(package.repo_name, "jaq");
