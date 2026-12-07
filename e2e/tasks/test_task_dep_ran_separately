@@ -1,0 +1,301 @@
+#!/usr/bin/env bash
+
+# A task whose dependency ran in an earlier `mise run` is stale, as it is when both run in
+# one invocation. See: https://github.com/jdx/mise/issues/16555
+
+mkdir -p a b
+
+check_dependent_reruns() {
+  rm -f log.txt a/output.txt b/output.txt
+  echo 1 >a/input.txt
+  echo hello >b/input.txt
+
+  mise run b
+  assert_contains "cat log.txt" "ran a"
+  assert_contains "cat log.txt" "ran b"
+  rm -f log.txt
+
+  # Nothing changed: both are skipped.
+  mise run b
+  assert "cat log.txt 2>/dev/null || echo empty" "empty"
+
+  # `a` changes and runs on its own; `b` has not seen it yet.
+  sleep 0.1
+  echo 2 >a/input.txt
+  mise run a
+  assert "cat log.txt" "ran a"
+  rm -f log.txt
+
+  # A dry run does not catch `b` up with `a`.
+  mise run --dry-run b
+  assert "cat log.txt 2>/dev/null || echo empty" "empty"
+
+  mise run b
+  assert_not_contains "cat log.txt" "ran a"
+  assert_contains "cat log.txt" "ran b"
+  assert "cat b/output.txt" "2
+hello"
+  rm -f log.txt
+
+  # `b` has now seen `a`'s state, so it is skipped again.
+  mise run b
+  assert "cat log.txt 2>/dev/null || echo empty" "empty"
+}
+
+write_config() {
+  cat <<EOF >mise.toml
+[settings.task]
+source_freshness_hash_contents = $1
+
+[tasks.a]
+dir = "a"
+run = "cp input.txt output.txt && echo 'ran a' >> ../log.txt"
+sources = ["input.txt"]
+outputs = ["output.txt"]
+
+[tasks.b]
+dir = "b"
+depends = ["a"]
+run = "cat ../a/output.txt input.txt > output.txt && echo 'ran b' >> ../log.txt"
+sources = ["input.txt"]
+outputs = ["output.txt"]
+EOF
+}
+
+write_config false
+check_dependent_reruns
+
+write_config true
+check_dependent_reruns
+
+# A change two levels up reaches a task through a dependency that ran on its own, even though
+# that dependency's own sources did not change.
+mkdir -p chain/a chain/b chain/c
+cat <<'EOF' >mise.toml
+[tasks.ca]
+dir = "chain/a"
+run = "cp input.txt output.txt && echo 'ran ca' >> ../../log.txt"
+sources = ["input.txt"]
+outputs = ["output.txt"]
+
+[tasks.cb]
+dir = "chain/b"
+depends = ["ca"]
+run = "cp input.txt output.txt && echo 'ran cb' >> ../../log.txt"
+sources = ["input.txt"]
+outputs = ["output.txt"]
+
+[tasks.cc]
+dir = "chain/c"
+depends = ["cb"]
+run = "cp input.txt output.txt && echo 'ran cc' >> ../../log.txt"
+sources = ["input.txt"]
+outputs = ["output.txt"]
+EOF
+for d in a b c; do echo 1 >chain/$d/input.txt; done
+rm -f log.txt
+mise run cc
+rm -f log.txt
+sleep 0.1
+echo 2 >chain/a/input.txt
+mise run cb
+assert_contains "cat log.txt" "ran ca"
+assert_contains "cat log.txt" "ran cb"
+rm -f log.txt
+mise run cc
+assert_not_contains "cat log.txt" "ran cb"
+assert_contains "cat log.txt" "ran cc"
+rm -f log.txt
+mise run cc
+assert "cat log.txt 2>/dev/null || echo empty" "empty"
+
+# A dependent cached as an artifact does not restore outputs built before a dependency that
+# publishes no cache key changed and ran on its own.
+cat <<'EOF' >mise.toml
+[settings]
+experimental = true
+
+[task_config.cache]
+enabled = true
+
+[tasks.prepare]
+run = "cp prepare.txt prepare-out.txt && echo ran >> prepare-runs.txt"
+sources = ["prepare.txt"]
+outputs = ["prepare-out.txt"]
+cache = { enabled = false }
+
+[tasks.consume]
+depends = ["prepare"]
+run = "cat prepare-out.txt consume.txt > consume-out.txt && echo ran >> consume-runs.txt"
+sources = ["consume.txt"]
+outputs = ["consume-out.txt"]
+
+[tasks.middle]
+depends = ["prepare"]
+run = "cat prepare-out.txt middle.txt > middle-out.txt && echo ran >> middle-runs.txt"
+sources = ["middle.txt"]
+outputs = ["middle-out.txt"]
+
+[tasks.top]
+depends = ["middle"]
+run = "cat middle-out.txt top.txt > top-out.txt && echo ran >> top-runs.txt"
+sources = ["top.txt"]
+outputs = ["top-out.txt"]
+
+[tasks.mode]
+env = { MODE = "debug" }
+run = "echo $MODE > mode-out.txt"
+sources = ["mode.txt"]
+outputs = ["mode-out.txt"]
+cache = { enabled = false }
+
+[tasks.use-mode]
+depends = ["mode"]
+run = "cat mode-out.txt > use-mode-out.txt"
+sources = ["use-mode.txt"]
+outputs = ["use-mode-out.txt"]
+
+[tasks.check]
+depends = ["prepare"]
+run = "cat prepare-out.txt > /dev/null && echo ran >> check-runs.txt"
+sources = ["check.txt"]
+outputs = []
+EOF
+echo one >prepare.txt
+echo consume >consume.txt
+mise run consume
+assert "wc -l < consume-runs.txt | tr -d ' '" "1"
+sleep 0.1
+echo two >prepare.txt
+mise run prepare
+assert "wc -l < prepare-runs.txt | tr -d ' '" "2"
+mise run consume
+assert "wc -l < consume-runs.txt | tr -d ' '" "2"
+assert "cat consume-out.txt" $'two\nconsume'
+mise run consume
+assert "wc -l < consume-runs.txt | tr -d ' '" "2"
+
+# Reverting the task's own sources does not restore outputs built against an older state of
+# the dependency.
+sleep 0.1
+echo three >prepare.txt
+mise run prepare
+echo alt >consume.txt
+mise run consume
+assert "cat consume-out.txt" $'three\nalt'
+echo consume >consume.txt
+mise run consume
+assert "cat consume-out.txt" $'three\nconsume'
+
+# A cached task with no outputs runs again too, rather than replaying its old result.
+echo check >check.txt
+mise run check
+assert "wc -l < check-runs.txt | tr -d ' '" "1"
+mise run check
+assert "wc -l < check-runs.txt | tr -d ' '" "1"
+sleep 0.1
+echo four >prepare.txt
+mise run prepare
+mise run check
+assert "wc -l < check-runs.txt | tr -d ' '" "2"
+
+# A change reaches a cached task through a cached dependency whose own key it moved.
+echo middle >middle.txt
+echo top >top.txt
+mise run top
+assert "cat top-out.txt" $'four\nmiddle\ntop'
+sleep 0.1
+echo five >prepare.txt
+mise run prepare
+mise run top
+assert "cat top-out.txt" $'five\nmiddle\ntop'
+
+# The environment a dependency ran with is part of what a cached task depends on.
+echo mode >mode.txt
+echo use >use-mode.txt
+mise run use-mode
+assert "cat use-mode-out.txt" "debug"
+sed -i.bak 's/MODE = "debug"/MODE = "release"/' mise.toml
+mise run mode
+assert "cat mode-out.txt" "release"
+mise run use-mode
+assert "cat use-mode-out.txt" "release"
+
+# A dependency that `task.skip` skips does not take part, so its unusable settings do not
+# fail the task that depends on it.
+cat <<'EOF' >mise.toml
+[tasks.skipped]
+dir = "{{ nonexistent_var }}"
+run = "echo skipped"
+sources = ["skipped.txt"]
+
+[tasks.after-skipped]
+depends = ["skipped"]
+run = "echo ran >> after-skipped-runs.txt"
+sources = ["after-skipped.txt"]
+outputs = ["after-skipped-out.txt"]
+EOF
+echo x >after-skipped.txt
+MISE_TASK_SKIP=skipped mise run after-skipped
+assert "wc -l < after-skipped-runs.txt | tr -d ' '" "1"
+
+# A dependency that `task.skip` skips still counts when it can run: what it did in an earlier
+# `mise run` is state the task builds on.
+cat <<'EOF' >mise.toml
+[tasks.skippable]
+run = "echo ran >> skippable-runs.txt && touch skippable-out.txt"
+sources = ["skippable.txt"]
+outputs = ["skippable-out.txt"]
+
+[tasks.after-skippable]
+depends = ["skippable"]
+run = "echo ran >> after-skippable-runs.txt && touch after-skippable-out.txt"
+sources = ["after-skippable.txt"]
+outputs = ["after-skippable-out.txt"]
+EOF
+echo one >skippable.txt
+echo x >after-skippable.txt
+mise run after-skippable
+assert "wc -l < after-skippable-runs.txt | tr -d ' '" "1"
+# With nothing changed it is fresh, so the rerun below is down to the skipped dependency.
+MISE_TASK_SKIP=skippable mise run after-skippable
+assert "wc -l < after-skippable-runs.txt | tr -d ' '" "1"
+sleep 0.1
+echo two >skippable.txt
+mise run skippable
+MISE_TASK_SKIP=skippable mise run after-skippable
+assert "wc -l < after-skippable-runs.txt | tr -d ' '" "2"
+
+# A cached task does not store a result under the sources of a dependency that was skipped
+# and so did not produce the outputs it read.
+cat <<'EOF' >mise.toml
+[settings]
+experimental = true
+
+[task_config.cache]
+enabled = true
+
+[tasks.base]
+run = "cp base.txt base-out.txt"
+sources = ["base.txt"]
+outputs = ["base-out.txt"]
+cache = { enabled = false }
+
+[tasks.derived]
+depends = ["base"]
+run = "cat base-out.txt > derived-out.txt && echo ran >> derived-runs.txt"
+sources = ["derived.txt"]
+outputs = ["derived-out.txt"]
+EOF
+echo old >base.txt
+echo d >derived.txt
+mise run derived
+assert "cat derived-out.txt" "old"
+sleep 0.1
+echo new >base.txt
+rm -f derived-out.txt
+MISE_TASK_SKIP=base mise run derived
+assert "cat derived-out.txt" "old"
+mise run base
+mise run derived
+assert "cat derived-out.txt" "new"

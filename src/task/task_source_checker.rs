@@ -1469,7 +1469,14 @@ pub(crate) async fn task_source_paths(task: &Task, config: &Arc<Config>) -> Resu
 }
 
 /// Check if task sources are up to date (fresher than outputs)
-pub(crate) async fn sources_are_fresh(task: &Task, config: &Arc<Config>) -> Result<bool> {
+/// `dependency_snapshot` is [`dependency_snapshot`] of the task's dependencies. The state they
+/// last completed with is recorded alongside the task's own, so a dependency that ran in an
+/// earlier invocation still makes the task stale, as it does when both run together.
+pub(crate) async fn sources_are_fresh(
+    task: &Task,
+    config: &Arc<Config>,
+    dependency_snapshot: Option<&str>,
+) -> Result<bool> {
     if task.sources.is_empty() {
         return Ok(false);
     }
@@ -1496,6 +1503,19 @@ pub(crate) async fn sources_are_fresh(task: &Task, config: &Arc<Config>) -> Resu
         }
         if source_metadatas.is_empty() {
             return Ok(false);
+        }
+
+        if let Some(current) = dependency_snapshot {
+            let deps_hash_path = dependencies_hash_path(task, &root);
+            if current == UNREADABLE_SNAPSHOT
+                || file::read_to_string(&deps_hash_path).ok().as_deref() != Some(current)
+            {
+                debug!(
+                    "dependency source state differs from {}",
+                    deps_hash_path.display()
+                );
+                return Ok(false);
+            }
         }
 
         // Check for epoch timestamps (files extracted from tarballs without preserved timestamps)
@@ -1605,7 +1625,11 @@ pub(crate) async fn sources_are_fresh(task: &Task, config: &Arc<Config>) -> Resu
 }
 
 /// Save a checksum file after a task completes successfully
-pub(crate) async fn save_checksum(task: &Task, config: &Arc<Config>) -> Result<()> {
+pub(crate) async fn save_checksum(
+    task: &Task,
+    config: &Arc<Config>,
+    dependency_snapshot: Option<&str>,
+) -> Result<()> {
     if task.sources.is_empty() {
         return Ok(());
     }
@@ -1659,6 +1683,28 @@ pub(crate) async fn save_checksum(task: &Task, config: &Arc<Config>) -> Result<(
             file::create_dir_all(dir)?;
         }
         file::write(&path, &hash)?;
+    }
+    // Persist the state each dependency with sources had when this task started, so a later
+    // invocation notices a dependency that ran on its own since, including one that finished
+    // while this task was running.
+    let deps_hash_path = dependencies_hash_path(task, &root);
+    match dependency_snapshot {
+        Some(snapshot) => {
+            if let Some(dir) = deps_hash_path.parent() {
+                file::create_dir_all(dir)?;
+            }
+            if snapshot == UNREADABLE_SNAPSHOT {
+                // The record could not be trusted, so this run's dependents cannot either.
+                // The marker differs on every run and never equals a snapshot, so this task
+                // is never fresh against it and tasks that depend on it rerun too.
+                file::write(&deps_hash_path, format!("{snapshot}-{}", unique_suffix()))?;
+            } else {
+                file::write(&deps_hash_path, snapshot)?;
+            }
+        }
+        None => {
+            let _ = std::fs::remove_file(&deps_hash_path);
+        }
     }
     // Persist the output hash so the next freshness check can detect missing
     // or incomplete outputs even when the source hash still matches.
@@ -1740,6 +1786,167 @@ fn source_existing_hash(task: &Task, root: &Path, content_hash: bool) -> Option<
     } else {
         None
     }
+}
+
+/// Path to the stored fingerprint of the dependencies a task last completed against.
+fn dependencies_hash_path(task: &Task, root: &Path) -> PathBuf {
+    dirs::STATE
+        .join("task-sources")
+        .join(format!("{}-dependencies", task_state_key(task, root)))
+}
+
+fn unique_suffix() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let count = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-{nanos}-{count}", std::process::id())
+}
+
+/// Where a dependency's own state is kept. `None` for a dependency that `task.skip` skips and
+/// whose directory cannot be resolved: it never runs, so there is no state to follow, and its
+/// settings must not fail the tasks that depend on it.
+async fn dependency_root(dep: &Task, config: &Arc<Config>) -> Result<Option<PathBuf>> {
+    match task_cwd(dep, config).await {
+        Ok(root) => Ok(Some(root)),
+        Err(_) if dep.skipped_by_setting() => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// The snapshot of a task whose dependency state could not be read. It is not a state to
+/// compare against: the task is never fresh with it, and what is saved in its place never
+/// equals a snapshot.
+const UNREADABLE_SNAPSHOT: &str = "unreadable";
+
+/// What `dependency` last recorded about its own dependencies. `Ok(None)` only when it has
+/// recorded nothing, so a record that exists but cannot be read is never taken for one.
+fn recorded_dependency_state(dependency: &Task, root: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read_to_string(dependencies_hash_path(dependency, root)) {
+        Ok(recorded) => Ok(Some(recorded)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// One line per dependency with `sources`: the baseline its own freshness check compares
+/// against, and a digest of the dependency state it recorded, so a change further up a chain
+/// reaches this task even when the dependency's own sources did not change. A dependency with
+/// no baseline yet counts as its own state, so the task is not judged fresh against a
+/// dependency that never finished.
+async fn dependency_entries(
+    source_dependencies: &[Task],
+    config: &Arc<Config>,
+) -> Result<Vec<String>> {
+    let use_content_hash = Settings::get().task.source_freshness_hash_contents;
+    let mut entries = Vec::new();
+    for dep in source_dependencies {
+        if dep.sources.is_empty() {
+            continue;
+        }
+        let Some(root) = dependency_root(dep, config).await? else {
+            continue;
+        };
+        let state = source_existing_hash(dep, &root, use_content_hash);
+        // An unreadable record invalidates the whole snapshot, see `UNREADABLE_SNAPSHOT`.
+        let upstream = match recorded_dependency_state(dep, &root) {
+            Ok(recorded) => {
+                recorded.map(|recorded| blake3::hash(recorded.as_bytes()).to_hex().to_string())
+            }
+            Err(_) => return Ok(vec![UNREADABLE_SNAPSHOT.to_string()]),
+        };
+        entries.push(format!(
+            "{}\t{}\t{}",
+            task_state_key(dep, &root),
+            state.as_deref().unwrap_or("none"),
+            upstream.as_deref().unwrap_or("none")
+        ));
+    }
+    entries.sort();
+    entries.dedup();
+    Ok(entries)
+}
+
+/// What a task records about its dependencies with `sources`, taken when it starts. `None`
+/// when it has none.
+pub(crate) async fn dependency_snapshot(
+    source_dependencies: &[Task],
+    config: &Arc<Config>,
+) -> Result<Option<String>> {
+    let entries = dependency_entries(source_dependencies, config).await?;
+    Ok((!entries.is_empty()).then(|| entries.join("\n")))
+}
+
+/// The state of the dependencies that publish no artifact key, as extra inputs to a task's
+/// artifact key. Without it, outputs stored under an unchanged key could be restored after
+/// such a dependency changed and ran on its own, or after the task's own sources moved on and
+/// came back.
+///
+/// A dependency is identified by its name, arguments, environment and the content of its
+/// sources, none of which depend on the checkout. What it recorded about its own dependencies
+/// joins in only for a chain of such tasks, where its sources alone cannot show a change
+/// further up. That record is local to the checkout, so a task behind such a chain only shares
+/// cached results between runs that have the same record.
+///
+/// `None` when a dependency's state cannot be read, or the dependency is skipped and so
+/// never produced the outputs this task reads. The key would then lack it, so the task must
+/// not use the artifact cache at all.
+pub(crate) async fn unkeyed_dependency_inputs(
+    config: &Arc<Config>,
+    dependencies: &[Task],
+    persist_content_hash_cache: bool,
+) -> Option<Vec<String>> {
+    let mut inputs = Vec::new();
+    for dep in dependencies {
+        if dep.sources.is_empty() {
+            continue;
+        }
+        if dep.skipped_by_setting() {
+            // It does not run, so its sources say nothing about the outputs this task reads.
+            debug!(
+                "dependency {} is skipped; a task that depends on it will not use the artifact cache",
+                dep.name
+            );
+            return None;
+        }
+        let state = async {
+            let sources = task_cache_inputs(dep, config, persist_content_hash_cache)
+                .await?
+                .map(|inputs| inputs.source_hash);
+            let root = task_cwd(dep, config).await?;
+            let upstream = recorded_dependency_state(dep, &root)?
+                .map(|recorded| blake3::hash(recorded.as_bytes()).to_hex().to_string());
+            Ok::<_, eyre::Report>((sources, upstream))
+        }
+        .await;
+        let (sources, upstream) = match state {
+            Ok(state) => state,
+            Err(err) => {
+                warn!(
+                    "sources of dependency {} could not be hashed; a task that depends on it will not use the artifact cache: {err}",
+                    dep.name
+                );
+                return None;
+            }
+        };
+        // Arguments and environment values may carry rendered secrets, and the key is
+        // uploaded to remote caches, so only a digest of the entry goes in.
+        let entry = format!(
+            "{:?}\t{}\t{}",
+            crate::task::deps::task_key(dep),
+            sources.as_deref().unwrap_or("none"),
+            upstream.as_deref().unwrap_or("none")
+        );
+        inputs.push(format!(
+            "dependency-sources:blake3:{}",
+            blake3::hash(entry.as_bytes()).to_hex()
+        ));
+    }
+    inputs.sort();
+    inputs.dedup();
+    Some(inputs)
 }
 
 /// Path to the stored output hash for a task.
