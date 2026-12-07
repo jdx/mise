@@ -390,34 +390,16 @@ async fn download_registry_source(
     client: &Client,
 ) -> aqua_registry::Result<String> {
     let mut errors = Vec::new();
-    let github_repo = github_repo_slug(registry_url);
-    // A server that did not answer one file name will not answer the next.
+    // A server that did not answer one request is not asked for the next.
     let mut unanswered = false;
 
-    for file_name in ["registry.yaml", "registry.yml"] {
-        let source = if let Some((owner, repo)) = github_repo.as_ref() {
-            let url = github_registry_file_url(owner, repo, file_name);
-            download_registry_url(&url, client, &mut unanswered).await
-        } else {
-            match registry_file_url(registry_url, file_name) {
-                Ok(url) => download_registry_url(url.as_str(), client, &mut unanswered).await,
-                Err(err) => Err(err),
-            }
-        };
-
-        match source {
+    for url in registry_source_urls(registry_url)? {
+        match download_registry_url(&url, client, &mut unanswered).await {
             Ok(source) => return Ok(source),
             Err(err) => errors.push(err.to_string()),
         }
         if unanswered {
             break;
-        }
-    }
-
-    if github_repo.is_none() && !unanswered {
-        match download_registry_url(registry_url, client, &mut unanswered).await {
-            Ok(source) => return Ok(source),
-            Err(err) => errors.push(err.to_string()),
         }
     }
 
@@ -490,6 +472,28 @@ async fn download_registry_url(
 /// there too, with the user's token, which mise sends to this host.
 fn github_registry_file_url(owner: &str, repo: &str, file_name: &str) -> String {
     format!("https://raw.githubusercontent.com/{owner}/{repo}/HEAD/{file_name}")
+}
+
+/// The URLs that may hold the registry's YAML, in the order to try them.
+fn registry_source_urls(registry_url: &str) -> aqua_registry::Result<Vec<String>> {
+    const FILE_NAMES: [&str; 2] = ["registry.yaml", "registry.yml"];
+    if let Some((owner, repo)) = github_repo_slug(registry_url) {
+        return Ok(FILE_NAMES
+            .map(|file_name| github_registry_file_url(&owner, &repo, file_name))
+            .to_vec());
+    }
+
+    let mut urls = Vec::new();
+    for file_name in FILE_NAMES {
+        urls.push(registry_file_url(registry_url, file_name)?.to_string());
+    }
+    // A URL that names a YAML file comes first, so that a request below it that
+    // gets no answer cannot keep it from being tried.
+    let names_a_file = Url::parse(registry_url)
+        .is_ok_and(|url| url.path().ends_with(".yaml") || url.path().ends_with(".yml"));
+    let direct = if names_a_file { 0 } else { urls.len() };
+    urls.insert(direct, registry_url.to_string());
+    Ok(urls)
 }
 
 fn registry_file_url(registry_url: &str, file_name: &str) -> aqua_registry::Result<Url> {
@@ -1111,6 +1115,22 @@ mod tests {
         mock.assert_async().await;
         let cached = registry.cache.read_source(&registry_url).unwrap();
         assert_eq!(cached.as_deref(), Some(body));
+    }
+
+    #[test]
+    fn a_url_that_names_a_yaml_file_is_tried_first() {
+        let direct = "https://example.com/custom.yml";
+        assert_eq!(registry_source_urls(direct).unwrap()[0], direct);
+
+        let directory = "https://example.com/registry";
+        assert_eq!(
+            registry_source_urls(directory).unwrap(),
+            [
+                "https://example.com/registry/registry.yaml",
+                "https://example.com/registry/registry.yml",
+                directory,
+            ]
+        );
     }
 
     #[tokio::test]
