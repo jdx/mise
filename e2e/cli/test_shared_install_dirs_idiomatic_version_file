@@ -69,3 +69,19 @@ ln -s "$PWD/tmp/linked-chezmoi-2.99" "$shared_dir/chezmoi/2.99.0"
 echo "2" >.chezmoiversion
 assert_succeed "mise install --locked"
 assert "mise x --locked -- chezmoi --version" "chezmoi version v2.99.0 (linked)"
+
+# The same holds for an explicit prefix, and for a ref, whose install dir is
+# named `ref-<ref>`
+cat >mise.toml <<'TOML'
+[tools]
+chezmoi = "prefix:2"
+TOML
+assert_succeed "mise install --locked"
+assert "mise x --locked -- chezmoi --version" "chezmoi version v2.99.0 (linked)"
+ln -s "$PWD/tmp/linked-chezmoi-2.99" "$shared_dir/chezmoi/ref-main"
+cat >mise.toml <<'TOML'
+[tools]
+chezmoi = "ref:main"
+TOML
+assert_succeed "mise install --locked"
+assert "mise x --locked -- chezmoi --version" "chezmoi version v2.99.0 (linked)"

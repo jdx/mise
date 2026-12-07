@@ -401,7 +401,7 @@ impl ToolVersion {
             if opts.use_locked_version
                 && matches!(request, ToolRequest::Version { .. })
                 && linked_query != request.version()
-                && !has_linked_version(request.ba(), lock_query)
+                && !has_linked_version(request.ba(), &linked_query)
                 && let Some(lt) = request.lockfile_resolve_with_prefix(
                     config,
                     lock_query,
@@ -1151,7 +1151,7 @@ impl ToolVersion {
         // this scheme via an alias.
         let (lock_query, lock_prefix_boundary) = lock_query(&v);
         if opts.use_locked_version
-            && !has_linked_version(request.ba(), lock_query)
+            && !has_linked_version(request.ba(), &v)
             && let Some(lt) = request.lockfile_resolve_with_prefix(
                 config,
                 lock_query,
@@ -1163,7 +1163,7 @@ impl ToolVersion {
         {
             return Ok(Self::from_lockfile(request.clone(), lt));
         }
-        Self::ensure_unlocked_resolution_allowed(config, &request, lock_query, opts)?;
+        Self::ensure_unlocked_resolution_allowed(config, &request, &v, opts)?;
 
         match v.split_once(':') {
             Some((ref_type @ ("ref" | "tag" | "branch" | "rev"), r)) => {
@@ -2030,12 +2030,22 @@ fn has_linked_version(ba: &BackendArg, version: &str) -> bool {
     })
 }
 
-/// The installed version resolution picks for `version`, the way
-/// [`ToolVersion::resolve_version`] picks one from what is installed.
+/// The installed version resolution picks for `version`: what
+/// [`ToolVersion::resolve_prefix`] and [`ToolVersion::resolve_version`] pick
+/// from what is installed, and the directory a `ref:`/`tag:` request is
+/// stored under.
 fn selected_installed_version(backend: &dyn backend::Backend, version: &str) -> Option<String> {
-    let version = version.strip_prefix("prefix:").unwrap_or(version);
+    if let Some(prefix) = version.strip_prefix("prefix:") {
+        return backend
+            .list_installed_versions_matching(prefix)
+            .last()
+            .cloned();
+    }
     if version == "latest" {
         return backend.latest_installed_version(None).ok().flatten();
+    }
+    if version.contains(':') {
+        return Some(version.replace([':', '/'], "-"));
     }
     let matches = backend.list_installed_versions_matching(version);
     if matches.iter().any(|v| v == version) {
