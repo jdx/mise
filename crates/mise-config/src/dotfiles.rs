@@ -155,7 +155,7 @@ pub struct DotfileVariantDecl {
 pub struct DotfileGroupDecl {
     /// the directory tree the group deploys, by default the directory named after the group; a relative path resolves against dotfiles.root
     pub root: Option<String>,
-    /// target directory, absolute or starting with ~/
+    /// target directory, absolute or starting with ~/; a Tera template with the context variant targets get, such as "{{ env.HOME }}"
     #[schemars(extend("default" = "~"))]
     pub target: Option<String>,
     /// dotfile groups (by name) and whole-file entries (by target path) mise writes before it deploys this group and its entries

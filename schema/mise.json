@@ -8168,7 +8168,7 @@
           },
           "target": {
             "type": "string",
-            "description": "target directory, absolute or starting with ~/",
+            "description": "target directory, absolute or starting with ~/; a Tera template with the context variant targets get, such as \"{{ env.HOME }}\"",
             "default": "~"
           },
           "depends": {
