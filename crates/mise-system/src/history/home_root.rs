@@ -13,7 +13,9 @@
 //!
 //! The record is written once a capture made from the home it names has
 //! succeeded, so one that fails leaves a move unconfirmed; a new history's is
-//! written first, as it has nothing saved to protect. A history with no record
+//! written first, as it has nothing saved to protect. Before a capture that
+//! moves the home is published, the record names the checkpoint that makes
+//! the move, so one interrupted between the two still counts as moved. A history with no record
 //! was saved before `~` could move, from the home directory itself.
 
 use std::path::{Path, PathBuf};
@@ -34,6 +36,39 @@ fn path(repo: &HistoryRepo) -> PathBuf {
 #[derive(Debug, Serialize, Deserialize)]
 struct Record {
     home: PathBuf,
+    /// A move a capture was about to publish when this was written. It took
+    /// effect if that checkpoint is in history: a capture interrupted after
+    /// publishing, before writing the new home, must not leave the old one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    moving_to: Option<Move>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Move {
+    home: PathBuf,
+    /// The uuid of the checkpoint that makes the move.
+    checkpoint: String,
+}
+
+fn read(repo: &HistoryRepo) -> Result<Option<Record>> {
+    match std::fs::read(path(repo)) {
+        Ok(bytes) => Ok(serde_json::from_slice::<Record>(&bytes).ok()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The home the history's `home/` streams were last captured from.
+/// `published` says whether a checkpoint uuid is in history.
+fn recorded(repo: &HistoryRepo, published: &dyn Fn(&str) -> bool) -> Result<PathBuf> {
+    Ok(match read(repo)? {
+        Some(Record {
+            moving_to: Some(moving),
+            ..
+        }) if published(&moving.checkpoint) => moving.home,
+        Some(record) => record.home,
+        None => super::tracked::normalize(&mise_util::dirs::HOME),
+    })
 }
 
 fn current() -> PathBuf {
@@ -51,19 +86,40 @@ fn same(a: &Path, b: &Path) -> bool {
 
 /// The home a history with saved versions was captured from, when `~` is
 /// now somewhere else. `None` for a history with nothing saved yet.
-pub(crate) fn moved_from(repo: &HistoryRepo, parent: Option<&str>) -> Result<Option<PathBuf>> {
+pub(crate) fn moved_from(
+    repo: &HistoryRepo,
+    parent: Option<&str>,
+    published: &dyn Fn(&str) -> bool,
+) -> Result<Option<PathBuf>> {
     if parent.is_none() {
         return Ok(None);
     }
-    let recorded = match std::fs::read(path(repo)) {
-        Ok(bytes) => serde_json::from_slice::<Record>(&bytes)
-            .ok()
-            .map(|record| record.home),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
-    let previous = recorded.unwrap_or_else(|| super::tracked::normalize(&mise_util::dirs::HOME));
+    let previous = recorded(repo, published)?;
     Ok((!same(&previous, &current())).then_some(previous))
+}
+
+/// Before publishing the checkpoint `checkpoint` from `~`, note that it moves
+/// the history's home there if `~` is not where the history was captured.
+pub(crate) fn begin_move(
+    repo: &HistoryRepo,
+    checkpoint: &str,
+    published: &dyn Fn(&str) -> bool,
+) -> Result<()> {
+    let from = recorded(repo, published)?;
+    let to = current();
+    if same(&from, &to) {
+        return Ok(());
+    }
+    super::store::write_json(
+        &path(repo),
+        &Record {
+            home: from,
+            moving_to: Some(Move {
+                home: to,
+                checkpoint: checkpoint.to_string(),
+            }),
+        },
+    )
 }
 
 /// Record that the history's `home/` streams are now captured from `~`.
@@ -71,11 +127,18 @@ pub(crate) fn record(repo: &HistoryRepo) -> Result<()> {
     let home = current();
     let path = path(repo);
     if let Ok(bytes) = std::fs::read(&path)
-        && serde_json::from_slice::<Record>(&bytes).is_ok_and(|record| record.home == home)
+        && serde_json::from_slice::<Record>(&bytes)
+            .is_ok_and(|record| record.home == home && record.moving_to.is_none())
     {
         return Ok(());
     }
-    super::store::write_json(&path, &Record { home })
+    super::store::write_json(
+        &path,
+        &Record {
+            home,
+            moving_to: None,
+        },
+    )
 }
 
 /// Whether the checkpoint `commit` saved any file under `home/`.

@@ -403,9 +403,10 @@ impl Store {
         // confirmed: see `super::home_root`
         let record_home_after = match &self.repo {
             Some(repo) => {
+                let published = |uuid: &str| index.entries.iter().any(|entry| entry.uuid == uuid);
                 if !draft.rehome
                     && let Some(previous) =
-                        super::home_root::moved_from(repo, parent_commit.as_deref())?
+                        super::home_root::moved_from(repo, parent_commit.as_deref(), &published)?
                     && let Some(parent) = parent_commit.as_deref()
                     // the saved tree decides, not this walk: a walk that
                     // failed or lists less must not confirm the move
@@ -437,8 +438,10 @@ impl Store {
                     super::home_root::record(repo)?;
                     false
                 } else {
-                    // only once this capture succeeds: one that fails must
-                    // leave a move unconfirmed
+                    // the new home is written once this capture succeeds,
+                    // so one that fails leaves a move unconfirmed; until
+                    // then the record names the checkpoint that makes it
+                    super::home_root::begin_move(repo, &uuid, &published)?;
                     true
                 }
             }

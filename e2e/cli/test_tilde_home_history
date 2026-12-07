@@ -12,6 +12,9 @@ echo manual >~/.manualrc
 assert_succeed "mise dotfiles track --no-autosave ~/.manualrc"
 assert "git --git-dir=$repository show HEAD:home/.manualrc" manual
 
+record="$MISE_STATE_DIR/history/index/home-root.json"
+old_record="$(cat "$record")"
+
 alt="$TMPDIR/alt-home"
 mkdir -p "$alt"
 export MISE_TILDE_HOME="$alt"
@@ -48,6 +51,14 @@ echo "manual two" >"$alt/.manualrc"
 assert_succeed "mise dotfiles save --rehome"
 assert "git --git-dir=$repository show HEAD:home/.rehomerc" two
 assert "git --git-dir=$repository show HEAD:home/.manualrc" "manual two"
+
+# a --rehome interrupted after publishing its checkpoint, before writing the
+# new home, still counts as moved: a save from the old home is refused
+uuid="$(mise dotfiles history --json | jq -r '.[0].uuid')"
+new_home="$(jq -r .home "$record")"
+jq --arg uuid "$uuid" --arg new "$new_home" '. + {moving_to: {home: $new, checkpoint: $uuid}}' <<<"$old_record" >"$record"
+assert_fail "env -u MISE_TILDE_HOME mise dotfiles save" "mise dot save --rehome"
+assert "git --git-dir=$repository show HEAD:home/.rehomerc" two
 
 # from then on saves read the new home, and a file first tracked there keeps
 # saving its edits
