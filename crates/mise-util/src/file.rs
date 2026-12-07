@@ -1765,21 +1765,28 @@ fn nearest_existing_directory(path: &Path) -> Option<(PathBuf, usize)> {
     }
 }
 
-/// The volume serial number and file index of `path`, a file or a directory, without following
-/// a reparse point: the identity a unix inode gives. NTFS puts a sequence number in the index
-/// that changes when the entry is reused, and unlike the creation time, which NTFS hands a name
-/// deleted and made again within seconds ("tunneling"), it differs for a file moved into place.
+/// The volume serial number and file index of `path`, a file or a directory: the identity a
+/// unix inode gives. With `follow_links` it is the identity of what a symlink or other reparse
+/// point leads to, as `fs::metadata` reports, and otherwise of the reparse point itself. NTFS
+/// puts a sequence number in the index that changes when the entry is reused, and unlike the
+/// creation time, which NTFS hands a name deleted and made again within seconds ("tunneling"),
+/// it differs for a file moved into place.
 #[cfg(windows)]
-pub fn windows_file_id(path: &Path) -> Option<(u32, u64)> {
+pub fn windows_file_id(path: &Path, follow_links: bool) -> Option<(u32, u64)> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         GetFileInformationByHandle,
     };
+    let flags = if follow_links {
+        FILE_FLAG_BACKUP_SEMANTICS
+    } else {
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+    };
     let handle = fs::OpenOptions::new()
         .access_mode(0)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .custom_flags(flags)
         .open(path)
         .ok()?;
     let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();

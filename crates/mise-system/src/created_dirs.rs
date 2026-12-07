@@ -74,7 +74,7 @@ fn identity(dir: &Path) -> Option<String> {
     {
         // NTFS hands a name deleted and made again within seconds its old creation time
         // ("tunneling"), so the birth time alone would take the user's new directory for mise's
-        let (volume, index) = file::windows_file_id(dir)?;
+        let (volume, index) = file::windows_file_id(dir, false)?;
         Some(format!("{volume}:{index}:{born}"))
     }
     #[cfg(not(any(unix, windows)))]

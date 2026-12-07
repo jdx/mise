@@ -374,7 +374,8 @@ pub(crate) fn source_fingerprint<'a>(
 
 /// What the file system says about a source file without reading it: its size
 /// and mtime, and its identity, the inode and ctime on unix or the volume and
-/// file index on Windows. A file replaced by one with the same mtime (`cp -p`,
+/// file index on Windows. Like `fs::metadata`, all of it follows a symlink to
+/// its target. A file replaced by one with the same mtime (`cp -p`,
 /// moving an older file into place, extracting an archive) still differs in
 /// these, while an untouched file keeps them all.
 #[derive(Hash)]
@@ -403,7 +404,7 @@ impl FileStamp {
             #[cfg(unix)]
             ctime: (metadata.ctime(), metadata.ctime_nsec()),
             #[cfg(windows)]
-            file_id: file::windows_file_id(path),
+            file_id: file::windows_file_id(path, true),
         }
     }
 }
@@ -688,6 +689,42 @@ mod tests {
             .set_modified(mtime)
             .unwrap();
         std::fs::rename(&replacement, &source).unwrap();
+        assert_eq!(
+            std::fs::metadata(&source).unwrap().modified().unwrap(),
+            mtime
+        );
+        assert_ne!(before, source_fingerprint(&paths, &patterns));
+    }
+
+    /// A source that is a symlink is told apart by its target's identity, so
+    /// replacing the target with a same-size, same-mtime file is noticed. On
+    /// Windows, creating a symlink needs a privilege the test may not have.
+    #[test]
+    fn source_fingerprint_follows_a_symlinked_source_to_its_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target.txt");
+        let source = tmp.path().join("source.txt");
+        std::fs::write(&target, "bar").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &source).unwrap();
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(&target, &source).is_err() {
+            return;
+        }
+        let mtime = std::fs::metadata(&target).unwrap().modified().unwrap();
+        let paths = BTreeSet::from([source.clone()]);
+        let patterns = BTreeSet::new();
+        let before = source_fingerprint(&paths, &patterns);
+
+        let replacement = tmp.path().join("replacement.txt");
+        std::fs::write(&replacement, "baz").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        std::fs::rename(&replacement, &target).unwrap();
         assert_eq!(
             std::fs::metadata(&source).unwrap().modified().unwrap(),
             mtime
