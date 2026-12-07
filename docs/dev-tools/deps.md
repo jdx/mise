@@ -252,6 +252,9 @@ provider is stale, naming each provider and the reason:
 mise WARN  deps: npm (package-lock.json changed); run `mise deps`
 ```
 
+mise checks when you enter the directory, and again at the next prompt after
+one of those providers' `sources` changes, for example after a `git pull`.
+
 To turn the warning off, set
 [`status.show_deps_stale`](/configuration/settings.html#status.show_deps_stale)
 to `false`:

@@ -205,6 +205,15 @@ impl DepsResult {
     }
 }
 
+/// What [`DepsEngine::check_staleness`] found
+#[derive(Default)]
+pub(crate) struct Staleness<'a> {
+    /// The IDs of the stale providers, each with the reason it is stale
+    pub(crate) stale: Vec<(&'a str, String)>,
+    /// The source files of the providers it checked
+    pub(crate) sources: Vec<PathBuf>,
+}
+
 /// Engine that discovers and runs deps providers
 pub struct DepsEngine {
     providers: Vec<Box<dyn DepsProvider>>,
@@ -547,28 +556,31 @@ impl DepsEngine {
     }
 
     /// Check if any auto-enabled provider has stale outputs (without running)
-    /// Returns the IDs and reasons of stale providers
     pub(crate) fn check_staleness(
         &self,
         effective_env: &BTreeMap<String, String>,
-    ) -> Vec<(&str, String)> {
-        self.providers
+    ) -> Staleness<'_> {
+        let mut staleness = Staleness::default();
+        for p in self
+            .providers
             .iter()
             .filter(|p| p.is_auto())
             .filter(|p| matches!(p.applicability(), Applicable))
-            .filter_map(|p| {
-                let result = p.rendered(effective_env).and_then(|rendered| {
-                    let cmd = rendered.install_command()?;
-                    let command_hash = cmd.freshness_hash();
-                    let runtimes = runtimes::resolve(&rendered.runtimes(), effective_env, &cmd);
-                    self.check_freshness(rendered.as_ref(), &command_hash, &runtimes)
-                });
-                match result {
-                    Ok(r) if !r.is_fresh() => Some((p.id(), r.reason().to_string())),
-                    _ => None,
-                }
-            })
-            .collect()
+        {
+            let result = p.rendered(effective_env).and_then(|rendered| {
+                staleness.sources.extend(rendered.sources());
+                let cmd = rendered.install_command()?;
+                let command_hash = cmd.freshness_hash();
+                let runtimes = runtimes::resolve(&rendered.runtimes(), effective_env, &cmd);
+                self.check_freshness(rendered.as_ref(), &command_hash, &runtimes)
+            });
+            if let Ok(r) = result
+                && !r.is_fresh()
+            {
+                staleness.stale.push((p.id(), r.reason().to_string()));
+            }
+        }
+        staleness
     }
 
     /// Reject explicitly selected providers that cannot run.

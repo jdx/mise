@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# In an activated shell, editing a source of an `auto = true` deps provider
+# warns at the next prompt, without leaving and re-entering the directory.
+
+cat >mise.toml <<'EOF'
+[settings]
+experimental = true
+
+[deps.hello]
+auto = true
+sources = ["hello.txt"]
+outputs = ["output.txt"]
+run = "cat hello.txt > output.txt"
+EOF
+echo foo >hello.txt
+mise deps
+
+eval "$(mise activate bash)"
+# The prompt hook runs in this shell, not a subshell, so the session it
+# exports carries over to the next prompt.
+prompt() {
+  _mise_hook_prompt_command 2>prompt.log || true
+}
+
+prompt
+assert_not_contains_text "$(cat prompt.log)" "deps:"
+prompt
+assert_not_contains_text "$(cat prompt.log)" "deps:"
+
+sleep 0.1
+echo bar >hello.txt
+prompt
+assert_contains_text "$(cat prompt.log)" 'deps: hello (hello.txt changed); run `mise deps`'
+# Like the warning on entering a directory, it is shown once per change.
+prompt
+assert_not_contains_text "$(cat prompt.log)" "deps:"
+
+mise deps
+prompt
+assert_not_contains_text "$(cat prompt.log)" "deps:"

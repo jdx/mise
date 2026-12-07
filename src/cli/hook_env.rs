@@ -157,8 +157,17 @@ impl HookEnv {
 
         // Create config_paths from user_paths for display_status and build_session
         let config_paths: IndexSet<PathBuf> = user_paths.iter().cloned().collect();
-        self.display_status(&config, &ts, &mise_env, mise_path, &config_paths)
+        self.display_status(&config, &ts, &mise_env, &config_paths)
             .await?;
+        let deps_sources = if Settings::get().status.show_deps_stale {
+            let mut deps_env = mise_env.clone();
+            if let Some(path) = mise_path {
+                deps_env.insert(PATH_KEY.to_string(), path);
+            }
+            crate::deps::notify_if_stale(&config, &deps_env)
+        } else {
+            vec![]
+        };
 
         let mut diff = EnvDiff::new(&env::PRISTINE_ENV, mise_env.clone());
         for key in env_remove {
@@ -207,9 +216,12 @@ impl HookEnv {
         // On cache hit, it contains the full CachedEnv.watch_files set (config files,
         // env_files, env_scripts, mise.lock files, and plugin watch_files). The BTreeSet
         // deduplicates any overlap with the config-level watch_files above.
+        // The deps sources make a changed one warn at the next prompt; they stay
+        // out of the env cache, since they change the warning, not the env.
         let watch_files: BTreeSet<WatchFilePattern> = watch_files
             .into_iter()
             .chain(env_watch_files.iter().map(|p| p.as_path().into()))
+            .chain(deps_sources.into_iter().map(WatchFilePattern::from))
             .collect();
 
         let retain_shims = Settings::get().activate_shims
@@ -294,7 +306,6 @@ impl HookEnv {
         config: &Arc<Config>,
         ts: &Toolset,
         cur_env: &EnvMap,
-        path: Option<String>,
         config_paths: &IndexSet<PathBuf>,
     ) -> Result<()> {
         if self.status || Settings::get().status.show_tools {
@@ -383,15 +394,6 @@ impl HookEnv {
             }
         }
         ts.notify_if_versions_missing(config).await;
-        if let Some(path) = path
-            && Settings::get().status.show_deps_stale
-        {
-            let mut deps_env = cur_env.clone();
-            deps_env.insert(PATH_KEY.to_string(), path);
-            crate::deps::notify_if_stale(config, &deps_env);
-        } else {
-            crate::deps::notify_if_stale(config, cur_env);
-        }
         Ok(())
     }
 

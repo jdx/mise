@@ -306,31 +306,45 @@ pub trait DepsProvider: Debug + Send + Sync {
     }
 }
 
-/// Warn if any auto-enabled deps providers are stale
-pub fn notify_if_stale(config: &Arc<Config>, effective_env: &BTreeMap<String, String>) {
+/// Warn if any auto-enabled deps providers are stale.
+///
+/// Returns the existing source files of the providers it checked, for
+/// `hook-env` to watch: a change to one then warns at the next prompt, not
+/// only after the next directory change. A missing source is left out, since
+/// a watched path that does not exist would make every prompt a full run.
+pub fn notify_if_stale(
+    config: &Arc<Config>,
+    effective_env: &BTreeMap<String, String>,
+) -> Vec<PathBuf> {
     // Skip in shims or quiet mode
     if *env::__MISE_SHIM || Settings::get().quiet {
-        return;
+        return vec![];
     }
 
     // Check if this feature is enabled
     if !Settings::get().status.show_deps_stale {
-        return;
+        return vec![];
     }
 
     let Ok(engine) = DepsEngine::new(config) else {
-        return;
+        return vec![];
     };
 
-    let stale = engine.check_staleness(effective_env);
-    if !stale.is_empty() {
-        let providers: Vec<String> = stale
+    let staleness = engine.check_staleness(effective_env);
+    if !staleness.stale.is_empty() {
+        let providers: Vec<String> = staleness
+            .stale
             .iter()
             .map(|(id, reason)| format!("{id} ({reason})"))
             .collect();
         let summary = providers.join(", ");
         warn!("deps: {summary}; run `mise deps`");
     }
+    staleness
+        .sources
+        .into_iter()
+        .filter(|source| source.exists())
+        .collect()
 }
 
 /// Marker recording that mise created `path` (e.g. an auto-created venv). It
