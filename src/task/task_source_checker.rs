@@ -4,8 +4,9 @@ use crate::file::{self, display_path};
 use crate::hash;
 use crate::rand::random_string;
 use crate::task::Task;
+use crate::task::deps::{TaskKey, task_key};
 use crate::task::task_source_gitignore::{GitIgnored, is_gitignore_entry};
-use crate::task::task_sources::TaskOutputsExt;
+use crate::task::task_sources::{TaskOutputs, TaskOutputsExt};
 use crate::task::workspace::uv;
 use eyre::{Result, bail};
 use flate2::Compression;
@@ -15,7 +16,7 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::overrides::{Override, OverrideBuilder};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Read, Write};
@@ -1837,8 +1838,13 @@ fn recorded_dependency_state(dependency: &Task, root: &Path) -> std::io::Result<
 /// reaches this task even when the dependency's own sources did not change. A dependency with
 /// no baseline yet counts as its own state, so the task is not judged fresh against a
 /// dependency that never finished.
+///
+/// A dependency in `covered` (see [`dependencies_covered_by_sources`]) is recorded by the hash
+/// of its outputs instead: the task reads those as sources, so only a change to them counts,
+/// including one another invocation makes while the task runs.
 async fn dependency_entries(
     source_dependencies: &[Task],
+    covered: &HashMap<TaskKey, String>,
     config: &Arc<Config>,
 ) -> Result<Vec<String>> {
     let use_content_hash = Settings::get().task.source_freshness_hash_contents;
@@ -1850,6 +1856,13 @@ async fn dependency_entries(
         let Some(root) = dependency_root(dep, config).await? else {
             continue;
         };
+        if let Some(outputs) = covered.get(&task_key(dep)) {
+            entries.push(format!(
+                "{}\toutputs\t{outputs}",
+                task_state_key(dep, &root)
+            ));
+            continue;
+        }
         let state = source_existing_hash(dep, &root, use_content_hash);
         // An unreadable record invalidates the whole snapshot, see `UNREADABLE_SNAPSHOT`.
         let upstream = match recorded_dependency_state(dep, &root) {
@@ -1874,10 +1887,132 @@ async fn dependency_entries(
 /// when it has none.
 pub(crate) async fn dependency_snapshot(
     source_dependencies: &[Task],
+    covered: &HashMap<TaskKey, String>,
     config: &Arc<Config>,
 ) -> Result<Option<String>> {
-    let entries = dependency_entries(source_dependencies, config).await?;
+    let entries = dependency_entries(source_dependencies, covered, config).await?;
     Ok((!entries.is_empty()).then(|| entries.join("\n")))
+}
+
+/// The dependencies whose every output file is one of `task`'s own source files, so the task's
+/// source hash already sees what they produced. Only with
+/// `task.source_freshness_hash_contents`: there a dependency that rewrites its outputs with the
+/// same bytes leaves the task fresh, while mtime freshness reruns it on the new timestamps
+/// anyway.
+///
+/// A dependency counts only when it declares file `outputs` and they currently select at least
+/// one file, every directory among them holds one of those files, and nothing else is selected.
+/// An automatic output is a marker with no content, so a task cannot read what such a dependency
+/// produced from it. A source that is hashed by the part one uv workspace member reads, rather
+/// than whole, does not count as reading the output.
+///
+/// Each dependency maps to the hash of its outputs now, which the task records in its place.
+pub(crate) async fn dependencies_covered_by_sources(
+    task: &Task,
+    config: &Arc<Config>,
+    source_dependencies: &[Task],
+) -> HashMap<TaskKey, String> {
+    let mut covered = HashMap::new();
+    if task.sources.is_empty() || !Settings::get().task.source_freshness_hash_contents {
+        return covered;
+    }
+    let candidates = source_dependencies
+        .iter()
+        .filter(|dep| matches!(&dep.outputs, TaskOutputs::Files(files) if !files.is_empty()))
+        .collect_vec();
+    if candidates.is_empty() {
+        return covered;
+    }
+    let identity = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| lexical_normalize(path));
+    // A task whose sources cannot be listed is not fresh either, so it reruns as before.
+    let (task_root, sources) = match collect_source_metadatas(task, config).await {
+        Ok(sources) => {
+            let files: HashMap<PathBuf, PathBuf> = sources
+                .files
+                .iter()
+                .map(|(path, _)| (identity(path), path.clone()))
+                .collect();
+            (sources.root, files)
+        }
+        Err(err) => {
+            debug!("sources of {} could not be listed: {err}", task.name);
+            return covered;
+        }
+    };
+    let hashed_whole = |path: &Path| {
+        sources
+            .get(&identity(path))
+            .is_some_and(|source| uv::scoped_content_hash(&task_root, source).is_none())
+    };
+    for dep in candidates {
+        let Ok(root) = task_cwd(dep, config).await else {
+            continue;
+        };
+        // Listed without reading, so outputs the task does not read cost no I/O beyond the walk.
+        let mut entries = match output_entries(dep, &root, false) {
+            Ok(Some(entries)) => entries,
+            Ok(None) => continue,
+            Err(err) => {
+                debug!("outputs of {} could not be listed: {err}", dep.name);
+                continue;
+            }
+        };
+        if !output_entries_are_read(&entries, hashed_whole) {
+            continue;
+        }
+        if let Err(err) = hash_output_files(&mut entries) {
+            debug!("outputs of {} could not be hashed: {err}", dep.name);
+            continue;
+        }
+        debug!(
+            "task {} lists every output of {} in its sources",
+            task.name, dep.name
+        );
+        covered.insert(task_key(dep), output_entries_hash(entries));
+    }
+    covered
+}
+
+/// Read and hash the files among `entries` that were listed without their contents.
+fn hash_output_files(entries: &mut [(PathBuf, OutputEntry)]) -> Result<()> {
+    for (path, entry) in entries {
+        if let OutputEntry::File(hash @ None) = entry {
+            *hash = Some(hash::file_hash_blake3(path, None)?);
+        }
+    }
+    Ok(())
+}
+
+/// Whether `entries` hold at least one file, `read` accepts every file, every directory has a
+/// file below it, and there is nothing else. A source hash sees only files, so an empty
+/// directory or a FIFO among the outputs could change without it noticing.
+fn output_entries_are_read(
+    entries: &[(PathBuf, OutputEntry)],
+    read: impl Fn(&Path) -> bool,
+) -> bool {
+    let mut dirs_with_files = HashSet::new();
+    let mut files = 0usize;
+    for (path, entry) in entries {
+        match entry {
+            OutputEntry::File(_) => {
+                if !read(path) {
+                    return false;
+                }
+                files += 1;
+                for dir in path.ancestors().skip(1) {
+                    if !dirs_with_files.insert(dir.to_path_buf()) {
+                        break;
+                    }
+                }
+            }
+            OutputEntry::Dir => {}
+            OutputEntry::EmptyDir | OutputEntry::Other => return false,
+        }
+    }
+    files > 0
+        && entries.iter().all(|(path, entry)| {
+            !matches!(entry, OutputEntry::Dir) || dirs_with_files.contains(path)
+        })
 }
 
 /// The state of the dependencies that publish no artifact key, as extra inputs to a task's
@@ -1979,6 +2114,45 @@ fn output_existing_hash(task: &Task, root: &Path) -> Option<String> {
 /// outputs that `(path, size)` or `(path, size, mtime)` would miss.
 /// Directory outputs (static or glob-matched) are walked recursively.
 fn compute_output_hash(task: &Task, root: &Path) -> Result<Option<String>> {
+    Ok(output_entries(task, root, true)?.map(output_entries_hash))
+}
+
+/// The hash [`compute_output_hash`] reports for `entries`, whose files must be hashed.
+fn output_entries_hash(entries: Vec<(PathBuf, OutputEntry)>) -> String {
+    let entries = entries
+        .into_iter()
+        .map(|(path, entry)| {
+            let value = match entry {
+                OutputEntry::File(hash) => hash.unwrap_or_default(),
+                OutputEntry::Dir => "dir".to_string(),
+                OutputEntry::EmptyDir => "empty-dir".to_string(),
+                OutputEntry::Other => "other".to_string(),
+            };
+            (path, value)
+        })
+        .collect::<Vec<_>>();
+    hash::hash_to_str(&entries)
+}
+
+/// One filesystem object a task's `outputs` select.
+enum OutputEntry {
+    /// A file, with its blake3 content hash once it has been read.
+    File(Option<String>),
+    /// A directory with descendants.
+    Dir,
+    /// A directory with nothing in it.
+    EmptyDir,
+    /// Something other than a file or a directory, such as a socket.
+    Other,
+}
+
+/// Every filesystem object a task's `outputs` select, sorted by path. `None` under the same
+/// conditions as [`compute_output_hash`]. Files are read and hashed only with `hash_files`.
+fn output_entries(
+    task: &Task,
+    root: &Path,
+    hash_files: bool,
+) -> Result<Option<Vec<(PathBuf, OutputEntry)>>> {
     let raw_patterns = task.outputs.paths(task, root);
     let matcher = build_output_matcher(root, &raw_patterns)?;
     let pruner = DirPruner::for_outputs(root, &raw_patterns);
@@ -1990,23 +2164,29 @@ fn compute_output_hash(task: &Task, root: &Path) -> Result<Option<String>> {
     let (glob_pats, static_paths): (Vec<&String>, Vec<&String>) =
         patterns_or_paths.iter().partition(|p| is_glob_pattern(p));
 
-    // (path, blake3_hex) — full content hash for correctness.
-    let mut entries: Vec<(PathBuf, String)> = Vec::new();
+    let mut entries: Vec<(PathBuf, OutputEntry)> = Vec::new();
 
-    fn hash_file(path: &Path) -> Result<(PathBuf, String)> {
-        Ok((path.to_path_buf(), hash::file_hash_blake3(path, None)?))
+    fn file_entry(path: &Path, hash_files: bool) -> Result<(PathBuf, OutputEntry)> {
+        let hash = if hash_files {
+            Some(hash::file_hash_blake3(path, None)?)
+        } else {
+            None
+        };
+        Ok((path.to_path_buf(), OutputEntry::File(hash)))
     }
 
     /// Walk a directory and push entries for all descendants.
     /// Files get their blake3 content hash; subdirectories get a "dir" sentinel
-    /// so that additions/deletions of empty nested directories are detected.
+    /// so that additions/deletions of empty nested directories are detected, and
+    /// anything else an "other" sentinel.
     /// Symlinked directories are followed so content changes inside them are
     /// caught. Returns `true` when at least one entry was found.
     fn push_dir_entries(
         dir: &Path,
-        entries: &mut Vec<(PathBuf, String)>,
+        entries: &mut Vec<(PathBuf, OutputEntry)>,
         matcher: &Override,
         pruner: &DirPruner,
+        hash_files: bool,
     ) -> Result<bool> {
         let mut found_any = false;
         for entry in pruner.walk_dir(dir, true) {
@@ -2021,10 +2201,15 @@ fn compute_output_hash(task: &Task, root: &Path) -> Result<Option<String>> {
                 continue;
             }
             if entry.file_type().is_file() {
-                entries.push(hash_file(path)?);
+                entries.push(file_entry(path, hash_files)?);
                 found_any = true;
             } else if entry.file_type().is_dir() {
-                entries.push((path.to_path_buf(), "dir".to_string()));
+                entries.push((path.to_path_buf(), OutputEntry::Dir));
+                found_any = true;
+            } else {
+                // A FIFO, socket or device: its presence is part of the output, as it is
+                // for one a pattern names directly.
+                entries.push((path.to_path_buf(), OutputEntry::Other));
                 found_any = true;
             }
         }
@@ -2043,22 +2228,22 @@ fn compute_output_hash(task: &Task, root: &Path) -> Result<Option<String>> {
         match path.metadata() {
             Ok(m) if m.is_file() => {
                 if is_output(&matcher, &path, false) {
-                    entries.push(hash_file(&path)?);
+                    entries.push(file_entry(&path, hash_files)?);
                 } else {
                     continue;
                 }
             }
             Ok(m) if m.is_dir() => {
-                if !push_dir_entries(&path, &mut entries, &matcher, &pruner)?
+                if !push_dir_entries(&path, &mut entries, &matcher, &pruner, hash_files)?
                     && is_output(&matcher, &path, true)
                 {
                     // Empty directory — sentinel so its deletion is detected.
-                    entries.push((path, "empty-dir".to_string()));
+                    entries.push((path, OutputEntry::EmptyDir));
                 }
             }
             Ok(_) => {
                 if is_output(&matcher, &path, false) {
-                    entries.push((path, "other".to_string()));
+                    entries.push((path, OutputEntry::Other));
                 }
             }
             Err(_) => {
@@ -2097,16 +2282,17 @@ fn compute_output_hash(task: &Task, root: &Path) -> Result<Option<String>> {
                 }
                 match metadata {
                     m if m.is_file() => {
-                        entries.push(hash_file(&path)?);
+                        entries.push(file_entry(&path, hash_files)?);
                     }
                     m if m.is_dir() => {
-                        let found = push_dir_entries(&path, &mut entries, &matcher, &pruner)?;
+                        let found =
+                            push_dir_entries(&path, &mut entries, &matcher, &pruner, hash_files)?;
                         if !found {
-                            entries.push((path, "empty-dir".to_string()));
+                            entries.push((path, OutputEntry::EmptyDir));
                         }
                     }
                     _ => {
-                        entries.push((path, "other".to_string()));
+                        entries.push((path, OutputEntry::Other));
                     }
                 }
             }
@@ -2122,7 +2308,7 @@ fn compute_output_hash(task: &Task, root: &Path) -> Result<Option<String>> {
     }
 
     entries.sort_by(|(a, _), (b, _)| a.cmp(b));
-    Ok(Some(hash::hash_to_str(&entries)))
+    Ok(Some(entries))
 }
 
 /// Get file metadata for a list of include-side patterns or paths, retaining
@@ -3203,6 +3389,95 @@ mod tests {
         assert!(is_source(&source_matcher, &root.join("README.md")));
         assert!(is_output(&output_matcher, &root.join("Cargo.toml"), false));
         assert!(!is_output(&output_matcher, &root.join("README.md"), false));
+    }
+
+    fn dir_output_entries(root: &Path) -> Vec<(PathBuf, OutputEntry)> {
+        let task = Task {
+            outputs: crate::task::task_sources::TaskOutputs::Files(vec!["dist".to_string()]),
+            ..Default::default()
+        };
+        output_entries(&task, root, true).unwrap().unwrap()
+    }
+
+    #[test]
+    fn outputs_are_read_when_every_file_is_read() {
+        let root = tempfile::tempdir().unwrap();
+        let dist = root.path().join("dist");
+        fs::create_dir_all(dist.join("lib")).unwrap();
+        fs::write(dist.join("lib/value.txt"), "value").unwrap();
+        fs::write(dist.join("other.txt"), "other").unwrap();
+        let entries = dir_output_entries(root.path());
+
+        assert!(output_entries_are_read(&entries, |_| true));
+        assert!(!output_entries_are_read(&entries, |path| path.ends_with("other.txt")));
+    }
+
+    #[test]
+    fn outputs_hashed_after_listing_match_the_output_hash() {
+        let root = tempfile::tempdir().unwrap();
+        let dist = root.path().join("dist");
+        fs::create_dir_all(dist.join("lib")).unwrap();
+        fs::write(dist.join("lib/value.txt"), "value").unwrap();
+        let task = Task {
+            outputs: crate::task::task_sources::TaskOutputs::Files(vec!["dist".to_string()]),
+            ..Default::default()
+        };
+        let mut entries = output_entries(&task, root.path(), false).unwrap().unwrap();
+        assert!(
+            entries
+                .iter()
+                .all(|(_, entry)| !matches!(entry, OutputEntry::File(Some(_))))
+        );
+        hash_output_files(&mut entries).unwrap();
+
+        assert_eq!(
+            Some(output_entries_hash(entries)),
+            compute_output_hash(&task, root.path()).unwrap()
+        );
+    }
+
+    #[test]
+    fn outputs_with_an_empty_nested_directory_are_not_read() {
+        let root = tempfile::tempdir().unwrap();
+        let dist = root.path().join("dist");
+        fs::create_dir_all(dist.join("ready")).unwrap();
+        fs::write(dist.join("value.txt"), "value").unwrap();
+        let entries = dir_output_entries(root.path());
+
+        assert!(!output_entries_are_read(&entries, |_| true));
+    }
+
+    #[test]
+    fn outputs_without_files_are_not_read() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("dist/empty")).unwrap();
+        let entries = dir_output_entries(root.path());
+
+        assert!(!output_entries_are_read(&entries, |_| true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_inside_a_directory_output_is_an_output() {
+        let root = tempfile::tempdir().unwrap();
+        let dist = root.path().join("dist");
+        fs::create_dir(&dist).unwrap();
+        fs::write(dist.join("value.txt"), "value").unwrap();
+        let without = dir_output_entries(root.path());
+        let status = std::process::Command::new("mkfifo")
+            .arg(dist.join("channel"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let with = dir_output_entries(root.path());
+
+        assert!(
+            with.iter()
+                .any(|(path, entry)| path.ends_with("channel")
+                    && matches!(entry, OutputEntry::Other))
+        );
+        assert!(!output_entries_are_read(&with, |_| true));
+        assert_ne!(output_entries_hash(without), output_entries_hash(with));
     }
 
     #[test]

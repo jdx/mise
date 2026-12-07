@@ -23,8 +23,8 @@ use crate::task::task_run_log::TaskRunLog;
 use crate::task::task_scheduler::{Cover, SchedMsg};
 use crate::task::task_script_parser::subcommand_name_from_parse;
 use crate::task::task_source_checker::{
-    dependency_snapshot, remove_auto_output, save_checksum, sources_are_fresh, task_cwd,
-    unkeyed_dependency_inputs,
+    dependencies_covered_by_sources, dependency_snapshot, remove_auto_output, save_checksum,
+    sources_are_fresh, task_cwd, unkeyed_dependency_inputs,
 };
 use crate::task::task_sources::TaskOutputsExt;
 use crate::task::workspace::git::WorkspaceGitRevisions;
@@ -45,7 +45,7 @@ use indoc::formatdoc;
 use itertools::Itertools;
 #[cfg(unix)]
 use nix::errno::Errno;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::IsTerminal;
 use std::iter::once;
 use std::ops::Deref;
@@ -898,8 +898,6 @@ impl TaskExecutor {
             }
             return Ok(TaskRunOutcome::default());
         }
-        // If any dependency executed or restored, skip the source freshness check
-        // so that downstream tasks are invalidated by upstream changes.
         // The task's own grant plus what the command line gave it. Every decision below uses
         // this one grant, so a task that only the command line granted behaves like one that
         // listed the keys itself.
@@ -919,11 +917,33 @@ impl TaskExecutor {
         // that finishes in another invocation meanwhile is not recorded as consumed.
         // Only a task with `sources` is judged by freshness or the artifact cache, so only it
         // reads its dependencies' state.
+        //
+        // A dependency whose outputs are all among this task's sources is judged through them:
+        // the task's own source hash changes exactly when those outputs do, so that dependency
+        // running does not make the task stale, and the snapshot records its outputs rather than
+        // the state it recorded.
+        let read_dependencies = if task.sources.is_empty() {
+            HashMap::new()
+        } else {
+            dependencies_covered_by_sources(task, config, &dependency_state.source_dependencies)
+                .await
+        };
         let dependency_snapshot = if task.sources.is_empty() {
             None
         } else {
-            dependency_snapshot(&dependency_state.source_dependencies, config).await?
+            dependency_snapshot(
+                &dependency_state.source_dependencies,
+                &read_dependencies,
+                config,
+            )
+            .await?
         };
+        // If a dependency executed or restored, skip the source freshness check so that
+        // downstream tasks are invalidated by upstream changes.
+        let dependency_did_work = dependency_state
+            .worked_dependencies
+            .iter()
+            .any(|dep| !read_dependencies.contains_key(dep));
         let artifact_cache_enabled = self.task_cache.enabled()
             && task.cache.as_ref().is_some_and(|cache| cache.enabled)
             && grant.is_empty()
@@ -931,7 +951,7 @@ impl TaskExecutor {
         if !artifact_cache_enabled
             && !parallel_script
             && !self.force
-            && !dependency_state.any_did_work
+            && !dependency_did_work
             && sources_are_fresh(task, config, dependency_snapshot.as_deref()).await?
         {
             if !self.quiet(Some(task)) {
