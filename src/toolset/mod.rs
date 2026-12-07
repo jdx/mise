@@ -1694,6 +1694,54 @@ fn keep_every_installation(short: &str, source: &Path, needed: &mut NeededVersio
                 .insert(source.to_path_buf());
         }
     }
+    if ba.backend_type() == crate::backend::backend_type::BackendType::Pipx
+        && let Err(err) = keep_receipt_pythons(&ba, source, needed)
+    {
+        // The environments stay, but which Python they run on is unknown, so
+        // keep every Python rather than risk removing the one in use.
+        warn!("{err:#}; keeping every Python installation");
+        keep_every_installation("python", source, needed);
+    }
+}
+
+/// A `pipx:`/`pypi:` environment runs on the Python its receipt names. Keep that
+/// Python for every environment of `ba`, since `keep_every_installation` keeps
+/// the environments but never reaches `keep_uv_python_variants`.
+fn keep_receipt_pythons(ba: &BackendArg, source: &Path, needed: &mut NeededVersions) -> Result<()> {
+    let python_ba = BackendArg::from("python");
+    let system_installs = Settings::get().system_installs_dir().to_path_buf();
+    let python_roots = [
+        python_ba.installs_path().to_path_buf(),
+        system_installs.join(python_ba.tool_dir_name()),
+    ];
+    let mut dirs: Vec<_> = crate::install_layout::resolver::installs_of(ba)
+        .into_iter()
+        .map(|(_, dir)| dir)
+        .collect();
+    // The default layout stores environments under `<tool>/<version>`, which
+    // `installs_of` does not enumerate. The listing names one copy of a version
+    // installed both for the user and for the system, so read each directory.
+    if let Some(backend) = backend::get(ba) {
+        let roots = [
+            ba.installs_path().to_path_buf(),
+            system_installs.join(ba.tool_dir_name()),
+        ];
+        dirs.extend(
+            backend
+                .list_installed_versions()
+                .into_iter()
+                .flat_map(|version| roots.iter().map(move |root| root.join(&version))),
+        );
+    }
+    dirs.sort();
+    dirs.dedup();
+    for dir in dirs {
+        // An interpreter from outside mise leaves no mise runtime to keep.
+        if let ReceiptRuntime::Python(key) = receipt_python_key(&dir, &python_ba, &python_roots)? {
+            needed.entry(key).or_default().insert(source.to_path_buf());
+        }
+    }
+    Ok(())
 }
 
 /// Whether `ba` is one of the tools named in `prune.exclude`.
@@ -1781,75 +1829,28 @@ fn keep_uv_python_variants(
         variant_dirs.sort();
         variant_dirs.dedup();
         for dir in variant_dirs {
-            let receipt = dir.join(".mise-uv/python.json");
-            let contents = match crate::file::read_to_string(&receipt) {
-                Ok(contents) => contents,
-                // Older non-selector variants have no interpreter receipt and do
-                // not own a private runtime.
-                Err(err)
-                    if err
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
-                {
-                    continue;
+            match receipt_python_key(&dir, &python_ba, &python_roots)? {
+                ReceiptRuntime::Python(key) => {
+                    needed.entry(key).or_default().insert(source.to_path_buf());
                 }
-                Err(err) => {
-                    return Err(err).wrap_err_with(|| {
-                        format!(
-                            "cannot safely prune: failed to read Python receipt {}",
-                            receipt.display()
-                        )
-                    });
+                ReceiptRuntime::None => {}
+                ReceiptRuntime::External(receipt) => {
+                    // An administrator may have built the system copy with an
+                    // interpreter from outside mise, under a config other than
+                    // this user's; it owns no mise runtime to keep. In the user's
+                    // own directory a selector records a mise Python, so
+                    // anything else means the receipt cannot be trusted.
+                    if crate::env::install_path_category(&dir)
+                        == crate::env::InstallPathCategory::System
+                    {
+                        continue;
+                    }
+                    bail!(
+                        "cannot safely prune: Python receipt {} does not name a mise core Python runtime",
+                        receipt.display()
+                    );
                 }
-            };
-            let Some((python, version)) = selected_python_receipt(&contents, &receipt)? else {
-                // An administrator may have built the system copy with an
-                // interpreter from outside mise, under a config other than this
-                // user's; it owns no mise runtime to keep. In the user's own
-                // directory a selector records a mise Python, so anything else
-                // means the receipt cannot be trusted.
-                if crate::env::install_path_category(&dir)
-                    == crate::env::InstallPathCategory::System
-                {
-                    continue;
-                }
-                bail!(
-                    "cannot safely prune: Python receipt {} does not name a mise core Python runtime",
-                    receipt.display()
-                );
-            };
-            let identity_installs = crate::install_layout::resolver::installs_of(&python_ba);
-            match receipt_python_install(&python, &version, &identity_installs, &python_roots) {
-                Some(ReceiptPython::Identity(python_dir)) => {
-                    let Some(dir_name) = crate::install_layout::resolver::dir_name_of(&python_dir)
-                    else {
-                        bail!(
-                            "cannot safely prune: Python receipt {} points to an unkeyable identity installation {}",
-                            receipt.display(),
-                            python_dir.display()
-                        );
-                    };
-                    needed
-                        .entry((String::new(), dir_name))
-                        .or_default()
-                        .insert(source.to_path_buf());
-                    continue;
-                }
-                Some(ReceiptPython::Legacy(name)) => {
-                    needed
-                        .entry((python_ba.short.to_string(), name))
-                        .or_default()
-                        .insert(source.to_path_buf());
-                    continue;
-                }
-                None => {}
             }
-
-            bail!(
-                "cannot safely prune: Python receipt {} points to an unknown mise Python installation {}",
-                receipt.display(),
-                python.display()
-            );
         }
     }
     for (name, dir) in crate::install_layout::resolver::installs_of(tv.ba()) {
@@ -1863,6 +1864,71 @@ fn keep_uv_python_variants(
         }
     }
     Ok(())
+}
+
+/// What the Python receipt of a `pipx:`/`pypi:` environment names.
+enum ReceiptRuntime {
+    /// The environment has no receipt, so it owns no private runtime.
+    None,
+    /// The receipt names an interpreter from outside mise; the path is the receipt.
+    External(PathBuf),
+    /// The key of the mise Python installation the receipt names.
+    Python((String, String)),
+}
+
+/// Map the Python receipt of the environment in `dir` to the key of the
+/// installation that keeps its interpreter, as `needed` names it. A receipt that
+/// cannot be read or mapped is an error rather than a guess.
+fn receipt_python_key(
+    dir: &Path,
+    python_ba: &BackendArg,
+    python_roots: &[PathBuf],
+) -> Result<ReceiptRuntime> {
+    let receipt = dir.join(".mise-uv/python.json");
+    let contents = match crate::file::read_to_string(&receipt) {
+        Ok(contents) => contents,
+        // Older non-selector variants have no interpreter receipt and do not own
+        // a private runtime.
+        Err(err)
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(ReceiptRuntime::None);
+        }
+        Err(err) => {
+            return Err(err).wrap_err_with(|| {
+                format!(
+                    "cannot safely prune: failed to read Python receipt {}",
+                    receipt.display()
+                )
+            });
+        }
+    };
+    let Some((python, version)) = selected_python_receipt(&contents, &receipt)? else {
+        return Ok(ReceiptRuntime::External(receipt));
+    };
+    let identity_installs = crate::install_layout::resolver::installs_of(python_ba);
+    match receipt_python_install(&python, &version, &identity_installs, python_roots) {
+        Some(ReceiptPython::Identity(python_dir)) => {
+            let Some(dir_name) = crate::install_layout::resolver::dir_name_of(&python_dir) else {
+                bail!(
+                    "cannot safely prune: Python receipt {} points to an unkeyable identity installation {}",
+                    receipt.display(),
+                    python_dir.display()
+                );
+            };
+            Ok(ReceiptRuntime::Python((String::new(), dir_name)))
+        }
+        Some(ReceiptPython::Legacy(name)) => {
+            Ok(ReceiptRuntime::Python((python_ba.short.to_string(), name)))
+        }
+        None => bail!(
+            "cannot safely prune: Python receipt {} points to an unknown mise Python installation {}",
+            receipt.display(),
+            python.display()
+        ),
+    }
 }
 
 /// Whether a receipt's interpreter lives in `dir`. A path that only matches once the

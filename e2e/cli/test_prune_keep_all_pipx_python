@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# When prune cannot render a config's templated tool versions, it keeps every
+# installation of the tool. For a pipx/pypi environment that must include the
+# Python its receipt names, or the environment is left without an interpreter.
+
+python_dir="$MISE_DATA_DIR/installs/python"
+env_dir="$MISE_DATA_DIR/installs/pipx-fakepkg/1.0.0~uv~abc"
+mkdir -p "$python_dir/3.12.0/bin" "$python_dir/3.11.0/bin" "$env_dir/.mise-uv"
+touch "$python_dir/3.12.0/bin/python3" "$python_dir/3.11.0/bin/python3"
+printf 'short = "pipx:fakepkg"\nfull = "pipx:fakepkg"\n' >"$MISE_DATA_DIR/installs/pipx-fakepkg/.mise.backend.toml"
+echo "[\"$python_dir/3.12.0/bin/python3\", \"core:python:3.12.0:abc\"]" >"$env_dir/.mise-uv/python.json"
+
+cat >mise.toml <<'TOML'
+[vars]
+ver = "1.0.0"
+
+[tasks.t]
+run = "true"
+tools = { "pipx:fakepkg" = "{{vars.ver}}" }
+TOML
+assert "mise trust"
+# track this config
+assert "mise ls"
+
+# the templated version cannot be rendered from elsewhere, so every
+# installation of the tool is kept, and the Python its receipt names with it
+cd "$(mktemp -d)" || exit 1
+assert_not_contains "mise prune --dry-run 2>&1" "python@3.12.0"
+assert_contains "mise prune --dry-run 2>&1" "python@3.11.0"
+
+# a receipt that cannot be mapped keeps every Python, with a warning
+echo '["/nonexistent/python3", "core:python:9.9.9:abc"]' >"$env_dir/.mise-uv/python.json"
+assert_contains "mise prune --dry-run 2>&1" "keeping every Python installation"
+assert_not_contains "mise prune --dry-run 2>&1" "python@3.12.0"
+assert_not_contains "mise prune --dry-run 2>&1" "python@3.11.0"
