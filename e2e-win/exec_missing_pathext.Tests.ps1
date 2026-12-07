@@ -14,38 +14,52 @@ Describe 'exec_missing_pathext' {
         Push-Location $script:workdir
         mise trust | Out-Null
 
-        $script:savedPathext = $env:PATHEXT
-    }
-
-    AfterEach {
-        $env:PATHEXT = $script:savedPathext
+        # PATHEXT is set only for mise: PowerShell reads it too, and with no extension in it,
+        # refuses to start mise.exe at all. This also gives mise a truly empty value, which
+        # PowerShell's own environment cannot hold. `$Pathext` is untyped, as `[string]` turns
+        # `$null` into an empty string.
+        function script:Invoke-MiseWithPathext($Pathext) {
+            $psi = [System.Diagnostics.ProcessStartInfo]::new($script:miseExe)
+            foreach ($arg in 'exec', '--', 'pathext-16580') {
+                $psi.ArgumentList.Add($arg)
+            }
+            $psi.WorkingDirectory = $script:workdir
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            if ($null -eq $Pathext) {
+                $psi.Environment.Remove('PATHEXT') | Out-Null
+            } else {
+                $psi.Environment['PATHEXT'] = $Pathext
+            }
+            $process = [System.Diagnostics.Process]::Start($psi)
+            $stderr = $process.StandardError.ReadToEndAsync()
+            $stdout = $process.StandardOutput.ReadToEnd()
+            $process.WaitForExit()
+            [pscustomobject]@{ ExitCode = $process.ExitCode; Output = $stdout + $stderr.Result }
+        }
     }
 
     AfterAll {
         Pop-Location
     }
 
-    It 'finds a .cmd by its bare name when PATHEXT is unset' {
-        Remove-Item -Path Env:PATHEXT -ErrorAction Ignore
-        $out = (& $script:miseExe exec -- pathext-16580 2>&1 | Out-String)
-        $LASTEXITCODE | Should -Be 0
+    It 'finds a .cmd by its bare name when PATHEXT is <Case>' -TestCases @(
+        @{ Case = 'unset'; Pathext = $null },
+        @{ Case = 'empty'; Pathext = '' },
+        @{ Case = 'only separators'; Pathext = ';' }
+    ) {
+        param($Case, $Pathext)
+        $result = Invoke-MiseWithPathext $Pathext
+        $result.Output | Should -Match 'found-'
+        $result.ExitCode | Should -Be 0
         # The command also gets the default, for the lookups it makes itself.
-        $out | Should -Match 'found-\.COM;\.EXE;\.BAT;\.CMD'
-    }
-
-    It 'finds a .cmd by its bare name when PATHEXT lists no extension' {
-        # PowerShell removes a variable assigned an empty string, so this is the closest it gets
-        # to an empty PATHEXT.
-        $env:PATHEXT = ';'
-        $out = (& $script:miseExe exec -- pathext-16580 2>&1 | Out-String)
-        $LASTEXITCODE | Should -Be 0
-        $out | Should -Match 'found-\.COM;\.EXE;\.BAT;\.CMD'
+        $result.Output | Should -Match 'found-\.COM;\.EXE;\.BAT;\.CMD'
     }
 
     It 'keeps a PATHEXT the user set' {
-        $env:PATHEXT = '.EXE;.CMD'
-        $out = (& $script:miseExe exec -- pathext-16580 2>&1 | Out-String)
-        $LASTEXITCODE | Should -Be 0
-        $out | Should -Match 'found-\.EXE;\.CMD'
+        $result = Invoke-MiseWithPathext '.EXE;.CMD'
+        $result.ExitCode | Should -Be 0
+        $result.Output | Should -Match 'found-\.EXE;\.CMD\s*$'
     }
 }
