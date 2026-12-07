@@ -582,6 +582,17 @@ async fn cargo_install_env(
 /// cannot be parsed, or that includes other files, counts as naming another
 /// registry, since `cargo install` is the answer that is right either way.
 fn cargo_config_names_other_registry(cargo_env: &BTreeMap<String, String>, cwd: &Path) -> bool {
+    cargo_config_within_names_other_registry(cargo_env, cwd, Path::new(""))
+}
+
+/// [`cargo_config_names_other_registry`], reading only the `.cargo`
+/// directories in `top` and below it, so a test is not affected by the
+/// configuration of the directories its temporary one is in.
+fn cargo_config_within_names_other_registry(
+    cargo_env: &BTreeMap<String, String>,
+    cwd: &Path,
+    top: &Path,
+) -> bool {
     const CRATES_IO: &str = "crates-io";
     let var = |key: &str| cargo_env.get(key).filter(|value| !value.is_empty());
     if var("CARGO_REGISTRY_INDEX").is_some()
@@ -596,7 +607,12 @@ fn cargo_config_names_other_registry(cargo_env: &BTreeMap<String, String>, cwd: 
             .join(".cargo"),
     };
     std::iter::once(cargo_home.clone())
-        .chain(cargo_home.ancestors().map(|dir| dir.join(".cargo")))
+        .chain(
+            cargo_home
+                .ancestors()
+                .take_while(|dir| dir.starts_with(top))
+                .map(|dir| dir.join(".cargo")),
+        )
         .flat_map(|dir| [dir.join("config.toml"), dir.join("config")])
         .filter(|path| path.is_file())
         .any(|path| {
@@ -2199,17 +2215,22 @@ mod tests {
             cargo_home.to_string_lossy().to_string(),
         )]);
         let default_company = "[registry]\ndefault = \"company\"\n";
+        // the build directory above the temporary one can hold a `.cargo`
+        // configuration of its own, as Nix's does
+        let names_other = |cargo_env: &BTreeMap<String, String>| {
+            cargo_config_within_names_other_registry(cargo_env, &cwd, root.path())
+        };
 
         // no configuration, one that keeps crates.io, and the working
         // directory's, which `cargo install` does not read
-        assert!(!cargo_config_names_other_registry(&cargo_env, &cwd));
+        assert!(!names_other(&cargo_env));
         fs::write(
             cargo_home.join("config.toml"),
             "[net]\nretry = 3\n[registry]\ndefault = \"crates-io\"\n",
         )
         .unwrap();
         fs::write(cwd.join(".cargo/config.toml"), default_company).unwrap();
-        assert!(!cargo_config_names_other_registry(&cargo_env, &cwd));
+        assert!(!names_other(&cargo_env));
         fs::remove_file(cargo_home.join("config.toml")).unwrap();
 
         for config in [
@@ -2226,25 +2247,21 @@ mod tests {
             ] {
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 fs::write(&path, config).unwrap();
-                assert!(
-                    cargo_config_names_other_registry(&cargo_env, &cwd),
-                    "{config:?} in {}",
-                    path.display()
-                );
+                assert!(names_other(&cargo_env), "{config:?} in {}", path.display());
                 fs::remove_file(&path).unwrap();
             }
         }
 
         cargo_env.insert("CARGO_REGISTRY_DEFAULT".into(), "crates-io".into());
-        assert!(!cargo_config_names_other_registry(&cargo_env, &cwd));
+        assert!(!names_other(&cargo_env));
         cargo_env.insert("CARGO_REGISTRY_DEFAULT".into(), "company".into());
-        assert!(cargo_config_names_other_registry(&cargo_env, &cwd));
+        assert!(names_other(&cargo_env));
         cargo_env.remove("CARGO_REGISTRY_DEFAULT");
         cargo_env.insert(
             "CARGO_REGISTRY_INDEX".into(),
             "https://acme.example/index".into(),
         );
-        assert!(cargo_config_names_other_registry(&cargo_env, &cwd));
+        assert!(names_other(&cargo_env));
 
         // without CARGO_HOME, cargo's home is `.cargo` in the home directory
         let home_var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
@@ -2252,10 +2269,10 @@ mod tests {
             home_var.to_string(),
             root.path().to_string_lossy().to_string(),
         )]);
-        assert!(!cargo_config_names_other_registry(&cargo_env, &cwd));
+        assert!(!names_other(&cargo_env));
         fs::create_dir_all(root.path().join(".cargo")).unwrap();
         fs::write(root.path().join(".cargo/config.toml"), default_company).unwrap();
-        assert!(cargo_config_names_other_registry(&cargo_env, &cwd));
+        assert!(names_other(&cargo_env));
     }
 
     #[test]
