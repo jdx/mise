@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# A machine whose `~` is MISE_TILDE_HOME, and whose first files under it
+# arrive by a pull, saves from that home like any other.
+require_cmd git
+export MISE_HISTORY_NOTIFY=false
+origin="$PWD/tilde-pull-origin.git"
+git init -q --bare -b main "$origin"
+mkdir -p ~/.config/rt
+echo one >~/.config/rt/x.conf
+assert_succeed "mise dot track ~/.config/rt/x.conf --yes"
+assert_succeed "mise dot origin set file://$origin --sync manual --yes"
+assert_succeed "mise dot sync"
+
+second="$(dirname "$HOME")/second"
+b_home="$(dirname "$HOME")/b-home"
+mkdir -p "$second" "$b_home"
+b() {
+  (
+    cd "$second" || exit
+    env HOME="$second" MISE_TILDE_HOME="$b_home" XDG_CONFIG_HOME="$second/.config" \
+      MISE_CONFIG_DIR="$second/.config/mise" MISE_STATE_DIR="$second/.local/state/mise" \
+      MISE_DATA_DIR="$second/.local/share/mise" MISE_CACHE_DIR="$second/.cache/mise" \
+      MISE_TRUSTED_CONFIG_PATHS="$second" mise "$@"
+  )
+}
+export second b_home
+export -f b
+assert_succeed "b dot origin set file://$origin --sync manual --yes"
+
+echo two >~/.config/rt/x.conf
+assert_succeed "mise dot save"
+assert_succeed "mise dot sync"
+assert_succeed "b dot sync"
+assert_succeed "b dot pull"
+assert "cat $b_home/.config/rt/x.conf" two
+
+echo three >"$b_home/.config/rt/x.conf"
+assert_succeed "b dot save"
+assert_succeed "b dot sync"
+assert_succeed "mise dot sync"
+assert_succeed "mise dot pull"
+assert "cat ~/.config/rt/x.conf" three

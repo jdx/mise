@@ -408,45 +408,9 @@ impl Store {
                 if let Some(parent) = parent_commit.as_deref()
                     && !draft.rehome
                 {
-                    // the saved tree decides whether `~` moved, not this
-                    // walk: a walk that failed or lists less must not
-                    // confirm the move
-                    let elsewhere = home_state
-                        .saved_elsewhere(|| super::home_root::home_files(repo, parent))?;
-                    // the entries this capture reads that hold them, by the
-                    // home each was saved from; a carried stream is not read
-                    let mut by_home: BTreeMap<&Path, Vec<String>> = BTreeMap::new();
-                    for (entry_index, entry) in walk.entries.iter().enumerate() {
-                        if elsewhere.files.is_empty() {
-                            break;
-                        }
-                        if streams.carry.contains(&entry_index) {
-                            continue;
-                        }
-                        let stream = entry.tree_path(&entry.path)?;
-                        for home in super::home_root::homes_of(&elsewhere.files, &stream) {
-                            by_home.entry(home).or_default().push(entry.display());
-                        }
-                    }
-                    if elsewhere.moved_from.is_some() || !by_home.is_empty() {
-                        let count: usize = by_home.values().map(Vec::len).sum();
-                        let saved = match (&elsewhere.moved_from, by_home.is_empty()) {
-                            (Some(previous), true) => {
-                                format!("its files under ~ from {}", display_path(previous))
-                            }
-                            _ => by_home
-                                .iter()
-                                .map(|(home, files)| {
-                                    format!("{} from {}", files.join(", "), display_path(home))
-                                })
-                                .collect::<Vec<_>>()
-                                .join(" and "),
-                        };
-                        let them = if count == 1 { "it" } else { "them" };
-                        eyre::bail!(
-                            "~ is now {}, but history saved {saved}; copy {them} into the new home and run `mise dot save --rehome`, or set MISE_TILDE_HOME back",
-                            display_path(super::sync::layout::Roots::current().home),
-                        );
+                    let carried = |index: usize| streams.carry.contains(&index);
+                    if let Some(refusal) = home_state.refusal(repo, parent, &walk, &carried)? {
+                        eyre::bail!(refusal);
                     }
                 }
                 if parent_commit.is_none() {
@@ -675,6 +639,10 @@ impl Store {
         {
             if draft.rehome {
                 rehome_read_everything(&walk, &coverage)?;
+                if let (Some(parent), Some(tree)) = (parent_commit.as_deref(), snapshot.as_deref())
+                {
+                    rehome_keeps_everything(repo, home_state, parent, tree)?;
+                }
             }
             super::home_root::begin_move(repo, &uuid, home_state, unconfirmed)?;
         }
@@ -1727,6 +1695,36 @@ fn rehome_read_everything(walk: &super::tracked::Walk, coverage: &store::Coverag
             "--rehome could not read {} in the new home; make {} readable and run it again",
             unreadable.join(", "),
             if unreadable.len() == 1 { "it" } else { "them" },
+        );
+    }
+    Ok(())
+}
+
+/// Confirming a move must not record as deleted a file saved from the old
+/// home that is not in the new one yet: most likely it was not copied over.
+fn rehome_keeps_everything(
+    repo: &HistoryRepo,
+    home_state: &super::home_root::State,
+    parent: &str,
+    tree: &str,
+) -> Result<()> {
+    let elsewhere = home_state.saved_elsewhere(|| super::home_root::home_files(repo, parent))?;
+    if elsewhere.files.is_empty() {
+        return Ok(());
+    }
+    let kept = super::home_root::home_files(repo, tree)?;
+    let missing: Vec<String> = elsewhere
+        .files
+        .keys()
+        .filter(|file| !kept.contains(*file))
+        .map(|file| super::home_root::tilde_display(file))
+        .collect();
+    if !missing.is_empty() {
+        let them = if missing.len() == 1 { "it" } else { "them" };
+        eyre::bail!(
+            "--rehome would record {} as deleted: history saved {them} from the old home, and the new home does not have {them}; copy {them} into {} and run it again",
+            missing.join(", "),
+            super::sync::layout::Roots::current().home.display(),
         );
     }
     Ok(())

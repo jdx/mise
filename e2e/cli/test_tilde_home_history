@@ -48,8 +48,23 @@ echo two >"$alt/.rehomerc"
 assert_fail "mise dotfiles save" "mise dot save --rehome"
 assert "git --git-dir=$repository show HEAD:home/.rehomerc" one
 
+# status says why saves are refused and what to run
+assert_contains "mise dotfiles status" "saves are refused: ~ is now $alt, but history saved"
+assert_contains "mise dotfiles status" "→ mise dot save --rehome"
+assert "mise dotfiles status --json | jq -r '.history.home_move | contains(\"--rehome\")'" true
+
 # a move covers every file, so it cannot be confirmed for some
 assert_fail "mise dotfiles save --rehome $alt/.rehomerc" "run it without paths"
+
+# a --rehome that would record a file from the old home as deleted, most
+# likely one not copied over, leaves the move unconfirmed
+assert_fail "mise dotfiles save --rehome" "--rehome would record ~/.manualrc, ~/.rehomedir/file, ~/.gitrc as deleted"
+assert_fail "mise dotfiles save" "mise dot save --rehome"
+assert "git --git-dir=$repository show HEAD:home/.manualrc" manual
+echo manual >"$alt/.manualrc"
+echo git-default >"$alt/.gitrc"
+mkdir -p "$alt/.rehomedir"
+echo inside >"$alt/.rehomedir/file"
 
 # a --rehome that fails to save its checkpoint leaves the move unconfirmed
 real_git="$(command -v git)"

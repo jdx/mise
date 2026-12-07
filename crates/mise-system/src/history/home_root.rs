@@ -11,12 +11,14 @@
 //! part of history (rollback's preimages, files first tracked in the new
 //! home, the notices about held streams) working as it does without a move.
 //!
-//! The record is written once a capture made from the home it names has
-//! succeeded, so one that fails leaves a move unconfirmed; a new history's is
-//! written first, as it has nothing saved to protect. Before a capture that
-//! moves the home is published, the record names the checkpoint that makes
-//! the move, so one interrupted between the two still counts as moved. A history with no record
-//! was saved before `~` could move, from the home directory itself.
+//! A new history records `~` when it is created: whatever later reaches
+//! `home/`, by a capture or by a pull that writes into `~`, is in that home.
+//! After that the record is written once a capture made from the home it
+//! names has succeeded, so one that fails leaves a move unconfirmed. Before a
+//! capture that moves the home is published, the record names the checkpoint
+//! that makes the move, so one interrupted between the two still counts as
+//! moved. A history with no record was saved before `~` could move, from the
+//! home directory itself.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -25,6 +27,7 @@ use eyre::Result;
 use serde::{Deserialize, Serialize};
 
 use super::shadow::HistoryRepo;
+use super::tracked::Walk;
 
 /// Beside the checkpoint index, outside the repository it describes.
 fn path(repo: &HistoryRepo) -> PathBuf {
@@ -143,6 +146,55 @@ impl State {
         Ok(elsewhere)
     }
 
+    /// Why a capture from `~` of the walked entries (`walk`, apart from the
+    /// `carried` ones, which it does not read) on top of the checkpoint
+    /// `parent` must wait for `--rehome`, if it must.
+    pub(crate) fn refusal(
+        &self,
+        repo: &HistoryRepo,
+        parent: &str,
+        walk: &Walk,
+        carried: &dyn Fn(usize) -> bool,
+    ) -> Result<Option<String>> {
+        // the saved tree decides whether `~` moved, not this walk: a walk
+        // that failed or lists less must not confirm the move
+        let elsewhere = self.saved_elsewhere(|| home_files(repo, parent))?;
+        // the entries this capture reads that hold them, by the home each
+        // was saved from
+        let mut by_home: BTreeMap<&Path, Vec<String>> = BTreeMap::new();
+        if !elsewhere.files.is_empty() {
+            for (index, entry) in walk.entries.iter().enumerate() {
+                if carried(index) {
+                    continue;
+                }
+                let stream = entry.tree_path(&entry.path)?;
+                for home in homes_of(&elsewhere.files, &stream) {
+                    by_home
+                        .entry(home)
+                        .or_default()
+                        .push(tilde_display(&stream));
+                }
+            }
+        }
+        if elsewhere.moved_from.is_none() && by_home.is_empty() {
+            return Ok(None);
+        }
+        let count: usize = by_home.values().map(Vec::len).sum();
+        let saved = match (&elsewhere.moved_from, by_home.is_empty()) {
+            (Some(previous), true) => format!("its files under ~ from {}", previous.display()),
+            _ => by_home
+                .iter()
+                .map(|(home, files)| format!("{} from {}", files.join(", "), home.display()))
+                .collect::<Vec<_>>()
+                .join(" and "),
+        };
+        let them = if count == 1 { "it" } else { "them" };
+        Ok(Some(format!(
+            "~ is now {}, but history saved {saved}; copy {them} into the new home and run `mise dot save --rehome`, or set MISE_TILDE_HOME back",
+            current().display(),
+        )))
+    }
+
     /// The saved files left unconfirmed once a capture from `~` succeeds.
     /// Only `--rehome` confirms a move: it confirms the files under the
     /// streams it `captured`, and every other file the parent saved under
@@ -183,6 +235,20 @@ pub(crate) struct Elsewhere {
     /// keep their own home in the record, so they hold back only a capture
     /// that reads them.
     pub(crate) moved_from: Option<PathBuf>,
+}
+
+/// Why a save from `~` of the walked entries must wait for
+/// `mise dot save --rehome`, if it must. `published` says whether a
+/// checkpoint uuid is in history.
+pub fn pending_move(
+    repo: &HistoryRepo,
+    published: &dyn Fn(&str) -> bool,
+    walk: &Walk,
+) -> Result<Option<String>> {
+    let Some(parent) = repo.ref_oid(HistoryRepo::HISTORY_REF)? else {
+        return Ok(None);
+    };
+    state(repo, published)?.refusal(repo, &parent, walk, &|_| false)
 }
 
 /// Before publishing the checkpoint `checkpoint` from `~`, note what it
@@ -241,6 +307,15 @@ pub(crate) fn home_files(repo: &HistoryRepo, commit: &str) -> Result<BTreeSet<St
         .filter(|entry| is_home_stream(&entry.path))
         .map(|entry| entry.path)
         .collect())
+}
+
+/// A stream as the `~` path it is saved from: `~/.workrc` for
+/// `home@work/.workrc`.
+pub(crate) fn tilde_display(stream: &str) -> String {
+    match stream.split_once('/') {
+        Some((_, rest)) => format!("~/{rest}"),
+        None => "~".to_string(),
+    }
 }
 
 /// The homes the files in `elsewhere` that a stream (a tracked entry's

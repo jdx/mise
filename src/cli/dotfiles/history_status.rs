@@ -32,6 +32,9 @@ pub(crate) struct HistoryReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_applied: Vec<String>,
     pub pending_operations: usize,
+    /// Why saves are refused after `~` moved, until `mise dot save --rehome`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home_move: Option<String>,
     pub watcher: super::capture_health::Watcher,
     pub unavailable: Option<String>,
     /// What the watcher last persisted, if anything.
@@ -148,6 +151,7 @@ pub(crate) async fn report() -> Result<HistoryReport> {
             unsaved: None,
             not_applied: vec![],
             pending_operations: 0,
+            home_move: None,
             watcher: super::capture_health::Watcher::NotDeclared,
             unavailable: None,
             health: None,
@@ -199,6 +203,13 @@ pub(crate) async fn report() -> Result<HistoryReport> {
         }
         _ => None,
     };
+    let home_move = match store.repo() {
+        Some(repo) => {
+            let published = |uuid: &str| entries.iter().any(|entry| entry.checkpoint.uuid == uuid);
+            crate::system::history::home_root::pending_move(repo, &published, &walk)?
+        }
+        None => None,
+    };
     Ok(HistoryReport {
         enabled,
         tracked_entries: tracked.entries.len(),
@@ -211,6 +222,7 @@ pub(crate) async fn report() -> Result<HistoryReport> {
         unsaved,
         not_applied,
         pending_operations,
+        home_move,
         watcher: super::capture_health::watcher().await?,
         unavailable: store.unavailable().map(str::to_string),
         health: crate::system::history::health::read(store.state_dir()),
@@ -282,6 +294,10 @@ fn print_tracking(report: &HistoryReport, next: &mut Vec<String>) -> Result<()> 
     miseprintln!("Tracking");
     if let Some(reason) = &report.unavailable {
         miseprintln!("  {BAD} capture is unavailable: {reason}");
+    }
+    if let Some(refusal) = &report.home_move {
+        miseprintln!("  {BAD} saves are refused: {refusal}");
+        push_step(next, "mise dot save --rehome");
     }
     let omitted = report.omitted.len();
     miseprintln!(

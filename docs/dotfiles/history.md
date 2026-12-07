@@ -142,12 +142,16 @@ save while it has files saved under the old `~`: `mise dot save`, the watcher,
 and the checkpoints that `mise dot rollback` and `mise dot pull` take first
 fail with a message that names the files and both homes.
 
-Copy the files into the new home, then save once with `--rehome` to capture
-every file under `~` from there:
+`mise dot status` shows the same message and suggests `--rehome`. Copy the
+files into the new home, then save once with `--rehome` to capture every file
+under `~` from there:
 
 ```sh
 mise dot save --rehome
 ```
+
+`--rehome` refuses when a file saved from the old home is not in the new home,
+since saving would record it as deleted; copy it over and run it again.
 
 Later saves read the new home. Setting `MISE_TILDE_HOME` back instead resumes
 saving from the old home.
