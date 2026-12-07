@@ -199,12 +199,22 @@ fn tool_changes(
     keys: &[String],
     stale: &[String],
 ) -> Vec<Change> {
-    let before_entries: &[LockfileTool] = before.tools_for(short).map_or(&[], Vec::as_slice);
-    let after_entries: &[LockfileTool] = after.tools_for(short).map_or(&[], Vec::as_slice);
     let same =
         |a: &LockfileTool, b: &LockfileTool| a.version == b.version && a.options == b.options;
+    // Rows with the same version and options are reported, and counted, once.
+    let entries = |lockfile| {
+        let mut entries: Vec<&LockfileTool> = Vec::new();
+        for entry in Lockfile::tools_for(lockfile, short).into_iter().flatten() {
+            if !entries.iter().any(|seen| same(seen, entry)) {
+                entries.push(entry);
+            }
+        }
+        entries
+    };
+    let before_entries = entries(before);
+    let after_entries = entries(after);
     let mut all_keys: Vec<String> = keys.to_vec();
-    for entry in before_entries.iter().chain(after_entries) {
+    for entry in before_entries.iter().chain(&after_entries) {
         for key in entry.platforms.keys() {
             if !all_keys.contains(key) {
                 all_keys.push(key.clone());
@@ -212,19 +222,15 @@ fn tool_changes(
         }
     }
     let mut changes = Vec::new();
-    for (i, after_entry) in after_entries.iter().enumerate() {
-        if stale.contains(&after_entry.version)
-            || after_entries[..i]
-                .iter()
-                .any(|seen| same(seen, after_entry))
-        {
+    for after_entry in &after_entries {
+        if stale.contains(&after_entry.version) {
             continue;
         }
         let before_entry = before_entries.iter().find(|entry| same(entry, after_entry));
         // The versions this entry would replace.
         let replaced = || {
             let mut from: Vec<String> = Vec::new();
-            for entry in before_entries {
+            for entry in &before_entries {
                 if !locked_here.contains(&entry.version.as_str()) && !from.contains(&entry.version)
                 {
                     from.push(entry.version.clone());
@@ -238,7 +244,7 @@ fn tool_changes(
         };
         if before_entry.is_none() && after_entry.platforms.is_empty() {
             let same_version = |entry: &LockfileTool| entry.version == after_entry.version;
-            let change = if before_entries.iter().any(same_version) {
+            let change = if before_entries.iter().any(|entry| same_version(entry)) {
                 EntryChange::OptionsChange
             } else {
                 replaced()
@@ -275,9 +281,6 @@ fn tool_changes(
     // Entries the run drops, other than stale versions the prune message names.
     for (i, before_entry) in before_entries.iter().enumerate() {
         if stale.contains(&before_entry.version)
-            || before_entries[..i]
-                .iter()
-                .any(|seen| same(seen, before_entry))
             || after_entries.iter().any(|entry| same(entry, before_entry))
         {
             continue;
@@ -286,12 +289,12 @@ fn tool_changes(
         // Each `options changed` line accounts for one such entry of its
         // version; any other is removed.
         let options_changed = || {
-            let gave_way = |old: &&LockfileTool| {
+            let gave_way = |old: &&&LockfileTool| {
                 old.version == before_entry.version
                     && old.platforms.is_empty()
                     && !after_entries.iter().any(|entry| same(old, entry))
             };
-            let changed = |entry: &&LockfileTool| {
+            let changed = |entry: &&&LockfileTool| {
                 entry.version == before_entry.version
                     && entry.platforms.is_empty()
                     && !before_entries.iter().any(|old| same(old, entry))
@@ -826,6 +829,13 @@ mod tests {
         assert_eq!(
             change(&before, &with_platform, "1.0.0"),
             [EntryChange::NewEntry, EntryChange::Removed]
+        );
+        // A repeated row is the same entry, not a second one to account for.
+        let row = "[[tools.tool]]\nversion = \"1.0.0\"\n";
+        let repeated = version_only("1.0.0", row);
+        assert_eq!(
+            change(&repeated, &version_only("1.0.0", flavored), "1.0.0"),
+            [EntryChange::OptionsChange]
         );
         // One `options changed` line accounts for only one of two entries.
         let two = version_only(
