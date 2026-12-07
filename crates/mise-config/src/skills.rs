@@ -1,5 +1,6 @@
-//! `[skills]`: agent skills mise fetches from a repository or links from a local
-//! directory, keyed by the name each one is linked under.
+//! `[skills]`: agent skills mise fetches from a repository, optionally with
+//! local patches, or links from a local directory, keyed by the name each one
+//! is linked under.
 
 use indexmap::IndexMap;
 use schemars::JsonSchema;
@@ -15,7 +16,7 @@ use serde::{Deserialize, Deserializer};
 #[schemars(extend(
     "not" = {"required": ["ref", "version"]},
     "if" = {"properties": {"source": {"type": "string", "pattern": "^path:"}}, "required": ["source"]},
-    "then" = {"properties": {"path": false, "ref": false, "version": false}}
+    "then" = {"properties": {"path": false, "ref": false, "version": false, "patches": {"type": "array", "maxItems": 0}}}
 ))]
 pub struct SkillDecl {
     /// the repository that holds the skill, as `github:owner/repo`, or the skill's directory as `path:dir`, relative to the config root
@@ -38,6 +39,10 @@ pub struct SkillDecl {
     #[serde(default, deserialize_with = "deserialize_version")]
     #[schemars(regex(pattern = r"^(?!-)(?!system$)[^\s:\x00-\x1f\x7f-\x9f]+$"))]
     pub version: Option<String>,
+    /// patch files to apply, in order, to the skill mise fetched, relative to the config root; each is a unified diff such as `git diff` writes, with its paths relative to the skill's directory
+    #[serde(default, deserialize_with = "deserialize_patches")]
+    #[schemars(inner(regex(pattern = r"^[^\x00-\x1f\x7f-\x9f]+$")))]
+    pub patches: Vec<String>,
 }
 
 impl SkillDecl {
@@ -199,6 +204,21 @@ fn deserialize_version<'de, D: Deserializer<'de>>(
     Ok(version)
 }
 
+fn deserialize_patches<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let patches = Vec::<String>::deserialize(deserializer)?;
+    if let Some(patch) = patches
+        .iter()
+        .find(|p| p.is_empty() || p.chars().any(char::is_control))
+    {
+        return Err(D::Error::custom(format!(
+            "invalid skill patch {patch:?}: expected the path of a patch file"
+        )));
+    }
+    Ok(patches)
+}
+
 /// The `[skills]` table, refusing a name that could not be linked.
 pub fn deserialize_skills<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -210,10 +230,14 @@ pub fn deserialize_skills<'de, D: Deserializer<'de>>(
         )));
     }
     if let Some((name, _)) = skills.iter().find(|(_, s)| {
-        s.local_dir().is_some() && (s.path.is_some() || s.git_ref.is_some() || s.version.is_some())
+        s.local_dir().is_some()
+            && (s.path.is_some()
+                || s.git_ref.is_some()
+                || s.version.is_some()
+                || !s.patches.is_empty())
     }) {
         return Err(D::Error::custom(format!(
-            "invalid skill {name:?}: a `path:` source is the skill's directory, so it takes no `path`, `ref` or `version`"
+            "invalid skill {name:?}: a `path:` source is the skill's directory, so it takes no `path`, `ref`, `version` or `patches`; edit the directory instead"
         )));
     }
     if let Some((name, _)) = skills
@@ -272,6 +296,16 @@ mod tests {
     }
 
     #[test]
+    fn a_skill_names_its_patches_in_order() {
+        let skills =
+            parse("[skills.web]\nsource = \"github:o/r\"\npatches = [\"b.patch\", \"a.patch\"]\n")
+                .unwrap();
+        assert_eq!(skills["web"].patches, ["b.patch", "a.patch"]);
+        let skills = parse("[skills.web]\nsource = \"github:o/r\"\n").unwrap();
+        assert!(skills["web"].patches.is_empty());
+    }
+
+    #[test]
     fn a_new_entry_is_checked_and_omits_the_default_path() {
         let decl = SkillDecl::new("web", "o/r", "skills/web", Some("main")).unwrap();
         assert_eq!(decl.source, "github:o/r");
@@ -300,6 +334,9 @@ mod tests {
             "[skills.web]\nsource = \"path:x\"\npath = \"y\"\n",
             "[skills.web]\nsource = \"path:x\"\nref = \"main\"\n",
             "[skills.web]\nsource = \"path:x\"\nversion = \"2\"\n",
+            "[skills.web]\nsource = \"path:x\"\npatches = [\"a.patch\"]\n",
+            "[skills.web]\nsource = \"github:o/r\"\npatches = \"a.patch\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\npatches = [\"\"]\n",
             "[skills.web]\nsource = \"github:o\"\n",
             "[skills.web]\nsource = \"github:o/r/s\"\n",
             "[skills.web]\nsource = \"github:../r\"\n",

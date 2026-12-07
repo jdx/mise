@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+
+# `patches` changes a fetched skill in a copy of its own, while mise.lock pins
+# the files fetched. The fixture is a skill this repository held at a release.
+sha=0fcd81954543cce79e4777fda01ad3d32872efcf
+skill=.agents/skills/registry-submission
+
+mkdir project
+cd project || exit 1
+mkdir patches
+cat >patches/narrow.patch <<'EOF'
+diff --git a/SKILL.md b/SKILL.md
+--- a/SKILL.md
++++ b/SKILL.md
+@@ -1,3 +1,3 @@
+ ---
+ name: registry-submission
+-description: Rules for adding a new tool or shorthand to mise's `registry/` — the popularity bar, the required popularity check, the PR's Popularity section, and which backends are accepted. Use before creating any new registry entry or registry PR. Not needed for maintenance of existing entries.
++description: Our team's registry rules. Use only when asked to add a registry entry.
+diff --git a/team.md b/team.md
+new file mode 100644
+--- /dev/null
++++ b/team.md
+@@ -0,0 +1 @@
++Ask in #tools first.
+EOF
+cat >mise.toml <<EOF
+[skills.registry-submission]
+source = "github:jdx/mise"
+path = "$skill"
+ref = "$sha"
+patches = ["patches/narrow.patch"]
+EOF
+
+assert_contains "mise lock 2>&1" "locked ${sha:0:12}"
+assert_contains "mise skills sync" "linked"
+assert_contains "head -5 .agents/skills/registry-submission/SKILL.md" "Our team's registry rules."
+assert "cat .agents/skills/registry-submission/team.md" "Ask in #tools first."
+
+# The lockfile pins what was fetched, not the patched copy.
+pristine=$(mise skills ls --json | jq -r '.[0].path' | sed 's|/patched/.*||')
+assert_contains "cat mise.lock" "commit = \"$sha\""
+assert_not_contains "cat mise.lock" "patches"
+assert_contains "mise skills ls --json | jq -r '.[0].path'" "$pristine/patched/"
+assert_contains "head -5 $pristine/$sha/.agents%2Fskills%2Fregistry-submission/registry-submission/SKILL.md" "Use before creating any new registry entry"
+
+# A changed patch is applied to a fresh copy by the next install.
+sed -i.bak 's/Ask in #tools first./Ask in #registry first./' patches/narrow.patch && rm patches/narrow.patch.bak
+assert_contains "mise skills ls 2>&1" "its patches are not applied yet"
+assert_succeed "mise install"
+assert_succeed "mise skills sync"
+assert "cat .agents/skills/registry-submission/team.md" "Ask in #registry first."
+
+# A patch that no longer matches fails the install, naming the patch.
+sed -i.bak 's/^ name: registry-submission$/ name: something-else/' patches/narrow.patch && rm patches/narrow.patch.bak
+assert_fail "mise install" "patches/narrow.patch does not apply to skill registry-submission"
+assert_fail "mise install" "SKILL.md: error applying hunk #1"
+
+# A patch file that is not there is reported.
+cat >mise.toml <<EOF
+[skills.registry-submission]
+source = "github:jdx/mise"
+path = "$skill"
+ref = "$sha"
+patches = ["patches/missing.patch"]
+EOF
+assert_contains "mise skills ls 2>&1" "could not read patch"
+assert_fail "mise install" "could not read patch"
+
+# A `path:` skill is edited where it is, so it takes no patches.
+# schema: invalid
+cat >mise.toml <<EOF
+[skills.local]
+source = "path:skills/local"
+patches = ["patches/narrow.patch"]
+EOF
+assert_fail "mise skills ls" "edit the directory instead"

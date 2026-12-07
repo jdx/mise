@@ -13,6 +13,7 @@ use jiff::Timestamp;
 use mise_config::skills::SkillDecl;
 
 mod add;
+mod patch;
 
 pub use add::{AddRequest, add_declared};
 
@@ -34,7 +35,8 @@ use crate::{dirs, github, hash, packslip};
 
 /// Where fetched skills are kept, as
 /// `github.com/<owner>/<repo>/<commit>/<path>/<name>`, with the repository path
-/// encoded as one directory.
+/// encoded as one directory. A skill with `patches` is kept patched as
+/// `github.com/<owner>/<repo>/patched/<digest>/<name>` too.
 pub(super) fn store_dir() -> PathBuf {
     dirs::DATA.join("skills")
 }
@@ -102,7 +104,10 @@ impl Pin {
 /// A skill in the store.
 struct Fetched {
     pin: Pin,
+    /// The digest of the files fetched, which the lockfile records.
     checksum: String,
+    /// The directory to link: the files fetched, or a copy of them with the
+    /// entry's patches applied.
     dir: PathBuf,
 }
 
@@ -234,28 +239,120 @@ impl Declaration {
             .join(&self.name)
     }
 
-    /// The skill at `pin`, if it is in the store. A finished one holds
-    /// SKILL.md and has the digest of what was fetched recorded beside it,
-    /// where nothing an agent writes into the skill changes it. Every project
-    /// links the same copy, so one whose files no longer have that digest is
-    /// not the skill.
+    /// The skill at `pin` as fetched, without its patches, if it is in the
+    /// store and [finished](finished_digest).
     fn stored(&self, pin: &Pin) -> Option<Fetched> {
         let dir = self.skill_dir(&pin.commit);
-        if !dir.join("SKILL.md").is_file() {
-            return None;
-        }
-        let checksum = recorded_digest(&dir)?;
-        is_intact(&dir, &checksum).then(|| Fetched {
+        let checksum = finished_digest(&dir)?;
+        Some(Fetched {
             pin: pin.clone(),
             checksum,
             dir,
         })
     }
 
-    /// Whether the store's copy of the skill was changed after it was fetched.
+    /// The patch files `patches` names, in order, relative to the config root
+    /// of the file that declares the skill.
+    fn patch_files(&self) -> Vec<PathBuf> {
+        let root = config_root(&self.config);
+        self.decl
+            .patches
+            .iter()
+            .map(|patch| root.join(file::replace_path(patch)))
+            .collect()
+    }
+
+    /// The contents of the patch files, in order.
+    fn read_patches(&self) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+        self.patch_files()
+            .into_iter()
+            .map(|path| {
+                let patch = std::fs::read(&path)
+                    .wrap_err_with(|| format!("could not read patch {}", display_path(&path)))?;
+                Ok((path, patch))
+            })
+            .collect()
+    }
+
+    /// Where the skill at `commit` is kept with `patches` applied. The digest
+    /// covers what the patched files come from, so a changed patch makes
+    /// another copy and never alters one a project links.
+    fn patched_dir(&self, commit: &str, patches: &[(PathBuf, Vec<u8>)]) -> PathBuf {
+        let mut hasher = blake3::Hasher::new();
+        let path = self.path();
+        let parts = [commit.as_bytes(), path.as_bytes()]
+            .into_iter()
+            .chain(patches.iter().map(|(_, patch)| patch.as_slice()));
+        for part in parts {
+            hasher.update(&(part.len() as u64).to_le_bytes());
+            hasher.update(part);
+        }
+        self.repo_dir()
+            .join("patched")
+            .join(hasher.finalize().to_hex().as_str())
+            .join(&self.name)
+    }
+
+    /// `fetched` as the entry links it: the fetched files, or the copy with
+    /// its patches applied, if that is in the store.
+    fn as_linked(&self, fetched: Fetched) -> Option<Fetched> {
+        if self.decl.patches.is_empty() {
+            return Some(fetched);
+        }
+        let patches = self.read_patches().ok()?;
+        let dir = self.patched_dir(&fetched.pin.commit, &patches);
+        finished_digest(&dir)?;
+        Some(Fetched { dir, ..fetched })
+    }
+
+    /// Apply the entry's patches to the fetched skill, in a copy of its own,
+    /// unless that copy is already in the store.
+    fn patch(&self, fetched: Fetched, pr: &dyn SingleReport) -> Result<Fetched> {
+        if self.decl.patches.is_empty() {
+            return Ok(fetched);
+        }
+        let patches = self.read_patches()?;
+        let dest = self.patched_dir(&fetched.pin.commit, &patches);
+        let _lock = store_lock(&dest).lock()?;
+        if finished_digest(&dest).is_none() {
+            pr.set_message("apply patches".into());
+            let staging = packslip::staging_dir(&dest)?;
+            let built = (|| {
+                copy_skill(&fetched.dir, &staging)?;
+                for (path, patch) in &patches {
+                    patch::apply(&staging, patch).wrap_err_with(|| {
+                        format!(
+                            "patch {} does not apply to skill {} at {}",
+                            display_path(path),
+                            self.name,
+                            fetched.pin.label()
+                        )
+                    })?;
+                }
+                ensure!(
+                    staging.join("SKILL.md").is_file(),
+                    "the patches of skill {} leave it without SKILL.md",
+                    self.name
+                );
+                Ok((tree_digest(&staging)?, sources_digest(&staging)?))
+            })();
+            put_in_store(&staging, &dest, built, &self.name)?;
+        }
+        Ok(Fetched {
+            dir: dest,
+            ..fetched
+        })
+    }
+
+    /// Whether the store's copy of the skill, or of the skill with its patches
+    /// applied, was changed after mise wrote it.
     fn edited(&self) -> bool {
-        self.known()
-            .is_some_and(|pin| is_edited(&self.skill_dir(&pin.commit)))
+        self.known().is_some_and(|pin| {
+            is_edited(&self.skill_dir(&pin.commit))
+                || self
+                    .read_patches()
+                    .is_ok_and(|patches| is_edited(&self.patched_dir(&pin.commit, &patches)))
+        })
     }
 
     /// Whether locked mode is on for the skill, which keeps upgrades off it.
@@ -278,10 +375,11 @@ impl Declaration {
             return None;
         }
         let fetched = self.stored(&self.known()?)?;
-        self.locked
+        let locked = self
+            .locked
             .as_ref()
-            .is_none_or(|locked| locked.checksum == fetched.checksum)
-            .then_some(fetched)
+            .is_none_or(|locked| locked.checksum == fetched.checksum);
+        locked.then(|| self.as_linked(fetched)).flatten()
     }
 
     fn why_missing(&self) -> String {
@@ -289,6 +387,8 @@ impl Declaration {
             "locked mode requires lockfile to be enabled".into()
         } else if self.needs_lock() {
             "it is not in mise.lock; run `mise lock`".into()
+        } else if let Err(err) = self.read_patches() {
+            format!("{err:#}")
         } else if self.edited() {
             let next = if Settings::get().skills.fetch {
                 "run `mise install` to fetch them again"
@@ -298,6 +398,10 @@ impl Declaration {
             format!("its files were changed after mise fetched them; {next}")
         } else if !Settings::get().skills.fetch {
             "skills.fetch is off, so mise does not fetch it".into()
+        } else if !self.decl.patches.is_empty()
+            && self.known().is_some_and(|pin| self.stored(&pin).is_some())
+        {
+            "its patches are not applied yet; run `mise install` to apply them".into()
         } else {
             "run `mise install` to fetch it".into()
         }
@@ -1444,34 +1548,7 @@ async fn fetch(
                     Ok((checksum, sources))
                 }
                 .await;
-                let (built, checksum, sources) = match built {
-                    Ok((checksum, sources)) => (Ok(()), checksum, sources),
-                    Err(err) => (Err(err), String::new(), String::new()),
-                };
-                // Written before anything moves, so that failing to leaves a
-                // changed copy where it is. The commit pins the files, so it
-                // is as true of the copy being replaced.
-                if built.is_ok() {
-                    file::write_atomic(sources_digest_file(&dest), &sources)?;
-                }
-                if built.is_ok()
-                    && let Some(aside) = set_aside(&dest)?
-                {
-                    warn!(
-                        "skill {} was changed after mise fetched it; moved the changed files to {}",
-                        declaration.name,
-                        display_path(&aside)
-                    );
-                }
-                // The digest is gone while the files are swapped, so an
-                // interrupted run leaves none that speaks for other files.
-                let digest = digest_file(&dest);
-                if built.is_ok() && digest.exists() {
-                    file::remove_file(&digest)?;
-                }
-                packslip::into_place(&staging, &dest, built)?;
-                file::write_atomic(digest, &checksum)?;
-                write_protect(&dest);
+                let checksum = put_in_store(&staging, &dest, built, &declaration.name)?;
                 Fetched {
                     pin: pin.clone(),
                     checksum,
@@ -1480,6 +1557,7 @@ async fn fetch(
             }
         }
     };
+    let fetched = declaration.patch(fetched, pr)?;
     // Remembered only once the skill is there, so a branch that did not hold
     // it yet is asked again. A lockfile's commit says nothing about where the
     // branch is, so it is not remembered.
@@ -1487,6 +1565,96 @@ async fn fetch(
         declaration.remember(&pin, false)?;
     }
     Ok(fetched)
+}
+
+/// Move the skill built in `staging` to `dest` in the store, with the digests
+/// `built` holds of its files and of them without caches, and return the
+/// first. A changed copy at `dest` is set aside.
+fn put_in_store(
+    staging: &Path,
+    dest: &Path,
+    built: Result<(String, String)>,
+    name: &str,
+) -> Result<String> {
+    let (built, checksum, sources) = match built {
+        Ok((checksum, sources)) => (Ok(()), checksum, sources),
+        Err(err) => (Err(err), String::new(), String::new()),
+    };
+    // Written before anything moves, so that failing to leaves a changed copy
+    // where it is. What is built there is always the same, so it is as true
+    // of the copy being replaced.
+    if built.is_ok() {
+        file::write_atomic(sources_digest_file(dest), &sources)?;
+    }
+    if built.is_ok()
+        && let Some(aside) = set_aside(dest)?
+    {
+        warn!(
+            "skill {name} was changed after mise fetched it; moved the changed files to {}",
+            display_path(&aside)
+        );
+    }
+    // The digest is gone while the files are swapped, so an interrupted run
+    // leaves none that speaks for other files.
+    let digest = digest_file(dest);
+    if built.is_ok() && digest.exists() {
+        file::remove_file(&digest)?;
+    }
+    packslip::into_place(staging, dest, built)?;
+    file::write_atomic(digest, &checksum)?;
+    write_protect(dest);
+    Ok(checksum)
+}
+
+/// The digest of the finished skill at `dir`: one that holds SKILL.md and has
+/// the digest of what was written recorded beside it, where nothing an agent
+/// writes into the skill changes it. Every project links the same copy, so one
+/// whose files no longer have that digest is not the skill.
+fn finished_digest(dir: &Path) -> Option<String> {
+    if !dir.join("SKILL.md").is_file() {
+        return None;
+    }
+    let checksum = recorded_digest(dir)?;
+    is_intact(dir, &checksum).then_some(checksum)
+}
+
+/// Copy the skill at `from` to `to`, leaving out the caches it gained, with
+/// files that can be written, so that patches can change them.
+fn copy_skill(from: &Path, to: &Path) -> Result<()> {
+    for entry in walkdir::WalkDir::new(from).min_depth(1) {
+        let entry = entry?;
+        let rel = entry.path().strip_prefix(from)?;
+        let name = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .join("/");
+        if is_left_behind(&name) {
+            continue;
+        }
+        let dest = to.join(rel);
+        if entry.file_type().is_dir() {
+            file::create_dir_all(&dest)?;
+        } else if entry.file_type().is_file() {
+            file::copy(entry.path(), &dest)?;
+            make_writable(&dest)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn make_writable(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = std::fs::metadata(path)?.permissions().mode();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o200))?;
+    Ok(())
+}
+
+/// Only Unix stores skills read-only, as [`write_protect`] says.
+#[cfg(not(unix))]
+fn make_writable(_path: &Path) -> Result<()> {
+    Ok(())
 }
 
 /// The lock on `path` in the store, kept beside it: runs that share the data

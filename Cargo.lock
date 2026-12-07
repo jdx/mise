@@ -7052,6 +7052,7 @@ dependencies = [
  "cvss",
  "dashmap 6.2.1",
  "demand",
+ "diffy",
  "duct",
  "dunce",
  "exec",

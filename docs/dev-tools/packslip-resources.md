@@ -328,6 +328,44 @@ listed newest wins. The release needs no assets, because mise reads the skill
 from the source at its tag. A skill takes `ref` or `version`, not both. Tags
 with no GitHub release, and other tag prefixes such as `cli-2.0.0`, need `ref`.
 
+#### Patching a fetched skill {#patching-skills}
+
+`patches` keeps a few local changes to a skill from a repository, such as a
+narrower `description` so it activates less often, without forking it:
+
+```toml
+[skills.web-design-guidelines]
+source = "github:vercel-labs/agent-skills"
+ref = "main"
+patches = ["patches/web-design-guidelines.patch"]
+```
+
+Each patch is a unified diff, applied in order. Its paths are relative to the
+skill's directory, under the leading `a/` and `b/` that `git diff` writes, so
+`a/SKILL.md` is the skill's `SKILL.md`. A patch file's path starts at the
+[config root](/configuration.html#config-root), as a `path:` source's does. To
+write one in a clone of the skill's repository, diff from inside the skill's
+directory:
+
+```sh
+cd skills/web-design-guidelines
+git diff --relative >~/src/my-project/patches/web-design-guidelines.patch
+```
+
+`diff -ru original/ changed/` output works too. A patch can change, add, delete
+and, with git's rename lines, rename files, but not binary ones.
+
+`mise install` applies the patches to a copy of the fetched skill, and that copy
+is what `mise skills sync` links. `mise.lock` still pins the commit and the
+digest of the files fetched; the patch files live beside your config, so review
+them as you would the config. After you change a patch, run `mise install`
+again to apply it.
+
+When a patch no longer applies, the command fails and names the patch, the file
+and the hunk. `mise skills upgrade` then leaves the skill at its current commit,
+and `mise lock --bump` writes no lockfile, so you can update the patch for the
+new upstream files and run it again.
+
 #### Local skills {#local-skills}
 
 A `path:` source links a directory where it is, so a skill kept in your
@@ -346,7 +384,7 @@ The directory holds `SKILL.md`. A relative path starts at the
 [config root](/configuration.html#config-root) of the file
 that declares it, which for a project's `mise.toml` is the directory it is in,
 and for the global config is your home directory. Absolute paths and a leading
-`~` work too. It takes no `path`, `ref` or `version`, and
+`~` work too. It takes no `path`, `ref`, `version` or `patches`, and
 `mise outdated` and `mise skills upgrade` leave it alone.
 
 Name the directory itself: a source that goes through a link `mise skills sync`
@@ -403,8 +441,9 @@ directory, so mise makes its files read-only (on Linux and macOS). If they are
 changed anyway, mise no longer treats the copy as the skill: `mise skills ls`
 reports it as missing, and the next `mise install` fetches the commit again. It
 moves the changed files to `.<name>.edited-<n>` beside the new copy and prints
-that path. To keep your own version of a skill, copy it into your project as an
-ordinary directory and remove its `[skills]` entry.
+that path. To change a skill and still take upstream updates, use
+[`patches`](#patching-skills); to keep your own version of it, copy it into your
+project as an ordinary directory and remove its `[skills]` entry.
 
 A lockfile that records a skill has `lockfile_version = 6`. Older mise releases
 cannot read it, so update everyone who shares the file first. A lockfile in an

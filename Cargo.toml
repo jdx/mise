@@ -134,6 +134,7 @@ contracts = "0.6"
 cvss = "3"
 dashmap = "6"
 demand = "2"
+diffy = "0.5"
 mise-dotenv = { path = "crates/mise-dotenv", version = "0.1" }
 duct = "1"
 dunce = "1"
