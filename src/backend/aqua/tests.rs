@@ -2709,3 +2709,44 @@ fn test_rename_installed_links_never_replaces_a_hard_link_to_a_moving_file() {
     assert!(err.contains("already has a file of that name"), "{err}");
     assert!(root.join("tool").exists() && root.join("other").exists());
 }
+
+#[test]
+fn test_other_spelling_finds_the_entry_the_filesystem_reached() {
+    use std::ffi::{OsStr, OsString};
+    let nfc = "caf\u{e9}";
+    let nfd = "cafe\u{301}";
+    let entries = |list: &[(&str, Option<(u64, u64)>)]| -> Vec<(OsString, Option<(u64, u64)>)> {
+        list.iter()
+            .map(|(n, id)| (OsString::from(n), *id))
+            .collect()
+    };
+    // APFS: an NFD path reaches the NFC entry, which has the same inode.
+    let listed = entries(&[(nfc, Some((1, 10))), ("other", Some((1, 11)))]);
+    assert_eq!(
+        other_spelling(OsStr::new(nfd), &listed, Some((1, 10))),
+        Some(&OsString::from(nfc))
+    );
+    // A case-insensitive directory: `TOOL` reaches `tool`.
+    let listed = entries(&[("tool", Some((1, 10))), ("x", Some((1, 11)))]);
+    assert_eq!(
+        other_spelling(OsStr::new("TOOL"), &listed, Some((1, 10))),
+        Some(&OsString::from("tool"))
+    );
+    // Two hard links in one directory: the spelling decides, and without a match the
+    // entry is unknown rather than either link.
+    let listed = entries(&[("tool", Some((1, 10))), ("alias", Some((1, 10)))]);
+    assert_eq!(
+        other_spelling(OsStr::new("ALIAS"), &listed, Some((1, 10))),
+        Some(&OsString::from("alias"))
+    );
+    assert_eq!(
+        other_spelling(OsStr::new(nfd), &listed, Some((1, 10))),
+        None
+    );
+    // Without inodes (Windows), the name ignoring case.
+    let listed = entries(&[("tool.exe", None), ("TOOLS.exe", None)]);
+    assert_eq!(
+        other_spelling(OsStr::new("TOOL.EXE"), &listed, None),
+        Some(&OsString::from("tool.exe"))
+    );
+}

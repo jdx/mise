@@ -4780,25 +4780,71 @@ fn same_dir_entry(a: &Path, b: &Path) -> bool {
 }
 
 /// The directory entry `path` names, as its canonical directory and the entry's exact name,
-/// without following a symlink. An entry with exactly that name wins. Only when there is
-/// none, yet the filesystem found the path, does it match an entry ignoring case. So a
-/// case-insensitive directory maps `TOOL.exe` to `tool.exe`, and a case-sensitive one
-/// (which Windows allows per directory) keeps them apart.
+/// without following a symlink. An entry with exactly that name wins. When there is none,
+/// yet the filesystem found the path, it took another spelling of the name, and
+/// [`other_spelling`] picks the entry.
 fn dir_entry(path: &Path) -> Option<(PathBuf, std::ffi::OsString)> {
-    fs::symlink_metadata(path).ok()?;
+    let id = file_id(path)?;
     let parent = fs::canonicalize(path.parent()?).ok()?;
     let name = path.file_name()?;
     let names: Vec<std::ffi::OsString> = fs::read_dir(&parent)
         .ok()?
         .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
         .collect();
+    if let Some(exact) = names.iter().find(|n| n.as_os_str() == name) {
+        return Some((parent, exact.clone()));
+    }
+    let entries: Vec<_> = names
+        .into_iter()
+        .map(|n| {
+            let entry_id = file_id(&parent.join(&n)).flatten();
+            (n, entry_id)
+        })
+        .collect();
+    let actual = other_spelling(name, &entries, id)?.clone();
+    Some((parent, actual))
+}
+
+/// The device and inode of the entry `path` names, without following a symlink: `None` if
+/// there is no entry, `Some(None)` where the platform does not report them (Windows).
+fn file_id(path: &Path) -> Option<Option<(u64, u64)>> {
+    let meta = fs::symlink_metadata(path).ok();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.map(|meta| Some((meta.dev(), meta.ino())))
+    }
+    #[cfg(not(unix))]
+    {
+        meta.map(|_| None)
+    }
+}
+
+/// Which of a directory's `entries` the filesystem reached for `name` when no entry has
+/// exactly that name: one whose name differs in case, or (on APFS) in Unicode
+/// normalization. Where the platform reports inodes, the entry is the one with the inode
+/// the path reached. Two hard links to one file in one directory share an inode, so a
+/// name that matches ignoring case decides between them, and without one the entry is
+/// unknown. Without inodes (Windows) the entry is the one whose name matches ignoring case.
+fn other_spelling<'a>(
+    name: &std::ffi::OsStr,
+    entries: &'a [(std::ffi::OsString, Option<(u64, u64)>)],
+    id: Option<(u64, u64)>,
+) -> Option<&'a std::ffi::OsString> {
     let folded = name.to_string_lossy().to_lowercase();
-    let actual = names.iter().find(|n| n.as_os_str() == name).or_else(|| {
-        names
-            .iter()
-            .find(|n| n.to_string_lossy().to_lowercase() == folded)
-    })?;
-    Some((parent, actual.clone()))
+    let same_case = |n: &&std::ffi::OsString| n.to_string_lossy().to_lowercase() == folded;
+    let Some(id) = id else {
+        return entries.iter().map(|(n, _)| n).find(same_case);
+    };
+    let same_file: Vec<&std::ffi::OsString> = entries
+        .iter()
+        .filter(|(_, entry_id)| *entry_id == Some(id))
+        .map(|(n, _)| n)
+        .collect();
+    match same_file.as_slice() {
+        [only] => Some(only),
+        _ => same_file.into_iter().find(|n| same_case(n)),
+    }
 }
 
 fn same_disk_entry(a: &Path, b: &Path) -> bool {
