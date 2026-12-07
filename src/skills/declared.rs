@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use eyre::{Result, WrapErr, bail, ensure};
+use eyre::{Result, WrapErr, bail, ensure, eyre};
 use indexmap::IndexMap;
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -470,6 +470,18 @@ impl Declaration {
         write_resolution(&self.resolution_file(), &pin.record(), || {
             replace || self.resolved().is_none()
         })
+    }
+
+    /// What a lock entry records of the declaration. Patches are not part of
+    /// it, so projects that patch one skill differently share an entry.
+    fn lock_key(&self) -> (&str, &str, String, Option<&str>, Option<&str>) {
+        (
+            &self.name,
+            &self.decl.source,
+            self.path(),
+            self.decl.git_ref.as_deref(),
+            self.decl.version.as_deref(),
+        )
     }
 
     fn lock_entry(&self, fetched: &Fetched) -> LockedSkill {
@@ -1232,15 +1244,20 @@ impl Target {
         self.declarations
             .iter()
             .filter(|d| d.is_remote())
-            .unique_by(|d| {
-                (
-                    &d.name,
-                    &d.decl.source,
-                    d.path(),
-                    &d.decl.git_ref,
-                    &d.decl.version,
-                )
-            })
+            .unique_by(|d| d.lock_key())
+    }
+
+    /// The other declarations that `declaration`'s lock entry answers too,
+    /// each with patches of its own to check against what it pins.
+    fn patched_alike<'a>(
+        &'a self,
+        declaration: &'a Declaration,
+    ) -> impl Iterator<Item = &'a Declaration> {
+        self.declarations.iter().filter(move |d| {
+            d.is_remote()
+                && d.lock_key() == declaration.lock_key()
+                && d.decl.patches != declaration.decl.patches
+        })
     }
 
     fn stale(&self) -> Result<BTreeSet<String>> {
@@ -1429,7 +1446,16 @@ pub async fn lock_declared(
                 } else {
                     declaration.resolved()
                 };
-                fetch(declaration, pin, cutoff, None, pr.as_ref()).await
+                let skill = fetch(declaration, pin, cutoff, None, pr.as_ref()).await?;
+                // the entry pins every project that shares it, so each one's
+                // patches must apply at that commit before it is written
+                for other in target.patched_alike(declaration) {
+                    let fetched = other.stored(&skill.pin).ok_or_else(|| {
+                        eyre!("skill {name} at {} is not in the store", skill.pin.label())
+                    })?;
+                    other.patch(fetched, pr.as_ref())?;
+                }
+                Ok::<_, eyre::Report>(skill)
             }
             .await
             .inspect_err(|_| pr.finish_with_icon("not locked".into(), ProgressIcon::Error))

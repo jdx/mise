@@ -8,9 +8,24 @@ use eyre::{Result, bail, ensure, eyre};
 
 use crate::file;
 
+/// One file's change, worked out before anything is written.
+struct Change {
+    /// The file it reads, which it removes unless `keep_from`.
+    from: Option<PathBuf>,
+    /// The file it writes, with `content` and `mode`.
+    to: Option<PathBuf>,
+    keep_from: bool,
+    content: Vec<u8>,
+    mode: Option<FileMode>,
+}
+
 /// Apply `patch` to the skill in `dir`. Its paths are relative to the skill's
-/// directory, under the one leading directory every diff names them with, such
-/// as git's `a/` and `b/`. Nothing it names may lie outside `dir`.
+/// directory: under the one leading directory every diff names them with, such
+/// as git's `a/` and `b/`, except in git's `rename` and `copy` lines, which
+/// have none. Nothing it names may lie outside `dir`.
+///
+/// As with `git apply`, every file is read as it was before the patch, so a
+/// patch may swap two names, and nothing is written unless all of it applies.
 pub(super) fn apply(dir: &Path, patch: &[u8]) -> Result<()> {
     // git's own sections, or else plain `diff -u` ones, as `git apply` reads
     // them
@@ -22,35 +37,39 @@ pub(super) fn apply(dir: &Path, patch: &[u8]) -> Result<()> {
     } else {
         ParseOptions::unidiff()
     };
-    let mut changed = 0;
+    let name = |path: &Path| {
+        path.strip_prefix(dir)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
+    let mut changes = vec![];
     for file_patch in PatchSet::parse_bytes(patch, format) {
         let file_patch = file_patch?;
-        let kind = file_patch.patch();
-        let (from, to, keep_from) = match file_patch.operation().strip_prefix(1) {
-            FileOperation::Create(path) => (None, Some(target(dir, &path)?), false),
-            FileOperation::Delete(path) => (Some(target(dir, &path)?), None, false),
-            FileOperation::Modify { original, modified } => {
-                ensure!(
-                    original == modified,
-                    "{} and {} name different files; a rename needs git's `rename from` and `rename to` lines",
-                    show(&original),
-                    show(&modified)
-                );
-                let path = target(dir, &modified)?;
-                (Some(path.clone()), Some(path), true)
-            }
+        let (from, to, keep_from) = match file_patch.operation() {
             FileOperation::Rename { from, to } => {
-                (Some(target(dir, &from)?), Some(target(dir, &to)?), false)
+                (Some(target(dir, from)?), Some(target(dir, to)?), false)
             }
             FileOperation::Copy { from, to } => {
-                (Some(target(dir, &from)?), Some(target(dir, &to)?), true)
+                (Some(target(dir, from)?), Some(target(dir, to)?), true)
             }
-        };
-        let name = |path: &Path| {
-            path.strip_prefix(dir)
-                .unwrap_or(path)
-                .to_string_lossy()
-                .replace('\\', "/")
+            operation => match operation.strip_prefix(1) {
+                FileOperation::Create(path) => (None, Some(target(dir, &path)?), false),
+                FileOperation::Delete(path) => (Some(target(dir, &path)?), None, false),
+                FileOperation::Modify { original, modified } => {
+                    ensure!(
+                        original == modified,
+                        "{} and {} name different files; a rename needs git's `rename from` and `rename to` lines",
+                        show(&original),
+                        show(&modified)
+                    );
+                    let path = target(dir, &modified)?;
+                    (Some(path.clone()), Some(path), true)
+                }
+                FileOperation::Rename { .. } | FileOperation::Copy { .. } => {
+                    unreachable!("matched above")
+                }
+            },
         };
         let original = match &from {
             Some(from) if from.is_file() => file::read(from)?,
@@ -58,7 +77,7 @@ pub(super) fn apply(dir: &Path, patch: &[u8]) -> Result<()> {
             None => vec![],
         };
         let changed_file = name(to.as_deref().or(from.as_deref()).unwrap_or(dir));
-        let patched = match kind {
+        let content = match file_patch.patch() {
             PatchKind::Text(text) => {
                 diffy::apply_bytes(&original, text).map_err(|err| eyre!("{changed_file}: {err}"))?
             }
@@ -66,31 +85,53 @@ pub(super) fn apply(dir: &Path, patch: &[u8]) -> Result<()> {
                 bail!("{changed_file}: mise applies text diffs, not binary ones")
             }
         };
-        if let Some(to) = &to {
-            if from.as_ref() != Some(to) {
-                ensure!(!to.exists(), "{} is already in the skill", name(to));
-            }
-            if let Some(parent) = to.parent() {
-                file::create_dir_all(parent)?;
-            }
-            file::write(to, &patched)?;
-            set_mode(to, file_patch.new_mode(), name(to))?;
-        } else {
-            // a deletion names the whole file, which is how git checks it
-            ensure!(
-                patched.is_empty(),
-                "{}: does not match the file it deletes",
-                name(from.as_deref().unwrap_or(dir))
-            );
-        }
-        if let Some(from) = from
-            && !keep_from
-        {
-            file::remove_file(&from)?;
-        }
-        changed += 1;
+        // a deletion names the whole file, which is how git checks it
+        ensure!(
+            to.is_some() || content.is_empty(),
+            "{changed_file}: does not match the file it deletes"
+        );
+        changes.push(Change {
+            from,
+            to,
+            keep_from,
+            content,
+            mode: file_patch.new_mode().copied(),
+        });
     }
-    ensure!(changed > 0, "it holds no diff");
+    ensure!(!changes.is_empty(), "it holds no diff");
+    let removed: Vec<&PathBuf> = changes
+        .iter()
+        .filter(|c| !c.keep_from)
+        .filter_map(|c| c.from.as_ref())
+        .collect();
+    let mut written: Vec<&PathBuf> = vec![];
+    for change in &changes {
+        let Some(to) = &change.to else { continue };
+        ensure!(
+            !written.contains(&to),
+            "{} is written twice by the patch",
+            name(to)
+        );
+        written.push(to);
+        // a file that is there stays there unless the patch moves it away
+        let replaces = change.from.as_ref() == Some(to) || removed.contains(&to);
+        ensure!(
+            replaces || !to.exists(),
+            "{} is already in the skill",
+            name(to)
+        );
+    }
+    for from in removed {
+        file::remove_file(from)?;
+    }
+    for change in &changes {
+        let Some(to) = &change.to else { continue };
+        if let Some(parent) = to.parent() {
+            file::create_dir_all(parent)?;
+        }
+        file::write(to, &change.content)?;
+        set_mode(to, change.mode.as_ref(), name(to))?;
+    }
     Ok(())
 }
 
@@ -198,6 +239,52 @@ index 4444444..0000000
         assert!(read(&dir, "SKILL.md").ends_with("Be thorough.\n"));
         assert_eq!(read(&dir, "refs/team.md"), "Our rules.\n");
         assert!(!dir.path().join("old.md").exists());
+    }
+
+    #[test]
+    fn git_renames_and_copies_name_paths_without_prefixes() {
+        let dir = skill(&[("SKILL.md", SKILL), ("one.md", "1\n"), ("two.md", "2\n")]);
+        let patch = "\
+diff --git a/one.md b/two.md
+similarity index 100%
+rename from one.md
+rename to two.md
+diff --git a/two.md b/one.md
+similarity index 100%
+rename from two.md
+rename to one.md
+diff --git a/SKILL.md b/notes/SKILL.md
+similarity index 100%
+copy from SKILL.md
+copy to notes/SKILL.md
+";
+        apply(dir.path(), patch.as_bytes()).unwrap();
+        assert_eq!(read(&dir, "one.md"), "2\n");
+        assert_eq!(read(&dir, "two.md"), "1\n");
+        assert_eq!(read(&dir, "notes/SKILL.md"), SKILL);
+        assert_eq!(read(&dir, "SKILL.md"), SKILL);
+    }
+
+    #[test]
+    fn a_patch_that_fails_part_way_writes_nothing() {
+        let dir = skill(&[("SKILL.md", SKILL)]);
+        let patch = "\
+diff --git a/new.md b/new.md
+new file mode 100644
+--- /dev/null
++++ b/new.md
+@@ -0,0 +1 @@
++new
+diff --git a/SKILL.md b/SKILL.md
+--- a/SKILL.md
++++ b/SKILL.md
+@@ -1,2 +1,2 @@
+ ---
+-name: other
++name: web
+";
+        assert!(apply(dir.path(), patch.as_bytes()).is_err());
+        assert!(!dir.path().join("new.md").exists());
     }
 
     #[test]

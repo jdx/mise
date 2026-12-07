@@ -67,6 +67,35 @@ EOF
 assert_contains "mise skills ls 2>&1" "could not read patch"
 assert_fail "mise install" "could not read patch"
 
+# Projects of a monorepo that share a lock entry each have their patches
+# checked before it is written.
+mkdir -p ../monorepo/packages/a ../monorepo/packages/b
+cp patches/narrow.patch ../monorepo/packages/b/broken.patch
+sed 's/^ name: something-else$/ name: registry-submission/' patches/narrow.patch >../monorepo/packages/a/good.patch
+cd ../monorepo || exit 1
+cat >mise.toml <<EOF
+monorepo_root = true
+
+[monorepo]
+lockfile = true
+config_roots = ["packages/*"]
+EOF
+for package in a:good b:broken; do
+  cat >"packages/${package%:*}/mise.toml" <<EOF
+[skills.registry-submission]
+source = "github:jdx/mise"
+path = "$skill"
+ref = "$sha"
+patches = ["${package#*:}.patch"]
+EOF
+done
+assert_fail "mise lock" "broken.patch does not apply to skill registry-submission"
+assert_fail "test -e mise.lock"
+cp packages/a/good.patch packages/b/broken.patch
+assert_succeed "mise lock"
+assert_contains "cat mise.lock" "commit = \"$sha\""
+cd ../project || exit 1
+
 # A `path:` skill is edited where it is, so it takes no patches.
 # schema: invalid
 cat >mise.toml <<EOF
