@@ -13,11 +13,18 @@ bin_path = "kirocli/bin"
 # the sha256 of each package.
 checksum_expr = 'let v = filter(fromJSON(body).versions, #.version == version)[0]; "sha256:" + filter(v.packages, url endsWith "/" + #.download)[0].sha256'
 checksum_url = "https://prod.download.cli.kiro.dev/stable/index.json"
-url = 'https://prod.download.cli.kiro.dev/stable/{{ version }}/kirocli-{{ arch(x64="x86_64", arm64="aarch64") }}-linux-musl.tar.gz'
 # Only list releases with a universal macOS tarball (2.35.0 and later); earlier
 # macOS releases shipped only a DMG. The index is newest first.
 version_expr = 'map(filter(fromJSON(body).versions, any(#.packages, #.download endsWith "/kirocli-universal-darwin.tar.gz")), #.version) | sortVersions()'
 version_list_url = "https://prod.download.cli.kiro.dev/stable/index.json"
+
+# One URL per platform and no default, so a platform without a download (Windows
+# ships only an MSI) has no URL instead of borrowing the Linux tarball.
+[backends.options.platforms.linux-arm64]
+url = "https://prod.download.cli.kiro.dev/stable/{{ version }}/kirocli-aarch64-linux-musl.tar.gz"
+
+[backends.options.platforms.linux-x64]
+url = "https://prod.download.cli.kiro.dev/stable/{{ version }}/kirocli-x86_64-linux-musl.tar.gz"
 
 [backends.options.platforms.macos-arm64]
 url = "https://prod.download.cli.kiro.dev/stable/{{ version }}/kirocli-universal-darwin.tar.gz"
