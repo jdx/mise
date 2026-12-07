@@ -149,11 +149,17 @@ pub(super) fn apply(dir: &Path, patch: &[u8]) -> Result<()> {
     let mut written: Vec<&PathBuf> = vec![];
     for change in &changes {
         let Some(to) = &change.to else { continue };
-        ensure!(
-            !written.contains(&to),
-            "{} is written twice by the patch",
-            name(to)
-        );
+        // a skill is linked on every platform, and macOS and Windows keep
+        // names that differ only in case as one file
+        let folded = name(to).to_lowercase();
+        if let Some(other) = written.iter().find(|w| name(w).to_lowercase() == folded) {
+            ensure!(*other != to, "{} is written twice by the patch", name(to));
+            bail!(
+                "{} and {} differ only in case, which a case-insensitive file system keeps as one file",
+                name(other),
+                name(to)
+            );
+        }
         written.push(to);
         // a file that is there stays there unless the patch moves it away
         let replaces = change.from.as_ref() == Some(to) || removed.contains(&to);
@@ -392,6 +398,24 @@ Only in changed: more.md
         let err = apply(dir.path(), patch.as_bytes()).unwrap_err();
         assert!(err.to_string().contains("not binary ones"), "{err}");
         assert!(read(&dir, "SKILL.md").ends_with("Be thorough.\n"));
+    }
+
+    #[test]
+    fn names_that_differ_only_in_case_are_refused() {
+        let dir = skill(&[("SKILL.md", SKILL)]);
+        let patch = "\
+--- /dev/null
++++ b/notes.md
+@@ -0,0 +1 @@
++a
+--- /dev/null
++++ b/Notes.md
+@@ -0,0 +1 @@
++b
+";
+        let err = apply(dir.path(), patch.as_bytes()).unwrap_err();
+        assert!(err.to_string().contains("differ only in case"), "{err}");
+        assert!(!dir.path().join("notes.md").exists());
     }
 
     #[cfg(unix)]

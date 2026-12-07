@@ -1248,19 +1248,24 @@ impl Target {
     }
 
     /// The other declarations that `declaration`'s lock entry answers too
-    /// and that have patches to check against what it pins. Each project
-    /// reads its patches from its own config root, so the same names in two
-    /// projects may be different files.
+    /// and that have patches to check against what it pins: of this run, and
+    /// of every other project that writes the lockfile. Each project reads its
+    /// patches from its own config root, so the same names in two projects may
+    /// be different files.
     fn patched_alike<'a>(
         &'a self,
         declaration: &'a Declaration,
     ) -> impl Iterator<Item = &'a Declaration> {
-        self.declarations.iter().filter(move |d| {
-            !std::ptr::eq(*d, declaration)
-                && d.is_remote()
-                && !d.decl.patches.is_empty()
-                && d.lock_key() == declaration.lock_key()
-        })
+        self.declarations
+            .iter()
+            .chain(&self.writers)
+            .filter(move |d| {
+                d.config != declaration.config
+                    && d.is_remote()
+                    && !d.decl.patches.is_empty()
+                    && d.lock_key() == declaration.lock_key()
+            })
+            .unique_by(|d| &d.config)
     }
 
     fn stale(&self) -> Result<BTreeSet<String>> {

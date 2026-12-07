@@ -94,6 +94,11 @@ assert_fail "test -e mise.lock"
 cp packages/a/fix.patch packages/b/fix.patch
 assert_succeed "mise lock"
 assert_contains "cat mise.lock" "commit = \"$sha\""
+# and a run from one project checks the others' patches too
+sed -i.bak 's/^ name: registry-submission$/ name: something-else/' packages/b/fix.patch && rm packages/b/fix.patch.bak
+cp mise.lock mise.lock.before
+assert_fail "cd packages/a && mise lock --bump" "b/fix.patch does not apply to skill registry-submission"
+assert "cmp mise.lock mise.lock.before"
 cd ../project || exit 1
 
 # A `path:` skill is edited where it is, so it takes no patches.
