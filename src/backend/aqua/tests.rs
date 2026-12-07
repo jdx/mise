@@ -2560,3 +2560,22 @@ fn test_same_dir_entry_does_not_follow_symlinks() {
         assert!(!same_dir_entry(&root.join("tool"), &root.join("payload")));
     }
 }
+
+#[test]
+fn test_rename_installed_links_leaves_a_file_with_a_staging_like_name_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("tool"), "bin").unwrap();
+    std::fs::write(root.join(".mise-rename-exe-0"), "archive file").unwrap();
+    let pkg = files_pkg(&[("tool", None)]);
+    rename_in(root, &pkg, r#""renamed""#).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join(".mise-rename-exe-0")).unwrap(),
+        "archive file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("renamed")).unwrap(),
+        "bin"
+    );
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
+}
