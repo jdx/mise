@@ -1670,22 +1670,26 @@ fn narrowed_notices(
 /// still permitted by explicit enrollment and exclusions; successful reads win.
 /// Confirming a move takes every file under `~` from the new home: one the
 /// walk or the capture could not read would keep its old-home version, so
-/// the move stays unconfirmed until it can. Paths left out by policy (a
-/// nested repository, a cache directory) do not count, nor do paths outside
-/// the `home/` streams.
+/// the move stays unconfirmed until it can. So does a directory whose scan
+/// stopped at a limit: the files after that point keep their saved
+/// versions, which would hide one the new home is missing until a later
+/// save records it as deleted. Paths left out by policy (a nested
+/// repository, a cache directory) do not count, nor do paths outside the
+/// `home/` streams.
 fn rehome_read_everything(walk: &super::tracked::Walk, coverage: &store::Coverage) -> Result<()> {
     let roots = super::sync::layout::Roots::current();
+    let in_home = |omitted: &&store::PathReason| {
+        roots
+            .branch_path(&mise_util::file::replace_path(&omitted.path), None)
+            .is_some_and(|stream| super::home_root::is_home_stream(&stream))
+    };
     let mut unreadable: Vec<&str> = walk
         .omitted
         .iter()
         .chain(&coverage.omitted)
         .chain(&coverage.incomplete)
         .filter(|omitted| omitted.reason.starts_with("unreadable:"))
-        .filter(|omitted| {
-            roots
-                .branch_path(&mise_util::file::replace_path(&omitted.path), None)
-                .is_some_and(|stream| super::home_root::is_home_stream(&stream))
-        })
+        .filter(in_home)
         .map(|omitted| omitted.path.as_str())
         .collect();
     unreadable.sort_unstable();
@@ -1695,6 +1699,21 @@ fn rehome_read_everything(walk: &super::tracked::Walk, coverage: &store::Coverag
             "--rehome could not read {} in the new home; make {} readable and run it again",
             unreadable.join(", "),
             if unreadable.len() == 1 { "it" } else { "them" },
+        );
+    }
+    let mut stopped: Vec<String> = walk
+        .incomplete
+        .iter()
+        .chain(&coverage.incomplete)
+        .filter(in_home)
+        .map(|incomplete| format!("{} ({})", incomplete.path, incomplete.reason))
+        .collect();
+    stopped.sort_unstable();
+    stopped.dedup();
+    if !stopped.is_empty() {
+        eyre::bail!(
+            "--rehome did not read all of {} in the new home; exclude what should not be saved (`mise dotfiles exclude`) and run it again",
+            stopped.join(", "),
         );
     }
     Ok(())
@@ -2072,6 +2091,25 @@ pub(crate) fn test_checkpoint(uuid: &str, snapshot: Option<&str>) -> Checkpoint 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rehome_refuses_a_scan_that_stopped_at_a_limit() {
+        let home = super::super::sync::layout::Roots::current().home;
+        let stopped = store::PathReason {
+            path: display_path(home.join(".big")),
+            reason: "scan stopped after 100000 files or 1024 MiB".into(),
+        };
+        let walk = super::super::tracked::Walk {
+            incomplete: vec![stopped],
+            ..Default::default()
+        };
+        let err = rehome_read_everything(&walk, &Default::default()).unwrap_err();
+        assert!(
+            format!("{err}").starts_with("--rehome did not read all of ~/.big (scan stopped"),
+            "{err}"
+        );
+        assert!(rehome_read_everything(&Default::default(), &Default::default()).is_ok());
+    }
 
     #[test]
     fn a_parent_omission_does_not_keep_a_tracked_descendants_deleted_file() {

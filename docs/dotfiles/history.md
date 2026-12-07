@@ -152,6 +152,10 @@ mise dot save --rehome
 
 `--rehome` refuses when a file saved from the old home is not in the new home,
 since saving would record it as deleted; copy it over and run it again.
+It also refuses when it cannot read every file under `~` in the new home: an
+unreadable file, or a tracked directory whose scan stopped after 100,000 files
+or 1 GiB. Make the file readable, or exclude what should not be saved, and run
+it again.
 
 Later saves read the new home. Setting `MISE_TILDE_HOME` back instead resumes
 saving from the old home.
