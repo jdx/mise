@@ -86,10 +86,16 @@ fn source_dir_name(default_dir: &str, short_names: bool) -> Option<&str> {
     Some(pick_name(source, short_names)).filter(|name| *name != ".")
 }
 
-/// `name` if it is one plain path component. A `:` is refused too: on Windows,
-/// `name:stream` writes an alternate data stream of `name`.
+/// `name` if it is one plain path component that Windows keeps as it is. A `:`
+/// is refused: on Windows, `name:stream` writes an alternate data stream of
+/// `name`. So is a trailing `.` or space, which Windows drops, making
+/// `tool.exe.` the same file as `tool.exe`.
 fn checked_name(name: &str) -> Result<String> {
-    if !is_plain_file_name(name) || matches!(name, "." | "..") || name.contains([':', '\0']) {
+    if !is_plain_file_name(name)
+        || matches!(name, "." | "..")
+        || name.contains([':', '\0'])
+        || name.ends_with(['.', ' '])
+    {
         bail!("msi package has an unsafe file or directory name: {name:?}");
     }
     Ok(name.to_string())

@@ -513,6 +513,29 @@ fn test_extract_msi_rejects_unsafe_names() {
             DIRECTORIES,
             vec![test_file("tool", "APPDIR", "tool.exe:stream", b"tool")],
         ),
+        // Windows drops a trailing period or space, so these would be the
+        // same file as `tool.exe`, written from another cabinet folder.
+        (
+            DIRECTORIES,
+            vec![
+                test_file("tool", "APPDIR", "tool.exe", b"tool"),
+                test_file("tool_dot", "APPDIR", "tool.exe.", b"dot"),
+            ],
+        ),
+        (
+            DIRECTORIES,
+            vec![
+                test_file("tool", "APPDIR", "tool.exe", b"tool"),
+                test_file("tool_space", "APPDIR", "tool.exe ", b"space"),
+            ],
+        ),
+        (
+            &[
+                ("TARGETDIR", None, "SourceDir"),
+                ("Dotted", Some("TARGETDIR"), "App."),
+            ][..],
+            vec![test_file("tool", "Dotted", "tool.exe", b"tool")],
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("app.msi");
