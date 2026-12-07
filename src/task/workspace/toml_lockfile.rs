@@ -175,6 +175,42 @@ impl LockedPackages {
                 shared.extend(group.as_array());
             }
         }
+        // A root with `[project]` has a package entry instead, and uv records its dependency
+        // groups there. They go into the same shared environment, so the view keeps the groups
+        // themselves too: an edit to a marker or specifier can leave every locked package as it was.
+        let mut root_groups = Vec::new();
+        for root in self.packages.values().filter(|package| {
+            package.local
+                && package
+                    .entry
+                    .get("source")
+                    .and_then(toml::Value::as_table)
+                    .is_some_and(|source| {
+                        ["editable", "virtual", "directory"].iter().any(|kind| {
+                            source.get(*kind).and_then(toml::Value::as_str) == Some(".")
+                        })
+                    })
+        }) {
+            // uv records each group's resolved requirements, markers included, under
+            // `dev-dependencies` and the specifiers as written under `metadata.requires-dev`.
+            let requested = root
+                .entry
+                .get("metadata")
+                .and_then(|metadata| metadata.get("requires-dev"));
+            let Some(groups) = root
+                .entry
+                .get("dev-dependencies")
+                .and_then(toml::Value::as_table)
+            else {
+                root_groups.extend(requested.cloned());
+                continue;
+            };
+            root_groups.push(toml::Value::Table(groups.clone()));
+            root_groups.extend(requested.cloned());
+            for group in groups.values() {
+                shared.extend(group.as_array());
+            }
+        }
         for requirement in shared.into_iter().flatten() {
             let Some(name) = requirement.get("name").and_then(toml::Value::as_str) else {
                 continue;
@@ -191,6 +227,12 @@ impl LockedPackages {
         let mut view = self.other.clone();
         if let Some(toml::Value::Table(manifest)) = view.get_mut("manifest") {
             manifest.remove("members");
+        }
+        if !root_groups.is_empty() {
+            view.insert(
+                "root-dependency-groups".to_string(),
+                toml::Value::Array(root_groups),
+            );
         }
         view.insert(
             "package".to_string(),
@@ -711,6 +753,45 @@ dev = [{ name = "ruff", specifier = ">=0.5" }]
             affected(&provider, &graph, "packages/app/uv.lock", None, None),
             None
         );
+    }
+
+    #[test]
+    fn uv_lock_view_keeps_the_dependency_groups_of_a_root_with_a_project() {
+        let names = |lock: &str, member: &str| {
+            parse_uv_lock(lock).unwrap().local_view(member).unwrap()["package"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|package| package["name"].as_str().unwrap().to_string())
+                .collect::<BTreeSet<_>>()
+        };
+        // Only the root's `dev` group reaches ruff.
+        assert!(names(UV_LOCK, "lib").contains("ruff"));
+        // Still kept when another member reaches it too.
+        let shared = UV_LOCK.replace(
+            "    { name = \"requests\" },\n]",
+            "    { name = \"requests\" },\n    { name = \"ruff\" },\n]",
+        );
+        assert_ne!(shared, UV_LOCK);
+        assert!(names(&shared, "lib").contains("ruff"));
+        // A member's own optional dependencies stay its own.
+        assert!(!names(UV_LOCK, "lib").contains("pytest"));
+        // A new specifier or marker on a root group changes the view even when the
+        // locked packages stay the same.
+        let view = |lock: &str| parse_uv_lock(lock).unwrap().local_view("lib").unwrap();
+        for edited in [
+            UV_LOCK.replace(
+                "dev = [{ name = \"ruff\", specifier = \">=0.5\" }]",
+                "dev = [{ name = \"ruff\", specifier = \">=0.6\" }]",
+            ),
+            UV_LOCK.replace(
+                "dev = [{ name = \"ruff\" }]",
+                "dev = [{ name = \"ruff\", marker = \"sys_platform == 'linux'\" }]",
+            ),
+        ] {
+            assert_ne!(edited, UV_LOCK);
+            assert_ne!(view(&edited), view(UV_LOCK));
+        }
     }
 
     /// A root without `[project]` has no package entry: uv lists its dependency
