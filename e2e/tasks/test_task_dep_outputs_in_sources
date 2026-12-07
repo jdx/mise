@@ -48,7 +48,7 @@ assert "ran" "ran a ran b "
 
 # Nothing changed: both are skipped.
 mise run b
-assert "ran" ""
+assert_empty "ran"
 
 # Only a comment changed: "a" runs and writes the same outputs, so "b" stays up to date.
 printf '# version 2\nvalue=42\n' >a/input.txt
@@ -66,7 +66,7 @@ printf '# version 3\nvalue=43\n' >a/input.txt
 mise run a
 assert "ran" "ran a "
 mise run b
-assert "ran" ""
+assert_empty "ran"
 
 # "a" runs on its own and changes its outputs: "b" runs.
 printf '# version 3\nvalue=44\n' >a/input.txt
@@ -80,7 +80,7 @@ assert "cat b/output.txt" "value=44"
 mise run partial
 assert "ran" "ran partial "
 mise run partial
-assert "ran" ""
+assert_empty "ran"
 printf '# version 4\nvalue=44\n' >a/input.txt
 mise run partial
 assert "ran" "ran a ran partial "
@@ -90,7 +90,7 @@ write_config false
 mise run b
 assert "ran" "ran a ran b "
 mise run b
-assert "ran" ""
+assert_empty "ran"
 sleep 0.1
 printf '# version 5\nvalue=44\n' >a/input.txt
 mise run b

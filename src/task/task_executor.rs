@@ -45,7 +45,7 @@ use indoc::formatdoc;
 use itertools::Itertools;
 #[cfg(unix)]
 use nix::errno::Errno;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::IsTerminal;
 use std::iter::once;
 use std::ops::Deref;
@@ -919,10 +919,11 @@ impl TaskExecutor {
         // reads its dependencies' state.
         //
         // A dependency whose outputs are all among this task's sources is judged through them:
-        // the task's own source hash changes exactly when those outputs do, so neither that
-        // dependency running nor the state it recorded makes the task stale.
+        // the task's own source hash changes exactly when those outputs do, so that dependency
+        // running does not make the task stale, and the snapshot records its outputs rather than
+        // the state it recorded.
         let read_dependencies = if task.sources.is_empty() {
-            HashSet::new()
+            HashMap::new()
         } else {
             dependencies_covered_by_sources(task, config, &dependency_state.source_dependencies)
                 .await
@@ -930,20 +931,19 @@ impl TaskExecutor {
         let dependency_snapshot = if task.sources.is_empty() {
             None
         } else {
-            let uncovered = dependency_state
-                .source_dependencies
-                .iter()
-                .filter(|dep| !read_dependencies.contains(&crate::task::deps::task_key(dep)))
-                .cloned()
-                .collect_vec();
-            dependency_snapshot(&uncovered, config).await?
+            dependency_snapshot(
+                &dependency_state.source_dependencies,
+                &read_dependencies,
+                config,
+            )
+            .await?
         };
         // If a dependency executed or restored, skip the source freshness check so that
         // downstream tasks are invalidated by upstream changes.
         let dependency_did_work = dependency_state
             .worked_dependencies
             .iter()
-            .any(|dep| !read_dependencies.contains(dep));
+            .any(|dep| !read_dependencies.contains_key(dep));
         let artifact_cache_enabled = self.task_cache.enabled()
             && task.cache.as_ref().is_some_and(|cache| cache.enabled)
             && grant.is_empty()

@@ -111,7 +111,9 @@ every file the dependency's `outputs` select, the task is judged by the contents
 of those files instead: a dependency that runs and writes the same bytes, such
 as after a comment-only edit, leaves the task up to date, and one that changes
 them makes it stale. This holds whether the dependency ran in the same
-`mise run` or an earlier one.
+`mise run` or an earlier one. mise records the outputs' contents when the task
+starts, so outputs that another `mise run` changes while the task runs still
+make it run next time.
 
 ```mise-toml
 [settings.task]
@@ -134,6 +136,10 @@ outputs = { auto = true }
 A dependency still makes the task run as described above when:
 
 - the task's `sources` leave out any of the dependency's output files;
+- the outputs include an empty directory, or something that is neither a file
+  nor a directory, such as a FIFO, which a source hash cannot see;
+- the output is a uv workspace `uv.lock` or root `pyproject.toml` that the task
+  hashes only in part (see [uv workspaces](#uv-workspaces));
 - the dependency has no `outputs`, `outputs = []`, or
   `outputs = { auto = true }`, whose marker file has no content to compare;
 - the task uses the [artifact cache](#enable-artifact-caching), whose key still
