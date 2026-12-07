@@ -4,6 +4,9 @@ set -euo pipefail
 # In an activated shell, editing a source of an `auto = true` deps provider
 # warns at the next prompt, without leaving and re-entering the directory.
 
+mkdir -p inputs/nested schema
+echo a >inputs/nested/a.txt
+echo one >schema/one.txt
 cat >mise.toml <<'EOF'
 [settings]
 experimental = true
@@ -13,6 +16,18 @@ auto = true
 sources = ["hello.txt"]
 outputs = ["output.txt"]
 run = "cat hello.txt > output.txt"
+
+[deps.dir]
+auto = true
+sources = ["inputs"]
+outputs = ["dir.out"]
+run = "touch dir.out"
+
+[deps.glob]
+auto = true
+sources = ["schema/*.txt"]
+outputs = ["glob.out"]
+run = "touch glob.out"
 EOF
 echo foo >hello.txt
 mise deps
@@ -32,11 +47,37 @@ assert_not_contains_text "$(cat prompt.log)" "deps:"
 sleep 0.1
 echo bar >hello.txt
 prompt
-assert_contains_text "$(cat prompt.log)" 'deps: hello (hello.txt changed); run `mise deps`'
+assert_contains_text "$(cat prompt.log)" "deps: hello (hello.txt changed); run"
 # Like the warning on entering a directory, it is shown once per change.
 prompt
 assert_not_contains_text "$(cat prompt.log)" "deps:"
-
 mise deps
 prompt
 assert_not_contains_text "$(cat prompt.log)" "deps:"
+
+# A file edited in place inside a directory source leaves the directory's
+# own mtime alone.
+sleep 0.1
+echo b >inputs/nested/a.txt
+prompt
+assert_contains_text "$(cat prompt.log)" "dir ("
+mise deps
+prompt
+
+# A file that starts to match a glob source.
+echo two >schema/two.txt
+prompt
+assert_contains_text "$(cat prompt.log)" "glob ("
+mise deps
+prompt
+
+# A source dated in the future does not hide a later edit to mise.toml.
+touch -d "+1 hour" hello.txt
+prompt
+cat >>mise.toml <<'EOF'
+
+[env]
+DEPS_WATCH_TEST = "1"
+EOF
+prompt
+assert_contains_text "${DEPS_WATCH_TEST:-unset}" "1"

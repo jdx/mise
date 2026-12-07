@@ -156,47 +156,64 @@ impl ProviderBase {
         }
     }
 
-    fn resolve_path_patterns(&self, patterns: &[String], require_glob_match: bool) -> Vec<PathBuf> {
-        let mut paths = vec![];
+    /// The configured `sources` that are glob patterns, with braces expanded
+    /// and made absolute, so a watcher can notice a file that starts to match.
+    pub(crate) fn source_globs(&self) -> Vec<String> {
+        self.config
+            .sources
+            .as_deref()
+            .map(|patterns| self.full_patterns(patterns))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(pattern, _)| is_glob(pattern))
+            .map(|(_, full_pattern)| full_pattern.to_string_lossy().to_string())
+            .collect()
+    }
 
-        for pattern in patterns {
-            let expanded = match expand_glob_braces(pattern) {
+    /// Each of `patterns` with braces expanded, and the path it names
+    /// relative to [`Self::config_root`].
+    fn full_patterns(&self, patterns: &[String]) -> Vec<(String, PathBuf)> {
+        patterns
+            .iter()
+            .flat_map(|pattern| match expand_glob_braces(pattern) {
                 Ok(expanded) => expanded,
                 Err(err) => {
                     debug!("invalid deps path pattern {pattern:?}: {err}");
                     vec![pattern.clone()]
                 }
-            };
-            for pattern in expanded {
-                let path = PathBuf::from(&pattern);
-                let full_pattern = if path.is_relative() {
-                    self.config_root().join(&pattern)
-                } else {
-                    path
-                };
+            })
+            .map(|pattern| {
+                let full_pattern = self.config_root().join(&pattern);
+                (pattern, full_pattern)
+            })
+            .collect()
+    }
 
-                if pattern.contains('*') || pattern.contains('?') || pattern.contains('[') {
-                    if let Ok(entries) = glob(full_pattern.to_string_lossy().as_ref()) {
-                        let matches: Vec<_> = entries.flatten().collect();
-                        if matches.is_empty() && require_glob_match {
-                            // Preserve an unmatched required output pattern as
-                            // a non-existent path so freshness remains stale
-                            // until the provider produces at least one match.
-                            paths.push(full_pattern);
-                        } else {
-                            paths.extend(matches);
-                        }
-                    } else if require_glob_match {
-                        paths.push(full_pattern);
-                    }
-                } else {
+    fn resolve_path_patterns(&self, patterns: &[String], require_glob_match: bool) -> Vec<PathBuf> {
+        let mut paths = vec![];
+        for (pattern, full_pattern) in self.full_patterns(patterns) {
+            if !is_glob(&pattern) {
+                paths.push(full_pattern);
+            } else if let Ok(entries) = glob(full_pattern.to_string_lossy().as_ref()) {
+                let matches: Vec<_> = entries.flatten().collect();
+                if matches.is_empty() && require_glob_match {
+                    // Preserve an unmatched required output pattern as
+                    // a non-existent path so freshness remains stale
+                    // until the provider produces at least one match.
                     paths.push(full_pattern);
+                } else {
+                    paths.extend(matches);
                 }
+            } else if require_glob_match {
+                paths.push(full_pattern);
             }
         }
-
         paths
     }
+}
+
+fn is_glob(pattern: &str) -> bool {
+    pattern.contains(['*', '?', '['])
 }
 
 #[cfg(test)]

@@ -166,7 +166,7 @@ impl HookEnv {
             }
             crate::deps::notify_if_stale(&config, &deps_env)
         } else {
-            vec![]
+            Default::default()
         };
 
         let mut diff = EnvDiff::new(&env::PRISTINE_ENV, mise_env.clone());
@@ -216,12 +216,9 @@ impl HookEnv {
         // On cache hit, it contains the full CachedEnv.watch_files set (config files,
         // env_files, env_scripts, mise.lock files, and plugin watch_files). The BTreeSet
         // deduplicates any overlap with the config-level watch_files above.
-        // The deps sources make a changed one warn at the next prompt; they stay
-        // out of the env cache, since they change the warning, not the env.
         let watch_files: BTreeSet<WatchFilePattern> = watch_files
             .into_iter()
             .chain(env_watch_files.iter().map(|p| p.as_path().into()))
-            .chain(deps_sources.into_iter().map(WatchFilePattern::from))
             .collect();
 
         let retain_shims = Settings::get().activate_shims
@@ -233,17 +230,20 @@ impl HookEnv {
             retain_shims,
         )?);
         patches.push(self.build_diff_operation(&diff)?);
-        patches.push(
-            self.build_session_operation(
-                &config,
-                &ts,
-                mise_env,
-                new_aliases.clone(),
-                watch_files,
-                &config_paths,
-            )
-            .await?,
-        );
+        let session = hook_env::build_session(
+            &config,
+            mise_env,
+            new_aliases.clone(),
+            self.loaded_tools(&ts),
+            watch_files,
+            deps_sources,
+            config_paths.clone(),
+        )
+        .await?;
+        patches.push(EnvDiffOperation::Add(
+            "__MISE_SESSION".into(),
+            hook_env::serialize(&session)?,
+        ));
 
         // Clear the precmd run flag after running once from precmd
         if self.reason == Some(HookReason::Precmd) && !*env::__MISE_ZSH_PRECMD_RUN {
@@ -660,36 +660,17 @@ impl HookEnv {
         ))
     }
 
-    async fn build_session_operation(
-        &self,
-        config: &Arc<Config>,
-        ts: &Toolset,
-        env: EnvMap,
-        aliases: indexmap::IndexMap<String, String>,
-        watch_files: BTreeSet<WatchFilePattern>,
-        config_paths: &IndexSet<PathBuf>,
-    ) -> Result<EnvDiffOperation> {
-        let loaded_tools = if self.status || Settings::get().status.show_tools {
+    /// The tools the session records, which the next run compares to show
+    /// which ones changed. Empty unless that status is shown.
+    fn loaded_tools(&self, ts: &Toolset) -> IndexSet<String> {
+        if self.status || Settings::get().status.show_tools {
             ts.list_current_versions()
                 .into_iter()
                 .map(|(_, tv)| format!("{}@{}", tv.short(), tv.version))
                 .collect()
         } else {
             Default::default()
-        };
-        let session = hook_env::build_session(
-            config,
-            env,
-            aliases,
-            loaded_tools,
-            watch_files,
-            config_paths.clone(),
-        )
-        .await?;
-        Ok(EnvDiffOperation::Add(
-            "__MISE_SESSION".into(),
-            hook_env::serialize(&session)?,
-        ))
+        }
     }
 }
 

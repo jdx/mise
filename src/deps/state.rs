@@ -162,6 +162,10 @@ pub(crate) fn relative_str(path: &Path, project_root: &Path) -> String {
         .to_string()
 }
 
+/// How many levels of a directory source's files are hashed: its own, its
+/// subdirectories', and theirs.
+pub(crate) const SOURCE_DIR_DEPTH: usize = 3;
+
 /// Compute blake3 hashes for a list of source files.
 ///
 /// Returns a map of relative_path → blake3_hex. Directories are skipped
@@ -178,8 +182,7 @@ pub(crate) fn hash_sources(
         }
 
         if source.is_dir() {
-            // For directories, hash all files within (up to 3 levels deep)
-            hash_dir_files(&mut hashes, source, project_root, 3)?;
+            hash_dir_files(&mut hashes, source, project_root, SOURCE_DIR_DEPTH)?;
         } else {
             let hash = file_hash_blake3(source, None)?;
             hashes.insert(relative_str(source, project_root), hash);
