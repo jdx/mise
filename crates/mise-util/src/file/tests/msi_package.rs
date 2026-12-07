@@ -428,6 +428,12 @@ fn test_windows_path_key() {
         windows_path_key("i\u{307}.txt")
     );
     assert_ne!(windows_path_key("stra\u{df}e"), windows_path_key("strasse"));
+    // NTFS maps U+1F80 to U+1F88, though the full upper case of each is two
+    // characters.
+    assert_eq!(
+        windows_path_key("\u{1f80}.txt"),
+        windows_path_key("\u{1f88}.txt")
+    );
 }
 
 #[test]

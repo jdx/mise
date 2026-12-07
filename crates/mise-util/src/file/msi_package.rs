@@ -212,18 +212,26 @@ fn read_layout(package: &mut msi::Package<File>) -> Result<Layout> {
     Ok(Layout { files, cabinets })
 }
 
-/// `path` with each character upper-cased the way Windows compares names: one
-/// character for one, as NTFS's upcase table does. A character whose upper
-/// case is several characters, such as `ß`, stays as it is, and no character
-/// is folded into a sequence, as `to_lowercase` folds `İ` into `i` and a dot.
+/// `path` with each character mapped the way Windows compares names: one
+/// character for one, as NTFS's upcase table does, so no character is folded
+/// into a sequence, as `to_lowercase` folds `İ` into `i` and a dot.
+///
+/// A character becomes its upper case. Where that is several characters, as
+/// for `ß` or the Greek `ᾀ` (whose upper case is `ἈΙ`), it becomes its
+/// lower case instead if that is one character, which puts `ᾀ` and its title
+/// case `ᾈ` together as NTFS does, and otherwise stays as it is.
 pub(super) fn windows_path_key(path: &str) -> String {
+    fn single(mut chars: impl Iterator<Item = char>) -> Option<char> {
+        match (chars.next(), chars.next()) {
+            (Some(c), None) => Some(c),
+            _ => None,
+        }
+    }
     path.chars()
         .map(|c| {
-            let mut upper = c.to_uppercase();
-            match (upper.next(), upper.next()) {
-                (Some(u), None) => u,
-                _ => c,
-            }
+            single(c.to_uppercase())
+                .or_else(|| single(c.to_lowercase()))
+                .unwrap_or(c)
         })
         .collect()
 }
