@@ -34,3 +34,19 @@ assert_contains "mise x -- chezmoi --version" "chezmoi version v2.71.1"
 # Both versions are listed as installed
 assert_contains "mise ls chezmoi --installed" "2.0.0"
 assert_contains "mise ls chezmoi --installed" "2.71.1"
+
+# A version linked into the shared dir from outside mise counts as a link, so
+# locked mode accepts it without a lockfile entry, as it does in the user's dir
+linked_target="$PWD/tmp/linked-chezmoi"
+mkdir -p "$linked_target"
+cat >"$linked_target/chezmoi" <<'SCRIPT'
+#!/usr/bin/env bash
+echo "chezmoi version v1.0.0 (linked)"
+SCRIPT
+chmod +x "$linked_target/chezmoi"
+ln -s "$linked_target" "$shared_dir/chezmoi/1.0.0"
+echo "1.0.0" >.chezmoiversion
+export MISE_LOCKFILE=1
+touch mise.lock
+assert_succeed "mise install --locked"
+assert "mise x --locked -- chezmoi --version" "chezmoi version v1.0.0 (linked)"

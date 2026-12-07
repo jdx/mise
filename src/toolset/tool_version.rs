@@ -1977,46 +1977,64 @@ fn has_linked_version(ba: &BackendArg, version: &str) -> bool {
     {
         return false;
     }
-    let installs_dir = &ba.installs_path();
-    let Ok(entries) = std::fs::read_dir(installs_dir) else {
+    // A link in a shared install dir counts too: the tool's versions may all
+    // live there, while new installs go to the user's own installs dir.
+    let tool_dir_name = ba.tool_dir_name();
+    let dirs = std::iter::once(ba.installs_path().to_path_buf()).chain(
+        env::shared_install_dirs()
+            .into_iter()
+            .map(|dir| dir.join(&tool_dir_name)),
+    );
+    has_linked_version_in(ba, dirs, version)
+}
+
+fn has_linked_version_in(
+    ba: &BackendArg,
+    dirs: impl IntoIterator<Item = PathBuf>,
+    version: &str,
+) -> bool {
+    let backend = ba.backend().ok();
+    dirs.into_iter().any(|dir| {
+        fs::read_dir(dir).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| is_linked_version_entry(ba, &entry, version, backend.as_deref()))
+        })
+    })
+}
+
+fn is_linked_version_entry(
+    ba: &BackendArg,
+    entry: &fs::DirEntry,
+    version: &str,
+    backend: Option<&dyn backend::Backend>,
+) -> bool {
+    // The name and the listing's own file type cost nothing; reading a link
+    // opens it. On Windows every alias (`latest`, `lts`, `26`) is a junction,
+    // and inside a packaged app's process tree each open of one leaks kernel
+    // memory (#16387), so only a link the request could select is read, once.
+    let Ok(file_type) = entry.file_type() else {
         return false;
     };
-    let backend = ba.backend().ok();
-    for entry in entries.flatten() {
-        // The name and the listing's own file type cost nothing; reading a link
-        // opens it. On Windows every alias (`latest`, `lts`, `26`) is a junction,
-        // and inside a packaged app's process tree each open of one leaks kernel
-        // memory (#16387), so only a link the request could select is read, once.
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_dir()
-            || !linked_name_satisfies(
-                &entry.file_name().to_string_lossy(),
-                version,
-                backend.as_deref(),
-            )
-        {
-            continue;
-        }
-        let path = entry.path();
-        let target = if file_type.is_symlink() {
-            std::fs::read_link(&path).ok()
-        } else {
-            // A link mise could not make as a symlink is a file holding its target.
-            crate::file::resolve_symlink(&path).ok().flatten()
-        };
-        // Runtime symlinks start with "./" (e.g., latest -> ./1.35.0)
-        // User-linked symlinks point to absolute paths (e.g., brew -> /opt/homebrew/opt/hk)
-        if let Some(target) = target
-            && target.is_absolute()
+    if file_type.is_dir()
+        || !linked_name_satisfies(&entry.file_name().to_string_lossy(), version, backend)
+    {
+        return false;
+    }
+    let path = entry.path();
+    let target = if file_type.is_symlink() {
+        fs::read_link(&path).ok()
+    } else {
+        // A link mise could not make as a symlink is a file holding its target.
+        crate::file::resolve_symlink(&path).ok().flatten()
+    };
+    // Runtime symlinks start with "./" (e.g., latest -> ./1.35.0)
+    // User-linked symlinks point to absolute paths (e.g., brew -> /opt/homebrew/opt/hk)
+    target.is_some_and(|target| {
+        target.is_absolute()
             && !is_mise_managed_symlink_target(&target)
             && !is_rustup_install(ba, &path, &target)
-        {
-            return true;
-        }
-    }
-    false
+    })
 }
 
 /// Whether a link named `name` is the very version `version` spells, including the
@@ -2597,6 +2615,29 @@ mod tests {
         crate::file::make_symlink_or_file(&external_target, &backend.installs_path().join("brew"))?;
 
         assert!(has_linked_version(&backend, "latest"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn has_linked_version_in_finds_links_in_a_shared_dir() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        // The user's own dir for the tool does not exist; only a shared one does.
+        let backend = test_backend(temp_dir.path().join("installs").join("dummy"));
+        let shared = temp_dir.path().join("shared").join("dummy");
+        fs::create_dir_all(&shared)?;
+        let external_target = temp_dir.path().join("external").join("tool");
+        fs::create_dir_all(&external_target)?;
+        crate::file::make_symlink_or_file(&external_target, &shared.join("2.0.0"))?;
+
+        let dirs = || [backend.installs_path().to_path_buf(), shared.clone()];
+        assert!(has_linked_version_in(&backend, dirs(), "2.0.0"));
+        assert!(!has_linked_version_in(&backend, dirs(), "3.0.0"));
+        assert!(!has_linked_version_in(
+            &backend,
+            [backend.installs_path().to_path_buf()],
+            "2.0.0"
+        ));
 
         Ok(())
     }
