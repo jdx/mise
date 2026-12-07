@@ -10,7 +10,9 @@ assert_succeed "mise dotfiles track ~/.rehomerc"
 assert "git --git-dir=$repository show HEAD:home/.rehomerc" one
 mkdir -p ~/.rehomedir
 echo inside >~/.rehomedir/file
+echo log >~/.rehomedir/skip.log
 assert_succeed "mise dotfiles track ~/.rehomedir"
+assert "git --git-dir=$repository show HEAD:home/.rehomedir/skip.log" log
 echo work-one >~/.workrc
 assert_succeed "mise dotfiles track ~/.workrc --profile work --yes"
 assert "git --git-dir=$repository show HEAD:home@work/.workrc" work-one
@@ -58,13 +60,15 @@ assert_fail "mise dotfiles save --rehome $alt/.rehomerc" "run it without paths"
 
 # a --rehome that would record a file from the old home as deleted, most
 # likely one not copied over, leaves the move unconfirmed
-assert_fail "mise dotfiles save --rehome" "--rehome would record ~/.manualrc, ~/.rehomedir/file, ~/.gitrc as deleted"
+assert_fail "mise dotfiles save --rehome" "--rehome would record ~/.manualrc, ~/.rehomedir/file, ~/.rehomedir/skip.log, ~/.gitrc as deleted"
 assert_fail "mise dotfiles save" "mise dot save --rehome"
 assert "git --git-dir=$repository show HEAD:home/.manualrc" manual
 echo manual >"$alt/.manualrc"
 echo git-default >"$alt/.gitrc"
 mkdir -p "$alt/.rehomedir"
 echo inside >"$alt/.rehomedir/file"
+# a saved file excluded since is meant to go, not copied over
+assert_succeed "mise dotfiles exclude '*.log'"
 
 # a --rehome that fails to save its checkpoint leaves the move unconfirmed
 real_git="$(command -v git)"
@@ -102,6 +106,7 @@ echo git-default-two >"$alt/.gitrc"
 assert_succeed "mise dotfiles save --rehome"
 assert "git --git-dir=$repository show HEAD:home/.rehomerc" two
 assert "git --git-dir=$repository show HEAD:home/.manualrc" "manual two"
+assert_fail "git --git-dir=$repository cat-file -e HEAD:home/.rehomedir/skip.log"
 assert "git --git-dir=$repository show HEAD:home@default/.gitrc" git-default-two
 
 # saves that do not read the work profile's files go ahead

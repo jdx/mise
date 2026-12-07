@@ -641,7 +641,7 @@ impl Store {
                 rehome_read_everything(&walk, &coverage)?;
                 if let (Some(parent), Some(tree)) = (parent_commit.as_deref(), snapshot.as_deref())
                 {
-                    rehome_keeps_everything(repo, home_state, parent, tree)?;
+                    rehome_keeps_everything(repo, tracked, home_state, parent, tree)?;
                 }
             }
             super::home_root::begin_move(repo, &uuid, home_state, unconfirmed)?;
@@ -1702,8 +1702,11 @@ fn rehome_read_everything(walk: &super::tracked::Walk, coverage: &store::Coverag
 
 /// Confirming a move must not record as deleted a file saved from the old
 /// home that is not in the new one yet: most likely it was not copied over.
+/// A file the tracked set no longer keeps (excluded since, say) is meant to
+/// go.
 fn rehome_keeps_everything(
     repo: &HistoryRepo,
+    tracked: &TrackedSet,
     home_state: &super::home_root::State,
     parent: &str,
     tree: &str,
@@ -1713,12 +1716,19 @@ fn rehome_keeps_everything(
         return Ok(());
     }
     let kept = super::home_root::home_files(repo, tree)?;
-    let missing: Vec<String> = elsewhere
-        .files
-        .keys()
-        .filter(|file| !kept.contains(*file))
-        .map(|file| super::home_root::tilde_display(file))
-        .collect();
+    let home = super::sync::layout::Roots::current().home;
+    let mut missing = vec![];
+    for file in elsewhere.files.keys() {
+        if kept.contains(file) {
+            continue;
+        }
+        let Some((_, rest)) = file.split_once('/') else {
+            continue;
+        };
+        if tracked.would_retain(&home.join(rest))? {
+            missing.push(super::home_root::tilde_display(file));
+        }
+    }
     if !missing.is_empty() {
         let them = if missing.len() == 1 { "it" } else { "them" };
         eyre::bail!(

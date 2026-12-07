@@ -248,7 +248,10 @@ pub fn pending_move(
     let Some(parent) = repo.ref_oid(HistoryRepo::HISTORY_REF)? else {
         return Ok(None);
     };
-    state(repo, published)?.refusal(repo, &parent, walk, &|_| false)
+    // a save does not read a carried stream, so neither does this
+    let held = super::held::Held::load(repo)?;
+    let streams = super::held::streams(repo, &held, Some(&parent), walk)?;
+    state(repo, published)?.refusal(repo, &parent, walk, &|index| streams.carry.contains(&index))
 }
 
 /// Before publishing the checkpoint `checkpoint` from `~`, note what it
