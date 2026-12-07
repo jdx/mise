@@ -12118,6 +12118,14 @@
             "type": "string",
             "description": "a release to follow instead of a `ref`: `latest`, or a version or version prefix such as `2`, matched against the repository's GitHub releases as for a `github:` tool",
             "pattern": "^(?!-)(?!system$)[^\\s:\\x00-\\x1f\\x7f-\\x9f]+$"
+          },
+          "patches": {
+            "type": "array",
+            "description": "patch files to apply, in order, to the skill mise fetched, relative to the config root; each is a unified diff such as `git diff` writes, with its paths relative to the skill's directory",
+            "items": {
+              "type": "string",
+              "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$"
+            }
           }
         },
         "required": ["source"],
@@ -12137,7 +12145,11 @@
           "properties": {
             "path": false,
             "ref": false,
-            "version": false
+            "version": false,
+            "patches": {
+              "type": "array",
+              "maxItems": 0
+            }
           }
         }
       },

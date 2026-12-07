@@ -18,6 +18,7 @@ export const values: Record<string, string> = {
   "skills.<key>.source": '"github:vercel-labs/agent-skills"',
   "skills.<key>.path": '"skills/web-design-guidelines"',
   "skills.<key>.ref": '"main"',
+  "skills.<key>.patches": '["patches/web-design-guidelines.patch"]',
 
   // ---------------------------------------------------------------- tools
   "tools.<tool>.ref": '"main"',
