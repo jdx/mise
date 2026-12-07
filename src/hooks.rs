@@ -417,7 +417,12 @@ pub(crate) async fn toolset_for_install_hooks(
         return None;
     }
     let mut ts = config_toolset_for_hooks(config, hook).await;
-    ts.merge(batch.clone());
+    // Before the install the batch is not resolved yet. An entry with no versions would
+    // replace the config's, taking a tool that is installed and being reinstalled, or one
+    // that `mise install` lists among the missing ones, off the PATH.
+    let mut batch = batch.clone();
+    batch.versions.retain(|_, tvl| !tvl.versions.is_empty());
+    ts.merge(batch);
     Some(ts)
 }
 

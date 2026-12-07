@@ -41,6 +41,14 @@ assert_contains_text "$output" "ran setup pre"
 assert_contains_text "$output" "ran setup post"
 assert_not_contains_text "$output" "command not found"
 
+# a plain `mise install` hands every configured tool to the batch before resolving it, and
+# the preinstall hook must still find the installed ones
+assert_succeed "mise uninstall http:other"
+output="$(mise install 2>&1)"
+assert_contains_text "$output" "ran setup pre"
+assert_contains_text "$output" "ran setup post"
+assert_not_contains_text "$output" "command not found"
+
 # a tool no config names, as with `mise install caddy`
 output="$(mise install "http:extra[url=http://127.0.0.1:$HTTP_PORT/extra.tar.gz,bin_path=extra/bin]@1.0.0" 2>&1)"
 assert_contains_text "$output" "ran setup pre"
