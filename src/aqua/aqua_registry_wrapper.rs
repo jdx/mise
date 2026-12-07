@@ -298,23 +298,14 @@ impl DownloadedRegistry {
             return Ok(source);
         }
 
-        if self.prefer_offline {
+        // prefer-offline takes a cached copy however old it is. With none there is
+        // nothing to prefer, and an install may depend on it (`mise exec` runs in
+        // this mode). The HTTP client is what refuses the download under `offline`.
+        if self.prefer_offline
+            && let Some(source) = self.cache.read_source(registry_url)?
+        {
             trace!("using cached aqua registry source due to prefer-offline mode");
-            return self
-                .cache
-                .read_source(registry_url)
-                .map_err(|err| {
-                    AquaRegistryError::RegistryNotAvailable(format!(
-                        "failed to read cached aqua registry source {} while prefer-offline mode is enabled: {err}",
-                        self.cache.source_path(registry_url).display()
-                    ))
-                })?
-                .ok_or_else(|| {
-                    AquaRegistryError::RegistryNotAvailable(format!(
-                        "failed to read cached aqua registry source {} while prefer-offline mode is enabled: cache file does not exist",
-                        self.cache.source_path(registry_url).display()
-                    ))
-                });
+            return Ok(source);
         }
 
         let pr = MultiProgressReport::get().add("aqua registry");
@@ -964,23 +955,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prefer_offline_missing_source_has_clear_error() {
+    async fn prefer_offline_downloads_a_source_only_when_none_is_cached() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", "/registry.yaml")
+            .with_body("packages: []\n")
+            .expect(1)
+            .create_async()
+            .await;
         let temp = tempfile::tempdir().unwrap();
+        let registry_url = server.url();
         let fetcher = AquaRegistry::new(
             temp.path().to_path_buf(),
-            vec!["https://example.com/aqua-registry".to_string()],
+            vec![registry_url.clone()],
             false,
             true,
-            DEFAULT_AQUA_REGISTRY_CACHE_TTL,
+            // Expire the cached copy at once: prefer-offline still reads it.
+            std::time::Duration::ZERO,
             false,
         );
+        let registry = first_downloaded_registry(&fetcher);
 
-        let err = first_downloaded_registry(&fetcher)
-            .registry_source("https://example.com/aqua-registry")
-            .await
-            .unwrap_err();
+        for _ in 0..2 {
+            let source = registry.registry_source(&registry_url).await.unwrap();
+            assert_eq!(source, "packages: []\n");
+        }
 
-        assert!(err.to_string().contains("prefer-offline mode is enabled"));
+        mock.assert_async().await;
     }
 
     #[tokio::test]

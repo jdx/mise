@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+
+# `mise exec` runs prefer-offline. With no cached copy of an aqua registry it must still download
+# it, or it cannot auto-install a package only that registry has.
+
+export MISE_AQUA_BAKED_REGISTRY=0
+export MISE_USE_VERSIONS_HOST=0
+
+mkdir -p server/registry
+printf '#!/bin/sh\necho acme-tool-ran\n' >server/acme-tool
+start_http_server --dir server
+cat <<YAML >server/registry/registry.yaml
+packages:
+  - type: http
+    repo_owner: acme
+    repo_name: acme-tool
+    url: http://127.0.0.1:$HTTP_PORT/acme-tool
+    format: raw
+YAML
+export MISE_AQUA_REGISTRIES="http://127.0.0.1:$HTTP_PORT/registry"
+# the version list lookup stays local, and finds nothing
+export MISE_URL_REPLACEMENTS="{\"https://api.github.com\":\"http://127.0.0.1:$HTTP_PORT/api\"}"
+
+# offline never downloads it
+assert_fail_contains "MISE_OFFLINE=1 mise x aqua:acme/acme-tool@1.0.0 -- acme-tool" "offline mode is enabled"
+
+assert "mise x aqua:acme/acme-tool@1.0.0 -- acme-tool" "acme-tool-ran"
+
+# the cached copy is then enough, even with the registry gone
+rm server/registry/registry.yaml
+mise uninstall aqua:acme/acme-tool@1.0.0
+assert "MISE_AQUA_REGISTRY_CACHE_TTL=0s mise x aqua:acme/acme-tool@1.0.0 -- acme-tool" "acme-tool-ran"
