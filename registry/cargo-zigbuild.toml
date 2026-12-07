@@ -1,4 +1,5 @@
 backends = ["aqua:rust-cross/cargo-zigbuild"]
+bins = ["cargo-zigbuild"]
 description = "Compile Cargo project with zig as linker"
 test = { cmd = "cargo-zigbuild --version", expected = "cargo-zigbuild {{version}}" }
 version_order = "semver"
