@@ -543,8 +543,9 @@ url = "https://example.com/releases/my-tool-1.0.0.msi"
 strip_components = 2
 ```
 
-To see how deep the files are, install once without `strip_components` and look
-in the directory that `mise where http:my-tool` prints.
+To see how deep the files are, install once with `strip_components = 0`, which
+also turns off the automatic stripping, and look in the directory that
+`mise where http:my-tool` prints.
 
 mise rejects a package that keeps its files outside the `.msi` (in a separate
 cabinet or as loose files), splits a cabinet across several files, or uses

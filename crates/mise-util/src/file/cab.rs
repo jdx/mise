@@ -295,6 +295,21 @@ impl Decoder {
     }
 }
 
+/// The checksum of a data block, [MS-CAB] 2.6: the XOR of `data` as
+/// little-endian 32-bit words, starting from `seed`. Up to three bytes left
+/// over make one more word, the first of them its most significant byte. A
+/// block's checksum is that of its data, then of its sizes and reserved bytes.
+fn checksum(data: &[u8], seed: u32) -> u32 {
+    let (words, rest) = data.as_chunks::<4>();
+    let sum = words
+        .iter()
+        .fold(seed, |sum, word| sum ^ u32::from_le_bytes(*word));
+    let tail = rest
+        .iter()
+        .fold(0, |tail, byte| (tail << 8) | u32::from(*byte));
+    sum ^ tail
+}
+
 /// Takes `n` bytes from `budget`, or nothing if it has fewer left.
 fn take_from_budget(budget: &AtomicU64, n: u64) -> Option<()> {
     let mut left = budget.load(Ordering::Relaxed);
@@ -361,11 +376,17 @@ impl FolderReader<'_> {
             return Ok(false);
         }
         let mut r = Bytes::at(self.data, self.next_block_pos);
-        r.u32()?; // checksum
+        let expected = r.u32()?;
+        let header_pos = r.pos;
         let packed_len = r.u16()?;
         let len = usize::from(r.u16()?);
         r.take(self.data_reserve)?;
+        let header = &self.data[header_pos..r.pos];
         let packed = r.take(packed_len.into())?;
+        // Zero means the block has no checksum.
+        if expected != 0 && checksum(header, checksum(packed, 0)) != expected {
+            bail!("cabinet has a data block that fails its checksum");
+        }
         if len > MAX_BLOCK_LEN {
             bail!("cabinet has a data block that unpacks to more than {MAX_BLOCK_LEN} bytes");
         }

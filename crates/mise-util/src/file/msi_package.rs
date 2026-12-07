@@ -189,7 +189,14 @@ fn read_layout(package: &mut msi::Package<File>) -> Result<Layout> {
     let mut cabinets = vec![];
     for row in select(package, "Media", &["Cabinet"])? {
         match string(&row, "Cabinet") {
-            Some(cabinet) if cabinet.starts_with('#') => cabinets.push(cabinet[1..].to_string()),
+            // Each cabinet is read once, however many rows name it, so the
+            // cabinets held in memory are never more than the package's size.
+            Some(cabinet) if cabinet.starts_with('#') => {
+                let name = cabinet[1..].to_string();
+                if !cabinets.contains(&name) {
+                    cabinets.push(name);
+                }
+            }
             Some(cabinet) if !cabinet.is_empty() => bail!(
                 "msi package keeps its files in {cabinet}, a cabinet outside the package, which is not supported"
             ),
@@ -275,22 +282,25 @@ fn unmsi_inner(archive: &Path, dest: &Path, opts: &ExtractOptions<'_>) -> Result
 
     // Where each file goes once `strip_components` leading directories are
     // dropped. When two files land on the same path, the one installed last
-    // wins, as it would in an install.
+    // wins, as it would in an install. Paths that differ only in case are the
+    // same path, as they are on Windows, so that two threads never write one
+    // file.
     let mut targets: HashMap<&str, PathBuf> = HashMap::new();
-    let mut by_path: HashMap<PathBuf, &PackageFile> = HashMap::new();
+    let mut by_path: HashMap<String, (PathBuf, &PackageFile)> = HashMap::new();
     for file in &layout.files {
         if file.path.len() <= opts.strip_components {
             continue;
         }
-        let rel: PathBuf = file.path[opts.strip_components..].iter().collect();
-        match by_path.get(&rel) {
-            Some(other) if other.sequence > file.sequence => {}
+        let rel = &file.path[opts.strip_components..];
+        let key = rel.join("/").to_lowercase();
+        match by_path.get(&key) {
+            Some((_, other)) if other.sequence > file.sequence => {}
             _ => {
-                by_path.insert(rel, file);
+                by_path.insert(key, (rel.iter().collect(), file));
             }
         }
     }
-    for (rel, file) in by_path {
+    for (rel, file) in by_path.into_values() {
         targets.insert(&file.key, dest.join(rel));
     }
 

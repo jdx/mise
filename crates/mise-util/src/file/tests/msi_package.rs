@@ -32,25 +32,35 @@ const DIRECTORIES: &[(&str, Option<&str>, &str)] = &[
 /// A package whose files are in an MSZIP folder and an uncompressed one of an
 /// embedded cabinet, with the given Media table cabinet name.
 fn build_package(path: &Path, directories: &[(&str, Option<&str>, &str)], files: &[TestFile]) {
-    build_package_with_cabinet(path, directories, files, "#data.cab");
+    build_package_with_cabinet(path, directories, files, "#data.cab", |_| {});
 }
 
+/// The time every file of a test cabinet is stamped with: 2020-03-04 05:06:08.
+const CAB_FILE_TIME: u64 = 1_583_298_368;
+
+/// [`build_package`], with `cabinet` as the Media table's cabinet name and
+/// `tamper` applied to the cabinet's bytes before they are embedded.
 fn build_package_with_cabinet(
     path: &Path,
     directories: &[(&str, Option<&str>, &str)],
     files: &[TestFile],
     cabinet: &str,
+    tamper: fn(&mut Vec<u8>),
 ) {
+    let datetime = time::PrimitiveDateTime::new(
+        time::Date::from_calendar_date(2020, time::Month::March, 4).unwrap(),
+        time::Time::from_hms(5, 6, 8).unwrap(),
+    );
     let mut builder = ::cab::CabinetBuilder::new();
     let (compressed, stored) = files.split_at(files.len().div_ceil(2));
     let folder = builder.add_folder(::cab::CompressionType::MsZip);
     for file in compressed {
-        folder.add_file(file.key);
+        folder.add_file(file.key).set_datetime(datetime);
     }
     if !stored.is_empty() {
         let folder = builder.add_folder(::cab::CompressionType::None);
         for file in stored {
-            folder.add_file(file.key);
+            folder.add_file(file.key).set_datetime(datetime);
         }
     }
     let mut writer = builder.build(Cursor::new(Vec::new())).unwrap();
@@ -58,7 +68,8 @@ fn build_package_with_cabinet(
         let file = files.iter().find(|f| f.key == entry.file_name()).unwrap();
         entry.write_all(&file.data).unwrap();
     }
-    let cab = writer.finish().unwrap().into_inner();
+    let mut cab = writer.finish().unwrap().into_inner();
+    tamper(&mut cab);
 
     let mut package =
         msi::Package::create(msi::PackageType::Installer, Cursor::new(Vec::new())).unwrap();
@@ -338,20 +349,119 @@ fn test_extract_msi_preserves_mtime() {
         &ExtractOptions::default(),
     )
     .unwrap();
-    // The cab crate stamps files with the time they were added.
+    // The cabinet's MS-DOS time, read as UTC.
+    let mtime = |path: &str| {
+        dest.join(path)
+            .metadata()
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    assert_eq!(mtime("Vendor/App/tool.exe"), CAB_FILE_TIME);
+    assert_eq!(mtime("Vendor/App/README.txt"), CAB_FILE_TIME);
+
+    let dest = dir.path().join("now");
+    extract_archive(
+        &archive,
+        &dest,
+        ExtractionFormat::Msi,
+        &ExtractOptions {
+            preserve_mtime: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let mtime = dest
         .join("Vendor/App/tool.exe")
         .metadata()
         .unwrap()
         .modified()
         .unwrap();
-    let age = SystemTime::now()
-        .duration_since(mtime)
-        .unwrap_or_default()
-        .as_secs();
-    // MS-DOS times are local time and have a 2 second resolution; read as UTC
-    // they are off by at most a time zone.
-    assert!(age < 15 * 3600, "{age}");
+    assert!(mtime > SystemTime::UNIX_EPOCH + Duration::from_secs(CAB_FILE_TIME + 1));
+}
+
+#[test]
+fn test_extract_msi_case_variant_paths_are_one_file() {
+    // Different folders, so without merging them two threads would write the
+    // same file on Windows.
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("app.msi");
+    build_package(
+        &archive,
+        DIRECTORIES,
+        &[
+            test_file("tool_old", "APPDIR", "Tool.exe", b"old"),
+            test_file("tool_new", "APPDIR", "tool.exe", b"new"),
+        ],
+    );
+
+    let dest = dir.path().join("out");
+    extract_archive(
+        &archive,
+        &dest,
+        ExtractionFormat::Msi,
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    let app = dest.join("Vendor/App");
+    let names: Vec<_> = std::fs::read_dir(&app)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["tool.exe"]);
+    assert_eq!(std::fs::read(app.join("tool.exe")).unwrap(), b"new");
+}
+
+#[test]
+fn test_extract_msi_cabinet_named_by_several_media_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("app.msi");
+    build_package(&archive, DIRECTORIES, &app_files());
+    let mut package = msi::open_rw(&archive).unwrap();
+    package
+        .insert_rows(msi::Insert::into("Media").row(vec![
+            msi::Value::from(2i16),
+            msi::Value::from(100),
+            msi::Value::from("#data.cab"),
+        ]))
+        .unwrap();
+    package.flush().unwrap();
+    drop(package);
+
+    let dest = dir.path().join("out");
+    extract_archive(
+        &archive,
+        &dest,
+        ExtractionFormat::Msi,
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(dest.join("Vendor/App/tool.exe")).unwrap(),
+        b"tool binary"
+    );
+}
+
+#[test]
+fn test_extract_msi_rejects_a_damaged_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("app.msi");
+    // README.txt is in the uncompressed folder, so its bytes appear as they are.
+    build_package_with_cabinet(&archive, DIRECTORIES, &app_files(), "#data.cab", |cab| {
+        let at = cab.windows(7).position(|w| w == b"read me").unwrap();
+        cab[at] = b'R';
+    });
+    let err = extract_archive(
+        &archive,
+        &dir.path().join("out"),
+        ExtractionFormat::Msi,
+        &ExtractOptions::default(),
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("checksum"), "{err:#}");
 }
 
 #[test]
@@ -442,7 +552,7 @@ fn test_extract_msi_rejects_directory_cycle() {
 fn test_extract_msi_rejects_external_cabinet() {
     let dir = tempfile::tempdir().unwrap();
     let archive = dir.path().join("app.msi");
-    build_package_with_cabinet(&archive, DIRECTORIES, &app_files(), "data.cab");
+    build_package_with_cabinet(&archive, DIRECTORIES, &app_files(), "data.cab", |_| {});
     let err = extract_archive(
         &archive,
         &dir.path().join("out"),
