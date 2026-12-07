@@ -368,18 +368,13 @@ pub async fn run_uninstall_hooks(
         return;
     }
     // Most removals have no hook to run, and resolving a toolset for them would be wasted.
-    match config.hooks().await {
-        Ok(hooks) if hooks.iter().any(|(_, _, h)| h.hook == hook) => {}
-        Ok(_) => return,
-        Err(err) => {
-            warn!("failed to load {hook} hooks: {err:#}");
-            return;
-        }
+    if !has_hook(config, hook).await {
+        return;
     }
     let ts = if dry_run {
         Toolset::default()
     } else {
-        toolset_for_uninstall_hooks(config).await
+        config_toolset_for_hooks(config, hook).await
     };
     run_one_hook_with_context(
         config,
@@ -393,15 +388,49 @@ pub async fn run_uninstall_hooks(
     .await;
 }
 
-/// The tools of an uninstall hook's environment. Resolved here rather than through
+/// Whether a loaded config defines a `hook` hook. Hooks that fail to load are reported and
+/// count as none.
+async fn has_hook(config: &Arc<Config>, hook: Hooks) -> bool {
+    match config.hooks().await {
+        Ok(hooks) => hooks.iter().any(|(_, _, h)| h.hook == hook),
+        Err(err) => {
+            warn!("failed to load {hook} hooks: {err:#}");
+            false
+        }
+    }
+}
+
+/// The tools of an install hook's environment: the ones the config selects, with the
+/// versions in `batch` in place of theirs. `batch` holds only what the command installs, so
+/// on its own `mise install caddy` would leave the project's other tools off the PATH of a
+/// hook that calls them. `None` when no `hook` hook is defined, so that most installs do
+/// not resolve a second toolset.
+pub(crate) async fn toolset_for_install_hooks(
+    config: &Arc<Config>,
+    hook: Hooks,
+    batch: &Toolset,
+) -> Option<Toolset> {
+    if Settings::no_hooks() || Settings::get().no_hooks.unwrap_or(false) || Settings::get().safe {
+        return None;
+    }
+    if !has_hook(config, hook).await {
+        return None;
+    }
+    let mut ts = config_toolset_for_hooks(config, hook).await;
+    ts.merge(batch.clone());
+    Some(ts)
+}
+
+/// The tools the config selects, for a hook's environment. Resolved here rather than through
 /// `get_toolset`, which caches on the config a toolset that would still list the versions
-/// being removed, and offline, since removing a tool should not wait on version lookups.
-/// A failure costs the hook some of its environment, never its run.
-async fn toolset_for_uninstall_hooks(config: &Arc<Config>) -> Toolset {
+/// being removed (or, before an install, the versions being replaced), and offline, since
+/// installing or removing a tool should not wait on lookups for the others. A failure costs
+/// the hook some of its environment, never its run.
+async fn config_toolset_for_hooks(config: &Arc<Config>, hook: Hooks) -> Toolset {
     let mut ts = match config.get_tool_request_set().await {
         Ok(requests) => Toolset::from(requests.clone()),
         Err(err) => {
-            warn!("failed to load tools for uninstall hooks: {err:#}");
+            warn!("failed to load tools for {hook} hooks: {err:#}");
             return Toolset::default();
         }
     };
@@ -410,7 +439,7 @@ async fn toolset_for_uninstall_hooks(config: &Arc<Config>) -> Toolset {
         ..ResolveOptions::without_lockfile_warnings()
     };
     if let Err(err) = ts.resolve_with_opts(config, &opts).await {
-        warn!("failed to resolve tools for uninstall hooks: {err:#}");
+        warn!("failed to resolve tools for {hook} hooks: {err:#}");
     }
     ts
 }

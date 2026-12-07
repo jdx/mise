@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# `mise install <tool>` installs only the named tool, but its preinstall and postinstall
+# hooks still see the project's other tools on PATH.
+# https://github.com/jdx/mise/issues/16549
+
+FIXTURES="$TMPDIR/install-named-tool-fixtures"
+for name in setup other extra; do
+  mkdir -p "$FIXTURES/$name/bin"
+  cat >"$FIXTURES/$name/bin/$name" <<EOF
+#!/usr/bin/env bash
+echo "ran $name \$*"
+EOF
+  chmod +x "$FIXTURES/$name/bin/$name"
+  tar czf "$FIXTURES/$name.tar.gz" -C "$FIXTURES" "$name"
+done
+
+start_http_server --dir "$FIXTURES"
+
+cat <<EOF >mise.toml
+[hooks]
+preinstall = "setup pre"
+postinstall = "setup post"
+
+[tools."http:setup"]
+version = "1.0.0"
+url = "http://127.0.0.1:$HTTP_PORT/setup.tar.gz"
+bin_path = "setup/bin"
+
+[tools."http:other"]
+version = "1.0.0"
+url = "http://127.0.0.1:$HTTP_PORT/other.tar.gz"
+bin_path = "other/bin"
+EOF
+
+assert_succeed "mise install"
+assert_succeed "mise uninstall http:other"
+
+# a configured tool other than the one the hooks call
+output="$(mise install http:other 2>&1)"
+assert_contains_text "$output" "ran setup pre"
+assert_contains_text "$output" "ran setup post"
+assert_not_contains_text "$output" "command not found"
+
+# a tool no config names, as with `mise install caddy`
+output="$(mise install "http:extra[url=http://127.0.0.1:$HTTP_PORT/extra.tar.gz,bin_path=extra/bin]@1.0.0" 2>&1)"
+assert_contains_text "$output" "ran setup pre"
+assert_contains_text "$output" "ran setup post"
+assert_not_contains_text "$output" "command not found"
