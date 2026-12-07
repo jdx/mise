@@ -437,7 +437,12 @@ fn global_config_checkout() -> Result<Option<PathBuf>> {
     if top != resolved && !crate::file::is_symlink_or_junction(&dir) {
         return Ok(None);
     }
-    if git_stdout(&top, ["rev-parse", "--symbolic-full-name", "@{upstream}"]).is_none() {
+    // `%(upstream)` rather than `@{upstream}`, which MSYS2's git would
+    // receive brace-expanded; it is empty for a branch with no upstream, and
+    // a detached HEAD has no branch
+    let upstream = git_stdout(&top, ["symbolic-ref", "-q", "HEAD"])
+        .and_then(|branch| git_stdout(&top, ["for-each-ref", "--format=%(upstream)", &branch]));
+    if upstream.is_none_or(|upstream| upstream.is_empty()) {
         debug!(
             "bootstrap: {} has no upstream to fast-forward from",
             top.display_user()

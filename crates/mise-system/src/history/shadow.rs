@@ -1740,10 +1740,10 @@ impl HistoryRepo {
 
     /// The tree of a commit.
     pub(crate) fn output_tree_of(&self, commit: &str) -> Result<String> {
-        self.output_str(PlumbingCall::new([
-            "rev-parse",
-            &format!("{commit}^{{tree}}"),
-        ]))
+        // `<commit>:` (an empty path) names the commit's root tree. The
+        // `^{tree}` spelling would not survive MSYS2's git, whose runtime
+        // brace-expands it to `^tree` before git sees it.
+        self.output_str(PlumbingCall::new(["rev-parse", &format!("{commit}:")]))
     }
 
     /// The object at `path` inside `tree_ish`: its mode and oid.

@@ -464,7 +464,7 @@ impl Git {
     /// Returns `None` when the repository has no such commit.
     pub fn resolve_commit(&self, rev: &str) -> Result<Option<String>> {
         validate_revision("revision", rev)?;
-        let spec = format!("{rev}^{{commit}}");
+        let spec = peel_to_commit(rev);
         let output = git_cmd!(&self.dir, "rev-parse", "--verify", "--quiet", &spec)
             .stdout_capture()
             .stderr_null()
@@ -652,7 +652,7 @@ impl Git {
 
     fn commit_id(&self, revision: &str) -> Result<String> {
         validate_revision("revision", revision)?;
-        let spec = format!("{revision}^{{commit}}");
+        let spec = peel_to_commit(revision);
         Ok(git_cmd_read!(
             &self.dir,
             "rev-parse",
@@ -915,15 +915,26 @@ const NO_REPLACE_OBJECTS: &str = "--no-replace-objects";
 ///
 /// `git checkout <name>` switches to a local branch called `<name>` before it
 /// considers `<name>` as a commit, and the remote names the branch a clone
-/// starts on. `^{commit}` cannot be part of a ref name, so git resolves the
-/// result as a revision, where a full object ID wins over a ref spelled the
-/// same way, and checks it out detached.
+/// starts on. `^` cannot be part of a ref name, so git resolves the result
+/// of [`peel_to_commit`] as a revision, where a full object ID wins over a
+/// ref spelled the same way, and checks it out detached.
 fn checkout_target(gitref: &str) -> String {
     if looks_like_sha(gitref) {
-        format!("{gitref}^{{commit}}")
+        peel_to_commit(gitref)
     } else {
         gitref.to_string()
     }
+}
+
+/// The revision naming the commit `rev` points at, peeling a tag, which
+/// fails for a tree or a blob.
+///
+/// This is `<rev>^0` rather than the equivalent `<rev>^{commit}`: a native
+/// Windows mise can run MSYS2's git, whose runtime brace-expands its
+/// command-line arguments, so `^{commit}` would reach git as `^commit`.
+/// No argument mise gives git may hold `{`, `}`, or a glob character.
+pub fn peel_to_commit(rev: &str) -> String {
+    format!("{rev}^0")
 }
 
 /// Whether `s` looks like a commit SHA shortened below its full length.

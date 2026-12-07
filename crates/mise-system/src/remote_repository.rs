@@ -553,13 +553,7 @@ mod tests {
         preview_source(&next, &dest, true).unwrap();
         assert_eq!(git(&dest, &["rev-parse", "HEAD"]).unwrap(), source.revision);
         // and nothing was fetched into it: the new revision is not there
-        assert!(
-            git(
-                &dest,
-                &["cat-file", "-e", &format!("{}^{{commit}}", next.revision)]
-            )
-            .is_err()
-        );
+        assert!(git(&dest, &["cat-file", "-e", &format!("{}^0", next.revision)]).is_err());
         std::fs::write(dest.join("config.toml"), "dirty").unwrap();
         assert!(preview_source(&next, &dest, true).is_err());
         // adoption is previewed without writing git metadata; a conflict
@@ -588,7 +582,15 @@ mod tests {
             source.origin
         );
         assert_eq!(
-            git(&dest, &["rev-parse", "--abbrev-ref", "@{upstream}"]).unwrap(),
+            git(
+                &dest,
+                &[
+                    "for-each-ref",
+                    "--format=%(upstream:short)",
+                    &git(&dest, &["symbolic-ref", "HEAD"]).unwrap(),
+                ]
+            )
+            .unwrap(),
             "origin/main"
         );
         std::fs::write(dest.join("config.local.toml"), "local").unwrap();
@@ -603,7 +605,7 @@ mod tests {
         install_source(&next, &dest, true).unwrap();
         assert_eq!(git(&dest, &["rev-parse", "HEAD"]).unwrap(), next.revision);
         assert_eq!(
-            git(&dest, &["rev-parse", "@{upstream}"]).unwrap(),
+            git(&dest, &["rev-parse", "refs/remotes/origin/main"]).unwrap(),
             next.revision
         );
         assert_eq!(
