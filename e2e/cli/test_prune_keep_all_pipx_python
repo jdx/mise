@@ -62,6 +62,14 @@ rm "$env_dir/.mise-uv/python.json"
 assert_contains "mise prune --dry-run 2>&1" "python@3.12.0"
 assert_not_contains "mise prune --dry-run 2>&1" "python@3.12.1"
 
+# so does a virtualenv whose links cannot be read (root can read them anyway)
+if [[ $(id -u) != 0 ]]; then
+  chmod 000 "$env_dir/fakepkg/bin"
+  assert_contains "mise prune --dry-run 2>&1" "keeping every Python installation"
+  assert_not_contains "mise prune --dry-run 2>&1" "python@3.11.0"
+  chmod 755 "$env_dir/fakepkg/bin"
+fi
+
 # a receipt that cannot be mapped keeps every Python, with a warning
 echo '["/nonexistent/python3", "core:python:9.9.9:abc"]' >"$env_dir/.mise-uv/python.json"
 assert_contains "mise prune --dry-run 2>&1" "keeping every Python installation"

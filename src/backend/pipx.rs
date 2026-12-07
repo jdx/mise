@@ -2199,7 +2199,7 @@ fn ensure_minor_version_symlink(installs_dir: &Path, full_version_path: &Path) -
 fn venv_dirs(install_path: &Path) -> Result<Vec<PathBuf>> {
     let mut venv_dirs = vec![];
     for base in [install_path.to_path_buf(), install_path.join("venvs")] {
-        for name in file::dir_subdirs(&base)? {
+        for name in crate::file::dir_subdirs(&base)? {
             venv_dirs.push(base.join(name));
         }
     }
@@ -2212,11 +2212,28 @@ fn venv_dirs(install_path: &Path) -> Result<Vec<PathBuf>> {
 pub(crate) fn venv_interpreters(install_path: &Path) -> Result<Vec<PathBuf>> {
     let mut venvs = venv_dirs(install_path)?;
     venvs.push(install_path.join(".mise-uv/.venv"));
-    Ok(venvs
-        .iter()
-        .flat_map(|venv| ["python", "python3"].map(|name| venv.join("bin").join(name)))
-        .filter(|python| python.is_symlink())
-        .collect())
+    let mut interpreters = vec![];
+    for venv in venvs {
+        for name in ["python", "python3"] {
+            let python = venv.join("bin").join(name);
+            // `is_symlink` would pass over a link in a directory that cannot be
+            // read, and the caller must not take that for there being none.
+            match python.symlink_metadata() {
+                Ok(metadata) if metadata.is_symlink() => interpreters.push(python),
+                Ok(_) => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(err) => bail!(
+                    "cannot safely prune: failed to read {}: {err}",
+                    python.display()
+                ),
+            }
+        }
+    }
+    Ok(interpreters)
 }
 
 /// Fix the venv Python symlinks to use mise's minor version path
