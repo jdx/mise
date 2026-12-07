@@ -416,6 +416,21 @@ fn test_extract_msi_case_variant_paths_are_one_file() {
 }
 
 #[test]
+fn test_windows_path_key() {
+    use crate::file::msi_package::windows_path_key;
+    assert_eq!(
+        windows_path_key("App/Tool.exe"),
+        windows_path_key("app/tool.EXE")
+    );
+    // Windows keeps these apart: its upcase table maps one character to one.
+    assert_ne!(
+        windows_path_key("\u{130}.txt"),
+        windows_path_key("i\u{307}.txt")
+    );
+    assert_ne!(windows_path_key("stra\u{df}e"), windows_path_key("strasse"));
+}
+
+#[test]
 fn test_extract_msi_cabinet_named_by_several_media_rows() {
     let dir = tempfile::tempdir().unwrap();
     let archive = dir.path().join("app.msi");

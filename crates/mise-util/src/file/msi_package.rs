@@ -212,6 +212,22 @@ fn read_layout(package: &mut msi::Package<File>) -> Result<Layout> {
     Ok(Layout { files, cabinets })
 }
 
+/// `path` with each character upper-cased the way Windows compares names: one
+/// character for one, as NTFS's upcase table does. A character whose upper
+/// case is several characters, such as `ß`, stays as it is, and no character
+/// is folded into a sequence, as `to_lowercase` folds `İ` into `i` and a dot.
+pub(super) fn windows_path_key(path: &str) -> String {
+    path.chars()
+        .map(|c| {
+            let mut upper = c.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(u), None) => u,
+                _ => c,
+            }
+        })
+        .collect()
+}
+
 fn open_package(archive: &Path) -> Result<msi::Package<File>> {
     msi::open(archive)
         .wrap_err_with(|| format!("failed to open msi package: {}", display_path(archive)))
@@ -298,7 +314,7 @@ fn unmsi_inner(archive: &Path, dest: &Path, opts: &ExtractOptions<'_>) -> Result
             continue;
         }
         let rel = &file.path[opts.strip_components..];
-        let key = rel.join("/").to_lowercase();
+        let key = windows_path_key(&rel.join("/"));
         match by_path.get(&key) {
             Some((_, other)) if other.sequence > file.sequence => {}
             _ => {
