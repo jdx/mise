@@ -2189,3 +2189,564 @@ fn test_srcs_keep_exe_for_raw_windows_download_with_files() {
             .unwrap();
     assert_eq!(links[0].src, PathBuf::from("install").join("sonar"));
 }
+
+fn files_pkg(files: &[(&str, Option<&str>)]) -> AquaPackage {
+    let mut pkg = AquaPackage::default();
+    pkg.files = files
+        .iter()
+        .map(|(name, src)| AquaFile {
+            name: name.to_string(),
+            src: src.map(str::to_string),
+            ..Default::default()
+        })
+        .collect();
+    pkg
+}
+
+fn renamed_dsts(pkg: &AquaPackage, root: &Path, rename: &str) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let value: toml::Table = toml::from_str(&format!("rename_exe = {rename}")).unwrap();
+    let links = AquaBackend::srcs_for_platform(pkg, "1.0.0", root, "linux", "amd64").unwrap();
+    Ok(AquaBackend::renamed_links(links, &value["rename_exe"])?
+        .into_iter()
+        .map(|link| (link.src, link.dst))
+        .collect())
+}
+
+#[test]
+fn test_rename_exe_exposes_the_single_executable_under_a_new_name() {
+    // krew's recipe: `files: [{name: krew, src: krew-{{.OS}}_{{.Arch}}}]`.
+    let pkg = files_pkg(&[("krew", Some("krew-{{.OS}}_{{.Arch}}"))]);
+    let root = Path::new("install");
+    assert_eq!(
+        renamed_dsts(&pkg, root, r#""kubectl-krew""#).unwrap(),
+        vec![(root.join("krew-linux_amd64"), root.join("kubectl-krew"))]
+    );
+    // The table form names the registry's executable.
+    assert_eq!(
+        renamed_dsts(&pkg, root, r#"{ krew = "kubectl-krew" }"#).unwrap(),
+        renamed_dsts(&pkg, root, r#""kubectl-krew""#).unwrap()
+    );
+}
+
+#[test]
+fn test_rename_exe_table_renames_matching_executables_only() {
+    let pkg = files_pkg(&[("ols", Some("bin/ols")), ("odinfmt", Some("bin/odinfmt"))]);
+    let root = Path::new("install");
+    assert_eq!(
+        renamed_dsts(&pkg, root, r#"{ "odin*" = "fmt" }"#).unwrap(),
+        vec![
+            (root.join("bin/ols"), root.join("bin/ols")),
+            (root.join("bin/odinfmt"), root.join("bin/fmt")),
+        ]
+    );
+    // A name the package does not have renames nothing.
+    assert_eq!(
+        renamed_dsts(&pkg, root, r#"{ missing = "x" }"#).unwrap(),
+        vec![
+            (root.join("bin/ols"), root.join("bin/ols")),
+            (root.join("bin/odinfmt"), root.join("bin/odinfmt")),
+        ]
+    );
+}
+
+#[test]
+fn test_rename_exe_rejects_ambiguous_and_unsafe_renames() {
+    let pkg = files_pkg(&[("ols", Some("bin/ols")), ("odinfmt", Some("bin/odinfmt"))]);
+    let root = Path::new("install");
+    let err = renamed_dsts(&pkg, root, r#""x""#).unwrap_err().to_string();
+    assert!(err.contains("needs a package with one executable"), "{err}");
+    assert!(err.contains(r#"rename_exe = { "ols" = "x" }"#), "{err}");
+
+    let err = renamed_dsts(&pkg, root, r#"{ ols = "odinfmt" }"#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("the same name, `odinfmt`"), "{err}");
+    let err = renamed_dsts(&pkg, root, r#"{ "*" = "x" }"#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("the same name, `x`"), "{err}");
+
+    for bad in [r#""../x""#, r#""a/b""#, r#"{ ols = "../x" }"#] {
+        assert!(renamed_dsts(&pkg, root, bad).is_err(), "{bad}");
+    }
+    assert!(renamed_dsts(&pkg, root, r#"{ ols = 1 }"#).is_err());
+    assert!(renamed_dsts(&pkg, root, "true").is_err());
+}
+
+#[test]
+fn test_rename_exe_keeps_the_windows_extension() {
+    let pkg = files_pkg(&[("krew", Some("krew-{{.OS}}_{{.Arch}}.exe"))]);
+    let root = Path::new("install");
+    let links = AquaBackend::srcs_for_platform(&pkg, "1.0.0", root, "windows", "amd64").unwrap();
+    let value = toml::Value::Table(toml::from_str(r#"krew = "kubectl-krew""#).unwrap());
+    let renamed = AquaBackend::renamed_links(links, &value).unwrap();
+    assert_eq!(
+        renamed.iter().map(|l| l.dst.clone()).collect_vec(),
+        vec![root.join("kubectl-krew.exe")]
+    );
+    assert_eq!(without_windows_exe_suffix("krew.EXE"), "krew");
+    assert_eq!(without_windows_exe_suffix("krew"), "krew");
+}
+
+#[test]
+fn test_rename_installed_links_moves_an_executable_at_its_own_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("tool"), "bin").unwrap();
+    let pkg = files_pkg(&[("tool", None)]);
+    let links = AquaBackend::srcs_for_platform(&pkg, "1.0.0", root, "linux", "amd64").unwrap();
+    let renamed =
+        AquaBackend::rename_installed_links(links, &toml::Value::String("renamed".into()), root)
+            .unwrap();
+    assert_eq!(
+        renamed
+            .iter()
+            .map(|l| (l.src.clone(), l.dst.clone()))
+            .collect_vec(),
+        vec![(root.join("renamed"), root.join("renamed"))]
+    );
+    assert!(!root.join("tool").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("renamed")).unwrap(),
+        "bin"
+    );
+}
+
+#[test]
+fn test_rename_installed_links_keeps_a_file_another_link_uses() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("tool"), "bin").unwrap();
+    // `alias` is a second name for `tool`, so `tool` must stay where it is.
+    let pkg = files_pkg(&[("tool", None), ("alias", Some("tool"))]);
+    let links = AquaBackend::srcs_for_platform(&pkg, "1.0.0", root, "linux", "amd64").unwrap();
+    let value = toml::Value::Table(toml::from_str(r#"tool = "renamed""#).unwrap());
+    let renamed = AquaBackend::rename_installed_links(links, &value, root).unwrap();
+    assert_eq!(
+        renamed
+            .iter()
+            .map(|l| (l.src.clone(), l.dst.clone()))
+            .collect_vec(),
+        vec![
+            (root.join("tool"), root.join("renamed")),
+            (root.join("tool"), root.join("alias")),
+        ]
+    );
+    assert!(root.join("tool").exists());
+}
+
+#[test]
+fn test_rename_exe_is_not_an_aqua_var_but_is_part_of_the_identity() {
+    let backend = AquaBackend::from_arg(BackendArg::new(
+        "krew".to_string(),
+        Some("aqua:kubernetes-sigs/krew".to_string()),
+    ));
+    let identity = |options: &str| {
+        let options: ToolVersionOptions = toml::from_str(options).unwrap();
+        let request = ToolRequest::new_with_options(
+            backend.ba().clone(),
+            "0.4.5",
+            options,
+            crate::toolset::ToolSource::Argument,
+        )
+        .unwrap();
+        let tv = ToolVersion::new(request, "0.4.5".to_string());
+        let literal = tv.request.options().literal();
+        let lockfile = AquaOptions::new(&literal).lockfile_options().unwrap();
+        (lockfile, backend.install_identity_options(&tv))
+    };
+    let (lockfile, renamed) = identity(r#"rename_exe = "kubectl-krew""#);
+    assert!(lockfile.is_empty(), "{lockfile:?}");
+    assert_eq!(
+        renamed.get("rename_exe").map(String::as_str),
+        Some("kubectl-krew")
+    );
+    assert_ne!(renamed, identity("").1);
+    assert_ne!(
+        identity(r#"rename_exe = { krew = "kubectl-krew" }"#).1,
+        identity(r#"rename_exe = { krew = "other" }"#).1
+    );
+}
+
+#[test]
+fn test_rename_exe_rejects_names_that_differ_only_in_case() {
+    let pkg = files_pkg(&[("uv", None), ("uvx", None)]);
+    let root = Path::new("install");
+    let err = renamed_dsts(&pkg, root, r#"{ uv = "tool", uvx = "TOOL" }"#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("the same name"), "{err}");
+    // Renaming one executable onto another's name, in any case, is a collision too.
+    let err = renamed_dsts(&pkg, root, r#"{ uv = "UVX" }"#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("the same name"), "{err}");
+}
+
+#[test]
+fn test_rename_exe_rejects_a_name_another_executable_runs_from() {
+    // `tool` is linked from `tool-bin`; renaming `other` to `tool-bin` would replace it.
+    let pkg = files_pkg(&[("tool", Some("tool-bin")), ("other", None)]);
+    let root = Path::new("install");
+    let err = renamed_dsts(&pkg, root, r#"{ other = "tool-bin" }"#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("another executable runs from"), "{err}");
+    // An executable may take the name of its own source.
+    assert_eq!(
+        renamed_dsts(&pkg, root, r#"{ tool = "tool-bin" }"#).unwrap()[0],
+        (root.join("tool-bin"), root.join("tool-bin"))
+    );
+}
+
+#[test]
+fn test_rename_installed_links_swaps_two_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("uv"), "uv").unwrap();
+    std::fs::write(root.join("uvx"), "uvx").unwrap();
+    let pkg = files_pkg(&[("uv", None), ("uvx", None)]);
+    let links = AquaBackend::srcs_for_platform(&pkg, "1.0.0", root, "linux", "amd64").unwrap();
+    let value = toml::Value::Table(
+        toml::from_str(
+            r#"uv = "uvx"
+uvx = "uv""#,
+        )
+        .unwrap(),
+    );
+    AquaBackend::rename_installed_links(links, &value, root).unwrap();
+    assert_eq!(std::fs::read_to_string(root.join("uvx")).unwrap(), "uv");
+    assert_eq!(std::fs::read_to_string(root.join("uv")).unwrap(), "uvx");
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
+}
+
+fn rename_in(root: &Path, pkg: &AquaPackage, rename: &str) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let value: toml::Table = toml::from_str(&format!("rename_exe = {rename}")).unwrap();
+    let links = AquaBackend::srcs_for_platform(pkg, "1.0.0", root, "linux", "amd64").unwrap();
+    Ok(
+        AquaBackend::rename_installed_links(links, &value["rename_exe"], root)?
+            .into_iter()
+            .map(|link| (link.src, link.dst))
+            .collect(),
+    )
+}
+
+#[test]
+fn test_rename_installed_links_never_replaces_an_unlisted_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("tool"), "bin").unwrap();
+    std::fs::write(root.join("tool-bin"), "bin").unwrap();
+    std::fs::write(root.join("README"), "docs").unwrap();
+    // Moved in place, and linked from another file.
+    for pkg in [
+        files_pkg(&[("tool", None)]),
+        files_pkg(&[("tool", Some("tool-bin"))]),
+    ] {
+        let err = rename_in(root, &pkg, r#""README""#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("already has a file of that name"), "{err}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.join("README")).unwrap(),
+        "docs"
+    );
+    assert!(root.join("tool").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_rename_installed_links_moves_a_symlinked_executable() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("payload"), "bin").unwrap();
+    std::os::unix::fs::symlink("payload", root.join("tool")).unwrap();
+    let pkg = files_pkg(&[("tool", None)]);
+    assert_eq!(
+        rename_in(root, &pkg, r#""renamed""#).unwrap(),
+        vec![(root.join("renamed"), root.join("renamed"))]
+    );
+    assert!(std::fs::symlink_metadata(root.join("tool")).is_err());
+    assert_eq!(
+        std::fs::read_to_string(root.join("renamed")).unwrap(),
+        "bin"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_rename_installed_links_keeps_a_file_an_archive_symlink_points_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("tool"), "bin").unwrap();
+    std::fs::create_dir(root.join("bin")).unwrap();
+    std::os::unix::fs::symlink("../tool", root.join("bin/alias")).unwrap();
+    let pkg = files_pkg(&[("tool", None)]);
+    assert_eq!(
+        rename_in(root, &pkg, r#""renamed""#).unwrap(),
+        vec![(root.join("tool"), root.join("renamed"))]
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("bin/alias")).unwrap(),
+        "bin"
+    );
+}
+
+#[test]
+fn test_rename_installed_links_keeps_a_jar_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("tool.jar"), "PK\x03\x04").unwrap();
+    let pkg = files_pkg(&[("tool.jar", None)]);
+    // The jar keeps its name, so the launcher written at the new name can find it.
+    assert_eq!(
+        rename_in(root, &pkg, r#""tool""#).unwrap(),
+        vec![(root.join("tool.jar"), root.join("tool"))]
+    );
+    assert!(root.join("tool.jar").exists());
+}
+
+#[test]
+fn test_rename_installed_links_staging_cannot_collide_with_a_new_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("uv"), "uv").unwrap();
+    std::fs::write(root.join("uvx"), "uvx").unwrap();
+    let pkg = files_pkg(&[("uv", None), ("uvx", None)]);
+    rename_in(
+        root,
+        &pkg,
+        r#"{ uv = ".mise-rename-exe-1", uvx = "other" }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join(".mise-rename-exe-1")).unwrap(),
+        "uv"
+    );
+    assert_eq!(std::fs::read_to_string(root.join("other")).unwrap(), "uvx");
+    // The staging directory is gone.
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_rename_installed_links_never_replaces_the_file_a_symlink_points_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("payload"), "bin").unwrap();
+    std::os::unix::fs::symlink("payload", root.join("tool")).unwrap();
+    let pkg = files_pkg(&[("tool", None)]);
+    let err = rename_in(root, &pkg, r#""payload""#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("already has a file of that name"), "{err}");
+    assert_eq!(std::fs::read_to_string(root.join("tool")).unwrap(), "bin");
+}
+
+#[test]
+fn test_same_dir_entry_does_not_follow_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("payload"), "bin").unwrap();
+    assert!(same_dir_entry(&root.join("payload"), &root.join("payload")));
+    assert!(!same_dir_entry(
+        &root.join("payload"),
+        &root.join("missing")
+    ));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("payload", root.join("tool")).unwrap();
+        assert!(!same_dir_entry(&root.join("tool"), &root.join("payload")));
+    }
+}
+
+#[test]
+fn test_rename_installed_links_leaves_a_file_with_a_staging_like_name_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("tool"), "bin").unwrap();
+    std::fs::write(root.join(".mise-rename-exe-0"), "archive file").unwrap();
+    let pkg = files_pkg(&[("tool", None)]);
+    rename_in(root, &pkg, r#""renamed""#).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join(".mise-rename-exe-0")).unwrap(),
+        "archive file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("renamed")).unwrap(),
+        "bin"
+    );
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
+}
+
+#[test]
+fn test_dir_entry_keeps_names_that_differ_in_case_apart_in_a_case_sensitive_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("tool.exe"), "a").unwrap();
+    let case_sensitive = std::fs::symlink_metadata(root.join("TOOL.exe")).is_err();
+    std::fs::write(root.join("TOOL.exe"), "b").unwrap();
+    let lower = dir_entry(&root.join("tool.exe")).unwrap();
+    let upper = dir_entry(&root.join("TOOL.exe")).unwrap();
+    if case_sensitive {
+        // Two files: each path names its own entry.
+        assert_ne!(lower, upper);
+        assert_eq!(upper.1, std::ffi::OsString::from("TOOL.exe"));
+    } else {
+        // One file: both spellings name it.
+        assert_eq!(lower, upper);
+    }
+    assert!(dir_entry(&root.join("missing")).is_none());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("tool.exe", root.join("link")).unwrap();
+        assert_ne!(dir_entry(&root.join("link")), Some(lower));
+    }
+}
+
+#[test]
+fn test_rename_exe_rejects_one_command_name_for_executables_in_two_directories() {
+    let pkg = files_pkg(&[("one", Some("dir1/one")), ("two", Some("dir2/two"))]);
+    let root = Path::new("install");
+    let err = renamed_dsts(&pkg, root, r#"{ one = "run", two = "run" }"#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("the same name, `run`"), "{err}");
+    let err = renamed_dsts(&pkg, root, r#"{ one = "two" }"#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("the same name, `two`"), "{err}");
+    // Paths that share a name are one command: candidate paths for one recipe entry, such
+    // as a per-architecture and a universal macOS build, rename alike.
+    let pkg = files_pkg(&[("run", Some("dir1/run")), ("run", Some("dir2/run"))]);
+    assert!(renamed_dsts(&pkg, root, r#"{ other = "x" }"#).is_ok());
+    assert_eq!(
+        renamed_dsts(&pkg, root, r#""x""#).unwrap(),
+        vec![
+            (root.join("dir1/run"), root.join("dir1/x")),
+            (root.join("dir2/run"), root.join("dir2/x")),
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_rename_installed_links_keeps_a_file_a_renamed_symlink_points_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("tool"), "bin").unwrap();
+    std::os::unix::fs::symlink("tool", root.join("alias")).unwrap();
+    let pkg = files_pkg(&[("tool", None), ("alias", None)]);
+    let renamed = rename_in(root, &pkg, r#"{ tool = "new-tool", alias = "new-alias" }"#).unwrap();
+    assert_eq!(
+        renamed,
+        vec![
+            (root.join("tool"), root.join("new-tool")),
+            (root.join("new-alias"), root.join("new-alias")),
+        ]
+    );
+    // `tool` stays, so the moved symlink still reaches it.
+    assert_eq!(
+        std::fs::read_to_string(root.join("new-alias")).unwrap(),
+        "bin"
+    );
+    assert!(std::fs::symlink_metadata(root.join("alias")).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_rename_installed_links_moves_two_symlinks_to_one_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("payload"), "bin").unwrap();
+    std::os::unix::fs::symlink("payload", root.join("a")).unwrap();
+    std::os::unix::fs::symlink("payload", root.join("b")).unwrap();
+    let pkg = files_pkg(&[("a", None), ("b", None)]);
+    // Neither symlink goes through the other, so both move and both old names go away.
+    assert_eq!(
+        rename_in(root, &pkg, r#"{ a = "new-a", b = "new-b" }"#).unwrap(),
+        vec![
+            (root.join("new-a"), root.join("new-a")),
+            (root.join("new-b"), root.join("new-b")),
+        ]
+    );
+    assert!(std::fs::symlink_metadata(root.join("a")).is_err());
+    assert!(std::fs::symlink_metadata(root.join("b")).is_err());
+    assert_eq!(std::fs::read_to_string(root.join("new-b")).unwrap(), "bin");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_symlink_hops_follow_a_chain_from_each_symlinks_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("bin")).unwrap();
+    std::fs::write(root.join("payload"), "bin").unwrap();
+    std::os::unix::fs::symlink("payload", root.join("tool")).unwrap();
+    std::os::unix::fs::symlink("../tool", root.join("bin/alias")).unwrap();
+    let hops = symlink_hops(&root.join("bin/alias"));
+    assert_eq!(hops.len(), 2);
+    assert!(same_dir_entry(&hops[0], &root.join("tool")));
+    assert!(same_dir_entry(&hops[1], &root.join("payload")));
+    // A chained alias keeps the symlink it goes through.
+    let pkg = files_pkg(&[("tool", None)]);
+    assert_eq!(
+        rename_in(root, &pkg, r#""renamed""#).unwrap(),
+        vec![(root.join("tool"), root.join("renamed"))]
+    );
+}
+
+#[test]
+fn test_rename_installed_links_never_replaces_a_hard_link_to_a_moving_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("tool"), "bin").unwrap();
+    std::fs::hard_link(root.join("tool"), root.join("other")).unwrap();
+    assert!(!same_dir_entry(&root.join("tool"), &root.join("other")));
+    let pkg = files_pkg(&[("tool", None)]);
+    let err = rename_in(root, &pkg, r#""other""#).unwrap_err().to_string();
+    assert!(err.contains("already has a file of that name"), "{err}");
+    assert!(root.join("tool").exists() && root.join("other").exists());
+}
+
+#[test]
+fn test_other_spelling_finds_the_entry_the_filesystem_reached() {
+    use std::ffi::{OsStr, OsString};
+    let nfc = "caf\u{e9}";
+    let nfd = "cafe\u{301}";
+    let entries = |list: &[(&str, Option<(u64, u64)>)]| -> Vec<(OsString, Option<(u64, u64)>)> {
+        list.iter()
+            .map(|(n, id)| (OsString::from(n), *id))
+            .collect()
+    };
+    // APFS: an NFD path reaches the NFC entry, which has the same inode.
+    let listed = entries(&[(nfc, Some((1, 10))), ("other", Some((1, 11)))]);
+    assert_eq!(
+        other_spelling(OsStr::new(nfd), &listed, Some((1, 10))),
+        Some(&OsString::from(nfc))
+    );
+    // A case-insensitive directory: `TOOL` reaches `tool`.
+    let listed = entries(&[("tool", Some((1, 10))), ("x", Some((1, 11)))]);
+    assert_eq!(
+        other_spelling(OsStr::new("TOOL"), &listed, Some((1, 10))),
+        Some(&OsString::from("tool"))
+    );
+    // Two hard links in one directory: the spelling decides, and without a match the
+    // entry is unknown rather than either link.
+    let listed = entries(&[("tool", Some((1, 10))), ("alias", Some((1, 10)))]);
+    assert_eq!(
+        other_spelling(OsStr::new("ALIAS"), &listed, Some((1, 10))),
+        Some(&OsString::from("alias"))
+    );
+    assert_eq!(
+        other_spelling(OsStr::new(nfd), &listed, Some((1, 10))),
+        None
+    );
+    // Without inodes (Windows), the name ignoring case.
+    let listed = entries(&[("tool.exe", None), ("TOOLS.exe", None)]);
+    assert_eq!(
+        other_spelling(OsStr::new("TOOL.EXE"), &listed, None),
+        Some(&OsString::from("tool.exe"))
+    );
+}

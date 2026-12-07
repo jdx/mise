@@ -289,6 +289,8 @@ pub struct ToolAquaOptions {
     #[serde(default)]
     #[schemars(schema_with = "refs::tool_bool")]
     pub symlink_bins: Option<bool>,
+    /// expose a registry-declared executable under another name: a name, or a table of executable name or glob = new name
+    pub rename_exe: Option<RenameExe>,
     /// force strict glibc or musl asset selection on linux
     #[schemars(extend("enum" = ["glibc", "gnu", "musl"]))]
     pub libc: Option<String>,
