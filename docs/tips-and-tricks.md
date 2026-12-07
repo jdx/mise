@@ -183,6 +183,14 @@ way. For [powerline-go](https://github.com/justjanne/powerline-go), add
 `shell-var` to `-modules` and pass
 `-shell-var PROMPT_MISE_ENV -shell-var-no-warn-empty`.
 
+Do not set `PS1` or `PROMPT` itself in `[env]`. Shells do not export them unless
+your startup file does, so mise usually never sees your current prompt: `${PS1:-}` with
+[`env_shell_expand`](/configuration/settings.html#env_shell_expand) is empty,
+and the project prompt replaces yours instead of extending it. When you leave
+the project, mise removes the variable it set, which leaves Bash with no
+prompt at all. Set a variable of your own and read it from the prompt, as
+above.
+
 Read `PROMPT_MISE_ENV` rather than `MISE_ENV`. An environment selected in
 `.miserc.toml` does not set the shell's `MISE_ENV`, and exporting `MISE_ENV`
 yourself overrides the `.miserc.toml` selection in every project.

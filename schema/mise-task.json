@@ -2169,6 +2169,7 @@
             "tsz",
             "sz",
             "rar",
+            "msi",
             "raw"
           ]
         },
@@ -2358,6 +2359,7 @@
             "tsz",
             "sz",
             "rar",
+            "msi",
             "raw"
           ]
         },
@@ -2500,6 +2502,7 @@
             "tsz",
             "sz",
             "rar",
+            "msi",
             "raw"
           ]
         },
@@ -2573,6 +2576,21 @@
         "symlink_bins": {
           "description": "expose only the registry-declared binaries through a filtered bin directory",
           "$ref": "#/$defs/tool_bool"
+        },
+        "rename_exe": {
+          "description": "expose a registry-declared executable under another name: a name, or a table of executable name or glob = new name",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string",
+                "description": "new name for the executables matching this glob"
+              }
+            }
+          ]
         },
         "libc": {
           "type": "string",
@@ -2981,6 +2999,10 @@
         "allow_unlogged": {
           "description": "accept key-signed bundles without transparency-log evidence",
           "$ref": "#/$defs/tool_bool"
+        },
+        "trusted_root": {
+          "type": "string",
+          "description": "absolute path (or ~/ path) to the Sigstore trusted_root.json of the private instance that signs this tool's releases, in place of Sigstore's public trust root"
         },
         "ignore_requirements": {
           "description": "install despite confirmed host requirement failures",

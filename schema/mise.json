@@ -5063,6 +5063,21 @@
           "description": "expose only the registry-declared binaries through a filtered bin directory",
           "$ref": "#/$defs/tool_bool"
         },
+        "rename_exe": {
+          "description": "expose a registry-declared executable under another name: a name, or a table of executable name or glob = new name",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string",
+                "description": "new name for the executables matching this glob"
+              }
+            }
+          ]
+        },
         "libc": {
           "type": "string",
           "description": "force strict glibc or musl asset selection on linux",
@@ -5498,6 +5513,7 @@
             "tsz",
             "sz",
             "rar",
+            "msi",
             "raw"
           ]
         },
@@ -5942,6 +5958,7 @@
             "tsz",
             "sz",
             "rar",
+            "msi",
             "raw"
           ]
         },
@@ -6318,6 +6335,10 @@
           "description": "accept key-signed bundles without transparency-log evidence",
           "$ref": "#/$defs/tool_bool"
         },
+        "trusted_root": {
+          "type": "string",
+          "description": "absolute path (or ~/ path) to the Sigstore trusted_root.json of the private instance that signs this tool's releases, in place of Sigstore's public trust root"
+        },
         "ignore_requirements": {
           "description": "install despite confirmed host requirement failures",
           "$ref": "#/$defs/tool_bool"
@@ -6571,6 +6592,7 @@
             "tsz",
             "sz",
             "rar",
+            "msi",
             "raw"
           ]
         },
@@ -8168,7 +8190,7 @@
           },
           "target": {
             "type": "string",
-            "description": "target directory, absolute or starting with ~/",
+            "description": "target directory, absolute or starting with ~/; a Tera template with the context variant targets get, such as \"{{ env.HOME }}\"",
             "default": "~"
           },
           "depends": {
@@ -12096,6 +12118,14 @@
             "type": "string",
             "description": "a release to follow instead of a `ref`: `latest`, or a version or version prefix such as `2`, matched against the repository's GitHub releases as for a `github:` tool",
             "pattern": "^(?!-)(?!system$)[^\\s:\\x00-\\x1f\\x7f-\\x9f]+$"
+          },
+          "patches": {
+            "type": "array",
+            "description": "patch files to apply, in order, to the skill mise fetched, relative to the config root; each is a unified diff such as `git diff` writes, with its paths relative to the skill's directory",
+            "items": {
+              "type": "string",
+              "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$"
+            }
           }
         },
         "required": ["source"],
@@ -12115,7 +12145,11 @@
           "properties": {
             "path": false,
             "ref": false,
-            "version": false
+            "version": false,
+            "patches": {
+              "type": "array",
+              "maxItems": 0
+            }
           }
         }
       },

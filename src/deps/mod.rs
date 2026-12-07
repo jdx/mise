@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -306,23 +306,158 @@ pub trait DepsProvider: Debug + Send + Sync {
     }
 }
 
-/// Warn if any auto-enabled deps providers are stale
-pub fn notify_if_stale(config: &Arc<Config>, effective_env: &BTreeMap<String, String>) {
+/// The deps sources `hook-env` watches for the staleness warning, as the
+/// providers configure them: the paths, and the glob patterns. They stay few
+/// however many files they cover, so the shell session can hold them.
+#[derive(Debug, Default)]
+pub struct SourceWatch {
+    pub(crate) paths: BTreeSet<PathBuf>,
+    pub(crate) patterns: BTreeSet<String>,
+    /// The [`source_fingerprint`] of `paths` and `patterns`
+    pub(crate) fingerprint: String,
+}
+
+impl SourceWatch {
+    /// `sources` includes each glob's matches, which `globs` stand for, so
+    /// only the paths the providers name directly are kept.
+    fn new(sources: Vec<PathBuf>, globs: Vec<String>) -> Self {
+        let patterns: BTreeSet<String> = globs.into_iter().collect();
+        let matched: HashSet<PathBuf> = glob_matches(&patterns).collect();
+        let paths: BTreeSet<PathBuf> = sources
+            .into_iter()
+            .filter(|source| !matched.contains(source))
+            .collect();
+        let fingerprint = source_fingerprint(&paths, &patterns);
+        Self {
+            paths,
+            patterns,
+            fingerprint,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.paths.is_empty() && self.patterns.is_empty()
+    }
+}
+
+/// The paths the glob `patterns` match, matched as provider sources are.
+fn glob_matches<'a>(
+    patterns: impl IntoIterator<Item = &'a String>,
+) -> impl Iterator<Item = PathBuf> {
+    patterns
+        .into_iter()
+        .filter_map(|pattern| glob::glob(pattern).ok())
+        .flat_map(|matches| matches.flatten())
+}
+
+/// A digest of the files behind deps sources and their [`FileStamp`]s: each path, the
+/// files the patterns match, and the files inside any directory among them
+/// down to the depth `state::hash_sources` reads. Editing, adding or removing
+/// one of those files changes it.
+pub(crate) fn source_fingerprint<'a>(
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+    patterns: impl IntoIterator<Item = &'a String>,
+) -> String {
+    let mut files = BTreeSet::new();
+    for path in paths.into_iter().cloned().chain(glob_matches(patterns)) {
+        add_source_files(&mut files, path, state::SOURCE_DIR_DEPTH);
+    }
+    let stamps: Vec<(PathBuf, Option<FileStamp>)> = files
+        .into_iter()
+        .map(|file| {
+            let stamp = file.metadata().ok().map(|m| FileStamp::new(&file, &m));
+            (file, stamp)
+        })
+        .collect();
+    hash_to_str(&stamps)
+}
+
+/// What the file system says about a source file without reading it: its size
+/// and mtime, and its identity, the inode and ctime on unix or the volume and
+/// file index on Windows. Like `fs::metadata`, all of it follows a symlink to
+/// its target. A file replaced by one with the same mtime (`cp -p`,
+/// moving an older file into place, extracting an archive) still differs in
+/// these, while an untouched file keeps them all.
+#[derive(Hash)]
+struct FileStamp {
+    len: u64,
+    mtime: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: (i64, i64),
+    #[cfg(windows)]
+    file_id: Option<(u32, u64)>,
+}
+
+impl FileStamp {
+    fn new(path: &Path, metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(not(windows))]
+        let _ = path;
+        Self {
+            len: metadata.len(),
+            mtime: metadata.modified().ok(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
+            #[cfg(unix)]
+            ctime: (metadata.ctime(), metadata.ctime_nsec()),
+            #[cfg(windows)]
+            file_id: file::windows_file_id(path, true),
+        }
+    }
+}
+
+/// Add `path` to `files` if it exists. A directory brings its entries down to
+/// `depth` levels, and keeps itself so an entry added to it is noticed.
+fn add_source_files(files: &mut BTreeSet<PathBuf>, path: PathBuf, depth: usize) {
+    if path.is_dir() {
+        if depth == 0 {
+            return;
+        }
+        if let Ok(entries) = std::fs::read_dir(&path) {
+            for entry in entries.flatten() {
+                add_source_files(files, entry.path(), depth - 1);
+            }
+        }
+        files.insert(path);
+    } else if path.exists() {
+        files.insert(path);
+    }
+}
+
+/// Warn if any auto-enabled deps providers are stale.
+///
+/// Returns the sources of the providers it checked, for `hook-env` to watch:
+/// a change to one then warns at the next prompt, not only after the next
+/// directory change.
+pub fn notify_if_stale(
+    config: &Arc<Config>,
+    effective_env: &BTreeMap<String, String>,
+) -> SourceWatch {
     // Skip in shims or quiet mode
     if *env::__MISE_SHIM || Settings::get().quiet {
-        return;
+        return SourceWatch::default();
     }
 
     // Check if this feature is enabled
     if !Settings::get().status.show_deps_stale {
-        return;
+        return SourceWatch::default();
     }
 
     let Ok(engine) = DepsEngine::new(config) else {
-        return;
+        return SourceWatch::default();
     };
 
-    let stale = engine.check_staleness(effective_env);
+    // Rendered once: a template can `exec` a command. Fingerprinted before
+    // the check, so a source that changes during it still differs at the
+    // next prompt.
+    let providers = engine.render_auto_providers(effective_env);
+    let (sources, globs) = DepsEngine::auto_sources(&providers);
+    let watch = SourceWatch::new(sources, globs);
+
+    let stale = engine.check_staleness(&providers, effective_env);
     if !stale.is_empty() {
         let providers: Vec<String> = stale
             .iter()
@@ -331,6 +466,7 @@ pub fn notify_if_stale(config: &Arc<Config>, effective_env: &BTreeMap<String, St
         let summary = providers.join(", ");
         warn!("deps: {summary}; run `mise deps`");
     }
+    watch
 }
 
 /// Marker recording that mise created `path` (e.g. an auto-created venv). It
@@ -529,5 +665,70 @@ mod tests {
         let mut changed = command();
         changed.description = "cosmetic change".to_string();
         assert_eq!(original.freshness_hash(), changed.freshness_hash());
+    }
+
+    /// Unix and Windows both run this, so each platform's file identity is
+    /// what tells the files apart: they share a size and an mtime.
+    #[test]
+    fn source_fingerprint_notices_a_replacement_with_the_same_size_and_mtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source.txt");
+        std::fs::write(&source, "bar").unwrap();
+        let mtime = std::fs::metadata(&source).unwrap().modified().unwrap();
+        let paths = BTreeSet::from([source.clone()]);
+        let patterns = BTreeSet::new();
+        let before = source_fingerprint(&paths, &patterns);
+        assert_eq!(before, source_fingerprint(&paths, &patterns));
+
+        let replacement = tmp.path().join("replacement.txt");
+        std::fs::write(&replacement, "baz").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        std::fs::rename(&replacement, &source).unwrap();
+        assert_eq!(
+            std::fs::metadata(&source).unwrap().modified().unwrap(),
+            mtime
+        );
+        assert_ne!(before, source_fingerprint(&paths, &patterns));
+    }
+
+    /// A source that is a symlink is told apart by its target's identity, so
+    /// replacing the target with a same-size, same-mtime file is noticed. On
+    /// Windows, creating a symlink needs a privilege the test may not have.
+    #[test]
+    fn source_fingerprint_follows_a_symlinked_source_to_its_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target.txt");
+        let source = tmp.path().join("source.txt");
+        std::fs::write(&target, "bar").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &source).unwrap();
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(&target, &source).is_err() {
+            return;
+        }
+        let mtime = std::fs::metadata(&target).unwrap().modified().unwrap();
+        let paths = BTreeSet::from([source.clone()]);
+        let patterns = BTreeSet::new();
+        let before = source_fingerprint(&paths, &patterns);
+
+        let replacement = tmp.path().join("replacement.txt");
+        std::fs::write(&replacement, "baz").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        std::fs::rename(&replacement, &target).unwrap();
+        assert_eq!(
+            std::fs::metadata(&source).unwrap().modified().unwrap(),
+            mtime
+        );
+        assert_ne!(before, source_fingerprint(&paths, &patterns));
     }
 }

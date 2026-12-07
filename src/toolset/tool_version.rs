@@ -401,7 +401,7 @@ impl ToolVersion {
             if opts.use_locked_version
                 && matches!(request, ToolRequest::Version { .. })
                 && linked_query != request.version()
-                && !has_linked_version(request.ba(), lock_query)
+                && !has_linked_version(request.ba(), &linked_query)
                 && let Some(lt) = request.lockfile_resolve_with_prefix(
                     config,
                     lock_query,
@@ -839,26 +839,26 @@ impl ToolVersion {
         };
         let path = self.ba().installs_path().join(&pathname);
 
-        // handle non-symlinks on windows
-        // TODO: make this a utility function in xx
         #[cfg(windows)]
-        if path.is_file()
-            && let Ok(p) = file::read_to_string(&path).map(PathBuf::from)
-        {
-            let path = self.ba().installs_path().join(p);
-            if path.exists() {
-                return path
-                    .absolutize()
-                    .expect("failed to absolutize path")
-                    .to_path_buf();
-            }
+        if let Some(target) = windows_file_alias_target(self.ba().installs_path(), &path) {
+            return target;
         }
 
         // Check shared install directories if the primary path doesn't exist
         let path = if matches!(&self.request, ToolRequest::Path { .. }) {
             path
         } else {
-            env::find_in_shared_installs(path, &self.ba().tool_dir_name(), &pathname)
+            let path = env::find_in_shared_installs(path, &self.ba().tool_dir_name(), &pathname);
+            // An alias in a shared dir is a file too, relative to that dir.
+            #[cfg(windows)]
+            if !path.starts_with(self.ba().installs_path())
+                && let Some(target) = path
+                    .parent()
+                    .and_then(|tool_dir| windows_file_alias_target(tool_dir, &path))
+            {
+                return target;
+            }
+            path
         };
 
         // Only cache the resolved path if it actually exists on disk. Otherwise
@@ -1151,7 +1151,7 @@ impl ToolVersion {
         // this scheme via an alias.
         let (lock_query, lock_prefix_boundary) = lock_query(&v);
         if opts.use_locked_version
-            && !has_linked_version(request.ba(), lock_query)
+            && !has_linked_version(request.ba(), &v)
             && let Some(lt) = request.lockfile_resolve_with_prefix(
                 config,
                 lock_query,
@@ -1163,7 +1163,7 @@ impl ToolVersion {
         {
             return Ok(Self::from_lockfile(request.clone(), lt));
         }
-        Self::ensure_unlocked_resolution_allowed(config, &request, lock_query, opts)?;
+        Self::ensure_unlocked_resolution_allowed(config, &request, &v, opts)?;
 
         match v.split_once(':') {
             Some((ref_type @ ("ref" | "tag" | "branch" | "rev"), r)) => {
@@ -1971,52 +1971,155 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
+/// The installation a Windows alias at `path` names. Where mise cannot make a
+/// symlink, an alias is a file holding its target, relative to `tool_dir`.
+#[cfg(windows)]
+fn windows_file_alias_target(tool_dir: &Path, path: &Path) -> Option<PathBuf> {
+    if !path.is_file() {
+        return None;
+    }
+    let target = tool_dir.join(file::read_to_string(path).ok()?);
+    target.exists().then(|| {
+        target
+            .absolutize()
+            .expect("failed to absolutize path")
+            .to_path_buf()
+    })
+}
+
 fn has_linked_version(ba: &BackendArg, version: &str) -> bool {
     if install_state::get_tool_full(&ba.short)
         .is_some_and(|installed| installed != ba.full_without_opts())
     {
         return false;
     }
-    let installs_dir = &ba.installs_path();
-    let Ok(entries) = std::fs::read_dir(installs_dir) else {
+    let backend = ba.backend().ok();
+    let backend = backend.as_deref();
+    if fs::read_dir(ba.installs_path()).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| is_linked_version_entry(ba, &entry, version, backend))
+    }) {
+        return true;
+    }
+    // The tool's versions may all live in a shared install dir, while new
+    // installs go to the user's own installs dir. Installed versions from
+    // every dir are resolved together, so a shared link counts only when it
+    // is the installation the request resolves to.
+    let tool_dir_name = ba.tool_dir_name();
+    let shared_dirs: Vec<PathBuf> = env::shared_install_dirs()
+        .into_iter()
+        .map(|dir| dir.join(&tool_dir_name))
+        .filter(|dir| dir.is_dir())
+        .collect();
+    if shared_dirs.is_empty() {
+        return false;
+    }
+    let Some(backend) = backend else {
         return false;
     };
-    let backend = ba.backend().ok();
-    for entry in entries.flatten() {
-        // The name and the listing's own file type cost nothing; reading a link
-        // opens it. On Windows every alias (`latest`, `lts`, `26`) is a junction,
-        // and inside a packaged app's process tree each open of one leaks kernel
-        // memory (#16387), so only a link the request could select is read, once.
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_dir()
-            || !linked_name_satisfies(
-                &entry.file_name().to_string_lossy(),
-                version,
-                backend.as_deref(),
-            )
-        {
-            continue;
-        }
-        let path = entry.path();
-        let target = if file_type.is_symlink() {
-            std::fs::read_link(&path).ok()
-        } else {
-            // A link mise could not make as a symlink is a file holding its target.
-            crate::file::resolve_symlink(&path).ok().flatten()
-        };
-        // Runtime symlinks start with "./" (e.g., latest -> ./1.35.0)
-        // User-linked symlinks point to absolute paths (e.g., brew -> /opt/homebrew/opt/hk)
-        if let Some(target) = target
-            && target.is_absolute()
-            && !is_mise_managed_symlink_target(&target)
-            && !is_rustup_install(ba, &path, &target)
-        {
-            return true;
-        }
+    selected_installed_version(backend, version).is_some_and(|selected| {
+        selected_is_shared_link(
+            ba,
+            ba.installs_path(),
+            &shared_dirs,
+            &selected,
+            version,
+            Some(backend),
+        )
+    })
+}
+
+/// The installed version resolution picks for `version`: what
+/// [`ToolVersion::resolve_prefix`] and [`ToolVersion::resolve_version`] pick
+/// from what is installed, and the directory a `ref:`/`tag:` request is
+/// stored under.
+fn selected_installed_version(backend: &dyn backend::Backend, version: &str) -> Option<String> {
+    if let Some(prefix) = version.strip_prefix("prefix:") {
+        return backend
+            .list_installed_versions_matching(prefix)
+            .last()
+            .cloned();
     }
-    false
+    if version == "latest" {
+        return backend.latest_installed_version(None).ok().flatten();
+    }
+    if version.contains(':') {
+        return Some(version.replace([':', '/'], "-"));
+    }
+    let matches = backend.list_installed_versions_matching(version);
+    if matches.iter().any(|v| v == version) {
+        return Some(version.to_string());
+    }
+    matches.last().cloned()
+}
+
+/// Whether install-path lookup finds `selected` as a link in one of
+/// `shared_dirs`. Lookup takes the user's dir first, then the shared dirs in
+/// order, and passes over a path that does not exist (a broken link).
+fn selected_is_shared_link(
+    ba: &BackendArg,
+    user_dir: &Path,
+    shared_dirs: &[PathBuf],
+    selected: &str,
+    version: &str,
+    backend: Option<&dyn backend::Backend>,
+) -> bool {
+    if user_dir.join(selected).exists() {
+        return false;
+    }
+    shared_dirs
+        .iter()
+        .map(|dir| dir.join(selected))
+        .find(|path| path.exists())
+        .is_some_and(|path| {
+            fs::symlink_metadata(&path).is_ok_and(|meta| {
+                is_linked_version_at(ba, &path, meta.file_type(), version, backend)
+            })
+        })
+}
+
+fn is_linked_version_entry(
+    ba: &BackendArg,
+    entry: &fs::DirEntry,
+    version: &str,
+    backend: Option<&dyn backend::Backend>,
+) -> bool {
+    // The name and the listing's own file type cost nothing; reading a link
+    // opens it. On Windows every alias (`latest`, `lts`, `26`) is a junction,
+    // and inside a packaged app's process tree each open of one leaks kernel
+    // memory (#16387), so only a link the request could select is read, once.
+    entry
+        .file_type()
+        .is_ok_and(|file_type| is_linked_version_at(ba, &entry.path(), file_type, version, backend))
+}
+
+fn is_linked_version_at(
+    ba: &BackendArg,
+    path: &Path,
+    file_type: fs::FileType,
+    version: &str,
+    backend: Option<&dyn backend::Backend>,
+) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    if file_type.is_dir() || !linked_name_satisfies(&name.to_string_lossy(), version, backend) {
+        return false;
+    }
+    let target = if file_type.is_symlink() {
+        fs::read_link(path).ok()
+    } else {
+        // A link mise could not make as a symlink is a file holding its target.
+        crate::file::resolve_symlink(path).ok().flatten()
+    };
+    // Runtime symlinks start with "./" (e.g., latest -> ./1.35.0)
+    // User-linked symlinks point to absolute paths (e.g., brew -> /opt/homebrew/opt/hk)
+    target.is_some_and(|target| {
+        target.is_absolute()
+            && !is_mise_managed_symlink_target(&target)
+            && !is_rustup_install(ba, path, &target)
+    })
 }
 
 /// Whether a link named `name` is the very version `version` spells, including the
@@ -2597,6 +2700,68 @@ mod tests {
         crate::file::make_symlink_or_file(&external_target, &backend.installs_path().join("brew"))?;
 
         assert!(has_linked_version(&backend, "latest"));
+
+        Ok(())
+    }
+
+    /// `selected_is_shared_link` with the shared dir `shared` behind `backend`'s own dir.
+    fn shared_link_selected(
+        backend: &BackendArg,
+        shared: &Path,
+        selected: &str,
+        version: &str,
+    ) -> bool {
+        selected_is_shared_link(
+            backend,
+            backend.installs_path(),
+            &[shared.to_path_buf()],
+            selected,
+            version,
+            None,
+        )
+    }
+
+    #[test]
+    fn selected_is_shared_link_finds_the_selected_shared_link() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        // The user's own dir for the tool does not exist; only a shared one does.
+        let backend = test_backend(temp_dir.path().join("installs").join("dummy"));
+        let shared = temp_dir.path().join("shared").join("dummy");
+        fs::create_dir_all(shared.join("2.1.0"))?;
+        let external_target = temp_dir.path().join("external").join("tool");
+        fs::create_dir_all(&external_target)?;
+        crate::file::make_symlink_or_file(&external_target, &shared.join("2.2.0"))?;
+
+        assert!(shared_link_selected(&backend, &shared, "2.2.0", "2.2.0"));
+        // A prefix request resolving to the link counts; to a regular install does not.
+        assert!(shared_link_selected(&backend, &shared, "2.2.0", "2"));
+        assert!(!shared_link_selected(&backend, &shared, "2.1.0", "2"));
+        assert!(!shared_link_selected(&backend, &shared, "3.0.0", "3.0.0"));
+
+        // A regular install of the selected version in the user's dir is what
+        // lookup finds, so the shared link no longer counts.
+        fs::create_dir_all(backend.installs_path().join("2.2.0"))?;
+        assert!(!shared_link_selected(&backend, &shared, "2.2.0", "2"));
+
+        Ok(())
+    }
+
+    /// Lookup passes over a user path that does not exist, a broken link
+    /// included, so such a link does not hide the shared one.
+    #[cfg(unix)]
+    #[test]
+    fn selected_is_shared_link_passes_over_broken_user_links() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let backend = test_backend(temp_dir.path().join("installs").join("dummy"));
+        fs::create_dir_all(backend.installs_path())?;
+        std::os::unix::fs::symlink("./2.0.0", backend.installs_path().join("2"))?;
+        let shared = temp_dir.path().join("shared").join("dummy");
+        fs::create_dir_all(&shared)?;
+        let external_target = temp_dir.path().join("external").join("tool");
+        fs::create_dir_all(&external_target)?;
+        std::os::unix::fs::symlink(&external_target, shared.join("2"))?;
+
+        assert!(shared_link_selected(&backend, &shared, "2", "2"));
 
         Ok(())
     }

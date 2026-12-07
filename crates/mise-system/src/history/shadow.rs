@@ -1746,10 +1746,10 @@ impl HistoryRepo {
 
     /// The tree of a commit.
     pub(crate) fn output_tree_of(&self, commit: &str) -> Result<String> {
-        self.output_str(PlumbingCall::new([
-            "rev-parse",
-            &format!("{commit}^{{tree}}"),
-        ]))
+        // `<commit>:` (an empty path) names the commit's root tree. The
+        // `^{tree}` spelling would not survive MSYS2's git, whose runtime
+        // brace-expands it to `^tree` before git sees it.
+        self.output_str(PlumbingCall::new(["rev-parse", &format!("{commit}:")]))
     }
 
     /// The object at `path` inside `tree_ish`: its mode and oid.
@@ -2357,6 +2357,31 @@ impl HistoryRepo {
         }
     }
 
+    /// Copies every ref (and the objects behind them) into the repository at
+    /// `destination`, as a `+refs/*:refs/*` fetch would. The refspec's globs
+    /// would reach MSYS2's git expanded against the working directory, so this
+    /// is a mirror push instead, run as plumbing: the user's push settings
+    /// (`push.gpgSign`, `push.pushOption`) would fail a push to a local
+    /// repository.
+    pub(crate) fn mirror_into(&self, destination: &Path) -> Result<()> {
+        // a mirror push of no refs fails, where the fetch did nothing
+        if self.list_refs("refs/")?.is_empty() {
+            return Ok(());
+        }
+        let url = url::Url::from_file_path(destination)
+            .map_err(|_| eyre::eyre!("cannot address {}", display_path(destination)))?;
+        self.git.run(PlumbingCall::new([
+            // the user's configuration is not read, so `GIT_PROTOCOL_FROM_USER=0`
+            // would otherwise refuse the file transport of this private copy
+            "-c",
+            "protocol.file.allow=always",
+            "push",
+            "--quiet",
+            "--mirror",
+            url.as_str(),
+        ]))
+    }
+
     /// Runs a network command with the user's git configuration.
     pub(crate) fn network<'a>(
         &self,
@@ -2612,6 +2637,26 @@ mod tests {
             });
             assert_eq!(Some(message.as_str()), expected);
         }
+    }
+
+    #[test]
+    fn mirror_into_copies_every_ref_and_skips_an_empty_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = repo(&temp.path().join("source"));
+        let destination = repo(&temp.path().join("destination"));
+        source.mirror_into(destination.dir()).unwrap();
+        assert!(destination.list_refs("refs/").unwrap().is_empty());
+
+        let tree = source.empty_object("tree").unwrap();
+        let commit = source.commit_tree(&tree, vec![], "saved files").unwrap();
+        source.update_history_head(&commit, None).unwrap();
+        source.update_ref("refs/mise/other", &commit, None).unwrap();
+        source.mirror_into(destination.dir()).unwrap();
+        assert_eq!(
+            destination.list_refs("refs/").unwrap(),
+            source.list_refs("refs/").unwrap()
+        );
+        assert_eq!(destination.output_tree_of(&commit).unwrap(), tree);
     }
 
     #[test]

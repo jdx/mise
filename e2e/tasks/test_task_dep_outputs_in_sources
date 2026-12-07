@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+
+# With content hashing, a task that lists every output of a dependency in its own `sources` is
+# judged by those outputs: a dependency that runs and rewrites them with the same bytes leaves
+# it up to date. See: https://github.com/jdx/mise/discussions/16579
+
+mkdir -p a b
+echo "b config" >b/b.txt
+
+write_config() {
+  cat <<EOF >mise.toml
+[settings.task]
+source_freshness_hash_contents = $1
+
+[tasks.a]
+dir = "a"
+run = "grep -v '^#' input.txt > output.txt && grep -v '^#' input.txt > extra.txt && echo 'ran a' >> ../log.txt"
+sources = ["input.txt"]
+outputs = ["output.txt", "extra.txt"]
+
+[tasks.b]
+dir = "b"
+depends = ["a"]
+run = "cp ../a/output.txt output.txt && echo 'ran b' >> ../log.txt"
+sources = ["b.txt", "../a/output.txt", "../a/extra.txt"]
+outputs = ["output.txt"]
+
+# Reads only one of the two outputs of "a".
+[tasks.partial]
+dir = "b"
+depends = ["a"]
+run = "cp ../a/output.txt partial.txt && echo 'ran partial' >> ../log.txt"
+sources = ["b.txt", "../a/output.txt"]
+outputs = ["partial.txt"]
+EOF
+}
+
+ran() {
+  cat log.txt 2>/dev/null | sort | tr '\n' ' '
+  rm -f log.txt
+}
+export -f ran
+
+write_config true
+printf '# version 1\nvalue=42\n' >a/input.txt
+mise run b
+assert "ran" "ran a ran b "
+
+# Nothing changed: both are skipped.
+mise run b
+assert_empty "ran"
+
+# Only a comment changed: "a" runs and writes the same outputs, so "b" stays up to date.
+printf '# version 2\nvalue=42\n' >a/input.txt
+mise run b
+assert "ran" "ran a "
+
+# The outputs change: "b" runs.
+printf '# version 2\nvalue=43\n' >a/input.txt
+mise run b
+assert "ran" "ran a ran b "
+assert "cat b/output.txt" "value=43"
+
+# "a" runs on its own and writes the same outputs: "b" is still up to date.
+printf '# version 3\nvalue=43\n' >a/input.txt
+mise run a
+assert "ran" "ran a "
+mise run b
+assert_empty "ran"
+
+# "a" runs on its own and changes its outputs: "b" runs.
+printf '# version 3\nvalue=44\n' >a/input.txt
+mise run a
+assert "ran" "ran a "
+mise run b
+assert "ran" "ran b "
+assert "cat b/output.txt" "value=44"
+
+# A task whose sources cover only some of the outputs still reruns whenever "a" runs.
+mise run partial
+assert "ran" "ran partial "
+mise run partial
+assert_empty "ran"
+printf '# version 4\nvalue=44\n' >a/input.txt
+mise run partial
+assert "ran" "ran a ran partial "
+
+# Without content hashing, timestamps decide, and "a" rewriting its outputs reruns "b".
+write_config false
+mise run b
+assert "ran" "ran a ran b "
+mise run b
+assert_empty "ran"
+sleep 0.1
+printf '# version 5\nvalue=44\n' >a/input.txt
+mise run b
+assert "ran" "ran a ran b "

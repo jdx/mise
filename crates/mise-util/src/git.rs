@@ -264,22 +264,7 @@ impl Git {
             && std::env::var_os("MISE_GITHUB_RELAY_SOCKET").is_none()
         {
             debug!("cloning {} to {} with gix", url, self.dir.display());
-            let mut prepare_clone = gix::prepare_clone(url, &self.dir)?
-                .with_in_memory_config_overrides([
-                    github_credential_config("github.com"),
-                    github_credential_config("github.com:443"),
-                ]);
-
-            if let Some(branch) = named_branch {
-                prepare_clone = prepare_clone.with_ref_name(Some(branch))?;
-            }
-
-            let (mut prepare_checkout, _) = prepare_clone
-                .fetch_then_checkout(gix::progress::Discard, &gix::interrupt::IS_INTERRUPTED)?;
-
-            prepare_checkout
-                .main_worktree(gix::progress::Discard, &gix::interrupt::IS_INTERRUPTED)?;
-
+            self.clone_with_gix(url, named_branch)?;
             if let Some(revision) = revision {
                 self.checkout(revision)?;
             }
@@ -333,6 +318,30 @@ impl Git {
         if let Some(revision) = revision {
             self.checkout(revision)?;
         }
+        Ok(())
+    }
+
+    fn clone_with_gix(&self, url: &str, ref_name: Option<&str>) -> Result<()> {
+        let mut prepare_clone = gix::prepare_clone(url, &self.dir)?
+            .with_in_memory_config_overrides([
+                github_credential_config("github.com"),
+                github_credential_config("github.com:443"),
+            ]);
+        if let Some(ref_name) = ref_name {
+            prepare_clone = prepare_clone.with_ref_name(Some(ref_name))?;
+        }
+        let (mut prepare_checkout, _) = prepare_clone
+            .fetch_then_checkout(gix::progress::Discard, &gix::interrupt::IS_INTERRUPTED)?;
+        if let Some(ref_name) = ref_name
+            && let Some(fetched) =
+                gix_checkout_differs_from_fetch(prepare_checkout.repo(), ref_name)?
+        {
+            debug!("{ref_name} names both {fetched} and another ref; cloning {fetched}");
+            // Dropping the unfinished clone removes it, so the retry starts empty.
+            drop(prepare_checkout);
+            return self.clone_with_gix(url, Some(&fetched));
+        }
+        prepare_checkout.main_worktree(gix::progress::Discard, &gix::interrupt::IS_INTERRUPTED)?;
         Ok(())
     }
 
@@ -464,7 +473,7 @@ impl Git {
     /// Returns `None` when the repository has no such commit.
     pub fn resolve_commit(&self, rev: &str) -> Result<Option<String>> {
         validate_revision("revision", rev)?;
-        let spec = format!("{rev}^{{commit}}");
+        let spec = peel_to_commit(rev);
         let output = git_cmd!(&self.dir, "rev-parse", "--verify", "--quiet", &spec)
             .stdout_capture()
             .stderr_null()
@@ -652,7 +661,7 @@ impl Git {
 
     fn commit_id(&self, revision: &str) -> Result<String> {
         validate_revision("revision", revision)?;
-        let spec = format!("{revision}^{{commit}}");
+        let spec = peel_to_commit(revision);
         Ok(git_cmd_read!(
             &self.dir,
             "rev-parse",
@@ -888,6 +897,31 @@ fn remote_ref_kind(output: &str, branch_ref: &str, tag_ref: &str) -> Option<Remo
     }
 }
 
+/// gix resolves a clone's short ref name twice. The fetch prefers
+/// `refs/heads/<name>`, as `git clone --branch` does, and points HEAD at it,
+/// but the checkout looks the name up again with tags first. When a branch and
+/// a tag share the name and point at different commits, the worktree would get
+/// the tag's files under the branch's HEAD. Returns the full name of the ref
+/// the fetch chose when the checkout would read a different commit.
+fn gix_checkout_differs_from_fetch(
+    repo: &gix::Repository,
+    ref_name: &str,
+) -> Result<Option<String>> {
+    let Some(fetched) = repo.head_name()? else {
+        return Ok(None);
+    };
+    let fetched = fetched.as_bstr().to_string();
+    if fetched == ref_name {
+        return Ok(None);
+    }
+    let fetched_id = repo
+        .find_reference(fetched.as_str())?
+        .peel_to_id()?
+        .detach();
+    let checkout_id = repo.find_reference(ref_name)?.peel_to_id()?.detach();
+    Ok((fetched_id != checkout_id).then_some(fetched))
+}
+
 /// Heuristic for whether a ref string is a commit SHA (full SHA-1 or SHA-256).
 ///
 /// Branch and tag names that happen to be all-hex also match: git itself
@@ -915,15 +949,26 @@ const NO_REPLACE_OBJECTS: &str = "--no-replace-objects";
 ///
 /// `git checkout <name>` switches to a local branch called `<name>` before it
 /// considers `<name>` as a commit, and the remote names the branch a clone
-/// starts on. `^{commit}` cannot be part of a ref name, so git resolves the
-/// result as a revision, where a full object ID wins over a ref spelled the
-/// same way, and checks it out detached.
+/// starts on. `^` cannot be part of a ref name, so git resolves the result
+/// of [`peel_to_commit`] as a revision, where a full object ID wins over a
+/// ref spelled the same way, and checks it out detached.
 fn checkout_target(gitref: &str) -> String {
     if looks_like_sha(gitref) {
-        format!("{gitref}^{{commit}}")
+        peel_to_commit(gitref)
     } else {
         gitref.to_string()
     }
+}
+
+/// The revision naming the commit `rev` points at, peeling a tag, which
+/// fails for a tree or a blob.
+///
+/// This is `<rev>^0` rather than the equivalent `<rev>^{commit}`: a native
+/// Windows mise can run MSYS2's git, whose runtime brace-expands its
+/// command-line arguments, so `^{commit}` would reach git as `^commit`.
+/// No argument mise gives git may hold `{`, `}`, or a glob character.
+pub fn peel_to_commit(rev: &str) -> String {
+    format!("{rev}^0")
 }
 
 /// Whether `s` looks like a commit SHA shortened below its full length.

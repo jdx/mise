@@ -81,19 +81,31 @@ pub async fn toolset_resolved(config: &Arc<Config>) -> Result<Toolset> {
     // installed, so the search does not build the toolset's environment: its
     // `tools = true` scripts may need a daemon's tool, and the uv venv it sets
     // up is kept for the rest of the process.
-    let args = if !configured
-        && which_pitchfork(&crate::toolset::path_without_tools(config).await?).is_none()
+    if configured
+        || which_pitchfork(std::env::split_paths(
+            &crate::toolset::path_without_tools(config).await?,
+        ))
+        .is_some()
     {
-        vec![pitchfork]
-    } else {
-        vec![]
-    };
-    // Resolve from what is on disk. `install_missing_versions` re-resolves the
-    // specific requests it has to fetch, so an already-satisfied project costs
-    // no network round trip -- which matters when this runs on every `mise run`
-    // of a task that requires daemons.
+        return build_offline(config, &[]).await;
+    }
+    // The bin directories of tools mise already installed are searched too:
+    // `cargo install` with a mise-managed rust puts pitchfork in that rust's
+    // cargo bin directory, which only reaches PATH as one of its tool paths.
+    let ts = build_offline(config, &[]).await?;
+    if which_pitchfork(ts.list_paths(config).await).is_some() {
+        return Ok(ts);
+    }
+    build_offline(config, &[pitchfork]).await
+}
+
+/// Resolve from what is on disk. `install_missing_versions` re-resolves the
+/// specific requests it has to fetch, so an already-satisfied project costs
+/// no network round trip -- which matters when this runs on every `mise run`
+/// of a task that requires daemons.
+async fn build_offline(config: &Arc<Config>, args: &[ToolArg]) -> Result<Toolset> {
     ToolsetBuilder::new()
-        .with_args(&args)
+        .with_args(args)
         .with_default_to_latest(true)
         .with_resolve_options(crate::toolset::ResolveOptions {
             offline: true,
@@ -103,13 +115,13 @@ pub async fn toolset_resolved(config: &Arc<Config>) -> Result<Toolset> {
         .await
 }
 
-/// The pitchfork on `path`, a PATH value. Shim directories do not count: a shim
-/// re-enters mise rather than being a pitchfork of its own.
+/// The pitchfork in `dirs`, searched in order. Shim directories do not count: a
+/// shim re-enters mise rather than being a pitchfork of its own.
 ///
 /// The result is absolute even for a relative PATH entry, because the runtime
 /// starts it from a project root and records it for later commands.
-fn which_pitchfork(path: &str) -> Option<PathBuf> {
-    let bin = crate::backend::which_in_path_value_no_shims_spawnable("pitchfork", path.as_ref())?;
+fn which_pitchfork(dirs: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    let bin = crate::backend::which_in_dirs_no_shims_spawnable("pitchfork", dirs)?;
     // Against the process's directory now, which is what the lookup read:
     // `dirs::CWD` keeps whichever directory was current when first asked.
     Some(std::path::absolute(&bin).unwrap_or(bin))
@@ -273,7 +285,7 @@ pub async fn runtime_from_toolset(
     let env = ts.env_with_path(config).await?;
     let bin = env
         .get(&*crate::env::PATH_KEY)
-        .and_then(|path| which_pitchfork(path))
+        .and_then(|path| which_pitchfork(std::env::split_paths(path)))
         .or_else(|| fallback.filter(|p| p.is_file()).map(Path::to_path_buf))
         .ok_or_else(|| {
             eyre::eyre!(

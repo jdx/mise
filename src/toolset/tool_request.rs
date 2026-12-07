@@ -892,14 +892,16 @@ impl ToolRequest {
         Ok(opts)
     }
 
-    /// Whether the tool's `os` option allows `platform`, for platforms other
-    /// than the current one (such as `mise lock` targets).
+    /// Whether the tool's `os` option and its registry entry's `os` list allow
+    /// `platform`, for platforms other than the current one (such as `mise lock`
+    /// targets).
     pub fn is_os_supported_on(&self, platform: &crate::platform::Platform) -> bool {
-        self.os().as_ref().is_none_or(|os_list| {
+        let allowed_by_option = self.os().as_ref().is_none_or(|os_list| {
             os_list.iter().any(|entry| {
                 crate::platform::os_selector_matches_target(entry, &platform.os, &platform.arch)
             })
-        })
+        });
+        allowed_by_option && self.ba().is_os_supported_on(&platform.os)
     }
 
     pub fn is_os_supported(&self) -> bool {

@@ -95,6 +95,22 @@ git -C "$plain" init -q -b main
 echo '[env]' >"$plain/config.toml"
 assert_succeed "MISE_CONFIG_DIR='$plain' mise bootstrap --update --yes --only dotfiles"
 
+# Nor does one whose upstream branch was deleted and pruned: its name is still
+# configured, but there is no ref to fast-forward from.
+pruned="$HOME/pruned-config"
+mkdir -p "$pruned"
+git -C "$pruned" init -q -b main
+git -C "$pruned" config user.email test@example.com
+git -C "$pruned" config user.name "mise test"
+echo '[env]' >"$pruned/config.toml"
+git -C "$pruned" add .
+git -C "$pruned" commit -qm initial
+git -C "$pruned" remote add origin "$repo"
+git -C "$pruned" config branch.main.remote origin
+git -C "$pruned" config branch.main.merge refs/heads/main
+assert_not_contains "MISE_CONFIG_DIR='$pruned' mise bootstrap --update --dry-run --only dotfiles" "pull --ff-only"
+assert_succeed "MISE_CONFIG_DIR='$pruned' mise bootstrap --update --yes --only dotfiles"
+
 # A commit whose config does not parse stops every other command, so the
 # update that carries the fix has to pull before it loads that config.
 broken_repo="$PWD/broken-source"

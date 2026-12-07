@@ -308,7 +308,7 @@ fn check_exit_early_fast() -> bool {
     // run must reach build_session and refresh the session. A file moved in
     // keeps its old mtime, so the slow path would not see it as modified;
     // record it so its watch_files hook still runs.
-    if session_files_changed(watch_files::add_modified_file) {
+    if session_files_changed(watch_files::add_modified_file) || deps_sources_changed() {
         return force_full_run();
     }
     // Filesystem checks passed - update the last check timestamp so subsequent
@@ -427,6 +427,9 @@ pub fn should_exit_early(
     if have_mise_env_vars_been_modified() {
         return false;
     }
+    if deps_sources_changed() {
+        return false;
+    }
     // The fast path already decided this run is necessary. Check it only after
     // the slow-path checks above, since they also record modified watch files
     // and schedule hooks as side effects.
@@ -491,6 +494,21 @@ fn have_files_been_modified(watch_files: BTreeSet<PathBuf>) -> bool {
     modified
 }
 
+/// Whether the files behind the deps sources the session recorded changed:
+/// one was edited, added or removed. They are fingerprinted rather than
+/// compared with `latest_update`, so a source dated in the future cannot
+/// hide a later edit to a config file.
+fn deps_sources_changed() -> bool {
+    let Some(deps) = &PREV_SESSION.deps_sources else {
+        return false;
+    };
+    let changed = crate::deps::source_fingerprint(&deps.paths, &deps.patterns) != deps.fingerprint;
+    if changed {
+        trace!("deps sources changed");
+    }
+    changed
+}
+
 fn have_trust_state_dirs_been_modified() -> bool {
     for path in [&*dirs::TRUSTED_CONFIGS, &*dirs::IGNORED_CONFIGS] {
         if PREV_SESSION.watch_files.iter().any(|p| p == path) {
@@ -546,6 +564,10 @@ pub struct HookEnvSession {
     /// without comparing directory mtimes that unrelated files would also change.
     #[serde(default)]
     pub watch_patterns: Vec<WatchPattern>,
+    /// The sources of the `auto = true` deps providers that the staleness
+    /// warning checked, so a change to one warns at the next prompt.
+    #[serde(default)]
+    deps_sources: Option<DepsSources>,
     #[serde(default, with = "session_paths::option")]
     dir: Option<PathBuf>,
     env_var_hash: String,
@@ -555,6 +577,16 @@ pub struct HookEnvSession {
     /// loading settings. False in sessions from older mise versions.
     #[serde(default)]
     hook_env_shortcuts_unset: bool,
+}
+
+/// Deps sources as configured, which stay few however many files they cover,
+/// and a fingerprint of the files they covered when the session was written.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DepsSources {
+    #[serde(with = "session_paths")]
+    paths: Vec<PathBuf>,
+    patterns: Vec<String>,
+    fingerprint: String,
 }
 
 /// A [[watch_files]] pattern, and the directory it is relative to if it has one.
@@ -755,6 +787,7 @@ pub async fn build_session(
     aliases: indexmap::IndexMap<String, String>,
     loaded_tools: IndexSet<String>,
     watch_files: BTreeSet<WatchFilePattern>,
+    deps_sources: crate::deps::SourceWatch,
     config_paths: IndexSet<PathBuf>,
 ) -> Result<HookEnvSession> {
     let mut max_modtime = UNIX_EPOCH;
@@ -839,6 +872,11 @@ pub async fn build_session(
         tera_files: config.tera_files.clone(),
         watch_files: resolved_watch_files.into_iter().collect(),
         watch_patterns,
+        deps_sources: (!deps_sources.is_empty()).then(|| DepsSources {
+            fingerprint: deps_sources.fingerprint,
+            paths: deps_sources.paths.into_iter().collect(),
+            patterns: deps_sources.patterns.into_iter().collect(),
+        }),
         loaded_configs,
         loaded_tools,
         config_paths,

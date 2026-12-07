@@ -135,6 +135,118 @@ impl LockedPackages {
     }
 }
 
+impl LockedPackages {
+    /// What the environment of the local package `name` is locked from: its
+    /// closure, plus the packages no local package reaches, which are locked
+    /// for the whole workspace (see [`affected_projects`]), plus the packages the
+    /// root's own requirements and dependency groups name, plus everything
+    /// outside the package list except the workspace's member list. `None`
+    /// when `name` is not exactly one local package.
+    pub(super) fn local_view(&self, name: &str) -> Option<toml::Table> {
+        let mut locals = self
+            .packages
+            .iter()
+            .filter(|(_, package)| package.local && package.name == name);
+        let (key, _) = locals.next()?;
+        if locals.next().is_some() {
+            return None;
+        }
+        let mut keys = self.closure(key);
+        let mut reached = BTreeSet::new();
+        for (key, package) in &self.packages {
+            if package.local {
+                reached.extend(self.closure(key));
+            }
+        }
+        for key in self.packages.keys().filter(|key| !reached.contains(*key)) {
+            keys.extend(self.closure(key));
+        }
+        // The workspace root's own requirements and dependency groups are installed into the
+        // environment every member shares, whether or not a member also requires the package.
+        let mut shared = Vec::new();
+        if let Some(manifest) = self.other.get("manifest").and_then(toml::Value::as_table) {
+            shared.extend(manifest.get("requirements").and_then(toml::Value::as_array));
+            for group in manifest
+                .get("dependency-groups")
+                .and_then(toml::Value::as_table)
+                .into_iter()
+                .flat_map(toml::map::Map::values)
+            {
+                shared.extend(group.as_array());
+            }
+        }
+        // A root with `[project]` has a package entry instead, and uv records its dependency
+        // groups there. They go into the same shared environment, so the view keeps the groups
+        // themselves too: an edit to a marker or specifier can leave every locked package as it was.
+        let mut root_groups = Vec::new();
+        for root in self.packages.values().filter(|package| {
+            package.local
+                && package
+                    .entry
+                    .get("source")
+                    .and_then(toml::Value::as_table)
+                    .is_some_and(|source| {
+                        ["editable", "virtual", "directory"].iter().any(|kind| {
+                            source.get(*kind).and_then(toml::Value::as_str) == Some(".")
+                        })
+                    })
+        }) {
+            // uv records each group's resolved requirements, markers included, under
+            // `dev-dependencies` and the specifiers as written under `metadata.requires-dev`.
+            let requested = root
+                .entry
+                .get("metadata")
+                .and_then(|metadata| metadata.get("requires-dev"));
+            let Some(groups) = root
+                .entry
+                .get("dev-dependencies")
+                .and_then(toml::Value::as_table)
+            else {
+                root_groups.extend(requested.cloned());
+                continue;
+            };
+            root_groups.push(toml::Value::Table(groups.clone()));
+            root_groups.extend(requested.cloned());
+            for group in groups.values() {
+                shared.extend(group.as_array());
+            }
+        }
+        for requirement in shared.into_iter().flatten() {
+            let Some(name) = requirement.get("name").and_then(toml::Value::as_str) else {
+                continue;
+            };
+            for key in self
+                .packages
+                .iter()
+                .filter(|(_, package)| package.name == name)
+                .map(|(key, _)| key)
+            {
+                keys.extend(self.closure(key));
+            }
+        }
+        let mut view = self.other.clone();
+        if let Some(toml::Value::Table(manifest)) = view.get_mut("manifest") {
+            manifest.remove("members");
+        }
+        if !root_groups.is_empty() {
+            view.insert(
+                "root-dependency-groups".to_string(),
+                toml::Value::Array(root_groups),
+            );
+        }
+        view.insert(
+            "package".to_string(),
+            toml::Value::Array(
+                keys.iter()
+                    .filter_map(|key| self.packages.get(key))
+                    .map(|package| package.entry.clone())
+                    .collect(),
+            ),
+        );
+        Some(view)
+    }
+}
+
 /// Projects of `provider` whose locked dependencies differ between `before` and
 /// `after`. Returns every project of `provider` when the change cannot be
 /// attributed: either side is missing or unparseable, something outside the
@@ -641,6 +753,45 @@ dev = [{ name = "ruff", specifier = ">=0.5" }]
             affected(&provider, &graph, "packages/app/uv.lock", None, None),
             None
         );
+    }
+
+    #[test]
+    fn uv_lock_view_keeps_the_dependency_groups_of_a_root_with_a_project() {
+        let names = |lock: &str, member: &str| {
+            parse_uv_lock(lock).unwrap().local_view(member).unwrap()["package"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|package| package["name"].as_str().unwrap().to_string())
+                .collect::<BTreeSet<_>>()
+        };
+        // Only the root's `dev` group reaches ruff.
+        assert!(names(UV_LOCK, "lib").contains("ruff"));
+        // Still kept when another member reaches it too.
+        let shared = UV_LOCK.replace(
+            "    { name = \"requests\" },\n]",
+            "    { name = \"requests\" },\n    { name = \"ruff\" },\n]",
+        );
+        assert_ne!(shared, UV_LOCK);
+        assert!(names(&shared, "lib").contains("ruff"));
+        // A member's own optional dependencies stay its own.
+        assert!(!names(UV_LOCK, "lib").contains("pytest"));
+        // A new specifier or marker on a root group changes the view even when the
+        // locked packages stay the same.
+        let view = |lock: &str| parse_uv_lock(lock).unwrap().local_view("lib").unwrap();
+        for edited in [
+            UV_LOCK.replace(
+                "dev = [{ name = \"ruff\", specifier = \">=0.5\" }]",
+                "dev = [{ name = \"ruff\", specifier = \">=0.6\" }]",
+            ),
+            UV_LOCK.replace(
+                "dev = [{ name = \"ruff\" }]",
+                "dev = [{ name = \"ruff\", marker = \"sys_platform == 'linux'\" }]",
+            ),
+        ] {
+            assert_ne!(edited, UV_LOCK);
+            assert_ne!(view(&edited), view(UV_LOCK));
+        }
     }
 
     /// A root without `[project]` has no package entry: uv lists its dependency

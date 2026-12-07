@@ -1550,7 +1550,16 @@ pub(crate) fn which_in_path_value_no_shims_spawnable(
     bin: &str,
     path: &std::ffi::OsStr,
 ) -> Option<PathBuf> {
-    let dirs = std::env::split_paths(path)
+    which_in_dirs_no_shims_spawnable(bin, std::env::split_paths(path))
+}
+
+/// [`which_no_shims_spawnable`] over explicit directories, in order.
+pub(crate) fn which_in_dirs_no_shims_spawnable(
+    bin: &str,
+    dirs: impl IntoIterator<Item = PathBuf>,
+) -> Option<PathBuf> {
+    let dirs = dirs
+        .into_iter()
         .filter(|p| !file::is_mise_dispatch_dir(p))
         .collect::<Vec<_>>();
     which_in_dirs(dirs, bin, true)

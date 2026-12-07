@@ -267,6 +267,87 @@ For tasks that run in the wrong order or that mise does not find, see
 For which tools and backends work on Windows, see
 [Does mise work on Windows?](/faq.html#windows-support)
 
+### Windows blocks a program with an Application Control policy {#app-control-blocks-mise}
+
+Windows refuses to start `mise.exe`, a shim, or a tool mise installed, with
+one of these messages:
+
+```text
+An Application Control policy has blocked this file.
+Your organization used Device Guard to block this app.
+```
+
+Both are Windows error 4551, from
+[App Control for Business](https://learn.microsoft.com/windows/security/application-security/application-control/app-control-for-business/appcontrol)
+(formerly Windows Defender Application Control). Smart App Control on
+Windows 11 runs on the same engine, so the message names an organization even
+on a personal computer. This is not SmartScreen: `Unblock-File` removes the
+mark that a file came from the internet, which usually does not change an
+App Control decision.
+
+Windows logs each block with the file and the policy. Reproduce the error, then
+run this in PowerShell:
+
+```powershell
+Get-WinEvent -FilterHashtable @{
+    LogName = 'Microsoft-Windows-CodeIntegrity/Operational'
+    Id      = 3077, 3076   # 3077 = blocked, 3076 = audit only (allowed)
+} -MaxEvents 500 |
+  Where-Object { $_.Message -match 'mise' } |
+  ForEach-Object {
+    $d = @{}
+    ([xml]$_.ToXml()).Event.EventData.Data | ForEach-Object { $d[$_.Name] = $_.'#text' }
+    [pscustomobject]@{
+      Time       = $_.TimeCreated
+      EventId    = $_.Id
+      File       = $d['File Name']
+      Process    = $d['Process Name']
+      PolicyName = $d['PolicyName']
+      PolicyGUID = $d['PolicyGUID']
+    }
+  } | Format-List
+```
+
+`No events were found that match the specified selection criteria` means
+Windows logged no block or audit event at all. The `Where-Object` line keeps
+only events that mention `mise`; if the output does not include the block you
+just reproduced, for example because you moved mise's directories with
+`MISE_INSTALLS_DIR`, delete that line to see every recent block.
+
+If PowerShell refuses the query with `Method invocation is supported only on
+core types in this language mode`, the App Control policy also restricts
+PowerShell. Open Event Viewer instead and go to **Applications and Services
+Logs → Microsoft → Windows → CodeIntegrity → Operational**; the **Details** tab
+of each event shows the same fields.
+
+- `File` is the program Windows blocked. When it is a tool under mise's
+  `installs` directory rather than `mise.exe`, reinstalling mise does not help.
+- `PolicyName` and `PolicyGUID` show where the policy came from: Smart App
+  Control, or a policy deployed by an administrator or by device management,
+  such as a work or school account under
+  **Settings → Accounts → Access work or school**. On Windows 11 22H2 or
+  later, `CiTool.exe --list-policies` in an elevated prompt lists the active
+  policies by ID and name.
+- Only event 3077 is a block. Event 3076 records what an audit-only policy
+  would have blocked; that policy did not stop the program.
+
+To check whether Windows enforces a policy on programs at all:
+
+```powershell
+Get-CimInstance -Namespace root\Microsoft\Windows\DeviceGuard -ClassName Win32_DeviceGuard |
+  Select-Object UsermodeCodeIntegrityPolicyEnforcementStatus
+```
+
+`0` is off, `1` is audit only, and `2` is enforced. The similarly named
+`CodeIntegrityPolicyEnforcementStatus` is for drivers.
+
+A policy that an administrator or device management deployed can only be
+changed by them, so ask them to allow the file. For Smart App Control, see
+Microsoft's
+[Smart App Control FAQ](https://support.microsoft.com/windows/security/threat-malware-protection/smart-app-control-frequently-asked-questions).
+Microsoft explains the event fields in
+[Understanding App Control event IDs](https://learn.microsoft.com/windows/security/application-security/application-control/app-control-for-business/operations/event-id-explanations).
+
 ### `cmd.exe` stops finding programs: PATH too long {#path-limits}
 
 mise warns when a `PATH` it builds is longer than `cmd.exe` accepts:

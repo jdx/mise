@@ -217,6 +217,18 @@ impl PIPXBackend {
         })
     }
 
+    /// Whether the configuration has a tool request for `uv`, whether or not it
+    /// is installed. The request is not resolved: `latest` or a prefix has no
+    /// installed version to resolve to yet, and still counts.
+    pub(crate) async fn uv_configured(&self, config: &Arc<Config>) -> bool {
+        config.get_tool_request_set().await.is_ok_and(|requests| {
+            !requests
+                .filter_by_tool(["uv".to_string()].into())
+                .tools
+                .is_empty()
+        })
+    }
+
     async fn lock_uv_program(&self, config: &Arc<Config>) -> Result<PathBuf> {
         let uv = self.spawnable_dependency(config, None, "uv").await
             .ok_or_else(|| eyre!("Python dependency locks require uv >= {MIN_UV_VERSION}; install it with `mise use uv`"))?;

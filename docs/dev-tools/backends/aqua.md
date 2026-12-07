@@ -170,7 +170,7 @@ Set these on the tool's entry in `[tools]`. Options every backend accepts, such
 as `install_env` and `depends`, are described under
 [tool options](/dev-tools/tool-options.html).
 
-### `symlink_bins`
+### `symlink_bins` {#symlink-bins}
 
 Some tools bundle executables you may not want on `PATH`. For example,
 `aws-cli` bundles Python, which can shadow the Python you meant to use. With
@@ -193,6 +193,39 @@ shims, which run through it, start the installed file instead. A shell that
 finds the copy on `PATH` by itself, as with `mise activate`, still runs the
 copy. Each copy records which file it came from when it is installed, so if
 `mise x` still runs the copy, reinstall the tool with `mise install --force`.
+
+### `rename_exe`
+
+Puts a package's executable on `PATH` under another name. The recipe's `files`
+field decides what the executables are called, and some tools need a different
+name: kubectl finds the krew plugin only as `kubectl-krew`, but the recipe
+installs it as `krew`.
+
+```toml
+[tools]
+krew = { version = "latest", rename_exe = "kubectl-krew" }
+```
+
+A string renames the package's only executable. For a package with several, use
+a table that maps an executable name, or a glob such as `kubectl-*`, to its new
+name. Executables the table does not name keep their names:
+
+```toml
+[tools]
+"aqua:example/tools" = { version = "latest", rename_exe = { "tool-cli" = "tool" } }
+```
+
+The new name must be a plain file name. On Windows a name matches with or
+without its `.exe`, and the new name keeps the extension. Two executables can
+swap names, but the install fails when two would end up with the same name,
+ignoring case, or when the package already has another file with the new name.
+
+The old name is usually no longer on `PATH`. mise keeps the old file, and
+links the new name to it, when something else in the package still uses that
+file: another entry in the recipe's `files`, a symlink in the archive, or a
+`.jar` that the Java launcher runs. That file stays on `PATH` unless
+[`symlink_bins`](#symlink-bins) is set. To apply a changed `rename_exe` to a
+version that is already installed, run `mise install --force`.
 
 ### `vars`
 

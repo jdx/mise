@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+
+# A `prefix:` request resolves to the last installed match across the user's
+# installs dir and the shared ones. Locked mode accepts it without a lockfile
+# entry only when that match is a link from outside mise, not when an exact
+# match of the prefix happens to be one.
+
+shared_dir="$PWD/tmp/shared-installs"
+user_dir="$MISE_DATA_DIR/installs/chezmoi"
+export MISE_SHARED_INSTALL_DIRS="$shared_dir"
+export MISE_LOCKFILE=1
+
+# fake_chezmoi <dir> <label>: a chezmoi install that prints <label>
+fake_chezmoi() {
+  mkdir -p "$1"
+  printf '#!/usr/bin/env bash\necho "%s"\n' "$2" >"$1/chezmoi"
+  chmod +x "$1/chezmoi"
+}
+
+# backend_manifest <tool dir>: record the tool's backend as an install does
+backend_manifest() {
+  mkdir -p "$1"
+  cat >"$1/.mise.backend.toml" <<'TOML'
+short = "chezmoi"
+full = "aqua:twpayne/chezmoi"
+explicit_backend = false
+TOML
+}
+
+cat >mise.toml <<'TOML'
+[tools]
+chezmoi = "prefix:2"
+TOML
+touch mise.lock
+
+# The last match is a shared link: it is what runs, so it needs no lock entry,
+# although the exact match `2` is a regular install
+backend_manifest "$user_dir"
+backend_manifest "$shared_dir/chezmoi"
+fake_chezmoi "$user_dir/2" "regular 2"
+fake_chezmoi "$PWD/tmp/linked-2.99.0" "linked 2.99.0"
+ln -s "$PWD/tmp/linked-2.99.0" "$shared_dir/chezmoi/2.99.0"
+assert_succeed "mise install --locked"
+assert "mise x --locked -- chezmoi" "linked 2.99.0"
+
+# The last match is a regular install: it needs a lock entry, although the
+# exact match `2` is a shared link
+rm -rf "$user_dir" "$shared_dir"
+backend_manifest "$user_dir"
+backend_manifest "$shared_dir/chezmoi"
+fake_chezmoi "$user_dir/2.5.0" "regular 2.5.0"
+ln -s "$PWD/tmp/linked-2.99.0" "$shared_dir/chezmoi/2"
+assert_fail "mise install --locked" "not in the lockfile"

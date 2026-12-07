@@ -43,9 +43,7 @@ pub(crate) fn resolve(
     let previous = match std::fs::read(cache_path(state_dir)) {
         Ok(bytes) => match serde_json::from_slice::<Observation>(&bytes) {
             Ok(observation)
-                if repo
-                    .ref_oid(&format!("{}^{{commit}}", observation.head))?
-                    .is_some()
+                if repo.ref_oid(&format!("{}^0", observation.head))?.is_some()
                     && repo
                         .merge_bases(&observation.head, &head)?
                         .contains(&observation.head) =>

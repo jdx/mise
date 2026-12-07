@@ -1946,6 +1946,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cab"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "171228650e6721d5acc0868a462cd864f49ac5f64e4a42cde270406e64e404d2"
+dependencies = [
+ "byteorder",
+ "flate2",
+ "lzxd",
+ "time",
+]
+
+[[package]]
 name = "cache_control"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2027,6 +2039,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6fac387a98bb7c37292057cffc56d62ecb629900026402633ae9160df93a8766"
 dependencies = [
  "nom 7.1.3",
+]
+
+[[package]]
+name = "cfb"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fef29b910ef2b9dbecc60168d1568d643c633b0518af970c17e83bd5f6e2c94f"
+dependencies = [
+ "fnv",
+ "uuid",
+ "web-time",
 ]
 
 [[package]]
@@ -6869,6 +6892,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "lzxd"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c17f346186eccb574ba5581acefc514f0c70a642db4f96e245034a0a158a7168"
+
+[[package]]
 name = "matchers"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7021,7 +7050,7 @@ dependencies = [
 
 [[package]]
 name = "mise"
-version = "2026.12.4"
+version = "2026.12.5"
 dependencies = [
  "age 0.13.0",
  "aqua-registry",
@@ -7034,6 +7063,7 @@ dependencies = [
  "aws-config",
  "aws-lc-rs",
  "aws-sdk-s3",
+ "aws-smithy-http-client",
  "base64 0.23.1",
  "blake3",
  "built",
@@ -7052,6 +7082,7 @@ dependencies = [
  "cvss",
  "dashmap 6.2.1",
  "demand",
+ "diffy",
  "duct",
  "dunce",
  "exec",
@@ -7552,6 +7583,7 @@ dependencies = [
  "blake3",
  "bytesize",
  "bzip2",
+ "cab",
  "chrono",
  "ci_info",
  "confique",
@@ -7580,7 +7612,9 @@ dependencies = [
  "junction",
  "landlock",
  "log",
+ "lzxd",
  "md-5 0.11.0",
+ "miniz_oxide",
  "mise-agent-env",
  "mise-cache-core",
  "mise-config",
@@ -7588,6 +7622,7 @@ dependencies = [
  "mise-sigstore",
  "mise-tls",
  "mockito",
+ "msi",
  "netrc-jdx",
  "nix 0.32.0",
  "nodejs-semver",
@@ -7624,6 +7659,7 @@ dependencies = [
  "tera-contrib",
  "terminal_size",
  "thiserror 2.0.21",
+ "time",
  "tokio",
  "tokio-util",
  "toml 1.2.3+spec-1.1.0",
@@ -7740,6 +7776,18 @@ dependencies = [
  "hybrid-array",
  "num-traits",
  "zeroize",
+]
+
+[[package]]
+name = "msi"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d152e3015f63c656d51617047e0516ffa055874fc11e7bdbda83b7a96cb84354"
+dependencies = [
+ "byteorder",
+ "cfb",
+ "encoding_rs",
+ "uuid",
 ]
 
 [[package]]
@@ -8860,9 +8908,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkcs1"
@@ -10901,9 +10949,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "foldhash 0.2.0",
  "indexmap 2.14.2",

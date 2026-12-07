@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+
+# A group's target is a template, rendered like a variant's target.
+DOTS="$HOME/.dotfiles"
+mkdir -p "$DOTS/home/dot-config/app"
+echo "bashrc" >"$DOTS/home/dot-bashrc"
+echo "app" >"$DOTS/home/dot-config/app/config.toml"
+
+export DEPLOY_HOME="$HOME/other-home"
+cat <<'EOF' >mise.toml
+[dotfile_groups.home]
+root = "home"
+dot_prefix = true
+target = "{{ env.DEPLOY_HOME }}"
+EOF
+assert_succeed "mise dot apply --yes"
+assert "readlink $DEPLOY_HOME/.bashrc" "$DOTS/home/dot-bashrc"
+assert "readlink $DEPLOY_HOME/.config/app/config.toml" "$DOTS/home/dot-config/app/config.toml"
+assert_fail "test -e $HOME/.bashrc"
+assert_contains "mise dot status --json" "\"target\": \"$DEPLOY_HOME\""
+
+# a target that does not render to a destination ignores the group with a reason
+cat <<'EOF' >mise.toml
+[dotfile_groups.home]
+root = "home"
+target = "{{ 'relative' }}/dir"
+EOF
+assert_contains "mise dot status 2>&1" "[dotfile_groups].home: target must be absolute or start with ~/"
+
+# a failed render says why
+cat <<'EOF' >mise.toml
+[dotfile_groups.home]
+root = "home"
+target = "{{ no_such_variable }}"
+EOF
+assert_contains "mise dot status 2>&1" "is not defined. Available variables"

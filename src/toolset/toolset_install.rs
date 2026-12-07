@@ -438,9 +438,14 @@ impl Toolset {
             mpr.init_footer(opts.dry_run, &footer_reason, versions.len());
         }
 
+        let preinstall_ts = if opts.dry_run {
+            None
+        } else {
+            hooks::toolset_for_install_hooks(config, Hooks::Preinstall, self).await
+        };
         hooks::run_one_hook_with_context(
             config,
-            self,
+            preinstall_ts.as_ref().unwrap_or(self),
             Hooks::Preinstall,
             None,
             None,
@@ -652,6 +657,13 @@ impl Toolset {
                         *tv = done.clone().with_locked();
                     }
                 }
+            }
+            // `self` holds only this batch: with the config's other tools added, a hook
+            // run by `mise install caddy` still finds the project's tools on PATH.
+            if let Some(ts) =
+                hooks::toolset_for_install_hooks(config, Hooks::Postinstall, &hook_ts).await
+            {
+                hook_ts = ts;
             }
             hooks::run_one_hook_with_context(
                 config,

@@ -195,9 +195,30 @@ impl From<InstallStateTool> for BackendArg {
         tool.opts = opts;
         tool.opts_source = opts_source;
         if let Some(installs_path) = ist.installs_path {
-            tool.installs_path = installs_path;
+            tool.installs_path = writable_installs_path(installs_path);
         }
         tool
+    }
+}
+
+/// The install dir a backend built from install state writes new versions to.
+///
+/// Install state records the directory that supplied a tool, which is a shared
+/// or system one when the user has none of its versions. Those are read-only
+/// fallbacks, so new versions go to the same-named dir under the user's own
+/// installs dir. Versions already in the shared dir are still found there,
+/// because install-path lookups fall back to the shared dirs when the user's
+/// path does not exist.
+fn writable_installs_path(installs_path: PathBuf) -> PathBuf {
+    if installs_path.starts_with(*dirs::INSTALLS) {
+        return installs_path;
+    }
+    let in_shared_dir = crate::env::shared_install_dirs()
+        .iter()
+        .any(|dir| installs_path.starts_with(dir));
+    match installs_path.file_name() {
+        Some(name) if in_shared_dir => dirs::INSTALLS.join(name),
+        _ => installs_path,
     }
 }
 
@@ -1270,11 +1291,17 @@ impl BackendArg {
     }
 
     pub(crate) fn is_os_supported(&self) -> bool {
+        self.is_os_supported_on(std::env::consts::OS)
+    }
+
+    /// Whether the registry entry's `os` list allows `os`, which need not be
+    /// the current platform's.
+    pub(crate) fn is_os_supported_on(&self, os: &str) -> bool {
         if self.uses_plugin() {
             return true;
         }
         if let Some(rt) = REGISTRY.get(self.registry_short().as_str()) {
-            return rt.is_supported_os();
+            return rt.is_supported_os_on(os);
         }
         true
     }

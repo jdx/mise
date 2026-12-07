@@ -78,10 +78,17 @@ impl std::error::Error for TaskCycleError {}
 pub struct TaskDependencyState {
     /// Stable artifact identities to include in the task's cache key.
     pub cache_keys: Vec<String>,
-    /// Whether any dependency executed or restored outputs.
-    pub any_did_work: bool,
+    /// The dependencies that executed or restored outputs.
+    pub worked_dependencies: HashSet<TaskKey>,
     /// Whether any dependency did work without publishing a stable artifact identity.
     pub any_unkeyed_did_work: bool,
+    /// The dependencies that declare `sources`. Their recorded source state is part of what
+    /// the task's own freshness is judged against, so a dependency that ran in an earlier
+    /// `mise run` still invalidates it.
+    pub source_dependencies: Vec<Task>,
+    /// The `source_dependencies` that published no artifact identity, so a cache key cannot
+    /// follow them.
+    pub unkeyed_source_dependencies: Vec<Task>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -115,6 +122,7 @@ pub struct Deps {
     did_work: HashSet<TaskKey>, // tasks that executed or restored outputs (not freshness-skipped)
     cache_keys: HashMap<TaskKey, String>, // stable artifact identities published by completed tasks
     dep_edges: HashMap<TaskKey, HashSet<TaskKey>>, // maps each task to its direct dependency task keys
+    tasks: HashMap<TaskKey, Task>, // every task the graph was built with, kept after it leaves the graph
     post_dep_parents: HashMap<TaskKey, HashSet<TaskKey>>, // maps each post-subtree task to its triggering parents
     creation_order: Vec<TaskKey>, // every node in the order the graph created it, see `all_in_creation_order`
     tx: mpsc::UnboundedSender<Option<Task>>,
@@ -364,6 +372,10 @@ impl Deps {
             .node_indices()
             .map(|idx| task_key(&graph[idx]))
             .collect();
+        let tasks = graph
+            .node_indices()
+            .map(|idx| (task_key(&graph[idx]), graph[idx].clone()))
+            .collect();
         Ok(Self {
             graph,
             tx,
@@ -374,6 +386,7 @@ impl Deps {
             did_work,
             cache_keys,
             dep_edges,
+            tasks,
             post_dep_parents,
             creation_order,
         })
@@ -557,12 +570,31 @@ impl Deps {
             .collect::<Vec<_>>();
         cache_keys.sort();
         cache_keys.dedup();
+        let source_dependencies: Vec<Task> = deps
+            .iter()
+            .filter_map(|dep_key| self.tasks.get(dep_key))
+            .filter(|dep| !dep.sources.is_empty())
+            .cloned()
+            .collect();
+        let unkeyed_source_dependencies = deps
+            .iter()
+            .filter(|dep_key| !self.cache_keys.contains_key(*dep_key))
+            .filter_map(|dep_key| self.tasks.get(dep_key))
+            .filter(|dep| !dep.sources.is_empty())
+            .cloned()
+            .collect();
         TaskDependencyState {
             cache_keys,
-            any_did_work: deps.iter().any(|dep_key| self.did_work.contains(dep_key)),
+            worked_dependencies: deps
+                .iter()
+                .filter(|dep_key| self.did_work.contains(*dep_key))
+                .map(|dep_key| (*dep_key).clone())
+                .collect(),
             any_unkeyed_did_work: deps.iter().any(|dep_key| {
                 self.did_work.contains(dep_key) && !self.cache_keys.contains_key(dep_key)
             }),
+            source_dependencies,
+            unkeyed_source_dependencies,
         }
     }
 
@@ -810,6 +842,7 @@ mod tests {
             did_work: HashSet::new(),
             cache_keys: HashMap::new(),
             dep_edges,
+            tasks: HashMap::new(),
             post_dep_parents,
             creation_order: Vec::new(),
             tx,
@@ -890,8 +923,10 @@ mod tests {
             deps.dependency_state(&c),
             TaskDependencyState {
                 cache_keys: vec![],
-                any_did_work: true,
+                worked_dependencies: HashSet::from([task_key(&b)]),
                 any_unkeyed_did_work: true,
+                source_dependencies: vec![],
+                unkeyed_source_dependencies: vec![],
             }
         );
 
@@ -900,8 +935,10 @@ mod tests {
             deps.dependency_state(&c),
             TaskDependencyState {
                 cache_keys: vec!["b-key".to_string()],
-                any_did_work: true,
+                worked_dependencies: HashSet::from([task_key(&b)]),
                 any_unkeyed_did_work: false,
+                source_dependencies: vec![],
+                unkeyed_source_dependencies: vec![],
             }
         );
     }
@@ -921,8 +958,10 @@ mod tests {
             deps.dependency_state(&post),
             TaskDependencyState {
                 cache_keys: vec!["parent-key".to_string()],
-                any_did_work: true,
+                worked_dependencies: HashSet::from([task_key(&parent)]),
                 any_unkeyed_did_work: false,
+                source_dependencies: vec![],
+                unkeyed_source_dependencies: vec![],
             }
         );
     }

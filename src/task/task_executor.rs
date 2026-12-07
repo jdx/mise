@@ -23,7 +23,8 @@ use crate::task::task_run_log::TaskRunLog;
 use crate::task::task_scheduler::{Cover, SchedMsg};
 use crate::task::task_script_parser::subcommand_name_from_parse;
 use crate::task::task_source_checker::{
-    remove_auto_output, save_checksum, sources_are_fresh, task_cwd,
+    dependencies_covered_by_sources, dependency_snapshot, remove_auto_output, save_checksum,
+    sources_are_fresh, task_cwd, unkeyed_dependency_inputs,
 };
 use crate::task::task_sources::TaskOutputsExt;
 use crate::task::workspace::git::WorkspaceGitRevisions;
@@ -44,7 +45,7 @@ use indoc::formatdoc;
 use itertools::Itertools;
 #[cfg(unix)]
 use nix::errno::Errno;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::IsTerminal;
 use std::iter::once;
 use std::ops::Deref;
@@ -897,8 +898,6 @@ impl TaskExecutor {
             }
             return Ok(TaskRunOutcome::default());
         }
-        // If any dependency executed or restored, skip the source freshness check
-        // so that downstream tasks are invalidated by upstream changes.
         // The task's own grant plus what the command line gave it. Every decision below uses
         // this one grant, so a task that only the command line granted behaves like one that
         // listed the keys itself.
@@ -914,6 +913,37 @@ impl TaskExecutor {
         // A `{ parallel = [...] }` script is part of its task's run: the task's own sources
         // check and cache entry cover it, so it has none of its own.
         let parallel_script = task.run_phase == TaskRunPhase::Script;
+        // The dependency state this run builds on, taken before anything runs so a dependency
+        // that finishes in another invocation meanwhile is not recorded as consumed.
+        // Only a task with `sources` is judged by freshness or the artifact cache, so only it
+        // reads its dependencies' state.
+        //
+        // A dependency whose outputs are all among this task's sources is judged through them:
+        // the task's own source hash changes exactly when those outputs do, so that dependency
+        // running does not make the task stale, and the snapshot records its outputs rather than
+        // the state it recorded.
+        let read_dependencies = if task.sources.is_empty() {
+            HashMap::new()
+        } else {
+            dependencies_covered_by_sources(task, config, &dependency_state.source_dependencies)
+                .await
+        };
+        let dependency_snapshot = if task.sources.is_empty() {
+            None
+        } else {
+            dependency_snapshot(
+                &dependency_state.source_dependencies,
+                &read_dependencies,
+                config,
+            )
+            .await?
+        };
+        // If a dependency executed or restored, skip the source freshness check so that
+        // downstream tasks are invalidated by upstream changes.
+        let dependency_did_work = dependency_state
+            .worked_dependencies
+            .iter()
+            .any(|dep| !read_dependencies.contains_key(dep));
         let artifact_cache_enabled = self.task_cache.enabled()
             && task.cache.as_ref().is_some_and(|cache| cache.enabled)
             && grant.is_empty()
@@ -921,8 +951,8 @@ impl TaskExecutor {
         if !artifact_cache_enabled
             && !parallel_script
             && !self.force
-            && !dependency_state.any_did_work
-            && sources_are_fresh(task, config).await?
+            && !dependency_did_work
+            && sources_are_fresh(task, config, dependency_snapshot.as_deref()).await?
         {
             if !self.quiet(Some(task)) {
                 self.eprint(task, &prefix, "sources up-to-date, skipping");
@@ -1005,7 +1035,32 @@ impl TaskExecutor {
         // Set for a raw or interactive task that runs with a cache key, so the key can be
         // marked current once the run succeeds.
         let mut raw_cache_state = None;
-        let artifact_cache = if !grant.is_empty()
+        // A dry run builds no key unless it was asked to explain one, so it hashes nothing.
+        let unkeyed_inputs = if artifact_cache_enabled
+            && (!self.dry_run || self.task_cache_explain || self.task_cache_explain_json)
+        {
+            unkeyed_dependency_inputs(
+                config,
+                &dependency_state.unkeyed_source_dependencies,
+                !self.dry_run,
+            )
+            .await
+        } else {
+            Some(Vec::new())
+        };
+        let artifact_cache = if artifact_cache_enabled && unkeyed_inputs.is_none() {
+            // No key can describe this run, so nothing is looked up, stored or published.
+            // An earlier key must not keep approving the outputs this run may leave partial.
+            if !self.dry_run
+                && let Err(err) = TaskArtifactCache::forget_current(task, config).await
+            {
+                return Err(err.wrap_err(format!(
+                    "task {} artifact cache state update failed",
+                    task.name
+                )));
+            }
+            None
+        } else if !grant.is_empty()
             && self.task_cache.enabled()
             && task.cache.as_ref().is_some_and(|cache| cache.enabled)
             && !parallel_script
@@ -1033,6 +1088,10 @@ impl TaskExecutor {
                         .await?;
                     let sandbox =
                         Box::pin(task_cache_sandbox::key(task, config, &self.sandbox)).await?;
+                    // A dependency that publishes no key can only reach this task's key through
+                    // its recorded source state.
+                    let mut dependency_keys = dependency_state.cache_keys.clone();
+                    dependency_keys.extend(unkeyed_inputs.iter().flatten().cloned());
                     let cache = prepared
                         .finish(TaskCacheContext {
                             task,
@@ -1040,7 +1099,7 @@ impl TaskExecutor {
                             toolset: &ts,
                             resolved_env: &env,
                             declared_env: &task_env,
-                            dependency_keys: &dependency_state.cache_keys,
+                            dependency_keys: &dependency_keys,
                             command_inputs,
                             sandbox,
                             explain: self.task_cache_explain || self.task_cache_explain_json,
@@ -1070,7 +1129,8 @@ impl TaskExecutor {
                             && !dependency_state.any_unkeyed_did_work
                             && cache.is_current()
                             && (task.outputs.is_no_files()
-                                || sources_are_fresh(task, config).await?)
+                                || sources_are_fresh(task, config, dependency_snapshot.as_deref())
+                                    .await?)
                         {
                             if !self.quiet(Some(task)) {
                                 self.eprint(task, &prefix, "sources up-to-date, skipping");
@@ -1098,7 +1158,9 @@ impl TaskExecutor {
                         && self.task_cache.reads()
                         && !self.force
                         && !dependency_state.any_unkeyed_did_work
-                        && (task.outputs.is_no_files() || sources_are_fresh(task, config).await?)
+                        && (task.outputs.is_no_files()
+                            || sources_are_fresh(task, config, dependency_snapshot.as_deref())
+                                .await?)
                     {
                         cache.current_output().await
                     } else {
@@ -1156,7 +1218,10 @@ impl TaskExecutor {
                                         &prefix,
                                         &hit.output,
                                     );
-                                    if let Err(err) = save_checksum(task, config).await {
+                                    if let Err(err) =
+                                        save_checksum(task, config, dependency_snapshot.as_deref())
+                                            .await
+                                    {
                                         warn!(
                                             "task {} artifact cache checksum update failed: {err}",
                                             task.name
@@ -1515,8 +1580,10 @@ impl TaskExecutor {
             );
         }
 
-        if !parallel_script {
-            save_checksum(task, config).await?;
+        // A dry run ran nothing, so it must not record that the task caught up with its
+        // dependencies.
+        if !parallel_script && !self.dry_run {
+            save_checksum(task, config, dependency_snapshot.as_deref()).await?;
         }
         // A raw or interactive run stores no artifact, but its key still identifies the
         // outputs it produced, so dependents include it in their own keys.

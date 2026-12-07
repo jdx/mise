@@ -18,6 +18,7 @@ export const values: Record<string, string> = {
   "skills.<key>.source": '"github:vercel-labs/agent-skills"',
   "skills.<key>.path": '"skills/web-design-guidelines"',
   "skills.<key>.ref": '"main"',
+  "skills.<key>.patches": '["patches/web-design-guidelines.patch"]',
 
   // ---------------------------------------------------------------- tools
   "tools.<tool>.ref": '"main"',
@@ -132,6 +133,7 @@ export const values: Record<string, string> = {
     '"https://github.com/vendor/releases/.github/workflows/"',
   "tools.<packslip:…>.issuer": '"https://token.actions.githubusercontent.com"',
   "tools.<packslip:…>.allow_unlogged": "true",
+  "tools.<packslip:…>.trusted_root": '"/etc/acme/sigstore/trusted_root.json"',
   "tools.<packslip:…>.ignore_requirements": "true",
   "tools.<packslip:…>.trust": '"vendor"',
   "tools.<spinel:…>.entrypoint": '"src/main.rb"',

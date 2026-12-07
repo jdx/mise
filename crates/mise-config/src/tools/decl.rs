@@ -150,7 +150,7 @@ pub struct ToolForgeOptions {
     /// only expose these binaries on PATH
     pub filter_bins: Option<OneOrManyStrings>,
     /// force the archive format instead of detecting it from the file name
-    #[schemars(extend("enum" = ["tar.gz", "tgz", "gz", "tar.xz", "txz", "xz", "tar.bz2", "tbz2", "tbz", "bz2", "tar.zst", "tzst", "zst", "tar", "zip", "vsix", "7z", "tar.br", "tbr", "br", "tar.lz4", "tlz4", "lz4", "tar.sz", "tsz", "sz", "rar", "raw"]))]
+    #[schemars(extend("enum" = ["tar.gz", "tgz", "gz", "tar.xz", "txz", "xz", "tar.bz2", "tbz2", "tbz", "bz2", "tar.zst", "tzst", "zst", "tar", "zip", "vsix", "7z", "tar.br", "tbr", "br", "tar.lz4", "tlz4", "lz4", "tar.sz", "tsz", "sz", "rar", "msi", "raw"]))]
     pub format: Option<String>,
     /// expected artifact digest as algo:hash (sha256, sha512, sha1, md5, blake3)
     pub checksum: Option<String>,
@@ -214,7 +214,7 @@ pub struct ToolHttpOptions {
     /// expected artifact size in bytes
     pub size: Option<IntegerOrString>,
     /// force the archive format instead of detecting it from the url
-    #[schemars(extend("enum" = ["tar.gz", "tgz", "gz", "tar.xz", "txz", "xz", "tar.bz2", "tbz2", "tbz", "bz2", "tar.zst", "tzst", "zst", "tar", "zip", "vsix", "7z", "tar.br", "tbr", "br", "tar.lz4", "tlz4", "lz4", "tar.sz", "tsz", "sz", "rar", "raw"]))]
+    #[schemars(extend("enum" = ["tar.gz", "tgz", "gz", "tar.xz", "txz", "xz", "tar.bz2", "tbz2", "tbz", "bz2", "tar.zst", "tzst", "zst", "tar", "zip", "vsix", "7z", "tar.br", "tbr", "br", "tar.lz4", "tlz4", "lz4", "tar.sz", "tsz", "sz", "rar", "msi", "raw"]))]
     pub format: Option<String>,
     /// leading directory components to strip on extract (auto 1 for single-root archives)
     pub strip_components: Option<IntegerOrString>,
@@ -257,7 +257,7 @@ pub struct ToolS3Options {
     /// expected artifact size in bytes
     pub size: Option<IntegerOrString>,
     /// force the archive format when the object key has no usable extension
-    #[schemars(extend("enum" = ["tar.gz", "tgz", "gz", "tar.xz", "txz", "xz", "tar.bz2", "tbz2", "tbz", "bz2", "tar.zst", "tzst", "zst", "tar", "zip", "vsix", "7z", "tar.br", "tbr", "br", "tar.lz4", "tlz4", "lz4", "tar.sz", "tsz", "sz", "rar", "raw"]))]
+    #[schemars(extend("enum" = ["tar.gz", "tgz", "gz", "tar.xz", "txz", "xz", "tar.bz2", "tbz2", "tbz", "bz2", "tar.zst", "tzst", "zst", "tar", "zip", "vsix", "7z", "tar.br", "tbr", "br", "tar.lz4", "tlz4", "lz4", "tar.sz", "tsz", "sz", "rar", "msi", "raw"]))]
     pub format: Option<String>,
     /// leading directory components to strip on extract (auto 1 for single-root archives)
     pub strip_components: Option<IntegerOrString>,
@@ -289,6 +289,8 @@ pub struct ToolAquaOptions {
     #[serde(default)]
     #[schemars(schema_with = "refs::tool_bool")]
     pub symlink_bins: Option<bool>,
+    /// expose a registry-declared executable under another name: a name, or a table of executable name or glob = new name
+    pub rename_exe: Option<RenameExe>,
     /// force strict glibc or musl asset selection on linux
     #[schemars(extend("enum" = ["glibc", "gnu", "musl"]))]
     pub libc: Option<String>,
@@ -442,6 +444,8 @@ pub struct ToolPackslipOptions {
     #[serde(default)]
     #[schemars(schema_with = "refs::tool_bool")]
     pub allow_unlogged: Option<bool>,
+    /// absolute path (or ~/ path) to the Sigstore trusted_root.json of the private instance that signs this tool's releases, in place of Sigstore's public trust root
+    pub trusted_root: Option<String>,
     /// install despite confirmed host requirement failures
     #[serde(default)]
     #[schemars(schema_with = "refs::tool_bool")]

@@ -26,7 +26,7 @@ members = [
 
 [package]
 name = "mise"
-version = "2026.12.4"
+version = "2026.12.5"
 edition = "2024"
 description = "Dev tools, env vars, and tasks in one CLI"
 authors = ["Jeff Dickey (@jdx)"]
@@ -134,6 +134,7 @@ contracts = "0.6"
 cvss = "3"
 dashmap = "6"
 demand = "2"
+diffy = "0.5"
 mise-dotenv = { path = "crates/mise-dotenv", version = "0.1" }
 duct = "1"
 dunce = "1"
@@ -333,6 +334,9 @@ toml = "1"
 
 [dev-dependencies]
 aube-store = "2"
+aws-smithy-http-client = { version = "1", default-features = false, features = [
+  "rustls-aws-lc",
+] }
 insta = { version = "1", features = ["filters", "json"] }
 jsonschema = { version = "0.63", default-features = false }
 mockito = "1"

@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+
+# A version pinned by an idiomatic version file installs into the user's own
+# installs dir, not into the shared install dir that supplies the tool's other
+# versions (https://github.com/jdx/mise/issues/16570).
+
+shared_dir="$PWD/tmp/shared-installs"
+mkdir -p "$shared_dir/chezmoi/2.0.0"
+cat >"$shared_dir/chezmoi/2.0.0/chezmoi" <<'SCRIPT'
+#!/usr/bin/env bash
+echo "chezmoi version v2.0.0 (shared)"
+SCRIPT
+chmod +x "$shared_dir/chezmoi/2.0.0/chezmoi"
+cat >"$shared_dir/chezmoi/.mise.backend.toml" <<'TOML'
+short = "chezmoi"
+full = "aqua:twpayne/chezmoi"
+explicit_backend = false
+TOML
+
+export MISE_SHARED_INSTALL_DIRS="$shared_dir"
+mise settings set idiomatic_version_file_enable_tools chezmoi
+
+# The shared version is used where it is pinned
+echo "2.0.0" >.chezmoiversion
+assert "mise x -- chezmoi --version" "chezmoi version v2.0.0 (shared)"
+
+# A version the shared dir lacks installs for the user
+echo "2.71.1" >.chezmoiversion
+mise install
+assert_contains "ls $MISE_DATA_DIR/installs/chezmoi" "2.71.1"
+assert_fail "ls $shared_dir/chezmoi/2.71.1"
+assert_contains "mise x -- chezmoi --version" "chezmoi version v2.71.1"
+
+# Both versions are listed as installed
+assert_contains "mise ls chezmoi --installed" "2.0.0"
+assert_contains "mise ls chezmoi --installed" "2.71.1"
+
+# A version linked into the shared dir from outside mise counts as a link, so
+# locked mode accepts it without a lockfile entry, as it does in the user's dir
+linked_target="$PWD/tmp/linked-chezmoi"
+mkdir -p "$linked_target"
+cat >"$linked_target/chezmoi" <<'SCRIPT'
+#!/usr/bin/env bash
+echo "chezmoi version v1.0.0 (linked)"
+SCRIPT
+chmod +x "$linked_target/chezmoi"
+ln -s "$linked_target" "$shared_dir/chezmoi/1.0.0"
+echo "1.0.0" >.chezmoiversion
+export MISE_LOCKFILE=1
+touch mise.lock
+assert_succeed "mise install --locked"
+assert "mise x --locked -- chezmoi --version" "chezmoi version v1.0.0 (linked)"
+
+# A regular install of the same version in the user's dir is what runs, so the
+# shared link no longer exempts it from the lockfile
+mkdir -p "$MISE_DATA_DIR/installs/chezmoi/1.0.0"
+assert_fail "mise install --locked" "not in the lockfile"
+
+# Installed versions from every dir resolve together: a prefix that selects a
+# shared link over the user's regular 2.71.1 runs the link, so locked mode
+# accepts it
+mkdir -p "$PWD/tmp/linked-chezmoi-2.99"
+cat >"$PWD/tmp/linked-chezmoi-2.99/chezmoi" <<'SCRIPT'
+#!/usr/bin/env bash
+echo "chezmoi version v2.99.0 (linked)"
+SCRIPT
+chmod +x "$PWD/tmp/linked-chezmoi-2.99/chezmoi"
+ln -s "$PWD/tmp/linked-chezmoi-2.99" "$shared_dir/chezmoi/2.99.0"
+echo "2" >.chezmoiversion
+assert_succeed "mise install --locked"
+assert "mise x --locked -- chezmoi --version" "chezmoi version v2.99.0 (linked)"
+
+# The same holds for an explicit prefix, and for a ref, whose install dir is
+# named `ref-<ref>`
+cat >mise.toml <<'TOML'
+[tools]
+chezmoi = "prefix:2"
+TOML
+assert_succeed "mise install --locked"
+assert "mise x --locked -- chezmoi --version" "chezmoi version v2.99.0 (linked)"
+ln -s "$PWD/tmp/linked-chezmoi-2.99" "$shared_dir/chezmoi/ref-main"
+cat >mise.toml <<'TOML'
+[tools]
+chezmoi = "ref:main"
+TOML
+assert_succeed "mise install --locked"
+assert "mise x --locked -- chezmoi --version" "chezmoi version v2.99.0 (linked)"

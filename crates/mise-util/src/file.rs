@@ -1769,6 +1769,43 @@ fn nearest_existing_directory(path: &Path) -> Option<(PathBuf, usize)> {
     }
 }
 
+/// The volume serial number and file index of `path`, a file or a directory: the identity a
+/// unix inode gives. With `follow_links` it is the identity of what a symlink or other reparse
+/// point leads to, as `fs::metadata` reports, and otherwise of the reparse point itself. NTFS
+/// puts a sequence number in the index that changes when the entry is reused, and unlike the
+/// creation time, which NTFS hands a name deleted and made again within seconds ("tunneling"),
+/// it differs for a file moved into place.
+#[cfg(windows)]
+pub fn windows_file_id(path: &Path, follow_links: bool) -> Option<(u32, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        GetFileInformationByHandle,
+    };
+    let flags = if follow_links {
+        FILE_FLAG_BACKUP_SEMANTICS
+    } else {
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+    };
+    let handle = fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(flags)
+        .open(path)
+        .ok()?;
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // SAFETY: the handle is open for as long as `handle` lives, and `info` is written in full when
+    // the call succeeds
+    if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    Some((
+        info.dwVolumeSerialNumber,
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    ))
+}
+
 #[cfg(windows)]
 fn directory_is_case_sensitive(path: &Path) -> Option<bool> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -2845,6 +2882,9 @@ pub enum ExtractionFormat {
     Sz,
     #[strum(serialize = "rar")]
     Rar,
+    /// A Windows Installer package, unpacked as `msiexec /a` lays it out.
+    #[strum(serialize = "msi")]
+    Msi,
     #[strum(serialize = "raw")]
     Raw,
 }
@@ -2914,7 +2954,10 @@ impl ExtractionFormat {
         self.is_tar_archive()
             || matches!(
                 self,
-                ExtractionFormat::Zip | ExtractionFormat::SevenZip | ExtractionFormat::Rar
+                ExtractionFormat::Zip
+                    | ExtractionFormat::SevenZip
+                    | ExtractionFormat::Rar
+                    | ExtractionFormat::Msi
             )
     }
 
@@ -2985,6 +3028,7 @@ pub fn extract_archive(
         | ExtractionFormat::Raw => untar(archive, dest, format, opts),
         ExtractionFormat::Zip => unzip(archive, dest, opts),
         ExtractionFormat::SevenZip => un7z(archive, dest, opts),
+        ExtractionFormat::Msi => msi_package::unmsi(archive, dest, opts),
         ExtractionFormat::Gz
         | ExtractionFormat::Xz
         | ExtractionFormat::Bz2
@@ -3340,6 +3384,7 @@ fn open_tar(format: ExtractionFormat, archive: &Path) -> Result<Box<dyn std::io:
         ExtractionFormat::Zip => bail!("zip format not supported"),
         ExtractionFormat::SevenZip => bail!("7z format not supported"),
         ExtractionFormat::Rar => bail!("rar format not supported"),
+        ExtractionFormat::Msi => bail!("msi format not supported"),
     };
     Ok(Box::new(LimitedReader::for_input(archive, tar)?))
 }
@@ -4752,6 +4797,7 @@ pub fn should_strip_components(archive: &Path, format: ExtractionFormat) -> Resu
     let top_level_entries = match format {
         ExtractionFormat::Zip => inspect_zip_contents(archive)?,
         ExtractionFormat::SevenZip => inspect_7z_contents(archive)?,
+        ExtractionFormat::Msi => msi_package::inspect_msi_contents(archive)?,
         _ => inspect_tar_contents(archive, format)?,
     };
 
@@ -4814,6 +4860,9 @@ pub fn archive_content_files(
         ExtractionFormat::Zip => archive_content_files_zip(archive_path, strip_components, budget),
         ExtractionFormat::SevenZip => {
             bail!("content-level SLSA verification does not support 7z archives")
+        }
+        ExtractionFormat::Msi => {
+            bail!("content-level SLSA verification does not support msi packages")
         }
         ExtractionFormat::Gz
         | ExtractionFormat::Xz
@@ -4976,6 +5025,9 @@ fn normalize_archive_content_path(path: &Path, strip_components: usize) -> Resul
     }
     Ok(parts.join("/"))
 }
+
+mod cab;
+mod msi_package;
 
 #[cfg(test)]
 mod tests;

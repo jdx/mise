@@ -54,13 +54,16 @@ jdx-tar = "1"
 jiff = "1"
 jsonc-parser = { version = "0.34", features = ["cst", "serde", "serde_json"] }
 log = "0.4"
+lzxd = "0.2"
 md-5 = "0.11"
+miniz_oxide = "0.9"
 mise-agent-env = { path = "../mise-agent-env", version = "0.1" }
 mise-cache-core = { path = "../mise-cache-core", version = "0.1", default-features = false }
 mise-config = { path = "../mise-config", version = "0.1" }
 mise-settings = { path = "../mise-settings", version = "2026" }
 mise-sigstore = { path = "../mise-sigstore", version = "0.1", default-features = false }
 mise-tls = { path = "../mise-tls", version = "0.1", default-features = false }
+msi = "0.11"
 netrc-jdx = "1"
 nodejs-semver = "7"
 nucleo-matcher = "0.3"
@@ -154,10 +157,12 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+cab = "0.6"
 confique = { version = "0.5", default-features = false }
 mockito = "1"
 insta = { version = "1", features = ["filters", "json"] }
 pretty_assertions = "1"
+time = "0.3"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 xattr = "1"

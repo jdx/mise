@@ -1123,11 +1123,15 @@ mod tests {
 
     #[test]
     fn a_source_through_a_link_mise_made_is_found() {
-        let dir = tempfile::tempdir().unwrap();
-        let roots = [dir.path().join("installs")];
+        let tmp = tempfile::tempdir().unwrap();
+        // The lookup follows every link on the way, so a temporary directory
+        // reached through one (macOS's /var is /private/var) would come back
+        // spelled differently from the paths built here.
+        let dir = dunce::canonicalize(tmp.path()).unwrap();
+        let roots = [dir.join("installs")];
         let fetched = roots[0].join("web");
         std::fs::create_dir_all(fetched.join("sub")).unwrap();
-        let target = dir.path().join("skills");
+        let target = dir.join("skills");
         let skill = Skill {
             name: "web".into(),
             tool: "tool".into(),
@@ -1143,7 +1147,7 @@ mod tests {
             Some(Obstacle::MiseLink(web.clone()))
         );
         // by way of a link that is not mise's
-        let alias = dir.path().join("alias");
+        let alias = dir.join("alias");
         file::make_symlink(&web.join("sub"), &alias).unwrap();
         assert!(matches!(
             source_obstacle(&alias),
@@ -1157,7 +1161,7 @@ mod tests {
         // a chain too long to see to its end is not taken on trust
         let mut chain = web.clone();
         for n in 0..=MAX_LINKS {
-            let next = dir.path().join(format!("chain{n}"));
+            let next = dir.join(format!("chain{n}"));
             file::make_symlink(&chain, &next).unwrap();
             chain = next;
         }
