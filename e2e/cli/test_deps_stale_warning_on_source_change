@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# In an activated shell, editing a source of an `auto = true` deps provider
+# warns at the next prompt, without leaving and re-entering the directory.
+
+mkdir -p inputs/nested schema many
+echo a >inputs/nested/a.txt
+echo one >schema/one.txt
+for i in $(seq 3000); do : >"many/$i.txt"; done
+cat >mise.toml <<'EOF'
+[settings]
+experimental = true
+
+[deps.hello]
+auto = true
+sources = ["hello.txt"]
+outputs = ["output.txt"]
+run = "cat hello.txt > output.txt"
+
+[deps.dir]
+auto = true
+sources = ["inputs"]
+outputs = ["dir.out"]
+run = "touch dir.out"
+
+[deps.glob]
+auto = true
+sources = ["schema/*.txt"]
+outputs = ["glob.out"]
+run = "touch glob.out"
+
+# Counts how many times mise renders this provider's templates.
+[deps.rendered]
+auto = true
+sources = ["hello.txt"]
+outputs = ["rendered.out"]
+run = "touch rendered.out{{ exec(command='echo render >> renders.log') }}"
+
+[deps.many]
+auto = true
+sources = ["many/*.txt"]
+outputs = ["many.out"]
+run = "touch many.out"
+EOF
+echo foo >hello.txt
+mise deps
+
+eval "$(mise activate bash)"
+# The prompt hook runs in this shell, not a subshell, so the session it
+# exports carries over to the next prompt.
+prompt() {
+  _mise_hook_prompt_command 2>prompt.log || true
+}
+
+prompt
+assert_not_contains_text "$(cat prompt.log)" "deps:"
+prompt
+assert_not_contains_text "$(cat prompt.log)" "deps:"
+
+sleep 0.1
+echo bar >hello.txt
+renders=$(wc -l <renders.log)
+prompt
+assert_contains_text "$(cat prompt.log)" "deps: hello (hello.txt changed)"
+# The prompt renders each provider once, so a template's exec runs once.
+assert "echo $(($(wc -l <renders.log) - renders))" "1"
+# Like the warning on entering a directory, it is shown once per change.
+prompt
+assert_not_contains_text "$(cat prompt.log)" "deps:"
+mise deps
+prompt
+assert_not_contains_text "$(cat prompt.log)" "deps:"
+
+# A source replaced by a file of the same size and mtime, as `cp -p` or
+# moving an older file into place leaves it.
+echo baz >hello.new
+touch -r hello.txt hello.new
+mv hello.new hello.txt
+prompt
+assert_contains_text "$(cat prompt.log)" "deps: hello (hello.txt changed)"
+mise deps
+prompt
+assert_not_contains_text "$(cat prompt.log)" "deps:"
+
+# A file edited in place inside a directory source leaves the directory's
+# own mtime alone.
+sleep 0.1
+echo b >inputs/nested/a.txt
+prompt
+assert_contains_text "$(cat prompt.log)" "dir ("
+mise deps
+prompt
+
+# A file that starts to match a glob source.
+echo two >schema/two.txt
+prompt
+assert_contains_text "$(cat prompt.log)" "glob ("
+mise deps
+prompt
+
+# The session holds a glob, not the 3000 files it matches, so a wide one
+# still fits in the environment, and a new match still warns.
+if [[ ${#__MISE_SESSION} -ge 2000 ]]; then
+  fail "__MISE_SESSION is ${#__MISE_SESSION} bytes"
+fi
+echo 3001 >many/3001.txt
+prompt
+assert_contains_text "$(cat prompt.log)" "many ("
+mise deps
+prompt
+
+# A source dated in the future does not hide a later edit to mise.toml.
+touch -t 203501010000 hello.txt
+prompt
+cat >>mise.toml <<'EOF'
+
+[env]
+DEPS_WATCH_TEST = "1"
+EOF
+prompt
+assert_contains_text "${DEPS_WATCH_TEST:-unset}" "1"

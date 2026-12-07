@@ -157,8 +157,17 @@ impl HookEnv {
 
         // Create config_paths from user_paths for display_status and build_session
         let config_paths: IndexSet<PathBuf> = user_paths.iter().cloned().collect();
-        self.display_status(&config, &ts, &mise_env, mise_path, &config_paths)
+        self.display_status(&config, &ts, &mise_env, &config_paths)
             .await?;
+        let deps_sources = if Settings::get().status.show_deps_stale {
+            let mut deps_env = mise_env.clone();
+            if let Some(path) = mise_path {
+                deps_env.insert(PATH_KEY.to_string(), path);
+            }
+            crate::deps::notify_if_stale(&config, &deps_env)
+        } else {
+            Default::default()
+        };
 
         let mut diff = EnvDiff::new(&env::PRISTINE_ENV, mise_env.clone());
         for key in env_remove {
@@ -221,17 +230,20 @@ impl HookEnv {
             retain_shims,
         )?);
         patches.push(self.build_diff_operation(&diff)?);
-        patches.push(
-            self.build_session_operation(
-                &config,
-                &ts,
-                mise_env,
-                new_aliases.clone(),
-                watch_files,
-                &config_paths,
-            )
-            .await?,
-        );
+        let session = hook_env::build_session(
+            &config,
+            mise_env,
+            new_aliases.clone(),
+            self.loaded_tools(&ts),
+            watch_files,
+            deps_sources,
+            config_paths.clone(),
+        )
+        .await?;
+        patches.push(EnvDiffOperation::Add(
+            "__MISE_SESSION".into(),
+            hook_env::serialize(&session)?,
+        ));
 
         // Clear the precmd run flag after running once from precmd
         if self.reason == Some(HookReason::Precmd) && !*env::__MISE_ZSH_PRECMD_RUN {
@@ -294,7 +306,6 @@ impl HookEnv {
         config: &Arc<Config>,
         ts: &Toolset,
         cur_env: &EnvMap,
-        path: Option<String>,
         config_paths: &IndexSet<PathBuf>,
     ) -> Result<()> {
         if self.status || Settings::get().status.show_tools {
@@ -383,15 +394,6 @@ impl HookEnv {
             }
         }
         ts.notify_if_versions_missing(config).await;
-        if let Some(path) = path
-            && Settings::get().status.show_deps_stale
-        {
-            let mut deps_env = cur_env.clone();
-            deps_env.insert(PATH_KEY.to_string(), path);
-            crate::deps::notify_if_stale(config, &deps_env);
-        } else {
-            crate::deps::notify_if_stale(config, cur_env);
-        }
         Ok(())
     }
 
@@ -658,36 +660,17 @@ impl HookEnv {
         ))
     }
 
-    async fn build_session_operation(
-        &self,
-        config: &Arc<Config>,
-        ts: &Toolset,
-        env: EnvMap,
-        aliases: indexmap::IndexMap<String, String>,
-        watch_files: BTreeSet<WatchFilePattern>,
-        config_paths: &IndexSet<PathBuf>,
-    ) -> Result<EnvDiffOperation> {
-        let loaded_tools = if self.status || Settings::get().status.show_tools {
+    /// The tools the session records, which the next run compares to show
+    /// which ones changed. Empty unless that status is shown.
+    fn loaded_tools(&self, ts: &Toolset) -> IndexSet<String> {
+        if self.status || Settings::get().status.show_tools {
             ts.list_current_versions()
                 .into_iter()
                 .map(|(_, tv)| format!("{}@{}", tv.short(), tv.version))
                 .collect()
         } else {
             Default::default()
-        };
-        let session = hook_env::build_session(
-            config,
-            env,
-            aliases,
-            loaded_tools,
-            watch_files,
-            config_paths.clone(),
-        )
-        .await?;
-        Ok(EnvDiffOperation::Add(
-            "__MISE_SESSION".into(),
-            hook_env::serialize(&session)?,
-        ))
+        }
     }
 }
 
