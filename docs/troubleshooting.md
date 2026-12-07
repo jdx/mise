@@ -292,7 +292,7 @@ run this in PowerShell:
 Get-WinEvent -FilterHashtable @{
     LogName = 'Microsoft-Windows-CodeIntegrity/Operational'
     Id      = 3077, 3076   # 3077 = blocked, 3076 = audit only (allowed)
-} -MaxEvents 500 -ErrorAction SilentlyContinue |
+} -MaxEvents 500 |
   Where-Object { $_.Message -match 'mise' } |
   ForEach-Object {
     $d = @{}
@@ -308,17 +308,26 @@ Get-WinEvent -FilterHashtable @{
   } | Format-List
 ```
 
-The `Where-Object` line keeps only events that mention `mise`. If you moved
-mise's directories (for example with `MISE_INSTALLS_DIR`), or the query prints
-nothing, delete that line to see every recent block.
+`No events were found that match the specified selection criteria` means
+Windows logged no block or audit event at all. The `Where-Object` line keeps
+only events that mention `mise`; if the output does not include the block you
+just reproduced, for example because you moved mise's directories with
+`MISE_INSTALLS_DIR`, delete that line to see every recent block.
+
+If PowerShell refuses the query with `Method invocation is supported only on
+core types in this language mode`, the App Control policy also restricts
+PowerShell. Open Event Viewer instead and go to **Applications and Services
+Logs → Microsoft → Windows → CodeIntegrity → Operational**; the **Details** tab
+of each event shows the same fields.
 
 - `File` is the program Windows blocked. When it is a tool under mise's
   `installs` directory rather than `mise.exe`, reinstalling mise does not help.
 - `PolicyName` and `PolicyGUID` show where the policy came from: Smart App
   Control, or a policy deployed by an administrator or by device management,
   such as a work or school account under
-  **Settings → Accounts → Access work or school**. In an elevated prompt,
-  `CiTool.exe --list-policies` lists the active policies by ID and name.
+  **Settings → Accounts → Access work or school**. On Windows 11 22H2 or
+  later, `CiTool.exe --list-policies` in an elevated prompt lists the active
+  policies by ID and name.
 - Only event 3077 is a block. Event 3076 records what an audit-only policy
   would have blocked; that policy did not stop the program.
 
