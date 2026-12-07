@@ -399,6 +399,10 @@ fn test_extract_msi_rejects_unsafe_names() {
             DIRECTORIES,
             vec![test_file("tool", "APPDIR", "sub\\tool.exe", b"tool")],
         ),
+        (
+            DIRECTORIES,
+            vec![test_file("tool", "APPDIR", "tool.exe:stream", b"tool")],
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("app.msi");

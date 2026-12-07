@@ -86,8 +86,10 @@ fn source_dir_name(default_dir: &str, short_names: bool) -> Option<&str> {
     Some(pick_name(source, short_names)).filter(|name| *name != ".")
 }
 
+/// `name` if it is one plain path component. A `:` is refused too: on Windows,
+/// `name:stream` writes an alternate data stream of `name`.
 fn checked_name(name: &str) -> Result<String> {
-    if !is_plain_file_name(name) || name == "." || name == ".." {
+    if !is_plain_file_name(name) || matches!(name, "." | "..") || name.contains([':', '\0']) {
         bail!("msi package has an unsafe file or directory name: {name:?}");
     }
     Ok(name.to_string())
