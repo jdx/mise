@@ -413,12 +413,14 @@ pub fn notify_if_stale(
         return SourceWatch::default();
     };
 
-    // Fingerprinted before the check, so a source that changes during it
-    // still differs at the next prompt.
-    let (sources, globs) = engine.auto_sources(effective_env);
+    // Rendered once: a template can `exec` a command. Fingerprinted before
+    // the check, so a source that changes during it still differs at the
+    // next prompt.
+    let providers = engine.render_auto_providers(effective_env);
+    let (sources, globs) = DepsEngine::auto_sources(&providers);
     let watch = SourceWatch::new(sources, globs);
 
-    let stale = engine.check_staleness(effective_env);
+    let stale = engine.check_staleness(&providers, effective_env);
     if !stale.is_empty() {
         let providers: Vec<String> = stale
             .iter()

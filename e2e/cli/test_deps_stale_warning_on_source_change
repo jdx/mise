@@ -30,6 +30,13 @@ sources = ["schema/*.txt"]
 outputs = ["glob.out"]
 run = "touch glob.out"
 
+# Counts how many times mise renders this provider's templates.
+[deps.rendered]
+auto = true
+sources = ["hello.txt"]
+outputs = ["rendered.out"]
+run = "touch rendered.out{{ exec(command='echo render >> renders.log') }}"
+
 [deps.many]
 auto = true
 sources = ["many/*.txt"]
@@ -53,8 +60,11 @@ assert_not_contains_text "$(cat prompt.log)" "deps:"
 
 sleep 0.1
 echo bar >hello.txt
+renders=$(wc -l <renders.log)
 prompt
-assert_contains_text "$(cat prompt.log)" "deps: hello (hello.txt changed); run"
+assert_contains_text "$(cat prompt.log)" "deps: hello (hello.txt changed)"
+# The prompt renders each provider once, so a template's exec runs once.
+assert "echo $(($(wc -l <renders.log) - renders))" "1"
 # Like the warning on entering a directory, it is shown once per change.
 prompt
 assert_not_contains_text "$(cat prompt.log)" "deps:"
