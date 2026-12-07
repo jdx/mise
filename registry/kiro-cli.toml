@@ -1,0 +1,26 @@
+description = "Kiro CLI is an agentic coding tool that lives in your terminal"
+# Windows ships only an MSI installer.
+os = ["linux", "macos"]
+test = { cmd = "kiro-cli --version", expected = "kiro-cli {{version}}" }
+version_order = "semver"
+
+[[backends]]
+full = "http:kiro-cli"
+
+[backends.options]
+bin_path = "kirocli/bin"
+# index.json is the file Kiro's own installer reads; it lists every release with
+# the sha256 of each package.
+checksum_expr = 'let v = filter(fromJSON(body).versions, #.version == version)[0]; "sha256:" + filter(v.packages, url endsWith "/" + #.download)[0].sha256'
+checksum_url = "https://prod.download.cli.kiro.dev/stable/index.json"
+url = 'https://prod.download.cli.kiro.dev/stable/{{ version }}/kirocli-{{ arch(x64="x86_64", arm64="aarch64") }}-linux-musl.tar.gz'
+# Only list releases with a universal macOS tarball (2.35.0 and later); earlier
+# macOS releases shipped only a DMG. The index is newest first.
+version_expr = 'map(filter(fromJSON(body).versions, any(#.packages, #.download endsWith "/kirocli-universal-darwin.tar.gz")), #.version) | sortVersions()'
+version_list_url = "https://prod.download.cli.kiro.dev/stable/index.json"
+
+[backends.options.platforms.macos-arm64]
+url = "https://prod.download.cli.kiro.dev/stable/{{ version }}/kirocli-universal-darwin.tar.gz"
+
+[backends.options.platforms.macos-x64]
+url = "https://prod.download.cli.kiro.dev/stable/{{ version }}/kirocli-universal-darwin.tar.gz"
