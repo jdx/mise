@@ -28,6 +28,24 @@ cd "$(mktemp -d)" || exit 1
 assert_not_contains "mise prune --dry-run 2>&1" "python@3.12.0"
 assert_contains "mise prune --dry-run 2>&1" "python@3.11.0"
 
+# without a `python` selector the receipt's identity describes the runtime
+# instead of naming a mise Python, but its interpreter can still be one
+echo "[\"$python_dir/3.12.0/bin/python3\", \"('cpython', (3, 12))\"]" >"$env_dir/.mise-uv/python.json"
+assert_not_contains "mise prune --dry-run 2>&1" "python@3.12.0"
+assert_contains "mise prune --dry-run 2>&1" "python@3.11.0"
+
+# the same through a virtualenv that links to it
+mkdir -p "$HOME/venv/bin"
+ln -s "$python_dir/3.12.0/bin/python3" "$HOME/venv/bin/python3"
+echo "[\"$HOME/venv/bin/python3\", \"('cpython', (3, 12))\"]" >"$env_dir/.mise-uv/python.json"
+assert_not_contains "mise prune --dry-run 2>&1" "python@3.12.0"
+assert_contains "mise prune --dry-run 2>&1" "python@3.11.0"
+
+# an interpreter from outside mise leaves nothing to keep
+echo "[\"/usr/bin/python3\", \"('cpython', (3, 12))\"]" >"$env_dir/.mise-uv/python.json"
+assert_contains "mise prune --dry-run 2>&1" "python@3.12.0"
+assert_not_contains "mise prune --dry-run 2>&1" "keeping every Python installation"
+
 # a receipt that cannot be mapped keeps every Python, with a warning
 echo '["/nonexistent/python3", "core:python:9.9.9:abc"]' >"$env_dir/.mise-uv/python.json"
 assert_contains "mise prune --dry-run 2>&1" "keeping every Python installation"

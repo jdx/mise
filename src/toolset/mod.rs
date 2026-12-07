@@ -1736,9 +1736,21 @@ fn keep_receipt_pythons(ba: &BackendArg, source: &Path, needed: &mut NeededVersi
     dirs.sort();
     dirs.dedup();
     for dir in dirs {
-        // An interpreter from outside mise leaves no mise runtime to keep.
-        if let ReceiptRuntime::Python(key) = receipt_python_key(&dir, &python_ba, &python_roots)? {
-            needed.entry(key).or_default().insert(source.to_path_buf());
+        match receipt_python_key(&dir, &python_ba, &python_roots)? {
+            // Without a `python` selector the receipt can name a mise Python
+            // under any identity. An interpreter from outside mise leaves no
+            // mise runtime to keep.
+            ReceiptRuntime::Python(key)
+            | ReceiptRuntime::Other {
+                installed: Some(key),
+                ..
+            } => {
+                needed.entry(key).or_default().insert(source.to_path_buf());
+            }
+            ReceiptRuntime::None
+            | ReceiptRuntime::Other {
+                installed: None, ..
+            } => {}
         }
     }
     Ok(())
@@ -1834,7 +1846,7 @@ fn keep_uv_python_variants(
                     needed.entry(key).or_default().insert(source.to_path_buf());
                 }
                 ReceiptRuntime::None => {}
-                ReceiptRuntime::External(receipt) => {
+                ReceiptRuntime::Other { receipt, .. } => {
                     // An administrator may have built the system copy with an
                     // interpreter from outside mise, under a config other than
                     // this user's; it owns no mise runtime to keep. In the user's
@@ -1870,8 +1882,12 @@ fn keep_uv_python_variants(
 enum ReceiptRuntime {
     /// The environment has no receipt, so it owns no private runtime.
     None,
-    /// The receipt names an interpreter from outside mise; the path is the receipt.
-    External(PathBuf),
+    /// The receipt does not identify a mise core Python. Its interpreter may
+    /// still sit in a mise Python installation, whose key is `installed`.
+    Other {
+        receipt: PathBuf,
+        installed: Option<(String, String)>,
+    },
     /// The key of the mise Python installation the receipt names.
     Python((String, String)),
 }
@@ -1905,12 +1921,34 @@ fn receipt_python_key(
             });
         }
     };
-    let Some((python, version)) = selected_python_receipt(&contents, &receipt)? else {
-        return Ok(ReceiptRuntime::External(receipt));
-    };
+    let (python, version) = selected_python_receipt(&contents, &receipt)?;
     let identity_installs = crate::install_layout::resolver::installs_of(python_ba);
-    match receipt_python_install(&python, &version, &identity_installs, python_roots) {
-        Some(ReceiptPython::Identity(python_dir)) => {
+    let key = |install| receipt_install_key(install, python_ba, &receipt);
+    let Some(version) = version else {
+        let installed = receipt_python_containing(&python, &identity_installs, python_roots)
+            .map(key)
+            .transpose()?;
+        return Ok(ReceiptRuntime::Other { receipt, installed });
+    };
+    let Some(install) = receipt_python_install(&python, &version, &identity_installs, python_roots)
+    else {
+        bail!(
+            "cannot safely prune: Python receipt {} points to an unknown mise Python installation {}",
+            receipt.display(),
+            python.display()
+        );
+    };
+    Ok(ReceiptRuntime::Python(key(install)?))
+}
+
+/// The `needed` key of the Python installation a receipt maps to.
+fn receipt_install_key(
+    install: ReceiptPython,
+    python_ba: &BackendArg,
+    receipt: &Path,
+) -> Result<(String, String)> {
+    match install {
+        ReceiptPython::Identity(python_dir) => {
             let Some(dir_name) = crate::install_layout::resolver::dir_name_of(&python_dir) else {
                 bail!(
                     "cannot safely prune: Python receipt {} points to an unkeyable identity installation {}",
@@ -1918,17 +1956,38 @@ fn receipt_python_key(
                     python_dir.display()
                 );
             };
-            Ok(ReceiptRuntime::Python((String::new(), dir_name)))
+            Ok((String::new(), dir_name))
         }
-        Some(ReceiptPython::Legacy(name)) => {
-            Ok(ReceiptRuntime::Python((python_ba.short.to_string(), name)))
-        }
-        None => bail!(
-            "cannot safely prune: Python receipt {} points to an unknown mise Python installation {}",
-            receipt.display(),
-            python.display()
-        ),
+        ReceiptPython::Legacy(name) => Ok((python_ba.short.to_string(), name)),
     }
+}
+
+/// The mise installation holding a receipt's interpreter, for a receipt that
+/// records no version. The interpreter may itself be a link into one, as in a
+/// virtualenv, so its fully resolved path is tried too.
+fn receipt_python_containing(
+    python: &Path,
+    identity_installs: &[(String, PathBuf)],
+    legacy_roots: &[PathBuf],
+) -> Option<ReceiptPython> {
+    [
+        Some(resolve_receipt_python(python)),
+        python.canonicalize().ok(),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|resolved| {
+        identity_installs
+            .iter()
+            .find(|(_, dir)| receipt_python_in_dir(python, &resolved, dir))
+            .map(|(_, dir)| ReceiptPython::Identity(dir.clone()))
+            .or_else(|| {
+                legacy_roots
+                    .iter()
+                    .find_map(|root| receipt_legacy_install_name(&resolved, root))
+                    .map(ReceiptPython::Legacy)
+            })
+    })
 }
 
 /// Whether a receipt's interpreter lives in `dir`. A path that only matches once the
@@ -2059,9 +2118,9 @@ fn keep_bound_node(tv: &ToolVersion, source: &Path, needed: &mut NeededVersions)
     Ok(())
 }
 
-/// The interpreter and version a receipt records, or `None` for one that names
-/// an interpreter from outside mise.
-fn selected_python_receipt(contents: &str, receipt: &Path) -> Result<Option<(PathBuf, String)>> {
+/// The interpreter a receipt records, with its version when the receipt
+/// identifies a mise core Python.
+fn selected_python_receipt(contents: &str, receipt: &Path) -> Result<(PathBuf, Option<String>)> {
     let (python, identity) =
         serde_json::from_str::<(PathBuf, String)>(contents).wrap_err_with(|| {
             format!(
@@ -2073,9 +2132,9 @@ fn selected_python_receipt(contents: &str, receipt: &Path) -> Result<Option<(Pat
     let (Some("core"), Some("python"), Some(version), Some(_runtime_identity)) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
-        return Ok(None);
+        return Ok((python, None));
     };
-    Ok(Some((python, version.to_string())))
+    Ok((python, Some(version.to_string())))
 }
 
 /// What a rolling `latest` points at on its remote, asked once per source for
@@ -2236,13 +2295,12 @@ mod tests {
             r#"["/data/installs/python/3.11.9/bin/python","core:python:3.11.9:old-runtime"]"#,
             receipt,
         )
-        .unwrap()
         .unwrap();
         assert_eq!(
             python,
             PathBuf::from("/data/installs/python/3.11.9/bin/python")
         );
-        assert_eq!(version, "3.11.9");
+        assert_eq!(version.as_deref(), Some("3.11.9"));
     }
 
     #[test]
@@ -2253,12 +2311,12 @@ mod tests {
 
         // The caller decides: a foreign interpreter is expected in a system copy
         // and fails closed in the user's own directory.
-        let foreign_runtime = selected_python_receipt(
+        let (_, foreign_version) = selected_python_receipt(
             r#"["/usr/bin/python3","system:python:3.12:system"]"#,
             receipt,
         )
         .unwrap();
-        assert_eq!(foreign_runtime, None);
+        assert_eq!(foreign_version, None);
     }
 
     #[cfg(unix)]
