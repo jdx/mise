@@ -430,6 +430,21 @@ fn template_literal(target: &str) -> String {
 /// file gets (`env`, `xdg_config_home`, `config_root`, ...), without `exec()`
 /// so a preview cannot run commands, then check the result is a destination.
 fn render_variant_target(target: &str, origin: &ResourceOrigin) -> Result<String> {
+    render_target("variant target", target, origin)
+}
+
+/// Render a `[dotfile_groups]` table's `target` the way a variant's target
+/// is rendered. A target without template syntax is returned as written.
+pub(crate) fn render_group_target(target: &str, origin: &ResourceOrigin) -> Result<String> {
+    if !mise_util::tera::contains_template_syntax(target) {
+        return Ok(target.to_string());
+    }
+    render_target("target", target, origin)
+}
+
+/// Render a destination template named `what` in messages, and check the
+/// result is absolute or starts with `~/`.
+fn render_target(what: &str, target: &str, origin: &ResourceOrigin) -> Result<String> {
     let rendered = if mise_util::tera::contains_template_syntax(target) {
         let mut ctx = mise_util::tera::BASE_CONTEXT.clone();
         ctx.insert("config_root", &origin.config_root.to_string_lossy());
@@ -438,16 +453,13 @@ fn render_variant_target(target: &str, origin: &ResourceOrigin) -> Result<String
         ctx.insert("config_source", &config_source.to_string_lossy());
         let mut tera = mise_util::tera::get_tera_without_exec(origin.config.parent());
         crate::host::render_config_str(&mut tera, target, &ctx, &origin.config).map_err(|err| {
-            eyre::eyre!(
-                "variant target {target:?}: {}",
-                mise_util::tera::error_chain(&err)
-            )
+            eyre::eyre!("{what} {target:?}: {}", mise_util::tera::error_chain(&err))
         })?
     } else {
         target.to_string()
     };
     if !variant_target_is_absolute(&rendered) {
-        bail!("variant target must be absolute or start with ~/ (rendered {rendered:?})");
+        bail!("{what} must be absolute or start with ~/ (rendered {rendered:?})");
     }
     Ok(rendered)
 }

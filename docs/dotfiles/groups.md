@@ -39,7 +39,7 @@ group with the same name, its table replaces the whole group.
 | Key          | Default        | Meaning                                                                                                                                                                           |
 | ------------ | -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `root`       | the group name | The directory tree to deploy. A relative path starts at `dotfiles.root`.                                                                                                          |
-| `target`     | `~`            | The directory the tree deploys into.                                                                                                                                              |
+| `target`     | `~`            | The directory the tree deploys into. A template; see [Target templates](#group-target-templates).                                                                                 |
 | `mode`       | `symlink-each` | `symlink-each` links each file, `copy` copies each file, and `symlink` links the whole tree. `dot_prefix`, `manifest`, and `entries` need `symlink-each` or `copy`.               |
 | `exclude`    |                | Paths under the root to skip, using the [pattern syntax](/dotfiles/reference.html#patterns).                                                                                      |
 | `dot_prefix` | `false`        | Deploy `dot-<name>` names as `.<name>`, as described in [Visible source names](/dotfiles/managed.html#dot-prefix).                                                                |
@@ -51,6 +51,25 @@ group with the same name, its table replaces the whole group.
 A group with `mode = "symlink"` and an `entries` table is invalid: mise warns
 and ignores the whole group. With `symlink`, mise also ignores `dot_prefix`
 and `manifest`.
+
+### Target templates {#group-target-templates}
+
+A group's `target` is a template, rendered like a
+[variant's target](/dotfiles/managed.html#platform-specific-destinations),
+so the directory a group deploys into can come from the machine's
+environment:
+
+```toml
+[dotfile_groups.home]
+root = "home"
+target = "{{ env.HOME }}"
+```
+
+The template has the context every config file gets (`env`,
+`xdg_config_home`, `config_root`, ...), but not `exec()` or `vars`. It must
+render to an absolute or `~/` path; otherwise mise warns and ignores the whole
+group. Entry keys are not rendered, so an entry under a templated target is
+keyed by its full path.
 
 ## Group entries {#group-entries}
 
