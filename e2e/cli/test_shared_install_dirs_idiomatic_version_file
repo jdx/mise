@@ -50,3 +50,8 @@ export MISE_LOCKFILE=1
 touch mise.lock
 assert_succeed "mise install --locked"
 assert "mise x --locked -- chezmoi --version" "chezmoi version v1.0.0 (linked)"
+
+# A regular install of the same version in the user's dir is what runs, so the
+# shared link no longer exempts it from the lockfile
+mkdir -p "$MISE_DATA_DIR/installs/chezmoi/1.0.0"
+assert_fail "mise install --locked" "not in the lockfile"

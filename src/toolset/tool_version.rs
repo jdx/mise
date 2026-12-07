@@ -1988,19 +1988,31 @@ fn has_linked_version(ba: &BackendArg, version: &str) -> bool {
     has_linked_version_in(ba, dirs, version)
 }
 
+/// Whether any of `dirs`, in install-path lookup order, holds a link the
+/// request could select. A link is skipped when an earlier dir has an entry of
+/// the same name, because lookup finds that entry instead: a shared link must
+/// not exempt the request from the lockfile while a regular install runs.
 fn has_linked_version_in(
     ba: &BackendArg,
     dirs: impl IntoIterator<Item = PathBuf>,
     version: &str,
 ) -> bool {
     let backend = ba.backend().ok();
-    dirs.into_iter().any(|dir| {
-        fs::read_dir(dir).is_ok_and(|entries| {
-            entries
-                .flatten()
-                .any(|entry| is_linked_version_entry(ba, &entry, version, backend.as_deref()))
-        })
-    })
+    let mut earlier_names = BTreeSet::new();
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        let entries: Vec<_> = entries.flatten().collect();
+        if entries.iter().any(|entry| {
+            !earlier_names.contains(&entry.file_name())
+                && is_linked_version_entry(ba, entry, version, backend.as_deref())
+        }) {
+            return true;
+        }
+        earlier_names.extend(entries.iter().map(fs::DirEntry::file_name));
+    }
+    false
 }
 
 fn is_linked_version_entry(
@@ -2638,6 +2650,12 @@ mod tests {
             [backend.installs_path().to_path_buf()],
             "2.0.0"
         ));
+
+        // A regular install of the same version in the user's dir is what
+        // lookup finds, so the shared link no longer counts.
+        fs::create_dir_all(backend.installs_path().join("2.0.0"))?;
+        assert!(!has_linked_version_in(&backend, dirs(), "2.0.0"));
+        assert!(!has_linked_version_in(&backend, dirs(), "2"));
 
         Ok(())
     }
