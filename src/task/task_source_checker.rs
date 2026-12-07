@@ -1948,7 +1948,8 @@ pub(crate) async fn dependencies_covered_by_sources(
         let Ok(root) = task_cwd(dep, config).await else {
             continue;
         };
-        let entries = match output_entries(dep, &root) {
+        // Listed without reading, so outputs the task does not read cost no I/O beyond the walk.
+        let mut entries = match output_entries(dep, &root, false) {
             Ok(Some(entries)) => entries,
             Ok(None) => continue,
             Err(err) => {
@@ -1956,15 +1957,30 @@ pub(crate) async fn dependencies_covered_by_sources(
                 continue;
             }
         };
-        if output_entries_are_read(&entries, hashed_whole) {
-            debug!(
-                "task {} lists every output of {} in its sources",
-                task.name, dep.name
-            );
-            covered.insert(task_key(dep), output_entries_hash(entries));
+        if !output_entries_are_read(&entries, hashed_whole) {
+            continue;
         }
+        if let Err(err) = hash_output_files(&mut entries) {
+            debug!("outputs of {} could not be hashed: {err}", dep.name);
+            continue;
+        }
+        debug!(
+            "task {} lists every output of {} in its sources",
+            task.name, dep.name
+        );
+        covered.insert(task_key(dep), output_entries_hash(entries));
     }
     covered
+}
+
+/// Read and hash the files among `entries` that were listed without their contents.
+fn hash_output_files(entries: &mut [(PathBuf, OutputEntry)]) -> Result<()> {
+    for (path, entry) in entries {
+        if let OutputEntry::File(hash @ None) = entry {
+            *hash = Some(hash::file_hash_blake3(path, None)?);
+        }
+    }
+    Ok(())
 }
 
 /// Whether `entries` hold at least one file, `read` accepts every file, every directory has a
@@ -2098,16 +2114,16 @@ fn output_existing_hash(task: &Task, root: &Path) -> Option<String> {
 /// outputs that `(path, size)` or `(path, size, mtime)` would miss.
 /// Directory outputs (static or glob-matched) are walked recursively.
 fn compute_output_hash(task: &Task, root: &Path) -> Result<Option<String>> {
-    Ok(output_entries(task, root)?.map(output_entries_hash))
+    Ok(output_entries(task, root, true)?.map(output_entries_hash))
 }
 
-/// The hash [`compute_output_hash`] reports for `entries`.
+/// The hash [`compute_output_hash`] reports for `entries`, whose files must be hashed.
 fn output_entries_hash(entries: Vec<(PathBuf, OutputEntry)>) -> String {
     let entries = entries
         .into_iter()
         .map(|(path, entry)| {
             let value = match entry {
-                OutputEntry::File(hash) => hash,
+                OutputEntry::File(hash) => hash.unwrap_or_default(),
                 OutputEntry::Dir => "dir".to_string(),
                 OutputEntry::EmptyDir => "empty-dir".to_string(),
                 OutputEntry::Other => "other".to_string(),
@@ -2120,8 +2136,8 @@ fn output_entries_hash(entries: Vec<(PathBuf, OutputEntry)>) -> String {
 
 /// One filesystem object a task's `outputs` select.
 enum OutputEntry {
-    /// A file, with its blake3 content hash.
-    File(String),
+    /// A file, with its blake3 content hash once it has been read.
+    File(Option<String>),
     /// A directory with descendants.
     Dir,
     /// A directory with nothing in it.
@@ -2131,8 +2147,12 @@ enum OutputEntry {
 }
 
 /// Every filesystem object a task's `outputs` select, sorted by path. `None` under the same
-/// conditions as [`compute_output_hash`].
-fn output_entries(task: &Task, root: &Path) -> Result<Option<Vec<(PathBuf, OutputEntry)>>> {
+/// conditions as [`compute_output_hash`]. Files are read and hashed only with `hash_files`.
+fn output_entries(
+    task: &Task,
+    root: &Path,
+    hash_files: bool,
+) -> Result<Option<Vec<(PathBuf, OutputEntry)>>> {
     let raw_patterns = task.outputs.paths(task, root);
     let matcher = build_output_matcher(root, &raw_patterns)?;
     let pruner = DirPruner::for_outputs(root, &raw_patterns);
@@ -2146,11 +2166,13 @@ fn output_entries(task: &Task, root: &Path) -> Result<Option<Vec<(PathBuf, Outpu
 
     let mut entries: Vec<(PathBuf, OutputEntry)> = Vec::new();
 
-    fn file_entry(path: &Path) -> Result<(PathBuf, OutputEntry)> {
-        Ok((
-            path.to_path_buf(),
-            OutputEntry::File(hash::file_hash_blake3(path, None)?),
-        ))
+    fn file_entry(path: &Path, hash_files: bool) -> Result<(PathBuf, OutputEntry)> {
+        let hash = if hash_files {
+            Some(hash::file_hash_blake3(path, None)?)
+        } else {
+            None
+        };
+        Ok((path.to_path_buf(), OutputEntry::File(hash)))
     }
 
     /// Walk a directory and push entries for all descendants.
@@ -2164,6 +2186,7 @@ fn output_entries(task: &Task, root: &Path) -> Result<Option<Vec<(PathBuf, Outpu
         entries: &mut Vec<(PathBuf, OutputEntry)>,
         matcher: &Override,
         pruner: &DirPruner,
+        hash_files: bool,
     ) -> Result<bool> {
         let mut found_any = false;
         for entry in pruner.walk_dir(dir, true) {
@@ -2178,7 +2201,7 @@ fn output_entries(task: &Task, root: &Path) -> Result<Option<Vec<(PathBuf, Outpu
                 continue;
             }
             if entry.file_type().is_file() {
-                entries.push(file_entry(path)?);
+                entries.push(file_entry(path, hash_files)?);
                 found_any = true;
             } else if entry.file_type().is_dir() {
                 entries.push((path.to_path_buf(), OutputEntry::Dir));
@@ -2205,13 +2228,13 @@ fn output_entries(task: &Task, root: &Path) -> Result<Option<Vec<(PathBuf, Outpu
         match path.metadata() {
             Ok(m) if m.is_file() => {
                 if is_output(&matcher, &path, false) {
-                    entries.push(file_entry(&path)?);
+                    entries.push(file_entry(&path, hash_files)?);
                 } else {
                     continue;
                 }
             }
             Ok(m) if m.is_dir() => {
-                if !push_dir_entries(&path, &mut entries, &matcher, &pruner)?
+                if !push_dir_entries(&path, &mut entries, &matcher, &pruner, hash_files)?
                     && is_output(&matcher, &path, true)
                 {
                     // Empty directory — sentinel so its deletion is detected.
@@ -2259,10 +2282,11 @@ fn output_entries(task: &Task, root: &Path) -> Result<Option<Vec<(PathBuf, Outpu
                 }
                 match metadata {
                     m if m.is_file() => {
-                        entries.push(file_entry(&path)?);
+                        entries.push(file_entry(&path, hash_files)?);
                     }
                     m if m.is_dir() => {
-                        let found = push_dir_entries(&path, &mut entries, &matcher, &pruner)?;
+                        let found =
+                            push_dir_entries(&path, &mut entries, &matcher, &pruner, hash_files)?;
                         if !found {
                             entries.push((path, OutputEntry::EmptyDir));
                         }
@@ -3372,7 +3396,7 @@ mod tests {
             outputs: crate::task::task_sources::TaskOutputs::Files(vec!["dist".to_string()]),
             ..Default::default()
         };
-        output_entries(&task, root).unwrap().unwrap()
+        output_entries(&task, root, true).unwrap().unwrap()
     }
 
     #[test]
@@ -3386,6 +3410,30 @@ mod tests {
 
         assert!(output_entries_are_read(&entries, |_| true));
         assert!(!output_entries_are_read(&entries, |path| path.ends_with("other.txt")));
+    }
+
+    #[test]
+    fn outputs_hashed_after_listing_match_the_output_hash() {
+        let root = tempfile::tempdir().unwrap();
+        let dist = root.path().join("dist");
+        fs::create_dir_all(dist.join("lib")).unwrap();
+        fs::write(dist.join("lib/value.txt"), "value").unwrap();
+        let task = Task {
+            outputs: crate::task::task_sources::TaskOutputs::Files(vec!["dist".to_string()]),
+            ..Default::default()
+        };
+        let mut entries = output_entries(&task, root.path(), false).unwrap().unwrap();
+        assert!(
+            entries
+                .iter()
+                .all(|(_, entry)| !matches!(entry, OutputEntry::File(Some(_))))
+        );
+        hash_output_files(&mut entries).unwrap();
+
+        assert_eq!(
+            Some(output_entries_hash(entries)),
+            compute_output_hash(&task, root.path()).unwrap()
+        );
     }
 
     #[test]
