@@ -5063,6 +5063,21 @@
           "description": "expose only the registry-declared binaries through a filtered bin directory",
           "$ref": "#/$defs/tool_bool"
         },
+        "rename_exe": {
+          "description": "expose a registry-declared executable under another name: a name, or a table of executable name or glob = new name",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string",
+                "description": "new name for the executables matching this glob"
+              }
+            }
+          ]
+        },
         "libc": {
           "type": "string",
           "description": "force strict glibc or musl asset selection on linux",

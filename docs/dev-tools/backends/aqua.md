@@ -194,6 +194,32 @@ finds the copy on `PATH` by itself, as with `mise activate`, still runs the
 copy. Each copy records which file it came from when it is installed, so if
 `mise x` still runs the copy, reinstall the tool with `mise install --force`.
 
+### `rename_exe`
+
+Puts a package's executable on `PATH` under another name. The recipe's `files`
+field decides what the executables are called, and some tools need a different
+name: kubectl finds the krew plugin only as `kubectl-krew`, but the recipe
+installs it as `krew`.
+
+```toml
+[tools]
+krew = { version = "latest", rename_exe = "kubectl-krew" }
+```
+
+A string renames the package's only executable. For a package with several, use
+a table that maps an executable name, or a glob such as `kubectl-*`, to its new
+name. Executables the table does not name keep their names:
+
+```toml
+[tools]
+"aqua:example/tools" = { version = "latest", rename_exe = { "tool-cli" = "tool" } }
+```
+
+The new name must be a plain file name. On Windows a name matches with or
+without its `.exe`, and the new name keeps the extension. The old name is no
+longer on `PATH`. To apply a changed `rename_exe` to a version that is already
+installed, run `mise install --force`.
+
 ### `vars`
 
 Some recipes use template variables, such as

@@ -2189,3 +2189,180 @@ fn test_srcs_keep_exe_for_raw_windows_download_with_files() {
             .unwrap();
     assert_eq!(links[0].src, PathBuf::from("install").join("sonar"));
 }
+
+fn files_pkg(files: &[(&str, Option<&str>)]) -> AquaPackage {
+    let mut pkg = AquaPackage::default();
+    pkg.files = files
+        .iter()
+        .map(|(name, src)| AquaFile {
+            name: name.to_string(),
+            src: src.map(str::to_string),
+            ..Default::default()
+        })
+        .collect();
+    pkg
+}
+
+fn renamed_dsts(pkg: &AquaPackage, root: &Path, rename: &str) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let value: toml::Table = toml::from_str(&format!("rename_exe = {rename}")).unwrap();
+    let links = AquaBackend::srcs_for_platform(pkg, "1.0.0", root, "linux", "amd64").unwrap();
+    Ok(AquaBackend::renamed_links(links, &value["rename_exe"])?
+        .into_iter()
+        .map(|link| (link.src, link.dst))
+        .collect())
+}
+
+#[test]
+fn test_rename_exe_exposes_the_single_executable_under_a_new_name() {
+    // krew's recipe: `files: [{name: krew, src: krew-{{.OS}}_{{.Arch}}}]`.
+    let pkg = files_pkg(&[("krew", Some("krew-{{.OS}}_{{.Arch}}"))]);
+    let root = Path::new("install");
+    assert_eq!(
+        renamed_dsts(&pkg, root, r#""kubectl-krew""#).unwrap(),
+        vec![(root.join("krew-linux_amd64"), root.join("kubectl-krew"))]
+    );
+    // The table form names the registry's executable.
+    assert_eq!(
+        renamed_dsts(&pkg, root, r#"{ krew = "kubectl-krew" }"#).unwrap(),
+        renamed_dsts(&pkg, root, r#""kubectl-krew""#).unwrap()
+    );
+}
+
+#[test]
+fn test_rename_exe_table_renames_matching_executables_only() {
+    let pkg = files_pkg(&[("ols", Some("bin/ols")), ("odinfmt", Some("bin/odinfmt"))]);
+    let root = Path::new("install");
+    assert_eq!(
+        renamed_dsts(&pkg, root, r#"{ "odin*" = "fmt" }"#).unwrap(),
+        vec![
+            (root.join("bin/ols"), root.join("bin/ols")),
+            (root.join("bin/odinfmt"), root.join("bin/fmt")),
+        ]
+    );
+    // A name the package does not have renames nothing.
+    assert_eq!(
+        renamed_dsts(&pkg, root, r#"{ missing = "x" }"#).unwrap(),
+        vec![
+            (root.join("bin/ols"), root.join("bin/ols")),
+            (root.join("bin/odinfmt"), root.join("bin/odinfmt")),
+        ]
+    );
+}
+
+#[test]
+fn test_rename_exe_rejects_ambiguous_and_unsafe_renames() {
+    let pkg = files_pkg(&[("ols", Some("bin/ols")), ("odinfmt", Some("bin/odinfmt"))]);
+    let root = Path::new("install");
+    let err = renamed_dsts(&pkg, root, r#""x""#).unwrap_err().to_string();
+    assert!(err.contains("needs a package with one executable"), "{err}");
+    assert!(err.contains(r#"rename_exe = { "ols" = "x" }"#), "{err}");
+
+    let err = renamed_dsts(&pkg, root, r#"{ ols = "odinfmt" }"#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("the same name, `odinfmt`"), "{err}");
+    let err = renamed_dsts(&pkg, root, r#"{ "*" = "x" }"#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("the same name, `x`"), "{err}");
+
+    for bad in [r#""../x""#, r#""a/b""#, r#"{ ols = "../x" }"#] {
+        assert!(renamed_dsts(&pkg, root, bad).is_err(), "{bad}");
+    }
+    assert!(renamed_dsts(&pkg, root, r#"{ ols = 1 }"#).is_err());
+    assert!(renamed_dsts(&pkg, root, "true").is_err());
+}
+
+#[test]
+fn test_rename_exe_keeps_the_windows_extension() {
+    let pkg = files_pkg(&[("krew", Some("krew-{{.OS}}_{{.Arch}}.exe"))]);
+    let root = Path::new("install");
+    let links = AquaBackend::srcs_for_platform(&pkg, "1.0.0", root, "windows", "amd64").unwrap();
+    let value = toml::Value::Table(toml::from_str(r#"krew = "kubectl-krew""#).unwrap());
+    let renamed = AquaBackend::renamed_links(links, &value).unwrap();
+    assert_eq!(
+        renamed.iter().map(|l| l.dst.clone()).collect_vec(),
+        vec![root.join("kubectl-krew.exe")]
+    );
+    assert_eq!(without_windows_exe_suffix("krew.EXE"), "krew");
+    assert_eq!(without_windows_exe_suffix("krew"), "krew");
+}
+
+#[test]
+fn test_rename_installed_links_moves_an_executable_at_its_own_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("tool"), "bin").unwrap();
+    let pkg = files_pkg(&[("tool", None)]);
+    let links = AquaBackend::srcs_for_platform(&pkg, "1.0.0", root, "linux", "amd64").unwrap();
+    let renamed =
+        AquaBackend::rename_installed_links(links, &toml::Value::String("renamed".into())).unwrap();
+    assert_eq!(
+        renamed
+            .iter()
+            .map(|l| (l.src.clone(), l.dst.clone()))
+            .collect_vec(),
+        vec![(root.join("renamed"), root.join("renamed"))]
+    );
+    assert!(!root.join("tool").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("renamed")).unwrap(),
+        "bin"
+    );
+}
+
+#[test]
+fn test_rename_installed_links_keeps_a_file_another_link_uses() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("tool"), "bin").unwrap();
+    // `alias` is a second name for `tool`, so `tool` must stay where it is.
+    let pkg = files_pkg(&[("tool", None), ("alias", Some("tool"))]);
+    let links = AquaBackend::srcs_for_platform(&pkg, "1.0.0", root, "linux", "amd64").unwrap();
+    let value = toml::Value::Table(toml::from_str(r#"tool = "renamed""#).unwrap());
+    let renamed = AquaBackend::rename_installed_links(links, &value).unwrap();
+    assert_eq!(
+        renamed
+            .iter()
+            .map(|l| (l.src.clone(), l.dst.clone()))
+            .collect_vec(),
+        vec![
+            (root.join("tool"), root.join("renamed")),
+            (root.join("tool"), root.join("alias")),
+        ]
+    );
+    assert!(root.join("tool").exists());
+}
+
+#[test]
+fn test_rename_exe_is_not_an_aqua_var_but_is_part_of_the_identity() {
+    let backend = AquaBackend::from_arg(BackendArg::new(
+        "krew".to_string(),
+        Some("aqua:kubernetes-sigs/krew".to_string()),
+    ));
+    let identity = |options: &str| {
+        let options: ToolVersionOptions = toml::from_str(options).unwrap();
+        let request = ToolRequest::new_with_options(
+            backend.ba().clone(),
+            "0.4.5",
+            options,
+            crate::toolset::ToolSource::Argument,
+        )
+        .unwrap();
+        let tv = ToolVersion::new(request, "0.4.5".to_string());
+        let literal = tv.request.options().literal();
+        let lockfile = AquaOptions::new(&literal).lockfile_options().unwrap();
+        (lockfile, backend.install_identity_options(&tv))
+    };
+    let (lockfile, renamed) = identity(r#"rename_exe = "kubectl-krew""#);
+    assert!(lockfile.is_empty(), "{lockfile:?}");
+    assert_eq!(
+        renamed.get("rename_exe").map(String::as_str),
+        Some("kubectl-krew")
+    );
+    assert_ne!(renamed, identity("").1);
+    assert_ne!(
+        identity(r#"rename_exe = { krew = "kubectl-krew" }"#).1,
+        identity(r#"rename_exe = { krew = "other" }"#).1
+    );
+}

@@ -5,8 +5,8 @@ use crate::backend::{SecurityFeature, VersionInfo};
 use crate::args::BackendArg;
 use crate::backend::platform_target::PlatformTarget;
 use crate::backend::static_helpers::{
-    ensure_safe_relative_bin_path, forget_locked_login, get_filename_from_url, lock_url,
-    resolve_lock_url, with_login_of,
+    ensure_plain_bin_name, ensure_safe_relative_bin_path, forget_locked_login,
+    get_filename_from_url, lock_url, rename_binary_name, resolve_lock_url, with_login_of,
 };
 use crate::config::{Settings, SettingsExt};
 use crate::dirs;
@@ -85,6 +85,12 @@ impl<'a> AquaOptions<'a> {
         self.values.bool("symlink_bins")
     }
 
+    /// The `rename_exe` option as written: a new name for the package's executable, or a
+    /// table of executable name (or glob) = new name.
+    fn rename_exe(&self) -> Option<&'a toml::Value> {
+        self.values.raw().opts.get("rename_exe")
+    }
+
     /// The per-tool `libc` option, normalized to `gnu` or `musl`.
     fn libc(&self) -> Result<Option<&'static str>> {
         self.values.libc("aqua")
@@ -141,7 +147,11 @@ impl<'a> AquaOptions<'a> {
         for (key, value) in self.values.raw().iter() {
             if matches!(
                 key.as_str(),
-                "symlink_bins" | "libc" | "slsa_signer_identity" | "slsa_signer_issuer"
+                "symlink_bins"
+                    | "rename_exe"
+                    | "libc"
+                    | "slsa_signer_identity"
+                    | "slsa_signer_issuer"
             ) || EPHEMERAL_OPT_KEYS.contains(&key.as_str())
             {
                 continue;
@@ -851,7 +861,7 @@ impl Backend for AquaBackend {
     /// `slsa_signer_identity` and `slsa_signer_issuer` name who is expected to have signed a
     /// provenance file. An install verified against one signer is not what a request with
     /// another signer requirement asked for, so they are part of the identity.
-    /// `symlink_bins` changes the install directory.
+    /// `symlink_bins` and `rename_exe` change the install directory.
     fn install_identity_options(&self, tv: &ToolVersion) -> BTreeMap<String, String> {
         let request_options = tv.request.options().literal();
         let options = AquaOptions::new(&request_options);
@@ -861,6 +871,10 @@ impl Backend for AquaBackend {
         }
         if options.symlink_bins() {
             result.insert("symlink_bins".to_string(), "true".to_string());
+        }
+        if let Some(rename) = options.rename_exe() {
+            let rename = toml_value_to_string(rename).unwrap_or_else(|| rename.to_string());
+            result.insert("rename_exe".to_string(), rename);
         }
         if let Ok(Some((identity, issuer))) = options.slsa_signer() {
             result.insert("slsa_signer_identity".to_string(), identity.to_string());
@@ -4051,7 +4065,12 @@ impl AquaBackend {
             Self::make_bins_executable(&bin_paths, &candidates)?;
         }
 
-        let srcs = Self::srcs_for_platform(pkg, v, &install_path, os(), arch())?;
+        let raw_opts = tv.request.options().literal();
+        let opts = AquaOptions::new(&raw_opts);
+        let mut srcs = Self::srcs_for_platform(pkg, v, &install_path, os(), arch())?;
+        if let Some(rename) = opts.rename_exe() {
+            srcs = Self::rename_installed_links(srcs, rename)?;
+        }
         for link in &srcs {
             if link.src != link.dst && link.src.exists() {
                 Self::create_file_link(link)?;
@@ -4068,8 +4087,6 @@ impl AquaBackend {
             Self::ensure_binaries_run_on_android(&srcs)?;
         }
 
-        let raw_opts = tv.request.options().literal();
-        let opts = AquaOptions::new(&raw_opts);
         if opts.symlink_bins() || selected_libc_sibling {
             self.create_symlink_bin_dir(tv, &srcs)?;
         }
@@ -4384,6 +4401,137 @@ impl AquaBackend {
             .collect()
     }
 
+    /// The links with `rename_exe` applied: each executable it names keeps its source and is
+    /// exposed under the new name, in the same directory.
+    ///
+    /// A string renames the package's executable, so the package must expose exactly one. A
+    /// table maps an executable name, or a glob such as `kubectl-*`, to its new name; on
+    /// Windows a name matches with or without its `.exe`, which the new name keeps.
+    fn renamed_links(links: Vec<AquaFileLink>, value: &toml::Value) -> Result<Vec<AquaFileLink>> {
+        let exposed_name = |link: &AquaFileLink| {
+            link.dst
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        };
+        let names: Vec<String> = links.iter().filter_map(exposed_name).unique().collect();
+        let mut renames: BTreeMap<String, String> = BTreeMap::new();
+        match value {
+            toml::Value::String(new_name) => {
+                ensure_plain_bin_name("rename_exe", new_name)?;
+                match names.as_slice() {
+                    [] => {}
+                    [only] => {
+                        renames.insert(only.clone(), rename_binary_name(only, new_name));
+                    }
+                    _ => bail!(
+                        "rename_exe = \"{new_name}\" needs a package with one executable, but this one has {}\nhint: name the executable to rename: rename_exe = {{ \"{}\" = \"{new_name}\" }}",
+                        names.join(", "),
+                        without_windows_exe_suffix(&names[0]),
+                    ),
+                }
+            }
+            toml::Value::Table(entries) => {
+                // Validate every entry before renaming anything.
+                let mut targets = Vec::with_capacity(entries.len());
+                for (pattern, target) in entries {
+                    let Some(target) = target.as_str() else {
+                        bail!(
+                            "rename_exe: the new name for `{pattern}` must be a string, not {}",
+                            toml_value_kind(target)
+                        );
+                    };
+                    ensure_plain_bin_name("rename_exe", target)?;
+                    let glob = glob::Pattern::new(pattern)
+                        .map_err(|e| eyre!("invalid rename_exe pattern `{pattern}`: {e}"))?;
+                    targets.push((pattern, glob, target));
+                }
+                for (pattern, glob, target) in targets {
+                    let matched = names
+                        .iter()
+                        .filter(|name| {
+                            let stem = without_windows_exe_suffix(name);
+                            name.as_str() == pattern
+                                || stem == pattern
+                                || glob.matches(name)
+                                || glob.matches(stem)
+                        })
+                        .collect_vec();
+                    if matched.is_empty() {
+                        // Which executables a recipe lists can differ between platforms and
+                        // versions, so one config can name an executable this install lacks.
+                        warn!(
+                            "rename_exe: no executable matches `{pattern}`; this package has {}",
+                            names.join(", ")
+                        );
+                    }
+                    for name in matched {
+                        let new_name = rename_binary_name(name, target);
+                        if let Some(previous) = renames.insert(name.clone(), new_name.clone())
+                            && previous != new_name
+                        {
+                            bail!(
+                                "rename_exe renames `{name}` twice, to `{previous}` and to `{new_name}`"
+                            );
+                        }
+                    }
+                }
+            }
+            other => bail!(
+                "rename_exe must be a string or a table, not {}",
+                toml_value_kind(other)
+            ),
+        }
+
+        // Two executables must not end up with one name, or the second link would replace
+        // the first.
+        let mut final_names: HashMap<&str, &str> = HashMap::new();
+        for name in &names {
+            let final_name = renames.get(name).unwrap_or(name);
+            if let Some(other) = final_names.insert(final_name, name) {
+                bail!("rename_exe gives `{other}` and `{name}` the same name, `{final_name}`");
+            }
+        }
+
+        Ok(links
+            .into_iter()
+            .map(|mut link| {
+                if let Some(new_name) = exposed_name(&link).and_then(|name| renames.get(&name)) {
+                    link.dst = link.dst.with_file_name(new_name);
+                }
+                link
+            })
+            .collect())
+    }
+
+    /// Applies `rename_exe` to an extracted install. An executable linked from another file
+    /// only gets a link with the new name. One that sits at its own name is moved, so the
+    /// old name goes away, unless another link still points at it.
+    fn rename_installed_links(
+        links: Vec<AquaFileLink>,
+        value: &toml::Value,
+    ) -> Result<Vec<AquaFileLink>> {
+        let original = links.clone();
+        let mut renamed = Self::renamed_links(links, value)?;
+        for (before, after) in original.iter().zip(renamed.iter_mut()) {
+            let shared = original.iter().filter(|l| l.src == before.src).count() > 1;
+            if before.dst == after.dst || before.src != before.dst || shared {
+                continue;
+            }
+            if !fs::symlink_metadata(&before.src).is_ok_and(|meta| meta.is_file()) {
+                continue;
+            }
+            fs::rename(&before.src, &after.dst).wrap_err_with(|| {
+                format!(
+                    "failed to rename {} to {}",
+                    before.src.display(),
+                    after.dst.display()
+                )
+            })?;
+            after.src = after.dst.clone();
+        }
+        Ok(renamed)
+    }
+
     fn create_file_link(link: &AquaFileLink) -> Result<()> {
         if let Some(parent) = link.dst.parent() {
             file::create_dir_all(parent)?;
@@ -4544,6 +4692,19 @@ fn attestation_needs_transfer_retry(
     result: &std::result::Result<bool, crate::github::sigstore::AttestationError>,
 ) -> bool {
     !matches!(result, Ok(true))
+}
+
+/// An executable's name without the Windows extension that makes it runnable, so
+/// `rename_exe` can name `krew.exe` as `krew`.
+fn without_windows_exe_suffix(name: &str) -> &str {
+    [".exe", ".cmd", ".bat"]
+        .into_iter()
+        .find_map(|ext| {
+            let split = name.len().checked_sub(ext.len())?;
+            (name.is_char_boundary(split) && name[split..].eq_ignore_ascii_case(ext))
+                .then(|| &name[..split])
+        })
+        .unwrap_or(name)
 }
 
 fn toml_value_to_string(value: &toml::Value) -> Option<String> {

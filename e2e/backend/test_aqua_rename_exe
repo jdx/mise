@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+
+# rename_exe exposes an aqua package's executable under another name.
+
+# krew's recipe installs `krew-linux_amd64` and links it as `krew`, but kubectl
+# only finds the plugin as `kubectl-krew`.
+cat <<EOF >mise.toml
+[tools]
+"aqua:kubernetes-sigs/krew" = { version = "0.4.5", rename_exe = "kubectl-krew" }
+EOF
+
+assert "mise install"
+krew_root="$(mise where aqua:kubernetes-sigs/krew@0.4.5)"
+assert "mise which kubectl-krew" "$krew_root/kubectl-krew"
+assert_fail "mise which krew"
+assert_contains "mise x -- kubectl-krew version" "v0.4.5"
+
+# A package whose executable sits at its own name is moved, so the old name is
+# gone. The table form names the registry's executable.
+cat <<EOF >mise.toml
+[tools]
+"aqua:casey/just" = { version = "1.46.0", rename_exe = { just = "jjust" } }
+EOF
+
+assert "mise install"
+just_root="$(mise where aqua:casey/just@1.46.0)"
+assert "mise which jjust" "$just_root/jjust"
+assert_fail "mise which just"
+assert_contains "mise x -- jjust --version" "just 1.46.0"
+
+# With symlink_bins, .mise-bins links the new name. Changed options apply to an
+# installed version when it is reinstalled.
+cat <<EOF >mise.toml
+[tools]
+"aqua:casey/just" = { version = "1.46.0", rename_exe = "jjust", symlink_bins = true }
+EOF
+
+assert "mise install --force"
+just_root="$(mise where aqua:casey/just@1.46.0)"
+assert "mise which jjust" "$just_root/.mise-bins/jjust"
+assert_contains "mise x -- jjust --version" "just 1.46.0"
