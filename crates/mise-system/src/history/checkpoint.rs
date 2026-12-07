@@ -408,31 +408,39 @@ impl Store {
                 if let Some(parent) = parent_commit.as_deref()
                     && !draft.rehome
                 {
-                    // the saved tree decides, not this walk: a walk that
-                    // failed or lists less must not confirm the move
+                    // the saved tree decides whether `~` moved, not this
+                    // walk: a walk that failed or lists less must not
+                    // confirm the move
                     let elsewhere = home_state
                         .saved_elsewhere(|| super::home_root::home_files(repo, parent))?;
-                    if let Some(first) = elsewhere.values().next() {
-                        // the walked entries holding them, by the home each
-                        // was saved from: a `--rehome` left some out
-                        let mut by_home: BTreeMap<&Path, Vec<String>> = BTreeMap::new();
-                        for entry in &walk.entries {
-                            let stream = entry.tree_path(&entry.path)?;
-                            for home in super::home_root::homes_of(&elsewhere, &stream) {
-                                by_home.entry(home).or_default().push(entry.display());
-                            }
+                    // the entries this capture reads that hold them, by the
+                    // home each was saved from; a carried stream is not read
+                    let mut by_home: BTreeMap<&Path, Vec<String>> = BTreeMap::new();
+                    for (entry_index, entry) in walk.entries.iter().enumerate() {
+                        if elsewhere.files.is_empty() {
+                            break;
                         }
+                        if streams.carry.contains(&entry_index) {
+                            continue;
+                        }
+                        let stream = entry.tree_path(&entry.path)?;
+                        for home in super::home_root::homes_of(&elsewhere.files, &stream) {
+                            by_home.entry(home).or_default().push(entry.display());
+                        }
+                    }
+                    if elsewhere.moved_from.is_some() || !by_home.is_empty() {
                         let count: usize = by_home.values().map(Vec::len).sum();
-                        let saved = if by_home.is_empty() {
-                            format!("its files under ~ from {}", display_path(first))
-                        } else {
-                            by_home
+                        let saved = match (&elsewhere.moved_from, by_home.is_empty()) {
+                            (Some(previous), true) => {
+                                format!("its files under ~ from {}", display_path(previous))
+                            }
+                            _ => by_home
                                 .iter()
                                 .map(|(home, files)| {
                                     format!("{} from {}", files.join(", "), display_path(home))
                                 })
                                 .collect::<Vec<_>>()
-                                .join(" and ")
+                                .join(" and "),
                         };
                         let them = if count == 1 { "it" } else { "them" };
                         eyre::bail!(

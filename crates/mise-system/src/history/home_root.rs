@@ -115,23 +115,32 @@ impl State {
     }
 
     /// The files the parent saved under `home/` (`parent_files`) from a home
-    /// other than `~`, with that home. Each came from the recorded home,
-    /// unless a `--rehome` left it out and it kept its own.
+    /// other than `~`. Each came from the recorded home, unless a `--rehome`
+    /// left it out and it kept its own.
     pub(crate) fn saved_elsewhere(
         &self,
         parent_files: impl FnOnce() -> Result<BTreeSet<String>>,
-    ) -> Result<BTreeMap<String, PathBuf>> {
+    ) -> Result<Elsewhere> {
         let here = current();
         if same(&self.home, &here) && self.unconfirmed.values().all(|home| same(home, &here)) {
-            return Ok(BTreeMap::new());
+            return Ok(Elsewhere::default());
         }
-        Ok(parent_files()?
-            .into_iter()
-            .filter_map(|file| {
-                let home = self.unconfirmed.get(&file).unwrap_or(&self.home);
-                (!same(home, &here)).then(|| (file, home.clone()))
-            })
-            .collect())
+        let mut elsewhere = Elsewhere::default();
+        for file in parent_files()? {
+            let home = match self.unconfirmed.get(&file) {
+                Some(home) => home,
+                None => {
+                    if !same(&self.home, &here) {
+                        elsewhere.moved_from = Some(self.home.clone());
+                    }
+                    &self.home
+                }
+            };
+            if !same(home, &here) {
+                elsewhere.files.insert(file, home.clone());
+            }
+        }
+        Ok(elsewhere)
     }
 
     /// The saved files left unconfirmed once a capture from `~` succeeds.
@@ -161,6 +170,19 @@ impl State {
         next.retain(|_, home| !same(home, &here));
         Ok(next)
     }
+}
+
+/// What [`State::saved_elsewhere`] found.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Elsewhere {
+    /// Each saved file from another home, with that home.
+    pub(crate) files: BTreeMap<String, PathBuf>,
+    /// The recorded home, when `~` moved away from it and files saved from
+    /// it remain. Any capture records `~` as their home, so every capture
+    /// is refused, not only one that reads them. Files a `--rehome` left out
+    /// keep their own home in the record, so they hold back only a capture
+    /// that reads them.
+    pub(crate) moved_from: Option<PathBuf>,
 }
 
 /// Before publishing the checkpoint `checkpoint` from `~`, note what it
@@ -296,8 +318,13 @@ mod tests {
         let elsewhere = state.saved_elsewhere(|| Ok(parent.clone()))?;
         assert_eq!(
             elsewhere,
-            BTreeMap::from([("home@default/.a".to_string(), OLD.into())])
+            Elsewhere {
+                files: BTreeMap::from([("home@default/.a".to_string(), OLD.into())]),
+                // a capture that does not read `.a` may go ahead
+                moved_from: None,
+            }
         );
+        let elsewhere = elsewhere.files;
         assert_eq!(homes_of(&elsewhere, "home@default/.a").len(), 1);
         assert!(homes_of(&elsewhere, "home@default/.b").is_empty());
         assert!(homes_of(&elsewhere, "home@work/.a").is_empty());
@@ -343,14 +370,20 @@ mod tests {
         let elsewhere = state.saved_elsewhere(|| Ok(set(&["home/.a", "home@work/.w"])))?;
         assert_eq!(
             elsewhere,
-            BTreeMap::from([("home/.a".to_string(), "/newer-home-for-the-test".into())])
+            Elsewhere {
+                files: BTreeMap::from([("home/.a".to_string(), "/newer-home-for-the-test".into())]),
+                moved_from: Some("/newer-home-for-the-test".into()),
+            }
         );
         // with nothing saved elsewhere, the tree is not read
         let here = State {
             home: current(),
             unconfirmed: BTreeMap::new(),
         };
-        assert!(here.saved_elsewhere(|| unreachable!())?.is_empty());
+        assert_eq!(
+            here.saved_elsewhere(|| unreachable!())?,
+            Elsewhere::default()
+        );
         Ok(())
     }
 
@@ -360,10 +393,9 @@ mod tests {
             home: current(),
             unconfirmed: BTreeMap::from([("home@work/.a".to_string(), current())]),
         };
-        assert!(
-            state
-                .saved_elsewhere(|| Ok(set(&["home@work/.a"])))?
-                .is_empty()
+        assert_eq!(
+            state.saved_elsewhere(|| Ok(set(&["home@work/.a"])))?,
+            Elsewhere::default()
         );
         assert!(
             state

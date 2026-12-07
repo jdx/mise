@@ -89,6 +89,12 @@ assert "git --git-dir=$repository show HEAD:home/.rehomerc" two
 assert "git --git-dir=$repository show HEAD:home/.manualrc" "manual two"
 assert "git --git-dir=$repository show HEAD:home@default/.gitrc" git-default-two
 
+# saves that do not read the work profile's files go ahead
+echo three >"$alt/.rehomerc"
+assert_succeed "mise dotfiles save"
+assert "git --git-dir=$repository show HEAD:home/.rehomerc" three
+assert "git --git-dir=$repository show HEAD:home@work/.workrc" work-one
+
 # back in the old home, the work profile's files are where they were saved,
 # and only the files --rehome took from the new home are held
 assert_fail "env -u MISE_TILDE_HOME mise -E work dotfiles save" \
@@ -116,13 +122,13 @@ uuid="$(mise dotfiles history --json | jq -r '.[0].uuid')"
 new_home="$(jq -r .home "$record")"
 jq --arg uuid "$uuid" --arg new "$new_home" '. + {moving_to: {home: $new, checkpoint: $uuid}}' <<<"$old_record" >"$record"
 assert_fail "env -u MISE_TILDE_HOME mise dotfiles save" "mise dot save --rehome"
-assert "git --git-dir=$repository show HEAD:home/.rehomerc" two
+assert "git --git-dir=$repository show HEAD:home/.rehomerc" three
 
 # from then on saves read the new home, and a file first tracked there keeps
 # saving its edits
-echo three >"$alt/.rehomerc"
+echo four >"$alt/.rehomerc"
 assert_succeed "mise dotfiles save"
-assert "git --git-dir=$repository show HEAD:home/.rehomerc" three
+assert "git --git-dir=$repository show HEAD:home/.rehomerc" four
 echo fresh >"$alt/.freshrc"
 assert_succeed "mise dotfiles track $alt/.freshrc"
 echo fresher >"$alt/.freshrc"
@@ -133,4 +139,4 @@ assert "git --git-dir=$repository show HEAD:home/.freshrc" fresher
 unset MISE_TILDE_HOME
 rm ~/.rehomerc
 assert_fail "mise dotfiles save" "mise dot save --rehome"
-assert "git --git-dir=$repository show HEAD:home/.rehomerc" three
+assert "git --git-dir=$repository show HEAD:home/.rehomerc" four
