@@ -28,6 +28,21 @@ assert "git --git-dir=$repository show HEAD:home/.rehomerc" one
 # a move covers every file, so it cannot be confirmed for some
 assert_fail "mise dotfiles save --rehome $alt/.rehomerc" "run it without paths"
 
+# a --rehome that fails to save its checkpoint leaves the move unconfirmed
+real_git="$(command -v git)"
+mkdir -p "$TMPDIR/broken-git"
+cat >"$TMPDIR/broken-git/git" <<EOF
+#!/bin/sh
+for arg in "\$@"; do
+  case "\$arg" in commit-tree | update-ref) exit 1 ;; esac
+done
+exec "$real_git" "\$@"
+EOF
+chmod +x "$TMPDIR/broken-git/git"
+assert_fail "PATH=$TMPDIR/broken-git:\$PATH mise dotfiles save --rehome" "writing the checkpoint"
+assert_fail "mise dotfiles save" "mise dot save --rehome"
+assert "git --git-dir=$repository show HEAD:home/.rehomerc" one
+
 # a file saved only on request is captured from the new home too
 echo "manual two" >"$alt/.manualrc"
 assert_succeed "mise dotfiles save --rehome"
