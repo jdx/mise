@@ -308,6 +308,10 @@ Get-WinEvent -FilterHashtable @{
   } | Format-List
 ```
 
+The `Where-Object` line keeps only events that mention `mise`. If you moved
+mise's directories (for example with `MISE_INSTALLS_DIR`), or the query prints
+nothing, delete that line to see every recent block.
+
 - `File` is the program Windows blocked. When it is a tool under mise's
   `installs` directory rather than `mise.exe`, reinstalling mise does not help.
 - `PolicyName` and `PolicyGUID` show where the policy came from: Smart App
