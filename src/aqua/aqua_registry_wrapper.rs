@@ -244,7 +244,15 @@ impl DownloadedRegistry {
             return Ok(Arc::new(ActiveRegistry::Compiled(registry)));
         }
 
-        let registry = parse_registry_source(registry_url.to_string(), source).await?;
+        let registry = match parse_registry_source(registry_url.to_string(), source).await {
+            Ok(registry) => registry,
+            Err(err) => {
+                // Left in the cache, prefer-offline would read this copy forever.
+                // There may be none to remove, as with a `file://` registry.
+                let _ = std::fs::remove_file(self.cache.source_path(registry_url));
+                return Err(err);
+            }
+        };
         spawn_compiled_registry_cache_writer(
             registry_url.to_string(),
             self.cache.clone(),
@@ -999,6 +1007,25 @@ mod tests {
         }
 
         mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_source_that_does_not_parse_is_not_kept() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", "/registry.yaml")
+            .with_body("packages: [\n")
+            .create_async()
+            .await;
+        let temp = tempfile::tempdir().unwrap();
+        let registry_url = server.url();
+        let fetcher = test_registry(temp.path().to_path_buf(), vec![registry_url.clone()], false);
+        let registry = first_downloaded_registry(&fetcher);
+
+        assert!(registry.load_registry().await.is_err());
+
+        mock.assert_async().await;
+        assert!(!registry.cache.source_path(&registry_url).exists());
     }
 
     #[tokio::test]
