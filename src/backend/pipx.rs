@@ -2191,6 +2191,34 @@ fn ensure_minor_version_symlink(installs_dir: &Path, full_version_path: &Path) -
     Ok(())
 }
 
+/// The directories under an install path that may hold a virtualenv. uv and pipx
+/// name the venv after the Python distribution, which the tool name doesn't
+/// reliably give (`o/repo#subdirectory=cli` builds `cli-dist`). Each install path
+/// holds one tool, so this is every one of them: {dist}/ for uvx, venvs/{dist}/
+/// for pipx.
+fn venv_dirs(install_path: &Path) -> Result<Vec<PathBuf>> {
+    let mut venv_dirs = vec![];
+    for base in [install_path.to_path_buf(), install_path.join("venvs")] {
+        for name in file::dir_subdirs(&base)? {
+            venv_dirs.push(base.join(name));
+        }
+    }
+    Ok(venv_dirs)
+}
+
+/// The interpreters the virtualenvs under an install path start, including the one
+/// a uv graph install builds. They can lead to another Python than the receipt
+/// names, since `fix_venv_python_symlink` repoints them at a minor version.
+pub(crate) fn venv_interpreters(install_path: &Path) -> Result<Vec<PathBuf>> {
+    let mut venvs = venv_dirs(install_path)?;
+    venvs.push(install_path.join(".mise-uv/.venv"));
+    Ok(venvs
+        .iter()
+        .flat_map(|venv| ["python", "python3"].map(|name| venv.join("bin").join(name)))
+        .filter(|python| python.is_symlink())
+        .collect())
+}
+
 /// Fix the venv Python symlinks to use mise's minor version path
 /// This allows patch upgrades (3.12.1 → 3.12.2) to work without reinstalling
 ///
@@ -2207,16 +2235,7 @@ fn fix_venv_python_symlink(install_path: &Path) -> Result<()> {
 /// [`fix_venv_python_symlink`] for the installs root `installs_dir`.
 #[cfg(unix)]
 fn fix_venv_python_symlink_in(installs_dir: &Path, install_path: &Path) -> Result<()> {
-    // uv and pipx name the venv after the Python distribution, which the tool
-    // name doesn't reliably give (`o/repo#subdirectory=cli` builds `cli-dist`).
-    // Each install path holds one tool, so check every venv under it:
-    // {dist}/ for uvx, venvs/{dist}/ for pipx.
-    let mut venv_dirs = vec![];
-    for base in [install_path.to_path_buf(), install_path.join("venvs")] {
-        for name in file::dir_subdirs(&base)? {
-            venv_dirs.push(base.join(name));
-        }
-    }
+    let venv_dirs = venv_dirs(install_path)?;
 
     trace!(
         "fix_venv_python_symlink: checking venv dirs: {:?}",

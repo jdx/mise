@@ -46,6 +46,22 @@ echo "[\"/usr/bin/python3\", \"('cpython', (3, 12))\"]" >"$env_dir/.mise-uv/pyth
 assert_contains "mise prune --dry-run 2>&1" "python@3.12.0"
 assert_not_contains "mise prune --dry-run 2>&1" "keeping every Python installation"
 
+# a virtualenv built without a selector goes through the minor version link,
+# which a later patch release moves away from the Python in the receipt
+echo "[\"$python_dir/3.12.0/bin/python3\", \"core:python:3.12.0:abc\"]" >"$env_dir/.mise-uv/python.json"
+mkdir -p "$python_dir/3.12.1/bin" "$env_dir/fakepkg/bin"
+touch "$python_dir/3.12.1/bin/python3"
+ln -s ./3.12.1 "$python_dir/3.12"
+ln -s "$python_dir/3.12/bin/python3" "$env_dir/fakepkg/bin/python"
+assert_not_contains "mise prune --dry-run 2>&1" "python@3.12.0"
+assert_not_contains "mise prune --dry-run 2>&1" "python@3.12.1"
+assert_contains "mise prune --dry-run 2>&1" "python@3.11.0"
+
+# the link is enough for an environment with no receipt
+rm "$env_dir/.mise-uv/python.json"
+assert_contains "mise prune --dry-run 2>&1" "python@3.12.0"
+assert_not_contains "mise prune --dry-run 2>&1" "python@3.12.1"
+
 # a receipt that cannot be mapped keeps every Python, with a warning
 echo '["/nonexistent/python3", "core:python:9.9.9:abc"]' >"$env_dir/.mise-uv/python.json"
 assert_contains "mise prune --dry-run 2>&1" "keeping every Python installation"

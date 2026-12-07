@@ -1695,7 +1695,7 @@ fn keep_every_installation(short: &str, source: &Path, needed: &mut NeededVersio
         }
     }
     if ba.backend_type() == crate::backend::backend_type::BackendType::Pipx
-        && let Err(err) = keep_receipt_pythons(&ba, source, needed)
+        && let Err(err) = keep_environment_pythons(&ba, source, needed)
     {
         // The environments stay, but which Python they run on is unknown, so
         // keep every Python rather than risk removing the one in use.
@@ -1704,10 +1704,15 @@ fn keep_every_installation(short: &str, source: &Path, needed: &mut NeededVersio
     }
 }
 
-/// A `pipx:`/`pypi:` environment runs on the Python its receipt names. Keep that
-/// Python for every environment of `ba`, since `keep_every_installation` keeps
-/// the environments but never reaches `keep_uv_python_variants`.
-fn keep_receipt_pythons(ba: &BackendArg, source: &Path, needed: &mut NeededVersions) -> Result<()> {
+/// Keep the Pythons that every environment of a `pipx:`/`pypi:` tool depends on:
+/// the one its receipt names and the ones its virtualenv links lead to now.
+/// `keep_every_installation` keeps the environments but never reaches
+/// `keep_uv_python_variants`.
+fn keep_environment_pythons(
+    ba: &BackendArg,
+    source: &Path,
+    needed: &mut NeededVersions,
+) -> Result<()> {
     let python_ba = BackendArg::from("python");
     let system_installs = Settings::get().system_installs_dir().to_path_buf();
     let python_roots = [
@@ -1751,6 +1756,17 @@ fn keep_receipt_pythons(ba: &BackendArg, source: &Path, needed: &mut NeededVersi
             | ReceiptRuntime::Other {
                 installed: None, ..
             } => {}
+        }
+        // A later patch release moves the minor version link a virtualenv goes
+        // through, away from the Python the receipt recorded.
+        let identity_installs = crate::install_layout::resolver::installs_of(&python_ba);
+        for python in crate::backend::pipx::venv_interpreters(&dir)? {
+            if let Some(install) =
+                receipt_python_containing(&python, &identity_installs, &python_roots)
+            {
+                let key = receipt_install_key(install, &python_ba, &python)?;
+                needed.entry(key).or_default().insert(source.to_path_buf());
+            }
         }
     }
     Ok(())
@@ -1941,18 +1957,19 @@ fn receipt_python_key(
     Ok(ReceiptRuntime::Python(key(install)?))
 }
 
-/// The `needed` key of the Python installation a receipt maps to.
+/// The `needed` key of the Python installation that `from`, a receipt or a
+/// virtualenv interpreter, maps to.
 fn receipt_install_key(
     install: ReceiptPython,
     python_ba: &BackendArg,
-    receipt: &Path,
+    from: &Path,
 ) -> Result<(String, String)> {
     match install {
         ReceiptPython::Identity(python_dir) => {
             let Some(dir_name) = crate::install_layout::resolver::dir_name_of(&python_dir) else {
                 bail!(
-                    "cannot safely prune: Python receipt {} points to an unkeyable identity installation {}",
-                    receipt.display(),
+                    "cannot safely prune: {} points to an unkeyable identity installation {}",
+                    from.display(),
                     python_dir.display()
                 );
             };
