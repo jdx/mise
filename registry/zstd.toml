@@ -1,6 +1,8 @@
 # Upstream releases ship prebuilt binaries for Windows only, and zstd is not in
 # the aqua registry, so conda-forge is the one source that covers every OS.
 backends = ["conda:zstd"]
+# The other commands (unzstd, zstdcat, ...) are not in the Windows package.
+bins = ["zstd"]
 description = "Zstandard - Fast real-time compression algorithm"
 test = { cmd = "zstd --version", expected = "v{{version}}" }
 version_order = "semver"
