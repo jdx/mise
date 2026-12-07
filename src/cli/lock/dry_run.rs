@@ -12,7 +12,8 @@ use crate::lockfile::{Lockfile, LockfileTool, PlatformInfo, ProvenanceType};
 use crate::platform::Platform;
 
 /// The change to one stored entry on one platform: `(version, options,
-/// platform key, change)`.
+/// platform key, change)`. The key is empty for a change to an entry that
+/// records no platforms, as most package manager backends write.
 type Change = (String, BTreeMap<String, String>, String, EntryChange);
 
 /// What resolving would do to one tool version's entry on one platform.
@@ -22,6 +23,8 @@ pub(super) enum EntryChange {
     NewEntry,
     /// The tool is locked at other versions, which this one replaces.
     VersionChange { from: Vec<String> },
+    /// The version is locked, but with other options.
+    OptionsChange,
     /// The version is locked, but not for this platform.
     NewPlatform,
     /// The platform entry gains, changes or loses these fields.
@@ -45,6 +48,7 @@ impl std::fmt::Display for EntryChange {
         match self {
             Self::NewEntry => write!(f, "new entry"),
             Self::VersionChange { from } => write!(f, "version change from {}", from.join(", ")),
+            Self::OptionsChange => write!(f, "options changed"),
             Self::NewPlatform => write!(f, "new platform"),
             Self::Updated(fields) => write!(f, "{}", fields.join(", ")),
             Self::Removed => write!(f, "entry removed"),
@@ -143,7 +147,9 @@ fn short_changes(
 fn add_unresolved(changes: &mut Vec<Change>, attempted: impl IntoIterator<Item = Attempt>) {
     for (version, options, key) in attempted {
         let covered = changes.iter().any(|(v, o, k, _)| {
-            *v == version && *k == key && options.as_ref().is_none_or(|options| o == options)
+            *v == version
+                && (*k == key || k.is_empty())
+                && options.as_ref().is_none_or(|options| o == options)
         });
         if !covered {
             changes.push((
@@ -193,12 +199,22 @@ fn tool_changes(
     keys: &[String],
     stale: &[String],
 ) -> Vec<Change> {
-    let before_entries: &[LockfileTool] = before.tools_for(short).map_or(&[], Vec::as_slice);
-    let after_entries: &[LockfileTool] = after.tools_for(short).map_or(&[], Vec::as_slice);
     let same =
         |a: &LockfileTool, b: &LockfileTool| a.version == b.version && a.options == b.options;
+    // Rows with the same version and options are reported, and counted, once.
+    let entries = |lockfile| {
+        let mut entries: Vec<&LockfileTool> = Vec::new();
+        for entry in Lockfile::tools_for(lockfile, short).into_iter().flatten() {
+            if !entries.iter().any(|seen| same(seen, entry)) {
+                entries.push(entry);
+            }
+        }
+        entries
+    };
+    let before_entries = entries(before);
+    let after_entries = entries(after);
     let mut all_keys: Vec<String> = keys.to_vec();
-    for entry in before_entries.iter().chain(after_entries) {
+    for entry in before_entries.iter().chain(&after_entries) {
         for key in entry.platforms.keys() {
             if !all_keys.contains(key) {
                 all_keys.push(key.clone());
@@ -206,35 +222,46 @@ fn tool_changes(
         }
     }
     let mut changes = Vec::new();
-    for (i, after_entry) in after_entries.iter().enumerate() {
-        if stale.contains(&after_entry.version)
-            || after_entries[..i]
-                .iter()
-                .any(|seen| same(seen, after_entry))
-        {
+    for after_entry in &after_entries {
+        if stale.contains(&after_entry.version) {
             continue;
         }
         let before_entry = before_entries.iter().find(|entry| same(entry, after_entry));
+        // The versions this entry would replace.
+        let replaced = || {
+            let mut from: Vec<String> = Vec::new();
+            for entry in &before_entries {
+                if !locked_here.contains(&entry.version.as_str()) && !from.contains(&entry.version)
+                {
+                    from.push(entry.version.clone());
+                }
+            }
+            if from.is_empty() {
+                EntryChange::NewEntry
+            } else {
+                EntryChange::VersionChange { from }
+            }
+        };
+        if before_entry.is_none() && after_entry.platforms.is_empty() {
+            let same_version = |entry: &LockfileTool| entry.version == after_entry.version;
+            let change = if before_entries.iter().any(|entry| same_version(entry)) {
+                EntryChange::OptionsChange
+            } else {
+                replaced()
+            };
+            changes.push((
+                after_entry.version.clone(),
+                after_entry.options.clone(),
+                String::new(),
+                change,
+            ));
+        }
         for key in &all_keys {
             let old = before_entry.and_then(|entry| entry.platforms.get(key));
             let new = after_entry.platforms.get(key);
             let change = match (before_entry, old, new) {
                 (_, None, None) => continue,
-                (None, _, Some(_)) => {
-                    let mut from: Vec<String> = Vec::new();
-                    for entry in before_entries {
-                        if !locked_here.contains(&entry.version.as_str())
-                            && !from.contains(&entry.version)
-                        {
-                            from.push(entry.version.clone());
-                        }
-                    }
-                    if from.is_empty() {
-                        EntryChange::NewEntry
-                    } else {
-                        EntryChange::VersionChange { from }
-                    }
-                }
+                (None, _, Some(_)) => replaced(),
                 (_, Some(_), None) => EntryChange::Removed,
                 (_, None, Some(_)) => EntryChange::NewPlatform,
                 (_, Some(old), Some(new)) if same_entry(old, new) => EntryChange::Unchanged,
@@ -254,12 +281,34 @@ fn tool_changes(
     // Entries the run drops, other than stale versions the prune message names.
     for (i, before_entry) in before_entries.iter().enumerate() {
         if stale.contains(&before_entry.version)
-            || before_entries[..i]
-                .iter()
-                .any(|seen| same(seen, before_entry))
             || after_entries.iter().any(|entry| same(entry, before_entry))
         {
             continue;
+        }
+        // An entry without platforms has no platform line to be removed on.
+        // Each `options changed` line accounts for one such entry of its
+        // version; any other is removed.
+        let options_changed = || {
+            let gave_way = |old: &&&LockfileTool| {
+                old.version == before_entry.version
+                    && old.platforms.is_empty()
+                    && !after_entries.iter().any(|entry| same(old, entry))
+            };
+            let changed = |entry: &&&LockfileTool| {
+                entry.version == before_entry.version
+                    && entry.platforms.is_empty()
+                    && !before_entries.iter().any(|old| same(old, entry))
+            };
+            before_entries[..i].iter().filter(gave_way).count()
+                < after_entries.iter().filter(changed).count()
+        };
+        if before_entry.platforms.is_empty() && !options_changed() {
+            changes.push((
+                before_entry.version.clone(),
+                before_entry.options.clone(),
+                String::new(),
+                EntryChange::Removed,
+            ));
         }
         for key in all_keys
             .iter()
@@ -345,20 +394,29 @@ pub(super) fn show(lines: &[EntryLine]) -> eyre::Result<()> {
             EntryChange::NewEntry
             | EntryChange::VersionChange { .. }
             | EntryChange::NewPlatform => style("+").green(),
-            EntryChange::Updated(_) => style("~").yellow(),
+            EntryChange::OptionsChange | EntryChange::Updated(_) => style("~").yellow(),
             EntryChange::Removed => style("-").red(),
             EntryChange::Unchanged | EntryChange::Unresolved => style("=").dim(),
         };
+        let platform = if line.platform.is_empty() {
+            String::new()
+        } else {
+            format!(" for {}", style(&line.platform).blue())
+        };
         miseprintln!(
-            "  {icon} {}@{} for {} ({})",
+            "  {icon} {}@{}{platform} ({})",
             style(redact_output(&line.short)).bold(),
             line.version,
-            style(&line.platform).blue(),
             line.change
         );
     }
+    let kind = if lines.iter().any(|line| line.platform.is_empty()) {
+        "entries"
+    } else {
+        "platform entries"
+    };
     miseprintln!(
-        "{} {changed} of {} platform entries would change",
+        "{} {changed} of {} {kind} would change",
         style("→").yellow(),
         lines.len()
     );
@@ -724,6 +782,71 @@ mod tests {
             [("1.0.0".to_string(), None, "macos-arm64".to_string())],
         );
         assert_eq!(changes[1].3, EntryChange::Unresolved);
+    }
+
+    #[test]
+    fn an_entry_without_platforms_reports_its_own_change() {
+        let version_only = |version: &str, options: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("mise.lock");
+            let toml = format!("[[tools.tool]]\nversion = \"{version}\"\n{options}");
+            std::fs::write(&path, toml).unwrap();
+            Lockfile::read(&path).unwrap()
+        };
+        let flavored = "[tools.tool.options]\nflavor = \"a\"\n";
+        let before = version_only("1.0.0", "");
+        assert_eq!(
+            change(&before, &version_only("1.0.0", flavored), "1.0.0"),
+            [EntryChange::OptionsChange]
+        );
+        // A stale version is left to the prune message; any other is removed.
+        let after = version_only("1.1.0", "");
+        let replaced = EntryChange::VersionChange {
+            from: vec!["1.0.0".into()],
+        };
+        assert_eq!(
+            changes(&before, &after, &["1.1.0"], &["linux-x64"], &["1.0.0"]),
+            [line("1.1.0", "", replaced.clone())]
+        );
+        assert_eq!(
+            changes(&before, &after, &["1.1.0"], &["linux-x64"], &[]),
+            [
+                line("1.1.0", "", replaced),
+                line("1.0.0", "", EntryChange::Removed),
+            ]
+        );
+        assert_eq!(
+            change(&before, &Lockfile::default(), "1.0.0"),
+            [EntryChange::Removed]
+        );
+        // A new entry with platforms is not reported as `options changed`.
+        let with_platform = lockfile(&[(
+            "1.0.0",
+            &[("flavor", "a")],
+            "linux-x64",
+            Some(info(Some("u"), Some("c"))),
+        )]);
+        assert_eq!(
+            change(&before, &with_platform, "1.0.0"),
+            [EntryChange::NewEntry, EntryChange::Removed]
+        );
+        // A repeated row is the same entry, not a second one to account for.
+        let row = "[[tools.tool]]\nversion = \"1.0.0\"\n";
+        let repeated = version_only("1.0.0", row);
+        assert_eq!(
+            change(&repeated, &version_only("1.0.0", flavored), "1.0.0"),
+            [EntryChange::OptionsChange]
+        );
+        // One `options changed` line accounts for only one of two entries.
+        let two = version_only(
+            "1.0.0",
+            "[[tools.tool]]\nversion = \"1.0.0\"\n[tools.tool.options]\nflavor = \"b\"\n",
+        );
+        assert_eq!(
+            change(&two, &version_only("1.0.0", flavored), "1.0.0"),
+            [EntryChange::OptionsChange, EntryChange::Removed]
+        );
+        assert_eq!(change(&before, &before, "1.0.0"), []);
     }
 
     #[test]

@@ -1379,6 +1379,11 @@ impl Hash for BackendArg {
 /// entry that moves to another repo or org within a kind installs the same way,
 /// so only a change of kind counts as a backend switch.
 pub fn same_backend_kind(a: &str, b: &str) -> bool {
+    // `pipx:` is another name for `pypi:`, which is what the registry stores
+    let (a, b) = (
+        crate::backend::canonical_backend_full(a),
+        crate::backend::canonical_backend_full(b),
+    );
     a == b
         || matches!((a.split_once(':'), b.split_once(':')), (Some((a, _)), Some((b, _))) if a == b)
 }
@@ -1814,4 +1819,5 @@ fn same_backend_kind_ignores_the_repository() {
     assert!(same_backend_kind("aqua:old/name", "aqua:new/other-name"));
     assert!(!same_backend_kind("aqua:foo/bar", "github:foo/bar"));
     assert!(!same_backend_kind("vfox:jdx/vfox-lua", "asdf:jdx/vfox-lua"));
+    assert!(same_backend_kind("pipx:azure-cli", "pypi:azure-cli"));
 }
