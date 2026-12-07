@@ -510,11 +510,8 @@ fn head_helpers_do_not_panic_on_an_empty_repo() {
 fn clone_checks_out_the_ref_it_fetched_when_a_branch_and_tag_share_a_name() {
     // gix's clone points HEAD at the branch but would check out the
     // same-named tag. The files must come from the branch, as with
-    // `git clone --branch`.
-    assert!(
-        Settings::get().gix || Settings::get().libgit2,
-        "this test covers the gix clone path"
-    );
+    // `git clone --branch`. Calls the gix clone directly, whatever the
+    // settings or a relay session would pick.
     let tmp = tempfile::tempdir().unwrap();
     let origin = tmp.path().join("origin");
     std::fs::create_dir_all(&origin).unwrap();
@@ -562,7 +559,7 @@ fn clone_checks_out_the_ref_it_fetched_when_a_branch_and_tag_share_a_name() {
     for (index, (branch, expected)) in cases.into_iter().enumerate() {
         let clone = tmp.path().join(format!("clone-{index}"));
         Git::new(&clone)
-            .clone(&url, CloneOptions::default().branch(branch))
+            .clone_with_gix(&url, Some(branch))
             .unwrap_or_else(|err| panic!("clone {branch} failed: {err:#}"));
         assert_eq!(
             std::fs::read_to_string(clone.join("task.sh")).unwrap(),
