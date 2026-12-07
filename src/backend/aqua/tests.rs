@@ -2604,3 +2604,44 @@ fn test_dir_entry_keeps_names_that_differ_in_case_apart_in_a_case_sensitive_dire
         assert_ne!(dir_entry(&root.join("link")), Some(lower));
     }
 }
+
+#[test]
+fn test_rename_exe_rejects_one_command_name_for_executables_in_two_directories() {
+    let pkg = files_pkg(&[("one", Some("dir1/one")), ("two", Some("dir2/two"))]);
+    let root = Path::new("install");
+    let err = renamed_dsts(&pkg, root, r#"{ one = "run", two = "run" }"#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("the same name, `run`"), "{err}");
+    let err = renamed_dsts(&pkg, root, r#"{ one = "two" }"#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("the same name, `two`"), "{err}");
+    // A package that ships one name twice is not rename_exe's doing.
+    let pkg = files_pkg(&[("run", Some("dir1/run")), ("run", Some("dir2/run"))]);
+    assert!(renamed_dsts(&pkg, root, r#"{ other = "x" }"#).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_rename_installed_links_keeps_a_file_a_renamed_symlink_points_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("tool"), "bin").unwrap();
+    std::os::unix::fs::symlink("tool", root.join("alias")).unwrap();
+    let pkg = files_pkg(&[("tool", None), ("alias", None)]);
+    let renamed = rename_in(root, &pkg, r#"{ tool = "new-tool", alias = "new-alias" }"#).unwrap();
+    assert_eq!(
+        renamed,
+        vec![
+            (root.join("tool"), root.join("new-tool")),
+            (root.join("new-alias"), root.join("new-alias")),
+        ]
+    );
+    // `tool` stays, so the moved symlink still reaches it.
+    assert_eq!(
+        std::fs::read_to_string(root.join("new-alias")).unwrap(),
+        "bin"
+    );
+    assert!(std::fs::symlink_metadata(root.join("alias")).is_err());
+}

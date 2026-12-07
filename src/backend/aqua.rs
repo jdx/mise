@@ -4497,12 +4497,22 @@ impl AquaBackend {
         // rename that is safe on one platform is not an overwrite on another.
         let fold = |path: &Path| path.to_string_lossy().to_lowercase();
 
-        // Two executables must not end up with one name, or the second link would replace
-        // the first.
-        let mut final_paths: HashMap<String, &AquaFileLink> = HashMap::new();
+        // Two executables must not end up with one command name, or the second link would
+        // replace the first, or `.mise-bins` would expose only one of them. Names in
+        // different directories count too, unless no rename is involved: a package may
+        // ship two commands of one name, and that is not this option's doing.
+        let file_name = |path: &Path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().to_lowercase())
+                .unwrap_or_default()
+        };
+        let mut final_names: HashMap<String, (&AquaFileLink, bool)> = HashMap::new();
         for (before, after) in links.iter().zip(&renamed) {
-            if let Some(other) = final_paths.insert(fold(&after.dst), before)
+            let was_renamed = before.dst != after.dst;
+            if let Some((other, other_renamed)) =
+                final_names.insert(file_name(&after.dst), (before, was_renamed))
                 && fold(&other.dst) != fold(&before.dst)
+                && (was_renamed || other_renamed)
             {
                 bail!(
                     "rename_exe gives `{}` and `{}` the same name, `{}`",
@@ -4663,14 +4673,16 @@ impl AquaBackend {
         }
         for entry in walkdir::WalkDir::new(install_path) {
             let entry = entry?;
-            if !entry.path_is_symlink() || candidates.iter().any(|(src, _)| *src == entry.path()) {
+            if !entry.path_is_symlink() {
                 continue;
             }
             let Ok(target) = fs::canonicalize(entry.path()) else {
                 continue;
             };
+            // A candidate that is a symlink does not hold on to itself, but it does hold on
+            // to the file it points at, even when that file is a candidate too.
             for (src, real) in &candidates {
-                if *real == target {
+                if *real == target && src.as_path() != entry.path() {
                     referenced.insert((*src).clone());
                 }
             }
