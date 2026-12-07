@@ -410,43 +410,34 @@ impl Store {
                 {
                     // the saved tree decides, not this walk: a walk that
                     // failed or lists less must not confirm the move
-                    let moved = match home_state.moved_from() {
-                        Some(previous) if super::home_root::has_home_streams(repo, parent)? => {
-                            Some(previous)
+                    let elsewhere = home_state
+                        .saved_elsewhere(|| super::home_root::home_files(repo, parent))?;
+                    if let Some(first) = elsewhere.values().next() {
+                        // the walked entries holding them, by the home each
+                        // was saved from: a `--rehome` left some out
+                        let mut by_home: BTreeMap<&Path, Vec<String>> = BTreeMap::new();
+                        for entry in &walk.entries {
+                            let stream = entry.tree_path(&entry.path)?;
+                            for home in super::home_root::homes_of(&elsewhere, &stream) {
+                                by_home.entry(home).or_default().push(entry.display());
+                            }
                         }
-                        _ => None,
-                    };
-                    let mut held_elsewhere = vec![];
-                    for entry in &walk.entries {
-                        let stream = entry.tree_path(&entry.path)?;
-                        if !super::home_root::is_home_stream(&stream)
-                            || repo.object_at(parent, &stream)?.is_none()
-                        {
-                            continue;
-                        }
-                        // a stream a `--rehome` left out (an inactive
-                        // variant) keeps the home it was saved from
-                        let from = moved.or_else(|| home_state.unconfirmed_from(&stream));
-                        if let Some(from) = from {
-                            held_elsewhere.push((entry.display(), from.to_path_buf()));
-                        }
-                    }
-                    if let Some(previous) =
-                        moved.or_else(|| held_elsewhere.first().map(|(_, from)| from.as_path()))
-                    {
-                        let files: Vec<&str> = held_elsewhere
-                            .iter()
-                            .map(|(file, _)| file.as_str())
-                            .collect();
-                        let (files, them) = match files.as_slice() {
-                            [] => ("its files under ~".to_string(), "them"),
-                            [one] => (one.to_string(), "it"),
-                            _ => (files.join(", "), "them"),
+                        let count: usize = by_home.values().map(Vec::len).sum();
+                        let saved = if by_home.is_empty() {
+                            format!("its files under ~ from {}", display_path(first))
+                        } else {
+                            by_home
+                                .iter()
+                                .map(|(home, files)| {
+                                    format!("{} from {}", files.join(", "), display_path(home))
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" and ")
                         };
+                        let them = if count == 1 { "it" } else { "them" };
                         eyre::bail!(
-                            "~ is now {}, but history saved {files} from {}; copy {them} into the new home and run `mise dot save --rehome`, or set MISE_TILDE_HOME back",
+                            "~ is now {}, but history saved {saved}; copy {them} into the new home and run `mise dot save --rehome`, or set MISE_TILDE_HOME back",
                             display_path(super::sync::layout::Roots::current().home),
-                            display_path(previous),
                         );
                     }
                 }

@@ -89,6 +89,15 @@ assert "git --git-dir=$repository show HEAD:home/.rehomerc" two
 assert "git --git-dir=$repository show HEAD:home/.manualrc" "manual two"
 assert "git --git-dir=$repository show HEAD:home@default/.gitrc" git-default-two
 
+# back in the old home, the work profile's files are where they were saved,
+# and only the files --rehome took from the new home are held
+assert_fail "env -u MISE_TILDE_HOME mise -E work dotfiles save" \
+  "history saved ~/.manualrc, ~/.rehomedir, ~/.rehomerc from $alt;"
+# in a third home, each file is named with the home it was saved from
+mkdir -p "$TMPDIR/third-home"
+assert_fail "MISE_TILDE_HOME=$TMPDIR/third-home mise -E work dotfiles save" \
+  "history saved ~/.gitrc, ~/.workrc from $HOME and ~/.manualrc, ~/.rehomedir, ~/.rehomerc from $alt;"
+
 # the files of a profile that was inactive during --rehome were not captured
 # from the new home, so they stay protected until a --rehome with it
 # selected, including the work variant of a file whose default one was

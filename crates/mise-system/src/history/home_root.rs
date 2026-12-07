@@ -110,21 +110,28 @@ fn same(a: &Path, b: &Path) -> bool {
 
 impl State {
     /// The home the history was captured from, when `~` is now elsewhere.
-    pub(crate) fn moved_from(&self) -> Option<&Path> {
+    fn moved_from(&self) -> Option<&Path> {
         (!same(&self.home, &current())).then_some(self.home.as_path())
     }
 
-    /// The home a stream (a tracked entry's `home@work/.config/app`) still
-    /// holds saved files from, when a `--rehome` left some of them out and
-    /// `~` is not that home.
-    pub(crate) fn unconfirmed_from(&self, stream: &str) -> Option<&Path> {
+    /// The files the parent saved under `home/` (`parent_files`) from a home
+    /// other than `~`, with that home. Each came from the recorded home,
+    /// unless a `--rehome` left it out and it kept its own.
+    pub(crate) fn saved_elsewhere(
+        &self,
+        parent_files: impl FnOnce() -> Result<BTreeSet<String>>,
+    ) -> Result<BTreeMap<String, PathBuf>> {
         let here = current();
-        self.unconfirmed
-            .iter()
-            .find(|(file, home)| {
-                (covers(stream, file) || covers(file, stream)) && !same(home, &here)
+        if same(&self.home, &here) && self.unconfirmed.values().all(|home| same(home, &here)) {
+            return Ok(BTreeMap::new());
+        }
+        Ok(parent_files()?
+            .into_iter()
+            .filter_map(|file| {
+                let home = self.unconfirmed.get(&file).unwrap_or(&self.home);
+                (!same(home, &here)).then(|| (file, home.clone()))
             })
-            .map(|(_, home)| home.as_path())
+            .collect())
     }
 
     /// The saved files left unconfirmed once a capture from `~` succeeds.
@@ -214,20 +221,25 @@ pub(crate) fn home_files(repo: &HistoryRepo, commit: &str) -> Result<BTreeSet<St
         .collect())
 }
 
+/// The homes the files in `elsewhere` that a stream (a tracked entry's
+/// `home@work/.config/app`) holds, or is held in, were saved from.
+pub(crate) fn homes_of<'a>(
+    elsewhere: &'a BTreeMap<String, PathBuf>,
+    stream: &str,
+) -> BTreeSet<&'a Path> {
+    elsewhere
+        .iter()
+        .filter(|(file, _)| covers(stream, file) || covers(file, stream))
+        .map(|(_, home)| home.as_path())
+        .collect()
+}
+
 /// Whether the stream `outer` is `inner` or a directory holding it.
 fn covers(outer: &str, inner: &str) -> bool {
     inner == outer
         || inner
             .strip_prefix(outer)
             .is_some_and(|rest| rest.starts_with('/'))
-}
-
-/// Whether the checkpoint `commit` saved any file under `home/`.
-pub(crate) fn has_home_streams(repo: &HistoryRepo, commit: &str) -> Result<bool> {
-    Ok(repo
-        .ls_tree(commit)?
-        .iter()
-        .any(|entry| is_home_stream(&entry.path)))
 }
 
 /// Whether a stream (`home/.zshrc`, `home@linux/.zshrc`) is under `home/`.
@@ -281,9 +293,14 @@ mod tests {
             home: current(),
             unconfirmed: next,
         };
-        assert!(state.unconfirmed_from("home@default/.a").is_some());
-        assert!(state.unconfirmed_from("home@default/.b").is_none());
-        assert!(state.unconfirmed_from("home@work/.a").is_none());
+        let elsewhere = state.saved_elsewhere(|| Ok(parent.clone()))?;
+        assert_eq!(
+            elsewhere,
+            BTreeMap::from([("home@default/.a".to_string(), OLD.into())])
+        );
+        assert_eq!(homes_of(&elsewhere, "home@default/.a").len(), 1);
+        assert!(homes_of(&elsewhere, "home@default/.b").is_empty());
+        assert!(homes_of(&elsewhere, "home@work/.a").is_empty());
         // a later rehome that captures it confirms it
         let next = state.after_capture(true, &set(&["home@default/.a"]), || Ok(parent))?;
         assert!(next.is_empty());
@@ -299,12 +316,8 @@ mod tests {
             next,
             BTreeMap::from([("home/.config/app2/b".to_string(), OLD.into())])
         );
-        let state = State {
-            home: current(),
-            unconfirmed: next,
-        };
-        assert!(state.unconfirmed_from("home/.config").is_some());
-        assert!(state.unconfirmed_from("home/.config/app").is_none());
+        assert_eq!(homes_of(&next, "home/.config").len(), 1);
+        assert!(homes_of(&next, "home/.config/app").is_empty());
         Ok(())
     }
 
@@ -320,12 +333,38 @@ mod tests {
     }
 
     #[test]
+    fn each_file_is_held_by_the_home_it_was_saved_from() -> Result<()> {
+        // `~` moved from OLD to NEWER, and a rehome there left `.w` out;
+        // now `~` is back at OLD, where `.w` was saved
+        let state = State {
+            home: PathBuf::from("/newer-home-for-the-test"),
+            unconfirmed: BTreeMap::from([("home@work/.w".to_string(), current())]),
+        };
+        let elsewhere = state.saved_elsewhere(|| Ok(set(&["home/.a", "home@work/.w"])))?;
+        assert_eq!(
+            elsewhere,
+            BTreeMap::from([("home/.a".to_string(), "/newer-home-for-the-test".into())])
+        );
+        // with nothing saved elsewhere, the tree is not read
+        let here = State {
+            home: current(),
+            unconfirmed: BTreeMap::new(),
+        };
+        assert!(here.saved_elsewhere(|| unreachable!())?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn a_file_saved_from_this_home_needs_no_confirmation() -> Result<()> {
         let state = State {
             home: current(),
             unconfirmed: BTreeMap::from([("home@work/.a".to_string(), current())]),
         };
-        assert!(state.unconfirmed_from("home@work/.a").is_none());
+        assert!(
+            state
+                .saved_elsewhere(|| Ok(set(&["home@work/.a"])))?
+                .is_empty()
+        );
         assert!(
             state
                 .after_capture(false, &set(&[]), || unreachable!())?
