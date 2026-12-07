@@ -2296,7 +2296,8 @@ fn test_rename_installed_links_moves_an_executable_at_its_own_name() {
     let pkg = files_pkg(&[("tool", None)]);
     let links = AquaBackend::srcs_for_platform(&pkg, "1.0.0", root, "linux", "amd64").unwrap();
     let renamed =
-        AquaBackend::rename_installed_links(links, &toml::Value::String("renamed".into())).unwrap();
+        AquaBackend::rename_installed_links(links, &toml::Value::String("renamed".into()), root)
+            .unwrap();
     assert_eq!(
         renamed
             .iter()
@@ -2320,7 +2321,7 @@ fn test_rename_installed_links_keeps_a_file_another_link_uses() {
     let pkg = files_pkg(&[("tool", None), ("alias", Some("tool"))]);
     let links = AquaBackend::srcs_for_platform(&pkg, "1.0.0", root, "linux", "amd64").unwrap();
     let value = toml::Value::Table(toml::from_str(r#"tool = "renamed""#).unwrap());
-    let renamed = AquaBackend::rename_installed_links(links, &value).unwrap();
+    let renamed = AquaBackend::rename_installed_links(links, &value, root).unwrap();
     assert_eq!(
         renamed
             .iter()
@@ -2413,8 +2414,95 @@ uvx = "uv""#,
         )
         .unwrap(),
     );
-    AquaBackend::rename_installed_links(links, &value).unwrap();
+    AquaBackend::rename_installed_links(links, &value, root).unwrap();
     assert_eq!(std::fs::read_to_string(root.join("uvx")).unwrap(), "uv");
     assert_eq!(std::fs::read_to_string(root.join("uv")).unwrap(), "uvx");
     assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
+}
+
+fn rename_in(root: &Path, pkg: &AquaPackage, rename: &str) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let value: toml::Table = toml::from_str(&format!("rename_exe = {rename}")).unwrap();
+    let links = AquaBackend::srcs_for_platform(pkg, "1.0.0", root, "linux", "amd64").unwrap();
+    Ok(
+        AquaBackend::rename_installed_links(links, &value["rename_exe"], root)?
+            .into_iter()
+            .map(|link| (link.src, link.dst))
+            .collect(),
+    )
+}
+
+#[test]
+fn test_rename_installed_links_never_replaces_an_unlisted_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("tool"), "bin").unwrap();
+    std::fs::write(root.join("tool-bin"), "bin").unwrap();
+    std::fs::write(root.join("README"), "docs").unwrap();
+    // Moved in place, and linked from another file.
+    for pkg in [
+        files_pkg(&[("tool", None)]),
+        files_pkg(&[("tool", Some("tool-bin"))]),
+    ] {
+        let err = rename_in(root, &pkg, r#""README""#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("already has a file of that name"), "{err}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.join("README")).unwrap(),
+        "docs"
+    );
+    assert!(root.join("tool").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_rename_installed_links_moves_a_symlinked_executable() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("payload"), "bin").unwrap();
+    std::os::unix::fs::symlink("payload", root.join("tool")).unwrap();
+    let pkg = files_pkg(&[("tool", None)]);
+    assert_eq!(
+        rename_in(root, &pkg, r#""renamed""#).unwrap(),
+        vec![(root.join("renamed"), root.join("renamed"))]
+    );
+    assert!(std::fs::symlink_metadata(root.join("tool")).is_err());
+    assert_eq!(
+        std::fs::read_to_string(root.join("renamed")).unwrap(),
+        "bin"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_rename_installed_links_keeps_a_file_an_archive_symlink_points_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("tool"), "bin").unwrap();
+    std::fs::create_dir(root.join("bin")).unwrap();
+    std::os::unix::fs::symlink("../tool", root.join("bin/alias")).unwrap();
+    let pkg = files_pkg(&[("tool", None)]);
+    assert_eq!(
+        rename_in(root, &pkg, r#""renamed""#).unwrap(),
+        vec![(root.join("tool"), root.join("renamed"))]
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("bin/alias")).unwrap(),
+        "bin"
+    );
+}
+
+#[test]
+fn test_rename_installed_links_keeps_a_jar_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("tool.jar"), "PK\x03\x04").unwrap();
+    let pkg = files_pkg(&[("tool.jar", None)]);
+    // The jar keeps its name, so the launcher written at the new name can find it.
+    assert_eq!(
+        rename_in(root, &pkg, r#""tool""#).unwrap(),
+        vec![(root.join("tool.jar"), root.join("tool"))]
+    );
+    assert!(root.join("tool.jar").exists());
 }

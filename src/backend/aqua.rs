@@ -4069,7 +4069,7 @@ impl AquaBackend {
         let opts = AquaOptions::new(&raw_opts);
         let mut srcs = Self::srcs_for_platform(pkg, v, &install_path, os(), arch())?;
         if let Some(rename) = opts.rename_exe() {
-            srcs = Self::rename_installed_links(srcs, rename)?;
+            srcs = Self::rename_installed_links(srcs, rename, &install_path)?;
         }
         for link in &srcs {
             if link.src != link.dst && link.src.exists() {
@@ -4545,20 +4545,68 @@ impl AquaBackend {
 
     /// Applies `rename_exe` to an extracted install. An executable linked from another file
     /// only gets a link with the new name. One that sits at its own name is moved, so the
-    /// old name goes away, unless another link still points at it.
+    /// old name goes away, unless something else still uses that file: another link, a
+    /// symlink in the archive, or a `.jar` launcher, which needs the `.jar` name. Then the
+    /// file stays and the new name links to it.
     fn rename_installed_links(
         links: Vec<AquaFileLink>,
         value: &toml::Value,
+        install_path: &Path,
     ) -> Result<Vec<AquaFileLink>> {
         let original = links.clone();
         let mut renamed = Self::renamed_links(links, value)?;
+        let referenced = Self::symlinked_files(install_path, &original, &renamed)?;
+        let moves: Vec<bool> = original
+            .iter()
+            .zip(&renamed)
+            .map(|(before, after)| {
+                Self::moves_in_place(before, after, &original)
+                    && !before
+                        .src
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+                    && fs::symlink_metadata(&before.src).is_ok_and(|meta| {
+                        meta.file_type().is_file() || meta.file_type().is_symlink()
+                    })
+                    && !referenced.contains(&before.src)
+            })
+            .collect();
+
+        // Nothing may be replaced: a new name must be free once the files that move are out
+        // of the way. It may be the executable's own source, which then becomes the
+        // executable. The filesystem decides whether two names differing in case are one.
+        let moving: Vec<&Path> = original
+            .iter()
+            .zip(&moves)
+            .filter(|(_, moves)| **moves)
+            .map(|(before, _)| before.src.as_path())
+            .collect();
+        for (before, after) in original.iter().zip(&renamed) {
+            if before.dst == after.dst
+                || after.dst == before.src
+                || fs::symlink_metadata(&after.dst).is_err()
+                || moving.iter().any(|src| same_disk_entry(src, &after.dst))
+                || same_disk_entry(&before.src, &after.dst)
+            {
+                continue;
+            }
+            bail!(
+                "rename_exe cannot rename `{}` to `{}`: the package already has a file of that name",
+                before.dst.file_name().unwrap_or_default().to_string_lossy(),
+                after.dst.file_name().unwrap_or_default().to_string_lossy(),
+            );
+        }
+
         // Every file moves to a temporary name first, so one rename never overwrites a
         // file another rename has yet to move, as when two executables swap names.
         let mut staged = vec![];
-        for (i, (before, after)) in original.iter().zip(renamed.iter_mut()).enumerate() {
-            if !Self::moves_in_place(before, after, &original)
-                || !fs::symlink_metadata(&before.src).is_ok_and(|meta| meta.is_file())
-            {
+        for (i, ((before, after), moves)) in original
+            .iter()
+            .zip(renamed.iter_mut())
+            .zip(&moves)
+            .enumerate()
+        {
+            if !*moves {
                 continue;
             }
             let temp = before.src.with_file_name(format!(".mise-rename-exe-{i}"));
@@ -4578,6 +4626,44 @@ impl AquaBackend {
             })?;
         }
         Ok(renamed)
+    }
+
+    /// The sources of renamed executables that a symlink elsewhere in the install points
+    /// at. Moving one would leave that symlink dangling.
+    fn symlinked_files(
+        install_path: &Path,
+        original: &[AquaFileLink],
+        renamed: &[AquaFileLink],
+    ) -> Result<HashSet<PathBuf>> {
+        let candidates: Vec<(&PathBuf, PathBuf)> = original
+            .iter()
+            .zip(renamed)
+            .filter(|(before, after)| Self::moves_in_place(before, after, original))
+            .filter_map(|(before, _)| {
+                fs::canonicalize(&before.src)
+                    .ok()
+                    .map(|real| (&before.src, real))
+            })
+            .collect();
+        let mut referenced = HashSet::new();
+        if candidates.is_empty() {
+            return Ok(referenced);
+        }
+        for entry in walkdir::WalkDir::new(install_path) {
+            let entry = entry?;
+            if !entry.path_is_symlink() || candidates.iter().any(|(src, _)| *src == entry.path()) {
+                continue;
+            }
+            let Ok(target) = fs::canonicalize(entry.path()) else {
+                continue;
+            };
+            for (src, real) in &candidates {
+                if *real == target {
+                    referenced.insert((*src).clone());
+                }
+            }
+        }
+        Ok(referenced)
     }
 
     fn create_file_link(link: &AquaFileLink) -> Result<()> {
