@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+
+# A version pinned by an idiomatic version file installs into the user's own
+# installs dir, not into the shared install dir that supplies the tool's other
+# versions (https://github.com/jdx/mise/issues/16570).
+
+shared_dir="$PWD/tmp/shared-installs"
+mkdir -p "$shared_dir/chezmoi/2.0.0"
+cat >"$shared_dir/chezmoi/2.0.0/chezmoi" <<'SCRIPT'
+#!/usr/bin/env bash
+echo "chezmoi version v2.0.0 (shared)"
+SCRIPT
+chmod +x "$shared_dir/chezmoi/2.0.0/chezmoi"
+cat >"$shared_dir/chezmoi/.mise.backend.toml" <<'TOML'
+short = "chezmoi"
+full = "aqua:twpayne/chezmoi"
+explicit_backend = false
+TOML
+
+export MISE_SHARED_INSTALL_DIRS="$shared_dir"
+mise settings set idiomatic_version_file_enable_tools chezmoi
+
+# The shared version is used where it is pinned
+echo "2.0.0" >.chezmoiversion
+assert "mise x -- chezmoi --version" "chezmoi version v2.0.0 (shared)"
+
+# A version the shared dir lacks installs for the user
+echo "2.71.1" >.chezmoiversion
+mise install
+assert_contains "ls $MISE_DATA_DIR/installs/chezmoi" "2.71.1"
+assert_fail "ls $shared_dir/chezmoi/2.71.1"
+assert_contains "mise x -- chezmoi --version" "chezmoi version v2.71.1"
+
+# Both versions are listed as installed
+assert_contains "mise ls chezmoi --installed" "2.0.0"
+assert_contains "mise ls chezmoi --installed" "2.71.1"

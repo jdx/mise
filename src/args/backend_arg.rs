@@ -195,9 +195,30 @@ impl From<InstallStateTool> for BackendArg {
         tool.opts = opts;
         tool.opts_source = opts_source;
         if let Some(installs_path) = ist.installs_path {
-            tool.installs_path = installs_path;
+            tool.installs_path = writable_installs_path(installs_path);
         }
         tool
+    }
+}
+
+/// The install dir a backend built from install state writes new versions to.
+///
+/// Install state records the directory that supplied a tool, which is a shared
+/// or system one when the user has none of its versions. Those are read-only
+/// fallbacks, so new versions go to the same-named dir under the user's own
+/// installs dir. Versions already in the shared dir are still found there,
+/// because install-path lookups fall back to the shared dirs when the user's
+/// path does not exist.
+fn writable_installs_path(installs_path: PathBuf) -> PathBuf {
+    if installs_path.starts_with(*dirs::INSTALLS) {
+        return installs_path;
+    }
+    let in_shared_dir = crate::env::shared_install_dirs()
+        .iter()
+        .any(|dir| installs_path.starts_with(dir));
+    match installs_path.file_name() {
+        Some(name) if in_shared_dir => dirs::INSTALLS.join(name),
+        _ => installs_path,
     }
 }
 
