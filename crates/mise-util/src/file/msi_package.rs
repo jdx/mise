@@ -90,11 +90,45 @@ fn source_dir_name(default_dir: &str, short_names: bool) -> Option<&str> {
 /// is refused: on Windows, `name:stream` writes an alternate data stream of
 /// `name`. So is a trailing `.` or space, which Windows drops, making
 /// `tool.exe.` the same file as `tool.exe`.
+/// Whether Windows takes `name` for a device in every directory, whatever its
+/// extension: `nul.txt` writes to the null device, not to a file.
+fn is_windows_device_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ');
+    let stem = stem.to_ascii_uppercase();
+    match stem.as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
+        _ => ["COM", "LPT"].iter().any(|prefix| {
+            stem.strip_prefix(prefix).is_some_and(|n| {
+                matches!(
+                    n,
+                    "0" | "1"
+                        | "2"
+                        | "3"
+                        | "4"
+                        | "5"
+                        | "6"
+                        | "7"
+                        | "8"
+                        | "9"
+                        | "\u{b9}"
+                        | "\u{b2}"
+                        | "\u{b3}"
+                )
+            })
+        }),
+    }
+}
+
 fn checked_name(name: &str) -> Result<String> {
     if !is_plain_file_name(name)
         || matches!(name, "." | "..")
         || name.contains([':', '\0'])
         || name.ends_with(['.', ' '])
+        || is_windows_device_name(name)
     {
         bail!("msi package has an unsafe file or directory name: {name:?}");
     }

@@ -534,6 +534,22 @@ fn test_extract_msi_rejects_unsafe_names() {
             DIRECTORIES,
             vec![test_file("tool", "APPDIR", "tool.exe:stream", b"tool")],
         ),
+        // Windows devices, in any directory and with any extension.
+        (
+            DIRECTORIES,
+            vec![test_file("tool", "APPDIR", "nul.txt", b"tool")],
+        ),
+        (
+            DIRECTORIES,
+            vec![test_file("tool", "APPDIR", "COM1.exe", b"tool")],
+        ),
+        (
+            &[
+                ("TARGETDIR", None, "SourceDir"),
+                ("Device", Some("TARGETDIR"), "con"),
+            ][..],
+            vec![test_file("tool", "Device", "tool.exe", b"tool")],
+        ),
         // Windows drops a trailing period or space, so these would be the
         // same file as `tool.exe`, written from another cabinet folder.
         (
