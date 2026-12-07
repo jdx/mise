@@ -90,7 +90,7 @@ mise deps
 prompt
 
 # A source dated in the future does not hide a later edit to mise.toml.
-touch -d "+1 hour" hello.txt
+touch -t 203501010000 hello.txt
 prompt
 cat >>mise.toml <<'EOF'
 
