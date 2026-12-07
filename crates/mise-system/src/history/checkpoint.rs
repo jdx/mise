@@ -72,6 +72,9 @@ pub struct Draft {
     /// changes again files it changed: a run of edits to one file becomes
     /// one checkpoint. Set by the watcher.
     pub fold_within: Option<std::time::Duration>,
+    /// Capture the files under `~` from where it is now, although the
+    /// history saved them from another home: see `super::home_root`.
+    pub rehome: bool,
 }
 
 impl Draft {
@@ -395,6 +398,55 @@ impl Store {
             }
             _ => super::held::Streams::default(),
         };
+        // after `~` moved, the files history saved under it are not where the
+        // new home has them, so nothing is captured until the move is
+        // confirmed: see `super::home_root`
+        let home_after = match &self.repo {
+            Some(repo) => {
+                let published = |uuid: &str| index.entries.iter().any(|entry| entry.uuid == uuid);
+                let home_state = super::home_root::state(repo, &published)?;
+                if let Some(parent) = parent_commit.as_deref()
+                    && !draft.rehome
+                {
+                    let carried = |index: usize| streams.carry.contains(&index);
+                    if let Some(refusal) = home_state.refusal(repo, parent, &walk, &carried)? {
+                        eyre::bail!(refusal);
+                    }
+                }
+                if parent_commit.is_none() {
+                    // a new history has nothing saved to protect, and an
+                    // interrupted first capture must not leave it unrecorded
+                    super::home_root::record(repo, &Default::default())?;
+                    None
+                } else {
+                    // the streams this capture takes from `~`; a carried
+                    // stream is not read here
+                    let mut captured = std::collections::BTreeSet::new();
+                    for (entry_index, entry) in walk.entries.iter().enumerate() {
+                        if streams.carry.contains(&entry_index) {
+                            continue;
+                        }
+                        let stream = entry.tree_path(&entry.path)?;
+                        if super::home_root::is_home_stream(&stream) {
+                            captured.insert(stream);
+                        }
+                    }
+                    let unconfirmed =
+                        home_state.after_capture(
+                            draft.rehome,
+                            &captured,
+                            || match parent_commit.as_deref() {
+                                Some(parent) => super::home_root::home_files(repo, parent),
+                                None => Ok(Default::default()),
+                            },
+                        )?;
+                    // written once this capture succeeds, so one that fails
+                    // leaves a move unconfirmed
+                    Some((home_state, unconfirmed))
+                }
+            }
+            None => None,
+        };
         // said to a save the user ran; a pull's own protective capture is
         // about to apply these, and the watcher's would repeat it on every
         // edit
@@ -476,6 +528,8 @@ impl Store {
                 vec![]
             };
         let mut re_encrypted = vec![];
+        // saved versions kept because the walk or capture left their file out
+        let mut kept_saved = vec![];
         // the snapshot before re-encryption: the description names content
         // changes, and re-encrypting a file changes no contents
         let mut content_tree = None;
@@ -541,7 +595,7 @@ impl Store {
                             .iter()
                             .chain(&coverage.incomplete)
                             .collect();
-                        let composed = retain_omitted(
+                        let (composed, kept) = retain_omitted(
                             repo,
                             &composed,
                             previous_tree
@@ -552,6 +606,7 @@ impl Store {
                             &mut modes,
                             &walk,
                         )?;
+                        kept_saved = kept;
                         let mut manifest = super::manifest::Manifest::read(repo, &composed)?
                             .ok_or_else(|| {
                                 eyre::eyre!("captured tree is missing enrollment metadata")
@@ -577,6 +632,24 @@ impl Store {
             }
             (None, None) => (None, vec![], false, self.unavailable.clone()),
         };
+        // a capture that saved the files moves the home to `~`: until the new
+        // home is written below, the record names the checkpoint that makes
+        // the move, so one interrupted after publishing still counts
+        if let Some((home_state, unconfirmed)) = &home_after
+            && available
+            && snapshot.is_some()
+            && let Some(repo) = &self.repo
+        {
+            if draft.rehome {
+                rehome_read_everything(&walk, &coverage)?;
+                rehome_kept_nothing_saved(&kept_saved)?;
+                if let (Some(parent), Some(tree)) = (parent_commit.as_deref(), snapshot.as_deref())
+                {
+                    rehome_keeps_everything(repo, tracked, home_state, parent, tree)?;
+                }
+            }
+            super::home_root::begin_move(repo, &uuid, home_state, unconfirmed)?;
+        }
         for (index, entry) in walk.entries.iter().enumerate() {
             if entry.policy.autosave {
                 continue;
@@ -612,6 +685,9 @@ impl Store {
             );
             if let Some(repo) = &self.repo {
                 super::enrollment::confirm(&self.state_dir, repo, tracked)?;
+                if let Some((_, unconfirmed)) = &home_after {
+                    super::home_root::record(repo, unconfirmed)?;
+                }
             }
             if let (Some(repo), Some(held)) = (&self.repo, &mut held) {
                 observe_held(repo, held, streams, parent_commit.as_deref())?;
@@ -854,6 +930,9 @@ impl Store {
             super::enrollment::confirm(&self.state_dir, repo, tracked)?;
             if let Some(held) = &mut held {
                 observe_held(repo, held, streams, parent_commit.as_deref())?;
+            }
+            if let Some((_, unconfirmed)) = &home_after {
+                super::home_root::record(repo, unconfirmed)?;
             }
         }
         if draft.re_encrypt && snapshot.is_some() {
@@ -1469,10 +1548,16 @@ fn manual_plan(
         if entry.policy.autosave {
             continue;
         }
+        // `--rehome` captures every file under `~` from the new home, these
+        // included: their saved versions came from the old one
         let named = draft
             .explicit_paths
             .iter()
-            .any(|path| path.starts_with(&entry.path) || entry.path.starts_with(path));
+            .any(|path| path.starts_with(&entry.path) || entry.path.starts_with(path))
+            || (draft.rehome
+                && entry
+                    .tree_path(&entry.path)
+                    .is_ok_and(|stream| super::home_root::is_home_stream(&stream)));
         // an entry that was never promoted has no saved version to carry
         // forward: its first capture is its baseline
         let never_promoted = !promoted.contains(&entry.display());
@@ -1587,6 +1672,126 @@ fn narrowed_notices(
 
 /// A failed observation is not evidence of deletion. Carry only saved objects
 /// still permitted by explicit enrollment and exclusions; successful reads win.
+/// Confirming a move takes every file under `~` from the new home: one the
+/// walk or the capture could not read would keep its old-home version, so
+/// the move stays unconfirmed until it can. So does a directory whose scan
+/// stopped at a limit: the files after that point keep their saved
+/// versions, which would hide one the new home is missing until a later
+/// save records it as deleted. Paths left out by policy (a nested
+/// repository, a cache directory) do not count, nor do paths outside the
+/// `home/` streams.
+fn rehome_read_everything(walk: &super::tracked::Walk, coverage: &store::Coverage) -> Result<()> {
+    let roots = super::sync::layout::Roots::current();
+    let in_home = |omitted: &&store::PathReason| {
+        roots
+            .branch_path(&mise_util::file::replace_path(&omitted.path), None)
+            .is_some_and(|stream| super::home_root::is_home_stream(&stream))
+    };
+    let mut unreadable: Vec<&str> = walk
+        .omitted
+        .iter()
+        .chain(&coverage.omitted)
+        .chain(&coverage.incomplete)
+        .filter(|omitted| omitted.reason.starts_with("unreadable:"))
+        .filter(in_home)
+        .map(|omitted| omitted.path.as_str())
+        .collect();
+    unreadable.sort_unstable();
+    unreadable.dedup();
+    if !unreadable.is_empty() {
+        eyre::bail!(
+            "--rehome could not read {} in the new home; make {} readable and run it again",
+            unreadable.join(", "),
+            if unreadable.len() == 1 { "it" } else { "them" },
+        );
+    }
+    let mut stopped: Vec<String> = walk
+        .incomplete
+        .iter()
+        .chain(&coverage.incomplete)
+        .filter(in_home)
+        .map(|incomplete| format!("{} ({})", incomplete.path, incomplete.reason))
+        .collect();
+    stopped.sort_unstable();
+    stopped.dedup();
+    if !stopped.is_empty() {
+        eyre::bail!(
+            "--rehome did not read all of {} in the new home; exclude what should not be saved (`mise dotfiles exclude`) and run it again",
+            stopped.join(", "),
+        );
+    }
+    Ok(())
+}
+
+/// Confirming a move must not keep a version saved from the old home for a
+/// file the new home has but the capture left out (over the size limit, or
+/// a special file): the move would be confirmed with the old bytes, and
+/// later saves would keep them. A file inside a skipped cache directory is
+/// left out by policy and does not count.
+fn rehome_kept_nothing_saved(kept: &[store::PathReason]) -> Result<()> {
+    let roots = super::sync::layout::Roots::current();
+    let mut old: Vec<String> = kept
+        .iter()
+        .filter(|kept| kept.reason != super::tracked::CACHE_DIRECTORY_REASON)
+        .filter(|kept| {
+            roots
+                .branch_path(&mise_util::file::replace_path(&kept.path), None)
+                .is_some_and(|stream| super::home_root::is_home_stream(&stream))
+        })
+        .map(|kept| format!("{} ({})", kept.path, kept.reason))
+        .collect();
+    old.sort_unstable();
+    old.dedup();
+    if !old.is_empty() {
+        let them = if old.len() == 1 { "it" } else { "them" };
+        eyre::bail!(
+            "--rehome could not save {} from the new home and would keep the version saved from the old home; exclude {them} or make {them} saveable, and run it again",
+            old.join(", "),
+        );
+    }
+    Ok(())
+}
+
+/// Confirming a move must not record as deleted a file saved from the old
+/// home that is not in the new one yet: most likely it was not copied over.
+/// A file the tracked set no longer keeps (excluded since, say) is meant to
+/// go.
+fn rehome_keeps_everything(
+    repo: &HistoryRepo,
+    tracked: &TrackedSet,
+    home_state: &super::home_root::State,
+    parent: &str,
+    tree: &str,
+) -> Result<()> {
+    let elsewhere = home_state.saved_elsewhere(|| super::home_root::home_files(repo, parent))?;
+    if elsewhere.files.is_empty() {
+        return Ok(());
+    }
+    let kept = super::home_root::home_files(repo, tree)?;
+    let home = super::sync::layout::Roots::current().home;
+    let mut missing = vec![];
+    for file in elsewhere.files.keys() {
+        if kept.contains(file) {
+            continue;
+        }
+        let Some((_, rest)) = file.split_once('/') else {
+            continue;
+        };
+        if tracked.would_retain_saved_file(&home.join(rest))? {
+            missing.push(super::home_root::tilde_display(file));
+        }
+    }
+    if !missing.is_empty() {
+        let them = if missing.len() == 1 { "it" } else { "them" };
+        eyre::bail!(
+            "--rehome would record {} as deleted: history saved {them} from the old home, and the new home does not have {them}; copy {them} into {} and run it again",
+            missing.join(", "),
+            super::sync::layout::Roots::current().home.display(),
+        );
+    }
+    Ok(())
+}
+
 fn retain_omitted(
     repo: &HistoryRepo,
     tree: &str,
@@ -1595,9 +1800,9 @@ fn retain_omitted(
     omissions: &[&store::PathReason],
     modes: &mut BTreeMap<String, u32>,
     walk: &super::tracked::Walk,
-) -> Result<String> {
+) -> Result<(String, Vec<store::PathReason>)> {
     let Some((record, parent)) = previous.filter(|_| !omissions.is_empty()) else {
-        return Ok(tree.into());
+        return Ok((tree.into(), vec![]));
     };
     let roots = super::sync::layout::Roots::current();
     let omitted: Vec<_> = omissions
@@ -1605,6 +1810,7 @@ fn retain_omitted(
         .map(|failure| mise_util::file::replace_path(&failure.path))
         .collect();
     let mut overlays = vec![];
+    let mut kept = vec![];
     let observed_directories: BTreeSet<_> = walk
         .files
         .keys()
@@ -1632,6 +1838,16 @@ fn retain_omitted(
             );
         }
         let display = display_path(path);
+        if let Some(covering) = omissions
+            .iter()
+            .zip(&omitted)
+            .find(|(_, omitted)| path.starts_with(omitted) && omitted.starts_with(&entry.path))
+        {
+            kept.push(store::PathReason {
+                path: display.clone(),
+                reason: covering.0.reason.clone(),
+            });
+        }
         modes.remove(&display);
         if let Some(mode) = record.tree.modes.get(&display) {
             modes.insert(display, *mode);
@@ -1649,7 +1865,7 @@ fn retain_omitted(
             object: Some((file.mode, file.oid)),
         });
     }
-    repo.compose(tree, &overlays)
+    Ok((repo.compose(tree, &overlays)?, kept))
 }
 
 /// Whether an omission keeps `path`'s saved version. Only an omission at
@@ -1919,6 +2135,28 @@ pub(crate) fn test_checkpoint(uuid: &str, snapshot: Option<&str>) -> Checkpoint 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rehome_refuses_a_scan_that_stopped_at_a_limit() {
+        let home = super::super::sync::layout::Roots::current().home;
+        let shown = display_path(home.join(".big"));
+        let stopped = store::PathReason {
+            path: shown.clone(),
+            reason: "scan stopped after 100000 files or 1024 MiB".into(),
+        };
+        let walk = super::super::tracked::Walk {
+            incomplete: vec![stopped],
+            ..Default::default()
+        };
+        let err = rehome_read_everything(&walk, &Default::default()).unwrap_err();
+        assert!(
+            format!("{err}").starts_with(&format!(
+                "--rehome did not read all of {shown} (scan stopped"
+            )),
+            "{err}"
+        );
+        assert!(rehome_read_everything(&Default::default(), &Default::default()).is_ok());
+    }
 
     #[test]
     fn a_parent_omission_does_not_keep_a_tracked_descendants_deleted_file() {

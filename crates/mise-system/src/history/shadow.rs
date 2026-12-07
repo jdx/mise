@@ -328,6 +328,7 @@ impl HistoryRepo {
             return Ok(None);
         }
         let git = GitPlumbing::new(Self::path_in(state_dir));
+        let created = create && !git.exists();
         if create {
             git.init_bare()
                 .wrap_err_with(|| format!("initializing {}", display_path(git.git_dir())))?;
@@ -342,6 +343,11 @@ impl HistoryRepo {
             git,
             transient: Default::default(),
         };
+        if created {
+            // whatever reaches `home/` from now on, by a capture or a pull,
+            // is in this `~`: see `super::home_root`
+            super::home_root::record(&repo, &Default::default())?;
+        }
         if !repo.list_refs("refs/checkpoints/")?.is_empty() {
             bail!(
                 "this store uses the old unreleased checkpoint format; use a separate MISE_STATE_DIR for the new history format; existing data has not been changed"
@@ -1246,7 +1252,7 @@ impl HistoryRepo {
         }
         for root in &mut record.tree.roots {
             root.path = match root.label.split('@').next().unwrap_or_default() {
-                "home" => mise_util::dirs::HOME.to_path_buf(),
+                "home" => mise_util::dirs::TILDE_HOME.to_path_buf(),
                 "config" => super::tracked::global_config_dir(),
                 "fs" => PathBuf::from(std::path::MAIN_SEPARATOR.to_string()),
                 other => bail!("unknown history path root: {other}"),

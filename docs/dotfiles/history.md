@@ -130,6 +130,54 @@ Commands that change tracked files, such as `mise bootstrap`, `mise dot apply`,
 and `mise dot rollback`, save their own checkpoints before and after their
 work; see [operation checkpoints](/dotfiles/reference.html#operation-checkpoints).
 
+### After your home directory moves {#rehome}
+
+History saves files under `~` relative to your home directory, so a history
+can follow you to a machine whose home is elsewhere. On one machine, `~` can
+move when you set or change
+[`MISE_TILDE_HOME`](/configuration/environment-variables.html#mise-tilde-home).
+The files saved from the old home are not in the new one yet, and saving them
+from there would record them as deleted. So after a move, history refuses to
+save while it has files saved under the old `~`: `mise dot save`, the watcher,
+and the checkpoints that `mise dot rollback` and `mise dot pull` take first
+fail with a message that names the files and both homes.
+
+`mise dot status` shows the same message and suggests `--rehome`. Copy the
+files into the new home, then save once with `--rehome` to capture every file
+under `~` from there:
+
+```sh
+mise dot save --rehome
+```
+
+`--rehome` refuses when a file saved from the old home is not in the new home,
+since saving would record it as deleted; copy it over and run it again.
+It also refuses when it cannot read every file under `~` in the new home: an
+unreadable file, a tracked directory whose scan stopped after 100,000 files
+or 1 GiB, or a saved file it now cannot save (over 16 MiB, or no longer a
+regular file), which would keep the version saved from the old home. Make the
+file readable or saveable, or exclude what should not be saved, and run it
+again.
+
+Later saves read the new home. Setting `MISE_TILDE_HOME` back instead resumes
+saving from the old home.
+
+`--rehome` captures the files of the profiles selected when it runs. A
+profile that was not selected keeps what was saved from the old home. Saves
+without it go ahead, but a save with it selected is refused until you run
+`--rehome` with it selected, for example `mise -E work dot save --rehome`.
+
+The watcher reads `MISE_TILDE_HOME` when it starts, and a service does not get
+your shell's variables. Set the same value in the service's `environment` and
+run `mise bootstrap services apply`, which restarts the watcher with it; a
+watcher you run in the foreground needs a restart from a shell that has it:
+
+```toml
+[bootstrap.services.mise-history]
+builtin = "history-watch"
+environment = { MISE_TILDE_HOME = 'C:\msys64\home\me' }
+```
+
 ## Save automatically {#automatic-saves}
 
 The watcher is a background service that saves changes to tracked files,

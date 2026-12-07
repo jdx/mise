@@ -1085,8 +1085,8 @@ fn inside_local_capture() -> Result<bool> {
 /// platform, so it matches a hand-written key and the one `untrack` looks
 /// for.
 pub(crate) fn normalized_target(target: &Path) -> String {
-    match target.strip_prefix(*crate::dirs::HOME) {
-        Ok(rel) if !rel.as_os_str().is_empty() => {
+    match mise_util::path::strip_tilde_home(target) {
+        Some(rel) if !rel.as_os_str().is_empty() => {
             let rel = rel.to_string_lossy();
             let rel = if cfg!(windows) {
                 rel.replace('\\', "/")
@@ -1095,8 +1095,8 @@ pub(crate) fn normalized_target(target: &Path) -> String {
             };
             format!("~/{rel}")
         }
-        Ok(_) => "~".to_string(),
-        Err(_) => target.to_string_lossy().to_string(),
+        Some(_) => "~".to_string(),
+        None => target.to_string_lossy().to_string(),
     }
 }
 

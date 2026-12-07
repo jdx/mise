@@ -26,6 +26,11 @@ use crate::system::history::tracked::{display_to_tree_path, normalize_target};
 /// so a machine added to the list can read every file. This machine must be
 /// able to unlock each one; otherwise nothing is saved and the error lists
 /// each file it cannot unlock.
+///
+/// After `~` moves to another directory, for example when `MISE_TILDE_HOME`
+/// is set or changed, history refuses to save the files it saved under the
+/// old `~` instead of recording them as deleted in the new home. Copy them
+/// there, then save with `--rehome` to capture every one from the new home.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     example("mise dot save", help = "Save every tracked file that changed"),
@@ -40,6 +45,10 @@ use crate::system::history::tracked::{display_to_tree_path, normalize_target};
     example(
         "mise dot save --re-encrypt",
         help = "Re-encrypt every encrypted file after changing recipients"
+    ),
+    example(
+        "mise dot save --rehome",
+        help = "Save the files under ~ from where it is now, after it moved"
     )
 )]
 pub(crate) struct DotfilesSave {
@@ -70,6 +79,11 @@ pub(crate) struct DotfilesSave {
     /// Re-encrypt every saved encrypted file to the current recipients
     #[usage(long)]
     re_encrypt: bool,
+
+    /// Save every file under ~ from where it is now, although history saved
+    /// them from another home directory; cannot be combined with paths
+    #[usage(long)]
+    rehome: bool,
 }
 
 impl DotfilesSave {
@@ -102,6 +116,11 @@ impl DotfilesSave {
         };
         if !crate::config::Settings::get().history.enabled {
             bail!("history is disabled (history.enabled = false)");
+        }
+        // a move covers every file under `~`: confirming it for some would
+        // leave the rest to be saved as deleted
+        if self.rehome && !self.paths.is_empty() {
+            bail!("--rehome saves every file under ~; run it without paths");
         }
         let (store, tracked, entries) = super::history::open().await?;
         if !crate::system::history::local::active()
@@ -181,6 +200,9 @@ impl DotfilesSave {
         if self.re_encrypt {
             args.push("--re-encrypt".into());
         }
+        if self.rehome {
+            args.push("--rehome".into());
+        }
         args.push("--".into());
         args.extend(paths.iter().map(|path| path.clone().into_os_string()));
         args
@@ -235,6 +257,7 @@ impl DotfilesSave {
         draft.task = self.task.clone();
         draft.labels = self.label.clone();
         draft.re_encrypt = self.re_encrypt;
+        draft.rehome = self.rehome;
         tokio::task::spawn_blocking(move || self.save_checkpoint(&store, &tracked, draft)).await?
     }
 

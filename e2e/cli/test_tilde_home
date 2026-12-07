@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2016
+# MISE_TILDE_HOME moves the directory `~` stands for, as under MSYS2 or Cygwin
+# on Windows, where the shell's home is not the user profile mise would
+# otherwise use. Dotfiles deploy there, files there can be tracked and land
+# under `home/`, and `~` in [env] paths follows too.
+require_cmd git
+alt="$TMPDIR/alt-home"
+mkdir -p "$alt"
+export MISE_TILDE_HOME="$alt"
+repository="$MISE_STATE_DIR/history/repo.git"
+
+cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[dotfiles]
+"~/.deployed" = { content = "hello\n" }
+TOML
+assert_succeed "mise dotfiles apply --yes"
+assert "cat $alt/.deployed" "hello"
+assert_fail "test -e $HOME/.deployed"
+
+# tracking a file in that home, given absolute or relative to it
+mkdir -p "$alt/shell"
+echo 'alias ll="ls -l"' >"$alt/shell/aliases.sh"
+assert_succeed "mise dotfiles track $alt/shell/aliases.sh"
+assert_contains 'cat "$MISE_CONFIG_DIR/config.toml"' '"~/shell/aliases.sh"'
+assert_contains "git --git-dir=$repository show HEAD:home/shell/aliases.sh" 'alias ll'
+echo 'export EDITOR=vi' >"$alt/.profile"
+assert_succeed "cd $alt && mise dotfiles track .profile"
+assert_contains 'cat "$MISE_CONFIG_DIR/config.toml"' '"~/.profile"'
+assert_contains "git --git-dir=$repository show HEAD:home/.profile" 'EDITOR=vi'
+
+# the profile home is now outside home, so it is not portable
+echo outside >"$HOME/.outside"
+assert_fail_contains "mise dotfiles track $HOME/.outside" "portable path"
+
+# `~` in [env] paths is the same directory
+cat >mise.toml <<'TOML'
+[env]
+_.path = ["~/bin"]
+TOML
+mise trust
+assert_contains "mise env -s bash" "$alt/bin"
+
+# a `path:` version saved as `~/…` reads back as the same directory
+mkdir -p "$alt/mydummy"
+mise use "dummy@path:$alt/mydummy"
+assert_contains "cat mise.toml" 'dummy = "path:~/mydummy"'
+assert "mise where dummy" "$alt/mydummy"
+
+# a relative value is ignored with a warning
+assert_contains "MISE_TILDE_HOME=relative mise dotfiles apply --dry-run 2>&1" "MISE_TILDE_HOME must be an absolute path"

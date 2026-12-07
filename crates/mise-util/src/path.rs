@@ -67,6 +67,36 @@ fn simplify_verbatim_unc(shown: String) -> String {
     shown
 }
 
+/// What follows `base` in `path`, compared as the file system does: on Windows, without regard
+/// to case, and with `\\?\C:\…` read as `C:\…`. `Some("")` when `path` is `base` itself.
+///
+/// Both sides are compared as written, so a directory named in a different case than the file
+/// system spells it, or than `MISE_TILDE_HOME` spells it, is still the same directory.
+/// Off Windows this is `Path::strip_prefix`.
+pub fn strip_prefix_fs(path: &Path, base: &Path) -> Option<PathBuf> {
+    let path = dunce::simplified(path);
+    let base = dunce::simplified(base);
+    let mut components = path.components();
+    for expected in base.components() {
+        let actual = components.next()?;
+        if actual != expected && !(cfg!(windows) && same_name_ignoring_case(actual, expected)) {
+            return None;
+        }
+    }
+    Some(components.as_path().to_path_buf())
+}
+
+/// [`strip_prefix_fs`] against the `~` directory: the part of `path` under `~`.
+pub fn strip_tilde_home(path: &Path) -> Option<PathBuf> {
+    strip_prefix_fs(path, &dirs::TILDE_HOME)
+}
+
+/// Ordinal, as Windows compares file names: a Unicode case mapping such as the Kelvin sign to
+/// `k` does not make two names the same.
+fn same_name_ignoring_case(a: Component<'_>, b: Component<'_>) -> bool {
+    crate::file::same_path_ignoring_case(Path::new(a.as_os_str()), Path::new(b.as_os_str()))
+}
+
 pub trait PathExt {
     /// replaces $HOME with "~", and drops a Windows extended-length prefix
     fn display_user(&self) -> String;
@@ -93,7 +123,7 @@ impl PathExt for Path {
     /// rather than merely shown.
     fn display_user(&self) -> String {
         let path = dunce::simplified(self);
-        let home = dirs::HOME.to_string_lossy();
+        let home = dirs::TILDE_HOME.to_string_lossy();
         let home_str: &str = home.as_ref();
         let shown = match cfg!(unix) && path.starts_with(home_str) && home != "/" {
             true => path.to_string_lossy().replacen(home_str, "~", 1),

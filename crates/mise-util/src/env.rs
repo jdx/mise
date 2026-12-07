@@ -47,6 +47,62 @@ pub static HOME: Lazy<PathBuf> = Lazy::new(|| {
         .unwrap_or_else(|| PathBuf::from("/"))
 });
 
+/// The directory `~` stands for: what mise expands `~/` to in the paths it reads, abbreviates to
+/// `~` in the paths it shows, and the home root of `mise dot` and its tracking.
+///
+/// [`HOME`] unless `MISE_TILDE_HOME` names an absolute directory. On Windows `HOME` is always the
+/// user profile, which the shell's home under MSYS2 or Cygwin usually is not; the override lets
+/// `~` follow that shell. Locations mise builds from the home directory itself, such as the XDG
+/// defaults, `.netrc` and tool configuration, stay under [`HOME`].
+pub static TILDE_HOME: Lazy<PathBuf> = Lazy::new(|| {
+    let Some(value) = var_os("MISE_TILDE_HOME").filter(|v| !v.is_empty()) else {
+        return HOME.clone();
+    };
+    let path = PathBuf::from(value);
+    if path.is_absolute() {
+        tilde_home_from(&path)
+    } else {
+        // warned about by `invalid_tilde_home`'s caller once the logger is up: this can be
+        // read first, while a config directory is expanded
+        HOME.clone()
+    }
+});
+
+/// A `MISE_TILDE_HOME` that [`TILDE_HOME`] ignores because it is not absolute.
+pub fn invalid_tilde_home() -> Option<PathBuf> {
+    var_os("MISE_TILDE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| !path.is_absolute())
+}
+
+/// `MISE_TILDE_HOME` as a root that paths can be compared with: `.`, `..` and a trailing
+/// separator are folded lexically, as targets are. On Windows, where a typed path can differ from
+/// the file system's spelling only in case, the directory's own spelling is used when it exists;
+/// a canonical form that differs in more than case (a junction resolved, say) is not taken, so
+/// paths under the directory as given still match.
+fn tilde_home_from(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            component => normalized.push(component.as_os_str()),
+        }
+    }
+    if cfg!(windows)
+        && let Ok(canonical) = dunce::canonicalize(&normalized)
+        && canonical
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&normalized.to_string_lossy())
+    {
+        return canonical;
+    }
+    normalized
+}
+
 pub static EDITOR: Lazy<String> = Lazy::new(|| {
     var("VISUAL")
         .or_else(|_| var("EDITOR"))

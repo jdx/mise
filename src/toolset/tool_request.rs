@@ -1197,7 +1197,8 @@ pub(crate) async fn with_safe_mode_tool_scope<T>(
 
 /// Resolve a `path:` tool version request value against the config file's directory.
 ///
-/// - `~/` is expanded to `$HOME`
+/// - `~/` is expanded to the `~` directory (`MISE_TILDE_HOME`, else `$HOME`),
+///   as `ToolRequest::version` abbreviates it
 /// - a leading `./` is stripped
 /// - remaining relative paths are joined with `config_root(source)` when the
 ///   source is a file-based config; otherwise they fall back to the current
@@ -1206,7 +1207,7 @@ pub(crate) async fn with_safe_mode_tool_scope<T>(
 fn resolve_path(p: &str, source: &ToolSource) -> PathBuf {
     let p = Path::new(p);
     if let Ok(rest) = p.strip_prefix("~/") {
-        return dirs::HOME.join(rest);
+        return dirs::TILDE_HOME.join(rest);
     }
     if p.is_absolute() {
         return p.to_path_buf();

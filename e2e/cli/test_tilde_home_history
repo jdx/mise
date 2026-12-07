@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# When `~` moves (MISE_TILDE_HOME), files history saved from the old home are
+# not recorded as deleted just because the new home lacks them: history
+# refuses to save until `mise dot save --rehome` confirms the move.
+require_cmd git
+repository="$MISE_STATE_DIR/history/repo.git"
+
+echo one >~/.rehomerc
+assert_succeed "mise dotfiles track ~/.rehomerc"
+assert "git --git-dir=$repository show HEAD:home/.rehomerc" one
+mkdir -p ~/.rehomedir
+echo inside >~/.rehomedir/file
+echo log >~/.rehomedir/skip.log
+assert_succeed "mise dotfiles track ~/.rehomedir"
+assert "git --git-dir=$repository show HEAD:home/.rehomedir/skip.log" log
+echo log >~/.rehome.log
+assert_succeed "mise dotfiles track ~/.rehome.log"
+echo work-one >~/.workrc
+assert_succeed "mise dotfiles track ~/.workrc --profile work --yes"
+assert "git --git-dir=$repository show HEAD:home@work/.workrc" work-one
+echo manual >~/.manualrc
+assert_succeed "mise dotfiles track --no-autosave ~/.manualrc"
+assert "git --git-dir=$repository show HEAD:home/.manualrc" manual
+# a file with a work variant and a default one, each saved under its own
+# stream
+mkdir -p ~/.config/mise/conf.d
+cat >~/.config/mise/conf.d/git.toml <<'TOML'
+[dotfiles]
+"~/.gitrc" = { mode = "track", variants = [{ profile = "work" }, { default = true }] }
+TOML
+echo git-default >~/.gitrc
+assert_succeed "mise dotfiles save"
+echo git-work >~/.gitrc
+assert_succeed "mise -E work dotfiles save"
+echo git-default >~/.gitrc
+assert "git --git-dir=$repository show HEAD:home@default/.gitrc" git-default
+assert "git --git-dir=$repository show HEAD:home@work/.gitrc" git-work
+
+record="$MISE_STATE_DIR/history/index/home-root.json"
+old_record="$(cat "$record")"
+
+alt="$TMPDIR/alt-home"
+mkdir -p "$alt"
+export MISE_TILDE_HOME="$alt"
+
+# the new home has no .rehomerc: saved, it would be a deletion
+assert_fail "mise dotfiles save" "mise dot save --rehome"
+assert "git --git-dir=$repository show HEAD:home/.rehomerc" one
+
+# an edit there is not captured either until the move is confirmed
+echo two >"$alt/.rehomerc"
+assert_fail "mise dotfiles save" "mise dot save --rehome"
+assert "git --git-dir=$repository show HEAD:home/.rehomerc" one
+
+# status says why saves are refused and what to run
+assert_contains "mise dotfiles status" "saves are refused: ~ is now $alt, but history saved"
+assert_contains "mise dotfiles status" "→ mise dot save --rehome"
+assert "mise dotfiles status --json | jq -r '.history.home_move | contains(\"--rehome\")'" true
+
+# a move covers every file, so it cannot be confirmed for some
+assert_fail "mise dotfiles save --rehome $alt/.rehomerc" "run it without paths"
+
+# a --rehome that would record a file from the old home as deleted, most
+# likely one not copied over, leaves the move unconfirmed
+assert_fail "mise dotfiles save --rehome" "--rehome would record ~/.manualrc, ~/.rehome.log, ~/.rehomedir/file, ~/.rehomedir/skip.log, ~/.gitrc as deleted"
+assert_fail "mise dotfiles save" "mise dot save --rehome"
+assert "git --git-dir=$repository show HEAD:home/.manualrc" manual
+echo manual >"$alt/.manualrc"
+echo git-default >"$alt/.gitrc"
+mkdir -p "$alt/.rehomedir"
+echo inside >"$alt/.rehomedir/file"
+# saved files excluded since, a tracked file among them, are meant to go,
+# not copied over
+assert_succeed "mise dotfiles exclude '*.log'"
+
+# a --rehome that fails to save its checkpoint leaves the move unconfirmed
+real_git="$(command -v git)"
+mkdir -p "$TMPDIR/broken-git"
+cat >"$TMPDIR/broken-git/git" <<EOF
+#!/bin/sh
+for arg in "\$@"; do
+  case "\$arg" in commit-tree | update-ref) exit 1 ;; esac
+done
+exec "$real_git" "\$@"
+EOF
+chmod +x "$TMPDIR/broken-git/git"
+assert_fail "PATH=$TMPDIR/broken-git:\$PATH mise dotfiles save --rehome" "writing the checkpoint"
+assert_fail "mise dotfiles save" "mise dot save --rehome"
+assert "git --git-dir=$repository show HEAD:home/.rehomerc" one
+
+# a --rehome that cannot read a path in the new home leaves the move
+# unconfirmed; root reads it anyway, so this only holds for other users
+mkdir -p "$alt/.rehomedir"
+echo inside >"$alt/.rehomedir/file"
+if [ "$(id -u)" != 0 ]; then
+  chmod 000 "$alt/.rehomedir"
+  assert_fail "mise dotfiles save --rehome" "could not read"
+  chmod 700 "$alt/.rehomedir"
+  # a file the walk sees but the capture cannot read counts too
+  chmod 000 "$alt/.rehomedir/file"
+  assert_fail "mise dotfiles save --rehome" "could not read"
+  chmod 644 "$alt/.rehomedir/file"
+  assert_fail "mise dotfiles save" "mise dot save --rehome"
+fi
+
+# a file saved only on request is captured from the new home too
+echo "manual two" >"$alt/.manualrc"
+echo git-default-two >"$alt/.gitrc"
+# a file the new home has but the capture leaves out would keep the version
+# saved from the old home
+truncate -s 17M "$alt/.rehomedir/file"
+assert_fail "mise dotfiles save --rehome" "could not save ~/.rehomedir/file (17 MiB is over the 16 MiB limit) from the new home"
+assert_fail "mise dotfiles save" "mise dot save --rehome"
+echo inside >"$alt/.rehomedir/file"
+assert_succeed "mise dotfiles save --rehome"
+assert "git --git-dir=$repository show HEAD:home/.rehomerc" two
+assert "git --git-dir=$repository show HEAD:home/.manualrc" "manual two"
+assert_fail "git --git-dir=$repository cat-file -e HEAD:home/.rehomedir/skip.log"
+assert_fail "git --git-dir=$repository cat-file -e HEAD:home/.rehome.log"
+assert "git --git-dir=$repository show HEAD:home@default/.gitrc" git-default-two
+
+# saves that do not read the work profile's files go ahead
+echo three >"$alt/.rehomerc"
+assert_succeed "mise dotfiles save"
+assert "git --git-dir=$repository show HEAD:home/.rehomerc" three
+assert "git --git-dir=$repository show HEAD:home@work/.workrc" work-one
+
+# back in the old home, the work profile's files are where they were saved,
+# and only the files --rehome took from the new home are held
+assert_fail "env -u MISE_TILDE_HOME mise -E work dotfiles save" \
+  "history saved ~/.manualrc, ~/.rehomedir, ~/.rehomerc from $alt;"
+# in a third home, each file is named with the home it was saved from
+mkdir -p "$TMPDIR/third-home"
+assert_fail "MISE_TILDE_HOME=$TMPDIR/third-home mise -E work dotfiles save" \
+  "history saved ~/.gitrc, ~/.workrc from $HOME and ~/.manualrc, ~/.rehomedir, ~/.rehomerc from $alt;"
+
+# the files of a profile that was inactive during --rehome were not captured
+# from the new home, so they stay protected until a --rehome with it
+# selected, including the work variant of a file whose default one was
+assert_fail "mise -E work dotfiles save" "history saved ~/.gitrc, ~/.workrc from"
+assert "git --git-dir=$repository show HEAD:home@work/.workrc" work-one
+assert "git --git-dir=$repository show HEAD:home@work/.gitrc" git-work
+echo work-two >"$alt/.workrc"
+echo git-work-two >"$alt/.gitrc"
+assert_succeed "mise -E work dotfiles save --rehome"
+assert "git --git-dir=$repository show HEAD:home@work/.workrc" work-two
+assert "git --git-dir=$repository show HEAD:home@work/.gitrc" git-work-two
+
+# a --rehome interrupted after publishing its checkpoint, before writing the
+# new home, still counts as moved: a save from the old home is refused
+uuid="$(mise dotfiles history --json | jq -r '.[0].uuid')"
+new_home="$(jq -r .home "$record")"
+jq --arg uuid "$uuid" --arg new "$new_home" '. + {moving_to: {home: $new, checkpoint: $uuid}}' <<<"$old_record" >"$record"
+assert_fail "env -u MISE_TILDE_HOME mise dotfiles save" "mise dot save --rehome"
+assert "git --git-dir=$repository show HEAD:home/.rehomerc" three
+
+# from then on saves read the new home, and a file first tracked there keeps
+# saving its edits
+echo four >"$alt/.rehomerc"
+assert_succeed "mise dotfiles save"
+assert "git --git-dir=$repository show HEAD:home/.rehomerc" four
+echo fresh >"$alt/.freshrc"
+assert_succeed "mise dotfiles track $alt/.freshrc"
+echo fresher >"$alt/.freshrc"
+assert_succeed "mise dotfiles save"
+assert "git --git-dir=$repository show HEAD:home/.freshrc" fresher
+
+# moving `~` back is a move too
+unset MISE_TILDE_HOME
+rm ~/.rehomerc
+assert_fail "mise dotfiles save" "mise dot save --rehome"
+assert "git --git-dir=$repository show HEAD:home/.rehomerc" four

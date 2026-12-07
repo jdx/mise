@@ -886,6 +886,14 @@ files get: links already in place stay links, and `mise dot unapply` of a
 `symlink-each` entry that holds links needs `--force` unless the setting is
 on.
 
+`~` is the user profile (`C:\Users\<user>`) on Windows, even from an MSYS2 or
+Cygwin shell whose home is elsewhere. To deploy and track the dotfiles in that
+shell's home, set [`MISE_TILDE_HOME`](/configuration/environment-variables.html#mise-tilde-home)
+to it, for example `export MISE_TILDE_HOME="$(cygpath -w "$HOME")"` in
+`~/.bashrc`. Set it for every shell you run `mise dot` from, such as with
+`setx MISE_TILDE_HOME C:\msys64\home\<user>`: in a shell without it `~` is
+the profile again, so `mise dot apply` there deploys to the profile.
+
 ## See also
 
 - [Groups](/dotfiles/groups.html) deploy a directory tree and choose its parts

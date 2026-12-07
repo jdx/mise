@@ -35,6 +35,46 @@ lists their defaults and what each one holds.
 | `MISE_SYSTEM_DATA_DIR`     | [System installs and shims](/directories.html#system-installs-and-shims)             |
 | `MISE_SYSTEM_PLUGINS_DIRS` | [System plugin directories](/directories.html#system-plugins), separated like `PATH` |
 
+### `MISE_TILDE_HOME` {#mise-tilde-home}
+
+The directory `~` stands for. mise expands `~/` in paths it reads, such as
+`[env]` paths, `[dotfiles]` targets, and directory variables like
+`MISE_DATA_DIR=~/mise`, to this directory, shows paths under it with `~`, and
+uses it as the home of [`mise dot`](/dotfiles.html) and its tracking. It must be
+an absolute path; mise warns and ignores any other value.
+
+By default `~` is your home directory: `$HOME` on Linux and macOS, and on
+Windows the user profile (`C:\Users\<user>`), whatever `HOME` says. Under
+MSYS2 or Cygwin the shell's home is usually somewhere else, such as
+`C:\msys64\home\<user>`; point `MISE_TILDE_HOME` there so `~` means the same
+directory in mise as in the shell:
+
+```sh
+export MISE_TILDE_HOME="$(cygpath -w "$HOME")"
+```
+
+It also keeps `~` in one place when `HOME` changes in some shells, for
+example when a project's `[env]` sets `HOME` to a directory of its own. Set
+`MISE_TILDE_HOME` once in your login profile, such as
+`export MISE_TILDE_HOME="$HOME"` in `~/.profile`, and `mise dot` deploys to
+the same directory from every shell.
+
+`~` is one directory for a whole config. If one config deploys files that
+different shells read from different homes, such as `~/.bashrc` for MSYS2 and
+`~/Documents/PowerShell` for PowerShell, no single value suits both: write the
+other home's targets as absolute paths, or make the two homes one directory
+instead, such as with `db_home: windows` in MSYS2's or Cygwin's
+`/etc/nsswitch.conf`.
+
+Locations mise derives from the home directory itself stay where they are:
+the default config, data, cache, and state directories, `.netrc`, and the
+config files of other tools.
+
+If dotfiles history already has files saved under `~`, it refuses to save
+after `~` moves, until you copy them into the new home and run
+`mise dot save --rehome`. See
+[After your home directory moves](/dotfiles/history.html#rehome).
+
 ## Config files {#config-files}
 
 ### `MISE_<TOOL>_VERSION` {#mise-tool-version}

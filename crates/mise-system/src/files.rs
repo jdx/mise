@@ -2496,10 +2496,11 @@ pub(crate) fn dotfiles_root() -> PathBuf {
 }
 
 pub fn implied_source(target: &Path) -> Result<PathBuf> {
-    let home: &Path = &dirs::HOME;
-    let rel = target.strip_prefix(home).map_err(|_| {
+    let home: &Path = &dirs::TILDE_HOME;
+    let rel = mise_util::path::strip_prefix_fs(target, home).ok_or_else(|| {
         eyre::eyre!(
-            "source is required for targets outside $HOME: {}",
+            "source is required for targets outside the home directory {}: {}",
+            home.display(),
             target.display_user()
         )
     })?;
@@ -2541,15 +2542,15 @@ pub fn target_arg_from_cwd(target: &str) -> Result<String> {
     let absolute = resolve_source_arg(Path::new(target))?;
     // the current directory is the resolved one, so a symlinked home is
     // matched by its destination too
-    let home: &Path = &dirs::HOME;
+    let home: &Path = &dirs::TILDE_HOME;
     let resolved_home = dunce::canonicalize(home).ok();
-    let under_home = absolute.strip_prefix(home).or_else(|err| {
+    let under_home = mise_util::path::strip_prefix_fs(&absolute, home).or_else(|| {
         resolved_home
             .as_deref()
-            .map_or(Err(err), |resolved| absolute.strip_prefix(resolved))
+            .and_then(|resolved| mise_util::path::strip_prefix_fs(&absolute, resolved))
     });
     Ok(match under_home {
-        Ok(rest) if !rest.as_os_str().is_empty() => {
+        Some(rest) if !rest.as_os_str().is_empty() => {
             let rest = rest
                 .components()
                 .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -4179,11 +4180,12 @@ fn records_created_dirs(req: &FileRequest) -> bool {
 /// over it. Only directories strictly inside `home` qualify: `home` itself,
 /// everything above it, and everything outside it (such as `/opt/app` for a
 /// target `/opt/app/file`) may be shared with other software, so they stay
-/// even when mise created them.
+/// even when mise created them. The user's own home directory stays too when
+/// `MISE_TILDE_HOME` puts it inside `home`.
 fn created_dirs_to_prune(target: &Path, created: &[PathBuf], home: &Path) -> Vec<PathBuf> {
     let mut chain = vec![];
     for dir in target.ancestors().skip(1) {
-        if dir == home || !dir.starts_with(home) {
+        if dir == home || dir == *dirs::HOME || !dir.starts_with(home) {
             break;
         }
         if created.iter().any(|c| c == dir) {
@@ -4306,7 +4308,7 @@ fn removal_created_dirs(req: &FileRequest) -> Vec<PathBuf> {
 /// Whether the record for `req`'s already-removed target still lists a
 /// directory mise created that is there to prune.
 fn has_leftover_created_dirs(req: &FileRequest) -> bool {
-    created_dirs_to_prune(&req.target, &removal_created_dirs(req), &dirs::HOME)
+    created_dirs_to_prune(&req.target, &removal_created_dirs(req), &dirs::TILDE_HOME)
         .iter()
         .any(|dir| dir.is_dir())
 }
@@ -4327,7 +4329,7 @@ fn prune_after_apply<'a>(removed: impl IntoIterator<Item = &'a FileRequest>, pla
             (req, removal_created_dirs(req))
         })
         .collect::<Vec<_>>();
-    prune_created_dirs(&removals, &plan.claimed_dirs, &dirs::HOME, true);
+    prune_created_dirs(&removals, &plan.claimed_dirs, &dirs::TILDE_HOME, true);
 }
 
 /// Whether this apply of `req` removes its target.
@@ -4411,7 +4413,7 @@ fn prune_created_dirs(
 /// The recorded directories a removal of `req`'s target may take with it,
 /// deepest first, for dry runs.
 fn prunable_created_dirs(req: &FileRequest) -> Vec<PathBuf> {
-    created_dirs_to_prune(&req.target, &recorded_created_dirs(req), &dirs::HOME)
+    created_dirs_to_prune(&req.target, &recorded_created_dirs(req), &dirs::TILDE_HOME)
 }
 
 /// Directories other entries need to stay: their targets, and for entries
@@ -6669,7 +6671,7 @@ pub fn execute_unapply(
         journal::commit_changes(pending);
     }
     // once every target is gone, so siblings no longer hold their parents
-    prune_created_dirs(&removals, &claimed, &dirs::HOME, false);
+    prune_created_dirs(&removals, &claimed, &dirs::TILDE_HOME, false);
     info!(
         "files: unapplied {}",
         todo.iter()
