@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+
+# With source_freshness_hash_contents, a uv.lock source counts only what the
+# task's own uv project is locked to: a change to another member's
+# dependencies, or to the workspace's member list, leaves the task fresh.
+
+mkdir -p py/web py/cli
+
+cat <<'EOF2' >pyproject.toml
+[tool.uv.workspace]
+members = ["py/*"]
+EOF2
+cat <<'EOF2' >py/web/pyproject.toml
+[project]
+name = "web"
+version = "0.1.0"
+dependencies = ["requests"]
+EOF2
+cat <<'EOF2' >py/cli/pyproject.toml
+[project]
+name = "cli"
+version = "0.1.0"
+dependencies = ["six"]
+EOF2
+cat <<'EOF2' >uv.lock
+version = 1
+revision = 3
+requires-python = ">=3.12"
+
+[manifest]
+members = ["cli", "web"]
+
+[[package]]
+name = "cli"
+version = "0.1.0"
+source = { editable = "py/cli" }
+dependencies = [{ name = "six" }]
+
+[[package]]
+name = "requests"
+version = "2.32.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "six"
+version = "1.16.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "web"
+version = "0.1.0"
+source = { editable = "py/web" }
+dependencies = [{ name = "requests" }]
+EOF2
+
+cat <<'EOF2' >mise.toml
+[settings.task]
+source_freshness_hash_contents = true
+
+[tasks.test-web]
+dir = "py/web"
+run = "echo ran web"
+sources = ["**/*", "../../uv.lock", "../../pyproject.toml"]
+
+[tasks.test-cli]
+dir = "py/cli"
+run = "echo ran cli"
+sources = ["**/*", "../../uv.lock", "../../pyproject.toml"]
+EOF2
+
+output=$(mise run test-web ::: test-cli 2>&1)
+assert_contains_text "$output" "ran web"
+assert_contains_text "$output" "ran cli"
+assert_not_contains "mise run test-web ::: test-cli 2>&1" "ran "
+
+# A package only cli reaches reruns cli alone.
+sed -i.bak 's/1\.16\.0/1\.17\.0/' uv.lock
+output=$(mise run test-web ::: test-cli 2>&1)
+assert_contains_text "$output" "ran cli"
+assert_not_contains_text "$output" "ran web"
+assert_not_contains "mise run test-web ::: test-cli 2>&1" "ran "
+
+# A package web reaches reruns web alone.
+sed -i.bak 's/2\.32\.0/2\.33\.0/' uv.lock
+output=$(mise run test-web ::: test-cli 2>&1)
+assert_contains_text "$output" "ran web"
+assert_not_contains_text "$output" "ran cli"
+
+# A new workspace member changes neither project.
+mkdir py/extra
+cat <<'EOF2' >py/extra/pyproject.toml
+[project]
+name = "extra"
+version = "0.1.0"
+EOF2
+sed -i.bak 's/members = \["cli", "web"\]/members = ["cli", "extra", "web"]/' uv.lock
+cat <<'EOF2' >>uv.lock
+
+[[package]]
+name = "extra"
+version = "0.1.0"
+source = { editable = "py/extra" }
+EOF2
+assert_not_contains "mise run test-web ::: test-cli 2>&1" "ran "
+
+# Anything else in the lockfile still reruns both.
+sed -i.bak 's/>=3\.12/>=3.13/' uv.lock
+output=$(mise run test-web ::: test-cli 2>&1)
+assert_contains_text "$output" "ran web"
+assert_contains_text "$output" "ran cli"

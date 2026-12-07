@@ -6,6 +6,7 @@ use crate::rand::random_string;
 use crate::task::Task;
 use crate::task::task_source_gitignore::{GitIgnored, is_gitignore_entry};
 use crate::task::task_sources::TaskOutputsExt;
+use crate::task::workspace::uv;
 use eyre::{Result, bail};
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
@@ -1379,7 +1380,7 @@ async fn compute_source_hash(
     let source_hash = if use_content_hash {
         let cache_path = content_hash_cache_path(task, &root);
         let mut cache = load_content_hash_cache(&cache_path);
-        let h = file_contents_to_hash(&source_metadatas, &mut cache)?;
+        let h = file_contents_to_hash(&root, &source_metadatas, &mut cache)?;
         if let Err(e) = save_content_hash_cache(&cache_path, &cache) {
             trace!("failed to save content hash cache: {e}");
         }
@@ -1538,7 +1539,7 @@ pub(crate) async fn sources_are_fresh(
         let source_hash = if use_content_hash {
             let cache_path = content_hash_cache_path(task, &root);
             let mut cache = load_content_hash_cache(&cache_path);
-            let h = file_contents_to_hash(&source_metadatas, &mut cache)?;
+            let h = file_contents_to_hash(&root, &source_metadatas, &mut cache)?;
             if let Err(e) = save_content_hash_cache(&cache_path, &cache) {
                 trace!("failed to save content hash cache: {e}");
             }
@@ -2293,13 +2294,22 @@ fn make_cache_entry(metadata: &fs::Metadata, hash: String) -> CachedFileHash {
 /// file is not re-read. On return, `cache` is rebuilt from scratch with one
 /// entry per current source file — entries for files no longer in `sources`
 /// are pruned so the cache file size stays bounded.
+///
+/// A uv lockfile or workspace manifest is hashed by what can change the environment of the
+/// uv project `root` is in (see `uv::scoped_content_hash`). Such an entry stays out of `cache`,
+/// which is keyed by the file's metadata alone.
 fn file_contents_to_hash(
+    root: &Path,
     metadatas: &[(PathBuf, fs::Metadata)],
     cache: &mut ContentHashCache,
 ) -> Result<String> {
     let mut content_hashes: Vec<(&PathBuf, String)> = Vec::new();
     let mut next: ContentHashCache = BTreeMap::new();
     for (path, metadata) in metadatas {
+        if let Some(hash) = uv::scoped_content_hash(root, path) {
+            content_hashes.push((path, hash));
+            continue;
+        }
         let hash = match cache.get(path) {
             Some(entry) if cached_entry_matches(entry, metadata) => entry.hash.clone(),
             _ => hash::file_hash_blake3(path, None)?,
@@ -3683,12 +3693,12 @@ mod tests {
         ];
 
         let mut cache = ContentHashCache::new();
-        let first = file_contents_to_hash(&metadatas, &mut cache).unwrap();
+        let first = file_contents_to_hash(tmp.path(), &metadatas, &mut cache).unwrap();
         assert_eq!(cache.len(), 2);
         let a_hash_v1 = cache.get(&a).unwrap().hash.clone();
 
         // Re-run with same files: hashes should be reused, aggregate unchanged.
-        let second = file_contents_to_hash(&metadatas, &mut cache).unwrap();
+        let second = file_contents_to_hash(tmp.path(), &metadatas, &mut cache).unwrap();
         assert_eq!(first, second);
         assert_eq!(cache.get(&a).unwrap().hash, a_hash_v1);
 
@@ -3698,7 +3708,7 @@ mod tests {
             (a.clone(), a.metadata().unwrap()),
             (b.clone(), b.metadata().unwrap()),
         ];
-        let third = file_contents_to_hash(&metadatas, &mut cache).unwrap();
+        let third = file_contents_to_hash(tmp.path(), &metadatas, &mut cache).unwrap();
         assert_ne!(second, third);
         assert_ne!(cache.get(&a).unwrap().hash, a_hash_v1);
     }
@@ -3711,7 +3721,8 @@ mod tests {
         std::fs::write(&a, "good\n").unwrap();
         let before = a.metadata().unwrap();
         let mut cache = ContentHashCache::new();
-        let first = file_contents_to_hash(&[(a.clone(), before.clone())], &mut cache).unwrap();
+        let first =
+            file_contents_to_hash(tmp.path(), &[(a.clone(), before.clone())], &mut cache).unwrap();
 
         // Same size, mtime restored: only ctime betrays the edit. Retry until the filesystem's
         // ctime clock has ticked so a coarse timestamp can't make the edit invisible.
@@ -3730,7 +3741,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         };
         assert_eq!(before.len(), after.len());
-        let second = file_contents_to_hash(&[(a.clone(), after)], &mut cache).unwrap();
+        let second = file_contents_to_hash(tmp.path(), &[(a.clone(), after)], &mut cache).unwrap();
         assert_ne!(first, second);
     }
 
@@ -3747,12 +3758,12 @@ mod tests {
             (a.clone(), a.metadata().unwrap()),
             (b.clone(), b.metadata().unwrap()),
         ];
-        file_contents_to_hash(&metadatas, &mut cache).unwrap();
+        file_contents_to_hash(tmp.path(), &metadatas, &mut cache).unwrap();
         assert_eq!(cache.len(), 2);
 
         // Only `a` is a source this run — `b` should drop out of the cache.
         let metadatas = vec![(a.clone(), a.metadata().unwrap())];
-        file_contents_to_hash(&metadatas, &mut cache).unwrap();
+        file_contents_to_hash(tmp.path(), &metadatas, &mut cache).unwrap();
         assert_eq!(cache.len(), 1);
         assert!(cache.contains_key(&a));
         assert!(!cache.contains_key(&b));
@@ -3766,7 +3777,7 @@ mod tests {
 
         let mut cache = ContentHashCache::new();
         let metadatas = vec![(a.clone(), a.metadata().unwrap())];
-        file_contents_to_hash(&metadatas, &mut cache).unwrap();
+        file_contents_to_hash(tmp.path(), &metadatas, &mut cache).unwrap();
 
         let cache_path = tmp.path().join("cache.bin");
         save_content_hash_cache(&cache_path, &cache).unwrap();
