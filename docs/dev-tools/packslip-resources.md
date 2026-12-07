@@ -352,10 +352,10 @@ cd skills/web-design-guidelines
 git diff --relative >~/src/my-project/patches/web-design-guidelines.patch
 ```
 
-`diff -ruN original/ changed/` output works too; without `-N`, `diff` only
-lists added and removed files as `Only in` lines, and mise refuses such a patch.
-A patch can change, add, delete and, with git's rename lines, rename files, but
-not binary ones.
+`diff -ruN original/ changed/` output works too, to change and add files; without
+`-N`, `diff` only lists added files as `Only in` lines, and mise refuses such a
+patch. A plain diff cannot tell deleting a file from emptying it, so to delete
+one, use `git diff`. A patch cannot change binary files.
 
 `mise install` applies the patches to a copy of the fetched skill, and that copy
 is what `mise skills sync` links. `mise.lock` still pins the commit and the

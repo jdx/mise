@@ -1,7 +1,6 @@
 //! A skill's `patches`: unified diffs, as `git diff` writes them, applied to a
 //! copy of the files mise fetched.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use diffy::patch_set::{FileMode, FileOperation, ParseOptions, PatchKind, PatchSet};
@@ -58,11 +57,6 @@ pub(super) fn apply(dir: &Path, patch: &[u8]) -> Result<()> {
             }
         }
     }
-    let missing = if is_git {
-        Missing::default()
-    } else {
-        missing_sides(patch)
-    };
     let name = |path: &Path| {
         path.strip_prefix(dir)
             .unwrap_or(path)
@@ -72,9 +66,8 @@ pub(super) fn apply(dir: &Path, patch: &[u8]) -> Result<()> {
     let mut changes = vec![];
     for file_patch in PatchSet::parse_bytes(patch, format) {
         let file_patch = file_patch?;
-        // the name a plain diff gives a changed file, by which `missing` knows it
-        let mut plain_name = None;
-        let (mut from, mut to, keep_from) = match file_patch.operation() {
+        let mut plain_change = false;
+        let (mut from, to, keep_from) = match file_patch.operation() {
             FileOperation::Rename { from, to } => {
                 (Some(target(dir, from)?), Some(target(dir, to)?), false)
             }
@@ -92,7 +85,7 @@ pub(super) fn apply(dir: &Path, patch: &[u8]) -> Result<()> {
                         show(&modified)
                     );
                     let path = target(dir, &modified)?;
-                    plain_name = (!is_git).then(|| String::from_utf8_lossy(&modified).into_owned());
+                    plain_change = !is_git;
                     (Some(path.clone()), Some(path), true)
                 }
                 FileOperation::Rename { .. } | FileOperation::Copy { .. } => {
@@ -107,15 +100,24 @@ pub(super) fn apply(dir: &Path, patch: &[u8]) -> Result<()> {
                 bail!("{changed_file}: mise applies text diffs, not binary ones")
             }
         };
-        // `diff -N` writes a file one side lacks as an empty one, dated at the
-        // epoch, which is how `patch` tells it from a file that is empty
-        if plain_name
-            .as_ref()
-            .is_some_and(|n| missing.before.contains(n))
+        // A plain diff has no line that says a file is new or gone: `diff -N`
+        // writes a missing file as an empty one. One that only adds lines to
+        // a file the skill lacks makes it; one that takes every line out of a
+        // file may mean to delete it or to empty it, so it needs git's
+        // `deleted file mode` to say which.
+        if plain_change
             && from.as_ref().is_some_and(|from| !from.exists())
+            && text.hunks().iter().all(|h| h.old_range().is_empty())
         {
             from = None;
         }
+        ensure!(
+            !(plain_change
+                && from.is_some()
+                && !text.hunks().is_empty()
+                && text.hunks().iter().all(|h| h.new_range().is_empty())),
+            "{changed_file}: a plain diff that removes every line does not say whether to delete the file or leave it empty; write it with `git diff`"
+        );
         let original = match &from {
             Some(from) if from.is_file() => file::read(from)?,
             Some(from) => bail!("{} is not in the skill", name(from)),
@@ -123,13 +125,6 @@ pub(super) fn apply(dir: &Path, patch: &[u8]) -> Result<()> {
         };
         let content =
             diffy::apply_bytes(&original, text).map_err(|err| eyre!("{changed_file}: {err}"))?;
-        if plain_name
-            .as_ref()
-            .is_some_and(|n| missing.after.contains(n))
-            && content.is_empty()
-        {
-            to = None;
-        }
         let permissions = match &from {
             Some(from) if to.as_ref() != Some(from) => Some(std::fs::metadata(from)?.permissions()),
             _ => None,
@@ -186,40 +181,6 @@ pub(super) fn apply(dir: &Path, patch: &[u8]) -> Result<()> {
         set_mode(to, change.mode.as_ref(), name(to))?;
     }
     Ok(())
-}
-
-/// The files a plain diff marks as missing before or after it, by their names
-/// without the leading directory.
-#[derive(Default)]
-struct Missing {
-    before: HashSet<String>,
-    after: HashSet<String>,
-}
-
-/// What `diff -N` marks as missing: a header dated at the epoch, in whatever
-/// zone the diff was written in.
-fn missing_sides(patch: &[u8]) -> Missing {
-    let mut missing = Missing::default();
-    for line in patch.split(|b| *b == b'\n') {
-        let line = String::from_utf8_lossy(line);
-        let line = line.trim_end_matches('\r');
-        let (side, header) = if let Some(header) = line.strip_prefix("--- ") {
-            (&mut missing.before, header)
-        } else if let Some(header) = line.strip_prefix("+++ ") {
-            (&mut missing.after, header)
-        } else {
-            continue;
-        };
-        let Some((path, date)) = header.split_once('\t') else {
-            continue;
-        };
-        let at_epoch = jiff::Timestamp::strptime("%Y-%m-%d %H:%M:%S%.f %z", date.trim())
-            .is_ok_and(|t| t == jiff::Timestamp::UNIX_EPOCH);
-        if at_epoch && let Some((_, rest)) = path.split_once('/') {
-            side.insert(rest.to_string());
-        }
-    }
-    missing
 }
 
 /// The file `path` names in the skill at `dir`. A path that could reach out
@@ -375,23 +336,38 @@ diff --git a/SKILL.md b/SKILL.md
     }
 
     #[test]
-    fn diff_n_adds_and_removes_files_and_only_in_is_refused() {
+    fn diff_n_adds_files_and_what_it_cannot_say_is_refused() {
         let dir = skill(&[("SKILL.md", SKILL), ("old.md", "gone\n")]);
+        let patch = "\
+diff -ruN orig/team.md changed/team.md
+--- orig/team.md\t1969-12-31 18:00:00.000000000 -0600
++++ changed/team.md\t2026-12-07 08:57:12.709816060 -0600
+@@ -0,0 +1 @@
++new
+diff -ruN \"orig/team notes.md\" \"changed/team notes.md\"
+--- \"orig/team notes.md\"\t1969-12-31 18:00:00.000000000 -0600
++++ \"changed/team notes.md\"\t2026-12-07 08:57:12.709816060 -0600
+@@ -0,0 +1 @@
++notes
+";
+        apply(dir.path(), patch.as_bytes()).unwrap();
+        assert_eq!(read(&dir, "team.md"), "new\n");
+        assert_eq!(read(&dir, "team notes.md"), "notes\n");
+
+        // deleting or emptying: a plain diff cannot say which
         let patch = "\
 diff -ruN orig/old.md changed/old.md
 --- orig/old.md\t2026-12-07 08:57:12.709816060 -0600
 +++ changed/old.md\t1969-12-31 18:00:00.000000000 -0600
 @@ -1 +0,0 @@
 -gone
-diff -ruN orig/team.md changed/team.md
---- orig/team.md\t1969-12-31 18:00:00.000000000 -0600
-+++ changed/team.md\t2026-12-07 08:57:12.709816060 -0600
-@@ -0,0 +1 @@
-+new
 ";
-        apply(dir.path(), patch.as_bytes()).unwrap();
-        assert!(!dir.path().join("old.md").exists());
-        assert_eq!(read(&dir, "team.md"), "new\n");
+        let err = apply(dir.path(), patch.as_bytes()).unwrap_err();
+        assert!(
+            err.to_string().contains("write it with `git diff`"),
+            "{err}"
+        );
+        assert_eq!(read(&dir, "old.md"), "gone\n");
 
         let patch = "\
 diff -ru orig/SKILL.md changed/SKILL.md
@@ -412,17 +388,6 @@ Only in changed: more.md
         );
         let err = apply(dir.path(), patch.as_bytes()).unwrap_err();
         assert!(err.to_string().contains("not binary ones"), "{err}");
-        assert!(read(&dir, "SKILL.md").ends_with("Be thorough.\n"));
-
-        // emptied, but not dated at the epoch, so still there
-        let patch = "\
---- orig/team.md\t2026-12-07 08:57:12.709816060 -0600
-+++ changed/team.md\t2026-12-07 08:58:12.709816060 -0600
-@@ -1 +0,0 @@
--new
-";
-        apply(dir.path(), patch.as_bytes()).unwrap();
-        assert_eq!(read(&dir, "team.md"), "");
         assert!(read(&dir, "SKILL.md").ends_with("Be thorough.\n"));
     }
 
