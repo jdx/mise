@@ -55,3 +55,17 @@ assert "mise x --locked -- chezmoi --version" "chezmoi version v1.0.0 (linked)"
 # shared link no longer exempts it from the lockfile
 mkdir -p "$MISE_DATA_DIR/installs/chezmoi/1.0.0"
 assert_fail "mise install --locked" "not in the lockfile"
+
+# Installed versions from every dir resolve together: a prefix that selects a
+# shared link over the user's regular 2.71.1 runs the link, so locked mode
+# accepts it
+mkdir -p "$PWD/tmp/linked-chezmoi-2.99"
+cat >"$PWD/tmp/linked-chezmoi-2.99/chezmoi" <<'SCRIPT'
+#!/usr/bin/env bash
+echo "chezmoi version v2.99.0 (linked)"
+SCRIPT
+chmod +x "$PWD/tmp/linked-chezmoi-2.99/chezmoi"
+ln -s "$PWD/tmp/linked-chezmoi-2.99" "$shared_dir/chezmoi/2.99.0"
+echo "2" >.chezmoiversion
+assert_succeed "mise install --locked"
+assert "mise x --locked -- chezmoi --version" "chezmoi version v2.99.0 (linked)"

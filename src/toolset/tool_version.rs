@@ -1993,67 +1993,80 @@ fn has_linked_version(ba: &BackendArg, version: &str) -> bool {
     {
         return false;
     }
-    // A link in a shared install dir counts too: the tool's versions may all
-    // live there, while new installs go to the user's own installs dir.
-    let tool_dir_name = ba.tool_dir_name();
-    let dirs = std::iter::once(ba.installs_path().to_path_buf()).chain(
-        env::shared_install_dirs()
-            .into_iter()
-            .map(|dir| dir.join(&tool_dir_name)),
-    );
-    has_linked_version_in(ba, dirs, version)
-}
-
-/// Whether any of `dirs`, in install-path lookup order, holds a link the
-/// request could select. Once a dir holds anything the request could select,
-/// links in later dirs no longer count: lookup and resolution take what the
-/// earlier dir has, so a shared link must not exempt the request from the
-/// lockfile while a regular install runs. Like lookup, an entry that does not
-/// exist (a broken link) is not something the request selects.
-fn has_linked_version_in(
-    ba: &BackendArg,
-    dirs: impl IntoIterator<Item = PathBuf>,
-    version: &str,
-) -> bool {
     let backend = ba.backend().ok();
     let backend = backend.as_deref();
-    let mut dirs = dirs.into_iter().peekable();
-    while let Some(dir) = dirs.next() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        let entries: Vec<_> = entries.flatten().collect();
-        if entries
-            .iter()
-            .any(|entry| is_linked_version_entry(ba, entry, version, backend))
-        {
-            return true;
-        }
-        if dirs.peek().is_some()
-            && entries
-                .iter()
-                .any(|entry| is_selectable_entry(entry, version, backend))
-        {
-            return false;
-        }
+    if fs::read_dir(ba.installs_path()).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| is_linked_version_entry(ba, &entry, version, backend))
+    }) {
+        return true;
     }
-    false
+    // The tool's versions may all live in a shared install dir, while new
+    // installs go to the user's own installs dir. Installed versions from
+    // every dir are resolved together, so a shared link counts only when it
+    // is the installation the request resolves to.
+    let tool_dir_name = ba.tool_dir_name();
+    let shared_dirs: Vec<PathBuf> = env::shared_install_dirs()
+        .into_iter()
+        .map(|dir| dir.join(&tool_dir_name))
+        .filter(|dir| dir.is_dir())
+        .collect();
+    if shared_dirs.is_empty() {
+        return false;
+    }
+    let Some(backend) = backend else {
+        return false;
+    };
+    selected_installed_version(backend, version).is_some_and(|selected| {
+        selected_is_shared_link(
+            ba,
+            ba.installs_path(),
+            &shared_dirs,
+            &selected,
+            version,
+            Some(backend),
+        )
+    })
 }
 
-/// Whether `entry` is an installation, or a link to one, that a request for
-/// `version` could select.
-fn is_selectable_entry(
-    entry: &fs::DirEntry,
+/// The installed version resolution picks for `version`, the way
+/// [`ToolVersion::resolve_version`] picks one from what is installed.
+fn selected_installed_version(backend: &dyn backend::Backend, version: &str) -> Option<String> {
+    let version = version.strip_prefix("prefix:").unwrap_or(version);
+    if version == "latest" {
+        return backend.latest_installed_version(None).ok().flatten();
+    }
+    let matches = backend.list_installed_versions_matching(version);
+    if matches.iter().any(|v| v == version) {
+        return Some(version.to_string());
+    }
+    matches.last().cloned()
+}
+
+/// Whether install-path lookup finds `selected` as a link in one of
+/// `shared_dirs`. Lookup takes the user's dir first, then the shared dirs in
+/// order, and passes over a path that does not exist (a broken link).
+fn selected_is_shared_link(
+    ba: &BackendArg,
+    user_dir: &Path,
+    shared_dirs: &[PathBuf],
+    selected: &str,
     version: &str,
     backend: Option<&dyn backend::Backend>,
 ) -> bool {
-    let name = entry.file_name();
-    let name = name.to_string_lossy();
-    if name.starts_with('.') || !linked_name_satisfies(&name, version, backend) {
+    if user_dir.join(selected).exists() {
         return false;
     }
-    // Only a link has to be followed to know it leads somewhere.
-    entry.file_type().is_ok_and(|t| t.is_dir()) || entry.path().exists()
+    shared_dirs
+        .iter()
+        .map(|dir| dir.join(selected))
+        .find(|path| path.exists())
+        .is_some_and(|path| {
+            fs::symlink_metadata(&path).is_ok_and(|meta| {
+                is_linked_version_at(ba, &path, meta.file_type(), version, backend)
+            })
+        })
 }
 
 fn is_linked_version_entry(
@@ -2066,27 +2079,36 @@ fn is_linked_version_entry(
     // opens it. On Windows every alias (`latest`, `lts`, `26`) is a junction,
     // and inside a packaged app's process tree each open of one leaks kernel
     // memory (#16387), so only a link the request could select is read, once.
-    let Ok(file_type) = entry.file_type() else {
+    entry
+        .file_type()
+        .is_ok_and(|file_type| is_linked_version_at(ba, &entry.path(), file_type, version, backend))
+}
+
+fn is_linked_version_at(
+    ba: &BackendArg,
+    path: &Path,
+    file_type: fs::FileType,
+    version: &str,
+    backend: Option<&dyn backend::Backend>,
+) -> bool {
+    let Some(name) = path.file_name() else {
         return false;
     };
-    if file_type.is_dir()
-        || !linked_name_satisfies(&entry.file_name().to_string_lossy(), version, backend)
-    {
+    if file_type.is_dir() || !linked_name_satisfies(&name.to_string_lossy(), version, backend) {
         return false;
     }
-    let path = entry.path();
     let target = if file_type.is_symlink() {
-        fs::read_link(&path).ok()
+        fs::read_link(path).ok()
     } else {
         // A link mise could not make as a symlink is a file holding its target.
-        crate::file::resolve_symlink(&path).ok().flatten()
+        crate::file::resolve_symlink(path).ok().flatten()
     };
     // Runtime symlinks start with "./" (e.g., latest -> ./1.35.0)
     // User-linked symlinks point to absolute paths (e.g., brew -> /opt/homebrew/opt/hk)
     target.is_some_and(|target| {
         target.is_absolute()
             && !is_mise_managed_symlink_target(&target)
-            && !is_rustup_install(ba, &path, &target)
+            && !is_rustup_install(ba, path, &target)
     })
 }
 
@@ -2672,54 +2694,44 @@ mod tests {
         Ok(())
     }
 
+    /// `selected_is_shared_link` with the shared dir `shared` behind `backend`'s own dir.
+    fn shared_link_selected(
+        backend: &BackendArg,
+        shared: &Path,
+        selected: &str,
+        version: &str,
+    ) -> bool {
+        selected_is_shared_link(
+            backend,
+            backend.installs_path(),
+            &[shared.to_path_buf()],
+            selected,
+            version,
+            None,
+        )
+    }
+
     #[test]
-    fn has_linked_version_in_finds_links_in_a_shared_dir() -> Result<()> {
+    fn selected_is_shared_link_finds_the_selected_shared_link() -> Result<()> {
         let temp_dir = tempfile::tempdir()?;
         // The user's own dir for the tool does not exist; only a shared one does.
         let backend = test_backend(temp_dir.path().join("installs").join("dummy"));
         let shared = temp_dir.path().join("shared").join("dummy");
-        fs::create_dir_all(&shared)?;
-        let external_target = temp_dir.path().join("external").join("tool");
-        fs::create_dir_all(&external_target)?;
-        crate::file::make_symlink_or_file(&external_target, &shared.join("2.0.0"))?;
-
-        let dirs = || [backend.installs_path().to_path_buf(), shared.clone()];
-        assert!(has_linked_version_in(&backend, dirs(), "2.0.0"));
-        assert!(!has_linked_version_in(&backend, dirs(), "3.0.0"));
-        assert!(!has_linked_version_in(
-            &backend,
-            [backend.installs_path().to_path_buf()],
-            "2.0.0"
-        ));
-
-        // A regular install of the same version in the user's dir is what
-        // lookup finds, so the shared link no longer counts.
-        fs::create_dir_all(backend.installs_path().join("2.0.0"))?;
-        assert!(!has_linked_version_in(&backend, dirs(), "2.0.0"));
-        assert!(!has_linked_version_in(&backend, dirs(), "2"));
-
-        Ok(())
-    }
-
-    /// A regular install in the user's dir that the request could select is
-    /// what resolution takes, so a shared link under another name does not
-    /// exempt the request either.
-    #[test]
-    fn has_linked_version_in_ignores_shared_links_behind_a_selectable_install() -> Result<()> {
-        let temp_dir = tempfile::tempdir()?;
-        let backend = test_backend(temp_dir.path().join("installs").join("dummy"));
-        fs::create_dir_all(backend.installs_path().join("2.1.0"))?;
-        let shared = temp_dir.path().join("shared").join("dummy");
-        fs::create_dir_all(&shared)?;
+        fs::create_dir_all(shared.join("2.1.0"))?;
         let external_target = temp_dir.path().join("external").join("tool");
         fs::create_dir_all(&external_target)?;
         crate::file::make_symlink_or_file(&external_target, &shared.join("2.2.0"))?;
 
-        let dirs = || [backend.installs_path().to_path_buf(), shared.clone()];
-        assert!(!has_linked_version_in(&backend, dirs(), "latest"));
-        assert!(!has_linked_version_in(&backend, dirs(), "2"));
-        // Nothing in the user's dir is 2.2.0, so the link is what runs.
-        assert!(has_linked_version_in(&backend, dirs(), "2.2.0"));
+        assert!(shared_link_selected(&backend, &shared, "2.2.0", "2.2.0"));
+        // A prefix request resolving to the link counts; to a regular install does not.
+        assert!(shared_link_selected(&backend, &shared, "2.2.0", "2"));
+        assert!(!shared_link_selected(&backend, &shared, "2.1.0", "2"));
+        assert!(!shared_link_selected(&backend, &shared, "3.0.0", "3.0.0"));
+
+        // A regular install of the selected version in the user's dir is what
+        // lookup finds, so the shared link no longer counts.
+        fs::create_dir_all(backend.installs_path().join("2.2.0"))?;
+        assert!(!shared_link_selected(&backend, &shared, "2.2.0", "2"));
 
         Ok(())
     }
@@ -2728,7 +2740,7 @@ mod tests {
     /// included, so such a link does not hide the shared one.
     #[cfg(unix)]
     #[test]
-    fn has_linked_version_in_ignores_broken_links_in_earlier_dirs() -> Result<()> {
+    fn selected_is_shared_link_passes_over_broken_user_links() -> Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let backend = test_backend(temp_dir.path().join("installs").join("dummy"));
         fs::create_dir_all(backend.installs_path())?;
@@ -2739,8 +2751,7 @@ mod tests {
         fs::create_dir_all(&external_target)?;
         std::os::unix::fs::symlink(&external_target, shared.join("2"))?;
 
-        let dirs = [backend.installs_path().to_path_buf(), shared];
-        assert!(has_linked_version_in(&backend, dirs, "2"));
+        assert!(shared_link_selected(&backend, &shared, "2", "2"));
 
         Ok(())
     }
