@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use eyre::{Result, WrapErr, bail, eyre};
+use eyre::{Result, WrapErr, bail, ensure, eyre};
 use itertools::Itertools;
 use packslip::model::{Artifact, Resource, ResourceSource, Statement, resource_fits};
 use reqwest::header::HeaderMap;
@@ -698,9 +698,11 @@ pub(crate) fn into_place(staging: &Path, dir: &Path, built: Result<()>) -> Resul
     })
 }
 
-/// Fetch a directory of the source repository at `commit` into `dest`.
-/// Entries that are not plain files or directories (symlinks, submodules)
-/// are left out.
+/// Fetch the skill directory `rel` of the source repository at `commit` into
+/// `dest`; an empty `rel` is the repository's root. Entries that are not
+/// plain files or directories (symlinks, submodules) are left out. A
+/// directory whose listing holds no SKILL.md is refused before anything in it
+/// is fetched, so naming a large one, such as a root, costs one listing.
 ///
 /// The listing comes from mise-versions and the files from
 /// raw.githubusercontent.com, neither of which spends the GitHub API's rate
@@ -721,10 +723,32 @@ pub(crate) async fn fetch_repo_dir(
 ) -> Result<()> {
     let mut dirs = vec![(rel.to_string(), dest.to_path_buf())];
     let mut listed = 0;
+    let mut skill_dir = true;
     while let Some((rel, dest)) = dirs.pop() {
-        fetch_repo_dir_entries(repo, commit, &rel, &dest, pr, &mut dirs, &mut listed).await?;
+        let listing = list_repo_dir(repo, commit, &rel, &mut listed).await?;
+        if skill_dir {
+            ensure!(
+                listing
+                    .entries
+                    .iter()
+                    .any(|entry| entry.name == "SKILL.md" && entry.kind == "file"),
+                "{} at {commit} holds no SKILL.md",
+                shown_dir(repo, &rel)
+            );
+            skill_dir = false;
+        }
+        fetch_repo_dir_entries(repo, commit, &rel, &dest, listing, pr, &mut dirs).await?;
     }
     Ok(())
+}
+
+/// The directory `rel` of `repo`, as a message names it.
+fn shown_dir(repo: &str, rel: &str) -> String {
+    if rel.is_empty() {
+        format!("the root of {repo}")
+    } else {
+        format!("{rel} in {repo}")
+    }
 }
 
 /// Most entries, files and directories together, the listings of one
@@ -738,22 +762,19 @@ const MAX_REPO_DIR_ENTRIES: usize = 1024;
 /// out the rest without saying so.
 const CONTENTS_API_LIMIT: usize = 1000;
 
-/// One directory of [`fetch_repo_dir`]: its files are downloaded into
-/// `dest`, and its subdirectories added to `dirs`. `listed` counts the
-/// entries of every directory listed so far.
-async fn fetch_repo_dir_entries(
+/// One directory of [`fetch_repo_dir`]. `listed` counts the entries of every
+/// directory listed so far.
+async fn list_repo_dir(
     repo: &str,
     commit: &str,
     rel: &str,
-    dest: &Path,
-    pr: &dyn SingleReport,
-    dirs: &mut Vec<(String, PathBuf)>,
     listed: &mut usize,
-) -> Result<()> {
+) -> Result<github::RepoDir> {
     let listing = github::list_repo_dir(repo, commit, rel).await?;
     if listing.entries.len() >= CONTENTS_API_LIMIT {
         bail!(
-            "{rel} in {repo} lists {} entries, as many as GitHub returns for a directory, so some may be missing",
+            "{} lists {} entries, as many as GitHub returns for a directory, so some may be missing",
+            shown_dir(repo, rel),
             listing.entries.len()
         );
     }
@@ -761,10 +782,29 @@ async fn fetch_repo_dir_entries(
     if *listed > MAX_REPO_DIR_ENTRIES {
         bail!("the listings of {repo} name more than {MAX_REPO_DIR_ENTRIES} files and directories");
     }
+    Ok(listing)
+}
+
+/// The files `listing` names in one directory of [`fetch_repo_dir`] are
+/// downloaded into `dest`, and its subdirectories added to `dirs`.
+async fn fetch_repo_dir_entries(
+    repo: &str,
+    commit: &str,
+    rel: &str,
+    dest: &Path,
+    listing: github::RepoDir,
+    pr: &dyn SingleReport,
+    dirs: &mut Vec<(String, PathBuf)>,
+) -> Result<()> {
     file::create_dir_all(dest)?;
     for entry in listing.entries {
         let name = entry.name;
-        let path = format!("{rel}/{name}");
+        // the root of the repository is ``
+        let path = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel}/{name}")
+        };
         match repo_entry_action(&name, &entry.kind) {
             RepoEntryAction::Recurse => dirs.push((path, dest.join(&name))),
             RepoEntryAction::Download => {
@@ -1872,8 +1912,18 @@ mod tests {
             "https://api.github.com".to_string() => server.url(),
         });
         Settings::reset(Some(settings));
-        let mut rel = "skill".to_string();
-        for _ in 0..DEPTH {
+        server
+            .mock("GET", "/repos/o/r/contents/skill?ref=c")
+            .with_body(r#"[{"name":"SKILL.md","type":"file"},{"name":"a","type":"dir"}]"#)
+            .create_async()
+            .await;
+        server
+            .mock("GET", "/repos/o/r/contents/skill/SKILL.md?ref=c")
+            .with_body("skill")
+            .create_async()
+            .await;
+        let mut rel = "skill/a".to_string();
+        for _ in 1..DEPTH {
             server
                 .mock("GET", format!("/repos/o/r/contents/{rel}?ref=c").as_str())
                 .with_body(r#"[{"name":"a","type":"dir"}]"#)
@@ -1904,6 +1954,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_fetch_repo_dir_fetches_the_root() {
+        use crate::config::SettingsExt;
+        use crate::config::settings::SettingsPartial;
+        use confique::Layer;
+        let _config = crate::config::Config::get().await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let _settings = crate::test::SettingsGuard::lock();
+        let mut settings = SettingsPartial::empty();
+        settings.url_replacements = Some(indexmap::indexmap! {
+            "https://api.github.com".to_string() => server.url(),
+        });
+        Settings::reset(Some(settings));
+        for (path, body) in [
+            (
+                "/repos/o/r/contents/?ref=c",
+                r#"[{"name":"SKILL.md","type":"file"},{"name":"refs","type":"dir"}]"#,
+            ),
+            ("/repos/o/r/contents/SKILL.md?ref=c", "skill"),
+            (
+                "/repos/o/r/contents/refs?ref=c",
+                r#"[{"name":"notes.md","type":"file"}]"#,
+            ),
+            ("/repos/o/r/contents/refs/notes.md?ref=c", "notes"),
+        ] {
+            server
+                .mock("GET", path)
+                .with_body(body)
+                .create_async()
+                .await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pr = crate::ui::progress_report::QuietReport::new();
+        fetch_repo_dir("o/r", "c", "", dir.path(), &pr)
+            .await
+            .unwrap();
+        let read = |rel: &str| file::read_to_string(dir.path().join(rel)).unwrap();
+        assert_eq!(read("SKILL.md"), "skill");
+        assert_eq!(read("refs/notes.md"), "notes");
+    }
+
+    #[tokio::test]
+    async fn test_fetch_repo_dir_refuses_a_directory_without_skill_md() {
+        use crate::config::SettingsExt;
+        use crate::config::settings::SettingsPartial;
+        use confique::Layer;
+        let _config = crate::config::Config::get().await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let _settings = crate::test::SettingsGuard::lock();
+        let mut settings = SettingsPartial::empty();
+        settings.url_replacements = Some(indexmap::indexmap! {
+            "https://api.github.com".to_string() => server.url(),
+        });
+        Settings::reset(Some(settings));
+        server
+            .mock("GET", "/repos/o/r/contents/?ref=c")
+            .with_body(r#"[{"name":"README.md","type":"file"},{"name":"src","type":"dir"}]"#)
+            .create_async()
+            .await;
+        // nothing in it is fetched
+        let rest = server
+            .mock(
+                "GET",
+                mockito::Matcher::Regex("^/repos/o/r/contents/[^?]".into()),
+            )
+            .expect(0)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let pr = crate::ui::progress_report::QuietReport::new();
+        let err = fetch_repo_dir("o/r", "c", "", &dir.path().join("skill"), &pr)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "the root of o/r at c holds no SKILL.md");
+        rest.assert_async().await;
+    }
+
+    #[tokio::test]
     async fn test_fetch_repo_dir_stops_when_the_listings_never_end() {
         use crate::config::SettingsExt;
         use crate::config::settings::SettingsPartial;
@@ -1922,13 +2049,24 @@ mod tests {
         let body = (0..WIDTH)
             .map(|i| format!(r#"{{"name":"d{i}","type":"dir"}}"#))
             .join(",");
+        server
+            .mock("GET", "/repos/o/r/contents/skill?ref=c")
+            .with_body(format!(r#"[{{"name":"SKILL.md","type":"file"}},{body}]"#))
+            .create_async()
+            .await;
+        server
+            .mock("GET", "/repos/o/r/contents/skill/SKILL.md?ref=c")
+            .with_body("skill")
+            .create_async()
+            .await;
+        // the skill's own listing names one entry more than the others
         let listings = server
             .mock(
                 "GET",
-                mockito::Matcher::Regex("^/repos/o/r/contents/skill".into()),
+                mockito::Matcher::Regex("^/repos/o/r/contents/skill/d".into()),
             )
             .with_body(format!("[{body}]"))
-            .expect(MAX_REPO_DIR_ENTRIES / WIDTH + 1)
+            .expect((MAX_REPO_DIR_ENTRIES - WIDTH - 1) / WIDTH + 1)
             .create_async()
             .await;
         let dir = tempfile::tempdir().unwrap();

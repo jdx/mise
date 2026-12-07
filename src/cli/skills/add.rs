@@ -18,10 +18,11 @@ use crate::skills::AddRequest;
 /// Add skills from a GitHub repository to mise.toml
 ///
 /// Takes the URL of a skill's directory (or of its SKILL.md) as the browser
-/// shows it, or a repository followed by the directories in it. Each skill is
-/// fetched, written to `[skills]` under its directory's name, and recorded in
-/// `mise.lock` as `mise install` would. Nothing is written if one of them
-/// cannot be fetched. An entry that already has the name is replaced.
+/// shows it, or a repository followed by the directories in it. A repository
+/// alone is the skill whose SKILL.md is at its root. Each skill is fetched,
+/// written to `[skills]` under its directory's name (the repository's for the
+/// root), and recorded in `mise.lock` as `mise install` would. Nothing is
+/// written if one of them cannot be fetched. An entry that already has the name is replaced.
 ///
 /// See https://mise.jdx.dev/dev-tools/packslip-resources.html#adding-skills
 #[derive(Debug, usage_rs::Args)]
@@ -45,7 +46,7 @@ pub(super) struct SkillsAdd {
     #[usage(value_name = "SOURCE")]
     source: String,
 
-    /// Directories of the repository that each hold a SKILL.md
+    /// Directories of the repository that each hold a SKILL.md; `.` for the root
     #[usage(value_name = "PATH")]
     paths: Vec<String>,
 

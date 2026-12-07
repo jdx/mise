@@ -25,9 +25,9 @@ pub struct SkillDecl {
         pattern = r"^(github:(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?$)[A-Za-z0-9_.-]+|path:[^\x00-\x1f\x7f-\x9f]+)$"
     ))]
     pub source: String,
-    /// the skill's directory in the repository, the one that holds SKILL.md; `skills/<name>` when omitted
+    /// the skill's directory in the repository, the one that holds SKILL.md, or `.` for the repository's root; `skills/<name>` when omitted
     #[serde(default, deserialize_with = "deserialize_path")]
-    #[schemars(regex(pattern = r"^(?!.*(^|/)\.{0,2}(/|$))[^\\:\x00-\x1f\x7f-\x9f]+$"))]
+    #[schemars(regex(pattern = r"^(\.|(?!.*(^|/)\.{0,2}(/|$))[^\\:\x00-\x1f\x7f-\x9f]+)$"))]
     pub path: Option<String>,
     /// a branch, tag or commit; the repository's default branch when omitted
     #[serde(default, rename = "ref", deserialize_with = "deserialize_ref")]
@@ -88,6 +88,16 @@ impl SkillDecl {
             .clone()
             .unwrap_or_else(|| format!("skills/{name}"))
     }
+}
+
+/// The `path` of a skill whose SKILL.md is at the root of its repository.
+pub const ROOT_PATH: &str = ".";
+
+/// A skill's `path` as a directory under the repository's root, which is
+/// empty for [`ROOT_PATH`]. A URL takes this rather than the `path`, since a
+/// `.` segment in one would be collapsed away.
+pub fn dir_in_repo(path: &str) -> &str {
+    if path == ROOT_PATH { "" } else { path }
 }
 
 const GITHUB_PREFIX: &str = "github:";
@@ -163,10 +173,11 @@ fn deserialize_path<'de, D: Deserializer<'de>>(
 ) -> Result<Option<String>, D::Error> {
     let path = Option::<String>::deserialize(deserializer)?;
     if let Some(path) = &path
+        && path != ROOT_PATH
         && (!has_plain_segments(path) || path.contains(['\\', ':']))
     {
         return Err(D::Error::custom(format!(
-            "invalid skill path {path:?}: expected a directory relative to the repository root, with `/` between its parts"
+            "invalid skill path {path:?}: expected a directory relative to the repository root, with `/` between its parts, or `.` for the root"
         )));
     }
     Ok(path)
@@ -283,6 +294,16 @@ mod tests {
     }
 
     #[test]
+    fn a_skill_can_be_the_root_of_its_repository() {
+        let skills = parse("[skills.web]\nsource = \"github:o/r\"\npath = \".\"\n").unwrap();
+        assert_eq!(skills["web"].path_for("web"), ROOT_PATH);
+        assert_eq!(dir_in_repo(&skills["web"].path_for("web")), "");
+        assert_eq!(dir_in_repo("a/b"), "a/b");
+        let decl = SkillDecl::new("web", "o/r", ".", None).unwrap();
+        assert_eq!(decl.path.as_deref(), Some("."));
+    }
+
+    #[test]
     fn a_skill_can_be_a_local_directory() {
         let skills = parse("[skills.web]\nsource = \"path:../skills/web\"\n").unwrap();
         assert_eq!(skills["web"].local_dir(), Some("../skills/web"));
@@ -343,6 +364,10 @@ mod tests {
             "[skills.web]\nsource = \"github:o/r\"\npath = \"../x\"\n",
             "[skills.web]\nsource = \"github:o/r\"\npath = \"/x\"\n",
             "[skills.web]\nsource = \"github:o/r\"\npath = \"a//b\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\npath = \"\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\npath = \"./a\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\npath = \"a/.\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\npath = \"..\"\n",
             "[skills.web]\nsource = \"github:o/r\"\npath = 'a\\b'\n",
             "[skills.web]\nsource = \"github:o/r\"\nref = \"HEAD\"\n",
             "[skills.web]\nsource = \"github:o/r\"\nref = \"-x\"\n",

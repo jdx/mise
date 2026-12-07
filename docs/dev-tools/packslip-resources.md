@@ -262,6 +262,15 @@ mise skills ls
 mise skills sync
 ```
 
+A repository that holds a single skill often keeps its `SKILL.md` at the root.
+`path = "."` names the root, and the whole repository is the skill:
+
+```toml
+[skills.design-doc-mermaid]
+source = "github:SpillwaveSolutions/design-doc-mermaid"
+path = "."
+```
+
 The table's key is the name the skill is linked under. A skill in your project's
 config links into the project, and one in your global config links under your
 home directory, the same as tool skills with
@@ -295,13 +304,21 @@ mise skills add github:jdx/hk skills/hk-configure skills/hk-debug
 mise skills add --global https://github.com/org/repo/tree/v1.2.0/skills/foo
 ```
 
+A repository with no directories after it, or the URL of a `SKILL.md` at its
+root, is the skill at the root. It is added under the repository's name with
+`path = "."`:
+
+```sh
+mise skills add https://github.com/SpillwaveSolutions/design-doc-mermaid
+```
+
 Each skill is fetched before the file is written, so a path that holds no
 `SKILL.md` leaves the config as it was, and `mise.lock` records it as
-`mise install` would. The name is the directory's, or `--name`'s for a single
-skill; `path` is left out where it is `skills/<name>`. An entry that already has
+`mise install` would. The name is the directory's (the repository's for the root),
+or `--name`'s for a single skill; `path` is left out where it is `skills/<name>`. An entry that already has
 the name is replaced. `--ref` sets `ref`. A URL does not say where a branch name
 holding a `/` ends, so mise tries the shortest name first; `--ref` names it
-outright.
+outright, and is needed for the root of such a branch.
 
 With `--path` into another directory, mise runs the command as `--cd` there
 would: that project's settings apply, and the skill is locked and linked there. A
