@@ -12,7 +12,8 @@ description: "Add skills from a GitHub repository to mise.toml"
 Add skills from a GitHub repository to mise.toml
 
 Takes the URL of a skill's directory (or of its SKILL.md) as the browser
-shows it, or a repository followed by the directories in it. Each skill is
+shows it, or a repository followed by the directories in it. A repository
+alone is the skill whose SKILL.md is at its root. Each skill is
 fetched, written to `[skills]` under its directory's name, and recorded in
 `mise.lock` as `mise install` would. Nothing is written if one of them
 cannot be fetched. An entry that already has the name is replaced.
@@ -21,7 +22,7 @@ See <https://mise.jdx.dev/dev-tools/packslip-resources.html#adding-skills>
 
 ## Arguments
 - **`<SOURCE>`** — A GitHub URL, or a repository as `github:owner/repo`
-- **`[PATH]…`** — Directories of the repository that each hold a SKILL.md
+- **`[PATH]…`** — Directories of the repository that each hold a SKILL.md; `.` for the root
 
 ## Flags
 - **`-g --global`** — Write to the global config file

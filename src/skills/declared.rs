@@ -10,7 +10,7 @@ use eyre::{Result, WrapErr, bail, ensure};
 use indexmap::IndexMap;
 use itertools::Itertools;
 use jiff::Timestamp;
-use mise_config::skills::SkillDecl;
+use mise_config::skills::{self, SkillDecl};
 
 mod add;
 
@@ -227,9 +227,14 @@ impl Declaration {
     }
 
     fn skill_dir(&self, commit: &str) -> PathBuf {
+        let path = match self.path().as_str() {
+            // encoded, as a `.` would put the skill where `path = "<name>"` puts its directory
+            skills::ROOT_PATH => "%2E".to_string(),
+            path => urlencoding::encode(path).into_owned(),
+        };
         self.repo_dir()
             .join(commit)
-            .join(urlencoding::encode(&self.path()).as_ref())
+            .join(path)
             // an agent that follows the link finds the skill's own name
             .join(&self.name)
     }
@@ -1424,7 +1429,8 @@ async fn fetch(
                 // half-fetched skill never passes for a finished one.
                 let staging = packslip::staging_dir(&dest)?;
                 let built = async {
-                    packslip::fetch_repo_dir(repo, &commit, &path, &staging, pr).await?;
+                    let dir = skills::dir_in_repo(&path);
+                    packslip::fetch_repo_dir(repo, &commit, dir, &staging, pr).await?;
                     ensure!(
                         staging.join("SKILL.md").is_file(),
                         "{path} in {repo} at {commit} holds no SKILL.md"

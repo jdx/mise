@@ -12088,8 +12088,8 @@
           },
           "path": {
             "type": "string",
-            "description": "the skill's directory in the repository, the one that holds SKILL.md; `skills/<name>` when omitted",
-            "pattern": "^(?!.*(^|/)\\.{0,2}(/|$))[^\\\\:\\x00-\\x1f\\x7f-\\x9f]+$"
+            "description": "the skill's directory in the repository, the one that holds SKILL.md, or `.` for the repository's root; `skills/<name>` when omitted",
+            "pattern": "^(\\.|(?!.*(^|/)\\.{0,2}(/|$))[^\\\\:\\x00-\\x1f\\x7f-\\x9f]+)$"
           },
           "ref": {
             "type": "string",

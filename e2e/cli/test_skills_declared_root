@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+
+# A skill whose SKILL.md is at the root of its repository is declared with
+# `path = "."`. The fixture is a single-skill repository at a fixed commit.
+repo=spillwavesolutions/design-doc-mermaid
+sha=c36d83503d2ba9c1e51638dc2d8a34758a377dea
+
+mkdir project
+cd project || exit 1
+git init -q .
+cat >mise.toml <<EOF
+[settings]
+lockfile = true
+
+[skills.mermaid]
+source = "github:$repo"
+path = "."
+ref = "$sha"
+EOF
+
+assert_contains "mise install 2>&1" "fetched ${sha:0:12}"
+assert_contains "mise skills ls" "mermaid"
+assert_contains "cat mise.lock" 'path = "."'
+assert_contains "mise skills sync" "linked"
+assert_contains "head -5 .agents/skills/mermaid/SKILL.md" "name: design-doc-mermaid"
+# the rest of the repository comes with it
+assert "test -d .agents/skills/mermaid/references"
+
+# `mise skills add` writes the same from the repository's URL, under its name.
+: >mise.toml
+assert_succeed "mise skills add https://github.com/$repo --ref $sha"
+assert_contains "cat mise.toml" "[skills.design-doc-mermaid]
+source = \"github:$repo\"
+path = \".\"
+ref = \"$sha\""
+assert_contains "mise skills add --dry-run https://github.com/$repo/blob/$sha/SKILL.md" \
+  "Would add skill design-doc-mermaid to ~/workdir/project/mise.toml: source = \"github:$repo\", path = \".\", ref = \"$sha\""
+
+# A repository whose root holds no SKILL.md says so.
+assert_fail "mise skills add github:jdx/mise --ref v2026.12.2" "the root of jdx/mise at"

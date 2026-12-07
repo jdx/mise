@@ -7597,7 +7597,8 @@ See https://mise.jdx.dev/dev-tools/packslip-resources.html#skills
 Add skills from a GitHub repository to mise.toml
 
 Takes the URL of a skill's directory (or of its SKILL.md) as the browser
-shows it, or a repository followed by the directories in it. Each skill is
+shows it, or a repository followed by the directories in it. A repository
+alone is the skill whose SKILL.md is at its root. Each skill is
 fetched, written to `[skills]` under its directory's name, and recorded in
 `mise.lock` as `mise install` would. Nothing is written if one of them
 cannot be fetched. An entry that already has the name is replaced.
@@ -7635,7 +7636,7 @@ Overrides the `minimum_release_age` setting. Supports absolute dates such as "20
         }
         flag "-h --help" help="Print help" action=help builtin=#true
         arg <SOURCE> help="A GitHub URL, or a repository as `github:owner/repo`"
-        arg "[PATH]…" help="Directories of the repository that each hold a SKILL.md" required=#false var=#true
+        arg "[PATH]…" help="Directories of the repository that each hold a SKILL.md; `.` for the root" required=#false var=#true
         example "mise skills add https://github.com/anthropics/skills/tree/main/skills/pdf" help="Add the skill a URL points to"
         example "mise skills add github:jdx/hk skills/hk-configure skills/hk-debug" help="Add several skills of one repository"
         example "mise skills add -g https://github.com/org/repo/tree/v1.2.0/skills/foo" help="Add a skill to the global config"

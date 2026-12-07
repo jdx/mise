@@ -1751,7 +1751,8 @@ pub struct RepoDir {
     pub private: bool,
 }
 
-/// List `path` in `repo` at `commit`, a full commit SHA. From mise-versions
+/// List `path` in `repo` at `commit`, a full commit SHA; an empty `path` is
+/// the repository's root. From mise-versions
 /// whenever it applies; the files themselves are on raw.githubusercontent.com.
 pub async fn list_repo_dir(repo: &str, commit: &str, path: &str) -> Result<RepoDir> {
     let url = format!(
@@ -1763,7 +1764,10 @@ pub async fn list_repo_dir(repo: &str, commit: &str, path: &str) -> Result<RepoD
     if mirrors_github_metadata(API_URL, repo)
         && !crate::versions_host::github_api_url_is_replaced(&url)
     {
-        let what = format!("{path} in {repo} at {commit}");
+        let what = match path {
+            "" => format!("the root of {repo} at {commit}"),
+            _ => format!("{path} in {repo} at {commit}"),
+        };
         let mirrored = crate::versions_host::github_contents(repo, commit, path)
             .await
             .map(|entries| {

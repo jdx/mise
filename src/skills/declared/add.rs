@@ -7,7 +7,7 @@ use std::sync::Arc;
 use eyre::{Report, Result, WrapErr, bail, ensure, eyre};
 use itertools::Itertools;
 use jiff::Timestamp;
-use mise_config::skills::SkillDecl;
+use mise_config::skills::{self, ROOT_PATH, SkillDecl};
 
 use super::{Declaration, Fetched, fetch, write_entries};
 use crate::config::config_file::mise_toml::MiseToml;
@@ -89,14 +89,9 @@ fn parse_location(source: &str, paths: &[String]) -> Result<Location> {
     ensure!(!owner.is_empty() && !repo.is_empty(), expected());
     let repo = format!("{owner}/{repo}");
     let skills = match segments.next() {
-        None => {
-            ensure!(
-                !paths.is_empty(),
-                "name the skill directories to add from {repo}, such as \
-                 `mise skills add {source} skills/name`"
-            );
-            Skills::Paths(paths.iter().map(|p| skill_path(p).to_string()).collect())
-        }
+        // a repository alone is the skill at its root
+        None if paths.is_empty() => Skills::Paths(vec![ROOT_PATH.to_string()]),
+        None => Skills::Paths(paths.iter().map(|p| skill_path(p).to_string()).collect()),
         Some(kind @ ("tree" | "blob")) if is_url => {
             ensure!(
                 paths.is_empty(),
@@ -121,7 +116,11 @@ fn parse_location(source: &str, paths: &[String]) -> Result<Location> {
 /// A skill's directory, however it was typed.
 fn skill_path(path: &str) -> &str {
     let path = path.trim_end_matches('/');
-    path.strip_suffix("/SKILL.md").unwrap_or(path)
+    let path = match path {
+        "SKILL.md" => "",
+        _ => path.strip_suffix("/SKILL.md").unwrap_or(path),
+    };
+    if path.is_empty() { ROOT_PATH } else { path }
 }
 
 fn entry(
@@ -130,7 +129,12 @@ fn entry(
     git_ref: Option<&str>,
     name: Option<&str>,
 ) -> Result<(String, SkillDecl)> {
-    let name = name.unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path));
+    // the skill at the root takes the repository's name
+    let dir = match path {
+        ROOT_PATH => repo,
+        _ => path,
+    };
+    let name = name.unwrap_or_else(|| dir.rsplit('/').next().unwrap_or(dir));
     // the default branch is what no `ref` means
     let git_ref = git_ref.filter(|r| *r != "HEAD");
     let decl = SkillDecl::new(name, repo, path, git_ref)
@@ -166,7 +170,7 @@ fn candidates(request: &AddRequest) -> Result<(String, Vec<Candidate>)> {
             let splits = match request.git_ref {
                 Some(git_ref) => {
                     // by what the segments spell, as one may hold an encoded `/`
-                    let at = (1..tail.len())
+                    let at = (1..=tail.len())
                         .find(|at| tail[..*at].join("/") == git_ref)
                         .ok_or_else(|| {
                             eyre!(
@@ -176,15 +180,14 @@ fn candidates(request: &AddRequest) -> Result<(String, Vec<Candidate>)> {
                     at..at + 1
                 }
                 // a commit has no `/` to be mistaken about
-                None if tail.first().is_some_and(|s| github::is_full_commit_sha(s)) => {
-                    1..tail.len().min(2)
-                }
-                None => 1..tail.len(),
+                None if tail.first().is_some_and(|s| github::is_full_commit_sha(s)) => 1..2,
+                // the whole of it may be the ref, with the skill at the root
+                None => 1..tail.len() + 1,
             };
             let candidates = splits
                 .map(|at| {
                     let git_ref = tail[..at].join("/");
-                    let path = tail[at..].join("/");
+                    let path = skill_path(&tail[at..].join("/")).to_string();
                     entry(repo, &path, Some(&git_ref), request.name).map(|e| vec![e])
                 })
                 .collect::<Vec<_>>();
@@ -262,7 +265,7 @@ async fn missing_from(
                 None => declaration.resolve(cutoff, None, None).await?,
             };
             let commit = pin.commit;
-            github::list_repo_dir(repo, &commit, &dir).await
+            github::list_repo_dir(repo, &commit, skills::dir_in_repo(&dir)).await
         }
         .await;
         match found {
@@ -436,6 +439,7 @@ mod tests {
             vec![
                 vec![("pdf", "1.x/pdf".to_string(), Some("release"))],
                 vec![("pdf", "pdf".to_string(), Some("release/1.x"))],
+                vec![("r", ".".to_string(), Some("release/1.x/pdf"))],
             ]
         );
         let found = read(
@@ -473,6 +477,52 @@ mod tests {
     }
 
     #[test]
+    fn a_skill_may_be_the_root_of_its_repository() {
+        let sha = "0fcd81954543cce79e4777fda01ad3d32872efcf";
+        for (source, paths, git_ref) in [
+            ("github:o/my-skill", &[][..], None),
+            ("https://github.com/o/my-skill", &[], None),
+            ("https://github.com/o/my-skill.git/", &[], None),
+            ("github:o/my-skill", &["."], None),
+            ("github:o/my-skill", &["./"], None),
+            ("github:o/my-skill", &["SKILL.md"], None),
+            ("https://github.com/o/my-skill/tree/main", &[], Some("main")),
+            (
+                &format!("https://github.com/o/my-skill/blob/{sha}/SKILL.md"),
+                &[],
+                Some(sha),
+            ),
+        ] {
+            let found = read(source, paths, None).unwrap();
+            assert_eq!(
+                written(&found[0]),
+                vec![("my-skill", ".".to_string(), git_ref)],
+                "{source} {paths:?}"
+            );
+            assert_eq!(found[0][0].1.path.as_deref(), Some("."));
+        }
+        // the root is the last reading of a ref with a `/`
+        let found = read("https://github.com/o/r/tree/release/1.x", &[], None).unwrap();
+        assert_eq!(
+            found.iter().map(written).collect::<Vec<_>>(),
+            vec![
+                vec![("1.x", "1.x".to_string(), Some("release"))],
+                vec![("r", ".".to_string(), Some("release/1.x"))],
+            ]
+        );
+        let found = read(
+            "https://github.com/o/r/tree/release/1.x",
+            &[],
+            Some("release/1.x"),
+        )
+        .unwrap();
+        assert_eq!(
+            written(&found[0]),
+            vec![("r", ".".to_string(), Some("release/1.x"))]
+        );
+    }
+
+    #[test]
     fn a_repository_takes_several_paths() {
         for source in ["github:o/r", "https://github.com/o/r.git/"] {
             let found = read(source, &["skills/a/", "x/b/SKILL.md"], None).unwrap();
@@ -490,12 +540,12 @@ mod tests {
     fn what_names_no_skill_is_refused() {
         for (source, paths) in [
             ("o/r", &["a"][..]),
-            ("github:o/r", &[]),
             ("github:o", &["a"]),
             ("github:o/r/tree/main/a", &[]),
-            ("https://github.com/o/r", &[]),
-            ("https://github.com/o/r/tree/main", &[]),
+            ("https://github.com/o/r/tree", &[]),
+            ("https://github.com/o/r/blob/SKILL.md", &[]),
             ("https://github.com/o/r/tree/main/a", &["b"]),
+            ("github:o/.r", &[]),
             ("https://github.com/o/r/blob/main/a/README.md", &[]),
             ("https://github.com/o/r/pull/1", &[]),
             ("https://gitlab.com/o/r/tree/main/a", &[]),
