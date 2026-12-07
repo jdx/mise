@@ -41,15 +41,23 @@ pub(super) fn apply(dir: &Path, patch: &[u8]) -> Result<()> {
     } else {
         ParseOptions::unidiff()
     };
-    // `diff -r` without `-N` only names the files one side lacks, which no
-    // hunk adds or removes, so the patch would leave them out
-    ensure!(
-        is_git
-            || !patch
-                .split(|b| *b == b'\n')
-                .any(|line| line.starts_with(b"Only in ")),
-        "it lists files with `Only in`, which it does not add or remove; write it with `diff -ruN` or `git diff`"
-    );
+    // A plain diff names some changes without a hunk to apply: `diff -r`
+    // without `-N` the files one side lacks, and any binary file. Leaving
+    // them out would install a skill the patch does not describe.
+    if !is_git {
+        for line in patch.split(|b| *b == b'\n') {
+            let line = String::from_utf8_lossy(line);
+            let line = line.trim_end_matches('\r');
+            if line.starts_with("Only in ") {
+                bail!(
+                    "it lists files with `Only in`, which it does not add or remove; write it with `diff -ruN` or `git diff`"
+                );
+            }
+            if line.starts_with("Binary files ") && line.ends_with(" differ") {
+                bail!("{line}: mise applies text diffs, not binary ones");
+            }
+        }
+    }
     let missing = if is_git {
         Missing::default()
     } else {
@@ -398,6 +406,13 @@ Only in changed: more.md
 ";
         let err = apply(dir.path(), patch.as_bytes()).unwrap_err();
         assert!(err.to_string().contains("diff -ruN"), "{err}");
+        let patch = patch.replace(
+            "Only in changed: more.md",
+            "Binary files orig/logo.png and changed/logo.png differ",
+        );
+        let err = apply(dir.path(), patch.as_bytes()).unwrap_err();
+        assert!(err.to_string().contains("not binary ones"), "{err}");
+        assert!(read(&dir, "SKILL.md").ends_with("Be thorough.\n"));
 
         // emptied, but not dated at the epoch, so still there
         let patch = "\
