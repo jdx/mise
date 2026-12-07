@@ -506,3 +506,72 @@ fn head_helpers_do_not_panic_on_an_empty_repo() {
     assert_eq!(git.current_branch().unwrap(), "main");
     assert!(git.current_abbrev_ref().is_ok());
 }
+
+#[test]
+fn clone_checks_out_the_ref_it_fetched_when_a_branch_and_tag_share_a_name() {
+    // gix's clone points HEAD at the branch but would check out the
+    // same-named tag. The files must come from the branch, as with
+    // `git clone --branch`. Calls the gix clone directly, whatever the
+    // settings or a relay session would pick.
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    std::fs::create_dir_all(&origin).unwrap();
+    let git_in = |dir: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    git_in(&origin, &["-c", "init.defaultBranch=main", "init", "-q"]);
+    git_in(&origin, &["config", "user.email", "test@example.com"]);
+    git_in(&origin, &["config", "user.name", "Test"]);
+    git_in(&origin, &["config", "commit.gpgsign", "false"]);
+    git_in(&origin, &["config", "tag.gpgsign", "false"]);
+
+    // No line endings, so Windows' core.autocrlf leaves the contents alone.
+    std::fs::write(origin.join("task.sh"), "tag").unwrap();
+    git_in(&origin, &["add", "task.sh"]);
+    git_in(&origin, &["commit", "-q", "-m", "tag"]);
+    git_in(&origin, &["tag", "release"]);
+    git_in(&origin, &["tag", "-a", "only-a-tag", "-m", "only-a-tag"]);
+
+    std::fs::write(origin.join("task.sh"), "branch").unwrap();
+    git_in(&origin, &["commit", "-q", "-am", "branch"]);
+    git_in(&origin, &["branch", "release"]);
+
+    std::fs::write(origin.join("task.sh"), "main").unwrap();
+    git_in(&origin, &["commit", "-q", "-am", "main"]);
+
+    let url = format!("file://{}", origin.display());
+    let cases = [
+        ("release", "branch"),
+        ("refs/heads/release", "branch"),
+        ("refs/tags/release", "tag"),
+        ("only-a-tag", "tag"),
+    ];
+    for (index, (branch, expected)) in cases.into_iter().enumerate() {
+        let clone = tmp.path().join(format!("clone-{index}"));
+        Git::new(&clone)
+            .clone_with_gix(&url, Some(branch))
+            .unwrap_or_else(|err| panic!("clone {branch} failed: {err:#}"));
+        assert_eq!(
+            std::fs::read_to_string(clone.join("task.sh")).unwrap(),
+            expected,
+            "clone of {branch} checked out the wrong files"
+        );
+        assert_eq!(
+            git_in(&clone, &["status", "--porcelain"]),
+            "",
+            "clone of {branch} left a worktree that differs from HEAD"
+        );
+    }
+}
