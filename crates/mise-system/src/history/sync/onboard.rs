@@ -12,7 +12,7 @@
 
 use std::process::Stdio;
 
-use eyre::{Result, bail};
+use eyre::{Result, WrapErr, bail};
 
 use super::SyncMode;
 use super::apply::{self, ApplyRequest};
@@ -74,23 +74,11 @@ fn preview_store(store: &Store) -> Result<(tempfile::TempDir, Store)> {
         .ok_or_else(|| eyre::eyre!("preview requires git"))?;
     let url = url::Url::from_file_path(source.dir())
         .map_err(|_| eyre::eyre!("cannot address the local history repository"))?;
-    let preview_url = url::Url::from_file_path(destination.dir())
-        .map_err(|_| eyre::eyre!("cannot address the preview history repository"))?;
     // an empty store takes the local history's format, to copy it
     preview.convert_object_format(&source.object_format()?, url.as_str())?;
-    // every ref, as a `+refs/*:refs/*` fetch would copy them: a refspec with
-    // a glob in it would reach MSYS2's git expanded against the directory.
-    // Unlike that fetch, a mirror push of no refs fails, so an empty history
-    // is not pushed.
-    if !source.list_refs("refs/")?.is_empty() {
-        let copied = source.network(["push", "--quiet", "--mirror", preview_url.as_str()])?;
-        if !copied.status.success() {
-            bail!(
-                "could not snapshot the local history repository for preview: {}",
-                String::from_utf8_lossy(&copied.stderr).trim()
-            );
-        }
-    }
+    source
+        .mirror_into(destination.dir())
+        .wrap_err("could not snapshot the local history repository for preview")?;
     run::write_status(temp.path(), &run::read_status(store.state_dir())?)?;
     // Reopen to rebuild the derived history index from the copied commits.
     let preview = Store::open_in(temp.path())?;
