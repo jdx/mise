@@ -52,7 +52,8 @@ A task with `sources` is up to date only when all of these hold:
 - No source has a modification time of zero (1970-01-01), which some archive
   tools set.
 - No dependency that has its own `sources` ran or restored outputs in the same
-  `mise run`.
+  `mise run`, unless the task reads that dependency's outputs as sources (see
+  [Dependencies](#dependencies)).
 
 mise adds the config file that defines the task to its sources, and the script
 its `file` names. Editing that config file, even to change a different task,
@@ -100,6 +101,45 @@ state each dependency with `sources` had when a task last completed, so running
 `mise run core:build` on its own after a change still makes the next
 `mise run frontend:build` run `frontend:build`. The first run after upgrading
 from a mise version that did not record this runs such a task once.
+
+#### Reading a dependency's outputs
+
+With
+[`task.source_freshness_hash_contents`](/configuration/settings.html#task.source_freshness_hash_contents),
+a task can list a dependency's outputs in its own `sources`. When they cover
+every file the dependency's `outputs` select, the task is judged by the contents
+of those files instead: a dependency that runs and writes the same bytes, such
+as after a comment-only edit, leaves the task up to date, and one that changes
+them makes it stale. This holds whether the dependency ran in the same
+`mise run` or an earlier one.
+
+```mise-toml
+[settings.task]
+source_freshness_hash_contents = true
+
+[tasks.lib]
+dir = "lib"
+run = "zig build"
+sources = ["src/**/*.zig", "build.zig"]
+outputs = ["zig-out/lib/libfoo.a"]
+
+[tasks.app]
+dir = "app"
+depends = ["lib"]
+run = "pytest"
+sources = ["src/**/*.py", "../lib/zig-out/lib/libfoo.a"]
+outputs = { auto = true }
+```
+
+A dependency still makes the task run as described above when:
+
+- the task's `sources` leave out any of the dependency's output files;
+- the dependency has no `outputs`, `outputs = []`, or
+  `outputs = { auto = true }`, whose marker file has no content to compare;
+- the task uses the [artifact cache](#enable-artifact-caching), whose key still
+  follows the dependency;
+- `source_freshness_hash_contents` is off. Rewriting an output then gives it a
+  new modification time, which makes the task stale anyway.
 
 ### Inputs shared by every task
 
