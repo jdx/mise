@@ -1,0 +1,4 @@
+backends = ["aqua:moonrepo/moon"]
+description = "A build system and monorepo management tool for the web ecosystem"
+test = { cmd = "moon --version", expected = "moon {{version}}" }
+version_order = "semver"
