@@ -10,7 +10,7 @@ EOF
 
 output=$(mise lock --dry-run --platform linux-x64 2>&1)
 assert_contains_text "$output" "Processing 1 tool(s)"
-assert_contains_text "$output" "$TOOL@rev:$REV for linux-x64"
+assert_contains_text "$output" "$TOOL@rev:$REV (new entry)"
 assert_not_contains_text "$output" "$TOOL@ref:$REV"
 
 mise lock --platform linux-x64
