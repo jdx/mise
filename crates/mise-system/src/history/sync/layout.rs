@@ -28,13 +28,12 @@ impl Roots {
         }
         // as the file system compares them: on Windows a home spelled in
         // another case is the same directory
-        let (root, relative) = if let Some(relative) =
-            mise_util::path::strip_prefix_fs(local, &self.config_dir)
-        {
-            ("config", relative)
-        } else {
-            ("home", mise_util::path::strip_prefix_fs(local, &self.home)?)
-        };
+        let (root, relative) =
+            if let Some(relative) = mise_util::path::strip_prefix_fs(local, &self.config_dir) {
+                ("config", relative)
+            } else {
+                ("home", mise_util::path::strip_prefix_fs(local, &self.home)?)
+            };
         let stem = variant.map_or_else(|| root.to_string(), |variant| format!("{root}@{variant}"));
         let path = if relative.as_os_str().is_empty() {
             stem

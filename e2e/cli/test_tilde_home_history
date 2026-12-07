@@ -8,6 +8,9 @@ repository="$MISE_STATE_DIR/history/repo.git"
 echo one >~/.rehomerc
 assert_succeed "mise dotfiles track ~/.rehomerc"
 assert "git --git-dir=$repository show HEAD:home/.rehomerc" one
+echo manual >~/.manualrc
+assert_succeed "mise dotfiles track --no-autosave ~/.manualrc"
+assert "git --git-dir=$repository show HEAD:home/.manualrc" manual
 
 alt="$TMPDIR/alt-home"
 mkdir -p "$alt"
@@ -25,8 +28,11 @@ assert "git --git-dir=$repository show HEAD:home/.rehomerc" one
 # a move covers every file, so it cannot be confirmed for some
 assert_fail "mise dotfiles save --rehome $alt/.rehomerc" "run it without paths"
 
+# a file saved only on request is captured from the new home too
+echo "manual two" >"$alt/.manualrc"
 assert_succeed "mise dotfiles save --rehome"
 assert "git --git-dir=$repository show HEAD:home/.rehomerc" two
+assert "git --git-dir=$repository show HEAD:home/.manualrc" "manual two"
 
 # from then on saves read the new home, and a file first tracked there keeps
 # saving its edits

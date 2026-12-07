@@ -11,9 +11,10 @@
 //! part of history (rollback's preimages, files first tracked in the new
 //! home, the notices about held streams) working as it does without a move.
 //!
-//! The record is written before every capture made from the home it names is
-//! published. A history with no record was saved before `~` could move, from
-//! the home directory itself.
+//! The record is written once a capture made from the home it names has
+//! succeeded, so one that fails leaves a move unconfirmed; a new history's is
+//! written first, as it has nothing saved to protect. A history with no record
+//! was saved before `~` could move, from the home directory itself.
 
 use std::path::{Path, PathBuf};
 
@@ -75,6 +76,14 @@ pub(crate) fn record(repo: &HistoryRepo) -> Result<()> {
         return Ok(());
     }
     super::store::write_json(&path, &Record { home })
+}
+
+/// Whether the checkpoint `commit` saved any file under `home/`.
+pub(crate) fn has_home_streams(repo: &HistoryRepo, commit: &str) -> Result<bool> {
+    Ok(repo
+        .ls_tree(commit)?
+        .iter()
+        .any(|entry| is_home_stream(&entry.path)))
 }
 
 /// Whether a stream (`home/.zshrc`, `home@linux/.zshrc`) is under `home/`.
