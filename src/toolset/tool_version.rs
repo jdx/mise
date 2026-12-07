@@ -2005,30 +2005,27 @@ fn has_linked_version(ba: &BackendArg, version: &str) -> bool {
 }
 
 /// Whether any of `dirs`, in install-path lookup order, holds a link the
-/// request could select. A link is skipped when an earlier dir has an entry of
-/// the same name, because lookup finds that entry instead: a shared link must
-/// not exempt the request from the lockfile while a regular install runs.
+/// request could select. A link is skipped when the same name exists in an
+/// earlier dir, because lookup finds that instead: a shared link must not
+/// exempt the request from the lockfile while a regular install runs. Like
+/// lookup, an earlier entry that does not exist (a broken link) hides nothing.
 fn has_linked_version_in(
     ba: &BackendArg,
     dirs: impl IntoIterator<Item = PathBuf>,
     version: &str,
 ) -> bool {
     let backend = ba.backend().ok();
-    let mut earlier_names = BTreeSet::new();
-    for dir in dirs {
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
-        };
-        let entries: Vec<_> = entries.flatten().collect();
-        if entries.iter().any(|entry| {
-            !earlier_names.contains(&entry.file_name())
-                && is_linked_version_entry(ba, entry, version, backend.as_deref())
-        }) {
-            return true;
-        }
-        earlier_names.extend(entries.iter().map(fs::DirEntry::file_name));
-    }
-    false
+    let dirs: Vec<PathBuf> = dirs.into_iter().collect();
+    dirs.iter().enumerate().any(|(i, dir)| {
+        fs::read_dir(dir).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                is_linked_version_entry(ba, &entry, version, backend.as_deref())
+                    && !dirs[..i]
+                        .iter()
+                        .any(|earlier| earlier.join(entry.file_name()).exists())
+            })
+        })
+    })
 }
 
 fn is_linked_version_entry(
@@ -2672,6 +2669,27 @@ mod tests {
         fs::create_dir_all(backend.installs_path().join("2.0.0"))?;
         assert!(!has_linked_version_in(&backend, dirs(), "2.0.0"));
         assert!(!has_linked_version_in(&backend, dirs(), "2"));
+
+        Ok(())
+    }
+
+    /// Lookup passes over a user path that does not exist, a broken link
+    /// included, so such a link does not hide the shared one.
+    #[cfg(unix)]
+    #[test]
+    fn has_linked_version_in_ignores_broken_links_in_earlier_dirs() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let backend = test_backend(temp_dir.path().join("installs").join("dummy"));
+        fs::create_dir_all(backend.installs_path())?;
+        std::os::unix::fs::symlink("./2.0.0", backend.installs_path().join("2"))?;
+        let shared = temp_dir.path().join("shared").join("dummy");
+        fs::create_dir_all(&shared)?;
+        let external_target = temp_dir.path().join("external").join("tool");
+        fs::create_dir_all(&external_target)?;
+        std::os::unix::fs::symlink(&external_target, shared.join("2"))?;
+
+        let dirs = [backend.installs_path().to_path_buf(), shared];
+        assert!(has_linked_version_in(&backend, dirs, "2"));
 
         Ok(())
     }
