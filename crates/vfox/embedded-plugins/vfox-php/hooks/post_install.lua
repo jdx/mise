@@ -385,6 +385,25 @@ function configure_macos(configureOptions, homebrew_prefix)
         configureOptions = configureOptions .. " --with-external-gd"
     end
 
+    -- Enable zip when libzip is installed, as configure_linux does. libzip is
+    -- already on PKG_CONFIG_PATH above, which is how ext/zip finds it.
+    -- Ask pkg-config in the same environment configure will run in (envPrefix
+    -- exports the Homebrew PKG_CONFIG_PATH), so a lib dir without a usable
+    -- libzip.pc does not enable --with-zip.
+    local zip_check = os.execute(envPrefix .. "pkg-config --exists libzip 2>/dev/null")
+    local has_libzip = zip_check == 0 or zip_check == true
+    -- configure also accepts explicit LIBZIP_CFLAGS/LIBZIP_LIBS instead of a .pc file
+    local zip_cflags = os.getenv("LIBZIP_CFLAGS")
+    local zip_libs = os.getenv("LIBZIP_LIBS")
+    if zip_cflags ~= nil and zip_cflags ~= "" and zip_libs ~= nil and zip_libs ~= "" then
+        has_libzip = true
+    end
+    if has_libzip then
+        configureOptions = configureOptions .. " --with-zip"
+    else
+        io.stderr:write("Info: libzip not found, skipping --with-zip\n")
+    end
+
     return configureOptions, envPrefix
 end
 
