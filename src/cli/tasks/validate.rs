@@ -30,6 +30,10 @@ use serde::Serialize;
 /// `[env]`, or, when the config is trusted, that name keys missing from the
 /// secrets source.
 ///
+/// Warns when a task's `run` uses POSIX-only syntax, such as `${VAR:-default}` or
+/// single-quoted arguments, that Windows' default shell (`cmd`) does not
+/// understand and the task has neither `run_windows` nor `shell`.
+///
 /// Exits 1 if any error is found, so you can run it in CI. Warnings are
 /// reported but do not fail the command.
 #[derive(Debug, usage_rs::Args)]
@@ -350,6 +354,9 @@ impl TasksValidate {
 
         // 11. Validate secret grants
         issues.extend(Self::validate_secret_references(task, config, secrets_cache).await);
+
+        // 12. Warn about POSIX-only syntax that Windows' default shell does not understand
+        issues.extend(Self::validate_windows_portability(task));
 
         issues
     }
@@ -798,6 +805,59 @@ impl TasksValidate {
         issues
     }
 
+    /// Warns when `run` relies on POSIX shell syntax that `cmd.exe` does not understand and the
+    /// task gives Windows nothing else to run: no `run_windows` and no `shell`.
+    fn validate_windows_portability(task: &Task) -> Vec<ValidationIssue> {
+        // a blank `shell` is ignored at runtime, so the task still runs under cmd
+        if task.shell.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || task.run_windows_declared
+            || !task.run_windows.is_empty()
+            || !windows_inline_shell_is_cmd()
+        {
+            return vec![];
+        }
+        let mut found: Vec<&'static str> = Vec::new();
+        let mut check = |script: &str| {
+            // A script with a shebang runs under its own interpreter, not the inline shell; the
+            // runtime trims leading whitespace before it looks.
+            if script.trim_start().starts_with("#!") {
+                return;
+            }
+            for construct in posix_only_constructs(script) {
+                if !found.contains(&construct) {
+                    found.push(construct);
+                }
+            }
+        };
+        for entry in &task.run {
+            match entry {
+                crate::task::RunEntry::Script(script) => check(script),
+                crate::task::RunEntry::Parallel { parallel } => {
+                    parallel.iter().for_each(|script| check(script))
+                }
+                crate::task::RunEntry::SingleTask { .. }
+                | crate::task::RunEntry::TaskGroup { .. } => {}
+            }
+        }
+        if found.is_empty() {
+            return vec![];
+        }
+        vec![ValidationIssue {
+            task: task.name.clone(),
+            severity: Severity::Warning,
+            category: "windows-portability".to_string(),
+            message: format!(
+                "`run` uses {} that Windows' default shell (cmd) does not understand",
+                found.join(" and ")
+            ),
+            details: Some(
+                "Add `run_windows` or `shell`, or move the logic into the invoked program or a \
+                 template such as {{ get_env(name=\"VAR\", default=\"value\") }}"
+                    .to_string(),
+            ),
+        }]
+    }
+
     fn validate_source_patterns(&self, task: &Task) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
 
@@ -1030,6 +1090,152 @@ impl TasksValidate {
     }
 }
 
+/// Whether inline commands run under `cmd` on Windows, as they do by default.
+fn windows_inline_shell_is_cmd() -> bool {
+    let settings = crate::config::Settings::get();
+    let args = settings.windows_default_inline_shell_args.trim();
+    let Some(program) = args.split_whitespace().next() else {
+        // an empty setting falls back to the default, `cmd /c`
+        return true;
+    };
+    let program = program.trim_matches('"').replace('\\', "/");
+    let program = program.rsplit('/').next().unwrap_or_default();
+    program.eq_ignore_ascii_case("cmd") || program.eq_ignore_ascii_case("cmd.exe")
+}
+
+/// Masks Tera syntax, which is rendered before the shell sees the script: an expression becomes
+/// a placeholder word, and statements and comments disappear. The body of a block statement
+/// (`if`, `for`, `set`, ...) is dropped too, since whether it renders is only known at run time,
+/// and a `raw` body stays as written. The flag says a dropped part could add or remove a double
+/// quote, so which text is quoted is unknown.
+fn mask_templates(script: &str) -> (String, bool) {
+    const BLOCKS: [&str; 5] = ["if", "for", "macro", "block", "filter"];
+    let mut out = String::with_capacity(script.len());
+    let mut rest = script;
+    let mut depth = 0usize;
+    let mut quotes_unknown = false;
+    'outer: while !rest.is_empty() {
+        for (open, close) in [("{{", "}}"), ("{%", "%}"), ("{#", "#}")] {
+            if let Some(after) = rest.strip_prefix(open)
+                && let Some(end) = after.find(close)
+            {
+                let mut next = &after[end + close.len()..];
+                match open {
+                    "{{" if depth == 0 => out.push('x'),
+                    "{{" => quotes_unknown = true,
+                    "{%" => {
+                        let tag = after[..end].trim_matches(['-', '+', ' ', '\t', '\n', '\r']);
+                        let name = tag.split_whitespace().next().unwrap_or_default();
+                        if name == "raw" {
+                            let (body, after_raw) = split_raw_body(next);
+                            if depth == 0 {
+                                out.push_str(body);
+                            } else {
+                                quotes_unknown |= body.contains('"');
+                            }
+                            next = after_raw;
+                        } else if BLOCKS.contains(&name) || (name == "set" && !tag.contains('=')) {
+                            depth += 1;
+                        } else if name
+                            .strip_prefix("end")
+                            .is_some_and(|n| n == "set" || BLOCKS.contains(&n))
+                        {
+                            depth = depth.saturating_sub(1);
+                        }
+                    }
+                    _ => {}
+                }
+                rest = next;
+                continue 'outer;
+            }
+        }
+        let c = rest.chars().next().unwrap_or_default();
+        if depth == 0 {
+            out.push(c);
+        } else if c == '"' {
+            quotes_unknown = true;
+        }
+        rest = &rest[c.len_utf8()..];
+    }
+    (out, quotes_unknown)
+}
+
+/// Splits the text after `{% raw %}` into the body and what follows `{% endraw %}`.
+fn split_raw_body(text: &str) -> (&str, &str) {
+    let mut from = 0;
+    while let Some(start) = text[from..].find("{%").map(|i| from + i) {
+        // look for the close after the open, so `{%}` is not read as a whole tag
+        if let Some(end) = text[start + 2..].find("%}").map(|i| start + 2 + i) {
+            let tag = text[start + 2..end].trim_matches(['-', '+', ' ', '\t', '\n', '\r']);
+            if tag == "endraw" {
+                return (&text[..start], &text[end + 2..]);
+            }
+            from = end + 2;
+        } else {
+            break;
+        }
+    }
+    (text, "")
+}
+
+/// The POSIX-only constructs in a script that `cmd.exe` does not interpret.
+fn posix_only_constructs(script: &str) -> Vec<&'static str> {
+    const PARAMETER_EXPANSION: &str = "POSIX parameter expansion (`${VAR:-default}`)";
+    const SINGLE_QUOTES: &str = "single-quoted arguments (`'...'`)";
+    let (masked, quotes_unknown) = mask_templates(script);
+    let chars: Vec<char> = masked.chars().collect();
+    let mut found = Vec::new();
+    let mut in_double = false;
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            // a backslash escapes the next character, so `\\"` ends nothing
+            '\\' => i += 1,
+            '"' => in_double = !in_double,
+            '$' if chars.get(i + 1) == Some(&'{')
+                && !found.contains(&PARAMETER_EXPANSION)
+                && is_parameter_expansion(&chars[i + 2..]) =>
+            {
+                found.push(PARAMETER_EXPANSION);
+            }
+            // Inside double quotes a `'` is a literal character for cmd and for the program,
+            // so only a `'` that opens a word outside them is a delimiter the shell would strip.
+            // Nothing in a single-quoted span is expanded, so it is skipped whole.
+            '\'' if !in_double
+                && !quotes_unknown
+                && (i == 0 || chars[i - 1].is_whitespace() || chars[i - 1] == '=') =>
+            {
+                if let Some(close) = chars[i + 1..].iter().position(|&c| c == '\'') {
+                    let end = i + 1 + close;
+                    if chars.get(end + 1).is_none_or(|c| {
+                        c.is_whitespace() || matches!(c, '&' | '|' | ';' | '<' | '>' | ')')
+                    }) {
+                        if !found.contains(&SINGLE_QUOTES) {
+                            found.push(SINGLE_QUOTES);
+                        }
+                        i = end;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Whether `rest`, the text after `${`, is `NAME:-`, `NAME:+`, `NAME:?` or `NAME:=`.
+fn is_parameter_expansion(rest: &[char]) -> bool {
+    let name_len = rest
+        .iter()
+        .take_while(|c| c.is_ascii_alphanumeric() || **c == '_')
+        .count();
+    name_len > 0
+        && !rest[0].is_ascii_digit()
+        && rest.get(name_len) == Some(&':')
+        && matches!(rest.get(name_len + 1), Some('-' | '+' | '?' | '='))
+}
+
 fn cycle_issue(path: &[String]) -> ValidationIssue {
     let task = path
         .first()
@@ -1100,6 +1306,64 @@ mod tests {
             vec![("TARGET".to_string(), value.to_string())],
             crate::task::TaskRunPhase::Normal,
         )
+    }
+
+    #[test]
+    fn posix_only_constructs_are_found() {
+        let single = "single-quoted arguments (`'...'`)";
+        let expansion = "POSIX parameter expansion (`${VAR:-default}`)";
+        for script in [
+            "run --mode ${MODE:-auto}",
+            "echo ${A:+yes}",
+            "echo ${A:?missing}",
+            "echo ${A:=x}",
+            "echo ${MODE:-auto} {% if false %}x{% endif %}",
+            "echo {% raw %}${A:-b}{% if %}{% endraw %}",
+            "echo {% raw %}{%}{% endraw %} ${A:-b}",
+        ] {
+            assert_eq!(posix_only_constructs(script), vec![expansion], "{script}");
+        }
+        for script in [
+            "python3 -c 'import sys; print(sys.argv[1:])' ok",
+            "echo 'hi'",
+            "FOO='a b' cmd",
+        ] {
+            assert_eq!(posix_only_constructs(script), vec![single], "{script}");
+        }
+        assert_eq!(
+            posix_only_constructs("echo 'a' ${B:-c}"),
+            vec![single, expansion]
+        );
+        for script in [
+            "python -c 'print(1)'&&echo done",
+            "python -c 'print(1)'; echo done",
+            "echo 'a'|more",
+            "echo '${A:-b}'",
+            "echo 'a'>out.txt",
+            r#"echo "\\" 'hi'"#,
+        ] {
+            assert_eq!(posix_only_constructs(script), vec![single], "{script}");
+        }
+    }
+
+    #[test]
+    fn portable_scripts_are_not_flagged() {
+        for script in [
+            "echo hello",
+            "echo $HOME ${HOME} %HOME%",
+            r#"python -c "print('hi')""#,
+            "echo it's fine",
+            "echo don't 'quote",
+            r#"echo \"it's\" 'x"#,
+            "echo {{ 'hello' }} {% if true %}x{% endif %} {# 'c' {% if %} #}",
+            "python -c {% if true %}\"{% endif %}print( 'hi' ){% if true %}\"{% endif %}",
+            "python -c {% if true %}{{ '\"' }}{% endif %}print( 'hi' ){% if true %}{{ '\"' }}{% endif %}",
+            "echo {% set x %}'a' ${B:-c}{% endset %}ok {{ x }}",
+            "echo {% if false %}'hi'{% endif %} {% for a in b %}{% if c %}'x'{% endif %}'y'{% endfor %}",
+            "echo ${1:-x} ${#VAR} {{ get_env(name=\"A\", default=\"b\") }}",
+        ] {
+            assert!(posix_only_constructs(script).is_empty(), "{script}");
+        }
     }
 
     #[test]

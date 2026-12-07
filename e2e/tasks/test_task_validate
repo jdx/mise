@@ -524,3 +524,53 @@ SCRIPT
 
 assert_fail "mise tasks validate --errors-only"
 assert_contains "mise tasks validate --errors-only 2>&1 || true" "usage-parse-error"
+
+rm -rf mise-tasks
+
+# POSIX-only syntax in `run` warns when Windows has no `run_windows` or `shell` to use
+cat <<'EOF2' >mise.toml
+[tasks.expansion]
+run = "python3 -c \"import sys; print(sys.argv[1:])\" --mode ${DEMO_MODE:-auto}"
+
+[tasks.single_quotes]
+run = "python3 -c 'import sys; print(sys.argv[1:])' ok"
+
+[tasks.has_run_windows]
+run = "echo ${DEMO_MODE:-auto}"
+run_windows = "echo auto"
+
+[tasks.has_shell]
+run = "echo ${DEMO_MODE:-auto}"
+shell = "bash -c"
+
+[tasks.shebang]
+run = "#!/usr/bin/env bash\necho ${DEMO_MODE:-auto} 'x'"
+
+[tasks.indented_shebang]
+run = "\n  #!/usr/bin/env bash\necho ${DEMO_MODE:-auto}"
+
+[tasks.conditional]
+run = "echo {% if false %}'hi'{% endif %}"
+
+[tasks.conditional_expansion]
+run = "echo ${DEMO_MODE:-auto} {% if false %}x{% endif %}"
+
+[tasks.templated]
+run = "echo {{ 'hello' }}"
+
+[tasks.blank_shell]
+run = "echo ${DEMO_MODE:-auto}"
+shell = " "
+
+[tasks.portable]
+run = "python3 -c \"print('ok')\""
+EOF2
+
+assert_contains "mise tasks validate 2>&1" "windows-portability"
+assert_contains "mise tasks validate expansion 2>&1" "POSIX parameter expansion"
+assert_contains "mise tasks validate single_quotes 2>&1" "single-quoted arguments"
+assert_contains "mise tasks validate has_run_windows has_shell shebang indented_shebang conditional templated portable 2>&1" "validated successfully"
+assert_not_contains "mise tasks validate has_run_windows has_shell shebang indented_shebang conditional templated portable 2>&1" "windows-portability"
+assert "mise tasks validate --errors-only" "✓ All 11 task(s) validated successfully"
+assert_contains "mise tasks validate --json" '"warnings": 4'
+assert_contains "MISE_WINDOWS_DEFAULT_INLINE_SHELL_ARGS='pwsh -c' mise tasks validate expansion" "validated successfully"
