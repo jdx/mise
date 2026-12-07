@@ -4765,20 +4765,18 @@ fn symlink_hops(link: &Path) -> Vec<PathBuf> {
 
 /// Whether two paths name one directory entry, without following a symlink: `tool` and
 /// `TOOL` on a case-insensitive filesystem are one entry, but a symlink and the file it
-/// points at are two.
+/// points at are two, and so are two hard links to one file.
 fn same_dir_entry(a: &Path, b: &Path) -> bool {
+    // Different files are never one entry; checking that first skips listing directories.
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
-            (Ok(am), Ok(bm)) => am.dev() == bm.dev() && am.ino() == bm.ino(),
-            _ => false,
+            (Ok(am), Ok(bm)) if am.dev() == bm.dev() && am.ino() == bm.ino() => {}
+            _ => return false,
         }
     }
-    #[cfg(not(unix))]
-    {
-        matches!((dir_entry(a), dir_entry(b)), (Some(a), Some(b)) if a == b)
-    }
+    matches!((dir_entry(a), dir_entry(b)), (Some(a), Some(b)) if a == b)
 }
 
 /// The directory entry `path` names, as its canonical directory and the entry's exact name,
@@ -4786,7 +4784,6 @@ fn same_dir_entry(a: &Path, b: &Path) -> bool {
 /// none, yet the filesystem found the path, does it match an entry ignoring case. So a
 /// case-insensitive directory maps `TOOL.exe` to `tool.exe`, and a case-sensitive one
 /// (which Windows allows per directory) keeps them apart.
-#[cfg(any(not(unix), test))]
 fn dir_entry(path: &Path) -> Option<(PathBuf, std::ffi::OsString)> {
     fs::symlink_metadata(path).ok()?;
     let parent = fs::canonicalize(path.parent()?).ok()?;

@@ -2696,3 +2696,16 @@ fn test_symlink_hops_follow_a_chain_from_each_symlinks_directory() {
         vec![(root.join("tool"), root.join("renamed"))]
     );
 }
+
+#[test]
+fn test_rename_installed_links_never_replaces_a_hard_link_to_a_moving_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("tool"), "bin").unwrap();
+    std::fs::hard_link(root.join("tool"), root.join("other")).unwrap();
+    assert!(!same_dir_entry(&root.join("tool"), &root.join("other")));
+    let pkg = files_pkg(&[("tool", None)]);
+    let err = rename_in(root, &pkg, r#""other""#).unwrap_err().to_string();
+    assert!(err.contains("already has a file of that name"), "{err}");
+    assert!(root.join("tool").exists() && root.join("other").exists());
+}
