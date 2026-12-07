@@ -283,12 +283,21 @@ fn tool_changes(
             continue;
         }
         // An entry without platforms has no platform line to be removed on.
-        // One that gave way to new options is already reported as that.
+        // Each `options changed` line accounts for one such entry of its
+        // version; any other is removed.
         let options_changed = || {
-            after_entries.iter().any(|entry| {
+            let gave_way = |old: &&LockfileTool| {
+                old.version == before_entry.version
+                    && old.platforms.is_empty()
+                    && !after_entries.iter().any(|entry| same(old, entry))
+            };
+            let changed = |entry: &&LockfileTool| {
                 entry.version == before_entry.version
+                    && entry.platforms.is_empty()
                     && !before_entries.iter().any(|old| same(old, entry))
-            })
+            };
+            before_entries[..i].iter().filter(gave_way).count()
+                < after_entries.iter().filter(changed).count()
         };
         if before_entry.platforms.is_empty() && !options_changed() {
             changes.push((
@@ -806,6 +815,26 @@ mod tests {
         assert_eq!(
             change(&before, &Lockfile::default(), "1.0.0"),
             [EntryChange::Removed]
+        );
+        // A new entry with platforms is not reported as `options changed`.
+        let with_platform = lockfile(&[(
+            "1.0.0",
+            &[("flavor", "a")],
+            "linux-x64",
+            Some(info(Some("u"), Some("c"))),
+        )]);
+        assert_eq!(
+            change(&before, &with_platform, "1.0.0"),
+            [EntryChange::NewEntry, EntryChange::Removed]
+        );
+        // One `options changed` line accounts for only one of two entries.
+        let two = version_only(
+            "1.0.0",
+            "[[tools.tool]]\nversion = \"1.0.0\"\n[tools.tool.options]\nflavor = \"b\"\n",
+        );
+        assert_eq!(
+            change(&two, &version_only("1.0.0", flavored), "1.0.0"),
+            [EntryChange::OptionsChange, EntryChange::Removed]
         );
         assert_eq!(change(&before, &before, "1.0.0"), []);
     }
