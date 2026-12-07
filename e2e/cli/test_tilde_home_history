@@ -106,6 +106,12 @@ fi
 # a file saved only on request is captured from the new home too
 echo "manual two" >"$alt/.manualrc"
 echo git-default-two >"$alt/.gitrc"
+# a file the new home has but the capture leaves out would keep the version
+# saved from the old home
+truncate -s 17M "$alt/.rehomedir/file"
+assert_fail "mise dotfiles save --rehome" "could not save ~/.rehomedir/file (17 MiB is over the 16 MiB limit) from the new home"
+assert_fail "mise dotfiles save" "mise dot save --rehome"
+echo inside >"$alt/.rehomedir/file"
 assert_succeed "mise dotfiles save --rehome"
 assert "git --git-dir=$repository show HEAD:home/.rehomerc" two
 assert "git --git-dir=$repository show HEAD:home/.manualrc" "manual two"

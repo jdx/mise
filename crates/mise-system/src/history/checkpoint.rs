@@ -528,6 +528,8 @@ impl Store {
                 vec![]
             };
         let mut re_encrypted = vec![];
+        // saved versions kept because the walk or capture left their file out
+        let mut kept_saved = vec![];
         // the snapshot before re-encryption: the description names content
         // changes, and re-encrypting a file changes no contents
         let mut content_tree = None;
@@ -593,7 +595,7 @@ impl Store {
                             .iter()
                             .chain(&coverage.incomplete)
                             .collect();
-                        let composed = retain_omitted(
+                        let (composed, kept) = retain_omitted(
                             repo,
                             &composed,
                             previous_tree
@@ -604,6 +606,7 @@ impl Store {
                             &mut modes,
                             &walk,
                         )?;
+                        kept_saved = kept;
                         let mut manifest = super::manifest::Manifest::read(repo, &composed)?
                             .ok_or_else(|| {
                                 eyre::eyre!("captured tree is missing enrollment metadata")
@@ -639,6 +642,7 @@ impl Store {
         {
             if draft.rehome {
                 rehome_read_everything(&walk, &coverage)?;
+                rehome_kept_nothing_saved(&kept_saved)?;
                 if let (Some(parent), Some(tree)) = (parent_commit.as_deref(), snapshot.as_deref())
                 {
                     rehome_keeps_everything(repo, tracked, home_state, parent, tree)?;
@@ -1719,6 +1723,35 @@ fn rehome_read_everything(walk: &super::tracked::Walk, coverage: &store::Coverag
     Ok(())
 }
 
+/// Confirming a move must not keep a version saved from the old home for a
+/// file the new home has but the capture left out (over the size limit, or
+/// a special file): the move would be confirmed with the old bytes, and
+/// later saves would keep them. A file inside a skipped cache directory is
+/// left out by policy and does not count.
+fn rehome_kept_nothing_saved(kept: &[store::PathReason]) -> Result<()> {
+    let roots = super::sync::layout::Roots::current();
+    let mut old: Vec<String> = kept
+        .iter()
+        .filter(|kept| kept.reason != super::tracked::CACHE_DIRECTORY_REASON)
+        .filter(|kept| {
+            roots
+                .branch_path(&mise_util::file::replace_path(&kept.path), None)
+                .is_some_and(|stream| super::home_root::is_home_stream(&stream))
+        })
+        .map(|kept| format!("{} ({})", kept.path, kept.reason))
+        .collect();
+    old.sort_unstable();
+    old.dedup();
+    if !old.is_empty() {
+        let them = if old.len() == 1 { "it" } else { "them" };
+        eyre::bail!(
+            "--rehome could not save {} from the new home and would keep the version saved from the old home; exclude {them} or make {them} saveable, and run it again",
+            old.join(", "),
+        );
+    }
+    Ok(())
+}
+
 /// Confirming a move must not record as deleted a file saved from the old
 /// home that is not in the new one yet: most likely it was not copied over.
 /// A file the tracked set no longer keeps (excluded since, say) is meant to
@@ -1767,9 +1800,9 @@ fn retain_omitted(
     omissions: &[&store::PathReason],
     modes: &mut BTreeMap<String, u32>,
     walk: &super::tracked::Walk,
-) -> Result<String> {
+) -> Result<(String, Vec<store::PathReason>)> {
     let Some((record, parent)) = previous.filter(|_| !omissions.is_empty()) else {
-        return Ok(tree.into());
+        return Ok((tree.into(), vec![]));
     };
     let roots = super::sync::layout::Roots::current();
     let omitted: Vec<_> = omissions
@@ -1777,6 +1810,7 @@ fn retain_omitted(
         .map(|failure| mise_util::file::replace_path(&failure.path))
         .collect();
     let mut overlays = vec![];
+    let mut kept = vec![];
     let observed_directories: BTreeSet<_> = walk
         .files
         .keys()
@@ -1804,6 +1838,16 @@ fn retain_omitted(
             );
         }
         let display = display_path(path);
+        if let Some(covering) = omissions
+            .iter()
+            .zip(&omitted)
+            .find(|(_, omitted)| path.starts_with(omitted) && omitted.starts_with(&entry.path))
+        {
+            kept.push(store::PathReason {
+                path: display.clone(),
+                reason: covering.0.reason.clone(),
+            });
+        }
         modes.remove(&display);
         if let Some(mode) = record.tree.modes.get(&display) {
             modes.insert(display, *mode);
@@ -1821,7 +1865,7 @@ fn retain_omitted(
             object: Some((file.mode, file.oid)),
         });
     }
-    repo.compose(tree, &overlays)
+    Ok((repo.compose(tree, &overlays)?, kept))
 }
 
 /// Whether an omission keeps `path`'s saved version. Only an omission at
