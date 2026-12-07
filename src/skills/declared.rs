@@ -1247,16 +1247,19 @@ impl Target {
             .unique_by(|d| d.lock_key())
     }
 
-    /// The other declarations that `declaration`'s lock entry answers too,
-    /// each with patches of its own to check against what it pins.
+    /// The other declarations that `declaration`'s lock entry answers too
+    /// and that have patches to check against what it pins. Each project
+    /// reads its patches from its own config root, so the same names in two
+    /// projects may be different files.
     fn patched_alike<'a>(
         &'a self,
         declaration: &'a Declaration,
     ) -> impl Iterator<Item = &'a Declaration> {
         self.declarations.iter().filter(move |d| {
-            d.is_remote()
+            !std::ptr::eq(*d, declaration)
+                && d.is_remote()
+                && !d.decl.patches.is_empty()
                 && d.lock_key() == declaration.lock_key()
-                && d.decl.patches != declaration.decl.patches
         })
     }
 

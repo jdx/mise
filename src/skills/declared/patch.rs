@@ -1,6 +1,7 @@
 //! A skill's `patches`: unified diffs, as `git diff` writes them, applied to a
 //! copy of the files mise fetched.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use diffy::patch_set::{FileMode, FileOperation, ParseOptions, PatchKind, PatchSet};
@@ -49,6 +50,11 @@ pub(super) fn apply(dir: &Path, patch: &[u8]) -> Result<()> {
                 .any(|line| line.starts_with(b"Only in ")),
         "it lists files with `Only in`, which it does not add or remove; write it with `diff -ruN` or `git diff`"
     );
+    let missing = if is_git {
+        Missing::default()
+    } else {
+        missing_sides(patch)
+    };
     let name = |path: &Path| {
         path.strip_prefix(dir)
             .unwrap_or(path)
@@ -58,6 +64,8 @@ pub(super) fn apply(dir: &Path, patch: &[u8]) -> Result<()> {
     let mut changes = vec![];
     for file_patch in PatchSet::parse_bytes(patch, format) {
         let file_patch = file_patch?;
+        // the name a plain diff gives a changed file, by which `missing` knows it
+        let mut plain_name = None;
         let (mut from, mut to, keep_from) = match file_patch.operation() {
             FileOperation::Rename { from, to } => {
                 (Some(target(dir, from)?), Some(target(dir, to)?), false)
@@ -76,6 +84,7 @@ pub(super) fn apply(dir: &Path, patch: &[u8]) -> Result<()> {
                         show(&modified)
                     );
                     let path = target(dir, &modified)?;
+                    plain_name = (!is_git).then(|| String::from_utf8_lossy(&modified).into_owned());
                     (Some(path.clone()), Some(path), true)
                 }
                 FileOperation::Rename { .. } | FileOperation::Copy { .. } => {
@@ -90,12 +99,12 @@ pub(super) fn apply(dir: &Path, patch: &[u8]) -> Result<()> {
                 bail!("{changed_file}: mise applies text diffs, not binary ones")
             }
         };
-        // `diff -N` writes a file one side lacks as an empty one, which has no
-        // lines on that side
-        let plain_change = !is_git && from.is_some() && from == to;
-        if plain_change
+        // `diff -N` writes a file one side lacks as an empty one, dated at the
+        // epoch, which is how `patch` tells it from a file that is empty
+        if plain_name
+            .as_ref()
+            .is_some_and(|n| missing.before.contains(n))
             && from.as_ref().is_some_and(|from| !from.exists())
-            && text.hunks().iter().all(|h| h.old_range().is_empty())
         {
             from = None;
         }
@@ -106,11 +115,10 @@ pub(super) fn apply(dir: &Path, patch: &[u8]) -> Result<()> {
         };
         let content =
             diffy::apply_bytes(&original, text).map_err(|err| eyre!("{changed_file}: {err}"))?;
-        if plain_change
-            && from.is_some()
+        if plain_name
+            .as_ref()
+            .is_some_and(|n| missing.after.contains(n))
             && content.is_empty()
-            && !text.hunks().is_empty()
-            && text.hunks().iter().all(|h| h.new_range().is_empty())
         {
             to = None;
         }
@@ -170,6 +178,40 @@ pub(super) fn apply(dir: &Path, patch: &[u8]) -> Result<()> {
         set_mode(to, change.mode.as_ref(), name(to))?;
     }
     Ok(())
+}
+
+/// The files a plain diff marks as missing before or after it, by their names
+/// without the leading directory.
+#[derive(Default)]
+struct Missing {
+    before: HashSet<String>,
+    after: HashSet<String>,
+}
+
+/// What `diff -N` marks as missing: a header dated at the epoch, in whatever
+/// zone the diff was written in.
+fn missing_sides(patch: &[u8]) -> Missing {
+    let mut missing = Missing::default();
+    for line in patch.split(|b| *b == b'\n') {
+        let line = String::from_utf8_lossy(line);
+        let line = line.trim_end_matches('\r');
+        let (side, header) = if let Some(header) = line.strip_prefix("--- ") {
+            (&mut missing.before, header)
+        } else if let Some(header) = line.strip_prefix("+++ ") {
+            (&mut missing.after, header)
+        } else {
+            continue;
+        };
+        let Some((path, date)) = header.split_once('\t') else {
+            continue;
+        };
+        let at_epoch = jiff::Timestamp::strptime("%Y-%m-%d %H:%M:%S%.f %z", date.trim())
+            .is_ok_and(|t| t == jiff::Timestamp::UNIX_EPOCH);
+        if at_epoch && let Some((_, rest)) = path.split_once('/') {
+            side.insert(rest.to_string());
+        }
+    }
+    missing
 }
 
 /// The file `path` names in the skill at `dir`. A path that could reach out
@@ -356,6 +398,16 @@ Only in changed: more.md
 ";
         let err = apply(dir.path(), patch.as_bytes()).unwrap_err();
         assert!(err.to_string().contains("diff -ruN"), "{err}");
+
+        // emptied, but not dated at the epoch, so still there
+        let patch = "\
+--- orig/team.md\t2026-12-07 08:57:12.709816060 -0600
++++ changed/team.md\t2026-12-07 08:58:12.709816060 -0600
+@@ -1 +0,0 @@
+-new
+";
+        apply(dir.path(), patch.as_bytes()).unwrap();
+        assert_eq!(read(&dir, "team.md"), "");
         assert!(read(&dir, "SKILL.md").ends_with("Be thorough.\n"));
     }
 
