@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# A `pipx:` lock entry recorded before the registry's default options applied to
+# it still pins its version (#16608).
+
+cat <<TOML >mise.toml
+[tool_config]
+locked = true
+
+[tools]
+azure-cli = "latest"
+TOML
+cat <<TOML >mise.lock
+lockfile_version = 1
+
+[[tools.azure-cli]]
+version = "2.90.0"
+backend = "pipx:azure-cli"
+specifiers = ["latest"]
+TOML
+
+assert_contains "mise install --dry-run 2>&1" "azure-cli@2.90.0"
+
+# the dry run shows what the real run writes
+assert_contains "mise lock --dry-run 2>&1" "azure-cli@2.90.0 (options changed)"
+# `pipx:` is `pypi:`, so there is no backend to switch to
+assert_not_contains "mise lock --dry-run 2>&1" "mise backends switch"
+
+assert_succeed "mise lock"
+assert_contains "cat mise.lock" 'version = "2.90.0"'
+assert_contains "cat mise.lock" 'dependency_prereleases = "allow"'
+assert_contains "mise install --dry-run 2>&1" "azure-cli@2.90.0"
+assert_contains "mise lock --dry-run 2>&1" "already up to date"

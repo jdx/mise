@@ -12,7 +12,8 @@ use crate::lockfile::{Lockfile, LockfileTool, PlatformInfo, ProvenanceType};
 use crate::platform::Platform;
 
 /// The change to one stored entry on one platform: `(version, options,
-/// platform key, change)`.
+/// platform key, change)`. The key is empty for a change to an entry that
+/// records no platforms, as most package manager backends write.
 type Change = (String, BTreeMap<String, String>, String, EntryChange);
 
 /// What resolving would do to one tool version's entry on one platform.
@@ -22,6 +23,8 @@ pub(super) enum EntryChange {
     NewEntry,
     /// The tool is locked at other versions, which this one replaces.
     VersionChange { from: Vec<String> },
+    /// The version is locked, but with other options.
+    OptionsChange,
     /// The version is locked, but not for this platform.
     NewPlatform,
     /// The platform entry gains, changes or loses these fields.
@@ -45,6 +48,7 @@ impl std::fmt::Display for EntryChange {
         match self {
             Self::NewEntry => write!(f, "new entry"),
             Self::VersionChange { from } => write!(f, "version change from {}", from.join(", ")),
+            Self::OptionsChange => write!(f, "options changed"),
             Self::NewPlatform => write!(f, "new platform"),
             Self::Updated(fields) => write!(f, "{}", fields.join(", ")),
             Self::Removed => write!(f, "entry removed"),
@@ -143,7 +147,9 @@ fn short_changes(
 fn add_unresolved(changes: &mut Vec<Change>, attempted: impl IntoIterator<Item = Attempt>) {
     for (version, options, key) in attempted {
         let covered = changes.iter().any(|(v, o, k, _)| {
-            *v == version && *k == key && options.as_ref().is_none_or(|options| o == options)
+            *v == version
+                && (*k == key || k.is_empty())
+                && options.as_ref().is_none_or(|options| o == options)
         });
         if !covered {
             changes.push((
@@ -215,26 +221,41 @@ fn tool_changes(
             continue;
         }
         let before_entry = before_entries.iter().find(|entry| same(entry, after_entry));
+        // The versions this entry would replace.
+        let replaced = || {
+            let mut from: Vec<String> = Vec::new();
+            for entry in before_entries {
+                if !locked_here.contains(&entry.version.as_str()) && !from.contains(&entry.version)
+                {
+                    from.push(entry.version.clone());
+                }
+            }
+            if from.is_empty() {
+                EntryChange::NewEntry
+            } else {
+                EntryChange::VersionChange { from }
+            }
+        };
+        if before_entry.is_none() && after_entry.platforms.is_empty() {
+            let same_version = |entry: &LockfileTool| entry.version == after_entry.version;
+            let change = if before_entries.iter().any(same_version) {
+                EntryChange::OptionsChange
+            } else {
+                replaced()
+            };
+            changes.push((
+                after_entry.version.clone(),
+                after_entry.options.clone(),
+                String::new(),
+                change,
+            ));
+        }
         for key in &all_keys {
             let old = before_entry.and_then(|entry| entry.platforms.get(key));
             let new = after_entry.platforms.get(key);
             let change = match (before_entry, old, new) {
                 (_, None, None) => continue,
-                (None, _, Some(_)) => {
-                    let mut from: Vec<String> = Vec::new();
-                    for entry in before_entries {
-                        if !locked_here.contains(&entry.version.as_str())
-                            && !from.contains(&entry.version)
-                        {
-                            from.push(entry.version.clone());
-                        }
-                    }
-                    if from.is_empty() {
-                        EntryChange::NewEntry
-                    } else {
-                        EntryChange::VersionChange { from }
-                    }
-                }
+                (None, _, Some(_)) => replaced(),
                 (_, Some(_), None) => EntryChange::Removed,
                 (_, None, Some(_)) => EntryChange::NewPlatform,
                 (_, Some(old), Some(new)) if same_entry(old, new) => EntryChange::Unchanged,
@@ -345,20 +366,29 @@ pub(super) fn show(lines: &[EntryLine]) -> eyre::Result<()> {
             EntryChange::NewEntry
             | EntryChange::VersionChange { .. }
             | EntryChange::NewPlatform => style("+").green(),
-            EntryChange::Updated(_) => style("~").yellow(),
+            EntryChange::OptionsChange | EntryChange::Updated(_) => style("~").yellow(),
             EntryChange::Removed => style("-").red(),
             EntryChange::Unchanged | EntryChange::Unresolved => style("=").dim(),
         };
+        let platform = if line.platform.is_empty() {
+            String::new()
+        } else {
+            format!(" for {}", style(&line.platform).blue())
+        };
         miseprintln!(
-            "  {icon} {}@{} for {} ({})",
+            "  {icon} {}@{}{platform} ({})",
             style(redact_output(&line.short)).bold(),
             line.version,
-            style(&line.platform).blue(),
             line.change
         );
     }
+    let kind = if lines.iter().any(|line| line.platform.is_empty()) {
+        "entries"
+    } else {
+        "platform entries"
+    };
     miseprintln!(
-        "{} {changed} of {} platform entries would change",
+        "{} {changed} of {} {kind} would change",
         style("→").yellow(),
         lines.len()
     );
@@ -724,6 +754,30 @@ mod tests {
             [("1.0.0".to_string(), None, "macos-arm64".to_string())],
         );
         assert_eq!(changes[1].3, EntryChange::Unresolved);
+    }
+
+    #[test]
+    fn an_entry_without_platforms_reports_its_own_change() {
+        let version_only = |version: &str, options: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("mise.lock");
+            let toml = format!("[[tools.tool]]\nversion = \"{version}\"\n{options}");
+            std::fs::write(&path, toml).unwrap();
+            Lockfile::read(&path).unwrap()
+        };
+        let flavored = "[tools.tool.options]\nflavor = \"a\"\n";
+        let before = version_only("1.0.0", "");
+        assert_eq!(
+            change(&before, &version_only("1.0.0", flavored), "1.0.0"),
+            [EntryChange::OptionsChange]
+        );
+        assert_eq!(
+            change(&before, &version_only("1.1.0", ""), "1.1.0"),
+            [EntryChange::VersionChange {
+                from: vec!["1.0.0".into()]
+            }]
+        );
+        assert_eq!(change(&before, &before, "1.0.0"), []);
     }
 
     #[test]

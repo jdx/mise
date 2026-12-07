@@ -8383,6 +8383,55 @@ pub(crate) fn get_locked_version(
         Ok(None)
     };
 
+    // Before 2026.12.3 a `pipx:` backend got none of the registry's default
+    // options, so its entries were recorded without them. Such a pin still
+    // names its version; what was resolved for it without the defaults does not
+    // apply anymore.
+    let recorded_without_defaults = |tool: &LockfileTool| -> Result<_> {
+        if !tool
+            .backend
+            .as_deref()
+            .is_some_and(|full| full.starts_with("pipx:"))
+        {
+            return Ok(None);
+        }
+        let (Some((options, _)), Some(backend)) = (binding_options(tool)?, backend) else {
+            return Ok(None);
+        };
+        let without = backend.lockfile_options(&request.without_registry_options(), target)?;
+        Ok((tool.options == without && without != options).then_some(options))
+    };
+    let adopt_defaults = |lockfile: &Lockfile| -> Result<Option<Lockfile>> {
+        let mut adopted = Vec::new();
+        for (index, tool) in lockfile.tools_for(short).into_iter().flatten().enumerate() {
+            if let Some(options) = recorded_without_defaults(tool)? {
+                adopted.push((index, options));
+            }
+        }
+        if adopted.is_empty() {
+            return Ok(None);
+        }
+        let mut lockfile = lockfile.clone();
+        if let Some(tools) = lockfile.tools_for_mut(short) {
+            for (index, options) in adopted {
+                let mut tool = lockfile_tool_with_request_options(&tools[index], &options);
+                tool.uv = None;
+                tools[index] = tool;
+            }
+        }
+        Ok(Some(lockfile))
+    };
+    // Only a miss looks again, so an entry with the defaults always wins.
+    let lookup = |lockfile: &Lockfile| -> Result<Option<LockfileTool>> {
+        if let Some(found) = lookup(lockfile)? {
+            return Ok(Some(found));
+        }
+        match adopt_defaults(lockfile)? {
+            Some(adopted) => lookup(&adopted),
+            None => Ok(None),
+        }
+    };
+
     match lookup(lockfile.as_ref()) {
         Err(err) if merged && err.downcast_ref::<AmbiguousRequestBinding>().is_some() => {
             // Nested configs pinning different versions make the merged view
