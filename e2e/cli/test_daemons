@@ -161,6 +161,38 @@ TOML
     "$(pwd -P)/bin/pitchfork"
   mise daemons stop
 )
+
+# A pitchfork in the bin directory of a tool mise already installed counts too,
+# as one built with `cargo install` lands in a mise-managed rust's cargo bin
+# directory. An activated shell finds it there, but mise's own PATH leaves
+# mise-managed directories out. Here only the dummy tool provides pitchfork,
+# and `mise run` of a task with daemons starts them offline without
+# installing one.
+mkdir -p "$HOME/tool-pitchfork"
+(
+  cd "$HOME/tool-pitchfork"
+  cat >mise.toml <<'TOML'
+[tools]
+dummy = "1.0.0"
+[daemons.api]
+run = "sleep 30"
+[tasks.uses-api]
+run = "echo task-ran"
+daemons = ["api"]
+TOML
+  mise install dummy@1.0.0
+  dummy_bin="$MISE_DATA_DIR/installs/dummy/1.0.0/bin"
+  cp ~/bin/pitchfork "$dummy_bin/pitchfork"
+  export PATH="${PATH//$HOME\/bin:/}"
+  assert_fail "command -v pitchfork"
+  : >"$DAEMON_LOG"
+  assert_contains "mise run uses-api" 'task-ran'
+  assert_contains "cat '$DAEMON_LOG'" 'config add'
+  assert "test ! -d '$MISE_DATA_DIR/installs/pitchfork'"
+  assert "jq -r .bin '$(daemon_state_dir "$HOME/tool-pitchfork")/state.json'" \
+    "$dummy_bin/pitchfork"
+  mise daemons stop
+)
 assert_contains "cat '$DAEMON_LOG'" 'args=stop '
 assert_fail "MISE_EXPERIMENTAL=0 mise daemons ls"
 assert_fail "MISE_SAFE=1 mise daemons start"
