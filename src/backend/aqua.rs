@@ -4499,20 +4499,18 @@ impl AquaBackend {
 
         // Two executables must not end up with one command name, or the second link would
         // replace the first, or `.mise-bins` would expose only one of them. Names in
-        // different directories count too, unless no rename is involved: a package may
-        // ship two commands of one name, and that is not this option's doing.
+        // different directories count too. Links that already shared a name are one command:
+        // a recipe entry can list several candidate paths for its file (a per-architecture
+        // and a universal macOS build), and `rename_exe` renames them alike.
         let file_name = |path: &Path| {
             path.file_name()
                 .map(|name| name.to_string_lossy().to_lowercase())
                 .unwrap_or_default()
         };
-        let mut final_names: HashMap<String, (&AquaFileLink, bool)> = HashMap::new();
+        let mut final_names: HashMap<String, &AquaFileLink> = HashMap::new();
         for (before, after) in links.iter().zip(&renamed) {
-            let was_renamed = before.dst != after.dst;
-            if let Some((other, other_renamed)) =
-                final_names.insert(file_name(&after.dst), (before, was_renamed))
-                && fold(&other.dst) != fold(&before.dst)
-                && (was_renamed || other_renamed)
+            if let Some(other) = final_names.insert(file_name(&after.dst), before)
+                && file_name(&other.dst) != file_name(&before.dst)
             {
                 bail!(
                     "rename_exe gives `{}` and `{}` the same name, `{}`",

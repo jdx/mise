@@ -2617,9 +2617,17 @@ fn test_rename_exe_rejects_one_command_name_for_executables_in_two_directories()
         .unwrap_err()
         .to_string();
     assert!(err.contains("the same name, `two`"), "{err}");
-    // A package that ships one name twice is not rename_exe's doing.
+    // Paths that share a name are one command: candidate paths for one recipe entry, such
+    // as a per-architecture and a universal macOS build, rename alike.
     let pkg = files_pkg(&[("run", Some("dir1/run")), ("run", Some("dir2/run"))]);
     assert!(renamed_dsts(&pkg, root, r#"{ other = "x" }"#).is_ok());
+    assert_eq!(
+        renamed_dsts(&pkg, root, r#""x""#).unwrap(),
+        vec![
+            (root.join("dir1/run"), root.join("dir1/x")),
+            (root.join("dir2/run"), root.join("dir2/x")),
+        ]
+    );
 }
 
 #[cfg(unix)]
