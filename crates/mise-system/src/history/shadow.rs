@@ -2365,6 +2365,10 @@ impl HistoryRepo {
         let url = url::Url::from_file_path(destination)
             .map_err(|_| eyre::eyre!("cannot address {}", display_path(destination)))?;
         self.git.run(PlumbingCall::new([
+            // the user's configuration is not read, so `GIT_PROTOCOL_FROM_USER=0`
+            // would otherwise refuse the file transport of this private copy
+            "-c",
+            "protocol.file.allow=always",
             "push",
             "--quiet",
             "--mirror",
