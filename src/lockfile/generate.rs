@@ -1728,6 +1728,15 @@ pub async fn populate_uv_locks(
             .await
             .is_none()
         {
+            // uv configured as a tool but not installed is a setup the user can fix, and a
+            // lock that kept the old graph would pass for an updated one. Without
+            // uv as a tool, or while an install is locking, locking goes on.
+            if !best_effort && backend.uv_configured(config).await {
+                bail!(
+                    "{} dependency graph needs uv >= 0.12.10, which is in the config but not installed; run `mise install uv` and then `mise lock` again",
+                    ba.short
+                );
+            }
             warn!(
                 "{} dependency graph skipped: uv >= 0.12.10 is unavailable; install uv and run `mise lock` again",
                 ba.short
