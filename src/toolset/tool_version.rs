@@ -2005,27 +2005,55 @@ fn has_linked_version(ba: &BackendArg, version: &str) -> bool {
 }
 
 /// Whether any of `dirs`, in install-path lookup order, holds a link the
-/// request could select. A link is skipped when the same name exists in an
-/// earlier dir, because lookup finds that instead: a shared link must not
-/// exempt the request from the lockfile while a regular install runs. Like
-/// lookup, an earlier entry that does not exist (a broken link) hides nothing.
+/// request could select. Once a dir holds anything the request could select,
+/// links in later dirs no longer count: lookup and resolution take what the
+/// earlier dir has, so a shared link must not exempt the request from the
+/// lockfile while a regular install runs. Like lookup, an entry that does not
+/// exist (a broken link) is not something the request selects.
 fn has_linked_version_in(
     ba: &BackendArg,
     dirs: impl IntoIterator<Item = PathBuf>,
     version: &str,
 ) -> bool {
     let backend = ba.backend().ok();
-    let dirs: Vec<PathBuf> = dirs.into_iter().collect();
-    dirs.iter().enumerate().any(|(i, dir)| {
-        fs::read_dir(dir).is_ok_and(|entries| {
-            entries.flatten().any(|entry| {
-                is_linked_version_entry(ba, &entry, version, backend.as_deref())
-                    && !dirs[..i]
-                        .iter()
-                        .any(|earlier| earlier.join(entry.file_name()).exists())
-            })
-        })
-    })
+    let backend = backend.as_deref();
+    let mut dirs = dirs.into_iter().peekable();
+    while let Some(dir) = dirs.next() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let entries: Vec<_> = entries.flatten().collect();
+        if entries
+            .iter()
+            .any(|entry| is_linked_version_entry(ba, entry, version, backend))
+        {
+            return true;
+        }
+        if dirs.peek().is_some()
+            && entries
+                .iter()
+                .any(|entry| is_selectable_entry(entry, version, backend))
+        {
+            return false;
+        }
+    }
+    false
+}
+
+/// Whether `entry` is an installation, or a link to one, that a request for
+/// `version` could select.
+fn is_selectable_entry(
+    entry: &fs::DirEntry,
+    version: &str,
+    backend: Option<&dyn backend::Backend>,
+) -> bool {
+    let name = entry.file_name();
+    let name = name.to_string_lossy();
+    if name.starts_with('.') || !linked_name_satisfies(&name, version, backend) {
+        return false;
+    }
+    // Only a link has to be followed to know it leads somewhere.
+    entry.file_type().is_ok_and(|t| t.is_dir()) || entry.path().exists()
 }
 
 fn is_linked_version_entry(
@@ -2669,6 +2697,29 @@ mod tests {
         fs::create_dir_all(backend.installs_path().join("2.0.0"))?;
         assert!(!has_linked_version_in(&backend, dirs(), "2.0.0"));
         assert!(!has_linked_version_in(&backend, dirs(), "2"));
+
+        Ok(())
+    }
+
+    /// A regular install in the user's dir that the request could select is
+    /// what resolution takes, so a shared link under another name does not
+    /// exempt the request either.
+    #[test]
+    fn has_linked_version_in_ignores_shared_links_behind_a_selectable_install() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let backend = test_backend(temp_dir.path().join("installs").join("dummy"));
+        fs::create_dir_all(backend.installs_path().join("2.1.0"))?;
+        let shared = temp_dir.path().join("shared").join("dummy");
+        fs::create_dir_all(&shared)?;
+        let external_target = temp_dir.path().join("external").join("tool");
+        fs::create_dir_all(&external_target)?;
+        crate::file::make_symlink_or_file(&external_target, &shared.join("2.2.0"))?;
+
+        let dirs = || [backend.installs_path().to_path_buf(), shared.clone()];
+        assert!(!has_linked_version_in(&backend, dirs(), "latest"));
+        assert!(!has_linked_version_in(&backend, dirs(), "2"));
+        // Nothing in the user's dir is 2.2.0, so the link is what runs.
+        assert!(has_linked_version_in(&backend, dirs(), "2.2.0"));
 
         Ok(())
     }
