@@ -428,7 +428,6 @@ pub fn should_exit_early(
         return false;
     }
     if deps_sources_changed() {
-        trace!("deps source changed");
         return false;
     }
     // The fast path already decided this run is necessary. Check it only after
@@ -495,38 +494,19 @@ fn have_files_been_modified(watch_files: BTreeSet<PathBuf>) -> bool {
     modified
 }
 
-/// The mtime of `path` in nanoseconds since the epoch, if it exists.
-fn mtime_nanos(path: &Path) -> Option<u128> {
-    let mtime = path.metadata().and_then(|m| m.modified()).ok()?;
-    Some(
-        mtime
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos(),
-    )
-}
-
-/// Whether a deps source the session recorded changed or went away, or one
-/// of its glob patterns now matches a file it did not. Each source is compared
-/// with its own recorded mtime rather than with `latest_update`, so a source
-/// dated in the future cannot hide a later edit to a config file.
+/// Whether the files behind the deps sources the session recorded changed:
+/// one was edited, added or removed. They are fingerprinted rather than
+/// compared with `latest_update`, so a source dated in the future cannot
+/// hide a later edit to a config file.
 fn deps_sources_changed() -> bool {
-    let sources = &PREV_SESSION.deps_sources;
-    if let Some(source) = sources
-        .iter()
-        .find(|source| mtime_nanos(&source.path) != Some(source.mtime))
-    {
-        trace!("deps source changed: {}", source.path.display());
-        return true;
-    }
-    if PREV_SESSION.deps_source_patterns.is_empty() {
+    let Some(deps) = &PREV_SESSION.deps_sources else {
         return false;
+    };
+    let changed = crate::deps::source_fingerprint(&deps.paths, &deps.patterns) != deps.fingerprint;
+    if changed {
+        trace!("deps sources changed");
     }
-    let known: HashSet<&PathBuf> = sources.iter().map(|source| &source.path).collect();
-    PREV_SESSION
-        .deps_source_patterns
-        .iter()
-        .any(|pattern| !pattern.new_matches(&known).is_empty())
+    changed
 }
 
 fn have_trust_state_dirs_been_modified() -> bool {
@@ -584,14 +564,10 @@ pub struct HookEnvSession {
     /// without comparing directory mtimes that unrelated files would also change.
     #[serde(default)]
     pub watch_patterns: Vec<WatchPattern>,
-    /// The sources of the `auto = true` deps providers the staleness warning
-    /// checked, so a change to one warns at the next prompt.
+    /// The sources of the `auto = true` deps providers that the staleness
+    /// warning checked, so a change to one warns at the next prompt.
     #[serde(default)]
-    deps_sources: Vec<DepsSource>,
-    /// The glob patterns among those sources, so a file that starts to match
-    /// one also warns.
-    #[serde(default)]
-    deps_source_patterns: Vec<WatchPattern>,
+    deps_sources: Option<DepsSources>,
     #[serde(default, with = "session_paths::option")]
     dir: Option<PathBuf>,
     env_var_hash: String,
@@ -603,20 +579,14 @@ pub struct HookEnvSession {
     hook_env_shortcuts_unset: bool,
 }
 
-/// A deps source and its mtime in nanoseconds when the session was written.
+/// Deps sources as configured, which stay few however many files they cover,
+/// and a fingerprint of the files they covered when the session was written.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct DepsSource {
-    #[serde(with = "session_paths::one")]
-    path: PathBuf,
-    mtime: u128,
-}
-
-/// What `hook-env` watches for the deps staleness warning: the source files and
-/// directories it checked, and the glob patterns that could match more.
-#[derive(Debug, Default)]
-pub struct DepsSourceWatch {
-    pub files: BTreeSet<PathBuf>,
-    pub patterns: Vec<WatchFilePattern>,
+struct DepsSources {
+    #[serde(with = "session_paths")]
+    paths: Vec<PathBuf>,
+    patterns: Vec<String>,
+    fingerprint: String,
 }
 
 /// A [[watch_files]] pattern, and the directory it is relative to if it has one.
@@ -700,23 +670,6 @@ mod session_paths {
     ) -> std::result::Result<T, D::Error> {
         let paths = Vec::<SessionPath>::deserialize(deserializer)?;
         Ok(paths.into_iter().map(PathBuf::from).collect())
-    }
-
-    pub(crate) mod one {
-        use super::*;
-
-        pub(crate) fn serialize<S: Serializer>(
-            path: &PathBuf,
-            serializer: S,
-        ) -> std::result::Result<S::Ok, S::Error> {
-            SessionPath::from(path).serialize(serializer)
-        }
-
-        pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
-            deserializer: D,
-        ) -> std::result::Result<PathBuf, D::Error> {
-            Ok(SessionPath::deserialize(deserializer)?.into())
-        }
     }
 
     pub(crate) mod option {
@@ -834,20 +787,16 @@ pub async fn build_session(
     aliases: indexmap::IndexMap<String, String>,
     loaded_tools: IndexSet<String>,
     watch_files: BTreeSet<WatchFilePattern>,
-    deps_sources: DepsSourceWatch,
+    deps_sources: crate::deps::SourceWatch,
     config_paths: IndexSet<PathBuf>,
 ) -> Result<HookEnvSession> {
     let mut max_modtime = UNIX_EPOCH;
-    let watch_patterns = to_watch_patterns(&watch_files);
-    let deps_source_patterns = to_watch_patterns(&deps_sources.patterns);
-    // Kept out of `max_modtime`: each is compared with its own mtime.
-    let deps_sources: Vec<DepsSource> = deps_sources
-        .files
-        .into_iter()
-        .filter_map(|path| {
-            Some(DepsSource {
-                mtime: mtime_nanos(&path)?,
-                path,
+    let watch_patterns: Vec<WatchPattern> = watch_files
+        .iter()
+        .flat_map(|wfp| {
+            wfp.patterns.iter().map(|pattern| WatchPattern {
+                root: wfp.root.clone(),
+                pattern: pattern.clone(),
             })
         })
         .collect();
@@ -923,29 +872,17 @@ pub async fn build_session(
         tera_files: config.tera_files.clone(),
         watch_files: resolved_watch_files.into_iter().collect(),
         watch_patterns,
-        deps_sources,
-        deps_source_patterns,
+        deps_sources: (!deps_sources.is_empty()).then(|| DepsSources {
+            fingerprint: deps_sources.fingerprint(),
+            paths: deps_sources.paths.into_iter().collect(),
+            patterns: deps_sources.patterns.into_iter().collect(),
+        }),
         loaded_configs,
         loaded_tools,
         config_paths,
         latest_update: mtime_to_millis(max_modtime),
         hook_env_shortcuts_unset: !settings.hook_env.chpwd_only && cache_ttl_ms == 0,
     })
-}
-
-/// Each pattern of `watch_files` with the directory it is relative to.
-fn to_watch_patterns<'a>(
-    watch_files: impl IntoIterator<Item = &'a WatchFilePattern>,
-) -> Vec<WatchPattern> {
-    watch_files
-        .into_iter()
-        .flat_map(|wfp| {
-            wfp.patterns.iter().map(|pattern| WatchPattern {
-                root: wfp.root.clone(),
-                pattern: pattern.clone(),
-            })
-        })
-        .collect()
 }
 
 pub(crate) fn get_watch_files(

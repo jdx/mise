@@ -213,7 +213,7 @@ pub(crate) struct Staleness<'a> {
     /// The source paths of the providers it checked
     pub(crate) sources: Vec<PathBuf>,
     /// The glob patterns among those providers' sources
-    pub(crate) source_globs: Vec<(PathBuf, String)>,
+    pub(crate) source_globs: Vec<String>,
 }
 
 /// Engine that discovers and runs deps providers
@@ -571,13 +571,9 @@ impl DepsEngine {
         {
             let result = p.rendered(effective_env).and_then(|rendered| {
                 staleness.sources.extend(rendered.sources());
-                let base = rendered.base();
-                let root = base.config_root();
-                staleness.source_globs.extend(
-                    base.source_globs()
-                        .into_iter()
-                        .map(|pattern| (root.clone(), pattern)),
-                );
+                staleness
+                    .source_globs
+                    .extend(rendered.base().source_globs());
                 let cmd = rendered.install_command()?;
                 let command_hash = cmd.freshness_hash();
                 let runtimes = runtimes::resolve(&rendered.runtimes(), effective_env, &cmd);

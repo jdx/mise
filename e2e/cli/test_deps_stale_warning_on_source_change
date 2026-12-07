@@ -4,9 +4,10 @@ set -euo pipefail
 # In an activated shell, editing a source of an `auto = true` deps provider
 # warns at the next prompt, without leaving and re-entering the directory.
 
-mkdir -p inputs/nested schema
+mkdir -p inputs/nested schema many
 echo a >inputs/nested/a.txt
 echo one >schema/one.txt
+for i in $(seq 3000); do : >"many/$i.txt"; done
 cat >mise.toml <<'EOF'
 [settings]
 experimental = true
@@ -28,6 +29,12 @@ auto = true
 sources = ["schema/*.txt"]
 outputs = ["glob.out"]
 run = "touch glob.out"
+
+[deps.many]
+auto = true
+sources = ["many/*.txt"]
+outputs = ["many.out"]
+run = "touch many.out"
 EOF
 echo foo >hello.txt
 mise deps
@@ -68,6 +75,17 @@ prompt
 echo two >schema/two.txt
 prompt
 assert_contains_text "$(cat prompt.log)" "glob ("
+mise deps
+prompt
+
+# The session holds a glob, not the 3000 files it matches, so a wide one
+# still fits in the environment, and a new match still warns.
+if [[ ${#__MISE_SESSION} -ge 2000 ]]; then
+  fail "__MISE_SESSION is ${#__MISE_SESSION} bytes"
+fi
+echo 3001 >many/3001.txt
+prompt
+assert_contains_text "$(cat prompt.log)" "many ("
 mise deps
 prompt
 

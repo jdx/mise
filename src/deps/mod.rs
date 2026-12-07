@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,7 +9,6 @@ use eyre::{Result, bail};
 use crate::config::{Config, Settings, SettingsExt};
 use crate::file::{self, display_filename, display_path};
 use crate::hash::hash_to_str;
-use crate::hook_env::{DepsSourceWatch, WatchFilePattern};
 use crate::{dirs, env};
 
 pub use engine::{DepsEngine, DepsOptions, DepsStepResult};
@@ -307,28 +306,91 @@ pub trait DepsProvider: Debug + Send + Sync {
     }
 }
 
+/// The deps sources `hook-env` watches for the staleness warning, as the
+/// providers configure them: the paths, and the glob patterns. They stay few
+/// however many files they cover, so the shell session can hold them.
+#[derive(Debug, Default)]
+pub struct SourceWatch {
+    pub(crate) paths: BTreeSet<PathBuf>,
+    pub(crate) patterns: BTreeSet<String>,
+}
+
+impl SourceWatch {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.paths.is_empty() && self.patterns.is_empty()
+    }
+
+    pub(crate) fn fingerprint(&self) -> String {
+        source_fingerprint(&self.paths, &self.patterns)
+    }
+}
+
+/// A digest of the files behind deps sources and their mtimes: each path, the
+/// files the patterns match, and the files inside any directory among them
+/// down to the depth `state::hash_sources` reads. Editing, adding or removing
+/// one of those files changes it.
+pub(crate) fn source_fingerprint<'a>(
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+    patterns: impl IntoIterator<Item = &'a String>,
+) -> String {
+    let matches = patterns
+        .into_iter()
+        .filter_map(|pattern| glob::glob(pattern).ok())
+        .flat_map(|matches| matches.flatten());
+    let mut files = BTreeSet::new();
+    for path in paths.into_iter().cloned().chain(matches) {
+        add_source_files(&mut files, path, state::SOURCE_DIR_DEPTH);
+    }
+    let mtimes: Vec<(PathBuf, Option<u128>)> = files
+        .into_iter()
+        .map(|file| {
+            let mtime = file.metadata().and_then(|m| m.modified()).ok();
+            let nanos = mtime.map(|t| t.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos());
+            (file, nanos)
+        })
+        .collect();
+    hash_to_str(&mtimes)
+}
+
+/// Add `path` to `files` if it exists. A directory brings its entries down to
+/// `depth` levels, and keeps itself so an entry added to it is noticed.
+fn add_source_files(files: &mut BTreeSet<PathBuf>, path: PathBuf, depth: usize) {
+    if path.is_dir() {
+        if depth == 0 {
+            return;
+        }
+        if let Ok(entries) = std::fs::read_dir(&path) {
+            for entry in entries.flatten() {
+                add_source_files(files, entry.path(), depth - 1);
+            }
+        }
+        files.insert(path);
+    } else if path.exists() {
+        files.insert(path);
+    }
+}
+
 /// Warn if any auto-enabled deps providers are stale.
 ///
-/// Returns what `hook-env` should watch so a change to one of the checked
-/// providers' sources warns at the next prompt, not only after the next
-/// directory change: the existing source files, the files inside directory
-/// sources down to the depth their hashes cover, and the glob patterns.
+/// Returns the sources of the providers it checked, for `hook-env` to watch:
+/// a change to one then warns at the next prompt, not only after the next
+/// directory change.
 pub fn notify_if_stale(
     config: &Arc<Config>,
     effective_env: &BTreeMap<String, String>,
-) -> DepsSourceWatch {
+) -> SourceWatch {
     // Skip in shims or quiet mode
     if *env::__MISE_SHIM || Settings::get().quiet {
-        return DepsSourceWatch::default();
+        return SourceWatch::default();
     }
 
     // Check if this feature is enabled
     if !Settings::get().status.show_deps_stale {
-        return DepsSourceWatch::default();
+        return SourceWatch::default();
     }
 
     let Ok(engine) = DepsEngine::new(config) else {
-        return DepsSourceWatch::default();
+        return SourceWatch::default();
     };
 
     let staleness = engine.check_staleness(effective_env);
@@ -341,38 +403,20 @@ pub fn notify_if_stale(
         let summary = providers.join(", ");
         warn!("deps: {summary}; run `mise deps`");
     }
-    let mut watch = DepsSourceWatch::default();
-    for source in staleness.sources {
-        add_watched_source(&mut watch.files, source, state::SOURCE_DIR_DEPTH);
-    }
-    watch.patterns = staleness
-        .source_globs
-        .into_iter()
-        .map(|(root, pattern)| WatchFilePattern {
-            root: Some(root),
-            patterns: vec![pattern],
-        })
+    // The checked sources include each glob's matches, which the patterns
+    // stand for: keep only the paths the providers name directly.
+    let patterns: BTreeSet<String> = staleness.source_globs.into_iter().collect();
+    let matched: HashSet<PathBuf> = patterns
+        .iter()
+        .filter_map(|pattern| glob::glob(pattern).ok())
+        .flat_map(|matches| matches.flatten())
         .collect();
-    watch
-}
-
-/// Add `path` to `watched` if it exists. A directory brings its entries down
-/// to `depth` levels, which is what `state::hash_sources` reads, and keeps
-/// itself so an entry added to it is noticed.
-fn add_watched_source(watched: &mut BTreeSet<PathBuf>, path: PathBuf, depth: usize) {
-    if path.is_dir() {
-        if depth == 0 {
-            return;
-        }
-        if let Ok(entries) = std::fs::read_dir(&path) {
-            for entry in entries.flatten() {
-                add_watched_source(watched, entry.path(), depth - 1);
-            }
-        }
-        watched.insert(path);
-    } else if path.exists() {
-        watched.insert(path);
-    }
+    let paths = staleness
+        .sources
+        .into_iter()
+        .filter(|source| !matched.contains(source))
+        .collect();
+    SourceWatch { paths, patterns }
 }
 
 /// Marker recording that mise created `path` (e.g. an auto-created venv). It
