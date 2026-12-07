@@ -831,7 +831,7 @@ static TERA: Lazy<Tera> = Lazy::new(|| {
     tera.register_filter(
         "canonicalize",
         move |s: &str, _: Kwargs, _: &State| -> TeraResult<Value> {
-            let p = Path::new(s).canonicalize()?;
+            let p = dunce::canonicalize(s)?;
             Ok(Value::from(p.to_string_lossy().to_string()))
         },
     );
@@ -1397,7 +1397,10 @@ static TERA1: Lazy<tera1::Tera> = Lazy::new(|| {
         "absolute",
         tera1_path_filter(|p| Ok(p.absolutize()?.to_path_buf())),
     );
-    tera.register_filter("canonicalize", tera1_path_filter(|p| p.canonicalize()));
+    tera.register_filter(
+        "canonicalize",
+        tera1_path_filter(|p| dunce::canonicalize(p)),
+    );
     tera.register_filter(
         "dirname",
         move |value: &JsonValue, _: &HashMap<String, JsonValue>| {
