@@ -8,6 +8,9 @@ repository="$MISE_STATE_DIR/history/repo.git"
 echo one >~/.rehomerc
 assert_succeed "mise dotfiles track ~/.rehomerc"
 assert "git --git-dir=$repository show HEAD:home/.rehomerc" one
+mkdir -p ~/.rehomedir
+echo inside >~/.rehomedir/file
+assert_succeed "mise dotfiles track ~/.rehomedir"
 echo manual >~/.manualrc
 assert_succeed "mise dotfiles track --no-autosave ~/.manualrc"
 assert "git --git-dir=$repository show HEAD:home/.manualrc" manual
@@ -45,6 +48,17 @@ chmod +x "$TMPDIR/broken-git/git"
 assert_fail "PATH=$TMPDIR/broken-git:\$PATH mise dotfiles save --rehome" "writing the checkpoint"
 assert_fail "mise dotfiles save" "mise dot save --rehome"
 assert "git --git-dir=$repository show HEAD:home/.rehomerc" one
+
+# a --rehome that cannot read a path in the new home leaves the move
+# unconfirmed; root reads it anyway, so this only holds for other users
+mkdir -p "$alt/.rehomedir"
+echo inside >"$alt/.rehomedir/file"
+if [ "$(id -u)" != 0 ]; then
+  chmod 000 "$alt/.rehomedir"
+  assert_fail "mise dotfiles save --rehome" "could not read"
+  chmod 700 "$alt/.rehomedir"
+  assert_fail "mise dotfiles save" "mise dot save --rehome"
+fi
 
 # a file saved only on request is captured from the new home too
 echo "manual two" >"$alt/.manualrc"

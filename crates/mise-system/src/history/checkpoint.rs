@@ -404,6 +404,32 @@ impl Store {
         let record_home_after = match &self.repo {
             Some(repo) => {
                 let published = |uuid: &str| index.entries.iter().any(|entry| entry.uuid == uuid);
+                // confirming a move takes every file under `~`: one this
+                // walk could not read keeps its old-home version, so the
+                // move stays unconfirmed until it can
+                if draft.rehome {
+                    let home = super::sync::layout::Roots::current().home;
+                    let unreadable: Vec<&str> = walk
+                        .omitted
+                        .iter()
+                        .filter(|omitted| omitted.reason.starts_with("unreadable:"))
+                        .filter(|omitted| {
+                            mise_util::path::strip_prefix_fs(
+                                &mise_util::file::replace_path(&omitted.path),
+                                &home,
+                            )
+                            .is_some()
+                        })
+                        .map(|omitted| omitted.path.as_str())
+                        .collect();
+                    if !unreadable.is_empty() {
+                        eyre::bail!(
+                            "--rehome could not read {} in the new home; make {} readable and run it again",
+                            unreadable.join(", "),
+                            if unreadable.len() == 1 { "it" } else { "them" },
+                        );
+                    }
+                }
                 if !draft.rehome
                     && let Some(previous) =
                         super::home_root::moved_from(repo, parent_commit.as_deref(), &published)?
