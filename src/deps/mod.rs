@@ -350,7 +350,7 @@ fn glob_matches<'a>(
         .flat_map(|matches| matches.flatten())
 }
 
-/// A digest of the files behind deps sources and their mtimes: each path, the
+/// A digest of the files behind deps sources and their [`FileStamp`]s: each path, the
 /// files the patterns match, and the files inside any directory among them
 /// down to the depth `state::hash_sources` reads. Editing, adding or removing
 /// one of those files changes it.
@@ -362,14 +362,43 @@ pub(crate) fn source_fingerprint<'a>(
     for path in paths.into_iter().cloned().chain(glob_matches(patterns)) {
         add_source_files(&mut files, path, state::SOURCE_DIR_DEPTH);
     }
-    let mtimes: Vec<(PathBuf, Option<SystemTime>)> = files
+    let stamps: Vec<(PathBuf, Option<FileStamp>)> = files
         .into_iter()
         .map(|file| {
-            let mtime = file.metadata().and_then(|m| m.modified()).ok();
-            (file, mtime)
+            let stamp = file.metadata().ok().map(|m| FileStamp::new(&m));
+            (file, stamp)
         })
         .collect();
-    hash_to_str(&mtimes)
+    hash_to_str(&stamps)
+}
+
+/// What one `stat` says about a source file: its size and mtime, and on unix
+/// its inode and ctime. A file replaced by one with the same mtime (`cp -p`,
+/// moving an older file into place, extracting an archive) still differs in
+/// these, while an untouched file keeps them all.
+#[derive(Hash)]
+struct FileStamp {
+    len: u64,
+    mtime: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: (i64, i64),
+}
+
+impl FileStamp {
+    fn new(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: metadata.len(),
+            mtime: metadata.modified().ok(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
+            #[cfg(unix)]
+            ctime: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
 }
 
 /// Add `path` to `files` if it exists. A directory brings its entries down to

@@ -72,6 +72,17 @@ mise deps
 prompt
 assert_not_contains_text "$(cat prompt.log)" "deps:"
 
+# A source replaced by a file of the same size and mtime, as `cp -p` or
+# moving an older file into place leaves it.
+echo baz >hello.new
+touch -r hello.txt hello.new
+mv hello.new hello.txt
+prompt
+assert_contains_text "$(cat prompt.log)" "deps: hello (hello.txt changed)"
+mise deps
+prompt
+assert_not_contains_text "$(cat prompt.log)" "deps:"
+
 # A file edited in place inside a directory source leaves the directory's
 # own mtime alone.
 sleep 0.1
