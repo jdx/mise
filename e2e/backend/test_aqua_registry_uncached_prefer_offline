@@ -16,6 +16,19 @@ class Handler(TestHandler):
     def do_GET(self):
         if self.path.startswith("/stalled/"):
             time.sleep(8)
+        if self.path == "/slow/registry.yaml":
+            # four seconds in all, with no single wait as long as three
+            with open(self.translate_path("/registry/registry.yaml"), "rb") as f:
+                body = f.read()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            for part in (body[:10], body[10:20], body[20:]):
+                self.wfile.write(part)
+                self.wfile.flush()
+                if part != body[20:]:
+                    time.sleep(2)
+            return
         super().do_GET()
 PY
 cat <<YAML >server/registry/registry.yaml
@@ -33,10 +46,14 @@ export MISE_URL_REPLACEMENTS="{\"https://api.github.com\":\"http://127.0.0.1:$HT
 # offline never downloads it
 assert_fail_contains "MISE_OFFLINE=1 mise x aqua:acme/acme-tool@1.0.0 -- acme-tool" "offline mode is enabled"
 
-# a server that does not answer gets the short prefer-offline timeout
+# a server that does not answer is given up on after a few seconds
 assert_fail_contains "MISE_AQUA_REGISTRIES=http://127.0.0.1:$HTTP_PORT/stalled mise x aqua:acme/acme-tool@1.0.0 -- acme-tool" "stalled/registry.yaml: error sending request"
 
 assert "mise x aqua:acme/acme-tool@1.0.0 -- acme-tool" "acme-tool-ran"
+
+# a download that takes longer than that but keeps arriving is not cut off
+mise uninstall aqua:acme/acme-tool@1.0.0
+assert "MISE_AQUA_REGISTRIES=http://127.0.0.1:$HTTP_PORT/slow mise x aqua:acme/acme-tool@1.0.0 -- acme-tool" "acme-tool-ran"
 
 # the cached copy is then enough, even with the registry gone
 rm server/registry/registry.yaml

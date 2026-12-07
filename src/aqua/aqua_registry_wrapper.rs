@@ -1,12 +1,14 @@
 use crate::config::{Settings, SettingsExt};
-use crate::http::{Client, HTTP, HTTP_FETCH};
+use crate::http::{Client, ClientKind, HTTP};
 use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::{dirs, duration};
 use aqua_registry::{AquaRegistryError, CompiledRegistry, ParsedRegistry, RegistryCache};
 use eyre::Result;
+use mise_util::network;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock as Lazy};
+use std::time::Duration;
 use tokio::sync::{Mutex, OnceCell};
 use url::Url;
 
@@ -229,13 +231,16 @@ impl DownloadedRegistry {
 
     async fn load_registry(&self) -> aqua_registry::Result<Arc<ActiveRegistry>> {
         let registry_url = self.registry_url.as_str();
-        let source = self.registry_source(registry_url).await?;
+        let (source, downloaded) = self.registry_source(registry_url).await?;
         let source_hash = RegistryCache::source_hash(&source);
 
         if let Some(registry) = self
             .load_compiled_registry(registry_url, &source_hash)
             .await
         {
+            if downloaded {
+                self.cache.write_source(registry_url, &source)?;
+            }
             spawn_stale_compiled_prune(
                 self.cache.clone(),
                 registry_url.to_string(),
@@ -244,15 +249,13 @@ impl DownloadedRegistry {
             return Ok(Arc::new(ActiveRegistry::Compiled(registry)));
         }
 
-        let registry = match parse_registry_source(registry_url.to_string(), source).await {
-            Ok(registry) => registry,
-            Err(err) => {
-                // Left in the cache, prefer-offline would read this copy forever.
-                // There may be none to remove, as with a `file://` registry.
-                let _ = std::fs::remove_file(self.cache.source_path(registry_url));
-                return Err(err);
-            }
-        };
+        // Cache a download only once it has parsed: prefer-offline would go on
+        // reading a broken copy.
+        let unsaved = downloaded.then(|| source.clone());
+        let registry = parse_registry_source(registry_url.to_string(), source).await?;
+        if let Some(source) = unsaved {
+            self.cache.write_source(registry_url, &source)?;
+        }
         spawn_compiled_registry_cache_writer(
             registry_url.to_string(),
             self.cache.clone(),
@@ -294,16 +297,19 @@ impl DownloadedRegistry {
         }
     }
 
-    async fn registry_source(&self, registry_url: &str) -> aqua_registry::Result<String> {
+    /// The registry's YAML, and whether it was just downloaded and is still to
+    /// be cached.
+    async fn registry_source(&self, registry_url: &str) -> aqua_registry::Result<(String, bool)> {
         if Url::parse(registry_url).is_ok_and(|url| url.scheme() == "file") {
-            return download_registry_source(registry_url, &HTTP).await;
+            let source = download_registry_source(registry_url, &HTTP).await?;
+            return Ok((source, false));
         }
 
         if let Some(source) = self
             .cache
             .read_fresh_source(registry_url, self.source_cache_ttl)?
         {
-            return Ok(source);
+            return Ok((source, false));
         }
 
         // prefer-offline takes a cached copy however old it is. With none there is
@@ -313,16 +319,23 @@ impl DownloadedRegistry {
             && let Some(source) = self.cache.read_source(registry_url)?
         {
             trace!("using cached aqua registry source due to prefer-offline mode");
-            return Ok(source);
+            return Ok((source, false));
         }
 
-        // The fetch client gives a prefer-offline command its short timeout, so a
-        // server that does not answer cannot hold up a shell prompt.
-        let client: &Client = if self.prefer_offline {
-            &HTTP_FETCH
-        } else {
-            &HTTP
-        };
+        // A prefer-offline command gives up after a few seconds on a server that
+        // is not answering, but lets a slow download that is still arriving
+        // finish: the limit is on each wait, not on the whole transfer.
+        let settings = Settings::get();
+        let short;
+        let client: &Client =
+            if self.prefer_offline && network::bound_remote_version_lookups(&settings) {
+                let timeout = network::http_timeout(&settings).min(Duration::from_secs(3));
+                short = Client::new(timeout, ClientKind::Http)
+                    .map_err(|err| AquaRegistryError::RegistryNotAvailable(format!("{err:#}")))?;
+                &short
+            } else {
+                &HTTP
+            };
         let pr = MultiProgressReport::get().add("aqua registry");
         let source = match download_registry_source(registry_url, client).await {
             Ok(source) => {
@@ -334,8 +347,7 @@ impl DownloadedRegistry {
                 return Err(err);
             }
         };
-        self.cache.write_source(registry_url, &source)?;
-        Ok(source)
+        Ok((source, true))
     }
 }
 
@@ -939,7 +951,8 @@ mod tests {
         let first = registry
             .registry_source(registry.registry_url.as_str())
             .await
-            .unwrap();
+            .unwrap()
+            .0;
 
         std::fs::write(
             registry_path,
@@ -949,7 +962,8 @@ mod tests {
         let second = registry
             .registry_source(registry.registry_url.as_str())
             .await
-            .unwrap();
+            .unwrap()
+            .0;
 
         assert!(first.contains("example/first"));
         assert!(second.contains("example/second"));
@@ -974,7 +988,8 @@ mod tests {
         let source = registry
             .registry_source(registry.registry_url.as_str())
             .await
-            .unwrap();
+            .unwrap()
+            .0;
 
         assert!(source.contains("example/direct"));
     }
@@ -984,7 +999,7 @@ mod tests {
         let mut server = mockito::Server::new_async().await;
         let mock = server
             .mock("GET", "/registry.yaml")
-            .with_body("packages: []\n")
+            .with_body("packages:\n  - name: example/tool\n    url: https://example.com/tool\n")
             .expect(1)
             .create_async()
             .await;
@@ -1002,8 +1017,7 @@ mod tests {
         let registry = first_downloaded_registry(&fetcher);
 
         for _ in 0..2 {
-            let source = registry.registry_source(&registry_url).await.unwrap();
-            assert_eq!(source, "packages: []\n");
+            registry.load_registry().await.unwrap();
         }
 
         mock.assert_async().await;
