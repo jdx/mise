@@ -1,5 +1,15 @@
 # Changelog
 
+## [2026.12.5](https://github.com/jdx/mise/releases/tag/v2026.12.5) - 2026-12-07
+
+### 🐛 Bug Fixes
+
+- **(task)** warn when a #USAGE line after the first block is ignored by @jdx in [#16548](https://github.com/jdx/mise/pull/16548)
+
+### 📦 Registry
+
+- add tgrep by @jdx in [#16558](https://github.com/jdx/mise/pull/16558)
+
 ## [2026.12.4](https://github.com/jdx/mise/releases/tag/v2026.12.4) - 2026-12-06
 
 ### 🚀 Features
