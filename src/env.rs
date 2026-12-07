@@ -454,6 +454,30 @@ pub fn set_current_dir<P: AsRef<Path>>(path: P) -> Result<()> {
     Ok(())
 }
 
+/// The `PATHEXT` a Windows install starts with.
+const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC";
+
+/// On Windows, give `PATHEXT` its default when it is unset or empty.
+///
+/// A command named without an extension is found through the extensions `PATHEXT` lists, both by
+/// mise's own lookups and by the programs it starts. Some launchers start mise with an environment
+/// that lacks it, such as an editor starting an MCP server: `npx` then matches no file, not even
+/// the `npx.cmd` node ships, and a shim reports that no version is set for it (#16580).
+///
+/// Call this before any other thread starts, as it may change the process environment.
+pub fn default_missing_pathext() {
+    if let Some(value) = pathext_default(cfg!(windows), std::env::var_os("PATHEXT").as_deref()) {
+        set_var("PATHEXT", value);
+    }
+}
+
+/// The `PATHEXT` to set, given the current value, `None` to leave it alone. A value with nothing in
+/// it lists no extension, so it is treated as unset. Any other value is the user's to keep.
+fn pathext_default(windows: bool, current: Option<&std::ffi::OsStr>) -> Option<&'static str> {
+    let unset = current.is_none_or(|v| v.to_string_lossy().split(';').all(|e| e.trim().is_empty()));
+    (windows && unset).then_some(DEFAULT_PATHEXT)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -890,5 +914,24 @@ mod tests {
             &format!(".MISE.{rand}.__selfdelete__.exe"),
             "mise"
         ));
+    }
+
+    #[test]
+    fn pathext_gets_the_default_when_unset_or_empty() {
+        use std::ffi::OsStr;
+        for current in [None, Some(""), Some(" "), Some(";;")] {
+            assert_eq!(
+                pathext_default(true, current.map(OsStr::new)),
+                Some(DEFAULT_PATHEXT),
+                "{current:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pathext_is_left_alone_when_set_or_not_on_windows() {
+        use std::ffi::OsStr;
+        assert_eq!(pathext_default(true, Some(OsStr::new(".EXE;.PS1"))), None);
+        assert_eq!(pathext_default(false, None), None);
     }
 }
