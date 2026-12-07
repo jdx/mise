@@ -839,26 +839,26 @@ impl ToolVersion {
         };
         let path = self.ba().installs_path().join(&pathname);
 
-        // handle non-symlinks on windows
-        // TODO: make this a utility function in xx
         #[cfg(windows)]
-        if path.is_file()
-            && let Ok(p) = file::read_to_string(&path).map(PathBuf::from)
-        {
-            let path = self.ba().installs_path().join(p);
-            if path.exists() {
-                return path
-                    .absolutize()
-                    .expect("failed to absolutize path")
-                    .to_path_buf();
-            }
+        if let Some(target) = windows_file_alias_target(self.ba().installs_path(), &path) {
+            return target;
         }
 
         // Check shared install directories if the primary path doesn't exist
         let path = if matches!(&self.request, ToolRequest::Path { .. }) {
             path
         } else {
-            env::find_in_shared_installs(path, &self.ba().tool_dir_name(), &pathname)
+            let path = env::find_in_shared_installs(path, &self.ba().tool_dir_name(), &pathname);
+            // An alias in a shared dir is a file too, relative to that dir.
+            #[cfg(windows)]
+            if !path.starts_with(self.ba().installs_path())
+                && let Some(target) = path
+                    .parent()
+                    .and_then(|tool_dir| windows_file_alias_target(tool_dir, &path))
+            {
+                return target;
+            }
+            path
         };
 
         // Only cache the resolved path if it actually exists on disk. Otherwise
@@ -1969,6 +1969,22 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 #[cfg(not(unix))]
 fn same_dir(a: &Path, b: &Path) -> bool {
     matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// The installation a Windows alias at `path` names. Where mise cannot make a
+/// symlink, an alias is a file holding its target, relative to `tool_dir`.
+#[cfg(windows)]
+fn windows_file_alias_target(tool_dir: &Path, path: &Path) -> Option<PathBuf> {
+    if !path.is_file() {
+        return None;
+    }
+    let target = tool_dir.join(file::read_to_string(path).ok()?);
+    target.exists().then(|| {
+        target
+            .absolutize()
+            .expect("failed to absolutize path")
+            .to_path_buf()
+    })
 }
 
 fn has_linked_version(ba: &BackendArg, version: &str) -> bool {
