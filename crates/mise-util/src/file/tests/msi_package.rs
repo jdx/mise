@@ -437,6 +437,34 @@ fn test_windows_path_key() {
 }
 
 #[test]
+fn test_windows_device_names() {
+    use crate::file::msi_package::is_windows_device_name;
+    for name in [
+        "nul",
+        "NUL.txt",
+        "con",
+        "Com1.exe",
+        "lpt9",
+        "COM\u{b9}",
+        "aux .dll",
+        "CONIN$",
+    ] {
+        assert!(is_windows_device_name(name), "{name}");
+    }
+    // Not reserved, whatever older documentation said about `COM0` and `LPT0`.
+    for name in [
+        "COM0.dll",
+        "LPT0",
+        "COM10",
+        "console.exe",
+        "nul_",
+        "tool.exe",
+    ] {
+        assert!(!is_windows_device_name(name), "{name}");
+    }
+}
+
+#[test]
 fn test_extract_msi_cabinet_named_by_several_media_rows() {
     let dir = tempfile::tempdir().unwrap();
     let archive = dir.path().join("app.msi");

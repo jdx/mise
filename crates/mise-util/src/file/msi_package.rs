@@ -86,43 +86,34 @@ fn source_dir_name(default_dir: &str, short_names: bool) -> Option<&str> {
     Some(pick_name(source, short_names)).filter(|name| *name != ".")
 }
 
-/// `name` if it is one plain path component that Windows keeps as it is. A `:`
-/// is refused: on Windows, `name:stream` writes an alternate data stream of
-/// `name`. So is a trailing `.` or space, which Windows drops, making
-/// `tool.exe.` the same file as `tool.exe`.
 /// Whether Windows takes `name` for a device in every directory, whatever its
-/// extension: `nul.txt` writes to the null device, not to a file.
-fn is_windows_device_name(name: &str) -> bool {
+/// extension: `nul.txt` writes to the null device, not to a file. `COM0` and
+/// `LPT0` are not devices.
+pub(super) fn is_windows_device_name(name: &str) -> bool {
     let stem = name
         .split('.')
         .next()
         .unwrap_or_default()
-        .trim_end_matches(' ');
-    let stem = stem.to_ascii_uppercase();
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
     match stem.as_str() {
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
         _ => ["COM", "LPT"].iter().any(|prefix| {
             stem.strip_prefix(prefix).is_some_and(|n| {
+                let mut chars = n.chars();
                 matches!(
-                    n,
-                    "0" | "1"
-                        | "2"
-                        | "3"
-                        | "4"
-                        | "5"
-                        | "6"
-                        | "7"
-                        | "8"
-                        | "9"
-                        | "\u{b9}"
-                        | "\u{b2}"
-                        | "\u{b3}"
+                    (chars.next(), chars.next()),
+                    (Some('1'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
                 )
             })
         }),
     }
 }
 
+/// `name` if it is one plain path component that Windows keeps as it is. A `:`
+/// is refused: on Windows, `name:stream` writes an alternate data stream of
+/// `name`. So is a trailing `.` or space, which Windows drops, making
+/// `tool.exe.` the same file as `tool.exe`, and so is a device name.
 fn checked_name(name: &str) -> Result<String> {
     if !is_plain_file_name(name)
         || matches!(name, "." | "..")
