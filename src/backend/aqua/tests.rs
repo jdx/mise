@@ -2506,3 +2506,25 @@ fn test_rename_installed_links_keeps_a_jar_name() {
     );
     assert!(root.join("tool.jar").exists());
 }
+
+#[test]
+fn test_rename_installed_links_staging_cannot_collide_with_a_new_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("uv"), "uv").unwrap();
+    std::fs::write(root.join("uvx"), "uvx").unwrap();
+    let pkg = files_pkg(&[("uv", None), ("uvx", None)]);
+    rename_in(
+        root,
+        &pkg,
+        r#"{ uv = ".mise-rename-exe-1", uvx = "other" }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join(".mise-rename-exe-1")).unwrap(),
+        "uv"
+    );
+    assert_eq!(std::fs::read_to_string(root.join("other")).unwrap(), "uvx");
+    // The staging directory is gone.
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
+}

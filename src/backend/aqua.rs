@@ -4597,8 +4597,17 @@ impl AquaBackend {
             );
         }
 
-        // Every file moves to a temporary name first, so one rename never overwrites a
-        // file another rename has yet to move, as when two executables swap names.
+        // Every file moves into a new staging directory first, so one rename never
+        // overwrites a file another rename has yet to move, as when two executables swap
+        // names. The directory did not exist before, so nothing in the package and no new
+        // name can be inside it.
+        if !moves.contains(&true) {
+            return Ok(renamed);
+        }
+        let staging = tempfile::Builder::new()
+            .prefix(".mise-rename-exe-")
+            .tempdir_in(install_path)
+            .wrap_err("failed to create a staging directory for rename_exe")?;
         let mut staged = vec![];
         for (i, ((before, after), moves)) in original
             .iter()
@@ -4609,7 +4618,7 @@ impl AquaBackend {
             if !*moves {
                 continue;
             }
-            let temp = before.src.with_file_name(format!(".mise-rename-exe-{i}"));
+            let temp = staging.path().join(i.to_string());
             fs::rename(&before.src, &temp).wrap_err_with(|| {
                 format!(
                     "failed to rename {} to {}",
@@ -4625,6 +4634,9 @@ impl AquaBackend {
                 format!("failed to rename {} to {}", temp.display(), dst.display())
             })?;
         }
+        staging
+            .close()
+            .wrap_err("failed to remove the rename_exe staging directory")?;
         Ok(renamed)
     }
 
