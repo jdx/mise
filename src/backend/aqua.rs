@@ -4648,22 +4648,19 @@ impl AquaBackend {
         Ok(renamed)
     }
 
-    /// The sources of renamed executables that a symlink elsewhere in the install points
-    /// at. Moving one would leave that symlink dangling.
+    /// The sources of renamed executables that a symlink elsewhere in the install goes
+    /// through, directly or by way of other symlinks. Moving one would leave that symlink
+    /// dangling. Two symlinks that only point at the same file do not depend on each other.
     fn symlinked_files(
         install_path: &Path,
         original: &[AquaFileLink],
         renamed: &[AquaFileLink],
     ) -> Result<HashSet<PathBuf>> {
-        let candidates: Vec<(&PathBuf, PathBuf)> = original
+        let candidates: Vec<&PathBuf> = original
             .iter()
             .zip(renamed)
             .filter(|(before, after)| Self::moves_in_place(before, after, original))
-            .filter_map(|(before, _)| {
-                fs::canonicalize(&before.src)
-                    .ok()
-                    .map(|real| (&before.src, real))
-            })
+            .map(|(before, _)| &before.src)
             .collect();
         let mut referenced = HashSet::new();
         if candidates.is_empty() {
@@ -4674,13 +4671,11 @@ impl AquaBackend {
             if !entry.path_is_symlink() {
                 continue;
             }
-            let Ok(target) = fs::canonicalize(entry.path()) else {
-                continue;
-            };
-            // A candidate that is a symlink does not hold on to itself, but it does hold on
-            // to the file it points at, even when that file is a candidate too.
-            for (src, real) in &candidates {
-                if *real == target && src.as_path() != entry.path() {
+            let hops = symlink_hops(entry.path());
+            for src in &candidates {
+                if !same_dir_entry(entry.path(), src)
+                    && hops.iter().any(|hop| same_dir_entry(hop, src))
+                {
                     referenced.insert((*src).clone());
                 }
             }
@@ -4745,6 +4740,27 @@ fn join_registry_path(dir: &Path, path: &str) -> Result<PathBuf> {
     let rel = path.strip_prefix("./").unwrap_or(path);
     ensure_safe_relative_bin_path("aqua registry file", rel)?;
     Ok(dir.join(path))
+}
+
+/// Each path a chain of symlinks starting at `link` passes through, in order, ending at the
+/// first entry that is not a symlink. Each hop is resolved from the directory of the
+/// symlink that names it, as the filesystem does.
+fn symlink_hops(link: &Path) -> Vec<PathBuf> {
+    let mut hops = vec![];
+    let mut current = link.to_path_buf();
+    // The kernel gives up on a longer chain (ELOOP), and so does this.
+    for _ in 0..40 {
+        let (Ok(target), Some(dir)) = (fs::read_link(&current), current.parent()) else {
+            break;
+        };
+        let next = dir.join(target);
+        hops.push(next.clone());
+        if !fs::symlink_metadata(&next).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            break;
+        }
+        current = next;
+    }
+    hops
 }
 
 /// Whether two paths name one directory entry, without following a symlink: `tool` and

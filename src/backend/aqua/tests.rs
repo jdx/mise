@@ -2653,3 +2653,46 @@ fn test_rename_installed_links_keeps_a_file_a_renamed_symlink_points_at() {
     );
     assert!(std::fs::symlink_metadata(root.join("alias")).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn test_rename_installed_links_moves_two_symlinks_to_one_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("payload"), "bin").unwrap();
+    std::os::unix::fs::symlink("payload", root.join("a")).unwrap();
+    std::os::unix::fs::symlink("payload", root.join("b")).unwrap();
+    let pkg = files_pkg(&[("a", None), ("b", None)]);
+    // Neither symlink goes through the other, so both move and both old names go away.
+    assert_eq!(
+        rename_in(root, &pkg, r#"{ a = "new-a", b = "new-b" }"#).unwrap(),
+        vec![
+            (root.join("new-a"), root.join("new-a")),
+            (root.join("new-b"), root.join("new-b")),
+        ]
+    );
+    assert!(std::fs::symlink_metadata(root.join("a")).is_err());
+    assert!(std::fs::symlink_metadata(root.join("b")).is_err());
+    assert_eq!(std::fs::read_to_string(root.join("new-b")).unwrap(), "bin");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_symlink_hops_follow_a_chain_from_each_symlinks_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("bin")).unwrap();
+    std::fs::write(root.join("payload"), "bin").unwrap();
+    std::os::unix::fs::symlink("payload", root.join("tool")).unwrap();
+    std::os::unix::fs::symlink("../tool", root.join("bin/alias")).unwrap();
+    let hops = symlink_hops(&root.join("bin/alias"));
+    assert_eq!(hops.len(), 2);
+    assert!(same_dir_entry(&hops[0], &root.join("tool")));
+    assert!(same_dir_entry(&hops[1], &root.join("payload")));
+    // A chained alias keeps the symlink it goes through.
+    let pkg = files_pkg(&[("tool", None)]);
+    assert_eq!(
+        rename_in(root, &pkg, r#""renamed""#).unwrap(),
+        vec![(root.join("tool"), root.join("renamed"))]
+    );
+}
