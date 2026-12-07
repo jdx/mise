@@ -4585,8 +4585,8 @@ impl AquaBackend {
             if before.dst == after.dst
                 || after.dst == before.src
                 || fs::symlink_metadata(&after.dst).is_err()
-                || moving.iter().any(|src| same_disk_entry(src, &after.dst))
-                || same_disk_entry(&before.src, &after.dst)
+                || moving.iter().any(|src| same_dir_entry(src, &after.dst))
+                || same_dir_entry(&before.src, &after.dst)
             {
                 continue;
             }
@@ -4735,6 +4735,30 @@ fn join_registry_path(dir: &Path, path: &str) -> Result<PathBuf> {
     let rel = path.strip_prefix("./").unwrap_or(path);
     ensure_safe_relative_bin_path("aqua registry file", rel)?;
     Ok(dir.join(path))
+}
+
+/// Whether two paths name one directory entry, without following a symlink: `tool` and
+/// `TOOL` on a case-insensitive filesystem are one entry, but a symlink and the file it
+/// points at are two.
+fn same_dir_entry(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
+            (Ok(am), Ok(bm)) => am.dev() == bm.dev() && am.ino() == bm.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let parent = |p: &Path| p.parent().and_then(|p| fs::canonicalize(p).ok());
+        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+        fs::symlink_metadata(a).is_ok()
+            && fs::symlink_metadata(b).is_ok()
+            && parent(a).is_some()
+            && parent(a) == parent(b)
+            && name(a) == name(b)
+    }
 }
 
 fn same_disk_entry(a: &Path, b: &Path) -> bool {

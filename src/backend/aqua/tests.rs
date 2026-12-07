@@ -2528,3 +2528,35 @@ fn test_rename_installed_links_staging_cannot_collide_with_a_new_name() {
     // The staging directory is gone.
     assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
 }
+
+#[cfg(unix)]
+#[test]
+fn test_rename_installed_links_never_replaces_the_file_a_symlink_points_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("payload"), "bin").unwrap();
+    std::os::unix::fs::symlink("payload", root.join("tool")).unwrap();
+    let pkg = files_pkg(&[("tool", None)]);
+    let err = rename_in(root, &pkg, r#""payload""#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("already has a file of that name"), "{err}");
+    assert_eq!(std::fs::read_to_string(root.join("tool")).unwrap(), "bin");
+}
+
+#[test]
+fn test_same_dir_entry_does_not_follow_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("payload"), "bin").unwrap();
+    assert!(same_dir_entry(&root.join("payload"), &root.join("payload")));
+    assert!(!same_dir_entry(
+        &root.join("payload"),
+        &root.join("missing")
+    ));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("payload", root.join("tool")).unwrap();
+        assert!(!same_dir_entry(&root.join("tool"), &root.join("payload")));
+    }
+}
