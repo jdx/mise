@@ -17,6 +17,20 @@ assert "git --git-dir=$repository show HEAD:home@work/.workrc" work-one
 echo manual >~/.manualrc
 assert_succeed "mise dotfiles track --no-autosave ~/.manualrc"
 assert "git --git-dir=$repository show HEAD:home/.manualrc" manual
+# a file with a work variant and a default one, each saved under its own
+# stream
+mkdir -p ~/.config/mise/conf.d
+cat >~/.config/mise/conf.d/git.toml <<'TOML'
+[dotfiles]
+"~/.gitrc" = { mode = "track", variants = [{ profile = "work" }, { default = true }] }
+TOML
+echo git-default >~/.gitrc
+assert_succeed "mise dotfiles save"
+echo git-work >~/.gitrc
+assert_succeed "mise -E work dotfiles save"
+echo git-default >~/.gitrc
+assert "git --git-dir=$repository show HEAD:home@default/.gitrc" git-default
+assert "git --git-dir=$repository show HEAD:home@work/.gitrc" git-work
 
 record="$MISE_STATE_DIR/history/index/home-root.json"
 old_record="$(cat "$record")"
@@ -69,17 +83,23 @@ fi
 
 # a file saved only on request is captured from the new home too
 echo "manual two" >"$alt/.manualrc"
+echo git-default-two >"$alt/.gitrc"
 assert_succeed "mise dotfiles save --rehome"
 assert "git --git-dir=$repository show HEAD:home/.rehomerc" two
 assert "git --git-dir=$repository show HEAD:home/.manualrc" "manual two"
+assert "git --git-dir=$repository show HEAD:home@default/.gitrc" git-default-two
 
-# a profile that was inactive during --rehome was not captured from the new
-# home, so it stays protected until a --rehome with it selected
-assert_fail "mise -E work dotfiles save" "mise dot save --rehome"
+# the files of a profile that was inactive during --rehome were not captured
+# from the new home, so they stay protected until a --rehome with it
+# selected, including the work variant of a file whose default one was
+assert_fail "mise -E work dotfiles save" "history saved ~/.gitrc, ~/.workrc from"
 assert "git --git-dir=$repository show HEAD:home@work/.workrc" work-one
+assert "git --git-dir=$repository show HEAD:home@work/.gitrc" git-work
 echo work-two >"$alt/.workrc"
+echo git-work-two >"$alt/.gitrc"
 assert_succeed "mise -E work dotfiles save --rehome"
 assert "git --git-dir=$repository show HEAD:home@work/.workrc" work-two
+assert "git --git-dir=$repository show HEAD:home@work/.gitrc" git-work-two
 
 # a --rehome interrupted after publishing its checkpoint, before writing the
 # new home, still counts as moved: a save from the old home is refused

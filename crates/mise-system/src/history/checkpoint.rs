@@ -426,9 +426,7 @@ impl Store {
                         }
                         // a stream a `--rehome` left out (an inactive
                         // variant) keeps the home it was saved from
-                        let from = moved.or_else(|| {
-                            home_state.unconfirmed_from(super::home_root::root_of(&stream))
-                        });
+                        let from = moved.or_else(|| home_state.unconfirmed_from(&stream));
                         if let Some(from) = from {
                             held_elsewhere.push((entry.display(), from.to_path_buf()));
                         }
@@ -458,7 +456,7 @@ impl Store {
                     super::home_root::record(repo, &Default::default())?;
                     None
                 } else {
-                    // the stream roots this capture takes from `~`; a carried
+                    // the streams this capture takes from `~`; a carried
                     // stream is not read here
                     let mut captured = std::collections::BTreeSet::new();
                     for (entry_index, entry) in walk.entries.iter().enumerate() {
@@ -467,7 +465,7 @@ impl Store {
                         }
                         let stream = entry.tree_path(&entry.path)?;
                         if super::home_root::is_home_stream(&stream) {
-                            captured.insert(super::home_root::root_of(&stream).to_string());
+                            captured.insert(stream);
                         }
                     }
                     let unconfirmed =
@@ -475,7 +473,7 @@ impl Store {
                             draft.rehome,
                             &captured,
                             || match parent_commit.as_deref() {
-                                Some(parent) => super::home_root::home_roots(repo, parent),
+                                Some(parent) => super::home_root::home_files(repo, parent),
                                 None => Ok(Default::default()),
                             },
                         )?;

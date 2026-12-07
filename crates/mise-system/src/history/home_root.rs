@@ -37,9 +37,9 @@ fn path(repo: &HistoryRepo) -> PathBuf {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Record {
     home: PathBuf,
-    /// Stream roots (`home@work`) still holding what was saved from another
-    /// home: a `--rehome` that could not walk them, such as an inactive
-    /// variant, confirmed the move for the rest only.
+    /// Saved files (`home@work/.workrc`) still holding what was saved from
+    /// another home: a `--rehome` that did not capture them, such as the
+    /// files of an inactive profile, confirmed the move for the rest only.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     unconfirmed: BTreeMap<String, PathBuf>,
     /// A move a capture was about to publish when this was written. It took
@@ -114,35 +114,41 @@ impl State {
         (!same(&self.home, &current())).then_some(self.home.as_path())
     }
 
-    /// The home the stream root `root` still holds versions from, when a
-    /// `--rehome` left it out and `~` is not that home.
-    pub(crate) fn unconfirmed_from(&self, root: &str) -> Option<&Path> {
+    /// The home a stream (a tracked entry's `home@work/.config/app`) still
+    /// holds saved files from, when a `--rehome` left some of them out and
+    /// `~` is not that home.
+    pub(crate) fn unconfirmed_from(&self, stream: &str) -> Option<&Path> {
+        let here = current();
         self.unconfirmed
-            .get(root)
-            .filter(|home| !same(home, &current()))
-            .map(PathBuf::as_path)
+            .iter()
+            .find(|(file, home)| {
+                (covers(stream, file) || covers(file, stream)) && !same(home, &here)
+            })
+            .map(|(_, home)| home.as_path())
     }
 
-    /// The stream roots left unconfirmed once a capture from `~` succeeds.
-    /// Only `--rehome` confirms a move: it confirms the roots it `captured`,
-    /// and every other root the parent saved under `home/` keeps the home it
-    /// came from. A root whose home is `~` again needs no confirmation.
+    /// The saved files left unconfirmed once a capture from `~` succeeds.
+    /// Only `--rehome` confirms a move: it confirms the files under the
+    /// streams it `captured`, and every other file the parent saved under
+    /// `home/` keeps the home it came from. A file whose home is `~` again
+    /// needs no confirmation.
     pub(crate) fn after_capture(
         &self,
         rehome: bool,
         captured: &BTreeSet<String>,
-        parent_roots: impl FnOnce() -> Result<BTreeSet<String>>,
+        parent_files: impl FnOnce() -> Result<BTreeSet<String>>,
     ) -> Result<BTreeMap<String, PathBuf>> {
+        let captured_covers = |file: &str| captured.iter().any(|stream| covers(stream, file));
         let mut next = self.unconfirmed.clone();
         if rehome {
             if self.moved_from().is_some() {
-                for root in parent_roots()? {
-                    if !captured.contains(&root) {
-                        next.entry(root).or_insert_with(|| self.home.clone());
+                for file in parent_files()? {
+                    if !captured_covers(&file) {
+                        next.entry(file).or_insert_with(|| self.home.clone());
                     }
                 }
             }
-            next.retain(|root, _| !captured.contains(root));
+            next.retain(|file, _| !captured_covers(file));
         }
         let here = current();
         next.retain(|_, home| !same(home, &here));
@@ -177,7 +183,7 @@ pub(crate) fn begin_move(
 }
 
 /// Record that the history's `home/` streams are now captured from `~`,
-/// apart from the `unconfirmed` roots.
+/// apart from the `unconfirmed` files.
 pub(crate) fn record(repo: &HistoryRepo, unconfirmed: &BTreeMap<String, PathBuf>) -> Result<()> {
     let home = current();
     let path = path(repo);
@@ -198,20 +204,22 @@ pub(crate) fn record(repo: &HistoryRepo, unconfirmed: &BTreeMap<String, PathBuf>
     )
 }
 
-/// The stream roots (`home`, `home@work`) the checkpoint `commit` saved files
-/// under.
-pub(crate) fn home_roots(repo: &HistoryRepo, commit: &str) -> Result<BTreeSet<String>> {
+/// The files the checkpoint `commit` saved under `home/` and its variants.
+pub(crate) fn home_files(repo: &HistoryRepo, commit: &str) -> Result<BTreeSet<String>> {
     Ok(repo
         .ls_tree(commit)?
-        .iter()
+        .into_iter()
         .filter(|entry| is_home_stream(&entry.path))
-        .map(|entry| root_of(&entry.path).to_string())
+        .map(|entry| entry.path)
         .collect())
 }
 
-/// The root of a stream: `home@work` for `home@work/.workrc`.
-pub(crate) fn root_of(stream: &str) -> &str {
-    stream.split('/').next().unwrap_or(stream)
+/// Whether the stream `outer` is `inner` or a directory holding it.
+fn covers(outer: &str, inner: &str) -> bool {
+    inner == outer
+        || inner
+            .strip_prefix(outer)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Whether the checkpoint `commit` saved any file under `home/`.
@@ -242,64 +250,85 @@ mod tests {
         assert!(!is_home_stream("homebrew/x"));
     }
 
-    fn roots(names: &[&str]) -> BTreeSet<String> {
+    fn set(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|name| name.to_string()).collect()
     }
 
+    const OLD: &str = "/old-home-for-the-test";
+
     fn moved_state() -> State {
         State {
-            home: PathBuf::from("/old-home-for-the-test"),
+            home: PathBuf::from(OLD),
             unconfirmed: BTreeMap::new(),
         }
     }
 
     #[test]
-    fn a_rehome_confirms_only_the_roots_it_captured() -> Result<()> {
-        let next = moved_state().after_capture(true, &roots(&["home"]), || {
-            Ok(roots(&["home", "home@work"]))
-        })?;
+    fn a_rehome_confirms_only_the_files_it_captured() -> Result<()> {
+        // `.a` has work and default variants, `.b` only a default one; the
+        // rehome ran with `work` selected
+        let parent = set(&["home@work/.a", "home@default/.a", "home@default/.b"]);
+        let next = moved_state().after_capture(
+            true,
+            &set(&["home@work/.a", "home@default/.b"]),
+            || Ok(parent.clone()),
+        )?;
         assert_eq!(
             next,
-            BTreeMap::from([("home@work".to_string(), "/old-home-for-the-test".into())])
+            BTreeMap::from([("home@default/.a".to_string(), OLD.into())])
         );
-        // a later rehome that captures it confirms it
         let state = State {
             home: current(),
             unconfirmed: next,
         };
-        assert!(state.unconfirmed_from("home@work").is_some());
-        assert!(state.unconfirmed_from("home").is_none());
-        let next = state.after_capture(true, &roots(&["home", "home@work"]), || {
-            Ok(roots(&["home", "home@work"]))
-        })?;
+        assert!(state.unconfirmed_from("home@default/.a").is_some());
+        assert!(state.unconfirmed_from("home@default/.b").is_none());
+        assert!(state.unconfirmed_from("home@work/.a").is_none());
+        // a later rehome that captures it confirms it
+        let next = state.after_capture(true, &set(&["home@default/.a"]), || Ok(parent))?;
         assert!(next.is_empty());
         Ok(())
     }
 
     #[test]
-    fn only_a_rehome_confirms_a_root() -> Result<()> {
+    fn a_directory_stream_covers_the_files_saved_in_it() -> Result<()> {
+        let next = moved_state().after_capture(true, &set(&["home/.config/app"]), || {
+            Ok(set(&["home/.config/app/a", "home/.config/app2/b"]))
+        })?;
+        assert_eq!(
+            next,
+            BTreeMap::from([("home/.config/app2/b".to_string(), OLD.into())])
+        );
         let state = State {
             home: current(),
-            unconfirmed: BTreeMap::from([(
-                "home@work".to_string(),
-                "/old-home-for-the-test".into(),
-            )]),
+            unconfirmed: next,
         };
-        let next = state.after_capture(false, &roots(&["home@work"]), || unreachable!())?;
+        assert!(state.unconfirmed_from("home/.config").is_some());
+        assert!(state.unconfirmed_from("home/.config/app").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_rehome_confirms_a_file() -> Result<()> {
+        let state = State {
+            home: current(),
+            unconfirmed: BTreeMap::from([("home@work/.a".to_string(), OLD.into())]),
+        };
+        let next = state.after_capture(false, &set(&["home@work/.a"]), || unreachable!())?;
         assert_eq!(next, state.unconfirmed);
         Ok(())
     }
 
     #[test]
-    fn a_root_saved_from_this_home_needs_no_confirmation() -> Result<()> {
+    fn a_file_saved_from_this_home_needs_no_confirmation() -> Result<()> {
         let state = State {
             home: current(),
-            unconfirmed: BTreeMap::from([("home@work".to_string(), current())]),
+            unconfirmed: BTreeMap::from([("home@work/.a".to_string(), current())]),
         };
-        assert!(state.unconfirmed_from("home@work").is_none());
+        assert!(state.unconfirmed_from("home@work/.a").is_none());
         assert!(
             state
-                .after_capture(false, &roots(&[]), || unreachable!())?
+                .after_capture(false, &set(&[]), || unreachable!())?
                 .is_empty()
         );
         Ok(())
