@@ -57,6 +57,10 @@ if [ "$(id -u)" != 0 ]; then
   chmod 000 "$alt/.rehomedir"
   assert_fail "mise dotfiles save --rehome" "could not read"
   chmod 700 "$alt/.rehomedir"
+  # a file the walk sees but the capture cannot read counts too
+  chmod 000 "$alt/.rehomedir/file"
+  assert_fail "mise dotfiles save --rehome" "could not read"
+  chmod 644 "$alt/.rehomedir/file"
   assert_fail "mise dotfiles save" "mise dot save --rehome"
 fi
 

@@ -404,32 +404,6 @@ impl Store {
         let record_home_after = match &self.repo {
             Some(repo) => {
                 let published = |uuid: &str| index.entries.iter().any(|entry| entry.uuid == uuid);
-                // confirming a move takes every file under `~`: one this
-                // walk could not read keeps its old-home version, so the
-                // move stays unconfirmed until it can
-                if draft.rehome {
-                    let home = super::sync::layout::Roots::current().home;
-                    let unreadable: Vec<&str> = walk
-                        .omitted
-                        .iter()
-                        .filter(|omitted| omitted.reason.starts_with("unreadable:"))
-                        .filter(|omitted| {
-                            mise_util::path::strip_prefix_fs(
-                                &mise_util::file::replace_path(&omitted.path),
-                                &home,
-                            )
-                            .is_some()
-                        })
-                        .map(|omitted| omitted.path.as_str())
-                        .collect();
-                    if !unreadable.is_empty() {
-                        eyre::bail!(
-                            "--rehome could not read {} in the new home; make {} readable and run it again",
-                            unreadable.join(", "),
-                            if unreadable.len() == 1 { "it" } else { "them" },
-                        );
-                    }
-                }
                 if !draft.rehome
                     && let Some(previous) =
                         super::home_root::moved_from(repo, parent_commit.as_deref(), &published)?
@@ -465,9 +439,7 @@ impl Store {
                     false
                 } else {
                     // the new home is written once this capture succeeds,
-                    // so one that fails leaves a move unconfirmed; until
-                    // then the record names the checkpoint that makes it
-                    super::home_root::begin_move(repo, &uuid, &published)?;
+                    // so one that fails leaves a move unconfirmed
                     true
                 }
             }
@@ -655,6 +627,20 @@ impl Store {
             }
             (None, None) => (None, vec![], false, self.unavailable.clone()),
         };
+        // a capture that saved the files moves the home to `~`: until the new
+        // home is written below, the record names the checkpoint that makes
+        // the move, so one interrupted after publishing still counts
+        if record_home_after
+            && available
+            && snapshot.is_some()
+            && let Some(repo) = &self.repo
+        {
+            if draft.rehome {
+                rehome_read_everything(&walk, &coverage)?;
+            }
+            let published = |uuid: &str| index.entries.iter().any(|entry| entry.uuid == uuid);
+            super::home_root::begin_move(repo, &uuid, &published)?;
+        }
         for (index, entry) in walk.entries.iter().enumerate() {
             if entry.policy.autosave {
                 continue;
@@ -1677,6 +1663,38 @@ fn narrowed_notices(
 
 /// A failed observation is not evidence of deletion. Carry only saved objects
 /// still permitted by explicit enrollment and exclusions; successful reads win.
+/// Confirming a move takes every file under `~` from the new home: one the
+/// walk or the capture could not read would keep its old-home version, so
+/// the move stays unconfirmed until it can. Paths left out by policy (a
+/// nested repository, a cache directory) do not count, nor do paths outside
+/// the `home/` streams.
+fn rehome_read_everything(walk: &super::tracked::Walk, coverage: &store::Coverage) -> Result<()> {
+    let roots = super::sync::layout::Roots::current();
+    let mut unreadable: Vec<&str> = walk
+        .omitted
+        .iter()
+        .chain(&coverage.omitted)
+        .chain(&coverage.incomplete)
+        .filter(|omitted| omitted.reason.starts_with("unreadable:"))
+        .filter(|omitted| {
+            roots
+                .branch_path(&mise_util::file::replace_path(&omitted.path), None)
+                .is_some_and(|stream| super::home_root::is_home_stream(&stream))
+        })
+        .map(|omitted| omitted.path.as_str())
+        .collect();
+    unreadable.sort_unstable();
+    unreadable.dedup();
+    if !unreadable.is_empty() {
+        eyre::bail!(
+            "--rehome could not read {} in the new home; make {} readable and run it again",
+            unreadable.join(", "),
+            if unreadable.len() == 1 { "it" } else { "them" },
+        );
+    }
+    Ok(())
+}
+
 fn retain_omitted(
     repo: &HistoryRepo,
     tree: &str,
