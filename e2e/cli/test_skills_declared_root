@@ -38,3 +38,4 @@ assert_contains "mise skills add --dry-run https://github.com/$repo/blob/$sha/SK
 
 # A repository whose root holds no SKILL.md says so.
 assert_fail "mise skills add github:jdx/mise --ref v2026.12.2" "the root of jdx/mise at"
+assert_fail "mise skills add --dry-run github:jdx/mise --ref v2026.12.2" "the root at v2026.12.2 holds no SKILL.md"

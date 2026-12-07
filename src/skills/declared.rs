@@ -1433,7 +1433,11 @@ async fn fetch(
                     packslip::fetch_repo_dir(repo, &commit, dir, &staging, pr).await?;
                     ensure!(
                         staging.join("SKILL.md").is_file(),
-                        "{path} in {repo} at {commit} holds no SKILL.md"
+                        "{} at {commit} holds no SKILL.md",
+                        match dir {
+                            "" => format!("the root of {repo}"),
+                            _ => format!("{path} in {repo}"),
+                        }
                     );
                     let checksum = tree_digest(&staging)?;
                     let sources = sources_digest(&staging)?;

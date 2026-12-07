@@ -274,6 +274,10 @@ async fn missing_from(
         check_policy(config, &declaration)?;
         let repo = declaration.decl.repo();
         let dir = declaration.path();
+        let shown = match dir.as_str() {
+            ROOT_PATH => "the root",
+            dir => dir,
+        };
         let git_ref = declaration.decl.git_ref.as_deref().unwrap_or("HEAD");
         let found = async {
             let pin = match declaration.known() {
@@ -291,11 +295,11 @@ async fn missing_from(
                     .iter()
                     .any(|entry| entry.name == "SKILL.md" && entry.kind == "file")
                 {
-                    return Ok(Some(format!("{dir} at {git_ref} holds no SKILL.md")));
+                    return Ok(Some(format!("{shown} at {git_ref} holds no SKILL.md")));
                 }
             }
             Err(err) if is_not_found(&err) => {
-                return Ok(Some(format!("{dir} at {git_ref}: {err:#}")));
+                return Ok(Some(format!("{shown} at {git_ref}: {err:#}")));
             }
             Err(err) => return Err(err),
         }
