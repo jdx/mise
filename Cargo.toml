@@ -333,6 +333,9 @@ toml = "1"
 
 [dev-dependencies]
 aube-store = "2"
+aws-smithy-http-client = { version = "1", default-features = false, features = [
+  "rustls-aws-lc",
+] }
 insta = { version = "1", features = ["filters", "json"] }
 jsonschema = { version = "0.63", default-features = false }
 mockito = "1"
