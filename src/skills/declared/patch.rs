@@ -16,6 +16,9 @@ struct Change {
     to: Option<PathBuf>,
     keep_from: bool,
     content: Vec<u8>,
+    /// The permissions of the file a rename or copy reads, which the file it
+    /// writes keeps unless `mode` says otherwise.
+    permissions: Option<std::fs::Permissions>,
     mode: Option<FileMode>,
 }
 
@@ -37,6 +40,15 @@ pub(super) fn apply(dir: &Path, patch: &[u8]) -> Result<()> {
     } else {
         ParseOptions::unidiff()
     };
+    // `diff -r` without `-N` only names the files one side lacks, which no
+    // hunk adds or removes, so the patch would leave them out
+    ensure!(
+        is_git
+            || !patch
+                .split(|b| *b == b'\n')
+                .any(|line| line.starts_with(b"Only in ")),
+        "it lists files with `Only in`, which it does not add or remove; write it with `diff -ruN` or `git diff`"
+    );
     let name = |path: &Path| {
         path.strip_prefix(dir)
             .unwrap_or(path)
@@ -46,7 +58,7 @@ pub(super) fn apply(dir: &Path, patch: &[u8]) -> Result<()> {
     let mut changes = vec![];
     for file_patch in PatchSet::parse_bytes(patch, format) {
         let file_patch = file_patch?;
-        let (from, to, keep_from) = match file_patch.operation() {
+        let (mut from, mut to, keep_from) = match file_patch.operation() {
             FileOperation::Rename { from, to } => {
                 (Some(target(dir, from)?), Some(target(dir, to)?), false)
             }
@@ -71,19 +83,40 @@ pub(super) fn apply(dir: &Path, patch: &[u8]) -> Result<()> {
                 }
             },
         };
+        let changed_file = name(to.as_deref().or(from.as_deref()).unwrap_or(dir));
+        let text = match file_patch.patch() {
+            PatchKind::Text(text) => text,
+            PatchKind::Binary(_) => {
+                bail!("{changed_file}: mise applies text diffs, not binary ones")
+            }
+        };
+        // `diff -N` writes a file one side lacks as an empty one, which has no
+        // lines on that side
+        let plain_change = !is_git && from.is_some() && from == to;
+        if plain_change
+            && from.as_ref().is_some_and(|from| !from.exists())
+            && text.hunks().iter().all(|h| h.old_range().is_empty())
+        {
+            from = None;
+        }
         let original = match &from {
             Some(from) if from.is_file() => file::read(from)?,
             Some(from) => bail!("{} is not in the skill", name(from)),
             None => vec![],
         };
-        let changed_file = name(to.as_deref().or(from.as_deref()).unwrap_or(dir));
-        let content = match file_patch.patch() {
-            PatchKind::Text(text) => {
-                diffy::apply_bytes(&original, text).map_err(|err| eyre!("{changed_file}: {err}"))?
-            }
-            PatchKind::Binary(_) => {
-                bail!("{changed_file}: mise applies text diffs, not binary ones")
-            }
+        let content =
+            diffy::apply_bytes(&original, text).map_err(|err| eyre!("{changed_file}: {err}"))?;
+        if plain_change
+            && from.is_some()
+            && content.is_empty()
+            && !text.hunks().is_empty()
+            && text.hunks().iter().all(|h| h.new_range().is_empty())
+        {
+            to = None;
+        }
+        let permissions = match &from {
+            Some(from) if to.as_ref() != Some(from) => Some(std::fs::metadata(from)?.permissions()),
+            _ => None,
         };
         // a deletion names the whole file, which is how git checks it
         ensure!(
@@ -95,13 +128,14 @@ pub(super) fn apply(dir: &Path, patch: &[u8]) -> Result<()> {
             to,
             keep_from,
             content,
+            permissions,
             mode: file_patch.new_mode().copied(),
         });
     }
     ensure!(!changes.is_empty(), "it holds no diff");
     let removed: Vec<&PathBuf> = changes
         .iter()
-        .filter(|c| !c.keep_from)
+        .filter(|c| !c.keep_from || c.to.is_none())
         .filter_map(|c| c.from.as_ref())
         .collect();
     let mut written: Vec<&PathBuf> = vec![];
@@ -130,6 +164,9 @@ pub(super) fn apply(dir: &Path, patch: &[u8]) -> Result<()> {
             file::create_dir_all(parent)?;
         }
         file::write(to, &change.content)?;
+        if let Some(permissions) = &change.permissions {
+            std::fs::set_permissions(to, permissions.clone())?;
+        }
         set_mode(to, change.mode.as_ref(), name(to))?;
     }
     Ok(())
@@ -285,6 +322,63 @@ diff --git a/SKILL.md b/SKILL.md
 ";
         assert!(apply(dir.path(), patch.as_bytes()).is_err());
         assert!(!dir.path().join("new.md").exists());
+    }
+
+    #[test]
+    fn diff_n_adds_and_removes_files_and_only_in_is_refused() {
+        let dir = skill(&[("SKILL.md", SKILL), ("old.md", "gone\n")]);
+        let patch = "\
+diff -ruN orig/old.md changed/old.md
+--- orig/old.md\t2026-12-07 08:57:12.709816060 -0600
++++ changed/old.md\t1969-12-31 18:00:00.000000000 -0600
+@@ -1 +0,0 @@
+-gone
+diff -ruN orig/team.md changed/team.md
+--- orig/team.md\t1969-12-31 18:00:00.000000000 -0600
++++ changed/team.md\t2026-12-07 08:57:12.709816060 -0600
+@@ -0,0 +1 @@
++new
+";
+        apply(dir.path(), patch.as_bytes()).unwrap();
+        assert!(!dir.path().join("old.md").exists());
+        assert_eq!(read(&dir, "team.md"), "new\n");
+
+        let patch = "\
+diff -ru orig/SKILL.md changed/SKILL.md
+--- orig/SKILL.md\t2026-12-07 08:57:12.709816060 -0600
++++ changed/SKILL.md\t2026-12-07 08:57:12.709816060 -0600
+@@ -6,3 +6,3 @@
+ # Web
+ 
+-Be thorough.
++Be brief.
+Only in changed: more.md
+";
+        let err = apply(dir.path(), patch.as_bytes()).unwrap_err();
+        assert!(err.to_string().contains("diff -ruN"), "{err}");
+        assert!(read(&dir, "SKILL.md").ends_with("Be thorough.\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_renamed_script_stays_executable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = skill(&[("SKILL.md", SKILL), ("run.sh", "echo hi\n")]);
+        let script = dir.path().join("run.sh");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let patch = "\
+diff --git a/run.sh b/scripts/run.sh
+similarity index 100%
+rename from run.sh
+rename to scripts/run.sh
+";
+        apply(dir.path(), patch.as_bytes()).unwrap();
+        let mode = std::fs::metadata(dir.path().join("scripts/run.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0o111);
     }
 
     #[test]
