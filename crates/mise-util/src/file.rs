@@ -1765,6 +1765,36 @@ fn nearest_existing_directory(path: &Path) -> Option<(PathBuf, usize)> {
     }
 }
 
+/// The volume serial number and file index of `path`, a file or a directory, without following
+/// a reparse point: the identity a unix inode gives. NTFS puts a sequence number in the index
+/// that changes when the entry is reused, and unlike the creation time, which NTFS hands a name
+/// deleted and made again within seconds ("tunneling"), it differs for a file moved into place.
+#[cfg(windows)]
+pub fn windows_file_id(path: &Path) -> Option<(u32, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        GetFileInformationByHandle,
+    };
+    let handle = fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // SAFETY: the handle is open for as long as `handle` lives, and `info` is written in full when
+    // the call succeeds
+    if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    Some((
+        info.dwVolumeSerialNumber,
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    ))
+}
+
 #[cfg(windows)]
 fn directory_is_case_sensitive(path: &Path) -> Option<bool> {
     use std::os::windows::fs::OpenOptionsExt;

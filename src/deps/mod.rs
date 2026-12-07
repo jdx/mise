@@ -365,15 +365,16 @@ pub(crate) fn source_fingerprint<'a>(
     let stamps: Vec<(PathBuf, Option<FileStamp>)> = files
         .into_iter()
         .map(|file| {
-            let stamp = file.metadata().ok().map(|m| FileStamp::new(&m));
+            let stamp = file.metadata().ok().map(|m| FileStamp::new(&file, &m));
             (file, stamp)
         })
         .collect();
     hash_to_str(&stamps)
 }
 
-/// What one `stat` says about a source file: its size and mtime, and on unix
-/// its inode and ctime. A file replaced by one with the same mtime (`cp -p`,
+/// What the file system says about a source file without reading it: its size
+/// and mtime, and its identity, the inode and ctime on unix or the volume and
+/// file index on Windows. A file replaced by one with the same mtime (`cp -p`,
 /// moving an older file into place, extracting an archive) still differs in
 /// these, while an untouched file keeps them all.
 #[derive(Hash)]
@@ -384,12 +385,16 @@ struct FileStamp {
     ino: u64,
     #[cfg(unix)]
     ctime: (i64, i64),
+    #[cfg(windows)]
+    file_id: Option<(u32, u64)>,
 }
 
 impl FileStamp {
-    fn new(metadata: &std::fs::Metadata) -> Self {
+    fn new(path: &Path, metadata: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
+        #[cfg(not(windows))]
+        let _ = path;
         Self {
             len: metadata.len(),
             mtime: metadata.modified().ok(),
@@ -397,6 +402,8 @@ impl FileStamp {
             ino: metadata.ino(),
             #[cfg(unix)]
             ctime: (metadata.ctime(), metadata.ctime_nsec()),
+            #[cfg(windows)]
+            file_id: file::windows_file_id(path),
         }
     }
 }
@@ -657,5 +664,34 @@ mod tests {
         let mut changed = command();
         changed.description = "cosmetic change".to_string();
         assert_eq!(original.freshness_hash(), changed.freshness_hash());
+    }
+
+    /// Unix and Windows both run this, so each platform's file identity is
+    /// what tells the files apart: they share a size and an mtime.
+    #[test]
+    fn source_fingerprint_notices_a_replacement_with_the_same_size_and_mtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source.txt");
+        std::fs::write(&source, "bar").unwrap();
+        let mtime = std::fs::metadata(&source).unwrap().modified().unwrap();
+        let paths = BTreeSet::from([source.clone()]);
+        let patterns = BTreeSet::new();
+        let before = source_fingerprint(&paths, &patterns);
+        assert_eq!(before, source_fingerprint(&paths, &patterns));
+
+        let replacement = tmp.path().join("replacement.txt");
+        std::fs::write(&replacement, "baz").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        std::fs::rename(&replacement, &source).unwrap();
+        assert_eq!(
+            std::fs::metadata(&source).unwrap().modified().unwrap(),
+            mtime
+        );
+        assert_ne!(before, source_fingerprint(&paths, &patterns));
     }
 }
