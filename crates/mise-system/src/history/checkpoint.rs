@@ -2095,8 +2095,9 @@ mod tests {
     #[test]
     fn a_rehome_refuses_a_scan_that_stopped_at_a_limit() {
         let home = super::super::sync::layout::Roots::current().home;
+        let shown = display_path(home.join(".big"));
         let stopped = store::PathReason {
-            path: display_path(home.join(".big")),
+            path: shown.clone(),
             reason: "scan stopped after 100000 files or 1024 MiB".into(),
         };
         let walk = super::super::tracked::Walk {
@@ -2105,7 +2106,9 @@ mod tests {
         };
         let err = rehome_read_everything(&walk, &Default::default()).unwrap_err();
         assert!(
-            format!("{err}").starts_with("--rehome did not read all of ~/.big (scan stopped"),
+            format!("{err}").starts_with(&format!(
+                "--rehome did not read all of {shown} (scan stopped"
+            )),
             "{err}"
         );
         assert!(rehome_read_everything(&Default::default(), &Default::default()).is_ok());
