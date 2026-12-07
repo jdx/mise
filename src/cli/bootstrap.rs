@@ -437,7 +437,7 @@ fn global_config_checkout() -> Result<Option<PathBuf>> {
     if top != resolved && !crate::file::is_symlink_or_junction(&dir) {
         return Ok(None);
     }
-    if git_stdout(&top, ["rev-parse", "--symbolic-full-name", "@{upstream}"]).is_none() {
+    if !has_upstream(&top) {
         debug!(
             "bootstrap: {} has no upstream to fast-forward from",
             top.display_user()
@@ -512,6 +512,36 @@ fn rerun_bootstrap_with_new_mise() -> Result<()> {
         bail!("bootstrap with the updated mise failed with {status}");
     }
     Ok(())
+}
+
+/// Whether the branch checked out in `top` has an upstream whose ref exists,
+/// as `git rev-parse @{upstream}` would resolve it. The braces of that
+/// spelling would reach MSYS2's git expanded away, so this reads
+/// `%(upstream)` instead.
+fn has_upstream(top: &Path) -> bool {
+    // a detached HEAD has no branch
+    let Some(branch) = git_stdout(top, ["symbolic-ref", "-q", "HEAD"]) else {
+        return false;
+    };
+    // the pattern also matches branches below this one (`main/x`), so the
+    // branch's own line is picked out
+    let Some(refs) = git_stdout(
+        top,
+        ["for-each-ref", "--format=%(refname) %(upstream)", &branch],
+    ) else {
+        return false;
+    };
+    let upstream = refs.lines().find_map(|line| {
+        line.split_once(' ')
+            .filter(|(name, _)| *name == branch)
+            .map(|(_, upstream)| upstream.to_string())
+    });
+    // empty for a branch with no upstream; a configured upstream whose ref
+    // was pruned has nothing to fast-forward from either
+    upstream.is_some_and(|upstream| {
+        !upstream.is_empty()
+            && git_stdout(top, ["rev-parse", "--verify", "--quiet", &upstream]).is_some()
+    })
 }
 
 /// A git command's trimmed output, or `None` when it fails.

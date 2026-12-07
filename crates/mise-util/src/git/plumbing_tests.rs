@@ -197,11 +197,8 @@ fn copying_into_another_object_format_keeps_refs_and_rewrites_messages() {
     assert_eq!(
         dest.output_str(PlumbingCall::new(["rev-parse", "refs/loose/tree"]))
             .unwrap(),
-        dest.output_str(PlumbingCall::new([
-            "rev-parse",
-            &format!("{head}^{{tree}}")
-        ]))
-        .unwrap()
+        dest.output_str(PlumbingCall::new(["rev-parse", &format!("{head}:")]))
+            .unwrap()
     );
     assert_eq!(
         dest.output(PlumbingCall::new(["cat-file", "blob", "refs/loose/blob"]))
