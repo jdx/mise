@@ -2841,6 +2841,9 @@ pub enum ExtractionFormat {
     Sz,
     #[strum(serialize = "rar")]
     Rar,
+    /// A Windows Installer package, unpacked as `msiexec /a` lays it out.
+    #[strum(serialize = "msi")]
+    Msi,
     #[strum(serialize = "raw")]
     Raw,
 }
@@ -2910,7 +2913,10 @@ impl ExtractionFormat {
         self.is_tar_archive()
             || matches!(
                 self,
-                ExtractionFormat::Zip | ExtractionFormat::SevenZip | ExtractionFormat::Rar
+                ExtractionFormat::Zip
+                    | ExtractionFormat::SevenZip
+                    | ExtractionFormat::Rar
+                    | ExtractionFormat::Msi
             )
     }
 
@@ -2981,6 +2987,7 @@ pub fn extract_archive(
         | ExtractionFormat::Raw => untar(archive, dest, format, opts),
         ExtractionFormat::Zip => unzip(archive, dest, opts),
         ExtractionFormat::SevenZip => un7z(archive, dest, opts),
+        ExtractionFormat::Msi => msi_package::unmsi(archive, dest, opts),
         ExtractionFormat::Gz
         | ExtractionFormat::Xz
         | ExtractionFormat::Bz2
@@ -3336,6 +3343,7 @@ fn open_tar(format: ExtractionFormat, archive: &Path) -> Result<Box<dyn std::io:
         ExtractionFormat::Zip => bail!("zip format not supported"),
         ExtractionFormat::SevenZip => bail!("7z format not supported"),
         ExtractionFormat::Rar => bail!("rar format not supported"),
+        ExtractionFormat::Msi => bail!("msi format not supported"),
     };
     Ok(Box::new(LimitedReader::for_input(archive, tar)?))
 }
@@ -4748,6 +4756,7 @@ pub fn should_strip_components(archive: &Path, format: ExtractionFormat) -> Resu
     let top_level_entries = match format {
         ExtractionFormat::Zip => inspect_zip_contents(archive)?,
         ExtractionFormat::SevenZip => inspect_7z_contents(archive)?,
+        ExtractionFormat::Msi => msi_package::inspect_msi_contents(archive)?,
         _ => inspect_tar_contents(archive, format)?,
     };
 
@@ -4810,6 +4819,9 @@ pub fn archive_content_files(
         ExtractionFormat::Zip => archive_content_files_zip(archive_path, strip_components, budget),
         ExtractionFormat::SevenZip => {
             bail!("content-level SLSA verification does not support 7z archives")
+        }
+        ExtractionFormat::Msi => {
+            bail!("content-level SLSA verification does not support msi packages")
         }
         ExtractionFormat::Gz
         | ExtractionFormat::Xz
@@ -4972,6 +4984,9 @@ fn normalize_archive_content_path(path: &Path, strip_components: usize) -> Resul
     }
     Ok(parts.join("/"))
 }
+
+mod cab;
+mod msi_package;
 
 #[cfg(test)]
 mod tests;

@@ -523,6 +523,39 @@ When neither `strip_components` nor `bin_path` is set, mise removes one level by
 itself if the archive holds a single top-level directory and no files, as
 ripgrep's archives do (`ripgrep-14.1.1-x86_64-unknown-linux-musl/rg`).
 
+### Windows Installer packages {#msi}
+
+Some tools ship for Windows only as an `.msi` package. mise unpacks one like an
+archive instead of installing it: it reads the package's tables and writes each
+file where an administrative install (`msiexec /a`) would put it. It does not
+run Windows Installer, so it writes no registry entries, shortcuts or services,
+runs no custom actions, and the tool does not appear in the list of installed
+programs.
+
+A package puts its files under the directories it would install to, such as
+`Amazon/AWSCLIV2/aws.exe` for the AWS CLI or `PFiles64/nodejs/node.exe` for
+Node.js, so set `strip_components` to remove them:
+
+```toml
+[tools."http:my-tool"]
+version = "1.0.0"
+url = "https://example.com/releases/my-tool-1.0.0.msi"
+strip_components = 2
+```
+
+To see how deep the files are, install once with `strip_components = 0`, which
+also turns off the automatic stripping, and look in the directory that
+`mise where http:my-tool` prints.
+
+mise rejects a package that keeps its files outside the `.msi` (in a separate
+cabinet or as loose files), splits a cabinet across several files, or uses
+Quantum compression. A package that creates its files with a custom action
+installs without them.
+
+The `github` and `aqua` backends unpack an `.msi` the same way when one is
+selected explicitly, with `asset_pattern` or an aqua package's `format: msi`.
+Automatic asset selection still never picks an `.msi`.
+
 ### `bin_path` {#bin-path}
 
 The directory, relative to the install directory, that holds the executables,
