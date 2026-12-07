@@ -655,6 +655,17 @@ impl TrackedSet {
     /// Enrollment and exclusion policy, independent of current readability or
     /// capture limits. An omitted saved file may be retained, never an excluded one.
     pub(crate) fn would_retain(&self, path: &Path) -> Result<bool> {
+        self.would_retain_as(path, kind_of(path))
+    }
+
+    /// [`Self::would_retain`] for a file history saved at `path`, judged
+    /// as a file even where nothing is there now: a tracked file that is
+    /// missing would otherwise escape the global exclusions.
+    pub(crate) fn would_retain_saved_file(&self, path: &Path) -> Result<bool> {
+        self.would_retain_as(path, Kind::File)
+    }
+
+    fn would_retain_as(&self, path: &Path, kind: Kind) -> Result<bool> {
         let Some(owner) = self.entry_for(path) else {
             return Ok(false);
         };
@@ -670,13 +681,7 @@ impl TrackedSet {
         {
             return Ok(false);
         }
-        Ok(!self.dropped(
-            &self.exclude_set()?,
-            owner,
-            path,
-            Asked::Exactly,
-            kind_of(path),
-        ))
+        Ok(!self.dropped(&self.exclude_set()?, owner, path, Asked::Exactly, kind))
     }
 
     /// Whether the selection lists drop `path`: the global globs read

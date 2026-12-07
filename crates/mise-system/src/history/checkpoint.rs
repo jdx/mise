@@ -1725,7 +1725,7 @@ fn rehome_keeps_everything(
         let Some((_, rest)) = file.split_once('/') else {
             continue;
         };
-        if tracked.would_retain(&home.join(rest))? {
+        if tracked.would_retain_saved_file(&home.join(rest))? {
             missing.push(super::home_root::tilde_display(file));
         }
     }
