@@ -5,12 +5,15 @@
 //! the files saved under `home/` are not where the new home has them, and a
 //! capture that read the new home would record every one of them as deleted
 //! or reverted, which synchronization then publishes. So after a move a
-//! capture carries those streams unchanged, until `mise dot save --rehome`
-//! says the new home now holds them.
+//! capture that would read any of them is refused, protective ones included,
+//! until `mise dot save --rehome` says the new home now holds them. Refusing
+//! the whole capture, rather than carrying those streams, keeps every other
+//! part of history (rollback's preimages, files first tracked in the new
+//! home, the notices about held streams) working as it does without a move.
 //!
-//! The record is written by every capture made from the home it names. A
-//! history with no record was saved before `~` could move, from the home
-//! directory itself.
+//! The record is written before every capture made from the home it names is
+//! published. A history with no record was saved before `~` could move, from
+//! the home directory itself.
 
 use std::path::{Path, PathBuf};
 
@@ -64,7 +67,14 @@ pub(crate) fn moved_from(repo: &HistoryRepo, parent: Option<&str>) -> Result<Opt
 
 /// Record that the history's `home/` streams are now captured from `~`.
 pub(crate) fn record(repo: &HistoryRepo) -> Result<()> {
-    super::store::write_json(&path(repo), &Record { home: current() })
+    let home = current();
+    let path = path(repo);
+    if let Ok(bytes) = std::fs::read(&path)
+        && serde_json::from_slice::<Record>(&bytes).is_ok_and(|record| record.home == home)
+    {
+        return Ok(());
+    }
+    super::store::write_json(&path, &Record { home })
 }
 
 /// Whether a stream (`home/.zshrc`, `home@linux/.zshrc`) is under `home/`.

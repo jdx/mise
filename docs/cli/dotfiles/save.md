@@ -17,7 +17,7 @@ Exits non-zero when history cannot save or a named path is not tracked. With no 
 
 A save re-encrypts the files it captures to the current `[history.encryption] recipients`. `--re-encrypt` also re-encrypts the encrypted files it does not capture: files with `autosave = false` that it does not name, and variants for other platforms. It re-encrypts their saved versions and saves no unsaved edit. Run it after changing recipients so a machine added to the list can read every file. This machine must be able to unlock each one; otherwise nothing is saved and the error lists each file it cannot unlock.
 
-After `~` moves to another directory, for example when `MISE_TILDE_HOME` is set or changed, saves leave the files history saved under `~` unchanged instead of recording them as deleted in the new home. Copy them there, then save with `--rehome` to capture them from the new home.
+After `~` moves to another directory, for example when `MISE_TILDE_HOME` is set or changed, history refuses to save the files it saved under the old `~` instead of recording them as deleted in the new home. Copy them there, then save with `--rehome` to capture every one from the new home.
 
 ## Arguments
 - **`[PATH]…`** — Paths to save; every one must be tracked
@@ -31,7 +31,7 @@ After `~` moves to another directory, for example when `MISE_TILDE_HOME` is set 
 - **`--label <LABEL>`** — A label to find the checkpoint by later
 - **`--best-effort`** — Warn instead of failing when the checkpoint cannot be written
 - **`--re-encrypt`** — Re-encrypt every saved encrypted file to the current recipients
-- **`--rehome`** — Save the files under ~ from where it is now, although history saved them from another home directory
+- **`--rehome`** — Save every file under ~ from where it is now, although history saved them from another home directory; cannot be combined with paths
 - **`-h --help`** — Print help
 
 ## Examples

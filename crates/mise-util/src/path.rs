@@ -91,12 +91,10 @@ pub fn strip_tilde_home(path: &Path) -> Option<PathBuf> {
     strip_prefix_fs(path, &dirs::TILDE_HOME)
 }
 
+/// Ordinal, as Windows compares file names: a Unicode case mapping such as the Kelvin sign to
+/// `k` does not make two names the same.
 fn same_name_ignoring_case(a: Component<'_>, b: Component<'_>) -> bool {
-    let (a, b) = (
-        a.as_os_str().to_string_lossy(),
-        b.as_os_str().to_string_lossy(),
-    );
-    a.to_lowercase() == b.to_lowercase()
+    crate::file::same_path_ignoring_case(Path::new(a.as_os_str()), Path::new(b.as_os_str()))
 }
 
 pub trait PathExt {

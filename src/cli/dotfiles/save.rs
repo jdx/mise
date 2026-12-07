@@ -28,9 +28,9 @@ use crate::system::history::tracked::{display_to_tree_path, normalize_target};
 /// each file it cannot unlock.
 ///
 /// After `~` moves to another directory, for example when `MISE_TILDE_HOME`
-/// is set or changed, saves leave the files history saved under `~`
-/// unchanged instead of recording them as deleted in the new home. Copy them
-/// there, then save with `--rehome` to capture them from the new home.
+/// is set or changed, history refuses to save the files it saved under the
+/// old `~` instead of recording them as deleted in the new home. Copy them
+/// there, then save with `--rehome` to capture every one from the new home.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     example("mise dot save", help = "Save every tracked file that changed"),
@@ -80,8 +80,8 @@ pub(crate) struct DotfilesSave {
     #[usage(long)]
     re_encrypt: bool,
 
-    /// Save the files under ~ from where it is now, although history saved
-    /// them from another home directory
+    /// Save every file under ~ from where it is now, although history saved
+    /// them from another home directory; cannot be combined with paths
     #[usage(long)]
     rehome: bool,
 }
@@ -116,6 +116,11 @@ impl DotfilesSave {
         };
         if !crate::config::Settings::get().history.enabled {
             bail!("history is disabled (history.enabled = false)");
+        }
+        // a move covers every file under `~`: confirming it for some would
+        // leave the rest to be saved as deleted
+        if self.rehome && !self.paths.is_empty() {
+            bail!("--rehome saves every file under ~; run it without paths");
         }
         let (store, tracked, entries) = super::history::open().await?;
         if !crate::system::history::local::active()

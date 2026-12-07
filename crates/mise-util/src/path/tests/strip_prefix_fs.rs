@@ -48,3 +48,16 @@ fn reads_a_verbatim_disk_path_as_a_plain_one() {
         Some(PathBuf::from(".bashrc"))
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn keeps_unicode_case_mappings_distinct() {
+    // the Kelvin sign lowercases to `k`, but Windows keeps the two names apart
+    assert_eq!(
+        strip_prefix_fs(
+            Path::new("C:\\home\\\u{212A}ate\\x"),
+            Path::new(r"C:\home\Kate")
+        ),
+        None
+    );
+}

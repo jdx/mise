@@ -552,6 +552,8 @@ pub(crate) fn compute_settings_hash() -> String {
     hasher.update(settings.install_layout.as_deref().unwrap_or("").as_bytes());
     hasher.update(dirs::INSTALLS.to_string_lossy().as_bytes());
     hasher.update(dirs::INSTALL_STORE.to_string_lossy().as_bytes());
+    // What `~/` in `[env]` paths expands to: `MISE_TILDE_HOME` can move it.
+    hasher.update(dirs::TILDE_HOME.to_string_lossy().as_bytes());
 
     // Add any other relevant settings
     for env_file in settings.env_file.iter().flatten() {

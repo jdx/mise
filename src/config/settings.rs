@@ -1917,6 +1917,12 @@ impl SettingsInternal for Settings {
         };
         // Outside the locks: these warn, and warning re-enters the queue helpers.
         warn_deprecated_env_settings();
+        if let Some(path) = mise_util::env::invalid_tilde_home() {
+            warn_once!(
+                "MISE_TILDE_HOME must be an absolute path, ignoring {}",
+                path.display()
+            );
+        }
         for msg in pending_files {
             warn_once!("{msg}");
         }

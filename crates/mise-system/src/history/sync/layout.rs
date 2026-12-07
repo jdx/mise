@@ -26,16 +26,20 @@ impl Roots {
         }) {
             return None;
         }
-        let (root, relative) = if let Ok(relative) = local.strip_prefix(&self.config_dir) {
+        // as the file system compares them: on Windows a home spelled in
+        // another case is the same directory
+        let (root, relative) = if let Some(relative) =
+            mise_util::path::strip_prefix_fs(local, &self.config_dir)
+        {
             ("config", relative)
         } else {
-            ("home", local.strip_prefix(&self.home).ok()?)
+            ("home", mise_util::path::strip_prefix_fs(local, &self.home)?)
         };
         let stem = variant.map_or_else(|| root.to_string(), |variant| format!("{root}@{variant}"));
         let path = if relative.as_os_str().is_empty() {
             stem
         } else {
-            format!("{stem}/{}", slash(relative))
+            format!("{stem}/{}", slash(&relative))
         };
         is_safe_branch_path(&path).then_some(path)
     }
@@ -43,9 +47,9 @@ impl Roots {
     /// The root a local path is mapped under, with the same precedence as
     /// [`Self::branch_path`]: the configuration directory first, then home.
     pub(crate) fn root_of(&self, local: &Path) -> Option<&Path> {
-        if local.starts_with(&self.config_dir) {
+        if mise_util::path::strip_prefix_fs(local, &self.config_dir).is_some() {
             Some(&self.config_dir)
-        } else if local.starts_with(&self.home) {
+        } else if mise_util::path::strip_prefix_fs(local, &self.home).is_some() {
             Some(&self.home)
         } else {
             None

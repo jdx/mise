@@ -137,12 +137,13 @@ can follow you to a machine whose home is elsewhere. On one machine, `~` can
 move when you set or change
 [`MISE_TILDE_HOME`](/configuration/environment-variables.html#mise-tilde-home).
 The files saved from the old home are not in the new one yet, and saving them
-from there would record them as deleted. So after a move, saves and the
-watcher leave every file saved under `~` unchanged, and `mise dot save` says
-so. Files you track for the first time in the new home are saved as usual.
+from there would record them as deleted. So after a move, history refuses to
+save while it has files saved under the old `~`: `mise dot save`, the watcher,
+and the checkpoints that `mise dot rollback` and `mise dot pull` take first
+fail with a message that names the files and both homes.
 
 Copy the files into the new home, then save once with `--rehome` to capture
-them from there:
+every file under `~` from there:
 
 ```sh
 mise dot save --rehome
@@ -150,6 +151,17 @@ mise dot save --rehome
 
 Later saves read the new home. Setting `MISE_TILDE_HOME` back instead resumes
 saving from the old home.
+
+The watcher reads `MISE_TILDE_HOME` when it starts, and a service does not get
+your shell's variables. Set the same value in the service's `environment` and
+run `mise bootstrap services apply`, which restarts the watcher with it; a
+watcher you run in the foreground needs a restart from a shell that has it:
+
+```toml
+[bootstrap.services.mise-history]
+builtin = "history-watch"
+environment = { MISE_TILDE_HOME = 'C:\msys64\home\me' }
+```
 
 ## Save automatically {#automatic-saves}
 

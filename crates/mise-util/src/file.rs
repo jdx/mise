@@ -1110,6 +1110,10 @@ pub fn display_rel_path<P: AsRef<Path>>(path: P) -> String {
 /// up output after it is rendered
 pub fn replace_paths_in_string<S: Display>(input: S) -> String {
     let home = env::TILDE_HOME.to_string_lossy().to_string();
+    // `/` as `~` would turn every separator into a `~`
+    if Path::new(&home).parent().is_none() {
+        return input.to_string();
+    }
     input.to_string().replace(&home, "~")
 }
 

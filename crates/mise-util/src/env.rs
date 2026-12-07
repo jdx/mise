@@ -62,13 +62,19 @@ pub static TILDE_HOME: Lazy<PathBuf> = Lazy::new(|| {
     if path.is_absolute() {
         tilde_home_from(&path)
     } else {
-        warn!(
-            "MISE_TILDE_HOME must be an absolute path, ignoring {}",
-            path.display()
-        );
+        // warned about by `invalid_tilde_home`'s caller once the logger is up: this can be
+        // read first, while a config directory is expanded
         HOME.clone()
     }
 });
+
+/// A `MISE_TILDE_HOME` that [`TILDE_HOME`] ignores because it is not absolute.
+pub fn invalid_tilde_home() -> Option<PathBuf> {
+    var_os("MISE_TILDE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| !path.is_absolute())
+}
 
 /// `MISE_TILDE_HOME` as a root that paths can be compared with: `.`, `..` and a trailing
 /// separator are folded lexically, as targets are. On Windows, where a typed path can differ from
