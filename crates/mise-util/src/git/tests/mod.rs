@@ -536,25 +536,26 @@ fn clone_checks_out_the_ref_it_fetched_when_a_branch_and_tag_share_a_name() {
     git_in(&origin, &["config", "commit.gpgsign", "false"]);
     git_in(&origin, &["config", "tag.gpgsign", "false"]);
 
-    std::fs::write(origin.join("task.sh"), "tag\n").unwrap();
+    // No line endings, so Windows' core.autocrlf leaves the contents alone.
+    std::fs::write(origin.join("task.sh"), "tag").unwrap();
     git_in(&origin, &["add", "task.sh"]);
     git_in(&origin, &["commit", "-q", "-m", "tag"]);
     git_in(&origin, &["tag", "release"]);
     git_in(&origin, &["tag", "-a", "only-a-tag", "-m", "only-a-tag"]);
 
-    std::fs::write(origin.join("task.sh"), "branch\n").unwrap();
+    std::fs::write(origin.join("task.sh"), "branch").unwrap();
     git_in(&origin, &["commit", "-q", "-am", "branch"]);
     git_in(&origin, &["branch", "release"]);
 
-    std::fs::write(origin.join("task.sh"), "main\n").unwrap();
+    std::fs::write(origin.join("task.sh"), "main").unwrap();
     git_in(&origin, &["commit", "-q", "-am", "main"]);
 
     let url = format!("file://{}", origin.display());
     let cases = [
-        ("release", "branch\n"),
-        ("refs/heads/release", "branch\n"),
-        ("refs/tags/release", "tag\n"),
-        ("only-a-tag", "tag\n"),
+        ("release", "branch"),
+        ("refs/heads/release", "branch"),
+        ("refs/tags/release", "tag"),
+        ("only-a-tag", "tag"),
     ];
     for (index, (branch, expected)) in cases.into_iter().enumerate() {
         let clone = tmp.path().join(format!("clone-{index}"));
