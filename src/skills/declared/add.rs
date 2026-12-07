@@ -199,7 +199,11 @@ fn candidates(request: &AddRequest) -> Result<(String, Vec<Candidate>)> {
             let candidates = splits
                 .map(|at| {
                     let git_ref = tail[..at].join("/");
-                    let path = skill_path(&tail[at..].join("/")).to_string();
+                    // a blob URL has had its SKILL.md taken off already
+                    let path = match tail[at..].join("/") {
+                        path if path.is_empty() => ROOT_PATH.to_string(),
+                        path => path,
+                    };
                     entry(repo, &path, Some(&git_ref), request.name).map(|e| vec![e])
                 })
                 .collect::<Vec<_>>();
@@ -527,6 +531,20 @@ mod tests {
         assert_eq!(
             written(&found[0]),
             vec![("r", ".".to_string(), Some("release/1.x"))]
+        );
+    }
+
+    #[test]
+    fn a_directory_called_skill_md_is_kept() {
+        let found = read(
+            "https://github.com/o/r/blob/main/SKILL.md/SKILL.md",
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            written(&found[0]),
+            vec![("SKILL.md", "SKILL.md".to_string(), Some("main"))]
         );
     }
 
