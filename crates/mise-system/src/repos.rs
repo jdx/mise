@@ -20,6 +20,7 @@ use url::Url;
 
 pub use mise_config::repos::RepoTomlConfig;
 use mise_util::file;
+use mise_util::git::peel_to_commit;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RepoRequest {
@@ -644,9 +645,9 @@ fn return_to_position(
 
 /// Whether the checkout's `HEAD` is the commit `git_ref` names locally.
 fn checkout_is_at(path: &Path, git_ref: &str) -> bool {
-    let target = format!("{}^{{commit}}", checkout_ref_for(git_ref));
+    let target = peel_to_commit(checkout_ref_for(git_ref));
     match (
-        git_output(path, &["rev-parse", "-q", "--verify", "HEAD^{commit}"]),
+        git_output(path, &["rev-parse", "-q", "--verify", "HEAD^0"]),
         git_output(path, &["rev-parse", "-q", "--verify", &target]),
     ) {
         (Ok(head), Ok(target)) => head == target,
@@ -665,7 +666,7 @@ fn checkout_position(request: &RepoRequest) -> Result<Option<Vec<String>>> {
 
 fn read_checkout_position(request: &RepoRequest) -> Result<Option<Vec<String>>> {
     let path = &request.path;
-    let sha = match git_output(path, &["rev-parse", "-q", "--verify", "HEAD^{commit}"]) {
+    let sha = match git_output(path, &["rev-parse", "-q", "--verify", "HEAD^0"]) {
         Ok(sha) => sha,
         // a checkout whose local branches have no commits, such as a clone
         // of an empty remote; any other HEAD that cannot be read stops the
@@ -1001,45 +1002,36 @@ fn current_sha(path: &Path) -> Result<String> {
 }
 
 fn local_ref_sha(path: &Path, git_ref: &str) -> Result<String> {
-    git_output(
-        path,
-        &["rev-parse", "--verify", &format!("{git_ref}^{{commit}}")],
-    )
+    git_output(path, &["rev-parse", "--verify", &peel_to_commit(git_ref)])
 }
 
 fn remote_ref_sha(path: &Path, git_ref: &str) -> Result<Option<String>> {
+    // The refs are matched here rather than by `ls-remote` patterns: a
+    // pattern misses the peeled line of an annotated tag unless it is asked
+    // for as `<tag>^{}`, a brace MSYS2's git would expand away (see
+    // `peel_to_commit`). Git sends the remote's refs whatever the patterns.
     if git_ref.starts_with("refs/") {
-        return remote_exact_ref_sha(path, git_ref);
+        let out = git_output(path, &["ls-remote", "origin"])?;
+        return Ok(parse_remote_exact_ref_sha(&out, git_ref));
     }
-
-    let branch_ref = format!("refs/heads/{git_ref}");
-    if let Some(sha) = remote_exact_ref_sha(path, &branch_ref)? {
-        return Ok(Some(sha));
-    }
-
-    let tag_ref = format!("refs/tags/{git_ref}");
-    remote_exact_ref_sha(path, &tag_ref)
-}
-
-fn remote_exact_ref_sha(path: &Path, git_ref: &str) -> Result<Option<String>> {
-    // An exact pattern omits the peeled `^{}` line of an annotated tag, so ask for it too.
-    let deref_ref = format!("{git_ref}^{{}}");
-    let out = git_output(path, &["ls-remote", "origin", git_ref, &deref_ref])?;
-    Ok(parse_remote_exact_ref_sha(&out, git_ref))
+    let out = git_output(path, &["ls-remote", "--heads", "--tags", "origin"])?;
+    Ok(
+        parse_remote_exact_ref_sha(&out, &format!("refs/heads/{git_ref}"))
+            .or_else(|| parse_remote_exact_ref_sha(&out, &format!("refs/tags/{git_ref}"))),
+    )
 }
 
 fn parse_remote_exact_ref_sha(out: &str, git_ref: &str) -> Option<String> {
-    let deref_ref = format!("{git_ref}^{{}}");
     let mut direct = None;
     for line in out.lines() {
         let Some((sha, name)) = line.split_once(char::is_whitespace) else {
             continue;
         };
-        if name == deref_ref {
-            return Some(sha.to_string());
-        }
-        if name == git_ref {
-            direct = Some(sha.to_string());
+        match name.strip_prefix(git_ref) {
+            // the commit an annotated tag points at
+            Some("^{}") => return Some(sha.to_string()),
+            Some("") => direct = Some(sha.to_string()),
+            _ => {}
         }
     }
     direct

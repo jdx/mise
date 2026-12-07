@@ -474,6 +474,7 @@ fn git_credential_fill_asks_about_an_ipv6_host_in_brackets() {
     }
 }
 
+mod msys_arguments;
 mod worktree;
 
 #[test]

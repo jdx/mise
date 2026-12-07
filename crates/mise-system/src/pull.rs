@@ -1412,7 +1412,7 @@ pub fn fetch(paths: &Paths, pin: &Pin) -> Result<String> {
         .wrap_err_with(|| format!("could not fetch {} from {}", pin.full_ref(), pin.repository))?;
     let mut rev = git(&paths.checkout())?;
     rev.args(["rev-parse", "--verify", "--quiet"])
-        .arg(format!("{CANDIDATE_REF}^{{commit}}"));
+        .arg(mise_util::git::peel_to_commit(CANDIDATE_REF));
     let commit =
         git_output(rev).wrap_err_with(|| format!("{} does not name a commit", pin.full_ref()))?;
     if commit.len() < 40 || !commit.chars().all(|c| c.is_ascii_hexdigit()) {

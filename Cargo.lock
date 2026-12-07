@@ -7034,6 +7034,7 @@ dependencies = [
  "aws-config",
  "aws-lc-rs",
  "aws-sdk-s3",
+ "aws-smithy-http-client",
  "base64 0.23.1",
  "blake3",
  "built",

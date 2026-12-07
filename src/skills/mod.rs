@@ -1124,8 +1124,9 @@ mod tests {
     #[test]
     fn a_source_through_a_link_mise_made_is_found() {
         let tmp = tempfile::tempdir().unwrap();
-        // macOS keeps temporary files behind a link (/var is /private/var),
-        // which the search follows like any other
+        // The lookup follows every link on the way, so a temporary directory
+        // reached through one (macOS's /var is /private/var) would come back
+        // spelled differently from the paths built here.
         let dir = dunce::canonicalize(tmp.path()).unwrap();
         let roots = [dir.join("installs")];
         let fetched = roots[0].join("web");

@@ -12,7 +12,7 @@
 
 use std::process::Stdio;
 
-use eyre::{Result, bail};
+use eyre::{Result, WrapErr, bail};
 
 use super::SyncMode;
 use super::apply::{self, ApplyRequest};
@@ -76,10 +76,9 @@ fn preview_store(store: &Store) -> Result<(tempfile::TempDir, Store)> {
         .map_err(|_| eyre::eyre!("cannot address the local history repository"))?;
     // an empty store takes the local history's format, to copy it
     preview.convert_object_format(&source.object_format()?, url.as_str())?;
-    let copied = destination.network(["fetch", "--no-tags", url.as_str(), "+refs/*:refs/*"])?;
-    if !copied.status.success() {
-        bail!("could not snapshot the local history repository for preview");
-    }
+    source
+        .mirror_into(destination.dir())
+        .wrap_err("could not snapshot the local history repository for preview")?;
     run::write_status(temp.path(), &run::read_status(store.state_dir())?)?;
     // Reopen to rebuild the derived history index from the copied commits.
     let preview = Store::open_in(temp.path())?;
