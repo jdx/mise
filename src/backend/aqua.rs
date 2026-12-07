@@ -4751,14 +4751,31 @@ fn same_dir_entry(a: &Path, b: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
-        let parent = |p: &Path| p.parent().and_then(|p| fs::canonicalize(p).ok());
-        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
-        fs::symlink_metadata(a).is_ok()
-            && fs::symlink_metadata(b).is_ok()
-            && parent(a).is_some()
-            && parent(a) == parent(b)
-            && name(a) == name(b)
+        matches!((dir_entry(a), dir_entry(b)), (Some(a), Some(b)) if a == b)
     }
+}
+
+/// The directory entry `path` names, as its canonical directory and the entry's exact name,
+/// without following a symlink. An entry with exactly that name wins. Only when there is
+/// none, yet the filesystem found the path, does it match an entry ignoring case. So a
+/// case-insensitive directory maps `TOOL.exe` to `tool.exe`, and a case-sensitive one
+/// (which Windows allows per directory) keeps them apart.
+#[cfg(any(not(unix), test))]
+fn dir_entry(path: &Path) -> Option<(PathBuf, std::ffi::OsString)> {
+    fs::symlink_metadata(path).ok()?;
+    let parent = fs::canonicalize(path.parent()?).ok()?;
+    let name = path.file_name()?;
+    let names: Vec<std::ffi::OsString> = fs::read_dir(&parent)
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+        .collect();
+    let folded = name.to_string_lossy().to_lowercase();
+    let actual = names.iter().find(|n| n.as_os_str() == name).or_else(|| {
+        names
+            .iter()
+            .find(|n| n.to_string_lossy().to_lowercase() == folded)
+    })?;
+    Some((parent, actual.clone()))
 }
 
 fn same_disk_entry(a: &Path, b: &Path) -> bool {

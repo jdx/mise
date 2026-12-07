@@ -2579,3 +2579,28 @@ fn test_rename_installed_links_leaves_a_file_with_a_staging_like_name_alone() {
     );
     assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
 }
+
+#[test]
+fn test_dir_entry_keeps_names_that_differ_in_case_apart_in_a_case_sensitive_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("tool.exe"), "a").unwrap();
+    let case_sensitive = std::fs::symlink_metadata(root.join("TOOL.exe")).is_err();
+    std::fs::write(root.join("TOOL.exe"), "b").unwrap();
+    let lower = dir_entry(&root.join("tool.exe")).unwrap();
+    let upper = dir_entry(&root.join("TOOL.exe")).unwrap();
+    if case_sensitive {
+        // Two files: each path names its own entry.
+        assert_ne!(lower, upper);
+        assert_eq!(upper.1, std::ffi::OsString::from("TOOL.exe"));
+    } else {
+        // One file: both spellings name it.
+        assert_eq!(lower, upper);
+    }
+    assert!(dir_entry(&root.join("missing")).is_none());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("tool.exe", root.join("link")).unwrap();
+        assert_ne!(dir_entry(&root.join("link")), Some(lower));
+    }
+}
