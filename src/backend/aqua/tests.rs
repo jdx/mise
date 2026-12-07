@@ -2366,3 +2366,55 @@ fn test_rename_exe_is_not_an_aqua_var_but_is_part_of_the_identity() {
         identity(r#"rename_exe = { krew = "other" }"#).1
     );
 }
+
+#[test]
+fn test_rename_exe_rejects_names_that_differ_only_in_case() {
+    let pkg = files_pkg(&[("uv", None), ("uvx", None)]);
+    let root = Path::new("install");
+    let err = renamed_dsts(&pkg, root, r#"{ uv = "tool", uvx = "TOOL" }"#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("the same name"), "{err}");
+    // Renaming one executable onto another's name, in any case, is a collision too.
+    let err = renamed_dsts(&pkg, root, r#"{ uv = "UVX" }"#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("the same name"), "{err}");
+}
+
+#[test]
+fn test_rename_exe_rejects_a_name_another_executable_runs_from() {
+    // `tool` is linked from `tool-bin`; renaming `other` to `tool-bin` would replace it.
+    let pkg = files_pkg(&[("tool", Some("tool-bin")), ("other", None)]);
+    let root = Path::new("install");
+    let err = renamed_dsts(&pkg, root, r#"{ other = "tool-bin" }"#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("another executable runs from"), "{err}");
+    // An executable may take the name of its own source.
+    assert_eq!(
+        renamed_dsts(&pkg, root, r#"{ tool = "tool-bin" }"#).unwrap()[0],
+        (root.join("tool-bin"), root.join("tool-bin"))
+    );
+}
+
+#[test]
+fn test_rename_installed_links_swaps_two_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("uv"), "uv").unwrap();
+    std::fs::write(root.join("uvx"), "uvx").unwrap();
+    let pkg = files_pkg(&[("uv", None), ("uvx", None)]);
+    let links = AquaBackend::srcs_for_platform(&pkg, "1.0.0", root, "linux", "amd64").unwrap();
+    let value = toml::Value::Table(
+        toml::from_str(
+            r#"uv = "uvx"
+uvx = "uv""#,
+        )
+        .unwrap(),
+    );
+    AquaBackend::rename_installed_links(links, &value).unwrap();
+    assert_eq!(std::fs::read_to_string(root.join("uvx")).unwrap(), "uv");
+    assert_eq!(std::fs::read_to_string(root.join("uv")).unwrap(), "uvx");
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
+}

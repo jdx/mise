@@ -4482,25 +4482,65 @@ impl AquaBackend {
             ),
         }
 
-        // Two executables must not end up with one name, or the second link would replace
-        // the first.
-        let mut final_names: HashMap<&str, &str> = HashMap::new();
-        for name in &names {
-            let final_name = renames.get(name).unwrap_or(name);
-            if let Some(other) = final_names.insert(final_name, name) {
-                bail!("rename_exe gives `{other}` and `{name}` the same name, `{final_name}`");
-            }
-        }
-
-        Ok(links
-            .into_iter()
+        let renamed: Vec<AquaFileLink> = links
+            .iter()
+            .cloned()
             .map(|mut link| {
                 if let Some(new_name) = exposed_name(&link).and_then(|name| renames.get(&name)) {
                     link.dst = link.dst.with_file_name(new_name);
                 }
                 link
             })
-            .collect())
+            .collect();
+
+        // Names are compared ignoring case, as Windows and macOS filesystems do, so a
+        // rename that is safe on one platform is not an overwrite on another.
+        let fold = |path: &Path| path.to_string_lossy().to_lowercase();
+
+        // Two executables must not end up with one name, or the second link would replace
+        // the first.
+        let mut final_paths: HashMap<String, &AquaFileLink> = HashMap::new();
+        for (before, after) in links.iter().zip(&renamed) {
+            if let Some(other) = final_paths.insert(fold(&after.dst), before)
+                && fold(&other.dst) != fold(&before.dst)
+            {
+                bail!(
+                    "rename_exe gives `{}` and `{}` the same name, `{}`",
+                    other.dst.file_name().unwrap_or_default().to_string_lossy(),
+                    before.dst.file_name().unwrap_or_default().to_string_lossy(),
+                    after.dst.file_name().unwrap_or_default().to_string_lossy(),
+                );
+            }
+        }
+
+        // A new name must not land on a file another executable still runs from. A file
+        // that is itself moved to a new name is out of the way first, so names can swap.
+        let staying: HashSet<String> = links
+            .iter()
+            .zip(&renamed)
+            .filter(|(before, after)| !Self::moves_in_place(before, after, &links))
+            .map(|(before, _)| fold(&before.src))
+            .collect();
+        for (before, after) in links.iter().zip(&renamed) {
+            let target = fold(&after.dst);
+            if before.dst != after.dst && target != fold(&before.src) && staying.contains(&target) {
+                bail!(
+                    "rename_exe cannot rename `{}` to `{}`: the package has a file of that name that another executable runs from",
+                    before.dst.file_name().unwrap_or_default().to_string_lossy(),
+                    after.dst.file_name().unwrap_or_default().to_string_lossy(),
+                );
+            }
+        }
+
+        Ok(renamed)
+    }
+
+    /// Whether `rename_exe` moves this executable's file rather than linking it: the file
+    /// sits at its own name and no other link uses it.
+    fn moves_in_place(before: &AquaFileLink, after: &AquaFileLink, links: &[AquaFileLink]) -> bool {
+        before.src == before.dst
+            && before.dst != after.dst
+            && links.iter().filter(|l| l.src == before.src).count() == 1
     }
 
     /// Applies `rename_exe` to an extracted install. An executable linked from another file
@@ -4512,22 +4552,30 @@ impl AquaBackend {
     ) -> Result<Vec<AquaFileLink>> {
         let original = links.clone();
         let mut renamed = Self::renamed_links(links, value)?;
-        for (before, after) in original.iter().zip(renamed.iter_mut()) {
-            let shared = original.iter().filter(|l| l.src == before.src).count() > 1;
-            if before.dst == after.dst || before.src != before.dst || shared {
+        // Every file moves to a temporary name first, so one rename never overwrites a
+        // file another rename has yet to move, as when two executables swap names.
+        let mut staged = vec![];
+        for (i, (before, after)) in original.iter().zip(renamed.iter_mut()).enumerate() {
+            if !Self::moves_in_place(before, after, &original)
+                || !fs::symlink_metadata(&before.src).is_ok_and(|meta| meta.is_file())
+            {
                 continue;
             }
-            if !fs::symlink_metadata(&before.src).is_ok_and(|meta| meta.is_file()) {
-                continue;
-            }
-            fs::rename(&before.src, &after.dst).wrap_err_with(|| {
+            let temp = before.src.with_file_name(format!(".mise-rename-exe-{i}"));
+            fs::rename(&before.src, &temp).wrap_err_with(|| {
                 format!(
                     "failed to rename {} to {}",
                     before.src.display(),
-                    after.dst.display()
+                    temp.display()
                 )
             })?;
             after.src = after.dst.clone();
+            staged.push((temp, after.dst.clone()));
+        }
+        for (temp, dst) in staged {
+            fs::rename(&temp, &dst).wrap_err_with(|| {
+                format!("failed to rename {} to {}", temp.display(), dst.display())
+            })?;
         }
         Ok(renamed)
     }

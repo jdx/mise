@@ -216,8 +216,10 @@ name. Executables the table does not name keep their names:
 ```
 
 The new name must be a plain file name. On Windows a name matches with or
-without its `.exe`, and the new name keeps the extension. The old name is no
-longer on `PATH`. To apply a changed `rename_exe` to a version that is already
+without its `.exe`, and the new name keeps the extension. Two executables can
+swap names, but the install fails when two would end up with the same name,
+ignoring case, or when a new name is a file another executable runs from. The
+old name is no longer on `PATH`. To apply a changed `rename_exe` to a version that is already
 installed, run `mise install --force`.
 
 ### `vars`
