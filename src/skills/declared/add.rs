@@ -91,7 +91,14 @@ fn parse_location(source: &str, paths: &[String]) -> Result<Location> {
     let skills = match segments.next() {
         // a repository alone is the skill at its root
         None if paths.is_empty() => Skills::Paths(vec![ROOT_PATH.to_string()]),
-        None => Skills::Paths(paths.iter().map(|p| skill_path(p).to_string()).collect()),
+        None => {
+            // an unset variable is not a request for the root, which `.` names
+            ensure!(
+                paths.iter().all(|p| !p.trim_end_matches('/').is_empty()),
+                "an empty path names no skill directory; give `.` for the root of {repo}"
+            );
+            Skills::Paths(paths.iter().map(|p| skill_path(p).to_string()).collect())
+        }
         Some(kind @ ("tree" | "blob")) if is_url => {
             ensure!(
                 paths.is_empty(),
@@ -181,8 +188,13 @@ fn candidates(request: &AddRequest) -> Result<(String, Vec<Candidate>)> {
                 }
                 // a commit has no `/` to be mistaken about
                 None if tail.first().is_some_and(|s| github::is_full_commit_sha(s)) => 1..2,
-                // the whole of it may be the ref, with the skill at the root
-                None => 1..tail.len() + 1,
+                // The root only when the URL names nothing past a ref: every
+                // reading of one URL must give the skill the same name, which
+                // picks the config file before the repository says which
+                // reading holds the skill. `--ref` names the root of a ref
+                // that holds a `/`.
+                None if tail.len() == 1 => 1..2,
+                None => 1..tail.len(),
             };
             let candidates = splits
                 .map(|at| {
@@ -439,7 +451,6 @@ mod tests {
             vec![
                 vec![("pdf", "1.x/pdf".to_string(), Some("release"))],
                 vec![("pdf", "pdf".to_string(), Some("release/1.x"))],
-                vec![("r", ".".to_string(), Some("release/1.x/pdf"))],
             ]
         );
         let found = read(
@@ -501,14 +512,11 @@ mod tests {
             );
             assert_eq!(found[0][0].1.path.as_deref(), Some("."));
         }
-        // the root is the last reading of a ref with a `/`
+        // a ref with a `/` is read as one without the root, unless `--ref` says
         let found = read("https://github.com/o/r/tree/release/1.x", &[], None).unwrap();
         assert_eq!(
             found.iter().map(written).collect::<Vec<_>>(),
-            vec![
-                vec![("1.x", "1.x".to_string(), Some("release"))],
-                vec![("r", ".".to_string(), Some("release/1.x"))],
-            ]
+            vec![vec![("1.x", "1.x".to_string(), Some("release"))]]
         );
         let found = read(
             "https://github.com/o/r/tree/release/1.x",
@@ -520,6 +528,24 @@ mod tests {
             written(&found[0]),
             vec![("r", ".".to_string(), Some("release/1.x"))]
         );
+    }
+
+    #[test]
+    fn every_reading_of_a_url_has_the_same_names() {
+        for url in [
+            "https://github.com/o/r/tree/main",
+            "https://github.com/o/r/tree/release/1.x",
+            "https://github.com/o/r/tree/a/b/c/d",
+            "https://github.com/o/r/blob/a/b/c/SKILL.md",
+        ] {
+            let found = read(url, &[], None).unwrap();
+            let names = |c: &Candidate| c.iter().map(|(name, _)| name.clone()).collect_vec();
+            assert!(
+                found.iter().all(|c| names(c) == names(&found[0])),
+                "{url}: {:?}",
+                found.iter().map(written).collect_vec()
+            );
+        }
     }
 
     #[test]
@@ -546,6 +572,9 @@ mod tests {
             ("https://github.com/o/r/blob/SKILL.md", &[]),
             ("https://github.com/o/r/tree/main/a", &["b"]),
             ("github:o/.r", &[]),
+            ("github:o/r", &[""]),
+            ("github:o/r", &["/"]),
+            ("github:o/r", &["a", ""]),
             ("https://github.com/o/r/blob/main/a/README.md", &[]),
             ("https://github.com/o/r/pull/1", &[]),
             ("https://gitlab.com/o/r/tree/main/a", &[]),

@@ -318,7 +318,7 @@ Each skill is fetched before the file is written, so a path that holds no
 or `--name`'s for a single skill; `path` is left out where it is `skills/<name>`. An entry that already has
 the name is replaced. `--ref` sets `ref`. A URL does not say where a branch name
 holding a `/` ends, so mise tries the shortest name first; `--ref` names it
-outright.
+outright, and is needed for the root of such a branch.
 
 With `--path` into another directory, mise runs the command as `--cd` there
 would: that project's settings apply, and the skill is locked and linked there. A
