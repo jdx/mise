@@ -1039,7 +1039,13 @@ impl RegistryTool {
     }
 
     pub fn is_supported_os(&self) -> bool {
-        self.os.is_empty() || self.os.contains(&OS)
+        self.is_supported_os_on(OS)
+    }
+
+    /// Like [`Self::is_supported_os`], for a platform other than the current
+    /// one (such as a `mise lock` target). `os` is the target's normalized name.
+    pub fn is_supported_os_on(&self, os: &str) -> bool {
+        self.os.is_empty() || self.os.contains(&os)
     }
 
     pub(crate) fn ba(&self) -> Option<BackendArg> {

@@ -1270,11 +1270,17 @@ impl BackendArg {
     }
 
     pub(crate) fn is_os_supported(&self) -> bool {
+        self.is_os_supported_on(std::env::consts::OS)
+    }
+
+    /// Whether the registry entry's `os` list allows `os`, which need not be
+    /// the current platform's.
+    pub(crate) fn is_os_supported_on(&self, os: &str) -> bool {
         if self.uses_plugin() {
             return true;
         }
         if let Some(rt) = REGISTRY.get(self.registry_short().as_str()) {
-            return rt.is_supported_os();
+            return rt.is_supported_os_on(os);
         }
         true
     }
