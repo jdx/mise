@@ -198,12 +198,12 @@ copy. Each copy records which file it came from when it is installed, so if
 
 Puts a package's executable on `PATH` under another name. The recipe's `files`
 field decides what the executables are called, and some tools need a different
-name: kubectl finds the krew plugin only as `kubectl-krew`, but the recipe
-installs it as `krew`.
+name, such as two packages that install executables with the same name. To
+keep Helm 3 on `PATH` as `helm3`:
 
 ```toml
 [tools]
-krew = { version = "latest", rename_exe = "kubectl-krew" }
+"aqua:helm/helm" = { version = "3", rename_exe = "helm3" }
 ```
 
 A string renames the package's only executable. For a package with several, use
