@@ -746,7 +746,7 @@ async fn get_affected_task_list(
     let cargo = crate::task::workspace::cargo::CargoWorkspaceProvider;
     let go = crate::task::workspace::go::GoWorkspaceProvider;
     let gradle = crate::task::workspace::gradle::GradleWorkspaceProvider;
-    let node = crate::task::workspace::node::NodeWorkspaceProvider;
+    let node = crate::task::workspace::node::NodeWorkspaceProvider::default();
     let uv = crate::task::workspace::uv::UvWorkspaceProvider;
     let providers: [&dyn crate::task::workspace::WorkspaceProvider; 5] =
         [&cargo, &go, &gradle, &node, &uv];

@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+
+export MISE_EXPERIMENTAL=1
+
+mkdir -p bin
+cat <<'EOF' >bin/npm
+#!/bin/sh
+printf '%s:%s' "$(basename "$PWD")" "$*" >result.txt
+EOF
+chmod +x bin/npm
+export PATH="$PWD/bin:$PATH"
+
+cat <<'TOML' >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+TOML
+
+mkdir -p packages/subproject
+echo '{"name":"root","scripts":{"build":"true"}}' >package.json
+echo '{"name":"subproject","scripts":{"test":"true"}}' >packages/subproject/package.json
+
+assert_not_contains "mise tasks graph" "node:root"
+
+cat <<'TOML' >>mise.toml
+
+[settings]
+task.auto_infer = ["node"]
+TOML
+
+assert_contains "mise tasks graph" "node:root"
+assert_contains "mise tasks graph" "node:subproject"
+
+mise -q run 'node:root#build'
+assert_contains "cat result.txt" ":run build --"
+mise -q run //packages/subproject:test
+assert "cat packages/subproject/result.txt" "subproject:run test --"

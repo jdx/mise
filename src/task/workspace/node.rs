@@ -14,6 +14,8 @@ use super::{
 };
 
 const PACKAGE_JSON: &str = "package.json";
+/// `workspace_source` of a project found with no declared workspace.
+const STANDALONE_SOURCE: &str = "config_roots";
 const PNPM_LOCKFILE: &str = "pnpm-lock.yaml";
 const PNPM_WORKSPACE: &str = "pnpm-workspace.yaml";
 const AUBE_WORKSPACE: &str = "aube-workspace.yaml";
@@ -28,7 +30,19 @@ const TURBO_JSON: &str = "turbo.json";
 
 /// Discovers Node projects from npm, pnpm, Yarn, and Bun workspace definitions.
 #[derive(Debug, Default)]
-pub struct NodeWorkspaceProvider;
+pub struct NodeWorkspaceProvider {
+    /// Package directories, relative to the workspace root, to read along with
+    /// the root when the repository declares no Node workspace. `None` requires
+    /// a declared workspace.
+    standalone: Option<Vec<PathBuf>>,
+}
+
+struct Package {
+    root: PathBuf,
+    manifest: PackageJson,
+    id: ProjectId,
+    package_manager: Option<String>,
+}
 
 struct WorkspaceDefinition {
     source: &'static str,
@@ -83,8 +97,11 @@ impl WorkspaceProvider for NodeWorkspaceProvider {
         workspace_root: &Path,
         context: &WorkspaceDiscoveryContext,
     ) -> Result<Vec<WorkspaceProject>> {
-        let Some(definition) = workspace_definition(workspace_root, context)? else {
-            return Ok(Vec::new());
+        let Some(definition) = self.definition(workspace_root, context)? else {
+            return match &self.standalone {
+                Some(dirs) => self.standalone_projects(workspace_root, dirs, context),
+                None => Ok(Vec::new()),
+            };
         };
         let canonical_root = context.canonicalize(workspace_root).wrap_err_with(|| {
             format!(
@@ -149,7 +166,7 @@ impl WorkspaceProvider for NodeWorkspaceProvider {
             roots.insert(PathBuf::from("."));
         }
 
-        let manifests = roots
+        let packages = roots
             .into_iter()
             .map(|root| {
                 let manifest_path = workspace_root.join(&root).join(PACKAGE_JSON);
@@ -161,73 +178,28 @@ impl WorkspaceProvider for NodeWorkspaceProvider {
                 } else {
                     read_package_json(context, &manifest_path, workspace_root)?
                 };
-                let name = manifest.name.clone().ok_or_else(|| {
+                let name = manifest.name.as_deref().ok_or_else(|| {
                     eyre::eyre!(
                         "Node workspace package at {} is missing the package.json \"name\" field",
                         root.display()
                     )
                 })?;
-                let id = ProjectId::new(self.id(), &name)?;
-                Ok((root, manifest, name, id))
+                let id = ProjectId::new(self.id(), name)?;
+                Ok(Package {
+                    root,
+                    manifest,
+                    id,
+                    package_manager: definition.package_manager.clone(),
+                })
             })
             .collect::<Result<Vec<_>>>()?;
-        let project_ids = manifests
-            .iter()
-            .map(|(_, _, name, id)| (name.clone(), id.clone()))
-            .collect::<BTreeMap<_, _>>();
 
-        manifests
-            .into_iter()
-            .map(|(root, manifest, _, id)| {
-                let dependencies = manifest
-                    .all_dependencies()
-                    .map(|(name, _)| name)
-                    .chain(manifest.optional_dependencies.keys().map(String::as_str))
-                    .chain(manifest.peer_dependencies.keys().map(String::as_str))
-                    .filter_map(|name| project_ids.get(name).cloned())
-                    .filter(|dependency| dependency != &id)
-                    .collect();
-                let source = root.join(PACKAGE_JSON);
-                let mut project = WorkspaceProject::new(id, root);
-                project.dependencies = dependencies;
-                project.provenance = WorkspaceProvenance {
-                    provider: Some("node".to_string()),
-                    source: Some(source.clone()),
-                };
-                project.dependency_provenance = project
-                    .dependencies
-                    .iter()
-                    .cloned()
-                    .map(|dependency| {
-                        (
-                            dependency,
-                            WorkspaceProvenance {
-                                provider: Some("node".to_string()),
-                                source: Some(source.clone()),
-                            },
-                        )
-                    })
-                    .collect();
-                project.metadata.insert(
-                    "workspace_source".to_string(),
-                    definition.source.to_string(),
-                );
-                if let Some(package_manager) = &definition.package_manager {
-                    project
-                        .metadata
-                        .insert("package_manager".to_string(), package_manager.clone());
-                }
-                let package_manager = definition.package_manager.as_deref().unwrap_or("npm");
-                project.tasks = workspace_tasks(
-                    &manifest,
-                    package_manager,
-                    &source,
-                    turbo.as_ref(),
-                    workspace_root,
-                );
-                Ok(project)
-            })
-            .collect()
+        Ok(workspace_projects(
+            packages,
+            definition.source,
+            turbo.as_ref(),
+            workspace_root,
+        ))
     }
 
     fn discover_project_tasks(
@@ -245,9 +217,10 @@ impl WorkspaceProvider for NodeWorkspaceProvider {
         project_root: &Path,
         context: &WorkspaceDiscoveryContext,
     ) -> Result<BTreeMap<String, WorkspaceTask>> {
-        let Some(definition) = workspace_definition(workspace_root, context)? else {
+        let definition = self.definition(workspace_root, context)?;
+        if definition.is_none() && self.standalone.is_none() {
             return Ok(BTreeMap::new());
-        };
+        }
         let source = project_root.join(PACKAGE_JSON);
         let manifest_path = workspace_root.join(&source);
         if !context.is_file(&manifest_path) {
@@ -256,11 +229,14 @@ impl WorkspaceProvider for NodeWorkspaceProvider {
         let Some(manifest) = read_package_json_if_valid(context, &manifest_path)? else {
             return Ok(BTreeMap::new());
         };
-        let package_manager = definition.package_manager.as_deref().unwrap_or("npm");
+        let package_manager = match definition {
+            Some(definition) => definition.package_manager,
+            None => standalone_package_manager(workspace_root, project_root, &manifest, context),
+        };
         let turbo = read_turbo_json(workspace_root, context)?;
         Ok(workspace_tasks(
             &manifest,
-            package_manager,
+            package_manager.as_deref().unwrap_or("npm"),
             &source,
             turbo.as_ref(),
             workspace_root,
@@ -274,11 +250,230 @@ impl WorkspaceProvider for NodeWorkspaceProvider {
         after: Option<&str>,
         graph: &WorkspaceProjectGraph,
     ) -> Result<Option<BTreeSet<ProjectId>>> {
-        if lockfile_path == Path::new(PNPM_LOCKFILE) {
+        // Without a workspace the root lockfile locks only the root package.
+        if lockfile_path == Path::new(PNPM_LOCKFILE) && !is_standalone(graph) {
             return Ok(Some(pnpm_affected_projects(before, after, graph)?));
         }
         Ok(None)
     }
+}
+
+impl NodeWorkspaceProvider {
+    /// Also reads `package.json` in the workspace root and in `dirs` when the
+    /// repository declares no Node workspace, for `task.auto_infer`.
+    pub(crate) fn with_standalone_packages(dirs: Vec<PathBuf>) -> Self {
+        Self {
+            standalone: Some(dirs),
+        }
+    }
+
+    /// The declared workspace, if any. With no workspace required, a root
+    /// manifest that cannot be read must not hide the other packages;
+    /// [`Self::standalone_projects`] reports it.
+    fn definition(
+        &self,
+        workspace_root: &Path,
+        context: &WorkspaceDiscoveryContext,
+    ) -> Result<Option<WorkspaceDefinition>> {
+        match workspace_definition(workspace_root, context) {
+            Err(error) if self.standalone.is_some() => {
+                debug!("no Node workspace definition: {error:#}");
+                Ok(None)
+            }
+            definition => definition,
+        }
+    }
+
+    /// Projects for a repository with no declared workspace. Nothing says these
+    /// directories form one, so a package that cannot be a project is skipped
+    /// rather than failing the others.
+    fn standalone_projects(
+        &self,
+        workspace_root: &Path,
+        dirs: &[PathBuf],
+        context: &WorkspaceDiscoveryContext,
+    ) -> Result<Vec<WorkspaceProject>> {
+        let roots = std::iter::once(Path::new("."))
+            .chain(dirs.iter().map(PathBuf::as_path))
+            .map(|dir| {
+                if dir.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    dir.to_path_buf()
+                }
+            })
+            .collect::<BTreeSet<_>>();
+        let mut packages: Vec<Package> = Vec::new();
+        for root in roots {
+            let manifest_path = workspace_root.join(&root).join(PACKAGE_JSON);
+            if !context.is_file(&manifest_path) {
+                continue;
+            }
+            let manifest = match read_package_json(context, &manifest_path, workspace_root) {
+                Ok(manifest) => manifest,
+                Err(error) => {
+                    warn!("{error:#}");
+                    continue;
+                }
+            };
+            let Some(name) = manifest.name.as_deref() else {
+                // A root manifest often holds only tooling, so say nothing
+                // unless there are scripts to miss.
+                if !manifest.scripts.is_empty() {
+                    warn!(
+                        "not inferring tasks from {}: it has no \"name\"",
+                        manifest_path.display()
+                    );
+                }
+                continue;
+            };
+            let id = match ProjectId::new(self.id(), name) {
+                Ok(id) => id,
+                Err(error) => {
+                    warn!(
+                        "not inferring tasks from {}: {error:#}",
+                        manifest_path.display()
+                    );
+                    continue;
+                }
+            };
+            if let Some(other) = packages.iter().find(|package| package.id == id) {
+                warn!(
+                    "not inferring tasks from {}: {} already uses the name {name:?}",
+                    manifest_path.display(),
+                    other.root.join(PACKAGE_JSON).display()
+                );
+                continue;
+            }
+            let package_manager =
+                standalone_package_manager(workspace_root, &root, &manifest, context);
+            packages.push(Package {
+                root,
+                manifest,
+                id,
+                package_manager,
+            });
+        }
+        if packages.is_empty() {
+            return Ok(Vec::new());
+        }
+        let turbo = read_turbo_json(workspace_root, context)?;
+        Ok(workspace_projects(
+            packages,
+            STANDALONE_SOURCE,
+            turbo.as_ref(),
+            workspace_root,
+        ))
+    }
+}
+
+/// With no workspace, each package installs on its own, so its `packageManager`
+/// field and lockfile come before the root's.
+fn standalone_package_manager(
+    workspace_root: &Path,
+    project_root: &Path,
+    manifest: &PackageJson,
+    context: &WorkspaceDiscoveryContext,
+) -> Option<String> {
+    let configured = |manifest: &PackageJson| {
+        manifest
+            .extra
+            .get("packageManager")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
+    detect_package_manager(
+        &workspace_root.join(project_root),
+        configured(manifest),
+        context,
+    )
+    .or_else(|| {
+        let root_manifest_path = workspace_root.join(PACKAGE_JSON);
+        let root_manifest = context
+            .is_file(&root_manifest_path)
+            .then(|| read_package_json_if_valid(context, &root_manifest_path))
+            .and_then(Result::ok)
+            .flatten();
+        detect_package_manager(
+            workspace_root,
+            root_manifest.as_ref().and_then(configured),
+            context,
+        )
+    })
+}
+
+/// Builds projects, with an edge wherever a package depends on another by name.
+fn workspace_projects(
+    packages: Vec<Package>,
+    workspace_source: &str,
+    turbo: Option<&TurboJson>,
+    workspace_root: &Path,
+) -> Vec<WorkspaceProject> {
+    let project_ids = packages
+        .iter()
+        .filter_map(|package| {
+            let name = package.manifest.name.clone()?;
+            Some((name, package.id.clone()))
+        })
+        .collect::<BTreeMap<_, _>>();
+
+    packages
+        .into_iter()
+        .map(|package| {
+            let Package {
+                root,
+                manifest,
+                id,
+                package_manager,
+            } = package;
+            let dependencies = manifest
+                .all_dependencies()
+                .map(|(name, _)| name)
+                .chain(manifest.optional_dependencies.keys().map(String::as_str))
+                .chain(manifest.peer_dependencies.keys().map(String::as_str))
+                .filter_map(|name| project_ids.get(name).cloned())
+                .filter(|dependency| dependency != &id)
+                .collect();
+            let source = root.join(PACKAGE_JSON);
+            let mut project = WorkspaceProject::new(id, root);
+            project.standalone = workspace_source == STANDALONE_SOURCE;
+            project.dependencies = dependencies;
+            project.provenance = WorkspaceProvenance {
+                provider: Some("node".to_string()),
+                source: Some(source.clone()),
+            };
+            project.dependency_provenance = project
+                .dependencies
+                .iter()
+                .cloned()
+                .map(|dependency| {
+                    (
+                        dependency,
+                        WorkspaceProvenance {
+                            provider: Some("node".to_string()),
+                            source: Some(source.clone()),
+                        },
+                    )
+                })
+                .collect();
+            project
+                .metadata
+                .insert("workspace_source".to_string(), workspace_source.to_string());
+            if let Some(package_manager) = &package_manager {
+                project
+                    .metadata
+                    .insert("package_manager".to_string(), package_manager.clone());
+            }
+            project.tasks = workspace_tasks(
+                &manifest,
+                package_manager.as_deref().unwrap_or("npm"),
+                &source,
+                turbo,
+                workspace_root,
+            );
+            project
+        })
+        .collect()
 }
 
 /// Member `package.json` files of the pnpm or aube workspace rooted at
@@ -337,10 +532,15 @@ pub fn shared_lockfile_projects(
         .projects()
         .any(|project| project.root == Path::new(".") && project.id.as_str().starts_with("node:"));
     (has_root_project
+        && !is_standalone(graph)
         && SHARED_LOCKFILES
             .iter()
             .any(|lockfile| lockfile_path == Path::new(lockfile)))
     .then(|| node_project_ids(graph))
+}
+
+fn is_standalone(graph: &WorkspaceProjectGraph) -> bool {
+    graph.projects().any(|project| project.standalone)
 }
 
 fn pnpm_affected_projects(
@@ -794,6 +994,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+    use crate::task::workspace::WorkspaceProjectOverride;
 
     fn write(path: &Path, contents: &str) {
         if let Some(parent) = path.parent() {
@@ -820,7 +1021,7 @@ mod tests {
         write(&root.join(PACKAGE_JSON), r#"{"name":"root"}"#);
         write(&root.join("packages/app/package.json"), r#"{"name":"app"}"#);
         write(&root.join("packages/lib/package.json"), r#"{"name":"lib"}"#);
-        WorkspaceProjectGraph::discover(&NodeWorkspaceProvider, root).unwrap()
+        WorkspaceProjectGraph::discover(&NodeWorkspaceProvider::default(), root).unwrap()
     }
 
     fn affected_from_pnpm_lockfile(
@@ -830,13 +1031,136 @@ mod tests {
     ) -> BTreeSet<ProjectId> {
         graph
             .affected_projects_for_lockfile(
-                &[&NodeWorkspaceProvider],
+                &[&NodeWorkspaceProvider::default()],
                 Path::new(PNPM_LOCKFILE),
                 Some(before),
                 Some(after),
             )
             .unwrap()
             .unwrap()
+    }
+
+    #[test]
+    fn standalone_packages_need_no_workspace() {
+        let temp = tempdir().unwrap();
+        write(
+            &temp.path().join(PACKAGE_JSON),
+            r#"{"name":"root","scripts":{"build":"tsc"}}"#,
+        );
+        write(
+            &temp.path().join("packages/app/package.json"),
+            r#"{"name":"app","dependencies":{"lib":"file:../lib"}}"#,
+        );
+        write(&temp.path().join("packages/app/pnpm-lock.yaml"), "");
+        write(
+            &temp.path().join("packages/lib/package.json"),
+            r#"{"name":"lib","packageManager":"yarn@4.0.0"}"#,
+        );
+        write(
+            &temp.path().join("packages/copy/package.json"),
+            r#"{"name":"lib"}"#,
+        );
+        write(&temp.path().join("packages/unnamed/package.json"), "{}");
+        write(&temp.path().join("packages/broken/package.json"), "{");
+        write(&temp.path().join("package-lock.json"), "{}");
+        let dirs = ["app", "broken", "copy", "lib", "missing", "unnamed"]
+            .map(|name| Path::new("packages").join(name))
+            .to_vec();
+
+        assert!(
+            NodeWorkspaceProvider::default()
+                .discover(temp.path())
+                .unwrap()
+                .is_empty()
+        );
+        let projects = NodeWorkspaceProvider::with_standalone_packages(dirs)
+            .discover(temp.path())
+            .unwrap();
+
+        assert_eq!(
+            project_summary(&projects),
+            vec![
+                ("node:root", Path::new("."), Some("npm")),
+                ("node:app", Path::new("packages/app"), Some("pnpm")),
+                ("node:lib", Path::new("packages/copy"), Some("npm")),
+            ]
+        );
+        assert_eq!(projects[0].tasks["build"].command, "npm run build --");
+        assert!(
+            projects[1]
+                .dependencies
+                .contains(&"node:lib".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn standalone_root_lockfiles_belong_to_the_root_alone() {
+        let temp = tempdir().unwrap();
+        write(&temp.path().join(PACKAGE_JSON), r#"{"name":"root"}"#);
+        write(&temp.path().join("app/package.json"), r#"{"name":"app"}"#);
+        let provider = NodeWorkspaceProvider::with_standalone_packages(vec!["app".into()]);
+        let replaced = WorkspaceProjectOverride {
+            metadata: Some(BTreeMap::new()),
+            ..Default::default()
+        };
+        let graph = WorkspaceProjectGraph::discover(&provider, temp.path())
+            .unwrap()
+            .with_overrides(&BTreeMap::from([
+                ("node:app".to_string(), replaced.clone()),
+                ("node:root".to_string(), replaced),
+            ]))
+            .unwrap();
+
+        assert_eq!(
+            shared_lockfile_projects(Path::new("package-lock.json"), &graph),
+            None
+        );
+        assert_eq!(
+            graph
+                .affected_projects_for_lockfile(&[&provider], Path::new(PNPM_LOCKFILE), None, None)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn standalone_skips_only_the_unusable_manifests() {
+        let temp = tempdir().unwrap();
+        fs::write(temp.path().join(PACKAGE_JSON), [0xff, 0xfe]).unwrap();
+        write(&temp.path().join("app/package.json"), r#"{"name":"app"}"#);
+        write(&temp.path().join("blank/package.json"), r#"{"name":" "}"#);
+
+        let projects =
+            NodeWorkspaceProvider::with_standalone_packages(vec!["app".into(), "blank".into()])
+                .discover(temp.path())
+                .unwrap();
+
+        assert_eq!(
+            project_summary(&projects),
+            vec![("node:app", Path::new("app"), None)]
+        );
+    }
+
+    #[test]
+    fn declared_workspace_ignores_standalone_directories() {
+        let temp = tempdir().unwrap();
+        write(
+            &temp.path().join(PACKAGE_JSON),
+            r#"{"name":"root","workspaces":["packages/*"]}"#,
+        );
+        write(
+            &temp.path().join("tools/cli/package.json"),
+            r#"{"name":"cli"}"#,
+        );
+
+        let projects = NodeWorkspaceProvider::with_standalone_packages(vec!["tools/cli".into()])
+            .discover(temp.path())
+            .unwrap();
+
+        assert_eq!(
+            project_summary(&projects),
+            vec![("node:root", Path::new("."), None)]
+        );
     }
 
     #[test]
@@ -1070,7 +1394,8 @@ snapshots:
             &temp.path().join("packages/app/package.json"),
             r#"{"name":"app"}"#,
         );
-        let graph = WorkspaceProjectGraph::discover(&NodeWorkspaceProvider, temp.path()).unwrap();
+        let graph = WorkspaceProjectGraph::discover(&NodeWorkspaceProvider::default(), temp.path())
+            .unwrap();
 
         for lockfile in SHARED_LOCKFILES {
             assert_eq!(
@@ -1088,7 +1413,8 @@ snapshots:
             &temp.path().join(PACKAGE_JSON),
             r#"{"workspaces":["packages/*"]}"#,
         );
-        let graph = WorkspaceProjectGraph::discover(&NodeWorkspaceProvider, temp.path()).unwrap();
+        let graph = WorkspaceProjectGraph::discover(&NodeWorkspaceProvider::default(), temp.path())
+            .unwrap();
         assert_eq!(
             shared_lockfile_projects(Path::new("yarn.lock"), &graph),
             None
@@ -1103,7 +1429,7 @@ snapshots:
         assert_eq!(
             graph
                 .affected_projects_for_lockfile(
-                    &[&NodeWorkspaceProvider],
+                    &[&NodeWorkspaceProvider::default()],
                     Path::new("Cargo.lock"),
                     Some(""),
                     Some(""),
@@ -1125,7 +1451,9 @@ snapshots:
             r#"{"name":"@scope/app","scripts":{"build":"vite build","test:unit":"vitest"}}"#,
         );
 
-        let projects = NodeWorkspaceProvider.discover(temp.path()).unwrap();
+        let projects = NodeWorkspaceProvider::default()
+            .discover(temp.path())
+            .unwrap();
         let project = &projects[0];
 
         assert_eq!(
@@ -1175,7 +1503,9 @@ snapshots:
             }"#,
         );
 
-        let projects = NodeWorkspaceProvider.discover(temp.path()).unwrap();
+        let projects = NodeWorkspaceProvider::default()
+            .discover(temp.path())
+            .unwrap();
         let suggestions = &projects[0].tasks["build"].suggestions;
 
         assert_eq!(suggestions.inputs, ["src/**", "package.json"]);
@@ -1236,7 +1566,9 @@ snapshots:
             }"#,
         );
 
-        let projects = NodeWorkspaceProvider.discover(temp.path()).unwrap();
+        let projects = NodeWorkspaceProvider::default()
+            .discover(temp.path())
+            .unwrap();
         let suggestions = &projects[0].tasks["build"].suggestions;
 
         assert_eq!(
@@ -1262,7 +1594,9 @@ snapshots:
             );
             write(&temp.path().join(TURBO_JSON), contents);
 
-            let projects = NodeWorkspaceProvider.discover(temp.path()).unwrap();
+            let projects = NodeWorkspaceProvider::default()
+                .discover(temp.path())
+                .unwrap();
             let task = &projects[0].tasks["build"];
 
             assert_eq!(task.command, "pnpm run build --");
@@ -1314,7 +1648,7 @@ snapshots:
         )]);
 
         let graph = super::super::WorkspaceProjectGraph::discover_all_with_overrides(
-            &[&NodeWorkspaceProvider],
+            &[&NodeWorkspaceProvider::default()],
             temp.path(),
             &overrides,
         )
@@ -1360,7 +1694,7 @@ snapshots:
 
         let discover = || {
             super::super::WorkspaceProjectGraph::discover_all_with_overrides(
-                &[&NodeWorkspaceProvider],
+                &[&NodeWorkspaceProvider::default()],
                 temp.path(),
                 &overrides,
             )
@@ -1402,7 +1736,9 @@ snapshots:
                 r#"{"name":"lib"}"#,
             );
 
-            let projects = NodeWorkspaceProvider.discover(temp.path()).unwrap();
+            let projects = NodeWorkspaceProvider::default()
+                .discover(temp.path())
+                .unwrap();
 
             assert_eq!(
                 project_summary(&projects),
@@ -1429,7 +1765,9 @@ snapshots:
             r#"{"name":"web"}"#,
         );
 
-        let projects = NodeWorkspaceProvider.discover(temp.path()).unwrap();
+        let projects = NodeWorkspaceProvider::default()
+            .discover(temp.path())
+            .unwrap();
 
         assert_eq!(
             project_summary(&projects),
@@ -1452,7 +1790,9 @@ snapshots:
                 r#"{"name":"app"}"#,
             );
 
-            let projects = NodeWorkspaceProvider.discover(temp.path()).unwrap();
+            let projects = NodeWorkspaceProvider::default()
+                .discover(temp.path())
+                .unwrap();
 
             assert_eq!(
                 project_summary(&projects),
@@ -1480,7 +1820,9 @@ snapshots:
             r#"{"name":"app"}"#,
         );
 
-        let projects = NodeWorkspaceProvider.discover(temp.path()).unwrap();
+        let projects = NodeWorkspaceProvider::default()
+            .discover(temp.path())
+            .unwrap();
 
         assert_eq!(
             project_summary(&projects),
@@ -1512,7 +1854,9 @@ snapshots:
             r#"{"name":"private"}"#,
         );
 
-        let projects = NodeWorkspaceProvider.discover(temp.path()).unwrap();
+        let projects = NodeWorkspaceProvider::default()
+            .discover(temp.path())
+            .unwrap();
 
         assert_eq!(
             project_summary(&projects),
@@ -1556,7 +1900,9 @@ snapshots:
             r#"{"name":"transitive"}"#,
         );
 
-        let projects = NodeWorkspaceProvider.discover(temp.path()).unwrap();
+        let projects = NodeWorkspaceProvider::default()
+            .discover(temp.path())
+            .unwrap();
 
         assert_eq!(
             project_summary(&projects),
@@ -1580,7 +1926,9 @@ snapshots:
             r#"{"name":"ignored"}"#,
         );
 
-        let projects = NodeWorkspaceProvider.discover(temp.path()).unwrap();
+        let projects = NodeWorkspaceProvider::default()
+            .discover(temp.path())
+            .unwrap();
 
         assert_eq!(
             project_summary(&projects),
@@ -1601,7 +1949,9 @@ snapshots:
             r#"{"name":"git-object"}"#,
         );
 
-        let projects = NodeWorkspaceProvider.discover(temp.path()).unwrap();
+        let projects = NodeWorkspaceProvider::default()
+            .discover(temp.path())
+            .unwrap();
 
         assert_eq!(
             project_summary(&projects),
@@ -1615,7 +1965,9 @@ snapshots:
         write(&temp.path().join(PACKAGE_JSON), r#"{"private":true}"#);
         write(&temp.path().join(PNPM_WORKSPACE), "packages: []\n");
 
-        let projects = NodeWorkspaceProvider.discover(temp.path()).unwrap();
+        let projects = NodeWorkspaceProvider::default()
+            .discover(temp.path())
+            .unwrap();
 
         assert!(projects.is_empty());
     }
@@ -1633,7 +1985,9 @@ snapshots:
             r#"{"name":"app"}"#,
         );
 
-        let projects = NodeWorkspaceProvider.discover(temp.path()).unwrap();
+        let projects = NodeWorkspaceProvider::default()
+            .discover(temp.path())
+            .unwrap();
 
         assert_eq!(
             project_summary(&projects),
@@ -1647,7 +2001,9 @@ snapshots:
         write(&temp.path().join(PACKAGE_JSON), "{");
         write(&temp.path().join(PNPM_WORKSPACE), "packages:\n  - .\n");
 
-        let error = NodeWorkspaceProvider.discover(temp.path()).unwrap_err();
+        let error = NodeWorkspaceProvider::default()
+            .discover(temp.path())
+            .unwrap_err();
 
         assert!(
             error
@@ -1661,7 +2017,9 @@ snapshots:
         let temp = tempdir().unwrap();
         write(&temp.path().join(PACKAGE_JSON), "{");
 
-        let projects = NodeWorkspaceProvider.discover(temp.path()).unwrap();
+        let projects = NodeWorkspaceProvider::default()
+            .discover(temp.path())
+            .unwrap();
 
         assert!(projects.is_empty());
     }
@@ -1682,7 +2040,9 @@ snapshots:
             r#"{"name":"app"}"#,
         );
 
-        let projects = NodeWorkspaceProvider.discover(temp.path()).unwrap();
+        let projects = NodeWorkspaceProvider::default()
+            .discover(temp.path())
+            .unwrap();
 
         assert_eq!(
             project_summary(&projects),
@@ -1714,7 +2074,9 @@ snapshots:
             );
         }
 
-        let projects = NodeWorkspaceProvider.discover(temp.path()).unwrap();
+        let projects = NodeWorkspaceProvider::default()
+            .discover(temp.path())
+            .unwrap();
         let app = projects
             .iter()
             .find(|project| project.id.as_str() == "node:app")
@@ -1758,7 +2120,7 @@ snapshots:
         );
 
         let graph = crate::task::workspace::WorkspaceProjectGraph::discover(
-            &NodeWorkspaceProvider,
+            &NodeWorkspaceProvider::default(),
             temp.path(),
         )
         .unwrap();
@@ -1774,7 +2136,9 @@ snapshots:
             &temp.path().join(PACKAGE_JSON),
             r#"{"workspaces":["../outside"]}"#,
         );
-        let err = NodeWorkspaceProvider.discover(temp.path()).unwrap_err();
+        let err = NodeWorkspaceProvider::default()
+            .discover(temp.path())
+            .unwrap_err();
         assert!(
             err.to_string()
                 .contains("failed to discover Node workspace packages under")
@@ -1785,7 +2149,9 @@ snapshots:
             r#"{"workspaces":["packages/*"]}"#,
         );
         write(&temp.path().join("packages/app/package.json"), "{}");
-        let err = NodeWorkspaceProvider.discover(temp.path()).unwrap_err();
+        let err = NodeWorkspaceProvider::default()
+            .discover(temp.path())
+            .unwrap_err();
         assert!(
             err.to_string()
                 .contains("missing the package.json \"name\"")
@@ -1809,7 +2175,7 @@ snapshots:
         );
         write(&home.join("token.json"), "\"s3cr3t\"\n");
         let report = |root: &Path| {
-            let error = NodeWorkspaceProvider.discover(root).unwrap_err();
+            let error = NodeWorkspaceProvider::default().discover(root).unwrap_err();
             format!("{error:#}")
         };
 

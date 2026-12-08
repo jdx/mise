@@ -94,6 +94,10 @@ pub struct WorkspaceProject {
     pub dependency_provenance: BTreeMap<ProjectId, WorkspaceProvenance>,
     /// Tasks inferred from ecosystem-specific project metadata.
     pub tasks: BTreeMap<String, WorkspaceTask>,
+    /// Found with no declared workspace, so it installs on its own. Not part of
+    /// `metadata`, which project overrides replace.
+    #[serde(skip)]
+    pub(crate) standalone: bool,
 }
 
 impl WorkspaceProject {
@@ -107,6 +111,7 @@ impl WorkspaceProject {
             provenance: WorkspaceProvenance::default(),
             dependency_provenance: BTreeMap::new(),
             tasks: BTreeMap::new(),
+            standalone: false,
         }
     }
 }
