@@ -14,6 +14,8 @@ use super::{
 };
 
 const PACKAGE_JSON: &str = "package.json";
+/// `workspace_source` of a project found with no declared workspace.
+const STANDALONE_SOURCE: &str = "config_roots";
 const PNPM_LOCKFILE: &str = "pnpm-lock.yaml";
 const PNPM_WORKSPACE: &str = "pnpm-workspace.yaml";
 const AUBE_WORKSPACE: &str = "aube-workspace.yaml";
@@ -95,7 +97,7 @@ impl WorkspaceProvider for NodeWorkspaceProvider {
         workspace_root: &Path,
         context: &WorkspaceDiscoveryContext,
     ) -> Result<Vec<WorkspaceProject>> {
-        let Some(definition) = workspace_definition(workspace_root, context)? else {
+        let Some(definition) = self.definition(workspace_root, context)? else {
             return match &self.standalone {
                 Some(dirs) => self.standalone_projects(workspace_root, dirs, context),
                 None => Ok(Vec::new()),
@@ -194,7 +196,7 @@ impl WorkspaceProvider for NodeWorkspaceProvider {
 
         Ok(workspace_projects(
             packages,
-            Some(definition.source),
+            definition.source,
             turbo.as_ref(),
             workspace_root,
         ))
@@ -215,7 +217,7 @@ impl WorkspaceProvider for NodeWorkspaceProvider {
         project_root: &Path,
         context: &WorkspaceDiscoveryContext,
     ) -> Result<BTreeMap<String, WorkspaceTask>> {
-        let definition = workspace_definition(workspace_root, context)?;
+        let definition = self.definition(workspace_root, context)?;
         if definition.is_none() && self.standalone.is_none() {
             return Ok(BTreeMap::new());
         }
@@ -229,7 +231,7 @@ impl WorkspaceProvider for NodeWorkspaceProvider {
         };
         let package_manager = match definition {
             Some(definition) => definition.package_manager,
-            None => standalone_package_manager(workspace_root, project_root, &manifest, context)?,
+            None => standalone_package_manager(workspace_root, project_root, &manifest, context),
         };
         let turbo = read_turbo_json(workspace_root, context)?;
         Ok(workspace_tasks(
@@ -248,7 +250,8 @@ impl WorkspaceProvider for NodeWorkspaceProvider {
         after: Option<&str>,
         graph: &WorkspaceProjectGraph,
     ) -> Result<Option<BTreeSet<ProjectId>>> {
-        if lockfile_path == Path::new(PNPM_LOCKFILE) {
+        // Without a workspace the root lockfile locks only the root package.
+        if lockfile_path == Path::new(PNPM_LOCKFILE) && !is_standalone(graph) {
             return Ok(Some(pnpm_affected_projects(before, after, graph)?));
         }
         Ok(None)
@@ -261,6 +264,23 @@ impl NodeWorkspaceProvider {
     pub(crate) fn with_standalone_packages(dirs: Vec<PathBuf>) -> Self {
         Self {
             standalone: Some(dirs),
+        }
+    }
+
+    /// The declared workspace, if any. With no workspace required, a root
+    /// manifest that cannot be read must not hide the other packages;
+    /// [`Self::standalone_projects`] reports it.
+    fn definition(
+        &self,
+        workspace_root: &Path,
+        context: &WorkspaceDiscoveryContext,
+    ) -> Result<Option<WorkspaceDefinition>> {
+        match workspace_definition(workspace_root, context) {
+            Err(error) if self.standalone.is_some() => {
+                debug!("no Node workspace definition: {error:#}");
+                Ok(None)
+            }
+            definition => definition,
         }
     }
 
@@ -303,7 +323,16 @@ impl NodeWorkspaceProvider {
                 );
                 continue;
             };
-            let id = ProjectId::new(self.id(), name)?;
+            let id = match ProjectId::new(self.id(), name) {
+                Ok(id) => id,
+                Err(error) => {
+                    warn!(
+                        "not inferring tasks from {}: {error:#}",
+                        manifest_path.display()
+                    );
+                    continue;
+                }
+            };
             if let Some(other) = packages.iter().find(|package| package.id == id) {
                 warn!(
                     "not inferring tasks from {}: {} already uses the name {name:?}",
@@ -313,7 +342,7 @@ impl NodeWorkspaceProvider {
                 continue;
             }
             let package_manager =
-                standalone_package_manager(workspace_root, &root, &manifest, context)?;
+                standalone_package_manager(workspace_root, &root, &manifest, context);
             packages.push(Package {
                 root,
                 manifest,
@@ -327,7 +356,7 @@ impl NodeWorkspaceProvider {
         let turbo = read_turbo_json(workspace_root, context)?;
         Ok(workspace_projects(
             packages,
-            None,
+            STANDALONE_SOURCE,
             turbo.as_ref(),
             workspace_root,
         ))
@@ -341,7 +370,7 @@ fn standalone_package_manager(
     project_root: &Path,
     manifest: &PackageJson,
     context: &WorkspaceDiscoveryContext,
-) -> Result<Option<String>> {
+) -> Option<String> {
     let configured = |manifest: &PackageJson| {
         manifest
             .extra
@@ -349,30 +378,30 @@ fn standalone_package_manager(
             .and_then(serde_json::Value::as_str)
             .map(str::to_string)
     };
-    if let Some(manager) = detect_package_manager(
+    detect_package_manager(
         &workspace_root.join(project_root),
         configured(manifest),
         context,
-    ) {
-        return Ok(Some(manager));
-    }
-    let root_manifest_path = workspace_root.join(PACKAGE_JSON);
-    let root_manifest = context
-        .is_file(&root_manifest_path)
-        .then(|| read_package_json_if_valid(context, &root_manifest_path))
-        .transpose()?
-        .flatten();
-    Ok(detect_package_manager(
-        workspace_root,
-        root_manifest.as_ref().and_then(configured),
-        context,
-    ))
+    )
+    .or_else(|| {
+        let root_manifest_path = workspace_root.join(PACKAGE_JSON);
+        let root_manifest = context
+            .is_file(&root_manifest_path)
+            .then(|| read_package_json_if_valid(context, &root_manifest_path))
+            .and_then(Result::ok)
+            .flatten();
+        detect_package_manager(
+            workspace_root,
+            root_manifest.as_ref().and_then(configured),
+            context,
+        )
+    })
 }
 
 /// Builds projects, with an edge wherever a package depends on another by name.
 fn workspace_projects(
     packages: Vec<Package>,
-    workspace_source: Option<&str>,
+    workspace_source: &str,
     turbo: Option<&TurboJson>,
     workspace_root: &Path,
 ) -> Vec<WorkspaceProject> {
@@ -422,11 +451,9 @@ fn workspace_projects(
                     )
                 })
                 .collect();
-            if let Some(workspace_source) = workspace_source {
-                project
-                    .metadata
-                    .insert("workspace_source".to_string(), workspace_source.to_string());
-            }
+            project
+                .metadata
+                .insert("workspace_source".to_string(), workspace_source.to_string());
             if let Some(package_manager) = &package_manager {
                 project
                     .metadata
@@ -500,10 +527,21 @@ pub fn shared_lockfile_projects(
         .projects()
         .any(|project| project.root == Path::new(".") && project.id.as_str().starts_with("node:"));
     (has_root_project
+        && !is_standalone(graph)
         && SHARED_LOCKFILES
             .iter()
             .any(|lockfile| lockfile_path == Path::new(lockfile)))
     .then(|| node_project_ids(graph))
+}
+
+fn is_standalone(graph: &WorkspaceProjectGraph) -> bool {
+    graph.projects().any(|project| {
+        project.id.as_str().starts_with("node:")
+            && project
+                .metadata
+                .get("workspace_source")
+                .is_some_and(|source| source == STANDALONE_SOURCE)
+    })
 }
 
 fn pnpm_affected_projects(
@@ -1052,6 +1090,44 @@ mod tests {
             projects[1]
                 .dependencies
                 .contains(&"node:lib".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn standalone_root_lockfiles_belong_to_the_root_alone() {
+        let temp = tempdir().unwrap();
+        write(&temp.path().join(PACKAGE_JSON), r#"{"name":"root"}"#);
+        write(&temp.path().join("app/package.json"), r#"{"name":"app"}"#);
+        let provider = NodeWorkspaceProvider::with_standalone_packages(vec!["app".into()]);
+        let graph = WorkspaceProjectGraph::discover(&provider, temp.path()).unwrap();
+
+        assert_eq!(
+            shared_lockfile_projects(Path::new("package-lock.json"), &graph),
+            None
+        );
+        assert_eq!(
+            graph
+                .affected_projects_for_lockfile(&[&provider], Path::new(PNPM_LOCKFILE), None, None)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn standalone_skips_only_the_unusable_manifests() {
+        let temp = tempdir().unwrap();
+        fs::write(temp.path().join(PACKAGE_JSON), [0xff, 0xfe]).unwrap();
+        write(&temp.path().join("app/package.json"), r#"{"name":"app"}"#);
+        write(&temp.path().join("blank/package.json"), r#"{"name":" "}"#);
+
+        let projects =
+            NodeWorkspaceProvider::with_standalone_packages(vec!["app".into(), "blank".into()])
+                .discover(temp.path())
+                .unwrap();
+
+        assert_eq!(
+            project_summary(&projects),
+            vec![("node:app", Path::new("app"), None)]
         );
     }
 

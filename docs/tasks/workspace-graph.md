@@ -198,11 +198,12 @@ root `package.json` and the `package.json` of each directory in
 [`[monorepo].config_roots`](/tasks/monorepo.html#explicit-config-roots). You do
 not need to add `workspaces` to run their scripts.
 
-A `package.json` without a `name` is skipped, as is one whose name an earlier
-directory already uses. Each package's `packageManager` field and lockfile pick
+A `package.json` is skipped if it has no usable `name`, cannot be read, or uses
+a name an earlier directory already uses. Each package's `packageManager` field and lockfile pick
 its package manager, before the root's. A root project owns the files outside
 every other project, so a change to one of them selects the root, not every
-project, under [`--affected`](#affected-tasks).
+project, under [`--affected`](#affected-tasks). That includes a root lockfile:
+without a workspace it locks only the root package.
 
 ## Run affected tasks {#affected-tasks}
 
