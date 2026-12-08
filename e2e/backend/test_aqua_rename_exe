@@ -2,18 +2,18 @@
 
 # rename_exe exposes an aqua package's executable under another name.
 
-# krew's recipe installs `krew-linux_amd64` and links it as `krew`, but kubectl
-# only finds the plugin as `kubectl-krew`.
+# infracost's recipe installs `infracost-linux-amd64` and links it as
+# `infracost`; the renamed link keeps that source.
 cat <<EOF >mise.toml
 [tools]
-"aqua:kubernetes-sigs/krew" = { version = "0.4.5", rename_exe = "kubectl-krew" }
+"aqua:infracost/infracost" = { version = "0.10.41", rename_exe = "ic" }
 EOF
 
 assert "mise install"
-krew_root="$(mise where aqua:kubernetes-sigs/krew@0.4.5)"
-assert "mise which kubectl-krew" "$krew_root/kubectl-krew"
-assert_fail "mise which krew"
-assert_contains "mise x -- kubectl-krew version" "v0.4.5"
+infracost_root="$(mise where aqua:infracost/infracost@0.10.41)"
+assert "mise which ic" "$infracost_root/ic"
+assert_fail "mise which infracost"
+assert_contains "mise x -- ic --version" "v0.10.41"
 
 # A package whose executable sits at its own name is moved, so the old name is
 # gone. The table form names the registry's executable.
