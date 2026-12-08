@@ -190,6 +190,20 @@ compare them. All four dependency kinds count, including development
 dependencies. Use `depends`, `depends_add`, or `depends_remove` in a project
 override when the build relationship should differ from the manifests.
 
+#### Without a workspace {#node-without-workspace}
+
+When [`task.auto_infer`](#node-package-scripts) includes `node` and neither
+`pnpm-workspace.yaml` nor `workspaces` declares a workspace, the projects are the
+root `package.json` and the `package.json` of each directory in
+[`[monorepo].config_roots`](/tasks/monorepo.html#explicit-config-roots). You do
+not need to add `workspaces` to run their scripts.
+
+A `package.json` without a `name` is skipped, as is one whose name an earlier
+directory already uses. Each package's `packageManager` field and lockfile pick
+its package manager, before the root's. A root project owns the files outside
+every other project, so a change to one of them selects the root, not every
+project, under [`--affected`](#affected-tasks).
+
 ## Run affected tasks {#affected-tasks}
 
 [`mise run --affected <task>`](/cli/run.html) runs a task only in the projects
@@ -433,7 +447,8 @@ only, as for any other project's file.
 ## Node.js package scripts {#node-package-scripts}
 
 mise can import the `scripts` of every Node.js workspace package as tasks, so
-packages do not need their own `mise.toml`. Turn it on in the monorepo root
+packages do not need their own `mise.toml`. A repository
+[without a workspace](#node-without-workspace) works too. Turn it on in the monorepo root
 config:
 
 ```toml

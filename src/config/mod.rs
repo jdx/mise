@@ -2610,7 +2610,21 @@ fn discover_workspace_project_graph(
     let cargo = crate::task::workspace::cargo::CargoWorkspaceProvider;
     let go = crate::task::workspace::go::GoWorkspaceProvider;
     let gradle = crate::task::workspace::gradle::GradleWorkspaceProvider;
-    let node = crate::task::workspace::node::NodeWorkspaceProvider;
+    let node = if Settings::get().task.auto_infer.contains("node") {
+        // A repository can want its package scripts as tasks without declaring a
+        // Node workspace, so its config roots stand in for the member list.
+        let dirs = match &monorepo_config.monorepo.config_roots {
+            Some(patterns) => expand_config_root_dirs(&monorepo_root, patterns, None)?
+                .iter()
+                .filter_map(|dir| dir.strip_prefix(&monorepo_root).ok())
+                .map(Path::to_path_buf)
+                .collect(),
+            None => Vec::new(),
+        };
+        crate::task::workspace::node::NodeWorkspaceProvider::with_standalone_packages(dirs)
+    } else {
+        crate::task::workspace::node::NodeWorkspaceProvider::default()
+    };
     let uv = crate::task::workspace::uv::UvWorkspaceProvider;
 
     crate::task::workspace::WorkspaceProjectGraph::discover_all_with_overrides_lenient(
