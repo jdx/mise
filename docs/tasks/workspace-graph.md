@@ -199,7 +199,8 @@ root `package.json` and the `package.json` of each directory in
 not need to add `workspaces` to run their scripts.
 
 A `package.json` is skipped if it has no usable `name`, cannot be read, or uses
-a name an earlier directory already uses. Each package's `packageManager` field and lockfile pick
+a name an earlier directory already uses. mise warns about each one, except a
+`package.json` with neither a `name` nor `scripts`. Each package's `packageManager` field and lockfile pick
 its package manager, before the root's. A root project owns the files outside
 every other project, so a change to one of them selects the root, not every
 project, under [`--affected`](#affected-tasks). That includes a root lockfile:

@@ -317,10 +317,14 @@ impl NodeWorkspaceProvider {
                 }
             };
             let Some(name) = manifest.name.as_deref() else {
-                debug!(
-                    "not inferring tasks from {}: it has no \"name\"",
-                    manifest_path.display()
-                );
+                // A root manifest often holds only tooling, so say nothing
+                // unless there are scripts to miss.
+                if !manifest.scripts.is_empty() {
+                    warn!(
+                        "not inferring tasks from {}: it has no \"name\"",
+                        manifest_path.display()
+                    );
+                }
                 continue;
             };
             let id = match ProjectId::new(self.id(), name) {
@@ -432,6 +436,7 @@ fn workspace_projects(
                 .collect();
             let source = root.join(PACKAGE_JSON);
             let mut project = WorkspaceProject::new(id, root);
+            project.standalone = workspace_source == STANDALONE_SOURCE;
             project.dependencies = dependencies;
             project.provenance = WorkspaceProvenance {
                 provider: Some("node".to_string()),
@@ -535,13 +540,7 @@ pub fn shared_lockfile_projects(
 }
 
 fn is_standalone(graph: &WorkspaceProjectGraph) -> bool {
-    graph.projects().any(|project| {
-        project.id.as_str().starts_with("node:")
-            && project
-                .metadata
-                .get("workspace_source")
-                .is_some_and(|source| source == STANDALONE_SOURCE)
-    })
+    graph.projects().any(|project| project.standalone)
 }
 
 fn pnpm_affected_projects(
@@ -995,6 +994,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+    use crate::task::workspace::WorkspaceProjectOverride;
 
     fn write(path: &Path, contents: &str) {
         if let Some(parent) = path.parent() {
@@ -1099,7 +1099,17 @@ mod tests {
         write(&temp.path().join(PACKAGE_JSON), r#"{"name":"root"}"#);
         write(&temp.path().join("app/package.json"), r#"{"name":"app"}"#);
         let provider = NodeWorkspaceProvider::with_standalone_packages(vec!["app".into()]);
-        let graph = WorkspaceProjectGraph::discover(&provider, temp.path()).unwrap();
+        let replaced = WorkspaceProjectOverride {
+            metadata: Some(BTreeMap::new()),
+            ..Default::default()
+        };
+        let graph = WorkspaceProjectGraph::discover(&provider, temp.path())
+            .unwrap()
+            .with_overrides(&BTreeMap::from([
+                ("node:app".to_string(), replaced.clone()),
+                ("node:root".to_string(), replaced),
+            ]))
+            .unwrap();
 
         assert_eq!(
             shared_lockfile_projects(Path::new("package-lock.json"), &graph),
