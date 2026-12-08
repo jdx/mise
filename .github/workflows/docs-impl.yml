@@ -91,7 +91,7 @@ jobs:
           # Older mise saves those responses as the download and fails a random
           # tool's checksum. Without a pin, minimum_release_age and the cached
           # binary keep CI on an older release.
-          version: 2026.12.0
+          version: 2026.12.5
           install_args: aube node
           github_token: ${{ github.token }}
       - run: aube install
@@ -276,7 +276,7 @@ jobs:
           # Older mise saves those responses as the download and fails a random
           # tool's checksum. Without a pin, minimum_release_age and the cached
           # binary keep CI on an older release.
-          version: 2026.12.0
+          version: 2026.12.5
           install_args: aube node
           github_token: ${{ secrets.MISE_GH_TOKEN || github.token }}
       # Check the API directly instead of bootstrapping the rate-limit helper,
