@@ -28,7 +28,7 @@ env:
 jobs:
   bump-alpine:
     runs-on: ubuntu-latest
-    container: ghcr.io/jdx/mise:alpine@sha256:1cfae1c1027cfd99a91697943e57a4f82d3f3a8bd0e80321fb8b73fb35fc4f8f
+    container: ghcr.io/jdx/mise:alpine@sha256:0ebea40d77b989061beb05d1eed969fe01018c46f8e6bf4031f8601b8f2cf2b7
     timeout-minutes: 60
     if: |
       (github.event_name == 'release' && 
