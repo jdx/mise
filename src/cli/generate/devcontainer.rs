@@ -55,6 +55,8 @@ struct DevcontainerTemplate {
     remote_env: HashMap<String, String>,
     #[serde(rename = "postCreateCommand")]
     post_create_command: String,
+    #[serde(rename = "waitFor")]
+    wait_for: &'static str,
 }
 
 #[derive(Serialize)]
@@ -140,6 +142,8 @@ impl Devcontainer {
             container_env,
             remote_env,
             post_create_command,
+            // The default allows clients to attach before mise install finishes.
+            wait_for: "postCreateCommand",
         };
 
         let output = serde_json::to_string_pretty(&template)?;

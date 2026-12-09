@@ -3,7 +3,7 @@
 
 # Default devcontainer
 
-assert_json_partial_object "mise generate devcontainer" "name,image,features,mounts,containerEnv,customizations,postCreateCommand" '
+assert_json_partial_object "mise generate devcontainer" "name,image,features,mounts,containerEnv,customizations,postCreateCommand,waitFor" '
   {
     "name": "mise",
     "image": "mcr.microsoft.com/devcontainers/base:ubuntu",
@@ -19,7 +19,8 @@ assert_json_partial_object "mise generate devcontainer" "name,image,features,mou
     },
     "mounts": [],
     "containerEnv": {},
-    "postCreateCommand": "mise install"
+    "postCreateCommand": "mise install",
+    "waitFor": "postCreateCommand"
   }
 '
 
@@ -32,7 +33,7 @@ assert_json_partial_object "mise generate devcontainer --name test --image testi
 '
 
 # With mount
-assert_json_partial_object "mise generate devcontainer --mount-mise-data" "name,image,features,mounts,containerEnv,remoteEnv,postCreateCommand" '
+assert_json_partial_object "mise generate devcontainer --mount-mise-data" "name,image,features,mounts,containerEnv,remoteEnv,postCreateCommand,waitFor" '
   {
     "name": "mise",
     "image": "mcr.microsoft.com/devcontainers/base:ubuntu",
@@ -52,6 +53,7 @@ assert_json_partial_object "mise generate devcontainer --mount-mise-data" "name,
     "remoteEnv": {
       "PATH": "${containerEnv:PATH}:/mnt/mise-data/shims"
     },
-    "postCreateCommand": "sudo chown -R vscode:vscode /mnt/mise-data && mise install"
+    "postCreateCommand": "sudo chown -R vscode:vscode /mnt/mise-data && mise install",
+    "waitFor": "postCreateCommand"
   }
 '
