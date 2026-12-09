@@ -23,7 +23,7 @@ use petgraph::Direction;
 use petgraph::graphmap::DiGraphMap;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fmt::{Display, Formatter};
+use std::fmt::{Debug, Display, Formatter};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{
@@ -91,13 +91,24 @@ pub(crate) enum ToolInfos {
 /// one example is a .tool-versions file
 /// the idea is that we start with an empty toolset, then
 /// merge in other toolsets from various sources
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct Toolset {
     pub versions: IndexMap<Arc<BackendArg>, ToolVersionList>,
     pub source: Option<ToolSource>,
     /// Original declarations for tools whose active requests were replaced by an environment override.
     pre_env_requests: tool_request_set::RuntimeOptionCandidates,
     tera_ctx: OnceCell<tera::Context>,
+}
+
+impl Debug for Toolset {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        // Only show the active requests, not the declarations shadowed by an override.
+        f.debug_struct("Toolset")
+            .field("versions", &self.versions)
+            .field("source", &self.source)
+            .field("tera_ctx", &self.tera_ctx)
+            .finish()
+    }
 }
 
 /// Which versions `Toolset::list_outdated_versions_selecting` looks up.
