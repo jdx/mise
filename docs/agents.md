@@ -127,6 +127,12 @@ and tools declared by tasks in the current scope, respectively, without running
 those tasks. From a configured monorepo root, also pass
 [`--monorepo`](/cli/install.html) if you want to provision all declared roots.
 
+For a lockfile that must pin every tool, declare those tools in the project's
+`[tools]` and use the same versions in any task overrides. A tool declared
+only in `[tasks.<name>.tools]` can resolve without a matching lockfile entry
+even when you pass `--locked`. A successful install is not proof that every
+task-only version was pinned.
+
 Each check answers a different question:
 
 - [`mise install --dry-run-code`](/cli/install.html) with the same install flags
