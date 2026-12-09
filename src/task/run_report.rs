@@ -274,10 +274,19 @@ impl RunReportWriter {
         &self.path
     }
 
-    /// Writes the report for a run that returned.
-    pub fn finish(mut self, run_failed: bool, interrupted: bool) -> Result<()> {
+    /// Writes the report for a run that returned. For a delegated run, publish the
+    /// child's report instead of the parent runner's empty task list.
+    pub fn finish(
+        mut self,
+        run_failed: bool,
+        interrupted: bool,
+        delegated_report: Option<Vec<u8>>,
+    ) -> Result<()> {
         self.written = true;
-        self.report.write(&self.path, run_failed, interrupted)
+        match delegated_report {
+            Some(bytes) => crate::file::write_atomic(&self.path, bytes),
+            None => self.report.write(&self.path, run_failed, interrupted),
+        }
     }
 }
 
@@ -460,7 +469,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("report.json");
         let writer = RunReportWriter::new(path.clone(), Arc::new(RunReport::new()));
-        writer.finish(false, false).unwrap();
+        writer.finish(false, false, None).unwrap();
 
         let json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();

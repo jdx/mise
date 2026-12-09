@@ -880,7 +880,8 @@ fn escape_task_args(cmd: &usage_rs::Command<'_>, args: &[String]) -> Vec<String>
 
 /// The command line, without the program name, for the `mise` that `mise run --at` starts in
 /// its worktree: `args` (a full `argv`) without the options the parent has acted on. Those are
-/// `--at` and `--at-setup`, and `--cd`, which would send the child back to the user's checkout.
+/// `--at`, `--at-setup`, `--report-file`, and `--cd`, which would send the child back to the
+/// user's checkout. The child's report path is passed separately.
 /// In each `:::` segment, only options before the task name are mise's; the rest belongs to
 /// the task.
 pub(crate) fn run_at_child_args(args: &[String]) -> Vec<String> {
@@ -927,7 +928,7 @@ pub(crate) fn run_at_child_args(args: &[String]) -> Vec<String> {
                 Some((name, _)) => (name, true),
                 None => (arg.as_str(), false),
             };
-            let consumed = matches!(name, "--at" | "--at-setup" | "--cd");
+            let consumed = matches!(name, "--at" | "--at-setup" | "--cd" | "--report-file");
             if !consumed {
                 result.push(arg.clone());
             }
@@ -2661,6 +2662,12 @@ mod tests {
         assert_eq!(
             run_at_child_args(&args("mise run hi -C x ::: --at HEAD -j 2 --cd y hi -C z")),
             args("run hi -C x ::: -j 2 hi -C z")
+        );
+        assert_eq!(
+            run_at_child_args(&args(
+                "mise run --at=HEAD --report-file result.json hi --report-file arg ::: --report-file=other.json lint"
+            )),
+            args("run hi --report-file arg ::: lint")
         );
         // A `-C` value is everything after the flag, `=` included; a cluster keeps its others.
         assert_eq!(

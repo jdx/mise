@@ -21,6 +21,7 @@ use crate::config::config_file::{self, REQUIRE_EXPLICIT_TRUST_ENV};
 use crate::env;
 use crate::file::display_path;
 use crate::git::{Git, sanitize_git_command};
+use crate::task::run_report::REPORT_FILE_ENV;
 use crate::ui::ctrlc;
 
 /// Set for the `--at-setup` command and the tasks: the repository the worktree was made from.
@@ -38,6 +39,7 @@ pub(crate) async fn run(
     setup: Option<&str>,
     dry_run: bool,
     child_args: Vec<String>,
+    delegated_report: Option<&mut Option<Vec<u8>>>,
 ) -> Result<()> {
     // The child and the tasks have this set. A `--at` there would start a worktree of its own,
     // and one that the argument stripping missed would start another, forever.
@@ -98,7 +100,10 @@ pub(crate) async fn run(
     if let Some(setup) = setup.filter(|_| dry_run) {
         info!("--at-setup (not run with --dry-run): {setup}");
     } else if let Some(setup) = setup {
-        let status = wait(setup_command(setup), &dir, &ceilings, &toplevel, &sha)
+        let mut command = setup_command(setup);
+        // A mise run started by setup must not write this run's report.
+        command.env_remove(REPORT_FILE_ENV);
+        let status = wait(command, &dir, &ceilings, &toplevel, &sha)
             .await
             .wrap_err("mise run --at: failed to start the --at-setup command")?;
         if !status.success() {
@@ -111,9 +116,39 @@ pub(crate) async fn run(
     }
     let mut child = tokio::process::Command::new(&*env::MISE_BIN);
     child.args(&child_args).env(REQUIRE_EXPLICIT_TRUST_ENV, "1");
+    // The child records task outcomes; only the parent writes the requested path.
+    // A fresh path outside the checkout also lets the parent distinguish a child
+    // report from an old report even if setup fails or the child never writes one.
+    let report_dir = delegated_report
+        .as_ref()
+        .map(|_| tempfile::tempdir_in(&worktree.holder))
+        .transpose()
+        .wrap_err("mise run --at: failed to create a directory for the child task report")?;
+    let child_report_path = report_dir
+        .as_ref()
+        .map(|dir| dir.path().join("report.json"));
+    if let Some(path) = &child_report_path {
+        child.env(REPORT_FILE_ENV, path);
+    } else {
+        child.env_remove(REPORT_FILE_ENV);
+    }
     let status = wait(child, &dir, &ceilings, &toplevel, &sha)
         .await
         .wrap_err("mise run --at: failed to start mise")?;
+    if let (Some(delegated_report), Some(path)) = (delegated_report, child_report_path) {
+        match std::fs::read(path) {
+            Ok(bytes) => *delegated_report = Some(bytes),
+            Err(err) if status.success() => {
+                return Err(err).wrap_err("mise run --at: failed to read the child task report");
+            }
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                warn!("mise run --at: failed to read the child task report: {err}");
+            }
+            // A child that exits before entering the task runner has no task outcomes.
+            Err(_) => {}
+        }
+    }
+    drop(report_dir);
     drop(worktree);
     match exit_code(&status) {
         0 => Ok(()),
