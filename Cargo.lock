@@ -7050,7 +7050,7 @@ dependencies = [
 
 [[package]]
 name = "mise"
-version = "2026.12.5"
+version = "2026.12.6"
 dependencies = [
  "age 0.13.0",
  "aqua-registry",
