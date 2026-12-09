@@ -199,11 +199,13 @@ impl Lock {
                 checks.iter().flat_map(|check| &check.entries).collect();
             let entries = redact_json(serde_json::to_value(&entries)?);
             miseprintln!("{}", serde_json::to_string_pretty(&entries)?);
-        } else if checks.is_empty() {
-            miseprintln!("{} No tools configured to lock", style("!").yellow());
-        } else {
-            for check in &checks {
-                check.print()?;
+        } else if self.show_human_status() {
+            if checks.is_empty() {
+                miseprintln!("{} No tools configured to lock", style("!").yellow());
+            } else {
+                for check in &checks {
+                    check.print()?;
+                }
             }
         }
         if problem_count == 0 {
