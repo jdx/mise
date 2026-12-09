@@ -127,6 +127,10 @@ impl FromIterator<(Arc<BackendArg>, Vec<ToolRequest>, ToolSource)> for ToolReque
     }
 }
 
+/// Declarations for tools explicitly named at runtime, before an environment
+/// override replaces the active version list.
+pub(super) type RuntimeOptionCandidates = BTreeMap<Arc<BackendArg>, Vec<ToolRequest>>;
+
 #[derive(Debug, Default)]
 pub struct ToolRequestSetBuilder {
     /// cli tool args
@@ -185,9 +189,24 @@ impl ToolRequestSetBuilder {
     pub(crate) async fn build(&self, config: &Arc<Config>) -> eyre::Result<ToolRequestSet> {
         let mut trs = ToolRequestSet::default();
         trs = self.load_config_files(config, trs).await?;
+        let tool_args = if self.skip_runtime_args {
+            vec![]
+        } else {
+            env::TOOL_ARGS.read().unwrap().clone()
+        };
+        let declared = self
+            .args
+            .iter()
+            .chain(&tool_args)
+            .filter_map(|arg| {
+                trs.tools
+                    .get(&arg.ba)
+                    .map(|requests| (arg.ba.clone(), requests.clone()))
+            })
+            .collect();
         trs = self.load_runtime_env(trs)?;
         if !self.skip_runtime_args {
-            trs = self.load_runtime_args(trs)?;
+            trs = self.load_runtime_args(trs, &declared, &tool_args)?;
         }
 
         for ba in trs.tools.keys().cloned().collect_vec() {
@@ -293,12 +312,23 @@ impl ToolRequestSetBuilder {
         Ok(trs)
     }
 
-    fn load_runtime_args(&self, mut trs: ToolRequestSet) -> eyre::Result<ToolRequestSet> {
+    fn load_runtime_args(
+        &self,
+        mut trs: ToolRequestSet,
+        declared: &RuntimeOptionCandidates,
+        tool_args: &[ToolArg],
+    ) -> eyre::Result<ToolRequestSet> {
         for (_, args) in self.args.iter().into_group_map_by(|arg| arg.ba.clone()) {
             let mut arg_ts = ToolRequestSet::new();
             for arg in args {
                 if let Some(tvr) = &arg.tvr {
-                    let tvr = apply_config_options_to_runtime_arg(&trs, tvr.clone());
+                    let tvr = apply_config_options_to_runtime_request(
+                        declared
+                            .get(&arg.ba)
+                            .or_else(|| trs.tools.get(&arg.ba))
+                            .map(Vec::as_slice),
+                        tvr.clone(),
+                    );
                     arg_ts.add_version(tvr, &ToolSource::Argument);
                 } else if self.default_to_latest {
                     // this logic is required for `mise x` because with that specific command mise
@@ -315,11 +345,16 @@ impl ToolRequestSetBuilder {
             trs = merge(trs, arg_ts);
         }
 
-        let tool_args = env::TOOL_ARGS.read().unwrap();
         let mut arg_trs = ToolRequestSet::new();
         for arg in tool_args.iter() {
             if let Some(tvr) = &arg.tvr {
-                let tvr = apply_config_options_to_runtime_arg(&trs, tvr.clone());
+                let tvr = apply_config_options_to_runtime_request(
+                    declared
+                        .get(&arg.ba)
+                        .or_else(|| trs.tools.get(&arg.ba))
+                        .map(Vec::as_slice),
+                    tvr.clone(),
+                );
                 arg_trs.add_version(tvr, &ToolSource::Argument);
             } else if !trs.tools.contains_key(&arg.ba) {
                 // no active version, so use "latest"
@@ -339,14 +374,16 @@ impl ToolRequestSetBuilder {
 /// defaults, so option emptiness cannot indicate whether config should apply.
 /// The canonical backend resolver preserves the normal precedence and reapplies
 /// explicit inline backend options last.
-pub fn apply_config_options_to_runtime_arg(
-    trs: &ToolRequestSet,
+pub fn apply_config_options_to_runtime_arg(trs: &ToolRequestSet, tvr: ToolRequest) -> ToolRequest {
+    apply_config_options_to_runtime_request(trs.tools.get(tvr.ba()).map(Vec::as_slice), tvr)
+}
+
+fn apply_config_options_to_runtime_request(
+    candidates: Option<&[ToolRequest]>,
     mut tvr: ToolRequest,
 ) -> ToolRequest {
-    if let Some(config_options) = trs
-        .tools
-        .get(tvr.ba())
-        .and_then(|requests| configured_options_for_runtime_request(requests, &tvr))
+    if let Some(config_options) =
+        candidates.and_then(|requests| configured_options_for_runtime_request(requests, &tvr))
     {
         tvr.apply_config_options(config_options);
     }
@@ -360,7 +397,8 @@ pub fn apply_config_options_to_runtime_arg(
 /// supported configured request is also a valid fallback because its options
 /// act as the tool-level defaults when a command requests another version.
 /// Multiple supported exact matches or unmatched requests are ambiguous, so
-/// none of their options are applied arbitrarily.
+/// none of their options are applied arbitrarily. A prior environment override
+/// is only a safe source for the same selector, not a tool-wide default.
 pub(crate) fn configured_options_for_runtime_request(
     configured: &[ToolRequest],
     runtime: &ToolRequest,
@@ -375,7 +413,12 @@ pub(crate) fn configured_options_for_runtime_request(
         .filter(|request| request.version() == runtime_version)
         .exactly_one()
         .ok()
-        .or_else(|| supported().exactly_one().ok())
+        .or_else(|| {
+            supported()
+                .exactly_one()
+                .ok()
+                .filter(|request| !matches!(request.source(), ToolSource::Environment(..)))
+        })
         .map(ToolRequest::options)
 }
 

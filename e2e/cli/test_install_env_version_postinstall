@@ -19,3 +19,20 @@ mise shell dummy@2.0.0
 mise uninstall dummy@2.0.0
 mise shell dummy@2.0.0
 assert "cat installed-versions" $'1.0.0\n1.0.0\n2.0.0\n2.0.0'
+
+# An explicit version switch must use its own hook even when another version
+# is selected in the environment. Cover the install and shell request paths.
+mkdir multi-version
+cd multi-version
+cat >mise.toml <<'TOML'
+[tools]
+dummy = [
+  { version = "2.0.0", postinstall = 'echo previous >> hook' },
+  { version = "3.0.0", postinstall = 'echo selected >> hook' }
+]
+TOML
+MISE_DUMMY_VERSION=2.0.0 mise install dummy@3.0.0
+assert "cat hook" "selected"
+mise uninstall dummy@3.0.0
+MISE_DUMMY_VERSION=2.0.0 mise shell dummy@3.0.0
+assert "cat hook" $'selected\nselected'

@@ -11,7 +11,7 @@ use crate::env_diff::EnvMap;
 use crate::errors::Error;
 use crate::toolset::tool_request::LockfileScope;
 use crate::toolset::tool_request_set::{
-    configured_options_for_runtime_request, postinstall_tool_request,
+    RuntimeOptionCandidates, configured_options_for_runtime_request, postinstall_tool_request,
 };
 use crate::toolset::{ResolveOptions, ToolRequest, ToolSource, Toolset, tool_from_env_var_name};
 use crate::{config, env};
@@ -138,8 +138,7 @@ impl ToolsetBuilder {
             ..Default::default()
         };
         self.load_config_files(config, &mut toolset)?;
-        self.load_runtime_env(&mut toolset, env::vars_safe().collect())?;
-        self.load_runtime_args(&mut toolset)?;
+        self.load_runtime_overrides(&mut toolset, env::vars_safe().collect())?;
         Ok(toolset)
     }
 
@@ -151,12 +150,7 @@ impl ToolsetBuilder {
         measure!("toolset_builder::build::load_config_files", {
             self.load_config_files(config, &mut toolset)?;
         });
-        measure!("toolset_builder::build::load_runtime_env", {
-            self.load_runtime_env(&mut toolset, runtime_env.clone())?;
-        });
-        measure!("toolset_builder::build::load_runtime_args", {
-            self.load_runtime_args(&mut toolset)?;
-        });
+        self.load_runtime_overrides(&mut toolset, runtime_env.clone())?;
         measure!("toolset_builder::build::resolve", {
             let result = toolset
                 .resolve_with_progress(config, &self.resolve_options, self.resolution_progress)
@@ -229,6 +223,25 @@ impl ToolsetBuilder {
         }
         daemons.add_tool_requests(&mut requests)?;
         ts.merge(requests.into_toolset());
+        Ok(())
+    }
+
+    fn load_runtime_overrides(&self, ts: &mut Toolset, env: EnvMap) -> eyre::Result<()> {
+        let declared = self
+            .args
+            .iter()
+            .filter_map(|arg| {
+                ts.versions
+                    .get(&arg.ba)
+                    .map(|list| (arg.ba.clone(), list.requests.clone()))
+            })
+            .collect();
+        measure!("toolset_builder::build::load_runtime_env", {
+            self.load_runtime_env(ts, env)?;
+        });
+        measure!("toolset_builder::build::load_runtime_args", {
+            self.load_runtime_args(ts, &declared)?;
+        });
         Ok(())
     }
 
@@ -378,7 +391,11 @@ impl ToolsetBuilder {
         }
     }
 
-    fn load_runtime_args(&self, ts: &mut Toolset) -> eyre::Result<()> {
+    fn load_runtime_args(
+        &self,
+        ts: &mut Toolset,
+        declared: &RuntimeOptionCandidates,
+    ) -> eyre::Result<()> {
         for (_, args) in self.args.iter().into_group_map_by(|arg| arg.ba.clone()) {
             let mut arg_ts = Toolset::new(ToolSource::Argument);
             let configured = ts
@@ -387,9 +404,10 @@ impl ToolsetBuilder {
                 .map(|tvl| tvl.requests.clone())
                 .unwrap_or_default();
             let apply_arg_options = |mut tvr: ToolRequest, arg: &ToolArg| {
-                if let Some(config_options) =
-                    configured_options_for_runtime_request(&configured, &tvr)
-                {
+                if let Some(config_options) = configured_options_for_runtime_request(
+                    declared.get(&arg.ba).unwrap_or(&configured),
+                    &tvr,
+                ) {
                     tvr.apply_config_options(config_options);
                 }
                 if self.resolve_options.use_locked_version {
@@ -551,7 +569,7 @@ mod tests {
                 ToolsetBuilder::new()
                     .with_args(&[argument.parse().unwrap()])
                     .with_default_to_latest(true)
-                    .load_runtime_args(&mut toolset)
+                    .load_runtime_overrides(&mut toolset, EnvMap::new())
                     .unwrap();
 
                 let requests = &toolset.versions.get(&ba).unwrap().requests;
@@ -596,7 +614,7 @@ mod tests {
         );
         ToolsetBuilder::new()
             .with_args(&[arg])
-            .load_runtime_args(&mut toolset)
+            .load_runtime_overrides(&mut toolset, EnvMap::new())
             .unwrap();
 
         let requests = &toolset.versions.get(&ba).unwrap().requests;
@@ -622,7 +640,7 @@ mod tests {
                         use_locked_version,
                         ..Default::default()
                     })
-                    .load_runtime_args(&mut ts)
+                    .load_runtime_overrides(&mut ts, EnvMap::new())
                     .unwrap();
                 let tvl = ts.versions.get(&ba).unwrap();
                 assert_eq!(tvl.requests[0].version(), expected_version);
@@ -650,7 +668,7 @@ mod tests {
         let mut ts = Toolset::default();
         ToolsetBuilder::new()
             .with_args(&["dummy@1".parse().unwrap()])
-            .load_runtime_args(&mut ts)
+            .load_runtime_overrides(&mut ts, EnvMap::new())
             .unwrap();
         let request = &ts.versions[&ba].requests[0];
         assert_eq!(request.source(), &ToolSource::Argument);
@@ -661,7 +679,7 @@ mod tests {
         ToolsetBuilder::new()
             .with_args(&["dummy@1".parse().unwrap()])
             .with_task_tool_args()
-            .load_runtime_args(&mut ts)
+            .load_runtime_overrides(&mut ts, EnvMap::new())
             .unwrap();
         assert_eq!(
             ts.versions[&ba].requests[0].lockfile_source(),
@@ -675,7 +693,7 @@ mod tests {
         ToolsetBuilder::new()
             .with_args(&["dummy@1".parse().unwrap()])
             .with_task_tool_args()
-            .load_runtime_args(&mut ts)
+            .load_runtime_overrides(&mut ts, EnvMap::new())
             .unwrap();
         let task_request = ts.versions[&ba]
             .requests
@@ -691,7 +709,7 @@ mod tests {
             .with_args(&["dummy@1".parse().unwrap()])
             .with_task_tool_args()
             .with_task_tool_lockfile_owner(owner.clone(), &["dummy@1".parse().unwrap()])
-            .load_runtime_args(&mut ts)
+            .load_runtime_overrides(&mut ts, EnvMap::new())
             .unwrap();
         assert_eq!(ts.versions[&ba].requests[0].lockfile_source(), Some(&owner));
 
@@ -701,7 +719,7 @@ mod tests {
             .with_args(&["dummy@1".parse().unwrap(), "dummy@3".parse().unwrap()])
             .with_task_tool_args()
             .with_task_tool_lockfile_owner(owner.clone(), &["dummy@1".parse().unwrap()])
-            .load_runtime_args(&mut ts)
+            .load_runtime_overrides(&mut ts, EnvMap::new())
             .unwrap();
         let sources = |version: &str| {
             ts.versions[&ba]
@@ -721,7 +739,7 @@ mod tests {
             .with_args(&["dummy@1".parse().unwrap()])
             .with_task_tool_args()
             .with_task_tool_lockfile_owner(owner, &[])
-            .load_runtime_args(&mut ts)
+            .load_runtime_overrides(&mut ts, EnvMap::new())
             .unwrap();
         assert_eq!(
             ts.versions[&ba].requests[0].lockfile_source(),
@@ -733,7 +751,7 @@ mod tests {
         ts.add_version(ToolRequest::new(ba.clone(), "2", source).unwrap());
         ToolsetBuilder::new()
             .with_args(&["dummy@1".parse().unwrap()])
-            .load_runtime_args(&mut ts)
+            .load_runtime_overrides(&mut ts, EnvMap::new())
             .unwrap();
         assert_eq!(
             ts.versions[&ba].requests[0].lockfile_scope(),
