@@ -36,3 +36,17 @@ assert "cat hook" "selected"
 mise uninstall dummy@3.0.0
 MISE_DUMMY_VERSION=2.0.0 mise shell dummy@3.0.0
 assert "cat hook" $'selected\nselected'
+
+# `mise use` creates the install requests after building its toolset. It must
+# still run the configured hook and retain it when it saves the new version.
+mkdir ../use-version
+cd ../use-version
+cat >mise.toml <<'TOML'
+[tools]
+dummy = { version = "1.0.0", postinstall = 'echo used >> hook' }
+TOML
+mise uninstall dummy@2.0.0
+MISE_DUMMY_VERSION=1.0.0 mise use --pin dummy@2.0.0
+assert "cat hook" "used"
+assert "mise config get tools.dummy.version" "2.0.0"
+assert "mise config get tools.dummy.postinstall" "echo used >> hook"

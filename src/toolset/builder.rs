@@ -11,7 +11,7 @@ use crate::env_diff::EnvMap;
 use crate::errors::Error;
 use crate::toolset::tool_request::LockfileScope;
 use crate::toolset::tool_request_set::{
-    RuntimeOptionCandidates, configured_options_for_runtime_request, postinstall_tool_request,
+    configured_options_for_runtime_request, postinstall_tool_request,
 };
 use crate::toolset::{ResolveOptions, ToolRequest, ToolSource, Toolset, tool_from_env_var_name};
 use crate::{config, env};
@@ -227,20 +227,11 @@ impl ToolsetBuilder {
     }
 
     fn load_runtime_overrides(&self, ts: &mut Toolset, env: EnvMap) -> eyre::Result<()> {
-        let declared = self
-            .args
-            .iter()
-            .filter_map(|arg| {
-                ts.versions
-                    .get(&arg.ba)
-                    .map(|list| (arg.ba.clone(), list.requests.clone()))
-            })
-            .collect();
         measure!("toolset_builder::build::load_runtime_env", {
             self.load_runtime_env(ts, env)?;
         });
         measure!("toolset_builder::build::load_runtime_args", {
-            self.load_runtime_args(ts, &declared)?;
+            self.load_runtime_args(ts)?;
         });
         Ok(())
     }
@@ -277,15 +268,26 @@ impl ToolsetBuilder {
                     }
                     env_ts.add_version(tvr);
                 }
-                ts.merge(env_ts);
+                Self::merge_runtime_env(ts, env_ts);
             }
         }
         if let Some((request, source)) = postinstall {
             let mut postinstall_ts = Toolset::new(source);
             postinstall_ts.add_version(request);
-            ts.merge(postinstall_ts);
+            Self::merge_runtime_env(ts, postinstall_ts);
         }
         Ok(())
+    }
+
+    fn merge_runtime_env(ts: &mut Toolset, incoming: Toolset) {
+        for ba in incoming.versions.keys() {
+            if let Some(declared) = ts.versions.get(ba) {
+                ts.pre_env_requests
+                    .entry(ba.clone())
+                    .or_insert_with(|| declared.requests.clone());
+            }
+        }
+        ts.merge(incoming);
     }
 
     /// A postinstall hook may invoke mise again before its outer installation
@@ -391,11 +393,7 @@ impl ToolsetBuilder {
         }
     }
 
-    fn load_runtime_args(
-        &self,
-        ts: &mut Toolset,
-        declared: &RuntimeOptionCandidates,
-    ) -> eyre::Result<()> {
+    fn load_runtime_args(&self, ts: &mut Toolset) -> eyre::Result<()> {
         for (_, args) in self.args.iter().into_group_map_by(|arg| arg.ba.clone()) {
             let mut arg_ts = Toolset::new(ToolSource::Argument);
             let configured = ts
@@ -405,7 +403,7 @@ impl ToolsetBuilder {
                 .unwrap_or_default();
             let apply_arg_options = |mut tvr: ToolRequest, arg: &ToolArg| {
                 if let Some(config_options) = configured_options_for_runtime_request(
-                    declared.get(&arg.ba).unwrap_or(&configured),
+                    ts.pre_env_requests.get(&arg.ba).unwrap_or(&configured),
                     &tvr,
                 ) {
                     tvr.apply_config_options(config_options);

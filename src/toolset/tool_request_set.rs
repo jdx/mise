@@ -127,8 +127,7 @@ impl FromIterator<(Arc<BackendArg>, Vec<ToolRequest>, ToolSource)> for ToolReque
     }
 }
 
-/// Declarations for tools explicitly named at runtime, before an environment
-/// override replaces the active version list.
+/// Configured candidates retained independently of the active runtime versions.
 pub(super) type RuntimeOptionCandidates = BTreeMap<Arc<BackendArg>, Vec<ToolRequest>>;
 
 #[derive(Debug, Default)]

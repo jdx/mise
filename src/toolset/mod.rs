@@ -95,6 +95,8 @@ pub(crate) enum ToolInfos {
 pub struct Toolset {
     pub versions: IndexMap<Arc<BackendArg>, ToolVersionList>,
     pub source: Option<ToolSource>,
+    /// Original declarations for tools whose active requests were replaced by an environment override.
+    pre_env_requests: tool_request_set::RuntimeOptionCandidates,
     tera_ctx: OnceCell<tera::Context>,
 }
 
