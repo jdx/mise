@@ -1262,11 +1262,10 @@ impl Run {
         let report = Arc::new(RunReport::new());
         self.run_report = Some(report.clone());
         // Writes on drop too, for a Ctrl-C that drops this future before it returns.
-        let writer = RunReportWriter::new(report_path, report);
-        let mut delegated_report = None;
-        let result = self.run_tasks(Some(&mut delegated_report)).await;
+        let mut writer = RunReportWriter::new(report_path, report);
+        let result = self.run_tasks(Some(&mut writer)).await;
         let path = writer.path().to_path_buf();
-        let written = writer.finish(result.is_err(), ctrlc::is_cancelled(), delegated_report);
+        let written = writer.finish(result.is_err(), ctrlc::is_cancelled());
         match (result, written) {
             (Ok(()), Err(err)) => {
                 Err(err.wrap_err(format!("failed to write {}", display_path(&path))))
@@ -1279,7 +1278,7 @@ impl Run {
         }
     }
 
-    async fn run_tasks(mut self, delegated_report: Option<&mut Option<Vec<u8>>>) -> Result<()> {
+    async fn run_tasks(mut self, report_writer: Option<&mut RunReportWriter>) -> Result<()> {
         // Check help flags before doing any work
         if self.task.as_deref() == Some("-h") {
             miseprint!("{}", render_subcommand_help("run", false))?;
@@ -1306,7 +1305,7 @@ impl Run {
                 self.at_setup.as_deref(),
                 self.dry_run,
                 args,
-                delegated_report,
+                report_writer,
             )
             .await;
         }

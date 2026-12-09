@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cat <<'TOML' >mise.toml
+[tasks.wait]
+run = "exec python3 worker.py"
+TOML
+cat <<'PY' >worker.py
+import os
+from pathlib import Path
+import signal
+import time
+
+home = Path.home()
+
+
+def interrupted(*_):
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    (home / "interrupted").touch()
+    deadline = time.monotonic() + 15
+    while not (home / "release").exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    raise SystemExit(130)
+
+
+signal.signal(signal.SIGINT, interrupted)
+(home / "ready").touch()
+time.sleep(30)
+PY
+
+git init -q
+git add mise.toml worker.py
+git -c user.name=Test -c user.email=e2e@example.com commit -qm fixture
+mise trust
+
+python3 <<'PY'
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import time
+
+home = Path.home()
+log = home / "run.log"
+report = home / "report.json"
+
+
+def wait_for(predicate, what):
+    deadline = time.monotonic() + 15
+    while proc.poll() is None and time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"timed out waiting for {what}: {log.read_text()}")
+
+
+with log.open("w") as output:
+    proc = subprocess.Popen(
+        ["mise", "run", "--at", "HEAD", "--report-file", report, "wait"],
+        env={**os.environ, "MISE_DEBUG": "1"},
+        stdin=subprocess.DEVNULL,
+        stdout=output,
+        stderr=output,
+        start_new_session=True,
+    )
+    try:
+        wait_for((home / "ready").exists, "task start")
+        os.killpg(proc.pid, signal.SIGINT)
+        wait_for((home / "interrupted").exists, "the first interrupt")
+        # Force the parent to drop its future while the child is still writing.
+        os.kill(proc.pid, signal.SIGINT)
+        wait_for(lambda: "Ctrl-C pressed, exiting" in log.read_text(), "forced parent exit")
+        (home / "release").touch()
+        assert proc.wait(timeout=15) == 130, log.read_text()
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=5)
+
+result = json.loads(report.read_text())
+assert result["status"] == "cancelled", result
+assert [(task["name"], task["status"]) for task in result["tasks"]] == [
+    ("wait", "cancelled"),
+], result
+PY
+
+assert "git worktree list --porcelain | grep -c '^worktree '" "1"
+assert_empty "ls -A $MISE_STATE_DIR/run-at"

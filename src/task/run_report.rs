@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
+use eyre::Context;
 use itertools::Itertools;
 use serde::Serialize;
 
@@ -259,6 +260,7 @@ pub struct RunReportWriter {
     path: PathBuf,
     report: Arc<RunReport>,
     written: bool,
+    child_report_dir: Option<tempfile::TempDir>,
 }
 
 impl RunReportWriter {
@@ -267,6 +269,7 @@ impl RunReportWriter {
             path,
             report,
             written: false,
+            child_report_dir: None,
         }
     }
 
@@ -274,19 +277,40 @@ impl RunReportWriter {
         &self.path
     }
 
-    /// Writes the report for a run that returned. For a delegated run, publish the
-    /// child's report instead of the parent runner's empty task list.
-    pub fn finish(
-        mut self,
-        run_failed: bool,
-        interrupted: bool,
-        delegated_report: Option<Vec<u8>>,
-    ) -> Result<()> {
+    /// Gives the child a private staging path. The writer keeps it through
+    /// cancellation, even if the worktree containing the tasks is removed first.
+    pub fn stage_child_report(&mut self, base: &Path) -> Result<PathBuf> {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("task-report-");
+        #[cfg(unix)]
+        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        let dir = builder
+            .tempdir_in(base)
+            .wrap_err("failed to create a directory for the child task report")?;
+        let path = dir.path().join("report.json");
+        self.child_report_dir = Some(dir);
+        Ok(path)
+    }
+
+    /// Writes the report for a run that returned.
+    pub fn finish(mut self, run_failed: bool, interrupted: bool) -> Result<()> {
         self.written = true;
-        match delegated_report {
-            Some(bytes) => crate::file::write_atomic(&self.path, bytes),
-            None => self.report.write(&self.path, run_failed, interrupted),
+        self.write(run_failed, interrupted)
+    }
+
+    fn write(&self, run_failed: bool, interrupted: bool) -> Result<()> {
+        if let Some(dir) = &self.child_report_dir {
+            match std::fs::read(dir.path().join("report.json")) {
+                Ok(bytes) => return crate::file::write_atomic(&self.path, bytes),
+                // The child may have failed or been interrupted before writing.
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound && run_failed => {}
+                Err(err) => {
+                    self.report.write(&self.path, true, interrupted)?;
+                    return Err(err).wrap_err("failed to read the child task report");
+                }
+            }
         }
+        self.report.write(&self.path, run_failed, interrupted)
     }
 }
 
@@ -295,7 +319,7 @@ impl Drop for RunReportWriter {
         if self.written {
             return;
         }
-        if let Err(err) = self.report.write(&self.path, true, true) {
+        if let Err(err) = self.write(true, true) {
             warn!(
                 "failed to write {}: {err:#}",
                 crate::file::display_path(&self.path)
@@ -469,7 +493,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("report.json");
         let writer = RunReportWriter::new(path.clone(), Arc::new(RunReport::new()));
-        writer.finish(false, false, None).unwrap();
+        writer.finish(false, false).unwrap();
 
         let json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
