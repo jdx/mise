@@ -102,6 +102,52 @@ hook writes to a file instead of running `hook-env` itself. If the agent offers
 neither, the fallback is [shims on `PATH`](/ide-integration.html#adding-shims-to-path-default-shell)
 in the login profile, with the limits described above.
 
+## Provision a sandbox {#sandbox-provisioning}
+
+Review the checkout and its mise configuration before running provisioning
+commands. Config can load scripts, evaluate templates, and run hooks.
+Use [explicit trust](/cli/trust.html) to approve reviewed config files when
+needed. In normal mode, `CI=1` and `--yes` can allow mise to trust config
+automatically, even during an install preview. They are not a way to inspect an
+unreviewed checkout. [Paranoid config mode](/paranoid.html) requires
+content-bound trust and does not inherit trust from the main worktree.
+
+With a reviewed checkout and a committed lockfile that covers the sandbox
+platform, run these commands from the project directory:
+
+```sh
+mise install --locked --include-lazy --include-task-tools
+mise doctor --json
+mise doctor project --json
+```
+
+Without a lockfile, omit `--locked`. The two include flags cover lazy tools
+and tools declared by tasks in the current scope, respectively, without running
+those tasks. From a configured monorepo root, also pass
+[`--monorepo`](/cli/install.html) if you want to provision all declared roots.
+
+Each check answers a different question:
+
+- [`mise install --dry-run-code`](/cli/install.html) with the same install flags
+  previews pending installs; status 1 can mean work is needed or the command
+  failed. It does not verify that existing executables still work.
+- [`mise doctor --json`](/cli/doctor.html) reports mise diagnostics, including
+  missing installations. A populated install directory can still be missing
+  its executable. Likewise, [`--locked`](/dev-tools/mise-lock.html#restored-caches)
+  checks downloads, not files already present in the install directory.
+- [`mise doctor project --json`](/configuration/project-diagnostics.html)
+  runs the checks you declare. For tools the agent relies on, check the
+  expected executable and version, not just whether a same-named command on
+  `PATH` succeeds. Add checks for prerequisites such as system libraries or
+  services. These checks run project code and are not sandboxed by mise.
+
+If a specific install is damaged, prefer a clean sandbox or a fresh private
+install directory. A forced reinstall can remove the old version before the new
+one has succeeded. Use [`mise reshim`](/cli/reshim.html) for stale shims, not
+for missing binaries. Don't automatically run `mise prune` to repair a shared
+store: [`mise ls --prunable --json`](/cli/ls.html) lists unused versions based on
+tracked configurations and running processes, not just the current checkout.
+
 ## Worktrees {#worktrees}
 
 Agents often work in a git worktree, such as `.claude/worktrees/<name>`. The
