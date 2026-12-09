@@ -113,12 +113,13 @@ unreviewed checkout. [Paranoid config mode](/paranoid.html) requires
 content-bound trust and does not inherit trust from the main worktree.
 
 With a reviewed checkout and a committed lockfile that covers the sandbox
-platform, run these commands from the project directory:
+platform, run these commands from the project directory. The chain stops at the
+first failure, so later checks cannot mask a failed install:
 
 ```sh
-mise install --locked --include-lazy --include-task-tools
-mise doctor --json
-mise doctor project --json
+mise install --locked --include-lazy --include-task-tools &&
+  mise doctor --json &&
+  mise doctor project --json
 ```
 
 Without a lockfile, omit `--locked`. The two include flags cover lazy tools
