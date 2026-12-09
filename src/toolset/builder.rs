@@ -253,7 +253,15 @@ impl ToolsetBuilder {
                 let source = ToolSource::Environment(k, v.clone());
                 let mut env_ts = Toolset::new(source.clone());
                 for v in v.split_whitespace() {
-                    let tvr = ToolRequest::new(ba.clone(), v, source.clone())?;
+                    let mut tvr = ToolRequest::new(ba.clone(), v, source.clone())?;
+                    // Match CLI version overrides: keep matching configured tool options.
+                    if let Some(options) = ts
+                        .versions
+                        .get(&ba)
+                        .and_then(|tvl| configured_options_for_runtime_request(&tvl.requests, &tvr))
+                    {
+                        tvr.apply_config_options(options);
+                    }
                     env_ts.add_version(tvr);
                 }
                 ts.merge(env_ts);

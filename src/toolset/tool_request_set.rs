@@ -279,6 +279,8 @@ impl ToolRequestSetBuilder {
             let mut env_ts = ToolRequestSet::new();
             for v in v.split_whitespace() {
                 let tvr = ToolRequest::new(ba.clone(), v, source.clone())?;
+                // The environment selects the version, not a new set of tool options.
+                let tvr = apply_config_options_to_runtime_arg(&trs, tvr);
                 env_ts.add_version(tvr, &source);
             }
             trs = merge(trs, env_ts);
