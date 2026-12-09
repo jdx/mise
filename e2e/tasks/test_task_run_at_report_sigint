@@ -67,7 +67,11 @@ with log.open("w") as output:
     try:
         wait_for((home / "ready").exists, "task start")
         os.killpg(proc.pid, signal.SIGINT)
-        wait_for((home / "interrupted").exists, "the first interrupt")
+        wait_for((home / "interrupted").exists, "the child's first interrupt")
+        # The worker can see SIGINT before the parent drains its pending signal.
+        # Let the parent record this one first, so the two signals cannot merge.
+        first_interrupt = f"Ctrl-C pressed, waiting for running commands to exit (pid {proc.pid})"
+        wait_for(lambda: first_interrupt in log.read_text(), "the parent's first interrupt")
         # Force the parent to drop its future while the child is still writing.
         os.kill(proc.pid, signal.SIGINT)
         wait_for(lambda: "Ctrl-C pressed, exiting" in log.read_text(), "forced parent exit")

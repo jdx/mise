@@ -30,6 +30,10 @@ pub async fn exit_signal() -> i32 {
             log::debug!("Ctrl-C pressed, exiting...");
             return INTERRUPTED_EXIT_CODE;
         }
+        log::debug!(
+            "Ctrl-C pressed, waiting for running commands to exit (pid {})",
+            std::process::id()
+        );
     }
 }
 
