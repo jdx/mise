@@ -1,5 +1,132 @@
 # Changelog
 
+## [2026.12.6](https://github.com/jdx/mise/releases/tag/v2026.12.6) - 2026-12-09
+
+### 🚀 Features
+
+- **(aqua)** support rename_exe to expose an executable under another name by @jdx in [#16598](https://github.com/jdx/mise/pull/16598)
+- **(backend)** unpack Windows Installer (.msi) packages like archives by @jdx in [#16606](https://github.com/jdx/mise/pull/16606)
+- **(packslip)** add trusted_root option for releases signed through a private Sigstore instance by @jdx in [#16566](https://github.com/jdx/mise/pull/16566)
+- **(skills)** apply local patches to skills fetched from GitHub by @jdx in [#16595](https://github.com/jdx/mise/pull/16595)
+- **(skills)** declare a skill whose SKILL.md is at the root of its repository with `path = "."` by @jdx in [#16609](https://github.com/jdx/mise/pull/16609)
+- **(task)** warn in `tasks validate` about POSIX-only syntax that cmd does not run by @jdx in [#16567](https://github.com/jdx/mise/pull/16567)
+- **(task)** skip uv member tasks when only other members' locked dependencies change by @jdx in [#16563](https://github.com/jdx/mise/pull/16563)
+- **(task)** skip a dependent whose sources cover a dependency's unchanged outputs by @jdx in [#16607](https://github.com/jdx/mise/pull/16607)
+- **(task)** infer package.json scripts without a Node workspace by @jdx in [#16617](https://github.com/jdx/mise/pull/16617)
+- add MISE_TILDE_HOME to choose the directory ~ stands for by @jdx in [#16569](https://github.com/jdx/mise/pull/16569)
+
+### 🐛 Bug Fixes
+
+- **(aqua)** install from an uncached aqua registry in mise exec by @jdx in [#16612](https://github.com/jdx/mise/pull/16612)
+- **(config)** strip the \\?\ prefix from the canonicalize template filter on Windows by @jdx in [#16559](https://github.com/jdx/mise/pull/16559)
+- **(daemons)** use a pitchfork in an installed tool's bin directory instead of installing one by @jdx in [#16590](https://github.com/jdx/mise/pull/16590)
+- **(dotfiles)** render a dotfile group's target as a template by @jdx in [#16573](https://github.com/jdx/mise/pull/16573)
+- **(dotfiles)** avoid brace arguments git under MSYS2 would expand by @jdx in [#16574](https://github.com/jdx/mise/pull/16574)
+- **(install)** keep the config's tools on PATH for install hooks of a named tool by @jdx in [#16588](https://github.com/jdx/mise/pull/16588)
+- **(install)** install idiomatic-file pins into the user's dir, not a shared one by @jdx in [#16572](https://github.com/jdx/mise/pull/16572)
+- **(lock)** fail when a pypi tool's uv is configured but not installed by @jdx in [#16561](https://github.com/jdx/mise/pull/16561)
+- **(lock)** skip platforms a registry entry's os list excludes by @jdx in [#16599](https://github.com/jdx/mise/pull/16599)
+- **(lock)** keep pipx: pins working in locked mode after the registry added default options by @jdx in [#16613](https://github.com/jdx/mise/pull/16613)
+- **(prune)** keep versions of tools declared in included config files by @jdx in [#16560](https://github.com/jdx/mise/pull/16560)
+- **(prune)** keep the Python of pipx environments kept by keep-all by @jdx in [#16571](https://github.com/jdx/mise/pull/16571)
+- **(shim)** find .cmd commands on Windows when PATHEXT is not set by @jdx in [#16596](https://github.com/jdx/mise/pull/16596)
+- **(task)** rerun a task when a dependency with sources ran in an earlier mise run by @jdx in [#16562](https://github.com/jdx/mise/pull/16562)
+- **(task)** clone a git:: task's branch when a tag has the same name by @jdx in [#16597](https://github.com/jdx/mise/pull/16597)
+- **(task)** rerun uv member tasks when a [project] root's dependency groups change by @jdx in [#16592](https://github.com/jdx/mise/pull/16592)
+
+### 📚 Documentation
+
+- **(troubleshooting)** diagnose Windows "blocked by Application Control / Device Guard" errors by @jdx in [#16594](https://github.com/jdx/mise/pull/16594)
+- explain why setting PS1 in [env] leaves Bash without a prompt by @jdx in [#16593](https://github.com/jdx/mise/pull/16593)
+
+### 🧪 Testing
+
+- **(aqua)** use infracost for the linked rename_exe e2e case by @jdx in [#16624](https://github.com/jdx/mise/pull/16624)
+- **(skills)** fix the link lookup test on macOS runners whose temp dir is under /var by @jdx in [#16611](https://github.com/jdx/mise/pull/16611)
+- let the S3 and cargo registry unit tests pass in the Nix build sandbox by @jdx in [#16604](https://github.com/jdx/mise/pull/16604)
+
+### 📦️ Dependency Updates
+
+- update serde_json to 1.0.157 for RUSTSEC-2026-0649 and -0650 by @jdx in [#16582](https://github.com/jdx/mise/pull/16582)
+- warn at the next prompt when an auto provider's sources change by @jdx in [#16605](https://github.com/jdx/mise/pull/16605)
+- update rust crate xx to v2.7.0 by @renovate[bot] in [#16591](https://github.com/jdx/mise/pull/16591)
+- update github actions by @renovate[bot] in [#16625](https://github.com/jdx/mise/pull/16625)
+- update mise tools by @renovate[bot] in [#16626](https://github.com/jdx/mise/pull/16626)
+- update jdx crates to v7.6.0 by @renovate[bot] in [#16639](https://github.com/jdx/mise/pull/16639)
+- update jdx/workflows action to v1.3.2 by @renovate[bot] in [#16642](https://github.com/jdx/mise/pull/16642)
+
+### 📦 Registry
+
+- add moon by @jdx in [#16602](https://github.com/jdx/mise/pull/16602)
+- restore kiro-cli with an http backend that lists versions by @jdx in [#16603](https://github.com/jdx/mise/pull/16603)
+- add cargo-zigbuild by @jdx in [#16601](https://github.com/jdx/mise/pull/16601)
+- add zstd by @jdx in [#16600](https://github.com/jdx/mise/pull/16600)
+
+### 📦 Aqua Registry Updates
+
+#### New Packages (18)
+
+- [`EuroZig/git-native-issuez`](https://github.com/EuroZig/git-native-issuez)
+- [`HMarzban/macup`](https://github.com/HMarzban/macup)
+- [`afshinm/zerobox`](https://github.com/afshinm/zerobox)
+- [`datastax/astra-cli`](https://github.com/datastax/astra-cli)
+- [`fontego-ai/fontego-cli`](https://github.com/fontego-ai/fontego-cli)
+- [`github/gh-stack`](https://github.com/github/gh-stack)
+- [`gke-labs/kubectl-ai`](https://github.com/gke-labs/kubectl-ai)
+- [`gridpin/gridpin`](https://github.com/gridpin/gridpin)
+- [`h0lang/h0-jq`](https://github.com/h0lang/h0-jq)
+- [`immanuwell/dockerfile-roast`](https://github.com/immanuwell/dockerfile-roast)
+- [`libracoder/kiri-forge`](https://github.com/libracoder/kiri-forge)
+- [`meta/buck2`](https://github.com/meta/buck2)
+- [`neondatabase/neon-pkgs/neon`](https://github.com/neondatabase/neon-pkgs)
+- [`nolabs-ai/nono`](https://github.com/nolabs-ai/nono)
+- [`sinelaw/fresh`](https://github.com/sinelaw/fresh)
+- [`trzsz/tsshd`](https://github.com/trzsz/tsshd)
+- [`wait4x/wait4x`](https://github.com/wait4x/wait4x)
+- [`zenbu-labs/terminal-browser`](https://github.com/zenbu-labs/terminal-browser)
+
+#### Updated Packages (39)
+
+- [`DataDog/pup`](https://github.com/DataDog/pup)
+- [`Mattbusel/llm-bench`](https://github.com/Mattbusel/llm-bench)
+- [`abemedia/stagelint`](https://github.com/abemedia/stagelint)
+- [`abhimanyu003/sttr`](https://github.com/abhimanyu003/sttr)
+- [`aquaproj/example-go-slsa-provenance`](https://github.com/aquaproj/example-go-slsa-provenance)
+- [`argoproj/argo-workflows`](https://github.com/argoproj/argo-workflows)
+- [`ariga/atlas`](https://github.com/ariga/atlas)
+- [`ariga/atlas/community`](https://github.com/ariga/atlas)
+- [`boostsecurityio/bagel`](https://github.com/boostsecurityio/bagel)
+- [`bronto-community/bronto-cli`](https://github.com/bronto-community/bronto-cli)
+- [`caarlos0/fork-cleaner`](https://github.com/caarlos0/fork-cleaner)
+- [`caddyserver/caddy`](https://github.com/caddyserver/caddy)
+- [`chainguard-dev/apko`](https://github.com/chainguard-dev/apko)
+- [`chainguard-dev/melange`](https://github.com/chainguard-dev/melange)
+- [`emanuele-em/proxelar`](https://github.com/emanuele-em/proxelar)
+- [`godotengine/godot`](https://github.com/godotengine/godot)
+- [`goreleaser/nfpm`](https://github.com/goreleaser/nfpm)
+- [`goshs-labs/goshs`](https://github.com/goshs-labs/goshs)
+- [`gruntwork-io/terragrunt`](https://github.com/gruntwork-io/terragrunt)
+- [`guarnz/deadvalues`](https://github.com/guarnz/deadvalues)
+- [`jdx/hk`](https://github.com/jdx/hk)
+- [`jdx/pitchfork`](https://github.com/jdx/pitchfork)
+- [`junior/kcx`](https://github.com/junior/kcx)
+- [`kayac/ecspresso`](https://github.com/kayac/ecspresso)
+- [`kubernetes-sigs/krew`](https://github.com/kubernetes-sigs/krew)
+- [`losfair/zeroserve`](https://github.com/losfair/zeroserve)
+- [`nao1215/atago`](https://github.com/nao1215/atago)
+- [`nubjs/nub`](https://github.com/nubjs/nub)
+- [`openbao/openbao/bao`](https://github.com/openbao/openbao)
+- [`orlangure/gocovsh`](https://github.com/orlangure/gocovsh)
+- [`rafaelespinoza/godfish`](https://github.com/rafaelespinoza/godfish)
+- [`realm/SwiftLint`](https://github.com/realm/SwiftLint)
+- [`rustsec/rustsec/cargo-audit`](https://github.com/rustsec/rustsec)
+- [`santosr2/TerraTidy`](https://github.com/santosr2/TerraTidy)
+- [`str4d/age-plugin-yubikey`](https://github.com/str4d/age-plugin-yubikey)
+- [`suzuki-shunsuke/cmdx`](https://github.com/suzuki-shunsuke/cmdx)
+- [`terraprovider/statebridge`](https://github.com/terraprovider/statebridge)
+- [`version-fox/vfox`](https://github.com/version-fox/vfox)
+- [`vshulcz/deja-vu`](https://github.com/vshulcz/deja-vu)
+
 ## [2026.12.5](https://github.com/jdx/mise/releases/tag/v2026.12.5) - 2026-12-07
 
 ### 🐛 Bug Fixes

@@ -2712,8 +2712,8 @@ packages:
           algorithm: sha256
           cosign:
             opts:
-              - --certificate-identity-regexp
-              - "^https://github\\.com/datadog-labs/pup/\\.github/workflows/.+\\.ya?ml@refs/tags/\\Q{{.Version}}\\E$"
+              - --certificate-identity
+              - https://github.com/datadog-labs/pup/.github/workflows/release.yml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - https://token.actions.githubusercontent.com
             bundle:
@@ -2735,8 +2735,8 @@ packages:
           algorithm: sha256
           cosign:
             opts:
-              - --certificate-identity-regexp
-              - "^https://github\\.com/DataDog/pup/\\.github/workflows/.+\\.ya?ml@refs/tags/\\Q{{.Version}}\\E$"
+              - --certificate-identity
+              - https://github.com/DataDog/pup/.github/workflows/release.yml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - https://token.actions.githubusercontent.com
             bundle:
@@ -3301,6 +3301,30 @@ packages:
             asset: treemd-{{.Arch}}-{{.OS}}.exe.{{.Format}}
         github_artifact_attestations:
           signer_workflow: Epistates/treemd/.github/workflows/release.yml
+  - type: github_release
+    repo_owner: EuroZig
+    repo_name: git-native-issuez
+    description: "Sane issue tracking for humans (and agents), stored in git: a drop-in git-issue command, a terminal UI, an MCP server for coding agents and a Zig library"
+    files:
+      - name: git-issue
+        src: "{{.AssetWithoutExt}}/bin/git-issue"
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: "true"
+        asset: git-native-issuez-{{trimV .Version}}-full-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: macos
+        checksum:
+          type: github_release
+          asset: SHA256SUMS
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
   - type: github_release
     repo_owner: F1bonacc1
     repo_name: process-compose
@@ -4505,27 +4529,6 @@ packages:
             url: https://storage.googleapis.com/cloudsql-proxy/{{.Version}}/cloud_sql_proxy_x64.exe
   - type: github_release
     repo_owner: GoogleCloudPlatform
-    repo_name: kubectl-ai
-    description: AI powered Kubernetes Assistant
-    version_constraint: "false"
-    version_overrides:
-      - version_constraint: "true"
-        asset: kubectl-ai_{{.OS}}_{{.Arch}}.{{.Format}}
-        format: tar.gz
-        replacements:
-          amd64: x86_64
-          darwin: Darwin
-          linux: Linux
-          windows: Windows
-        checksum:
-          type: github_release
-          asset: kubectl-ai_{{trimV .Version}}_checksums.txt
-          algorithm: sha256
-        overrides:
-          - goos: windows
-            format: zip
-  - type: github_release
-    repo_owner: GoogleCloudPlatform
     repo_name: terraformer
     description: CLI tool to generate terraform files from existing infrastructure (reverse Terraform). Infrastructure to Code
     version_constraint: "false"
@@ -4641,6 +4644,30 @@ packages:
       - darwin
       - linux
       - amd64
+  - type: github_release
+    repo_owner: HMarzban
+    repo_name: macup
+    description: Fast, DAG-parallel, autonomous macOS update orchestrator with a unified Bubble Tea terminal shell
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: Version == "v5.0.0"
+        asset: macup-{{.Version}}-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        supported_envs:
+          - darwin
+      - version_constraint: "true"
+        asset: macup-{{.Version}}-{{.OS}}-all.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        supported_envs:
+          - darwin
   - type: http
     repo_owner: IBM-Cloud
     repo_name: ibm-cloud-cli-release
@@ -6531,6 +6558,32 @@ packages:
       - name: llm-bench
     version_constraint: "false"
     version_overrides:
+      - version_constraint: semver("< 0.4.0")
+        asset: llm-bench-{{.Version}}-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        files:
+          - name: llm-bench
+            src: "{{.AssetWithoutExt}}/llm-bench"
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+          darwin: apple-darwin
+          linux: unknown-linux-gnu
+          windows: pc-windows-msvc
+        checksum:
+          type: github_release
+          asset: SHA256SUMS.txt
+          algorithm: sha256
+        overrides:
+          - goos: darwin
+            replacements:
+              arm64: aarch64
+          - goos: windows
+            format: zip
+        supported_envs:
+          - darwin
+          - windows
+          - amd64
       - version_constraint: "true"
         asset: llm-bench-{{.Version}}-{{.Arch}}-{{.OS}}.{{.Format}}
         format: tar.gz
@@ -6557,6 +6610,8 @@ packages:
           - darwin
           - windows
           - amd64
+        github_artifact_attestations:
+          signer_workflow: Mattbusel/llm-bench/.github/workflows/release.yml
   - type: github_release
     repo_owner: Mattbusel
     repo_name: llm-cost-dashboard
@@ -11958,8 +12013,8 @@ packages:
           algorithm: sha256
           cosign:
             opts:
-              - --certificate-identity-regexp
-              - "^https://github\\.com/abemedia/stagelint/\\.github/workflows/.+\\.ya?ml@refs/tags/\\Q{{.Version}}\\E$"
+              - --certificate-identity
+              - https://github.com/abemedia/stagelint/.github/workflows/publish.yml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - https://token.actions.githubusercontent.com
               - --certificate-github-workflow-repository
@@ -11992,8 +12047,8 @@ packages:
           algorithm: sha256
           cosign:
             opts:
-              - --certificate-identity-regexp
-              - "^https://github\\.com/abemedia/stagelint/\\.github/workflows/.+\\.ya?ml@refs/tags/\\Q{{.Version}}\\E$"
+              - --certificate-identity
+              - https://github.com/abemedia/stagelint/.github/workflows/publish.yml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - https://token.actions.githubusercontent.com
               - --certificate-github-workflow-repository
@@ -12084,8 +12139,8 @@ packages:
             opts:
               - --certificate
               - https://github.com/abhimanyu003/sttr/releases/download/{{.Version}}/sttr_{{trimV .Version}}_checksums.txt.pem
-              - --certificate-identity-regexp
-              - "^https://github\\.com/abhimanyu003/sttr/\\.github/workflows/.+\\.ya?ml@refs/tags/\\Q{{.Version}}\\E$"
+              - --certificate-identity
+              - https://github.com/abhimanyu003/sttr/.github/workflows/goreleaser.yml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - https://token.actions.githubusercontent.com
               - --signature
@@ -12118,8 +12173,8 @@ packages:
             opts:
               - --certificate-oidc-issuer
               - https://token.actions.githubusercontent.com
-              - --certificate-identity-regexp
-              - "^https://github\\.com/abhimanyu003/sttr/\\.github/workflows/.+\\.ya?ml@refs/tags/\\Q{{.Version}}\\E$"
+              - --certificate-identity
+              - https://github.com/abhimanyu003/sttr/.github/workflows/goreleaser.yml@refs/tags/{{.Version}}
               - --certificate-github-workflow-repository
               - abhimanyu003/sttr
               - --certificate-github-workflow-ref
@@ -14068,6 +14123,23 @@ packages:
           type: github_release
           asset: diffsitter-{{.Arch}}-{{.OS}}.sha256
           algorithm: sha256
+  - type: github_release
+    repo_owner: afshinm
+    repo_name: zerobox
+    description: Lightweight, cross-platform process sandboxing powered by OpenAI Codex's runtime. Sandbox any command with file, network, and credential controls
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: "true"
+        asset: zerobox-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-musl
+        supported_envs:
+          - linux
+          - darwin
   - type: github_release
     repo_owner: agavra
     repo_name: tuicr
@@ -17164,8 +17236,8 @@ packages:
             opts:
               - --certificate
               - https://github.com/aquaproj/example-go-slsa-provenance/releases/download/{{.Version}}/example-go-slsa-provenance_{{trimV .Version}}_checksums.txt.pem
-              - --certificate-identity-regexp
-              - "^https://github\\.com/aquaproj/example-go-slsa-provenance/\\.github/workflows/.+\\.ya?ml@refs/tags/\\Q{{.Version}}\\E$"
+              - --certificate-identity
+              - https://github.com/aquaproj/example-go-slsa-provenance/.github/workflows/release.yaml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - https://token.actions.githubusercontent.com
               - --signature
@@ -18585,58 +18657,68 @@ packages:
     files:
       - name: argo
         src: argo-{{.OS}}-{{.Arch}}
-    version_constraint: semver(">= 3.4.4")
-    checksum:
-      type: github_release
-      asset: argo-workflows-cli-checksums.txt
-      algorithm: sha256
-      # TODO enable cosign https://github.com/argoproj/argo-workflows/discussions/12828
-      # cosign:
-      #   opts:
-      #     - --certificate-identity-regexp
-      #     - "https://github\\.com/argoproj/argo-workflows/\\.github/workflows/release\\.yaml@.*"
-      #     - --certificate-oidc-issuer
-      #     - "https://token.actions.githubusercontent.com"
-      #     - --signature
-      #     - https://github.com/argoproj/argo-workflows/releases/download/{{.Version}}/argo-workflows-cli-checksums.sig
-      #     - --key
-      #     - https://github.com/argoproj/argo-workflows/releases/download/{{.Version}}/argo-workflows-cosign.pub
+    version_constraint: "false"
     version_overrides:
-      - version_constraint: "true"
+      - version_constraint: semver("< 3.4.4")
         checksum:
           type: github_release
           asset: "{{.Asset}}.sha256"
           algorithm: sha256
+      - version_constraint: semver("< 3.5.6")
+        checksum:
+          type: github_release
+          asset: argo-workflows-cli-checksums.txt
+          algorithm: sha256
+          cosign:
+            opts:
+              - --key
+              - https://github.com/argoproj/argo-workflows/releases/download/{{.Version}}/argo-workflows-cosign.pub
+              - --signature
+              - https://github.com/argoproj/argo-workflows/releases/download/{{.Version}}/argo-workflows-cli-checksums.sig
+              # https://github.com/argoproj/argo-workflows/discussions/12828#discussioncomment-9015367
+              - --insecure-ignore-tlog
+      - version_constraint: "true"
+        checksum:
+          type: github_release
+          asset: argo-workflows-cli-checksums.txt
+          algorithm: sha256
+          cosign:
+            opts:
+              - --key
+              - https://github.com/argoproj/argo-workflows/releases/download/{{.Version}}/argo-workflows-cosign.pub
+              - --signature
+              - https://github.com/argoproj/argo-workflows/releases/download/{{.Version}}/argo-workflows-cli-checksums.sig
   - type: http
     repo_owner: ariga
     repo_name: atlas
-    url: https://release.ariga.io/atlas/atlas-{{.OS}}-{{.Arch}}-{{.Version}}
     description: A modern tool for managing database schemas
-    format: raw
-    windows_arm_emulation: true
-    supported_envs:
-      - darwin
-      - linux
-      - windows
-    checksum:
-      type: http
-      url: https://release.ariga.io/atlas/atlas-{{.OS}}-{{.Arch}}-{{.Version}}.sha256
-      file_format: raw
-      algorithm: sha256
-    overrides:
-      - goos: windows
-        checksum:
-          type: http
-          url: https://release.ariga.io/atlas/atlas-{{.OS}}-{{.Arch}}-{{.Version}}.exe.sha256
-          file_format: raw
-          algorithm: sha256
-    version_constraint: semver(">= 0.22.0")
-    # https://github.com/ariga/atlas/issues/3296#issuecomment-2574924728
-    # > Old Versions of Atlas
-    # > As part of our Supported Version Policy mentioned above, binaries for versions that were published more than 6 months ago will be removed from the CDN and Docker Hub.
+    version_constraint: "false"
     version_overrides:
+      # https://github.com/ariga/atlas/issues/3296#issuecomment-2574924728
+      # > Old Versions of Atlas
+      # > As part of our Supported Version Policy mentioned above, binaries for versions that were published more than 6 months ago will be removed from the CDN and Docker Hub.
       - version_constraint: semver("< 0.21.0")
         no_asset: true
+      - version_constraint: "true"
+        url: https://atlasbinaries.com/atlas/atlas-{{.OS}}-{{.Arch}}-{{.Version}}
+        format: raw
+        windows_arm_emulation: true
+        supported_envs:
+          - darwin
+          - linux
+          - windows
+        checksum:
+          type: http
+          url: https://atlasbinaries.com/atlas/atlas-{{.OS}}-{{.Arch}}-{{.Version}}.sha256
+          file_format: raw
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            checksum:
+              type: http
+              url: https://atlasbinaries.com/atlas/atlas-{{.OS}}-{{.Arch}}-{{.Version}}.exe.sha256
+              file_format: raw
+              algorithm: sha256
   - name: ariga/atlas/community
     type: http
     repo_owner: ariga
@@ -18651,21 +18733,21 @@ packages:
       - version_constraint: semver("< 0.21.0")
         no_asset: true
       - version_constraint: "true"
-        url: https://release.ariga.io/atlas/atlas-community-{{.OS}}-{{.Arch}}-{{.Version}}
+        url: https://atlasbinaries.com/atlas/atlas-community-{{.OS}}-{{.Arch}}-{{.Version}}
         format: raw
         windows_arm_emulation: true
         files:
           - name: atlas
         checksum:
           type: http
-          url: https://release.ariga.io/atlas/atlas-community-{{.OS}}-{{.Arch}}-{{.Version}}.sha256
+          url: https://atlasbinaries.com/atlas/atlas-community-{{.OS}}-{{.Arch}}-{{.Version}}.sha256
           file_format: raw
           algorithm: sha256
         overrides:
           - goos: windows
             checksum:
               type: http
-              url: https://release.ariga.io/atlas/atlas-community-{{.OS}}-{{.Arch}}-{{.Version}}.exe.sha256
+              url: https://atlasbinaries.com/atlas/atlas-community-{{.OS}}-{{.Arch}}-{{.Version}}.exe.sha256
               file_format: raw
               algorithm: sha256
   - type: github_release
@@ -24202,8 +24284,8 @@ packages:
           algorithm: sha256
           cosign:
             opts:
-              - --certificate-identity-regexp
-              - "^https://github\\.com/boostsecurityio/bagel/\\.github/workflows/.+\\.ya?ml@refs/tags/\\Q{{.Version}}\\E$"
+              - --certificate-identity
+              - https://github.com/boostsecurityio/bagel/.github/workflows/release.yml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - https://token.actions.githubusercontent.com
               - --certificate-github-workflow-repository
@@ -24228,8 +24310,8 @@ packages:
           algorithm: sha256
           cosign:
             opts:
-              - --certificate-identity-regexp
-              - "^https://github\\.com/boostsecurityio/bagel/\\.github/workflows/.+\\.ya?ml@refs/tags/\\Q{{.Version}}\\E$"
+              - --certificate-identity
+              - https://github.com/boostsecurityio/bagel/.github/workflows/release.yml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - https://token.actions.githubusercontent.com
               - --certificate-github-workflow-repository
@@ -25060,8 +25142,8 @@ packages:
             opts:
               - --certificate
               - https://github.com/bronto-community/bronto-cli/releases/download/{{.Version}}/checksums.txt.pem
-              - --certificate-identity-regexp
-              - "^https://github\\.com/bronto-community/bronto-cli/\\.github/workflows/.+\\.ya?ml@refs/tags/\\Q{{.Version}}\\E$"
+              - --certificate-identity
+              - https://github.com/bronto-community/bronto-cli/.github/workflows/release.yml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - https://token.actions.githubusercontent.com
               - --signature
@@ -25080,8 +25162,8 @@ packages:
             opts:
               - --certificate
               - https://github.com/bronto-community/bronto-cli/releases/download/{{.Version}}/checksums.txt.pem
-              - --certificate-identity-regexp
-              - "^https://github\\.com/bronto-community/bronto-cli/\\.github/workflows/.+\\.ya?ml@refs/tags/\\Q{{.Version}}\\E$"
+              - --certificate-identity
+              - https://github.com/bronto-community/bronto-cli/.github/workflows/release.yml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - https://token.actions.githubusercontent.com
               - --signature
@@ -26430,8 +26512,8 @@ packages:
             opts:
               - --certificate-oidc-issuer
               - "https://token.actions.githubusercontent.com"
-              - --certificate-identity-regexp
-              - "https://github\\.com/caarlos0/fork-cleaner/\\.github/workflows/build\\.yml@.*"
+              - --certificate-identity
+              - https://github.com/caarlos0/fork-cleaner/.github/workflows/build.yml@refs/tags/{{.Version}}
               - --certificate-github-workflow-repository
               - caarlos0/fork-cleaner
               - --certificate-github-workflow-ref
@@ -26700,6 +26782,19 @@ packages:
           type: github_release
           asset: caddy_{{trimV .Version}}_checksums.txt
           algorithm: sha512
+      # v2.6.0-beta.3 has no certificate (.pem) for the Cosign signature
+      - version_constraint: Version == "v2.6.0-beta.3"
+        asset: caddy_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          darwin: mac
+        overrides:
+          - goos: windows
+            format: zip
+        checksum:
+          type: github_release
+          asset: caddy_{{trimV .Version}}_checksums.txt
+          algorithm: sha512
       - version_constraint: "true"
         asset: caddy_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
         format: tar.gz
@@ -26714,8 +26809,8 @@ packages:
           algorithm: sha512
           cosign:
             opts:
-              - --certificate-identity-regexp
-              - "https://github\\.com/caddyserver/caddy/\\.github/workflows/release\\.yml@.*"
+              - --certificate-identity
+              - https://github.com/caddyserver/caddy/.github/workflows/release.yml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - "https://token.actions.githubusercontent.com"
               - --signature
@@ -28243,6 +28338,23 @@ packages:
     description: Build OCI images from APK packages directly without Dockerfile
     version_constraint: "false"
     version_overrides:
+      # These releases have no asset
+      - version_constraint: Version in ["v0.29.1", "v0.29.5", "v0.30.0", "v0.30.8", "v1.1.0", "v1.2.38"]
+        no_asset: true
+      # Cosign can't verify the signatures up to v0.3.3 because their certificates are too old:
+      # "leaf certificate verification failed" or "certificate does not include required embedded SCT"
+      - version_constraint: semver("<= 0.3.3")
+        asset: apko_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        files:
+          - name: apko
+            src: apko_{{trimV .Version}}_{{.OS}}_{{.Arch}}/apko
+        format: tar.gz
+        supported_envs:
+          - linux
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
       - version_constraint: semver("<= 0.4.0")
         asset: apko_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
         files:
@@ -28253,8 +28365,8 @@ packages:
           - linux
         cosign:
           opts:
-            - --certificate-identity-regexp
-            - "https://github\\.com/chainguard-dev/apko/\\.github/workflows/release\\.yaml@.*"
+            - --certificate-identity
+            - https://github.com/chainguard-dev/apko/.github/workflows/release.yaml@refs/tags/{{.Version}}
             - --certificate-oidc-issuer
             - "https://token.actions.githubusercontent.com"
             - --signature
@@ -28271,8 +28383,8 @@ packages:
           algorithm: sha256
           cosign:
             opts:
-              - --certificate-identity-regexp
-              - "https://github\\.com/chainguard-dev/apko/\\.github/workflows/release\\.yaml@.*"
+              - --certificate-identity
+              - https://github.com/chainguard-dev/apko/.github/workflows/release.yaml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - "https://token.actions.githubusercontent.com"
               - --signature
@@ -28293,8 +28405,8 @@ packages:
           - linux
         cosign:
           opts:
-            - --certificate-identity-regexp
-            - "https://github\\.com/chainguard-dev/apko/\\.github/workflows/release\\.yaml@.*"
+            - --certificate-identity
+            - https://github.com/chainguard-dev/apko/.github/workflows/release.yaml@refs/tags/{{.Version}}
             - --certificate-oidc-issuer
             - "https://token.actions.githubusercontent.com"
             - --signature
@@ -28311,8 +28423,8 @@ packages:
           algorithm: sha256
           cosign:
             opts:
-              - --certificate-identity-regexp
-              - "https://github\\.com/chainguard-dev/apko/\\.github/workflows/release\\.yaml@.*"
+              - --certificate-identity
+              - https://github.com/chainguard-dev/apko/.github/workflows/release.yaml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - "https://token.actions.githubusercontent.com"
               - --signature
@@ -28334,8 +28446,8 @@ packages:
           - darwin
         cosign:
           opts:
-            - --certificate-identity-regexp
-            - "https://github\\.com/chainguard-dev/apko/\\.github/workflows/release\\.yaml@.*"
+            - --certificate-identity
+            - https://github.com/chainguard-dev/apko/.github/workflows/release.yaml@refs/tags/{{.Version}}
             - --certificate-oidc-issuer
             - "https://token.actions.githubusercontent.com"
             - --signature
@@ -28352,8 +28464,8 @@ packages:
           algorithm: sha256
           cosign:
             opts:
-              - --certificate-identity-regexp
-              - "https://github\\.com/chainguard-dev/apko/\\.github/workflows/release\\.yaml@.*"
+              - --certificate-identity
+              - https://github.com/chainguard-dev/apko/.github/workflows/release.yaml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - "https://token.actions.githubusercontent.com"
               - --signature
@@ -28407,6 +28519,9 @@ packages:
     description: build APKs from source code
     version_constraint: "false"
     version_overrides:
+      # These releases have no asset
+      - version_constraint: Version in ["v0.14.6", "v0.15.5", "v0.15.7", "v0.16.0", "v0.21.2", "v0.23.13", "v0.43.5"]
+        no_asset: true
       - version_constraint: semver("<= 0.2.0")
         asset: melange_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
         format: tar.gz
@@ -28417,8 +28532,8 @@ packages:
           - linux
         cosign:
           opts:
-            - --certificate-identity-regexp
-            - "https://github\\.com/chainguard-dev/melange/\\.github/workflows/release\\.yaml@.*"
+            - --certificate-identity
+            - https://github.com/chainguard-dev/melange/.github/workflows/release.yaml@refs/tags/{{.Version}}
             - --certificate-oidc-issuer
             - "https://token.actions.githubusercontent.com"
             - --signature
@@ -28435,8 +28550,8 @@ packages:
           algorithm: sha256
           cosign:
             opts:
-              - --certificate-identity-regexp
-              - "https://github\\.com/chainguard-dev/melange/\\.github/workflows/release\\.yaml@.*"
+              - --certificate-identity
+              - https://github.com/chainguard-dev/melange/.github/workflows/release.yaml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - "https://token.actions.githubusercontent.com"
               - --signature
@@ -36117,6 +36232,46 @@ packages:
       asset: astra-cli_{{trimV .Version}}_checksums.txt
       algorithm: sha256
   - type: github_release
+    repo_owner: datastax
+    repo_name: astra-cli
+    description: Command Line Interface for DataStax Astra
+    files:
+      - name: astra
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: Version == "0.1.1"
+        no_asset: true
+      - version_constraint: semver("<= 0.5")
+        asset: astra-cli-{{.Version}}-{{.OS}}.{{.Format}}
+        format: zip
+        replacements:
+          darwin: mac
+        supported_envs:
+          - linux/amd64
+          - darwin
+      - version_constraint: Version == "0.6"
+        asset: astra-cli-{{.Version}}-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: zip
+        replacements:
+          amd64: x86_64
+          darwin: mac
+        supported_envs:
+          - linux/amd64
+          - darwin
+      - version_constraint: "true"
+        asset: astra-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        windows_arm_emulation: true
+        files:
+          - name: astra
+            src: astra/bin/astra
+        replacements:
+          amd64: x86_64
+          darwin: macos
+        overrides:
+          - goos: windows
+            format: zip
+  - type: github_release
     repo_owner: dathere
     repo_name: qsv
     description: Blazing-fast Data-Wrangling toolkit
@@ -41302,6 +41457,8 @@ packages:
         overrides:
           - goos: windows
             format: zip
+        github_artifact_attestations:
+          signer_workflow: emanuele-em/proxelar/.github/workflows/release.yml
   - type: github_release
     repo_owner: emirozer
     repo_name: kubectl-doctor
@@ -42779,54 +42936,6 @@ packages:
           asset: checksums.txt
           algorithm: sha256
   - type: github_release
-    repo_owner: facebook
-    repo_name: buck2
-    description: Build system, successor to Buck
-    version_constraint: "false"
-    version_overrides:
-      - version_constraint: Version == "latest"
-        error_message: |
-          aqua doesn't support mutable versions such as "latest". Please change the version
-      - version_constraint: semver("<= 2023-07-11")
-        asset: buck2-{{.Arch}}-{{.OS}}.{{.Format}}
-        format: zst
-        windows_arm_emulation: true
-        files:
-          - name: buck2
-            src: buck2-{{.Arch}}-{{.OS}}
-        replacements:
-          amd64: x86_64
-          arm64: aarch64
-          darwin: apple-darwin
-          windows: pc-windows-msvc
-        overrides:
-          - goos: linux
-            goarch: amd64
-            replacements:
-              linux: unknown-linux-gnu
-          - goos: linux
-            goarch: arm64
-            replacements:
-              linux: unknown-linux-musl
-          - goos: windows
-            asset: buck2-{{.Arch}}-{{.OS}}.exe.{{.Format}}
-      - version_constraint: "true"
-        asset: buck2-{{.Arch}}-{{.OS}}.{{.Format}}
-        format: zst
-        windows_arm_emulation: true
-        files:
-          - name: buck2
-            src: buck2-{{.Arch}}-{{.OS}}
-        replacements:
-          amd64: x86_64
-          arm64: aarch64
-          darwin: apple-darwin
-          linux: unknown-linux-musl
-          windows: pc-windows-msvc
-        overrides:
-          - goos: windows
-            asset: buck2-{{.Arch}}-{{.OS}}.exe.{{.Format}}
-  - type: github_release
     repo_owner: fallow-rs
     repo_name: fallow
     description: "Codebase intelligence for TypeScript and JavaScript. Free static layer: unused code, duplication, circular deps, complexity hotspots, architecture boundaries. Optional paid runtime layer: hot-path review and cold-path deletion evidence from real production traffic. Rust-native, sub-second, zero-config framework support"
@@ -44214,6 +44323,24 @@ packages:
         checksum:
           type: github_release
           asset: checksums.txt
+          algorithm: sha256
+  - type: github_release
+    repo_owner: fontego-ai
+    repo_name: fontego-cli
+    description: Command-line client for Fontego, self-hosted agent collaboration
+    files:
+      - name: fontego
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: "true"
+        asset: fontego-{{.OS}}-{{.Arch}}
+        format: raw
+        windows_arm_emulation: true
+        replacements:
+          amd64: x64
+        checksum:
+          type: github_release
+          asset: SHA256SUMS
           algorithm: sha256
   - type: github_release
     repo_owner: foresterre
@@ -47079,6 +47206,17 @@ packages:
           signer_workflow: github/gh-ost/.github/workflows/release.yml
   - type: github_release
     repo_owner: github
+    repo_name: gh-stack
+    description: GitHub Stacked PRs
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: "true"
+        asset: "{{.OS}}-{{.Arch}}"
+        format: raw
+        github_artifact_attestations:
+          signer_workflow: github/gh-stack/.github/workflows/release.yml
+  - type: github_release
+    repo_owner: github
     repo_name: git-sizer
     description: Compute various size metrics for a Git repository, flagging those that might cause problems
     version_constraint: "false"
@@ -47833,6 +47971,29 @@ packages:
             replacements:
               amd64: x86_64
               arm64: aarch64
+  - type: github_release
+    repo_owner: gke-labs
+    repo_name: kubectl-ai
+    aliases:
+      - name: GoogleCloudPlatform/kubectl-ai
+    description: AI powered Kubernetes Assistant
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: "true"
+        asset: kubectl-ai_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          darwin: Darwin
+          linux: Linux
+          windows: Windows
+        checksum:
+          type: github_release
+          asset: kubectl-ai_{{trimV .Version}}_checksums.txt
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
   - type: github_release
     repo_owner: gleam-lang
     repo_name: gleam
@@ -49174,7 +49335,7 @@ packages:
                 src: Godot.app/Contents/MacOS/Godot
           - goos: windows
             asset: Godot_v{{.Version}}_{{.OS}}.exe.{{.Format}}
-      - version_constraint: "true"
+      - version_constraint: semver("< 4.8-stable")
         asset: Godot_v{{.Version}}_{{.OS}}.{{.Arch}}.{{.Format}}
         format: zip
         files:
@@ -49192,6 +49353,32 @@ packages:
               amd64: x86_64
           - goos: darwin
             asset: Godot_v{{.Version}}_{{.OS}}.universal.{{.Format}}
+            files:
+              - name: godot
+                src: Godot.app/Contents/MacOS/Godot
+          - goos: windows
+            goarch: amd64
+            asset: Godot_v{{.Version}}_{{.OS}}.exe.{{.Format}}
+            replacements:
+              windows: win64
+          - goos: windows
+            goarch: arm64
+            asset: Godot_v{{.Version}}_{{.OS}}_{{.Arch}}.exe.{{.Format}}
+      - version_constraint: "true"
+        asset: Godot_v{{.Version}}_{{.OS}}.{{.Arch}}.{{.Format}}
+        format: zip
+        files:
+          - name: godot
+            src: "{{.AssetWithoutExt}}"
+        replacements:
+          amd64: x86_64
+          darwin: macos
+        checksum:
+          type: github_release
+          asset: SHA512-SUMS.txt
+          algorithm: sha512
+        overrides:
+          - goos: darwin
             files:
               - name: godot
                 src: Godot.app/Contents/MacOS/Godot
@@ -51311,6 +51498,78 @@ packages:
         overrides:
           - goos: windows
             format: zip
+      # Cosign can't verify the signatures up to v2.15.1 because their certificates are too old: "leaf certificate verification failed"
+      - version_constraint: semver("<= 2.15.1")
+        asset: nfpm_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          darwin: Darwin
+          linux: Linux
+          windows: Windows
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
+      # Releases up to v2.18.1 were signed by the workflow build.yml
+      - version_constraint: semver("<= 2.18.1")
+        asset: nfpm_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          darwin: Darwin
+          linux: Linux
+          windows: Windows
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+          cosign:
+            opts:
+              - --certificate
+              - https://github.com/goreleaser/nfpm/releases/download/{{.Version}}/checksums.txt.pem
+              - --certificate-identity
+              - https://github.com/goreleaser/nfpm/.github/workflows/build.yml@refs/tags/{{.Version}}
+              - --certificate-oidc-issuer
+              - https://token.actions.githubusercontent.com
+              - --signature
+              - https://github.com/goreleaser/nfpm/releases/download/{{.Version}}/checksums.txt.sig
+              - --certificate-github-workflow-repository
+              - goreleaser/nfpm
+              - --certificate-github-workflow-ref
+              - refs/tags/{{.Version}}
+        overrides:
+          - goos: windows
+            format: zip
+      # These releases were signed by the maintainer, not by GitHub Actions
+      - version_constraint: Version in ["v2.19.0", "v2.25.1", "v2.27.0"]
+        asset: nfpm_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          darwin: Darwin
+          linux: Linux
+          windows: Windows
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+          cosign:
+            opts:
+              - --certificate
+              - https://github.com/goreleaser/nfpm/releases/download/{{.Version}}/checksums.txt.pem
+              - --certificate-identity
+              - carlos@becker.software
+              - --certificate-oidc-issuer
+              - https://github.com/login/oauth
+              - --signature
+              - https://github.com/goreleaser/nfpm/releases/download/{{.Version}}/checksums.txt.sig
+        overrides:
+          - goos: windows
+            format: zip
       - version_constraint: semver("<= 2.43.4")
         asset: nfpm_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
         format: tar.gz
@@ -51327,8 +51586,8 @@ packages:
             opts:
               - --certificate
               - https://github.com/goreleaser/nfpm/releases/download/{{.Version}}/checksums.txt.pem
-              - --certificate-identity-regexp
-              - "^https://github\\.com/goreleaser/nfpm/\\.github/workflows/.+\\.ya?ml@refs/tags/\\Q{{.Version}}\\E$"
+              - --certificate-identity
+              - https://github.com/goreleaser/nfpm/.github/workflows/release.yml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - https://token.actions.githubusercontent.com
               - --signature
@@ -51451,8 +51710,8 @@ packages:
           algorithm: sha256
           cosign:
             opts:
-              - --certificate-identity-regexp
-              - "^https://github\\.com/goshs-labs/goshs/\\.github/workflows/.+\\.ya?ml@refs/tags/\\Q{{.Version}}\\E$"
+              - --certificate-identity
+              - https://github.com/goshs-labs/goshs/.github/workflows/release.yml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - https://token.actions.githubusercontent.com
             bundle:
@@ -52387,6 +52646,54 @@ packages:
           - goos: windows
             format: raw
             asset: teip_installer-{{trimV .Version}}-{{.Arch}}-{{.OS}}
+  - type: github_release
+    repo_owner: gridpin
+    repo_name: gridpin
+    description: "Offline geocoder: a country in a file. Forward and reverse geocoding with Python, CLI, DuckDB and an MCP server for AI agents. No server, no API key"
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 0.8.0")
+        asset: gridpin-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-gnu
+          windows: pc-windows-msvc
+        checksum:
+          type: github_release
+          asset: SHA256SUMS
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
+        supported_envs:
+          - linux/amd64
+          - darwin/arm64
+          - windows/amd64
+      - version_constraint: "true"
+        asset: gridpin-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-musl
+          windows: pc-windows-msvc
+        checksum:
+          type: github_release
+          asset: SHA256SUMS
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
+        supported_envs:
+          - linux
+          - darwin/arm64
+          - windows/amd64
   - name: grpc-ecosystem/grpc-gateway/protoc-gen-grpc-gateway
     type: github_release
     repo_owner: grpc-ecosystem
@@ -52771,8 +53078,8 @@ packages:
             opts:
               - --certificate
               - https://github.com/gruntwork-io/terragrunt/releases/download/{{.Version}}/SHA256SUMS.pem
-              - --certificate-identity-regexp
-              - "^https://github\\.com/gruntwork-io/terragrunt/\\.github/workflows/.+\\.ya?ml@refs/tags/\\Q{{.Version}}\\E$"
+              - --certificate-identity
+              - https://github.com/gruntwork-io/terragrunt/.github/workflows/release.yml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - https://token.actions.githubusercontent.com
               - --signature
@@ -52893,8 +53200,8 @@ packages:
           algorithm: sha256
           cosign:
             opts:
-              - --certificate-identity-regexp
-              - "^https://github\\.com/guarnz/deadvalues/\\.github/workflows/.+\\.ya?ml@refs/tags/\\Q{{.Version}}\\E$"
+              - --certificate-identity
+              - https://github.com/guarnz/deadvalues/.github/workflows/release.yml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - https://token.actions.githubusercontent.com
             bundle:
@@ -53091,6 +53398,35 @@ packages:
         overrides:
           - goos: windows
             format: zip
+  - type: github_release
+    repo_owner: h0lang
+    repo_name: h0-jq
+    description: A standalone JSON processing tool written in H0
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 0.1.0")
+        asset: h0-jq-{{.OS}}-{{.Arch}}
+        format: raw
+        replacements:
+          amd64: x64
+        checksum:
+          type: github_release
+          asset: SHA256SUMS.txt
+          algorithm: sha256
+        supported_envs:
+          - linux/amd64
+      - version_constraint: "true"
+        asset: h0-jq-{{.OS}}-{{.Arch}}
+        format: raw
+        replacements:
+          amd64: x64
+        checksum:
+          type: github_release
+          asset: SHA256SUMS.txt
+          algorithm: sha256
+        supported_envs:
+          - linux/amd64
+          - windows/amd64
   - type: github_release
     repo_owner: h5i-dev
     repo_name: h5i
@@ -56021,6 +56357,34 @@ packages:
       asset: rover_{{trimV .Version}}_SHA256SUMS
       algorithm: sha256
   - type: github_release
+    repo_owner: immanuwell
+    repo_name: dockerfile-roast
+    description: Opinionated Dockerfile linter
+    files:
+      - name: droast
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: "true"
+        asset: droast-{{.OS}}-{{.Arch}}
+        format: raw
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+          darwin: macos
+        overrides:
+          - goos: windows
+            asset: droast-{{.OS}}-{{.Arch}}.exe
+        checksum:
+          type: github_release
+          asset: sha256sums.txt
+          algorithm: sha256
+        supported_envs:
+          - linux/amd64
+          - linux/arm64
+          - darwin/amd64
+          - darwin/arm64
+          - windows/amd64
+  - type: github_release
     repo_owner: imsnif
     repo_name: bandwhich
     description: Terminal bandwidth utilization tool
@@ -58141,9 +58505,22 @@ packages:
           linux: unknown-linux-gnu
           windows: pc-windows-msvc
         overrides:
-          - goos: darwin
-            replacements:
-              amd64: amd64
+          - goos: windows
+            format: zip
+        supported_envs:
+          - linux
+          - darwin/arm64
+          - windows
+      - version_constraint: semver("< 1.58.1")
+        asset: hk-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-gnu
+          windows: pc-windows-msvc
+        overrides:
           - goos: windows
             format: zip
         supported_envs:
@@ -58160,15 +58537,14 @@ packages:
           linux: unknown-linux-gnu
           windows: pc-windows-msvc
         overrides:
-          - goos: darwin
-            replacements:
-              amd64: amd64
           - goos: windows
             format: zip
         supported_envs:
           - linux
           - darwin/arm64
           - windows
+        github_artifact_attestations:
+          signer_workflow: jdx/hk/.github/workflows/release.yml
   - type: github_release
     repo_owner: jdx
     repo_name: jactionlint
@@ -58358,6 +58734,22 @@ packages:
         supported_envs:
           - linux
           - darwin/arm64
+      - version_constraint: semver("<= 2.24.1")
+        asset: pitchfork-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-gnu
+          windows: pc-windows-msvc
+        overrides:
+          - goos: windows
+            format: zip
+        supported_envs:
+          - linux
+          - darwin/arm64
+          - windows
       - version_constraint: "true"
         asset: pitchfork-{{.Arch}}-{{.OS}}.{{.Format}}
         format: tar.gz
@@ -58368,15 +58760,14 @@ packages:
           linux: unknown-linux-gnu
           windows: pc-windows-msvc
         overrides:
-          - goos: darwin
-            replacements:
-              amd64: amd64
           - goos: windows
             format: zip
         supported_envs:
           - linux
           - darwin/arm64
           - windows
+        github_artifact_attestations:
+          signer_workflow: jdx/pitchfork/.github/workflows/release.yml
   - type: github_release
     repo_owner: jdx
     repo_name: usage
@@ -61217,8 +61608,8 @@ packages:
           algorithm: sha256
           cosign:
             opts:
-              - --certificate-identity-regexp
-              - "^https://github\\.com/junior/kcx/\\.github/workflows/.+\\.ya?ml@refs/tags/\\Q{{.Version}}\\E$"
+              - --certificate-identity
+              - https://github.com/junior/kcx/.github/workflows/release.yml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - https://token.actions.githubusercontent.com
             bundle:
@@ -62747,6 +63138,8 @@ packages:
             - https://github.com/kayac/ecspresso/.github/workflows/tagpr-release.yml@refs/heads/v3
             - --certificate-oidc-issuer
             - https://token.actions.githubusercontent.com
+        github_artifact_attestations:
+          signer_workflow: kayac/ecspresso/.github/workflows/tagpr-release.yml
   - type: github_release
     repo_owner: kayac
     repo_name: go-katsubushi
@@ -65373,18 +65766,18 @@ packages:
   - type: github_release
     repo_owner: kubernetes-sigs
     repo_name: krew
-    asset: krew-{{.OS}}_{{.Arch}}.tar.gz
     description: Find and install kubectl plugins
     files:
       - name: krew
         src: krew-{{.OS}}_{{.Arch}}
-    version_constraint: semver(">= 0.4.2")
+      - name: kubectl-krew
+        src: krew-{{.OS}}_{{.Arch}}
+    version_constraint: "false"
     version_overrides:
-      - version_constraint: "true"
+      - version_constraint: semver("< 0.4.2")
         asset: krew.tar.gz
-        files:
-          - name: krew
-            src: krew-{{.OS}}_{{.Arch}}
+      - version_constraint: "true"
+        asset: krew-{{.OS}}_{{.Arch}}.tar.gz
     supported_envs:
       - darwin
       - linux
@@ -68599,6 +68992,28 @@ packages:
         supported_envs:
           - linux
   - type: github_release
+    repo_owner: libracoder
+    repo_name: kiri-forge
+    description: Daemonless OCI image builder that builds Dockerfiles as a single binary
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: "true"
+        asset: kiri-forge-{{trimV .Version}}-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+        checksum:
+          type: github_release
+          asset: SHA256SUMS
+          algorithm: sha256
+        overrides:
+          - goos: linux
+            replacements:
+              arm64: aarch64
+        supported_envs:
+          - linux
+          - darwin
+  - type: github_release
     repo_owner: librespeed
     repo_name: speedtest-cli
     asset: librespeed-cli_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
@@ -69428,8 +69843,8 @@ packages:
           algorithm: sha256
           cosign:
             opts:
-              - --certificate-identity-regexp
-              - "^https://github\\.com/losfair/zeroserve/\\.github/workflows/.+\\.ya?ml@refs/tags/\\Q{{.Version}}\\E$"
+              - --certificate-identity
+              - https://github.com/losfair/zeroserve/.github/workflows/ci.yml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - https://token.actions.githubusercontent.com
             bundle:
@@ -69437,6 +69852,8 @@ packages:
               asset: SHA256SUMS.sigstore.json
         supported_envs:
           - linux
+        github_artifact_attestations:
+          signer_workflow: losfair/zeroserve/.github/workflows/ci.yml
   - type: github_release
     repo_owner: lotabout
     repo_name: rargs
@@ -71601,6 +72018,56 @@ packages:
             asset: mindthegap_{{.Version}}_{{.OS}}_all.{{.Format}}
           - goos: windows
             format: zip
+  - type: github_release
+    repo_owner: meta
+    repo_name: buck2
+    aliases:
+      - name: facebook/buck2
+    description: Build system, successor to Buck
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: Version == "latest"
+        error_message: |
+          aqua doesn't support mutable versions such as "latest". Please change the version
+      - version_constraint: semver("<= 2023-07-11")
+        asset: buck2-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: zst
+        windows_arm_emulation: true
+        files:
+          - name: buck2
+            src: buck2-{{.Arch}}-{{.OS}}
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          windows: pc-windows-msvc
+        overrides:
+          - goos: linux
+            goarch: amd64
+            replacements:
+              linux: unknown-linux-gnu
+          - goos: linux
+            goarch: arm64
+            replacements:
+              linux: unknown-linux-musl
+          - goos: windows
+            asset: buck2-{{.Arch}}-{{.OS}}.exe.{{.Format}}
+      - version_constraint: "true"
+        asset: buck2-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: zst
+        windows_arm_emulation: true
+        files:
+          - name: buck2
+            src: buck2-{{.Arch}}-{{.OS}}
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-musl
+          windows: pc-windows-msvc
+        overrides:
+          - goos: windows
+            asset: buck2-{{.Arch}}-{{.OS}}.exe.{{.Format}}
   - type: github_release
     repo_owner: metalbear-co
     repo_name: mirrord
@@ -76077,8 +76544,8 @@ packages:
             signer_workflow: nao1215/atago/.github/workflows/release.yml
           cosign:
             opts:
-              - --certificate-identity-regexp
-              - "^https://github\\.com/nao1215/atago/\\.github/workflows/.+\\.ya?ml@refs/tags/\\Q{{.Version}}\\E$"
+              - --certificate-identity
+              - https://github.com/nao1215/atago/.github/workflows/release.yml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - https://token.actions.githubusercontent.com
               - --certificate-github-workflow-repository
@@ -76613,6 +77080,37 @@ packages:
         supported_envs:
           - darwin
           - linux
+  - name: neondatabase/neon-pkgs/neon
+    type: github_release
+    repo_owner: neondatabase
+    repo_name: neon-pkgs
+    description: Neon CLI for managing Neon Serverless Postgres
+    files:
+      - name: neon
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: Version == "0.0.2"
+        no_asset: true
+      - version_constraint: Version startsWith "neonctl@"
+        version_prefix: neonctl@
+        asset: neonctl-{{.OS}}-{{.Arch}}
+        format: raw
+        rosetta2: true
+        windows_arm_emulation: true
+        replacements:
+          amd64: x64
+          darwin: macos
+          windows: win
+      - version_constraint: "true"
+        version_prefix: neon@
+        asset: neon-{{.OS}}-{{.Arch}}
+        format: raw
+        rosetta2: true
+        windows_arm_emulation: true
+        replacements:
+          amd64: x64
+          darwin: macos
+          windows: win
   - type: github_release
     repo_owner: neondatabase
     repo_name: neonctl
@@ -77634,6 +78132,89 @@ packages:
           - darwin
           - windows
           - amd64
+  - type: github_release
+    repo_owner: nolabs-ai
+    repo_name: nono
+    description: Agent runtime security with zero trust, zero setup and zero latency sandboxing
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: Version == "v0.1.1"
+        no_asset: true
+      - version_constraint: semver("<= 0.18.0")
+        asset: nono-{{.Version}}-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          darwin: apple-darwin
+          linux: unknown-linux-gnu
+        checksum:
+          type: github_release
+          asset: SHA256SUMS.txt
+          algorithm: sha256
+        overrides:
+          - goos: darwin
+            replacements:
+              arm64: aarch64
+        supported_envs:
+          - linux/amd64
+          - darwin
+      - version_constraint: semver("<= 0.65.1")
+        asset: nono-{{.Version}}-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-gnu
+        checksum:
+          type: github_release
+          asset: SHA256SUMS.txt
+          algorithm: sha256
+        supported_envs:
+          - linux
+          - darwin
+      - version_constraint: semver("<= 0.71.0")
+        asset: nono-{{.Version}}-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-gnu
+        checksum:
+          type: github_release
+          asset: SHA256SUMS.txt
+          algorithm: sha256
+        supported_envs:
+          - linux
+          - darwin
+        github_artifact_attestations:
+          signer_workflow: nolabs-ai/nono/.github/workflows/release.yml
+      - version_constraint: "true"
+        asset: nono-{{.Version}}-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+        checksum:
+          type: github_release
+          asset: SHA256SUMS.txt
+          algorithm: sha256
+        overrides:
+          - goos: linux
+            goarch: amd64
+            replacements:
+              linux: unknown-linux-musl
+          - goos: linux
+            goarch: arm64
+            replacements:
+              linux: unknown-linux-gnu
+        supported_envs:
+          - linux
+          - darwin
+        github_artifact_attestations:
+          signer_workflow: nolabs-ai/nono/.github/workflows/release.yml
   - type: go_install
     repo_owner: noperator
     repo_name: jqfmt
@@ -77750,6 +78331,21 @@ packages:
         src: bin/nub
     version_constraint: "false"
     version_overrides:
+      - version_constraint: semver("< 0.10.0")
+        asset: nub-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x64
+          windows: win32
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
+        overrides:
+          - goos: linux
+            asset: nub-{{.OS}}-{{.Arch}}-musl.{{.Format}}
+          - goos: windows
+            format: zip
       - version_constraint: "true"
         asset: nub-{{.OS}}-{{.Arch}}.{{.Format}}
         format: tar.gz
@@ -77765,6 +78361,8 @@ packages:
             asset: nub-{{.OS}}-{{.Arch}}-musl.{{.Format}}
           - goos: windows
             format: zip
+        github_artifact_attestations:
+          signer_workflow: nubjs/nub/.github/workflows/release.yml
   - type: github_release
     repo_owner: nucleuscloud
     repo_name: neosync
@@ -79231,8 +79829,8 @@ packages:
             opts:
               - --certificate
               - https://github.com/openbao/openbao/releases/download/{{.Version}}/checksums-{{.OS}}.txt.pem
-              - --certificate-identity-regexp
-              - '^https://github\.com/openbao/openbao/\.github/workflows/release\.yml@refs/tags/.*$'
+              - --certificate-identity
+              - https://github.com/openbao/openbao/.github/workflows/release.yml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - https://token.actions.githubusercontent.com
               - --signature
@@ -79273,8 +79871,8 @@ packages:
           algorithm: sha256
           cosign:
             opts:
-              - --certificate-identity-regexp
-              - '^https://github\.com/openbao/openbao/\.github/workflows/release\.yml@refs/tags/.*$'
+              - --certificate-identity
+              - https://github.com/openbao/openbao/.github/workflows/release.yml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - https://token.actions.githubusercontent.com
               - --certificate-github-workflow-repository
@@ -79284,6 +79882,28 @@ packages:
             bundle:
               type: github_release
               asset: checksums-{{.OS}}.txt.sigstore.json
+        overrides:
+          - goos: windows
+            format: zip
+      # These pre-releases were signed on the main branch
+      - version_constraint: Version in ["v2.6.0-beta20260622", "v2.7.0-beta20260909"]
+        asset: openbao_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+          cosign:
+            opts:
+              - --certificate-identity
+              - https://github.com/openbao/openbao/.github/workflows/release.yml@refs/heads/main
+              - --certificate-oidc-issuer
+              - https://token.actions.githubusercontent.com
+              - --certificate-github-workflow-repository
+              - openbao/openbao
+            bundle:
+              type: github_release
+              asset: checksums.txt.sigstore.json
         overrides:
           - goos: windows
             format: zip
@@ -80752,6 +81372,15 @@ packages:
     description: "Go Coverage in your terminal: a tool for exploring Go Coverage reports from the command line"
     version_constraint: "false"
     version_overrides:
+      # Cosign can't verify the signatures up to v0.5.1 because their certificates are too old:
+      # "leaf certificate verification failed" or "certificate does not include required embedded SCT"
+      - version_constraint: semver("<= 0.5.1")
+        asset: gocovsh_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
       - version_constraint: "true"
         asset: gocovsh_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
         format: tar.gz
@@ -80761,8 +81390,8 @@ packages:
           algorithm: sha256
           cosign:
             opts:
-              - --certificate-identity-regexp
-              - "^https://github\\.com/orlangure/gocovsh/\\.github/workflows/.+\\.ya?ml@refs/tags/"
+              - --certificate-identity
+              - https://github.com/orlangure/gocovsh/.github/workflows/release.yml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - https://token.actions.githubusercontent.com
               - --signature
@@ -86082,6 +86711,28 @@ packages:
     version_filter: semver(">= 0.18.0")
     version_constraint: "false"
     version_overrides:
+      # Releases up to v0.10.0 have no assets
+      - version_constraint: semver("<= 0.10.0")
+        no_asset: true
+      # Releases up to v0.15.0 have no Cosign signature (checksums.txt.sigstore.json)
+      - version_constraint: semver("<= 0.15.0")
+        asset: godfish_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        supported_envs:
+          - darwin
+          - linux
+          - windows
+        # The commands were renamed in v0.16.0 (godfish_cassandra to godfish-cassandra), and godfish was added
+        files:
+          - name: godfish_cassandra
+          - name: godfish_mysql
+          - name: godfish_postgres
+          - name: godfish_sqlite3
+          - name: godfish_sqlserver
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
       - version_constraint: "true"
         asset: godfish_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
         format: tar.gz
@@ -86102,8 +86753,8 @@ packages:
           algorithm: sha256
           cosign:
             opts:
-              - --certificate-identity-regexp
-              - "^https://github\\.com/rafaelespinoza/godfish/\\.github/workflows/.+\\.ya?ml@refs/tags/\\Q{{.Version}}\\E$"
+              - --certificate-identity
+              - https://github.com/rafaelespinoza/godfish/.github/workflows/release.yaml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - https://token.actions.githubusercontent.com
               - --certificate-github-workflow-repository
@@ -86584,7 +87235,7 @@ packages:
         supported_envs:
           - linux/amd64
           - darwin
-      - version_constraint: "true"
+      - version_constraint: semver("<= 0.63.3")
         asset: swiftlint_linux_{{.Arch}}.{{.Format}}
         format: zip
         files:
@@ -86595,6 +87246,20 @@ packages:
         supported_envs:
           - linux
           - darwin
+      - version_constraint: "true"
+        asset: swiftlint_linux_{{.Arch}}.{{.Format}}
+        format: zip
+        files:
+          - name: swiftlint
+        overrides:
+          - goos: darwin
+            asset: portable_swiftlint.{{.Format}}
+          - goos: windows
+            asset: SwiftLint.{{.Arch}}.{{.Format}}
+        supported_envs:
+          - linux
+          - darwin
+          - windows
   - type: github_release
     repo_owner: rebuy-de
     repo_name: aws-nuke
@@ -89275,7 +89940,7 @@ packages:
     version_overrides:
       - version_constraint: Version == "0.17.1"
         no_asset: true
-      - version_constraint: "true"
+      - version_constraint: semver("<= 0.22.0")
         asset: cargo-audit-{{.Arch}}-{{.OS}}-v{{.SemVer}}.{{.Format}}
         format: tgz
         rosetta2: true
@@ -89285,6 +89950,30 @@ packages:
             src: cargo-audit-{{.Arch}}-{{.OS}}-v{{.SemVer}}/cargo-audit
         replacements:
           amd64: x86_64
+          darwin: apple-darwin
+          windows: pc-windows-msvc
+        overrides:
+          - goos: linux
+            goarch: amd64
+            replacements:
+              linux: unknown-linux-musl
+          - goos: linux
+            goarch: arm64
+            replacements:
+              arm64: aarch64
+              linux: unknown-linux-gnu
+          - goos: windows
+            format: zip
+      - version_constraint: "true"
+        asset: cargo-audit-{{.Arch}}-{{.OS}}-v{{.SemVer}}.{{.Format}}
+        format: tgz
+        windows_arm_emulation: true
+        files:
+          - name: cargo-audit
+            src: cargo-audit-{{.Arch}}-{{.OS}}-v{{.SemVer}}/cargo-audit
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
           darwin: apple-darwin
           windows: pc-windows-msvc
         overrides:
@@ -90072,6 +90761,32 @@ packages:
         overrides:
           - goos: windows
             format: zip
+      # v0.2.0 was signed on the main branch, not on the tag
+      - version_constraint: Version == "v0.2.0"
+        asset: terratidy-{{trimV .Version}}-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+          cosign:
+            opts:
+              - --certificate-identity
+              - https://github.com/santosr2/TerraTidy/.github/workflows/release.yml@refs/heads/main
+              - --certificate-oidc-issuer
+              - https://token.actions.githubusercontent.com
+              - --certificate-github-workflow-repository
+              - santosr2/TerraTidy
+              - --certificate-github-workflow-ref
+              - refs/heads/main
+            bundle:
+              type: github_release
+              asset: checksums.txt.bundle
+          github_artifact_attestations:
+            signer_workflow: santosr2/TerraTidy/.github/workflows/release.yml
+        overrides:
+          - goos: windows
+            format: zip
       - version_constraint: "true"
         asset: terratidy-{{trimV .Version}}-{{.OS}}-{{.Arch}}.{{.Format}}
         format: tar.gz
@@ -90081,8 +90796,8 @@ packages:
           algorithm: sha256
           cosign:
             opts:
-              - --certificate-identity-regexp
-              - "^https://github\\.com/santosr2/TerraTidy/\\.github/workflows/.+\\.ya?ml@refs/tags/\\Q{{.Version}}\\E$"
+              - --certificate-identity
+              - https://github.com/santosr2/TerraTidy/.github/workflows/release.yml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - https://token.actions.githubusercontent.com
               - --certificate-github-workflow-repository
@@ -93028,6 +93743,97 @@ packages:
         supported_envs:
           - linux
           - darwin
+  - type: github_release
+    repo_owner: sinelaw
+    repo_name: fresh
+    description: Terminal based IDE and text editor
+    files:
+      - name: fresh
+        src: "{{.AssetWithoutExt}}/fresh"
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 0.1.27")
+        asset: fresh-editor-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.xz
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-gnu
+          windows: pc-windows-msvc
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
+            files:
+              - name: fresh
+      - version_constraint: semver("<= 0.1.77")
+        asset: fresh-editor-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.xz
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-musl
+          windows: pc-windows-msvc
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
+        overrides:
+          - goos: linux
+            format: tar.gz
+            asset: fresh-editor-no-plugins-{{.Arch}}-{{.OS}}.{{.Format}}
+          - goos: windows
+            format: zip
+            files:
+              - name: fresh
+      - version_constraint: semver("<= 0.4.0")
+        asset: fresh-editor-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-musl
+          windows: pc-windows-msvc
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
+        overrides:
+          - goos: darwin
+            format: tar.xz
+          - goos: windows
+            format: zip
+            files:
+              - name: fresh
+      - version_constraint: "true"
+        asset: fresh-editor-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-musl
+          windows: pc-windows-msvc
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
+        overrides:
+          - goos: darwin
+            format: tar.xz
+          - goos: windows
+            format: zip
+            files:
+              - name: fresh
   - type: github_release
     repo_owner: sirrend
     repo_name: terrap-cli
@@ -96859,10 +97665,10 @@ packages:
     repo_owner: str4d
     repo_name: age-plugin-yubikey
     description: YubiKey plugin for age
-    version_constraint: "false"
     files:
       - name: age-plugin-yubikey
         src: age-plugin-yubikey/age-plugin-yubikey
+    version_constraint: "false"
     version_overrides:
       - version_constraint: Version == "v0.5.0"
         asset: age-plugin-yubikey-{{.Version}}-{{.Arch}}-{{.OS}}.{{.Format}}
@@ -96876,6 +97682,18 @@ packages:
         supported_envs:
           - linux/amd64
           - darwin/arm64
+          - windows/amd64
+      - version_constraint: Version == "v0.5.1"
+        asset: age-plugin-yubikey-{{.Version}}-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: zip
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+        overrides:
+          - goos: darwin
+            format: tar.gz
+        supported_envs:
+          - darwin
           - windows/amd64
       - version_constraint: semver("<= 0.3.0")
         asset: age-plugin-yubikey-{{.Version}}-{{.Arch}}-{{.OS}}.{{.Format}}
@@ -96891,19 +97709,7 @@ packages:
           - darwin
           - windows
           - amd64
-      - version_constraint: Version == "v0.5.1"
-        asset: age-plugin-yubikey-{{.Version}}-{{.Arch}}-{{.OS}}.{{.Format}}
-        format: zip
-        windows_arm_emulation: true
-        replacements:
-          amd64: x86_64
-        overrides:
-          - goos: darwin
-            format: tar.gz
-        supported_envs:
-          - darwin
-          - windows/amd64
-      - version_constraint: "true"
+      - version_constraint: semver("<= 0.4.0")
         asset: age-plugin-yubikey-{{.Version}}-{{.Arch}}-{{.OS}}.{{.Format}}
         format: tar.gz
         windows_arm_emulation: true
@@ -96916,6 +97722,14 @@ packages:
           - darwin
           - windows
           - amd64
+      - version_constraint: "true"
+        asset: age-plugin-yubikey-{{.Version}}-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+        overrides:
+          - goos: windows
+            format: zip
   - type: github_release
     repo_owner: str4d
     repo_name: rage
@@ -98344,6 +99158,30 @@ packages:
           - darwin
           - windows
           - amd64
+      - version_constraint: semver("<= 1.7.4")
+        asset: cmdx_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: cmdx_{{trimV .Version}}_checksums.txt
+          algorithm: sha256
+          cosign:
+            opts:
+              - --certificate-identity-regexp
+              - "https://github\\.com/suzuki-shunsuke/go-release-workflow/\\.github/workflows/release\\.yaml@.*"
+              - --certificate-oidc-issuer
+              - "https://token.actions.githubusercontent.com"
+              - --signature
+              - https://github.com/suzuki-shunsuke/cmdx/releases/download/{{.Version}}/cmdx_{{trimV .Version}}_checksums.txt.sig
+              - --certificate
+              - https://github.com/suzuki-shunsuke/cmdx/releases/download/{{.Version}}/cmdx_{{trimV .Version}}_checksums.txt.pem
+              - --certificate-github-workflow-repository
+              - suzuki-shunsuke/cmdx
+              - --certificate-github-workflow-ref
+              - refs/tags/{{.Version}}
+        slsa_provenance:
+          type: github_release
+          asset: multiple.intoto.jsonl
       - version_constraint: semver("<= 2.0.0-0")
         asset: cmdx_{{.OS}}_{{.Arch}}.{{.Format}}
         format: tar.gz
@@ -98368,6 +99206,8 @@ packages:
         slsa_provenance:
           type: github_release
           asset: multiple.intoto.jsonl
+        github_artifact_attestations:
+          signer_workflow: suzuki-shunsuke/go-release-workflow/.github/workflows/release.yaml
       - version_constraint: semver("<= 2.0.1")
         asset: cmdx_{{.OS}}_{{.Arch}}.{{.Format}}
         format: tar.gz
@@ -98395,6 +99235,8 @@ packages:
         overrides:
           - goos: windows
             format: zip
+        github_artifact_attestations:
+          signer_workflow: suzuki-shunsuke/go-release-workflow/.github/workflows/release.yaml
       - version_constraint: semver("<= 2.0.2")
         asset: cmdx_{{.OS}}_{{.Arch}}.{{.Format}}
         format: tar.gz
@@ -98422,6 +99264,8 @@ packages:
         overrides:
           - goos: windows
             format: zip
+        github_artifact_attestations:
+          signer_workflow: suzuki-shunsuke/go-release-workflow/.github/workflows/release.yaml
       - version_constraint: "true"
         asset: cmdx_{{.OS}}_{{.Arch}}.{{.Format}}
         format: tar.gz
@@ -98445,6 +99289,8 @@ packages:
               - suzuki-shunsuke/cmdx
               - --certificate-github-workflow-ref
               - refs/tags/{{.Version}}
+        github_artifact_attestations:
+          signer_workflow: suzuki-shunsuke/go-release-workflow/.github/workflows/release.yaml
   - type: github_release
     repo_owner: suzuki-shunsuke
     repo_name: dd-time
@@ -103359,8 +104205,8 @@ packages:
           algorithm: sha256
           cosign:
             opts:
-              - --certificate-identity-regexp
-              - "^https://github\\.com/terraprovider/statebridge/\\.github/workflows/.+\\.ya?ml@refs/tags/\\Q{{.Version}}\\E$"
+              - --certificate-identity
+              - https://github.com/terraprovider/statebridge/.github/workflows/release.yml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - https://token.actions.githubusercontent.com
               - --certificate-github-workflow-repository
@@ -105898,6 +106744,31 @@ packages:
         checksum:
           type: github_release
           asset: tssh_{{trimV .Version}}_checksums.txt
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
+  - type: github_release
+    repo_owner: trzsz
+    repo_name: tsshd
+    description: UDP-based SSH server with seamless roaming and auto-reconnect
+    files:
+      - name: tsshd
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: "true"
+        asset: tsshd_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        files:
+          - name: tsshd
+            src: "{{.AssetWithoutExt}}/tsshd"
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: macos
+        checksum:
+          type: github_release
+          asset: tsshd_{{trimV .Version}}_checksums.txt
           algorithm: sha256
         overrides:
           - goos: windows
@@ -108937,8 +109808,8 @@ packages:
             opts:
               - --certificate
               - https://github.com/version-fox/vfox/releases/download/{{.Version}}/checksums.txt.pem
-              - --certificate-identity-regexp
-              - "^https://github\\.com/version-fox/vfox/\\.github/workflows/.+\\.ya?ml@refs/tags/\\Q{{.Version}}\\E$"
+              - --certificate-identity
+              - https://github.com/version-fox/vfox/.github/workflows/go-releaser.yml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - https://token.actions.githubusercontent.com
               - --signature
@@ -108966,8 +109837,8 @@ packages:
           algorithm: sha256
           cosign:
             opts:
-              - --certificate-identity-regexp
-              - "^https://github\\.com/version-fox/vfox/\\.github/workflows/.+\\.ya?ml@refs/tags/\\Q{{.Version}}\\E$"
+              - --certificate-identity
+              - https://github.com/version-fox/vfox/.github/workflows/go-releaser.yml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - https://token.actions.githubusercontent.com
               - --certificate-github-workflow-repository
@@ -109825,6 +110696,16 @@ packages:
       - name: deja
     version_constraint: "false"
     version_overrides:
+      - version_constraint: semver("< 0.12.0")
+        asset: deja-vu_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
       - version_constraint: semver("<= 0.21.4")
         asset: deja-vu_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
         format: tar.gz
@@ -109836,8 +110717,8 @@ packages:
             opts:
               - --certificate
               - https://github.com/vshulcz/deja-vu/releases/download/{{.Version}}/checksums.txt.pem
-              - --certificate-identity-regexp
-              - "^https://github\\.com/vshulcz/deja-vu/\\.github/workflows/.+\\.ya?ml@refs/tags/\\Q{{.Version}}\\E$"
+              - --certificate-identity
+              - https://github.com/vshulcz/deja-vu/.github/workflows/release.yml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - https://token.actions.githubusercontent.com
               - --signature
@@ -109845,6 +110726,8 @@ packages:
         overrides:
           - goos: windows
             format: zip
+        github_artifact_attestations:
+          signer_workflow: vshulcz/deja-vu/.github/workflows/release.yml
       - version_constraint: "true"
         asset: deja-vu_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
         format: tar.gz
@@ -109854,8 +110737,8 @@ packages:
           algorithm: sha256
           cosign:
             opts:
-              - --certificate-identity-regexp
-              - "^https://github\\.com/vshulcz/deja-vu/\\.github/workflows/.+\\.ya?ml@refs/tags/\\Q{{.Version}}\\E$"
+              - --certificate-identity
+              - https://github.com/vshulcz/deja-vu/.github/workflows/release.yml@refs/tags/{{.Version}}
               - --certificate-oidc-issuer
               - https://token.actions.githubusercontent.com
             bundle:
@@ -109864,6 +110747,8 @@ packages:
         overrides:
           - goos: windows
             format: zip
+        github_artifact_attestations:
+          signer_workflow: vshulcz/deja-vu/.github/workflows/release.yml
   - type: github_release
     repo_owner: wader
     repo_name: fq
@@ -109937,6 +110822,110 @@ packages:
         overrides:
           - goos: windows
             format: zip
+  - type: github_release
+    repo_owner: wait4x
+    repo_name: wait4x
+    description: Wait4X allows you to wait for a port or a service to enter the requested state
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: Version == "v0.1.0"
+        asset: wait4x-{{.OS}}-{{.Arch}}
+        format: raw
+        rosetta2: true
+        checksum:
+          type: github_release
+          asset: sha256sum.txt
+          algorithm: sha256
+        supported_envs:
+          - linux/amd64
+          - darwin
+      - version_constraint: Version == "v0.2.0"
+        asset: wait4x-{{.OS}}-{{.Arch}}
+        format: raw
+        rosetta2: true
+        windows_arm_emulation: true
+        complete_windows_ext: false
+        checksum:
+          type: github_release
+          asset: sha256sum.txt
+          algorithm: sha256
+        overrides:
+          - goos: linux
+            goarch: amd64
+            variants:
+              - key: libc
+                value: glibc
+          - goos: linux
+            goarch: amd64
+            asset: wait4x-{{.OS}}-musl-{{.Arch}}
+            variants:
+              - key: libc
+                value: musl
+        supported_envs:
+          - darwin
+          - windows
+          - amd64
+      - version_constraint: Version == "v2.3.0"
+        asset: wait4x-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
+      - version_constraint: semver("<= 0.4.0")
+        asset: wait4x-{{.OS}}-{{.Arch}}
+        format: raw
+        rosetta2: true
+        windows_arm_emulation: true
+        complete_windows_ext: false
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256sum"
+          algorithm: sha256
+        overrides:
+          - goos: linux
+            goarch: amd64
+            variants:
+              - key: libc
+                value: glibc
+          - goos: linux
+            goarch: amd64
+            asset: wait4x-{{.OS}}-musl-{{.Arch}}
+            variants:
+              - key: libc
+                value: musl
+        supported_envs:
+          - darwin
+          - windows
+          - amd64
+      - version_constraint: semver("<= 2.2.0")
+        asset: wait4x-{{.OS}}-{{.Arch}}
+        format: raw
+        rosetta2: true
+        windows_arm_emulation: true
+        complete_windows_ext: false
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256sum"
+          algorithm: sha256
+        supported_envs:
+          - darwin
+          - windows
+          - amd64
+      - version_constraint: semver("<= 3.5.0")
+        asset: wait4x-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256sum"
+          algorithm: sha256
+      - version_constraint: "true"
+        asset: wait4x-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: SHA256SUMS
+          algorithm: sha256
   - type: github_release
     repo_owner: wakatara
     repo_name: harsh
@@ -113700,6 +114689,28 @@ packages:
         overrides:
           - goos: windows
             format: zip
+  - type: github_release
+    repo_owner: zenbu-labs
+    repo_name: terminal-browser
+    description: A real browser inside your terminal
+    files:
+      - name: terminal-browser
+        src: terminal-browser/bin/terminal-browser
+    version_filter: Version startsWith "v"
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 0.4.9")
+        no_asset: true
+      - version_constraint: "true"
+        asset: terminal-browser-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x64
+        # darwin is excluded because the app fails to launch when installed by aqua.
+        # aqua extracts AppleDouble (._*) entries in the archive as regular files, and they break the code signature of the app bundle.
+        # https://github.com/aquaproj/aqua/issues/5716
+        supported_envs:
+          - linux
   - type: http
     repo_owner: ziglang
     repo_name: zig
