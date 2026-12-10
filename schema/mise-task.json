@@ -3239,6 +3239,9 @@
           "format": {
             "$ref": "#/$defs/tool_forge_options/properties/format"
           },
+          "skills": {
+            "$ref": "#/$defs/tool_options/properties/skills"
+          },
           "url": {
             "description": "direct download url for this platform, tera templated; skips release asset selection",
             "type": "string"
@@ -3294,6 +3297,9 @@
           },
           "windows_script_interpreter": {
             "$ref": "#/$defs/tool_http_options/properties/windows_script_interpreter"
+          },
+          "skills": {
+            "$ref": "#/$defs/tool_options/properties/skills"
           }
         }
       }
@@ -3352,6 +3358,9 @@
           },
           "version_expr": {
             "$ref": "#/$defs/tool_s3_options/properties/version_expr"
+          },
+          "skills": {
+            "$ref": "#/$defs/tool_options/properties/skills"
           }
         }
       }
@@ -3368,6 +3377,9 @@
         "properties": {
           "bin": {
             "$ref": "#/$defs/tool_cargo_options/properties/bin"
+          },
+          "skills": {
+            "$ref": "#/$defs/tool_options/properties/skills"
           }
         }
       }
@@ -3393,6 +3405,9 @@
           },
           "artifactbundle_asset": {
             "$ref": "#/$defs/tool_spm_options/properties/artifactbundle_asset"
+          },
+          "skills": {
+            "$ref": "#/$defs/tool_options/properties/skills"
           }
         }
       }
