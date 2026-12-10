@@ -362,8 +362,9 @@ impl DotfilesAdd {
                 let deployed = match routed {
                     // a live directory can sit where the source holds a file
                     Some(req) if req.source.is_dir() && !target.is_dir() => {
-                        // walked once per group, however many files it takes
-                        let files = match deployed_files.entry((&req.group, &req.target)) {
+                        // walked once per request, however many files it takes;
+                        // groups from two roots can share a name and a target
+                        let files = match deployed_files.entry(std::ptr::from_ref(req)) {
                             Entry::Occupied(entry) => entry.into_mut(),
                             Entry::Vacant(entry) => entry.insert(
                                 system::files::directory_source_files(req)?
