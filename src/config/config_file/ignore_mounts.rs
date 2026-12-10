@@ -178,7 +178,8 @@ fn parse_mounts(mountinfo: &[u8]) -> Mounts {
         .collect();
     let by_id: HashMap<_, _> = lines.iter().map(|line| (line.id, line)).collect();
     let mut children: HashMap<_, Vec<_>> = HashMap::new();
-    for line in &lines {
+    // The root of a namespace can name itself as its parent.
+    for line in lines.iter().filter(|line| line.id != line.parent) {
         children.entry(line.parent).or_default().push(line);
     }
     let mut mounts = Mounts::default();
@@ -288,6 +289,15 @@ mod tests {
         ]);
         expected.autofs.insert(PathBuf::from("/mnt/auto"));
         assert_eq!(parse_mounts(mountinfo), expected);
+    }
+
+    #[test]
+    fn root_that_is_its_own_parent_hides_nothing() {
+        let mountinfo = b"\
+22 22 8:1 / / rw - ext4 /dev/sda1 rw
+40 22 0:40 / /mnt/remote rw - nfs4 server:/ rw
+";
+        assert_eq!(parse_mounts(mountinfo), remote(&[Path::new("/mnt/remote")]));
     }
 
     #[test]
