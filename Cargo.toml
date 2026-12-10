@@ -176,6 +176,8 @@ indoc = "2"
 itertools = "0.15"
 jdx-tar = "1"
 jiff = "1"
+# Rattler still exposes jiff 0.2 timestamps.
+jiff_0_2 = { package = "jiff", version = "0.2" }
 log = "0.4"
 minisign-verify = "0.3"
 miette = { version = "7", features = ["fancy"] }
@@ -190,16 +192,16 @@ path-absolutize = "4"
 petgraph = "0.8"
 phf = "0.14"
 rand = "0.10"
-rattler = { version = "0.55.11", default-features = false }
-rattler_conda_types = { version = "0.59.1", default-features = false }
-rattler_repodata_gateway = { version = "0.38.7", default-features = false, features = [
+rattler = { version = "0.55", default-features = false }
+rattler_conda_types = { version = "0.58", default-features = false }
+rattler_repodata_gateway = { version = "0.38", default-features = false, features = [
   "gateway",
 ] }
-rattler_solve = { version = "14", default-features = false, features = [
+rattler_solve = { version = "13", default-features = false, features = [
   "resolvo",
 ] }
-rattler_package_streaming = { version = "0.29", default-features = false }
-rattler_virtual_packages = { version = "8.1.10", default-features = false }
+rattler_package_streaming = { version = "0.28", default-features = false }
+rattler_virtual_packages = { version = "8", default-features = false }
 regex = "1"
 reflink-copy = "0.1"
 reqwest = { version = "0.13", default-features = false, features = [
