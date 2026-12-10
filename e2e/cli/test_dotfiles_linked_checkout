@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# A checkout linked into global conf.d is loaded through either path to it,
+# depending on where mise runs. symlink-each links must survive the switch.
+
+CHECKOUT="$(pwd -P)/checkout"
+mkdir -p "$CHECKOUT/skills/a" "$MISE_CONFIG_DIR/conf.d"
+cat >"$CHECKOUT/mise.toml" <<'EOF'
+[dotfiles]
+"~/skills" = { source = "skills", mode = "symlink-each" }
+EOF
+echo a >"$CHECKOUT/skills/a/SKILL.md"
+echo b >"$CHECKOUT/skills/a/extra.md"
+ln -s "$CHECKOUT" "$MISE_CONFIG_DIR/conf.d/dotfiles"
+export MISE_TRUSTED_CONFIG_PATHS="$CHECKOUT:$MISE_CONFIG_DIR"
+
+cd "$CHECKOUT" || exit 1
+assert_succeed "mise dot apply --yes"
+assert "cat ~/skills/a/SKILL.md" "a"
+
+cd "$HOME" || exit 1
+assert_not_contains "mise dot apply --dry-run 2>&1" "rm "
+assert_succeed "mise dot apply --yes"
+assert "cat ~/skills/a/SKILL.md" "a"
+assert_succeed "mise dot apply --yes"
+assert "cat ~/skills/a/SKILL.md" "a"
+
+cd "$CHECKOUT" || exit 1
+assert_succeed "mise dot apply --yes"
+assert "cat ~/skills/a/SKILL.md" "a"
+
+# a source removed from the checkout still takes its link with it, from either directory
+rm "$CHECKOUT/skills/a/extra.md"
+cd "$HOME" || exit 1
+assert_succeed "mise dot apply --yes"
+assert_fail "test -L ~/skills/a/extra.md"
+assert "cat ~/skills/a/SKILL.md" "a"

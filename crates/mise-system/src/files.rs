@@ -3861,7 +3861,7 @@ fn reconcile_symlink_each_states(
         for link in &state.links {
             if desired_links
                 .get(&link.target)
-                .is_none_or(|source| **source != link.source)
+                .is_none_or(|source| !same_source_location(source, &link.source))
                 && link_points_to(&link.source, &link.target)
                 && !beneath_dir_link(&link.target, &state.target)
             {
@@ -4621,8 +4621,9 @@ pub(crate) fn link_points_to(source: &Path, target: &Path) -> bool {
             || points_at_same_file(target, source)
             || if dest.is_absolute() {
                 // a record found under another casing of the source is read in the current
-                // one (see `respell_symlink_each_state`), while the link keeps the old one
-                same_path_any_case(&dest, source)
+                // one (see `respell_symlink_each_state`), while the link keeps the old one.
+                // The link may also name a source that is gone by another path to it
+                same_source_location(&dest, source)
             } else {
                 // the kernel resolves a relative link from the directory the
                 // link physically sits in, so its text is read from there too:
@@ -4632,6 +4633,13 @@ pub(crate) fn link_points_to(source: &Path, target: &Path) -> bool {
                     .is_some_and(|resolved| same_path_any_case(&resolved, &physical_path(source)))
             }
     })
+}
+
+/// Whether two source paths name the same place, such as a checkout and a
+/// directory link to it: which one a config is loaded through depends on
+/// where mise runs.
+fn same_source_location(a: &Path, b: &Path) -> bool {
+    a == b || same_path_any_case(&physical_path(a), &physical_path(b))
 }
 
 /// Where a link at `target` holding the relative `dest` physically leads,
