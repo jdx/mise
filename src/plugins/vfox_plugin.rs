@@ -387,6 +387,10 @@ impl Plugin for VfoxPlugin {
                     self.name
                 );
             }
+            // Only unprefixed declarations let the clone choose the backend.
+            let plugin_type = config
+                .get_configured_plugin_type(&self.name)
+                .unwrap_or(plugin_type);
             install_state::add_plugin(&self.name, plugin_type).await?;
             backend::remove(&self.name);
             warn_if_env_plugin_shadows_registry(&self.name, &self.plugin_path);

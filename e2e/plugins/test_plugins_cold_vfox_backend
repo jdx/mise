@@ -40,23 +40,37 @@ git -C "$plugin" init -q
 git -C "$plugin" add .
 git -C "$plugin" -c user.name=test -c user.email=test@example.com commit -qm fixture
 
-for command in use install; do
-	mkdir "$command"
+for scenario in use install explicit-asdf explicit-vfox; do
+	mkdir "$scenario"
 	(
-		cd "$command"
+		cd "$scenario"
 		export MISE_DATA_DIR="$PWD/data"
 		export MISE_STATE_DIR="$PWD/state"
 		export MISE_CACHE_DIR="$PWD/cache"
 		export MISE_YES=0
 		export MISE_AUTO_INSTALL=0
+		key=cold-vfox
+		case "$scenario" in
+		explicit-asdf) key=asdf:cold-vfox ;;
+		explicit-vfox) key=vfox:cold-vfox ;;
+		esac
 		cat >mise.toml <<TOML
 [plugins]
-cold-vfox = "file://$plugin"
+"$key" = "file://$plugin"
 [tools]
 cold-vfox = "1.2.3"
 TOML
 		mise trust --quiet .
-		mise "$command" cold-vfox@1.2.3 </dev/null
-		assert "mise exec -- cold-vfox-marker" "vfox:cold-vfox@1.2.3"
+		case "$scenario" in
+		explicit-asdf)
+			# A mismatched explicit declaration must not switch backends.
+			assert_fail "mise use cold-vfox@1.2.3 </dev/null" "bin/list-all"
+			;;
+		explicit-vfox) assert_fail "mise use cold-vfox@1.2.3 </dev/null" "hooks/available" ;;
+		*)
+			mise "$scenario" cold-vfox@1.2.3 </dev/null
+			assert "mise exec -- cold-vfox-marker" "vfox:cold-vfox@1.2.3"
+			;;
+		esac
 	)
 done
