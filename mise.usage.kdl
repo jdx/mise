@@ -7691,8 +7691,8 @@ A real directory or a link of your own at a skill's name is left alone and
 reported.
 
 A `[skills]` entry with `dirs` is linked only into those directories, and
---prune removes the links mise made for it elsewhere. --dir takes every
-skill.
+--prune removes the links mise made for it in the others that sync links
+into. --dir takes every skill.
 """#
         flag --dir help="The directory to link skills into" {
             arg <DIR>

@@ -207,7 +207,9 @@ you add `dirs` to a skill that is already linked, `mise skills sync --prune`
 removes the links mise made in the other directories. `mise skills sync --dir`
 ignores `dirs` and links every skill into the directory you give it.
 
-Skills that tools ship have no `dirs` and go into every directory.
+Skills that tools ship have no `dirs` and go into every directory. One with the
+same name as a declared skill does not take its place in a directory `dirs`
+leaves out.
 
 ### Keep project links up to date
 

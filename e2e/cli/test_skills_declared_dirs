@@ -46,6 +46,12 @@ assert "cat elsewhere/triage/SKILL.md" "# triage"
 # A directory sync does not link into is reported.
 assert_contains "MISE_SKILLS_DIRS=.agents/skills mise skills sync 2>&1" "lists .claude/skills in"
 
+# A directory every skill is kept out of is not one with nothing declared.
+cp mise.toml mise.toml.keep
+sed -i.bak '/^\[skills.review\]/,+2d' mise.toml && rm mise.toml.bak
+assert_contains "MISE_SKILLS_DIRS=.agents/skills mise skills sync 2>&1" "going by"
+mv mise.toml.keep mise.toml
+
 # With no `skills.dirs`, `.claude/skills` is the default directory by its alias.
 rm -rf .agents .claude
 sed -i.bak '/^\[settings.skills\]/,+1d' mise.toml && rm mise.toml.bak
@@ -66,3 +72,4 @@ EOF
 assert_succeed "mise skills sync --global"
 assert "cat $HOME/.copilot/skills/everywhere/SKILL.md" "# everywhere"
 assert_fail "test -e $HOME/.agents/skills/everywhere"
+assert_contains "MISE_SKILLS_GLOBAL_DIRS=.agents/skills mise skills sync --global 2>&1" "skills.global_dirs"

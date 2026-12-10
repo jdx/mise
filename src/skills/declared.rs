@@ -171,6 +171,18 @@ impl Declaration {
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_default()
         };
+        // `skills.global_dirs` replaces `skills.dirs` for the home directory
+        let setting = if global
+            && Settings::get()
+                .skills
+                .global_dirs
+                .as_ref()
+                .is_some_and(|dirs| !dirs.is_empty())
+        {
+            "skills.global_dirs"
+        } else {
+            "skills.dirs"
+        };
         let targets = if global {
             super::global_targets()
         } else {
@@ -183,13 +195,8 @@ impl Declaration {
                 let dir = root.join(file::replace_path(written));
                 if !targets.iter().any(|target| target.writes(&dir)) {
                     warn_once!(
-                        "skill {} lists {written} in `dirs`, which is not a directory mise links skills into{}",
-                        self.name,
-                        if global {
-                            "; add it to `skills.global_dirs` or `skills.dirs`"
-                        } else {
-                            "; add it to `skills.dirs`"
-                        }
+                        "skill {} lists {written} in `dirs`, which is not a directory mise links skills into; add it to `{setting}`",
+                        self.name
                     );
                 }
                 dir

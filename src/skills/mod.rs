@@ -330,11 +330,22 @@ fn any_meets(targets: &[SkillsTarget], target: &SkillsTarget) -> bool {
 }
 
 /// The skills of `skills` that `target` takes: all but those whose `dirs`
-/// name other directories.
+/// name other directories. The first skill of a name is the one that name
+/// stands for, so where it is left out, no later one takes its place.
 pub fn skills_for(target: &SkillsTarget, skills: Vec<Skill>) -> Vec<Skill> {
+    let mut named = BTreeSet::new();
+    let mut left_out = BTreeSet::new();
     skills
         .into_iter()
-        .filter(|skill| skill.dirs.is_empty() || skill.dirs.iter().any(|dir| target.writes(dir)))
+        .filter(|skill| {
+            if named.insert(skill.name.clone())
+                && !skill.dirs.is_empty()
+                && !skill.dirs.iter().any(|dir| target.writes(dir))
+            {
+                left_out.insert(skill.name.clone());
+            }
+            !left_out.contains(&skill.name)
+        })
         .collect()
 }
 
@@ -929,6 +940,39 @@ mod tests {
             missing: vec![],
         });
         assert_eq!(skills.found, vec![skill("other")]);
+    }
+
+    #[test]
+    fn a_name_left_out_of_a_directory_is_not_taken_by_another() {
+        let skill = |name: &str, tool: &str, dirs: &[&str]| Skill {
+            name: name.into(),
+            tool: tool.into(),
+            version: "1".into(),
+            path: PathBuf::from(tool),
+            local: false,
+            dirs: dirs.iter().map(PathBuf::from).collect(),
+        };
+        let skills = vec![
+            skill("web", "declared", &["claude"]),
+            skill("web", "tool", &[]),
+            skill("other", "tool", &[]),
+        ];
+        let tools = |dir: &str| {
+            skills_for(&SkillsTarget::at(PathBuf::from(dir)), skills.clone())
+                .into_iter()
+                .map(|s| (s.name, s.tool))
+                .collect::<Vec<_>>()
+        };
+        let pair = |name: &str, tool: &str| (name.to_string(), tool.to_string());
+        assert_eq!(tools("agents"), [pair("other", "tool")]);
+        assert_eq!(
+            tools("claude"),
+            [
+                pair("web", "declared"),
+                pair("web", "tool"),
+                pair("other", "tool")
+            ]
+        );
     }
 
     #[test]
