@@ -77,8 +77,13 @@ assert_contains "mise install --dry-run --force 2>&1" "windows-only@1.0.0"
 # The identity layout chooses the install directory; the download lands in it.
 mise uninstall --all aqua:example/windows-only
 export MISE_EXPERIMENTAL=1 MISE_INSTALL_LAYOUT=identity
+awk '{ print } /^version = "1.0.0"$/ { print "shared_extraction = true" }' mise.toml >mise.toml.new && mv mise.toml.new mise.toml
+assert_contains "cat mise.toml" "shared_extraction = true"
 mise install
 assert_contains "mise x -- hello-world" "hello world"
+# The directory holds the files itself rather than linking into the shared cache.
+install_dir="$(mise where aqua:example/windows-only)"
+assert_not_contains "readlink -f '$install_dir'" "http-tarballs"
 unset MISE_EXPERIMENTAL MISE_INSTALL_LAYOUT
 
 # A directory from `mise link` keeps its own layout, not the download's `bin_path`.

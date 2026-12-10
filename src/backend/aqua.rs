@@ -578,11 +578,14 @@ impl Backend for AquaBackend {
         {
             // The installer may already have chosen the directory (the identity
             // layout does). The http backend would otherwise use its sibling
-            // named after the version.
-            let exact = tv.install_path_is_exact;
-            tv.install_path_is_exact |= tv.install_path.is_some();
+            // named after the version, or with `shared_extraction` replace the
+            // directory with a link into its cache.
+            let (exact, explicit) = (tv.install_path_is_exact, tv.install_path_is_explicit);
+            let allocated = tv.install_path.is_some();
+            tv.install_path_is_exact |= allocated;
+            tv.install_path_is_explicit |= allocated;
             let mut tv = http.install_version_(ctx, tv).await?;
-            tv.install_path_is_exact = exact;
+            (tv.install_path_is_exact, tv.install_path_is_explicit) = (exact, explicit);
             return Ok(tv);
         }
         let ResolvedPackage {
