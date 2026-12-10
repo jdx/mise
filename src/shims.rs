@@ -376,10 +376,16 @@ fn write_bootstrap_shims(
 
     // Marks the directory as mise's for a process whose settings do not name it (see
     // `file::is_mise_dispatch_dir`). `.version` is left to reshim, which rebuilds by it.
+    // Only a directory called `shims` is looked into, and a marker anywhere else would keep an
+    // emptied wrapper directory from being removed.
     #[cfg(windows)]
     {
+        let named_shims = shims_dir
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("shims"));
         let mode = shims_dir.join(".mode");
-        if !mode.exists()
+        if named_shims
+            && !mode.exists()
             && let Err(err) = file::write(&mode, effective_shim_mode(mise_bin).as_ref())
         {
             debug!("failed to write {}: {err:#}", display_path(&mode));
