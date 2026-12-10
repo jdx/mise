@@ -53,7 +53,7 @@ assert_contains "mise trust --show" "sub: untrusted"
 
 # a copy of a worktree is not a worktree of the repository
 cd ../.. || exit 1
-cp -r wt-a copied
+cp -R wt-a copied
 cd copied || exit 1
 assert_contains "mise trust --show" ": untrusted"
 assert_not_contains "mise hook-env -s bash 2>&1" "TRUSTED_ENV"

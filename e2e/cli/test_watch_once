@@ -7,7 +7,7 @@
 # second until mise exits rather than once after a fixed sleep. Repeated
 # touches cannot add runs: mise has stopped watching after the first.
 
-mise use -g watchexec@latest
+install_test_watchexec
 mkdir -p src
 cat <<'EOF' >mise.toml
 [tasks.build]

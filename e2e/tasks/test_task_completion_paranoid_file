@@ -59,7 +59,7 @@ assert_contains_text "$(press_tab 'mise run build ')" 'edited'
 # A file template that names another script each time it renders: the script whose spec
 # is read is the script that is checked, so the trusted one does not vouch for another.
 export MISE_PARANOID=config
-rm -f "$ran"/*
+rm -f "${ran:?}"/*
 write_script other from-other
 cat <<'SH' >pick.sh
 n=$(cat picks 2>/dev/null || echo 0)

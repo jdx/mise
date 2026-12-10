@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-mise use -g watchexec@latest
+install_test_watchexec
 
 cat <<'EOF' >mise.dev.toml
 [tasks.watch-env]

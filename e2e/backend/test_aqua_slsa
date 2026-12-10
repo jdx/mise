@@ -16,7 +16,7 @@ echo "Installing sops without an SLSA signer identity..."
 output=$(mise install --verbose aqua:getsops/sops@3.9.0 2>&1)
 echo "$output"
 
-if echo "$output" | grep -q "verify slsa"; then
+if echo "$output" | grep "verify slsa" >/dev/null; then
   echo "SLSA verification ran without a configured signer identity"
   exit 1
 fi
