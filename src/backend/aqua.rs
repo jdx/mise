@@ -552,21 +552,25 @@ impl Backend for AquaBackend {
         // The URL may come from the registry or from the tool's own options: the
         // request's when one is named, else what the config gives the tool.
         let ba = Arc::new((*self.ba).clone().for_registry_version(Some(version)));
-        let sources = match request_options {
-            Some(request) => vec![request.clone(), ba.registry_opts()],
+        let options = match request_options {
+            Some(request) => {
+                // Layered as an install does: the user's keys replace the
+                // registry's, a whole `platforms` table included.
+                let mut options = ba.registry_opts();
+                options.apply_overrides(request);
+                options
+            }
             None => {
                 let config = Config::get().await.ok()?;
-                vec![config.get_tool_opts_with_overrides(&ba).await.ok()?]
+                config.get_tool_opts_with_overrides(&ba).await.ok()?
             }
         };
-        for options in &sources {
-            if self
-                .has_url_fallback(options, version, None, None, &target)
-                .await
-                .ok()?
-            {
-                return None;
-            }
+        if self
+            .has_url_fallback(&options, version, None, None, &target)
+            .await
+            .ok()?
+        {
+            return None;
         }
         let (target_os, target_arch) = Self::to_aqua_platform(&target);
         let libc = Self::target_variant_libc(&target, self.tool_libc);
