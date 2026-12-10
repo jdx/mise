@@ -4090,6 +4090,12 @@ impl AquaBackend {
             Self::ensure_binaries_run_on_android(&srcs)?;
         }
 
+        if opts.symlink_bins() {
+            // Made even when none of the declared bins exist, so that `list_bin_paths`
+            // never takes this install for one made before `symlink_bins` was turned
+            // on and exposes everything next to the declared bins.
+            file::create_dir_all(tv.install_path().join(MISE_BINS_DIR))?;
+        }
         if opts.symlink_bins() || selected_libc_sibling {
             self.create_symlink_bin_dir(tv, &srcs)?;
         }
