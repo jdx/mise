@@ -640,12 +640,15 @@ impl ToolOptions {
             .is_none_or(|v| crate::backend::options::bool_value_or_default("bump", v, true))
     }
 
-    /// False when the tool sets `skills = false`, which keeps the skills it
-    /// ships out of `mise skills sync` and `mise skills ls`.
+    /// False when the tool sets `skills = false`, for this platform or for the
+    /// whole tool, which keeps the skills it ships out of `mise skills sync`
+    /// and `mise skills ls`.
     pub fn skills_enabled(&self) -> bool {
-        self.opts
-            .get("skills")
-            .is_none_or(|v| crate::backend::options::bool_value_or_default("skills", v, true))
+        use crate::backend::options::{BackendOptions, bool_value_or_default};
+        use crate::backend::platform_target::PlatformTarget;
+        BackendOptions::new(self)
+            .platform_value_for_target("skills", &PlatformTarget::from_current())
+            .is_none_or(|v| bool_value_or_default("skills", v, true))
     }
 
     pub fn minimum_release_age(&self) -> Option<&str> {
@@ -1174,6 +1177,21 @@ mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
     use test_log::test;
+
+    #[test]
+    fn skills_option_reads_this_platform_first() {
+        let platform = crate::backend::platform_target::PlatformTarget::from_current();
+        let key = format!("{}-{}", platform.os_name(), platform.arch_name());
+        let parse = |text: &str| -> ToolVersionOptions { toml::from_str(text).unwrap() };
+        assert!(parse("").skills_enabled());
+        assert!(!parse("skills = false").skills_enabled());
+        assert!(!parse("skills = \"false\"").skills_enabled());
+        assert!(!parse(&format!("[platforms.{key}]\nskills = false")).skills_enabled());
+        assert!(
+            parse(&format!("skills = false\n[platforms.{key}]\nskills = true")).skills_enabled()
+        );
+        assert!(parse("[platforms.other-arch]\nskills = false").skills_enabled());
+    }
 
     #[test]
     fn printed_tool_options_hide_credentials() {
