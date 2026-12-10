@@ -36,7 +36,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // Constants
@@ -558,15 +557,15 @@ impl HttpBackend {
     /// is hashed rather than embedded: it can already be over 220 bytes, and adding a
     /// prefix, pid and timestamp to it overflows the 255-byte `NAME_MAX`.
     fn tmp_dir_name(prefix: &str, cache_key: &str) -> Result<String> {
-        // Two installs in one process can unpack the same download into the same
-        // directory within a millisecond, so the pid and time are not enough.
-        static NEXT: AtomicU64 = AtomicU64::new(0);
+        // Installs can unpack the same download into the same directory within
+        // a millisecond, from one process or from hosts sharing the directory,
+        // so the pid and time are not enough.
         Ok(format!(
             "{prefix}-{}-{}-{}-{}",
             hash::hash_blake3_to_str(cache_key),
             std::process::id(),
             SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
+            ::rand::random::<u32>()
         ))
     }
 

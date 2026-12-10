@@ -565,7 +565,8 @@ async fn unsupported_replacement(short: &str, tv: &ToolVersion) -> Option<String
         short,
         full,
         version,
-        Some(&tv.request.options()),
+        // Without the old backend's registry defaults: the user's own options.
+        Some(&tv.request.without_registry_options().options()),
     )
     .await?;
     Some(format!("to {full}: {reason}"))

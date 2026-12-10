@@ -549,13 +549,19 @@ impl Backend for AquaBackend {
         // that cannot be read says nothing.
         let pkg = AQUA_REGISTRY.package(&self.id).await.ok()?;
         let target = PlatformTarget::from_current();
-        // The URL may come from the registry or from the tool's own config.
+        // The URL may come from the registry or from the tool's own options: the
+        // request's when one is named, else what the config gives the tool.
         let ba = Arc::new((*self.ba).clone().for_registry_version(Some(version)));
-        let config = Config::get().await.ok()?;
-        let options = config.get_tool_opts_with_overrides(&ba).await.ok()?;
-        for options in request_options.into_iter().chain([&options]) {
+        let sources = match request_options {
+            Some(request) => vec![request.clone(), ba.registry_opts()],
+            None => {
+                let config = Config::get().await.ok()?;
+                vec![config.get_tool_opts_with_overrides(&ba).await.ok()?]
+            }
+        };
+        for options in &sources {
             if self
-                .has_url_fallback(options, version, None, &target)
+                .has_url_fallback(options, version, None, None, &target)
                 .await
                 .ok()?
             {
@@ -1321,6 +1327,7 @@ impl AquaBackend {
         &self,
         options: &ToolVersionOptions,
         version: &str,
+        tv: Option<&ToolVersion>,
         locked_url: Option<&str>,
         target: &PlatformTarget,
     ) -> Result<bool> {
@@ -1341,20 +1348,26 @@ impl AquaBackend {
             lock_package_for_version(pkg.clone(), version, tag, os, arch, libc.as_deref())
         };
         // Overrides scoped by tag prefix need the release tag to pick one: the
-        // locked one, else the listed one. If none can be picked, leave the
-        // install to the recipe and its error.
+        // locked one, else the one `resolve_package` would find. If none can be
+        // picked, leave the install to the recipe and its error.
         let locked_tag =
             locked_url.and_then(|url| locked_release_tag(&pkg, url, version, target, tool_libc));
         let pkg = match for_tag(locked_tag.as_deref()) {
             Ok(pkg) => pkg,
             Err(_) => {
-                let tags = self.get_version_tags().await.ok();
-                let tag = tags.as_ref().and_then(|tags| {
-                    tags.iter()
-                        .find(|(v, _)| v == version)
-                        .map(|(_, tag)| tag.as_str())
-                });
-                match for_tag(tag) {
+                let listed = match tv {
+                    Some(tv) => self.listed_release_tag(tv, target).await,
+                    None => None,
+                };
+                let tag = match listed {
+                    Some(tag) => Some(tag),
+                    None => self.get_version_tags().await.ok().and_then(|tags| {
+                        tags.iter()
+                            .find(|(v, _)| v == version)
+                            .map(|(_, tag)| tag.clone())
+                    }),
+                };
+                match for_tag(tag.as_deref()) {
                     Ok(pkg) => pkg,
                     Err(_) => return Ok(false),
                 }
@@ -1386,7 +1399,13 @@ impl AquaBackend {
             .filter(|_| target == &PlatformTarget::from_current())
             .and_then(|info| info.url.as_deref());
         Ok(self
-            .has_url_fallback(&tv.request.options(), &tv.version, locked_url, target)
+            .has_url_fallback(
+                &tv.request.options(),
+                &tv.version,
+                Some(tv),
+                locked_url,
+                target,
+            )
             .await?
             .then(|| HttpBackend::from_arg((*self.ba).clone())))
     }
