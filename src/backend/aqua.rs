@@ -540,7 +540,11 @@ impl Backend for AquaBackend {
         self.resolve_validated_package(tv).await.map(|_| ())
     }
 
-    async fn platform_unsupported_reason(&self, version: &str) -> Option<String> {
+    async fn platform_unsupported_reason(
+        &self,
+        version: &str,
+        request_options: Option<&ToolVersionOptions>,
+    ) -> Option<String> {
         // Judged from the recipe alone, with no release tag lookup. A recipe
         // that cannot be read says nothing.
         let pkg = AQUA_REGISTRY.package(&self.id).await.ok()?;
@@ -549,12 +553,14 @@ impl Backend for AquaBackend {
         let ba = Arc::new((*self.ba).clone().for_registry_version(Some(version)));
         let config = Config::get().await.ok()?;
         let options = config.get_tool_opts_with_overrides(&ba).await.ok()?;
-        if self
-            .has_url_fallback(&options, version, &target)
-            .await
-            .ok()?
-        {
-            return None;
+        for options in request_options.into_iter().chain([&options]) {
+            if self
+                .has_url_fallback(options, version, None, &target)
+                .await
+                .ok()?
+            {
+                return None;
+            }
         }
         let (target_os, target_arch) = Self::to_aqua_platform(&target);
         let libc = Self::target_variant_libc(&target, self.tool_libc);
@@ -793,11 +799,17 @@ impl Backend for AquaBackend {
     }
 
     async fn list_bin_paths(&self, config: &Arc<Config>, tv: &ToolVersion) -> Result<Vec<PathBuf>> {
-        // A directory supplied by `mise link` keeps its own layout.
-        if !is_user_linked(tv)
-            && let Some(http) = self
-                .url_fallback(tv, &PlatformTarget::from_current())
-                .await?
+        // A directory supplied by `mise link` keeps its own layout. It has no
+        // `.mise-bins` to filter through unless it brought one.
+        if is_user_linked(tv) {
+            let install_path = tv.install_path();
+            if !install_path.join(MISE_BINS_DIR).is_dir() {
+                let bin = install_path.join("bin");
+                return Ok(vec![if bin.is_dir() { bin } else { install_path }]);
+            }
+        } else if let Some(http) = self
+            .url_fallback(tv, &PlatformTarget::from_current())
+            .await?
         {
             let mut tv = tv.clone();
             tv.install_path = Some(tv.install_path());
@@ -1309,6 +1321,7 @@ impl AquaBackend {
         &self,
         options: &ToolVersionOptions,
         version: &str,
+        locked_url: Option<&str>,
         target: &PlatformTarget,
     ) -> Result<bool> {
         if BackendOptions::new(options)
@@ -1327,14 +1340,21 @@ impl AquaBackend {
         let for_tag = |tag: Option<&str>| {
             lock_package_for_version(pkg.clone(), version, tag, os, arch, libc.as_deref())
         };
-        // Overrides scoped by tag prefix need the release tag to pick one. If
-        // none can be picked, leave the install to the recipe and its error.
-        let pkg = match for_tag(None) {
+        // Overrides scoped by tag prefix need the release tag to pick one: the
+        // locked one, else the listed one. If none can be picked, leave the
+        // install to the recipe and its error.
+        let locked_tag =
+            locked_url.and_then(|url| locked_release_tag(&pkg, url, version, target, tool_libc));
+        let pkg = match for_tag(locked_tag.as_deref()) {
             Ok(pkg) => pkg,
             Err(_) => {
-                let tags = self.get_version_tags().await?;
-                let tag = tags.iter().find(|(v, _)| v == version).map(|(_, tag)| tag);
-                match for_tag(tag.map(String::as_str)) {
+                let tags = self.get_version_tags().await.ok();
+                let tag = tags.as_ref().and_then(|tags| {
+                    tags.iter()
+                        .find(|(v, _)| v == version)
+                        .map(|(_, tag)| tag.as_str())
+                });
+                match for_tag(tag) {
                     Ok(pkg) => pkg,
                     Err(_) => return Ok(false),
                 }
@@ -1351,8 +1371,13 @@ impl AquaBackend {
         tv: &ToolVersion,
         target: &PlatformTarget,
     ) -> Result<Option<HttpBackend>> {
+        let locked_url = tv
+            .lock_platforms
+            .get(&self.get_platform_key_for(tv))
+            .filter(|_| target == &PlatformTarget::from_current())
+            .and_then(|info| info.url.as_deref());
         Ok(self
-            .has_url_fallback(&tv.request.options(), &tv.version, target)
+            .has_url_fallback(&tv.request.options(), &tv.version, locked_url, target)
             .await?
             .then(|| HttpBackend::from_arg((*self.ba).clone())))
     }

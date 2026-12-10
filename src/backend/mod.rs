@@ -1001,9 +1001,14 @@ pub fn removed_backend_error(short: &str) -> Option<String> {
 
 /// [`Backend::platform_unsupported_reason`] for the backend `full` of the tool
 /// `short`.
-pub async fn platform_unsupported_reason(short: &str, full: &str, version: &str) -> Option<String> {
+pub async fn platform_unsupported_reason(
+    short: &str,
+    full: &str,
+    version: &str,
+    request_options: Option<&ToolVersionOptions>,
+) -> Option<String> {
     arg_to_backend(BackendArg::new(short.to_string(), Some(full.to_string())))?
-        .platform_unsupported_reason(version)
+        .platform_unsupported_reason(version, request_options)
         .await
 }
 
@@ -6707,7 +6712,11 @@ pub trait Backend: Debug + Send + Sync {
     ///
     /// As with [`Self::verify_install_feasible`], the default says nothing: `None`
     /// is not a claim that the install would work.
-    async fn platform_unsupported_reason(&self, _version: &str) -> Option<String> {
+    async fn platform_unsupported_reason(
+        &self,
+        _version: &str,
+        _request_options: Option<&ToolVersionOptions>,
+    ) -> Option<String> {
         None
     }
 

@@ -419,7 +419,7 @@ impl BackendsSwitch {
                 }
                 // The config resolves to `tv.version` here, whether the entry
                 // is that version or a stale one the relock replaces with it.
-                if let Some(reason) = unsupported_replacement(&short, &tv.version).await {
+                if let Some(reason) = unsupported_replacement(&short, &tv).await {
                     unsupported.insert(
                         (lockfile.clone(), short.clone()),
                         format!("{short}@{} {reason}", tv.version),
@@ -554,13 +554,20 @@ impl BackendsSwitch {
 
 /// Why the registry's backend for `short` at `version` cannot install it on
 /// this platform, if it is known not to.
-async fn unsupported_replacement(short: &str, version: &str) -> Option<String> {
+async fn unsupported_replacement(short: &str, tv: &ToolVersion) -> Option<String> {
+    let version = tv.version.as_str();
     let full = crate::registry::REGISTRY
         .get(short)?
         .backends_for_version(Some(version))
         .first()
         .copied()?;
-    let reason = crate::backend::platform_unsupported_reason(short, full, version).await?;
+    let reason = crate::backend::platform_unsupported_reason(
+        short,
+        full,
+        version,
+        Some(&tv.request.options()),
+    )
+    .await?;
     Some(format!("to {full}: {reason}"))
 }
 

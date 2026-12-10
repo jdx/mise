@@ -93,3 +93,6 @@ chmod +x linked/bin/hello-world
 mise link aqua:example/windows-only@2.0.0 "$PWD/linked"
 sed -i.bak 's/^version = "1.0.0"$/version = "2.0.0"/' mise.toml
 assert_contains "mise x -- hello-world" "linked world"
+# `symlink_bins` has no `.mise-bins` to point at in a linked directory.
+awk '{ print } /^version = "2.0.0"$/ { print "symlink_bins = true" }' mise.toml >mise.toml.new && mv mise.toml.new mise.toml
+assert_contains "mise x -- hello-world" "linked world"
