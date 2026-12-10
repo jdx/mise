@@ -40,7 +40,7 @@ case "$runtime_instrumentation_arg" in
 	;;
 esac
 
-if ! readelf -S "$binary" | grep -q '\.rela\.text'; then
+if ! readelf -S "$binary" | grep '\.rela\.text' >/dev/null; then
 	echo "ERROR: $binary has no .rela.text section" >&2
 	echo "  Link it with -Wl,--emit-relocs before running BOLT." >&2
 	exit 1

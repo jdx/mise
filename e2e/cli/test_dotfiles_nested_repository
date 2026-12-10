@@ -42,13 +42,13 @@ assert "mise dot history show 2>&1 | grep -c 'Spoons/Sky.spoon'" '1'
 # Removing the `.git` makes the directory ordinary content — and a
 # rollback to a checkpoint that skipped it does not delete those files,
 # because the checkpoint recorded that it never held them.
-cp -r "$plugin" ~/plugin-copy
+cp -R "$plugin" ~/plugin-copy
 rm -rf "$plugin/.git"
 before_rm="$(mise dot history --json | jq -r '.[0].id')"
 assert_contains "mise dot rollback ~/.hammerspoon --to $before_rm --dry-run 2>&1" 'a separate Git repository'
 assert_succeed "mise dot rollback ~/.hammerspoon --to $before_rm --yes"
 assert "cat $plugin/init.lua" 'return {}'
-rm -rf "$plugin" && cp -r ~/plugin-copy "$plugin"
+rm -rf "$plugin" && cp -R ~/plugin-copy "$plugin"
 
 # The remedy works: tracking the repository itself captures its working
 # files, and never `.git`.

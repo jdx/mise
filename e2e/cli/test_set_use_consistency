@@ -151,7 +151,7 @@ fi
 if tv_output=$(mise set --file "$tv_existing" TV_VAR=1 2>&1); then
   echo "✗ mise set --file wrote TOML to an existing .tool-versions"
   test_failures=$((test_failures + 1))
-elif ! printf '%s' "$tv_output" | tr -s '[:space:]' ' ' | grep -Fq 'cannot write TOML'; then
+elif ! printf '%s' "$tv_output" | tr -s '[:space:]' ' ' | grep -F 'cannot write TOML' >/dev/null; then
   echo "✗ mise set --file rejected an existing .tool-versions without saying why: $tv_output"
   test_failures=$((test_failures + 1))
 else

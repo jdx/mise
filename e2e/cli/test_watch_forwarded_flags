@@ -8,7 +8,7 @@
 # `-E dev` after `watch` is mise's environment flag, not watchexec's `--env`,
 # which is spelled `--watchexec-env` instead.
 
-mise use -g watchexec@latest
+install_test_watchexec
 mkdir -p src
 cat <<'EOF' >mise.toml
 [tasks.example]
