@@ -26,6 +26,19 @@ Describe 'a line break in an argument to a .cmd tool' {
         $output | Should -Not -Match 'batch file arguments are invalid'
     }
 
+    It 'explains it for a task with a timeout, which another mise process starts' {
+        @'
+[tasks.timed]
+file = "showargs.cmd"
+timeout = "30s"
+'@ | Set-Content -Path mise.toml -Encoding ascii
+
+        $output = mise run timed "Line one`nLine two" 2>&1 | Out-String
+        $LASTEXITCODE | Should -Not -Be 0
+        $output | Should -Match 'argument 1 contains a line break'
+        $output | Should -Not -Match 'batch file arguments are invalid'
+    }
+
     It 'still passes a single-line argument' {
         $output = mise exec -- .\showargs.cmd "single line" | Select-Object -Last 1
         $LASTEXITCODE | Should -Be 0
