@@ -1,4 +1,6 @@
-backends = [{ full = "aqua:git-lfs/git-lfs", options = { symlink_bins = "true" } }]
+backends = [
+  { full = "aqua:git-lfs/git-lfs", options = { symlink_bins = "true" } },
+]
 description = "Git extension for versioning large files"
 test = { cmd = "git-lfs --version", expected = "git-lfs/{{version}}" }
 version_order = "semver"
