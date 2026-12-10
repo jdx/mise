@@ -18,3 +18,23 @@ fn windows_drive_mounts_are_recognized() {
         assert!(!is_windows_drive_mount(Path::new(p)), "{p}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn dispatch_dirs_include_another_data_dirs_shims() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shims = tmp.path().join("shims");
+    fs::create_dir(&shims).unwrap();
+    fs::write(shims.join("gem"), "").unwrap();
+    assert!(!is_mise_dispatch_dir(&shims));
+
+    // A link to a mise that no longer exists still marks the farm.
+    std::os::unix::fs::symlink(tmp.path().join("bin/mise"), shims.join("ruby")).unwrap();
+    assert!(is_mise_dispatch_dir(&shims));
+
+    // A shared directory holding shims keeps its other executables.
+    let bin = tmp.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    std::os::unix::fs::symlink(tmp.path().join("elsewhere/mise"), bin.join("ruby")).unwrap();
+    assert!(!is_mise_dispatch_dir(&bin));
+}

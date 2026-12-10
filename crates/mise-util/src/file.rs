@@ -2612,8 +2612,41 @@ pub fn is_command_wrapper_dir(path: &Path) -> bool {
         )
 }
 
+/// Returns true if a command found in `path` would re-enter mise: a shim directory or the
+/// command wrapper directory. Use it to build the `PATH` of a subprocess.
+///
+/// This includes the shim directory of another data directory. Overriding `MISE_DATA_DIR`
+/// moves the configured shim directory, but the one already on `PATH` stays there, and its
+/// shims would start this mise again, each from a new child process.
 pub fn is_mise_dispatch_dir(path: &Path) -> bool {
-    is_mise_shims_dir(path) || is_command_wrapper_dir(path)
+    is_mise_shims_dir(path) || is_command_wrapper_dir(path) || is_other_shims_dir(path)
+}
+
+/// Whether `path` is a mise shim directory that the settings do not name, judged by what it
+/// holds. Only a directory called `shims` is looked into: mise's shims can also be in a shared
+/// directory such as `~/.local/bin`, which must not be removed from `PATH` as a whole.
+fn is_other_shims_dir(path: &Path) -> bool {
+    let path = replace_path(path);
+    if path.file_name().is_none_or(|name| name != "shims") {
+        return false;
+    }
+    // Windows shims are copies or scripts rather than symlinks, so go by the marker that
+    // reshim writes beside them.
+    if cfg!(windows) {
+        return path.join(".mode").is_file() && path.join(".version").is_file();
+    }
+    let Ok(entries) = fs::read_dir(&path) else {
+        return false;
+    };
+    let mise_bin = canonicalize_or_self(&env::MISE_BIN);
+    entries.flatten().any(|entry| {
+        let shim = entry.path();
+        fs::read_link(&shim).is_ok_and(|target| {
+            // A shim of another mise install, or one whose mise is gone, is still named so.
+            target.file_name().is_some_and(|name| name == "mise")
+                || canonicalize_or_self(&shim) == mise_bin
+        })
+    })
 }
 
 /// returns the first executable in PATH, excluding the mise shim directories
