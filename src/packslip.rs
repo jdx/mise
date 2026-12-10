@@ -1099,7 +1099,9 @@ pub(crate) fn skills_of_toolset(
     let mut skills = DeclaredSkills::default();
     for (backend, tv) in ts.list_current_installed_versions(config) {
         // `skills = false` on the tool: its skills are not wanted here, so
-        // they are neither linked nor reported missing.
+        // they are neither linked nor reported missing. A `MISE_<TOOL>_VERSION`
+        // request replaces the config entry along with its options, this one
+        // included, so the skills come back while it is set.
         if !keep(&tv) || !tv.request.options().skills_enabled() {
             continue;
         }
