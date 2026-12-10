@@ -26,7 +26,7 @@ if [ "$exit_code" -ne 0 ]; then
 fi
 
 # Ensure there is no panic message
-if echo "$output" | grep -qi "panicked"; then
+if grep -qi "panicked" <<<"$output"; then
   echo "Found panic in output"
   echo "$output"
   exit 1
