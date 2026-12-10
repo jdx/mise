@@ -1560,7 +1560,7 @@ pub(crate) fn which_in_dirs_no_shims_spawnable(
 ) -> Option<PathBuf> {
     let dirs = dirs
         .into_iter()
-        .filter(|p| !file::is_mise_dispatch_dir(p))
+        .filter(|p| !file::is_mise_dispatch_dir_here(p))
         .collect::<Vec<_>>();
     which_in_dirs(dirs, bin, true)
 }
