@@ -5,7 +5,7 @@
 # has to widen up to the common ancestor so watchexec's filter actually
 # matches the out-of-cwd source file when it changes.
 
-mise use -g watchexec
+install_test_watchexec
 
 mkdir -p packages/foo shared/src
 

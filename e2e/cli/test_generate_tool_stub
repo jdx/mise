@@ -33,9 +33,9 @@ echo "Attempting to execute git-branchless --version..."
 OUTPUT=$(./git-branchless --version 2>&1 || true)
 echo "Output: $OUTPUT"
 
-if echo "$OUTPUT" | grep -q "git-branchless"; then
+if echo "$OUTPUT" | grep "git-branchless" >/dev/null; then
   echo "SUCCESS: git-branchless executed successfully"
-elif echo "$OUTPUT" | grep -q "No URL configured for platform"; then
+elif echo "$OUTPUT" | grep "No URL configured for platform" >/dev/null; then
   echo "Expected platform error (not on linux-x64), but tool stub works"
 else
   echo "FAIL: Unexpected output when executing git-branchless"

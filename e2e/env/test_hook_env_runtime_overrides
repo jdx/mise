@@ -26,6 +26,6 @@ eval "$output"
 
 assert "printf '%s' \"$MANAGED_VALUE\"" "changed"
 assert "printf '%s' \"$DEFAULT_VALUE\"" "changed"
-if printf '%s' "$PATH" | tr ':' '\n' | grep -Fxq "$managed_bin"; then
+if printf '%s' "$PATH" | tr ':' '\n' | grep -Fx "$managed_bin" >/dev/null; then
   fail "runtime removal of a mise-added PATH entry was reverted"
 fi

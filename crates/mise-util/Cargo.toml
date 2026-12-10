@@ -65,7 +65,7 @@ mise-sigstore = { path = "../mise-sigstore", version = "0.1", default-features =
 mise-tls = { path = "../mise-tls", version = "0.1", default-features = false }
 msi = "0.11"
 netrc-jdx = "1"
-nodejs-semver = "7"
+nodejs-semver = "8"
 nucleo-matcher = "0.3"
 num_cpus = "1"
 once_cell = "1"

@@ -173,7 +173,7 @@ case "$RUST_TRIPLE" in
 *-linux-gnu | *-linux-gnueabihf)
 	echo "Checking glibc compatibility (floor: $GLIBC_FLOOR)..."
 	scripts/check-glibc.sh "$binary_path" "$GLIBC_FLOOR" "$RUST_TRIPLE"
-	if ! readelf -h "$binary_path" | grep -q 'Type:.*EXEC'; then
+	if ! readelf -h "$binary_path" | grep 'Type:.*EXEC' >/dev/null; then
 		error "$binary_path is not linked non-PIE; MISE_NO_PIE did not reach build.rs"
 	fi
 	;;
@@ -204,7 +204,7 @@ if [[ $os == "windows" ]]; then
 	ls -oh "$basename.zip"
 else
 	tar_owner_args=(--owner=0 --group=0)
-	if tar --version 2>&1 | grep -q '^bsdtar'; then
+	if tar --version 2>&1 | grep '^bsdtar' >/dev/null; then
 		# macOS ships BSD tar, whose ownership flags differ from GNU tar's.
 		tar_owner_args=(--uid 0 --gid 0 --uname root --gname root)
 	fi

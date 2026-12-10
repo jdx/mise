@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 mise use dummy@latest
-mise use -g watchexec@latest
+install_test_watchexec
 
 mise tasks add example -- echo 'running example'
 

@@ -2,10 +2,10 @@
 set -euo pipefail
 
 # Test valid tool information
-mise tool node | grep -q "Backend:" || fail "Backend field not found"
+mise tool node | grep "Backend:" >/dev/null || fail "Backend field not found"
 
 # Test JSON output
-mise tool node --json | grep -q '"backend"' || fail "JSON backend field not found"
+mise tool node --json | grep '"backend"' >/dev/null || fail "JSON backend field not found"
 
 # A registry url is shown when the registry entry sets one
 assert "mise tool dart --json | jq -r '.url'" "https://dart.dev"
