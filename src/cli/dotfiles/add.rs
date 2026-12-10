@@ -243,14 +243,6 @@ impl DotfilesAdd {
             }
             if managed
                 .iter()
-                .any(|req| req.mode == FileMode::Track && req.target == target)
-            {
-                bail!(
-                    "{target_raw}: tracked in place; pass `--mode copy` after `mise dot untrack {target_raw}` to seed a source instead"
-                );
-            }
-            if managed
-                .iter()
                 .any(|req| req.mode == FileMode::Permissions && req.target == target)
             {
                 bail!(
@@ -268,12 +260,15 @@ impl DotfilesAdd {
                     "{target_raw}: target is already managed by [dotfiles] edits; remove or rename those entries before adding a whole-file dotfile"
                 );
             }
+            // a track entry only records history; an entry or group declared
+            // beside it still owns the source to capture into
             let existing = managed.iter().find(|req| {
-                system::files::matches_target(
-                    &req.target,
-                    &req.target_raw,
-                    std::slice::from_ref(target_raw),
-                )
+                req.mode != FileMode::Track
+                    && system::files::matches_target(
+                        &req.target,
+                        &req.target_raw,
+                        std::slice::from_ref(target_raw),
+                    )
             });
             if let Some(req) = existing
                 && req.mode == FileMode::Absent
@@ -345,6 +340,30 @@ impl DotfilesAdd {
                     system::dotfile_groups::route_add(&managed, &target, self.group.as_deref())?
                 }
             };
+            // a group only counts if its source already holds the file: one
+            // that merely covers the path must not take a tracked file in
+            let in_group_source = match routed {
+                Some(req) => req
+                    .source
+                    .join(system::dotfile_groups::source_rel_for(
+                        &req.source,
+                        target.strip_prefix(&req.target)?,
+                        req.dot_prefix,
+                    ))
+                    .symlink_metadata()
+                    .is_ok(),
+                None => false,
+            };
+            if existing.is_none()
+                && !in_group_source
+                && managed
+                    .iter()
+                    .any(|req| req.mode == FileMode::Track && req.target == target)
+            {
+                bail!(
+                    "{target_raw}: tracked in place; pass `--mode copy` after `mise dot untrack {target_raw}` to seed a source instead"
+                );
+            }
             if let Some(req) = routed {
                 // the group deploys only what Git's index lists, so a file
                 // moved into its source would not be linked back

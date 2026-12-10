@@ -2,7 +2,8 @@
 # Tracking a file that a copy entry already declares leaves that entry alone
 # and says where the tracking entry went and how to fold the two together.
 # `mise dot status` names the local history repository, so an unrelated-histories
-# error can be acted on.
+# error can be acted on. `mise dot add` still captures edits of a target that
+# has both entries.
 require_cmd git
 export MISE_HISTORY_NOTIFY=false
 
@@ -27,3 +28,34 @@ git init -q --bare -b main "$origin"
 assert_succeed "mise dot origin set file://$origin --sync manual --yes"
 assert_contains 'mise dot status' 'Local history: '
 assert_contains 'mise dot status' 'repo.git'
+
+# the track entry does not stop `add` from copying an edit back to the source
+echo 'export A=2' >~/.bashrc
+assert_succeed 'mise dot add --changed --yes'
+assert "cat $HOME/dev/dotfiles/bashrc" 'export A=2'
+echo 'export A=3' >~/.bashrc
+assert_succeed 'mise dot add --yes ~/.bashrc'
+assert "cat $HOME/dev/dotfiles/bashrc" 'export A=3'
+assert_contains "cat $MISE_CONFIG_DIR/conf.d/dotfiles-tracking.toml" '"~/.bashrc" = { mode = "track" }'
+
+# the same for a file a copy group deploys
+mkdir -p ~/dev/dotfiles/home
+echo 'vim=1' >~/dev/dotfiles/home/.vimrc
+cat >>"$MISE_CONFIG_DIR/config.toml" <<TOML
+
+[dotfile_groups]
+home = { root = "$HOME/dev/dotfiles/home", target = "~", mode = "copy" }
+TOML
+assert_succeed 'mise dot apply --yes'
+assert_succeed 'mise dot track ~/.vimrc'
+echo 'vim=2' >~/.vimrc
+assert_succeed 'mise dot add --changed --yes'
+assert "cat $HOME/dev/dotfiles/home/.vimrc" 'vim=2'
+echo 'vim=3' >~/.vimrc
+assert_succeed 'mise dot add --yes ~/.vimrc'
+assert "cat $HOME/dev/dotfiles/home/.vimrc" 'vim=3'
+
+# a file only tracked in place has no source to capture into
+echo 'only' >~/.onlytracked
+assert_succeed 'mise dot track ~/.onlytracked'
+assert_fail 'mise dot add ~/.onlytracked' 'tracked in place'
