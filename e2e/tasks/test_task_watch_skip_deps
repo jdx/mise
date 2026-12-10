@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-mise use -g watchexec
+install_test_watchexec
 
 cat <<EOF >mise.toml
 [tasks.a]

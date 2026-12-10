@@ -19,7 +19,7 @@ output=$(mise install --verbose aqua:caarlos0/fork-cleaner@2.4.0 2>&1)
 echo "$output"
 
 # Verify the native Cosign verification was used
-if echo "$output" | grep -q "Cosign"; then
+if echo "$output" | grep "Cosign" >/dev/null; then
   echo "✅ Native Cosign verification was used"
 else
   echo "❌ ERROR: Cosign verification message not found in output"
@@ -38,7 +38,7 @@ echo "Installing envsense with top-level binary Cosign verification..."
 output=$(mise install --verbose aqua:technicalpickles/envsense@0.3.4 2>&1)
 echo "$output"
 
-if echo "$output" | grep -q "Cosign verified" && ! echo "$output" | grep -q "verify checksums with cosign"; then
+if echo "$output" | grep "Cosign verified" >/dev/null && ! echo "$output" | grep "verify checksums with cosign" >/dev/null; then
   echo "✅ Native top-level binary Cosign verification was used"
 else
   echo "❌ ERROR: top-level binary Cosign verification was not detected in output"
@@ -56,7 +56,7 @@ echo "Installing kube-linter with native public-key bundle verification..."
 output=$(mise install --verbose aqua:stackrox/kube-linter@0.8.3 2>&1)
 echo "$output"
 
-if echo "$output" | grep -q "Cosign verified"; then
+if echo "$output" | grep "Cosign verified" >/dev/null; then
   echo "✅ Native public-key bundle Cosign verification was used"
 else
   echo "❌ ERROR: public-key bundle Cosign verification was not detected in output"

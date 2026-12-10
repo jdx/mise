@@ -18,7 +18,7 @@ output=$(mise install --verbose aqua:goreleaser/goreleaser@2.14.1 2>&1)
 echo "$output"
 
 # Verify the native GitHub artifact attestations verification was used
-if echo "$output" | grep -q "verify GitHub artifact attestations"; then
+if echo "$output" | grep "verify GitHub artifact attestations" >/dev/null; then
   echo "✅ Native GitHub artifact attestations verification was used"
 else
   echo "❌ ERROR: GitHub artifact attestations verification message not found in output"
@@ -28,7 +28,7 @@ else
 fi
 
 # Check if installation succeeded (it may fail due to async runtime issues but we still want to verify the verification step was called)
-if echo "$output" | grep -q "✓ installed"; then
+if echo "$output" | grep "✓ installed" >/dev/null; then
   echo "✓ goreleaser installed successfully"
   # Cleanup
   mise uninstall aqua:goreleaser/goreleaser@2.14.1 || true

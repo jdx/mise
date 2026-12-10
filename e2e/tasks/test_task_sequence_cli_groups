@@ -30,14 +30,14 @@ if [ "$exit_code" -eq 0 ]; then
   exit 1
 fi
 
-if ! echo "$output" | grep -q "^a_fail$"; then
+if ! echo "$output" | grep "^a_fail$" >/dev/null; then
   echo "Expected to see output from failing task a_fail"
   echo "$output"
   exit 1
 fi
 
 for t in b_ok c_ok d_ok e_ok; do
-  if echo "$output" | grep -q "^$t$"; then
+  if echo "$output" | grep "^$t$" >/dev/null; then
     echo "Did not expect task $t to run without --continue-on-error"
     echo "$output"
     exit 1
@@ -54,7 +54,7 @@ if [ "$exit_code" -eq 0 ]; then
 fi
 
 for t in a_fail b_ok c_ok d_ok e_ok; do
-  if ! echo "$output" | grep -q "^$t$"; then
+  if ! echo "$output" | grep "^$t$" >/dev/null; then
     echo "Expected to see output from task $t with --continue-on-error"
     echo "$output"
     exit 1
