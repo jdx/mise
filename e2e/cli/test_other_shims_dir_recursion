@@ -23,3 +23,13 @@ EOF_TOML
 assert_contains "mise env -s bash" "OTHER_SHIM=none"
 # A directory called `shims` that holds no mise shim stays on PATH.
 assert_contains "mise env -s bash" "NOT_MISE=$HOME/not-mise/shims/not-mise-dummy"
+
+# A relative entry is looked up from the subprocess's directory, so what it holds
+# in mise's own directory says nothing about it.
+mkdir shims
+ln -s "$mise_bin" shims/relative-shim-dummy
+cat >mise.toml <<'EOF_TOML'
+[env]
+RELATIVE = "{{ exec(command='command -v relative-shim-dummy || echo none') }}"
+EOF_TOML
+PATH="shims:$PATH" assert_contains "mise env -s bash" "RELATIVE=shims/relative-shim-dummy"

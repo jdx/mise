@@ -2635,7 +2635,9 @@ fn is_other_shims_dir(path: &Path) -> bool {
     let path = replace_path(path);
     // `paths_eq` ignores case where the filesystem does by default.
     let named_shims = |name| paths_eq(Path::new(name), Path::new("shims"));
-    if !path.file_name().is_some_and(named_shims) {
+    // A relative entry is looked up from the subprocess's directory, which may not be ours, so
+    // there is nothing here to judge it by.
+    if !path.is_absolute() || !path.file_name().is_some_and(named_shims) {
         return false;
     }
     if let Some(&holds_shims) = CACHE.lock().unwrap().get(&path) {
