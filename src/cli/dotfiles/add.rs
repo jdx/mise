@@ -286,6 +286,15 @@ impl DotfilesAdd {
                     req.origin.config.display_user()
                 );
             }
+            // inline content has no source file to capture into
+            if let Some(req) = existing
+                && req.mode == FileMode::Content
+            {
+                bail!(
+                    "{target_raw}: declared with inline content in {}; change it with `mise dot edit {target_raw}`",
+                    req.origin.config.display_user()
+                );
+            }
             // capturing a directory copies every file under it, secrets too,
             // and a symlink can reach a fnox target under another name
             let canonical =
@@ -340,29 +349,25 @@ impl DotfilesAdd {
                     system::dotfile_groups::route_add(&managed, &target, self.group.as_deref())?
                 }
             };
-            // a group only counts if its source already holds the file: one
-            // that merely covers the path must not take a tracked file in
-            let in_group_source = match routed {
-                Some(req) => req
-                    .source
-                    .join(system::dotfile_groups::source_rel_for(
-                        &req.source,
-                        target.strip_prefix(&req.target)?,
-                        req.dot_prefix,
-                    ))
-                    .symlink_metadata()
-                    .is_ok(),
-                None => false,
-            };
             if existing.is_none()
-                && !in_group_source
                 && managed
                     .iter()
                     .any(|req| req.mode == FileMode::Track && req.target == target)
             {
-                bail!(
-                    "{target_raw}: tracked in place; pass `--mode copy` after `mise dot untrack {target_raw}` to seed a source instead"
-                );
+                // a group only counts if it already deploys this file: one
+                // that merely covers the path must not take a tracked file in,
+                // and a tracked directory would replace the group's subtree
+                let deployed = match routed {
+                    Some(req) if req.source.is_dir() => system::files::directory_source_files(req)?
+                        .iter()
+                        .any(|(_, deployed)| *deployed == target),
+                    _ => false,
+                };
+                if !deployed {
+                    bail!(
+                        "{target_raw}: tracked in place; pass `--mode copy` after `mise dot untrack {target_raw}` to seed a source instead"
+                    );
+                }
             }
             if let Some(req) = routed {
                 // the group deploys only what Git's index lists, so a file

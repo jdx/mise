@@ -59,3 +59,32 @@ assert "cat $HOME/dev/dotfiles/home/.vimrc" 'vim=3'
 echo 'only' >~/.onlytracked
 assert_succeed 'mise dot track ~/.onlytracked'
 assert_fail 'mise dot add ~/.onlytracked' 'tracked in place'
+
+# nor does a group take in a tracked directory, which would replace its subtree
+mkdir -p ~/dev/dotfiles/home/.app ~/.app
+echo 'kept' >~/dev/dotfiles/home/.app/kept
+echo 'live' >~/.app/live
+assert_succeed 'mise dot track ~/.app'
+assert_fail 'mise dot add --yes ~/.app' 'tracked in place'
+assert "cat $HOME/dev/dotfiles/home/.app/kept" 'kept'
+
+# inline content has no source to capture into
+cat >>"$MISE_CONFIG_DIR/config.toml" <<TOML
+
+[dotfiles."~/.inline"]
+content = "from config\n"
+TOML
+assert_succeed 'mise dot apply --yes'
+assert_succeed 'mise dot track ~/.inline'
+echo 'edited' >~/.inline
+assert_fail 'mise dot add --yes ~/.inline' 'declared with inline content'
+
+# nor does it reach through a symlinked directory in the group's source, which
+# the group does not deploy
+mkdir -p ~/elsewhere ~/sub
+echo 'theirs' >~/elsewhere/config
+ln -s ~/elsewhere ~/dev/dotfiles/home/sub
+echo 'mine' >~/sub/config
+assert_succeed 'mise dot track ~/sub/config'
+assert_fail 'mise dot add --yes ~/sub/config' 'tracked in place'
+assert "cat $HOME/elsewhere/config" 'theirs'
