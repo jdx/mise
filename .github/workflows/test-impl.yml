@@ -264,13 +264,16 @@ jobs:
             ~/.cargo/.global-cache
       - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
       # Trusted runs reuse the objects on the volume and upload nothing to
-      # GitHub's cache, which this repository already fills. Untrusted runs get
-      # the github backend, which has nothing to restore unless an untrusted
-      # push to main saved an entry, so they usually build cold.
+      # GitHub's cache, which this repository already fills. That is why the
+      # empty-volume fallback is off: with it, a push to main that starts on an
+      # empty volume would save its objects there. Untrusted runs get the
+      # github backend, which has nothing to restore unless an untrusted push
+      # to main saved an entry, so they usually build cold.
       - uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1.10.0
         with:
           backend: ${{ inputs.trusted && 'local' || 'github' }}
           cache-generation: build-ubuntu-v1
+          empty-volume-fallback: false
       # mise is not installed yet, so call mbx directly: a plain `cargo` here
       # would bypass it.
       - run: |
@@ -377,11 +380,14 @@ jobs:
             ~/.cargo/.global-cache
       # Namespace builds reuse local objects. Main also publishes a target/registry
       # archive so GitHub-hosted untrusted builds have a cache to restore.
+      # The empty-volume fallback is off: main uses the github backend here, so
+      # no run would save the entry that an empty volume restores from.
       # Install mbx before bootstrapping this checkout's mise.
       - uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1.10.0
         with:
           backend: ${{ inputs.trusted && !(github.event_name == 'push' && github.ref == 'refs/heads/main') && 'local' || 'github' }}
           cache-generation: unit-macos-v1
+          empty-volume-fallback: false
       # The self-hosted Macs have these installed as part of their host setup.
       - name: Install test tools
         if: needs.classify-changes.outputs.macos-self-hosted != 'true'
