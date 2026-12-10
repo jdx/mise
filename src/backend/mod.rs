@@ -4629,11 +4629,11 @@ pub trait Backend: Debug + Send + Sync {
         };
         // Hidden by the listed date already, or listed too long before the
         // cutoff to have been published after it. A cutoff of "now" (an age of
-        // zero) hides nothing that is already listed.
+        // zero, computed moments ago) hides nothing that is already listed.
         let now = Timestamp::now();
         if listed_at >= before
             || before.duration_since(listed_at) > delay
-            || now.duration_since(before) < SignedDuration::from_mins(1)
+            || now.duration_since(before) < SignedDuration::from_secs(1)
         {
             return false;
         }
@@ -4722,10 +4722,9 @@ pub trait Backend: Debug + Send + Sync {
         listed: &VersionInfo,
     ) -> Option<Timestamp> {
         let listed_at = listed.created_at_timestamp()?;
-        if self
-            .max_publish_delay()
-            .is_none_or(|delay| Timestamp::now().duration_since(listed_at) > delay)
-        {
+        // Whatever the listing's age: a long cutoff can hold back a release
+        // published long ago, and its eligibility follows the publish time.
+        if self.max_publish_delay().is_none() {
             return Some(listed_at);
         }
         let published = match on_demand_release_date(&self.ba().full(), &listed.version) {
@@ -8407,6 +8406,52 @@ mod latest_version_tests {
         assert_eq!(
             hidden[0].created_at.as_deref(),
             Some("2025-06-02T08:00:00Z")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_release_timestamp_of_an_old_listing_is_the_publish_time() {
+        let _settings = crate::test::SettingsGuard::lock();
+        let config = Config::get().await.unwrap();
+        let backend = early_dated_backend("test-old-release-timestamp")
+            .with_lazy_dates(&[("1.1.0", "2025-06-02T08:00:00Z")]);
+
+        assert_eq!(
+            backend
+                .release_timestamp(&config, &backend.remote_versions[2])
+                .await,
+            Some(parse_into_timestamp("2025-06-02T08:00:00Z").unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cutoff_checks_the_publish_time_of_a_short_age() {
+        let _settings = crate::test::SettingsGuard::lock();
+        let config = Config::get().await.unwrap();
+        let now = Timestamp::now();
+        let ago = |secs| (now - SignedDuration::from_secs(secs)).to_string();
+        let listed = |version: &str, secs| VersionInfo {
+            version: version.to_string(),
+            created_at: Some(ago(secs)),
+            ..Default::default()
+        };
+        let backend = LatestBackend::new("test-short-age")
+            .with_stable_result(None)
+            .with_publish_delay(30)
+            .with_remote_versions(vec![listed("1.0.0", 86_400), listed("1.1.0", 86_400)])
+            .with_lazy_dates(&[("1.1.0", &ago(10)), ("1.0.0", &ago(86_400))]);
+
+        assert_eq!(
+            backend
+                .latest_version(
+                    &config,
+                    Some("latest".to_string()),
+                    Some(now - SignedDuration::from_secs(30)),
+                )
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("1.0.0")
         );
     }
 
