@@ -1,6 +1,26 @@
 aliases = ["aws", "awscli"]
-backends = [{ full = "aqua:aws/aws-cli", options = { symlink_bins = "true" } }]
 description = "The AWS Command Line Interface (AWS CLI v2) is a unified tool that provides a consistent interface for interacting with all parts of Amazon Web Services"
-os = ["linux", "macos"]
 test = { cmd = "aws --version", expected = "aws-cli/{{version}}" }
 version_order = "source"
+
+[[backends]]
+full = "aqua:aws/aws-cli"
+platforms = ["linux", "macos"]
+
+[backends.options]
+symlink_bins = "true"
+
+# Windows: AWS ships only an MSI installer, which mise unpacks like an archive.
+# Its files are under Amazon/AWSCLIV2/, with aws.exe and aws_completer.exe at
+# the top of that directory. AWS publishes no Windows ARM64 build.
+[[backends]]
+full = "http:aws-cli"
+platforms = ["windows-x64"]
+
+[backends.options]
+strip_components = 2
+url = "https://awscli.amazonaws.com/AWSCLIV2-{{ version }}.msi"
+# The v2 changelog has a heading for every release; it lists the newest first.
+version_expr = 'sortVersions(versions)'
+version_list_url = "https://raw.githubusercontent.com/aws/aws-cli/v2/CHANGELOG.rst"
+version_regex = '(?m)^(2\.\d+\.\d+)\r?$'
