@@ -125,9 +125,17 @@ mise install --locked --include-lazy &&
 This provisions both eager and lazy tools declared in `[tools]`. For a
 sandbox that requires all tool versions to be pinned, declare every required
 tool there, including tools used by tasks, and avoid task overrides that
-select different versions. Without a lockfile, omit `--locked`. From a
-configured monorepo root, also pass [`--monorepo`](/cli/install.html) to
-provision all declared roots.
+select different versions. Check the sandbox's
+[global override files](/configuration.html#override-file) too: an override
+can replace a project pin and is exempt from `--locked`. Use a sandbox config
+without overrides for the tools that must match the project's lockfile.
+Without a lockfile, omit `--locked`.
+
+At a configured monorepo root, run the root install above, then also run
+`mise install --locked --include-lazy --monorepo` before the doctor checks.
+[`--monorepo`](/cli/install.html) installs the effective tools for each declared
+config root. If a child replaces a root tool and no other child inherits it,
+the monorepo install alone can leave the root version missing.
 
 If you also want to install tools declared only in `[tasks.<name>.tools]`,
 add [`--include-task-tools`](/cli/install.html). This installs those tools
