@@ -1631,6 +1631,12 @@ fn leads_into_other_mount(_entry: &Path, _candidate: &Path) -> bool {
     false
 }
 
+/// Drops what was learned about where `ignored_config_paths` entries lead.
+pub(super) fn clear_ignore_walks() {
+    #[cfg(target_os = "linux")]
+    ignore_mounts::clear_walks();
+}
+
 /// Whether `path` sits under one of `ignored`.
 ///
 /// Compared twice: as written, then with both sides canonicalized.

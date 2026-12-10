@@ -41,6 +41,11 @@ pub(super) fn leads_into_other_mount(entry: &Path, candidate: &Path) -> bool {
     WALKS.enters_other_mount(entry, candidate, &MOUNTS)
 }
 
+/// Forgets the walks, so that entries created or retargeted since are followed again.
+pub(super) fn clear_walks() {
+    WALKS.clear();
+}
+
 /// What following an entry found.
 #[derive(Clone)]
 struct Walk {
@@ -55,6 +60,10 @@ struct Walk {
 struct Walks(Mutex<HashMap<PathBuf, Walk>>);
 
 impl Walks {
+    fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
+
     fn enters_other_mount(&self, entry: &Path, candidate: &Path, mounts: &Mounts) -> bool {
         if mounts.remote.is_empty() || !entry.is_absolute() {
             return false;
@@ -304,5 +313,7 @@ mod tests {
         std::fs::remove_file(&link).unwrap();
         assert!(walks.enters_other_mount(&link, &root, &mounts));
         assert!(!walks.enters_other_mount(&link, &inner, &mounts));
+        walks.clear();
+        assert!(!walks.enters_other_mount(&link, &root, &mounts));
     }
 }
