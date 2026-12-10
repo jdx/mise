@@ -1,6 +1,13 @@
+# ImageMagick publishes portable Linux builds from 7.1.2-36; older releases and
+# other platforms use conda. The macOS arm64 build needs Homebrew's libomp, so
+# macOS stays on conda.
 backends = [
   { full = "aqua:ImageMagick/ImageMagick", platforms = [
     "windows-x64",
+  ] },
+  { full = "aqua:ImageMagick/ImageMagick", min_version = "7.1.2-36", platforms = [
+    "linux-x64",
+    "linux-arm64",
   ] },
   "conda:imagemagick",
 ]
@@ -24,4 +31,4 @@ bins = [
 ]
 description = "ImageMagick is a free, open-source software suite for creating, editing, converting, and displaying images. It supports 200+ formats and offers powerful command-line tools and APIs for automation, scripting, and integration across platforms"
 test = { cmd = "magick -version", expected = "Version: ImageMagick {{ version | split(pat='_') | join(sep='-') }}" }
-version_order = "source"
+version_order = "semver"
