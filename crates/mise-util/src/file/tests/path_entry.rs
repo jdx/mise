@@ -53,6 +53,11 @@ fn dispatch_dirs_include_another_data_dirs_shims() {
     symlink(&mise, upper.join("ruby")).unwrap();
     assert_eq!(is_mise_dispatch_dir(&upper), cfg!(target_os = "macos"));
 
+    // A relative entry is judged only from a known subprocess directory.
+    let child = tmp.path().join("links");
+    assert!(!is_mise_dispatch_dir(Path::new("shims")));
+    assert_eq!(strip_shims_from_path_in("shims", &child), "");
+
     // A shared directory holding shims keeps its other executables.
     let bin = dir("shared");
     symlink(&mise, bin.join("ruby")).unwrap();

@@ -20,7 +20,7 @@ use versions::{Requirement, Versioning};
 use crate::cache::CacheManagerBuilder;
 use crate::cmd::cmd;
 use crate::env_diff::EnvMap;
-use crate::file::strip_shims_from_path_for;
+use crate::file::strip_shims_from_path_in;
 use crate::{dirs, duration, env, hash};
 use mise_settings::Settings;
 
@@ -2222,7 +2222,7 @@ pub fn tera1_exec(
         if let Some(path_val) = env_no_shims.get(&*env::PATH_KEY).cloned() {
             env_no_shims.insert(
                 env::PATH_KEY.to_string(),
-                strip_shims_from_path_for(&path_val, dir.as_deref()),
+                strip_shims_from_path_in(&path_val, dir.as_deref().unwrap_or(Path::new("."))),
             );
         }
         let run_once = || -> eyre::Result<String> {
@@ -2364,7 +2364,10 @@ pub fn tera_exec(
                 if let Some(path_val) = env_no_shims.get(&*env::PATH_KEY).cloned() {
                     env_no_shims.insert(
                         env::PATH_KEY.to_string(),
-                        strip_shims_from_path_for(&path_val, dir.as_deref()),
+                        strip_shims_from_path_in(
+                            &path_val,
+                            dir.as_deref().unwrap_or(Path::new(".")),
+                        ),
                     );
                 }
                 // Run the command capturing stdout (duct `.read()` trims one

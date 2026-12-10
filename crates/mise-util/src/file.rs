@@ -2579,12 +2579,15 @@ pub fn path_env_without_shims() -> std::ffi::OsString {
 /// subprocess receives a custom env map (e.g. `PRISTINE_ENV`) rather
 /// than inheriting the current process's PATH.
 pub fn strip_shims_from_path(path_val: &str) -> String {
-    strip_shims_from_path_for(path_val, None)
+    strip_dispatch_dirs_in(path_val, None)
 }
 
-/// [`strip_shims_from_path`] for a subprocess that runs in `cwd` rather than in this process's
-/// directory.
-pub fn strip_shims_from_path_for(path_val: &str, cwd: Option<&Path>) -> String {
+/// [`strip_shims_from_path`] for a subprocess known to run in `cwd`.
+pub fn strip_shims_from_path_in(path_val: &str, cwd: &Path) -> String {
+    strip_dispatch_dirs_in(path_val, Some(cwd))
+}
+
+fn strip_dispatch_dirs_in(path_val: &str, cwd: Option<&Path>) -> String {
     let filtered = env::split_paths(path_val).filter(|p| !is_dispatch_dir_from(p, cwd));
     std::env::join_paths(filtered)
         .unwrap_or_else(|_| std::ffi::OsString::from(path_val))
@@ -2631,8 +2634,9 @@ pub fn is_mise_dispatch_dir(path: &Path) -> bool {
     is_dispatch_dir_from(path, None)
 }
 
-/// [`is_mise_dispatch_dir`] for a subprocess that runs in `cwd`, or in this process's directory
-/// when there is none. A relative `PATH` entry is looked up from there.
+/// [`is_mise_dispatch_dir`] for a subprocess that runs in `cwd`, where that is known. A relative
+/// `PATH` entry is looked up from the subprocess's directory, so without it there is nothing to
+/// judge such an entry by.
 fn is_dispatch_dir_from(path: &Path, cwd: Option<&Path>) -> bool {
     is_mise_shims_dir(path) || is_command_wrapper_dir(path) || is_other_shims_dir(path, cwd)
 }
@@ -2650,8 +2654,15 @@ fn is_other_shims_dir(path: &Path, cwd: Option<&Path>) -> bool {
     if !path.file_name().is_some_and(named_shims) {
         return false;
     }
-    let Ok(path) = std::path::absolute(cwd.map_or_else(|| path.clone(), |cwd| cwd.join(&path)))
-    else {
+    let path = match cwd {
+        Some(cwd) => cwd.join(&path),
+        None => path,
+    };
+    // Joining a relative `cwd` leaves it relative to this process's directory.
+    if cwd.is_none() && path.is_relative() {
+        return false;
+    }
+    let Ok(path) = std::path::absolute(path) else {
         return false;
     };
     if let Some(&holds_shims) = CACHE.lock().unwrap().get(&path) {
