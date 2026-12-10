@@ -16,10 +16,20 @@ use once_cell::sync::Lazy;
 /// As many links as Linux follows in one path.
 const MAX_LINKS: usize = 40;
 
-/// The mount points that paths lead to, and whether each is of a filesystem that answers from
-/// another process or machine.
+/// What is mounted at a point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Local,
+    /// A filesystem that answers from another process or machine.
+    Remote,
+    /// A remote one that is autofs with nothing mounted over it. Each name in it can be a key
+    /// that is mounted on its own when first looked up.
+    Autofs,
+}
+
+/// The mount points that paths lead to.
 #[derive(Debug, Default, PartialEq)]
-struct Mounts(HashMap<PathBuf, bool>);
+struct Mounts(HashMap<PathBuf, Kind>);
 
 impl Mounts {
     /// The mount that `path` is on.
@@ -28,7 +38,7 @@ impl Mounts {
     }
 
     fn is_remote(&self, mount: &Path) -> bool {
-        self.0.get(mount) == Some(&true)
+        self.0.get(mount).is_some_and(|kind| *kind != Kind::Local)
     }
 }
 
@@ -56,7 +66,8 @@ pub(super) fn clear_walks() {
 /// What following an entry found.
 #[derive(Clone)]
 struct Walk {
-    /// The remote mount points the entry goes through, which a candidate has to be under.
+    /// The remote mount points and autofs keys the entry goes through, which a candidate has to
+    /// be under.
     through: Vec<PathBuf>,
     /// The remote mounts that names of the entry are looked up on, which a candidate has to be
     /// on.
@@ -75,7 +86,7 @@ impl Walks {
     }
 
     fn enters_other_mount(&self, entry: &Path, candidate: &Path, mounts: &Mounts) -> bool {
-        if !mounts.0.values().any(|remote| *remote) || !entry.is_absolute() {
+        if mounts.0.values().all(|kind| *kind == Kind::Local) || !entry.is_absolute() {
             return false;
         }
         let on = mounts.of(candidate);
@@ -102,7 +113,8 @@ impl Walks {
 }
 
 /// Follows `entry` one name at a time, as resolving it would, and stops before the first
-/// remote mount point `candidate` is not under, or lookup on a remote mount it is not on.
+/// remote mount point or autofs key `candidate` is not under, or lookup on a remote mount it is
+/// not on.
 fn follow(entry: &Path, candidate: &Path, mounts: &Mounts) -> Walk {
     let on = mounts.of(candidate);
     let mut pending: VecDeque<OsString> = names(entry).collect();
@@ -129,6 +141,15 @@ fn follow(entry: &Path, candidate: &Path, mounts: &Mounts) -> Walk {
                 }
             }
             continue;
+        }
+        // A directory above the candidate is on the autofs mount too, so being on that mount
+        // does not make another key safe to look up.
+        let parent = resolved.parent();
+        if parent.is_some_and(|parent| mounts.0.get(parent) == Some(&Kind::Autofs)) {
+            walk.through.push(resolved.clone());
+            if !candidate.starts_with(&resolved) {
+                return walk;
+            }
         }
         if let Some(mount) = mounts.of(&resolved).filter(|m| mounts.is_remote(m)) {
             walk.looked_up_on.push(mount.to_path_buf());
@@ -202,7 +223,7 @@ fn parse_mounts(mountinfo: &[u8]) -> Mounts {
         lines
             .iter()
             .filter(|line| !is_hidden(line, &by_id, &children))
-            .map(|line| (line.mount_point.clone(), is_remote(line.fstype)))
+            .map(|line| (line.mount_point.clone(), kind(line.fstype)))
             .collect(),
     )
 }
@@ -229,13 +250,14 @@ fn is_hidden(
         })
 }
 
-/// `fuseblk`, a FUSE driver for a local disk such as ntfs-3g, is left out.
-fn is_remote(fstype: &OsStr) -> bool {
-    let fstype = fstype.to_string_lossy();
-    matches!(
-        &*fstype,
-        "autofs" | "fuse" | "nfs" | "nfs4" | "cifs" | "smb3"
-    ) || fstype.starts_with("fuse.")
+/// `fuseblk`, a FUSE driver for a local disk such as ntfs-3g, counts as local.
+fn kind(fstype: &OsStr) -> Kind {
+    match &*fstype.to_string_lossy() {
+        "autofs" => Kind::Autofs,
+        "fuse" | "nfs" | "nfs4" | "cifs" | "smb3" => Kind::Remote,
+        fstype if fstype.starts_with("fuse.") => Kind::Remote,
+        _ => Kind::Local,
+    }
 }
 
 /// The mount table writes space, tab, newline and backslash as `\` and three octal digits.
@@ -272,15 +294,15 @@ mod tests {
     /// A local root, and the given mounts as remote ones.
     fn remote(paths: &[&Path]) -> Mounts {
         let mut mounts = Mounts::default();
-        mounts.0.insert(PathBuf::from("/"), false);
+        mounts.0.insert(PathBuf::from("/"), Kind::Local);
         mounts
             .0
-            .extend(paths.iter().map(|p| (p.to_path_buf(), true)));
+            .extend(paths.iter().map(|p| (p.to_path_buf(), Kind::Remote)));
         mounts
     }
 
     fn remote_points(mounts: &Mounts) -> BTreeSet<&Path> {
-        let remote = mounts.0.iter().filter(|(_, remote)| **remote);
+        let remote = mounts.0.iter().filter(|(_, kind)| **kind != Kind::Local);
         remote.map(|(point, _)| point.as_path()).collect()
     }
 
@@ -311,7 +333,8 @@ mod tests {
         ];
         assert_eq!(remote_points(&mounts), expected.map(Path::new).into());
         // The local mounts that are on top are kept as well.
-        assert_eq!(mounts.0.get(Path::new("/mnt/covered")), Some(&false));
+        assert_eq!(mounts.0.get(Path::new("/mnt/covered")), Some(&Kind::Local));
+        assert_eq!(mounts.0.get(Path::new("/mnt/auto")), Some(&Kind::Autofs));
         assert_eq!(mounts.0.get(Path::new("/mnt/under/share")), None);
     }
 
@@ -329,13 +352,16 @@ mod tests {
         // Nothing below the map is on disk: it is told apart by name.
         let map = Path::new("/nonexistent-autofs");
         let me = map.join("me");
-        let mounts = remote(&[map, &me]);
+        let mut mounts = remote(&[&me]);
+        mounts.0.insert(map.to_path_buf(), Kind::Autofs);
 
         let walks = Walks::default();
         let candidate = me.join("project");
         assert!(walks.enters_other_mount(&map.join("other"), &candidate, &mounts));
         assert!(!walks.enters_other_mount(&me, &candidate, &mounts));
         assert!(!walks.enters_other_mount(&me.join("old"), &candidate, &mounts));
+        // The map itself, which discovery checks too, is above no key.
+        assert!(walks.enters_other_mount(&map.join("other"), map, &mounts));
     }
 
     #[test]
@@ -343,7 +369,7 @@ mod tests {
         let share = Path::new("/nonexistent-share");
         let bound = share.join("bound");
         let mut mounts = remote(&[share]);
-        mounts.0.insert(bound.clone(), false);
+        mounts.0.insert(bound.clone(), Kind::Local);
 
         // A local mount inside a remote one is a different mount.
         let walks = Walks::default();
@@ -353,7 +379,7 @@ mod tests {
         assert!(!walks.enters_other_mount(share, &bound.join("project"), &mounts));
 
         // So is any other mount when the root itself is remote.
-        mounts.0.insert(PathBuf::from("/"), true);
+        mounts.0.insert(PathBuf::from("/"), Kind::Remote);
         let walks = Walks::default();
         let entry = Path::new("/nonexistent-entry");
         assert!(walks.enters_other_mount(entry, &bound, &mounts));
