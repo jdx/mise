@@ -27,6 +27,17 @@ assert_contains "cat mise.toml" "[skills.hk-debug]"
 assert_contains "cat mise.lock" "[[skills.hk-configure]]"
 assert_contains "cat mise.lock" "[[skills.hk-debug]]"
 
+# A lock entry left from a removed declaration gives way to the listed commit.
+old=81f19c7fe800cde61b2b0903160b5b6642ff68b4
+sed -i.bak "s/ref = \"$hk\"/ref = \"main\"/" mise.toml mise.lock
+sed -i.bak "s/commit = \"$hk\"/commit = \"$old\"/" mise.lock
+cat >mise.toml <<EOF
+[settings]
+lockfile = true
+EOF
+assert_succeed "mise skills add --all github:jdx/hk --ref main"
+assert_not_contains "cat mise.lock" "$old"
+
 # What is declared is left as it is, and the rest of a directory is added.
 cat >mise.toml <<EOF
 [settings]

@@ -33,7 +33,7 @@ See <https://mise.jdx.dev/dev-tools/packslip-resources.html#adding-skills>
 - **`--ref <REF>`** — The branch, tag or commit to write as `ref`
 
   Without it, a URL gives its own and `github:owner/repo` follows the default branch. With a URL whose branch name holds a `/`, it says where the name ends.
-- **`--all`** — Add every skill in the directories named, or in `skills` when none is
+- **`--all`** — Add every skill in the directories named, or in `skills` when none is named
 
   Only their direct children that hold a SKILL.md are added. A skill that is already declared is left as it is, so running it again adds what the repository has gained.
 - **`--name <NAME>`** — The name to add the skill under, over its directory's

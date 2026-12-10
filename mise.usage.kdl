@@ -7632,9 +7632,9 @@ Without it, a URL gives its own and `github:owner/repo` follows the default bran
 """#
             arg <REF>
         }
-        flag --all help="Add every skill in the directories named, or in `skills` when none is" conflicts=--name {
+        flag --all help="Add every skill in the directories named, or in `skills` when none is named" conflicts=--name {
             long_help #"""
-Add every skill in the directories named, or in `skills` when none is
+Add every skill in the directories named, or in `skills` when none is named
 
 Only their direct children that hold a SKILL.md are added. A skill that is already declared is left as it is, so running it again adds what the repository has gained.
 """#

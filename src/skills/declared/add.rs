@@ -10,7 +10,7 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use mise_config::skills::{self, ROOT_PATH, SkillDecl};
 
-use super::{Declaration, Fetched, Pin, fetch, write_entries};
+use super::{Declaration, Fetched, Pin, fetch, is_shared, write_entries};
 use crate::config::config_file::mise_toml::MiseToml;
 use crate::config::config_file::{self, ConfigFile};
 use crate::config::{
@@ -378,9 +378,6 @@ async fn discover(
                 }
             }
         }
-        if let Some(name) = entries.iter().map(|(name, _)| name).duplicates().next() {
-            bail!("two skills would be named {name}; add one of them on its own with --name");
-        }
         return Ok(Discovered { repo, entries, pin });
     }
     bail!("no skill found in {repo}:\n{}", missing.join("\n"))
@@ -523,18 +520,30 @@ async fn fetch_all(
     for (name, decl) in entries {
         let declaration = Declaration::new(config, path, name.clone(), decl.clone());
         check_policy(config, &declaration)?;
-        let expected = declaration.locked.as_ref().map(|l| l.checksum.as_str());
+        // `--all` takes every skill from the commit it listed, which also saves
+        // resolving the ref once for each. What a lockfile still holds of a
+        // name that is no longer declared gives way to it.
+        let locked = declaration.locked.as_ref().filter(|locked| {
+            listed.is_none_or(|pin| pin.commit.eq_ignore_ascii_case(&locked.commit))
+        });
+        if declaration.locked.is_some()
+            && locked.is_none()
+            && let Some(lockfile) = declaration.maintained_lockfile(config)
+        {
+            // another project of a monorepo may still be using that entry
+            ensure!(
+                !is_shared(config, lockfile),
+                "{} locks skill {name} to another commit; add it on its own",
+                display_path(lockfile)
+            );
+        }
+        let expected = locked.map(|l| l.checksum.as_str());
         let pr = MultiProgressReport::get().add(&format!("skill {name}"));
-        // `--all` takes every skill from the commit it listed, which saves
-        // resolving the ref once for each
-        let pin = match (&declaration.locked, listed) {
-            (None, Some(listed)) => Some(listed.clone()),
-            _ => declaration.known(),
-        };
+        let pin = listed.cloned().or_else(|| declaration.known());
         let skill = fetch(&declaration, pin, cutoff, expected, pr.as_ref())
             .await
             .inspect_err(|_| pr.finish_with_message("not fetched".into()))?;
-        if declaration.locked.is_none() && listed.is_some() {
+        if listed.is_some() {
             declaration.remember(&skill.pin, true)?;
         }
         pr.finish_with_message(format!("fetched {}", skill.pin.label()));
@@ -581,6 +590,9 @@ pub async fn add_declared(
             info!("already declared, so left as they are: {skipped}");
         }
         entries.retain(|(name, _)| !declared.contains(name));
+        if let Some(name) = entries.iter().map(|(name, _)| name).duplicates().next() {
+            bail!("two skills would be named {name}; add one of them on its own with --name");
+        }
         if dry_run {
             for (name, decl) in &entries {
                 check_policy(
@@ -628,19 +640,33 @@ pub async fn add_declared(
     } else {
         MiseToml::init(path)
     };
-    for (name, decl) in &entries {
+    let mut added = entries.into_iter().zip(fetched).collect_vec();
+    // another run may have declared one of them while they were fetched
+    if request.all {
+        let declared = declared_names(config, path).await?;
+        added.retain(|((name, _), _)| !declared.contains(name));
+    }
+    let names = added
+        .iter()
+        .map(|((name, _), _)| name.clone())
+        .collect_vec();
+    if added.is_empty() {
+        return Ok(names);
+    }
+    for ((name, decl), _) in &added {
         cf.set_skill(name, decl)?;
     }
     cf.save()?;
     let config = Config::reset().await?;
-    for ((name, decl), fetched) in entries.into_iter().zip(&fetched) {
+    for ((name, decl), fetched) in &added {
+        let (name, decl) = (name.clone(), decl.clone());
         let declaration = Declaration::new(&config, path, name, decl);
         if let Some(lockfile) = declaration.maintained_lockfile(&config) {
             write_entries(
                 &config,
                 lockfile,
                 vec![(&declaration.name, declaration.lock_entry(fetched))],
-                true,
+                !request.all,
             )?;
         }
     }

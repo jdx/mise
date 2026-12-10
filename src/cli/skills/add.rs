@@ -76,7 +76,7 @@ pub(super) struct SkillsAdd {
     #[usage(long = "ref", value_name = "REF")]
     git_ref: Option<String>,
 
-    /// Add every skill in the directories named, or in `skills` when none is
+    /// Add every skill in the directories named, or in `skills` when none is named
     ///
     /// Only their direct children that hold a SKILL.md are added. A skill
     /// that is already declared is left as it is, so running it again adds
