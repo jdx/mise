@@ -117,21 +117,23 @@ platform, run these commands from the project directory. The chain stops at the
 first failure, so later checks cannot mask a failed install:
 
 ```sh
-mise install --locked --include-lazy --include-task-tools &&
+mise install --locked --include-lazy &&
   mise doctor --json &&
   mise doctor project --json
 ```
 
-Without a lockfile, omit `--locked`. The two include flags cover lazy tools
-and tools declared by tasks in the current scope, respectively, without running
-those tasks. From a configured monorepo root, also pass
-[`--monorepo`](/cli/install.html) if you want to provision all declared roots.
+This provisions both eager and lazy tools declared in `[tools]`. For a
+sandbox that requires all tool versions to be pinned, declare every required
+tool there, including tools used by tasks, and avoid task overrides that
+select different versions. Without a lockfile, omit `--locked`. From a
+configured monorepo root, also pass [`--monorepo`](/cli/install.html) to
+provision all declared roots.
 
-For a lockfile that must pin every tool, declare those tools in the project's
-`[tools]` and use the same versions in any task overrides. A tool declared
-only in `[tasks.<name>.tools]` can resolve without a matching lockfile entry
-even when you pass `--locked`. A successful install is not proof that every
-task-only version was pinned.
+If you also want to install tools declared only in `[tasks.<name>.tools]`,
+add [`--include-task-tools`](/cli/install.html). This installs those tools
+without running the tasks, but even with `--locked`, a task-only tool can
+resolve without a matching lockfile entry. Do not use that option as a
+substitute for declaring required tools in `[tools]`.
 
 Each check answers a different question:
 
