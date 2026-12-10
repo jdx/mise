@@ -48,6 +48,12 @@ fn dispatch_dirs_include_another_data_dirs_shims() {
     fs::write(scripts.join("gem"), script).unwrap();
     assert!(is_mise_dispatch_dir(&scripts));
 
+    // Plugin shims from before the header count too.
+    let legacy = dir("legacy/shims");
+    let script = "#!/bin/sh\nexport ASDF_DATA_DIR=/tmp/mise\nexport PATH=\"/tmp/fake:$PATH\"\nmise x -- gem \"$@\"\n";
+    fs::write(legacy.join("gem"), script).unwrap();
+    assert!(is_mise_dispatch_dir(&legacy));
+
     // Casing is ignored only where the filesystem ignores it.
     let upper = dir("upper/SHIMS");
     symlink(&mise, upper.join("ruby")).unwrap();

@@ -2704,10 +2704,35 @@ fn holds_mise_shims(dir: &Path) -> bool {
 }
 
 fn is_shim_script(path: &Path) -> bool {
-    let mut header = [0; GENERATED_SHELL_SHIM_HEADER.len()];
+    // Plenty for a shim, and a bound on what is read from another tool's shims.
+    let mut contents = Vec::new();
     File::open(path)
-        .and_then(|mut file| file.read_exact(&mut header))
-        .is_ok_and(|()| header == GENERATED_SHELL_SHIM_HEADER.as_bytes())
+        .and_then(|file| file.take(4096).read_to_end(&mut contents))
+        .is_ok_and(|_| is_generated_shell_shim(&contents))
+}
+
+/// Whether `contents` is a shell script that mise, now or before its shims had a header, wrote
+/// as a shim.
+pub fn is_generated_shell_shim(contents: &[u8]) -> bool {
+    contents.starts_with(GENERATED_SHELL_SHIM_HEADER.as_bytes()) || is_legacy_plugin_shim(contents)
+}
+
+fn is_legacy_plugin_shim(contents: &[u8]) -> bool {
+    let Ok(contents) = std::str::from_utf8(contents) else {
+        return false;
+    };
+    let mut lines = contents.lines();
+    lines.next() == Some("#!/bin/sh")
+        && lines
+            .next()
+            .is_some_and(|line| line.starts_with("export ASDF_DATA_DIR=") && line.len() > 21)
+        && lines
+            .next()
+            .is_some_and(|line| line.starts_with("export PATH=\"") && line.ends_with(":$PATH\""))
+        && lines
+            .next()
+            .is_some_and(|line| line.starts_with("mise x -- ") && line.ends_with(" \"$@\""))
+        && lines.next().is_none()
 }
 
 /// returns the first executable in PATH, excluding the mise shim directories

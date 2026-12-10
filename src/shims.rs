@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::args::{BackendArg, ToolArg};
 use crate::backend::Backend;
 use crate::config::{Config, ConfigMap, Settings, SettingsExt, load_command_wrappers};
-use crate::file::{GENERATED_SHELL_SHIM_HEADER, display_path};
+use crate::file::{GENERATED_SHELL_SHIM_HEADER, display_path, is_generated_shell_shim};
 use crate::lock_file::LockFile;
 use crate::toolset::{ToolSource, ToolVersion, ToolVersionList, Toolset};
 use crate::{backend, dirs, env, fake_asdf, file};
@@ -981,28 +981,6 @@ fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
         && haystack
             .windows(needle.len())
             .any(|window| window == needle)
-}
-
-fn is_generated_shell_shim(contents: &[u8]) -> bool {
-    contents.starts_with(GENERATED_SHELL_SHIM_HEADER.as_bytes()) || is_legacy_plugin_shim(contents)
-}
-
-fn is_legacy_plugin_shim(contents: &[u8]) -> bool {
-    let Ok(contents) = std::str::from_utf8(contents) else {
-        return false;
-    };
-    let mut lines = contents.lines();
-    lines.next() == Some("#!/bin/sh")
-        && lines
-            .next()
-            .is_some_and(|line| line.starts_with("export ASDF_DATA_DIR=") && line.len() > 21)
-        && lines
-            .next()
-            .is_some_and(|line| line.starts_with("export PATH=\"") && line.ends_with(":$PATH\""))
-        && lines
-            .next()
-            .is_some_and(|line| line.starts_with("mise x -- ") && line.ends_with(" \"$@\""))
-        && lines.next().is_none()
 }
 
 #[cfg(any(windows, test))]
