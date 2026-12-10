@@ -210,12 +210,13 @@ url = "https://awscli.amazonaws.com/AWSCLIV2-{{ version }}.msi"
 bin_path = "Amazon/AWSCLIV2"
 ```
 
+The `aws-cli` registry short name already sets these two options for Windows.
+
 The tool keeps its `aqua:` backend, so one `mise.lock` entry covers every
 platform. The URL is ignored on a platform the package supports, and aqua's
 checksum and provenance checks do not apply where it is used. Neither does
 [`symlink_bins`](#symlink-bins): to limit the executables on `PATH`, set
-`filter_bins` for that platform. The `aws-cli`
-registry short name already sets this for Windows.
+`filter_bins` for that platform.
 
 ### `rename_exe`
 
