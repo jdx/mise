@@ -24,6 +24,9 @@ use crate::toolset::{ToolRequest, ToolVersion, ToolVersionOptions, Toolset};
 use crate::ui::progress_report::SingleReport;
 use crate::{dirs, env, file, plugins};
 
+#[cfg(target_os = "macos")]
+mod stage;
+
 #[derive(Debug)]
 pub(super) struct DotnetPlugin {
     ba: Arc<BackendArg>,
@@ -84,39 +87,74 @@ impl DotnetPlugin {
         shared_root
     }
 
-    async fn test_dotnet(&self, ctx: &InstallContext, tv: &ToolVersion) -> Result<()> {
+    fn link_shared_install(install_dir: &Path, install_path: &Path) -> Result<()> {
+        file::create_dir_all(install_dir.join(SHARED_ROOT_MARKER))?;
+        // Link install_path to DOTNET_ROOT so mise can track the installation.
+        file::remove_all(install_path)?;
+        file::make_symlink(install_dir, install_path)?;
+        if let Some(marker) = user_link_marker(install_path) {
+            file::remove_all(marker)?;
+        }
+        Ok(())
+    }
+
+    async fn test_dotnet(
+        &self,
+        ctx: &InstallContext,
+        tv: &ToolVersion,
+        root: &Path,
+        check_runtime: bool,
+    ) -> Result<()> {
         let raw_opts = tv.request.options().literal();
         let opts = DotnetOptions::new(&raw_opts);
-        if opts.runtime().is_some() {
-            // Skip SDK check for runtime-only installs; no SDK is expected.
-            return Ok(());
-        }
-        ctx.pr.set_message("dotnet --list-sdks".into());
-        // Run the binary by absolute path: with activate_aggressive=false an already-active SDK
-        // ahead of the shims on PATH would otherwise shadow the one being validated.
-        let bin_paths = self.list_bin_paths(&ctx.config, tv).await?;
-        let dotnet = bin_paths
-            .first()
-            .map_or_else(|| PathBuf::from(DOTNET_BIN), |p| p.join(DOTNET_BIN));
-        let sdks = CmdLineRunner::new(dotnet)
+        let framework = opts.runtime_framework_name();
+        let list = if opts.runtime().is_some() {
+            // Only shared macOS installs need a launch check for runtime-only
+            // packages, before replacing the previous working host.
+            if !check_runtime {
+                return Ok(());
+            }
+            "--list-runtimes"
+        } else {
+            "--list-sdks"
+        };
+        ctx.pr.set_message(format!("dotnet {list}"));
+        // Run the candidate host by absolute path, not an unrelated SDK already
+        // on PATH or the old shared root while installing into staging.
+        let versions = CmdLineRunner::new(root.join(DOTNET_BIN))
             .with_pr(ctx.pr.as_ref())
-            .arg("--list-sdks")
+            .arg(list)
             .env_values(tv.install_env())
             .envs(self.exec_env(&ctx.config, &ctx.ts, tv).await?)
-            .prepend_path(bin_paths)?
+            .env("DOTNET_ROOT", root)
+            .prepend_path(vec![root.to_path_buf()])?
             .read()
             .await?
             .lines()
             .map(str::to_string)
             .collect::<Vec<_>>();
 
-        if sdk_list_contains_version(&sdks, &tv.version) {
+        if let Some(framework) = framework {
+            if versions.iter().any(|line| {
+                let mut fields = line.split_whitespace();
+                fields.next() == Some(framework) && fields.next() == Some(tv.version.as_str())
+            }) {
+                return Ok(());
+            }
+            eyre::bail!(
+                "dotnet runtime {framework} {} was not found in `dotnet {list}` output:\n{}",
+                tv.version,
+                sdk_list_display(&versions)
+            );
+        }
+
+        if sdk_list_contains_version(&versions, &tv.version) {
             Ok(())
         } else {
             eyre::bail!(
                 "dotnet SDK {} was not found in `dotnet --list-sdks` output:\n{}",
                 tv.version,
-                sdk_list_display(&sdks)
+                sdk_list_display(&versions)
             )
         }
     }
@@ -334,7 +372,43 @@ impl Backend for DotnetPlugin {
             ));
         }
 
-        // Download install script (always refresh to pick up upstream fixes)
+        #[cfg(target_os = "macos")]
+        let _shared_lock = (!isolated)
+            .then(|| stage::lock(&install_dir, ctx.pr.as_ref()))
+            .transpose()?;
+        #[cfg(target_os = "macos")]
+        if !isolated && !ctx.force {
+            let version_dir = opts.runtime_framework_name().map_or_else(
+                || install_dir.join("sdk"),
+                |framework| install_dir.join("shared").join(framework),
+            );
+            // Another mise data directory may already have populated the
+            // configured shared root. Reuse it without downloading again.
+            if version_dir.join(&tv.version).is_dir()
+                && self.test_dotnet(ctx, &tv, &install_dir, true).await.is_ok()
+            {
+                Self::link_shared_install(&install_dir, &tv.install_path())?;
+                return Ok(tv);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        let mut staged = (!isolated)
+            .then(|| stage::StagedRoot::new(&install_dir))
+            .transpose()?;
+        #[cfg(target_os = "macos")]
+        let script_install_dir = staged
+            .as_ref()
+            .map_or(install_dir.as_path(), stage::StagedRoot::path);
+        #[cfg(not(target_os = "macos"))]
+        let script_install_dir = install_dir.as_path();
+
+        // Refresh the upstream script. Shared macOS installs keep their own
+        // copy outside the payload, even when different roots share a cache.
+        #[cfg(target_os = "macos")]
+        let script_path = staged.as_ref().map_or_else(install_script_path, |staged| {
+            staged.path().with_file_name(INSTALL_SCRIPT_NAME)
+        });
+        #[cfg(not(target_os = "macos"))]
         let script_path = install_script_path();
         file::create_dir_all(script_path.parent().unwrap())?;
         ctx.pr
@@ -348,23 +422,35 @@ impl Backend for DotnetPlugin {
         let install_type = if runtime.is_some() { "Runtime" } else { "SDK" };
         ctx.pr
             .set_message(format!("Installing .NET {} {}", install_type, tv.version));
-        install_cmd(&script_path, &install_dir, &tv.version, runtime.as_deref())
-            .with_pr(ctx.pr.as_ref())
-            .env_values(tv.install_env())
-            .envs(self.exec_env(&ctx.config, &ctx.ts, &tv).await?)
-            .execute()?;
+        install_cmd(
+            &script_path,
+            script_install_dir,
+            &tv.version,
+            runtime.as_deref(),
+        )
+        .with_pr(ctx.pr.as_ref())
+        .env_values(tv.install_env())
+        .envs(self.exec_env(&ctx.config, &ctx.ts, &tv).await?)
+        .env("DOTNET_ROOT", script_install_dir)
+        .execute()?;
 
-        if !isolated {
-            file::create_dir_all(install_dir.join(SHARED_ROOT_MARKER))?;
-            // Symlink install_path -> DOTNET_ROOT so mise can track the installation
-            file::remove_all(tv.install_path())?;
-            file::make_symlink(&install_dir, &tv.install_path())?;
-            if let Some(marker) = user_link_marker(&tv.install_path()) {
-                file::remove_all(marker)?;
-            }
+        #[cfg(target_os = "macos")]
+        if let Some(staged) = staged.as_mut() {
+            self.test_dotnet(ctx, &tv, staged.path(), true).await?;
+            staged.publish(&install_dir)?;
         }
 
-        self.test_dotnet(ctx, &tv).await?;
+        let check_runtime = cfg!(target_os = "macos") && !isolated;
+        self.test_dotnet(ctx, &tv, &install_dir, check_runtime)
+            .await?;
+        if !isolated {
+            Self::link_shared_install(&install_dir, &tv.install_path())?;
+        }
+
+        #[cfg(target_os = "macos")]
+        if let Some(staged) = staged {
+            staged.commit();
+        }
 
         Ok(tv)
     }
@@ -372,15 +458,19 @@ impl Backend for DotnetPlugin {
     async fn uninstall_version_impl(
         &self,
         _config: &Arc<Config>,
-        _pr: &dyn SingleReport,
+        pr: &dyn SingleReport,
         tv: &ToolVersion,
     ) -> Result<()> {
         let shared_root = dotnet_root();
         let install_path = tv.install_path();
+        #[cfg(not(target_os = "macos"))]
+        let _ = pr;
         if !Self::is_isolated()
             && link_origin(&install_path, &shared_root) == Some(LinkOrigin::Managed)
             && file::same_file(&install_path, &shared_root)
         {
+            #[cfg(target_os = "macos")]
+            let _shared_lock = stage::lock(&shared_root, pr)?;
             let raw_opts = tv.request.options().literal();
             let opts = DotnetOptions::new(&raw_opts);
             if opts.runtime().is_some() {

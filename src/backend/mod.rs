@@ -9952,7 +9952,7 @@ const UNINSTALL_OPERATION_WEIGHT: f64 = 0.05;
 /// (parallel tasks sharing a tool); if the waiter blocks its worker thread, the
 /// holder's tasks queued on that worker never run and neither side finishes.
 /// `block_in_place` hands the worker's queued tasks to other workers first.
-fn block_on_lock<T>(f: impl FnOnce() -> T) -> T {
+pub(crate) fn block_on_lock<T>(f: impl FnOnce() -> T) -> T {
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(f)
