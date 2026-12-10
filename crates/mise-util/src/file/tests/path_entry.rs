@@ -76,3 +76,18 @@ fn dispatch_dirs_include_another_data_dirs_shims() {
     symlink(&mise, bin.join("ruby")).unwrap();
     assert!(!is_mise_dispatch_dir(&bin));
 }
+
+#[cfg(windows)]
+#[test]
+fn dispatch_dirs_include_another_data_dirs_shims_by_marker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shims = tmp.path().join("shims");
+    fs::create_dir(&shims).unwrap();
+    assert!(!is_mise_dispatch_dir(&tmp.path().join("shims")));
+
+    // A directory is read once, so the marked one is another.
+    let marked = tmp.path().join("marked/shims");
+    fs::create_dir_all(&marked).unwrap();
+    fs::write(marked.join(".mode"), "file").unwrap();
+    assert!(is_mise_dispatch_dir(&marked));
+}

@@ -373,6 +373,18 @@ fn write_bootstrap_shims(
             return Err(err);
         }
     }
+
+    // Marks the directory as mise's for a process whose settings do not name it (see
+    // `file::is_mise_dispatch_dir`). `.version` is left to reshim, which rebuilds by it.
+    #[cfg(windows)]
+    {
+        let mode = shims_dir.join(".mode");
+        if !mode.exists()
+            && let Err(err) = file::write(&mode, effective_shim_mode(mise_bin).as_ref())
+        {
+            debug!("failed to write {}: {err:#}", display_path(&mode));
+        }
+    }
     Ok(None)
 }
 

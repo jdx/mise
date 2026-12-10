@@ -2681,9 +2681,9 @@ fn is_other_shims_dir(path: &Path, cwd: Option<&Path>) -> bool {
 
 fn holds_mise_shims(dir: &Path) -> bool {
     // Windows shims are copies or scripts rather than symlinks, so go by the marker that
-    // reshim writes beside them.
+    // mise writes beside them.
     if cfg!(windows) {
-        return dir.join(".mode").is_file() && dir.join(".version").is_file();
+        return dir.join(".mode").is_file();
     }
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
