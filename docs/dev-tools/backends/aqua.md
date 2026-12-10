@@ -202,6 +202,9 @@ other [http options](/dev-tools/backends/http.html#template-variables) set for t
 platform, such as `bin_path`:
 
 ```toml
+[tools."aqua:aws/aws-cli"]
+version = "latest"
+
 [tools."aqua:aws/aws-cli".platforms.windows-x64]
 url = "https://awscli.amazonaws.com/AWSCLIV2-{{ version }}.msi"
 bin_path = "Amazon/AWSCLIV2"

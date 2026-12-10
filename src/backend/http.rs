@@ -525,7 +525,7 @@ impl HttpBackend {
     // -------------------------------------------------------------------------
 
     /// Get the extraction cache used by installs opting into shared extraction.
-    fn tarballs_dir() -> PathBuf {
+    pub(crate) fn tarballs_dir() -> PathBuf {
         dirs::DATA.join(HTTP_TARBALLS_DIR)
     }
 

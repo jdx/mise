@@ -545,8 +545,12 @@ impl Backend for AquaBackend {
         // that cannot be read says nothing.
         let pkg = AQUA_REGISTRY.package(&self.id).await.ok()?;
         let target = PlatformTarget::from_current();
+        // The URL may come from the registry or from the tool's own config.
+        let ba = Arc::new((*self.ba).clone().for_registry_version(Some(version)));
+        let config = Config::get().await.ok()?;
+        let options = config.get_tool_opts_with_overrides(&ba).await.ok()?;
         if self
-            .has_url_fallback(&self.ba.opts(), version, &target)
+            .has_url_fallback(&options, version, &target)
             .await
             .ok()?
         {
@@ -572,7 +576,14 @@ impl Backend for AquaBackend {
             .url_fallback(&tv, &PlatformTarget::from_current())
             .await?
         {
-            return http.install_version_(ctx, tv).await;
+            // The installer may already have chosen the directory (the identity
+            // layout does). The http backend would otherwise use its sibling
+            // named after the version.
+            let exact = tv.install_path_is_exact;
+            tv.install_path_is_exact |= tv.install_path.is_some();
+            let mut tv = http.install_version_(ctx, tv).await?;
+            tv.install_path_is_exact = exact;
+            return Ok(tv);
         }
         let ResolvedPackage {
             platform_key,
@@ -779,11 +790,15 @@ impl Backend for AquaBackend {
     }
 
     async fn list_bin_paths(&self, config: &Arc<Config>, tv: &ToolVersion) -> Result<Vec<PathBuf>> {
-        if let Some(http) = self
-            .url_fallback(tv, &PlatformTarget::from_current())
-            .await?
+        // A directory supplied by `mise link` keeps its own layout.
+        if !is_user_linked(tv)
+            && let Some(http) = self
+                .url_fallback(tv, &PlatformTarget::from_current())
+                .await?
         {
-            return http.list_bin_paths(config, tv).await;
+            let mut tv = tv.clone();
+            tv.install_path = Some(tv.install_path());
+            return http.list_bin_paths(config, &tv).await;
         }
         let runtime_path = tv.runtime_path();
         let mise_bins_dir = tv.install_path().join(MISE_BINS_DIR);
@@ -889,6 +904,15 @@ impl Backend for AquaBackend {
         let request_options = tv.request.options().literal();
         let options = AquaOptions::new(&request_options);
         let mut result = options.lockfile_options().unwrap_or_default();
+        // A URL for this platform may install in place of the recipe, so what it
+        // downloads and how it is unpacked are part of the identity too.
+        let raw_options = tv.request.options();
+        if BackendOptions::new(&raw_options)
+            .platform_string_for_target_without_base("url", &PlatformTarget::from_current())
+            .is_some()
+        {
+            result.extend(HttpBackend::from_arg((*self.ba).clone()).install_identity_options(tv));
+        }
         for key in super::static_helpers::LISTING_ONLY_OPT_KEYS {
             result.remove(&format!("vars.{key}"));
         }
@@ -1291,9 +1315,28 @@ impl AquaBackend {
             return Ok(false);
         }
         let (os, arch) = Self::to_aqua_platform(target);
-        let libc = Self::target_variant_libc(target, self.tool_libc);
+        // The recipe the install itself would pick: the one for the tool's `libc`.
+        let tool_libc = AquaOptions::new(&options.literal())
+            .libc()?
+            .or(self.tool_libc);
+        let libc = Self::target_variant_libc(target, tool_libc);
         let pkg = AQUA_REGISTRY.package(&self.id).await?;
-        let pkg = lock_package_for_version(pkg, version, None, os, arch, libc.as_deref())?;
+        let for_tag = |tag: Option<&str>| {
+            lock_package_for_version(pkg.clone(), version, tag, os, arch, libc.as_deref())
+        };
+        // Overrides scoped by tag prefix need the release tag to pick one. If
+        // none can be picked, leave the install to the recipe and its error.
+        let pkg = match for_tag(None) {
+            Ok(pkg) => pkg,
+            Err(_) => {
+                let tags = self.get_version_tags().await?;
+                let tag = tags.iter().find(|(v, _)| v == version).map(|(_, tag)| tag);
+                match for_tag(tag.map(String::as_str)) {
+                    Ok(pkg) => pkg,
+                    Err(_) => return Ok(false),
+                }
+            }
+        };
         Ok(!is_platform_supported(&pkg.supported_envs, os, arch))
     }
 
@@ -5555,6 +5598,15 @@ fn ensure_url_safe_version(version: &str) -> Result<()> {
         bail!("invalid version {version:?}: contains a relative path segment");
     }
     Ok(())
+}
+
+/// Whether `tv` is a directory outside mise's own that `mise link` points at. The
+/// http backend's links into its extraction cache are not.
+fn is_user_linked(tv: &ToolVersion) -> bool {
+    matches!(
+        file::resolve_symlink(&tv.install_path()),
+        Ok(Some(target)) if target.is_absolute() && !target.starts_with(HttpBackend::tarballs_dir())
+    )
 }
 
 /// Reject a package the aqua registry says cannot be installed here: no asset,
