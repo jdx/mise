@@ -1309,7 +1309,11 @@ where
     // caller's pipe open until it exits (#15582).
     debug!("$ {} {}", program.display(), args.len());
     mise_util::windows_process::disinherit_std_handles();
-    let status = std::process::Command::new(&program).args(&args).status()?;
+    let mut command = std::process::Command::new(&program);
+    command.args(&args);
+    let status = command
+        .status()
+        .map_err(|err| crate::cmd::explain_spawn_error(&command, err))?;
     match status.code() {
         Some(code) => Err(crate::request_exit(code)),
         None => Err(eyre!("command failed: terminated by signal")),
