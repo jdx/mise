@@ -205,6 +205,26 @@ mise skills sync --dir .agents/skills --prune
 Automatic sync needs a mise project root, and changing directories does not
 trigger it. Reload skills in your agent if it does not notice the change.
 
+### Leave out one tool's skills {#leave-out-a-tools-skills}
+
+Installing a tool and handing its skills to your agent are separate choices. Set
+`skills = false` on a tool to keep it while leaving its skills out:
+
+```toml
+[tools]
+"packslip:github.com/jdx/hk" = { version = "latest", skills = false }
+```
+
+`mise skills sync` then links none of that tool's skills, and `mise skills ls`
+does not list them or report them missing. The option belongs to the config
+entry that sets it: a project that lists the tool again without it gets the
+tool's skills in the project's directory. Links sync already made stay until a
+sync with `--prune` (or [`skills.prune`](/configuration/settings.html#skills.prune))
+removes them. mise still fetches the skills at install time, so setting the
+option back to `true` needs only a sync, not a reinstall; turn off
+[`skills.fetch`](/configuration/settings.html#skills.fetch) to stop fetching
+skills for every tool.
+
 ### Skill settings {#choose-whether-to-fetch-or-generate-skills}
 
 | Setting                                                                 | Default | Effect                                                             |

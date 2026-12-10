@@ -18,6 +18,7 @@ pub const EPHEMERAL_OPT_KEYS: &[&str] = &[
     "version_order",
     "auto_update",
     "bump",
+    "skills",
 ];
 
 /// Options that hold nothing but credentials: the http backend's `headers`
@@ -637,6 +638,14 @@ impl ToolOptions {
         self.opts
             .get("bump")
             .is_none_or(|v| crate::backend::options::bool_value_or_default("bump", v, true))
+    }
+
+    /// False when the tool sets `skills = false`, which keeps the skills it
+    /// ships out of `mise skills sync` and `mise skills ls`.
+    pub fn skills_enabled(&self) -> bool {
+        self.opts
+            .get("skills")
+            .is_none_or(|v| crate::backend::options::bool_value_or_default("skills", v, true))
     }
 
     pub fn minimum_release_age(&self) -> Option<&str> {

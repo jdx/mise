@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+
+# `skills = false` on a tool keeps the tool and leaves its skills out of
+# `mise skills sync` and `mise skills ls`. The tool is a plugin whose install
+# lays down a packslip statement declaring one skill.
+make_plugin() {
+  local name="$1"
+  mkdir -p "$name/bin"
+  cat >"$name/bin/list-all" <<'SH'
+#!/usr/bin/env bash
+echo "1.0.0"
+SH
+  cat >"$name/bin/install" <<SH
+#!/usr/bin/env bash
+set -e
+mkdir -p "\$ASDF_INSTALL_PATH/bin" "\$ASDF_INSTALL_PATH/skill"
+echo "# $name \$ASDF_INSTALL_VERSION" >"\$ASDF_INSTALL_PATH/skill/SKILL.md"
+printf '#!/bin/sh\n' >"\$ASDF_INSTALL_PATH/bin/$name"
+chmod +x "\$ASDF_INSTALL_PATH/bin/$name"
+digest="\$(printf 'a%.0s' \$(seq 64))"
+cat >"\$ASDF_INSTALL_PATH/.mise-packslip.json" <<JSON
+{"_type":"https://in-toto.io/Statement/v1","subject":[{"name":"$name.tar.gz","digest":{"sha256":"\$digest"}}],"predicateType":"https://packslip.dev/release/v1","predicate":{"project":"github.com/test/$name","version":"\$ASDF_INSTALL_VERSION","published_at":"2026-09-01T00:00:00Z","artifacts":[{"name":"$name.tar.gz","size":1,"format":"tar.gz","bin":["bin/$name"]}],"resources":[{"kind":"skill","name":"$name","archive":"skill"}],"identity":{"scheme":"sigstore-oidc","key_id":"https://github.com/test/$name/.github/workflows/release.yml@refs/tags/v\$ASDF_INSTALL_VERSION","issuer":"https://token.actions.githubusercontent.com"}}}
+JSON
+SH
+  chmod +x "$name/bin/list-all" "$name/bin/install"
+  mise plugins link "$name" "$PWD/$name"
+}
+make_plugin wanted
+make_plugin unwanted
+
+mkdir project
+cd project || exit 1
+cat >mise.toml <<'TOML'
+[tools]
+wanted = "1.0.0"
+unwanted = { version = "1.0.0", skills = false }
+TOML
+mise install
+
+# Both tools are installed and on PATH; only one ships its skill.
+assert "mise x -- which unwanted" "$HOME/.local/share/mise/installs/unwanted/1.0.0/bin/unwanted"
+assert_contains "mise skills ls" "wanted"
+assert_not_contains "mise skills ls" "unwanted"
+mise skills sync --dir out
+assert_contains "cat out/wanted/SKILL.md" "# wanted 1.0.0"
+assert 'test -e out/unwanted; echo $?' "1"
+
+# Turning it back on needs only a sync: the skill was fetched at install time.
+cat >mise.toml <<'TOML'
+[tools]
+wanted = "1.0.0"
+unwanted = { version = "1.0.0", skills = true }
+TOML
+mise skills sync --dir out
+assert_contains "cat out/unwanted/SKILL.md" "# unwanted 1.0.0"
+
+# Turning it off again leaves the link until a pruning sync removes it.
+cat >mise.toml <<'TOML'
+[tools]
+wanted = "1.0.0"
+unwanted = { version = "1.0.0", skills = false }
+TOML
+mise skills sync --dir out
+assert 'test -e out/unwanted; echo $?' "0"
+mise skills sync --dir out --prune
+assert 'test -e out/unwanted; echo $?' "1"
+assert_contains "cat out/wanted/SKILL.md" "# wanted 1.0.0"
