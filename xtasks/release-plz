@@ -44,7 +44,7 @@ CRATES_IO_USER_AGENT="mise-release-plz (https://github.com/jdx/mise)"
 exists_on_crates() {
 	crate="$1"
 	version="$2"
-	if cargo info --registry "crates-io" --color never --quiet "$crate@$version" 2>/dev/null | grep -qE "^version:\s+$version\b"; then
+	if cargo info --registry "crates-io" --color never --quiet "$crate@$version" 2>/dev/null | grep -E "^version:\s+$version\b" >/dev/null; then
 		return 0
 	fi
 	if curl -fsSL --max-time 30 -A "$CRATES_IO_USER_AGENT" "https://crates.io/api/v1/crates/$crate/$version" >/dev/null 2>&1; then
@@ -180,8 +180,8 @@ set_workspace_path_dependency_versions() {
 	local new_version="$2"
 	local manifest
 	for manifest in Cargo.toml crates/*/Cargo.toml; do
-		if grep -E "^$dependency = \{" "$manifest" | grep -q 'path = "' &&
-			grep -E "^$dependency = \{" "$manifest" | grep -q 'version = "'; then
+		if grep -E "^$dependency = \{" "$manifest" | grep 'path = "' >/dev/null &&
+			grep -E "^$dependency = \{" "$manifest" | grep 'version = "' >/dev/null; then
 			set_path_dependency_version "$manifest" "$dependency" "$new_version"
 		fi
 	done
@@ -293,7 +293,7 @@ bump_subcrate_if_changed() {
 	year="$(date +%Y)"
 	month="$(date +%-m)"
 
-	if echo "$cur_version" | grep -qE "^$year\.$month\."; then
+	if echo "$cur_version" | grep -E "^$year\.$month\." >/dev/null; then
 		# Same year.month, bump patch (e.g., 2025.12.0 -> 2025.12.1)
 		bump_package_version "$crate_name" "$crate_dir/Cargo.toml" patch
 	else
@@ -341,7 +341,7 @@ bump_and_publish_subcrate() {
 	year="$(date +%Y)"
 	month="$(date +%-m)"
 
-	if echo "$cur_version" | grep -qE "^$year\.$month\."; then
+	if echo "$cur_version" | grep -E "^$year\.$month\." >/dev/null; then
 		# Same year.month, bump patch (e.g., 2025.12.0 -> 2025.12.1)
 		bump_package_version "$crate_name" "$crate_dir/Cargo.toml" patch
 	else

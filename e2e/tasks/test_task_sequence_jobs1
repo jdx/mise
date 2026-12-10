@@ -25,13 +25,13 @@ if [ "$exit_code" -ne 0 ]; then
   exit 1
 fi
 
-if ! echo "$output" | grep -q "A"; then
+if ! echo "$output" | grep "A" >/dev/null; then
   echo "Did not find output from task a"
   echo "$output"
   exit 1
 fi
 
-if ! echo "$output" | grep -q "B"; then
+if ! echo "$output" | grep "B" >/dev/null; then
   echo "Did not find output from task b"
   echo "$output"
   exit 1

@@ -26,7 +26,7 @@ if [ "$exit_code" -ne 1 ]; then
 fi
 
 # The second task should not have run
-if echo "$output" | grep -q "This should not run"; then
+if echo "$output" | grep "This should not run" >/dev/null; then
   echo "Second task ran when it shouldn't have"
   exit 1
 fi
@@ -41,7 +41,7 @@ if [ "$exit_code" -ne 1 ]; then
 fi
 
 # The second task SHOULD have run with --continue-on-error
-if ! echo "$output" | grep -q "This should not run"; then
+if ! echo "$output" | grep "This should not run" >/dev/null; then
   echo "Second task didn't run with --continue-on-error"
   exit 1
 fi

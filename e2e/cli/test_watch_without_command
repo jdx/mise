@@ -3,7 +3,7 @@
 # watchexec refuses --manual and --only-emit-events alongside a command, so
 # `mise watch` must not append `-- <mise> run <task>` when either is given.
 
-mise use -g watchexec@latest
+install_test_watchexec
 mkdir -p src
 cat <<'EOF' >mise.toml
 [tasks.example]
