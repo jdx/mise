@@ -15,7 +15,7 @@ output=$(mise install --verbose ruby@3.4.8 2>&1) || true
 echo "$output"
 
 # Check if attestation verification was attempted
-if echo "$output" | grep -q "verify GitHub artifact attestations"; then
+if echo "$output" | grep "verify GitHub artifact attestations" >/dev/null; then
   echo "✅ GitHub artifact attestations verification was attempted"
 else
   echo "❌ ERROR: GitHub artifact attestation verification message not found"

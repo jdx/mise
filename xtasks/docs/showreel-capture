@@ -211,7 +211,7 @@ expected_sha() {
 	# gpg may complain that it has no agent; the key is imported all the same
 	gpg --homedir "$g" --batch --no-autostart --quiet --import "$g/key.asc" 2>/dev/null || true
 	gpg --homedir "$g" --batch --no-autostart --with-colons --list-keys 2>/dev/null |
-		grep -q "^fpr:::::::::$release_fpr:" ||
+		grep "^fpr:::::::::$release_fpr:" >/dev/null ||
 		die "could not import the release key ($release_fpr) from SECURITY.md"
 	fetch "https://mise.jdx.dev/v$version/SHASUMS256.asc" "$work/SHASUMS256.asc" ||
 		die "could not download SHASUMS256.asc for mise $version"
@@ -401,9 +401,9 @@ boot_machine2() {
 	[ -z "${SHOWREEL_SYSTEMD_UNAVAILABLE:-}" ] || return 1
 	docker run -d --platform linux/amd64 --name "$name" --privileged --cgroupns=private \
 		--tmpfs /run --tmpfs /run/lock -e CAPTURE_IMAGE="$image_ref" "$tag2" >/dev/null 2>"$work/boot.err" || {
-		say "machine 2: privileged container refused: $(tr '\n' ' ' <"$work/boot.err")"
-		return 1
-	}
+			say "machine 2: privileged container refused: $(tr '\n' ' ' <"$work/boot.err")"
+			return 1
+		}
 	for _ in $(seq 1 60); do
 		state=$(docker exec "$name" systemctl is-system-running 2>/dev/null || true)
 		if { [ "$state" = running ] || [ "$state" = degraded ]; } &&

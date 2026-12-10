@@ -576,7 +576,7 @@ run_in_docker() {
   image="$(docker_e2e_image)"
   mise_bin="$(resolve_mise_bin)"
 
-  if ! file "$mise_bin" | grep -q "ELF"; then
+  if ! file "$mise_bin" | grep "ELF" >/dev/null; then
     err "The mise binary at '$mise_bin' is not a Linux ELF. On macOS, set MISE_E2E_BIN to a Linux-compiled mise binary."
     return 1
   fi

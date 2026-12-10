@@ -11,6 +11,12 @@ fail() {
   exit 1
 }
 
+# Real watcher tests need a published binary, not just the newest tag.
+# Watchexec 2.9.0 has no release assets.
+install_test_watchexec() {
+  mise use -g watchexec@2.8.0
+}
+
 # Portable timeout helper for e2e tests.
 # Uses system timeout/gtimeout when available, otherwise falls back to a
 # shell implementation that returns 124 on timeout.
