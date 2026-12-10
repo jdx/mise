@@ -1246,7 +1246,7 @@ impl Run {
             .clone()
             .filter(|path| !path.as_os_str().is_empty() && !self.only_prints_help());
         let Some(report_path) = report_path else {
-            return self.run_tasks().await;
+            return self.run_tasks(None).await;
         };
         // `mise run` rejects the flag or its env var with `--dry-run`, but a bare
         // `mise --dry-run <task>` builds this command without that check, so it is
@@ -1262,8 +1262,8 @@ impl Run {
         let report = Arc::new(RunReport::new());
         self.run_report = Some(report.clone());
         // Writes on drop too, for a Ctrl-C that drops this future before it returns.
-        let writer = RunReportWriter::new(report_path, report);
-        let result = self.run_tasks().await;
+        let mut writer = RunReportWriter::new(report_path, report);
+        let result = self.run_tasks(Some(&mut writer)).await;
         let path = writer.path().to_path_buf();
         let written = writer.finish(result.is_err(), ctrlc::is_cancelled());
         match (result, written) {
@@ -1278,7 +1278,7 @@ impl Run {
         }
     }
 
-    async fn run_tasks(mut self) -> Result<()> {
+    async fn run_tasks(mut self, report_writer: Option<&mut RunReportWriter>) -> Result<()> {
         // Check help flags before doing any work
         if self.task.as_deref() == Some("-h") {
             miseprint!("{}", render_subcommand_help("run", false))?;
@@ -1300,7 +1300,14 @@ impl Run {
 
         if let Some(rev) = &self.at {
             let args = crate::cli::run_at_child_args(&env::ARGS.read().unwrap());
-            return super::run_at::run(rev, self.at_setup.as_deref(), self.dry_run, args).await;
+            return super::run_at::run(
+                rev,
+                self.at_setup.as_deref(),
+                self.dry_run,
+                args,
+                report_writer,
+            )
+            .await;
         }
 
         // Unescape task args early so we can check for help flags

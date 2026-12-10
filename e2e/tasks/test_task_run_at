@@ -36,6 +36,9 @@ run = "cat sub/version.txt; cat \"$(git -C sub rev-parse --git-path objects/info
 [tasks.fail]
 run = "exit 7"
 
+[tasks.slow]
+run = "sleep 10"
+
 [tasks.setup-check]
 run = "cat setup.txt"
 
@@ -107,6 +110,22 @@ assert_fail "mise run --at HEAD~1 fail"
 
 assert 'mise run --at HEAD~1 fail || echo exit=$?' "exit=7"
 assert_fail "mise run --at no-such-rev hi" "is not a commit"
+
+# Revision runs preserve the child's task statuses and the caller's report path.
+mkdir ../reports
+report="$PWD/../reports/absolute.json"
+assert "mise run --at HEAD~1 --report-file '$report' hi" "version-one"
+assert "jq -r '[.status, .tasks[0].name, .tasks[0].status] | @tsv' '$report'" $'passed\thi\tpassed'
+
+assert 'mise -C pkg run --at HEAD~1 --report-file ../../reports/relative.json fail || echo exit=$?' "exit=7"
+assert "jq -r '.tasks[0] | [.name, .status, .exit_code] | @tsv' ../reports/relative.json" $'fail\tfailed\t7'
+
+assert_fail "MISE_TASK_REPORT_FILE=../reports/timeout.json mise run --at HEAD~1 --timeout 1s slow"
+assert "jq -r '[.status, .tasks[0].name, .tasks[0].status] | @tsv' ../reports/timeout.json" $'timed_out\tslow\tcancelled'
+
+# A setup failure writes a new failed report with no scheduled tasks.
+assert_fail "mise run --at HEAD~1 --report-file '$report' --at-setup 'exit 8' hi" "--at-setup command failed"
+assert "jq -r '[.status, (.tasks | length)] | @tsv' '$report'" $'failed\t0'
 
 # Config above the worktree is not REV's and is not looked up: neither in the
 # temporary directory nor in the state directory that holds the worktrees.
