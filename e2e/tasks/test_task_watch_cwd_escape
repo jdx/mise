@@ -5,7 +5,8 @@
 # has to widen up to the common ancestor so watchexec's filter actually
 # matches the out-of-cwd source file when it changes.
 
-mise use -g watchexec
+# Pinned: a new watchexec release can ship without assets (v2.9.0 did).
+mise use -g watchexec@2.8.0
 
 mkdir -p packages/foo shared/src
 

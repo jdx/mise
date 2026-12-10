@@ -8,7 +8,8 @@
 # `-E dev` after `watch` is mise's environment flag, not watchexec's `--env`,
 # which is spelled `--watchexec-env` instead.
 
-mise use -g watchexec@latest
+# Pinned: a new watchexec release can ship without assets (v2.9.0 did).
+mise use -g watchexec@2.8.0
 mkdir -p src
 cat <<'EOF' >mise.toml
 [tasks.example]

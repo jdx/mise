@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 
-mise use -g watchexec@latest
+# Pinned: a new watchexec release can ship without assets (v2.9.0 did).
+mise use -g watchexec@2.8.0
 
 git init -q
 

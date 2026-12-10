@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 
 mise use dummy@latest
-mise use -g watchexec@latest
+# Pinned: a new watchexec release can ship without assets (v2.9.0 did).
+mise use -g watchexec@2.8.0
 
 mise tasks add example -- echo 'running example'
 

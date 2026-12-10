@@ -7,7 +7,8 @@
 # second until mise exits rather than once after a fixed sleep. Repeated
 # touches cannot add runs: mise has stopped watching after the first.
 
-mise use -g watchexec@latest
+# Pinned: a new watchexec release can ship without assets (v2.9.0 did).
+mise use -g watchexec@2.8.0
 mkdir -p src
 cat <<'EOF' >mise.toml
 [tasks.build]
