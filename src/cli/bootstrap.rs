@@ -3495,14 +3495,21 @@ impl Bootstrap {
         if skip.contains(&BootstrapPart::Shell) {
             debug!("bootstrap: shell activation skipped");
         } else {
-            let activations = dry_run_config_files
+            let dry_run_view = dry_run_config_files
                 .as_ref()
-                .map(|files| {
-                    system::shell_activation_from_config_files(&system::bootstrap_host::view_map(
-                        files,
-                    ))
-                })
-                .unwrap_or_else(|| system::shell_activation_from_config(&config));
+                .map(system::bootstrap_host::view_map);
+            let live_view;
+            let config_files = match &dry_run_view {
+                Some(files) => files,
+                None => {
+                    live_view = system::host::BootstrapConfig::config_files(config.as_ref());
+                    &live_view
+                }
+            };
+            let activations = match &as_user {
+                Some(user) => system::shell_activation_for_login_shell(config_files, &user.shell),
+                None => system::shell_activation_from_config_files(config_files),
+            };
             if activations.is_empty() {
                 debug!("bootstrap: no [bootstrap.mise_shell_activate] configured, skipping");
             } else if let Some(user) = &as_user {

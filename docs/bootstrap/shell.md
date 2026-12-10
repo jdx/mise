@@ -88,6 +88,9 @@ not always the shell you typed the command in. To pick one for a single run, set
 MISE_SHELL=fish mise bootstrap mise-shell-activate apply
 ```
 
+When a root `mise bootstrap` acts for another account, as scheduled runs from
+`mise bootstrap pull install --user` do, `auto` uses that account's login shell.
+
 `auto` takes the same values as a shell key, and named keys override it. This
 writes the user's own shell files and always the Bash ones:
 

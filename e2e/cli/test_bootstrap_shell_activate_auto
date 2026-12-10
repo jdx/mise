@@ -22,6 +22,24 @@ assert_not_contains_text "$status_json" '"shell": "zsh"'
 
 assert_contains "SHELL=/bin/sh mise bootstrap mise-shell-activate status 2>&1" "does not name bash, zsh, or fish"
 
+# a named shell key overrides auto for the same shell
+cat <<'EOF' >mise.toml
+[bootstrap.mise_shell_activate]
+auto = true
+zsh = false
+EOF
+status_json="$(SHELL=/usr/bin/zsh mise bootstrap mise-shell-activate status --json)"
+assert_not_contains_text "$status_json" '"shell": "zsh"'
+
+cat <<'EOF' >mise.toml
+[bootstrap.mise_shell_activate]
+auto = "shims"
+zsh = "activate"
+EOF
+status_json="$(SHELL=/usr/bin/zsh mise bootstrap mise-shell-activate status --json)"
+assert_contains_text "$status_json" '"mode": "activate"'
+assert_not_contains_text "$status_json" '"mode": "shims"'
+
 # named keys add to and override auto
 cat <<'EOF' >mise.toml
 [bootstrap.mise_shell_activate]

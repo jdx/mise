@@ -2156,13 +2156,31 @@ pub fn shell_activation_from_config(config: &Config) -> Vec<ShellActivationReque
 }
 
 pub fn shell_activation_from_config_files(config_files: &ConfigMap) -> Vec<ShellActivationRequest> {
-    let explicit_files = files::files_from_config_files(config_files);
-    let explicit_edits = edits::edits_from_config_files(config_files);
-    let mut merged: IndexMap<ShellActivationTarget, Option<ShellActivationMode>> = IndexMap::new();
     let user_shell = detect_user_shell(
         std::env::var("MISE_SHELL").ok(),
         std::env::var("SHELL").ok(),
     );
+    shell_activation_for_user_shell(config_files, user_shell)
+}
+
+/// [`shell_activation_from_config_files`] for an account with this login shell,
+/// as its own mise would see it: a root bootstrap acting for the account must
+/// not resolve `auto` from root's environment.
+pub fn shell_activation_for_login_shell(
+    config_files: &ConfigMap,
+    login_shell: &Path,
+) -> Vec<ShellActivationRequest> {
+    let user_shell = detect_user_shell(None, login_shell.to_str().map(String::from));
+    shell_activation_for_user_shell(config_files, user_shell)
+}
+
+fn shell_activation_for_user_shell(
+    config_files: &ConfigMap,
+    user_shell: Option<ShellActivationShell>,
+) -> Vec<ShellActivationRequest> {
+    let explicit_files = files::files_from_config_files(config_files);
+    let explicit_edits = edits::edits_from_config_files(config_files);
+    let mut merged: IndexMap<ShellActivationTarget, Option<ShellActivationMode>> = IndexMap::new();
     // config_files is ordered local -> global; reverse for global -> local
     for cf in config_files.values().rev() {
         if let Some(sys) = cf.bootstrap_config() {
@@ -2265,8 +2283,8 @@ fn detect_user_shell(
 ) -> Option<ShellActivationShell> {
     let value = mise_shell.or(shell)?;
     // `SHELL` may be a Windows path under Git Bash or MSYS2
-    let name = value.rsplit(['/', '\\']).next()?;
-    ShellActivationShell::parse(name.strip_suffix(".exe").unwrap_or(name))
+    let name = value.rsplit(['/', '\\']).next()?.to_lowercase();
+    ShellActivationShell::parse(name.strip_suffix(".exe").unwrap_or(&name))
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -5014,7 +5032,7 @@ value = []"#;
             Some(ShellActivationShell::Zsh)
         );
         assert_eq!(
-            detect(None, Some(r"C:\Git\usr\bin\bash.exe")),
+            detect(None, Some(r"C:\Git\usr\bin\Bash.EXE")),
             Some(ShellActivationShell::Bash)
         );
         assert_eq!(
