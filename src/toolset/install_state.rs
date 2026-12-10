@@ -962,9 +962,12 @@ fn merge_plugin_tools(tools: &mut InstallStateTools, plugins: &InstallStatePlugi
                 opts: BTreeMap::new(),
                 installs_path: None,
             });
-        // Installed metadata describes the versions already on disk. Plugin
-        // discovery should only supply an identity when no metadata exists.
-        tool.full.get_or_insert(full);
+        // A configured plugin can be registered as asdf before its first
+        // clone reveals a different type. Refresh that placeholder, but keep
+        // the recorded identity of versions already on disk.
+        if tool.versions.is_empty() || tool.full.is_none() {
+            tool.full = Some(full);
+        }
     }
 }
 
@@ -1976,6 +1979,19 @@ mod tests {
             tools["babashka"].full.as_deref(),
             Some("github:babashka/babashka")
         );
+    }
+
+    #[test]
+    fn plugin_discovery_refreshes_the_preclone_backend() {
+        let mut tools = BTreeMap::new();
+        let mut plugins = BTreeMap::from([("example".to_string(), PluginType::Asdf)]);
+
+        merge_plugin_tools(&mut tools, &plugins);
+        assert_eq!(tools["example"].full.as_deref(), Some("asdf:example"));
+
+        plugins.insert("example".to_string(), PluginType::VfoxBackend);
+        merge_plugin_tools(&mut tools, &plugins);
+        assert_eq!(tools["example"].full.as_deref(), Some("example"));
     }
 
     #[test]
