@@ -11,7 +11,7 @@ mise generate tool-stub test-jq \
   --bootstrap
 
 # Basic structure checks
-if ! head -1 test-jq | grep -q '#!/usr/bin/env bash'; then
+if ! head -1 test-jq | grep '#!/usr/bin/env bash' >/dev/null; then
   echo "FAIL: Expected bash shebang"
   exit 1
 fi
@@ -65,7 +65,7 @@ fi
 # Actually execute the stub - it should find mise on PATH (since we're running under mise)
 # and run jq --version successfully
 OUTPUT=$(./test-jq --version 2>&1)
-if ! echo "$OUTPUT" | grep -q "jq-"; then
+if ! echo "$OUTPUT" | grep "jq-" >/dev/null; then
   echo "FAIL: Expected jq version output, got: $OUTPUT"
   exit 1
 fi

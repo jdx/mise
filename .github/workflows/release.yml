@@ -765,7 +765,8 @@ jobs:
             bin/mise/bin/mise completion "$shell" > "mise.$shell"
             test -s "mise.$shell"
             grep -Fq '__complete_word__' "mise.$shell"
-            bin/mise/bin/mise __complete_word__ --shell "$shell" --line 'mise ins' | grep -Fq -- 'install'
+            completion=$(bin/mise/bin/mise __complete_word__ --shell "$shell" --line 'mise ins')
+            grep -Fq -- 'install' <<< "$completion"
           done
           bash -n mise.bash
       - name: Publish the CLI specification and completions
@@ -944,7 +945,8 @@ jobs:
             bin/mise/bin/mise completion "$shell" > "mise.$shell"
             test -s "mise.$shell"
             grep -Fq '__complete_word__' "mise.$shell"
-            bin/mise/bin/mise __complete_word__ --shell "$shell" --line 'mise ins' | grep -Fq -- 'install'
+            completion=$(bin/mise/bin/mise __complete_word__ --shell "$shell" --line 'mise ins')
+            grep -Fq -- 'install' <<< "$completion"
           done
           bash -n mise.bash
       - name: Publish the CLI specification and completions
