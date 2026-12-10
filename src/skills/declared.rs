@@ -154,6 +154,49 @@ impl Declaration {
         Some(config_root(&self.config).join(dir).components().collect())
     }
 
+    /// The directories `dirs` names, under the root that `skills.dirs` (or
+    /// `skills.global_dirs` for a global skill) is relative to. One that is
+    /// not among those links nothing, which is reported.
+    fn link_dirs(&self, config: &Config) -> Vec<PathBuf> {
+        if self.decl.dirs.is_empty() {
+            return vec![];
+        }
+        let global = is_global_config(&self.config);
+        let root = if global {
+            dirs::HOME.to_path_buf()
+        } else {
+            config
+                .project_root
+                .clone()
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_default()
+        };
+        let targets = if global {
+            super::global_targets()
+        } else {
+            super::project_targets(&root)
+        };
+        self.decl
+            .dirs
+            .iter()
+            .map(|written| {
+                let dir = root.join(file::replace_path(written));
+                if !targets.iter().any(|target| target.writes(&dir)) {
+                    warn_once!(
+                        "skill {} lists {written} in `dirs`, which is not a directory mise links skills into{}",
+                        self.name,
+                        if global {
+                            "; add it to `skills.global_dirs` or `skills.dirs`"
+                        } else {
+                            "; add it to `skills.dirs`"
+                        }
+                    );
+                }
+                dir
+            })
+            .collect()
+    }
+
     /// Whether mise fetches the skill, which is what there is to lock and
     /// upgrade.
     fn is_remote(&self) -> bool {
@@ -755,6 +798,7 @@ fn every_declaration(
 pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkills> {
     let mut skills = DeclaredSkills::default();
     for declaration in declarations(config, scope)? {
+        let dirs = declaration.link_dirs(config);
         if let Some(dir) = declaration.local_dir() {
             match local_problem(&dir) {
                 None => skills.found.push(Skill {
@@ -763,6 +807,7 @@ pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkil
                     version: LOCAL_VERSION.to_string(),
                     path: dir,
                     local: true,
+                    dirs,
                 }),
                 Some(why) => skills.missing.push(MissingSkill {
                     name: declaration.name,
@@ -781,6 +826,7 @@ pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkil
                 version: fetched.pin.label().to_string(),
                 path: fetched.dir,
                 local: false,
+                dirs,
             }),
             None => {
                 let why = declaration.why_missing();

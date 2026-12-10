@@ -25,6 +25,10 @@ use crate::skills::{PlannedSync, Skill, SkillsScope, SkillsTarget};
 /// `skills.prune` setting.
 /// A real directory or a link of your own at a skill's name is left alone and
 /// reported.
+///
+/// A `[skills]` entry with `dirs` is linked only into those directories, and
+/// --prune removes the links mise made for it elsewhere. --dir takes every
+/// skill.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
@@ -96,7 +100,12 @@ impl SkillsSync {
                     warned.insert(missing);
                 }
             }
-            collected.push((sync.target, skills.found));
+            // `--dir` names the directory outright, so it takes every skill
+            let found = match self.dir {
+                Some(_) => skills.found,
+                None => crate::skills::skills_for(&sync.target, skills.found),
+            };
+            collected.push((sync.target, found));
         }
         if !prune && collected.iter().all(|(_, skills)| skills.is_empty()) {
             if warned.is_empty() {

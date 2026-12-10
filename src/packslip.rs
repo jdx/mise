@@ -1070,6 +1070,7 @@ pub(crate) fn skills_of(
                     version: version.to_string(),
                     path,
                     local: false,
+                    dirs: vec![],
                 },
             )),
             // Declared, and nothing on disk behind it. Silently dropping it

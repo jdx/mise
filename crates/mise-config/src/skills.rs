@@ -43,6 +43,10 @@ pub struct SkillDecl {
     #[serde(default, deserialize_with = "deserialize_patches")]
     #[schemars(inner(regex(pattern = r"^[^\x00-\x1f\x7f-\x9f]+$")))]
     pub patches: Vec<String>,
+    /// the directories `mise skills sync` links the skill into, from those of the `skills.dirs` setting (`skills.global_dirs` for a global skill); every one of them when omitted
+    #[serde(default, deserialize_with = "deserialize_dirs")]
+    #[schemars(length(min = 1), inner(regex(pattern = r"^[^\x00-\x1f\x7f-\x9f]+$")))]
+    pub dirs: Vec<String>,
 }
 
 impl SkillDecl {
@@ -230,6 +234,21 @@ fn deserialize_patches<'de, D: Deserializer<'de>>(
     Ok(patches)
 }
 
+fn deserialize_dirs<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    let dirs = Vec::<String>::deserialize(deserializer)?;
+    // An empty list would link the skill nowhere, which omitting it never means.
+    if dirs.is_empty()
+        || dirs
+            .iter()
+            .any(|d| d.is_empty() || d.chars().any(char::is_control))
+    {
+        return Err(D::Error::custom(format!(
+            "invalid skill dirs {dirs:?}: expected one or more directories; omit `dirs` to link into every one"
+        )));
+    }
+    Ok(dirs)
+}
+
 /// The `[skills]` table, refusing a name that could not be linked.
 pub fn deserialize_skills<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -348,6 +367,15 @@ mod tests {
     }
 
     #[test]
+    fn a_skill_names_its_directories() {
+        for source in ["github:o/r", "path:x"] {
+            let body =
+                format!("[skills.web]\nsource = \"{source}\"\ndirs = [\".claude/skills\"]\n");
+            assert_eq!(parse(&body).unwrap()["web"].dirs, [".claude/skills"]);
+        }
+    }
+
+    #[test]
     fn values_that_would_escape_are_refused() {
         for body in [
             "[skills.web]\nsource = \"o/r\"\n",
@@ -381,6 +409,9 @@ mod tests {
             "[skills.lpt1]\nsource = \"github:o/r\"\n",
             "[skills.\"COM¹\"]\nsource = \"github:o/r\"\n",
             "[skills.web]\nsource = \"github:o/r\"\nbranch = \"main\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\ndirs = []\n",
+            "[skills.web]\nsource = \"github:o/r\"\ndirs = [\"\"]\n",
+            "[skills.web]\nsource = \"github:o/r\"\ndirs = \".claude/skills\"\n",
             "[skills.web]\nsource = \"github:o/r\"\nref = \"main\"\nversion = \"2\"\n",
             "[skills.web]\nsource = \"github:o/r\"\nversion = \"\"\n",
             "[skills.web]\nsource = \"github:o/r\"\nversion = \"ref:main\"\n",

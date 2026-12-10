@@ -172,11 +172,42 @@ dirs = [".agents/skills", ".claude/skills", ".github/skills", ".windsurf/skills"
 global_dirs = [".agents/skills", ".claude/skills", ".copilot/skills", ".codeium/windsurf/skills"]
 ```
 
-Every directory gets the same links, and `--prune` and the git exclude block work
+Every directory gets the same links, unless a declared skill
+[names its own](#link-a-skill-into-only-some-directories), and `--prune` and the git exclude block work
 in each. Without [`skills.global_dirs`](/configuration/settings.html#skills.global_dirs),
 the home directory uses the same list as a project. mise no longer visits a
 directory you take off a list, so remove the links there yourself, or run
 `mise skills sync --dir <dir> --prune` with the skills removed.
+
+#### Link a skill into only some directories
+
+A skill that [`[skills]` declares](#declared-skills) can name the directories it
+belongs in with `dirs`. This links `review` into both directories and `triage`
+only into `.claude/skills`:
+
+```toml
+[settings]
+experimental = true
+
+[settings.skills]
+dirs = [".agents/skills", ".claude/skills"]
+
+[skills.review]
+source = "github:example/team-skills"
+
+[skills.triage]
+source = "github:example/team-skills"
+dirs = [".claude/skills"]
+```
+
+Each entry names one of the directories sync already links into: those of
+`skills.dirs`, or `skills.global_dirs` for a skill the global config declares.
+mise warns about one that is not among them and does not link the skill there. If
+you add `dirs` to a skill that is already linked, `mise skills sync --prune`
+removes the links mise made in the other directories. `mise skills sync --dir`
+ignores `dirs` and links every skill into the directory you give it.
+
+Skills that tools ship have no `dirs` and go into every directory.
 
 ### Keep project links up to date
 

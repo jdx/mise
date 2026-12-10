@@ -28,6 +28,10 @@ mise replaces only the links it made, which it records in
 A real directory or a link of your own at a skill's name is left alone and
 reported.
 
+A `[skills]` entry with `dirs` is linked only into those directories, and
+--prune removes the links mise made for it elsewhere. --dir takes every
+skill.
+
 ## Flags
 - **`--dir <DIR>`** — The directory to link skills into
 - **`-g --global`** — Link into the skill directories under your home directory instead of the project's
