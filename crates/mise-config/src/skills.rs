@@ -10,7 +10,7 @@ use serde::{Deserialize, Deserializer};
 // The doc comments on these types are their descriptions in schema/mise.json, which editors show
 // to users. Notes for Rust readers go in plain comments.
 
-/// A skill directory, in a GitHub repository or on this machine.
+/// A skill directory, in a GitHub or GitHub Enterprise repository or on this machine.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend(
@@ -19,10 +19,10 @@ use serde::{Deserialize, Deserializer};
     "then" = {"properties": {"path": false, "ref": false, "version": false, "patches": {"type": "array", "maxItems": 0}}}
 ))]
 pub struct SkillDecl {
-    /// the repository that holds the skill, as `github:owner/repo`, or the skill's directory as `path:dir`, relative to the config root
+    /// the repository that holds the skill, as `github:owner/repo` (`github:host/owner/repo` for a host in `github.enterprise_hosts`), or the skill's directory as `path:dir`, relative to the config root
     #[serde(deserialize_with = "deserialize_source")]
     #[schemars(regex(
-        pattern = r"^(github:(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?$)[A-Za-z0-9_.-]+|path:[^\x00-\x1f\x7f-\x9f]+)$"
+        pattern = r"^(github:(?!github\.com/)([A-Za-z0-9][A-Za-z0-9-]*(\.[A-Za-z0-9-]+)+/)?(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?$)[A-Za-z0-9_.-]+|path:[^\x00-\x1f\x7f-\x9f]+)$"
     ))]
     pub source: String,
     /// the skill's directory in the repository, the one that holds SKILL.md, or `.` for the repository's root; `skills/<name>` when omitted
@@ -75,11 +75,21 @@ impl SkillDecl {
         Ok(decl)
     }
 
-    /// `owner/repo` of the GitHub repository `source` names.
-    pub fn repo(&self) -> &str {
+    /// What follows `github:` in `source`.
+    pub fn repo_spec(&self) -> &str {
         self.source
             .strip_prefix(GITHUB_PREFIX)
             .unwrap_or(&self.source)
+    }
+
+    /// The GitHub Enterprise host `source` names, `None` for github.com.
+    pub fn host(&self) -> Option<&str> {
+        split_host(self.repo_spec()).0
+    }
+
+    /// `owner/repo` of the repository `source` names.
+    pub fn repo(&self) -> &str {
+        split_host(self.repo_spec()).1
     }
 
     /// The skill's directory in the repository, for the skill called `name`.
@@ -133,6 +143,26 @@ fn is_skill_name(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
+/// `[host/]owner/repo` as the host, if one is named, and `owner/repo`.
+fn split_host(spec: &str) -> (Option<&str>, &str) {
+    match spec.split_once('/') {
+        Some((host, repo)) if repo.contains('/') => (Some(host), repo),
+        _ => (None, spec),
+    }
+}
+
+/// A host name with a domain, which no GitHub owner can be mistaken for.
+/// github.com is left out: `github:owner/repo` is how its repositories are
+/// written.
+fn is_enterprise_host(host: &str) -> bool {
+    !host.eq_ignore_ascii_case("github.com")
+        && host.contains('.')
+        && host.split('.').all(|label| {
+            !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+        && !host.starts_with('-')
+}
+
 fn is_repo_part(part: &str) -> bool {
     !part.is_empty()
         && part != "."
@@ -155,14 +185,17 @@ fn deserialize_source<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Stri
     let source = String::deserialize(deserializer)?;
     let valid = match source.strip_prefix(PATH_PREFIX) {
         Some(dir) => !dir.is_empty() && !dir.chars().any(char::is_control),
-        None => source
-            .strip_prefix(GITHUB_PREFIX)
-            .and_then(|repo| repo.split_once('/'))
-            .is_some_and(|(owner, repo)| is_repo_part(owner) && is_repo_part(repo)),
+        None => source.strip_prefix(GITHUB_PREFIX).is_some_and(|spec| {
+            let (host, repo) = split_host(spec);
+            host.is_none_or(is_enterprise_host)
+                && repo
+                    .split_once('/')
+                    .is_some_and(|(owner, repo)| is_repo_part(owner) && is_repo_part(repo))
+        }),
     };
     if !valid {
         return Err(D::Error::custom(format!(
-            "invalid skill source {source:?}: expected github:owner/repo or path:dir"
+            "invalid skill source {source:?}: expected github:owner/repo, github:host/owner/repo or path:dir"
         )));
     }
     Ok(source)
@@ -327,6 +360,15 @@ mod tests {
     }
 
     #[test]
+    fn a_skill_can_come_from_an_enterprise_host() {
+        let skills = parse("[skills.web]\nsource = \"github:ghe.example.com/o/r\"\n").unwrap();
+        assert_eq!(skills["web"].host(), Some("ghe.example.com"));
+        assert_eq!(skills["web"].repo(), "o/r");
+        let skills = parse("[skills.web]\nsource = \"github:o/r\"\n").unwrap();
+        assert_eq!(skills["web"].host(), None);
+    }
+
+    #[test]
     fn a_new_entry_is_checked_and_omits_the_default_path() {
         let decl = SkillDecl::new("web", "o/r", "skills/web", Some("main")).unwrap();
         assert_eq!(decl.source, "github:o/r");
@@ -360,6 +402,9 @@ mod tests {
             "[skills.web]\nsource = \"github:o/r\"\npatches = [\"\"]\n",
             "[skills.web]\nsource = \"github:o\"\n",
             "[skills.web]\nsource = \"github:o/r/s\"\n",
+            "[skills.web]\nsource = \"github:github.com/o/r\"\n",
+            "[skills.web]\nsource = \"github:a..b/o/r\"\n",
+            "[skills.web]\nsource = \"github:ghe.example.com/o/r/s\"\n",
             "[skills.web]\nsource = \"github:../r\"\n",
             "[skills.web]\nsource = \"github:o/r\"\npath = \"../x\"\n",
             "[skills.web]\nsource = \"github:o/r\"\npath = \"/x\"\n",

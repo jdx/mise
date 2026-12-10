@@ -184,8 +184,27 @@ impl Declaration {
         )
     }
 
+    /// The REST API of the host the skill comes from. An Enterprise host has
+    /// to be one the user listed, as a project's config names it and the
+    /// user's token goes to it.
+    fn api_url(&self) -> Result<String> {
+        let Some(host) = self.decl.host() else {
+            return Ok(github::API_URL.to_string());
+        };
+        enterprise_api_url(host, &Settings::get().github.enterprise_hosts).ok_or_else(|| {
+            eyre!(
+                "{host} is not a GitHub Enterprise host mise knows. Add it to \
+                 `github.enterprise_hosts` in your global config, or set \
+                 MISE_GITHUB_ENTERPRISE_HOSTS"
+            )
+        })
+    }
+
     fn repo_dir(&self) -> PathBuf {
-        store_dir().join("github.com").join(self.decl.repo())
+        let host = self.decl.host().unwrap_or("github.com");
+        store_dir()
+            .join(host.to_ascii_lowercase())
+            .join(self.decl.repo())
     }
 
     /// Where the commit a branch, tag or version resolved to is remembered, so that a
@@ -447,10 +466,13 @@ impl Declaration {
         let source = BackendArg::from(self.decl.source.as_str());
         let cutoff = resolve_before_date_for_tool(&source, cutoff, None)?;
         let repo = self.decl.repo();
+        let api_url = self.api_url()?;
         if let Some(version) = &self.decl.version {
             let in_use = keep.and_then(|pin| pin.tag.as_deref());
-            let tag = resolve_release_tag(repo, version, cutoff, in_use).await?;
-            let commit = github::resolve_commit(repo, &format!("refs/tags/{tag}")).await?;
+            let spec = self.decl.repo_spec();
+            let tag = resolve_release_tag(&api_url, spec, repo, version, cutoff, in_use).await?;
+            let tag_ref = format!("refs/tags/{tag}");
+            let commit = github::resolve_commit_from(&api_url, repo, &tag_ref).await?;
             return Ok(Pin {
                 commit,
                 tag: Some(tag),
@@ -459,8 +481,10 @@ impl Declaration {
         let git_ref = self.requested();
         let keep = keep.map(|pin| pin.commit.as_str());
         let commit = match cutoff {
-            Some(cutoff) => github::resolve_commit_before(repo, git_ref, cutoff, keep).await?,
-            None => github::resolve_commit(repo, git_ref).await?,
+            Some(cutoff) => {
+                github::resolve_commit_before_from(&api_url, repo, git_ref, cutoff, keep).await?
+            }
+            None => github::resolve_commit_from(&api_url, repo, git_ref).await?,
         };
         Ok(Pin::of(commit))
     }
@@ -509,6 +533,23 @@ struct Mismatch {
     commit: String,
     found: String,
     expected: String,
+}
+
+/// The REST API of `host`, if `listed` (`github.enterprise_hosts`) names it.
+fn enterprise_api_url(host: &str, listed: &[String]) -> Option<String> {
+    let host = host.to_ascii_lowercase();
+    listed
+        .iter()
+        .any(|l| l.trim().trim_end_matches('.').eq_ignore_ascii_case(&host))
+        .then(|| {
+            // GitHub Enterprise Cloud with data residency has its API on a
+            // host of its own, and a Server under a path
+            if host.ends_with(".ghe.com") {
+                format!("https://api.{host}")
+            } else {
+                format!("https://{host}{}", github::API_PATH)
+            }
+        })
 }
 
 fn digest_file(skill_dir: &Path) -> PathBuf {
@@ -1568,7 +1609,13 @@ async fn fetch(
                 let staging = packslip::staging_dir(&dest)?;
                 let built = async {
                     let dir = skills::dir_in_repo(&path);
-                    packslip::fetch_repo_dir(repo, &commit, dir, &staging, pr).await?;
+                    let api_url = declaration.api_url()?;
+                    let source = packslip::RepoCommit {
+                        api_url: &api_url,
+                        repo,
+                        commit: &commit,
+                    };
+                    packslip::fetch_repo_dir(source, dir, &staging, pr).await?;
                     ensure!(
                         staging.join("SKILL.md").is_file(),
                         "{} at {commit} holds no SKILL.md",
@@ -1727,6 +1774,21 @@ mod tests {
             assert_eq!(Pin::parse(&pin.record()), Some(pin));
         }
         assert_eq!(Pin::parse("not a commit\nv2.0.0"), None);
+    }
+
+    #[test]
+    fn only_a_listed_enterprise_host_has_an_api() {
+        let listed = ["GHE.example.com.".to_string(), "corp.ghe.com".to_string()];
+        let api_url = |host| enterprise_api_url(host, &listed);
+        assert_eq!(
+            api_url("ghe.example.com").as_deref(),
+            Some("https://ghe.example.com/api/v3")
+        );
+        assert_eq!(
+            api_url("corp.ghe.com").as_deref(),
+            Some("https://api.corp.ghe.com")
+        );
+        assert_eq!(api_url("other.example.com"), None);
     }
 
     #[test]

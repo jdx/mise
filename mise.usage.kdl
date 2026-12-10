@@ -7643,7 +7643,11 @@ Overrides the `minimum_release_age` setting. Supports absolute dates such as "20
             arg <MINIMUM_RELEASE_AGE>
         }
         flag "-h --help" help="Print help" action=help builtin=#true
-        arg <SOURCE> help="A GitHub URL, or a repository as `github:owner/repo`"
+        arg <SOURCE> help="A GitHub URL, or a repository as `github:owner/repo`" help_long=#"""
+A GitHub URL, or a repository as `github:owner/repo`
+
+For a host in the `github.enterprise_hosts` setting, its URL or `github:host/owner/repo`
+"""#
         arg "[PATH]…" help="Directories of the repository that each hold a SKILL.md; `.` for the root" required=#false var=#true
         example "mise skills add https://github.com/anthropics/skills/tree/main/skills/pdf" help="Add the skill a URL points to"
         example "mise skills add github:jdx/hk skills/hk-configure skills/hk-debug" help="Add several skills of one repository"

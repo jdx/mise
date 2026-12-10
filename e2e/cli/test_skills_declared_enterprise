@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+
+# `[skills]` and `mise skills add` take a GitHub Enterprise host that
+# `github.enterprise_hosts` lists, and reach it through its `/api/v3`. A
+# stand-in server plays the Enterprise Server. It is reached by a URL
+# replacement, which drops credentials on the way to another server, so the
+# token is not checked here.
+start_http_server --handler - <<'PY'
+import json
+
+COMMIT = "a" * 40
+SKILL = "---\nname: pdf\n---\nenterprise\n"
+
+
+class Handler(TestHandler):
+    def do_GET(self):
+        path = self.path.partition("?")[0]
+        base = "/api/v3/repos/o/r/"
+        if not path.startswith(base):
+            return self.reply(404, {"message": "Not Found"})
+        kind, _, rest = path[len(base) :].partition("/")
+        if kind == "commits" and rest in ("HEAD", "main", "refs/tags/v1.0.0"):
+            return self.reply(200, COMMIT)
+        if kind == "releases":
+            release = {
+                "tag_name": "v1.0.0",
+                "draft": False,
+                "prerelease": False,
+                "created_at": "2020-01-01T00:00:00Z",
+                "published_at": "2020-01-01T00:00:00Z",
+                "assets": [],
+            }
+            if not rest:
+                return self.reply(200, [release])
+            if rest in ("latest", "tags/v1.0.0"):
+                return self.reply(200, release)
+        if kind == "contents" and rest == "skills/pdf":
+            entry = {"name": "SKILL.md", "type": "file"}
+            return self.reply(200, [entry])
+        if kind == "contents" and rest == "skills/pdf/SKILL.md":
+            return self.reply(200, SKILL)
+        return self.reply(404, {"message": "Not Found"})
+
+    def reply(self, status, body):
+        data = (body if isinstance(body, str) else json.dumps(body)).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+PY
+
+export MISE_URL_REPLACEMENTS="{\"https://ghe.example.com/\": \"http://127.0.0.1:$HTTP_PORT/\"}"
+export MISE_MINIMUM_RELEASE_AGE_EXCLUDES=github:ghe.example.com/o/r
+
+mkdir project
+cd project || exit 1
+git init -q .
+
+cat >mise.toml <<'EOF'
+[skills.pdf]
+source = "github:ghe.example.com/o/r"
+EOF
+
+# a project's config alone does not send mise, or a token, to a host
+assert_fail "mise install" "github.enterprise_hosts"
+assert_fail "mise skills add https://ghe.example.com/o/r/tree/main/skills/pdf" "github.enterprise_hosts"
+
+export MISE_GITHUB_ENTERPRISE_HOSTS=ghe.example.com
+assert_succeed "mise lock"
+assert_contains "cat mise.lock" 'source = "github:ghe.example.com/o/r"'
+assert_contains "cat mise.lock" "commit = \"$(printf 'a%.0s' {1..40})\""
+assert_succeed "mise install"
+assert_succeed "mise skills sync --dir .agents/skills"
+assert_contains "cat .agents/skills/pdf/SKILL.md" "enterprise"
+assert_contains "readlink .agents/skills/pdf" "skills/ghe.example.com/o/r/"
+
+# releases are the host's own
+cat >mise.toml <<'EOF'
+[skills.pdf]
+source = "github:ghe.example.com/o/r"
+version = "1"
+EOF
+assert_succeed "mise lock"
+assert_contains "cat mise.lock" 'tag = "v1.0.0"'
+
+rm mise.lock
+: >mise.toml
+assert_succeed "mise skills add https://ghe.example.com/o/r/tree/main/skills/pdf"
+assert_contains "cat mise.toml" 'source = "github:ghe.example.com/o/r"'
+assert_contains "cat mise.toml" 'ref = "main"'
+
+: >mise.toml
+assert_succeed "mise skills add github:ghe.example.com/o/r skills/pdf"
+assert_contains "cat mise.toml" 'source = "github:ghe.example.com/o/r"'

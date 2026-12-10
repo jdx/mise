@@ -465,7 +465,9 @@ pub(crate) async fn fetch_files(
                 // half-fetched skill never passes for a finished one.
                 let fetched = match staging_dir(&dest) {
                     Ok(staging) => {
-                        let built = fetch_repo_dir(&repo, commit, rel, &staging, pr).await;
+                        let built =
+                            fetch_repo_dir(RepoCommit::github(&repo, commit), rel, &staging, pr)
+                                .await;
                         into_place(&staging, &dest, built)
                     }
                     Err(err) => Err(err),
@@ -698,6 +700,26 @@ pub(crate) fn into_place(staging: &Path, dir: &Path, built: Result<()>) -> Resul
     })
 }
 
+/// A repository at a commit, and the REST API that serves it.
+#[derive(Clone, Copy)]
+pub(crate) struct RepoCommit<'a> {
+    pub api_url: &'a str,
+    /// `owner/repo`.
+    pub repo: &'a str,
+    pub commit: &'a str,
+}
+
+impl<'a> RepoCommit<'a> {
+    /// A commit of a repository on github.com.
+    fn github(repo: &'a str, commit: &'a str) -> Self {
+        Self {
+            api_url: github::API_URL,
+            repo,
+            commit,
+        }
+    }
+}
+
 /// Fetch the skill directory `rel` of the source repository at `commit` into
 /// `dest`; an empty `rel` is the repository's root. Entries that are not
 /// plain files or directories (symlinks, submodules) are left out. A
@@ -715,17 +737,21 @@ pub(crate) fn into_place(staging: &Path, dir: &Path, built: Result<()>) -> Resul
 /// the walk runs: it fails once they name more than
 /// [`MAX_REPO_DIR_ENTRIES`] entries.
 pub(crate) async fn fetch_repo_dir(
-    repo: &str,
-    commit: &str,
+    source: RepoCommit<'_>,
     rel: &str,
     dest: &Path,
     pr: &dyn SingleReport,
 ) -> Result<()> {
+    let RepoCommit {
+        api_url,
+        repo,
+        commit,
+    } = source;
     let mut dirs = vec![(rel.to_string(), dest.to_path_buf())];
     let mut listed = 0;
     let mut skill_dir = true;
     while let Some((rel, dest)) = dirs.pop() {
-        let listing = list_repo_dir(repo, commit, &rel, &mut listed).await?;
+        let listing = list_repo_dir(api_url, repo, commit, &rel, &mut listed).await?;
         if skill_dir {
             ensure!(
                 listing
@@ -737,7 +763,7 @@ pub(crate) async fn fetch_repo_dir(
             );
             skill_dir = false;
         }
-        fetch_repo_dir_entries(repo, commit, &rel, &dest, listing, pr, &mut dirs).await?;
+        fetch_repo_dir_entries(source, &rel, &dest, listing, pr, &mut dirs).await?;
     }
     Ok(())
 }
@@ -765,12 +791,13 @@ const CONTENTS_API_LIMIT: usize = 1000;
 /// One directory of [`fetch_repo_dir`]. `listed` counts the entries of every
 /// directory listed so far.
 async fn list_repo_dir(
+    api_url: &str,
     repo: &str,
     commit: &str,
     rel: &str,
     listed: &mut usize,
 ) -> Result<github::RepoDir> {
-    let listing = github::list_repo_dir(repo, commit, rel).await?;
+    let listing = github::list_repo_dir(api_url, repo, commit, rel).await?;
     if listing.entries.len() >= CONTENTS_API_LIMIT {
         bail!(
             "{} lists {} entries, as many as GitHub returns for a directory, so some may be missing",
@@ -788,14 +815,18 @@ async fn list_repo_dir(
 /// The files `listing` names in one directory of [`fetch_repo_dir`] are
 /// downloaded into `dest`, and its subdirectories added to `dirs`.
 async fn fetch_repo_dir_entries(
-    repo: &str,
-    commit: &str,
+    source: RepoCommit<'_>,
     rel: &str,
     dest: &Path,
     listing: github::RepoDir,
     pr: &dyn SingleReport,
     dirs: &mut Vec<(String, PathBuf)>,
 ) -> Result<()> {
+    let RepoCommit {
+        api_url,
+        repo,
+        commit,
+    } = source;
     file::create_dir_all(dest)?;
     for entry in listing.entries {
         let name = entry.name;
@@ -809,7 +840,7 @@ async fn fetch_repo_dir_entries(
             RepoEntryAction::Recurse => dirs.push((path, dest.join(&name))),
             RepoEntryAction::Download => {
                 let contents_url = format!(
-                    "https://api.github.com/repos/{repo}/contents/{}?ref={commit}",
+                    "{api_url}/repos/{repo}/contents/{}?ref={commit}",
                     url_path(&path)
                 );
                 // The contents API for a private repository, or for a file a
@@ -829,7 +860,7 @@ async fn fetch_repo_dir_entries(
                 HTTP.download_file_with_headers(
                     &file_url,
                     &dest.join(&name),
-                    &github::get_headers(&file_url, github::API_URL)?,
+                    &github::get_headers(&file_url, api_url)?,
                     Some(pr),
                 )
                 .await?;
@@ -1946,9 +1977,14 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
         let pr = crate::ui::progress_report::QuietReport::new();
-        fetch_repo_dir("o/r", "c", "skill", &dir.path().join("skill"), &pr)
-            .await
-            .unwrap();
+        fetch_repo_dir(
+            RepoCommit::github("o/r", "c"),
+            "skill",
+            &dir.path().join("skill"),
+            &pr,
+        )
+        .await
+        .unwrap();
         let notes = dir.path().join(rel).join("notes.md");
         assert_eq!(file::read_to_string(notes).unwrap(), "notes");
     }
@@ -1986,7 +2022,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let pr = crate::ui::progress_report::QuietReport::new();
-        fetch_repo_dir("o/r", "c", "", dir.path(), &pr)
+        fetch_repo_dir(RepoCommit::github("o/r", "c"), "", dir.path(), &pr)
             .await
             .unwrap();
         let read = |rel: &str| file::read_to_string(dir.path().join(rel)).unwrap();
@@ -2023,9 +2059,14 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
         let pr = crate::ui::progress_report::QuietReport::new();
-        let err = fetch_repo_dir("o/r", "c", "", &dir.path().join("skill"), &pr)
-            .await
-            .unwrap_err();
+        let err = fetch_repo_dir(
+            RepoCommit::github("o/r", "c"),
+            "",
+            &dir.path().join("skill"),
+            &pr,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.to_string(), "the root of o/r at c holds no SKILL.md");
         rest.assert_async().await;
     }
@@ -2071,9 +2112,14 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
         let pr = crate::ui::progress_report::QuietReport::new();
-        let err = fetch_repo_dir("o/r", "c", "skill", &dir.path().join("skill"), &pr)
-            .await
-            .unwrap_err();
+        let err = fetch_repo_dir(
+            RepoCommit::github("o/r", "c"),
+            "skill",
+            &dir.path().join("skill"),
+            &pr,
+        )
+        .await
+        .unwrap_err();
         assert!(
             err.to_string().contains("files and directories"),
             "expected the entry limit, got {err:#}"

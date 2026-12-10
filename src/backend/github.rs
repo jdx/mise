@@ -1193,25 +1193,27 @@ impl TagFilter<'_> {
 /// releases, but never moves back past `in_use`, the tag in use, while that
 /// release is still listed: a withdrawn one holds nothing back.
 pub(crate) async fn resolve_release_tag(
+    api_url: &str,
+    spec: &str,
     repo: &str,
     query: &str,
     cutoff: Option<Timestamp>,
     in_use: Option<&str>,
 ) -> Result<String> {
-    let backend = UnifiedGitBackend::from_arg(BackendArg::from(format!("github:{repo}")));
+    let backend = UnifiedGitBackend::from_arg(BackendArg::from(format!("github:{spec}")));
     // every release, since a version may name an old one, and a newer match
     // must not hide it
-    let listing = github::list_complete_release_versions(repo).await?;
+    let listing = github::list_complete_release_versions(api_url, repo).await?;
     let mut releases = listing.releases;
     for tag in unlisted_tags(repo, &releases, listing.cut_short, query, in_use) {
-        if let Some(release) = find_release(repo, &tag).await? {
+        if let Some(release) = find_release(api_url, repo, &tag).await? {
             list_release(&mut releases, release.into());
         }
     }
     // the release the repository marks as latest, which is not always the one
     // published last
     let marked = if query == "latest" {
-        find_release(repo, "latest").await?
+        find_release(api_url, repo, "latest").await?
     } else {
         None
     };
@@ -1226,8 +1228,12 @@ pub(crate) async fn resolve_release_tag(
 /// The release `repo` has for `tag`, or with `latest` the one it marks so.
 /// `None` only where there is none: any other failure is an error, as choosing
 /// without the release could pick a different one.
-async fn find_release(repo: &str, tag: &str) -> Result<Option<github::GithubRelease>> {
-    match github::get_release(repo, tag).await {
+async fn find_release(
+    api_url: &str,
+    repo: &str,
+    tag: &str,
+) -> Result<Option<github::GithubRelease>> {
+    match github::get_release_for_url_with_versions_host(api_url, repo, tag, true).await {
         // listings drop drafts, so one found by its tag counts no more
         Ok(release) => Ok(Some(release).filter(|r| !r.draft)),
         Err(err) if crate::versions_host::is_not_found(&err) => {

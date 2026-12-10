@@ -64,18 +64,31 @@ fn parse_location(source: &str, paths: &[String]) -> Result<Location> {
     let expected = || {
         eyre!(
             "invalid skill source {source:?}: expected a GitHub URL such as \
-             https://github.com/owner/repo/tree/main/skills/name, or github:owner/repo"
+             https://github.com/owner/repo/tree/main/skills/name, or github:owner/repo. A \
+             GitHub Enterprise host has to be listed in `github.enterprise_hosts`"
         )
     };
-    let (rest, is_url) = if let Some(rest) = source.strip_prefix("github:") {
-        (rest, false)
+    let (host, rest, is_url) = if let Some(rest) = source.strip_prefix("github:") {
+        // no GitHub owner has a `.`, so a first part with one is a host
+        match rest.split_once('/') {
+            Some((host, rest)) if host.contains('.') => (Some(host), rest, false),
+            _ => (None, rest, false),
+        }
     } else {
-        let rest = ["https://github.com/", "https://www.github.com/"]
-            .iter()
-            .find_map(|prefix| source.strip_prefix(prefix))
+        let (host, rest) = source
+            .strip_prefix("https://")
+            .and_then(|url| url.split_once('/'))
             .ok_or_else(expected)?;
+        let public = ["github.com", "www.github.com"].contains(&host);
+        let enterprise = Settings::get()
+            .github
+            .enterprise_hosts
+            .iter()
+            .any(|l| l.trim().trim_end_matches('.').eq_ignore_ascii_case(host));
+        ensure!(public || enterprise, expected());
         // a query or an anchor says how the page is shown
-        (rest.split(['?', '#']).next().unwrap_or_default(), true)
+        let rest = rest.split(['?', '#']).next().unwrap_or_default();
+        ((!public).then_some(host), rest, true)
     };
     let mut segments = rest.trim_end_matches('/').split('/');
     let (Some(owner), Some(repo)) = (segments.next(), segments.next()) else {
@@ -87,7 +100,10 @@ fn parse_location(source: &str, paths: &[String]) -> Result<Location> {
         repo
     };
     ensure!(!owner.is_empty() && !repo.is_empty(), expected());
-    let repo = format!("{owner}/{repo}");
+    let repo = match host {
+        Some(host) => format!("{host}/{owner}/{repo}"),
+        None => format!("{owner}/{repo}"),
+    };
     let skills = match segments.next() {
         // a repository alone is the skill at its root
         None if paths.is_empty() => Skills::Paths(vec![ROOT_PATH.to_string()]),
@@ -273,6 +289,7 @@ async fn missing_from(
         let declaration = Declaration::new(config, path, name.clone(), decl.clone());
         check_policy(config, &declaration)?;
         let repo = declaration.decl.repo();
+        let api_url = declaration.api_url()?;
         let dir = declaration.path();
         let shown = match dir.as_str() {
             ROOT_PATH => "the root",
@@ -285,7 +302,7 @@ async fn missing_from(
                 None => declaration.resolve(cutoff, None, None).await?,
             };
             let commit = pin.commit;
-            github::list_repo_dir(repo, &commit, skills::dir_in_repo(&dir)).await
+            github::list_repo_dir(&api_url, repo, &commit, skills::dir_in_repo(&dir)).await
         }
         .await;
         match found {

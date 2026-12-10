@@ -1208,6 +1208,9 @@ gets no token. List the hosts that should get one:
 enterprise_hosts = ["github.mycompany.com"]
 ```
 
+A [skill](/dev-tools/packslip-resources.html#enterprise-skills) in `[skills]` can
+only come from a listed host.
+
 The token is sent over `https` only, to any port of a listed host, and only on
 paths under `/api/v3`. mise ignores this setting in project config, since a
 repository could otherwise list a host of its choosing. See
