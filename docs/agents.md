@@ -113,8 +113,10 @@ unreviewed checkout. [Paranoid config mode](/paranoid.html) requires
 content-bound trust and does not inherit trust from the main worktree.
 
 With a reviewed checkout and a committed lockfile that covers the sandbox
-platform, run these commands from the project directory. The chain stops at the
-first failure, so later checks cannot mask a failed install:
+platform, run the appropriate chain from the project directory. Each chain
+stops at the first failure, so later checks cannot mask a failed install.
+
+For a project without configured monorepo roots:
 
 ```sh
 mise install --locked --include-lazy &&
@@ -131,8 +133,15 @@ can replace a project pin and is exempt from `--locked`. Use a sandbox config
 without overrides for the tools that must match the project's lockfile.
 Without a lockfile, omit `--locked`.
 
-At a configured monorepo root, run the root install above, then also run
-`mise install --locked --include-lazy --monorepo` before the doctor checks.
+For a configured monorepo, run this chain instead from the monorepo root:
+
+```sh
+mise install --locked --include-lazy &&
+  mise install --locked --include-lazy --monorepo &&
+  mise doctor --json &&
+  mise doctor project --json
+```
+
 [`--monorepo`](/cli/install.html) installs the effective tools for each declared
 config root. If a child replaces a root tool and no other child inherits it,
 the monorepo install alone can leave the root version missing.
