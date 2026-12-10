@@ -2484,6 +2484,9 @@ pub fn canonicalize_or_self(path: &Path) -> PathBuf {
     canonicalize_cached(path).unwrap_or_else(|| path.to_path_buf())
 }
 
+/// How the shell scripts that mise writes as shims begin.
+pub const GENERATED_SHELL_SHIM_HEADER: &str = "#!/bin/sh\n# mise generated shim\n";
+
 /// Returns true if `path` is one of mise's shim directories.
 ///
 /// The configured user and system shim directories qualify. An active shim outside these
@@ -2625,30 +2628,53 @@ pub fn is_mise_dispatch_dir(path: &Path) -> bool {
 /// Whether `path` is a mise shim directory that the settings do not name, judged by what it
 /// holds. Only a directory called `shims` is looked into: mise's shims can also be in a shared
 /// directory such as `~/.local/bin`, which must not be removed from `PATH` as a whole.
+///
+/// Other version managers have large `shims` directories, so each is read once per process.
 fn is_other_shims_dir(path: &Path) -> bool {
+    static CACHE: Lazy<Mutex<HashMap<PathBuf, bool>>> = Lazy::new(Default::default);
     let path = replace_path(path);
     // `paths_eq` ignores case where the filesystem does by default.
     let named_shims = |name| paths_eq(Path::new(name), Path::new("shims"));
     if !path.file_name().is_some_and(named_shims) {
         return false;
     }
+    if let Some(&holds_shims) = CACHE.lock().unwrap().get(&path) {
+        return holds_shims;
+    }
+    let holds_shims = holds_mise_shims(&path);
+    CACHE.lock().unwrap().insert(path, holds_shims);
+    holds_shims
+}
+
+fn holds_mise_shims(dir: &Path) -> bool {
     // Windows shims are copies or scripts rather than symlinks, so go by the marker that
     // reshim writes beside them.
     if cfg!(windows) {
-        return path.join(".mode").is_file() && path.join(".version").is_file();
+        return dir.join(".mode").is_file() && dir.join(".version").is_file();
     }
-    let Ok(entries) = fs::read_dir(&path) else {
+    let Ok(entries) = fs::read_dir(dir) else {
         return false;
     };
     let mise_bin = canonicalize_or_self(&env::MISE_BIN);
+    // Shims share a target, so each target is resolved once.
+    let mut other_targets = HashSet::new();
     entries.flatten().any(|entry| {
         let shim = entry.path();
-        fs::read_link(&shim).is_ok_and(|target| {
+        match fs::read_link(&shim) {
             // A shim of another mise install, or one whose mise is gone, is still named so.
-            target.file_name().is_some_and(|name| name == "mise")
-                || canonicalize_or_self(&shim) == mise_bin
-        })
+            Ok(target) if target.file_name().is_some_and(|name| name == "mise") => true,
+            Ok(target) => other_targets.insert(target) && canonicalize_or_self(&shim) == mise_bin,
+            // Plugin shims are scripts.
+            Err(_) => entry.file_type().is_ok_and(|kind| kind.is_file()) && is_shim_script(&shim),
+        }
     })
+}
+
+fn is_shim_script(path: &Path) -> bool {
+    let mut header = [0; GENERATED_SHELL_SHIM_HEADER.len()];
+    File::open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_ok_and(|()| header == GENERATED_SHELL_SHIM_HEADER.as_bytes())
 }
 
 /// returns the first executable in PATH, excluding the mise shim directories

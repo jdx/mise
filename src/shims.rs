@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::args::{BackendArg, ToolArg};
 use crate::backend::Backend;
 use crate::config::{Config, ConfigMap, Settings, SettingsExt, load_command_wrappers};
-use crate::file::display_path;
+use crate::file::{GENERATED_SHELL_SHIM_HEADER, display_path};
 use crate::lock_file::LockFile;
 use crate::toolset::{ToolSource, ToolVersion, ToolVersionList, Toolset};
 use crate::{backend, dirs, env, fake_asdf, file};
@@ -27,7 +27,6 @@ const NATIVE_SHIM_MARKER: &[u8] = include_bytes!("assets/native-shim-marker");
 /// so the scan in `native_shim_version` cannot drift from what the shim carries.
 #[cfg(any(windows, test))]
 const NATIVE_SHIM_VERSION_PREFIX: &str = include_str!("assets/native-shim-version-prefix");
-const GENERATED_SHELL_SHIM_HEADER: &str = "#!/bin/sh\n# mise generated shim\n";
 #[cfg(any(windows, test))]
 const GENERATED_WINDOWS_CMD_SHIM_HEADER: &str = "@echo off\r\nrem mise generated shim\r\n";
 #[cfg(any(windows, test))]

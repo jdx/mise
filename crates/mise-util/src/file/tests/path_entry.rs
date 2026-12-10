@@ -22,25 +22,39 @@ fn windows_drive_mounts_are_recognized() {
 #[cfg(unix)]
 #[test]
 fn dispatch_dirs_include_another_data_dirs_shims() {
+    use std::os::unix::fs::symlink;
+
     let tmp = tempfile::tempdir().unwrap();
-    let shims = tmp.path().join("shims");
-    fs::create_dir(&shims).unwrap();
-    fs::write(shims.join("gem"), "").unwrap();
-    assert!(!is_mise_dispatch_dir(&shims));
+    // Each case has its own directory, since a directory is read once.
+    let dir = |name: &str| {
+        let dir = tmp.path().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    };
+    let mise = tmp.path().join("bin/mise");
+
+    let other = dir("other/shims");
+    fs::write(other.join("gem"), "#!/bin/sh\nexec rbenv exec gem\n").unwrap();
+    assert!(!is_mise_dispatch_dir(&other));
 
     // A link to a mise that no longer exists still marks the farm.
-    std::os::unix::fs::symlink(tmp.path().join("bin/mise"), shims.join("ruby")).unwrap();
-    assert!(is_mise_dispatch_dir(&shims));
+    let links = dir("links/shims");
+    symlink(&mise, links.join("ruby")).unwrap();
+    assert!(is_mise_dispatch_dir(&links));
+
+    // A farm can hold only plugin shims, which are scripts.
+    let scripts = dir("scripts/shims");
+    let script = format!("{GENERATED_SHELL_SHIM_HEADER}mise x -- gem \"$@\"\n");
+    fs::write(scripts.join("gem"), script).unwrap();
+    assert!(is_mise_dispatch_dir(&scripts));
 
     // Casing is ignored only where the filesystem ignores it.
-    let upper = tmp.path().join("other/SHIMS");
-    fs::create_dir_all(&upper).unwrap();
-    std::os::unix::fs::symlink(tmp.path().join("bin/mise"), upper.join("ruby")).unwrap();
+    let upper = dir("upper/SHIMS");
+    symlink(&mise, upper.join("ruby")).unwrap();
     assert_eq!(is_mise_dispatch_dir(&upper), cfg!(target_os = "macos"));
 
     // A shared directory holding shims keeps its other executables.
-    let bin = tmp.path().join("bin");
-    fs::create_dir(&bin).unwrap();
-    std::os::unix::fs::symlink(tmp.path().join("elsewhere/mise"), bin.join("ruby")).unwrap();
+    let bin = dir("shared");
+    symlink(&mise, bin.join("ruby")).unwrap();
     assert!(!is_mise_dispatch_dir(&bin));
 }
