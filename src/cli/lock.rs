@@ -1570,12 +1570,18 @@ impl Lock {
         Ok(())
     }
 
+    // Keep the requested dry-run plan and structured output separate from
+    // routine status messages. --quiet is used by scripts that only want errors.
+    fn show_human_status(&self) -> bool {
+        !self.json && (self.dry_run || !Settings::get().quiet)
+    }
+
     fn announce_target(
         &self,
         target: &PreparedTarget,
         target_platforms: &[Platform],
     ) -> Result<()> {
-        if self.json {
+        if !self.show_human_status() {
             return Ok(());
         }
         miseprintln!(
@@ -2013,7 +2019,7 @@ impl Lock {
 
         // Print summaries for normal writes now. Upgrade summaries are
         // deferred with their writes until every target succeeds.
-        if !self.json && !atomic {
+        if self.show_human_status() && !atomic {
             miseprintln!(
                 "{} Updated {} platform entries ({} skipped)",
                 style("✓").green(),
@@ -2030,7 +2036,7 @@ impl Lock {
     }
 
     fn report_no_lock_targets(&self, run: &LockRun<'_>, outcome: &LockOutcome) -> Result<()> {
-        if !outcome.has_lock_targets && !self.json {
+        if !outcome.has_lock_targets && self.show_human_status() {
             // --local asks for mise.local.lock specifically, and there is no global
             // equivalent, so don't redirect that run to global scope.
             if !self.global && !self.local && self.global_config_declares_tools(run.toolset) {
@@ -2271,7 +2277,7 @@ impl Lock {
     }
 
     fn report_published_write(&self, generate: bool, staged: &StagedUpgradeWrite) -> Result<()> {
-        if generate && !self.json {
+        if generate && self.show_human_status() {
             miseprintln!(
                 "{} Lockfile ready at {}",
                 style("✓").green(),
@@ -2283,7 +2289,7 @@ impl Lock {
         }
         self.show_stale_prune_message(&staged.path, &staged.stale_tools, false)?;
         self.show_stale_version_prune_message(&staged.path, &staged.stale_versions, false)?;
-        if !self.json
+        if self.show_human_status()
             && let Some((successful, skipped)) = staged.summary
         {
             miseprintln!(
@@ -2477,7 +2483,7 @@ impl Lock {
         lockfile: &Lockfile,
         dry_run: bool,
     ) -> Result<()> {
-        if !path.exists() || !lockfile.needs_upgrade() || self.json {
+        if !path.exists() || !lockfile.needs_upgrade() || !self.show_human_status() {
             return Ok(());
         }
         if self.upgrade {
@@ -2513,7 +2519,7 @@ impl Lock {
     }
 
     fn show_lockfile_upgrade_message(&self, path: &Path) -> Result<()> {
-        if self.json {
+        if !self.show_human_status() {
             return Ok(());
         }
         miseprintln!(
@@ -3040,7 +3046,7 @@ impl Lock {
         stale_versions: &BTreeMap<String, Vec<String>>,
         dry_run: bool,
     ) -> Result<()> {
-        if stale_versions.is_empty() || self.json {
+        if stale_versions.is_empty() || !self.show_human_status() {
             return Ok(());
         }
         let total: usize = stale_versions.values().map(|v| v.len()).sum();
@@ -3188,7 +3194,7 @@ impl Lock {
         stale_tools: &BTreeSet<String>,
         dry_run: bool,
     ) -> Result<()> {
-        if stale_tools.is_empty() || self.json {
+        if stale_tools.is_empty() || !self.show_human_status() {
             return Ok(());
         }
         let entry_word = if stale_tools.len() == 1 {

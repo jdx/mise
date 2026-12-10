@@ -19,6 +19,8 @@ mise lock --platform linux-x64
 assert_contains "MISE_OFFLINE=1 mise lock --check" "mise.lock is up to date (1 tool version, 1 platform entry)"
 assert_contains "mise lock --check --json" '"platform": "linux-x64"'
 assert_contains "mise lock --check --json" '"problems": []'
+assert_succeed "MISE_OFFLINE=1 mise --quiet lock --check >quiet.out && test ! -s quiet.out"
+assert_succeed "MISE_OFFLINE=1 mise --quiet lock --check --json >quiet.json && jq -e 'length == 1 and .[0].problems == []' quiet.json"
 
 # Each platform entry shows how a locked install verifies its download.
 assert_contains "mise lock --check" "jq@1.7.1 for linux-x64: checksum only"
@@ -38,6 +40,9 @@ sed -i.bak '/^checksum = /d' mise.lock
 cp mise.lock before.lock
 assert_fail_contains "mise lock --check" "No lockfile checksum found for jq@1.7.1 on platform linux-x64"
 assert_fail_contains "mise lock --check" "to update the lockfile"
+assert_fail "{ MISE_OFFLINE=1 mise --quiet lock --check >quiet.out 2>quiet.err; }"
+assert "test ! -s quiet.out"
+assert_contains "cat quiet.err" "No lockfile checksum found"
 assert_fail_contains "mise lock --check --json" '"problems": ['
 assert_fail_contains "mise lock --check" "jq@1.7.1 for linux-x64: none"
 assert "cmp before.lock mise.lock"
