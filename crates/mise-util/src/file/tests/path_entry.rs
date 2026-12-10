@@ -58,6 +58,13 @@ fn dispatch_dirs_include_another_data_dirs_shims() {
     assert!(!is_mise_dispatch_dir(Path::new("shims")));
     assert_eq!(strip_shims_from_path_in("shims", &child), "");
 
+    // This process's own lookups search a relative entry from its directory.
+    let here = tempfile::tempdir_in(".").unwrap();
+    let relative = Path::new(here.path().file_name().unwrap()).join("shims");
+    fs::create_dir(&relative).unwrap();
+    symlink(&mise, relative.join("ruby")).unwrap();
+    assert!(is_mise_dispatch_dir_here(&relative));
+
     // A shared directory holding shims keeps its other executables.
     let bin = dir("shared");
     symlink(&mise, bin.join("ruby")).unwrap();

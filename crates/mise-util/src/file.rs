@@ -2634,6 +2634,12 @@ pub fn is_mise_dispatch_dir(path: &Path) -> bool {
     is_dispatch_dir_from(path, None)
 }
 
+/// [`is_mise_dispatch_dir`] for a command that this process looks up itself, which searches a
+/// relative `PATH` entry from its own directory.
+pub fn is_mise_dispatch_dir_here(path: &Path) -> bool {
+    is_dispatch_dir_from(path, Some(Path::new(".")))
+}
+
 /// [`is_mise_dispatch_dir`] for a subprocess that runs in `cwd`, where that is known. A relative
 /// `PATH` entry is looked up from the subprocess's directory, so without it there is nothing to
 /// judge such an entry by.
@@ -2713,7 +2719,7 @@ pub fn which_no_shims<P: AsRef<Path>>(name: P) -> Option<PathBuf> {
     // directory that holds the command, not of every `PATH` entry.
     env::PATH_NON_PRISTINE.iter().find_map(|path| {
         let bin = path.join(name);
-        (is_executable(&bin) && !is_mise_dispatch_dir(path)).then_some(bin)
+        (is_executable(&bin) && !is_mise_dispatch_dir_here(path)).then_some(bin)
     })
 }
 
