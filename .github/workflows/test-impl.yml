@@ -267,7 +267,7 @@ jobs:
       # GitHub's cache, which this repository already fills. Untrusted runs get
       # the github backend, which has nothing to restore unless an untrusted
       # push to main saved an entry, so they usually build cold.
-      - uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+      - uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1.10.0
         with:
           backend: ${{ inputs.trusted && 'local' || 'github' }}
           cache-generation: build-ubuntu-v1
@@ -378,7 +378,7 @@ jobs:
       # Namespace builds reuse local objects. Main also publishes a target/registry
       # archive so GitHub-hosted untrusted builds have a cache to restore.
       # Install mbx before bootstrapping this checkout's mise.
-      - uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+      - uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1.10.0
         with:
           backend: ${{ inputs.trusted && !(github.event_name == 'push' && github.ref == 'refs/heads/main') && 'local' || 'github' }}
           cache-generation: unit-macos-v1
