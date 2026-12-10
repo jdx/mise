@@ -10,14 +10,15 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use mise_config::skills::{self, ROOT_PATH, SkillDecl};
 
-use super::{Declaration, Fetched, Pin, fetch, is_shared, write_entries};
+use super::{Declaration, Fetched, Pin, fetch, is_shared, write_entries, writes};
 use crate::config::config_file::mise_toml::MiseToml;
 use crate::config::config_file::{self, ConfigFile};
 use crate::config::{
     Config, Settings, global_config_path, is_global_config, is_override_config, is_system_config,
 };
 use crate::file::display_path;
-use crate::lockfile::Lockfile;
+use crate::lockfile::{self, Lockfile};
+use crate::toolset::ToolSource;
 use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::{file, github, http, packslip, versions_host};
 
@@ -387,6 +388,19 @@ async fn discover(
 /// and, for a global one, those of the user's other global files.
 async fn declared_names(config: &Config, path: &Path) -> Result<HashSet<String>> {
     let mut names = HashSet::new();
+    // a file that shares the lockfile, such as one in `conf.d`, has its pins
+    // in the same entries
+    if let Some((lockfile, _)) =
+        lockfile::lockfile_path_for_tool_source(config, &ToolSource::MiseToml(path.to_path_buf()))
+    {
+        names.extend(
+            config
+                .config_files
+                .iter()
+                .filter(|(path, _)| writes(config, path, &lockfile))
+                .flat_map(|(_, cf)| cf.skills_config().into_keys()),
+        );
+    }
     if path.exists() {
         names.extend(MiseToml::from_file(path)?.skills_config().into_keys());
     }
@@ -526,17 +540,6 @@ async fn fetch_all(
         let locked = declaration.locked.as_ref().filter(|locked| {
             listed.is_none_or(|pin| pin.commit.eq_ignore_ascii_case(&locked.commit))
         });
-        if declaration.locked.is_some()
-            && locked.is_none()
-            && let Some(lockfile) = declaration.maintained_lockfile(config)
-        {
-            // another project of a monorepo may still be using that entry
-            ensure!(
-                !is_shared(config, lockfile),
-                "{} locks skill {name} to another commit; add it on its own",
-                display_path(lockfile)
-            );
-        }
         let expected = locked.map(|l| l.checksum.as_str());
         let pr = MultiProgressReport::get().add(&format!("skill {name}"));
         let pin = listed.cloned().or_else(|| declaration.known());
@@ -590,6 +593,26 @@ pub async fn add_declared(
             info!("already declared, so left as they are: {skipped}");
         }
         entries.retain(|(name, _)| !declared.contains(name));
+        // Another project of a monorepo may be using a pin in the lockfile
+        // they share, which `--all` therefore never moves.
+        entries.retain(|(name, decl)| {
+            let declaration = Declaration::new(config, path, name.clone(), decl.clone());
+            let Some(lockfile) = declaration.maintained_lockfile(config) else {
+                return true;
+            };
+            let elsewhere = declaration
+                .locked
+                .as_ref()
+                .is_some_and(|l| !l.commit.eq_ignore_ascii_case(&pin.commit));
+            if elsewhere && is_shared(config, lockfile) {
+                warn!(
+                    "left out skill {name}: {} locks it to another commit. If no project declares it any more, `mise lock` drops that entry",
+                    display_path(lockfile)
+                );
+                return false;
+            }
+            true
+        });
         if let Some(name) = entries.iter().map(|(name, _)| name).duplicates().next() {
             bail!("two skills would be named {name}; add one of them on its own with --name");
         }
@@ -662,11 +685,13 @@ pub async fn add_declared(
         let (name, decl) = (name.clone(), decl.clone());
         let declaration = Declaration::new(&config, path, name, decl);
         if let Some(lockfile) = declaration.maintained_lockfile(&config) {
+            // only a lockfile of this project alone has a leftover replaced
+            let keep_pins = !request.all || is_shared(&config, lockfile);
             write_entries(
                 &config,
                 lockfile,
                 vec![(&declaration.name, declaration.lock_entry(fetched))],
-                !request.all,
+                keep_pins,
             )?;
         }
     }
