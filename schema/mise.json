@@ -3379,6 +3379,11 @@
               "type": "string",
               "enum": ["never", "if_other_versions_installed", "always"]
             },
+            "deps_stale_reminder": {
+              "default": "0s",
+              "description": "How often an activated shell repeats the stale `[deps]` warning until the provider is up to date.",
+              "type": "string"
+            },
             "show_deps_stale": {
               "default": true,
               "description": "Warn in an activated shell when a `[deps]` provider with `auto = true` is out of date.",
