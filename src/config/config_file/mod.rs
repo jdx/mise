@@ -49,6 +49,8 @@ use super::Config;
 pub mod config_root;
 pub mod diagnostic;
 pub mod idiomatic_version;
+#[cfg(target_os = "linux")]
+mod ignore_mounts;
 pub(crate) mod min_version;
 pub mod mise_toml;
 pub(crate) mod tool_versions;
@@ -1620,6 +1622,15 @@ pub(crate) fn is_trusted_via_config_paths(path: &Path) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+use ignore_mounts::leads_into_other_mount;
+
+/// Only Linux has a mount table that names the mounts without touching them.
+#[cfg(not(target_os = "linux"))]
+fn leads_into_other_mount(_entry: &Path, _candidate: &Path) -> bool {
+    false
+}
+
 /// Whether `path` sits under one of `ignored`.
 ///
 /// Compared twice: as written, then with both sides canonicalized.
@@ -1642,6 +1653,8 @@ fn path_is_under_any(path: &Path, ignored: &[PathBuf]) -> bool {
     };
     ignored
         .iter()
+        // An unresponsive mount must not stall a command run outside it.
+        .filter(|p| !leads_into_other_mount(p, &canonical))
         .filter_map(|p| file::canonicalize_cached(p))
         .any(|p| canonical.starts_with(p))
 }

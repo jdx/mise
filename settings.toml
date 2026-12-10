@@ -2040,6 +2040,11 @@ characters also matches everything under it. Relative paths in a `.miserc.toml`
 resolve from the directory that holds it, and relative paths in
 `MISE_IGNORED_CONFIG_PATHS` from the directory where you run mise.
 
+An entry also matches when it reaches a config through a symlink. On Linux, mise
+does not follow an entry into a FUSE, automount, NFS or CIFS mount unless the
+config being checked is in that mount too, so an unresponsive mount cannot stall
+your shell. Outside that mount, such an entry matches only as written.
+
 Commands that act on every tracked config (`mise prune`, `mise ls --prunable`
 and the stale-version check in `mise upgrade`) honor only the environment
 variable and the global and system `miserc.toml` files, so a project's
