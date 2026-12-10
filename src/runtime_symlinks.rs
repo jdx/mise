@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::backend::Backend;
+use crate::backend::{Backend, release_dates};
 #[cfg(unix)]
 use crate::config::SettingsExt;
 use crate::config::{Alias, Config};
@@ -460,12 +460,17 @@ fn pin_target(
 
 /// List real (non-symlink) installed versions in a specific directory.
 fn installed_versions_in_dir(backend: &Arc<dyn Backend>, installs_dir: &Path) -> Vec<String> {
-    real_installs_in_dir(installs_dir)
+    let mut versions: Vec<String> = real_installs_in_dir(installs_dir)
         .into_iter()
         .filter(|v| !is_install_incomplete(backend, installs_dir, v))
         .filter(|v| !VERSION_REGEX.is_match(v) && !backend.is_backend_prerelease(v))
         .sorted_by_cached_key(|v| (version_sort_key(v), v.to_string()))
-        .collect()
+        .collect();
+    // The last version wins each link name.
+    if backend.orders_installed_by_release_date() {
+        release_dates::sort_installed(installs_dir, &mut versions);
+    }
+    versions
 }
 
 /// Whether version dir `v` belongs to an install that never finished. The

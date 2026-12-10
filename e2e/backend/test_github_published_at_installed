@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+
+# With `version_order = "published_at"`, the installed version published last is
+# `latest`, even when another installed version has a higher number.
+# https://github.com/jdx/mise/issues/16645
+
+export MISE_OFFLINE=1
+
+cat >mise.toml <<TOML
+[tools]
+"github:example/tool" = { version = "latest", prerelease = true, version_order = "published_at" }
+TOML
+
+installs="$MISE_DATA_DIR/installs/github-example-tool"
+mkdir -p "$installs/1.0.0" "$installs/2.0.0"
+echo "2026-01-02T00:00:00Z" >"$installs/1.0.0/.mise.published-at"
+echo "2026-01-01T00:00:00Z" >"$installs/2.0.0/.mise.published-at"
+
+assert "mise current github:example/tool" "1.0.0"
+assert "mise latest --installed github:example/tool" "1.0.0"
+
+# without the option, version numbers decide
+cat >mise.toml <<TOML
+[tools]
+"github:example/tool" = { version = "latest", prerelease = true }
+TOML
+
+assert "mise current github:example/tool" "2.0.0"
+assert "mise latest --installed github:example/tool" "2.0.0"

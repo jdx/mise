@@ -869,6 +869,20 @@ impl Config {
             .into_effective())
     }
 
+    /// A tool's effective options for choosing among its installed versions,
+    /// for paths that cannot await. Config entries are included once the tool
+    /// request set has been built; before that only the backend's own are.
+    pub(crate) fn installed_tool_opts(backend_arg: &BackendArg) -> ToolOptions {
+        let config_opts = Self::maybe_get().and_then(|config| {
+            let trs = config.tool_request_set.get()?;
+            let (_, requests, _) = trs.iter().find(|tr| tr.0.short == backend_arg.short)?;
+            requests.first().map(|request| request.options())
+        });
+        backend_arg
+            .resolve_opts_with_config_and_request(config_opts, None)
+            .into_effective()
+    }
+
     pub(crate) async fn resolve_tool_opts_with_overrides(
         self: &Arc<Self>,
         backend_arg: &Arc<BackendArg>,

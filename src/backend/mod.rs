@@ -82,6 +82,7 @@ pub mod packslip;
 pub mod pipx;
 pub mod platform_target;
 mod platform_tokens;
+pub(crate) mod release_dates;
 pub(crate) mod s3;
 pub(crate) mod spinel;
 pub(crate) mod spm;
@@ -4253,7 +4254,32 @@ pub trait Backend: Debug + Send + Sync {
                 has_local_version_listing_override,
             )
             .await?;
-        Ok(self.version_order(opts)?.order_infos(versions))
+        self.order_listing(opts, versions)
+    }
+
+    /// Whether installed versions are ordered by publication date.
+    fn orders_installed_by_release_date(&self) -> bool {
+        self.orders_by_release_date(&Config::installed_tool_opts(self.ba()))
+    }
+
+    /// Applies `version_order` to a listing, keeping the release dates of the
+    /// installed versions when that order depends on them.
+    fn order_listing(
+        &self,
+        opts: &ToolVersionOptions,
+        versions: Vec<VersionInfo>,
+    ) -> eyre::Result<Vec<VersionInfo>> {
+        let order = self.version_order(opts)?;
+        if order == VersionOrder::PublishedAt {
+            release_dates::record_installed(self.ba(), &versions);
+        }
+        Ok(order.order_infos(versions))
+    }
+
+    /// Whether `opts` order versions by publication date.
+    fn orders_by_release_date(&self, opts: &ToolVersionOptions) -> bool {
+        self.version_order(opts)
+            .is_ok_and(|order| order == VersionOrder::PublishedAt)
     }
 
     /// List remote versions while selecting candidates with the active request's options.
@@ -4280,7 +4306,7 @@ pub trait Backend: Debug + Send + Sync {
                 has_local_version_listing_override,
             )
             .await?;
-        Ok(self.version_order(opts)?.order_infos(versions))
+        self.order_listing(opts, versions)
     }
 
     /// Common remote-version listing hook for both config- and request-aware callers.
@@ -4963,10 +4989,14 @@ pub trait Backend: Debug + Send + Sync {
         None
     }
     fn list_installed_versions_matching(&self, query: &str) -> Vec<String> {
-        let versions = self.list_installed_versions();
+        let mut versions = self.list_installed_versions();
         // No async config lookup available here; fall back to inline/registry
         // opts, which is the best we have for a sync path.
-        let filter = !self.include_prereleases(&self.ba().opts());
+        let opts = self.ba().opts();
+        if self.orders_installed_by_release_date() {
+            release_dates::sort_installed(&release_dates::installs_path(self.ba()), &mut versions);
+        }
+        let filter = !self.include_prereleases(&opts);
         self.fuzzy_match_filter(versions, query, filter)
     }
     async fn list_versions_matching(
@@ -5649,14 +5679,16 @@ pub trait Backend: Debug + Send + Sync {
                 // path, even when the only installed versions live in a system or
                 // shared directory. Install state has already applied that fallback
                 // and records the directory that supplied the tool.
-                let installs_path = install_state::get_tool(&self.ba().short)
-                    .and_then(|tool| tool.installs_path)
-                    .unwrap_or_else(|| self.ba().installs_path().to_path_buf());
-                let filter = !self.include_prereleases(&self.ba().opts());
+                let installs_path = release_dates::installs_path(self.ba());
+                let opts = self.ba().opts();
+                let by_date = self.orders_installed_by_release_date();
+                let filter = !self.include_prereleases(&opts);
                 let installed_symlink = installs_path.join("latest");
                 // The generated `latest` link leaves pre-releases out, so it
-                // only answers a request that leaves them out too.
+                // only answers a request that leaves them out too. A link
+                // written before the release dates were known may be out of date.
                 if filter
+                    && !by_date
                     && installed_symlink.exists()
                     && let Some(target) = file::resolve_symlink(&installed_symlink)?
                 {
@@ -5693,6 +5725,9 @@ pub trait Backend: Debug + Send + Sync {
                     .filter(|v| v != "latest")
                     .collect_vec();
                 install_state::sort_versions(&mut installed);
+                if by_date {
+                    release_dates::sort_installed(&installs_path, &mut installed);
+                }
                 // Prefer a stable install, but a tool that only publishes
                 // pre-releases (an npm package whose `latest` dist-tag is an rc)
                 // must still resolve `latest` to what is installed.
@@ -6460,6 +6495,7 @@ pub trait Backend: Debug + Send + Sync {
                 // A scan that ran while the marker was still there skipped this version,
                 // and a reset after `add_tool_version` can have cached that scan.
                 install_state::reset_tools();
+                self.record_release_date(&ctx.config, &tv).await;
                 self.verify_install(&ctx, &tv).await
             }
             Err(err) => Err(err),
@@ -6480,6 +6516,26 @@ pub trait Backend: Debug + Send + Sync {
         ctx.pr
             .finish_with_message(selection_note.unwrap_or("installed").to_string());
         Ok(tv)
+    }
+
+    /// Keeps the release date of a new install when `version_order` depends on
+    /// it. An exact version can be installed without reading the listing.
+    async fn record_release_date(&self, config: &Arc<Config>, tv: &ToolVersion) {
+        let opts = tv.request.options();
+        if !self.orders_by_release_date(&opts) {
+            return;
+        }
+        match self
+            .list_remote_versions_with_info_with_selection_options(config, &opts, false)
+            .await
+        {
+            Ok(versions) => {
+                if let Some(info) = versions.iter().find(|v| v.version == tv.version) {
+                    release_dates::record(&tv.install_path(), info);
+                }
+            }
+            Err(err) => debug!("failed to read the release date of {tv}: {err:#}"),
+        }
     }
 
     /// Steps shared by a fresh install and an in-place repair once the tool's
