@@ -2041,8 +2041,8 @@ resolve from the directory that holds it, and relative paths in
 `MISE_IGNORED_CONFIG_PATHS` from the directory where you run mise.
 
 An entry also matches when it reaches a config through a symlink. On Linux, mise
-does not follow an entry into a FUSE, automount, NFS or CIFS mount unless the
-config being checked is in that mount too, so an unresponsive mount cannot stall
+does not look anything up on a FUSE, automount, NFS or CIFS mount to follow an
+entry unless the config being checked is on that same mount, so an unresponsive mount cannot stall
 your shell. In an autofs map such as `/home`, the config also has to be under the
 same key. Outside that mount, such an entry matches only as written.
 

@@ -5,7 +5,7 @@
 //! `mise activate` and `hook-env` among them, checks configs against every entry, so one dead
 //! mount in the list would stall the shell anywhere on the machine.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
@@ -16,13 +16,20 @@ use once_cell::sync::Lazy;
 /// As many links as Linux follows in one path.
 const MAX_LINKS: usize = 40;
 
-/// The mount points of filesystems that answer from another process or machine.
+/// The mount points that paths lead to, and whether each is of a filesystem that answers from
+/// another process or machine.
 #[derive(Debug, Default, PartialEq)]
-struct Mounts {
-    remote: HashSet<PathBuf>,
-    /// Those of `remote` that are autofs with nothing mounted over them. Each name in one can
-    /// be a key that is mounted on its own when first looked up.
-    autofs: HashSet<PathBuf>,
+struct Mounts(HashMap<PathBuf, bool>);
+
+impl Mounts {
+    /// The mount that `path` is on.
+    fn of<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        path.ancestors().find(|dir| self.0.contains_key(*dir))
+    }
+
+    fn is_remote(&self, mount: &Path) -> bool {
+        self.0.get(mount) == Some(&true)
+    }
 }
 
 /// Reading the mount table does not touch any of the mounts.
@@ -35,8 +42,8 @@ static MOUNTS: Lazy<Mounts> = Lazy::new(|| {
 /// Every config and directory is checked against every entry, so each entry is followed once.
 static WALKS: Lazy<Walks> = Lazy::new(Walks::default);
 
-/// Whether resolving `entry` would look into a remote mount that `candidate`, a resolved path,
-/// is not in. Such an entry is only compared as written.
+/// Whether resolving `entry` would look something up on a remote mount that `candidate`, a
+/// resolved path, is not on. Such an entry is only compared as written.
 pub(super) fn leads_into_other_mount(entry: &Path, candidate: &Path) -> bool {
     WALKS.enters_other_mount(entry, candidate, &MOUNTS)
 }
@@ -49,9 +56,12 @@ pub(super) fn clear_walks() {
 /// What following an entry found.
 #[derive(Clone)]
 struct Walk {
-    /// The remote mounts and autofs keys the entry goes into.
-    mounts: Vec<PathBuf>,
-    /// Whether the whole entry was followed. If not, it stopped at the last of `mounts`.
+    /// The remote mount points the entry goes through, which a candidate has to be under.
+    through: Vec<PathBuf>,
+    /// The remote mounts that names of the entry are looked up on, which a candidate has to be
+    /// on.
+    looked_up_on: Vec<PathBuf>,
+    /// Whether the whole entry was followed. If not, it stopped at the last remote mount found.
     complete: bool,
 }
 
@@ -65,10 +75,14 @@ impl Walks {
     }
 
     fn enters_other_mount(&self, entry: &Path, candidate: &Path, mounts: &Mounts) -> bool {
-        if mounts.remote.is_empty() || !entry.is_absolute() {
+        if !mounts.0.values().any(|remote| *remote) || !entry.is_absolute() {
             return false;
         }
-        let outside = |walk: &Walk| walk.mounts.iter().any(|m| !candidate.starts_with(m));
+        let on = mounts.of(candidate);
+        let outside = |walk: &Walk| {
+            walk.through.iter().any(|m| !candidate.starts_with(m))
+                || walk.looked_up_on.iter().any(|m| on != Some(m.as_path()))
+        };
         // Held while following, so that a walk begun before `clear` cannot be stored after it.
         let mut walks = self.0.lock().unwrap();
         if let Some(walk) = walks.get(entry) {
@@ -88,11 +102,16 @@ impl Walks {
 }
 
 /// Follows `entry` one name at a time, as resolving it would, and stops before the first
-/// lookup that a remote mount or autofs key `candidate` is not in would have to answer.
+/// remote mount point `candidate` is not under, or lookup on a remote mount it is not on.
 fn follow(entry: &Path, candidate: &Path, mounts: &Mounts) -> Walk {
+    let on = mounts.of(candidate);
     let mut pending: VecDeque<OsString> = names(entry).collect();
     let mut resolved = PathBuf::from("/");
-    let mut crossed = vec![];
+    let mut walk = Walk {
+        through: vec![],
+        looked_up_on: vec![],
+        complete: false,
+    };
     let mut links = 0;
     while let Some(name) = pending.pop_front() {
         if name == ".." {
@@ -100,23 +119,22 @@ fn follow(entry: &Path, candidate: &Path, mounts: &Mounts) -> Walk {
             continue;
         }
         resolved.push(name);
-        let mounted = mounts.remote.contains(&resolved);
-        let key = resolved
-            .parent()
-            .is_some_and(|parent| mounts.autofs.contains(parent));
-        if mounted || key {
-            crossed.push(resolved.clone());
-            if !candidate.starts_with(&resolved) {
-                return Walk {
-                    mounts: crossed,
-                    complete: false,
-                };
+        // A mount point is known from the table to be a directory, so there is no link to
+        // read. Resolving the entry still asks the mounted filesystem about it.
+        if mounts.0.contains_key(&resolved) {
+            if mounts.is_remote(&resolved) {
+                walk.through.push(resolved.clone());
+                if !candidate.starts_with(&resolved) {
+                    return walk;
+                }
             }
-        }
-        // A mount point is known from the table to be a directory, so nothing has to be
-        // asked about it.
-        if mounted {
             continue;
+        }
+        if let Some(mount) = mounts.of(&resolved).filter(|m| mounts.is_remote(m)) {
+            walk.looked_up_on.push(mount.to_path_buf());
+            if on != Some(mount) {
+                return walk;
+            }
         }
         let Ok(target) = std::fs::read_link(&resolved) else {
             // Not a link, or missing, which `canonicalize` reports itself.
@@ -134,10 +152,8 @@ fn follow(entry: &Path, candidate: &Path, mounts: &Mounts) -> Walk {
             pending.push_front(name);
         }
     }
-    Walk {
-        mounts: crossed,
-        complete: true,
-    }
+    walk.complete = true;
+    walk
 }
 
 /// The names of `path`, `..` included.
@@ -157,7 +173,7 @@ struct MountLine<'a> {
     fstype: &'a OsStr,
 }
 
-/// The remote mounts listed in `/proc/self/mountinfo` that paths still lead to.
+/// The mounts listed in `/proc/self/mountinfo` that paths still lead to.
 fn parse_mounts(mountinfo: &[u8]) -> Mounts {
     let lines: Vec<_> = mountinfo
         .split(|b| *b == b'\n')
@@ -182,17 +198,13 @@ fn parse_mounts(mountinfo: &[u8]) -> Mounts {
     for line in lines.iter().filter(|line| line.id != line.parent) {
         children.entry(line.parent).or_default().push(line);
     }
-    let mut mounts = Mounts::default();
-    for line in &lines {
-        if !is_remote(line.fstype) || is_hidden(line, &by_id, &children) {
-            continue;
-        }
-        if line.fstype == "autofs" {
-            mounts.autofs.insert(line.mount_point.clone());
-        }
-        mounts.remote.insert(line.mount_point.clone());
-    }
-    mounts
+    Mounts(
+        lines
+            .iter()
+            .filter(|line| !is_hidden(line, &by_id, &children))
+            .map(|line| (line.mount_point.clone(), is_remote(line.fstype)))
+            .collect(),
+    )
 }
 
 /// Whether another mount covers `line`: one made over it at the same point, or one made over a
@@ -252,15 +264,24 @@ fn unescape(field: &[u8]) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::os::unix::fs::symlink;
 
     use super::*;
 
+    /// A local root, and the given mounts as remote ones.
     fn remote(paths: &[&Path]) -> Mounts {
-        Mounts {
-            remote: paths.iter().map(|p| p.to_path_buf()).collect(),
-            autofs: HashSet::new(),
-        }
+        let mut mounts = Mounts::default();
+        mounts.0.insert(PathBuf::from("/"), false);
+        mounts
+            .0
+            .extend(paths.iter().map(|p| (p.to_path_buf(), true)));
+        mounts
+    }
+
+    fn remote_points(mounts: &Mounts) -> BTreeSet<&Path> {
+        let remote = mounts.0.iter().filter(|(_, remote)| **remote);
+        remote.map(|(point, _)| point.as_path()).collect()
     }
 
     #[test]
@@ -280,15 +301,18 @@ mod tests {
 50 22 8:4 / /mnt/under rw - ext4 /dev/sdd1 rw
 51 50 0:51 / /mnt/under/other rw - cifs //host/share rw
 ";
-        let mut expected = remote(&[
-            Path::new("/mnt/auto"),
-            Path::new("/mnt/my drive"),
-            Path::new("/srv/nfs"),
-            Path::new("/mnt/triggered"),
-            Path::new("/mnt/under/other"),
-        ]);
-        expected.autofs.insert(PathBuf::from("/mnt/auto"));
-        assert_eq!(parse_mounts(mountinfo), expected);
+        let mounts = parse_mounts(mountinfo);
+        let expected = [
+            "/mnt/auto",
+            "/mnt/my drive",
+            "/srv/nfs",
+            "/mnt/triggered",
+            "/mnt/under/other",
+        ];
+        assert_eq!(remote_points(&mounts), expected.map(Path::new).into());
+        // The local mounts that are on top are kept as well.
+        assert_eq!(mounts.0.get(Path::new("/mnt/covered")), Some(&false));
+        assert_eq!(mounts.0.get(Path::new("/mnt/under/share")), None);
     }
 
     #[test]
@@ -304,14 +328,36 @@ mod tests {
     fn leaves_other_autofs_keys_alone() {
         // Nothing below the map is on disk: it is told apart by name.
         let map = Path::new("/nonexistent-autofs");
-        let mut mounts = remote(&[map]);
-        mounts.autofs.insert(map.to_path_buf());
+        let me = map.join("me");
+        let mounts = remote(&[map, &me]);
 
         let walks = Walks::default();
-        let candidate = map.join("me").join("project");
+        let candidate = me.join("project");
         assert!(walks.enters_other_mount(&map.join("other"), &candidate, &mounts));
-        assert!(!walks.enters_other_mount(&map.join("me"), &candidate, &mounts));
-        assert!(!walks.enters_other_mount(&map.join("me").join("old"), &candidate, &mounts));
+        assert!(!walks.enters_other_mount(&me, &candidate, &mounts));
+        assert!(!walks.enters_other_mount(&me.join("old"), &candidate, &mounts));
+    }
+
+    #[test]
+    fn tells_mounts_apart_by_more_than_the_prefix() {
+        let share = Path::new("/nonexistent-share");
+        let bound = share.join("bound");
+        let mut mounts = remote(&[share]);
+        mounts.0.insert(bound.clone(), false);
+
+        // A local mount inside a remote one is a different mount.
+        let walks = Walks::default();
+        assert!(walks.enters_other_mount(&share.join("old"), &bound.join("project"), &mounts));
+        assert!(!walks.enters_other_mount(&bound.join("old"), &bound.join("project"), &mounts));
+        // The remote mount point itself is on the way to the candidate.
+        assert!(!walks.enters_other_mount(share, &bound.join("project"), &mounts));
+
+        // So is any other mount when the root itself is remote.
+        mounts.0.insert(PathBuf::from("/"), true);
+        let walks = Walks::default();
+        let entry = Path::new("/nonexistent-entry");
+        assert!(walks.enters_other_mount(entry, &bound, &mounts));
+        assert!(!walks.enters_other_mount(entry, Path::new("/project"), &mounts));
     }
 
     #[test]
@@ -347,23 +393,21 @@ mod tests {
     fn follows_an_entry_once() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        let outer = root.join("outer");
-        let inner = outer.join("inner");
-        let mounts = remote(&[&outer, &inner]);
-        std::fs::create_dir_all(&outer).unwrap();
+        let mount = root.join("mount");
+        let mounts = remote(&[&mount]);
+        std::fs::create_dir_all(&mount).unwrap();
         let link = root.join("link");
-        symlink(outer.join("hop"), &link).unwrap();
-        symlink("inner/project", outer.join("hop")).unwrap();
+        symlink(mount.join("hop"), &link).unwrap();
+        symlink(&root, mount.join("hop")).unwrap();
 
         let walks = Walks::default();
         assert!(walks.enters_other_mount(&link, &root, &mounts));
-        // A candidate in the mount where the walk stopped takes it further.
-        assert!(walks.enters_other_mount(&link, &outer, &mounts));
-        assert!(!walks.enters_other_mount(&link, &inner, &mounts));
+        // A candidate on the mount where the walk stopped takes it further.
+        assert!(!walks.enters_other_mount(&link, &mount, &mounts));
         // The finished walk answers without reading the links again.
         std::fs::remove_file(&link).unwrap();
         assert!(walks.enters_other_mount(&link, &root, &mounts));
-        assert!(!walks.enters_other_mount(&link, &inner, &mounts));
+        assert!(!walks.enters_other_mount(&link, &mount, &mounts));
         walks.clear();
         assert!(!walks.enters_other_mount(&link, &root, &mounts));
     }
