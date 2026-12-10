@@ -32,6 +32,12 @@ fn dispatch_dirs_include_another_data_dirs_shims() {
     std::os::unix::fs::symlink(tmp.path().join("bin/mise"), shims.join("ruby")).unwrap();
     assert!(is_mise_dispatch_dir(&shims));
 
+    // Casing is ignored only where the filesystem ignores it.
+    let upper = tmp.path().join("other/SHIMS");
+    fs::create_dir_all(&upper).unwrap();
+    std::os::unix::fs::symlink(tmp.path().join("bin/mise"), upper.join("ruby")).unwrap();
+    assert_eq!(is_mise_dispatch_dir(&upper), cfg!(target_os = "macos"));
+
     // A shared directory holding shims keeps its other executables.
     let bin = tmp.path().join("bin");
     fs::create_dir(&bin).unwrap();

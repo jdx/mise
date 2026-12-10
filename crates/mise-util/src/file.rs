@@ -2627,7 +2627,9 @@ pub fn is_mise_dispatch_dir(path: &Path) -> bool {
 /// directory such as `~/.local/bin`, which must not be removed from `PATH` as a whole.
 fn is_other_shims_dir(path: &Path) -> bool {
     let path = replace_path(path);
-    if path.file_name().is_none_or(|name| name != "shims") {
+    // `paths_eq` ignores case where the filesystem does by default.
+    let named_shims = |name| paths_eq(Path::new(name), Path::new("shims"));
+    if !path.file_name().is_some_and(named_shims) {
         return false;
     }
     // Windows shims are copies or scripts rather than symlinks, so go by the marker that
