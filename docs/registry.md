@@ -37,8 +37,8 @@ interactively.
 
 ## Options a shorthand sets
 
-A shorthand can set backend options as well as a backend. On Linux and macOS,
-`aws-cli` installs through `aqua:aws/aws-cli` with `symlink_bins = true`. If you write
+A shorthand can set backend options as well as a backend. `aws-cli` installs
+through `aqua:aws/aws-cli` with `symlink_bins = true`. If you write
 `aqua:aws/aws-cli` yourself, that option is not applied and the installation
 differs. `mise tool aws-cli` shows the options a shorthand applies.
 

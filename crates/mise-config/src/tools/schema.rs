@@ -91,7 +91,7 @@ const BACKENDS: &[Backend] = &[
         pattern: "^aqua:",
         description: "a tool installed with the aqua backend",
         options: &["tool_aqua_options"],
-        platforms: None,
+        platforms: Some("tool_http_platforms"),
     },
     Backend {
         def: "tool_cargo",

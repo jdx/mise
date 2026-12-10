@@ -3,6 +3,7 @@ use crate::backend::options::{BackendOptions, VersionOrder};
 use crate::backend::{SecurityFeature, VersionInfo};
 
 use crate::args::BackendArg;
+use crate::backend::http::HttpBackend;
 use crate::backend::platform_target::PlatformTarget;
 use crate::backend::static_helpers::{
     ensure_plain_bin_name, ensure_safe_relative_bin_path, forget_locked_login,
@@ -529,6 +530,13 @@ impl Backend for AquaBackend {
     /// this backend does not implement. `validate` has always said so during the install; this
     /// makes `--dry-run` ask the same question before answering "would install".
     async fn verify_install_feasible(&self, _ctx: &InstallContext, tv: &ToolVersion) -> Result<()> {
+        if self
+            .url_fallback(tv, &PlatformTarget::from_current())
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
         self.resolve_validated_package(tv).await.map(|_| ())
     }
 
@@ -552,6 +560,12 @@ impl Backend for AquaBackend {
     ) -> Result<ToolVersion> {
         if let Some(backend) = self.with_tool_libc(&tv)? {
             return backend.install_version_(ctx, tv).await;
+        }
+        if let Some(http) = self
+            .url_fallback(&tv, &PlatformTarget::from_current())
+            .await?
+        {
+            return http.install_version_(ctx, tv).await;
         }
         let ResolvedPackage {
             platform_key,
@@ -757,11 +771,13 @@ impl Backend for AquaBackend {
         Ok(tv)
     }
 
-    async fn list_bin_paths(
-        &self,
-        _config: &Arc<Config>,
-        tv: &ToolVersion,
-    ) -> Result<Vec<PathBuf>> {
+    async fn list_bin_paths(&self, config: &Arc<Config>, tv: &ToolVersion) -> Result<Vec<PathBuf>> {
+        if let Some(http) = self
+            .url_fallback(tv, &PlatformTarget::from_current())
+            .await?
+        {
+            return http.list_bin_paths(config, tv).await;
+        }
         let runtime_path = tv.runtime_path();
         let mise_bins_dir = tv.install_path().join(MISE_BINS_DIR);
         let request_options = tv.request.options().literal();
@@ -901,6 +917,9 @@ impl Backend for AquaBackend {
     ) -> Result<PlatformInfo> {
         if let Some(backend) = self.with_tool_libc(tv)? {
             return backend.resolve_lock_info(tv, target).await;
+        }
+        if let Some(http) = self.url_fallback(tv, target).await? {
+            return http.resolve_lock_info(tv, target).await;
         }
         let (target_os, target_arch) = Self::to_aqua_platform(target);
 
@@ -1245,6 +1264,33 @@ impl AquaBackend {
             .as_ref()
             .map(|target| Self::to_aqua_platform(target).0)
             .unwrap_or_else(|| os())
+    }
+
+    /// The http backend to install `tv` on `target` with, when the registry
+    /// recipe has no build for it and the tool's `platforms.<target>.url` option
+    /// names one. The backend stays `aqua:`, so a lockfile shared between
+    /// platforms records one backend for all of them.
+    ///
+    /// A platform the recipe supports is never redirected, so the option cannot
+    /// take an install away from the recipe's checksum and provenance checks.
+    async fn url_fallback(
+        &self,
+        tv: &ToolVersion,
+        target: &PlatformTarget,
+    ) -> Result<Option<HttpBackend>> {
+        let raw_opts = tv.request.options();
+        if BackendOptions::new(&raw_opts)
+            .platform_string_for_target_without_base("url", target)
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let (os, arch) = Self::to_aqua_platform(target);
+        let libc = Self::target_variant_libc(target, self.tool_libc);
+        let pkg = AQUA_REGISTRY.package(&self.id).await?;
+        let pkg = lock_package_for_version(pkg, &tv.version, None, os, arch, libc.as_deref())?;
+        Ok((!is_platform_supported(&pkg.supported_envs, os, arch))
+            .then(|| HttpBackend::from_arg((*self.ba).clone())))
     }
 
     fn verification_arch(&self) -> &str {

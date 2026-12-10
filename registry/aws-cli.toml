@@ -6,23 +6,12 @@ version_order = "source"
 
 [[backends]]
 full = "aqua:aws/aws-cli"
-platforms = ["linux", "macos"]
 
 [backends.options]
 symlink_bins = "true"
 
-# Windows ships only an MSI, which the aqua package does not cover.
-[[backends]]
-full = "http:aws-cli"
-platforms = ["windows"]
-
-[backends.options]
-# The changelog heads every v2 release with its version on a line of its own.
-# Only v2 has this MSI.
-version_expr = 'filter(split(body, "\n"), # matches "^2[.][0-9]+[.][0-9]+$") | sortVersions()'
-version_list_url = "https://raw.githubusercontent.com/aws/aws-cli/v2/CHANGELOG.rst"
-
-# ARM64 gets the x64 MSI: AWS publishes no ARM64 build for Windows.
+# The aqua package has no Windows build, so Windows installs AWS's MSI. ARM64 gets
+# the x64 one: AWS publishes no ARM64 build for Windows.
 [backends.options.platforms.windows-arm64]
 bin_path = "Amazon/AWSCLIV2"
 url = "https://awscli.amazonaws.com/AWSCLIV2-{{ version }}.msi"
