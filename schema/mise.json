@@ -444,6 +444,10 @@
       "description": "declarative mise shell activation snippets, applied with `mise bootstrap mise-shell-activate apply`",
       "additionalProperties": false,
       "properties": {
+        "auto": {
+          "description": "a shell key for the user's own shell, bash, zsh, or fish, as named by MISE_SHELL or else SHELL; named keys override it",
+          "$ref": "#/$defs/bootstrap_shell_activation"
+        },
         "bash": {
           "description": "manage the activation blocks in ~/.bash_profile (shims) and ~/.bashrc (activate); a mode applies to both files",
           "$ref": "#/$defs/bootstrap_shell_activation"

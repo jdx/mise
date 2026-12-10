@@ -69,10 +69,42 @@ Bash login shells read `~/.bash_profile` but not `~/.bashrc`. If your
 `~/.bash_profile` does not source `~/.bashrc`, an interactive login shell gets
 shims but not activation.
 
+### Activate whichever shell the user has
+
+A team config can't know which shell each person uses. `auto = true` sets up
+only the one they do:
+
+```toml
+[bootstrap.mise_shell_activate]
+auto = true
+```
+
+mise takes the shell from `MISE_SHELL`, which `mise activate` exports, or else
+from `SHELL`. On macOS and Linux `SHELL` is the account's login shell, which is
+not always the shell you typed the command in. To pick one for a single run, set
+`MISE_SHELL`:
+
+```sh
+MISE_SHELL=fish mise bootstrap mise-shell-activate apply
+```
+
+`auto` takes the same values as a shell key, and named keys override it. This
+writes the user's own shell files and always the Bash ones:
+
+```toml
+[bootstrap.mise_shell_activate]
+auto = true
+bash = true
+```
+
+If the shell is not bash, zsh, or fish, mise warns and skips `auto`. It does not
+read `[bootstrap.user] login_shell`, so name that shell's key if you set one.
+
 ## Choose files and modes
 
 Each key names a shell or a startup file. A shell key is a shortcut for that
-shell's default files, and a file key sets one file:
+shell's default files, and a file key sets one file. `auto` is a shell key for
+the [user's own shell](#activate-whichever-shell-the-user-has):
 
 | Key            | Shell | File                         | Default mode | Block in the default mode              |
 | -------------- | ----- | ---------------------------- | ------------ | -------------------------------------- |
@@ -104,7 +136,7 @@ For example, this puts shims in both zsh files:
 zsh = "shims"
 ```
 
-Within one config file, shell keys apply before file keys, so `zsh = true` with
+Within one config file, `auto` applies first, then shell keys, then file keys, so `zsh = true` with
 `zshrc = false` writes only `~/.zprofile`. Across config files, the most local
 value for each file wins, so a project config can turn off one file that your
 global config enables without changing the others.

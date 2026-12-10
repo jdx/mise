@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+
+# shellcheck disable=SC2016
+
+unset MISE_SHELL
+
+cat <<'EOF' >mise.toml
+[bootstrap.mise_shell_activate]
+auto = true
+EOF
+
+status_json="$(SHELL=/usr/bin/zsh mise bootstrap mise-shell-activate status --json)"
+assert_contains_text "$status_json" '"target": "zprofile"'
+assert_contains_text "$status_json" '"target": "zshrc"'
+assert_not_contains_text "$status_json" '"shell": "bash"'
+assert_not_contains_text "$status_json" '"shell": "fish"'
+
+# MISE_SHELL wins over SHELL
+status_json="$(MISE_SHELL=fish SHELL=/usr/bin/zsh mise bootstrap mise-shell-activate status --json)"
+assert_contains_text "$status_json" '"shell": "fish"'
+assert_not_contains_text "$status_json" '"shell": "zsh"'
+
+assert_contains "SHELL=/bin/sh mise bootstrap mise-shell-activate status 2>&1" "does not name bash, zsh, or fish"
+
+# named keys add to and override auto
+cat <<'EOF' >mise.toml
+[bootstrap.mise_shell_activate]
+auto = true
+bash = true
+zshrc = false
+EOF
+
+assert_succeed "SHELL=/usr/bin/zsh mise bootstrap mise-shell-activate apply --yes"
+assert_contains "cat ~/.zprofile" 'eval "$(mise activate zsh --shims)"'
+assert_contains "cat ~/.bashrc" 'eval "$(mise activate bash)"'
+assert_fail "test -e ~/.zshrc"
+assert_fail "test -e ~/.config/fish/config.fish"
