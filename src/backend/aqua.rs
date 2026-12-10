@@ -1360,7 +1360,16 @@ impl AquaBackend {
                 }
             }
         };
-        Ok(!is_platform_supported(&pkg.supported_envs, os, arch))
+        if is_platform_supported(&pkg.supported_envs, os, arch) {
+            return Ok(false);
+        }
+        // Where the http backend would key the download by `avx2()`, `--locked`
+        // checks aqua's entry and not that one. An expression that also reads
+        // `version` reaches the backend unrendered and does this.
+        if HttpBackend::from_arg((*self.ba).clone()).template_uses(Some(options), "avx2") {
+            bail!("an aqua `platforms.<target>.url` option cannot use avx2()");
+        }
+        Ok(true)
     }
 
     /// The http backend to install `tv` on `target` with, where

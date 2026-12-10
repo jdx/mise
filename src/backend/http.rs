@@ -429,7 +429,7 @@ impl HttpBackend {
     /// makes the artifact depend on a host trait the platform key must carry.
     /// `request` holds the options a tool request adds on top of the shorthand's
     /// own, such as a `url` written in `mise.toml`.
-    fn template_uses(&self, request: Option<&ToolVersionOptions>, name: &str) -> bool {
+    pub(crate) fn template_uses(&self, request: Option<&ToolVersionOptions>, name: &str) -> bool {
         // Only URLs are templates that pick an artifact; other options can mention
         // the function in plain text.
         fn calls(value: &serde_json::Value, key: &str, call: &regex::Regex) -> bool {

@@ -216,7 +216,7 @@ The tool keeps its `aqua:` backend, so one `mise.lock` entry covers every
 platform. The URL is ignored on a platform the package supports, and aqua's
 checksum and provenance checks do not apply where it is used. Neither does
 [`symlink_bins`](#symlink-bins): to limit the executables on `PATH`, set
-`filter_bins` for that platform.
+`filter_bins` for that platform. The URL cannot use `avx2()`.
 
 ### `rename_exe`
 

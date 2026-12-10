@@ -96,3 +96,15 @@ assert_contains "mise x -- hello-world" "linked world"
 # `symlink_bins` has no `.mise-bins` to point at in a linked directory.
 awk '{ print } /^version = "2.0.0"$/ { print "symlink_bins = true" }' mise.toml >mise.toml.new && mv mise.toml.new mise.toml
 assert_contains "mise x -- hello-world" "linked world"
+
+# `avx2()` beside `version` would pick a download under a lock key aqua does
+# not write.
+cat <<EOF_MISE >mise.toml
+[tools."aqua:example/windows-only"]
+version = "1.0.0"
+
+[tools."aqua:example/windows-only".platforms.$MISE_PLATFORM]
+url = "https://mise.jdx.dev/test-fixtures/hello-world-{{ version ~ avx2(yes='', no='') }}.tar.gz"
+EOF_MISE
+rm -f mise.lock
+assert_contains "mise lock --platform $MISE_PLATFORM 2>&1 || true" "cannot use avx2()"
