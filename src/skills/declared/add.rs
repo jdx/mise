@@ -1,6 +1,7 @@
 //! `mise skills add`: turn a GitHub URL, or a repository and the paths in it,
 //! into `[skills]` entries, once the skills they name have been fetched.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -9,14 +10,16 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use mise_config::skills::{self, ROOT_PATH, SkillDecl};
 
-use super::{Declaration, Fetched, fetch, write_entries};
+use super::{Declaration, Fetched, Pin, fetch, write_entries};
 use crate::config::config_file::mise_toml::MiseToml;
 use crate::config::config_file::{self, ConfigFile};
-use crate::config::{Config, Settings};
+use crate::config::{
+    Config, Settings, global_config_path, is_global_config, is_override_config, is_system_config,
+};
 use crate::file::display_path;
 use crate::lockfile::Lockfile;
 use crate::ui::multi_progress_report::MultiProgressReport;
-use crate::{github, http, versions_host};
+use crate::{file, github, http, packslip, versions_host};
 
 /// What the command line asked to add.
 #[derive(Debug)]
@@ -29,11 +32,19 @@ pub struct AddRequest<'a> {
     pub git_ref: Option<&'a str>,
     /// The name of the one skill being added, over its directory's.
     pub name: Option<&'a str>,
+    /// Add every skill in the directories named, rather than the directories
+    /// themselves.
+    pub all: bool,
 }
 
 impl AddRequest<'_> {
-    /// The names the skills would be added under.
+    /// The names the skills would be added under, which with `all` are not
+    /// known until the repository has been listed.
     pub fn names(&self) -> Result<Vec<String>> {
+        if self.all {
+            parse_location(self.source, self.paths)?;
+            return Ok(vec![]);
+        }
         // every way of reading a URL ends in the same directory
         let (_, candidates) = candidates(self)?;
         Ok(candidates[0].iter().map(|(name, _)| name.clone()).collect())
@@ -174,36 +185,11 @@ fn candidates(request: &AddRequest) -> Result<(String, Vec<Candidate>)> {
             vec![entries]
         }
         Skills::Tree(tail) => {
-            let splits = match request.git_ref {
-                Some(git_ref) => {
-                    // by what the segments spell, as one may hold an encoded `/`
-                    let at = (1..=tail.len())
-                        .find(|at| tail[..*at].join("/") == git_ref)
-                        .ok_or_else(|| {
-                            eyre!(
-                                "--ref {git_ref} is not the ref the URL names a skill directory under"
-                            )
-                        })?;
-                    at..at + 1
-                }
-                // a commit has no `/` to be mistaken about
-                None if tail.first().is_some_and(|s| github::is_full_commit_sha(s)) => 1..2,
-                // The root only when the URL names nothing past a ref: every
-                // reading of one URL must give the skill the same name, which
-                // picks the config file before the repository says which
-                // reading holds the skill. `--ref` names the root of a ref
-                // that holds a `/`.
-                None if tail.len() == 1 => 1..2,
-                None => 1..tail.len(),
-            };
+            let splits = splits(tail, request.git_ref)?;
             let candidates = splits
                 .map(|at| {
-                    let git_ref = tail[..at].join("/");
-                    // a blob URL has had its SKILL.md taken off already
-                    let path = match tail[at..].join("/") {
-                        path if path.is_empty() => ROOT_PATH.to_string(),
-                        path => path,
-                    };
+                    let (git_ref, path) = split_at(tail, at);
+                    let path = path.unwrap_or_else(|| ROOT_PATH.to_string());
                     entry(repo, &path, Some(&git_ref), request.name).map(|e| vec![e])
                 })
                 .collect::<Vec<_>>();
@@ -221,6 +207,205 @@ fn candidates(request: &AddRequest) -> Result<(String, Vec<Candidate>)> {
         request.source
     );
     Ok((location.repo, candidates))
+}
+
+/// Where the ref of a URL's `tail` could end, the likeliest first.
+fn splits(tail: &[String], git_ref: Option<&str>) -> Result<std::ops::Range<usize>> {
+    Ok(match git_ref {
+        Some(git_ref) => {
+            // by what the segments spell, as one may hold an encoded `/`
+            let at = (1..=tail.len())
+                .find(|at| tail[..*at].join("/") == git_ref)
+                .ok_or_else(|| {
+                    eyre!("--ref {git_ref} is not the ref the URL names a skill directory under")
+                })?;
+            at..at + 1
+        }
+        // a commit has no `/` to be mistaken about
+        None if tail.first().is_some_and(|s| github::is_full_commit_sha(s)) => 1..2,
+        // The root only when the URL names nothing past a ref: every
+        // reading of one URL must give the skill the same name, which
+        // picks the config file before the repository says which
+        // reading holds the skill. `--ref` names the root of a ref
+        // that holds a `/`.
+        None if tail.len() == 1 => 1..2,
+        None => 1..tail.len(),
+    })
+}
+
+/// The ref and the directory of a URL's `tail`, the ref ending at `at`.
+fn split_at(tail: &[String], at: usize) -> (String, Option<String>) {
+    // a blob URL has had its SKILL.md taken off already
+    let path = tail[at..].join("/");
+    (tail[..at].join("/"), (!path.is_empty()).then_some(path))
+}
+
+/// The directory `--all` looks in when none is named.
+const DEFAULT_DIR: &str = "skills";
+
+/// One way to read where `--all` is to look.
+#[derive(Debug, PartialEq, Eq)]
+struct Search {
+    git_ref: Option<String>,
+    dirs: Vec<String>,
+}
+
+/// Every way to read `request` with `all`, the likeliest first.
+fn searches(request: &AddRequest) -> Result<(String, Vec<Search>)> {
+    ensure!(
+        request.name.is_none(),
+        "--name names one skill, and --all adds each under its directory's name"
+    );
+    let location = parse_location(request.source, request.paths)?;
+    let searches = match location.skills {
+        // `parse_location` reads no paths as the root, which is not a request
+        // to search it
+        Skills::Paths(paths) => vec![Search {
+            git_ref: request.git_ref.map(str::to_string),
+            dirs: match request.paths {
+                [] => vec![DEFAULT_DIR.to_string()],
+                _ => paths,
+            },
+        }],
+        Skills::Tree(tail) => splits(&tail, request.git_ref)?
+            .map(|at| {
+                let (git_ref, dir) = split_at(&tail, at);
+                Search {
+                    git_ref: Some(git_ref),
+                    dirs: vec![dir.unwrap_or_else(|| DEFAULT_DIR.to_string())],
+                }
+            })
+            .collect(),
+    };
+    ensure!(
+        !searches.is_empty(),
+        "{} names no ref to search",
+        request.source
+    );
+    Ok((location.repo, searches))
+}
+
+/// Whether the listing is of a skill's directory.
+fn holds_skill_md(listing: &github::RepoDir) -> bool {
+    listing
+        .entries
+        .iter()
+        .any(|entry| entry.name == "SKILL.md" && entry.kind == "file")
+}
+
+/// List one directory, refusing a listing that may have been cut short.
+async fn list(repo: &str, commit: &str, dir: &str) -> Result<github::RepoDir> {
+    let listing = github::list_repo_dir(repo, commit, skills::dir_in_repo(dir)).await?;
+    ensure!(
+        listing.entries.len() < packslip::CONTENTS_API_LIMIT,
+        "{dir} in {repo} lists {} entries, as many as GitHub returns for a directory, so some may be missing",
+        listing.entries.len()
+    );
+    Ok(listing)
+}
+
+/// The directories of `dir` that hold a SKILL.md. Only its direct children are
+/// looked at.
+async fn skills_in(repo: &str, commit: &str, dir: &str) -> Result<Result<Vec<String>, String>> {
+    let listing = match list(repo, commit, dir).await {
+        Ok(listing) => listing,
+        Err(err) if is_not_found(&err) => return Ok(Err(format!("{dir}: {err:#}"))),
+        Err(err) => return Err(err),
+    };
+    let mut found = vec![];
+    for child in &listing.entries {
+        if child.kind != "dir"
+            || child.name.starts_with('.')
+            || !file::is_plain_file_name(&child.name)
+        {
+            continue;
+        }
+        let path = match dir {
+            ROOT_PATH => child.name.clone(),
+            _ => format!("{dir}/{}", child.name),
+        };
+        if holds_skill_md(&list(repo, commit, &path).await?) {
+            found.push(path);
+        }
+    }
+    Ok(match (found.is_empty(), holds_skill_md(&listing)) {
+        (false, _) => Ok(found),
+        (true, true) => Err(format!("{dir} is a skill itself, so add it without --all")),
+        (true, false) => Err(format!("{dir} holds no directory with a SKILL.md")),
+    })
+}
+
+/// The skills `--all` found, and the one commit they were listed at.
+struct Discovered {
+    repo: String,
+    entries: Candidate,
+    pin: Pin,
+}
+
+async fn discover(
+    config: &Config,
+    path: &Path,
+    request: &AddRequest<'_>,
+    cutoff: Option<Timestamp>,
+) -> Result<Discovered> {
+    let (repo, searches) = searches(request)?;
+    let mut missing = vec![];
+    'searches: for search in searches {
+        let git_ref = search.git_ref.as_deref().filter(|r| *r != "HEAD");
+        // an entry for the root stands for the repository while its ref is
+        // resolved, which checks the ref as writing it would
+        let (name, decl) = entry(&repo, ROOT_PATH, git_ref, Some("all"))?;
+        let declaration = Declaration::new(config, path, name, decl);
+        let pin = match declaration.resolve(cutoff, None, None).await {
+            Ok(pin) => pin,
+            Err(err) if is_not_found(&err) => {
+                missing.push(format!("{err:#}"));
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        let mut entries = Candidate::new();
+        for dir in &search.dirs {
+            match skills_in(&repo, &pin.commit, dir).await? {
+                Ok(found) => {
+                    for skill in found {
+                        entries.push(entry(&repo, &skill, git_ref, None)?);
+                    }
+                }
+                Err(why) => {
+                    missing.push(why);
+                    continue 'searches;
+                }
+            }
+        }
+        if let Some(name) = entries.iter().map(|(name, _)| name).duplicates().next() {
+            bail!("two skills would be named {name}; add one of them on its own with --name");
+        }
+        return Ok(Discovered { repo, entries, pin });
+    }
+    bail!("no skill found in {repo}:\n{}", missing.join("\n"))
+}
+
+/// The names `[skills]` already declares for the config file at `path`: its own
+/// and, for a global one, those of the user's other global files.
+async fn declared_names(config: &Config, path: &Path) -> Result<HashSet<String>> {
+    let mut names = HashSet::new();
+    if path.exists() {
+        names.extend(MiseToml::from_file(path)?.skills_config().into_keys());
+    }
+    // a global file that is still to be made is not listed as one yet
+    if is_global_config(path) || file::same_file(path, &global_config_path()) {
+        names.extend(
+            config
+                .config_files
+                .iter()
+                .filter(|(path, _)| {
+                    is_global_config(path) && !is_system_config(path) && !is_override_config(path)
+                })
+                .flat_map(|(_, cf)| cf.skills_config().into_keys()),
+        );
+    }
+    Ok(names)
 }
 
 /// Refuse what could not be installed once written.
@@ -290,11 +475,7 @@ async fn missing_from(
         .await;
         match found {
             Ok(listing) => {
-                if !listing
-                    .entries
-                    .iter()
-                    .any(|entry| entry.name == "SKILL.md" && entry.kind == "file")
-                {
+                if !holds_skill_md(&listing) {
                     return Ok(Some(format!("{shown} at {git_ref} holds no SKILL.md")));
                 }
             }
@@ -336,6 +517,7 @@ async fn fetch_all(
     path: &Path,
     entries: &Candidate,
     cutoff: Option<Timestamp>,
+    listed: Option<&Pin>,
 ) -> Result<Vec<Fetched>> {
     let mut fetched = vec![];
     for (name, decl) in entries {
@@ -343,15 +525,18 @@ async fn fetch_all(
         check_policy(config, &declaration)?;
         let expected = declaration.locked.as_ref().map(|l| l.checksum.as_str());
         let pr = MultiProgressReport::get().add(&format!("skill {name}"));
-        let skill = fetch(
-            &declaration,
-            declaration.known(),
-            cutoff,
-            expected,
-            pr.as_ref(),
-        )
-        .await
-        .inspect_err(|_| pr.finish_with_message("not fetched".into()))?;
+        // `--all` takes every skill from the commit it listed, which saves
+        // resolving the ref once for each
+        let pin = match (&declaration.locked, listed) {
+            (None, Some(listed)) => Some(listed.clone()),
+            _ => declaration.known(),
+        };
+        let skill = fetch(&declaration, pin, cutoff, expected, pr.as_ref())
+            .await
+            .inspect_err(|_| pr.finish_with_message("not fetched".into()))?;
+        if declaration.locked.is_none() && listed.is_some() {
+            declaration.remember(&skill.pin, true)?;
+        }
         pr.finish_with_message(format!("fetched {}", skill.pin.label()));
         fetched.push(skill);
     }
@@ -366,7 +551,7 @@ pub async fn add_declared(
     request: AddRequest<'_>,
     cutoff: Option<Timestamp>,
     dry_run: bool,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let settings = Settings::get();
     settings.ensure_experimental(mise_config::experimental::SKILLS.what)?;
     ensure!(
@@ -378,11 +563,44 @@ pub async fn add_declared(
     if !dry_run {
         config_file::symlink_check_before_write(path)?;
     }
-    let (repo, candidates) = candidates(&request)?;
-    let from_repo = || format!("could not add a skill from {repo}");
-    let entries = select(config, path, candidates, cutoff, dry_run)
-        .await
-        .wrap_err_with(from_repo)?;
+    let from_repo = |repo: &str| format!("could not add a skill from {repo}");
+    let (repo, entries, listed) = if request.all {
+        let Discovered {
+            repo,
+            mut entries,
+            pin,
+        } = discover(config, path, &request, cutoff).await?;
+        // left as they are, with whatever `ref` or `patches` they carry
+        let declared = declared_names(config, path).await?;
+        let skipped = entries
+            .iter()
+            .filter(|(name, _)| declared.contains(name))
+            .map(|(name, _)| name.as_str())
+            .join(", ");
+        if !skipped.is_empty() {
+            info!("already declared, so left as they are: {skipped}");
+        }
+        entries.retain(|(name, _)| !declared.contains(name));
+        if dry_run {
+            for (name, decl) in &entries {
+                check_policy(
+                    config,
+                    &Declaration::new(config, path, name.clone(), decl.clone()),
+                )?;
+            }
+        }
+        (repo, entries, Some(pin))
+    } else {
+        let (repo, candidates) = candidates(&request)?;
+        let entries = select(config, path, candidates, cutoff, dry_run)
+            .await
+            .wrap_err_with(|| from_repo(&repo))?;
+        (repo, entries, None)
+    };
+    let names = entries.iter().map(|(name, _)| name.clone()).collect_vec();
+    if entries.is_empty() {
+        return Ok(names);
+    }
     if dry_run {
         for (name, decl) in &entries {
             miseprintln!(
@@ -396,11 +614,11 @@ pub async fn add_declared(
                     .unwrap_or_default()
             );
         }
-        return Ok(());
+        return Ok(names);
     }
-    let fetched = fetch_all(config, path, &entries, cutoff)
+    let fetched = fetch_all(config, path, &entries, cutoff, listed.as_ref())
         .await
-        .wrap_err_with(from_repo)?;
+        .wrap_err_with(|| from_repo(&repo))?;
     // Re-read under the lock, as fetching leaves time for another write, and
     // held until the pins are written: another run replacing an entry in
     // between would have its pin replaced by ours.
@@ -426,7 +644,7 @@ pub async fn add_declared(
             )?;
         }
     }
-    Ok(())
+    Ok(names)
 }
 
 #[cfg(test)]
@@ -440,6 +658,7 @@ mod tests {
             paths: &paths,
             git_ref,
             name: None,
+            all: false,
         };
         Ok(candidates(&request)?.1)
     }
@@ -582,6 +801,45 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn all_searches_the_skills_directory_unless_one_is_named() {
+        let search = |source: &str, paths: &[&str]| {
+            let paths = paths.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+            let request = AddRequest {
+                source,
+                paths: &paths,
+                git_ref: None,
+                name: None,
+                all: true,
+            };
+            searches(&request)
+                .unwrap()
+                .1
+                .into_iter()
+                .map(|s| (s.git_ref, s.dirs.join(" ")))
+                .collect::<Vec<_>>()
+        };
+        for source in ["github:o/r", "https://github.com/o/r"] {
+            assert_eq!(search(source, &[]), vec![(None, "skills".to_string())]);
+        }
+        assert_eq!(search("github:o/r", &["."]), vec![(None, ".".to_string())]);
+        assert_eq!(
+            search("github:o/r", &["a/", "b"]),
+            vec![(None, "a b".to_string())]
+        );
+        assert_eq!(
+            search("https://github.com/o/r/tree/main", &[]),
+            vec![(Some("main".to_string()), "skills".to_string())]
+        );
+        assert_eq!(
+            search("https://github.com/o/r/tree/release/1.x/s", &[]),
+            vec![
+                (Some("release".to_string()), "1.x/s".to_string()),
+                (Some("release/1.x".to_string()), "s".to_string()),
+            ]
+        );
     }
 
     #[test]

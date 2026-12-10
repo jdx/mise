@@ -17,6 +17,8 @@ alone is the skill whose SKILL.md is at its root. Each skill is fetched,
 written to `[skills]` under its directory's name (the repository's for the
 root), and recorded in `mise.lock` as `mise install` would. Nothing is
 written if one of them cannot be fetched. An entry that already has the name is replaced.
+With `--all`, every skill in a directory of the repository is added instead,
+and entries that are already there are kept.
 
 See <https://mise.jdx.dev/dev-tools/packslip-resources.html#adding-skills>
 
@@ -31,6 +33,9 @@ See <https://mise.jdx.dev/dev-tools/packslip-resources.html#adding-skills>
 - **`--ref <REF>`** — The branch, tag or commit to write as `ref`
 
   Without it, a URL gives its own and `github:owner/repo` follows the default branch. With a URL whose branch name holds a `/`, it says where the name ends.
+- **`--all`** — Add every skill in the directories named, or in `skills` when none is
+
+  Only their direct children that hold a SKILL.md are added. A skill that is already declared is left as it is, so running it again adds what the repository has gained.
 - **`--name <NAME>`** — The name to add the skill under, over its directory's
 - **`-n --dry-run`** — Show what would change without changing anything
 - **`--minimum-release-age <MINIMUM_RELEASE_AGE>`** — Only fetch commits made before this date or older than this duration
@@ -50,6 +55,12 @@ Add several skills of one repository
 
 ```
 mise skills add github:jdx/hk skills/hk-configure skills/hk-debug
+```
+
+Add every skill in a repository's `skills` directory
+
+```
+mise skills add --all github:anthropics/skills
 ```
 
 Add a skill to the global config

@@ -23,6 +23,8 @@ use crate::skills::AddRequest;
 /// written to `[skills]` under its directory's name (the repository's for the
 /// root), and recorded in `mise.lock` as `mise install` would. Nothing is
 /// written if one of them cannot be fetched. An entry that already has the name is replaced.
+/// With `--all`, every skill in a directory of the repository is added instead,
+/// and entries that are already there are kept.
 ///
 /// See https://mise.jdx.dev/dev-tools/packslip-resources.html#adding-skills
 #[derive(Debug, usage_rs::Args)]
@@ -34,6 +36,10 @@ use crate::skills::AddRequest;
     example(
         "mise skills add github:jdx/hk skills/hk-configure skills/hk-debug",
         help = "Add several skills of one repository"
+    ),
+    example(
+        "mise skills add --all github:anthropics/skills",
+        help = "Add every skill in a repository's `skills` directory"
     ),
     example(
         "mise skills add -g https://github.com/org/repo/tree/v1.2.0/skills/foo",
@@ -70,6 +76,14 @@ pub(super) struct SkillsAdd {
     #[usage(long = "ref", value_name = "REF")]
     git_ref: Option<String>,
 
+    /// Add every skill in the directories named, or in `skills` when none is
+    ///
+    /// Only their direct children that hold a SKILL.md are added. A skill
+    /// that is already declared is left as it is, so running it again adds
+    /// what the repository has gained.
+    #[usage(long, conflicts = ["name"])]
+    all: bool,
+
     /// The name to add the skill under, over its directory's
     #[usage(long, value_name = "NAME")]
     name: Option<String>,
@@ -94,6 +108,7 @@ impl SkillsAdd {
             paths: &self.paths,
             git_ref: self.git_ref.as_deref(),
             name: self.name.as_deref(),
+            all: self.all,
         };
         let names = request.names()?;
         let path = self.config_path(&config, &names)?;
@@ -102,7 +117,7 @@ impl SkillsAdd {
         } else {
             config
         };
-        crate::skills::add_declared(
+        let names = crate::skills::add_declared(
             &config,
             &path,
             request,
@@ -110,7 +125,7 @@ impl SkillsAdd {
             self.dry_run,
         )
         .await?;
-        if self.dry_run {
+        if self.dry_run || names.is_empty() {
             return Ok(());
         }
         // a directory the write has just made is a project now
