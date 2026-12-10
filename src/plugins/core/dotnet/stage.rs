@@ -13,23 +13,86 @@ use nix::fcntl::{Flock, FlockArg};
 use super::DOTNET_BIN;
 use crate::file::display_path;
 
-pub(super) fn lock(
+pub(super) async fn lock(
     root: &Path,
     pr: &dyn crate::ui::progress_report::SingleReport,
 ) -> Result<Flock<fs::File>> {
     // Lock the directory itself, so aliases and different cache directories
     // coordinate without writing a lockfile in a user-supplied .NET root.
-    let dir = fs::File::open(root)
+    let mut dir = fs::File::open(root)
         .wrap_err_with(|| format!("cannot open shared .NET root {}", display_path(root)))?;
-    crate::backend::block_on_lock(|| match Flock::lock(dir, FlockArg::LockExclusiveNonblock) {
-        Ok(lock) => Ok(lock),
-        Err((dir, Errno::EWOULDBLOCK)) => {
-            pr.set_message("waiting for shared .NET root lock".to_owned());
-            Flock::lock(dir, FlockArg::LockExclusive).map_err(|(_, err)| err)
+    let mut waiting = false;
+    loop {
+        match Flock::lock(dir, FlockArg::LockExclusiveNonblock) {
+            Ok(lock) => return Ok(lock),
+            Err((open_dir, Errno::EWOULDBLOCK)) => {
+                dir = open_dir;
+                if !waiting {
+                    pr.set_message("waiting for shared .NET root lock".to_owned());
+                    waiting = true;
+                }
+                // Yield to CLI cancellation rather than blocking the thread.
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err((_, err)) => {
+                return Err(err).wrap_err_with(|| {
+                    format!("cannot lock shared .NET root {}", display_path(root))
+                });
+            }
         }
-        Err((_, err)) => Err(err),
-    })
-    .wrap_err_with(|| format!("cannot lock shared .NET root {}", display_path(root)))
+    }
+}
+
+pub(super) fn check_version(version_dir: &Path, framework: Option<&str>) -> Result<()> {
+    // .NET's host ignores SDKs without dotnet.dll and runtimes without the
+    // framework's dependency manifest. We keep existing version directories,
+    // so downloading cannot repair missing markers in those directories.
+    let marker = framework.map_or_else(
+        || "dotnet.dll".to_owned(),
+        |name| format!("{name}.deps.json"),
+    );
+    if version_dir.is_dir() && !version_dir.join(&marker).is_file() {
+        eyre::bail!(
+            "the shared .NET version at {} is incomplete (missing {marker}); repair or move that directory before retrying, or choose a different .NET root",
+            display_path(version_dir)
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn check_layout(root: &Path, version_dir: &Path, runtime_only: bool) -> Result<()> {
+    // Fail early for known SDK/runtime destinations. Publish still checks
+    // every actual destination from the downloaded package.
+    let dirs = [
+        "host",
+        "host/fxr",
+        "shared",
+        "shared/Microsoft.NETCore.App",
+        "shared/Microsoft.AspNetCore.App",
+        "shared/Microsoft.WindowsDesktop.App",
+    ];
+    let sdk_dirs = if runtime_only {
+        &[][..]
+    } else {
+        &["sdk", "sdk-manifests", "packs", "templates", "metadata"][..]
+    };
+    for path in dirs
+        .into_iter()
+        .chain(sdk_dirs.iter().copied())
+        .map(|dir| root.join(dir))
+        .chain([version_dir.to_owned()])
+    {
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_dir() => eyre::bail!(
+                "cannot update the shared .NET root: {} must be a real directory, not a symlink or file; choose a different .NET root or enable dotnet.isolated",
+                display_path(&path)
+            ),
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
 }
 
 pub(super) struct StagedRoot {
@@ -96,48 +159,76 @@ impl StagedRoot {
             }
         }
 
-        for relative in version_dirs {
-            let staged = self.payload.join(&relative);
-            if !staged.exists() {
-                // A versioned ancestor was moved as a whole above.
-                continue;
-            }
-            self.create_parents(root, &relative)?;
-            let target = root.join(relative);
-            match fs::symlink_metadata(&target) {
-                Ok(meta) if meta.is_dir() => continue,
-                Ok(_) => return Err(incompatible_entry(&target)),
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(err) => return Err(err.into()),
-            }
-            self.publish_entry(&staged, target, None)?;
+        let (hostfxr, versions): (Vec<_>, Vec<_>) = version_dirs
+            .into_iter()
+            .partition(|path| path.starts_with("host/fxr"));
+        for relative in versions {
+            self.publish_version_dir(root, relative)?;
         }
 
-        // Keep the prior executable callable until the rest is in place.
+        // Publish ordinary files before exposing a candidate hostfxr, which
+        // even a concurrent launch of the old host might try to load. Direct
+        // .NET runners don't take our lock, so the multi-file update isn't a
+        // snapshot for those readers.
         let host = other_files.take(Path::new(DOTNET_BIN));
-        for relative in other_files.into_iter().chain(host) {
-            self.create_parents(root, &relative)?;
-            let staged = self.payload.join(&relative);
-            let target = root.join(relative);
-            let backup = match fs::symlink_metadata(&target) {
-                Ok(meta) if meta.is_file() => {
-                    let backup = self.backup.join(self.changes.len().to_string());
-                    fs::hard_link(&target, &backup)
-                        .or_else(|_| fs::copy(&target, &backup).map(|_| ()))?;
-                    Some(backup)
-                }
-                Ok(meta) if meta.is_symlink() => {
-                    let backup = self.backup.join(self.changes.len().to_string());
-                    symlink(fs::read_link(&target)?, &backup)?;
-                    Some(backup)
-                }
-                Ok(_) => return Err(incompatible_entry(&target)),
-                Err(err) if err.kind() == ErrorKind::NotFound => None,
-                Err(err) => return Err(err.into()),
-            };
+        for relative in other_files {
+            let (staged, target, backup) = self.prepare_file(root, &relative)?;
+            self.publish_entry(&staged, target, backup)?;
+        }
+        let host = host
+            .map(|relative| self.prepare_file(root, &relative))
+            .transpose()?;
+        for relative in hostfxr {
+            self.publish_version_dir(root, relative)?;
+        }
+        if let Some((staged, target, backup)) = host {
             self.publish_entry(&staged, target, backup)?;
         }
         Ok(())
+    }
+
+    fn publish_version_dir(&mut self, root: &Path, relative: PathBuf) -> Result<()> {
+        let staged = self.payload.join(&relative);
+        if !staged.exists() {
+            // A versioned ancestor was moved as a whole above.
+            return Ok(());
+        }
+        self.create_parents(root, &relative)?;
+        let target = root.join(relative);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_dir() => return Ok(()),
+            Ok(_) => return Err(incompatible_entry(&target)),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        self.publish_entry(&staged, target, None)
+    }
+
+    fn prepare_file(
+        &mut self,
+        root: &Path,
+        relative: &Path,
+    ) -> Result<(PathBuf, PathBuf, Option<PathBuf>)> {
+        self.create_parents(root, relative)?;
+        let staged = self.payload.join(relative);
+        let target = root.join(relative);
+        let backup = match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_file() => {
+                let backup = self.backup.join(self.changes.len().to_string());
+                fs::hard_link(&target, &backup)
+                    .or_else(|_| fs::copy(&target, &backup).map(|_| ()))?;
+                Some(backup)
+            }
+            Ok(meta) if meta.is_symlink() => {
+                let backup = self.backup.join(self.changes.len().to_string());
+                symlink(fs::read_link(&target)?, &backup)?;
+                Some(backup)
+            }
+            Ok(_) => return Err(incompatible_entry(&target)),
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => return Err(err.into()),
+        };
+        Ok((staged, target, backup))
     }
 
     fn create_parents(&mut self, root: &Path, relative: &Path) -> Result<()> {
@@ -195,19 +286,18 @@ impl Drop for StagedRoot {
                 },
             };
             if let Err(err) = result {
+                // Don't delete the new SDK's dependencies if the previous
+                // host couldn't be restored, or modify any more live paths
+                // after knowing this rollback cannot complete.
                 if let Some(temp) = self.temp.take() {
                     let recovery = temp.keep();
                     warn!(
-                        "could not roll back .NET SDK entry {}: {err:#}; staging files retained at {}",
+                        "stopped .NET rollback at {}: {err:#}; staging files retained at {}",
                         display_path(&target),
                         display_path(&recovery)
                     );
-                } else {
-                    warn!(
-                        "could not roll back .NET SDK entry {}: {err:#}",
-                        display_path(&target)
-                    );
                 }
+                break;
             }
         }
     }
@@ -283,6 +373,58 @@ mod tests {
         assert!(Flock::lock(waiting, FlockArg::LockExclusiveNonblock).is_ok());
     }
 
+    #[tokio::test]
+    async fn contended_lock_wait_is_cancellable() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let progress = crate::ui::progress_report::QuietReport::new();
+        let held = lock(root, &progress).await.unwrap();
+        let waiting =
+            tokio::time::timeout(std::time::Duration::from_millis(20), lock(root, &progress)).await;
+        assert!(waiting.is_err(), "wait did not yield before the deadline");
+        drop(held);
+        assert!(lock(root, &progress).await.is_ok());
+    }
+
+    #[test]
+    fn distinguishes_incomplete_sdk_and_runtime_from_healthy_version() {
+        let root = tempfile::tempdir().unwrap();
+        let version = root.path().join("8.0.411");
+        check_version(&version, None).unwrap();
+        fs::create_dir(&version).unwrap();
+        let err = check_version(&version, None).unwrap_err();
+        assert!(err.to_string().contains("missing dotnet.dll"));
+        fs::write(version.join("dotnet.dll"), "test marker").unwrap();
+        check_version(&version, None).unwrap();
+
+        let framework = "Microsoft.NETCore.App";
+        let err = check_version(&version, Some(framework)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("missing Microsoft.NETCore.App.deps.json")
+        );
+        fs::write(version.join("Microsoft.NETCore.App.deps.json"), "{}").unwrap();
+        check_version(&version, Some(framework)).unwrap();
+    }
+
+    #[test]
+    fn rejects_symlinked_sdk_directory_before_staging() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        symlink(destination.path(), root.path().join("sdk")).unwrap();
+        let err = check_layout(root.path(), &root.path().join(NEW), false).unwrap_err();
+        assert!(err.to_string().contains("/sdk must be a real directory"));
+        assert!(destination.path().read_dir().unwrap().next().is_none());
+        assert!(
+            check_layout(
+                root.path(),
+                &root.path().join("shared/Microsoft.NETCore.App/8.0.1"),
+                true
+            )
+            .is_ok()
+        );
+    }
+
     #[test]
     fn publishes_new_host_by_rename_and_keeps_old_sdk() {
         let root = tempfile::tempdir().unwrap();
@@ -344,6 +486,52 @@ mod tests {
     }
 
     #[test]
+    fn tracking_failure_does_not_roll_back_the_published_sdk() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let mut staged = seed(root);
+        staged.publish(root).unwrap();
+        let blocker = root.join("blocker");
+        fs::write(&blocker, "keep").unwrap();
+
+        let err = super::super::DotnetPlugin::track_staged_shared_install(
+            staged,
+            root,
+            &blocker.join("install-link"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains(".NET is ready in"));
+        assert_eq!(fs::read_to_string(blocker).unwrap(), "keep");
+        assert_eq!(run_host(root), "new");
+        assert!(root.join(OLD).is_dir());
+        assert!(root.join(NEW).is_dir());
+    }
+
+    #[test]
+    fn failed_host_restore_keeps_new_sdk_and_staging() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let mut staged = seed(root);
+        staged.publish(root).unwrap();
+        let txn = staged.temp.as_ref().unwrap().path().to_owned();
+        let Some(Change {
+            undo: Undo::Restore(backup),
+            ..
+        }) = staged.changes.last()
+        else {
+            panic!("expected previous host backup");
+        };
+        // Simulate a backup that cannot be restored without touching permissions.
+        fs::remove_file(backup).unwrap();
+        drop(staged);
+
+        assert_eq!(run_host(root), "new");
+        assert!(root.join(NEW).is_dir());
+        assert!(root.join(OLD).is_dir());
+        assert!(txn.is_dir());
+    }
+
+    #[test]
     fn rejected_staged_host_never_publishes() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
@@ -367,8 +555,17 @@ mod tests {
         let mut staged = seed(root);
         fs::create_dir(root.join("license")).unwrap();
         fs::write(staged.path().join("license"), "conflict").unwrap();
+        let candidate_fxr = "host/fxr/8.0.412";
+        fs::create_dir_all(staged.path().join(candidate_fxr)).unwrap();
+        fs::write(
+            staged.path().join(candidate_fxr).join("libhostfxr.dylib"),
+            "new",
+        )
+        .unwrap();
 
         assert!(staged.publish(root).is_err());
+        assert!(!root.join(candidate_fxr).exists());
+
         assert!(root.join(NEW).exists());
         drop(staged);
         assert!(!root.join(NEW).exists());

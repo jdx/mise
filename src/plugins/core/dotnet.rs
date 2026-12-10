@@ -98,6 +98,24 @@ impl DotnetPlugin {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    fn track_staged_shared_install(
+        staged: stage::StagedRoot,
+        install_dir: &Path,
+        install_path: &Path,
+    ) -> Result<()> {
+        // The checked shared state is useful even if a per-mise tracking
+        // link cannot be written; a later invocation can adopt it.
+        staged.commit();
+        Self::link_shared_install(install_dir, install_path).wrap_err_with(|| {
+            format!(
+                ".NET is ready in {}, but mise could not record the install link at {}",
+                file::display_path(install_dir),
+                file::display_path(install_path)
+            )
+        })
+    }
+
     async fn test_dotnet(
         &self,
         ctx: &InstallContext,
@@ -373,23 +391,29 @@ impl Backend for DotnetPlugin {
         }
 
         #[cfg(target_os = "macos")]
-        let _shared_lock = (!isolated)
-            .then(|| stage::lock(&install_dir, ctx.pr.as_ref()))
-            .transpose()?;
+        let _shared_lock = if isolated {
+            None
+        } else {
+            Some(stage::lock(&install_dir, ctx.pr.as_ref()).await?)
+        };
         #[cfg(target_os = "macos")]
-        if !isolated && !ctx.force {
+        if !isolated {
             let version_dir = opts.runtime_framework_name().map_or_else(
                 || install_dir.join("sdk"),
                 |framework| install_dir.join("shared").join(framework),
             );
             // Another mise data directory may already have populated the
             // configured shared root. Reuse it without downloading again.
-            if version_dir.join(&tv.version).is_dir()
+            let version_dir = version_dir.join(&tv.version);
+            stage::check_version(&version_dir, opts.runtime_framework_name())?;
+            if !ctx.force
+                && version_dir.is_dir()
                 && self.test_dotnet(ctx, &tv, &install_dir, true).await.is_ok()
             {
                 Self::link_shared_install(&install_dir, &tv.install_path())?;
                 return Ok(tv);
             }
+            stage::check_layout(&install_dir, &version_dir, runtime.is_some())?;
         }
         #[cfg(target_os = "macos")]
         let mut staged = (!isolated)
@@ -443,13 +467,13 @@ impl Backend for DotnetPlugin {
         let check_runtime = cfg!(target_os = "macos") && !isolated;
         self.test_dotnet(ctx, &tv, &install_dir, check_runtime)
             .await?;
-        if !isolated {
-            Self::link_shared_install(&install_dir, &tv.install_path())?;
-        }
-
         #[cfg(target_os = "macos")]
         if let Some(staged) = staged {
-            staged.commit();
+            Self::track_staged_shared_install(staged, &install_dir, &tv.install_path())?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        if !isolated {
+            Self::link_shared_install(&install_dir, &tv.install_path())?;
         }
 
         Ok(tv)
@@ -470,7 +494,7 @@ impl Backend for DotnetPlugin {
             && file::same_file(&install_path, &shared_root)
         {
             #[cfg(target_os = "macos")]
-            let _shared_lock = stage::lock(&shared_root, pr)?;
+            let _shared_lock = stage::lock(&shared_root, pr).await?;
             let raw_opts = tv.request.options().literal();
             let opts = DotnetOptions::new(&raw_opts);
             if opts.runtime().is_some() {
