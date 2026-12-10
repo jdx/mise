@@ -1,7 +1,6 @@
 bins = ["kiro-cli"]
 description = "Kiro CLI is an agentic coding tool that lives in your terminal"
-# Windows ships only an MSI installer.
-os = ["linux", "macos"]
+os = ["linux", "macos", "windows"]
 test = { cmd = "kiro-cli --version", expected = "kiro-cli {{version}}" }
 version_order = "semver"
 
@@ -19,8 +18,8 @@ checksum_url = "https://prod.download.cli.kiro.dev/stable/index.json"
 version_expr = 'map(filter(fromJSON(body).versions, any(#.packages, #.download endsWith "/kirocli-universal-darwin.tar.gz")), #.version) | sortVersions()'
 version_list_url = "https://prod.download.cli.kiro.dev/stable/index.json"
 
-# One URL per platform and no default, so a platform without a download (Windows
-# ships only an MSI) has no URL instead of borrowing the Linux tarball.
+# One URL per platform and no default, so a platform without a download has no URL
+# instead of borrowing the Linux tarball.
 [backends.options.platforms.linux-arm64]
 url = "https://prod.download.cli.kiro.dev/stable/{{ version }}/kirocli-aarch64-linux-musl.tar.gz"
 
@@ -32,3 +31,13 @@ url = "https://prod.download.cli.kiro.dev/stable/{{ version }}/kirocli-universal
 
 [backends.options.platforms.macos-x64]
 url = "https://prod.download.cli.kiro.dev/stable/{{ version }}/kirocli-universal-darwin.tar.gz"
+
+# The per-user MSI, which puts kiro-cli.exe under LocalApp\Kiro-Cli. ARM64 gets
+# the same x64 package: Kiro publishes no ARM64 build for Windows.
+[backends.options.platforms.windows-arm64]
+bin_path = "LocalApp/Kiro-Cli"
+url = "https://prod.download.cli.kiro.dev/stable/{{ version }}/kiro-cli-x86_64-pc-windows-msvc.msi"
+
+[backends.options.platforms.windows-x64]
+bin_path = "LocalApp/Kiro-Cli"
+url = "https://prod.download.cli.kiro.dev/stable/{{ version }}/kiro-cli-x86_64-pc-windows-msvc.msi"
