@@ -766,7 +766,10 @@ impl Backend for AquaBackend {
         let mise_bins_dir = tv.install_path().join(MISE_BINS_DIR);
         let request_options = tv.request.options().literal();
         let opts = AquaOptions::new(&request_options);
-        if opts.symlink_bins() || mise_bins_dir.is_dir() {
+        // An install made before `symlink_bins` was turned on (by the user, or by a
+        // registry entry that gained it) has no `.mise-bins`. It keeps its old bin
+        // paths until it is reinstalled, rather than dropping off PATH.
+        if mise_bins_dir.is_dir() {
             return Ok(vec![runtime_path.join(MISE_BINS_DIR)]);
         }
 
