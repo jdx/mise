@@ -40,37 +40,76 @@ git -C "$plugin" init -q
 git -C "$plugin" add .
 git -C "$plugin" -c user.name=test -c user.email=test@example.com commit -qm fixture
 
+isolate_install() {
+  export MISE_DATA_DIR="$PWD/data"
+  export MISE_STATE_DIR="$PWD/state"
+  export MISE_CACHE_DIR="$PWD/cache"
+  export MISE_YES=0
+  export MISE_AUTO_INSTALL=0
+}
+
 for scenario in use install explicit-asdf explicit-vfox; do
-	mkdir "$scenario"
-	(
-		cd "$scenario"
-		export MISE_DATA_DIR="$PWD/data"
-		export MISE_STATE_DIR="$PWD/state"
-		export MISE_CACHE_DIR="$PWD/cache"
-		export MISE_YES=0
-		export MISE_AUTO_INSTALL=0
-		key=cold-vfox
-		case "$scenario" in
-		explicit-asdf) key=asdf:cold-vfox ;;
-		explicit-vfox) key=vfox:cold-vfox ;;
-		esac
-		cat >mise.toml <<TOML
+  mkdir "$scenario"
+  (
+    cd "$scenario"
+    isolate_install
+    key=cold-vfox
+    case "$scenario" in
+      explicit-asdf) key=asdf:cold-vfox ;;
+      explicit-vfox) key=vfox:cold-vfox ;;
+    esac
+    cat >mise.toml <<TOML
 [plugins]
 "$key" = "file://$plugin"
 [tools]
 cold-vfox = "1.2.3"
 TOML
-		mise trust --quiet .
-		case "$scenario" in
-		explicit-asdf)
-			# A mismatched explicit declaration must not switch backends.
-			assert_fail "mise use cold-vfox@1.2.3 </dev/null" "bin/list-all"
-			;;
-		explicit-vfox) assert_fail "mise use cold-vfox@1.2.3 </dev/null" "hooks/available" ;;
-		*)
-			mise "$scenario" cold-vfox@1.2.3 </dev/null
-			assert "mise exec -- cold-vfox-marker" "vfox:cold-vfox@1.2.3"
-			;;
-		esac
-	)
+    mise trust --quiet .
+    case "$scenario" in
+      explicit-asdf)
+        # A mismatched explicit declaration must not switch backends.
+        assert_fail "mise use cold-vfox@1.2.3 </dev/null" "bin/list-all"
+        ;;
+      explicit-vfox) assert_fail "mise use cold-vfox@1.2.3 </dev/null" "hooks/available" ;;
+      *)
+        mise "$scenario" cold-vfox@1.2.3 </dev/null
+        assert "mise exec -- cold-vfox-marker" "vfox:cold-vfox@1.2.3"
+        ;;
+    esac
+  )
+done
+
+# The plugin type comes from the same project as the selected [plugins] entry.
+# The root's asdf declaration must not replace the child's explicit backend.
+for scenario in monorepo monorepo-named; do
+  mkdir -p "$scenario/packages/a"
+  (
+    cd "$scenario"
+    isolate_install
+
+    cat >mise.toml <<TOML
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+
+[plugins]
+"asdf:cold-vfox" = "file://$plugin"
+TOML
+    cat >packages/a/mise.toml <<TOML
+[plugins]
+"vfox-backend:cold-vfox" = "file://$plugin"
+
+[tools]
+cold-vfox = "1.2.3"
+TOML
+    mise trust --quiet .
+    mise trust --quiet packages/a
+    if [[ $scenario == monorepo-named ]]; then
+      mise install --monorepo cold-vfox@1.2.3 </dev/null
+    else
+      mise install --monorepo </dev/null
+    fi
+    assert "mise --cd packages/a exec -- cold-vfox-marker" "vfox:cold-vfox@1.2.3"
+  )
 done
