@@ -12106,8 +12106,8 @@
           },
           "path": {
             "type": "string",
-            "description": "the skill's directory in the repository, the one that holds SKILL.md, or `.` for the repository's root; `skills/<name>` when omitted",
-            "pattern": "^(\\.|(?!.*(^|/)\\.{0,2}(/|$))[^\\\\:\\x00-\\x1f\\x7f-\\x9f]+)$"
+            "description": "the skill's directory in the repository, the one that holds SKILL.md, or `.` for the repository's root; `skills/<name>` when omitted. A directory followed by `/*`, such as `skills/*`, declares every skill in it, each linked under its directory's name",
+            "pattern": "^(\\.|\\*|(?!.*(^|/)\\.{0,2}(/|$))[^\\\\:*\\x00-\\x1f\\x7f-\\x9f]+(/\\*)?)$"
           },
           "ref": {
             "type": "string",
@@ -12151,7 +12151,28 @@
               "maxItems": 0
             }
           }
-        }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "pattern": "\\*$"
+                }
+              },
+              "required": ["path"]
+            },
+            "then": {
+              "properties": {
+                "patches": {
+                  "type": "array",
+                  "maxItems": 0
+                }
+              }
+            }
+          }
+        ]
       },
       "propertyNames": {
         "pattern": "^(?!\\.)(?!.*[. ]$)(?!([Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|([Cc][Oo][Mm]|[Ll][Pp][Tt])[1-9¹²³]) *(\\.|$))[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f-\\x9f]+$"
