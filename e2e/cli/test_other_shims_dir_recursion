@@ -24,12 +24,25 @@ assert_contains "mise env -s bash" "OTHER_SHIM=none"
 # A directory called `shims` that holds no mise shim stays on PATH.
 assert_contains "mise env -s bash" "NOT_MISE=$HOME/not-mise/shims/not-mise-dummy"
 
-# A relative entry is looked up from the subprocess's directory, so what it holds
-# in mise's own directory says nothing about it.
-mkdir shims
+# A relative entry is looked up from the directory the command runs in, which for
+# `exec()` is the config's, not the one mise was started in.
+mkdir -p project/shims project/sub/shims
+cd project
 ln -s "$mise_bin" shims/relative-shim-dummy
+ln -s "$mise_bin" sub/shims/relative-plain-dummy
+printf '#!/bin/sh\n' >shims/relative-plain-dummy
+chmod +x shims/relative-plain-dummy
 cat >mise.toml <<'EOF_TOML'
 [env]
 RELATIVE = "{{ exec(command='command -v relative-shim-dummy || echo none') }}"
 EOF_TOML
-PATH="shims:$PATH" assert_contains "mise env -s bash" "RELATIVE=shims/relative-shim-dummy"
+PATH="shims:$PATH" assert_contains "mise env -s bash" "RELATIVE=none"
+
+# Only the directory mise was started in holds a shim, so the entry stays.
+rm shims/relative-shim-dummy
+cat >mise.toml <<'EOF_TOML'
+[env]
+RELATIVE = "{{ exec(command='command -v relative-plain-dummy || echo none') }}"
+EOF_TOML
+cd sub
+PATH="shims:$PATH" assert_contains "mise env -s bash" "RELATIVE=shims/relative-plain-dummy"

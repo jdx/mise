@@ -2579,7 +2579,13 @@ pub fn path_env_without_shims() -> std::ffi::OsString {
 /// subprocess receives a custom env map (e.g. `PRISTINE_ENV`) rather
 /// than inheriting the current process's PATH.
 pub fn strip_shims_from_path(path_val: &str) -> String {
-    let filtered = env::split_paths(path_val).filter(|p| !is_mise_dispatch_dir(p));
+    strip_shims_from_path_for(path_val, None)
+}
+
+/// [`strip_shims_from_path`] for a subprocess that runs in `cwd` rather than in this process's
+/// directory.
+pub fn strip_shims_from_path_for(path_val: &str, cwd: Option<&Path>) -> String {
+    let filtered = env::split_paths(path_val).filter(|p| !is_dispatch_dir_from(p, cwd));
     std::env::join_paths(filtered)
         .unwrap_or_else(|_| std::ffi::OsString::from(path_val))
         .to_string_lossy()
@@ -2622,7 +2628,13 @@ pub fn is_command_wrapper_dir(path: &Path) -> bool {
 /// moves the configured shim directory, but the one already on `PATH` stays there, and its
 /// shims would start this mise again, each from a new child process.
 pub fn is_mise_dispatch_dir(path: &Path) -> bool {
-    is_mise_shims_dir(path) || is_command_wrapper_dir(path) || is_other_shims_dir(path)
+    is_dispatch_dir_from(path, None)
+}
+
+/// [`is_mise_dispatch_dir`] for a subprocess that runs in `cwd`, or in this process's directory
+/// when there is none. A relative `PATH` entry is looked up from there.
+fn is_dispatch_dir_from(path: &Path, cwd: Option<&Path>) -> bool {
+    is_mise_shims_dir(path) || is_command_wrapper_dir(path) || is_other_shims_dir(path, cwd)
 }
 
 /// Whether `path` is a mise shim directory that the settings do not name, judged by what it
@@ -2630,16 +2642,18 @@ pub fn is_mise_dispatch_dir(path: &Path) -> bool {
 /// directory such as `~/.local/bin`, which must not be removed from `PATH` as a whole.
 ///
 /// Other version managers have large `shims` directories, so each is read once per process.
-fn is_other_shims_dir(path: &Path) -> bool {
+fn is_other_shims_dir(path: &Path, cwd: Option<&Path>) -> bool {
     static CACHE: Lazy<Mutex<HashMap<PathBuf, bool>>> = Lazy::new(Default::default);
     let path = replace_path(path);
     // `paths_eq` ignores case where the filesystem does by default.
     let named_shims = |name| paths_eq(Path::new(name), Path::new("shims"));
-    // A relative entry is looked up from the subprocess's directory, which may not be ours, so
-    // there is nothing here to judge it by.
-    if !path.is_absolute() || !path.file_name().is_some_and(named_shims) {
+    if !path.file_name().is_some_and(named_shims) {
         return false;
     }
+    let Ok(path) = std::path::absolute(cwd.map_or_else(|| path.clone(), |cwd| cwd.join(&path)))
+    else {
+        return false;
+    };
     if let Some(&holds_shims) = CACHE.lock().unwrap().get(&path) {
         return holds_shims;
     }
