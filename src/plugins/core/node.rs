@@ -19,12 +19,13 @@ use crate::toolset::{ToolRequest, ToolVersion};
 use crate::ui::progress_report::SingleReport;
 use crate::{env, file, gpg, hash, http, plugins};
 use async_trait::async_trait;
-use eyre::{Result, WrapErr, bail, ensure};
+use eyre::{Result, WrapErr, bail, ensure, eyre};
+use jiff::SignedDuration;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 use tempfile::tempdir_in;
 use tokio::sync::Mutex;
 use url::Url;
@@ -44,6 +45,56 @@ impl NodePlugin {
     pub(super) fn new() -> Self {
         Self {
             ba: plugins::core::new_backend_arg("node").into(),
+        }
+    }
+
+    /// When `version` was published: the `Last-Modified` of its
+    /// `SHASUMS256.txt`, which is written as the release is promoted. A publish
+    /// time never changes, so it is read once and cached.
+    async fn published_at(&self, version: &str) -> Result<String> {
+        static FAILED: LazyLock<std::sync::Mutex<HashMap<String, String>>> =
+            LazyLock::new(Default::default);
+        let mirror = Settings::get().node.mirror_url();
+        let url = mirror.join(&format!("v{version}/SHASUMS256.txt"))?;
+        let cache = CacheManagerBuilder::new(
+            self.ba
+                .cache_path()
+                .join("published_at")
+                .join(hash::hash_to_str(&url.as_str())),
+        )
+        .build::<String>();
+        if let Ok(published) = cache.get_cached() {
+            return Ok(published);
+        }
+        // A host that cannot answer is asked once per run, however many times
+        // the command resolves node.
+        if let Some(err) = FAILED.lock().unwrap().get(url.as_str()) {
+            bail!("{err}");
+        }
+        let published = async {
+            let response = HTTP_FETCH.head(url.clone()).await?;
+            let header = response
+                .headers()
+                .get(reqwest::header::LAST_MODIFIED)
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| eyre!("no Last-Modified header for SHASUMS256.txt of {version}"))?;
+            parse_http_date(header)
+        }
+        .await;
+        match published {
+            Ok(published) => {
+                if let Err(err) = cache.write(&published) {
+                    debug!("failed to cache the publish time of node@{version}: {err:#}");
+                }
+                Ok(published)
+            }
+            Err(err) => {
+                FAILED
+                    .lock()
+                    .unwrap()
+                    .insert(url.to_string(), format!("{err:#}"));
+                Err(err)
+            }
         }
     }
 
@@ -712,6 +763,20 @@ impl Backend for NodePlugin {
         Ok(versions)
     }
 
+    /// index.json's `date` is the day of the oldest file in the release's
+    /// directory, which for a security release can be days before it went out.
+    fn max_publish_delay(&self) -> Option<SignedDuration> {
+        Some(SignedDuration::from_hours(30 * 24))
+    }
+
+    async fn fetch_version_created_at(
+        &self,
+        _config: &Arc<Config>,
+        version: &str,
+    ) -> Result<Option<String>> {
+        self.published_at(version).await.map(Some)
+    }
+
     fn get_aliases(&self) -> Result<BTreeMap<String, String>> {
         let aliases = [
             ("lts/argon", "4"),
@@ -1300,6 +1365,13 @@ impl BuildOpts {
     }
 }
 
+fn parse_http_date(date: &str) -> Result<String> {
+    let timestamp = jiff::fmt::rfc2822::DateTimeParser::new()
+        .parse_timestamp(date)
+        .wrap_err_with(|| format!("invalid Last-Modified header: {date}"))?;
+    Ok(timestamp.to_string())
+}
+
 /// `nodejs.org/dist` does not host musl tarballs; they live at unofficial-builds.
 /// When a filename references a musl artifact and the user has not explicitly set
 /// `node.mirror_url`, route URL construction (and the matching `SHASUMS256.txt`)
@@ -1489,6 +1561,15 @@ mod tests {
     use crate::config::settings::{SettingsNode, SettingsPartial};
     use crate::toolset::ToolSource;
     use confique::Layer;
+
+    #[test]
+    fn test_parse_http_date() {
+        assert_eq!(
+            parse_http_date("Wed, 09 Dec 2026 08:23:29 GMT").unwrap(),
+            "2026-12-09T08:23:29Z"
+        );
+        assert!(parse_http_date("yesterday").is_err());
+    }
 
     #[test]
     fn build_opts_trace_leaves_out_the_mirror_login() {

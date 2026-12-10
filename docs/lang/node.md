@@ -40,6 +40,10 @@ List the available versions with `mise ls-remote node`, or one release line with
 `mise ls-remote node 26`. See [version requests](/dev-tools/versions.html) for
 the full syntax.
 
+mise waits 24 hours after a release is published before `latest` or a prefix
+selects it; see [minimum release age](/security.html#minimum-release-age) for how
+to change that and how mise dates Node.js releases.
+
 ## Version files {#nvmrc-node-version-and-package-json-support}
 
 mise does not read `.nvmrc`, `.node-version` or `package.json` until you enable
