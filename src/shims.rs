@@ -386,7 +386,7 @@ fn write_bootstrap_shims(
         let mode = shims_dir.join(".mode");
         if named_shims
             && !mode.exists()
-            && let Err(err) = file::write(&mode, effective_shim_mode(mise_bin).as_ref())
+            && let Err(err) = file::write(&mode, &*effective_shim_mode(mise_bin))
         {
             debug!("failed to write {}: {err:#}", display_path(&mode));
         }
