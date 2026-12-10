@@ -69,7 +69,9 @@ impl Walks {
             return false;
         }
         let outside = |walk: &Walk| walk.mounts.iter().any(|m| !candidate.starts_with(m));
-        if let Some(walk) = self.0.lock().unwrap().get(entry) {
+        // Held while following, so that a walk begun before `clear` cannot be stored after it.
+        let mut walks = self.0.lock().unwrap();
+        if let Some(walk) = walks.get(entry) {
             if outside(walk) {
                 return true;
             }
@@ -80,7 +82,7 @@ impl Walks {
         // Not made yet, or it stopped at a mount that `candidate` is in and can go further.
         let walk = follow(entry, candidate, mounts);
         let entered = outside(&walk);
-        self.0.lock().unwrap().insert(entry.to_path_buf(), walk);
+        walks.insert(entry.to_path_buf(), walk);
         entered
     }
 }
@@ -147,7 +149,15 @@ fn names(path: &Path) -> impl Iterator<Item = OsString> + '_ {
     })
 }
 
-/// The remote mounts listed in `/proc/self/mountinfo`.
+/// One line of `/proc/self/mountinfo`.
+struct MountLine<'a> {
+    id: &'a [u8],
+    parent: &'a [u8],
+    mount_point: PathBuf,
+    fstype: &'a OsStr,
+}
+
+/// The remote mounts listed in `/proc/self/mountinfo` that paths still lead to.
 fn parse_mounts(mountinfo: &[u8]) -> Mounts {
     let lines: Vec<_> = mountinfo
         .split(|b| *b == b'\n')
@@ -155,29 +165,55 @@ fn parse_mounts(mountinfo: &[u8]) -> Mounts {
             let mut fields = line.split(|b| *b == b' ');
             let id = fields.next()?;
             let parent = fields.next()?;
-            let mount_point = fields.nth(2)?;
+            let mount_point = unescape(fields.nth(2)?);
             // Optional fields end with a lone `-`, and the filesystem type follows it.
             let fstype = fields.skip_while(|f| *f != b"-").nth(1)?;
-            Some((id, parent, mount_point, OsStr::from_bytes(fstype)))
+            Some(MountLine {
+                id,
+                parent,
+                mount_point,
+                fstype: OsStr::from_bytes(fstype),
+            })
         })
         .collect();
-    // A mount made over another at the same point has that one as its parent, and hides it.
-    let covered: HashSet<_> = lines
-        .iter()
-        .map(|(_, parent, mount_point, _)| (*parent, *mount_point))
-        .collect();
+    let by_id: HashMap<_, _> = lines.iter().map(|line| (line.id, line)).collect();
+    let mut children: HashMap<_, Vec<_>> = HashMap::new();
+    for line in &lines {
+        children.entry(line.parent).or_default().push(line);
+    }
     let mut mounts = Mounts::default();
-    for (id, _, mount_point, fstype) in &lines {
-        if covered.contains(&(*id, *mount_point)) || !is_remote(fstype) {
+    for line in &lines {
+        if !is_remote(line.fstype) || is_hidden(line, &by_id, &children) {
             continue;
         }
-        let mount_point = unescape(mount_point);
-        if *fstype == "autofs" {
-            mounts.autofs.insert(mount_point.clone());
+        if line.fstype == "autofs" {
+            mounts.autofs.insert(line.mount_point.clone());
         }
-        mounts.remote.insert(mount_point);
+        mounts.remote.insert(line.mount_point.clone());
     }
     mounts
+}
+
+/// Whether another mount covers `line`: one made over it at the same point, or one made over a
+/// directory above it or above a mount it sits in.
+fn is_hidden(
+    line: &MountLine,
+    by_id: &HashMap<&[u8], &MountLine>,
+    children: &HashMap<&[u8], Vec<&MountLine>>,
+) -> bool {
+    let children_of = |id| children.get(id).into_iter().flatten();
+    if children_of(line.id).any(|over| over.mount_point == line.mount_point) {
+        return true;
+    }
+    std::iter::successors(Some(line), |line| by_id.get(line.parent).copied())
+        // The table is a tree, but do not loop forever on one that is not.
+        .take(by_id.len())
+        .any(|line| {
+            children_of(line.parent).any(|other| {
+                other.mount_point != line.mount_point
+                    && line.mount_point.starts_with(&other.mount_point)
+            })
+        })
 }
 
 /// `fuseblk`, a FUSE driver for a local disk such as ntfs-3g, is left out.
@@ -238,12 +274,17 @@ mod tests {
 45 44 8:3 / /mnt/covered rw - ext4 /dev/sdc1 rw
 46 22 0:46 / /mnt/triggered rw - autofs systemd-1 rw,direct
 47 46 0:47 / /mnt/triggered rw - nfs4 server:/ rw
+48 22 0:48 / /mnt/under/share rw - fuse.sshfs host: rw
+49 48 0:49 / /mnt/under/share/nested rw - nfs4 server:/ rw
+50 22 8:4 / /mnt/under rw - ext4 /dev/sdd1 rw
+51 50 0:51 / /mnt/under/other rw - cifs //host/share rw
 ";
         let mut expected = remote(&[
             Path::new("/mnt/auto"),
             Path::new("/mnt/my drive"),
             Path::new("/srv/nfs"),
             Path::new("/mnt/triggered"),
+            Path::new("/mnt/under/other"),
         ]);
         expected.autofs.insert(PathBuf::from("/mnt/auto"));
         assert_eq!(parse_mounts(mountinfo), expected);
