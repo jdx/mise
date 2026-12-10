@@ -198,7 +198,7 @@ copy. Each copy records which file it came from when it is installed, so if
 
 Use this where a package has no build for a platform. mise downloads the URL
 there, the way the [http backend](/dev-tools/backends/http.html) does, with the
-other [http options](/dev-tools/backends/http.html#tool-options) set for that
+other [http options](/dev-tools/backends/http.html#template-variables) set for that
 platform, such as `bin_path`:
 
 ```toml

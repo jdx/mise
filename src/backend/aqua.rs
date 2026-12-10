@@ -545,6 +545,13 @@ impl Backend for AquaBackend {
         // that cannot be read says nothing.
         let pkg = AQUA_REGISTRY.package(&self.id).await.ok()?;
         let target = PlatformTarget::from_current();
+        if self
+            .has_url_fallback(&self.ba.opts(), version, &target)
+            .await
+            .ok()?
+        {
+            return None;
+        }
         let (target_os, target_arch) = Self::to_aqua_platform(&target);
         let libc = Self::target_variant_libc(&target, self.tool_libc);
         let pkg =
@@ -1266,30 +1273,41 @@ impl AquaBackend {
             .unwrap_or_else(|| os())
     }
 
-    /// The http backend to install `tv` on `target` with, when the registry
-    /// recipe has no build for it and the tool's `platforms.<target>.url` option
-    /// names one. The backend stays `aqua:`, so a lockfile shared between
-    /// platforms records one backend for all of them.
+    /// Whether `target` installs from the `platforms.<target>.url` option: the
+    /// registry recipe has no build for it and `options` names a URL there.
     ///
     /// A platform the recipe supports is never redirected, so the option cannot
     /// take an install away from the recipe's checksum and provenance checks.
+    async fn has_url_fallback(
+        &self,
+        options: &ToolVersionOptions,
+        version: &str,
+        target: &PlatformTarget,
+    ) -> Result<bool> {
+        if BackendOptions::new(options)
+            .platform_string_for_target_without_base("url", target)
+            .is_none()
+        {
+            return Ok(false);
+        }
+        let (os, arch) = Self::to_aqua_platform(target);
+        let libc = Self::target_variant_libc(target, self.tool_libc);
+        let pkg = AQUA_REGISTRY.package(&self.id).await?;
+        let pkg = lock_package_for_version(pkg, version, None, os, arch, libc.as_deref())?;
+        Ok(!is_platform_supported(&pkg.supported_envs, os, arch))
+    }
+
+    /// The http backend to install `tv` on `target` with, where
+    /// [`Self::has_url_fallback`]. The backend stays `aqua:`, so a lockfile
+    /// shared between platforms records one backend for all of them.
     async fn url_fallback(
         &self,
         tv: &ToolVersion,
         target: &PlatformTarget,
     ) -> Result<Option<HttpBackend>> {
-        let raw_opts = tv.request.options();
-        if BackendOptions::new(&raw_opts)
-            .platform_string_for_target_without_base("url", target)
-            .is_none()
-        {
-            return Ok(None);
-        }
-        let (os, arch) = Self::to_aqua_platform(target);
-        let libc = Self::target_variant_libc(target, self.tool_libc);
-        let pkg = AQUA_REGISTRY.package(&self.id).await?;
-        let pkg = lock_package_for_version(pkg, &tv.version, None, os, arch, libc.as_deref())?;
-        Ok((!is_platform_supported(&pkg.supported_envs, os, arch))
+        Ok(self
+            .has_url_fallback(&tv.request.options(), &tv.version, target)
+            .await?
             .then(|| HttpBackend::from_arg((*self.ba).clone())))
     }
 
