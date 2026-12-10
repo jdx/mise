@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::path::PathBuf;
 
 use eyre::{Result, bail};
@@ -234,6 +235,7 @@ impl DotfilesAdd {
 
         let mut planned = vec![];
         let managed_edits = system::edits::edits_from_config(&config)?;
+        let mut deployed_files = HashMap::new();
         for target_raw in &self.targets {
             let target = system::files::resolve_target_arg(target_raw)
                 .components()
@@ -358,9 +360,20 @@ impl DotfilesAdd {
                 // that merely covers the path must not take a tracked file in,
                 // and a tracked directory would replace the group's subtree
                 let deployed = match routed {
-                    Some(req) if req.source.is_dir() => system::files::directory_source_files(req)?
-                        .iter()
-                        .any(|(_, deployed)| *deployed == target),
+                    // a live directory can sit where the source holds a file
+                    Some(req) if req.source.is_dir() && !target.is_dir() => {
+                        // walked once per group, however many files it takes
+                        let files = match deployed_files.entry((&req.group, &req.target)) {
+                            Entry::Occupied(entry) => entry.into_mut(),
+                            Entry::Vacant(entry) => entry.insert(
+                                system::files::directory_source_files(req)?
+                                    .into_iter()
+                                    .map(|(_, deployed)| deployed)
+                                    .collect::<HashSet<_>>(),
+                            ),
+                        };
+                        files.contains(&target)
+                    }
                     _ => false,
                 };
                 if !deployed {

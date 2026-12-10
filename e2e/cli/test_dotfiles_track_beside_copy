@@ -88,3 +88,11 @@ echo 'mine' >~/sub/config
 assert_succeed 'mise dot track ~/sub/config'
 assert_fail 'mise dot add --yes ~/sub/config' 'tracked in place'
 assert "cat $HOME/elsewhere/config" 'theirs'
+
+# a live directory where the group's source holds a file stays refused
+echo 'a file' >~/dev/dotfiles/home/.swapped
+mkdir -p ~/.swapped
+echo 'inside' >~/.swapped/inside
+assert_succeed 'mise dot track ~/.swapped'
+assert_fail 'mise dot add --yes --no-apply ~/.swapped' 'tracked in place'
+assert "cat $HOME/dev/dotfiles/home/.swapped" 'a file'
