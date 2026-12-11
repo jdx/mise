@@ -43,6 +43,9 @@ use crate::skills::AddRequest;
 )]
 pub(super) struct SkillsAdd {
     /// A GitHub URL, or a repository as `github:owner/repo`
+    ///
+    /// For a host in the `github.enterprise_hosts` setting, its URL or
+    /// `github:host/owner/repo`
     #[usage(value_name = "SOURCE")]
     source: String,
 

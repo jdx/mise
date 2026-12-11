@@ -12096,13 +12096,13 @@
       "description": "[experimental] agent skills from a GitHub repository or a local directory, linked with `mise skills sync` and keyed by the name each is linked under",
       "additionalProperties": {
         "type": "object",
-        "description": "A skill directory, in a GitHub repository or on this machine.",
+        "description": "A skill directory, in a GitHub or GitHub Enterprise repository or on this machine.",
         "additionalProperties": false,
         "properties": {
           "source": {
             "type": "string",
-            "description": "the repository that holds the skill, as `github:owner/repo`, or the skill's directory as `path:dir`, relative to the config root",
-            "pattern": "^(github:(?!\\.\\.?/)[A-Za-z0-9_.-]+/(?!\\.\\.?$)[A-Za-z0-9_.-]+|path:[^\\x00-\\x1f\\x7f-\\x9f]+)$"
+            "description": "the repository that holds the skill, as `github:owner/repo` (`github:host/owner/repo` for a host in `github.enterprise_hosts`), or the skill's directory as `path:dir`, relative to the config root",
+            "pattern": "^(github:(?![Gg][Ii][Tt][Hh][Uu][Bb]\\.[Cc][Oo][Mm]/)([A-Za-z0-9][A-Za-z0-9-]*(\\.[A-Za-z0-9-]+)+/)?(?!\\.\\.?/)[A-Za-z0-9_.-]+/(?!\\.\\.?$)[A-Za-z0-9_.-]+|path:[^\\x00-\\x1f\\x7f-\\x9f]+)$"
           },
           "path": {
             "type": "string",

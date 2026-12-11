@@ -281,6 +281,37 @@ tool's is not linked in its place while the declared one cannot be fetched.
 `mise install` without a tool argument fetches the skills. A skill that cannot be
 fetched fails the command, after the tools and the other skills are installed.
 
+#### GitHub Enterprise {#enterprise-skills}
+
+A skill can come from a GitHub Enterprise host that you list in
+[`github.enterprise_hosts`](/configuration/settings.html#github.enterprise_hosts).
+List it in your global config, as mise ignores this setting in a project's:
+
+```toml [~/.config/mise/config.toml]
+[settings.github]
+enterprise_hosts = ["github.mycompany.com"]
+```
+
+Then name the host before the repository, in `mise.toml`:
+
+```toml
+[skills.review]
+source = "github:github.mycompany.com/my-org/my-repo"
+path = "skills/review"
+```
+
+or give `mise skills add` the URL, or the same `github:host/owner/repo`:
+
+```sh
+mise skills add https://github.mycompany.com/my-org/my-repo/tree/main/skills/review
+```
+
+mise reads the repository through `https://<host>/api/v3`
+(`https://api.<host>` for a `*.ghe.com` host) with the
+[token it resolves for the host](/dev-tools/github-tokens.html#github-enterprise).
+`ref`, `version`, `patches` and `mise.lock` work as they do for github.com.
+Anyone else who uses the config needs the host listed too.
+
 #### Adding a skill from a URL {#adding-skills}
 
 `mise skills add` writes the entry from the URL of a skill's directory, or of

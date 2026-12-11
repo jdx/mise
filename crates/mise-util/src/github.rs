@@ -668,11 +668,16 @@ pub struct CompleteReleases {
 /// included: mise-versions' whole list when it applies, and otherwise every
 /// release within the release mirror's page budget, rather than stopping at the
 /// first page that holds a stable one. Cached the same way.
-pub async fn list_complete_release_versions(repo: &str) -> Result<CompleteReleases> {
+pub async fn list_complete_release_versions(api_url: &str, repo: &str) -> Result<CompleteReleases> {
     let key = format!(
         "{}-releases-complete-{}",
         repo.to_kebab_case(),
-        crate::hash::hash_to_str(&(repo, RELEASE_LIST_CACHE_VERSION, mirror_source(repo)))
+        crate::hash::hash_to_str(&(
+            api_url,
+            repo,
+            RELEASE_LIST_CACHE_VERSION,
+            mirror_source(repo)
+        ))
     );
     COMPLETE_RELEASES_CACHE
         .write()
@@ -686,7 +691,7 @@ pub async fn list_complete_release_versions(repo: &str) -> Result<CompleteReleas
     let caches = COMPLETE_RELEASES_CACHE.read().await;
     let cache = caches.get(&key).unwrap();
     cached_or_stale(cache, async || {
-        if mirrors_github_metadata(API_URL, repo)
+        if mirrors_github_metadata(api_url, repo)
             && let Some(list) = whole_list(repo, crate::versions_host::GithubList::Releases)
                 .await
                 .filter(all_releases_dated)
@@ -696,7 +701,7 @@ pub async fn list_complete_release_versions(repo: &str) -> Result<CompleteReleas
                 cut_short: false,
             });
         }
-        let (releases, cut_short) = list_releases_page_budget(repo).await?;
+        let (releases, cut_short) = list_releases_page_budget(api_url, repo).await?;
         Ok(CompleteReleases {
             releases: releases
                 .into_iter()
@@ -714,8 +719,11 @@ pub async fn list_complete_release_versions(repo: &str) -> Result<CompleteReleas
 /// whether the budget left some out. Unlike [`list_releases_`] it does not stop
 /// at the first stable release, which in a monorepo may belong to an unrelated
 /// component.
-async fn list_releases_page_budget(repo: &str) -> Result<(Vec<GithubRelease>, bool)> {
-    if mirrors_github_metadata(API_URL, repo) {
+async fn list_releases_page_budget(
+    api_url: &str,
+    repo: &str,
+) -> Result<(Vec<GithubRelease>, bool)> {
+    if mirrors_github_metadata(api_url, repo) {
         // whether the last page read says there are more
         let more = AtomicBool::new(false);
         let mirrored = paginate_mirrored_releases(false, true, |page| {
@@ -736,7 +744,7 @@ async fn list_releases_page_budget(repo: &str) -> Result<(Vec<GithubRelease>, bo
         let listed = mirror_or_github(
             &format!("GitHub releases of {repo}"),
             mirrored,
-            async || list_release_pages_from_api(repo).await.map(Some),
+            async || list_release_pages_from_api(api_url, repo).await.map(Some),
         )
         .await?;
         match listed {
@@ -744,21 +752,24 @@ async fn list_releases_page_budget(repo: &str) -> Result<(Vec<GithubRelease>, bo
             None => ensure_private_repo_lookup(repo, &format!("GitHub repository {repo}"))?,
         }
     }
-    list_release_pages_from_api(repo).await
+    list_release_pages_from_api(api_url, repo).await
 }
 
 /// [`list_releases_page_budget`] from the GitHub API itself. GitHub's
 /// anonymous API rejects results beyond the first 1000 even when it supplies a
 /// next-page link, so the page count is always bounded, as the mirror's is.
-async fn list_release_pages_from_api(repo: &str) -> Result<(Vec<GithubRelease>, bool)> {
-    let (mut url, mut releases, mut headers) = fetch_first_release_page(API_URL, repo).await?;
+async fn list_release_pages_from_api(
+    api_url: &str,
+    repo: &str,
+) -> Result<(Vec<GithubRelease>, bool)> {
+    let (mut url, mut releases, mut headers) = fetch_first_release_page(api_url, repo).await?;
     let mut pages_fetched = 1;
     while let Some(next) = next_page(&headers) {
         if pages_fetched >= crate::versions_host::GITHUB_RELEASES_MAX_PAGES {
             return Ok((releases, true));
         }
         url = crate::http::resolve_pagination_url(&url, &next)?;
-        let request_headers = get_headers(&url, API_URL)?;
+        let request_headers = get_headers(&url, api_url)?;
         let (more, h) = crate::http::HTTP_FETCH
             .json_headers_with_headers::<Vec<GithubRelease>, _>(&url, &request_headers)
             .await?;
@@ -845,7 +856,7 @@ async fn fetch_release_versions_with_asset(repo: &str, asset: &str) -> Result<Ve
     // listing's bounded search for any stable release. Kept separate from
     // that listing and its cache, which may hold only the first page of a
     // busy monorepo.
-    let (releases, _) = list_releases_page_budget(repo).await?;
+    let (releases, _) = list_releases_page_budget(API_URL, repo).await?;
     Ok(releases
         .into_iter()
         .filter(|r| !r.draft && r.assets.iter().any(|a| a.name == asset))
@@ -1283,7 +1294,7 @@ pub async fn resolve_commit(repo: &str, git_ref: &str) -> Result<String> {
     resolve_commit_from(API_URL, repo, git_ref).await
 }
 
-async fn resolve_commit_from(api_url: &str, repo: &str, git_ref: &str) -> Result<String> {
+pub async fn resolve_commit_from(api_url: &str, repo: &str, git_ref: &str) -> Result<String> {
     if is_full_commit_sha(git_ref) {
         return Ok(git_ref.to_ascii_lowercase());
     }
@@ -1378,7 +1389,7 @@ pub async fn resolve_commit_before(
     resolve_commit_before_from(API_URL, repo, git_ref, cutoff, keep).await
 }
 
-async fn resolve_commit_before_from(
+pub async fn resolve_commit_before_from(
     api_url: &str,
     repo: &str,
     git_ref: &str,
@@ -1754,14 +1765,14 @@ pub struct RepoDir {
 /// List `path` in `repo` at `commit`, a full commit SHA; an empty `path` is
 /// the repository's root. From mise-versions
 /// whenever it applies; the files themselves are on raw.githubusercontent.com.
-pub async fn list_repo_dir(repo: &str, commit: &str, path: &str) -> Result<RepoDir> {
+pub async fn list_repo_dir(api_url: &str, repo: &str, commit: &str, path: &str) -> Result<RepoDir> {
     let url = format!(
-        "{API_URL}/repos/{repo}/contents/{}?ref={commit}",
+        "{api_url}/repos/{repo}/contents/{}?ref={commit}",
         url_path(path)
     );
     // A `url_replacements` rule for this listing makes it the source, with
     // the files fetched as for a private repository.
-    if mirrors_github_metadata(API_URL, repo)
+    if mirrors_github_metadata(api_url, repo)
         && !crate::versions_host::github_api_url_is_replaced(&url)
     {
         let what = match path {
@@ -1781,7 +1792,7 @@ pub async fn list_repo_dir(repo: &str, commit: &str, path: &str) -> Result<RepoD
         // credentials the listing used, as for a repository mise-versions
         // doesn't know.
         let listed = mirror_or_github(&what, mirrored, async || {
-            repo_dir_from_api(&url, repo, path).await.map(Some)
+            repo_dir_from_api(&url, api_url, repo, path).await.map(Some)
         })
         .await?;
         match listed {
@@ -1789,7 +1800,7 @@ pub async fn list_repo_dir(repo: &str, commit: &str, path: &str) -> Result<RepoD
             None => after_mirror_404(repo, &what).await?,
         }
     }
-    repo_dir_from_api(&url, repo, path).await
+    repo_dir_from_api(&url, api_url, repo, path).await
 }
 
 /// What was listed as a directory is a file.
@@ -1811,10 +1822,10 @@ pub fn is_not_a_directory(err: &eyre::Report) -> bool {
 
 /// [`list_repo_dir`] from the contents API `url`. The files are fetched
 /// through that API too ([`RepoDir::private`]).
-async fn repo_dir_from_api(url: &str, repo: &str, path: &str) -> Result<RepoDir> {
+async fn repo_dir_from_api(url: &str, api_url: &str, repo: &str, path: &str) -> Result<RepoDir> {
     // `get_headers` asks for the raw media type on contents URLs, which is
     // right for a file body and wrong for a directory listing.
-    let mut headers = get_headers(url, API_URL)?;
+    let mut headers = get_headers(url, api_url)?;
     headers.insert(
         reqwest::header::ACCEPT,
         HeaderValue::from_static("application/vnd.github+json"),
@@ -2027,7 +2038,7 @@ async fn find_unlisted_build_revision(
             .inspect_err(|err| debug!("failed to fetch release {tag} of {repo}: {err:#}"))
             .ok();
     }
-    let (releases, _) = list_releases_page_budget(repo)
+    let (releases, _) = list_releases_page_budget(API_URL, repo)
         .await
         .inspect_err(|err| debug!("failed to list the releases of {repo}: {err:#}"))
         .ok()?;

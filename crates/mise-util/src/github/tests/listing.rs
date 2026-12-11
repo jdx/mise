@@ -931,7 +931,9 @@ async fn test_complete_release_versions_say_when_the_page_budget_cut_them_short(
             mocks.push(mock.create_async().await);
         }
 
-        let listing = list_complete_release_versions(&repo).await.unwrap();
+        let listing = list_complete_release_versions(API_URL, &repo)
+            .await
+            .unwrap();
         assert_eq!(listing.releases.len(), max);
         assert_eq!(listing.cut_short, cut_short);
         for mock in mocks {

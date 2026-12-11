@@ -22,6 +22,8 @@ See <https://mise.jdx.dev/dev-tools/packslip-resources.html#adding-skills>
 
 ## Arguments
 - **`<SOURCE>`** — A GitHub URL, or a repository as `github:owner/repo`
+
+  For a host in the `github.enterprise_hosts` setting, its URL or `github:host/owner/repo`
 - **`[PATH]…`** — Directories of the repository that each hold a SKILL.md; `.` for the root
 
 ## Flags
