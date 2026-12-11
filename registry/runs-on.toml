@@ -1,0 +1,5 @@
+# The executable is `roc`, which would clash with the Roc language's entry.
+backends = ["aqua:runs-on/cli"]
+description = "CLI for managing and troubleshooting a RunsOn installation"
+test = { cmd = "roc version", expected = "v{{version}}" }
+version_order = "semver"
