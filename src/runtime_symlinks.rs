@@ -500,11 +500,12 @@ fn concrete_installs_in_dir(backend: &Arc<dyn Backend>, installs_dir: &Path) -> 
     installed_versions_in_dir(backend, installs_dir)
         .into_iter()
         .filter(|v| is_concrete_install(v))
-        .chain(
-            real_installs_in_dir(installs_dir)
-                .into_iter()
-                .filter(|v| is_install_incomplete(backend, installs_dir, v)),
-        )
+        .chain(real_installs_in_dir(installs_dir).into_iter().filter(|v| {
+            // A pre-release the source marked takes no link, and may be named
+            // like one.
+            is_install_incomplete(backend, installs_dir, v)
+                || release_dates::is_marked_prerelease(&installs_dir.join(v))
+        }))
         .collect()
 }
 

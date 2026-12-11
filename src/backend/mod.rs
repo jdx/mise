@@ -5009,6 +5009,26 @@ pub trait Backend: Debug + Send + Sync {
         opts: &ToolVersionOptions,
     ) -> Vec<String> {
         let mut versions = self.list_installed_versions_matching(query);
+        // The request, not the backend alone, says whether the releases the
+        // source marked as pre-releases are wanted.
+        let marked: Vec<String> = self
+            .list_installed_versions()
+            .into_iter()
+            .filter(|v| release_dates::is_version_marked_prerelease(self.ba(), v))
+            .collect();
+        if self.include_prereleases(opts) {
+            let hidden: Vec<String> = self
+                .fuzzy_match_filter(marked, query, false)
+                .into_iter()
+                .filter(|v| !versions.contains(v))
+                .collect();
+            if !hidden.is_empty() {
+                versions.extend(hidden);
+                install_state::sort_versions(&mut versions);
+            }
+        } else {
+            versions.retain(|v| v == query || !marked.contains(v));
+        }
         if self.orders_by_release_date(opts) {
             release_dates::sort_installed(self.ba(), &mut versions);
         } else if self.orders_installed_by_release_date() {
