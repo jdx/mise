@@ -57,9 +57,9 @@ pub(super) fn record(install_path: &Path, info: &VersionInfo) {
             "failed to record the release date in {}: {err:#}",
             install_path.display()
         );
-        return;
     }
     // Which version is `latest` may have changed, so shells have to look again.
+    // Also after an error: the file can be replaced before the write fails.
     if let Err(err) = file::touch_dir(&dirs::DATA) {
         trace!("error touching data directory: {err:?}");
     }
