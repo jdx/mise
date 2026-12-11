@@ -78,3 +78,14 @@ cat >mise.toml <<TOML
 TOML
 
 assert "mise current github:example/tool" "2.0.0 1.0.0"
+
+# a stored date does not let a pre-release into `latest` when they are off
+mkdir -p "$installs/3.0.0-rc1"
+echo "2026-01-04T00:00:00Z" >"$installs/3.0.0-rc1/.mise.published-at"
+for order in semver published_at; do
+  cat >mise.toml <<TOML
+[tools]
+"github:example/tool" = { version = "latest", version_order = "$order" }
+TOML
+  assert_not_contains "mise current github:example/tool" "rc1"
+done
