@@ -207,3 +207,60 @@ cp mise.lock ../mise.lock.old
 mv ../b.toml packages/b/mise.toml
 assert_contains "cd packages/b && mise install 2>&1" "is locked at another commit"
 assert_succeed "cmp mise.lock ../mise.lock.old"
+
+# An upgrade drops the entry of a skill the repository no longer holds, unless a
+# project declares it itself. The fixture only ever gained skills, so the entry
+# is made up.
+cat >packages/a/mise.toml <<'TOML'
+[skills.of-a]
+source = "github:jdx/mise"
+path = ".agents/skills/*"
+version = "latest"
+TOML
+cp packages/a/mise.toml packages/b/mise.toml
+rm -rf mise.lock "$MISE_DATA_DIR/skills" packages/a/.agents packages/b/.agents
+assert_succeed "MISE_MINIMUM_RELEASE_AGE=2026-09-10 mise lock"
+sed -n '/^\[\[skills.entire-search\]\]/,/^checksum/p' mise.lock | sed 's/entire-search/gone/g' >../gone.toml
+sed -i.bak 's/members:entire-search"/members:entire-search\/gone"/' mise.lock
+printf '\n' >>mise.lock
+cat ../gone.toml >>mise.lock
+assert_succeed "cd packages/a && mise skills upgrade --minimum-release-age 2026-09-30"
+assert_not_contains "cat mise.lock" "[[skills.gone]]"
+assert_succeed "mise lock --check"
+
+# The patches of a skill another project declares on its own must apply too.
+cat >packages/b/mise.toml <<'TOML'
+[skills.entire-search]
+source = "github:jdx/mise"
+path = ".agents/skills/entire-search"
+version = "latest"
+patches = ["search.patch"]
+TOML
+sed 's/^ name: entire-search/ name: something-else/' ../search.patch >packages/b/search.patch
+rm -rf mise.lock "$MISE_DATA_DIR/skills" packages/a/.agents packages/b/.agents
+mv packages/b/mise.toml ../b.toml
+assert_succeed "MISE_MINIMUM_RELEASE_AGE=2026-09-10 mise lock"
+cp mise.lock ../mise.lock.old
+mv ../b.toml packages/b/mise.toml
+assert_fail "cd packages/a && mise skills upgrade --minimum-release-age 2026-09-30" "does not apply"
+assert_succeed "cmp mise.lock ../mise.lock.old"
+
+# A directory the upgrade moves may not leave another project with two skills of
+# one name. No directory of the fixtures holds just the skill about to arrive, so
+# the other project's lock entry is made up.
+hk=06dd1db4f1dfb9d39fb39438bb127426fb9530c8
+cat >packages/b/mise.toml <<TOML
+[skills.of-a]
+source = "github:jdx/mise"
+path = ".agents/skills/*"
+version = "latest"
+
+[skills.other]
+source = "github:jdx/hk"
+path = "skills/*"
+ref = "$hk"
+TOML
+printf '\n[[skills.other]]\nsource = "github:jdx/hk"\npath = "skills/*"\nref = "%s"\ncommit = "%s"\nchecksum = "members:pr-description"\n' "$hk" "$hk" >>mise.lock
+cp mise.lock ../mise.lock.old
+assert_fail "cd packages/a && mise skills upgrade --minimum-release-age 2026-09-30" "both hold a skill called pr-description"
+assert_succeed "cmp mise.lock ../mise.lock.old"
