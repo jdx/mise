@@ -31,8 +31,13 @@ pub struct LockedSkill {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
     pub commit: String,
-    /// A digest of the files mise fetched.
+    /// A digest of the files mise fetched; for the entry of a directory, of
+    /// the names of its skills.
     pub checksum: String,
+    /// The skills the entry of a directory (`path = "skills/*"`) held at
+    /// `commit`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<String>,
 }
 
 impl LockedSkill {
@@ -195,6 +200,7 @@ mod tests {
             tag: None,
             commit: SHA.into(),
             checksum: "blake3:00".into(),
+            members: vec![],
         }
     }
 

@@ -3,6 +3,7 @@
 //! them to.
 
 use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -63,8 +64,8 @@ struct Declaration {
     in_locked_root: bool,
     /// The group the skill belongs to, if it is not declared on its own.
     member: Option<group::Member>,
-    /// The commit a group has just been listed at.
-    settled: Option<Pin>,
+    /// The skills a group has just been listed with.
+    settled: Option<group::Listed>,
 }
 
 /// The commit a skill stands at, and for one that follows releases the tag it
@@ -236,6 +237,7 @@ impl Declaration {
         if let Some(pin) = self
             .settled
             .as_ref()
+            .map(|listed| &listed.pin)
             .or(self.member.as_ref().map(|m| &m.pin))
         {
             return Some(pin.clone());
@@ -510,11 +512,13 @@ impl Declaration {
     /// What a group's lock entry records: its commit, and which skills that
     /// holds.
     fn group_lock_entry(&self, pin: &Pin, names: &[String]) -> LockedSkill {
-        self.lock_entry(&Fetched {
+        let mut entry = self.lock_entry(&Fetched {
             pin: pin.clone(),
             checksum: group::names_digest(names),
             dir: PathBuf::new(),
-        })
+        });
+        entry.members = names.to_vec();
+        entry
     }
 
     fn lock_entry(&self, fetched: &Fetched) -> LockedSkill {
@@ -526,6 +530,7 @@ impl Declaration {
             tag: fetched.pin.tag.clone(),
             commit: fetched.pin.commit.clone(),
             checksum: fetched.checksum.clone(),
+            members: vec![],
         }
     }
 }
@@ -696,7 +701,7 @@ fn collect(
     by_project: bool,
     keep: impl Fn(&Path) -> bool,
 ) -> Result<Vec<Declaration>> {
-    let declarations = entries(config, config_files, by_project, keep)?;
+    let declarations = entries(config, config_files, by_project, true, keep)?;
     if Settings::get().paranoid.config() {
         let unpinned = declarations.iter().filter(|d| d.is_remote()).find(|d| {
             !d.decl
@@ -721,6 +726,7 @@ fn entries(
     config: &Config,
     config_files: &ConfigMap,
     by_project: bool,
+    strict: bool,
     keep: impl Fn(&Path) -> bool,
 ) -> Result<Vec<Declaration>> {
     let mut entries: IndexMap<(String, Option<PathBuf>), (&PathBuf, SkillDecl)> = IndexMap::new();
@@ -748,7 +754,7 @@ fn entries(
         .into_iter()
         .map(|((name, _), (path, decl))| Declaration::new(config, path, name, decl))
         .collect();
-    group::expand(config, declarations, by_project)
+    group::expand(config, declarations, by_project, strict)
 }
 
 fn declarations(config: &Config, scope: SkillsScope) -> Result<Vec<Declaration>> {
@@ -874,6 +880,8 @@ pub async fn fetch_declared(
         ensure_locked(&declarations)?;
     }
     let mut mismatched = vec![];
+    // the groups with a skill that could not be fetched
+    let mut incomplete: Vec<(String, PathBuf)> = vec![];
     for declaration in declarations.iter().filter(|d| d.is_remote()) {
         if declaration.is_group() {
             if dry_run && declaration.members().is_none() {
@@ -919,6 +927,9 @@ pub async fn fetch_declared(
             Err(err) => {
                 pr.finish_with_icon("not fetched".into(), ProgressIcon::Error);
                 outcome.failed.push(name.clone());
+                if let Some(member) = &declaration.member {
+                    incomplete.push((member.group.clone(), declaration.config.clone()));
+                }
                 warn!(
                     "could not fetch skill {name} from {}: {err:#}",
                     declaration.decl.source
@@ -933,6 +944,21 @@ pub async fn fetch_declared(
         );
     }
     if !dry_run {
+        // as for one skill, a branch whose files cannot be had is asked again
+        declarations.retain(|d| {
+            let group = match &d.member {
+                Some(member) => &member.group,
+                None => &d.name,
+            };
+            !incomplete.contains(&(group.clone(), d.config.clone()))
+        });
+        for declaration in &declarations {
+            if declaration.locked.is_none()
+                && let Some(listed) = &declaration.settled
+            {
+                declaration.remember(&listed.pin, false)?;
+            }
+        }
         record(config, &declarations);
     }
     Ok(outcome)
@@ -1008,10 +1034,30 @@ fn record(config: &Config, declarations: &[Declaration]) {
     let mut additions: IndexMap<&Path, Vec<(&str, LockedSkill)>> = IndexMap::new();
     // a skill of a group follows the group, whatever it was locked to before
     let mut moved: IndexMap<&Path, Vec<(&str, LockedSkill)>> = IndexMap::new();
+    // the groups a monorepo's lockfile cannot hold, whose skills stay out too
+    let apart = declarations
+        .iter()
+        .filter(|d| d.is_group() && d.locked.is_none() && !d.in_locked_root)
+        .filter(|d| {
+            d.maintained_lockfile(config)
+                .zip(d.members())
+                .is_some_and(|(path, (pin, names))| {
+                    pins_apart(config, path, &d.name, &d.group_lock_entry(&pin, &names))
+                })
+        })
+        .map(|d| (&d.name, &d.config))
+        .collect_vec();
     for declaration in declarations {
         let Some(path) = declaration.maintained_lockfile(config) else {
             continue;
         };
+        let group = match &declaration.member {
+            Some(member) => &member.group,
+            None => &declaration.name,
+        };
+        if apart.contains(&(group, &declaration.config)) {
+            continue;
+        }
         if declaration.locked.is_some() || declaration.in_locked_root {
             continue;
         }
@@ -1044,6 +1090,25 @@ fn record(config: &Config, declarations: &[Declaration]) {
     }
 }
 
+/// Whether the group `label` cannot be locked in a monorepo's lockfile, which
+/// is reported.
+fn pins_apart(config: &Config, path: &Path, label: &str, entry: &LockedSkill) -> bool {
+    if !is_shared(config, path) {
+        return false;
+    }
+    let Ok(lockfile) = Lockfile::read(path) else {
+        return false;
+    };
+    let other = group::pinned_elsewhere(&lockfile, label, entry);
+    if let Some(other) = &other {
+        warn!(
+            "skills {label} and {other} take the same directory at different commits, which {} cannot hold; give them one label",
+            display_path(path)
+        );
+    }
+    other.is_some()
+}
+
 /// Put `entries` into the lockfile at `path`, dropping what their names were
 /// locked to before. With `keep_pins`, a declaration that another run pinned
 /// since it was read keeps that pin.
@@ -1055,28 +1120,39 @@ fn write_entries(
 ) -> Result<bool> {
     let replaces = Settings::get().lockfile_auto_prune && !is_shared(config, path);
     update_skills(path, |lockfile| {
-        for (name, entry) in entries {
-            let pinned = lockfile
-                .locked_skill(
-                    name,
-                    &entry.source,
-                    &entry.path,
-                    entry.git_ref.as_deref(),
-                    entry.version.as_deref(),
-                )
-                .is_some();
-            if keep_pins && pinned {
-                continue;
-            }
-            // what the name was locked to before. A group's label and one of
-            // its skills may share a name, and neither replaces the other.
-            if replaces {
-                let group = group_dir(&entry.path).is_some();
-                lockfile.retain_skills(|n, e| n != name || group_dir(&e.path).is_some() != group);
-            }
-            lockfile.lock_skill(name, entry);
-        }
+        put_entries(lockfile, entries, keep_pins, replaces)
     })
+}
+
+/// [`write_entries`] on a lockfile in memory. With `replaces`, what else a name
+/// was locked to is dropped.
+fn put_entries(
+    lockfile: &mut Lockfile,
+    entries: Vec<(&str, LockedSkill)>,
+    keep_pins: bool,
+    replaces: bool,
+) {
+    for (name, entry) in entries {
+        let pinned = lockfile
+            .locked_skill(
+                name,
+                &entry.source,
+                &entry.path,
+                entry.git_ref.as_deref(),
+                entry.version.as_deref(),
+            )
+            .is_some();
+        if keep_pins && pinned {
+            continue;
+        }
+        // what the name was locked to before. A group's label and one of its
+        // skills may share a name, and neither replaces the other.
+        if replaces {
+            let group = group_dir(&entry.path).is_some();
+            lockfile.retain_skills(|n, e| n != name || group_dir(&e.path).is_some() != group);
+        }
+        lockfile.lock_skill(name, entry);
+    }
 }
 
 /// What [`upgrade_declared`] did, or would do.
@@ -1173,6 +1249,10 @@ pub async fn upgrade_declared(
     dry_run: bool,
 ) -> Result<DeclaredUpgrade> {
     let mut declarations = every_declaration(config, scope, false)?;
+    if Settings::get().skills.fetch {
+        // so that its skills can be named, and weighed against other groups
+        declarations = group::list_unknown(config, declarations).await?;
+    }
     // a group's skills depend on what else is declared
     let mut all = declarations.clone();
     if let Some(unknown) = names
@@ -1295,6 +1375,17 @@ fn change(current: Option<&Pin>, pin: &Pin) -> String {
 /// installed.
 fn check_lockable(config: &Config, declaration: &Declaration) -> Result<()> {
     // moved without an entry, the skill could be neither linked nor installed
+    if declaration.in_locked_root
+        && let Some(path) = declaration.maintained_lockfile(config)
+        && path.exists()
+        && !Lockfile::read(path)?.can_record_skills()
+    {
+        bail!(
+            "`tool_config.locked` needs a lock entry, which {} has no room for. \
+             Run `mise lock --upgrade` first",
+            display_path(path)
+        );
+    }
     if declaration.in_locked_root && declaration.maintained_lockfile(config).is_none() {
         if !Settings::get().lockfile_enabled() {
             bail!("`tool_config.locked` requires lockfile to be enabled");
@@ -1329,13 +1420,12 @@ async fn upgrade_group(
     }
     let change = change(current.as_ref(), &pin);
     check_lockable(config, group)?;
-    // listed again if the store no longer says which skills it had
-    let before = match &current {
-        Some(current) => Some(match group.listed_members(&current.commit) {
-            Some(names) => names,
-            None => group.list_members(&current.commit).await?,
-        }),
-        None => None,
+    let before = match group.members() {
+        Some((_, names)) => Some(names),
+        None => match &current {
+            Some(current) => Some(group.list_members(&current.commit).await?),
+            None => None,
+        },
     };
     let names = group.list_members(&pin.commit).await?;
     let (added, removed) = match &before {
@@ -1351,64 +1441,73 @@ async fn upgrade_group(
             differs.push_str(&format!("; {what}: {names}"));
         }
     }
+    let listed = group::Listed {
+        pin: pin.clone(),
+        names: names.clone(),
+    };
+    let is_this = |d: &Declaration| d.name == group.name && d.config == group.config;
     // What the group would give at the new commit, decided as an install
     // would: a skill declared on its own keeps its name, and one that two
     // groups now hold stops the upgrade before anything is saved.
     let mut proposed = all.to_vec();
-    for declaration in proposed.iter_mut() {
-        if declaration.name == group.name && declaration.config == group.config {
-            declaration.settled = Some(pin.clone());
-        }
+    for declaration in proposed.iter_mut().filter(|d| is_this(d)) {
+        declaration.settled = Some(listed.clone());
     }
-    let members = group::expand(config, proposed, false)?
-        .into_iter()
-        .filter(|d| {
-            d.config == group.config && d.member.as_ref().is_some_and(|m| m.group == *label)
-        })
-        .collect_vec();
+    let proposed = group::expand_scopes(config, proposed, false)?;
+    let lockfile = group.maintained_lockfile(config);
+    let group_entry = group.group_lock_entry(&pin, &names);
+    if let Some(path) = lockfile {
+        ensure!(
+            !pins_apart(config, path, label, &group_entry),
+            "{} cannot hold both commits",
+            display_path(path)
+        );
+    }
     if dry_run {
         miseprintln!("Would upgrade skills {label} {change}{differs}");
+        // later groups are weighed against where this one would be
+        for declaration in all.iter_mut().filter(|d| is_this(d)) {
+            declaration.settled = Some(listed.clone());
+        }
         return Ok(true);
     }
     let pr = MultiProgressReport::get().add(&format!("skills {label}"));
+    let members = proposed.iter().filter(|d| {
+        d.config == group.config && d.member.as_ref().is_some_and(|m| m.group == *label)
+    });
     let mut entries = vec![];
-    for member in &members {
+    for member in members {
         let fetched = fetch(member, Some(pin.clone()), None, None, pr.as_ref())
             .await
             .inspect_err(|_| pr.finish_with_icon("not upgraded".into(), ProgressIcon::Error))?;
-        entries.push((member.name.clone(), member.lock_entry(&fetched)));
+        entries.push((member.name.as_str(), member.lock_entry(&fetched)));
     }
+    group.keep_members(&pin.commit, &names)?;
     group.remember(&pin, true)?;
-    for declaration in all.iter_mut() {
-        if declaration.name == group.name && declaration.config == group.config {
-            declaration.settled = Some(pin.clone());
-        }
+    for declaration in all.iter_mut().filter(|d| is_this(d)) {
+        declaration.settled = Some(listed.clone());
     }
-    if let Some(path) = group.maintained_lockfile(config) {
-        entries.push((label.clone(), group.group_lock_entry(&pin, &names)));
-        let entries = entries
-            .iter()
-            .map(|(name, entry)| (name.as_str(), entry.clone()))
-            .collect();
-        write_entries(config, path, entries, false)?;
+    if let Some(path) = lockfile {
+        entries.push((label.as_str(), group_entry));
+        let shared = is_shared(config, path);
+        let prune = Settings::get().lockfile_auto_prune && !shared;
         // the skills the repository no longer holds
-        if let (Some(before), true) = (
-            &before,
-            Settings::get().lockfile_auto_prune && !is_shared(config, path),
-        ) {
-            let gone = before
-                .iter()
-                .filter(|name| !names.contains(name))
-                .filter_map(|name| group.member(config, name, &pin))
-                .collect_vec();
-            update_skills(path, |lockfile| {
-                lockfile.retain_skills(|name, entry| {
-                    !gone
-                        .iter()
-                        .any(|member| member.name == name && member.answered_by(entry))
-                })
-            })?;
-        }
+        let gone = before
+            .iter()
+            .flatten()
+            .filter(|name| prune && !names.contains(name))
+            .filter_map(|name| group.member(config, name, &pin))
+            .collect_vec();
+        // one update, so that no other run comes between the two
+        update_skills(path, |lockfile| {
+            lockfile.retain_skills(|name, entry| {
+                let answers = |d: &Declaration| d.name == name && d.answered_by(entry);
+                // a skill declared on its own, or another group's, may need the
+                // same entry
+                !gone.iter().any(answers) || proposed.iter().filter(|d| !d.is_group()).any(answers)
+            });
+            put_entries(lockfile, entries, false, prune);
+        })?;
     }
     pr.finish_with_message(format!("upgraded {change}{differs}"));
     Ok(true)
@@ -1440,20 +1539,54 @@ struct Target {
 impl Target {
     /// Whether `entry`, locked for `name`, still has a declaration to answer.
     fn wants(&self, name: &str, entry: &LockedSkill) -> bool {
-        self.declarations
-            .iter()
-            .chain(&self.writers)
+        self.current()
             .filter(|d| d.name == name)
             .any(|d| d.answered_by(entry))
             // the skills of a group that has not been listed are not known
-            || self.declarations.iter().chain(&self.writers).any(|d| {
-                d.members().is_none()
+            || self.current().any(|d| {
+                d.is_group()
+                    && d.members().is_none()
                     && d.decl.source == entry.source
                     && d.group_dir().is_some_and(|dir| {
                         dir == skills::ROOT_PATH
                             || entry.path.strip_prefix(&dir).is_some_and(|p| p.starts_with('/'))
                     })
             })
+    }
+
+    /// The declarations as they stand: of this run for the files it selects,
+    /// which may have moved their groups on, and of the other writers.
+    fn current(&self) -> impl Iterator<Item = &Declaration> {
+        let selected: HashSet<&PathBuf> = self.declarations.iter().map(|d| &d.config).collect();
+        self.declarations.iter().chain(
+            self.writers
+                .iter()
+                .filter(move |d| !selected.contains(&d.config)),
+        )
+    }
+
+    /// Refuse two groups that would need one lock entry for two commits.
+    fn check_group_pins(&self) -> Result<()> {
+        let groups = self
+            .current()
+            .filter(|d| d.is_group())
+            .filter_map(|d| Some((d, d.known()?)))
+            .collect_vec();
+        for [(a, a_pin), (b, b_pin)] in groups.iter().array_combinations() {
+            let same_entries = a.name != b.name
+                && a.decl.source == b.decl.source
+                && a.path() == b.path()
+                && a.decl.git_ref == b.decl.git_ref
+                && a.decl.version == b.decl.version;
+            ensure!(
+                !same_entries || a_pin.commit.eq_ignore_ascii_case(&b_pin.commit),
+                "skills {} and {} take the same directory at different commits, which {} cannot hold; give them one label",
+                a.name,
+                b.name,
+                display_path(&self.lockfile)
+            );
+        }
+        Ok(())
     }
 
     /// The declarations to lock, the same one in two projects only once.
@@ -1514,7 +1647,7 @@ fn targets(
         // only read to tell which pins are still wanted, never fetched, so
         // what a run may not use does not fail it
         let writers = if shared {
-            entries(config, config_files, true, |path| {
+            entries(config, config_files, true, false, |path| {
                 writes(config, path, lockfile)
             })?
         } else {
@@ -1653,6 +1786,9 @@ pub async fn lock_declared(
                 failed.join(", ")
             );
             target.declarations = declarations;
+            if shared {
+                target.check_group_pins()?;
+            }
         }
         let stale = if prune {
             target.stale()?
@@ -1688,7 +1824,7 @@ pub async fn lock_declared(
                 let Some((pin, names)) = declaration.members() else {
                     bail!("could not lock skills {name}: they have not been listed");
                 };
-                if bump && declaration.pins_a_name() {
+                if declaration.pins_a_name() {
                     bumped.push((declaration.resolution_file(), pin.record()));
                 }
                 fetched.push((name.clone(), declaration.group_lock_entry(&pin, &names)));

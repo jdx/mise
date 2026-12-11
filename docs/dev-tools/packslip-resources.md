@@ -357,9 +357,9 @@ directory's name. The key, `anthropics` here, only labels the entry. `path =
 The whole entry stands at one commit, and which skills it has comes with that
 commit, so a skill the repository gains arrives only when the entry moves:
 `mise skills upgrade` lists what it adds and removes, and `--dry-run` shows that
-without changing anything. `mise.lock` records the entry under its label, and
-each skill under its own name. Naming one of its skills in
-`mise skills upgrade` moves the whole entry.
+without changing anything. `mise.lock` records the entry under its label, with
+the names of its skills, and each skill under its own name. Naming one of its
+skills in `mise skills upgrade` moves the whole entry.
 
 - A skill declared on its own wins over one of the same name from a directory,
   which is how to pin or patch one of them. A directory entry takes no
@@ -367,6 +367,9 @@ each skill under its own name. Naming one of its skills in
 - Two directory entries of one config file cannot hold a skill of the same
   name. Across files, the file that ranks higher wins.
 - `ref` and `version` work as for a single skill.
+- Projects of a [monorepo](/tasks/monorepo.html) share a lockfile. Where several
+  take the same directory, give the entry the same label in each, so that they
+  stand at one commit.
 
 To write a separate entry for each skill instead, use
 [`mise skills add --all`](#adding-skills).

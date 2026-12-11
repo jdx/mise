@@ -4431,6 +4431,7 @@ mod tests {
                     tag: None,
                     commit: "0".repeat(40),
                     checksum: "blake3:00".into(),
+                    members: vec![],
                 };
                 assert!(change_skills(&mut lockfile, path, |l| l.lock_skill("web", entry)));
                 lockfile.prepare_write(path).unwrap().unwrap()

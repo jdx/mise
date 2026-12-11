@@ -4,8 +4,8 @@
 //! Its key only labels it: each skill is linked under its directory's name.
 //! One commit holds for the whole group, and a commit's listing never changes,
 //! so which skills it has follows from the commit. The lockfile pins the
-//! commit and a digest of their names under the label, and each skill under its
-//! own name, as for a skill declared on its own.
+//! commit and their names under the label, and each skill under its own name,
+//! as for a skill declared on its own.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -15,9 +15,11 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use mise_config::skills::{self, ROOT_PATH, SkillDecl, group_dir};
 
-use super::{Declaration, Pin};
+use super::{Declaration, Pin, is_global_config};
 use crate::config::Config;
 use crate::config::config_file::config_root::config_root;
+use crate::lockfile::Lockfile;
+use crate::lockfile::skills::LockedSkill;
 use crate::{file, github, hash, packslip};
 
 /// What a skill takes from the group it belongs to.
@@ -27,6 +29,13 @@ pub(super) struct Member {
     pub(super) group: String,
     /// The commit the whole group stands at.
     pub(super) pin: Pin,
+}
+
+/// A group's skills at a commit it has just been listed at.
+#[derive(Clone, Debug)]
+pub(super) struct Listed {
+    pub(super) pin: Pin,
+    pub(super) names: Vec<String>,
 }
 
 /// Whether the listing is of a skill's directory.
@@ -71,7 +80,11 @@ pub(super) async fn skills_in(repo: &str, commit: &str, dir: &str) -> Result<Dir
             ROOT_PATH => child.name.clone(),
             _ => format!("{dir}/{}", child.name),
         };
-        if holds_skill_md(&list(repo, commit, &path).await?) {
+        // not the "not found" of a directory that is not there at all
+        let child = list(repo, commit, &path)
+            .await
+            .map_err(|err| eyre::eyre!("could not list {path} of {repo}: {err:#}"))?;
+        if holds_skill_md(&child) {
             paths.push(path);
         }
     }
@@ -136,21 +149,35 @@ impl Declaration {
         Some(text.lines().map(str::to_string).collect())
     }
 
-    /// The commit and names of the group's skills, if both are known and the
-    /// names are the ones a lockfile pins.
+    /// The commit and names of the group's skills, if both are known. A lock
+    /// entry says which they are, and without one what mise listed before does.
     pub(super) fn members(&self) -> Option<(Pin, Vec<String>)> {
+        if let Some(listed) = &self.settled {
+            return Some((listed.pin.clone(), listed.names.clone()));
+        }
         let pin = self.known()?;
-        let names = self.listed_members(&pin.commit)?;
         let locked = self
             .locked
             .as_ref()
             .filter(|l| l.commit.eq_ignore_ascii_case(&pin.commit));
-        locked
-            .is_none_or(|l| l.checksum == names_digest(&names))
-            .then_some((pin, names))
+        let names = match locked {
+            Some(locked) => [
+                Some(locked.members.clone()),
+                self.listed_members(&pin.commit),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|names| {
+                locked.checksum == names_digest(names)
+                        // each becomes part of a path
+                        && names.iter().all(|n| file::is_plain_file_name(n))
+            })?,
+            None => self.listed_members(&pin.commit)?,
+        };
+        Some((pin, names))
     }
 
-    /// List the group's skills at `commit` and keep their names.
+    /// The names of the group's skills at `commit`, which writes nothing.
     pub(super) async fn list_members(&self, commit: &str) -> Result<Vec<String>> {
         let repo = self.decl.repo();
         let dir = self.group_dir().unwrap_or_else(|| ROOT_PATH.to_string());
@@ -166,10 +193,6 @@ impl Declaration {
                 );
             }
         }
-        ensure!(
-            !names.is_empty(),
-            "{dir} in {repo} holds no directory with a SKILL.md"
-        );
         if let Some(locked) = self
             .locked
             .as_ref()
@@ -180,10 +203,16 @@ impl Declaration {
                 "the skills in {dir} of {repo} at {commit} are not the ones the lockfile names"
             );
         }
+        Ok(names)
+    }
+
+    /// Keep the names of the group's skills at `commit`, so that they need no
+    /// listing again.
+    pub(super) fn keep_members(&self, commit: &str, names: &[String]) -> Result<()> {
         let file = self.members_file(commit);
         let _lock = super::store_lock(&file).lock()?;
         file::write_atomic(&file, names.join("\n"))?;
-        Ok(names)
+        Ok(())
     }
 
     /// The skill called `name` of this group at `pin`.
@@ -205,11 +234,13 @@ impl Declaration {
 /// `declarations` with each group followed by its skills, as far as they are
 /// known. A skill declared on its own wins over one of a group, and a group of
 /// a file that ranks higher over a later one. With `by_project` each project of
-/// a monorepo has its own names.
+/// a monorepo has its own names. With `strict`, two groups of one file that
+/// hold the same name are an error.
 pub(super) fn expand(
     config: &Config,
     declarations: Vec<Declaration>,
     by_project: bool,
+    strict: bool,
 ) -> Result<Vec<Declaration>> {
     let project = |path: &Path| by_project.then(|| config_root(path));
     let own: HashSet<(String, Option<PathBuf>)> = declarations
@@ -217,8 +248,9 @@ pub(super) fn expand(
         .filter(|d| d.member.is_none() && !d.is_group())
         .map(|d| (d.name.clone(), project(&d.config)))
         .collect();
-    // the group each name was taken by
-    let mut taken: HashMap<(String, Option<PathBuf>), (String, PathBuf)> = HashMap::new();
+    let mut taken: HashSet<(String, Option<PathBuf>)> = HashSet::new();
+    // the group of each file that holds a name, whether or not it gives it
+    let mut held: HashMap<(String, PathBuf), String> = HashMap::new();
     let mut expanded = vec![];
     for declaration in declarations {
         // skills of a group are made anew from what it stands at now
@@ -239,17 +271,18 @@ pub(super) fn expand(
             if own.contains(&key) {
                 continue;
             }
-            if let Some((group, file)) = taken.get(&key) {
-                if *file == declaration.config {
-                    bail!(
-                        "skills {group} and {} both hold a skill called {name}; declare it on its own to say which one to use",
-                        declaration.name
-                    );
-                }
-                continue;
+            let in_file = (name.clone(), declaration.config.clone());
+            if let Some(group) = held.insert(in_file, declaration.name.clone())
+                && strict
+            {
+                bail!(
+                    "skills {group} and {} both hold a skill called {name}; declare it on its own to say which one to use",
+                    declaration.name
+                );
             }
-            taken.insert(key, (declaration.name.clone(), declaration.config.clone()));
-            found.extend(declaration.member(config, name, &pin));
+            if taken.insert(key) {
+                found.extend(declaration.member(config, name, &pin));
+            }
         }
         expanded.push(declaration);
         expanded.extend(found);
@@ -257,9 +290,25 @@ pub(super) fn expand(
     Ok(expanded)
 }
 
+/// [`expand`], with the project's and the global declarations apart, as each
+/// links its own skills.
+pub(super) fn expand_scopes(
+    config: &Config,
+    declarations: Vec<Declaration>,
+    by_project: bool,
+) -> Result<Vec<Declaration>> {
+    let (global, project): (Vec<_>, Vec<_>) = declarations
+        .into_iter()
+        .partition(|d| is_global_config(&d.config));
+    let mut expanded = expand(config, project, by_project, true)?;
+    expanded.extend(expand(config, global, by_project, true)?);
+    Ok(expanded)
+}
+
 /// Resolve and list every group of `declarations`, with `bump` at what its
 /// `ref` or `version` names now, and give each its skills. A group that cannot
-/// be listed is reported and its label returned.
+/// be listed is reported and its label returned. What each resolved to is for
+/// the caller to remember, once its skills are in the store.
 pub(super) async fn settle(
     config: &Config,
     mut declarations: Vec<Declaration>,
@@ -278,17 +327,21 @@ pub(super) async fn settle(
                 Some(pin) if !bump => pin,
                 current => declaration.resolve(cutoff, current.as_ref(), None).await?,
             };
-            declaration.list_members(&pin.commit).await?;
-            Ok::<_, eyre::Report>(pin)
+            let names = declaration.list_members(&pin.commit).await?;
+            // a group that held skills may come to hold none, but one that
+            // never did is more likely a wrong path
+            ensure!(
+                !names.is_empty() || declaration.locked.is_some(),
+                "{} in {} holds no directory with a SKILL.md",
+                declaration.group_dir().unwrap_or_default(),
+                declaration.decl.repo()
+            );
+            declaration.keep_members(&pin.commit, &names)?;
+            Ok::<_, eyre::Report>(Listed { pin, names })
         }
         .await;
         match listed {
-            Ok(pin) => {
-                if !bump && declaration.locked.is_none() {
-                    declaration.remember(&pin, false)?;
-                }
-                declaration.settled = Some(pin);
-            }
+            Ok(listed) => declaration.settled = Some(listed),
             Err(err) => {
                 warn!(
                     "could not list skills {} from {}: {err:#}",
@@ -298,8 +351,53 @@ pub(super) async fn settle(
             }
         }
     }
-    let declarations = expand(config, declarations, by_project)?;
+    let declarations = expand_scopes(config, declarations, by_project)?;
     Ok((declarations, failed))
+}
+
+/// Give the groups whose skills mise does not know here the ones at the commit
+/// they stand at, writing nothing.
+pub(super) async fn list_unknown(
+    config: &Config,
+    mut declarations: Vec<Declaration>,
+) -> Result<Vec<Declaration>> {
+    for declaration in declarations.iter_mut().filter(|d| d.is_group()) {
+        if declaration.members().is_some() {
+            continue;
+        }
+        let Some(pin) = declaration.known() else {
+            continue;
+        };
+        match declaration.list_members(&pin.commit).await {
+            Ok(names) => declaration.settled = Some(Listed { pin, names }),
+            Err(err) => warn!(
+                "could not list skills {} from {}: {err:#}",
+                declaration.name, declaration.decl.source
+            ),
+        }
+    }
+    expand_scopes(config, declarations, false)
+}
+
+/// The label of another group in `lockfile` that pins the directory of `entry`,
+/// the lock entry of the group `label`, at another commit. The two would share
+/// the entries of their skills, which can hold one commit each.
+pub(super) fn pinned_elsewhere(
+    lockfile: &Lockfile,
+    label: &str,
+    entry: &LockedSkill,
+) -> Option<String> {
+    lockfile
+        .locked_skills()
+        .find(|(name, other)| {
+            *name != label
+                && other.source == entry.source
+                && other.path == entry.path
+                && other.git_ref == entry.git_ref
+                && other.version == entry.version
+                && !other.commit.eq_ignore_ascii_case(&entry.commit)
+        })
+        .map(|(name, _)| name.to_string())
 }
 
 /// The names of `names` that `others` does not hold, for a message.
