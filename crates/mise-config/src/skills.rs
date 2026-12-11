@@ -22,7 +22,7 @@ pub struct SkillDecl {
     /// the repository that holds the skill, as `github:owner/repo` (`github:host/owner/repo` for a host in `github.enterprise_hosts`), or the skill's directory as `path:dir`, relative to the config root
     #[serde(deserialize_with = "deserialize_source")]
     #[schemars(regex(
-        pattern = r"^(github:(?!github\.com/)([A-Za-z0-9][A-Za-z0-9-]*(\.[A-Za-z0-9-]+)+/)?(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?$)[A-Za-z0-9_.-]+|path:[^\x00-\x1f\x7f-\x9f]+)$"
+        pattern = r"^(github:(?![Gg][Ii][Tt][Hh][Uu][Bb]\.[Cc][Oo][Mm]/)([A-Za-z0-9][A-Za-z0-9-]*(\.[A-Za-z0-9-]+)+/)?(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?$)[A-Za-z0-9_.-]+|path:[^\x00-\x1f\x7f-\x9f]+)$"
     ))]
     pub source: String,
     /// the skill's directory in the repository, the one that holds SKILL.md, or `.` for the repository's root; `skills/<name>` when omitted
@@ -403,6 +403,7 @@ mod tests {
             "[skills.web]\nsource = \"github:o\"\n",
             "[skills.web]\nsource = \"github:o/r/s\"\n",
             "[skills.web]\nsource = \"github:github.com/o/r\"\n",
+            "[skills.web]\nsource = \"github:GitHub.com/o/r\"\n",
             "[skills.web]\nsource = \"github:a..b/o/r\"\n",
             "[skills.web]\nsource = \"github:ghe.example.com/o/r/s\"\n",
             "[skills.web]\nsource = \"github:../r\"\n",

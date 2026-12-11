@@ -7,6 +7,7 @@
 # token is not checked here.
 start_http_server --handler - <<'PY'
 import json
+from urllib.parse import unquote
 
 COMMIT = "a" * 40
 SKILL = "---\nname: pdf\n---\nenterprise\n"
@@ -14,16 +15,16 @@ SKILL = "---\nname: pdf\n---\nenterprise\n"
 
 class Handler(TestHandler):
     def do_GET(self):
-        path = self.path.partition("?")[0]
+        path = unquote(self.path.partition("?")[0])
         base = "/api/v3/repos/o/r/"
         if not path.startswith(base):
             return self.reply(404, {"message": "Not Found"})
         kind, _, rest = path[len(base) :].partition("/")
-        if kind == "commits" and rest in ("HEAD", "main", "refs/tags/v1.0.0"):
+        if kind == "commits" and rest in ("HEAD", "main", "refs/tags/o/r@1.0.0"):
             return self.reply(200, COMMIT)
         if kind == "releases":
             release = {
-                "tag_name": "v1.0.0",
+                "tag_name": "o/r@1.0.0",
                 "draft": False,
                 "prerelease": False,
                 "created_at": "2020-01-01T00:00:00Z",
@@ -32,7 +33,7 @@ class Handler(TestHandler):
             }
             if not rest:
                 return self.reply(200, [release])
-            if rest in ("latest", "tags/v1.0.0"):
+            if rest in ("latest", "tags/o/r@1.0.0"):
                 return self.reply(200, release)
         if kind == "contents" and rest == "skills/pdf":
             entry = {"name": "SKILL.md", "type": "file"}
@@ -75,14 +76,15 @@ assert_succeed "mise skills sync --dir .agents/skills"
 assert_contains "cat .agents/skills/pdf/SKILL.md" "enterprise"
 assert_contains "readlink .agents/skills/pdf" "skills/ghe.example.com/o/r/"
 
-# releases are the host's own
+# releases are the host's own, and a tag naming `owner/repo` is read as its
+# version, as on github.com
 cat >mise.toml <<'EOF'
 [skills.pdf]
 source = "github:ghe.example.com/o/r"
 version = "1"
 EOF
 assert_succeed "mise lock"
-assert_contains "cat mise.lock" 'tag = "v1.0.0"'
+assert_contains "cat mise.lock" 'tag = "o/r@1.0.0"'
 
 rm mise.lock
 : >mise.toml

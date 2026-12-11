@@ -469,8 +469,7 @@ impl Declaration {
         let api_url = self.api_url()?;
         if let Some(version) = &self.decl.version {
             let in_use = keep.and_then(|pin| pin.tag.as_deref());
-            let spec = self.decl.repo_spec();
-            let tag = resolve_release_tag(&api_url, spec, repo, version, cutoff, in_use).await?;
+            let tag = resolve_release_tag(&api_url, repo, version, cutoff, in_use).await?;
             let tag_ref = format!("refs/tags/{tag}");
             let commit = github::resolve_commit_from(&api_url, repo, &tag_ref).await?;
             return Ok(Pin {

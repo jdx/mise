@@ -12102,7 +12102,7 @@
           "source": {
             "type": "string",
             "description": "the repository that holds the skill, as `github:owner/repo` (`github:host/owner/repo` for a host in `github.enterprise_hosts`), or the skill's directory as `path:dir`, relative to the config root",
-            "pattern": "^(github:(?!github\\.com/)([A-Za-z0-9][A-Za-z0-9-]*(\\.[A-Za-z0-9-]+)+/)?(?!\\.\\.?/)[A-Za-z0-9_.-]+/(?!\\.\\.?$)[A-Za-z0-9_.-]+|path:[^\\x00-\\x1f\\x7f-\\x9f]+)$"
+            "pattern": "^(github:(?![Gg][Ii][Tt][Hh][Uu][Bb]\\.[Cc][Oo][Mm]/)([A-Za-z0-9][A-Za-z0-9-]*(\\.[A-Za-z0-9-]+)+/)?(?!\\.\\.?/)[A-Za-z0-9_.-]+/(?!\\.\\.?$)[A-Za-z0-9_.-]+|path:[^\\x00-\\x1f\\x7f-\\x9f]+)$"
           },
           "path": {
             "type": "string",

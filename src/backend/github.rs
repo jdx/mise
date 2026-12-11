@@ -1194,13 +1194,12 @@ impl TagFilter<'_> {
 /// release is still listed: a withdrawn one holds nothing back.
 pub(crate) async fn resolve_release_tag(
     api_url: &str,
-    spec: &str,
     repo: &str,
     query: &str,
     cutoff: Option<Timestamp>,
     in_use: Option<&str>,
 ) -> Result<String> {
-    let backend = UnifiedGitBackend::from_arg(BackendArg::from(format!("github:{spec}")));
+    let backend = UnifiedGitBackend::from_arg(BackendArg::from(format!("github:{repo}")));
     // every release, since a version may name an old one, and a newer match
     // must not hide it
     let listing = github::list_complete_release_versions(api_url, repo).await?;
