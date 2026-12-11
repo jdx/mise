@@ -465,8 +465,9 @@ fn installed_versions_in_dir(backend: &Arc<dyn Backend>, installs_dir: &Path) ->
         .into_iter()
         .filter(|v| !is_install_incomplete(backend, installs_dir, v))
         .filter(|v| {
-            // The source's word that a release is stable outweighs its name.
-            (!VERSION_REGEX.is_match(v) || release_dates::is_marked_stable(&installs_dir.join(v)))
+            // What the source said about a release outweighs its name.
+            !release_dates::marked_prerelease(&installs_dir.join(v))
+                .unwrap_or_else(|| VERSION_REGEX.is_match(v))
                 && !backend.is_backend_prerelease(v)
         })
         .sorted_by_cached_key(|v| (version_sort_key(v), v.to_string()))
