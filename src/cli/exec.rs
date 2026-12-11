@@ -1196,7 +1196,7 @@ where
     // a resolution failure while dispatching a shim can name the tool.
     let program_name = program.to_string_lossy().into_owned();
     let is_shim_dispatch = env::MISE_SHIM_PATH.read().unwrap().is_some();
-    let resolved = match which::which_in_all(program, lookup_path, cwd) {
+    let resolved = match which::which_in_all(&program, lookup_path, cwd) {
         Ok(mut candidates) => {
             candidates.find(|candidate| !crate::file::is_active_mise_shim(candidate))
         }
@@ -1214,6 +1214,9 @@ where
             return Err(err.into());
         }
     };
+    // The program as the caller named it. It is never longer on a command line the caller
+    // started mise with than it was there, which the resolved path below can be.
+    let requested = program;
     let program = match resolved {
         Some(program) => program,
         // When invoked as a shim (`__MISE_SHIM_PATH` set), give the actionable
@@ -1296,8 +1299,17 @@ where
             .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
         && mise_util::windows_process::has_inherited_node_ipc()
     {
+        use mise_util::windows_process::{
+            is_command_line_too_long, status_with_inherited_node_ipc,
+        };
         let status =
-            mise_util::windows_process::status_with_inherited_node_ipc(program.as_os_str(), args)?;
+            match status_with_inherited_node_ipc(program.as_os_str(), program.as_os_str(), &args) {
+                Err(err) if is_command_line_too_long(&err) => {
+                    debug!("command line too long, retrying as {}", requested.display());
+                    status_with_inherited_node_ipc(program.as_os_str(), &requested, &args)?
+                }
+                status => status?,
+            };
         return match status.code() {
             Some(code) => Err(crate::request_exit(code)),
             None => Err(eyre!("command failed: terminated by signal")),
@@ -1311,13 +1323,33 @@ where
     mise_util::windows_process::disinherit_std_handles();
     let mut command = std::process::Command::new(&program);
     command.args(&args);
-    let status = command
-        .status()
-        .map_err(|err| crate::cmd::explain_spawn_error(&command, err))?;
+    let status = match command.status() {
+        // The line that reached mise fit, and this one starts with the resolved path where
+        // that one named the program. A caller that fills the line (cargo, with a mise shim
+        // as its `rustc-wrapper`) is cut off by exactly that difference, so start the same
+        // file under the name it was asked for. Only once the normal launch is refused: the
+        // tool then sees that name as `argv[0]`, as it does when cmd.exe finds it on PATH.
+        // A batch file runs through `cmd.exe`, where `Command` has to do the escaping.
+        Err(err)
+            if mise_util::windows_process::is_command_line_too_long(&err)
+                && !is_batch_file(&program) =>
+        {
+            debug!("command line too long, retrying as {}", requested.display());
+            mise_util::windows_process::status_as(program.as_os_str(), &requested, &args)?
+        }
+        status => status.map_err(|err| crate::cmd::explain_spawn_error(&command, err))?,
+    };
     match status.code() {
         Some(code) => Err(crate::request_exit(code)),
         None => Err(eyre!("command failed: terminated by signal")),
     }
+}
+
+#[cfg(all(windows, not(test)))]
+fn is_batch_file(program: &std::path::Path) -> bool {
+    program.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("bat") || extension.eq_ignore_ascii_case("cmd")
+    })
 }
 
 #[cfg(test)]
