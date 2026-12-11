@@ -114,6 +114,16 @@ cat >mise.toml <<TOML
 TOML
 assert "mise current github:example/tool" "3.1.0"
 
+# and one known only by its name
+mkdir -p "$installs/4.0.0-rc1"
+echo "2026-01-08T00:00:00Z" >"$installs/4.0.0-rc1/.mise.published-at"
+cat >mise.toml <<TOML
+[tools]
+"github:example/tool" = { version = "4", prerelease = true, version_order = "published_at" }
+TOML
+assert "mise current github:example/tool" "4.0.0-rc1"
+rm -rf "$installs/4.0.0-rc1"
+
 # rebuilding links keeps a marked pre-release's directory, even in a link's slot
 mkdir -p "$installs/3.2" "$installs/3.2.0"
 printf '2026-01-06T00:00:00Z\nprerelease\n' >"$installs/3.2/.mise.published-at"
