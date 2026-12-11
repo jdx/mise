@@ -105,7 +105,7 @@ cat >mise.toml <<TOML
 "github:example/tool" = { version = "latest", version_order = "published_at" }
 TOML
 assert "mise current github:example/tool" "1.0.0"
-assert "mise latest --installed github:example/tool@3" ""
+assert_empty "mise latest --installed github:example/tool@3"
 
 # a prefix request that wants pre-releases gets the marked one too
 cat >mise.toml <<TOML
