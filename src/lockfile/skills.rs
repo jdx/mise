@@ -31,13 +31,11 @@ pub struct LockedSkill {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
     pub commit: String,
-    /// A digest of the files mise fetched; for the entry of a directory, of
-    /// the names of its skills.
+    /// A digest of the files mise fetched. The entry of a directory
+    /// (`path = "skills/*"`) has the names of the skills it held at `commit`
+    /// instead, as `members:a/b`: a field of its own would keep an older mise
+    /// from reading the lockfile at all.
     pub checksum: String,
-    /// The skills the entry of a directory (`path = "skills/*"`) held at
-    /// `commit`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub members: Vec<String>,
 }
 
 impl LockedSkill {
@@ -200,7 +198,6 @@ mod tests {
             tag: None,
             commit: SHA.into(),
             checksum: "blake3:00".into(),
-            members: vec![],
         }
     }
 

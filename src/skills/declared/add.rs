@@ -429,7 +429,7 @@ fn check_policy(config: &Config, declaration: &Declaration) -> Result<()> {
 }
 
 /// Whether `err` says that what was asked for is not there.
-fn is_not_found(err: &Report) -> bool {
+pub(super) fn is_not_found(err: &Report) -> bool {
     versions_host::is_not_found(err)
         // GitHub answers 422 for a ref that names no commit
         || matches!(http::error_code(err), Some(404 | 422))

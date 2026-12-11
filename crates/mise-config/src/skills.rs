@@ -19,7 +19,7 @@ use serde::{Deserialize, Deserializer};
     "then" = {"properties": {"path": false, "ref": false, "version": false, "patches": {"type": "array", "maxItems": 0}}},
     "dependentSchemas" = {"patches": {"anyOf": [
         {"properties": {"patches": {"type": "array", "maxItems": 0}}},
-        {"properties": {"path": {"type": "string", "pattern": r"^[^*]*$"}}}
+        {"properties": {"path": {"type": "string", "pattern": r"^(?!(.*/)?\*$)"}}}
     ]}}
 ))]
 pub struct SkillDecl {
@@ -32,7 +32,7 @@ pub struct SkillDecl {
     /// the skill's directory in the repository, the one that holds SKILL.md, or `.` for the repository's root; `skills/<name>` when omitted. A directory followed by `/*`, such as `skills/*`, declares every skill in it, each linked under its directory's name
     #[serde(default, deserialize_with = "deserialize_path")]
     #[schemars(regex(
-        pattern = r"^(\.|\*|(?!.*(^|/)\.{0,2}(/|$))[^\\:*\x00-\x1f\x7f-\x9f]+(/\*)?)$"
+        pattern = r"^(\.|\*|(?!.*(^|/)\.{0,2}(/|$))(?!(.*/)?\*/)[^\\:\x00-\x1f\x7f-\x9f]+)$"
     ))]
     pub path: Option<String>,
     /// a branch, tag or commit; the repository's default branch when omitted
@@ -191,7 +191,10 @@ fn deserialize_path<'de, D: Deserializer<'de>>(
         && path != ROOT_PATH
         && (!has_plain_segments(path)
             || path.contains(['\\', ':'])
-            || group_dir(path).unwrap_or(path).contains('*'))
+            || group_dir(path)
+                .unwrap_or(path)
+                .split('/')
+                .any(|segment| segment == "*"))
     {
         return Err(D::Error::custom(format!(
             "invalid skill path {path:?}: expected a directory relative to the repository root, with `/` between its parts, or `.` for the root; `*` can only be the last part, for every skill in a directory"
@@ -334,7 +337,13 @@ mod tests {
         assert_eq!(group_dir(&skills["web"].path_for("web")), Some("a/skills"));
         assert_eq!(group_dir("*"), Some(ROOT_PATH));
         assert_eq!(group_dir("skills/web"), None);
-        for path in ["a/*/b", "a*", "**", "*/*"] {
+        // a `*` inside a name is a literal
+        for path in ["a*b", "a*", "**"] {
+            let body = format!("[skills.web]\nsource = \"github:o/r\"\npath = \"{path}\"\n");
+            let skills = parse(&body).unwrap();
+            assert_eq!(group_dir(&skills["web"].path_for("web")), None, "{path}");
+        }
+        for path in ["a/*/b", "*/a", "*/*"] {
             let body = format!("[skills.web]\nsource = \"github:o/r\"\npath = \"{path}\"\n");
             assert!(parse(&body).is_err(), "{path}");
         }
