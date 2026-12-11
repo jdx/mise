@@ -26,7 +26,23 @@ assert_fail "test -e .agents/skills/mise"
 assert_contains "cat mise.lock" "[[skills.mise]]"
 assert_contains "cat mise.lock" 'path = ".agents/skills/*"'
 assert_contains "cat mise.lock" "[[skills.entire-search]]"
+assert_contains "cat mise.lock" 'members = ["entire-search"]'
 assert_succeed "mise lock --check"
+
+# The lockfile says which skills the group has, so a missing one shows up even on
+# a machine that has never listed the directory.
+cp mise.lock mise.lock.before
+rm -rf "$MISE_DATA_DIR/skills"
+sed -i.bak '/^\[\[skills.entire-search\]\]/,/^checksum/d' mise.lock
+assert_fail "mise lock --check" "skill entire-search is not locked"
+cp mise.lock.before mise.lock
+assert_succeed "mise install"
+
+# A dry run lists the directory and keeps nothing.
+rm -rf "$MISE_DATA_DIR/skills"
+assert_contains "mise skills upgrade --dry-run --minimum-release-age 2026-09-30 2>&1" "added: pr-description"
+assert_fail "find '$MISE_DATA_DIR/skills' -path '*/members/*' -type f | grep ."
+assert_succeed "mise install"
 
 # New skills arrive with an upgrade, which says which they are.
 assert_contains "mise skills upgrade --dry-run --minimum-release-age 2026-09-30 2>&1" "added: pr-description"
@@ -99,3 +115,22 @@ path = "skills/*"
 patches = ["a.patch"]
 EOF
 assert_fail "mise skills ls" "takes no"
+
+# A skill the project declares leaves the global group's skill of that name.
+cat >mise.toml <<EOF
+[skills.pr-description]
+source = "github:jdx/hk"
+path = "skills/hk-debug"
+ref = "06dd1db4f1dfb9d39fb39438bb127426fb9530c8"
+EOF
+mkdir -p "$MISE_CONFIG_DIR"
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[skills.all]
+source = "github:jdx/mise"
+path = ".agents/skills/*"
+ref = "0fcd81954543cce79e4777fda01ad3d32872efcf"
+EOF
+rm -rf "$MISE_DATA_DIR/skills" .agents
+assert_succeed "mise install"
+assert_contains "head -5 .agents/skills/pr-description/SKILL.md" "name: hk-debug"
+assert_succeed "find '$MISE_DATA_DIR/skills/github.com/jdx/mise' -path '*/pr-description/SKILL.md' | grep ."
