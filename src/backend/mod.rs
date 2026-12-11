@@ -4254,26 +4254,12 @@ pub trait Backend: Debug + Send + Sync {
                 has_local_version_listing_override,
             )
             .await?;
-        self.order_listing(opts, versions)
+        Ok(self.version_order(opts)?.order_infos(versions))
     }
 
     /// Whether installed versions are ordered by publication date.
     fn orders_installed_by_release_date(&self) -> bool {
         self.orders_by_release_date(&Config::installed_tool_opts(self.ba()))
-    }
-
-    /// Applies `version_order` to a listing, keeping the release dates of the
-    /// installed versions when that order depends on them.
-    fn order_listing(
-        &self,
-        opts: &ToolVersionOptions,
-        versions: Vec<VersionInfo>,
-    ) -> eyre::Result<Vec<VersionInfo>> {
-        let order = self.version_order(opts)?;
-        if order == VersionOrder::PublishedAt {
-            release_dates::record_installed(self.ba(), &versions);
-        }
-        Ok(order.order_infos(versions))
     }
 
     /// Whether `opts` order versions by publication date.
@@ -4306,7 +4292,7 @@ pub trait Backend: Debug + Send + Sync {
                 has_local_version_listing_override,
             )
             .await?;
-        self.order_listing(opts, versions)
+        Ok(self.version_order(opts)?.order_infos(versions))
     }
 
     /// Common remote-version listing hook for both config- and request-aware callers.
@@ -4482,6 +4468,11 @@ pub trait Backend: Debug + Send + Sync {
             || (refresh && may_be_stale && fetched.load(std::sync::atomic::Ordering::Relaxed))
         {
             remote_versions.clear()?;
+        }
+        // Before the pre-release filter: an installed pre-release needs its date
+        // too, for when another request does want pre-releases.
+        if self.orders_by_release_date(selection_opts) {
+            release_dates::record_installed(&ba, &versions);
         }
         Ok(filter_cached_prereleases(versions, want_prereleases))
     }
