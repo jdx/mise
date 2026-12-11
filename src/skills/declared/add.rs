@@ -377,7 +377,10 @@ async fn declared_names(config: &Config, path: &Path) -> Result<HashSet<String>>
                 .collect::<Result<Vec<_>>>()?,
         );
     }
-    names.extend(skill_names_on_disk(path)?);
+    // whatever its name, the target is written as TOML
+    if path.exists() {
+        names.extend(MiseToml::from_file(path)?.skills_config().into_keys());
+    }
     // a global file that is still to be made is not listed as one yet
     if is_global_config(path) || file::same_file(path, &global_config_path()) {
         names.extend(
@@ -396,7 +399,9 @@ async fn declared_names(config: &Config, path: &Path) -> Result<HashSet<String>>
 /// The names `[skills]` declares in the file at `path` as it is now, which
 /// may no longer be as it was loaded. Only a TOML config holds any.
 fn skill_names_on_disk(path: &Path) -> Result<Vec<String>> {
-    if path.extension().is_none_or(|ext| ext != "toml") || !path.exists() {
+    let toml = config_file::is_mise_toml_filename(path)
+        || path.extension().is_some_and(|ext| ext == "toml");
+    if !toml || !path.exists() {
         return Ok(vec![]);
     }
     let cf = MiseToml::from_file(path)?;
@@ -676,14 +681,15 @@ pub async fn add_declared(
         cf.set_skill(name, decl)?;
     }
     cf.save()?;
+    let saved = file::read_to_string(&destination)?;
     let recorded = record_added(path, &added, listed.as_ref(), request.all).await;
     if let Err(err) = recorded {
         // declared and not locked, `--all` would pass these over when run again
         if request.all
-            && let Err(restore) = restore_config(path, &destination, before.as_deref())
+            && let Err(restore) = restore_config(path, &destination, &saved, before.as_deref())
         {
             warn!(
-                "could not put {} back as it was: {restore:#}",
+                "left the new skills in {}, so run `mise lock` to lock them: {restore:#}",
                 display_path(path)
             );
         }
@@ -693,13 +699,23 @@ pub async fn add_declared(
 }
 
 /// Put the config file back as it was before the save, which wrote to
-/// `destination`: with `before`, or not there at all.
-fn restore_config(path: &Path, destination: &Path, before: Option<&str>) -> Result<()> {
+/// `destination` what is now `saved`: with `before`, or not there at all.
+fn restore_config(
+    path: &Path,
+    destination: &Path,
+    saved: &str,
+    before: Option<&str>,
+) -> Result<()> {
     // the checkout may have changed since, so where the file leads is checked
     // again, as for the save
     ensure!(
         config_file::checked_write_destination(path)? == destination,
         "it now leads somewhere else"
+    );
+    // an editor does not take the config lock
+    ensure!(
+        file::read_to_string(destination)? == saved,
+        "it has been edited since"
     );
     match before {
         Some(before) => file::write_atomic(destination, before),
