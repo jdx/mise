@@ -403,12 +403,12 @@ async fn declared_names(config: &Config, path: &Path) -> Result<HashSet<String>>
                 .config_files
                 .iter()
                 .filter(|(p, _)| other(p) && writes(config, p, &lockfile))
-                .flat_map(|(_, cf)| cf.skills_config().into_keys()),
+                .map(|(p, _)| skill_names_on_disk(p))
+                .flatten_ok()
+                .collect::<Result<Vec<_>>>()?,
         );
     }
-    if path.exists() {
-        names.extend(MiseToml::from_file(path)?.skills_config().into_keys());
-    }
+    names.extend(skill_names_on_disk(path)?);
     // a global file that is still to be made is not listed as one yet
     if is_global_config(path) || file::same_file(path, &global_config_path()) {
         names.extend(
@@ -416,10 +416,22 @@ async fn declared_names(config: &Config, path: &Path) -> Result<HashSet<String>>
                 .config_files
                 .iter()
                 .filter(|(p, _)| other(p) && is_global_config(p) && !is_system_config(p))
-                .flat_map(|(_, cf)| cf.skills_config().into_keys()),
+                .map(|(p, _)| skill_names_on_disk(p))
+                .flatten_ok()
+                .collect::<Result<Vec<_>>>()?,
         );
     }
     Ok(names)
+}
+
+/// The names `[skills]` declares in the file at `path` as it is now, which
+/// may no longer be as it was loaded. Only a TOML config holds any.
+fn skill_names_on_disk(path: &Path) -> Result<Vec<String>> {
+    if path.extension().is_none_or(|ext| ext != "toml") || !path.exists() {
+        return Ok(vec![]);
+    }
+    let cf = MiseToml::from_file(path)?;
+    Ok(cf.skills_config().into_keys().collect())
 }
 
 /// Whether an override file declares `name`, and so may be what holds its lock
@@ -685,9 +697,11 @@ pub async fn add_declared(
     if added.is_empty() {
         return Ok(names);
     }
-    let before = path
+    // where the save goes, which for a linked config is not `path` itself
+    let destination = config_file::checked_write_destination(path)?;
+    let before = destination
         .exists()
-        .then(|| file::read_to_string(path))
+        .then(|| file::read_to_string(&destination))
         .transpose()?;
     for ((name, decl), _) in &added {
         cf.set_skill(name, decl)?;
@@ -696,15 +710,32 @@ pub async fn add_declared(
     let recorded = record_added(path, &added, listed.as_ref(), request.all).await;
     if let Err(err) = recorded {
         // declared and not locked, `--all` would pass these over when run again
-        if request.all {
-            match &before {
-                Some(before) => file::write(path, before)?,
-                None => file::remove_file(path)?,
-            }
+        if request.all
+            && let Err(restore) = restore_config(path, &destination, before.as_deref())
+        {
+            warn!(
+                "could not put {} back as it was: {restore:#}",
+                display_path(path)
+            );
         }
         return Err(err);
     }
     Ok(names)
+}
+
+/// Put the config file back as it was before the save, which wrote to
+/// `destination`: with `before`, or not there at all.
+fn restore_config(path: &Path, destination: &Path, before: Option<&str>) -> Result<()> {
+    // the checkout may have changed since, so where the file leads is checked
+    // again, as for the save
+    ensure!(
+        config_file::checked_write_destination(path)? == destination,
+        "it now leads somewhere else"
+    );
+    match before {
+        Some(before) => file::write_atomic(destination, before),
+        None => file::remove_file(destination),
+    }
 }
 
 /// Remember and lock the skills just written to the config file at `path`.
