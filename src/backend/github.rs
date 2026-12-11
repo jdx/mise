@@ -1271,10 +1271,16 @@ fn unlisted_tags(
             query.to_string(),
             format!("v{query}"),
             format!("{name}@{query}"),
-            format!("{repo}@{query}"),
         ];
         if !full.iter().any(|tag| listed(tag)) {
             tags.extend(full);
+            // `owner/repo@version` is asked for too, but listing it does not
+            // stop the others being asked for: one of them may be newer than a
+            // cached list
+            let owned = format!("{repo}@{query}");
+            if !listed(&owned) {
+                tags.push(owned);
+            }
         }
     }
     if let Some(tag) = in_use
@@ -4816,6 +4822,9 @@ mod release_tag_tests {
         let mut releases = vec![release("v2.1.0", 8, false)];
         let tags = unlisted_tags("o/r", &releases, true, "2", Some("v1.9.0"));
         assert_eq!(tags, ["2", "v2", "r@2", "o/r@2", "v1.9.0"]);
+        let owned = [release("o/r@2", 1, false)];
+        let others = unlisted_tags("o/r", &owned, true, "2", None);
+        assert_eq!(others, ["2", "v2", "r@2"]);
         // what is found there then wins over the newer longer matches
         list_release(&mut releases, release("v2", 2, false));
         let tag = UnifiedGitBackend::from_arg(BackendArg::from("github:o/r"))
