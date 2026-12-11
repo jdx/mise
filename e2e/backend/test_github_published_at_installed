@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+
+# With `version_order = "published_at"`, the installed version published last is
+# `latest`, even when another installed version has a higher number.
+# https://github.com/jdx/mise/issues/16645
+
+export MISE_OFFLINE=1
+
+cat >mise.toml <<TOML
+[tools]
+"github:example/tool" = { version = "latest", prerelease = true, version_order = "published_at" }
+TOML
+
+installs="$MISE_DATA_DIR/installs/github-example-tool"
+mkdir -p "$installs/1.0.0" "$installs/2.0.0"
+cat >"$MISE_DATA_DIR/installs/.mise-installs.toml" <<TOML
+[github-example-tool]
+short = "github:example/tool"
+full = "github:example/tool"
+explicit_backend = true
+TOML
+echo "2026-01-02T00:00:00Z" >"$installs/1.0.0/.mise.published-at"
+echo "2026-01-01T00:00:00Z" >"$installs/2.0.0/.mise.published-at"
+
+assert "mise current github:example/tool" "1.0.0"
+assert "mise latest --installed github:example/tool" "1.0.0"
+
+# without the option, version numbers decide
+cat >mise.toml <<TOML
+[tools]
+"github:example/tool" = { version = "latest", prerelease = true }
+TOML
+
+assert "mise current github:example/tool" "2.0.0"
+assert "mise latest --installed github:example/tool" "2.0.0"
+
+# a version installed only in a shared directory is dated there
+mkdir -p "$installs/1.9.0" "$PWD/shared/github-example-tool/1.0.5"
+cp "$MISE_DATA_DIR/installs/.mise-installs.toml" "$PWD/shared/.mise-installs.toml"
+echo "2026-01-01T00:00:00Z" >"$installs/1.9.0/.mise.published-at"
+echo "2026-01-03T00:00:00Z" >"$PWD/shared/github-example-tool/1.0.5/.mise.published-at"
+
+cat >mise.toml <<TOML
+[tools]
+"github:example/tool" = { version = "1", prerelease = true, version_order = "published_at" }
+TOML
+
+MISE_SHARED_INSTALL_DIRS="$PWD/shared" assert "mise current github:example/tool" "1.0.5"
+
+# an alias reaches the entry configured under the name it stands for
+cat >mise.toml <<TOML
+[tool_alias]
+example = "github:example/tool"
+
+[tools]
+"github:example/tool" = { version = "latest", prerelease = true, version_order = "published_at" }
+TOML
+
+mkdir -p "$MISE_DATA_DIR/installs/example/1.0.0" "$MISE_DATA_DIR/installs/example/2.0.0"
+echo "2026-01-02T00:00:00Z" >"$MISE_DATA_DIR/installs/example/1.0.0/.mise.published-at"
+echo "2026-01-01T00:00:00Z" >"$MISE_DATA_DIR/installs/example/2.0.0/.mise.published-at"
+assert "mise latest --installed example" "1.0.0"
+
+# a tool named on the command line takes the configured order
+mkdir -p "$installs/1.0.0/bin" "$installs/2.0.0/bin"
+printf '#!/usr/bin/env sh\necho one\n' >"$installs/1.0.0/bin/example-tool"
+printf '#!/usr/bin/env sh\necho two\n' >"$installs/2.0.0/bin/example-tool"
+chmod +x "$installs"/*/bin/example-tool
+assert "mise exec github:example/tool -- example-tool" "one"
+
+# each config entry is ordered by its own options
+cat >mise.toml <<TOML
+[tools]
+"github:example/tool" = [
+  { version = "2", prerelease = true },
+  { version = "1", prerelease = true, version_order = "published_at" },
+]
+TOML
+
+assert "mise current github:example/tool" "2.0.0 1.0.0"
+
+# a stored date does not let a pre-release into `latest` when they are off
+mkdir -p "$installs/3.0.0-rc1"
+echo "2026-01-04T00:00:00Z" >"$installs/3.0.0-rc1/.mise.published-at"
+for order in semver published_at; do
+  cat >mise.toml <<TOML
+[tools]
+"github:example/tool" = { version = "latest", version_order = "$order" }
+TOML
+  assert_not_contains "mise current github:example/tool" "rc1"
+done
+
+# unless the request wants pre-releases
+cat >mise.toml <<TOML
+[tools]
+"github:example/tool" = { version = "latest", prerelease = true, version_order = "published_at" }
+TOML
+assert "mise current github:example/tool" "3.0.0-rc1"
+
+# a release the source calls a pre-release is one, however it is named
+mkdir -p "$installs/3.1.0"
+printf '2026-01-05T00:00:00Z\nprerelease\n' >"$installs/3.1.0/.mise.published-at"
+cat >mise.toml <<TOML
+[tools]
+"github:example/tool" = { version = "latest", version_order = "published_at" }
+TOML
+assert "mise current github:example/tool" "1.0.0"
+assert_empty "mise latest --installed github:example/tool@3"
+
+# a prefix request that wants pre-releases gets the marked one too
+cat >mise.toml <<TOML
+[tools]
+"github:example/tool" = { version = "3", prerelease = true, version_order = "published_at" }
+TOML
+assert "mise current github:example/tool" "3.1.0"
+
+# and one known only by its name
+mkdir -p "$installs/4.0.0-rc1"
+echo "2026-01-08T00:00:00Z" >"$installs/4.0.0-rc1/.mise.published-at"
+cat >mise.toml <<TOML
+[tools]
+"github:example/tool" = { version = "4", prerelease = true, version_order = "published_at" }
+TOML
+assert "mise current github:example/tool" "4.0.0-rc1"
+rm -rf "$installs/4.0.0-rc1"
+
+# rebuilding links keeps a marked pre-release's directory, even in a link's slot
+mkdir -p "$installs/3.2" "$installs/3.2.0"
+printf '2026-01-06T00:00:00Z\nprerelease\n' >"$installs/3.2/.mise.published-at"
+echo "2026-01-07T00:00:00Z" >"$installs/3.2.0/.mise.published-at"
+assert_succeed "mise uninstall github:example/tool@1.9.0"
+assert_succeed "test -d '$installs/3.2' && test ! -L '$installs/3.2'"

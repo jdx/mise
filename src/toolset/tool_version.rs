@@ -1304,7 +1304,7 @@ impl ToolVersion {
         if v == "latest" {
             if !opts.latest_versions
                 && !should_filter_installed_versions
-                && let Some(v) = backend.latest_installed_version(None)?
+                && let Some(v) = backend.latest_installed_version_for(None, &request.options())?
             {
                 return Ok(Self::from_installed(request, v));
             }
@@ -1362,8 +1362,8 @@ impl ToolVersion {
             )
             .await);
         }
-        let installed_matches =
-            (!opts.latest_versions).then(|| backend.list_installed_versions_matching(&v));
+        let installed_matches = (!opts.latest_versions)
+            .then(|| backend.list_installed_versions_matching_for(&v, &request.options()));
         if installed_matches
             .as_ref()
             .is_some_and(|matches| matches.contains(&v))
@@ -1686,7 +1686,9 @@ impl ToolVersion {
             && !prefer_offline;
         if !opts.latest_versions
             && !should_filter_installed_versions
-            && let Some(v) = backend.list_installed_versions_matching(prefix).last()
+            && let Some(v) = backend
+                .list_installed_versions_matching_for(prefix, &request.options())
+                .last()
         {
             return Ok(Self::from_installed(request, v.to_string()));
         }
