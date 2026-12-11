@@ -4992,29 +4992,13 @@ pub trait Backend: Debug + Send + Sync {
         if self.orders_installed_by_release_date() {
             release_dates::sort_installed(self.ba(), &mut versions);
         }
-        if !filter {
-            return self.fuzzy_match_filter(versions, query, filter);
+        let mut matches = self.fuzzy_match_filter(versions, query, filter);
+        // The source may call a release a pre-release that its name does not.
+        if filter {
+            matches.retain(|v| {
+                v == query || !release_dates::is_version_marked_prerelease(self.ba(), v)
+            });
         }
-        // What the source said about a release outweighs its name, as it does
-        // when `latest` picks among installed versions.
-        let mut stable = vec![];
-        let mut prereleases = HashSet::new();
-        for v in &versions {
-            match release_dates::version_marked_prerelease(self.ba(), v) {
-                Some(false) if !self.is_backend_prerelease(v) => stable.push(v.clone()),
-                Some(true) if v != query => {
-                    prereleases.insert(v.clone());
-                }
-                _ => {}
-            }
-        }
-        if stable.is_empty() && prereleases.is_empty() {
-            return self.fuzzy_match_filter(versions, query, filter);
-        }
-        let mut wanted = self.fuzzy_match_filter(versions.clone(), query, filter);
-        wanted.extend(self.fuzzy_match_filter(stable, query, false));
-        let mut matches = self.fuzzy_match_filter(versions, query, false);
-        matches.retain(|v| wanted.contains(v) && !prereleases.contains(v));
         matches
     }
     /// [`Self::list_installed_versions_matching`] in the order the options of
@@ -5778,12 +5762,11 @@ pub trait Backend: Debug + Send + Sync {
                 // pre-releases (an npm package whose `latest` dist-tag is an rc)
                 // must still resolve `latest` to what is installed.
                 // Standing in for the link means leaving out what it leaves
-                // out: what the source calls a pre-release, and where it does
-                // not say, one known by its name.
+                // out: pre-releases known by their name or marked by the source.
                 let is_prerelease = |v: &str| {
                     self.is_backend_prerelease(v)
-                        || release_dates::version_marked_prerelease(self.ba(), v)
-                            .unwrap_or_else(|| recorded && VERSION_REGEX.is_match(v))
+                        || recorded && VERSION_REGEX.is_match(v)
+                        || release_dates::is_version_marked_prerelease(self.ba(), v)
                 };
                 Ok(installed
                     .iter()

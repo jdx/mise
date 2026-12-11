@@ -14,10 +14,9 @@ use crate::backend::VersionInfo;
 use crate::toolset::install_state;
 use crate::{dirs, env, file};
 
-/// Holds the date and, on a second line, [`STABLE`] or [`PRERELEASE`] when the
-/// source says which the release is.
+/// Holds the date and, on a second line, [`PRERELEASE`] when the source says
+/// the release is a pre-release.
 const MARKER: &str = ".mise.published-at";
-const STABLE: &str = "stable";
 const PRERELEASE: &str = "prerelease";
 
 /// Stamps every installed version of `ba` that `versions` has a date for.
@@ -43,14 +42,15 @@ pub(super) fn record(install_path: &Path, info: &VersionInfo) {
         return;
     }
     // A listing that does not know keeps what an earlier one said.
-    let prerelease = info.prerelease.or_else(|| marked_prerelease(install_path));
-    if read(install_path) == Some(date) && marked_prerelease(install_path) == prerelease {
+    let prerelease = info
+        .prerelease
+        .unwrap_or_else(|| is_marked_prerelease(install_path));
+    if read(install_path) == Some(date) && is_marked_prerelease(install_path) == prerelease {
         return;
     }
     let contents = match prerelease {
-        Some(false) => format!("{date}\n{STABLE}"),
-        Some(true) => format!("{date}\n{PRERELEASE}"),
-        None => date.to_string(),
+        true => format!("{date}\n{PRERELEASE}"),
+        false => date.to_string(),
     };
     if let Err(err) = file::write_atomic(install_path.join(MARKER), contents) {
         debug!(
@@ -75,21 +75,16 @@ fn read(install_path: &Path) -> Option<Timestamp> {
         .ok()
 }
 
-/// What the source said about the release installed at `install_path`:
-/// `Some(false)` for stable and `Some(true)` for a pre-release, whatever its
-/// version looks like.
-pub(crate) fn marked_prerelease(install_path: &Path) -> Option<bool> {
-    let contents = std::fs::read_to_string(install_path.join(MARKER)).ok()?;
-    match contents.lines().nth(1)? {
-        STABLE => Some(false),
-        PRERELEASE => Some(true),
-        _ => None,
-    }
+/// Whether the source said the release installed at `install_path` is a
+/// pre-release, whatever its version looks like.
+pub(crate) fn is_marked_prerelease(install_path: &Path) -> bool {
+    std::fs::read_to_string(install_path.join(MARKER))
+        .is_ok_and(|contents| contents.lines().nth(1) == Some(PRERELEASE))
 }
 
-/// [`marked_prerelease`] for `version` of `ba`, wherever it is installed.
-pub(super) fn version_marked_prerelease(ba: &BackendArg, version: &str) -> Option<bool> {
-    marked_prerelease(&version_dir(ba, version))
+/// [`is_marked_prerelease`] for `version` of `ba`, wherever it is installed.
+pub(super) fn is_version_marked_prerelease(ba: &BackendArg, version: &str) -> bool {
+    is_marked_prerelease(&version_dir(ba, version))
 }
 
 /// Whether any installed version of `ba` has a stored release date.
