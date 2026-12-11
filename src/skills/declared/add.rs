@@ -447,7 +447,10 @@ fn check_policy(config: &Config, declaration: &Declaration) -> Result<()> {
 
 /// Whether `err` says that what was asked for is not there.
 pub(super) fn is_not_found(err: &Report) -> bool {
-    if err.downcast_ref::<super::group::ChildListing>().is_some() {
+    // their messages hold names, which may read as a status
+    if err.downcast_ref::<super::group::ChildListing>().is_some()
+        || err.downcast_ref::<super::group::Truncated>().is_some()
+    {
         return false;
     }
     versions_host::is_not_found(err)

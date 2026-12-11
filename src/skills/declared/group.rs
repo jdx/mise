@@ -47,14 +47,29 @@ pub(super) fn holds_skill_md(listing: &github::RepoDir) -> bool {
         .any(|entry| entry.name == "SKILL.md" && entry.kind == "file")
 }
 
+/// A listing that may have been cut short, which says nothing about what is
+/// not in it.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "{dir} in {repo} lists {count} entries, as many as GitHub returns for a directory, so some may be missing"
+)]
+pub(super) struct Truncated {
+    dir: String,
+    repo: String,
+    count: usize,
+}
+
 /// List one directory, refusing a listing that may have been cut short.
 async fn list(repo: &str, commit: &str, dir: &str) -> Result<github::RepoDir> {
     let listing = github::list_repo_dir(repo, commit, skills::dir_in_repo(dir)).await?;
-    ensure!(
-        listing.entries.len() < packslip::CONTENTS_API_LIMIT,
-        "{dir} in {repo} lists {} entries, as many as GitHub returns for a directory, so some may be missing",
-        listing.entries.len()
-    );
+    if listing.entries.len() >= packslip::CONTENTS_API_LIMIT {
+        return Err(Truncated {
+            dir: dir.to_string(),
+            repo: repo.to_string(),
+            count: listing.entries.len(),
+        }
+        .into());
+    }
     Ok(listing)
 }
 
@@ -480,6 +495,12 @@ mod tests {
             path: "skills/web".into(),
             repo: "o/r".into(),
             cause: "404 Not Found".into(),
+        });
+        assert!(!is_not_found(&err));
+        let err = eyre::Report::new(Truncated {
+            dir: "skills/404".into(),
+            repo: "o/r".into(),
+            count: 1000,
         });
         assert!(!is_not_found(&err));
     }

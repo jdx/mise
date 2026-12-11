@@ -509,6 +509,15 @@ impl Declaration {
         )
     }
 
+    /// Whether this is a group of the directory `group` takes, the same way.
+    fn same_directory_as(&self, group: &Declaration) -> bool {
+        self.is_group()
+            && self.decl.source == group.decl.source
+            && self.path() == group.path()
+            && self.decl.git_ref == group.decl.git_ref
+            && self.decl.version == group.decl.version
+    }
+
     /// What a group's lock entry records: its commit, and which skills that
     /// holds.
     fn group_lock_entry(&self, pin: &Pin, names: &[String]) -> LockedSkill {
@@ -1488,7 +1497,7 @@ fn check_lockable(config: &Config, declaration: &Declaration) -> Result<()> {
 /// Move the skills of a group, returning whether it moved, or would. Nothing
 /// moves unless every skill of the new commit can be fetched.
 async fn upgrade_group(
-    config: &Config,
+    config: &Arc<Config>,
     all: &mut [Declaration],
     group: &Declaration,
     cutoff: Option<Timestamp>,
@@ -1549,6 +1558,21 @@ async fn upgrade_group(
     }
     let proposed = group::expand_scopes(config, proposed, false)?;
     let group_entry = group.group_lock_entry(&pin, &names);
+    let lockfile = group.maintained_lockfile(config);
+    // What every project of a shared lockfile declares, as `mise lock` sees
+    // it, with this directory at the new commit. A project the move would
+    // leave with two of one name stops it.
+    let mut writers = vec![];
+    if let Some(path) = lockfile.filter(|path| is_shared(config, path)) {
+        let union = config.monorepo_lockfile_union().await?;
+        writers = entries(config, &union.config_files, true, false, |p| {
+            writes(config, p, path)
+        })?;
+        for other in writers.iter_mut().filter(|d| d.same_directory_as(group)) {
+            other.settled = Some(listed.clone());
+        }
+        writers = group::expand_scopes(config, writers, true)?;
+    }
     if dry_run {
         miseprintln!("Would upgrade skills {label} {change}{differs}");
         // later groups are weighed against where this one would be
@@ -1571,29 +1595,19 @@ async fn upgrade_group(
                 })
         })
     });
-    let lockfile = group.maintained_lockfile(config);
     // Another project may use a skill of a shared lockfile that this one
-    // declares over, so those it already locks, and new ones, move too.
-    let mut hidden = vec![];
-    if let Some(path) = lockfile.filter(|path| is_shared(config, path) && path.exists()) {
-        let locks = Lockfile::read(path)?;
-        let given = needed.clone().map(|d| &d.name).collect_vec();
-        for name in names.iter().filter(|name| !given.contains(name)) {
-            let Some(member) = group.member(config, name, &pin) else {
-                continue;
-            };
-            let locked = locks.locked_skill(
-                name,
-                &member.decl.source,
-                &member.path(),
-                member.decl.git_ref.as_deref(),
-                member.decl.version.as_deref(),
-            );
-            if locked.is_some() || before.as_ref().is_some_and(|b| !b.contains(name)) {
-                hidden.push(member);
-            }
-        }
-    }
+    // declares over, so those move too.
+    let given = needed.clone().map(|d| &d.name).collect_vec();
+    let hidden = names
+        .iter()
+        .filter(|name| !given.contains(name))
+        .filter_map(|name| group.member(config, name, &pin))
+        .filter(|member| {
+            writers
+                .iter()
+                .any(|d| !d.is_group() && d.lock_key() == member.lock_key())
+        })
+        .collect_vec();
     let mut entries = vec![];
     // those of a file that pins in another lockfile
     let mut elsewhere = vec![];
@@ -1602,12 +1616,13 @@ async fn upgrade_group(
         let fetched = fetch(member, member.known(), None, expected, pr.as_ref())
             .await
             .inspect_err(|_| pr.finish_with_icon("not upgraded".into(), ProgressIcon::Error))?;
-        // One declared on its own shares the entry, so its patches must apply
-        // at the new commit before anything moves.
-        for own in proposed
+        // Those declared on their own share the entry, in whichever project,
+        // so their patches must apply at the new commit before anything moves.
+        let alike = proposed
             .iter()
-            .filter(|d| d.member.is_none() && !d.is_group() && d.lock_key() == member.lock_key())
-        {
+            .chain(&writers)
+            .filter(|d| d.member.is_none() && !d.is_group() && d.lock_key() == member.lock_key());
+        for own in alike.unique_by(|d| &d.config) {
             let built = own
                 .stored(&fetched.pin)
                 .ok_or_else(|| eyre!("skill {} is not in the store", own.name))
@@ -1622,19 +1637,18 @@ async fn upgrade_group(
         }
     }
     group.keep_members(&pin.commit, &names)?;
-    group.remember(&pin, true)?;
     for (path, entry) in elsewhere {
         write_entries(config, path, vec![entry], false)?;
     }
     if let Some(path) = lockfile {
         entries.push((label.as_str(), group_entry.clone()));
         let shared = is_shared(config, path);
-        let prune = Settings::get().lockfile_auto_prune && !shared;
+        let auto_prune = Settings::get().lockfile_auto_prune;
         // the skills the repository no longer holds
         let gone = before
             .iter()
             .flatten()
-            .filter(|name| prune && !names.contains(name))
+            .filter(|name| auto_prune && !names.contains(name))
             .filter_map(|name| group.member(config, name, &pin))
             .collect_vec();
         // one update, so that no other run comes between the two
@@ -1643,9 +1657,14 @@ async fn upgrade_group(
                 let answers = |d: &Declaration| d.name == name && d.answered_by(entry);
                 // a skill declared on its own, or another group's, may need the
                 // same entry
-                !gone.iter().any(answers) || proposed.iter().filter(|d| !d.is_group()).any(answers)
+                !gone.iter().any(answers)
+                    || proposed
+                        .iter()
+                        .chain(&writers)
+                        .filter(|d| !d.is_group())
+                        .any(answers)
             });
-            put_entries(lockfile, entries, false, prune);
+            put_entries(lockfile, entries, false, auto_prune && !shared);
             // Other projects' labels for the same directory share the entries
             // of its skills, so they move with them.
             if shared {
@@ -1655,6 +1674,8 @@ async fn upgrade_group(
             }
         })?;
     }
+    // remembered once the lockfile has it, so that a failed save is tried again
+    group.remember(&pin, true)?;
     // only once it is saved are later groups weighed against it
     for declaration in all.iter_mut().filter(|d| is_this(d)) {
         declaration.settled = Some(listed.clone());

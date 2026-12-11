@@ -368,10 +368,11 @@ skills in `mise skills upgrade` moves the whole entry.
   name. Across files, the file that ranks higher wins.
 - `ref` and `version` work as for a single skill.
 - Projects of a [monorepo](/tasks/monorepo.html) share a lockfile. Where several
-  take the same directory, they stand at one commit: `mise skills upgrade` in one
-  moves it for all of them.
-  A skill declared on its own that names the same files as one of the directory's
-  shares its lock entry: upgrade the directory entry to move both.
+  take the same directory with the same `ref` or `version`, they stand at one
+  commit: `mise skills upgrade` in one moves it for all of them.
+  A skill declared on its own with the same name, `source`, path, and `ref` or
+  `version` as one of the directory's shares its lock entry: upgrade the
+  directory entry to move both.
 
 To write a separate entry for each skill instead, use
 [`mise skills add --all`](#adding-skills).
