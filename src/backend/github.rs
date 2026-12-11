@@ -1253,8 +1253,9 @@ fn bare_query(query: &str) -> &str {
 }
 
 /// Tags to ask for one by one because the listing lacks them: the release in
-/// use, and where the listing was cut short and has no release tagged as
-/// `query` in full, each tag that would be.
+/// use, and where the listing was cut short, each tag that would be `query` in
+/// full. One of those being listed does not stop the others being asked for:
+/// another may be newer than a cached list.
 fn unlisted_tags(
     repo: &str,
     releases: &[github::ReleaseVersion],
@@ -1271,17 +1272,9 @@ fn unlisted_tags(
             query.to_string(),
             format!("v{query}"),
             format!("{name}@{query}"),
+            format!("{repo}@{query}"),
         ];
-        if !full.iter().any(|tag| listed(tag)) {
-            tags.extend(full);
-            // `owner/repo@version` is asked for too, but listing it does not
-            // stop the others being asked for: one of them may be newer than a
-            // cached list
-            let owned = format!("{repo}@{query}");
-            if !listed(&owned) {
-                tags.push(owned);
-            }
-        }
+        tags.extend(full.into_iter().filter(|tag| !listed(tag)));
     }
     if let Some(tag) = in_use
         && !listed(tag)
@@ -4822,15 +4815,13 @@ mod release_tag_tests {
         let mut releases = vec![release("v2.1.0", 8, false)];
         let tags = unlisted_tags("o/r", &releases, true, "2", Some("v1.9.0"));
         assert_eq!(tags, ["2", "v2", "r@2", "o/r@2", "v1.9.0"]);
-        let owned = [release("o/r@2", 1, false)];
-        let others = unlisted_tags("o/r", &owned, true, "2", None);
-        assert_eq!(others, ["2", "v2", "r@2"]);
         // what is found there then wins over the newer longer matches
         list_release(&mut releases, release("v2", 2, false));
         let tag = UnifiedGitBackend::from_arg(BackendArg::from("github:o/r"))
             .select_release_tag(&releases, "2", None, None, None);
         assert_eq!(tag.unwrap(), "v2");
-        assert!(unlisted_tags("o/r", &releases, true, "2", Some("v2")).is_empty());
+        let others = unlisted_tags("o/r", &releases, true, "2", Some("v2"));
+        assert_eq!(others, ["2", "r@2", "o/r@2"]);
     }
 
     #[test]
