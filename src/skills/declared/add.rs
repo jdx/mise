@@ -711,8 +711,10 @@ pub async fn add_declared(
     for ((name, decl), _) in &added {
         cf.set_skill(name, decl)?;
     }
+    // what the save writes, taken first so that no step after it can fail
+    // before the lock
+    let saved = cf.dump()?;
     cf.save()?;
-    let saved = file::read_to_string(&destination)?;
     let recorded = record_added(path, &added, listed.as_ref(), request.all).await;
     if let Err(err) = recorded {
         // declared and not locked, `--all` would pass these over when run again
