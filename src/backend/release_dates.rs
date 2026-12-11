@@ -14,7 +14,10 @@ use crate::backend::VersionInfo;
 use crate::toolset::install_state;
 use crate::{dirs, env, file};
 
+/// Holds the date and, on a second line, [`STABLE`] when the source says the
+/// release is not a pre-release.
 const MARKER: &str = ".mise.published-at";
+const STABLE: &str = "stable";
 
 /// Stamps every installed version of `ba` that `versions` has a date for.
 pub(super) fn record_installed(ba: &BackendArg, versions: &[VersionInfo]) {
@@ -35,10 +38,19 @@ pub(super) fn record(install_path: &Path, info: &VersionInfo) {
     let Some(date) = info.created_at_timestamp() else {
         return;
     };
-    if !install_path.is_dir() || read(install_path) == Some(date) {
+    // A listing that does not know keeps what an earlier one said.
+    let stable = info.prerelease == Some(false)
+        || (info.prerelease.is_none() && is_marked_stable(install_path));
+    if !install_path.is_dir()
+        || (read(install_path) == Some(date) && is_marked_stable(install_path) == stable)
+    {
         return;
     }
-    if let Err(err) = file::write_atomic(install_path.join(MARKER), date.to_string()) {
+    let mut contents = date.to_string();
+    if stable {
+        contents = format!("{contents}\n{STABLE}");
+    }
+    if let Err(err) = file::write_atomic(install_path.join(MARKER), contents) {
         debug!(
             "failed to record the release date in {}: {err:#}",
             install_path.display()
@@ -54,9 +66,23 @@ pub(super) fn record(install_path: &Path, info: &VersionInfo) {
 fn read(install_path: &Path) -> Option<Timestamp> {
     std::fs::read_to_string(install_path.join(MARKER))
         .ok()?
+        .lines()
+        .next()?
         .trim()
         .parse()
         .ok()
+}
+
+/// Whether the source said the release installed at `install_path` is stable,
+/// whatever its version looks like.
+pub(crate) fn is_marked_stable(install_path: &Path) -> bool {
+    std::fs::read_to_string(install_path.join(MARKER))
+        .is_ok_and(|contents| contents.lines().nth(1) == Some(STABLE))
+}
+
+/// [`is_marked_stable`] for `version` of `ba`, wherever it is installed.
+pub(super) fn is_version_marked_stable(ba: &BackendArg, version: &str) -> bool {
+    is_marked_stable(&version_dir(ba, version))
 }
 
 /// Whether any installed version of `ba` has a stored release date.

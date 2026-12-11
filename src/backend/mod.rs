@@ -5701,9 +5701,8 @@ pub trait Backend: Debug + Send + Sync {
                 // shared directory. Install state has already applied that fallback
                 // and records the directory that supplied the tool.
                 let installs_path = release_dates::installs_path(self.ba());
-                let opts = self.ba().opts();
                 let by_date = self.orders_by_release_date(selection_opts);
-                let filter = !self.include_prereleases(&opts);
+                let filter = !self.include_prereleases(selection_opts);
                 let installed_symlink = installs_path.join("latest");
                 let recorded = release_dates::any_recorded(self.ba());
                 // The generated `latest` link leaves pre-releases out, so it
@@ -5756,13 +5755,16 @@ pub trait Backend: Debug + Send + Sync {
                 // pre-releases (an npm package whose `latest` dist-tag is an rc)
                 // must still resolve `latest` to what is installed.
                 // Standing in for the link means leaving out what it leaves
-                // out, including pre-releases known only by their name.
+                // out, including pre-releases known only by their name, unless
+                // the source said that release is stable.
                 Ok(installed
                     .iter()
                     .rfind(|v| {
                         !filter
                             || !(self.is_backend_prerelease(v)
-                                || recorded && VERSION_REGEX.is_match(v))
+                                || recorded
+                                    && VERSION_REGEX.is_match(v)
+                                    && !release_dates::is_version_marked_stable(self.ba(), v))
                     })
                     .or(installed.last())
                     .cloned())

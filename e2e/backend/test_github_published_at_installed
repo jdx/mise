@@ -89,3 +89,18 @@ for order in semver published_at; do
 TOML
   assert_not_contains "mise current github:example/tool" "rc1"
 done
+
+# unless the request wants pre-releases
+cat >mise.toml <<TOML
+[tools]
+"github:example/tool" = { version = "latest", prerelease = true, version_order = "published_at" }
+TOML
+assert "mise current github:example/tool" "3.0.0-rc1"
+
+# or the source says the release is stable, whatever its name
+printf '2026-01-04T00:00:00Z\nstable\n' >"$installs/3.0.0-rc1/.mise.published-at"
+cat >mise.toml <<TOML
+[tools]
+"github:example/tool" = { version = "latest", version_order = "published_at" }
+TOML
+assert "mise current github:example/tool" "3.0.0-rc1"

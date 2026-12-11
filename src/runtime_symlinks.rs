@@ -460,14 +460,20 @@ fn pin_target(
 
 /// List real (non-symlink) installed versions in a specific directory.
 fn installed_versions_in_dir(backend: &Arc<dyn Backend>, installs_dir: &Path) -> Vec<String> {
+    let by_date = backend.orders_installed_by_release_date();
     let mut versions: Vec<String> = real_installs_in_dir(installs_dir)
         .into_iter()
         .filter(|v| !is_install_incomplete(backend, installs_dir, v))
-        .filter(|v| !VERSION_REGEX.is_match(v) && !backend.is_backend_prerelease(v))
+        .filter(|v| {
+            // The source's word that a release is stable outweighs its name.
+            (!VERSION_REGEX.is_match(v)
+                || by_date && release_dates::is_marked_stable(&installs_dir.join(v)))
+                && !backend.is_backend_prerelease(v)
+        })
         .sorted_by_cached_key(|v| (version_sort_key(v), v.to_string()))
         .collect();
     // The last version wins each link name.
-    if backend.orders_installed_by_release_date() {
+    if by_date {
         release_dates::sort_in_dir(installs_dir, &mut versions);
     }
     versions
