@@ -67,3 +67,14 @@ EOF
 assert_succeed "mise skills add --global --all github:jdx/hk --ref $hk"
 assert_contains "cat $MISE_CONFIG_DIR/config.toml" "[skills.hk-configure]"
 assert_not_contains "cat $MISE_CONFIG_DIR/config.toml" "hk-debug"
+
+# An override file replaces what the global config says, so what it declares is
+# still added there.
+cat >"$MISE_CONFIG_DIR/config.override.toml" <<EOF
+[skills.hk-configure]
+source = "github:jdx/hk"
+ref = "$hk"
+EOF
+rm "$MISE_CONFIG_DIR/config.toml"
+assert_succeed "mise skills add --global --all github:jdx/hk --ref $hk"
+assert_contains "cat $MISE_CONFIG_DIR/config.toml" "[skills.hk-configure]"

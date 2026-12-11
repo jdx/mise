@@ -2,10 +2,11 @@
 //! into `[skills]` entries, once the skills they name have been fetched.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use eyre::{Report, Result, WrapErr, bail, ensure, eyre};
+use indexmap::IndexMap;
 use itertools::Itertools;
 use jiff::Timestamp;
 use mise_config::skills::{self, ROOT_PATH, SkillDecl};
@@ -17,6 +18,7 @@ use crate::config::{
     Config, Settings, global_config_path, is_global_config, is_override_config, is_system_config,
 };
 use crate::file::display_path;
+use crate::lockfile::skills::LockedSkill;
 use crate::lockfile::{self, Lockfile};
 use crate::toolset::ToolSource;
 use crate::ui::multi_progress_report::MultiProgressReport;
@@ -385,9 +387,12 @@ async fn discover(
 }
 
 /// The names `[skills]` already declares for the config file at `path`: its own
-/// and, for a global one, those of the user's other global files.
+/// and, for a global one, those of the user's other global files. An override
+/// file is there to replace what this one says, so its names do not count.
 async fn declared_names(config: &Config, path: &Path) -> Result<HashSet<String>> {
     let mut names = HashSet::new();
+    // the target is read from disk, as it may have changed since it was loaded
+    let other = |p: &Path| !is_override_config(p) && !file::same_file(p, path);
     // a file that shares the lockfile, such as one in `conf.d`, has its pins
     // in the same entries
     if let Some((lockfile, _)) =
@@ -397,7 +402,7 @@ async fn declared_names(config: &Config, path: &Path) -> Result<HashSet<String>>
             config
                 .config_files
                 .iter()
-                .filter(|(path, _)| writes(config, path, &lockfile))
+                .filter(|(p, _)| other(p) && writes(config, p, &lockfile))
                 .flat_map(|(_, cf)| cf.skills_config().into_keys()),
         );
     }
@@ -410,13 +415,20 @@ async fn declared_names(config: &Config, path: &Path) -> Result<HashSet<String>>
             config
                 .config_files
                 .iter()
-                .filter(|(path, _)| {
-                    is_global_config(path) && !is_system_config(path) && !is_override_config(path)
-                })
+                .filter(|(p, _)| other(p) && is_global_config(p) && !is_system_config(p))
                 .flat_map(|(_, cf)| cf.skills_config().into_keys()),
         );
     }
     Ok(names)
+}
+
+/// Whether an override file declares `name`, and so may be what holds its lock
+/// entry.
+fn overridden(config: &Config, name: &str) -> bool {
+    config
+        .config_files
+        .iter()
+        .any(|(path, cf)| is_override_config(path) && cf.skills_config().contains_key(name))
 }
 
 /// Refuse what could not be installed once written.
@@ -546,9 +558,6 @@ async fn fetch_all(
         let skill = fetch(&declaration, pin, cutoff, expected, pr.as_ref())
             .await
             .inspect_err(|_| pr.finish_with_message("not fetched".into()))?;
-        if listed.is_some() {
-            declaration.remember(&skill.pin, true)?;
-        }
         pr.finish_with_message(format!("fetched {}", skill.pin.label()));
         fetched.push(skill);
     }
@@ -604,7 +613,7 @@ pub async fn add_declared(
                 .locked
                 .as_ref()
                 .is_some_and(|l| !l.commit.eq_ignore_ascii_case(&pin.commit));
-            if elsewhere && is_shared(config, lockfile) {
+            if elsewhere && (is_shared(config, lockfile) || overridden(config, name)) {
                 warn!(
                     "left out skill {name}: {} locks it to another commit. If no project declares it any more, `mise lock` drops that entry",
                     display_path(lockfile)
@@ -676,26 +685,56 @@ pub async fn add_declared(
     if added.is_empty() {
         return Ok(names);
     }
+    let before = path
+        .exists()
+        .then(|| file::read_to_string(path))
+        .transpose()?;
     for ((name, decl), _) in &added {
         cf.set_skill(name, decl)?;
     }
     cf.save()?;
-    let config = Config::reset().await?;
-    for ((name, decl), fetched) in &added {
-        let (name, decl) = (name.clone(), decl.clone());
-        let declaration = Declaration::new(&config, path, name, decl);
-        if let Some(lockfile) = declaration.maintained_lockfile(&config) {
-            // only a lockfile of this project alone has a leftover replaced
-            let keep_pins = !request.all || is_shared(&config, lockfile);
-            write_entries(
-                &config,
-                lockfile,
-                vec![(&declaration.name, declaration.lock_entry(fetched))],
-                keep_pins,
-            )?;
+    let recorded = record_added(path, &added, listed.as_ref(), request.all).await;
+    if let Err(err) = recorded {
+        // declared and not locked, `--all` would pass these over when run again
+        if request.all {
+            match &before {
+                Some(before) => file::write(path, before)?,
+                None => file::remove_file(path)?,
+            }
         }
+        return Err(err);
     }
     Ok(names)
+}
+
+/// Remember and lock the skills just written to the config file at `path`.
+async fn record_added(
+    path: &Path,
+    added: &[((String, SkillDecl), Fetched)],
+    listed: Option<&Pin>,
+    all: bool,
+) -> Result<()> {
+    let config = Config::reset().await?;
+    // one update of each lockfile, so that it takes all of them or none
+    let mut locks: IndexMap<PathBuf, Vec<(&str, LockedSkill)>> = IndexMap::new();
+    for ((name, decl), fetched) in added {
+        let declaration = Declaration::new(&config, path, name.clone(), decl.clone());
+        if listed.is_some() {
+            declaration.remember(&fetched.pin, true)?;
+        }
+        if let Some(lockfile) = declaration.maintained_lockfile(&config) {
+            locks
+                .entry(lockfile.to_path_buf())
+                .or_default()
+                .push((name, declaration.lock_entry(fetched)));
+        }
+    }
+    for (lockfile, entries) in locks {
+        // only a lockfile of this project alone has a leftover replaced
+        let keep_pins = !all || is_shared(&config, &lockfile);
+        write_entries(&config, &lockfile, entries, keep_pins)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
