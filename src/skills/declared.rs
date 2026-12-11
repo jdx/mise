@@ -1561,15 +1561,40 @@ async fn upgrade_group(
     let lockfile = group.maintained_lockfile(config);
     // What every project of a shared lockfile declares, as `mise lock` sees
     // it, with this directory at the new commit. A project the move would
-    // leave with two of one name stops it.
+    // leave with two of one name stops it. Without `config_roots` the other
+    // projects cannot be found, and `complete` is false.
     let mut writers = vec![];
+    let mut complete = true;
     if let Some(path) = lockfile.filter(|path| is_shared(config, path)) {
-        let union = config.monorepo_lockfile_union().await?;
-        writers = entries(config, &union.config_files, true, false, |p| {
-            writes(config, p, path)
-        })?;
-        for other in writers.iter_mut().filter(|d| d.same_directory_as(group)) {
-            other.settled = Some(listed.clone());
+        complete = config.monorepo_config_root_dirs_for_lockfiles().is_ok();
+        let files = if complete {
+            config.monorepo_lockfile_union().await?.config_files
+        } else {
+            config.config_files.clone()
+        };
+        writers = entries(config, &files, true, false, |p| writes(config, p, path))?;
+        let moving: HashSet<PathBuf> = writers
+            .iter()
+            .filter(|d| d.same_directory_as(group))
+            .map(|d| d.config.clone())
+            .collect();
+        for other in writers.iter_mut() {
+            if other.same_directory_as(group) {
+                other.settled = Some(listed.clone());
+            } else if other.is_group()
+                && moving.contains(&other.config)
+                && other.members().is_none()
+            {
+                // not installed yet, and still to be weighed against this one
+                let pin = match other.known() {
+                    Some(pin) => pin,
+                    None => other.resolve(cutoff, None, None).await?,
+                };
+                let names = other
+                    .list_members(&pin.commit, other.locked.is_some())
+                    .await?;
+                other.settled = Some(group::Listed { pin, names });
+            }
         }
         writers = group::expand_scopes(config, writers, true)?;
     }
@@ -1598,7 +1623,7 @@ async fn upgrade_group(
     // Another project may use a skill of a shared lockfile that this one
     // declares over, so those move too.
     let given = needed.clone().map(|d| &d.name).collect_vec();
-    let hidden = names
+    let mut hidden = names
         .iter()
         .filter(|name| !given.contains(name))
         .filter_map(|name| group.member(config, name, &pin))
@@ -1608,6 +1633,27 @@ async fn upgrade_group(
                 .any(|d| !d.is_group() && d.lock_key() == member.lock_key())
         })
         .collect_vec();
+    // unable to find the other projects, whatever is locked may be theirs
+    if let Some(path) = lockfile.filter(|path| !complete && path.exists()) {
+        let locks = Lockfile::read(path)?;
+        let listed = names
+            .iter()
+            .filter(|name| !given.contains(name) && !hidden.iter().any(|m| &&m.name == name))
+            .filter_map(|name| group.member(config, name, &pin))
+            .filter(|member| {
+                locks
+                    .locked_skill(
+                        &member.name,
+                        &member.decl.source,
+                        &member.path(),
+                        member.decl.git_ref.as_deref(),
+                        member.decl.version.as_deref(),
+                    )
+                    .is_some()
+            })
+            .collect_vec();
+        hidden.extend(listed);
+    }
     let mut entries = vec![];
     // those of a file that pins in another lockfile
     let mut elsewhere = vec![];
@@ -1648,7 +1694,7 @@ async fn upgrade_group(
         let gone = before
             .iter()
             .flatten()
-            .filter(|name| auto_prune && !names.contains(name))
+            .filter(|name| auto_prune && complete && !names.contains(name))
             .filter_map(|name| group.member(config, name, &pin))
             .collect_vec();
         // one update, so that no other run comes between the two

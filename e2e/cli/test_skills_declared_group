@@ -264,3 +264,26 @@ printf '\n[[skills.other]]\nsource = "github:jdx/hk"\npath = "skills/*"\nref = "
 cp mise.lock ../mise.lock.old
 assert_fail "cd packages/a && mise skills upgrade --minimum-release-age 2026-09-30" "both hold a skill called pr-description"
 assert_succeed "cmp mise.lock ../mise.lock.old"
+
+# An entry of that project that was never installed is listed to be weighed.
+sed -i.bak '/^\[\[skills.other\]\]/,$d' mise.lock
+cat >packages/b/mise.toml <<'TOML'
+[skills.of-a]
+source = "github:jdx/mise"
+path = ".agents/skills/*"
+version = "latest"
+
+[skills.other]
+source = "github:jdx/mise"
+path = ".agents/skills/*"
+ref = "0fcd81954543cce79e4777fda01ad3d32872efcf"
+TOML
+cp mise.lock ../mise.lock.old
+assert_fail "cd packages/a && mise skills upgrade --minimum-release-age 2026-09-30" "both hold a skill called"
+assert_succeed "cmp mise.lock ../mise.lock.old"
+
+# Without `config_roots` the other projects cannot be found, and an upgrade
+# still works.
+sed -i.bak '/^config_roots/d' mise.toml
+assert_succeed "cd packages/a && mise skills upgrade --minimum-release-age 2026-09-30"
+assert_contains "cat mise.lock" "[[skills.pr-description]]"
