@@ -4360,11 +4360,21 @@ pub trait Backend: Debug + Send + Sync {
         // tool option takes effect without invalidating the cache.
         let want_prereleases = self.include_prereleases(selection_opts);
 
+        // Dates are stored from the list before the pre-release filter: an
+        // installed pre-release needs its date too, for when another request
+        // does want pre-releases.
+        let finish = |versions: Vec<VersionInfo>| {
+            if self.orders_by_release_date(selection_opts) {
+                release_dates::record_installed(&ba, &versions);
+            }
+            filter_cached_prereleases(versions, want_prereleases)
+        };
+
         if Settings::get().offline() {
-            return Ok(filter_cached_prereleases(
-                cached_remote_versions_offline(&ba, &remote_versions),
-                want_prereleases,
-            ));
+            return Ok(finish(cached_remote_versions_offline(
+                &ba,
+                &remote_versions,
+            )));
         }
 
         let degraded = std::sync::atomic::AtomicBool::new(false);
@@ -4469,12 +4479,7 @@ pub trait Backend: Debug + Send + Sync {
         {
             remote_versions.clear()?;
         }
-        // Before the pre-release filter: an installed pre-release needs its date
-        // too, for when another request does want pre-releases.
-        if self.orders_by_release_date(selection_opts) {
-            release_dates::record_installed(&ba, &versions);
-        }
-        Ok(filter_cached_prereleases(versions, want_prereleases))
+        Ok(finish(versions))
     }
 
     /// Use the cached remote-version list in place of an install-time refresh,
