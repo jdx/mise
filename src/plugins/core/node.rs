@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::{LazyLock, OnceLock};
+use std::time::{Duration, Instant};
 use tempfile::tempdir_in;
 use tokio::sync::Mutex;
 use url::Url;
@@ -41,6 +42,28 @@ enum FetchOutcome {
     NotFound,
 }
 
+/// How long a failed publish-time lookup answers for the same URL. A process
+/// that outlives it asks again, so one network error does not leave the release
+/// unchecked from then on.
+const FAILED_LOOKUP_TTL: Duration = Duration::from_secs(60);
+
+/// Recent publish-time lookup failures by URL, with when each happened.
+#[derive(Default)]
+struct FailedLookups(HashMap<String, (Instant, String)>);
+
+impl FailedLookups {
+    fn record(&mut self, url: String, error: String, now: Instant) {
+        self.0.insert(url, (now, error));
+    }
+
+    fn recent(&self, url: &str, now: Instant) -> Option<&str> {
+        self.0
+            .get(url)
+            .filter(|(at, _)| now.duration_since(*at) < FAILED_LOOKUP_TTL)
+            .map(|(_, error)| error.as_str())
+    }
+}
+
 impl NodePlugin {
     pub(super) fn new() -> Self {
         Self {
@@ -52,8 +75,7 @@ impl NodePlugin {
     /// `SHASUMS256.txt`, which is written as the release is promoted. A publish
     /// time never changes, so it is read once and cached.
     async fn published_at(&self, version: &str) -> Result<String> {
-        static FAILED: LazyLock<std::sync::Mutex<HashMap<String, String>>> =
-            LazyLock::new(Default::default);
+        static FAILED: LazyLock<std::sync::Mutex<FailedLookups>> = LazyLock::new(Default::default);
         let mirror = Settings::get().node.mirror_url();
         let url = mirror.join(&format!("v{version}/SHASUMS256.txt"))?;
         let cache = CacheManagerBuilder::new(
@@ -66,9 +88,9 @@ impl NodePlugin {
         if let Ok(published) = cache.get_cached() {
             return Ok(published);
         }
-        // A host that cannot answer is asked once per run, however many times
-        // the command resolves node.
-        if let Some(err) = FAILED.lock().unwrap().get(url.as_str()) {
+        // A host that cannot answer is not asked again right away, however many
+        // times the command resolves node.
+        if let Some(err) = FAILED.lock().unwrap().recent(url.as_str(), Instant::now()) {
             bail!("{err}");
         }
         let published = async {
@@ -92,7 +114,7 @@ impl NodePlugin {
                 FAILED
                     .lock()
                     .unwrap()
-                    .insert(url.to_string(), format!("{err:#}"));
+                    .record(url.to_string(), format!("{err:#}"), Instant::now());
                 Err(err)
             }
         }
@@ -1561,6 +1583,16 @@ mod tests {
     use crate::config::settings::{SettingsNode, SettingsPartial};
     use crate::toolset::ToolSource;
     use confique::Layer;
+
+    #[test]
+    fn test_failed_lookup_expires() {
+        let mut failed = FailedLookups::default();
+        let at = Instant::now();
+        failed.record("url".into(), "unreachable".into(), at);
+        assert_eq!(failed.recent("url", at), Some("unreachable"));
+        assert_eq!(failed.recent("other", at), None);
+        assert_eq!(failed.recent("url", at + FAILED_LOOKUP_TTL), None);
+    }
 
     #[test]
     fn test_parse_http_date() {
