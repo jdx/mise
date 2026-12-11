@@ -4992,7 +4992,26 @@ pub trait Backend: Debug + Send + Sync {
         if self.orders_installed_by_release_date() {
             release_dates::sort_installed(self.ba(), &mut versions);
         }
-        self.fuzzy_match_filter(versions, query, filter)
+        // A release the source marked stable counts as one whatever its name,
+        // as it does when `latest` picks among installed versions.
+        let marked: Vec<String> = versions
+            .iter()
+            .filter(|v| {
+                filter
+                    && VERSION_REGEX.is_match(v)
+                    && !self.is_backend_prerelease(v)
+                    && release_dates::is_version_marked_stable(self.ba(), v)
+            })
+            .cloned()
+            .collect();
+        if marked.is_empty() {
+            return self.fuzzy_match_filter(versions, query, filter);
+        }
+        let mut wanted = self.fuzzy_match_filter(versions.clone(), query, filter);
+        wanted.extend(self.fuzzy_match_filter(marked, query, false));
+        let mut matches = self.fuzzy_match_filter(versions, query, false);
+        matches.retain(|v| wanted.contains(v));
+        matches
     }
     /// [`Self::list_installed_versions_matching`] in the order the options of
     /// the request being resolved ask for.

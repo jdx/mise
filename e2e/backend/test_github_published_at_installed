@@ -104,3 +104,11 @@ cat >mise.toml <<TOML
 "github:example/tool" = { version = "latest", version_order = "published_at" }
 TOML
 assert "mise current github:example/tool" "3.0.0-rc1"
+
+# a prefix and the other order agree with it
+assert "mise latest --installed github:example/tool@3" "3.0.0-rc1"
+cat >mise.toml <<TOML
+[tools]
+"github:example/tool" = { version = "3" }
+TOML
+assert "mise current github:example/tool" "3.0.0-rc1"
