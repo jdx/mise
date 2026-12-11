@@ -1321,7 +1321,9 @@ where
     // caller's pipe open until it exits (#15582).
     debug!("$ {} {}", program.display(), args.len());
     mise_util::windows_process::disinherit_std_handles();
-    let status = match std::process::Command::new(&program).args(&args).status() {
+    let mut command = std::process::Command::new(&program);
+    command.args(&args);
+    let status = match command.status() {
         // The line that reached mise fit, and this one starts with the resolved path where
         // that one named the program. A caller that fills the line (cargo, with a mise shim
         // as its `rustc-wrapper`) is cut off by exactly that difference, so start the same
@@ -1335,7 +1337,7 @@ where
             debug!("command line too long, retrying as {}", requested.display());
             mise_util::windows_process::status_as(program.as_os_str(), &requested, &args)?
         }
-        status => status?,
+        status => status.map_err(|err| crate::cmd::explain_spawn_error(&command, err))?,
     };
     match status.code() {
         Some(code) => Err(crate::request_exit(code)),
