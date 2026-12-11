@@ -15,6 +15,7 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use mise_config::skills::{self, ROOT_PATH, SkillDecl, group_dir};
 
+use super::add::is_not_found;
 use super::{Declaration, Pin, is_global_config};
 use crate::config::Config;
 use crate::config::config_file::config_root::config_root;
@@ -100,12 +101,23 @@ fn member_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// What the group's lock entry records of which skills it has.
-pub(super) fn names_digest(names: &[String]) -> String {
-    format!(
-        "blake3:{}",
-        blake3::hash(names.join("\0").as_bytes()).to_hex()
-    )
+const MEMBERS_PREFIX: &str = "members:";
+
+/// What the group's lock entry records of which skills it has. No name holds a
+/// `/`.
+pub(super) fn record_members(names: &[String]) -> String {
+    format!("{MEMBERS_PREFIX}{}", names.join("/"))
+}
+
+/// The names a group's lock entry records.
+fn recorded_members(record: &str) -> Option<Vec<String>> {
+    let names = record.strip_prefix(MEMBERS_PREFIX)?;
+    names
+        .split('/')
+        .filter(|name| !name.is_empty())
+        // each becomes part of a path
+        .map(|name| file::is_plain_file_name(name).then(|| name.to_string()))
+        .collect()
 }
 
 /// The `[skills]` entry a skill of the group would have on its own, or `None`
@@ -161,28 +173,24 @@ impl Declaration {
             .as_ref()
             .filter(|l| l.commit.eq_ignore_ascii_case(&pin.commit));
         let names = match locked {
-            Some(locked) => [
-                Some(locked.members.clone()),
-                self.listed_members(&pin.commit),
-            ]
-            .into_iter()
-            .flatten()
-            .find(|names| {
-                locked.checksum == names_digest(names)
-                        // each becomes part of a path
-                        && names.iter().all(|n| file::is_plain_file_name(n))
-            })?,
+            Some(locked) => recorded_members(&locked.checksum)?,
             None => self.listed_members(&pin.commit)?,
         };
         Some((pin, names))
     }
 
-    /// The names of the group's skills at `commit`, which writes nothing.
-    pub(super) async fn list_members(&self, commit: &str) -> Result<Vec<String>> {
+    /// The names of the group's skills at `commit`, which writes nothing. For a
+    /// group that `held` skills before, a directory that is gone holds none.
+    pub(super) async fn list_members(&self, commit: &str, held: bool) -> Result<Vec<String>> {
         let repo = self.decl.repo();
         let dir = self.group_dir().unwrap_or_else(|| ROOT_PATH.to_string());
         let mut names = vec![];
-        for path in skills_in(repo, commit, &dir).await?.paths {
+        let paths = match skills_in(repo, commit, &dir).await {
+            Ok(found) => found.paths,
+            Err(err) if held && is_not_found(&err) => vec![],
+            Err(err) => return Err(err),
+        };
+        for path in paths {
             let name = member_name(&path);
             if member_decl(&self.decl, &dir, name).is_some() {
                 names.push(name.to_string());
@@ -199,7 +207,7 @@ impl Declaration {
             .filter(|l| l.commit.eq_ignore_ascii_case(commit))
         {
             ensure!(
-                locked.checksum == names_digest(&names),
+                locked.checksum == record_members(&names),
                 "the skills in {dir} of {repo} at {commit} are not the ones the lockfile names"
             );
         }
@@ -330,11 +338,12 @@ pub(super) async fn settle(
                 Some(pin) if !bump => pin,
                 current => declaration.resolve(cutoff, current.as_ref(), None).await?,
             };
-            let names = declaration.list_members(&pin.commit).await?;
+            let held = declaration.locked.is_some() || declaration.members().is_some();
+            let names = declaration.list_members(&pin.commit, held).await?;
             // a group that held skills may come to hold none, but one that
             // never did is more likely a wrong path
             ensure!(
-                !names.is_empty() || declaration.locked.is_some(),
+                !names.is_empty() || held,
                 "{} in {} holds no directory with a SKILL.md",
                 declaration.group_dir().unwrap_or_default(),
                 declaration.decl.repo()
@@ -371,7 +380,7 @@ pub(super) async fn list_unknown(
         let Some(pin) = declaration.known() else {
             continue;
         };
-        match declaration.list_members(&pin.commit).await {
+        match declaration.list_members(&pin.commit, false).await {
             Ok(names) => declaration.settled = Some(Listed { pin, names }),
             Err(err) => warn!(
                 "could not list skills {} from {}: {err:#}",
@@ -423,4 +432,33 @@ pub(super) fn pinned_elsewhere(
 /// The names of `names` that `others` does not hold, for a message.
 pub(super) fn without(names: &[String], others: &[String]) -> String {
     names.iter().filter(|n| !others.contains(n)).join(", ")
+}
+
+/// The label of a group in `lockfile` that holds the skill `name` of `entry` at
+/// another commit, leaving out the labels in `own`.
+pub(super) fn holding(
+    lockfile: &Lockfile,
+    name: &str,
+    entry: &LockedSkill,
+    own: &[&str],
+) -> Option<String> {
+    lockfile
+        .locked_skills()
+        .find(|(label, group)| {
+            !own.contains(label)
+                && group.source == entry.source
+                && group.git_ref == entry.git_ref
+                && group.version == entry.version
+                && !group.commit.eq_ignore_ascii_case(&entry.commit)
+                && group_dir(&group.path).is_some_and(|dir| {
+                    let path = match dir {
+                        ROOT_PATH => name.to_string(),
+                        _ => format!("{dir}/{name}"),
+                    };
+                    path == entry.path
+                })
+                && recorded_members(&group.checksum)
+                    .is_some_and(|names| names.iter().any(|n| n == name))
+        })
+        .map(|(label, _)| label.to_string())
 }
