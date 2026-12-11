@@ -162,3 +162,48 @@ assert "grep -c 'checksum = \"members:.*pr-description' mise.lock" "2"
 assert_succeed "mise lock --check"
 assert_succeed "cd packages/b && MISE_LOCKED=1 mise install"
 assert_contains "head -5 packages/b/.agents/skills/pr-description/SKILL.md" "name: pr-description"
+
+# A skill declared on its own beside the directory it is in shares that lock
+# entry, so only the directory's upgrade moves it, and its patches must apply.
+cat >packages/a/mise.toml <<'TOML'
+[skills.of-a]
+source = "github:jdx/mise"
+path = ".agents/skills/*"
+version = "latest"
+
+[skills.entire-search]
+source = "github:jdx/mise"
+path = ".agents/skills/entire-search"
+version = "latest"
+patches = ["search.patch"]
+TOML
+printf -- '--- a/SKILL.md\n+++ b/SKILL.md\n@@ -1,2 +1,3 @@\n ---\n+# patched\n name: entire-search\n' >packages/a/search.patch
+rm -rf mise.lock "$MISE_DATA_DIR/skills" packages/a/.agents packages/b/.agents
+assert_succeed "MISE_MINIMUM_RELEASE_AGE=2026-09-10 mise lock"
+cp mise.lock ../mise.lock.old
+assert_fail "cd packages/a && mise skills upgrade entire-search --minimum-release-age 2026-09-30" "mise skills upgrade of-"
+assert_succeed "cmp mise.lock ../mise.lock.old"
+cp packages/a/search.patch ../search.patch
+sed -i.bak 's/^ name: entire-search/ name: something-else/' packages/a/search.patch
+assert_fail "cd packages/a && mise skills upgrade of-a --minimum-release-age 2026-09-30" "does not apply"
+assert_succeed "cmp mise.lock ../mise.lock.old"
+cp ../search.patch packages/a/search.patch
+assert_succeed "cd packages/a && mise skills upgrade --minimum-release-age 2026-09-30"
+assert_contains "head -5 packages/a/.agents/skills/entire-search/SKILL.md" "# patched"
+assert_succeed "mise lock --check"
+
+# An install never moves what another project has locked to make room for a
+# directory.
+cat >packages/a/mise.toml <<'TOML'
+[skills.entire-search]
+source = "github:jdx/mise"
+path = ".agents/skills/entire-search"
+version = "latest"
+TOML
+mv packages/b/mise.toml ../b.toml
+rm -rf mise.lock packages/a/.agents packages/b/.agents
+assert_succeed "MISE_MINIMUM_RELEASE_AGE=2026-09-10 mise lock"
+cp mise.lock ../mise.lock.old
+mv ../b.toml packages/b/mise.toml
+assert_contains "cd packages/b && mise install 2>&1" "is locked at another commit"
+assert_succeed "cmp mise.lock ../mise.lock.old"

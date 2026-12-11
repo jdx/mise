@@ -66,6 +66,16 @@ pub(super) struct DirSkills {
     pub(super) is_skill: bool,
 }
 
+/// A directory inside the one being searched could not be listed, which says
+/// nothing about whether that one is there, whatever the status was.
+#[derive(Debug, thiserror::Error)]
+#[error("could not list {path} of {repo}: {cause}")]
+pub(super) struct ChildListing {
+    path: String,
+    repo: String,
+    cause: String,
+}
+
 /// The direct children of `dir` that hold a SKILL.md.
 pub(super) async fn skills_in(repo: &str, commit: &str, dir: &str) -> Result<DirSkills> {
     let listing = list(repo, commit, dir).await?;
@@ -81,10 +91,13 @@ pub(super) async fn skills_in(repo: &str, commit: &str, dir: &str) -> Result<Dir
             ROOT_PATH => child.name.clone(),
             _ => format!("{dir}/{}", child.name),
         };
-        // not the "not found" of a directory that is not there at all
         let child = list(repo, commit, &path)
             .await
-            .map_err(|err| eyre::eyre!("could not list {path} of {repo}: {err:#}"))?;
+            .map_err(|err| ChildListing {
+                path: path.clone(),
+                repo: repo.to_string(),
+                cause: format!("{err:#}"),
+            })?;
         if holds_skill_md(&child) {
             paths.push(path);
         }
@@ -435,18 +448,12 @@ pub(super) fn without(names: &[String], others: &[String]) -> String {
 }
 
 /// The label of a group in `lockfile` that holds the skill `name` of `entry` at
-/// another commit, leaving out the labels in `own`.
-pub(super) fn holding(
-    lockfile: &Lockfile,
-    name: &str,
-    entry: &LockedSkill,
-    own: &[&str],
-) -> Option<String> {
+/// another commit.
+pub(super) fn holding(lockfile: &Lockfile, name: &str, entry: &LockedSkill) -> Option<String> {
     lockfile
         .locked_skills()
-        .find(|(label, group)| {
-            !own.contains(label)
-                && group.source == entry.source
+        .find(|(_, group)| {
+            group.source == entry.source
                 && group.git_ref == entry.git_ref
                 && group.version == entry.version
                 && !group.commit.eq_ignore_ascii_case(&entry.commit)
@@ -461,4 +468,19 @@ pub(super) fn holding(
                     .is_some_and(|names| names.iter().any(|n| n == name))
         })
         .map(|(label, _)| label.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_child_listing_that_fails_is_not_a_missing_directory() {
+        let err = eyre::Report::new(ChildListing {
+            path: "skills/web".into(),
+            repo: "o/r".into(),
+            cause: "404 Not Found".into(),
+        });
+        assert!(!is_not_found(&err));
+    }
 }

@@ -1085,16 +1085,42 @@ fn record_entries(
             entry.git_ref.as_deref(),
             entry.version.as_deref(),
         );
-        let other = if let Some(pinned) = pinned {
+        if let Some(pinned) = pinned {
             if !pinned.commit.eq_ignore_ascii_case(&entry.commit) {
                 kept_out.push((&group.name, &group.config));
             }
             continue;
-        } else if shared {
-            group::pinned_elsewhere(lockfile, &group.name, &entry)
-        } else {
-            None
-        };
+        }
+        // a skill of the group that something else of a shared lockfile holds
+        // at another commit, which stays as it is
+        let held = skills.iter().find(|(skill, entry)| {
+            shared
+                && skill.config == group.config
+                && skill.member.as_ref().is_some_and(|m| m.group == group.name)
+                && lockfile
+                    .locked_skill(
+                        &skill.name,
+                        &entry.source,
+                        &entry.path,
+                        entry.git_ref.as_deref(),
+                        entry.version.as_deref(),
+                    )
+                    .is_some_and(|other| !other.commit.eq_ignore_ascii_case(&entry.commit))
+        });
+        if let Some((skill, _)) = held {
+            warn!(
+                "skill {} is locked at another commit than skills {} would give it, which {} cannot hold; run `mise skills upgrade {}` where it is declared",
+                skill.name,
+                group.name,
+                display_path(path),
+                skill.name
+            );
+            kept_out.push((&group.name, &group.config));
+            continue;
+        }
+        let other = shared
+            .then(|| group::pinned_elsewhere(lockfile, &group.name, &entry))
+            .flatten();
         if let Some(other) = other {
             warn!(
                 "skills {} and {other} take the same directory at different commits, which {} cannot hold; give them one label",
@@ -1111,8 +1137,9 @@ fn record_entries(
         if member_of.is_some_and(|group| kept_out.contains(&(group, &skill.config))) {
             continue;
         }
-        // a skill of a group follows the group, whatever it was locked to before
-        let keep_pins = member_of.is_none();
+        // A skill of a group follows the group, whatever it was locked to
+        // before, unless other projects may hold that.
+        let keep_pins = shared || member_of.is_none();
         put_entries(lockfile, vec![(&skill.name, entry)], keep_pins, replaces);
     }
 }
@@ -1301,7 +1328,11 @@ pub async fn upgrade_declared(
         warn!("skills.fetch is off, so declared skills are not upgraded");
         return Ok(outcome);
     }
+    // a skill that shares a lock entry with a group moves after it
+    declarations.sort_by_key(|d| !d.is_group());
     let mut held = vec![];
+    // the groups that moved, or would
+    let mut moved: Vec<&str> = vec![];
     for declaration in &declarations {
         // nothing to move to
         if !declaration.pins_a_name() {
@@ -1315,8 +1346,11 @@ pub async fn upgrade_declared(
         let upgraded = if declaration.is_group() {
             upgrade_group(config, &mut all, declaration, cutoff, dry_run).await
         } else {
-            upgrade(config, &all, declaration, cutoff, dry_run).await
+            upgrade(config, declaration, &moved, cutoff, dry_run).await
         };
+        if declaration.is_group() && matches!(upgraded, Ok(true)) {
+            moved.push(&declaration.name);
+        }
         match upgraded {
             Ok(true) => {
                 outcome.upgraded += 1;
@@ -1345,11 +1379,12 @@ pub async fn upgrade_declared(
     Ok(outcome)
 }
 
-/// Move one skill, returning whether it moved, or would.
+/// Move one skill, returning whether it moved, or would. `moved` are the
+/// groups this run has already moved, or would.
 async fn upgrade(
     config: &Config,
-    all: &[Declaration],
     declaration: &Declaration,
+    moved: &[&str],
     cutoff: Option<Timestamp>,
     dry_run: bool,
 ) -> Result<bool> {
@@ -1361,7 +1396,27 @@ async fn upgrade(
     }
     let change = change(current.as_ref(), &pin);
     check_lockable(config, declaration)?;
-    check_not_held(config, all, declaration, &pin)?;
+    let lockfile = declaration.maintained_lockfile(config);
+    // Other projects of a shared lockfile may take this skill from a group,
+    // which would stay at its commit and lose the entry.
+    let shared = lockfile.is_some_and(|path| is_shared(config, path));
+    let entry = declaration.lock_entry(&Fetched {
+        pin: pin.clone(),
+        checksum: String::new(),
+        dir: PathBuf::new(),
+    });
+    let refuse = |label: &str| {
+        eyre!(
+            "it shares its lock entry with skills {label}; run `mise skills upgrade {label}` where that is declared"
+        )
+    };
+    if let Some(path) = lockfile.filter(|path| shared && path.exists())
+        && let Some(label) = group::holding(&Lockfile::read(path)?, name, &entry)
+        // a dry run has not saved where a group would move to
+        && !(dry_run && moved.contains(&label.as_str()))
+    {
+        return Err(refuse(&label));
+    }
     if dry_run {
         miseprintln!("Would upgrade skill {name} {change}");
         return Ok(true);
@@ -1370,52 +1425,28 @@ async fn upgrade(
     let fetched = fetch(declaration, Some(pin), None, None, pr.as_ref())
         .await
         .inspect_err(|_| pr.finish_with_icon("not upgraded".into(), ProgressIcon::Error))?;
-    declaration.remember(&fetched.pin, true)?;
     // written even where `tool_config.locked` keeps installs from doing so
-    if let Some(path) = declaration.maintained_lockfile(config) {
-        write_entries(
-            config,
-            path,
-            vec![(name, declaration.lock_entry(&fetched))],
-            false,
-        )?;
+    if let Some(path) = lockfile {
+        let entry = declaration.lock_entry(&fetched);
+        let prune = Settings::get().lockfile_auto_prune && !shared;
+        // asked again under the lock, as an install may have added a group
+        let mut holder = None;
+        update_skills(path, |lockfile| {
+            holder = shared
+                .then(|| group::holding(lockfile, name, &entry))
+                .flatten();
+            if holder.is_none() {
+                put_entries(lockfile, vec![(name, entry)], false, prune);
+            }
+        })?;
+        if let Some(label) = holder {
+            pr.finish_with_icon("not upgraded".into(), ProgressIcon::Error);
+            return Err(refuse(&label));
+        }
     }
+    declaration.remember(&fetched.pin, true)?;
     pr.finish_with_message(format!("upgraded {change}"));
     Ok(true)
-}
-
-/// Refuse to move a skill whose lock entry another project's group shares, as
-/// that group would stay at its commit and lose the entry.
-fn check_not_held(
-    config: &Config,
-    all: &[Declaration],
-    declaration: &Declaration,
-    pin: &Pin,
-) -> Result<()> {
-    let Some(path) = declaration.maintained_lockfile(config) else {
-        return Ok(());
-    };
-    if !is_shared(config, path) || !path.exists() {
-        return Ok(());
-    }
-    let entry = declaration.lock_entry(&Fetched {
-        pin: pin.clone(),
-        checksum: String::new(),
-        dir: PathBuf::new(),
-    });
-    // a group of this project gives way to the skill
-    let root = config_root(&declaration.config);
-    let own = all
-        .iter()
-        .filter(|d| d.is_group() && config_root(&d.config) == root)
-        .map(|d| d.name.as_str())
-        .collect_vec();
-    if let Some(label) = group::holding(&Lockfile::read(path)?, &declaration.name, &entry, &own) {
-        bail!(
-            "it shares its lock entry with skills {label} of another project; upgrade {label} there"
-        );
-    }
-    Ok(())
 }
 
 fn change(current: Option<&Pin>, pin: &Pin) -> String {
@@ -1571,6 +1602,19 @@ async fn upgrade_group(
         let fetched = fetch(member, member.known(), None, expected, pr.as_ref())
             .await
             .inspect_err(|_| pr.finish_with_icon("not upgraded".into(), ProgressIcon::Error))?;
+        // One declared on its own shares the entry, so its patches must apply
+        // at the new commit before anything moves.
+        for own in proposed
+            .iter()
+            .filter(|d| d.member.is_none() && !d.is_group() && d.lock_key() == member.lock_key())
+        {
+            let built = own
+                .stored(&fetched.pin)
+                .ok_or_else(|| eyre!("skill {} is not in the store", own.name))
+                .and_then(|files| own.patch(files, pr.as_ref()));
+            built
+                .inspect_err(|_| pr.finish_with_icon("not upgraded".into(), ProgressIcon::Error))?;
+        }
         let entry = (member.name.as_str(), member.lock_entry(&fetched));
         match member.maintained_lockfile(config) {
             Some(path) if lockfile != Some(path) => elsewhere.push((path, entry)),
