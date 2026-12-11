@@ -151,6 +151,9 @@ TOML
 for package in a b; do
   printf '[skills.of-%s]\nsource = "github:jdx/mise"\npath = ".agents/skills/*"\nversion = "latest"\n' "$package" >"packages/$package/mise.toml"
 done
+# One project declares a skill of the directory itself, which the other still
+# takes from it.
+printf '\n[skills.entire-search]\nsource = "github:jdx/hk"\npath = "skills/hk-debug"\nref = "06dd1db4f1dfb9d39fb39438bb127426fb9530c8"\n' >>packages/a/mise.toml
 assert_succeed "MISE_MINIMUM_RELEASE_AGE=2026-09-10 mise lock"
 assert_not_contains "cat mise.lock" "[[skills.pr-description]]"
 assert_succeed "cd packages/a && mise skills upgrade --minimum-release-age 2026-09-30"

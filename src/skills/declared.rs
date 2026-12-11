@@ -1541,10 +1541,32 @@ async fn upgrade_group(
         })
     });
     let lockfile = group.maintained_lockfile(config);
+    // Another project may use a skill of a shared lockfile that this one
+    // declares over, so those it already locks, and new ones, move too.
+    let mut hidden = vec![];
+    if let Some(path) = lockfile.filter(|path| is_shared(config, path) && path.exists()) {
+        let locks = Lockfile::read(path)?;
+        let given = needed.clone().map(|d| &d.name).collect_vec();
+        for name in names.iter().filter(|name| !given.contains(name)) {
+            let Some(member) = group.member(config, name, &pin) else {
+                continue;
+            };
+            let locked = locks.locked_skill(
+                name,
+                &member.decl.source,
+                &member.path(),
+                member.decl.git_ref.as_deref(),
+                member.decl.version.as_deref(),
+            );
+            if locked.is_some() || before.as_ref().is_some_and(|b| !b.contains(name)) {
+                hidden.push(member);
+            }
+        }
+    }
     let mut entries = vec![];
     // those of a file that pins in another lockfile
     let mut elsewhere = vec![];
-    for member in needed {
+    for member in needed.chain(&hidden) {
         let expected = member.locked.as_ref().map(|l| l.checksum.as_str());
         let fetched = fetch(member, member.known(), None, expected, pr.as_ref())
             .await
@@ -1632,8 +1654,10 @@ impl Target {
                     && d.members().is_none()
                     && d.decl.source == entry.source
                     && d.group_dir().is_some_and(|dir| {
-                        dir == skills::ROOT_PATH
-                            || entry.path.strip_prefix(&dir).is_some_and(|p| p.starts_with('/'))
+                        // only a directory's own children can be its skills
+                        let parent = entry.path.rsplit_once('/').map(|(parent, _)| parent);
+                        entry.path != skills::ROOT_PATH
+                            && parent.unwrap_or(skills::ROOT_PATH) == dir
                     })
             })
     }
