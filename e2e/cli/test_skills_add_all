@@ -78,3 +78,21 @@ EOF
 rm "$MISE_CONFIG_DIR/config.toml"
 assert_succeed "mise skills add --global --all github:jdx/hk --ref $hk"
 assert_contains "cat $MISE_CONFIG_DIR/config.toml" "[skills.hk-configure]"
+
+# Skills that cannot be locked are taken out of the config again, so that a
+# rerun adds them. A lockfile that is a directory cannot be written.
+mkdir ../unlockable
+cd ../unlockable || exit 1
+git init -q .
+printf '[settings]\nlockfile = true\n' >mise.toml
+cp mise.toml mise.toml.before
+mkdir mise.lock
+assert_fail "mise skills add --all github:jdx/hk --ref $hk"
+assert_succeed "cmp mise.toml mise.toml.before"
+
+# A config that is a link to a file still to be made stays one.
+rm mise.toml mise.toml.before
+ln -s target.toml mise.toml
+assert_fail "MISE_LOCKFILE=1 mise skills add --all github:jdx/hk --ref $hk"
+assert_succeed "test -L mise.toml"
+assert_fail "test -e target.toml"
