@@ -2505,10 +2505,11 @@ async fn reentered_wrapper_message(config: &Arc<Config>, ts: &Toolset, bin_name:
 fn preferred_installed_version(tvs: &[ToolVersion]) -> Option<&ToolVersion> {
     let first = tvs.first()?;
     let same_tool = tvs.iter().filter(|tv| tv.ba() == first.ba()).collect_vec();
-    let latest = first
-        .backend()
-        .ok()
-        .and_then(|b| b.latest_installed_version(None).ok().flatten());
+    let latest = first.backend().ok().and_then(|b| {
+        b.latest_installed_version_for(None, &first.request.options())
+            .ok()
+            .flatten()
+    });
     latest
         .and_then(|v| {
             same_tool

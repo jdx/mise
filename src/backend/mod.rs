@@ -4992,12 +4992,27 @@ pub trait Backend: Debug + Send + Sync {
         let mut versions = self.list_installed_versions();
         // No async config lookup available here; fall back to inline/registry
         // opts, which is the best we have for a sync path.
-        let opts = self.ba().opts();
+        let filter = !self.include_prereleases(&self.ba().opts());
         if self.orders_installed_by_release_date() {
-            release_dates::sort_installed(&release_dates::installs_path(self.ba()), &mut versions);
+            release_dates::sort_installed(self.ba(), &mut versions);
         }
-        let filter = !self.include_prereleases(&opts);
         self.fuzzy_match_filter(versions, query, filter)
+    }
+    /// [`Self::list_installed_versions_matching`] in the order the options of
+    /// the request being resolved ask for.
+    fn list_installed_versions_matching_for(
+        &self,
+        query: &str,
+        opts: &ToolVersionOptions,
+    ) -> Vec<String> {
+        let mut versions = self.list_installed_versions_matching(query);
+        if self.orders_by_release_date(opts) {
+            release_dates::sort_installed(self.ba(), &mut versions);
+        } else if self.orders_installed_by_release_date() {
+            // Another config entry orders by date; this one does not.
+            install_state::sort_versions(&mut versions);
+        }
+        versions
     }
     async fn list_versions_matching(
         &self,
@@ -5669,9 +5684,19 @@ pub trait Backend: Debug + Send + Sync {
         .await
     }
     fn latest_installed_version(&self, query: Option<String>) -> eyre::Result<Option<String>> {
+        self.latest_installed_version_for(query, &Config::installed_tool_opts(self.ba()))
+    }
+
+    /// [`Self::latest_installed_version`] in the order the options of the
+    /// request being resolved ask for.
+    fn latest_installed_version_for(
+        &self,
+        query: Option<String>,
+        selection_opts: &ToolVersionOptions,
+    ) -> eyre::Result<Option<String>> {
         match query {
             Some(query) => {
-                let matches = self.list_installed_versions_matching(&query);
+                let matches = self.list_installed_versions_matching_for(&query, selection_opts);
                 Ok(find_match_in_list(&matches, &query))
             }
             None => {
@@ -5681,14 +5706,16 @@ pub trait Backend: Debug + Send + Sync {
                 // and records the directory that supplied the tool.
                 let installs_path = release_dates::installs_path(self.ba());
                 let opts = self.ba().opts();
-                let by_date = self.orders_installed_by_release_date();
+                let by_date = self.orders_by_release_date(selection_opts);
                 let filter = !self.include_prereleases(&opts);
                 let installed_symlink = installs_path.join("latest");
                 // The generated `latest` link leaves pre-releases out, so it
-                // only answers a request that leaves them out too. A link
-                // written before the release dates were known may be out of date.
+                // only answers a request that leaves them out too. Once release
+                // dates are stored, a link may follow them or predate them, so
+                // it answers neither order.
                 if filter
                     && !by_date
+                    && !release_dates::any_recorded(self.ba())
                     && installed_symlink.exists()
                     && let Some(target) = file::resolve_symlink(&installed_symlink)?
                 {
@@ -5726,7 +5753,7 @@ pub trait Backend: Debug + Send + Sync {
                     .collect_vec();
                 install_state::sort_versions(&mut installed);
                 if by_date {
-                    release_dates::sort_installed(&installs_path, &mut installed);
+                    release_dates::sort_installed(self.ba(), &mut installed);
                 }
                 // Prefer a stable install, but a tool that only publishes
                 // pre-releases (an npm package whose `latest` dist-tag is an rc)

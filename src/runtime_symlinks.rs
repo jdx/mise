@@ -468,7 +468,7 @@ fn installed_versions_in_dir(backend: &Arc<dyn Backend>, installs_dir: &Path) ->
         .collect();
     // The last version wins each link name.
     if backend.orders_installed_by_release_date() {
-        release_dates::sort_installed(installs_dir, &mut versions);
+        release_dates::sort_in_dir(installs_dir, &mut versions);
     }
     versions
 }

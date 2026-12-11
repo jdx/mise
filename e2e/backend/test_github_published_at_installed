@@ -13,6 +13,12 @@ TOML
 
 installs="$MISE_DATA_DIR/installs/github-example-tool"
 mkdir -p "$installs/1.0.0" "$installs/2.0.0"
+cat >"$MISE_DATA_DIR/installs/.mise-installs.toml" <<TOML
+[github-example-tool]
+short = "github:example/tool"
+full = "github:example/tool"
+explicit_backend = true
+TOML
 echo "2026-01-02T00:00:00Z" >"$installs/1.0.0/.mise.published-at"
 echo "2026-01-01T00:00:00Z" >"$installs/2.0.0/.mise.published-at"
 
@@ -27,3 +33,48 @@ TOML
 
 assert "mise current github:example/tool" "2.0.0"
 assert "mise latest --installed github:example/tool" "2.0.0"
+
+# a version installed only in a shared directory is dated there
+mkdir -p "$installs/1.9.0" "$PWD/shared/github-example-tool/1.0.5"
+cp "$MISE_DATA_DIR/installs/.mise-installs.toml" "$PWD/shared/.mise-installs.toml"
+echo "2026-01-01T00:00:00Z" >"$installs/1.9.0/.mise.published-at"
+echo "2026-01-03T00:00:00Z" >"$PWD/shared/github-example-tool/1.0.5/.mise.published-at"
+
+cat >mise.toml <<TOML
+[tools]
+"github:example/tool" = { version = "1", prerelease = true, version_order = "published_at" }
+TOML
+
+MISE_SHARED_INSTALL_DIRS="$PWD/shared" assert "mise current github:example/tool" "1.0.5"
+
+# an alias reaches the entry configured under the name it stands for
+cat >mise.toml <<TOML
+[tool_alias]
+example = "github:example/tool"
+
+[tools]
+"github:example/tool" = { version = "latest", prerelease = true, version_order = "published_at" }
+TOML
+
+mkdir -p "$MISE_DATA_DIR/installs/example/1.0.0" "$MISE_DATA_DIR/installs/example/2.0.0"
+echo "2026-01-02T00:00:00Z" >"$MISE_DATA_DIR/installs/example/1.0.0/.mise.published-at"
+echo "2026-01-01T00:00:00Z" >"$MISE_DATA_DIR/installs/example/2.0.0/.mise.published-at"
+assert "mise latest --installed example" "1.0.0"
+
+# a tool named on the command line takes the configured order
+mkdir -p "$installs/1.0.0/bin" "$installs/2.0.0/bin"
+printf '#!/usr/bin/env sh\necho one\n' >"$installs/1.0.0/bin/example-tool"
+printf '#!/usr/bin/env sh\necho two\n' >"$installs/2.0.0/bin/example-tool"
+chmod +x "$installs"/*/bin/example-tool
+assert "mise exec github:example/tool -- example-tool" "one"
+
+# each config entry is ordered by its own options
+cat >mise.toml <<TOML
+[tools]
+"github:example/tool" = [
+  { version = "2", prerelease = true },
+  { version = "1", prerelease = true, version_order = "published_at" },
+]
+TOML
+
+assert "mise current github:example/tool" "2.0.0 1.0.0"

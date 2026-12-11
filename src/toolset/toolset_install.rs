@@ -1501,7 +1501,9 @@ async fn installed_version_newer_than_cutoff(
     if resolved.is_some_and(|tv| backend.list_installed_versions().contains(&tv.version)) {
         return None;
     }
-    let kept = backend.latest_installed_version(None).ok()??;
+    let kept = backend
+        .latest_installed_version_for(None, &tr.options())
+        .ok()??;
     let hidden = backend
         .versions_hidden_by_before_date(config, "latest", before, Some(&tr.options()))
         .await

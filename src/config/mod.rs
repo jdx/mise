@@ -870,12 +870,12 @@ impl Config {
     }
 
     /// A tool's effective options for choosing among its installed versions,
-    /// for paths that cannot await. Config entries are included once the tool
-    /// request set has been built; before that only the backend's own are.
+    /// for paths that cannot await and have no request of their own. The first
+    /// config entry is included once the tool request set has been built.
     pub(crate) fn installed_tool_opts(backend_arg: &BackendArg) -> ToolOptions {
         let config_opts = Self::maybe_get().and_then(|config| {
             let trs = config.tool_request_set.get()?;
-            let (_, requests, _) = trs.iter().find(|tr| tr.0.short == backend_arg.short)?;
+            let requests = config.configured_requests(trs, backend_arg)?;
             requests.first().map(|request| request.options())
         });
         backend_arg
@@ -890,28 +890,41 @@ impl Config {
         self.resolve_tool_opts_for(backend_arg, None).await
     }
 
+    /// The config entries for a tool, following a tool alias to the entry
+    /// stored under the name it stands for.
+    fn configured_requests<'a>(
+        &self,
+        trs: &'a ToolRequestSet,
+        backend_arg: &BackendArg,
+    ) -> Option<&'a Vec<ToolRequest>> {
+        let find = |short: &str| {
+            trs.iter()
+                .find(|tr| tr.0.short == short)
+                .map(|(_, requests, _)| requests)
+        };
+        find(&backend_arg.short).or_else(|| {
+            if !self.has_tool_alias(&backend_arg.short) {
+                return None;
+            }
+            find(&BackendArg::new(backend_arg.full(), None).short)
+        })
+    }
+
     async fn resolve_tool_opts_for(
         self: &Arc<Self>,
         backend_arg: &Arc<BackendArg>,
         request: Option<&ToolRequest>,
     ) -> Result<ResolvedToolOptions> {
         let trs = self.get_tool_request_set().await?;
-        let short_match = trs.iter().find(|tr| tr.0.short == backend_arg.short);
-        let tool_request = short_match.or_else(|| {
-            if !self.has_tool_alias(&backend_arg.short) {
-                return None;
-            }
-
-            let resolved_ba = BackendArg::new(backend_arg.full(), None);
-            trs.iter().find(|tr| tr.0.short == resolved_ba.short)
-        });
-        let config_opts = tool_request.and_then(|tr| {
-            request
-                .and_then(|request| {
-                    crate::toolset::configured_options_for_runtime_request(tr.1, request)
-                })
-                .or_else(|| tr.1.first().map(|req| req.options()))
-        });
+        let config_opts = self
+            .configured_requests(trs, backend_arg)
+            .and_then(|requests| {
+                request
+                    .and_then(|request| {
+                        crate::toolset::configured_options_for_runtime_request(requests, request)
+                    })
+                    .or_else(|| requests.first().map(|req| req.options()))
+            });
         let alias_opts = self.get_backend_alias_opts(backend_arg);
         Ok(backend_arg.resolve_opts_with_layers(alias_opts, config_opts, None))
     }
