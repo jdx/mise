@@ -164,6 +164,25 @@ impl ToolVersion {
             .versions_hidden_by_before_date(config, query, before, selection_opts)
             .await
             .unwrap_or_default();
+        Self::release_age_hid(
+            backend,
+            &hidden,
+            before,
+            minimum_release_age,
+            suggest_exact_pin,
+        )
+    }
+
+    /// The error for a request whose every candidate is in `hidden`, held back
+    /// by the `before` cutoff.
+    fn release_age_hid(
+        backend: &ABackend,
+        hidden: &[VersionInfo],
+        before: Timestamp,
+        minimum_release_age: Option<&str>,
+        suggest_exact_pin: bool,
+    ) -> eyre::Report {
+        let id = backend.id();
         // The cutoff is only to blame when it actually removed a candidate.
         let Some(newest) = hidden.last() else {
             return eyre::eyre!("no versions found for {id}");
@@ -1400,15 +1419,16 @@ impl ToolVersion {
                 }
             }
             if !is_offline {
+                let mut listed = vec![];
                 let versions = match opts.before_date {
                     Some(before) => {
-                        let versions_with_info = backend
+                        listed = backend
                             .list_remote_versions_with_info_with_refresh(
                                 config,
                                 opts.refresh_remote_versions,
                             )
                             .await?;
-                        VersionInfo::filter_by_date(versions_with_info, before)
+                        VersionInfo::filter_by_date(listed.clone(), before)
                             .into_iter()
                             .map(|v| v.version)
                             .collect()
@@ -1419,10 +1439,40 @@ impl ToolVersion {
                             .await?
                     }
                 };
-                if let Some(matches) = crate::semver::npm_semver_range_filter(&versions, &v)
-                    && let Some(v) = matches.last()
-                {
+                let mut matches = crate::semver::npm_semver_range_filter(&versions, &v);
+                if let (Some(before), Some(matches)) = (opts.before_date, matches.as_mut()) {
+                    backend
+                        .drop_matches_published_after_cutoff(config, matches, &listed, before, &v)
+                        .await;
+                }
+                if let Some(v) = matches.as_ref().and_then(|matches| matches.last()) {
                     return build(v.clone());
+                }
+                // The cutoff emptied the range. The prefix matching below cannot
+                // read a range, and would resolve to the range text itself.
+                if let Some(before) = opts.before_date {
+                    let all: Vec<String> = listed.iter().map(|v| v.version.clone()).collect();
+                    let in_range =
+                        crate::semver::npm_semver_range_filter(&all, &v).unwrap_or_default();
+                    if let Some(newest) = in_range.last() {
+                        let mut hidden: Vec<VersionInfo> = listed
+                            .into_iter()
+                            .filter(|info| in_range.contains(&info.version))
+                            .collect();
+                        if let Some(info) = hidden.iter_mut().find(|i| &i.version == newest) {
+                            info.created_at = backend
+                                .release_timestamp(config, info)
+                                .await
+                                .map(|published| published.to_string());
+                        }
+                        return Err(Self::release_age_hid(
+                            &backend,
+                            &hidden,
+                            before,
+                            request.options().minimum_release_age(),
+                            true,
+                        ));
+                    }
                 }
             }
         }

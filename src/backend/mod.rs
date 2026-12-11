@@ -10,7 +10,7 @@ use std::sync::{
 };
 use tokio::sync::Mutex as TokioMutex;
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 
 use crate::args::{BackendArg, ToolVersionType, split_bracketed_opts};
 use crate::cmd::CmdLineRunner;
@@ -4598,6 +4598,154 @@ pub trait Backend: Debug + Send + Sync {
         Ok(None)
     }
 
+    /// How long after its listed date a version may be published, for a backend
+    /// whose listing dates releases earlier than that.
+    ///
+    /// Node.js dates a release by its oldest file, and the files of a security
+    /// release are built days before it is announced. Such a listed date is
+    /// only a lower bound: it shows what a release-age cutoff certainly hides,
+    /// not what it admits. For a version listed within this long before the
+    /// cutoff, [`Backend::fetch_version_created_at`] is asked when it was
+    /// published. Versions listed earlier are taken at their listed date.
+    fn max_publish_delay(&self) -> Option<SignedDuration> {
+        None
+    }
+
+    /// Whether `listed`, which its listed date puts before the `before` cutoff,
+    /// turns out to have been published after it. Only a backend with a
+    /// [`Backend::max_publish_delay`] answers anything but `false`. A publish
+    /// time that cannot be read leaves the listed date standing.
+    async fn published_after_cutoff(
+        &self,
+        config: &Arc<Config>,
+        listed: &VersionInfo,
+        before: Timestamp,
+        record_unchecked: bool,
+    ) -> bool {
+        let (Some(delay), Some(listed_at)) =
+            (self.max_publish_delay(), listed.created_at_timestamp())
+        else {
+            return false;
+        };
+        // Hidden by the listed date already, or listed too long before the
+        // cutoff to have been published after it. A cutoff of "now" (an age of
+        // zero, computed moments ago) hides nothing that is already listed.
+        let now = Timestamp::now();
+        if listed_at >= before
+            || before.duration_since(listed_at) > delay
+            || now.duration_since(before) < SignedDuration::from_secs(1)
+        {
+            return false;
+        }
+        let published = self
+            .release_date_for_cutoff(
+                config,
+                &listed.version,
+                Some(listed),
+                before,
+                record_unchecked,
+            )
+            .await;
+        VersionInfo {
+            version: listed.version.clone(),
+            created_at: published,
+            ..Default::default()
+        }
+        .hidden_by_date(before)
+    }
+
+    /// Drop the candidates at the end of `matches` that were published after the
+    /// cutoff, although their listed dates are older than it. Resolution takes
+    /// the last candidate, so it stops at the first one that passes.
+    async fn drop_matches_published_after_cutoff(
+        &self,
+        config: &Arc<Config>,
+        matches: &mut Vec<String>,
+        listed: &[VersionInfo],
+        before: Timestamp,
+        query: &str,
+    ) {
+        if self.max_publish_delay().is_none() {
+            return;
+        }
+        while let Some(candidate) = matches.last() {
+            // A version named in full is the user's own choice, not one the
+            // cutoff picked.
+            if candidate == query && query != "latest" && !self.is_rolling_channel(query) {
+                return;
+            }
+            let Some(info) = listed.iter().find(|v| &v.version == candidate) else {
+                return;
+            };
+            if !self
+                .published_after_cutoff(config, info, before, true)
+                .await
+            {
+                return;
+            }
+            debug!(
+                "Dropping {}@{candidate}: published after the {before} cutoff",
+                self.id()
+            );
+            matches.pop();
+        }
+    }
+
+    /// Drop every version [`Backend::published_after_cutoff`] holds back, for a
+    /// listing that is shown whole rather than resolved to one version.
+    async fn drop_listed_published_after_cutoff(
+        &self,
+        config: &Arc<Config>,
+        versions: &mut Vec<VersionInfo>,
+        before: Timestamp,
+    ) {
+        if self.max_publish_delay().is_none() {
+            return;
+        }
+        let mut hidden = HashSet::new();
+        for info in versions.iter().rev() {
+            if self
+                .published_after_cutoff(config, info, before, false)
+                .await
+            {
+                hidden.insert(info.version.clone());
+            }
+        }
+        versions.retain(|v| !hidden.contains(&v.version));
+    }
+
+    /// When `listed` was released, for telling the user about a version a cutoff
+    /// holds back.
+    async fn release_timestamp(
+        &self,
+        config: &Arc<Config>,
+        listed: &VersionInfo,
+    ) -> Option<Timestamp> {
+        let listed_at = listed.created_at_timestamp()?;
+        // Whatever the listing's age: a long cutoff can hold back a release
+        // published long ago, and its eligibility follows the publish time.
+        if self.max_publish_delay().is_none() {
+            return Some(listed_at);
+        }
+        let published = match on_demand_release_date(&self.ba().full(), &listed.version) {
+            Some(published) => Some(published),
+            None => self
+                .fetch_version_created_at(config, &listed.version)
+                .await
+                .ok()
+                .flatten()
+                .map(|published| {
+                    plausible_publish_time(self.max_publish_delay(), Some(listed), published)
+                }),
+        };
+        VersionInfo {
+            created_at: published,
+            ..listed.clone()
+        }
+        .created_at_timestamp()
+        .map_or(Some(listed_at), |published| Some(published.max(listed_at)))
+    }
+
     /// Backend-specific fast path for the absolute latest stable version.
     ///
     /// Do not call this from CLI/toolset code. Use `latest_version` instead so
@@ -5110,13 +5258,11 @@ pub trait Backend: Debug + Send + Sync {
             .await?
             .into_iter()
             .map(|mut v| {
-                // A version the listing could not afford to date may still have
-                // been dated on demand while the cutoff was applied. Without
-                // that, the versions this message exists to name are exactly the
-                // ones it cannot see.
-                if v.created_at.is_none()
-                    && let Some(created_at) = on_demand_release_date(&backend, &v.version)
-                {
+                // A version the listing could not afford to date, or dated before
+                // it was published, may have been dated on demand while the
+                // cutoff was applied. Without that, the versions this message
+                // exists to name are exactly the ones it cannot see.
+                if let Some(created_at) = on_demand_release_date(&backend, &v.version) {
                     v.created_at = Some(created_at);
                 }
                 v
@@ -5290,19 +5436,20 @@ pub trait Backend: Debug + Send + Sync {
             return Ok(());
         }
         // Cached from the listing this candidate set was built from.
-        let dated: HashSet<String> = self
+        let listed = self
             .list_remote_versions_with_info_with_selection_options(config, selection_opts, false)
-            .await?
-            .into_iter()
+            .await?;
+        let dated: HashSet<&str> = listed
+            .iter()
             .filter(|v| v.created_at.is_some())
-            .map(|v| v.version)
+            .map(|v| v.version.as_str())
             .collect();
         // `filter_by_date` already checked the last dated candidate against
         // the cutoff, so only the undated ones after it are in question:
         // `lo..hi`, where everything from `hi` on is hidden.
         let mut lo = matches
             .iter()
-            .rposition(|v| dated.contains(v))
+            .rposition(|v| dated.contains(v.as_str()))
             .map_or(0, |i| i + 1);
         let mut hi = matches.len();
         let mut bisecting = false;
@@ -5322,6 +5469,7 @@ pub trait Backend: Debug + Send + Sync {
                 .release_date_for_cutoff(
                     config,
                     candidate,
+                    None,
                     before,
                     candidate != query || query == "latest" || self.is_rolling_channel(query),
                 )
@@ -5349,17 +5497,21 @@ pub trait Backend: Debug + Send + Sync {
             }
         }
         matches.truncate(hi);
+        self.drop_matches_published_after_cutoff(config, matches, &listed, before, query)
+            .await;
         Ok(())
     }
 
     /// The release date of `candidate`, read on demand when the listing left it
     /// out, for checking it against `before`. `None` means no date could be
     /// found; the version is then allowed, and recorded for the install-time
-    /// warning.
+    /// warning. `listed` is the dated entry this lookup refines, for a backend
+    /// with a [`Backend::max_publish_delay`].
     async fn release_date_for_cutoff(
         &self,
         config: &Arc<Config>,
         candidate: &str,
+        listed: Option<&VersionInfo>,
         before: Timestamp,
         record_unchecked: bool,
     ) -> Option<String> {
@@ -5371,6 +5523,9 @@ pub trait Backend: Debug + Send + Sync {
             Some(created_at) => Some(created_at),
             None => match self.fetch_version_created_at(config, candidate).await {
                 Ok(created_at) => {
+                    let created_at = created_at.map(|published| {
+                        plausible_publish_time(self.max_publish_delay(), listed, published)
+                    });
                     remember_on_demand_release_date(&backend, candidate, created_at.as_deref());
                     if created_at.is_none() && record_unchecked {
                         note_undated_release(&tool, candidate, before, None);
@@ -5559,7 +5714,7 @@ pub trait Backend: Debug + Send + Sync {
                             let dated = VersionInfo {
                                 version: version.clone(),
                                 created_at: self
-                                    .release_date_for_cutoff(config, &version, before, true)
+                                    .release_date_for_cutoff(config, &version, None, before, true)
                                     .await,
                                 ..Default::default()
                             };
@@ -7782,8 +7937,20 @@ pub(crate) async fn resolve_from_versions_index<B: Backend + ?Sized>(
         trace!("versions index: {tool} is not listed");
         return None;
     };
-    let version =
+    let mut version =
         resolve_in_versions_index(backend, entry, query, pick, selection_opts, before_date);
+    // The index holds listed dates. When its answer turns out to have been
+    // published after the cutoff, the full list says what comes before it.
+    if let (Some(before), Some(picked)) = (before_date, &version)
+        && backend.max_publish_delay().is_some()
+        && (picked != query || query == "latest")
+        && let Some(info) = entry.version_infos().iter().find(|v| &v.version == picked)
+        && backend
+            .published_after_cutoff(config, info, before, true)
+            .await
+    {
+        version = None;
+    }
     match &version {
         Some(version) => trace!("versions index: {tool}@{query} is {version}"),
         None => trace!("versions index: {tool}@{query} needs the full list"),
@@ -8009,6 +8176,8 @@ mod latest_version_tests {
         lazy_dates: BTreeMap<String, String>,
         /// Make every date lookup fail, the way an unreachable proxy or VCS host does.
         lazy_dates_fail: bool,
+        /// Listed dates may precede publication by this much, the way Node.js's do.
+        publish_delay: Option<SignedDuration>,
         stable_calls: AtomicUsize,
         stable_info_calls: AtomicUsize,
         list_calls: AtomicUsize,
@@ -8036,6 +8205,7 @@ mod latest_version_tests {
                 listing_keys: &[],
                 lazy_dates: BTreeMap::new(),
                 lazy_dates_fail: false,
+                publish_delay: None,
                 stable_calls: AtomicUsize::new(0),
                 stable_info_calls: AtomicUsize::new(0),
                 list_calls: AtomicUsize::new(0),
@@ -8053,6 +8223,11 @@ mod latest_version_tests {
 
         fn with_failing_lazy_dates(mut self) -> Self {
             self.lazy_dates_fail = true;
+            self
+        }
+
+        fn with_publish_delay(mut self, days: i64) -> Self {
+            self.publish_delay = Some(SignedDuration::from_hours(days * 24));
             self
         }
 
@@ -8117,6 +8292,10 @@ mod latest_version_tests {
             Ok(self.remote_versions.clone())
         }
 
+        fn max_publish_delay(&self) -> Option<SignedDuration> {
+            self.publish_delay
+        }
+
         async fn fetch_version_created_at(
             &self,
             _config: &Arc<Config>,
@@ -8174,6 +8353,149 @@ mod latest_version_tests {
                     ..Default::default()
                 },
             ])
+    }
+
+    /// A listing that dates releases by when they were built, the shape Node.js
+    /// produces for a security release: 1.1.0 is listed before the cutoff.
+    fn early_dated_backend(name: &str) -> LatestBackend {
+        let listed = |version: &str, date: &str| VersionInfo {
+            version: version.to_string(),
+            created_at: Some(date.to_string()),
+            ..Default::default()
+        };
+        LatestBackend::new(name)
+            .with_stable_result(None)
+            .with_publish_delay(30)
+            .with_remote_versions(vec![
+                listed("0.9.0", "2025-01-01"),
+                listed("1.0.0", "2025-05-20"),
+                listed("1.1.0", "2025-05-28"),
+            ])
+    }
+
+    #[tokio::test]
+    async fn test_cutoff_drops_a_version_published_after_its_listed_date() {
+        let _settings = crate::test::SettingsGuard::lock();
+        let config = Config::get().await.unwrap();
+        let backend = early_dated_backend("test-late-publish").with_lazy_dates(&[
+            ("1.1.0", "2025-06-02T08:00:00Z"),
+            ("1.0.0", "2025-05-20T23:00:00Z"),
+        ]);
+        let before = parse_into_timestamp("2025-06-01").unwrap();
+
+        for query in ["latest", "1"] {
+            assert_eq!(
+                backend
+                    .latest_version(&config, Some(query.to_string()), Some(before))
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("1.0.0"),
+                "{query}"
+            );
+        }
+        // Each publish time is read once.
+        assert_eq!(backend.lazy_date_calls(), 2);
+        // The message about what the cutoff hid names it, with its publish time.
+        let hidden = backend
+            .versions_hidden_by_before_date(&config, "1", before, None)
+            .await
+            .unwrap();
+        assert_eq!(hidden.len(), 1);
+        assert_eq!(hidden[0].version, "1.1.0");
+        assert_eq!(
+            hidden[0].created_at.as_deref(),
+            Some("2025-06-02T08:00:00Z")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_release_timestamp_of_an_old_listing_is_the_publish_time() {
+        let _settings = crate::test::SettingsGuard::lock();
+        let config = Config::get().await.unwrap();
+        let backend = early_dated_backend("test-old-release-timestamp")
+            .with_lazy_dates(&[("1.1.0", "2025-06-02T08:00:00Z")]);
+
+        assert_eq!(
+            backend
+                .release_timestamp(&config, &backend.remote_versions[2])
+                .await,
+            Some(parse_into_timestamp("2025-06-02T08:00:00Z").unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cutoff_checks_the_publish_time_of_a_short_age() {
+        let _settings = crate::test::SettingsGuard::lock();
+        let config = Config::get().await.unwrap();
+        let now = Timestamp::now();
+        let ago = |secs| (now - SignedDuration::from_secs(secs)).to_string();
+        let listed = |version: &str, secs| VersionInfo {
+            version: version.to_string(),
+            created_at: Some(ago(secs)),
+            ..Default::default()
+        };
+        let backend = LatestBackend::new("test-short-age")
+            .with_stable_result(None)
+            .with_publish_delay(30)
+            .with_remote_versions(vec![listed("1.0.0", 86_400), listed("1.1.0", 86_400)])
+            .with_lazy_dates(&[("1.1.0", &ago(10)), ("1.0.0", &ago(86_400))]);
+
+        assert_eq!(
+            backend
+                .latest_version(
+                    &config,
+                    Some("latest".to_string()),
+                    Some(now - SignedDuration::from_secs(30)),
+                )
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("1.0.0")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cutoff_trusts_a_listed_date_far_older_than_the_cutoff() {
+        let _settings = crate::test::SettingsGuard::lock();
+        let config = Config::get().await.unwrap();
+        let backend = early_dated_backend("test-old-listed-date");
+        let before = parse_into_timestamp("2025-09-01").unwrap();
+
+        assert_eq!(
+            backend
+                .latest_version(&config, Some("latest".to_string()), Some(before))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("1.1.0")
+        );
+        assert_eq!(backend.lazy_date_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_cutoff_keeps_the_listed_date_when_publish_time_is_unusable() {
+        let _settings = crate::test::SettingsGuard::lock();
+        let config = Config::get().await.unwrap();
+        let before = parse_into_timestamp("2025-06-01").unwrap();
+        // A lookup that fails, and a file uploaded again months later.
+        for backend in [
+            early_dated_backend("test-publish-lookup-fails").with_failing_lazy_dates(),
+            early_dated_backend("test-publish-reuploaded")
+                .with_lazy_dates(&[("1.1.0", "2025-11-01T00:00:00Z")]),
+        ] {
+            assert_eq!(
+                backend
+                    .latest_version(&config, Some("latest".to_string()), Some(before))
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("1.1.0"),
+                "{}",
+                backend.id()
+            );
+            assert_eq!(backend.lazy_date_calls(), 1);
+        }
     }
 
     #[tokio::test]
@@ -9533,10 +9855,7 @@ mod latest_version_tests {
         let backend = LatestBackend::new("test-adopt-cached-remote-versions");
         let cache = backend.get_remote_version_cache();
         let now = Timestamp::now();
-        let ago = |secs: i64| {
-            now.checked_sub(jiff::SignedDuration::from_secs(secs))
-                .unwrap()
-        };
+        let ago = |secs: i64| now.checked_sub(SignedDuration::from_secs(secs)).unwrap();
         let day_ago = ago(24 * 60 * 60);
         cache.lock().await.clear().unwrap();
         assert!(
@@ -9862,6 +10181,7 @@ mod latest_version_tests {
             listing_keys: &[],
             lazy_dates: BTreeMap::new(),
             lazy_dates_fail: false,
+            publish_delay: None,
             stable_calls: AtomicUsize::new(0),
             stable_info_calls: AtomicUsize::new(0),
             list_calls: AtomicUsize::new(0),
@@ -9897,6 +10217,7 @@ mod latest_version_tests {
             listing_keys: &[],
             lazy_dates: BTreeMap::new(),
             lazy_dates_fail: false,
+            publish_delay: None,
             stable_calls: AtomicUsize::new(0),
             stable_info_calls: AtomicUsize::new(0),
             list_calls: AtomicUsize::new(0),
@@ -10340,6 +10661,25 @@ static ON_DEMAND_RELEASE_DATES: LazyLock<Mutex<OnDemandReleaseDates>> =
 /// run never comes close; the bound is here so a long-lived process (a daemon,
 /// an embedded use) cannot grow this without end.
 const ON_DEMAND_RELEASE_DATE_LIMIT: usize = 1024;
+
+/// `published`, unless it is later than the listed date by more than the
+/// backend's publish delay. A file that new was uploaded again, by a mirror or a
+/// later repair, and says nothing about when the version was released.
+fn plausible_publish_time(
+    delay: Option<SignedDuration>,
+    listed: Option<&VersionInfo>,
+    published: String,
+) -> String {
+    if let (Some(delay), Some(listed)) = (delay, listed)
+        && let (Some(listed_at), Some(listed_date)) =
+            (listed.created_at_timestamp(), &listed.created_at)
+        && parse_into_timestamp(&published)
+            .is_ok_and(|published_at| published_at.duration_since(listed_at) > delay)
+    {
+        return listed_date.clone();
+    }
+    published
+}
 
 fn remember_on_demand_release_date(backend: &str, version: &str, created_at: Option<&str>) {
     let Some(created_at) = created_at else {
