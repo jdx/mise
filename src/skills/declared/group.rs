@@ -235,7 +235,7 @@ impl Declaration {
 /// known. A skill declared on its own wins over one of a group, and a group of
 /// a file that ranks higher over a later one. With `by_project` each project of
 /// a monorepo has its own names. With `strict`, two groups of one file that
-/// hold the same name are an error.
+/// hold the same name are an error, and without it each gives its skill.
 pub(super) fn expand(
     config: &Config,
     declarations: Vec<Declaration>,
@@ -272,7 +272,8 @@ pub(super) fn expand(
                 continue;
             }
             let in_file = (name.clone(), declaration.config.clone());
-            if let Some(group) = held.insert(in_file, declaration.name.clone())
+            let clash = held.insert(in_file, declaration.name.clone());
+            if let Some(group) = &clash
                 && strict
             {
                 bail!(
@@ -280,7 +281,9 @@ pub(super) fn expand(
                     declaration.name
                 );
             }
-            if taken.insert(key) {
+            // not strict, only lock entries are being weighed, and either
+            // group of a clashing file may hold one
+            if taken.insert(key) || clash.is_some() {
                 found.extend(declaration.member(config, name, &pin));
             }
         }
@@ -379,25 +382,42 @@ pub(super) async fn list_unknown(
     expand_scopes(config, declarations, false)
 }
 
-/// The label of another group in `lockfile` that pins the directory of `entry`,
-/// the lock entry of the group `label`, at another commit. The two would share
-/// the entries of their skills, which can hold one commit each.
-pub(super) fn pinned_elsewhere(
-    lockfile: &Lockfile,
-    label: &str,
-    entry: &LockedSkill,
-) -> Option<String> {
+/// The labels of the other groups in `lockfile` that take the directory of
+/// `entry`, the lock entry of the group `label`, the same way. Their skills
+/// share lock entries, which can hold one commit each.
+pub(super) fn same_directory(lockfile: &Lockfile, label: &str, entry: &LockedSkill) -> Vec<String> {
     lockfile
         .locked_skills()
-        .find(|(name, other)| {
+        .filter(|(name, other)| {
             *name != label
                 && other.source == entry.source
                 && other.path == entry.path
                 && other.git_ref == entry.git_ref
                 && other.version == entry.version
-                && !other.commit.eq_ignore_ascii_case(&entry.commit)
         })
         .map(|(name, _)| name.to_string())
+        .collect()
+}
+
+/// One of those that pins it at another commit than `entry` does.
+pub(super) fn pinned_elsewhere(
+    lockfile: &Lockfile,
+    label: &str,
+    entry: &LockedSkill,
+) -> Option<String> {
+    same_directory(lockfile, label, entry)
+        .into_iter()
+        .find(|name| {
+            lockfile
+                .locked_skill(
+                    name,
+                    &entry.source,
+                    &entry.path,
+                    entry.git_ref.as_deref(),
+                    entry.version.as_deref(),
+                )
+                .is_some_and(|other| !other.commit.eq_ignore_ascii_case(&entry.commit))
+        })
 }
 
 /// The names of `names` that `others` does not hold, for a message.

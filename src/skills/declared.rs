@@ -1249,7 +1249,14 @@ pub async fn upgrade_declared(
     dry_run: bool,
 ) -> Result<DeclaredUpgrade> {
     let mut declarations = every_declaration(config, scope, false)?;
-    if Settings::get().skills.fetch {
+    // Naming only skills declared on their own concerns no group.
+    let own_only = !names.is_empty()
+        && names.iter().all(|name| {
+            declarations
+                .iter()
+                .any(|d| &d.name == name && d.member.is_none() && !d.is_group())
+        });
+    if Settings::get().skills.fetch && !own_only {
         // so that its skills can be named, and weighed against other groups
         declarations = group::list_unknown(config, declarations).await?;
     }
@@ -1428,6 +1435,15 @@ async fn upgrade_group(
         },
     };
     let names = group.list_members(&pin.commit).await?;
+    // as at install: only a group that held skills may come to hold none
+    ensure!(
+        !names.is_empty()
+            || group.locked.is_some()
+            || before.as_ref().is_some_and(|before| !before.is_empty()),
+        "{} in {} holds no directory with a SKILL.md",
+        group.group_dir().unwrap_or_default(),
+        group.decl.repo()
+    );
     let (added, removed) = match &before {
         Some(before) => (
             group::without(&names, before),
@@ -1456,13 +1472,6 @@ async fn upgrade_group(
     let proposed = group::expand_scopes(config, proposed, false)?;
     let lockfile = group.maintained_lockfile(config);
     let group_entry = group.group_lock_entry(&pin, &names);
-    if let Some(path) = lockfile {
-        ensure!(
-            !pins_apart(config, path, label, &group_entry),
-            "{} cannot hold both commits",
-            display_path(path)
-        );
-    }
     if dry_run {
         miseprintln!("Would upgrade skills {label} {change}{differs}");
         // later groups are weighed against where this one would be
@@ -1488,7 +1497,7 @@ async fn upgrade_group(
         declaration.settled = Some(listed.clone());
     }
     if let Some(path) = lockfile {
-        entries.push((label.as_str(), group_entry));
+        entries.push((label.as_str(), group_entry.clone()));
         let shared = is_shared(config, path);
         let prune = Settings::get().lockfile_auto_prune && !shared;
         // the skills the repository no longer holds
@@ -1507,6 +1516,13 @@ async fn upgrade_group(
                 !gone.iter().any(answers) || proposed.iter().filter(|d| !d.is_group()).any(answers)
             });
             put_entries(lockfile, entries, false, prune);
+            // Other projects' labels for the same directory share the entries
+            // of its skills, so they move with them.
+            if shared {
+                for other in group::same_directory(lockfile, label, &group_entry) {
+                    lockfile.lock_skill(&other, group_entry.clone());
+                }
+            }
         })?;
     }
     pr.finish_with_message(format!("upgraded {change}{differs}"));
