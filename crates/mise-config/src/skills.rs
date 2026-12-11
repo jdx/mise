@@ -17,10 +17,10 @@ use serde::{Deserialize, Deserializer};
     "not" = {"required": ["ref", "version"]},
     "if" = {"properties": {"source": {"type": "string", "pattern": "^path:"}}, "required": ["source"]},
     "then" = {"properties": {"path": false, "ref": false, "version": false, "patches": {"type": "array", "maxItems": 0}}},
-    "allOf" = [{
-        "if": {"properties": {"path": {"type": "string", "pattern": r"\*$"}}, "required": ["path"]},
-        "then": {"properties": {"patches": {"type": "array", "maxItems": 0}}}
-    }]
+    "dependentSchemas" = {"patches": {"anyOf": [
+        {"properties": {"patches": {"type": "array", "maxItems": 0}}},
+        {"properties": {"path": {"type": "string", "pattern": r"^[^*]*$"}}}
+    ]}}
 ))]
 pub struct SkillDecl {
     /// the repository that holds the skill, as `github:owner/repo`, or the skill's directory as `path:dir`, relative to the config root
