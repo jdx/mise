@@ -1239,6 +1239,14 @@ impl Config {
             })
     }
 
+    /// Whether the monorepo says where its projects are. Expanding what it
+    /// says can still fail.
+    pub(crate) fn declares_monorepo_config_roots(&self) -> bool {
+        find_monorepo_config(&self.config_files)
+            .and_then(|config| config.monorepo.config_roots)
+            .is_some_and(|roots| !roots.is_empty())
+    }
+
     pub(crate) fn monorepo_config_root_dirs_for_lockfiles(&self) -> Result<Vec<PathBuf>> {
         self.monorepo_config_root_dirs(None)
     }

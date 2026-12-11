@@ -1566,7 +1566,7 @@ async fn upgrade_group(
     let mut writers = vec![];
     let mut complete = true;
     if let Some(path) = lockfile.filter(|path| is_shared(config, path)) {
-        complete = config.monorepo_config_root_dirs_for_lockfiles().is_ok();
+        complete = config.declares_monorepo_config_roots();
         let files = if complete {
             config.monorepo_lockfile_union().await?.config_files
         } else {
@@ -1623,37 +1623,19 @@ async fn upgrade_group(
     // Another project may use a skill of a shared lockfile that this one
     // declares over, so those move too.
     let given = needed.clone().map(|d| &d.name).collect_vec();
-    let mut hidden = names
+    // Unable to find the other projects, any of them may take any skill the
+    // group's entry names, so each needs its own.
+    let hidden = names
         .iter()
         .filter(|name| !given.contains(name))
         .filter_map(|name| group.member(config, name, &pin))
         .filter(|member| {
-            writers
-                .iter()
-                .any(|d| !d.is_group() && d.lock_key() == member.lock_key())
+            !complete
+                || writers
+                    .iter()
+                    .any(|d| !d.is_group() && d.lock_key() == member.lock_key())
         })
         .collect_vec();
-    // unable to find the other projects, whatever is locked may be theirs
-    if let Some(path) = lockfile.filter(|path| !complete && path.exists()) {
-        let locks = Lockfile::read(path)?;
-        let listed = names
-            .iter()
-            .filter(|name| !given.contains(name) && !hidden.iter().any(|m| &&m.name == name))
-            .filter_map(|name| group.member(config, name, &pin))
-            .filter(|member| {
-                locks
-                    .locked_skill(
-                        &member.name,
-                        &member.decl.source,
-                        &member.path(),
-                        member.decl.git_ref.as_deref(),
-                        member.decl.version.as_deref(),
-                    )
-                    .is_some()
-            })
-            .collect_vec();
-        hidden.extend(listed);
-    }
     let mut entries = vec![];
     // those of a file that pins in another lockfile
     let mut elsewhere = vec![];
