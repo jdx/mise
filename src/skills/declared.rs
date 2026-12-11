@@ -1573,6 +1573,17 @@ async fn upgrade_group(
             config.config_files.clone()
         };
         writers = entries(config, &files, true, false, |p| writes(config, p, path))?;
+        // groups already moved in this run stand where `all` has them, which in
+        // a dry run the lockfile does not
+        for other in writers.iter_mut().filter(|d| d.is_group()) {
+            let earlier = all
+                .iter()
+                .find(|d| d.name == other.name && d.config == other.config && d.is_group())
+                .and_then(|d| d.settled.clone());
+            if earlier.is_some() {
+                other.settled = earlier;
+            }
+        }
         let moving: HashSet<PathBuf> = writers
             .iter()
             .filter(|d| d.same_directory_as(group))
