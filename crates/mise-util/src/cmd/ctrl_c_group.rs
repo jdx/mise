@@ -50,6 +50,8 @@ pub fn try_run() -> Option<i32> {
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(err) => {
+            // A timed command is spawned here, not by the mise that built it.
+            let err = super::explain_spawn_error(&command, err);
             eprintln!(
                 "mise: failed to execute command: {}: {err}",
                 program.to_string_lossy()
