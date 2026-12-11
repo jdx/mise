@@ -5390,7 +5390,7 @@ dependencies = [
  "ml-kem",
  "p256 0.14.0",
  "p384 0.14.0",
- "p521 0.14.0",
+ "p521 0.14.1",
  "rand_core 0.10.1",
  "sha2 0.11.3",
  "sha3 0.12.0",
@@ -8429,9 +8429,9 @@ dependencies = [
 
 [[package]]
 name = "p521"
-version = "0.14.0"
+version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ad64cc32c2dc466317c12ee5853e61f159f9eab1fe7efade0395dc2e7b43449"
+checksum = "8e6634cd83c1e13e476d1ffefb06c9c070ec60c3f556cd6f5191fe495759dc08"
 dependencies = [
  "base16ct 1.0.0",
  "elliptic-curve 0.14.3",
