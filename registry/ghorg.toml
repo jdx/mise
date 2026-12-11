@@ -1,3 +1,8 @@
-backends = ["aqua:gabrie30/ghorg"]
+backends = [
+  { full = "packslip:github.com/gabrie30/ghorg", min_version = "1.11.17", options = { workflow = "goreleaser.yml" } },
+  "aqua:gabrie30/ghorg",
+]
+bins = ["ghorg"]
 description = "Quickly clone an entire org/users repositories into one directory - Supports GitHub, GitLab, Bitbucket, and more"
+test = { cmd = "ghorg version", expected = "v{{version}}" }
 version_order = "semver"
