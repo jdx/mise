@@ -626,6 +626,12 @@ impl Commands {
     }
 }
 
+// Explicit cache commands choose their own scope, and previews must not
+// run the opportunistic all-cache sweep before the command.
+fn allows_cache_auto_prune(command: Option<&Commands>, dry_run_requested: bool) -> bool {
+    !dry_run_requested && !matches!(command, Some(Commands::Cache(_)))
+}
+
 fn has_dry_run_flag(args: &[String], allow_short: bool) -> bool {
     args.iter()
         .take_while(|arg| arg.as_str() != "--")
@@ -1375,9 +1381,6 @@ impl Cli {
         }
         warn_deprecated_backends_alias(deprecated_backends_alias);
         measure!("migrate", { migrate::run().await });
-        if let Err(err) = crate::cache::auto_prune() {
-            warn!("auto_prune failed: {err:?}");
-        }
         let dry_run_requested = cli.dry_run
             || cli.command.as_ref().is_some_and(Commands::is_dry_run)
             // Nested command structs are private to their modules, so inspect
@@ -1388,6 +1391,11 @@ impl Cli {
                 &processed_args,
                 !matches!(cli.command.as_ref(), Some(Commands::Watch(_))),
             );
+        if allows_cache_auto_prune(cli.command.as_ref(), dry_run_requested)
+            && let Err(err) = crate::cache::auto_prune()
+        {
+            warn!("auto_prune failed: {err:?}");
+        }
         if !print_version
             && !dry_run_requested
             && !Settings::no_config()
@@ -2234,6 +2242,28 @@ mod tests {
         let cli = parse_cli(&["mise", "exec", "--", "jq"]).unwrap();
         let origin = cli.command.as_ref().map(Commands::command_origin);
         assert_eq!(origin, Some(CommandOrigin::Typed));
+    }
+
+    #[test]
+    fn cache_commands_and_previews_skip_global_cache_auto_prune() {
+        for args in [
+            vec!["mise", "cache", "prune", "node"],
+            vec!["mise", "cache", "prune", "node", "--dry-run"],
+            vec!["mise", "cache", "task", "build"],
+        ] {
+            let cli = parse_cli(&args).unwrap();
+            assert!(
+                !allows_cache_auto_prune(cli.command.as_ref(), false),
+                "{args:?}"
+            );
+        }
+        let install = parse_cli(&["mise", "install", "node"]).unwrap();
+        assert!(allows_cache_auto_prune(install.command.as_ref(), false));
+
+        let preview = parse_cli(&["mise", "install", "node", "--dry-run"]).unwrap();
+        let command = preview.command.as_ref();
+        let dry_run_requested = command.is_some_and(Commands::is_dry_run);
+        assert!(!allows_cache_auto_prune(command, dry_run_requested));
     }
 
     #[test]
