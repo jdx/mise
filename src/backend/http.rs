@@ -428,7 +428,7 @@ impl HttpBackend {
     /// makes the artifact depend on a host trait the platform key must carry.
     /// `request` holds the options a tool request adds on top of the shorthand's
     /// own, such as a `url` written in `mise.toml`.
-    fn template_uses(&self, request: Option<&ToolVersionOptions>, name: &str) -> bool {
+    pub(crate) fn template_uses(&self, request: Option<&ToolVersionOptions>, name: &str) -> bool {
         // Only URLs are templates that pick an artifact; other options can mention
         // the function in plain text.
         fn calls(value: &serde_json::Value, key: &str, call: &regex::Regex) -> bool {
@@ -525,7 +525,7 @@ impl HttpBackend {
     // -------------------------------------------------------------------------
 
     /// Get the extraction cache used by installs opting into shared extraction.
-    fn tarballs_dir() -> PathBuf {
+    pub(crate) fn tarballs_dir() -> PathBuf {
         dirs::DATA.join(HTTP_TARBALLS_DIR)
     }
 
@@ -557,11 +557,15 @@ impl HttpBackend {
     /// is hashed rather than embedded: it can already be over 220 bytes, and adding a
     /// prefix, pid and timestamp to it overflows the 255-byte `NAME_MAX`.
     fn tmp_dir_name(prefix: &str, cache_key: &str) -> Result<String> {
+        // Installs can unpack the same download into the same directory within
+        // a millisecond, from one process or from hosts sharing the directory,
+        // so the pid and time are not enough.
         Ok(format!(
-            "{prefix}-{}-{}-{}",
+            "{prefix}-{}-{}-{}-{}",
             hash::hash_blake3_to_str(cache_key),
             std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis()
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
+            ::rand::random::<u32>()
         ))
     }
 
