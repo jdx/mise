@@ -152,6 +152,10 @@ managed in `copy` mode, including the files a copy-mode
 be trusted. It skips other directory copies, symlinks, templates, and inline
 content.
 
+A copied target can also be [tracked](/dotfiles/history.html) for its
+history. `mise dot add` still saves its edits to the source and leaves the
+tracking entry as it is.
+
 A target inside a [group](/dotfiles/groups.html#adding-files-to-a-group)'s
 tree is captured into that group's root instead, without a new entry.
 

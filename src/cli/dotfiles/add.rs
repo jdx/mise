@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::path::PathBuf;
 
 use eyre::{Result, bail};
@@ -234,20 +235,13 @@ impl DotfilesAdd {
 
         let mut planned = vec![];
         let managed_edits = system::edits::edits_from_config(&config)?;
+        let mut deployed_files = HashMap::new();
         for target_raw in &self.targets {
             let target = system::files::resolve_target_arg(target_raw)
                 .components()
                 .collect::<PathBuf>();
             if target.is_relative() {
                 bail!("{target_raw}: target must be absolute or start with ~/");
-            }
-            if managed
-                .iter()
-                .any(|req| req.mode == FileMode::Track && req.target == target)
-            {
-                bail!(
-                    "{target_raw}: tracked in place; pass `--mode copy` after `mise dot untrack {target_raw}` to seed a source instead"
-                );
             }
             if managed
                 .iter()
@@ -268,12 +262,15 @@ impl DotfilesAdd {
                     "{target_raw}: target is already managed by [dotfiles] edits; remove or rename those entries before adding a whole-file dotfile"
                 );
             }
+            // a track entry only records history; an entry or group declared
+            // beside it still owns the source to capture into
             let existing = managed.iter().find(|req| {
-                system::files::matches_target(
-                    &req.target,
-                    &req.target_raw,
-                    std::slice::from_ref(target_raw),
-                )
+                req.mode != FileMode::Track
+                    && system::files::matches_target(
+                        &req.target,
+                        &req.target_raw,
+                        std::slice::from_ref(target_raw),
+                    )
             });
             if let Some(req) = existing
                 && req.mode == FileMode::Absent
@@ -288,6 +285,15 @@ impl DotfilesAdd {
             {
                 bail!(
                     "{target_raw}: stored in fnox by {}; change it with `mise dot edit {target_raw}`",
+                    req.origin.config.display_user()
+                );
+            }
+            // inline content has no source file to capture into
+            if let Some(req) = existing
+                && req.mode == FileMode::Content
+            {
+                bail!(
+                    "{target_raw}: declared with inline content in {}; change it with `mise dot edit {target_raw}`",
                     req.origin.config.display_user()
                 );
             }
@@ -345,6 +351,38 @@ impl DotfilesAdd {
                     system::dotfile_groups::route_add(&managed, &target, self.group.as_deref())?
                 }
             };
+            if existing.is_none()
+                && managed
+                    .iter()
+                    .any(|req| req.mode == FileMode::Track && req.target == target)
+            {
+                // a group only counts if it already deploys this file: one
+                // that merely covers the path must not take a tracked file in,
+                // and a tracked directory would replace the group's subtree
+                let deployed = match routed {
+                    // a live directory can sit where the source holds a file
+                    Some(req) if req.source.is_dir() && !target.is_dir() => {
+                        // walked once per request, however many files it takes;
+                        // groups from two roots can share a name and a target
+                        let files = match deployed_files.entry(std::ptr::from_ref(req)) {
+                            Entry::Occupied(entry) => entry.into_mut(),
+                            Entry::Vacant(entry) => entry.insert(
+                                system::files::directory_source_files(req)?
+                                    .into_iter()
+                                    .map(|(_, deployed)| deployed)
+                                    .collect::<HashSet<_>>(),
+                            ),
+                        };
+                        files.contains(&target)
+                    }
+                    _ => false,
+                };
+                if !deployed {
+                    bail!(
+                        "{target_raw}: tracked in place; pass `--mode copy` after `mise dot untrack {target_raw}` to seed a source instead"
+                    );
+                }
+            }
             if let Some(req) = routed {
                 // the group deploys only what Git's index lists, so a file
                 // moved into its source would not be linked back
