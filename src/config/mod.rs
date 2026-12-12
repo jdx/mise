@@ -331,6 +331,7 @@ impl Config {
                 // Global-config membership follows symlinks, which may have
                 // been retargeted since the last load.
                 file::clear_desymlink_cache();
+                config_file::clear_ignore_walks();
                 GLOB_RESULTS.lock().unwrap().clear();
                 crate::lockfile::invalidate_caches();
                 MONOREPO_LOCKFILE_DIRS.lock().unwrap().clear();
