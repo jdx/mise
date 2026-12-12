@@ -1433,7 +1433,7 @@ fn which_non_pristine_executable(bin: &str) -> Option<PathBuf> {
 fn which_non_pristine_executable_in(bin: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     file::executable_names(bin).into_iter().find_map(|name| {
         dirs.iter()
-            .filter(|dir| !file::is_mise_dispatch_dir(dir))
+            .filter(|dir| !file::is_mise_dispatch_dir_here(dir))
             .filter_map(|dir| std::path::absolute(dir.join(&name)).ok())
             .find(|candidate| {
                 candidate.is_file() && file::is_spawnable(candidate) && !is_mise_binary(candidate)
@@ -1533,7 +1533,7 @@ fn which_non_pristine_spawnable(bin: &str) -> Option<PathBuf> {
     let skip_shims = cfg!(windows);
     let dirs = env::PATH_NON_PRISTINE
         .iter()
-        .filter(|p| !skip_shims || !file::is_mise_dispatch_dir(p))
+        .filter(|p| !skip_shims || !file::is_mise_dispatch_dir_here(p))
         .cloned();
     which_in_dirs(dirs, bin, true)
 }
@@ -1541,7 +1541,7 @@ fn which_non_pristine_spawnable(bin: &str) -> Option<PathBuf> {
 pub(crate) fn which_no_shims_spawnable(bin: &str) -> Option<PathBuf> {
     let dirs = env::PATH_NON_PRISTINE
         .iter()
-        .filter(|p| !file::is_mise_dispatch_dir(p))
+        .filter(|p| !file::is_mise_dispatch_dir_here(p))
         .cloned();
     which_in_dirs(dirs, bin, true)
 }
@@ -1561,7 +1561,7 @@ pub(crate) fn which_in_dirs_no_shims_spawnable(
 ) -> Option<PathBuf> {
     let dirs = dirs
         .into_iter()
-        .filter(|p| !file::is_mise_dispatch_dir(p))
+        .filter(|p| !file::is_mise_dispatch_dir_here(p))
         .collect::<Vec<_>>();
     which_in_dirs(dirs, bin, true)
 }

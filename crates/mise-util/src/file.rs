@@ -2484,6 +2484,9 @@ pub fn canonicalize_or_self(path: &Path) -> PathBuf {
     canonicalize_cached(path).unwrap_or_else(|| path.to_path_buf())
 }
 
+/// How the shell scripts that mise writes as shims begin.
+pub const GENERATED_SHELL_SHIM_HEADER: &str = "#!/bin/sh\n# mise generated shim\n";
+
 /// Returns true if `path` is one of mise's shim directories.
 ///
 /// The configured user and system shim directories qualify. An active shim outside these
@@ -2576,7 +2579,16 @@ pub fn path_env_without_shims() -> std::ffi::OsString {
 /// subprocess receives a custom env map (e.g. `PRISTINE_ENV`) rather
 /// than inheriting the current process's PATH.
 pub fn strip_shims_from_path(path_val: &str) -> String {
-    let filtered = env::split_paths(path_val).filter(|p| !is_mise_dispatch_dir(p));
+    strip_dispatch_dirs_in(path_val, None)
+}
+
+/// [`strip_shims_from_path`] for a subprocess known to run in `cwd`.
+pub fn strip_shims_from_path_in(path_val: &str, cwd: &Path) -> String {
+    strip_dispatch_dirs_in(path_val, Some(cwd))
+}
+
+fn strip_dispatch_dirs_in(path_val: &str, cwd: Option<&Path>) -> String {
+    let filtered = env::split_paths(path_val).filter(|p| !is_dispatch_dir_from(p, cwd));
     std::env::join_paths(filtered)
         .unwrap_or_else(|_| std::ffi::OsString::from(path_val))
         .to_string_lossy()
@@ -2612,8 +2624,115 @@ pub fn is_command_wrapper_dir(path: &Path) -> bool {
         )
 }
 
+/// Returns true if a command found in `path` would re-enter mise: a shim directory or the
+/// command wrapper directory. Use it to build the `PATH` of a subprocess.
+///
+/// This includes the shim directory of another data directory. Overriding `MISE_DATA_DIR`
+/// moves the configured shim directory, but the one already on `PATH` stays there, and its
+/// shims would start this mise again, each from a new child process.
 pub fn is_mise_dispatch_dir(path: &Path) -> bool {
-    is_mise_shims_dir(path) || is_command_wrapper_dir(path)
+    is_dispatch_dir_from(path, None)
+}
+
+/// [`is_mise_dispatch_dir`] for a command that this process looks up itself, which searches a
+/// relative `PATH` entry from its own directory.
+pub fn is_mise_dispatch_dir_here(path: &Path) -> bool {
+    is_dispatch_dir_from(path, Some(Path::new(".")))
+}
+
+/// [`is_mise_dispatch_dir`] for a subprocess that runs in `cwd`, where that is known. A relative
+/// `PATH` entry is looked up from the subprocess's directory, so without it there is nothing to
+/// judge such an entry by.
+fn is_dispatch_dir_from(path: &Path, cwd: Option<&Path>) -> bool {
+    is_mise_shims_dir(path) || is_command_wrapper_dir(path) || is_other_shims_dir(path, cwd)
+}
+
+/// Whether `path` is a mise shim directory that the settings do not name, judged by what it
+/// holds. Only a directory called `shims` is looked into: mise's shims can also be in a shared
+/// directory such as `~/.local/bin`, which must not be removed from `PATH` as a whole.
+///
+/// Other version managers have large `shims` directories, so each is read once per process.
+fn is_other_shims_dir(path: &Path, cwd: Option<&Path>) -> bool {
+    static CACHE: Lazy<Mutex<HashMap<PathBuf, bool>>> = Lazy::new(Default::default);
+    let path = replace_path(path);
+    // `paths_eq` ignores case where the filesystem does by default.
+    let named_shims = |name| paths_eq(Path::new(name), Path::new("shims"));
+    if !path.file_name().is_some_and(named_shims) {
+        return false;
+    }
+    let path = match cwd {
+        Some(cwd) => cwd.join(&path),
+        None => path,
+    };
+    // Joining a relative `cwd` leaves it relative to this process's directory.
+    if cwd.is_none() && path.is_relative() {
+        return false;
+    }
+    let Ok(path) = std::path::absolute(path) else {
+        return false;
+    };
+    if let Some(&holds_shims) = CACHE.lock().unwrap().get(&path) {
+        return holds_shims;
+    }
+    let holds_shims = holds_mise_shims(&path);
+    CACHE.lock().unwrap().insert(path, holds_shims);
+    holds_shims
+}
+
+fn holds_mise_shims(dir: &Path) -> bool {
+    // Windows shims are copies or scripts rather than symlinks, so go by the marker that
+    // mise writes beside them.
+    if cfg!(windows) {
+        return dir.join(".mode").is_file();
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mise_bin = canonicalize_or_self(&env::MISE_BIN);
+    // Shims share a target, so each target is resolved once.
+    let mut other_targets = HashSet::new();
+    entries.flatten().any(|entry| {
+        let shim = entry.path();
+        match fs::read_link(&shim) {
+            // A shim of another mise install, or one whose mise is gone, is still named so.
+            Ok(target) if target.file_name().is_some_and(|name| name == "mise") => true,
+            Ok(target) => other_targets.insert(target) && canonicalize_or_self(&shim) == mise_bin,
+            // Plugin shims are scripts.
+            Err(_) => entry.file_type().is_ok_and(|kind| kind.is_file()) && is_shim_script(&shim),
+        }
+    })
+}
+
+fn is_shim_script(path: &Path) -> bool {
+    // Plenty for a shim, and a bound on what is read from another tool's shims.
+    let mut contents = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(4096).read_to_end(&mut contents))
+        .is_ok_and(|_| is_generated_shell_shim(&contents))
+}
+
+/// Whether `contents` is a shell script that mise, now or before its shims had a header, wrote
+/// as a shim.
+pub fn is_generated_shell_shim(contents: &[u8]) -> bool {
+    contents.starts_with(GENERATED_SHELL_SHIM_HEADER.as_bytes()) || is_legacy_plugin_shim(contents)
+}
+
+fn is_legacy_plugin_shim(contents: &[u8]) -> bool {
+    let Ok(contents) = std::str::from_utf8(contents) else {
+        return false;
+    };
+    let mut lines = contents.lines();
+    lines.next() == Some("#!/bin/sh")
+        && lines
+            .next()
+            .is_some_and(|line| line.starts_with("export ASDF_DATA_DIR=") && line.len() > 21)
+        && lines
+            .next()
+            .is_some_and(|line| line.starts_with("export PATH=\"") && line.ends_with(":$PATH\""))
+        && lines
+            .next()
+            .is_some_and(|line| line.starts_with("mise x -- ") && line.ends_with(" \"$@\""))
+        && lines.next().is_none()
 }
 
 /// returns the first executable in PATH, excluding the mise shim directories
@@ -2625,7 +2744,7 @@ pub fn which_no_shims<P: AsRef<Path>>(name: P) -> Option<PathBuf> {
     // directory that holds the command, not of every `PATH` entry.
     env::PATH_NON_PRISTINE.iter().find_map(|path| {
         let bin = path.join(name);
-        (is_executable(&bin) && !is_mise_dispatch_dir(path)).then_some(bin)
+        (is_executable(&bin) && !is_mise_dispatch_dir_here(path)).then_some(bin)
     })
 }
 

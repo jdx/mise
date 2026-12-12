@@ -1768,7 +1768,7 @@ fn external_rustup_bin_dir(
 ) -> Option<PathBuf> {
     paths
         .iter()
-        .filter(|path| !file::is_mise_dispatch_dir(path))
+        .filter(|path| !file::is_mise_dispatch_dir_here(path))
         .find(|path| {
             [RUSTUP_BIN, CARGO_BIN, RUSTC_BIN]
                 .iter()

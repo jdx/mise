@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+
+# Overriding MISE_DATA_DIR moves the configured shims directory, while the one
+# already on PATH stays there. Subprocesses mise starts must not resolve to its
+# shims: they would run this mise again, each from a new child process, without
+# end (https://github.com/jdx/mise/issues/16633).
+
+mise_bin="$(command -v mise)"
+mkdir -p "$HOME/default-data/shims" "$HOME/not-mise/shims"
+ln -s "$mise_bin" "$HOME/default-data/shims/other-shim-dummy"
+printf '#!/bin/sh\n' >"$HOME/not-mise/shims/not-mise-dummy"
+chmod +x "$HOME/not-mise/shims/not-mise-dummy"
+
+export PATH="$HOME/default-data/shims:$HOME/not-mise/shims:$PATH"
+
+# `exec()` runs with mise's shims removed from PATH.
+cat >mise.toml <<'EOF_TOML'
+[env]
+OTHER_SHIM = "{{ exec(command='command -v other-shim-dummy || echo none') }}"
+NOT_MISE = "{{ exec(command='command -v not-mise-dummy || echo none') }}"
+EOF_TOML
+
+assert_contains "mise env -s bash" "OTHER_SHIM=none"
+# A directory called `shims` that holds no mise shim stays on PATH.
+assert_contains "mise env -s bash" "NOT_MISE=$HOME/not-mise/shims/not-mise-dummy"
+
+# A relative entry is looked up from the directory the command runs in, which for
+# `exec()` is the config's, not the one mise was started in.
+mkdir -p project/shims project/sub/shims
+cd project
+ln -s "$mise_bin" shims/relative-shim-dummy
+ln -s "$mise_bin" sub/shims/relative-plain-dummy
+printf '#!/bin/sh\n' >shims/relative-plain-dummy
+chmod +x shims/relative-plain-dummy
+cat >mise.toml <<'EOF_TOML'
+[env]
+RELATIVE = "{{ exec(command='command -v relative-shim-dummy || echo none') }}"
+EOF_TOML
+PATH="shims:$PATH" assert_contains "mise env -s bash" "RELATIVE=none"
+
+# Only the directory mise was started in holds a shim, so the entry stays.
+rm shims/relative-shim-dummy
+cat >mise.toml <<'EOF_TOML'
+[env]
+RELATIVE = "{{ exec(command='command -v relative-plain-dummy || echo none') }}"
+EOF_TOML
+cd sub
+PATH="shims:$PATH" assert_contains "mise env -s bash" "RELATIVE=shims/relative-plain-dummy"

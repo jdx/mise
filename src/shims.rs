@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::args::{BackendArg, ToolArg};
 use crate::backend::Backend;
 use crate::config::{Config, ConfigMap, Settings, SettingsExt, load_command_wrappers};
-use crate::file::display_path;
+use crate::file::{GENERATED_SHELL_SHIM_HEADER, display_path, is_generated_shell_shim};
 use crate::lock_file::LockFile;
 use crate::toolset::{ToolSource, ToolVersion, ToolVersionList, Toolset};
 use crate::{backend, dirs, env, fake_asdf, file};
@@ -27,7 +27,6 @@ const NATIVE_SHIM_MARKER: &[u8] = include_bytes!("assets/native-shim-marker");
 /// so the scan in `native_shim_version` cannot drift from what the shim carries.
 #[cfg(any(windows, test))]
 const NATIVE_SHIM_VERSION_PREFIX: &str = include_str!("assets/native-shim-version-prefix");
-const GENERATED_SHELL_SHIM_HEADER: &str = "#!/bin/sh\n# mise generated shim\n";
 #[cfg(any(windows, test))]
 const GENERATED_WINDOWS_CMD_SHIM_HEADER: &str = "@echo off\r\nrem mise generated shim\r\n";
 #[cfg(any(windows, test))]
@@ -372,6 +371,24 @@ fn write_bootstrap_shims(
                 return Ok(Some(err));
             }
             return Err(err);
+        }
+    }
+
+    // Marks the directory as mise's for a process whose settings do not name it (see
+    // `file::is_mise_dispatch_dir`). `.version` is left to reshim, which rebuilds by it.
+    // Only a directory called `shims` is looked into, and a marker anywhere else would keep an
+    // emptied wrapper directory from being removed.
+    #[cfg(windows)]
+    {
+        let named_shims = shims_dir
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("shims"));
+        let mode = shims_dir.join(".mode");
+        if named_shims
+            && !mode.exists()
+            && let Err(err) = file::write(&mode, &*effective_shim_mode(mise_bin))
+        {
+            debug!("failed to write {}: {err:#}", display_path(&mode));
         }
     }
     Ok(None)
@@ -982,28 +999,6 @@ fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
         && haystack
             .windows(needle.len())
             .any(|window| window == needle)
-}
-
-fn is_generated_shell_shim(contents: &[u8]) -> bool {
-    contents.starts_with(GENERATED_SHELL_SHIM_HEADER.as_bytes()) || is_legacy_plugin_shim(contents)
-}
-
-fn is_legacy_plugin_shim(contents: &[u8]) -> bool {
-    let Ok(contents) = std::str::from_utf8(contents) else {
-        return false;
-    };
-    let mut lines = contents.lines();
-    lines.next() == Some("#!/bin/sh")
-        && lines
-            .next()
-            .is_some_and(|line| line.starts_with("export ASDF_DATA_DIR=") && line.len() > 21)
-        && lines
-            .next()
-            .is_some_and(|line| line.starts_with("export PATH=\"") && line.ends_with(":$PATH\""))
-        && lines
-            .next()
-            .is_some_and(|line| line.starts_with("mise x -- ") && line.ends_with(" \"$@\""))
-        && lines.next().is_none()
 }
 
 #[cfg(any(windows, test))]
