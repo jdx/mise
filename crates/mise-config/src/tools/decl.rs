@@ -115,6 +115,10 @@ pub struct ToolOptions {
     #[serde(default)]
     #[schemars(schema_with = "refs::tool_bool")]
     pub bump: Option<bool>,
+    /// false leaves the agent skills this tool ships out of `mise skills sync` and `mise skills ls`
+    #[serde(default)]
+    #[schemars(schema_with = "refs::tool_bool")]
+    pub skills: Option<bool>,
     /// include pre-release versions when listing versions and resolving latest
     #[serde(default)]
     #[schemars(schema_with = "refs::tool_bool")]

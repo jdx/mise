@@ -186,6 +186,10 @@ const BACKENDS: &[Backend] = &[
     },
 ];
 
+/// Options every tool takes that mise also reads per platform, so each platform table
+/// accepts them whatever its backend.
+const SHARED_PLATFORM_KEYS: &[&str] = &["skills"];
+
 const PLATFORM_TABLES: &[PlatformTable] = &[
     PlatformTable {
         def: "tool_forge_platforms",
@@ -360,6 +364,12 @@ fn platform_table(table: &PlatformTable) -> Schema {
             )
         })
         .collect();
+    for key in SHARED_PLATFORM_KEYS {
+        properties.insert(
+            (*key).to_string(),
+            json!({"$ref": format!("#/$defs/tool_options/properties/{key}")}),
+        );
+    }
     for (key, schema) in table.local {
         properties.insert(
             (*key).to_string(),
