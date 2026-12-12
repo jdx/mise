@@ -355,6 +355,20 @@ With `--path` into another directory, mise runs the command as `--cd` there
 would: that project's settings apply, and the skill is locked and linked there. A
 directory that does not exist yet takes the settings it inherits.
 
+`--all` adds every skill in a directory of the repository, which is `skills`
+unless you name one:
+
+```sh
+mise skills add --all github:anthropics/skills
+mise skills add --all github:org/repo plugins/foo/skills
+mise skills add --all https://github.com/org/repo/tree/main/skills
+```
+
+It writes one entry for each direct child that holds a `SKILL.md`, all fetched
+from the same commit. A skill whose name is already declared is left as it is,
+`ref` and `patches` included, so running the command again adds only what the
+repository has gained.
+
 #### Following releases {#skill-releases}
 
 A `ref` that names a tag stays on that tag. To move to newer releases, set

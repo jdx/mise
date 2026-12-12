@@ -786,7 +786,7 @@ const MAX_REPO_DIR_ENTRIES: usize = 1024;
 
 /// The most entries GitHub's contents API lists for one directory. It leaves
 /// out the rest without saying so.
-const CONTENTS_API_LIMIT: usize = 1000;
+pub(crate) const CONTENTS_API_LIMIT: usize = 1000;
 
 /// One directory of [`fetch_repo_dir`]. `listed` counts the entries of every
 /// directory listed so far.
