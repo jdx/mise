@@ -3373,6 +3373,11 @@
           "type": "object",
           "unevaluatedProperties": false,
           "properties": {
+            "deps_stale_reminder": {
+              "default": "0s",
+              "description": "How often an activated shell repeats the stale `[deps]` warning until the provider is up to date.",
+              "type": "string"
+            },
             "missing_tools": {
               "default": "if_other_versions_installed",
               "description": "When to warn that tools requested by config are not installed.",

@@ -4155,6 +4155,20 @@ revision, then fails to install. See
 env = "MISE_SPM_ARTIFACTBUNDLE_ONLY"
 type = "Bool"
 
+[status.deps_stale_reminder]
+default = "0s"
+description = "How often an activated shell repeats the stale `[deps]` warning until the provider is up to date."
+docs = """
+By default the warning is shown when you enter the directory and once for each
+change to a provider's `sources`. A positive value such as `1h` also repeats it
+at the first prompt after that much time, for as long as a provider is stale;
+`0s` never repeats it. It has no effect when
+[`status.show_deps_stale`](#status.show_deps_stale) is `false`. See
+[Staleness warnings](/dev-tools/deps.html#staleness-warnings).
+"""
+env = "MISE_STATUS_DEPS_STALE_REMINDER"
+type = "Duration"
+
 [status.missing_tools]
 default = "if_other_versions_installed"
 description = "When to warn that tools requested by config are not installed."
