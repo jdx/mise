@@ -92,7 +92,7 @@ semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = "2"
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
-sevenz-rust2 = "0.25"
+sevenz-rust2 = "0.27"
 sha1 = "0.11"
 sha2 = "0.11"
 shell-escape = "0.1"
@@ -141,7 +141,7 @@ signal-hook-registry = "1"
 
 [target.'cfg(windows)'.dependencies]
 junction = "2"
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_Globalization",
   "Win32_Security",
