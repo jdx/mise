@@ -2146,7 +2146,8 @@ pub fn login_shell_from_config(config: &Config) -> Option<login_shell::LoginShel
 /// Aggregate `[bootstrap.mise_shell_activate]` across all loaded config files.
 ///
 /// Target keys merge global -> local, with local config overriding broader
-/// config. Shell keys are shortcuts that expand to that shell's default target
+/// config. `auto` is a shell key for the shell [`detect_user_shell`] finds, and
+/// applies before the named shell keys in the same config. Shell keys are shortcuts that expand to that shell's default target
 /// files before target-specific keys in the same config are applied. Explicit
 /// `[dotfiles]` edits for the same rc file/id win over the generated shell
 /// activation edit.
@@ -2155,16 +2156,48 @@ pub fn shell_activation_from_config(config: &Config) -> Vec<ShellActivationReque
 }
 
 pub fn shell_activation_from_config_files(config_files: &ConfigMap) -> Vec<ShellActivationRequest> {
+    let user_shell = detect_user_shell(
+        std::env::var("MISE_SHELL").ok(),
+        std::env::var("SHELL").ok(),
+    );
+    shell_activation_for_user_shell(config_files, user_shell)
+}
+
+/// [`shell_activation_from_config_files`] for an account with this login shell,
+/// as its own mise would see it: a root bootstrap acting for the account must
+/// not resolve `auto` from root's environment.
+pub fn shell_activation_for_login_shell(
+    config_files: &ConfigMap,
+    login_shell: &Path,
+) -> Vec<ShellActivationRequest> {
+    let user_shell = detect_user_shell(None, login_shell.to_str().map(String::from));
+    shell_activation_for_user_shell(config_files, user_shell)
+}
+
+fn shell_activation_for_user_shell(
+    config_files: &ConfigMap,
+    user_shell: Option<ShellActivationShell>,
+) -> Vec<ShellActivationRequest> {
     let explicit_files = files::files_from_config_files(config_files);
     let explicit_edits = edits::edits_from_config_files(config_files);
     let mut merged: IndexMap<ShellActivationTarget, Option<ShellActivationMode>> = IndexMap::new();
     // config_files is ordered local -> global; reverse for global -> local
     for cf in config_files.values().rev() {
         if let Some(sys) = cf.bootstrap_config() {
+            let mut auto_entry = None;
             let mut shell_entries = vec![];
             let mut target_entries = vec![];
             for (key, value) in sys.mise_shell_activate {
-                if let Some(shell) = ShellActivationShell::parse(&key) {
+                if key == "auto" {
+                    match user_shell {
+                        Some(shell) => auto_entry = Some((key, shell, value)),
+                        None if value != toml::Value::Boolean(false) => warn!(
+                            "[bootstrap.mise_shell_activate].auto: MISE_SHELL or SHELL does not \
+                             name bash, zsh, or fish, ignoring entry"
+                        ),
+                        None => {}
+                    }
+                } else if let Some(shell) = ShellActivationShell::parse(&key) {
                     shell_entries.push((key, shell, value));
                 } else if let Some(target) = ShellActivationTarget::parse(&key) {
                     target_entries.push((key, target, value));
@@ -2177,7 +2210,7 @@ pub fn shell_activation_from_config_files(config_files: &ConfigMap) -> Vec<Shell
                     continue;
                 };
             }
-            for (key, shell, value) in shell_entries {
+            for (key, shell, value) in auto_entry.into_iter().chain(shell_entries) {
                 match shell_activation_setting(&key, value)
                     .filter(|setting| shell_activation_mode_supported(&key, shell, setting))
                 {
@@ -2239,6 +2272,19 @@ pub fn shell_activation_from_config_files(config_files: &ConfigMap) -> Vec<Shell
             })
         })
         .collect()
+}
+
+/// The shell `auto` stands for. `MISE_SHELL`, which `mise activate` exports,
+/// decides on its own when set; otherwise the file name of `SHELL`, which on
+/// unix is the account's login shell.
+fn detect_user_shell(
+    mise_shell: Option<String>,
+    shell: Option<String>,
+) -> Option<ShellActivationShell> {
+    let value = mise_shell.or(shell)?;
+    // `SHELL` may be a Windows path under Git Bash or MSYS2
+    let name = value.rsplit(['/', '\\']).next()?.to_lowercase();
+    ShellActivationShell::parse(name.strip_suffix(".exe").unwrap_or(&name))
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -4974,6 +5020,29 @@ value = []"#;
             merged.get(&("com.apple.dock".into(), "tilesize".into())),
             Some(&toml::Value::Integer(48))
         );
+    }
+
+    #[test]
+    fn test_detect_user_shell() {
+        let detect = |mise_shell: Option<&str>, shell: Option<&str>| {
+            detect_user_shell(mise_shell.map(String::from), shell.map(String::from))
+        };
+        assert_eq!(
+            detect(None, Some("/bin/zsh")),
+            Some(ShellActivationShell::Zsh)
+        );
+        assert_eq!(
+            detect(None, Some(r"C:\Git\usr\bin\Bash.EXE")),
+            Some(ShellActivationShell::Bash)
+        );
+        assert_eq!(
+            detect(Some("fish"), Some("/bin/zsh")),
+            Some(ShellActivationShell::Fish)
+        );
+        // an unsupported MISE_SHELL does not fall back to SHELL
+        assert_eq!(detect(Some("nu"), Some("/bin/zsh")), None);
+        assert_eq!(detect(None, Some("/bin/sh")), None);
+        assert_eq!(detect(None, None), None);
     }
 
     #[test]

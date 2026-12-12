@@ -129,6 +129,10 @@ pub struct ShellActivationTable {
 #[serde(deny_unknown_fields)]
 pub struct BootstrapMiseShellActivate {
     #[serde(default)]
+    /// a shell key for the user's own shell, bash, zsh, or fish, as named by MISE_SHELL or else SHELL; named keys override it
+    #[schemars(schema_with = "refs::bootstrap_shell_activation")]
+    pub auto: Option<BootstrapShellActivation>,
+    #[serde(default)]
     /// manage the activation blocks in ~/.bash_profile (shims) and ~/.bashrc (activate); a mode applies to both files
     #[schemars(schema_with = "refs::bootstrap_shell_activation")]
     pub bash: Option<BootstrapShellActivation>,

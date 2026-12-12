@@ -142,7 +142,7 @@ impl ShellActivationTarget {
     }
 
     pub(crate) fn expected_keys() -> &'static str {
-        "bash, zsh, fish, bash_profile, bashrc, zshenv, zprofile, or zshrc"
+        "auto, bash, zsh, fish, bash_profile, bashrc, zshenv, zprofile, or zshrc"
     }
 
     pub fn name(self) -> &'static str {
