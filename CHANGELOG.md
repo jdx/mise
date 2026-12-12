@@ -1,5 +1,68 @@
 # Changelog
 
+## [2026.12.7](https://github.com/jdx/mise/releases/tag/v2026.12.7) - 2026-12-12
+
+### 🚀 Features
+
+- **(skills)** support GitHub Enterprise hosts in [skills] and mise skills add by @jdx in [#16709](https://github.com/jdx/mise/pull/16709)
+
+### 🐛 Bug Fixes
+
+- **(core)** apply minimum_release_age to when Node.js releases were published by @jdx in [#16707](https://github.com/jdx/mise/pull/16707)
+- **(dotfiles)** keep symlink-each links when dot apply runs from a different directory by @jdx in [#16618](https://github.com/jdx/mise/pull/16618)
+- **(dotnet)** preserve working shared SDKs during macOS upgrades by @jdx in [#16681](https://github.com/jdx/mise/pull/16681)
+- **(exec)** explain why a line break can't be passed to a .cmd/.bat tool by @jdx in [#16693](https://github.com/jdx/mise/pull/16693)
+- **(exec)** start the tool when its full path makes a Windows command line too long by @jdx in [#16704](https://github.com/jdx/mise/pull/16704)
+- **(generate)** wait for mise install before devcontainer clients connect by @jdx in [#16657](https://github.com/jdx/mise/pull/16657)
+- **(lock)** honor quiet for human status output by @jdx in [#16659](https://github.com/jdx/mise/pull/16659)
+- **(task)** preserve task reports when running at a revision by @jdx in [#16660](https://github.com/jdx/mise/pull/16660)
+- **(upgrade)** run the most recently published release with version_order = "published_at" by @jdx in [#16705](https://github.com/jdx/mise/pull/16705)
+- **(vfox)** use the detected backend on the first install by @jdx in [#16680](https://github.com/jdx/mise/pull/16680)
+
+### 📚 Documentation
+
+- **(dot)** clarify unattended sync with tagged age recipients by @jdx in [#16678](https://github.com/jdx/mise/pull/16678)
+
+### 🧪 Testing
+
+- **(ci)** stabilize watcher fixtures and pipefail checks by @jdx in [#16679](https://github.com/jdx/mise/pull/16679)
+
+### 📦️ Dependency Updates
+
+- update rust crate nodejs-semver to v8 by @renovate[bot] in [#16628](https://github.com/jdx/mise/pull/16628)
+- update p521 to 0.14.1 for RUSTSEC-2026-0662 by @jdx in [#16677](https://github.com/jdx/mise/pull/16677)
+
+### 📦 Registry
+
+- add gh-stack and gh-actions-lock by @jdx in [#16616](https://github.com/jdx/mise/pull/16616)
+- add trzsz alias for trzsz-go by @jdx in [#16699](https://github.com/jdx/mise/pull/16699)
+- add droast by @jdx in [#16688](https://github.com/jdx/mise/pull/16688)
+- add fish by @jdx in [#16685](https://github.com/jdx/mise/pull/16685)
+- add trzsz as an alias for trzsz-go by @jdx in [#16686](https://github.com/jdx/mise/pull/16686)
+- add runs-on by @jdx in [#16687](https://github.com/jdx/mise/pull/16687)
+
+### Chore
+
+- **(ci)** update mbx action to v1.10.0 with the empty-volume fallback off by @jdx in [#16697](https://github.com/jdx/mise/pull/16697)
+
+### 📦 Aqua Registry Updates
+
+#### New Packages (5)
+
+- [`conn3xorg/conn3x`](https://github.com/conn3xorg/conn3x)
+- [`easyp-tech/easyp`](https://github.com/easyp-tech/easyp)
+- [`netbirdio/netbird`](https://github.com/netbirdio/netbird)
+- [`nitaking/azlogtail`](https://github.com/nitaking/azlogtail)
+- [`sattyamjjain/agent-audit-kit`](https://github.com/sattyamjjain/agent-audit-kit)
+
+#### Updated Packages (5)
+
+- [`EuroZig/git-native-issuez`](https://github.com/EuroZig/git-native-issuez)
+- [`concourse/concourse/fly`](https://github.com/concourse/concourse)
+- [`distribution/distribution/registry`](https://github.com/distribution/distribution)
+- [`fluxcd/flux2`](https://github.com/fluxcd/flux2)
+- [`miniscruff/changie`](https://github.com/miniscruff/changie)
+
 ## [2026.12.6](https://github.com/jdx/mise/releases/tag/v2026.12.6) - 2026-12-09
 
 ### 🚀 Features
