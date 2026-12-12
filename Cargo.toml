@@ -288,7 +288,7 @@ opentelemetry-otlp = { version = "0.33", default-features = false, features = [
 
 self-replace = { version = "1", optional = true }
 tar = { version = "0.4", optional = true }
-zipsign-api = { version = "0.2", optional = true }
+zipsign-api = { version = "0.3", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 exec = "0.3"
@@ -305,7 +305,7 @@ nix = { version = "0.32", features = [
 
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3", features = ["consoleapi", "minwindef"] }
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
   "Wdk_System_Threading",
   "Win32_Foundation",
   "Win32_Globalization",
@@ -338,7 +338,7 @@ aws-smithy-http-client = { version = "1", default-features = false, features = [
   "rustls-aws-lc",
 ] }
 insta = { version = "1", features = ["filters", "json"] }
-jsonschema = { version = "0.63", default-features = false }
+jsonschema = { version = "0.64", default-features = false }
 mockito = "1"
 opentelemetry_sdk = { version = "0.33", default-features = false, features = [
   "testing",
