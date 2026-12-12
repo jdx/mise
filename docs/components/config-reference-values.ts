@@ -19,6 +19,7 @@ export const values: Record<string, string> = {
   "skills.<key>.path": '"skills/web-design-guidelines"',
   "skills.<key>.ref": '"main"',
   "skills.<key>.patches": '["patches/web-design-guidelines.patch"]',
+  "skills.<key>.dirs": '[".claude/skills"]',
 
   // ---------------------------------------------------------------- tools
   "tools.<tool>.ref": '"main"',

@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+
+# `[skills.<name>].dirs` links a skill into only some of `skills.dirs`.
+
+mkdir project
+cd project || exit 1
+git init -q .
+for name in review triage; do
+  mkdir -p "skills/$name"
+  echo "# $name" >"skills/$name/SKILL.md"
+done
+cat >mise.toml <<EOF
+[settings.skills]
+dirs = [".agents/skills", ".claude/skills"]
+
+[skills.review]
+source = "path:skills/review"
+
+[skills.triage]
+source = "path:skills/triage"
+EOF
+
+assert_succeed "mise skills sync"
+assert "cat .agents/skills/triage/SKILL.md" "# triage"
+
+# Narrowing a linked skill leaves the link until it is pruned.
+echo 'dirs = [".claude/skills"]' >>mise.toml
+assert_succeed "mise skills sync"
+assert "cat .agents/skills/triage/SKILL.md" "# triage"
+assert_succeed "mise skills sync --prune"
+assert_fail "test -e .agents/skills/triage"
+assert "cat .claude/skills/triage/SKILL.md" "# triage"
+assert "cat .agents/skills/review/SKILL.md" "# review"
+assert "cat .claude/skills/review/SKILL.md" "# review"
+
+# So does the automatic sync.
+rm -rf .agents .claude
+MISE_SKILLS_AUTO_SYNC=1 assert_succeed "mise install"
+assert "cat .claude/skills/triage/SKILL.md" "# triage"
+assert_fail "test -e .agents/skills/triage"
+
+# `--dir` takes every skill.
+assert_succeed "mise skills sync --dir elsewhere"
+assert "cat elsewhere/triage/SKILL.md" "# triage"
+
+# A directory sync does not link into is reported.
+assert_contains "MISE_SKILLS_DIRS=.agents/skills mise skills sync 2>&1" "lists .claude/skills in"
+
+# A directory every skill is kept out of is not one with nothing declared.
+cp mise.toml mise.toml.keep
+sed -i.bak '/^\[skills.review\]/,+2d' mise.toml && rm mise.toml.bak
+assert_contains "MISE_SKILLS_DIRS=.agents/skills mise skills sync 2>&1" "going by"
+mv mise.toml.keep mise.toml
+
+# With no `skills.dirs`, `.claude/skills` is the default directory by its alias.
+rm -rf .agents .claude
+sed -i.bak '/^\[settings.skills\]/,+1d' mise.toml && rm mise.toml.bak
+assert_not_contains "mise skills sync 2>&1" "not a directory"
+assert "cat .claude/skills/triage/SKILL.md" "# triage"
+
+# A global skill picks from `global_dirs`, relative to home.
+mkdir -p "$MISE_CONFIG_DIR" "$HOME/mine/everywhere"
+echo "# everywhere" >"$HOME/mine/everywhere/SKILL.md"
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[settings.skills]
+global_dirs = [".agents/skills", ".copilot/skills"]
+
+[skills.everywhere]
+source = "path:mine/everywhere"
+dirs = ["~/.copilot/skills"]
+EOF
+assert_succeed "mise skills sync --global"
+assert "cat $HOME/.copilot/skills/everywhere/SKILL.md" "# everywhere"
+assert_fail "test -e $HOME/.agents/skills/everywhere"
+assert_contains "MISE_SKILLS_GLOBAL_DIRS=.agents/skills mise skills sync --global 2>&1" "skills.global_dirs"

@@ -25,6 +25,10 @@ use crate::skills::{PlannedSync, Skill, SkillsScope, SkillsTarget};
 /// `skills.prune` setting.
 /// A real directory or a link of your own at a skill's name is left alone and
 /// reported.
+///
+/// A `[skills]` entry with `dirs` is linked only into those directories, and
+/// --prune removes the links mise made for it in the others that sync links
+/// into. --dir takes every skill.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
@@ -87,6 +91,8 @@ impl SkillsSync {
         let prune = self.prune || settings.skills.prune;
         let mut collected = vec![];
         let mut warned = BTreeSet::new();
+        // some skill was there to link, and `dirs` kept it out of a directory
+        let mut left_out = false;
         for sync in syncs {
             let skills = crate::skills::scoped_skills(&config, sync.scope).await?;
             for missing in &skills.missing {
@@ -96,10 +102,19 @@ impl SkillsSync {
                     warned.insert(missing);
                 }
             }
-            collected.push((sync.target, skills.found));
+            // `--dir` names the directory outright, so it takes every skill
+            let all = skills.found.len();
+            let found = match self.dir {
+                Some(_) => skills.found,
+                None => crate::skills::skills_for(&sync.target, skills.found),
+            };
+            left_out |= found.len() < all;
+            collected.push((sync.target, found));
         }
         if !prune && collected.iter().all(|(_, skills)| skills.is_empty()) {
-            if warned.is_empty() {
+            if left_out {
+                miseprintln!("no skills for these directories, going by `dirs`; nothing to link");
+            } else if warned.is_empty() {
                 miseprintln!("no skills declared by the active tools or [skills]; nothing to link");
             } else {
                 miseprintln!("no skills installed; nothing to link");
