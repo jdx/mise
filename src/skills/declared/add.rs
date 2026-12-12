@@ -9,8 +9,9 @@ use eyre::{Report, Result, WrapErr, bail, ensure, eyre};
 use indexmap::IndexMap;
 use itertools::Itertools;
 use jiff::Timestamp;
-use mise_config::skills::{self, ROOT_PATH, SkillDecl};
+use mise_config::skills::{self, ROOT_PATH, SkillDecl, group_dir};
 
+use super::group::{holds_skill_md, skills_in};
 use super::{Declaration, Fetched, Pin, fetch, is_shared, write_entries, writes};
 use crate::config::config_file::mise_toml::MiseToml;
 use crate::config::config_file::{self, ConfigFile};
@@ -22,7 +23,7 @@ use crate::lockfile::skills::LockedSkill;
 use crate::lockfile::{self, Lockfile};
 use crate::toolset::ToolSource;
 use crate::ui::multi_progress_report::MultiProgressReport;
-use crate::{file, github, http, packslip, versions_host};
+use crate::{file, github, http, versions_host};
 
 /// What the command line asked to add.
 #[derive(Debug)]
@@ -172,6 +173,10 @@ fn entry(
         _ => path,
     };
     let name = name.unwrap_or_else(|| dir.rsplit('/').next().unwrap_or(dir));
+    ensure!(
+        group_dir(path).is_none(),
+        "{path:?} stands for several skills: add them with --all, or write the `path` in mise.toml to follow the directory"
+    );
     // the default branch is what no `ref` means
     let git_ref = git_ref.filter(|r| *r != "HEAD");
     let decl = SkillDecl::new(name, repo, path, git_ref)
@@ -304,51 +309,15 @@ fn searches(request: &AddRequest) -> Result<(String, Vec<Search>)> {
     Ok((location.repo, searches))
 }
 
-/// Whether the listing is of a skill's directory.
-fn holds_skill_md(listing: &github::RepoDir) -> bool {
-    listing
-        .entries
-        .iter()
-        .any(|entry| entry.name == "SKILL.md" && entry.kind == "file")
-}
-
-/// List one directory, refusing a listing that may have been cut short.
-async fn list(repo: &str, commit: &str, dir: &str) -> Result<github::RepoDir> {
-    let listing = github::list_repo_dir(repo, commit, skills::dir_in_repo(dir)).await?;
-    ensure!(
-        listing.entries.len() < packslip::CONTENTS_API_LIMIT,
-        "{dir} in {repo} lists {} entries, as many as GitHub returns for a directory, so some may be missing",
-        listing.entries.len()
-    );
-    Ok(listing)
-}
-
-/// The directories of `dir` that hold a SKILL.md. Only its direct children are
-/// looked at.
-async fn skills_in(repo: &str, commit: &str, dir: &str) -> Result<Result<Vec<String>, String>> {
-    let listing = match list(repo, commit, dir).await {
-        Ok(listing) => listing,
+/// The skills `--all` finds in `dir`, or why there are none to add.
+async fn search_dir(repo: &str, commit: &str, dir: &str) -> Result<Result<Vec<String>, String>> {
+    let found = match skills_in(repo, commit, dir).await {
+        Ok(found) => found,
         Err(err) if is_not_found(&err) => return Ok(Err(format!("{dir}: {err:#}"))),
         Err(err) => return Err(err),
     };
-    let mut found = vec![];
-    for child in &listing.entries {
-        if child.kind != "dir"
-            || child.name.starts_with('.')
-            || !file::is_plain_file_name(&child.name)
-        {
-            continue;
-        }
-        let path = match dir {
-            ROOT_PATH => child.name.clone(),
-            _ => format!("{dir}/{}", child.name),
-        };
-        if holds_skill_md(&list(repo, commit, &path).await?) {
-            found.push(path);
-        }
-    }
-    Ok(match (found.is_empty(), holds_skill_md(&listing)) {
-        (false, _) => Ok(found),
+    Ok(match (found.paths.is_empty(), found.is_skill) {
+        (false, _) => Ok(found.paths),
         (true, true) => Err(format!("{dir} is a skill itself, so add it without --all")),
         (true, false) => Err(format!("{dir} holds no directory with a SKILL.md")),
     })
@@ -385,7 +354,7 @@ async fn discover(
         };
         let mut entries = Candidate::new();
         for dir in &search.dirs {
-            match skills_in(&repo, &pin.commit, dir).await? {
+            match search_dir(&repo, &pin.commit, dir).await? {
                 Ok(found) => {
                     for skill in found {
                         entries.push(entry(&repo, &skill, git_ref, None)?);
@@ -493,7 +462,13 @@ fn check_policy(config: &Config, declaration: &Declaration) -> Result<()> {
 }
 
 /// Whether `err` says that what was asked for is not there.
-fn is_not_found(err: &Report) -> bool {
+pub(super) fn is_not_found(err: &Report) -> bool {
+    // their messages hold names, which may read as a status
+    if err.downcast_ref::<super::group::ChildListing>().is_some()
+        || err.downcast_ref::<super::group::Truncated>().is_some()
+    {
+        return false;
+    }
     versions_host::is_not_found(err)
         // GitHub answers 422 for a ref that names no commit
         || matches!(http::error_code(err), Some(404 | 422))

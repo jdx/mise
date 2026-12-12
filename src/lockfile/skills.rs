@@ -31,7 +31,10 @@ pub struct LockedSkill {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
     pub commit: String,
-    /// A digest of the files mise fetched.
+    /// A digest of the files mise fetched. The entry of a directory
+    /// (`path = "skills/*"`) has the names of the skills it held at `commit`
+    /// instead, as `members:a/b`: a field of its own would keep an older mise
+    /// from reading the lockfile at all.
     pub checksum: String,
 }
 

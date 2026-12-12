@@ -16,7 +16,11 @@ use serde::{Deserialize, Deserializer};
 #[schemars(extend(
     "not" = {"required": ["ref", "version"]},
     "if" = {"properties": {"source": {"type": "string", "pattern": "^path:"}}, "required": ["source"]},
-    "then" = {"properties": {"path": false, "ref": false, "version": false, "patches": {"type": "array", "maxItems": 0}}}
+    "then" = {"properties": {"path": false, "ref": false, "version": false, "patches": {"type": "array", "maxItems": 0}}},
+    "dependentSchemas" = {"patches": {"anyOf": [
+        {"properties": {"patches": {"type": "array", "maxItems": 0}}},
+        {"properties": {"path": {"type": "string", "pattern": r"^(?!(.*/)?\*$)"}}}
+    ]}}
 ))]
 pub struct SkillDecl {
     /// the repository that holds the skill, as `github:owner/repo` (`github:host/owner/repo` for a host in `github.enterprise_hosts`), or the skill's directory as `path:dir`, relative to the config root
@@ -25,9 +29,11 @@ pub struct SkillDecl {
         pattern = r"^(github:(?![Gg][Ii][Tt][Hh][Uu][Bb]\.[Cc][Oo][Mm]/)([A-Za-z0-9][A-Za-z0-9-]*(\.[A-Za-z0-9-]+)+/)?(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?$)[A-Za-z0-9_.-]+|path:[^\x00-\x1f\x7f-\x9f]+)$"
     ))]
     pub source: String,
-    /// the skill's directory in the repository, the one that holds SKILL.md, or `.` for the repository's root; `skills/<name>` when omitted
+    /// the skill's directory in the repository, the one that holds SKILL.md, or `.` for the repository's root; `skills/<name>` when omitted. A directory followed by `/*`, such as `skills/*`, declares every skill in it, each linked under its directory's name
     #[serde(default, deserialize_with = "deserialize_path")]
-    #[schemars(regex(pattern = r"^(\.|(?!.*(^|/)\.{0,2}(/|$))[^\\:\x00-\x1f\x7f-\x9f]+)$"))]
+    #[schemars(regex(
+        pattern = r"^(\.|\*|(?!.*(^|/)\.{0,2}(/|$))(?!(.*/)?\*/)[^\\:\x00-\x1f\x7f-\x9f]+)$"
+    ))]
     pub path: Option<String>,
     /// a branch, tag or commit; the repository's default branch when omitted
     #[serde(default, rename = "ref", deserialize_with = "deserialize_ref")]
@@ -97,6 +103,15 @@ impl SkillDecl {
         self.path
             .clone()
             .unwrap_or_else(|| format!("skills/{name}"))
+    }
+}
+
+/// The directory of a `path` that declares every skill in it, such as
+/// `skills` for `skills/*`, and [`ROOT_PATH`] for `*` alone.
+pub fn group_dir(path: &str) -> Option<&str> {
+    match path {
+        "*" => Some(ROOT_PATH),
+        _ => path.strip_suffix("/*"),
     }
 }
 
@@ -207,10 +222,15 @@ fn deserialize_path<'de, D: Deserializer<'de>>(
     let path = Option::<String>::deserialize(deserializer)?;
     if let Some(path) = &path
         && path != ROOT_PATH
-        && (!has_plain_segments(path) || path.contains(['\\', ':']))
+        && (!has_plain_segments(path)
+            || path.contains(['\\', ':'])
+            || group_dir(path)
+                .unwrap_or(path)
+                .split('/')
+                .any(|segment| segment == "*"))
     {
         return Err(D::Error::custom(format!(
-            "invalid skill path {path:?}: expected a directory relative to the repository root, with `/` between its parts, or `.` for the root"
+            "invalid skill path {path:?}: expected a directory relative to the repository root, with `/` between its parts, or `.` for the root; `*` can only be the last part, for every skill in a directory"
         )));
     }
     Ok(path)
@@ -284,6 +304,13 @@ pub fn deserialize_skills<'de, D: Deserializer<'de>>(
             "invalid skill {name:?}: a `path:` source is the skill's directory, so it takes no `path`, `ref`, `version` or `patches`; edit the directory instead"
         )));
     }
+    if let Some((name, _)) = skills.iter().find(|(_, decl)| {
+        !decl.patches.is_empty() && decl.path.as_deref().and_then(group_dir).is_some()
+    }) {
+        return Err(D::Error::custom(format!(
+            "invalid skills {name:?}: a `path` with `*` declares several skills, so it takes no `patches`; declare the one to patch on its own"
+        )));
+    }
     if let Some((name, _)) = skills
         .iter()
         .find(|(_, decl)| decl.git_ref.is_some() && decl.version.is_some())
@@ -334,6 +361,28 @@ mod tests {
         assert_eq!(dir_in_repo("a/b"), "a/b");
         let decl = SkillDecl::new("web", "o/r", ".", None).unwrap();
         assert_eq!(decl.path.as_deref(), Some("."));
+    }
+
+    #[test]
+    fn a_path_may_declare_every_skill_of_a_directory() {
+        let skills =
+            parse("[skills.web]\nsource = \"github:o/r\"\npath = \"a/skills/*\"\n").unwrap();
+        assert_eq!(group_dir(&skills["web"].path_for("web")), Some("a/skills"));
+        assert_eq!(group_dir("*"), Some(ROOT_PATH));
+        assert_eq!(group_dir("skills/web"), None);
+        // a `*` inside a name is a literal
+        for path in ["a*b", "a*", "**"] {
+            let body = format!("[skills.web]\nsource = \"github:o/r\"\npath = \"{path}\"\n");
+            let skills = parse(&body).unwrap();
+            assert_eq!(group_dir(&skills["web"].path_for("web")), None, "{path}");
+        }
+        for path in ["a/*/b", "*/a", "*/*"] {
+            let body = format!("[skills.web]\nsource = \"github:o/r\"\npath = \"{path}\"\n");
+            assert!(parse(&body).is_err(), "{path}");
+        }
+        let patched =
+            "[skills.web]\nsource = \"github:o/r\"\npath = \"s/*\"\npatches = [\"a.patch\"]\n";
+        assert!(parse(patched).is_err());
     }
 
     #[test]
