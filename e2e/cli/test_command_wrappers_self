@@ -131,3 +131,30 @@ assert "faketool again" "project:x:child"
 eval "$(mise hook-env -s bash --force)"
 assert "faketool again" "project:x:child"
 assert "faketool again" "project:x:child"
+
+# A managed tool that starts itself keeps the wrapper's `env` over the config's value.
+cat >"$MISE_DATA_DIR/installs/dummy/1.0.0/bin/faketool" <<'EOF2'
+#!/usr/bin/env bash
+if [ "$1" = again ]; then exec faketool child; fi
+echo "managed:${FAKETOOL_HOME:-unset}:$*"
+EOF2
+cat >mise.toml <<'EOF2'
+[tools]
+dummy = "1.0.0"
+
+[env]
+FAKETOOL_HOME = "from-env"
+
+[wrappers.faketool]
+command = "faketool"
+env = { FAKETOOL_HOME = "from-wrapper" }
+EOF2
+mise reshim
+assert "mise x -- faketool again" "managed:from-wrapper:child"
+assert "faketool again" "managed:from-wrapper:child"
+eval "$(mise hook-env -s bash --force)"
+assert "faketool again" "managed:from-wrapper:child"
+assert "faketool again" "managed:from-wrapper:child"
+eval "$(mise deactivate)"
+eval "$(mise activate bash --shims)"
+assert "faketool again" "managed:from-wrapper:child"
