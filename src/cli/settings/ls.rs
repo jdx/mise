@@ -92,7 +92,7 @@ impl SettingsLs {
                 }
             }
             rows.extend(ALL_TOML_CONFIG_FILES.iter().rev().flat_map(|source| {
-                match Settings::parse_settings_file(source) {
+                match Settings::settings_file_in_effect(source) {
                     Ok(partial) => match Row::from_partial(&partial, source) {
                         Ok(rows) => rows,
                         Err(e) => {

@@ -10,7 +10,7 @@ use crate::backend::Backend;
 use crate::config::{Config, Settings};
 use crate::duration::{parse_duration, parse_into_timestamp};
 
-const DEFAULT_MINIMUM_RELEASE_AGE: &str = "24h";
+pub(crate) const DEFAULT_MINIMUM_RELEASE_AGE: &str = "24h";
 const DISABLED_MINIMUM_RELEASE_AGE_CUTOFF: &str = "2099-01-01";
 
 /// The shortest and longest a release-age window keeps a cached version list.
@@ -85,6 +85,24 @@ pub(crate) enum BeforeDateSource {
     /// not disable installed-version fast paths, otherwise every resolution
     /// becomes a remote fetch (https://github.com/jdx/mise/discussions/10308).
     Default,
+}
+
+/// Whether the `minimum_release_age` value `age` holds releases back at least as long as
+/// `floor` does. A value that does not parse counts as strict, so that using it fails
+/// rather than a shorter wait taking its place.
+pub(crate) fn is_at_least_as_strict(age: &str, floor: &str) -> bool {
+    // `None` is no cutoff at all.
+    let cutoff = |value: &str| {
+        if parse_duration(value).is_ok_and(|duration| duration.is_zero()) {
+            return Ok(None);
+        }
+        parse_into_timestamp(value).map(Some)
+    };
+    match (cutoff(age), cutoff(floor)) {
+        (Err(_), _) | (_, Ok(None)) => true,
+        (Ok(Some(age)), Ok(Some(floor))) => age <= floor,
+        (Ok(None), _) | (_, Err(_)) => false,
+    }
 }
 
 /// Resolve the effective `minimum_release_age` cutoff.

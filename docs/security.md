@@ -540,7 +540,10 @@ These are skipped without an error, so resolution commands keep working:
 - Project [lazy tools](/dev-tools/shims.html#lazy-tools): mise writes no shims
   for their commands and does not install them on first use.
 - Project `[settings]`, so a repository cannot turn off verification or redirect
-  a backend.
+  a backend. The exception is
+  [`minimum_release_age`](#minimum-release-age): a project value applies when it
+  holds releases back at least as long as global or system config does, or the
+  24-hour default when neither sets one. A shorter project value is ignored.
 - The `packslip:` backend's
   [`trust = "vendor"`](/dev-tools/backends/packslip.html#trust) option, unless a
   `[tools]` entry of global or system config sets it for the same tool, so a
