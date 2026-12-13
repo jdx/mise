@@ -91,3 +91,22 @@ assert "faketool f" "project:x:f"
 eval "$(mise hook-env -s bash --force)"
 assert "faketool g" "project:x:g"
 assert "faketool g" "project:x:g"
+
+# The wrapper's `env` wins over the config's own value for the same variable.
+cat >mise.toml <<'EOF2'
+[tools]
+dummy = "1.0.0"
+
+[env]
+FAKETOOL_HOME = "from-env"
+
+[wrappers.faketool]
+command = "faketool"
+env = { FAKETOOL_HOME = "from-wrapper" }
+EOF2
+mise reshim
+assert "mise x -- faketool h" "managed:from-wrapper:h"
+assert "faketool h" "managed:from-wrapper:h"
+eval "$(mise hook-env -s bash --force)"
+assert "faketool i" "managed:from-wrapper:i"
+assert "faketool i" "managed:from-wrapper:i"
