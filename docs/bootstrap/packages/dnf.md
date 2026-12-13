@@ -184,7 +184,8 @@ A package stays if any of these holds:
 mise computes the list from the rpm database, so a preview changes nothing. It
 ignores versions, so where several installed packages could satisfy a dependency,
 all of them stay. Removal is one `dnf remove` of the listed packages; mise does
-not change their install reasons. Fedora Atomic hosts cannot be pruned.
+not change their install reasons. Hosts booted from an ostree image, such as
+Fedora Atomic ones, cannot be pruned.
 
 mise does not know what else your system needs to boot or log in, such as
 firmware or network tools. Declare those, or their groups, before you confirm.

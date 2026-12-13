@@ -134,14 +134,17 @@ async fn group_members(group: &str) -> Result<Vec<String>> {
         if !seen.insert(name.clone()) {
             continue;
         }
-        let mut info = parse_group_info(&output("dnf", &["-q", "group", "info", &name]).await?);
-        // dnf5 describes environments separately, dnf4 has no such command
-        if !info.found {
-            info = output("dnf", &["-q", "environment", "info", &name])
-                .await
-                .map(|out| parse_group_info(&out))
-                .unwrap_or_default();
-        }
+        let group = output("dnf", &["-q", "group", "info", &name])
+            .await
+            .map(|out| parse_group_info(&out));
+        let info = match group {
+            Ok(info) if info.found => info,
+            // dnf5 describes environments separately, dnf4 has no such command
+            group => match output("dnf", &["-q", "environment", "info", &name]).await {
+                Ok(out) => parse_group_info(&out),
+                Err(_) => group?,
+            },
+        };
         if !info.found {
             bail!("dnf does not know the group {name:?}, so what it keeps is unknown");
         }
@@ -287,10 +290,17 @@ impl<'a> Dependency<'a> {
     }
 
     fn parse_tokens(tokens: &mut std::iter::Peekable<std::vec::IntoIter<&'a str>>) -> Self {
+        // a parenthesized expression, or a name with its version comparison
         let next =
             |tokens: &mut std::iter::Peekable<std::vec::IntoIter<&'a str>>| match tokens.next() {
                 Some("(") => Self::parse_tokens(tokens),
-                name => Self::Name(name.unwrap_or_default()),
+                name => {
+                    let comparison = |t: &&str| matches!(*t, "<" | "<=" | "=" | ">=" | ">");
+                    if tokens.next_if(comparison).is_some() {
+                        tokens.next();
+                    }
+                    Self::Name(name.unwrap_or_default())
+                }
             };
         let mut operands = vec![next(tokens)];
         let mut any = false;
@@ -310,10 +320,6 @@ impl<'a> Dependency<'a> {
                 "or" => {
                     any = true;
                     operands.push(next(tokens));
-                }
-                // a version comparison: skip the version
-                "<" | "<=" | "=" | ">=" | ">" => {
-                    tokens.next();
                 }
                 _ => {}
             }
@@ -477,6 +483,8 @@ P\tgpg-pubkey\t(none)\t1-1
             ["a", "b.so()(64bit)", "c", "e"]
         );
         assert_eq!(names("(a unless b)"), ["a"]);
+        // the comparison belongs to the condition, so `else` is still found
+        assert_eq!(names("(a >= 1 if b >= 2 else c < 3)"), ["a", "c"]);
     }
 
     #[test]

@@ -180,9 +180,8 @@ impl SystemPrune {
         if let Some(reason) = manager.unavailable_reason_async().await {
             bail!("{} is not available: {reason}", self.manager);
         }
-        // only an image-based host can uninstall with dnf, through rpm-ostree
-        if matches!(distro, Distro::Dnf) && manager.supports_remove() {
-            bail!("dnf: cannot prune a host that layers packages with rpm-ostree");
+        if matches!(distro, Distro::Dnf) && system::packages::dnf::ostree_booted() {
+            bail!("dnf: cannot prune a host booted from an ostree image");
         }
         if Settings::safe_mode() {
             bail!(

@@ -53,6 +53,12 @@ case "$*" in
 "-q group info tools")
 	printf 'Group: Tools\n Mandatory Packages:\n   member\n'
 	;;
+"-q group info env-only")
+	exit 1
+	;;
+"-q environment info env-only")
+	printf 'Id : env-only\nRequired groups : tools\n'
+	;;
 "-q "*" info nope")
 	echo 'Warning: Group nope does not exist.'
 	;;
@@ -84,6 +90,14 @@ assert "mise bootstrap packages prune -m dnf --dry-run" "remove dnf:stray.x86_64
 # never removes anything unattended without --yes
 assert_fail "env -u CI MISE_YES=0 mise bootstrap packages prune -m apt </dev/null 2>&1" "without confirmation"
 assert_fail "env -u CI MISE_YES=0 mise bootstrap packages prune -m dnf </dev/null 2>&1" "without confirmation"
+
+# an environment that `group info` rejects is still found
+cat <<EOF >mise.toml
+[bootstrap.packages]
+"dnf:app" = "latest"
+"dnf:@^env-only" = "latest"
+EOF
+assert "mise bootstrap packages prune -m dnf --dry-run" "remove dnf:stray.x86_64@1.0-1"
 
 # a group whose members are unknown stops the prune
 cat <<EOF >mise.toml
