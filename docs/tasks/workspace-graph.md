@@ -305,8 +305,12 @@ A matching task is also selected, whatever its project, when:
   `depends` to follow a generated or ignored file. Files that match
   `affected_ignore`, and lockfiles and root workspace manifests that mise
   attributes to projects, do not count. A `sources` entry that uses the task's
-  arguments is not matched. For a remote task, only the `sources` and `depends`
-  in its TOML definition count, not the headers of its script.
+  arguments is not matched.
+
+mise does not fetch a remote task only to read its script headers. For a
+matched remote task, `sources` count only from its TOML definition, and header
+`depends` are read only when the TOML definition has `depends` too. A remote
+task reached as a dependency is fetched, so its headers count.
 
 If mise cannot resolve a task's dependencies, it warns and does not select the
 task through them.

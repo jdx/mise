@@ -181,7 +181,7 @@ check="mise run --affected --affected-json check"
 assert "$check | jq -r '.tasks[].name'" "//args:check"
 assert_contains "$check 2>&1" "cannot check whether //broken:check is affected"
 # The report keeps a task whose dependencies cannot be resolved.
-assert "mise run --affected --affected-json //broken:cycle 2>/dev/null | jq -c '.tasks[0].dependencies'" "null"
+assert "mise run --affected --affected-json //broken:cycle 2>/dev/null | jq -c '[.tasks[] | [.name, .dependencies]]'" '[["//broken:cycle",null]]'
 # --skip-deps runs a task its sources select, whatever its dependencies.
 assert_contains "mise run --force -o prefix --affected --skip-deps //broken:cycle 2>&1" "[//broken:cycle] cycle"
 
