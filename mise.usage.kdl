@@ -7655,7 +7655,7 @@ Overrides the `minimum_release_age` setting. Supports absolute dates such as "20
         arg <SOURCE> help="A GitHub URL, or a repository as `github:owner/repo`" help_long=#"""
 A GitHub URL, or a repository as `github:owner/repo`
 
-For a host in the `github.enterprise_hosts` setting, its URL or `github:host/owner/repo`
+For a host in the `github.enterprise_hosts` setting, its URL or `github:host/owner/repo`. For any other git repository, `git::<url>`, optionally followed by `//directory` and `?ref=name`
 """#
         arg "[PATH]…" help="Directories of the repository that each hold a SKILL.md; `.` for the root" required=#false var=#true
         example "mise skills add https://github.com/anthropics/skills/tree/main/skills/pdf" help="Add the skill a URL points to"
