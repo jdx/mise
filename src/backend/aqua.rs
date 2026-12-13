@@ -814,11 +814,13 @@ impl Backend for AquaBackend {
 
         if let Some((needed, host)) = unmet_glibc(&srcs).await {
             let problem = format!("{filename} needs glibc {needed}, but this host has {host}");
-            // A lockfile pin is the user's choice of archive, so it is not swapped.
-            let pinned = requested
-                .lock_platforms
-                .get(&self.get_platform_key())
-                .is_some_and(|p| p.url.is_some() || p.checksum.is_some());
+            // A lockfile pin is the user's choice of archive, so it is not swapped. A
+            // locked URL that was rejected above as stale pins nothing.
+            let pinned = validated_url.is_some()
+                || requested
+                    .lock_platforms
+                    .get(&self.get_platform_key())
+                    .is_some_and(PlatformInfo::is_pinned_without_url);
             if !pinned && self.replaced_registry_asset(&original_pkg, &v, &filename)? {
                 info!(
                     "{}: {problem}; using the asset the registry names",

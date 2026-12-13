@@ -49,6 +49,11 @@ assert_contains "cat mise.lock" "unknown-linux-musl.tar.gz"
 # Only the host's entry: other platforms are locked without a binary to read.
 assert_not_contains "cat mise.lock" "$(uname -m)-unknown-linux-gnu"
 
+# A locked URL that no longer matches the registry is refreshed, so it pins nothing.
+sed -i -e 's|/bat-v0.27.0-|/bat-old-v0.27.0-|' -e '/^checksum/d' mise.lock
+assert_contains "mise install --force 2>&1" "using the asset the registry names"
+assert_contains "mise which bat" "unknown-linux-musl/bat"
+
 # Asking for glibc keeps the gnu build, with a warning.
 cat <<'EOF_MISE' >mise.toml
 [tools]
