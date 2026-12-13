@@ -123,6 +123,10 @@ assert "mise lock dummy --platform $PLATFORM"
 assert "mise lock --check dummy --platform $PLATFORM"
 assert_fail "mise lock --check not-a-tool --platform $PLATFORM"
 assert "mise lock asdf:dummy --platform $PLATFORM"
+assert "MISE_LOCKFILE_MODE=generate mise lock asdf:dummy --platform $PLATFORM"
+# A run that does not target the version file's lockfile still refuses it.
+assert_fail "MISE_LOCKFILE_MODE=generate mise lock --local dummy --platform $PLATFORM" "not configured"
+assert_fail "mise lock --global --check dummy --platform $PLATFORM" "not configured"
 assert "mise lock --check asdf:dummy --platform $PLATFORM"
 
 # An entry left from before opting out pins neither a command-line version nor
@@ -141,6 +145,8 @@ assert_not_contains "mise tool dummy" "asdf:tiny"
 # A .tool-versions entry outranks the version file, so the tool's entries stay.
 echo "dummy 1" >.tool-versions
 assert_contains "mise install --dry-run dummy@1 2>&1" "dummy@1.0.0"
+assert_fail "MISE_LOCKFILE_MODE=generate mise lock dummy --platform $PLATFORM" "not configured"
+assert_fail "mise lock --check dummy --platform $PLATFORM" "not configured"
 rm .tool-versions
 
 # An empty list declares nothing, so it does not outrank the version file.

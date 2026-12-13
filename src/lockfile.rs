@@ -4273,52 +4273,62 @@ fn lockfile_path_for_tool_source_with_root(
         ToolSource::MiseToml(path) | ToolSource::MiseTomlDaemon(path) => {
             Some(lockfile_path_for_config(path, monorepo_root))
         }
+        // Opted out: the version file is the pin, so no lockfile holds one.
+        ToolSource::IdiomaticVersionFile(_)
+            if !Settings::get().lockfile_idiomatic_version_files =>
+        {
+            None
+        }
         ToolSource::IdiomaticVersionFile(path) => {
-            // Opted out: the version file is the pin, so no lockfile holds one.
-            if !Settings::get().lockfile_idiomatic_version_files {
-                return None;
-            }
-            let loaded = config
-                .config_files
-                .iter()
-                .enumerate()
-                .filter(|(_, (_, cf))| cf.source().is_mise_toml())
-                .filter_map(|(idx, (config_path, cf))| {
-                    let root = cf.project_root().unwrap_or_else(|| cf.config_root());
-                    let is_base = !is_local_config(config_path)
-                        && extract_env_from_config_path(config_path).is_none();
-                    path.starts_with(&root).then(|| {
-                        (
-                            root.components().count(),
-                            is_base,
-                            // Tie-break same-root base configs by config_files order.
-                            idx,
-                            lockfile_path_for_config(config_path, monorepo_root),
-                        )
-                    })
-                })
-                .max_by_key(|(root_depth, is_base, idx, _)| (*root_depth, *is_base, *idx));
-            // From a monorepo root, a sub-project's mise.toml is not loaded, but its
-            // lockfile still owns the version files beneath it.
-            let unloaded = config.monorepo_root().and_then(|root| {
-                let (config_path, depth) = unloaded_monorepo_config(path, &root)?;
-                Some((depth, lockfile_path_for_config(&config_path, monorepo_root)))
-            });
-            match (loaded, unloaded) {
-                (Some((depth, _, _, _)), Some((unloaded_depth, lockfile)))
-                    if unloaded_depth > depth =>
-                {
-                    Some(lockfile)
-                }
-                (Some((_, _, _, lockfile)), _) => Some(lockfile),
-                (None, Some((_, lockfile))) => Some(lockfile),
-                (None, None) => None,
-            }
+            lockfile_path_for_version_file(config, path, monorepo_root)
         }
         // The current directory's monorepo root does not apply to a stub
         // that lives elsewhere; it derives its own.
         ToolSource::ToolStub(path) => lockfile_path_for_tool_stub(path),
         _ => None,
+    }
+}
+
+/// The lockfile a version file's tools belong to, whether or not
+/// `lockfile_idiomatic_version_files` lets them into it.
+pub fn lockfile_path_for_version_file(
+    config: &Config,
+    path: &Path,
+    monorepo_root: Option<&Path>,
+) -> Option<(PathBuf, bool)> {
+    let loaded = config
+        .config_files
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, cf))| cf.source().is_mise_toml())
+        .filter_map(|(idx, (config_path, cf))| {
+            let root = cf.project_root().unwrap_or_else(|| cf.config_root());
+            let is_base = !is_local_config(config_path)
+                && extract_env_from_config_path(config_path).is_none();
+            path.starts_with(&root).then(|| {
+                (
+                    root.components().count(),
+                    is_base,
+                    // Tie-break same-root base configs by config_files order.
+                    idx,
+                    lockfile_path_for_config(config_path, monorepo_root),
+                )
+            })
+        })
+        .max_by_key(|(root_depth, is_base, idx, _)| (*root_depth, *is_base, *idx));
+    // From a monorepo root, a sub-project's mise.toml is not loaded, but its
+    // lockfile still owns the version files beneath it.
+    let unloaded = config.monorepo_root().and_then(|root| {
+        let (config_path, depth) = unloaded_monorepo_config(path, &root)?;
+        Some((depth, lockfile_path_for_config(&config_path, monorepo_root)))
+    });
+    match (loaded, unloaded) {
+        (Some((depth, _, _, _)), Some((unloaded_depth, lockfile))) if unloaded_depth > depth => {
+            Some(lockfile)
+        }
+        (Some((_, _, _, lockfile)), _) => Some(lockfile),
+        (None, Some((_, lockfile))) => Some(lockfile),
+        (None, None) => None,
     }
 }
 
