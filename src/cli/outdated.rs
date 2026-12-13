@@ -190,7 +190,6 @@ impl Outdated {
                         filter_tools: named,
                         exclude_tools: None,
                         named_tools: named,
-                        honor_bump_option: false,
                         show_progress: false,
                         select: &|_| true,
                     },
@@ -198,22 +197,11 @@ impl Outdated {
                 .await;
             // A tool whose backend-wide lookup failed may be out of date too.
             checked.unchecked.extend(bumps.unchecked);
-            let available = bumps.outdated.iter().filter(|o| o.bump.is_some());
-            // A tool that sets `bump = false` shows up in `--bump` only when named.
-            let names = available
-                .clone()
-                .map(|o| o.name.as_str())
-                .collect::<Vec<_>>();
-            available.clone().next().is_some().then(|| {
-                if available
-                    .clone()
-                    .any(|o| !o.tool_request.options().bump_enabled())
-                {
-                    format!("mise outdated --bump {}", names.join(" "))
-                } else {
-                    "mise outdated --bump".to_string()
-                }
-            })
+            bumps
+                .outdated
+                .iter()
+                .any(|o| o.bump.is_some())
+                .then(|| "mise outdated --bump".to_string())
         } else {
             None
         };
