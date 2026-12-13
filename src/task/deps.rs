@@ -262,6 +262,12 @@ impl Deps {
                 // prevent infinite loop
                 continue;
             }
+            // Cleared before rendering, which leaves an empty list alone, so an argument these
+            // cannot resolve does not stop the walk.
+            if depends_only {
+                a.depends_post.clear();
+                a.wait_for.clear();
+            }
             // Re-render runtime templates with usage values (including defaults)
             // so {{usage.*}} resolves before graph construction and freshness checks.
             if a.has_usage_runtime_templates() {
@@ -287,10 +293,6 @@ impl Deps {
             // Update the graph node with the fetched version of the task
             // (add_idx may have returned an existing index with an unfetched task)
             graph[a_idx] = a.clone();
-            if depends_only {
-                a.depends_post.clear();
-                a.wait_for.clear();
-            }
             let resolved = a.resolve_depends(config, &all_tasks_to_run).await?;
             for b in resolved.depends {
                 let b = fetch_remote_task(&fetcher, config, b.with_run_phase(a.run_phase)).await?;

@@ -210,6 +210,13 @@ usage = 'arg "<target>"'
 run = "echo dispatch"
 depends = ["//lib:{{usage.target}}"]
 tags = ["dispatch"]
+
+# Its cleanup names something no argument provides.
+[tasks.cleanup]
+usage = 'arg "<target>"'
+run = "echo cleanup"
+depends = ["//lib:{{usage.target}}"]
+depends_post = ["//lib:{{usage.missing.name}}"]
 TOML
 cat >>lib/mise.toml <<'TOML'
 
@@ -233,6 +240,7 @@ git commit -qam 'lib: v6'
 assert "mise run --affected --affected-json through 2>/dev/null | jq -c '.tasks'" "[]"
 assert_not_contains "mise run --affected --affected-json --tag dispatch '//...:*' one 2>&1" "cannot check"
 assert "mise run --affected --affected-json --tag dispatch '//...:*' one 2>/dev/null | jq -c '[.tasks[] | [.name, .reasons[0].task]]'" '[["//usage:dispatch","//lib:one"]]'
+assert "mise run --affected --affected-json //usage:cleanup one 2>/dev/null | jq -c '[.tasks[].reasons[].task]'" '["//lib:one"]'
 assert "mise run --affected --affected-json //usage:dispatch one ::: //usage:dispatch two 2>/dev/null | jq -c '[.tasks[].reasons[].task]'" '["//lib:one","//lib:two"]'
 
 # A dependency's cleanup task that does not exist does not hide what it needs.
