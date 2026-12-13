@@ -1049,7 +1049,7 @@ impl BackendArg {
     ) {
         if let Some((locked, registry)) = self.superseded_locked_backend(version, checksum_forced) {
             // `mise backends switch` refuses a backend that cannot install here.
-            if crate::backend::platform_unsupported_reason(&self.short, &registry, version)
+            if crate::backend::platform_unsupported_reason(&self.short, &registry, version, None)
                 .await
                 .is_some()
             {

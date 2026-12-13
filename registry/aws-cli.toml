@@ -1,6 +1,21 @@
 aliases = ["aws", "awscli"]
-backends = [{ full = "aqua:aws/aws-cli", options = { symlink_bins = "true" } }]
 description = "The AWS Command Line Interface (AWS CLI v2) is a unified tool that provides a consistent interface for interacting with all parts of Amazon Web Services"
-os = ["linux", "macos"]
+os = ["linux", "macos", "windows"]
 test = { cmd = "aws --version", expected = "aws-cli/{{version}}" }
 version_order = "source"
+
+[[backends]]
+full = "aqua:aws/aws-cli"
+
+[backends.options]
+symlink_bins = "true"
+
+# The aqua package has no Windows build, so Windows installs AWS's MSI. ARM64 gets
+# the x64 one: AWS publishes no ARM64 build for Windows.
+[backends.options.platforms.windows-arm64]
+bin_path = "Amazon/AWSCLIV2"
+url = "https://awscli.amazonaws.com/AWSCLIV2-{{ version }}.msi"
+
+[backends.options.platforms.windows-x64]
+bin_path = "Amazon/AWSCLIV2"
+url = "https://awscli.amazonaws.com/AWSCLIV2-{{ version }}.msi"

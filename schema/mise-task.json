@@ -1608,6 +1608,18 @@
             },
             {
               "$ref": "#/$defs/tool_aqua_options"
+            },
+            {
+              "properties": {
+                "platforms": {
+                  "description": "per-platform option overrides",
+                  "$ref": "#/$defs/tool_http_platforms"
+                },
+                "platform": {
+                  "description": "per-platform option overrides (alias of platforms)",
+                  "$ref": "#/$defs/tool_http_platforms"
+                }
+              }
             }
           ],
           "type": "object"
