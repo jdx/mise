@@ -331,9 +331,11 @@ impl From<OutdatedSkill> for SkillRow {
 /// PowerShell, or a POSIX shell. cmd.exe passes single quotes through, so prefer
 /// none, then double quotes.
 pub(super) fn quote_tool_name(name: &str) -> Cow<'_, str> {
-    if name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || "-_.:/@+=,%#".contains(c))
+    // A leading `#` starts a comment, and a leading `@` splats in PowerShell.
+    if !name.starts_with(['#', '@'])
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.:/@+=,%#".contains(c))
     {
         name.into()
     } else if !name.contains(['"', '$', '`', '\\', '!']) {
@@ -366,5 +368,7 @@ mod tests {
         );
         assert_eq!(quote_tool_name("http:a?x&y"), "\"http:a?x&y\"");
         assert_eq!(quote_tool_name("a$b"), "'a$b'");
+        assert_eq!(quote_tool_name("#node"), "\"#node\"");
+        assert_eq!(quote_tool_name("@node"), "\"@node\"");
     }
 }
