@@ -259,6 +259,13 @@
       "pattern": "^https?://[^{}\\s]+$",
       "description": "Project homepage or repository, shown by `mise tool` and linked from the registry page. Set it when the URL inferred from the first backend is missing or wrong"
     },
+    "version_aliases": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "Names a version can be requested by, mapped to the version they stand for"
+    },
     "version_order": {
       "type": "string",
       "enum": ["source", "semver"],

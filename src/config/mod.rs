@@ -1523,14 +1523,18 @@ impl Config {
         Ok(map)
     }
 
-    /// An alias that needs no network: a configured or backend-provided one.
+    /// An alias that needs no network: a configured, backend-provided or
+    /// registry one.
     pub fn resolve_static_alias(&self, backend: &ABackend, v: &str) -> Result<Option<String>> {
         if let Some(plugin_aliases) = self.all_aliases.get(&backend.ba().short)
             && let Some(alias) = plugin_aliases.versions.get(v)
         {
             return Ok(Some(alias.clone()));
         }
-        Ok(backend.get_aliases()?.get(v).cloned())
+        if let Some(alias) = backend.get_aliases()?.get(v) {
+            return Ok(Some(alias.clone()));
+        }
+        Ok(backend.ba().registry_version_alias(v).map(String::from))
     }
 
     pub async fn resolve_alias(&self, backend: &ABackend, v: &str) -> Result<String> {

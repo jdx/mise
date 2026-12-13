@@ -156,6 +156,7 @@ version_order = "semver"
 | ----------------- | --------------- | ---------------------------------------------------------------------------------------------------- |
 | `backends`        | yes             | Backends in order of preference; see [backend entries](#backend-entries)                             |
 | `version_order`   | yes             | `semver` or `source`; see [version order](#version-order)                                            |
+| `version_aliases` | no              | Version names mapped to what they stand for, such as `stable = "latest"`                             |
 | `description`     | expected        | One line, shown by `mise search` and on the [registry page](/registry.html)                          |
 | `test`            | for new entries | The installation check; see [tool tests](#tool-testing)                                              |
 | `bins`            | often           | Executable names, used to create shims before the tool is installed; see [executables](#executables) |

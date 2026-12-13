@@ -13,3 +13,7 @@ assert_contains "mise ls-remote flutter" "3.22.1"
 # Quick verification that flutter@3.22.1 resolves without error
 # Using --dry-run to avoid actual download
 assert_succeed "mise install flutter@3.22.1 --dry-run"
+
+# The stable channel name stands for the newest stable release
+assert "mise latest flutter@stable" "$(mise latest flutter)"
+assert_contains "mise install flutter@stable --dry-run 2>&1" "flutter@$(mise latest flutter)"
