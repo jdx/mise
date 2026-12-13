@@ -95,6 +95,7 @@ PROXY
 run_case() {
   local mode=$1
   local version=$2
+  local extra_version=$3
   local case_root="$ROOT/$mode"
   local prefix="$case_root/prefix"
   local bin="$prefix/bin"
@@ -165,12 +166,25 @@ EOF
     assert_contains "readlink '$case_root/data/installs/rust/$version'" "$bin"
     assert_contains "grep -c '^toolchain install' '$prefix/state/rustup.log'" "1"
 
+    # A later process inherits the default homes and the proxy links that
+    # `mise env` exports, as between two steps of a CI job.
+    (
+      eval "$(mise env -s bash)"
+      assert_contains "printenv CARGO_HOME" "$home/.cargo"
+      assert_contains "printenv PATH" "rust-proxies/"
+      mise install
+      assert_contains "grep -c '^toolchain install' '$prefix/state/rustup.log'" "1"
+      mise install "rust@$extra_version"
+      assert_contains "readlink '$case_root/data/installs/rust/$extra_version'" "$bin"
+      assert_contains "grep -c '^toolchain install' '$prefix/state/rustup.log'" "2"
+    )
+
     # Initializing the default Rust homes later must not take ownership away
     # from the external provider recorded by the mise install symlink.
     mkdir -p "$home/.cargo/bin" "$home/.rustup"
     touch "$home/.cargo/bin/cargo" "$home/.rustup/settings.toml"
     mise install
-    assert_contains "grep -c '^toolchain install' '$prefix/state/rustup.log'" "1"
+    assert_contains "grep -c '^toolchain install' '$prefix/state/rustup.log'" "2"
     assert_contains "mise exec -- sh -c 'command -v rustc'" "rust-proxies/"
     assert_contains "mise exec -- rustc -V" "rustc $version (external provider)"
 
@@ -180,7 +194,7 @@ EOF
     export PATH="$alternate_bin:$PATH"
 
     mise install
-    assert_contains "grep -c '^toolchain install' '$prefix/state/rustup.log'" "1"
+    assert_contains "grep -c '^toolchain install' '$prefix/state/rustup.log'" "2"
     assert "test ! -e '$alternate/state/toolchains/$version'"
 
     # Explicit Rust homes take ownership consistently, including execution
@@ -214,5 +228,5 @@ EOF
   assert "test ! -e '$prefix/state/rustup-init.log'"
 }
 
-run_case current 1.80.0
-run_case legacy 1.81.0
+run_case current 1.80.0 1.82.0
+run_case legacy 1.81.0 1.83.0

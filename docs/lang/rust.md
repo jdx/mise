@@ -90,7 +90,9 @@ When `~/.rustup` and `~/.cargo` have not been set up and no home is configured,
 mise reuses a rustup installed by a package manager such as Homebrew, APT or
 pacman. Your `PATH` must contain a directory with the `rustup`, `cargo` and
 `rustc` proxies. With an explicit Rust or Cargo home, mise runs its own rustup
-setup instead.
+setup instead. A `RUSTUP_HOME` or `CARGO_HOME` environment variable that names
+the default directory is not an explicit home, because `mise env` and activation
+export those variables themselves.
 
 `cargo install` puts binaries in `$CARGO_HOME/bin`, which is on `PATH` and
 shared by every toolchain. To pin a Rust CLI per project, install it with the
