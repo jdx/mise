@@ -766,7 +766,10 @@ impl Backend for AquaBackend {
         let mise_bins_dir = tv.install_path().join(MISE_BINS_DIR);
         let request_options = tv.request.options().literal();
         let opts = AquaOptions::new(&request_options);
-        if opts.symlink_bins() || mise_bins_dir.is_dir() {
+        // An install made before `symlink_bins` was turned on (by the user, or by a
+        // registry entry that gained it) has no `.mise-bins`. It keeps its old bin
+        // paths until it is reinstalled, rather than dropping off PATH.
+        if mise_bins_dir.is_dir() {
             return Ok(vec![runtime_path.join(MISE_BINS_DIR)]);
         }
 
@@ -4087,6 +4090,12 @@ impl AquaBackend {
             Self::ensure_binaries_run_on_android(&srcs)?;
         }
 
+        if opts.symlink_bins() {
+            // Made even when none of the declared bins exist, so that `list_bin_paths`
+            // never takes this install for one made before `symlink_bins` was turned
+            // on and exposes everything next to the declared bins.
+            file::create_dir_all(tv.install_path().join(MISE_BINS_DIR))?;
+        }
         if opts.symlink_bins() || selected_libc_sibling {
             self.create_symlink_bin_dir(tv, &srcs)?;
         }
