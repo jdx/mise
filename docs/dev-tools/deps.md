@@ -255,6 +255,16 @@ mise WARN  deps: npm (package-lock.json changed); run `mise deps`
 mise checks when you enter the directory, and again at the next prompt after
 one of those providers' `sources` changes, for example after a `git pull`.
 
+To be reminded while a provider stays stale, set
+[`status.deps_stale_reminder`](/configuration/settings.html#status.deps_stale_reminder)
+to an interval. The warning then repeats at the first prompt after that much
+time, until you run `mise deps`:
+
+```toml
+[settings]
+status.deps_stale_reminder = "1h"
+```
+
 To turn the warning off, set
 [`status.show_deps_stale`](/configuration/settings.html#status.show_deps_stale)
 to `false`:

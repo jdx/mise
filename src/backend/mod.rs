@@ -1002,9 +1002,14 @@ pub fn removed_backend_error(short: &str) -> Option<String> {
 
 /// [`Backend::platform_unsupported_reason`] for the backend `full` of the tool
 /// `short`.
-pub async fn platform_unsupported_reason(short: &str, full: &str, version: &str) -> Option<String> {
+pub async fn platform_unsupported_reason(
+    short: &str,
+    full: &str,
+    version: &str,
+    request_options: Option<&ToolVersionOptions>,
+) -> Option<String> {
     arg_to_backend(BackendArg::new(short.to_string(), Some(full.to_string())))?
-        .platform_unsupported_reason(version)
+        .platform_unsupported_reason(version, request_options)
         .await
 }
 
@@ -1433,7 +1438,7 @@ fn which_non_pristine_executable(bin: &str) -> Option<PathBuf> {
 fn which_non_pristine_executable_in(bin: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     file::executable_names(bin).into_iter().find_map(|name| {
         dirs.iter()
-            .filter(|dir| !file::is_mise_dispatch_dir(dir))
+            .filter(|dir| !file::is_mise_dispatch_dir_here(dir))
             .filter_map(|dir| std::path::absolute(dir.join(&name)).ok())
             .find(|candidate| {
                 candidate.is_file() && file::is_spawnable(candidate) && !is_mise_binary(candidate)
@@ -1533,7 +1538,7 @@ fn which_non_pristine_spawnable(bin: &str) -> Option<PathBuf> {
     let skip_shims = cfg!(windows);
     let dirs = env::PATH_NON_PRISTINE
         .iter()
-        .filter(|p| !skip_shims || !file::is_mise_dispatch_dir(p))
+        .filter(|p| !skip_shims || !file::is_mise_dispatch_dir_here(p))
         .cloned();
     which_in_dirs(dirs, bin, true)
 }
@@ -1541,7 +1546,7 @@ fn which_non_pristine_spawnable(bin: &str) -> Option<PathBuf> {
 pub(crate) fn which_no_shims_spawnable(bin: &str) -> Option<PathBuf> {
     let dirs = env::PATH_NON_PRISTINE
         .iter()
-        .filter(|p| !file::is_mise_dispatch_dir(p))
+        .filter(|p| !file::is_mise_dispatch_dir_here(p))
         .cloned();
     which_in_dirs(dirs, bin, true)
 }
@@ -1561,7 +1566,7 @@ pub(crate) fn which_in_dirs_no_shims_spawnable(
 ) -> Option<PathBuf> {
     let dirs = dirs
         .into_iter()
-        .filter(|p| !file::is_mise_dispatch_dir(p))
+        .filter(|p| !file::is_mise_dispatch_dir_here(p))
         .collect::<Vec<_>>();
     which_in_dirs(dirs, bin, true)
 }
@@ -6976,7 +6981,11 @@ pub trait Backend: Debug + Send + Sync {
     ///
     /// As with [`Self::verify_install_feasible`], the default says nothing: `None`
     /// is not a claim that the install would work.
-    async fn platform_unsupported_reason(&self, _version: &str) -> Option<String> {
+    async fn platform_unsupported_reason(
+        &self,
+        _version: &str,
+        _request_options: Option<&ToolVersionOptions>,
+    ) -> Option<String> {
         None
     }
 
@@ -11005,6 +11014,35 @@ mod option_spec_tests {
             spec.unknown_keys(&BackendType::Cargo, &o),
             vec!["platform_linux_x64_features", "platforms.features"]
         );
+    }
+
+    #[test]
+    fn platform_overrides_accept_the_shared_skills_option() {
+        for (spec, backend) in [
+            (
+                OptionSpec::with_platforms(&["tool_http_options"], &["tool_http_platforms"]),
+                BackendType::Http,
+            ),
+            (
+                OptionSpec::with_platforms(&["tool_s3_options"], &["tool_s3_platforms"]),
+                BackendType::S3,
+            ),
+            (
+                OptionSpec::with_platforms(&["tool_cargo_options"], &["tool_cargo_platforms"]),
+                BackendType::Cargo,
+            ),
+        ] {
+            let mut o = opts("platform_linux_x64_skills=false");
+            let platform: toml::Table =
+                toml::from_str("[linux-x64]\nskills = false\nnonsense = 1").unwrap();
+            o.opts
+                .insert("platforms".into(), toml::Value::Table(platform));
+            assert_eq!(
+                spec.unknown_keys(&backend, &o),
+                vec!["platforms.nonsense"],
+                "{backend:?}"
+            );
+        }
     }
 
     #[test]

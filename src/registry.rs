@@ -1042,6 +1042,22 @@ impl RegistryTool {
         self.is_supported_os_on(OS)
     }
 
+    /// Whether one of this tool's backends serves the current platform. A
+    /// tool whose backends are all limited to other platforms has nothing to
+    /// install here, even when `os` lists this OS. A `MISE_BACKENDS_<TOOL>`
+    /// override always counts.
+    pub fn is_supported_platform(&self) -> bool {
+        if self.env_backend_override().is_some() {
+            return true;
+        }
+        let settings = Settings::get();
+        self.backends.is_empty()
+            || self
+                .backends
+                .iter()
+                .any(|rb| backend_matches_platform(rb.platforms, &settings))
+    }
+
     /// Like [`Self::is_supported_os`], for a platform other than the current
     /// one (such as a `mise lock` target). `os` is the target's normalized name.
     pub fn is_supported_os_on(&self, os: &str) -> bool {

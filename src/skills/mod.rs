@@ -35,6 +35,10 @@ pub struct Skill {
     /// and not under one of [`link_roots`].
     #[serde(skip)]
     pub local: bool,
+    /// The directories `[skills]` limits the skill to, under the same root as
+    /// the directories synced. Empty links it into every one.
+    #[serde(skip)]
+    pub dirs: Vec<PathBuf>,
 }
 
 /// A declared skill that mise does not hold. Without this, a skill that never
@@ -325,6 +329,26 @@ fn any_meets(targets: &[SkillsTarget], target: &SkillsTarget) -> bool {
     targets.iter().any(|other| other.meets(target))
 }
 
+/// The skills of `skills` that `target` takes: all but those whose `dirs`
+/// name other directories. The first skill of a name is the one that name
+/// stands for, so where it is left out, no later one takes its place.
+pub fn skills_for(target: &SkillsTarget, skills: Vec<Skill>) -> Vec<Skill> {
+    let mut named = BTreeSet::new();
+    let mut left_out = BTreeSet::new();
+    skills
+        .into_iter()
+        .filter(|skill| {
+            if named.insert(skill.name.clone())
+                && !skill.dirs.is_empty()
+                && !skill.dirs.iter().any(|dir| target.writes(dir))
+            {
+                left_out.insert(skill.name.clone());
+            }
+            !left_out.contains(&skill.name)
+        })
+        .collect()
+}
+
 /// A directory to sync, and the tools whose skills belong in it.
 pub struct PlannedSync {
     pub target: SkillsTarget,
@@ -547,10 +571,11 @@ async fn auto_sync_into(config: &Arc<Config>, target: &SkillsTarget, scope: Skil
         for missing in &skills.missing {
             debug!("{missing}");
         }
-        if skills.found.is_empty() && !prune {
+        let found = skills_for(target, skills.found);
+        if found.is_empty() && !prune {
             return Ok(SyncReport::default());
         }
-        sync_skills(dir, &skills.found, &link_roots(), prune)
+        sync_skills(dir, &found, &link_roots(), prune)
     }
     .await;
     match result {
@@ -898,6 +923,7 @@ mod tests {
             version: "1".into(),
             path: PathBuf::from(name),
             local: false,
+            dirs: vec![],
         };
         let mut skills = DeclaredSkills {
             found: vec![],
@@ -917,6 +943,39 @@ mod tests {
     }
 
     #[test]
+    fn a_name_left_out_of_a_directory_is_not_taken_by_another() {
+        let skill = |name: &str, tool: &str, dirs: &[&str]| Skill {
+            name: name.into(),
+            tool: tool.into(),
+            version: "1".into(),
+            path: PathBuf::from(tool),
+            local: false,
+            dirs: dirs.iter().map(PathBuf::from).collect(),
+        };
+        let skills = vec![
+            skill("web", "declared", &["claude"]),
+            skill("web", "tool", &[]),
+            skill("other", "tool", &[]),
+        ];
+        let tools = |dir: &str| {
+            skills_for(&SkillsTarget::at(PathBuf::from(dir)), skills.clone())
+                .into_iter()
+                .map(|s| (s.name, s.tool))
+                .collect::<Vec<_>>()
+        };
+        let pair = |name: &str, tool: &str| (name.to_string(), tool.to_string());
+        assert_eq!(tools("agents"), [pair("other", "tool")]);
+        assert_eq!(
+            tools("claude"),
+            [
+                pair("web", "declared"),
+                pair("web", "tool"),
+                pair("other", "tool")
+            ]
+        );
+    }
+
+    #[test]
     fn sync_links_only_what_mise_made() {
         let dir = tempfile::tempdir().unwrap();
         let installs = dir.path().join("installs");
@@ -932,6 +991,7 @@ mod tests {
             version: version.into(),
             path: path.to_path_buf(),
             local: false,
+            dirs: vec![],
         };
         let target = dir.path().join("project/.claude/skills");
 
@@ -1138,6 +1198,7 @@ mod tests {
             version: "1".into(),
             path: fetched.clone(),
             local: false,
+            dirs: vec![],
         };
         sync_skills(&target, &[skill], &roots, false).unwrap();
         let web = target.join("web");
@@ -1226,6 +1287,7 @@ mod tests {
             version: "1".into(),
             path: installed.clone(),
             local: false,
+            dirs: vec![],
         };
         let target = dir.path().join("skills");
         sync_skills(&target, &[skill], &roots, false).unwrap();
@@ -1252,6 +1314,7 @@ mod tests {
             version: "local".into(),
             path: path.to_path_buf(),
             local: true,
+            dirs: vec![],
         };
         let skills = [skill("kept", &source), skill("moved", &moved)];
         let claude = dir.path().join("project/.claude/skills");

@@ -786,7 +786,7 @@ const MAX_REPO_DIR_ENTRIES: usize = 1024;
 
 /// The most entries GitHub's contents API lists for one directory. It leaves
 /// out the rest without saying so.
-const CONTENTS_API_LIMIT: usize = 1000;
+pub(crate) const CONTENTS_API_LIMIT: usize = 1000;
 
 /// One directory of [`fetch_repo_dir`]. `listed` counts the entries of every
 /// directory listed so far.
@@ -1101,6 +1101,7 @@ pub(crate) fn skills_of(
                     version: version.to_string(),
                     path,
                     local: false,
+                    dirs: vec![],
                 },
             )),
             // Declared, and nothing on disk behind it. Silently dropping it
@@ -1129,7 +1130,11 @@ pub(crate) fn skills_of_toolset(
 ) -> Result<DeclaredSkills> {
     let mut skills = DeclaredSkills::default();
     for (backend, tv) in ts.list_current_installed_versions(config) {
-        if !keep(&tv) {
+        // `skills = false` on the tool: its skills are not wanted here, so
+        // they are neither linked nor reported missing. A `MISE_<TOOL>_VERSION`
+        // request replaces the config entry along with its options, this one
+        // included, so the skills come back while it is set.
+        if !keep(&tv) || !tv.request.options().skills_enabled() {
             continue;
         }
         let install_path = tv.install_path();

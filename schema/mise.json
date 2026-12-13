@@ -3373,6 +3373,11 @@
           "type": "object",
           "unevaluatedProperties": false,
           "properties": {
+            "deps_stale_reminder": {
+              "default": "0s",
+              "description": "How often an activated shell repeats the stale `[deps]` warning until the provider is up to date.",
+              "type": "string"
+            },
             "missing_tools": {
               "default": "if_other_versions_installed",
               "description": "When to warn that tools requested by config are not installed.",
@@ -5050,6 +5055,18 @@
             },
             {
               "$ref": "#/$defs/tool_aqua_options"
+            },
+            {
+              "properties": {
+                "platforms": {
+                  "description": "per-platform option overrides",
+                  "$ref": "#/$defs/tool_http_platforms"
+                },
+                "platform": {
+                  "description": "per-platform option overrides (alias of platforms)",
+                  "$ref": "#/$defs/tool_http_platforms"
+                }
+              }
             }
           ],
           "type": "object"
@@ -5227,6 +5244,9 @@
         "properties": {
           "bin": {
             "$ref": "#/$defs/tool_cargo_options/properties/bin"
+          },
+          "skills": {
+            "$ref": "#/$defs/tool_options/properties/skills"
           }
         }
       }
@@ -5615,6 +5635,9 @@
           },
           "format": {
             "$ref": "#/$defs/tool_forge_options/properties/format"
+          },
+          "skills": {
+            "$ref": "#/$defs/tool_options/properties/skills"
           },
           "url": {
             "description": "direct download url for this platform, tera templated; skips release asset selection",
@@ -6096,6 +6119,9 @@
           },
           "windows_script_interpreter": {
             "$ref": "#/$defs/tool_http_options/properties/windows_script_interpreter"
+          },
+          "skills": {
+            "$ref": "#/$defs/tool_options/properties/skills"
           }
         }
       }
@@ -6234,6 +6260,10 @@
         },
         "bump": {
           "description": "false keeps the tool out of `mise upgrade --bump` and `mise outdated --bump`, which then treat it like a plain upgrade",
+          "$ref": "#/$defs/tool_bool"
+        },
+        "skills": {
+          "description": "false leaves the agent skills this tool ships out of `mise skills sync` and `mise skills ls`",
           "$ref": "#/$defs/tool_bool"
         },
         "prerelease": {
@@ -6714,6 +6744,9 @@
           },
           "version_expr": {
             "$ref": "#/$defs/tool_s3_options/properties/version_expr"
+          },
+          "skills": {
+            "$ref": "#/$defs/tool_options/properties/skills"
           }
         }
       }
@@ -6857,6 +6890,9 @@
           },
           "artifactbundle_asset": {
             "$ref": "#/$defs/tool_spm_options/properties/artifactbundle_asset"
+          },
+          "skills": {
+            "$ref": "#/$defs/tool_options/properties/skills"
           }
         }
       }
@@ -12126,6 +12162,15 @@
               "type": "string",
               "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$"
             }
+          },
+          "dirs": {
+            "type": "array",
+            "description": "the directories `mise skills sync` links the skill into, from those of the `skills.dirs` setting (`skills.global_dirs` for a global skill); every one of them when omitted",
+            "items": {
+              "type": "string",
+              "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$"
+            },
+            "minItems": 1
           }
         },
         "required": ["source"],

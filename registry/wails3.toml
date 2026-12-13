@@ -1,0 +1,18 @@
+# Wails v3 publishes no CLI binaries; upstream installs it with `go install`.
+# On Linux the default cgo build needs GTK4 and WebKitGTK headers, which the
+# CLI only uses to report the installed WebKitGTK version; the `purego` build
+# loads that library at runtime instead.
+backends = [
+  { full = "go:github.com/wailsapp/wails/v3/cmd/wails3", platforms = [
+    "linux",
+  ], options = { tags = "purego" } },
+  { full = "go:github.com/wailsapp/wails/v3/cmd/wails3", platforms = [
+    "macos",
+    "windows",
+  ] },
+]
+bins = ["wails3"]
+description = "CLI for Wails v3, a framework for building cross-platform desktop apps with Go and web technologies"
+test = { cmd = "wails3 version", expected = "{{version}}" }
+url = "https://v3.wails.io"
+version_order = "semver"
