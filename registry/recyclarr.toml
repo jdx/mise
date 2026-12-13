@@ -1,4 +1,5 @@
 backends = [
+  { full = "packslip:github.com/recyclarr/recyclarr", min_version = "9.1.0", options = { workflow = "build.yml" } },
   { full = "github:recyclarr/recyclarr", attestations_since = "9.0.0" },
 ]
 bins = ["recyclarr", "recyclarr-server"]
