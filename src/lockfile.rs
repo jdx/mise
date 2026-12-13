@@ -4272,6 +4272,10 @@ fn lockfile_path_for_tool_source_with_root(
             Some(lockfile_path_for_config(path, monorepo_root))
         }
         ToolSource::IdiomaticVersionFile(path) => {
+            // Opted out: the version file is the pin, so no lockfile holds one.
+            if !Settings::get().lockfile_idiomatic_version_files {
+                return None;
+            }
             let loaded = config
                 .config_files
                 .iter()

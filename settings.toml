@@ -2341,6 +2341,31 @@ outside its filter anyway.
 env = "MISE_LOCKFILE_AUTO_PRUNE"
 type = "Bool"
 
+[lockfile_idiomatic_version_files]
+default = true
+description = "Lock tools whose version comes from an idiomatic version file."
+docs = """
+Tools read from [idiomatic version files](/dev-tools/versions.html#idiomatic-version-files)
+such as `.nvmrc` or `rust-toolchain.toml` are recorded in `mise.lock` by
+default. Set this to `false` when the version file is the only pin you want,
+such as when it names an exact version and a dependency bot updates it:
+
+```toml
+[settings]
+idiomatic_version_file_enable_tools = ["rust"]
+lockfile_idiomatic_version_files = false
+```
+
+With `false`, mise neither writes these tools to a lockfile nor reads their
+entries, and [`locked`](#locked) mode does not require one. A version such as
+`24` or `stable` in the file then resolves as it does without a lockfile. A
+full `mise lock` removes existing entries while
+[`lockfile_auto_prune`](#lockfile_auto_prune) is on. Tools declared in
+`mise.toml` are locked as usual.
+"""
+env = "MISE_LOCKFILE_IDIOMATIC_VERSION_FILES"
+type = "Bool"
+
 [lockfile_mode]
 default = "generate"
 description = "How lockfiles are written: rebuilt from the current requests, or entry by entry."

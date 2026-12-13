@@ -281,6 +281,10 @@ impl Config {
         if !invocation_locked {
             return false;
         }
+        // No lockfile holds these, so requiring an entry could never succeed.
+        if source.is_idiomatic_version_file() && !Settings::get().lockfile_idiomatic_version_files {
+            return false;
+        }
         let Some(path) = source.path() else {
             return true;
         };

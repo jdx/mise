@@ -81,3 +81,40 @@ assert_contains "cat mise.lock" 'backend = "asdf:dummy"'
 assert "mise install --locked --dry-run dummy >/dev/null 2>&1"
 
 rm -f mise.toml mise.lock .dummy-version
+
+# Opted out, the version file is the only pin: nothing is written, a stale entry
+# is pruned, and locked mode does not ask for one.
+cat <<'EOF' >mise.toml
+[settings]
+idiomatic_version_file_enable_tools = ["dummy"]
+lockfile = true
+
+[tools]
+tiny = "1"
+EOF
+
+echo "1" >.dummy-version
+
+mise lock --platform "$PLATFORM"
+assert_contains "cat mise.lock" '[[tools.dummy]]'
+
+export MISE_LOCKFILE_IDIOMATIC_VERSION_FILES=0
+
+mise lock --platform "$PLATFORM"
+assert_contains "cat mise.lock" '[[tools.tiny]]'
+assert_not_contains "cat mise.lock" '[[tools.dummy]]'
+assert "mise lock --check --platform $PLATFORM"
+
+echo "2" >.dummy-version
+mise install
+assert_not_contains "cat mise.lock" '[[tools.dummy]]'
+assert_contains "mise ls --current dummy" "2.0.0"
+
+mise uninstall dummy --all
+assert_contains "mise install --locked --dry-run dummy 2>&1" "would install"
+assert "mise install --locked"
+assert_not_contains "cat mise.lock" '[[tools.dummy]]'
+
+unset MISE_LOCKFILE_IDIOMATIC_VERSION_FILES
+
+rm -f mise.toml mise.lock .dummy-version
