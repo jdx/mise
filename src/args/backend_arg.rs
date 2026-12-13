@@ -1168,7 +1168,7 @@ impl BackendArg {
         split_bracketed_opts(&full).map(|(_, opts)| parse_tool_options(opts))
     }
 
-    pub(crate) fn has_env_backend_override(&self) -> bool {
+    pub fn has_env_backend_override(&self) -> bool {
         self.env_backend_override().is_some()
     }
 
