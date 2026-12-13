@@ -518,6 +518,10 @@ follows it: `Settings::get().task.output`. The keys of an entry:
   as `bool_string`.
 - `merge = "append_unique"`: for a `ListString`, combine the values from every
   config file and drop duplicates, instead of letting the nearest file win.
+  Lower-precedence files come first; `"prepend_unique"` puts higher-precedence
+  files first.
+- `merge = "merge_keys"`: for an `IndexMap<String, String>`, combine the keys
+  from every config file. Higher-precedence files come first and win per key.
 - `global_only = true`: project config cannot set it. `env_only = true`: only
   the environment variable sets it. `rc = true`: `.miserc.toml` can set it.
 - `hide = true`: leaves it off the settings page.
