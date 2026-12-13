@@ -183,3 +183,21 @@ mise reshim
 assert "mise x -- faketool again" "project:x:child"
 # `fake_bin` holds another faketool and is listed ahead of the shims.
 assert "PATH=\"$MISE_DATA_DIR/command-wrappers/bin:$fake_bin:$PWD/project-bin:\$PATH\" faketool again" "project:x:child"
+
+# Whether a wrapper names itself is settled when it starts: its `env` does not change the answer
+# for what it starts.
+cat >project-bin/faketool <<'EOF2'
+#!/usr/bin/env bash
+if [ "$1" = again ]; then exec faketool child; fi
+echo "project:${FAKETOOL_HOME:-unset}:$*"
+EOF2
+cat >mise.toml <<'EOF2'
+[env]
+_.path = "project-bin"
+
+[wrappers.faketool]
+command = "{{ get_env(name='FAKETOOL_HOME', default='faketool') }}"
+env = { FAKETOOL_HOME = "elsewhere" }
+EOF2
+mise reshim
+assert "faketool again" "project:elsewhere:child"

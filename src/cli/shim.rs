@@ -15,7 +15,7 @@ use color_eyre::eyre::{Result, bail};
 use itertools::Itertools;
 #[cfg(windows)]
 use path_absolutize::Absolutize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -136,6 +136,7 @@ pub(crate) async fn handle_shim() -> Result<()> {
             ts,
             with_active_command_wrapper(
                 shim_name,
+                wrapper.command(),
                 wrapper
                     .env()
                     .iter()
@@ -342,6 +343,7 @@ pub(crate) async fn apply_native_shim_command_wrapper(
     command.splice(1..1, wrapper.args().iter().cloned());
     Ok(Some(with_active_command_wrapper(
         shim_name,
+        wrapper.command(),
         wrapper
             .env()
             .iter()
@@ -518,21 +520,14 @@ fn render_template(
     })
 }
 
-/// Whether the wrapper configured for `shim_name` names that command as its own.
-fn wraps_itself(config: &Config, ts: &Toolset, shim_name: &str) -> Result<bool> {
-    let wrappers = load_command_wrappers(
-        &config.config_files,
-        ts.versions.values().flat_map(|versions| &versions.requests),
-    )?;
-    let Some((name, wrapper)) = wrappers
-        .iter()
-        .find(|(name, _)| same_command_name(name, shim_name))
-    else {
-        return Ok(false);
-    };
-    let (source, dir) = wrapper_source(config, name)?;
-    let command = render_wrapper_command(config, wrapper, source.as_deref(), &dir)?;
-    Ok(same_command_name(&command, shim_name))
+/// What `exec_program` compares two `PATH` entries by.
+fn lookup_key(dir: &Path) -> PathBuf {
+    if cfg!(windows) {
+        let dir = file::replace_path(dir).to_string_lossy().to_lowercase();
+        PathBuf::from(dir.replace('/', "\\"))
+    } else {
+        dir.to_path_buf()
+    }
 }
 
 /// The program a wrapper naming itself ran, for what it starts under its own name: looked up as
@@ -543,14 +538,17 @@ async fn self_wrapped_program(
     bin_name: &str,
 ) -> Result<Option<PathBuf>> {
     let (_, _, configured) = ts.env_with_path_removals_and_paths(config).await?;
+    let configured: HashSet<_> = configured.iter().map(|dir| lookup_key(dir)).collect();
+    let pristine: HashSet<_> = env::PATH
+        .iter()
+        .map(|dir| lookup_key(dir))
+        .filter(|dir| !configured.contains(dir))
+        .collect();
     let shims = file::ShimsDirs::current();
     let (added, inherited): (Vec<_>, Vec<_>) = env::PATH_NON_PRISTINE
         .iter()
         .filter(|dir| !file::is_command_wrapper_dir(dir) && !shims.contains(dir))
-        .partition(|dir| {
-            configured.iter().any(|path| file::paths_eq(path, dir))
-                || !env::PATH.iter().any(|path| file::paths_eq(path, dir))
-        });
+        .partition(|dir| !pristine.contains(&lookup_key(dir)));
     Ok(program_on(bin_name, added.into_iter().chain(inherited)))
 }
 
@@ -604,7 +602,7 @@ async fn which_shim(
     if invoked_from_wrapper_dir(bin_name, &env::PATH_NON_PRISTINE) {
         let bin = if !is_active_command_wrapper(shim_name) {
             bin_behind_wrapper_dirs(bin_name)
-        } else if wraps_itself(config, &ts, shim_name)? {
+        } else if is_active_self_wrapper(shim_name) {
             self_wrapped_program(config, &ts, bin_name).await?
         } else {
             None
