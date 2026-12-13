@@ -186,6 +186,11 @@ notify = { version = "9", default-features = false, features = [
   "macos_fsevent",
 ] }
 num_cpus = "1"
+object = { version = "0.40", default-features = false, features = [
+  "elf",
+  "read_core",
+  "std",
+] }
 once_cell = "1"
 packslip = { version = "1.12", default-features = false }
 path-absolutize = "4"
