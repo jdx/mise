@@ -35,6 +35,8 @@ class Handler(TestHandler):
                 return self.reply(200, [release])
             if rest in ("latest", "tags/o/r@1.0.0"):
                 return self.reply(200, release)
+        if kind == "contents" and rest == "skills":
+            return self.reply(200, [{"name": "pdf", "type": "dir"}])
         if kind == "contents" and rest == "skills/pdf":
             entry = {"name": "SKILL.md", "type": "file"}
             return self.reply(200, [entry])
@@ -95,3 +97,27 @@ assert_contains "cat mise.toml" 'ref = "main"'
 : >mise.toml
 assert_succeed "mise skills add github:ghe.example.com/o/r skills/pdf"
 assert_contains "cat mise.toml" 'source = "github:ghe.example.com/o/r"'
+
+: >mise.toml
+assert_succeed "mise skills add --all github:ghe.example.com/o/r"
+assert_contains "cat mise.toml" '[skills.pdf]'
+assert_contains "cat mise.toml" 'source = "github:ghe.example.com/o/r"'
+
+# a directory's skills come from the same host, and go where it says
+rm -rf mise.lock .agents .claude "$MISE_DATA_DIR/skills"
+cat >mise.toml <<'EOF'
+[settings]
+experimental = true
+
+[settings.skills]
+dirs = [".agents/skills", ".claude/skills"]
+
+[skills.all]
+source = "github:ghe.example.com/o/r"
+path = "skills/*"
+dirs = [".claude/skills"]
+EOF
+assert_succeed "mise install"
+assert_succeed "mise skills sync"
+assert_contains "readlink .claude/skills/pdf" "skills/ghe.example.com/o/r/"
+assert_fail "test -e .agents/skills/pdf"
