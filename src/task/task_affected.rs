@@ -167,7 +167,17 @@ impl MonorepoAffected {
             .map(|(_, source)| source)
             .collect::<Vec<_>>();
         if !sources.is_empty() && !self.source_paths.is_empty() {
-            let cwd = task_cwd(task, config).await?;
+            // A `dir` that cannot render fails when the task runs; it keeps the other causes.
+            let cwd = match task_cwd(task, config).await {
+                Ok(cwd) => cwd,
+                Err(err) => {
+                    warn!(
+                        "--affected: cannot match the sources of {}: {err:#}",
+                        task.display_name
+                    );
+                    return Ok(causes);
+                }
+            };
             let cwd = resolve_dirs(&lexical_normalize(&self.root.join(cwd)));
             let patterns = sources
                 .iter()
@@ -203,15 +213,24 @@ impl MonorepoAffected {
             task.args.extend(args_last.iter().cloned());
             task.trailing_args = args_last.to_vec();
         }
-        // Only what the task needs, so leave what runs after it or orders it out of the graph.
-        task.depends_post.clear();
-        task.wait_for.clear();
-        let deps = Deps::new_for_inspection(config, vec![task]).await?;
+        let deps = Deps::new_for_depends(config, task).await?;
         for dependency in deps.depends_of_first_root() {
-            if !dependency.global
-                && (self.in_affected_project(dependency)
-                    || !self.direct_causes(dependency, config).await?.is_empty())
-            {
+            if dependency.global {
+                continue;
+            }
+            // One that cannot be checked does not hide the others.
+            let affected = self.in_affected_project(dependency)
+                || match self.direct_causes(dependency, config).await {
+                    Ok(found) => !found.is_empty(),
+                    Err(err) => {
+                        warn!(
+                            "--affected: cannot check whether {} is affected: {err:#}",
+                            dependency.display_name
+                        );
+                        false
+                    }
+                };
+            if affected {
                 causes.insert(AffectedTaskCause::AffectedDependency {
                     task: dependency.display_name.clone(),
                 });

@@ -180,6 +180,8 @@ git commit -qam 'lib: v5'
 check="mise run --affected --affected-json check"
 assert "$check | jq -r '.tasks[].name'" "//args:check"
 assert_contains "$check 2>&1" "cannot check whether //broken:check is affected"
+# The report keeps a task whose dependencies cannot be resolved.
+assert "mise run --affected --affected-json //broken:cycle 2>/dev/null | jq -c '.tasks[0].dependencies'" "null"
 # --skip-deps runs a task its sources select, whatever its dependencies.
 assert_contains "mise run --force -o prefix --affected --skip-deps //broken:cycle 2>&1" "[//broken:cycle] cycle"
 
@@ -229,5 +231,23 @@ git commit -qm 'usage project'
 echo v6 >lib/src/value.txt
 git commit -qam 'lib: v6'
 assert "mise run --affected --affected-json through 2>/dev/null | jq -c '.tasks'" "[]"
-assert_not_contains "mise run --affected --affected-json --tag dispatch '//...:*' 2>&1" "cannot check"
+assert_not_contains "mise run --affected --affected-json --tag dispatch '//...:*' one 2>&1" "cannot check"
+assert "mise run --affected --affected-json --tag dispatch '//...:*' one 2>/dev/null | jq -c '[.tasks[] | [.name, .reasons[0].task]]'" '[["//usage:dispatch","//lib:one"]]'
 assert "mise run --affected --affected-json //usage:dispatch one ::: //usage:dispatch two 2>/dev/null | jq -c '[.tasks[].reasons[].task]'" '["//lib:one","//lib:two"]'
+
+# A dependency's cleanup task that does not exist does not hide what it needs.
+cat >>post/mise.toml <<'TOML'
+
+[tasks.mid]
+run = "echo mid"
+depends = ["//lib:build"]
+depends_post = ["missing"]
+
+[tasks.top]
+run = "echo top"
+depends = ["mid"]
+TOML
+git commit -qam 'cleanup that is missing'
+echo v7 >lib/src/value.txt
+git commit -qam 'lib: v7'
+assert_contains "mise run --force -o prefix --affected --skip-deps //post:top 2>&1" "[//post:top] top"

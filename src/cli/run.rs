@@ -1110,7 +1110,8 @@ struct AffectedProjectOutput<'a> {
 struct AffectedTaskOutput<'a> {
     name: &'a str,
     projects: Vec<&'a crate::task::workspace::ProjectId>,
-    dependencies: Vec<AffectedDependencyOutput<'a>>,
+    /// `null` when they cannot be resolved, which an empty list would not say.
+    dependencies: Option<Vec<AffectedDependencyOutput<'a>>>,
     /// Why a task outside the affected projects was selected.
     #[serde(skip_serializing_if = "Option::is_none")]
     reasons: Option<&'a BTreeSet<crate::task::task_affected::AffectedTaskCause>>,
@@ -1173,14 +1174,26 @@ async fn display_affected_json(
         .collect();
     let mut outputs = Vec::with_capacity(tasks.len());
     for (task, causes) in tasks.iter().zip(causes) {
-        let dependencies = affected_task_dependencies(config, task, inspection)
-            .await?
-            .into_iter()
-            .map(|dependency| AffectedDependencyOutput {
-                projects: Some(projects_of(&dependency)),
-                name: dependency.display_name,
-            })
-            .collect();
+        let dependencies = match affected_task_dependencies(config, task, inspection).await {
+            Ok(dependencies) => Some(
+                dependencies
+                    .into_iter()
+                    .map(|dependency| AffectedDependencyOutput {
+                        projects: Some(projects_of(&dependency)),
+                        name: dependency.display_name,
+                    })
+                    .collect(),
+            ),
+            // A task its own declarations selected must not cost the rest of the report.
+            Err(err) if !causes.is_empty() => {
+                warn!(
+                    "--affected: cannot resolve the dependencies of {}: {err:#}",
+                    task.display_name
+                );
+                None
+            }
+            Err(err) => return Err(err),
+        };
         outputs.push(AffectedTaskOutput {
             name: &task.display_name,
             projects: task

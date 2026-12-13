@@ -305,7 +305,8 @@ A matching task is also selected, whatever its project, when:
   `depends` to follow a generated or ignored file. Files that match
   `affected_ignore`, and lockfiles and root workspace manifests that mise
   attributes to projects, do not count. A `sources` entry that uses the task's
-  arguments is not matched.
+  arguments is not matched. For a remote task, only the `sources` and `depends`
+  in its TOML definition count, not the headers of its script.
 
 If mise cannot resolve a task's dependencies, it warns and does not select the
 task through them.
@@ -345,7 +346,8 @@ matched `tasks` with their project IDs.
 
 A task that is selected outside an affected project has an empty `projects`
 list and lists its `reasons` (`changed-source`, `affected-dependency`,
-`changed-path`, or `global-path`). `--affected-explain` prints the same under
+`changed-path`, or `global-path`). Its `dependencies` are `null` when mise cannot
+resolve them. `--affected-explain` prints the same under
 the task.
 
 Each task also lists its `dependencies`: every task that running it also runs,
