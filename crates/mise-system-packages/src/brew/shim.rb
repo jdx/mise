@@ -188,7 +188,7 @@ module OS
   def self.linux? = RbConfig::CONFIG["host_os"].include?("linux")
 
   module Mac
-    def self.version = MacOSVersion.host
+    def self.version = MacOSVersion.release
   end
 
   module Linux
@@ -208,6 +208,15 @@ class MacOSVersion
     @host ||= begin
       version = OS.mac? ? `sw_vers -productVersion`.strip : "0"
       new(version.empty? ? "0" : version)
+    end
+  end
+
+  # What `MacOS.version` reports. Like Homebrew, it drops the patch release:
+  # "15" for 15.3.1, "10.15" for 10.15.7.
+  def self.release
+    @release ||= begin
+      parts = host.to_s.split(".")
+      new(parts.first(parts.first.to_i >= 11 ? 1 : 2).join("."))
     end
   end
 
@@ -244,7 +253,7 @@ module Hardware
 end
 
 module MacOS
-  def self.version = MacOSVersion.host
+  def self.version = MacOSVersion.release
 
   def self.sdk_path
     @sdk_path ||= Pathname.new(`xcrun --show-sdk-path 2>/dev/null`.strip)

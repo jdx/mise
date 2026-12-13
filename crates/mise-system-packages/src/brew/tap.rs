@@ -1369,7 +1369,7 @@ class Widget < Formula
   depends_on macos: :sequoia
   on_macos do
     skip_clean "libexec" if MacOS.version >= "27"
-    depends_on "current-release" if MacOS.version >= :sequoia && OS::Mac.version < "16"
+    depends_on "current-release" if MacOS.version == "15" && OS::Mac.version <= "15.0"
   end
   on_sequoia :or_older do
     depends_on "release-boundary"
