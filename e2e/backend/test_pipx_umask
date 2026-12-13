@@ -34,6 +34,12 @@ assert_mode "$install_path/venvs" "drwxr-xr-x"
 # other tools share the installs directory, so it is left alone
 assert_mode "$MISE_DATA_DIR/installs" "drwxrwxr-x"
 
+# an installs directory named like the tool is still shared
+mkdir -p "$HOME/store/pypi-pycowsay"
+chmod g+w "$HOME/store/pypi-pycowsay"
+assert_succeed "MISE_EXPERIMENTAL=1 MISE_INSTALL_LAYOUT=identity MISE_INSTALLS_DIR=$HOME/store/pypi-pycowsay mise install"
+assert_mode "$HOME/store/pypi-pycowsay" "drwxrwxr-x"
+
 # `--shared` has a directory for the tool above the version
 assert_succeed "mise install --shared $HOME/shared pypi:pycowsay@0.0.0.1"
 assert_mode "$HOME/shared/pypi-pycowsay" "drwxr-xr-x"

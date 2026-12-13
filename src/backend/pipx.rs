@@ -2210,9 +2210,11 @@ fn close_to_other_accounts(tv: &ToolVersion) -> Result<()> {
     let install_path = tv.install_path();
     // The legacy layout, `--shared` and `--system` have a directory for the tool
     // above the version. The parent of an `install-into` destination is the
-    // user's, whatever it is called.
+    // user's, and the identity layout's is shared, whatever either is called.
     let tool_dir = install_path.parent().filter(|parent| {
-        !tv.install_path_is_exact && parent.file_name() == Some(tv.ba().tool_dir_name().as_ref())
+        !tv.install_path_is_exact
+            && !crate::install_layout::resolver::is_primary_install(&install_path)
+            && parent.file_name() == Some(tv.ba().tool_dir_name().as_ref())
     });
     for dir in tool_dir.into_iter().chain([install_path.as_path()]) {
         let mode = dir.metadata()?.permissions().mode();
