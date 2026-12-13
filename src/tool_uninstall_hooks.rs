@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::Backend;
 use crate::cmd::CmdLineRunner;
-use crate::config::config_file::config_root;
+use crate::config::config_file::{config_root, is_path_trusted};
 use crate::config::{Config, Settings, SettingsExt, global_config_path};
+use crate::file::display_path;
 use crate::path_env::PathEnv;
 use crate::tera::{contains_template_syntax, get_tera, render_str};
 use crate::toolset::{ToolVersion, Toolset};
@@ -87,7 +88,8 @@ fn write_record(path: &Path, commands: Option<&Commands>) -> Result<()> {
     match commands {
         Some(commands) if !commands.is_empty() => {
             file::create_dir_all(records_dir())?;
-            file::write(path, toml::to_string(commands)?)?;
+            // Atomically: a partly written record would read as no commands at all.
+            file::write_atomic(path, toml::to_string(commands)?)?;
         }
         _ if path.exists() => file::remove_file(path)?,
         _ => {}
@@ -97,15 +99,45 @@ fn write_record(path: &Path, commands: Option<&Commands>) -> Result<()> {
 
 /// Record the commands of a new installation, replacing whatever was recorded for an
 /// earlier one in the same place.
-pub(crate) fn record_installed(tv: &ToolVersion) {
+pub(crate) async fn record_installed(config: &Arc<Config>, tv: &ToolVersion) {
     let path = record_path(&identity(&tv.install_path()));
-    if let Err(err) = write_record(&path, Some(&Commands::new(tv))) {
+    // Safe mode loads configs without trust, so nothing they say may be kept to run later.
+    let commands = if Settings::safe_mode() {
+        None
+    } else {
+        let mut commands = Commands::new(tv);
+        if commands.source.is_none() && !commands.is_empty() {
+            commands.source = declaring_config(config, tv, &commands).await;
+        }
+        Some(commands)
+    };
+    if let Err(err) = write_record(&path, commands.as_ref()) {
         warn!("failed to record the uninstall hooks of {tv}: {err:#}");
     }
 }
 
+/// The config file that gave `commands` to a version asked for another way, such as
+/// `mise install node@24`, so that running them still depends on trusting it.
+async fn declaring_config(
+    config: &Arc<Config>,
+    tv: &ToolVersion,
+    commands: &Commands,
+) -> Option<PathBuf> {
+    let requests = config.get_tool_request_set().await.ok()?;
+    requests.tools.get(tv.ba())?.iter().find_map(|request| {
+        let options = request.options();
+        (options.preuninstall() == commands.preuninstall.as_deref()
+            && options.postuninstall() == commands.postuninstall.as_deref())
+        .then(|| request.source().path().map(Path::to_path_buf))
+        .flatten()
+    })
+}
+
 /// Bring the records of installed versions up to date with the config that asks for them.
 pub(crate) fn refresh(config: &Arc<Config>, ts: &Toolset) {
+    if Settings::safe_mode() {
+        return;
+    }
     let have_records = records_dir().exists();
     for (_, tv) in ts.list_current_installed_versions(config) {
         // A command line or environment request is not a config's word on anything.
@@ -207,7 +239,7 @@ async fn prepare(
         return None;
     }
     // Suppressed rather than refused, as `[hooks]` are.
-    if Settings::get().safe {
+    if Settings::safe_mode() {
         debug!("skipping uninstall hooks of {tv}: safe mode (MISE_SAFE=1)");
         return None;
     }
@@ -221,6 +253,16 @@ async fn prepare(
                 && self::identity(&other.install_path()) == identity
         });
     let commands = Commands::merge(requested.as_ref().map(Commands::new), recorded)?;
+    // A record outlives the trust it was made under.
+    if let Some(source) = &commands.source
+        && !is_path_trusted(source)
+    {
+        warn!(
+            "not running the uninstall hooks of {tv}: {} is not trusted",
+            display_path(source)
+        );
+        return None;
+    }
 
     let env = match hook_env(backend, config, &ts, tv, commands.source.as_deref()).await {
         Ok(env) => env,
