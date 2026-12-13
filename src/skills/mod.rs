@@ -683,7 +683,7 @@ fn leads_into(link: &Path, roots: &[PathBuf]) -> bool {
     let roots: Vec<PathBuf> = roots.iter().map(|root| resolve_existing(root)).collect();
     target
         .ancestors()
-        .any(|at| dunce::canonicalize(at).is_ok_and(|real| roots.contains(&real)))
+        .any(|at| roots.contains(&resolve_existing(at)))
 }
 
 /// `path` with the symlinks in as much of it as exists followed. What is left,
@@ -1474,6 +1474,31 @@ mod tests {
         let report = sync_skills(&target, &[], &[alias], true).unwrap();
         assert_eq!(report.pruned, ["t"]);
         assert!(outside.is_dir(), "only the link goes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_into_removed_installs_are_pruned_by_another_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let installs = dir.path().join("data/installs");
+        let source = installs.join("tool/1/skills/t");
+        std::fs::create_dir_all(&source).unwrap();
+        let alias = dir.path().join("alias");
+        file::make_symlink(&dir.path().join("data"), &alias).unwrap();
+        let skill = Skill {
+            name: "t".into(),
+            tool: "tool".into(),
+            version: "1".into(),
+            path: source,
+            local: false,
+            dirs: vec![],
+        };
+        let target = dir.path().join("skills");
+        sync_skills(&target, &[skill], std::slice::from_ref(&installs), true).unwrap();
+        file::remove_all(&installs).unwrap();
+
+        let report = sync_skills(&target, &[], &[alias.join("installs")], true).unwrap();
+        assert_eq!(report.pruned, ["t"]);
     }
 
     #[test]
