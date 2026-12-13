@@ -23,6 +23,11 @@ case "$*" in
 		echo "warning: database file for 'core' does not exist (use '-Sy' to download)" >&2
 	fi
 	;;
+# an Arch host has kernels of its own to look up; none is a package here
+"-Qqo -- "*)
+	echo "error: No package owns $3" >&2
+	exit 1
+	;;
 *)
 	echo "unexpected: pacman $*" >&2
 	exit 99
@@ -84,9 +89,9 @@ assert_fail "MISE_SAFE=1 mise bootstrap packages prune -m pacman --dry-run" "saf
 
 # nor while a tracked project cannot be looked into (root can look into anything)
 if [[ $EUID -ne 0 ]]; then
-	chmod 000 other
-	assert_fail "mise bootstrap packages prune -m pacman --dry-run" "cannot tell what these configs declare"
-	chmod 755 other
+  chmod 000 other
+  assert_fail "mise bootstrap packages prune -m pacman --dry-run" "cannot tell what these configs declare"
+  chmod 755 other
 fi
 
 # a tracked config that cannot be read stops the prune
