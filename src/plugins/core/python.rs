@@ -949,7 +949,8 @@ impl PythonPlugin {
                     continue;
                 }
                 let shasums_url = format!("{PBS_RELEASE_DOWNLOAD_URL}{release}/SHA256SUMS");
-                let shasums = match HTTP.get_text_cached(&shasums_url).await {
+                // Uncached: the cache keeps only a failure's message, which hides a 404.
+                let shasums = match HTTP.get_text(&shasums_url).await {
                     Ok(shasums) => shasums,
                     Err(err) if is_not_found(&err) => continue,
                     Err(err) => {
