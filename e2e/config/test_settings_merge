@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # aqua.registries and url_replacements combine across config files.
 
+# The harness forwards this from the caller, and it would override the files.
+unset MISE_URL_REPLACEMENTS
+
 mkdir -p "$MISE_SYSTEM_DIR/conf.d"
 cat >"$MISE_SYSTEM_DIR/conf.d/00-org.toml" <<'EOF'
 [settings]
