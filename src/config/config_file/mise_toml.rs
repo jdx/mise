@@ -1064,9 +1064,9 @@ impl MiseToml {
                 .get_or_insert_with(Default::default)
                 .merge_below(shared);
         }
-        self.declared_tools.extend(fragment.declared_tools);
         let mut tools = self.tools.lock().unwrap();
         fill(&mut tools, fragment.tools.into_inner().unwrap());
+        self.declared_tools = declared_tool_names(&tools);
     }
 
     /// Decode a proposed configuration without trusting, evaluating, or
@@ -2472,6 +2472,15 @@ fn tool_has_template(tool: &MiseTomlTool) -> bool {
         })
 }
 
+/// The tools with a version to request: an empty list declares nothing.
+fn declared_tool_names(tools: &IndexMap<BackendArg, MiseTomlToolList>) -> Vec<String> {
+    tools
+        .iter()
+        .filter(|(_, list)| !list.0.is_empty())
+        .map(|(ba, _)| ba.short.clone())
+        .collect()
+}
+
 impl ConfigFile for MiseToml {
     fn get_path(&self) -> &Path {
         self.path.as_path()
@@ -3790,11 +3799,7 @@ impl MiseToml {
             daemon_groups: decl.daemon_groups,
             wrappers: decl.wrappers,
             hooks: decl.hooks,
-            declared_tools: tools
-                .iter()
-                .filter(|(_, list)| !list.0.is_empty())
-                .map(|(ba, _)| ba.short.clone())
-                .collect(),
+            declared_tools: declared_tool_names(&tools),
             tools: Mutex::new(tools),
             plugins: decl.plugins.into_iter().collect(),
             redactions: Redactions(decl.redactions.into_iter().collect()),

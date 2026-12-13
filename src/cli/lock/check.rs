@@ -10,7 +10,7 @@ use mise_util::redactions::{redact_json, redact_output};
 
 use super::{Lock, LockInputs, LockSetup};
 use crate::backend::platform_target::PlatformTarget;
-use crate::config::{Settings, SettingsExt};
+use crate::config::{ConfigMap, Settings, SettingsExt};
 use crate::file::display_path;
 use crate::lockfile::{self, PlatformInfo};
 use crate::platform::Platform;
@@ -171,11 +171,10 @@ impl Lock {
         }
         // As `mise lock` does, refuse a tool argument that names nothing
         // configured: a typo would otherwise pass as a clean check.
-        let pinned = lockfile::tools_pinned_by_version_files(setup.config);
         let missing: Vec<String> = self
             .tool
             .iter()
-            .filter(|arg| !pinned.contains(&arg.ba.short))
+            .filter(|arg| !names_pinned_tool(&arg.ba, setup.effective_config_files))
             .filter(|arg| !configured.iter().any(|ba| tool_arg_names(&arg.ba, ba)))
             .map(|arg| arg.ba.to_string())
             .collect();
@@ -585,6 +584,17 @@ impl Lock {
 /// its full backend.
 fn tool_arg_names(arg: &crate::args::BackendArg, ba: &crate::args::BackendArg) -> bool {
     (!arg.short.contains(':') && arg.short == ba.short) || arg.full() == ba.full()
+}
+
+/// Whether `arg` names a tool that `lockfile_idiomatic_version_files` leaves
+/// out, under its short name or a backend-qualified one.
+pub(super) fn names_pinned_tool(arg: &crate::args::BackendArg, config_files: &ConfigMap) -> bool {
+    !Settings::get().lockfile_idiomatic_version_files
+        && config_files
+            .values()
+            .filter(|cf| cf.source().is_idiomatic_version_file())
+            .flat_map(|cf| cf.declared_tool_names())
+            .any(|name| tool_arg_names(arg, &crate::args::BackendArg::new(name, None)))
 }
 
 fn not_in_lockfile(request: &ToolRequest, version: &str) -> String {

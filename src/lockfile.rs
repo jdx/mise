@@ -7480,7 +7480,7 @@ fn derive_lockfile_discovery(config: &Config) -> LockfileDiscovery {
 
 /// The tools that no lockfile pins because `lockfile_idiomatic_version_files`
 /// is off: those whose highest-precedence declaration is a version file.
-pub fn tools_pinned_by_version_files(config: &Config) -> BTreeSet<String> {
+pub(crate) fn tools_pinned_by_version_files(config: &Config) -> BTreeSet<String> {
     let mut pinned = BTreeSet::new();
     if Settings::get().lockfile_idiomatic_version_files {
         return pinned;

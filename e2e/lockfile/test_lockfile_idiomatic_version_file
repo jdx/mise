@@ -122,6 +122,8 @@ assert "mise --locked x dummy@latest -- true"
 assert "mise lock dummy --platform $PLATFORM"
 assert "mise lock --check dummy --platform $PLATFORM"
 assert_fail "mise lock --check not-a-tool --platform $PLATFORM"
+assert "mise lock asdf:dummy --platform $PLATFORM"
+assert "mise lock --check asdf:dummy --platform $PLATFORM"
 
 # An entry left from before opting out pins neither a command-line version nor
 # the backend.

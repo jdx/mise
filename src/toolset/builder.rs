@@ -429,14 +429,6 @@ impl ToolsetBuilder {
                         None => LockfileScope::NoOwner,
                     };
                     tvr.set_lockfile_scope(scope);
-                } else if !crate::config::Settings::get().lockfile_idiomatic_version_files
-                    && let Some(configured) =
-                        configured.iter().find(|request| request.is_os_supported())
-                    && configured.source().is_idiomatic_version_file()
-                {
-                    // `tool@latest` reads no pin, but the version file still
-                    // decides whether locked mode applies.
-                    tvr.set_lockfile_scope(LockfileScope::Source(configured.source().clone()));
                 }
                 tvr
             };

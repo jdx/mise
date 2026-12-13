@@ -282,8 +282,12 @@ impl Config {
         invocation_locked: bool,
     ) -> bool {
         // No lockfile holds these, so requiring an entry could never succeed.
-        if request.lockfile_owner_source().is_idiomatic_version_file()
-            && !Settings::get().lockfile_idiomatic_version_files
+        let owner = request.lockfile_owner_source();
+        if !Settings::get().lockfile_idiomatic_version_files
+            && (owner.is_idiomatic_version_file()
+                || owner.path().is_none()
+                    && crate::lockfile::tools_pinned_by_version_files(self)
+                        .contains(&request.ba().short))
         {
             return false;
         }
