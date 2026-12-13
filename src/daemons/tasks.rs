@@ -66,12 +66,24 @@ pub(crate) fn required(tasks: &[Task], set: &DaemonSet) -> Result<IndexSet<Strin
             // "every daemon" means the ones this project declares. A daemon
             // imported from elsewhere belongs to that project, and starting it
             // because a local task said `true` would reach further than asked.
-            crate::task::TaskDaemons::All(true) => set
-                .daemons
-                .iter()
-                .filter(|(_, d)| !d.imported || set.is_shared(d))
-                .map(|(key, _)| key.clone())
-                .collect(),
+            crate::task::TaskDaemons::All(true) => {
+                // A `main_checkout` daemon that could not be read is one this
+                // project declares, so running without it would be silent.
+                if let Some(failed) = set.shared_errors.iter().next()
+                    && let Some(err) = set.import_errors.get(failed)
+                {
+                    bail!(
+                        "task {} requires every daemon, but {:?} is unavailable: {err}",
+                        task.display_name,
+                        failed.1
+                    );
+                }
+                set.daemons
+                    .iter()
+                    .filter(|(_, d)| !d.imported || set.is_shared(d))
+                    .map(|(key, _)| key.clone())
+                    .collect()
+            }
             crate::task::TaskDaemons::One(name) => vec![name.clone()],
             crate::task::TaskDaemons::Names(requested) => requested.clone(),
         };

@@ -141,6 +141,9 @@ pub struct DaemonSet {
     /// down with it. The failure is carried here and reported by `mise daemons`,
     /// which is the command that can act on it.
     pub import_errors: IndexMap<(PathBuf, String), String>,
+    /// The `import_errors` of `main_checkout` daemons. Unlike a reference to
+    /// another project, this project declares them.
+    pub shared_errors: std::collections::BTreeSet<(PathBuf, String)>,
     /// What each `project =` reference exports into the project that declares
     /// it, keyed by that project's root and the name it gave the reference.
     pub references: IndexMap<(PathBuf, String), Reference>,
@@ -412,6 +415,9 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
                 Ok(imported) => imported,
                 Err(err) => {
                     debug!("[daemons.{name}] import failed: {err:#}");
+                    if spec.main_checkout {
+                        set.shared_errors.insert((root.clone(), name.clone()));
+                    }
                     set.import_errors
                         .insert((root.clone(), name), format!("{err:#}"));
                     continue;
@@ -442,11 +448,15 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
                     main_checkout: spec.main_checkout,
                 },
             );
+            set.aliases.insert((root.clone(), name), key.clone());
+            // A `project` reference can name a daemon that is also shared. The
+            // shared build is the one that exports here, whichever comes first.
             if spec.main_checkout {
                 shared.insert(key.clone());
+                set.daemons.insert(key, daemon);
+            } else if !shared.contains(&key) {
+                set.daemons.insert(key, daemon);
             }
-            set.aliases.insert((root.clone(), name), key.clone());
-            set.daemons.insert(key, daemon);
             continue;
         }
         if let Declaration::Definition(table) = &declaration
@@ -2059,6 +2069,14 @@ impl DaemonSet {
     }
 
     pub fn for_root(&self, root: &Path) -> Self {
+        let mut groups = self.shared_groups(root);
+        let own: Vec<Group> = self
+            .groups
+            .iter()
+            .filter(|g| g.root == root && !groups.iter().any(|s| s.name == g.name))
+            .cloned()
+            .collect();
+        groups.extend(own);
         Self {
             daemons: self
                 .daemons
@@ -2079,6 +2097,7 @@ impl DaemonSet {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             import_errors: self.import_errors.clone(),
+            shared_errors: self.shared_errors.clone(),
             references: self
                 .references
                 .iter()
@@ -2096,13 +2115,7 @@ impl DaemonSet {
                 .filter(|(r, _)| r.as_path() == root)
                 .map(|(r, l)| (r.clone(), l.clone()))
                 .collect(),
-            groups: self
-                .groups
-                .iter()
-                .filter(|g| g.root == root)
-                .cloned()
-                .chain(self.shared_groups(root))
-                .collect(),
+            groups,
         }
     }
 
@@ -2125,37 +2138,62 @@ impl DaemonSet {
         })
     }
 
-    /// This project's groups as they apply to a main checkout it shares daemons
-    /// with. Selection is per root, so without them `start <group>` would miss
-    /// the shared members, and a bare `start` would ignore a `default` group.
+    /// Whether `root` is a main checkout running a daemon for a linked
+    /// worktree of this set. This set's view of that root is then partial: what
+    /// the worktree redeclares for itself is missing from it.
+    pub fn runs_shared(&self, root: &Path) -> bool {
+        self.daemons
+            .values()
+            .any(|daemon| daemon.root == root && self.is_shared(daemon))
+    }
+
+    /// The groups of the worktree asking, as they apply to a main checkout it
+    /// shares daemons with. Selection is per root, so without them
+    /// `start <group>` would miss the shared members, and a bare `start` would
+    /// ignore a `default` group. A worktree nested inside its main checkout also
+    /// loads that checkout's groups, so the nearest group of a name wins.
     fn shared_groups(&self, root: &Path) -> Vec<Group> {
-        let shared: Vec<((&Path, &str), &Daemon)> = self
+        let shared: Vec<(&Path, &str, &Daemon)> = self
             .references
             .iter()
             .filter(|(_, reference)| reference.main_checkout)
             .filter_map(|((declared_in, name), reference)| {
                 let daemon = self.daemons.get(&reference.key)?;
-                (daemon.root == root).then_some(((declared_in.as_path(), name.as_str()), daemon))
+                (daemon.root == root).then_some((declared_in.as_path(), name.as_str(), daemon))
             })
             .collect();
-        self.groups
-            .iter()
-            .filter(|group| {
-                group.root != root
-                    && shared
-                        .iter()
-                        .any(|((declared_in, _), _)| declared_in.starts_with(&group.root))
-                    && !self
-                        .groups
-                        .iter()
-                        .any(|g| g.root == root && g.name == group.name)
-            })
+        let mut nearest: IndexMap<&str, &Group> = IndexMap::new();
+        for group in &self.groups {
+            if !shared
+                .iter()
+                .any(|(declared_in, ..)| declared_in.starts_with(&group.root))
+            {
+                continue;
+            }
+            let found = nearest.entry(group.name.as_str()).or_insert(group);
+            if group.root.starts_with(&found.root) {
+                *found = group;
+            }
+        }
+        nearest
+            .into_values()
             .map(|group| Group {
                 root: root.to_path_buf(),
-                daemons: shared
-                    .iter()
-                    .filter(|((_, name), _)| group.daemons.iter().any(|member| member == name))
-                    .map(|(_, daemon)| daemon.name.clone())
+                // The shared members, and any of the main checkout's daemons
+                // that a nested worktree inherits rather than redeclares.
+                daemons: self
+                    .daemons
+                    .values()
+                    .filter(|d| d.root == root)
+                    .filter(|d| {
+                        group.daemons.iter().any(|member| {
+                            shared
+                                .iter()
+                                .any(|(_, name, daemon)| member == name && daemon.name == d.name)
+                                || (!d.imported && *member == d.name)
+                        })
+                    })
+                    .map(|d| d.name.clone())
                     .collect(),
                 ..group.clone()
             })
@@ -2274,6 +2312,7 @@ impl DaemonSet {
             namespaces: self.namespaces.clone(),
             aliases: self.aliases.clone(),
             import_errors: self.import_errors.clone(),
+            shared_errors: self.shared_errors.clone(),
             references: self.references.clone(),
             blocked: self.blocked.clone(),
             labels: self.labels.clone(),
@@ -2333,6 +2372,7 @@ impl DaemonSet {
             namespaces: self.namespaces.clone(),
             aliases: self.aliases.clone(),
             import_errors: self.import_errors.clone(),
+            shared_errors: self.shared_errors.clone(),
             references: self.references.clone(),
             blocked: self.blocked.clone(),
             labels: self.labels.clone(),

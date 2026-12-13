@@ -151,7 +151,10 @@ worktree starts the daemon too. If every daemon the main checkout auto-starts is
 shared this way, the worktree's shell counts as a shell of the main checkout,
 for stopping as well. Otherwise it only starts the shared ones, so that the main
 checkout's other daemons stay stopped, and `auto = ["stop"]` does not count that
-shell: the daemon can stop when the last shell leaves the main checkout.
+shell: the daemon can stop when the last shell leaves the main checkout. A shell
+that came from the main checkout is the exception. It keeps counting until it
+leaves for somewhere that shares none of these daemons, so that moving into a
+worktree does not stop what the worktree needs.
 
 ## Ports
 

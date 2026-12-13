@@ -197,7 +197,9 @@ fn shared_roots(set: &DaemonSet) -> BTreeMap<PathBuf, BTreeSet<String>> {
             .get("auto")
             .and_then(toml::Value::as_array)
             .is_some_and(|auto| !auto.is_empty());
-        if set.is_shared(daemon) && (auto || starting.contains(daemon)) {
+        // A worktree nested in its main checkout also inherits daemons it does
+        // not redeclare; its shell starts those as it did before.
+        if set.runs_shared(&daemon.root) && (auto || starting.contains(daemon)) {
             roots
                 .entry(daemon.root.clone())
                 .or_default()
@@ -223,12 +225,23 @@ async fn share(
     force: bool,
 ) -> Result<Shared> {
     let scoped = super::glue::config_for_root(config, root).await?;
-    // The main checkout's whole set: its generated configuration is rewritten
-    // whole, so registering only what is shared would drop its other daemons.
+    let names: Vec<String> = wanted.iter().cloned().collect();
+    // A shared daemon can depend on a `project` reference of the main checkout.
+    // Pitchfork starts it along with the daemon, so it has to be registered.
+    let reached = scoped.daemons()?.with_dependencies(&names);
+    for other in reached.roots() {
+        if other != root {
+            let needed: Vec<String> = reached
+                .for_root(&other)
+                .daemons
+                .values()
+                .map(|daemon| daemon.name.clone())
+                .collect();
+            let scoped = super::glue::config_for_root(config, &other).await?;
+            register(&scoped, &other, &needed, &needed, force).await?;
+        }
+    }
     let set = scoped.daemons()?.for_root(root);
-    let previous = runtime::read_state(root)?;
-    let (scoped, ts) = super::glue::toolset(&scoped, None).await?;
-    let runtime = super::glue::runtime_from_toolset(&scoped, &ts, Some(&previous.bin)).await?;
     let auto_starting = set.auto_starting();
     let join = auto_starting
         .daemons
@@ -240,22 +253,52 @@ async fn share(
         .filter(|daemon| wanted.contains(&daemon.name))
         .map(|daemon| daemon.name.clone())
         .collect();
-    let checked = set.with_dependencies(&wanted.iter().cloned().collect::<Vec<_>>());
+    let (bin, namespace) = register(&scoped, root, &names, &start, force).await?;
+    Ok(if join {
+        Shared::Join(bin)
+    } else {
+        let ids = start
+            .iter()
+            .map(|name| format!("{namespace}/{name}"))
+            .collect();
+        Shared::Start(bin, ids)
+    })
+}
+
+/// Register another root's daemons with pitchfork, checking the ones `needed`
+/// here. Returns the pitchfork to use and the root's namespace.
+async fn register(
+    scoped: &Arc<Config>,
+    root: &Path,
+    needed: &[String],
+    start: &[String],
+    force: bool,
+) -> Result<(PathBuf, String)> {
+    // The root's whole set: its generated configuration is rewritten whole, so
+    // registering only what is needed would drop its other daemons.
+    let set = scoped.daemons()?.for_root(root);
+    let previous = runtime::read_state(root)?;
+    let (scoped, ts) = super::glue::toolset(scoped, None).await?;
+    let runtime = super::glue::runtime_from_toolset(&scoped, &ts, Some(&previous.bin)).await?;
+    let checked = set.with_dependencies(needed);
     super::glue::validate_tools(&checked, &scoped, &ts).await?;
     if checked.daemons.values().any(|d| d.task.is_some()) {
         checked.validate_tasks(&scoped).await?;
     }
     super::ensure_not_blocked(&set, &checked, Some(root))?;
-    let (state, _lock) = runtime.prepare(root, &set, force, false, &start).await?;
-    Ok(if join {
-        Shared::Join(runtime.bin)
+    // Pitchfork starts dependencies too, so their ports are checked with the
+    // rest. Never pass nothing: that prepares every provider of the root.
+    let starting: Vec<String> = if start.is_empty() {
+        checked
     } else {
-        let ids = start
-            .iter()
-            .map(|name| format!("{}/{name}", state.namespace))
-            .collect();
-        Shared::Start(runtime.bin, ids)
-    })
+        set.with_dependencies(start)
+    }
+    .daemons
+    .values()
+    .map(|daemon| daemon.name.clone())
+    .collect();
+    let (state, _lock) = runtime.prepare(root, &set, force, false, &starting).await?;
+    Ok((runtime.bin, state.namespace))
 }
 
 fn start_command(bin: &Path, root: &Path, ids: &[String]) -> String {

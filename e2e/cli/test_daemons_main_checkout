@@ -127,6 +127,77 @@ assert_contains "mise env -s bash" "CACHE_PORT=4000"
 assert_not_contains "mise env -s bash" "API_PORT=3000"
 assert_contains "mise daemons ls --json | jq -r '.[] | select(.name == \"cache\") | .id'" "shop/cache"
 
+# A nested worktree's own `default` group wins over its main checkout's, and
+# registering from there keeps every daemon of the main checkout.
+cat >mise.toml <<'TOML'
+[tools]
+pitchfork = "system"
+[daemons_settings]
+namespace = "shop"
+[daemons.cache]
+run = "sleep 30"
+main_checkout = true
+[daemons.api]
+run = "sleep 30"
+[daemon_groups]
+default = ["api"]
+TOML
+: >"$DAEMON_LOG"
+mise daemons start
+assert_contains "grep 'args=start ' '$DAEMON_LOG'" "/api"
+assert_not_contains "grep 'args=start ' '$DAEMON_LOG'" "shop/cache"
+mise daemons start cache
+main_conf="$(jq -r --arg root "$main_root" 'select(.root == $root) | input_filename' "$MISE_STATE_DIR"/daemons/*/state.json)"
+main_conf="${main_conf%/state.json}/pitchfork.toml"
+assert_contains "cat '$main_conf'" "daemons.api"
+assert_contains "cat '$main_conf'" "daemons.web"
+git checkout -q mise.toml
+
+# A shared daemon that depends on a `project` reference of the main checkout
+# gets that project registered by the worktree's shell.
+mkdir -p "$HOME/search"
+printf '[tools]\npitchfork = "system"\n[daemons_settings]\nnamespace = "search"\n[daemons.index]\nrun = "sleep 30"\n' >"$HOME/search/mise.toml"
+cat >>"$main_root/mise.toml" <<'TOML'
+[daemons.index]
+project = "../search"
+[daemons.queue]
+run = "sleep 30"
+auto = ["start"]
+depends = ["index"]
+main_checkout = true
+TOML
+cp "$main_root/mise.toml" "$HOME/shop-wt/mise.toml"
+cd "$HOME/shop-wt" || exit 1
+: >"$DAEMON_LOG"
+unset __MISE_DAEMON_SESSIONS __MISE_DIFF __MISE_SESSION
+mise hook-env -s bash --shell-pid $$ --force >"$TMPDIR/hook"
+assert_contains "cat '$TMPDIR/hook'" "shop/queue"
+assert_contains "grep 'config add' '$DAEMON_LOG'" "$(cd "$HOME/search" && pwd -P)"
+
+# A `project` alias of a shared daemon does not take its exports away.
+cat >>mise.toml <<'TOML'
+[daemons.alias]
+project = "../shop"
+name = "cache"
+TOML
+assert_contains "mise env -s bash" "CACHE_PORT=4000"
+assert_contains "mise env -s bash" "ALIAS_PORT=4000"
+git checkout -q mise.toml
+
+# A task that requires every daemon fails when a shared one cannot be read.
+cat >mise.toml <<'TOML'
+[tools]
+pitchfork = "system"
+[daemons.missing]
+run = "sleep 30"
+main_checkout = true
+[tasks.all]
+daemons = true
+run = "true"
+TOML
+assert_fail_contains "mise run all 2>&1" '"missing" is unavailable'
+git checkout -q mise.toml
+
 # A worktree of a bare repository has no main checkout, so it runs its own.
 git clone -q --bare "$main_root" "$HOME/bare.git"
 git -C "$HOME/bare.git" worktree add -q "$HOME/bare-wt" main
