@@ -385,12 +385,12 @@ fn final_summary(state: &State, now: Instant, hide_success: bool) -> Option<Stri
     if !failed && changed.is_empty() {
         return None;
     }
-    let mut summary = state.summary_text(now);
-    if state.action != Action::Resolve && !changed.is_empty() {
-        summary.push_str(": ");
-        summary.push_str(&changed.join(", "));
-    }
-    Some(summary)
+    let names: &[&str] = if state.action == Action::Resolve {
+        &[]
+    } else {
+        &changed
+    };
+    Some(state.summary_text(now, names))
 }
 
 impl Drop for TtyInstallProgress {
@@ -581,7 +581,7 @@ mod tests {
         state.finish_tool(1, Outcome::Skipped, now, None);
         assert_eq!(
             final_summary(&state, now, false).unwrap(),
-            "installed 1 tool · 1 already installed in 0ms: dummy@1.0.0"
+            "installed 1 tool: dummy@1.0.0 · 1 already installed in 0ms"
         );
         assert!(final_summary(&state, now, true).is_none());
         state.action = Action::Remove;
@@ -607,10 +607,12 @@ mod tests {
             state.finish_tool(0, Outcome::Installed, now, None);
             state.finish_tool(1, Outcome::Failed, now, None);
             let summary = final_summary(&state, now, true).unwrap();
-            assert!(summary.contains("1 failed"));
-            if action != Action::Resolve {
-                assert!(summary.ends_with(": dummy@1.0.0"));
-            }
+            let expected = match action {
+                Action::Install => "installed 1 tool: dummy@1.0.0 · 1 failed in 0ms",
+                Action::Resolve => "resolved 1 tool · 1 failed in 0ms",
+                Action::Remove => "removed 1 tool: dummy@1.0.0 · 1 failed in 0ms",
+            };
+            assert_eq!(summary, expected);
         }
     }
 
