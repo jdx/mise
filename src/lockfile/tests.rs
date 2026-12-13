@@ -6320,7 +6320,11 @@ url_api = "https://api.github.com/repos/acme/locked/releases/assets/2"
     for id in [1, 2] {
         let url_api = format!("https://api.github.com/repos/acme/locked/releases/assets/{id}");
         assert!(
-            crate::versions_host::is_mirrored_asset_api_url(&url_api),
+            crate::versions_host::asset_api_url_needs_confirmation(&url_api),
+            "{url_api}"
+        );
+        assert!(
+            !crate::versions_host::is_mirrored_asset_api_url(&url_api),
             "{url_api}"
         );
     }
