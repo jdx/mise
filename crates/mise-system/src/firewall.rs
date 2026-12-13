@@ -736,9 +736,14 @@ fn inspect_privileged(request: &FirewallRequest) -> FirewallInspection {
         FirewallState::Disabled => state.as_ref().is_some_and(|state| {
             state.backend == backend && state.digest == expected_digest && !active && live_matches
         }),
-        FirewallState::Enabled => state.as_ref().is_some_and(|state| {
-            state.backend == backend && state.digest == expected_digest && active && live_matches
-        }),
+        FirewallState::Enabled => {
+            state.as_ref().is_some_and(|state| {
+                state.backend == backend
+                    && state.digest == expected_digest
+                    && active
+                    && live_matches
+            }) && (backend != FirewallBackend::Nftables || nftables_unit_current())
+        }
     };
     FirewallInspection {
         backend: Some(backend),
@@ -1275,9 +1280,20 @@ fn render_nftables_rule(rule: &FirewallRule, index: usize) -> Vec<String> {
     rendered
 }
 
+/// Whether the installed unit is the one this mise would write, so that a unit
+/// from an older version is rewritten although the ruleset has not changed.
+fn nftables_unit_current() -> bool {
+    mise_util::file::which("nft").is_some_and(|nft| {
+        fs::read_to_string(NFT_UNIT_PATH).is_ok_and(|unit| unit == render_nftables_unit(&nft))
+    })
+}
+
+/// The unit loads the rules before the network comes up, which is early in boot.
+/// Default dependencies would order it after `basic.target` and close a cycle
+/// with early services that wait for the network, such as cloud-init.
 fn render_nftables_unit(nft: &Path) -> String {
     format!(
-        "[Unit]\nDescription=mise bootstrap firewall\nBefore=network-pre.target\nWants=network-pre.target\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStartPre=-{nft} delete table inet {NFT_TABLE}\nExecStart={nft} -f {NFT_RULES_PATH}\nExecReload=-{nft} delete table inet {NFT_TABLE}\nExecReload={nft} -f {NFT_RULES_PATH}\nExecStop=-{nft} delete table inet {NFT_TABLE}\n\n[Install]\nWantedBy=multi-user.target\n",
+        "[Unit]\nDescription=mise bootstrap firewall\nDefaultDependencies=no\nAfter=local-fs.target\nBefore=network-pre.target shutdown.target\nWants=network-pre.target\nConflicts=shutdown.target\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStartPre=-{nft} delete table inet {NFT_TABLE}\nExecStart={nft} -f {NFT_RULES_PATH}\nExecReload=-{nft} delete table inet {NFT_TABLE}\nExecReload={nft} -f {NFT_RULES_PATH}\nExecStop=-{nft} delete table inet {NFT_TABLE}\n\n[Install]\nWantedBy=multi-user.target\n",
         nft = nft.display()
     )
 }
@@ -2222,6 +2238,19 @@ mod tests {
         assert!(rendered.contains("policy drop"));
         assert!(rendered.contains("tcp dport 22 accept comment \"mise:ssh\""));
         assert!(rendered.contains("mise-bootstrap:abc"));
+    }
+
+    #[test]
+    fn nftables_unit_starts_before_the_network_without_default_dependencies() {
+        let unit = render_nftables_unit(Path::new("/usr/sbin/nft"));
+        for line in [
+            "DefaultDependencies=no",
+            "After=local-fs.target",
+            "Before=network-pre.target shutdown.target",
+            "Conflicts=shutdown.target",
+        ] {
+            assert!(unit.lines().any(|candidate| candidate == line), "{line}");
+        }
     }
 
     #[test]
