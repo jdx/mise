@@ -1,5 +1,6 @@
 use crate::config::{self, Config, SettingsExt};
 use crate::file::display_path;
+pub use crate::task::task_load_context::GlobalTasks;
 use crate::task::{
     GetMatchingExt, Task, TaskLoadContext, extract_monorepo_path, is_workspace_project_task,
     name_from_path, resolve_task_pattern,
@@ -277,6 +278,22 @@ async fn make_task_executable(
     Ok(task)
 }
 
+fn err_no_scoped_task(
+    name: &str,
+    tasks: &BTreeMap<String, Task>,
+    globals: GlobalTasks,
+) -> eyre::Report {
+    let mut err_msg = format!("no {}task {} found", globals.qualifier(), style::ered(name));
+    let similar = similar_tasks(name, tasks);
+    if !similar.is_empty() {
+        err_msg.push_str("\n\nDid you mean one of these?");
+        for task_name in similar {
+            err_msg.push_str(&format!("\n  - {task_name}"));
+        }
+    }
+    eyre!(err_msg)
+}
+
 async fn err_no_task(
     config: &Arc<Config>,
     name: &str,
@@ -390,15 +407,6 @@ async fn err_no_task(
     bail!(err_msg);
 }
 
-/// Which global tasks (from `~/.config/mise/config.toml` and the like) a task picker lists
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum GlobalTasks {
-    #[default]
-    Include,
-    Only,
-    Exclude,
-}
-
 /// How `mise run` opens its task picker
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Picker {
@@ -409,32 +417,15 @@ pub struct Picker {
     pub globals: GlobalTasks,
 }
 
-/// Load the tasks a picker offers, leaving out the ones `globals` filters out
+/// Load the tasks a picker offers from the scope `globals` names
 async fn picker_tasks(config: &Arc<Config>, picker: Picker) -> Result<Arc<BTreeMap<String, Task>>> {
-    let ctx = picker.all.then(TaskLoadContext::all);
-    let tasks = config.tasks_with_context(ctx.as_ref()).await?;
-    let tasks = match picker.globals {
-        GlobalTasks::Include => tasks,
-        GlobalTasks::Only => Arc::new(
-            tasks
-                .iter()
-                .filter(|(_, t)| t.global)
-                .map(|(k, t)| (k.clone(), t.clone()))
-                .collect(),
-        ),
-        GlobalTasks::Exclude => Arc::new(
-            tasks
-                .iter()
-                .filter(|(_, t)| !t.global)
-                .map(|(k, t)| (k.clone(), t.clone()))
-                .collect(),
-        ),
+    let ctx = TaskLoadContext {
+        load_all: picker.all,
+        globals: picker.globals,
+        ..Default::default()
     };
-    let which = match picker.globals {
-        GlobalTasks::Include => "",
-        GlobalTasks::Only => "global ",
-        GlobalTasks::Exclude => "non-global ",
-    };
+    let tasks = config.tasks_with_context(Some(&ctx)).await?;
+    let which = picker.globals.qualifier();
     ensure!(
         !tasks.is_empty(),
         "no {which}tasks defined. see {url}",
@@ -552,6 +543,7 @@ pub async fn get_task_lists(
     prompt: bool,
     only: bool,
     picker: Option<Picker>,
+    globals: GlobalTasks,
 ) -> Result<Vec<Task>> {
     if let Some(picker) = picker {
         let mut tasks = if picker.multi {
@@ -646,7 +638,7 @@ pub async fn get_task_lists(
         // Load tasks with the appropriate context
         // If the task was expanded to monorepo syntax (e.g., bare "build" -> "//packages/foo:build"),
         // we need to create a context from the expanded name to load tasks from that location
-        let effective_context = if task_context.is_some() {
+        let mut effective_context = if task_context.is_some() {
             task_context.clone()
         } else if t.starts_with("//") {
             // Task was expanded to monorepo syntax, create context from the expanded name
@@ -654,6 +646,10 @@ pub async fn get_task_lists(
         } else {
             None
         };
+
+        if globals != GlobalTasks::Include {
+            effective_context.get_or_insert_default().globals = globals;
+        }
 
         let all_tasks = if let Some(ref ctx) = effective_context {
             config.tasks_with_context(Some(ctx)).await?
@@ -688,13 +684,23 @@ pub async fn get_task_lists(
             let is_default_task = t == "default" || {
                 t.starts_with("//") && t.ends_with(":default") && t[2..].matches(':').count() == 1
             };
-            if (!is_default_task || !prompt || !console::user_attended_stderr())
+            let prompts = is_default_task && prompt && console::user_attended_stderr();
+            // The general miss handling searches every scope, so it would suggest the
+            // very task the scope flag left out.
+            if !prompts && globals != GlobalTasks::Include {
+                return Err(err_no_scoped_task(&t, &all_tasks, globals));
+            }
+            if !prompts
                 && let Some(task) = err_no_task(config, &t, effective_context.as_ref()).await?
             {
                 tasks.push(task.with_args(args));
                 continue;
             }
-            tasks.push(prompt_for_task(config, Picker::default()).await?);
+            let picker = Picker {
+                globals,
+                ..Default::default()
+            };
+            tasks.push(prompt_for_task(config, picker).await?);
         } else {
             cur_tasks
                 .into_iter()
@@ -752,6 +758,7 @@ pub async fn resolve_depends(config: &Arc<Config>, tasks: Vec<Task>) -> Result<V
         let ctx = Some(TaskLoadContext {
             path_hints: all_path_hints.iter().cloned().collect(),
             load_all: false,
+            ..Default::default()
         });
 
         let loaded_tasks = config.tasks_with_context(ctx.as_ref()).await?;
@@ -769,6 +776,7 @@ pub async fn resolve_depends(config: &Arc<Config>, tasks: Vec<Task>) -> Result<V
         Some(TaskLoadContext {
             path_hints: all_path_hints.into_iter().collect(),
             load_all: false,
+            ..Default::default()
         })
     } else {
         None
@@ -802,9 +810,16 @@ mod tests {
     #[tokio::test]
     async fn a_missing_task_is_an_error() {
         let config = Config::get().await.unwrap();
-        let err = get_task_lists(&config, &["no-such-task".to_string()], false, false, None)
-            .await
-            .unwrap_err();
+        let err = get_task_lists(
+            &config,
+            &["no-such-task".to_string()],
+            false,
+            false,
+            None,
+            GlobalTasks::Include,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("no-such-task"), "{err}");
     }
 }

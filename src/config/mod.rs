@@ -1598,9 +1598,11 @@ impl Config {
         );
 
         // Highest precedence first; the reversed collect lets the last insert win.
+        let globals = ctx.map(|c| c.globals).unwrap_or_default();
         let mut tasks: BTreeMap<String, Task> = load_scoped_tasks(&config, ctx, &task_definitions)
             .await?
             .into_iter()
+            .filter(|t| globals.allows(t.global))
             .rev()
             .inspect(|t| {
                 trace!(
@@ -1612,7 +1614,7 @@ impl Config {
             .map(|t| (t.name.clone(), t))
             .collect();
         let settings = Settings::get();
-        if !settings.task.auto_infer.is_empty() {
+        if !settings.task.auto_infer.is_empty() && globals.allows(false) {
             let inferred_tasks = match workspace_graph.as_ref() {
                 Some(Ok(graph)) => {
                     inferred_workspace_tasks(

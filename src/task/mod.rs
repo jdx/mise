@@ -2224,6 +2224,7 @@ impl Task {
             Some(TaskLoadContext {
                 path_hints,
                 load_all: false,
+                ..Default::default()
             })
         } else {
             None
