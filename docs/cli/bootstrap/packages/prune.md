@@ -25,7 +25,8 @@ AUR helper and installed kernels always stay.
 For `brew-cask`, removes only casks mise installed and can prove are
 unchanged. For a package plugin that supports uninstalling, removes only
 packages mise installed. A package is kept while the current config, or any
-trusted config mise has tracked, still declares it.
+trusted config mise has tracked, still declares it. Prune fails if a tracked
+config cannot be read.
 
 ## Flags
 - **`-m --manager <MANAGER>`** — Package manager to prune: `brew`, `brew-cask`, `pacman`, `aur`, or a package plugin

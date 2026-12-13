@@ -404,8 +404,17 @@ mise bootstrap packages prune --manager brew --dry-run
 
 Prune keeps every package declared by the current configuration or by any
 trusted config file mise tracks for other projects, in every config
-environment. It defaults to `--manager brew`. What it removes depends on the
-manager:
+environment. It defaults to `--manager brew`.
+
+Each config is read on its own, so a `state = "absent"` entry or an `os` filter
+in one project does not remove a package that another declares. An entry with
+`state = "absent"` does not keep a package by itself. Prune fails if a tracked
+config cannot be read, for example because it is untrusted or does not parse:
+trust or fix it, or add it to
+[`ignored_config_paths`](/configuration/settings.html#ignored_config_paths).
+It also fails in safe mode, which ignores what project configs declare.
+
+What prune removes depends on the manager:
 
 | Manager         | What prune removes                                                                                                                                                                     |
 | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

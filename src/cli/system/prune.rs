@@ -4,9 +4,7 @@ use crate::config::Config;
 use crate::config::Settings;
 use crate::config::SettingsExt;
 use crate::system;
-use crate::system::bootstrap_host;
 use crate::system::history::OperationScope;
-use crate::system::host::BootstrapConfig;
 use crate::system::package_plugin::PackagePluginManager;
 #[cfg(unix)]
 use crate::system::packages::SystemPackageManager;
@@ -31,7 +29,8 @@ use crate::ui::prompt;
 /// For `brew-cask`, removes only casks mise installed and can prove are
 /// unchanged. For a package plugin that supports uninstalling, removes only
 /// packages mise installed. A package is kept while the current config, or any
-/// trusted config mise has tracked, still declares it.
+/// trusted config mise has tracked, still declares it. Prune fails if a tracked
+/// config cannot be read.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
@@ -123,6 +122,12 @@ impl SystemPrune {
         if self.zap && !cfg!(target_os = "macos") {
             bail!("--zap is only supported on macOS");
         }
+        if Settings::safe_mode() {
+            bail!(
+                "{}: cannot prune in safe mode, which ignores what project configs declare",
+                self.manager
+            );
+        }
         match self.manager.as_str() {
             "brew" => self.run_brew().await,
             "brew-cask" => self.run_brew_cask().await,
@@ -141,32 +146,15 @@ impl SystemPrune {
         if let Some(reason) = pacman.unavailable_reason_async().await {
             bail!("{} is not available: {reason}", self.manager);
         }
-        if Settings::safe_mode() {
-            bail!(
-                "{}: cannot prune in safe mode, which ignores what project configs declare",
-                self.manager
-            );
-        }
         let config = Config::get().await?;
-        let tracked = config.get_tracked_config_files_and_unread().await?;
-        if !tracked.unread.is_empty() {
-            bail!(
-                "{}: cannot tell what these configs declare: {}\n\
-                 trust or fix them, or add them to the ignored_config_paths setting",
-                self.manager,
-                tracked
-                    .unread
-                    .iter()
-                    .map(crate::file::display_path)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-        }
-        let current = BootstrapConfig::config_files(&*config);
-        let tracked = bootstrap_host::view_map(&tracked.files);
         // a package may be declared under either manager, whichever is pruned
-        let mut keep =
-            system::declared_present_packages(current.iter().chain(&tracked), &["pacman", "aur"])?;
+        let mut declared =
+            system::prune_declarations(&*config, &self.manager, &["pacman", "aur"]).await?;
+        let mut keep = ["pacman", "aur"]
+            .iter()
+            .flat_map(|manager| declared.take(manager))
+            .map(|request| request.name)
+            .collect::<Vec<_>>();
         keep.extend(pacman_prune::read_keep_files(
             &Settings::get().system_packages.pacman_keep_files,
         )?);
@@ -228,11 +216,9 @@ impl SystemPrune {
         }
         let manager = PackagePluginManager::new(self.manager.clone())?;
         let config = Config::get().await?;
-        let configured = system::package_requests_for_manager_from_config_and_tracked_config_files(
-            &config,
-            &self.manager,
-        )
-        .await?;
+        let configured = system::prune_declarations(&*config, &self.manager, &[&self.manager])
+            .await?
+            .take(&self.manager);
         let plan = manager.prune_plan(&configured).await?;
         if plan.is_empty() {
             if !self.dry_run {
@@ -278,20 +264,12 @@ impl SystemPrune {
             bail!("brew is not available: {}", manager.unavailable_reason());
         }
         let config = Config::get().await?;
-        let (packages, taps) =
-            system::packages_from_config_and_tracked_config_files(&config).await?;
-        let mut configured = packages
-            .iter()
-            .find(|mp| mp.manager.name() == "brew")
-            .map(|mp| mp.requests.clone())
-            .unwrap_or_default();
-        let configured_casks = packages
-            .iter()
-            .find(|mp| mp.manager.name() == "brew-cask")
-            .map(|mp| mp.requests.as_slice())
-            .unwrap_or_default();
-        configured.extend(brew::cask_formula_dependencies(configured_casks).await?);
-        let plan = match brew::prune_plan(&configured, &taps).await {
+        let mut declared =
+            system::prune_declarations(&*config, "brew", &["brew", "brew-cask"]).await?;
+        let mut configured = declared.take("brew");
+        let configured_casks = declared.take("brew-cask");
+        configured.extend(brew::cask_formula_dependencies(&configured_casks).await?);
+        let plan = match brew::prune_plan(&configured, &declared.brew_taps).await {
             Ok(plan) => plan,
             Err(err) => return Err(with_declaring_config_files(&config, err).await),
         };
@@ -343,12 +321,9 @@ impl SystemPrune {
             );
         }
         let config = Config::get().await?;
-        let (packages, _) = system::packages_from_config_and_tracked_config_files(&config).await?;
-        let configured = packages
-            .into_iter()
-            .find(|mp| mp.manager.name() == "brew-cask")
-            .map(|mp| mp.requests)
-            .unwrap_or_default();
+        let configured = system::prune_declarations(&*config, "brew-cask", &["brew-cask"])
+            .await?
+            .take("brew-cask");
         let mut plan = brew::cask_prune_plan(&configured, self.force).await?;
         if self.zap {
             brew::plan_cask_zap(&mut plan)?;

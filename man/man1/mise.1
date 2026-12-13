@@ -2698,7 +2698,8 @@ AUR helper and installed kernels always stay.
 For `brew\-cask`, removes only casks mise installed and can prove are
 unchanged. For a package plugin that supports uninstalling, removes only
 packages mise installed. A package is kept while the current config, or any
-trusted config mise has tracked, still declares it.
+trusted config mise has tracked, still declares it. Prune fails if a tracked
+config cannot be read.
 .PP
 \fBUsage:\fR mise bootstrap packages prune [OPTIONS]
 .PP
