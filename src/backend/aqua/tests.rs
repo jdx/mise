@@ -2274,6 +2274,23 @@ fn test_rename_exe_rejects_ambiguous_and_unsafe_renames() {
 }
 
 #[test]
+fn test_rename_exe_does_not_suggest_a_name_the_package_already_has() {
+    // krew's recipe links both names from one file.
+    let pkg = files_pkg(&[
+        ("krew", Some("krew-{{.OS}}_{{.Arch}}")),
+        ("kubectl-krew", Some("krew-{{.OS}}_{{.Arch}}")),
+    ]);
+    let root = Path::new("install");
+    for name in ["kubectl-krew", "Kubectl-Krew", "krew"] {
+        let err = renamed_dsts(&pkg, root, &format!("\"{name}\""))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("hint: remove rename_exe"), "{err}");
+        assert!(!err.contains("rename_exe = {"), "{err}");
+    }
+}
+
+#[test]
 fn test_rename_exe_keeps_the_windows_extension() {
     let pkg = files_pkg(&[("krew", Some("krew-{{.OS}}_{{.Arch}}.exe"))]);
     let root = Path::new("install");

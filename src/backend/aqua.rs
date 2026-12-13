@@ -4599,6 +4599,18 @@ impl AquaBackend {
                     [only] => {
                         renames.insert(only.clone(), rename_binary_name(only, new_name));
                     }
+                    // The package already has the wanted name, so renaming another
+                    // executable to it would collide.
+                    _ if names.iter().any(|name| {
+                        without_windows_exe_suffix(name).to_lowercase()
+                            == without_windows_exe_suffix(new_name).to_lowercase()
+                    }) =>
+                    {
+                        bail!(
+                            "rename_exe = \"{new_name}\" is not needed: this package already has an executable of that name (it has {})\nhint: remove rename_exe",
+                            names.join(", "),
+                        )
+                    }
                     _ => bail!(
                         "rename_exe = \"{new_name}\" needs a package with one executable, but this one has {}\nhint: name the executable to rename: rename_exe = {{ \"{}\" = \"{new_name}\" }}",
                         names.join(", "),
