@@ -888,7 +888,10 @@ impl Upgrade {
                     .any(|o| !o.tool_request.options().bump_enabled())
                 {
                     // A tool that sets `bump = false` is bumped only when named.
-                    let names = bump_outdated.iter().map(|o| o.name.as_str()).join(" ");
+                    let names = bump_outdated
+                        .iter()
+                        .map(|o| shell_words::quote(&o.name))
+                        .join(" ");
                     format!(
                         "Run `mise outdated --bump {names}` to view all, or `mise upgrade --bump {names}` to update the configuration and upgrade."
                     )

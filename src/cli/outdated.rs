@@ -201,7 +201,7 @@ impl Outdated {
             // A tool that sets `bump = false` shows up in `--bump` only when named.
             let names = available
                 .clone()
-                .map(|o| o.name.as_str())
+                .map(|o| shell_words::quote(&o.name))
                 .collect::<Vec<_>>();
             available.clone().next().is_some().then(|| {
                 if available
