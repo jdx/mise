@@ -1764,16 +1764,10 @@ impl Config {
             BTreeMap::<PathBuf, settings::IdiomaticVersionFileSettings>::new();
         let require_trust_before_detection =
             Settings::get().paranoid.config() && !Settings::safe_mode();
-        // Only the setting applies here: the persisted ignore list counts a path it cannot
-        // resolve as ignored, which every unreadable one is.
-        unread.extend(
-            Tracker::list_unreadable()?
-                .into_iter()
-                .filter(|path| !config_file::is_config_ignored_via_setting(path)),
-        );
-        // A file that is gone needs nothing kept for it.
+        // A file that is gone needs nothing kept for it. One that cannot be looked up is
+        // not known to be gone.
         let mut skip_unread = |path: &PathBuf| {
-            if path.exists() {
+            if path.exists() || tracking::is_unreadable(path) {
                 unread.push(path.clone());
             }
         };
@@ -1928,6 +1922,14 @@ impl Config {
             }
             if let Some(stamp) = stamp.filter(|_| !uncacheable) {
                 TRACKED_PARSES.lock().unwrap().insert(path, (stamp, parsed));
+            }
+        }
+        // Listed after the configs are read, so one that stops being searchable meanwhile
+        // is not missed by both scans. Only the setting applies here: the persisted ignore
+        // list counts a path it cannot resolve as ignored, which every unreadable one is.
+        for path in Tracker::list_unreadable()? {
+            if !config_file::is_config_ignored_via_setting(&path) && !unread.contains(&path) {
+                unread.push(path);
             }
         }
         Ok(TrackedConfigFiles {

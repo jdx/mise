@@ -159,6 +159,42 @@ cat <<EOF >mise.toml
 EOF
 assert_kept
 
+# a package declared while the confirmation prompt is open stays
+cat >confirm.py <<'PY'
+import os, pty, sys
+
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp("mise", ["mise", "bootstrap", "packages", "prune", "--manager", sys.argv[1]])
+output = b""
+while b"prune " not in output or b"?" not in output:
+    output += os.read(fd, 1024)
+with open("mise.toml", "w") as f:
+    f.write('[bootstrap.packages]\n"%s" = "latest"\n' % sys.argv[2])
+os.write(fd, b"y")
+try:
+    while chunk := os.read(fd, 1024):
+        output += chunk
+except OSError:
+    pass
+sys.stdout.buffer.write(output)
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+PY
+# metadata for stray, which only the recheck asks for
+sed 's/kept/stray/g' "$metadata/formula/kept.json" >"$metadata/formula/stray.json"
+sed 's/kept/stray/g' "$metadata/cask/kept-app.json" >"$metadata/cask/stray-app.json"
+printf '[%s,%s]\n' "$(cat "$metadata/formula/kept.json")" "$(cat "$metadata/formula/stray.json")" \
+  >"$metadata/formula.json"
+printf '[%s,%s]\n' "$(cat "$metadata/cask/kept-app.json")" "$(cat "$metadata/cask/stray-app.json")" \
+  >"$metadata/cask.json"
+for case in "brew brew:stray" "brew-cask brew-cask:stray-app"; do
+  : >mise.toml
+  # shellcheck disable=SC2086
+  env -u CI MISE_YES=0 python3 confirm.py $case
+done
+assert_succeed "test -d $prefix/Cellar/stray/1"
+assert_succeed "test -d $prefix/Caskroom/stray-app"
+
 # safe mode ignores project declarations, so nothing can be pruned
 for manager in brew brew-cask fake; do
   assert_fail "MISE_SAFE=1 mise bootstrap packages prune --manager $manager --dry-run" "safe mode"

@@ -5,12 +5,13 @@ use crate::config::Settings;
 use crate::config::SettingsExt;
 use crate::system;
 use crate::system::history::OperationScope;
+use crate::system::host::{Config as BootstrapHostConfig, reload_config};
 use crate::system::package_plugin::PackagePluginManager;
 #[cfg(unix)]
 use crate::system::packages::SystemPackageManager;
 #[cfg(unix)]
 use crate::system::packages::brew;
-use crate::system::packages::pacman_prune::{self, PruneScope};
+use crate::system::packages::pacman_prune::{self, PrunePackage, PruneScope};
 use crate::ui::prompt;
 
 /// Uninstall packages that no config declares
@@ -22,7 +23,8 @@ use crate::ui::prompt;
 ///
 /// For `pacman` and `aur`, removes every repository (`pacman`) or foreign
 /// (`aur`) package that is neither declared, listed in
-/// `system_packages.pacman_keep_files`, nor needed by a package that stays,
+/// `system_packages.pacman_keep_files` (read from global settings only), nor
+/// needed by a package that stays,
 /// including packages you installed yourself. `base`, pacman, sudo, mise, the
 /// AUR helper and installed kernels always stay.
 ///
@@ -147,24 +149,7 @@ impl SystemPrune {
             bail!("{} is not available: {reason}", self.manager);
         }
         let config = Config::get().await?;
-        // a package may be declared under either manager, whichever is pruned
-        let mut declared =
-            system::prune_declarations(&*config, &self.manager, &["pacman", "aur"]).await?;
-        let mut keep = ["pacman", "aur"]
-            .iter()
-            .flat_map(|manager| declared.take(manager))
-            .map(|request| request.name)
-            .collect::<Vec<_>>();
-        keep.extend(pacman_prune::read_keep_files(
-            &Settings::get().system_packages.pacman_keep_files,
-        )?);
-        if keep.is_empty() {
-            bail!(
-                "no config declares a `pacman:` or `aur:` package, so prune would remove almost \
-                 everything"
-            );
-        }
-        let plan = pacman_prune::prune_plan(scope, &keep).await?;
+        let mut plan = self.pacman_plan(&*config, scope).await?;
         if plan.is_empty() {
             info!("{}: nothing to prune", self.manager);
             return Ok(());
@@ -194,10 +179,43 @@ impl SystemPrune {
                 info!("{}: skipped", self.manager);
                 return Ok(());
             }
+            // a config or keep file may have changed while the prompt was open
+            let fresh = self.pacman_plan(&*reload_config().await?, scope).await?;
+            plan.retain(|package| fresh.contains(package));
+            if plan.is_empty() {
+                info!("{}: nothing to prune", self.manager);
+                return Ok(());
+            }
         }
         pacman_prune::apply_prune_plan(&plan)?;
         info!("{}: pruned {} packages", self.manager, plan.len());
         Ok(())
+    }
+
+    /// What prune would remove according to the configs and keep files as they are now.
+    async fn pacman_plan(
+        &self,
+        config: &BootstrapHostConfig,
+        scope: PruneScope,
+    ) -> Result<Vec<PrunePackage>> {
+        // a package may be declared under either manager, whichever is pruned
+        let mut declared =
+            system::prune_declarations(config, &self.manager, &["pacman", "aur"]).await?;
+        let mut keep = ["pacman", "aur"]
+            .iter()
+            .flat_map(|manager| declared.take(manager))
+            .map(|request| request.name)
+            .collect::<Vec<_>>();
+        keep.extend(pacman_prune::read_keep_files(
+            &Settings::get().system_packages.pacman_keep_files,
+        )?);
+        if keep.is_empty() {
+            bail!(
+                "no config declares a `pacman:` or `aur:` package, so prune would remove almost \
+                 everything"
+            );
+        }
+        pacman_prune::prune_plan(scope, &keep).await
     }
 
     async fn run_plugin(self) -> Result<()> {
@@ -264,15 +282,7 @@ impl SystemPrune {
             bail!("brew is not available: {}", manager.unavailable_reason());
         }
         let config = Config::get().await?;
-        let mut declared =
-            system::prune_declarations(&*config, "brew", &["brew", "brew-cask"]).await?;
-        let mut configured = declared.take("brew");
-        let configured_casks = declared.take("brew-cask");
-        configured.extend(brew::cask_formula_dependencies(&configured_casks).await?);
-        let plan = match brew::prune_plan(&configured, &declared.brew_taps).await {
-            Ok(plan) => plan,
-            Err(err) => return Err(with_declaring_config_files(&config, err).await),
-        };
+        let mut plan = brew_plan(&*config).await?;
         if plan.is_empty() {
             info!("brew: nothing to prune");
             let settings = Settings::get();
@@ -303,6 +313,10 @@ impl SystemPrune {
                 info!("brew: skipped");
                 return Ok(());
             }
+            // a config may have changed while the prompt was open
+            let fresh = brew_plan(&*reload_config().await?).await?;
+            plan.remove
+                .retain(|candidate| fresh.remove.contains(candidate));
         }
         let removed = plan.remove.len();
         brew::apply_prune_plan(&plan, false)?;
@@ -321,13 +335,7 @@ impl SystemPrune {
             );
         }
         let config = Config::get().await?;
-        let configured = system::prune_declarations(&*config, "brew-cask", &["brew-cask"])
-            .await?
-            .take("brew-cask");
-        let mut plan = brew::cask_prune_plan(&configured, self.force).await?;
-        if self.zap {
-            brew::plan_cask_zap(&mut plan)?;
-        }
+        let mut plan = self.cask_plan(&*config).await?;
         for skipped in &plan.skipped {
             warn!("brew-cask:{}: skipped: {}", skipped.token, skipped.reason);
         }
@@ -374,10 +382,31 @@ impl SystemPrune {
                 info!("brew-cask: skipped");
                 return Ok(());
             }
+            // a config may have changed while the prompt was open
+            let mut fresh = self.cask_plan(&*reload_config().await?).await?;
+            fresh.remove.retain(|candidate| {
+                plan.remove.iter().any(|approved| {
+                    approved.token == candidate.token && approved.version == candidate.version
+                })
+            });
+            plan = fresh;
         }
         let removed = brew::apply_cask_prune_plan(&plan, false)?;
         info!("brew-cask: pruned {removed} casks");
         Ok(())
+    }
+
+    /// What prune would remove according to the configs as they are now.
+    #[cfg(unix)]
+    async fn cask_plan(&self, config: &BootstrapHostConfig) -> Result<brew::CaskPrunePlan> {
+        let configured = system::prune_declarations(config, "brew-cask", &["brew-cask"])
+            .await?
+            .take("brew-cask");
+        let mut plan = brew::cask_prune_plan(&configured, self.force).await?;
+        if self.zap {
+            brew::plan_cask_zap(&mut plan)?;
+        }
+        Ok(plan)
     }
 
     #[cfg(not(unix))]
@@ -393,12 +422,25 @@ impl SystemPrune {
     }
 }
 
+/// What prune would remove according to the configs as they are now.
+#[cfg(unix)]
+async fn brew_plan(config: &BootstrapHostConfig) -> Result<brew::PrunePlan> {
+    let mut declared = system::prune_declarations(config, "brew", &["brew", "brew-cask"]).await?;
+    let mut configured = declared.take("brew");
+    let configured_casks = declared.take("brew-cask");
+    configured.extend(brew::cask_formula_dependencies(&configured_casks).await?);
+    match brew::prune_plan(&configured, &declared.brew_taps).await {
+        Ok(plan) => Ok(plan),
+        Err(err) => Err(with_declaring_config_files(config, err).await),
+    }
+}
+
 /// Prune keeps packages declared by every tracked config, so a formula that
 /// cannot be resolved may come from a project other than the current one.
 /// Name the config files that declare it.
 #[cfg(unix)]
 async fn with_declaring_config_files(
-    config: &std::sync::Arc<Config>,
+    config: &BootstrapHostConfig,
     err: eyre::Report,
 ) -> eyre::Report {
     let Some(name) = brew::failed_formula_name(&err).map(str::to_string) else {
