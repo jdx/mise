@@ -7,6 +7,7 @@ Describe 'mole' {
 
         foreach ($command in 'mo', 'mole') {
             $output = mise x mole@1.48.0-windows -- $command --version
+            $LASTEXITCODE | Should -Be 0
             ($output -join "`n") | Should -BeLike '*Mole version 1.48.0*'
         }
     }
