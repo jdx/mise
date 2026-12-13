@@ -88,11 +88,8 @@ impl TestTool {
         let target_tools = self.get_target_tools(&config).await?;
         let mut targets = vec![];
         for (i, (tool, rt)) in target_tools.into_iter().enumerate() {
-            let configured_backend = config
-                .all_aliases
-                .get(rt.short)
-                .is_some_and(|a| a.backend.is_some())
-                || config.repo_urls.contains_key(rt.short);
+            let configured_backend = has_configured_backend(&config, &tool.short)
+                || has_configured_backend(&config, rt.short);
             if !should_test_registry_tool(rt, configured_backend) {
                 continue;
             }
@@ -526,8 +523,19 @@ fn require_resolved_version<T>(version: Option<T>, tool: impl Display) -> Result
     version.ok_or_else(|| eyre!("no versions found for {tool}"))
 }
 
-/// A `[tool_alias]` backend or plugin URL configured for the tool replaces the
-/// registry's backends, so their platform limits no longer apply.
+/// Whether config gives `short` a backend of its own: a `[tool_alias]` backend
+/// with a backend prefix, or a plugin URL. Either replaces the registry's
+/// backends, so their platform limits no longer apply. An alias to another
+/// registry name still installs through the registry.
+fn has_configured_backend(config: &Config, short: &str) -> bool {
+    config
+        .all_aliases
+        .get(short)
+        .and_then(|a| a.backend.as_deref())
+        .is_some_and(|b| b.contains(':'))
+        || config.repo_urls.contains_key(short)
+}
+
 fn should_test_registry_tool(tool: &RegistryTool, configured_backend: bool) -> bool {
     tool.is_supported_os() && (configured_backend || tool.is_supported_platform())
 }
@@ -573,7 +581,7 @@ mod tests {
     #[test]
     fn registry_tool_without_a_backend_for_this_platform_is_skipped() {
         // blaze lists linux and macos, but publishes arm64 builds only.
-        let tool = crate::registry::baked_registry().get("blaze").unwrap();
+        let tool = REGISTRY.get("blaze").unwrap();
         let arm64 = cfg!(target_arch = "aarch64");
         let os = cfg!(any(target_os = "linux", target_os = "macos"));
 
