@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# status.deps_stale_reminder repeats the stale deps warning in an activated
+# shell until the provider is up to date.
+
+cat >mise.toml <<'EOF2'
+[settings]
+experimental = true
+
+[deps.hello]
+auto = true
+sources = ["hello.txt"]
+outputs = ["output.txt"]
+run = "cat hello.txt > output.txt"
+EOF2
+echo foo >hello.txt
+mise deps
+
+eval "$(mise activate bash)"
+# The prompt hook runs in this shell, not a subshell, so the session it
+# exports carries over to the next prompt.
+prompt() {
+  _mise_hook_prompt_command 2>prompt.log || true
+}
+
+prompt
+sleep 0.1
+echo bar >hello.txt
+prompt
+assert_contains_text "$(cat prompt.log)" "deps: hello (hello.txt changed)"
+
+# Without the setting the warning is not repeated.
+sleep 1.1
+prompt
+assert_not_contains_text "$(cat prompt.log)" "deps:"
+
+# Not before the interval is over. Setting it changes a MISE_* variable, which
+# is a full run that warns and starts the interval.
+export MISE_STATUS_DEPS_STALE_REMINDER=1h
+prompt
+assert_contains_text "$(cat prompt.log)" "deps: hello (hello.txt changed)"
+prompt
+assert_not_contains_text "$(cat prompt.log)" "deps:"
+
+export MISE_STATUS_DEPS_STALE_REMINDER=1s
+prompt
+assert_contains_text "$(cat prompt.log)" "deps: hello (hello.txt changed)"
+for _ in 1 2; do
+  sleep 1.1
+  prompt
+  assert_contains_text "$(cat prompt.log)" "deps: hello (hello.txt changed)"
+done
+
+# It stops once the provider is up to date.
+mise deps
+sleep 1.1
+prompt
+assert_not_contains_text "$(cat prompt.log)" "deps:"
+sleep 1.1
+prompt
+assert_not_contains_text "$(cat prompt.log)" "deps:"

@@ -2,14 +2,14 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eyre::{Result, bail};
 
 use crate::config::{Config, Settings, SettingsExt};
 use crate::file::{self, display_filename, display_path};
 use crate::hash::hash_to_str;
-use crate::{dirs, env};
+use crate::{dirs, duration, env};
 
 pub use engine::{DepsEngine, DepsOptions, DepsStepResult};
 pub(crate) use rule::DepsTemplateContext;
@@ -315,6 +315,9 @@ pub struct SourceWatch {
     pub(crate) patterns: BTreeSet<String>,
     /// The [`source_fingerprint`] of `paths` and `patterns`
     pub(crate) fingerprint: String,
+    /// How long until the warning is due again: set when a provider is stale
+    /// and `status.deps_stale_reminder` is
+    pub(crate) remind_after: Option<Duration>,
 }
 
 impl SourceWatch {
@@ -332,6 +335,7 @@ impl SourceWatch {
             paths,
             patterns,
             fingerprint,
+            remind_after: None,
         }
     }
 
@@ -455,7 +459,7 @@ pub fn notify_if_stale(
     // next prompt.
     let providers = engine.render_auto_providers(effective_env);
     let (sources, globs) = DepsEngine::auto_sources(&providers);
-    let watch = SourceWatch::new(sources, globs);
+    let mut watch = SourceWatch::new(sources, globs);
 
     let stale = engine.check_staleness(&providers, effective_env);
     if !stale.is_empty() {
@@ -465,8 +469,17 @@ pub fn notify_if_stale(
             .collect();
         let summary = providers.join(", ");
         warn!("deps: {summary}; run `mise deps`");
+        watch.remind_after = stale_reminder_interval();
     }
     watch
+}
+
+/// `status.deps_stale_reminder`, or `None` when the warning is not repeated.
+fn stale_reminder_interval() -> Option<Duration> {
+    duration::parse_duration(&Settings::get().status.deps_stale_reminder)
+        .inspect_err(|e| warn!("invalid status.deps_stale_reminder setting: {e}"))
+        .ok()
+        .filter(|interval| !interval.is_zero())
 }
 
 /// Marker recording that mise created `path` (e.g. an auto-created venv). It
