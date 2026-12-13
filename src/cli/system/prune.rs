@@ -12,8 +12,26 @@ use crate::system::package_plugin::PackagePluginManager;
 use crate::system::packages::SystemPackageManager;
 #[cfg(unix)]
 use crate::system::packages::brew;
-use crate::system::packages::pacman_prune::{self, PruneScope};
+use crate::system::packages::pacman_prune::{self, PrunePackage, PruneScope};
+use crate::system::packages::{apt_prune, dnf_prune};
 use crate::ui::prompt;
+
+#[derive(Clone, Copy)]
+enum Distro {
+    Apt,
+    Dnf,
+    Pacman(PruneScope),
+}
+
+impl Distro {
+    fn apply(self, plan: &[PrunePackage]) -> Result<()> {
+        match self {
+            Self::Apt => apt_prune::apply_prune_plan(plan),
+            Self::Dnf => dnf_prune::apply_prune_plan(plan),
+            Self::Pacman(_) => pacman_prune::apply_prune_plan(plan),
+        }
+    }
+}
 
 /// Uninstall packages that no config declares
 ///
@@ -27,6 +45,11 @@ use crate::ui::prompt;
 /// `system_packages.pacman_keep_files`, nor needed by a package that stays,
 /// including packages you installed yourself. `base`, pacman, sudo, mise, the
 /// AUR helper and installed kernels always stay.
+///
+/// For `apt` and `dnf`, removes every package that is neither declared nor
+/// needed by a package that stays, including packages you installed yourself.
+/// The package manager, sudo, mise, installed kernels and the packages the
+/// distribution protects always stay.
 ///
 /// For `brew-cask`, removes only casks mise installed and can prove are
 /// unchanged. For a package plugin that supports uninstalling, removes only
@@ -48,6 +71,14 @@ use crate::ui::prompt;
         help = "Preview which casks would be removed"
     ),
     example(
+        "mise bootstrap packages prune --manager apt --dry-run",
+        help = "Preview which apt packages would be removed"
+    ),
+    example(
+        "mise bootstrap packages prune --manager dnf --dry-run",
+        help = "Preview which dnf packages would be removed"
+    ),
+    example(
         "mise bootstrap packages prune --manager pacman --dry-run",
         help = "Preview which Arch repository packages would be removed"
     ),
@@ -65,8 +96,8 @@ use crate::ui::prompt;
     )
 )]
 pub(crate) struct SystemPrune {
-    /// Package manager to prune: `brew`, `brew-cask`, `pacman`, `aur`, or a
-    /// package plugin
+    /// Package manager to prune: `brew`, `brew-cask`, `apt`, `dnf`, `pacman`,
+    /// `aur`, or a package plugin
     #[usage(long, short, default = "brew")]
     manager: String,
 
@@ -126,20 +157,32 @@ impl SystemPrune {
         match self.manager.as_str() {
             "brew" => self.run_brew().await,
             "brew-cask" => self.run_brew_cask().await,
-            "pacman" => self.run_pacman(PruneScope::Pacman).await,
-            "aur" => self.run_pacman(PruneScope::Aur).await,
+            "apt" => self.run_distro(Distro::Apt).await,
+            "dnf" => self.run_distro(Distro::Dnf).await,
+            "pacman" => self.run_distro(Distro::Pacman(PruneScope::Pacman)).await,
+            "aur" => self.run_distro(Distro::Pacman(PruneScope::Aur)).await,
             _ => self.run_plugin().await,
         }
     }
 
-    async fn run_pacman(self, scope: PruneScope) -> Result<()> {
-        // removing only needs pacman, so `aur` doesn't require an AUR helper
-        let pacman = system::packages::all_managers()
+    async fn run_distro(self, distro: Distro) -> Result<()> {
+        // removing only needs the distribution's manager, so `aur` doesn't
+        // require an AUR helper
+        let name = match distro {
+            Distro::Apt => "apt",
+            Distro::Dnf => "dnf",
+            Distro::Pacman(_) => "pacman",
+        };
+        let manager = system::packages::all_managers()
             .into_iter()
-            .find(|manager| manager.name() == "pacman")
-            .ok_or_else(|| eyre::eyre!("unknown bootstrap package manager 'pacman'"))?;
-        if let Some(reason) = pacman.unavailable_reason_async().await {
+            .find(|manager| manager.name() == name)
+            .ok_or_else(|| eyre::eyre!("unknown bootstrap package manager '{name}'"))?;
+        if let Some(reason) = manager.unavailable_reason_async().await {
             bail!("{} is not available: {reason}", self.manager);
+        }
+        // only an image-based host can uninstall with dnf, through rpm-ostree
+        if matches!(distro, Distro::Dnf) && manager.supports_remove() {
+            bail!("dnf: cannot prune a host that layers packages with rpm-ostree");
         }
         if Settings::safe_mode() {
             bail!(
@@ -164,19 +207,29 @@ impl SystemPrune {
         }
         let current = BootstrapConfig::config_files(&*config);
         let tracked = bootstrap_host::view_map(&tracked.files);
-        // a package may be declared under either manager, whichever is pruned
-        let mut keep =
-            system::declared_present_packages(current.iter().chain(&tracked), &["pacman", "aur"])?;
-        keep.extend(pacman_prune::read_keep_files(
-            &Settings::get().system_packages.pacman_keep_files,
-        )?);
+        let managers: &[&str] = match distro {
+            Distro::Apt => &["apt"],
+            Distro::Dnf => &["dnf"],
+            // a package may be declared under either manager, whichever is pruned
+            Distro::Pacman(_) => &["pacman", "aur"],
+        };
+        let mut keep = system::declared_present_packages(current.iter().chain(&tracked), managers)?;
+        if matches!(distro, Distro::Pacman(_)) {
+            keep.extend(pacman_prune::read_keep_files(
+                &Settings::get().system_packages.pacman_keep_files,
+            )?);
+        }
         if keep.is_empty() {
             bail!(
-                "no config declares a `pacman:` or `aur:` package, so prune would remove almost \
-                 everything"
+                "no config declares a `{}:` package, so prune would remove almost everything",
+                managers.join(":` or `")
             );
         }
-        let plan = pacman_prune::prune_plan(scope, &keep).await?;
+        let plan = match distro {
+            Distro::Apt => apt_prune::prune_plan(&keep).await?,
+            Distro::Dnf => dnf_prune::prune_plan(&keep).await?,
+            Distro::Pacman(scope) => pacman_prune::prune_plan(scope, &keep).await?,
+        };
         if plan.is_empty() {
             info!("{}: nothing to prune", self.manager);
             return Ok(());
@@ -207,7 +260,7 @@ impl SystemPrune {
                 return Ok(());
             }
         }
-        pacman_prune::apply_prune_plan(&plan)?;
+        distro.apply(&plan)?;
         info!("{}: pruned {} packages", self.manager, plan.len());
         Ok(())
     }
