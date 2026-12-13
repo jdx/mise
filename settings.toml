@@ -183,6 +183,11 @@ Relative paths resolve only from config files, so a path in
 writes the value into a config file, so a relative path set that way resolves
 against that file's config root (`$HOME` for the global config).
 
+Lists from several config files are combined, with the entries of the
+higher-precedence file searched first, so a project can add a registry without
+dropping the global or system ones. `MISE_AQUA_REGISTRIES` replaces the combined
+list.
+
 While [`aqua.baked_registry`](#aqua.baked_registry) is on, the baked-in registry
 is the fallback for packages these registries do not define. With
 [`registry_floating`](/configuration/settings.html#registry_floating), mise
@@ -193,6 +198,7 @@ if the download fails. Downloaded registries are cached for
 read directly. See [Custom registry](/dev-tools/backends/aqua.html#custom-registry).
 """
 env = "MISE_AQUA_REGISTRIES"
+merge = "prepend_unique"
 optional = true
 parse_env = "list_by_comma"
 rust_type = "Vec<String>"
@@ -5246,7 +5252,11 @@ docs = '''
 A plain key matches anywhere in the URL, and every occurrence is replaced. A key
 that starts with `regex:` is a Rust regular expression, and its first match is
 replaced. Rules apply in order, and the first one that changes the URL wins.
-`MISE_URL_REPLACEMENTS` takes the rules as a JSON object.
+
+Rules from several config files are combined. A higher-precedence file's rules
+apply first, and its value wins for a key that another file also sets.
+`MISE_URL_REPLACEMENTS` takes the rules as a JSON object and replaces the
+combined rules.
 
 ```toml
 [settings.url_replacements]
@@ -5259,6 +5269,7 @@ GitHub metadata, so it all comes from the replacement. Rerouting only release
 downloads does not. See [URL replacements](/url-replacements.html).
 '''
 env = "MISE_URL_REPLACEMENTS"
+merge = "merge_keys"
 optional = true
 parse_env = "parse_url_replacements"
 type = "IndexMap<String, String>"
