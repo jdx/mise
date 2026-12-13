@@ -273,6 +273,9 @@ jobs:
             ghcr.io/jdx/mise:e2e \
             sh -lc '
               set -e
+              # pipx refuses to install under a directory owned by another user
+              chown root:root /tmp
+              chmod 1777 /tmp
               export HOME=/root
               export MISE_CACHE_DIR=/tmp/mise-cache
               export MISE_CONFIG_DIR=/tmp/mise-config
@@ -336,6 +339,9 @@ jobs:
             ghcr.io/jdx/mise:e2e \
             sh -lc '
               set -e
+              # pipx refuses to install under a directory owned by another user
+              chown root:root /tmp
+              chmod 1777 /tmp
               export HOME=/root
               export MISE_CACHE_DIR=/tmp/mise-cache
               export MISE_CONFIG_DIR=/tmp/mise-config
