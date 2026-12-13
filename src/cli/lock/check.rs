@@ -171,9 +171,11 @@ impl Lock {
         }
         // As `mise lock` does, refuse a tool argument that names nothing
         // configured: a typo would otherwise pass as a clean check.
+        let pinned = lockfile::tools_pinned_by_version_files(setup.config);
         let missing: Vec<String> = self
             .tool
             .iter()
+            .filter(|arg| !pinned.contains(&arg.ba.short))
             .filter(|arg| !configured.iter().any(|ba| tool_arg_names(&arg.ba, ba)))
             .map(|arg| arg.ba.to_string())
             .collect();

@@ -1416,9 +1416,11 @@ impl Lock {
         run: &LockRun<'_>,
         targets: &[PreparedTarget],
     ) -> Result<()> {
+        let pinned = lockfile::tools_pinned_by_version_files(run.setup.config);
         let missing: Vec<String> = self
             .tool
             .iter()
+            .filter(|arg| !pinned.contains(&arg.ba.short))
             .filter(|arg| {
                 !targets.iter().flat_map(|t| &t.tools).any(|(ba, _)| {
                     (!arg.ba.short.contains(':') && arg.ba.short == ba.short)

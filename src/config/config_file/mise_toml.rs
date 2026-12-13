@@ -3791,8 +3791,9 @@ impl MiseToml {
             wrappers: decl.wrappers,
             hooks: decl.hooks,
             declared_tools: tools
-                .keys()
-                .map(|ba: &BackendArg| ba.short.clone())
+                .iter()
+                .filter(|(_, list)| !list.0.is_empty())
+                .map(|(ba, _)| ba.short.clone())
                 .collect(),
             tools: Mutex::new(tools),
             plugins: decl.plugins.into_iter().collect(),

@@ -66,6 +66,8 @@ static PARSED_LOCKFILE_CACHE: Lazy<Mutex<ParsedLockfiles>> = Lazy::new(Default::
 /// path needs, so a miss doesn't repeat that discovery.
 pub(crate) struct LockfileDiscovery {
     cache_key: Vec<PathBuf>,
+    /// [`tools_pinned_by_version_files`], which the merged views leave out.
+    pinned_by_version_files: BTreeSet<String>,
     monorepo_root: Option<PathBuf>,
     legacy_lockfiles: IndexSet<PathBuf>,
     outdated_warning_checked: AtomicBool,
@@ -7451,15 +7453,23 @@ fn preserve_selected_python_entries(
 fn derive_lockfile_discovery(config: &Config) -> LockfileDiscovery {
     let monorepo_root = config.monorepo_lockfile_root();
     let legacy_lockfiles = monorepo_legacy_lockfile_paths(config);
+    let pinned_by_version_files = tools_pinned_by_version_files(config);
+    // Configs that share lockfiles may leave different tools out of them.
     let cache_key = config
         .config_files
         .keys()
         .map(|path| lockfile_path_for_config(path, monorepo_root.as_deref()).0)
         .chain(legacy_lockfiles.iter().cloned())
         .unique()
+        .chain(
+            pinned_by_version_files
+                .iter()
+                .map(|tool| PathBuf::from(format!("without:{tool}"))),
+        )
         .collect();
     LockfileDiscovery {
         cache_key,
+        pinned_by_version_files,
         monorepo_root,
         legacy_lockfiles,
         outdated_warning_checked: AtomicBool::new(false),
@@ -7470,8 +7480,8 @@ fn derive_lockfile_discovery(config: &Config) -> LockfileDiscovery {
 
 /// The tools that no lockfile pins because `lockfile_idiomatic_version_files`
 /// is off: those whose highest-precedence declaration is a version file.
-fn tools_pinned_by_version_files(config: &Config) -> HashSet<String> {
-    let mut pinned = HashSet::new();
+pub fn tools_pinned_by_version_files(config: &Config) -> BTreeSet<String> {
+    let mut pinned = BTreeSet::new();
     if Settings::get().lockfile_idiomatic_version_files {
         return pinned;
     }
@@ -7543,7 +7553,7 @@ fn read_all_lockfiles(config: &Config) -> Arc<Lockfile> {
     }
     // Lookups that no config file owns, such as a command-line version or the
     // choice of backend, must not take up an entry left from before opting out.
-    let unlocked = tools_pinned_by_version_files(config);
+    let unlocked = &discovery.pinned_by_version_files;
     for lockfile in &mut all {
         if unlocked
             .iter()

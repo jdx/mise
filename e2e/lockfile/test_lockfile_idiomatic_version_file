@@ -118,6 +118,11 @@ assert_not_contains "cat mise.lock" '[[tools.dummy]]'
 # A version named on the command line borrows the version file's policy.
 assert "mise --locked x dummy -- true"
 
+assert "mise --locked x dummy@latest -- true"
+assert "mise lock dummy --platform $PLATFORM"
+assert "mise lock --check dummy --platform $PLATFORM"
+assert_fail "mise lock --check not-a-tool --platform $PLATFORM"
+
 # An entry left from before opting out pins neither a command-line version nor
 # the backend.
 cat <<'EOF' >>mise.lock
@@ -135,6 +140,11 @@ assert_not_contains "mise tool dummy" "asdf:tiny"
 echo "dummy 1" >.tool-versions
 assert_contains "mise install --dry-run dummy@1 2>&1" "dummy@1.0.0"
 rm .tool-versions
+
+# An empty list declares nothing, so it does not outrank the version file.
+sed -i.bak 's/^\[tools\]$/[tools]\ndummy = []/' mise.toml
+assert_contains "mise install --dry-run dummy@1 2>&1" "dummy@1.1.0"
+mv mise.toml.bak mise.toml
 
 unset MISE_LOCKFILE_IDIOMATIC_VERSION_FILES
 
