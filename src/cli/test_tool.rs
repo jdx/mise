@@ -26,9 +26,9 @@ use tokio::task::JoinSet;
 /// MISE_DATA_DIR and MISE_CACHE_DIR directories.
 ///
 /// Registry tools with no `test` entry, or that registry/ marks as unsupported
-/// on this OS, are skipped without output, and the command still exits 0. Pass
-/// --include-non-defined to run `<tool> --version` for tools with no `test`
-/// entry.
+/// on this OS or platform, are skipped without output, and the command still
+/// exits 0. Pass --include-non-defined to run `<tool> --version` for tools
+/// with no `test` entry.
 #[derive(Debug, Clone, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
@@ -88,7 +88,8 @@ impl TestTool {
         let target_tools = self.get_target_tools(&config).await?;
         let mut targets = vec![];
         for (i, (tool, rt)) in target_tools.into_iter().enumerate() {
-            if !should_test_registry_tool(rt) {
+            let configured = configured_platform_support(&config, &tool, rt);
+            if !should_test_registry_tool(rt, configured) {
                 continue;
             }
             if *env::TEST_TRANCHE_COUNT > 0 && (i % *env::TEST_TRANCHE_COUNT) != *env::TEST_TRANCHE
@@ -521,8 +522,39 @@ fn require_resolved_version<T>(version: Option<T>, tool: impl Display) -> Result
     version.ok_or_else(|| eyre!("no versions found for {tool}"))
 }
 
-fn should_test_registry_tool(tool: &RegistryTool) -> bool {
-    tool.is_supported_os()
+/// Whether the backend that config or the environment gives `tool` serves
+/// this OS and platform, or `None` when `tool` stays on `rt`'s registry
+/// backends. An alias to another registry tool goes by that tool's support; a
+/// backend override or plugin URL replaces `rt`'s backends, so only `rt`'s OS
+/// limit still applies.
+fn configured_platform_support(config: &Config, tool: &ToolArg, rt: &RegistryTool) -> Option<bool> {
+    if let Some(target) = tool
+        .ba
+        .aliased_registry_short()
+        .and_then(|name| REGISTRY.get(name.as_str()))
+    {
+        return Some(target.is_supported_os() && target.is_supported_platform());
+    }
+    let configured = |short: &str| {
+        config
+            .all_aliases
+            .get(short)
+            .is_some_and(|a| a.backend.is_some())
+            || config.repo_urls.contains_key(short)
+    };
+    // `tool.short` is already normalized the way backend resolution reads it
+    // (`nodejs` is `node`), and an installed plugin takes precedence over the
+    // registry's backends just as it does at install time.
+    (tool.ba.has_env_backend_override()
+        || configured(&tool.short)
+        || crate::args::plugin_overrides_registry(&tool.short))
+    .then(|| rt.is_supported_os())
+}
+
+/// `configured` is what [`configured_platform_support`] found; without it the
+/// registry tool's own OS and platform limits decide.
+fn should_test_registry_tool(tool: &RegistryTool, configured: Option<bool>) -> bool {
+    configured.unwrap_or_else(|| tool.is_supported_os() && tool.is_supported_platform())
 }
 
 struct TestToolTarget {
@@ -557,6 +589,22 @@ mod tests {
     fn unsupported_os_registry_tool_is_skipped() {
         let tool = REGISTRY.get("figma-export").unwrap();
 
-        assert_eq!(should_test_registry_tool(tool), cfg!(target_os = "macos"));
+        assert_eq!(
+            should_test_registry_tool(tool, None),
+            cfg!(target_os = "macos")
+        );
+    }
+
+    #[test]
+    fn registry_tool_without_a_backend_for_this_platform_is_skipped() {
+        // blaze lists linux and macos, but publishes arm64 builds only.
+        let tool = REGISTRY.get("blaze").unwrap();
+        let arm64 = cfg!(target_arch = "aarch64");
+        let os = cfg!(any(target_os = "linux", target_os = "macos"));
+
+        assert_eq!(should_test_registry_tool(tool, None), os && arm64);
+        // A backend configured for blaze replaces the registry's platforms.
+        assert!(should_test_registry_tool(tool, Some(true)));
+        assert!(!should_test_registry_tool(tool, Some(false)));
     }
 }

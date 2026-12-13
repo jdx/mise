@@ -280,7 +280,7 @@ pub(crate) fn strip_opts(s: &str) -> String {
 /// A plugin whose backend is disabled by `disable_backends` does not. Existing installations
 /// are left on disk, but a disabled backend must not participate in shorthand resolution
 /// (discussions/6021, discussions/12921).
-fn plugin_overrides_registry(short: &str) -> bool {
+pub fn plugin_overrides_registry(short: &str) -> bool {
     let Some(plugin_type) = install_state::get_plugin_type(short) else {
         return false;
     };
@@ -743,7 +743,7 @@ impl BackendArg {
     /// Options are stripped for the lookup only — they are read from the alias
     /// entry separately by `get_backend_alias_opts`, so they survive either way.
     /// Legacy spellings are normalised, so `mytool = "nodejs"` finds `node`.
-    fn aliased_registry_short(&self) -> Option<String> {
+    pub fn aliased_registry_short(&self) -> Option<String> {
         if self.has_explicit_backend_identifier() || !config::is_loaded() {
             return None;
         }
@@ -1168,7 +1168,7 @@ impl BackendArg {
         split_bracketed_opts(&full).map(|(_, opts)| parse_tool_options(opts))
     }
 
-    pub(crate) fn has_env_backend_override(&self) -> bool {
+    pub fn has_env_backend_override(&self) -> bool {
         self.env_backend_override().is_some()
     }
 

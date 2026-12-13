@@ -21,9 +21,9 @@ from scratch. To keep your installs and caches, run it with throwaway
 MISE_DATA_DIR and MISE_CACHE_DIR directories.
 
 Registry tools with no `test` entry, or that registry/ marks as unsupported
-on this OS, are skipped without output, and the command still exits 0. Pass
---include-non-defined to run `<tool> --version` for tools with no `test`
-entry.
+on this OS or platform, are skipped without output, and the command still
+exits 0. Pass --include-non-defined to run `<tool> --version` for tools
+with no `test` entry.
 
 ## Arguments
 - **`[TOOLS]…`** — Tools to test
