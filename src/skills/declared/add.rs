@@ -388,11 +388,12 @@ async fn discover(
             }
             Err(err) => return Err(err),
         };
+        // `repo` names an Enterprise host too, which the API takes apart
         let api_url = declaration.api_url()?;
-        let name = declaration.decl.repo();
+        let source = declaration.decl.repo();
         let mut entries = Candidate::new();
         for dir in &search.dirs {
-            match skills_in(&api_url, name, &pin.commit, dir).await? {
+            match skills_in(&api_url, source, &pin.commit, dir).await? {
                 Ok(found) => {
                     for skill in found {
                         entries.push(entry(&repo, &skill, git_ref, None)?);
