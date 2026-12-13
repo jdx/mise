@@ -35,6 +35,7 @@ pub struct LaunchdRequest {
     pub low_priority_io: bool,
     pub abandon_process_group: bool,
     pub start_calendar_interval: Option<LaunchdCalendarIntervals>,
+    pub start_on_mount: bool,
     pub queue_directories: Vec<String>,
     pub launch_events: Dictionary,
     pub environment: IndexMap<String, String>,
@@ -171,6 +172,7 @@ impl LaunchdRequest {
             low_priority_io: config.low_priority_io,
             abandon_process_group: config.abandon_process_group,
             start_calendar_interval: config.start_calendar_interval,
+            start_on_mount: config.start_on_mount,
             queue_directories: config.queue_directories,
             launch_events,
             environment: config.environment,
@@ -494,6 +496,9 @@ pub(crate) fn plist_dictionary(request: &LaunchdRequest, session_type: Option<&s
             "StartCalendarInterval".into(),
             calendar_intervals_value(interval),
         );
+    }
+    if request.start_on_mount {
+        dict.insert("StartOnMount".into(), Value::Boolean(true));
     }
     if !request.queue_directories.is_empty() {
         dict.insert(
@@ -959,12 +964,13 @@ mod tests {
     }
 
     #[test]
-    fn io_and_process_group_flags_reach_the_plist_only_when_set() {
+    fn optional_flags_reach_the_plist_only_when_set() {
         let config: LaunchdTomlConfig = toml::from_str(
             r#"
             program = "/bin/x"
             low_priority_io = true
             abandon_process_group = true
+            start_on_mount = true
             "#,
         )
         .unwrap();
@@ -972,6 +978,7 @@ mod tests {
         let dict = plist_dictionary(&with, None);
         assert_eq!(dict.get("LowPriorityIO"), Some(&Value::Boolean(true)));
         assert_eq!(dict.get("AbandonProcessGroup"), Some(&Value::Boolean(true)));
+        assert_eq!(dict.get("StartOnMount"), Some(&Value::Boolean(true)));
 
         let without = LaunchdRequest::from_toml(
             "poll".into(),
@@ -984,6 +991,7 @@ mod tests {
         let dict = plist_dictionary(&without, None);
         assert!(!dict.contains_key("LowPriorityIO"));
         assert!(!dict.contains_key("AbandonProcessGroup"));
+        assert!(!dict.contains_key("StartOnMount"));
     }
 
     #[test]
@@ -1228,6 +1236,7 @@ mod tests {
             process_type: None,
             low_priority_io: false,
             abandon_process_group: false,
+            start_on_mount: false,
             start_calendar_interval: Some(LaunchdCalendarIntervals::Single(
                 LaunchdCalendarInterval {
                     hour: Some(2),
@@ -1347,6 +1356,7 @@ mod tests {
             process_type: None,
             low_priority_io: false,
             abandon_process_group: false,
+            start_on_mount: false,
             start_calendar_interval: Some(LaunchdCalendarIntervals::Multiple(vec![
                 LaunchdCalendarInterval {
                     hour: Some(3),
