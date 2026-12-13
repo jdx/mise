@@ -131,6 +131,11 @@ EOF
 assert_contains "mise install --dry-run dummy@1 2>&1" "dummy@1.1.0"
 assert_not_contains "mise tool dummy" "asdf:tiny"
 
+# A .tool-versions entry outranks the version file, so the tool's entries stay.
+echo "dummy 1" >.tool-versions
+assert_contains "mise install --dry-run dummy@1 2>&1" "dummy@1.0.0"
+rm .tool-versions
+
 unset MISE_LOCKFILE_IDIOMATIC_VERSION_FILES
 
 rm -f mise.toml mise.lock .dummy-version

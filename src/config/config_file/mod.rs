@@ -313,7 +313,7 @@ pub trait ConfigFile: Debug + Send + Sync {
     }
     fn to_tool_request_set(&self) -> eyre::Result<ToolRequestSet>;
     /// The tools this file declares, read without rendering or resolving any,
-    /// so that lockfile lookups can ask. Empty for a file that writes none.
+    /// so that lockfile lookups can ask. Empty by default.
     fn declared_tool_names(&self) -> Vec<String> {
         vec![]
     }
