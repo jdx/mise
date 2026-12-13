@@ -1226,6 +1226,24 @@ impl<'a> CmdLineRunner<'a> {
         }
     }
 
+    /// Add `mask` to the umask the child inherits, so it creates nothing with those
+    /// permissions while a stricter umask still applies. Only the child's umask
+    /// changes: this process has other threads creating files.
+    #[cfg(unix)]
+    pub fn mask_umask(mut self, mask: u32) -> Self {
+        use nix::sys::stat::{Mode, umask};
+        let mask = Mode::from_bits_truncate(mask as _);
+        // SAFETY: umask is async-signal-safe, and the closure does not allocate.
+        unsafe {
+            self.cmd.pre_exec(move || {
+                let inherited = umask(mask);
+                umask(inherited | mask);
+                Ok(())
+            });
+        }
+        self
+    }
+
     pub fn with_sandbox(mut self, sandbox: crate::sandbox::SandboxConfig) -> Self {
         if sandbox.is_active() {
             self.sandbox = Some(sandbox);
