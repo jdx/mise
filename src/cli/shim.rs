@@ -429,7 +429,12 @@ async fn command_wrapper_for(
             wrapper.command()
         );
     }
-    if same_command_name(&command, shim_name) {
+    // Naming itself is how a wrapper only adds `args` or `env`: the wrapper is skipped while its
+    // command runs, so the name finds the real program. With neither, the entry does nothing.
+    if same_command_name(&command, shim_name)
+        && wrapper.args().is_empty()
+        && wrapper.env().is_empty()
+    {
         bail!("command wrapper for {shim_name} cannot delegate to itself");
     }
     if install_command {
