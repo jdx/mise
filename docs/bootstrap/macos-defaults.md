@@ -274,8 +274,9 @@ location = "{{ env.HOME }}/Pictures/Screenshots"
 
 Keys are not rendered, and `exec()` is not available. A value that fails to
 render warns and is skipped. macOS geometry strings such as
-`{{0, 0}, {800, 600}}` are kept as written. Wrap any other literal `{{`, `{%`,
-or `{#` in `{% raw %}…{% endraw %}`. Named settings such as
+<code v-pre>{{0, 0}, {800, 600}}</code> are kept as written. Wrap any other literal
+<code v-pre>{{</code>, <code v-pre>{%</code>, or <code v-pre>{#</code> in
+<code v-pre>{% raw %}…{% endraw %}</code>. Named settings such as
 `[bootstrap.settings.macos.dock]` are not templates.
 
 ### Find a preference's domain and key {#finding-keys}
