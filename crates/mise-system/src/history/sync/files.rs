@@ -248,9 +248,10 @@ impl std::fmt::Display for Locked {
             f,
             "cannot unlock {}: none of this machine's age identities decrypts this version. \
              It keeps the recipients it was encrypted to, so provide a matching identity: \
-             an age key in age.txt, or an SSH private key without a passphrase in \
-             ~/.ssh/id_ed25519, id_rsa or age.ssh_identity_files. Run interactively if it is \
-             a hardware plugin",
+             an age key in age.txt, MISE_AGE_KEY, or a file named by the age.key_file or \
+             age.identity_files settings; or an SSH private key without a passphrase at \
+             ~/.ssh/id_ed25519, ~/.ssh/id_rsa, or a path listed in the \
+             age.ssh_identity_files setting. Run interactively if it is a hardware plugin",
             self.0
         )
     }
