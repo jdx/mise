@@ -1,0 +1,21 @@
+# Each archive holds a `c3/` directory with `c3c` beside the standard library in
+# `c3/lib`. Upstream builds Linux x64, macOS arm64 and Windows only, and every
+# release also carries debug builds, so the asset is named per platform.
+bins = ["c3c"]
+description = "Compiler for C3, a systems programming language that evolves C"
+test = { cmd = "c3c --version", expected = "{{version}}" }
+url = "https://c3-lang.org"
+version_order = "source"
+
+[[backends]]
+full = "github:c3lang/c3c"
+platforms = ["linux-x64", "macos-arm64", "windows-x64"]
+
+[backends.options.platforms.linux-x64]
+asset_pattern = "c3-linux.tar.gz"
+
+[backends.options.platforms.macos-arm64]
+asset_pattern = "c3-macos.zip"
+
+[backends.options.platforms.windows-x64]
+asset_pattern = "c3-windows.zip"
