@@ -62,6 +62,7 @@ mod task_load_context;
 pub mod task_lock;
 pub mod task_output;
 pub mod task_output_handler;
+pub mod task_plan;
 pub mod task_results_display;
 pub mod task_run_log;
 pub mod task_scheduler;
@@ -170,7 +171,9 @@ use crate::fuzzy::{FuzzyMatcher, FuzzyPattern};
 use crate::toolset::{ToolRequest, ToolSource, ToolVersionOptions, Toolset};
 use crate::ui::style;
 pub(crate) use deps::task_key;
-pub use deps::{Deps, TaskCompletionState, TaskCycleError, TaskDependencyState, TaskKey};
+pub use deps::{
+    Deps, TaskCompletionState, TaskCycleError, TaskDependencyState, TaskEdgeKind, TaskKey,
+};
 use task_dep::{TaskDep, TaskDepExt};
 use task_sources::TaskOutputs;
 pub use task_sources::{RawOutputTemplates, TaskOutputsExt};

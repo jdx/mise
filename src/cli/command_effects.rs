@@ -369,6 +369,7 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("tasks info", Read),
     ("tasks log", Read),
     ("tasks ls", Read),
+    ("tasks plan", Read),
     ("tasks rm", Destructive),
     ("tasks set", Write),
     ("tasks validate", Read),

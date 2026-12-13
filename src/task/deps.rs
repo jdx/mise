@@ -112,6 +112,18 @@ impl TaskCompletionState {
     }
 }
 
+/// The declaration that links two tasks of a graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskEdgeKind {
+    Depends,
+    DependsPost,
+    WaitFor,
+    /// A `{ task = "..." }` or `{ tasks = [...] }` entry of `run`. The graph itself has none:
+    /// the task starts them when it reaches the entry.
+    Run,
+}
+
 #[derive(Debug)]
 pub struct Deps {
     pub graph: DiGraph<Task, ()>,
@@ -125,6 +137,8 @@ pub struct Deps {
     tasks: HashMap<TaskKey, Task>, // every task the graph was built with, kept after it leaves the graph
     post_dep_parents: HashMap<TaskKey, HashSet<TaskKey>>, // maps each post-subtree task to its triggering parents
     creation_order: Vec<TaskKey>, // every node in the order the graph created it, see `all_in_creation_order`
+    roots: Vec<TaskKey>,          // the tasks the graph was built for, in the order they were named
+    declared_edges: Vec<(TaskKey, TaskKey, TaskEdgeKind)>, // see `declared_edges`
     tx: mpsc::UnboundedSender<Option<Task>>,
     // not clone, notify waiters via tx None
 }
@@ -202,6 +216,8 @@ impl Deps {
         let mut direct_post_parents: HashMap<TaskKey, HashSet<TaskKey>> = HashMap::new();
         let mut dep_edges: HashMap<TaskKey, HashSet<TaskKey>> = HashMap::new();
         let mut wait_edges = Vec::new();
+        let mut roots = Vec::new();
+        let mut declared_edges = Vec::new();
 
         let mut add_idx = |task: &Task, graph: &mut DiGraph<Task, ()>| {
             *indexes
@@ -223,6 +239,9 @@ impl Deps {
             let t = fetch_remote_task(&fetcher, config, t.clone().with_run_phase(phase)).await?;
             stack.push(t.clone());
             add_idx(&t, &mut graph);
+            if !roots.contains(&task_key(&t)) {
+                roots.push(task_key(&t));
+            }
         }
         let all_tasks_to_run = resolve_depends(config, tasks).await?;
         while let Some(mut a) = stack.pop() {
@@ -266,6 +285,7 @@ impl Deps {
                     .entry(task_key(&a))
                     .or_default()
                     .insert(task_key(&b));
+                declared_edges.push((task_key(&a), task_key(&b), TaskEdgeKind::Depends));
                 stack.push(b.clone());
             }
             for b in resolved.wait_for {
@@ -279,6 +299,7 @@ impl Deps {
                     .entry(task_key(&b))
                     .or_default()
                     .insert(task_key(&a));
+                declared_edges.push((task_key(&a), task_key(&b), TaskEdgeKind::DependsPost));
                 stack.push(b.clone());
             }
         }
@@ -338,6 +359,11 @@ impl Deps {
                 });
             if let Some(target_idx) = target_idx {
                 graph.update_edge(waiting_idx, target_idx, ());
+                declared_edges.push((
+                    waiting_key,
+                    task_key(&graph[target_idx]),
+                    TaskEdgeKind::WaitFor,
+                ));
             }
         }
         let cycles = find_cycles(&graph, cycle_limit);
@@ -389,7 +415,20 @@ impl Deps {
             tasks,
             post_dep_parents,
             creation_order,
+            roots,
+            declared_edges,
         })
+    }
+
+    /// The tasks the graph was built for, in the order they were named.
+    pub(crate) fn roots(&self) -> &[TaskKey] {
+        &self.roots
+    }
+
+    /// Every link a declaration of a task made, as the declaring task, the task it names and
+    /// the field that names it. A `wait_for` that matched no task of the graph made none.
+    pub(crate) fn declared_edges(&self) -> &[(TaskKey, TaskKey, TaskEdgeKind)] {
+        &self.declared_edges
     }
 
     /// Create a sub-graph that prunes tasks already completed by the caller.
@@ -845,6 +884,8 @@ mod tests {
             tasks: HashMap::new(),
             post_dep_parents,
             creation_order: Vec::new(),
+            roots: Vec::new(),
+            declared_edges: Vec::new(),
             tx,
         }
     }
