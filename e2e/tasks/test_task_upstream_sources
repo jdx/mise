@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+
+# `^glob` in `sources` selects `glob` in every upstream workspace project.
+
+cat <<'EOF' >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+
+[settings.task]
+source_freshness_hash_contents = true
+
+[task_templates.check]
+run = "echo checked"
+sources = ["src/**", "^src/**", "!^src/**/*.md"]
+EOF
+
+cat <<'EOF' >package.json
+{ "name": "root", "private": true, "workspaces": ["packages/*"] }
+EOF
+
+mkdir -p packages/{core,lib,app,other}/src
+echo '{ "name": "core", "version": "1.0.0" }' >packages/core/package.json
+echo '{ "name": "lib", "version": "1.0.0", "dependencies": { "core": "*" } }' >packages/lib/package.json
+echo '{ "name": "app", "version": "1.0.0", "dependencies": { "lib": "*" } }' >packages/app/package.json
+echo '{ "name": "other", "version": "1.0.0" }' >packages/other/package.json
+for project in core lib app other; do
+  echo one >"packages/$project/src/index.js"
+done
+
+cat <<'EOF' >packages/app/mise.toml
+[tasks.check]
+extends = "check"
+EOF
+
+# `core` has no upstream project, so its `^` entries drop out.
+cat <<'EOF' >packages/core/mise.toml
+[tasks.check]
+extends = "check"
+EOF
+
+assert_json "mise tasks info //packages/app:check --json | jq .sources" \
+  '["src/**", "../core/src/**", "../lib/src/**", "!../core/src/**/*.md", "!../lib/src/**/*.md"]'
+assert_json "mise tasks info //packages/core:check --json | jq .sources" '["src/**"]'
+
+skipped="sources up-to-date, skipping"
+
+assert_contains "mise run //packages/app:check" "checked"
+assert_contains "mise run //packages/app:check 2>&1" "$skipped"
+
+# A direct upstream project.
+echo two >packages/lib/src/index.js
+assert_contains "mise run //packages/app:check" "checked"
+
+# A project reached through another one.
+echo two >packages/core/src/index.js
+assert_contains "mise run //packages/app:check" "checked"
+
+# A new file upstream.
+echo new >packages/core/src/new.js
+assert_contains "mise run //packages/app:check" "checked"
+
+# Projects `app` does not depend on, and files `!^` excludes, leave it fresh.
+echo two >packages/other/src/index.js
+echo docs >packages/lib/src/README.md
+assert_contains "mise run //packages/app:check 2>&1" "$skipped"
+
+# A new edge in the workspace graph widens the sources.
+echo '{ "name": "lib", "version": "1.0.0", "dependencies": { "core": "*", "other": "*" } }' >packages/lib/package.json
+assert_contains "mise run //packages/app:check" "checked"
+
+# An invalid entry is an error rather than a pattern that matches nothing.
+cat <<'EOF' >packages/core/mise.toml
+[tasks.check]
+run = "echo checked"
+sources = ["^"]
+EOF
+assert_fail "mise run //packages/core:check" "must be followed by a relative glob"
+rm packages/core/mise.toml
+
+# Outside a monorepo there is no graph to expand `^` over.
+mkdir standalone
+cat <<'EOF' >standalone/mise.toml
+[tasks.check]
+run = "echo checked"
+sources = ["^src/**"]
+EOF
+rm mise.toml
+assert_fail "cd standalone && mise run check" "monorepo_root = true"

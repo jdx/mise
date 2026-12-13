@@ -578,6 +578,45 @@ imported and explicit tasks and use the same scheduler as other `depends`
 entries, with cycle detection, deduplication, parallel execution, and
 propagation of [cache keys](/tasks/caching.html#what-goes-into-the-cache-key).
 
+## Upstream sources
+
+A lockfile records a workspace member by its path, not its contents, so listing
+`uv.lock`, `bun.lock`, `Cargo.lock` or another lockfile in `sources` does not
+make a task stale when the code of a member it uses changes. `--affected`
+selects the task, and the up-to-date check then skips it. Prefix a glob in
+`sources` with `^` to apply it to every upstream project:
+
+```toml
+[tasks.test]
+run = "uv run --frozen pytest"
+sources = ["src/**", "tests/**", "pyproject.toml", "../../uv.lock", "^src/**"]
+```
+
+If the project depends on `packages/store`, which depends on `packages/model`,
+`^src/**` stands for `../model/src/**` and `../store/src/**`. A change in either
+now runs the test. `mise tasks info <task>` shows the expanded list.
+
+You choose which files of an upstream project count, so its tests or README need
+not make its dependents stale. Upstream projects with another layout need
+another entry, such as `^lib/**` or `^pyproject.toml`. An entry that matches
+nothing in a project adds nothing for it.
+
+`!^` excludes files from every upstream project, and as with other
+[exclusions](/tasks/task-configuration.html#excluding-sources) it applies to the
+entries before it:
+
+```toml
+sources = ["src/**", "^src/**", "!^src/**/*_test.go"]
+```
+
+A task whose project has no upstream projects drops its `^` entries, so a task
+template or root task default can use them for every project. If nothing is left
+in `sources`, the task runs every time.
+
+`^` works in the `sources` of tasks, task templates and root task defaults. It
+does not work in `task_config.global_inputs`, `task_config.input_groups` or
+remote task files. It requires `monorepo_root = true`.
+
 ## Project overrides
 
 Use `[monorepo.projects]` in the root `mise.toml` to correct or extend what the

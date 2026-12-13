@@ -335,6 +335,15 @@ impl TaskFetcher {
                 );
                 remote.overlay_vars.clone_from(&original.overlay_vars);
                 remote.render(config, &config_root).await?;
+                // `^` sources are expanded when local tasks load, so one declared in a
+                // remote script would match nothing and leave the task skipped as fresh.
+                if remote.has_workspace_sources() {
+                    eyre::bail!(
+                        "task {}: `^` sources are not supported in remote task files; \
+                         declare them on the task in mise.toml",
+                        remote.name
+                    );
+                }
                 remote.merge_toml_overlay(original.clone());
 
                 // Preserve runtime state that is not task metadata and therefore is

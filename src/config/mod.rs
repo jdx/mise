@@ -1703,6 +1703,18 @@ impl Config {
                     }
                     for task in tasks.values_mut() {
                         task.resolve_workspace_task_dependencies(graph, &project_ids_by_root)?;
+                        if !task.has_workspace_sources() {
+                            continue;
+                        }
+                        match task.dir(&config).await {
+                            Ok(dir) => task.resolve_workspace_task_sources(
+                                graph,
+                                &project_ids_by_root,
+                                &monorepo_root,
+                                dir.as_deref().unwrap_or(&monorepo_root),
+                            )?,
+                            Err(err) => task.set_workspace_source_error(&format!("{err:#}")),
+                        }
                     }
                 }
                 Some(Err(err)) => {
@@ -1711,6 +1723,10 @@ impl Config {
                     }
                 }
                 _ => {}
+            }
+        } else {
+            for task in tasks.values_mut() {
+                task.set_workspace_source_error("they need `monorepo_root = true`");
             }
         }
         let path_aliases = self.monorepo_path_aliases()?;

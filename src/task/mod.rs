@@ -2310,35 +2310,7 @@ impl Task {
             return Ok(());
         }
 
-        let mut project_ids = BTreeSet::new();
-        let stable_task_names = once(self.name.as_str())
-            .chain(self.aliases.iter().map(String::as_str))
-            .filter(|name| is_workspace_project_task(name))
-            .collect_vec();
-
-        for name in stable_task_names {
-            let (project_id, _) = name
-                .split_once('#')
-                .expect("workspace project task contains #");
-            if let Ok(project_id) = project_id.parse::<workspace::ProjectId>()
-                && graph.get(&project_id).is_some()
-            {
-                project_ids.insert(project_id);
-            }
-        }
-
-        if project_ids.is_empty()
-            && let Some(config_root) = self.config_root.as_deref()
-        {
-            let config_root = file::desymlink_path(config_root);
-            project_ids.extend(
-                project_ids_by_root
-                    .get(&config_root)
-                    .into_iter()
-                    .flatten()
-                    .cloned(),
-            );
-        }
+        let project_ids = self.workspace_project_ids(graph, project_ids_by_root);
 
         if project_ids.is_empty() {
             if let Some(error) = graph.provider_discovery_error() {
@@ -2356,15 +2328,7 @@ impl Task {
             return Ok(());
         }
 
-        let mut upstream_roots = BTreeSet::new();
-        for project_id in &project_ids {
-            upstream_roots.extend(
-                graph
-                    .matching_dependency_projects(project_id, |_| true)?
-                    .into_iter()
-                    .map(|project| project.root.clone()),
-            );
-        }
+        let upstream_roots = upstream_project_roots(graph, &project_ids)?;
 
         fn expand(dependencies: &mut Vec<TaskDep>, upstream_roots: &BTreeSet<PathBuf>) {
             let mut expanded = Vec::new();
@@ -2400,7 +2364,103 @@ impl Task {
         Ok(())
     }
 
+    /// The workspace projects this task belongs to: the ones its provider-scoped names
+    /// refer to, or else the ones rooted at its config root.
+    fn workspace_project_ids(
+        &self,
+        graph: &workspace::WorkspaceProjectGraph,
+        project_ids_by_root: &BTreeMap<PathBuf, BTreeSet<workspace::ProjectId>>,
+    ) -> BTreeSet<workspace::ProjectId> {
+        let mut project_ids = BTreeSet::new();
+        let stable_task_names = once(self.name.as_str())
+            .chain(self.aliases.iter().map(String::as_str))
+            .filter(|name| is_workspace_project_task(name));
+
+        for name in stable_task_names {
+            let (project_id, _) = name
+                .split_once('#')
+                .expect("workspace project task contains #");
+            if let Ok(project_id) = project_id.parse::<workspace::ProjectId>()
+                && graph.get(&project_id).is_some()
+            {
+                project_ids.insert(project_id);
+            }
+        }
+
+        if project_ids.is_empty()
+            && let Some(config_root) = self.config_root.as_deref()
+        {
+            let config_root = file::desymlink_path(config_root);
+            project_ids.extend(
+                project_ids_by_root
+                    .get(&config_root)
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            );
+        }
+        project_ids
+    }
+
+    /// Whether any `sources` entry is a `^glob`, which selects files of upstream projects.
+    pub(crate) fn has_workspace_sources(&self) -> bool {
+        self.sources
+            .iter()
+            .chain(self.raw_sources.iter().flatten())
+            .any(|source| split_upstream_source(source).is_some())
+    }
+
+    /// Expands each `^glob` in `sources` to `glob` in every upstream workspace project,
+    /// written relative to `task_dir`, the way a task would list those files by hand.
+    ///
+    /// An entry stays where it was in the list because a `!` exclusion only affects the
+    /// entries before it. A task with no upstream project drops its `^glob` entries.
+    pub(crate) fn resolve_workspace_task_sources(
+        &mut self,
+        graph: &workspace::WorkspaceProjectGraph,
+        project_ids_by_root: &BTreeMap<PathBuf, BTreeSet<workspace::ProjectId>>,
+        workspace_root: &Path,
+        task_dir: &Path,
+    ) -> Result<()> {
+        // An incomplete graph could leave out an upstream project and skip a stale task.
+        if let Some(error) = graph.provider_discovery_error() {
+            self.set_workspace_source_error(&format!(
+                "workspace provider discovery failed: {error}"
+            ));
+            return Ok(());
+        }
+        let project_ids = self.workspace_project_ids(graph, project_ids_by_root);
+        let task_dir = file::desymlink_path(task_dir);
+        let upstream_dirs = upstream_project_roots(graph, &project_ids)?
+            .iter()
+            .map(|root| {
+                let root = file::desymlink_path(&workspace_root.join(root));
+                relative_source_dir(&task_dir, &root)
+            })
+            .collect_vec();
+
+        expand_upstream_sources(&mut self.sources, &upstream_dirs)?;
+        if let Some(raw) = &mut self.raw_sources {
+            expand_upstream_sources(raw, &upstream_dirs)?;
+        }
+        Ok(())
+    }
+
+    /// Makes a task with `^glob` sources fail when it runs, rather than match nothing and
+    /// be skipped as up to date.
+    pub(crate) fn set_workspace_source_error(&mut self, reason: &str) {
+        if self.has_workspace_sources() {
+            self.workspace_dependency_error = Some(format!(
+                "failed to resolve upstream `^` sources of task {}: {reason}",
+                self.name
+            ));
+        }
+    }
+
     pub(crate) fn set_workspace_task_dependency_error(&mut self, error: &eyre::Report) {
+        self.set_workspace_source_error(&format!(
+            "the workspace project graph could not be loaded: {error:#}"
+        ));
         if self
             .depends_post
             .iter()
@@ -5003,6 +5063,74 @@ pub(crate) fn dep_has_usage_ref(dep: &TaskDep) -> bool {
     tera_template_has_usage_ref(&dep.task)
         || dep.args.iter().any(|a| tera_template_has_usage_ref(a))
         || dep.env.values().any(|v| tera_template_has_usage_ref(v))
+}
+
+/// The directories, relative to the workspace root, of every project the given projects
+/// depend on, directly or transitively.
+fn upstream_project_roots(
+    graph: &workspace::WorkspaceProjectGraph,
+    project_ids: &BTreeSet<workspace::ProjectId>,
+) -> Result<BTreeSet<PathBuf>> {
+    let mut roots = BTreeSet::new();
+    for project_id in project_ids {
+        roots.extend(
+            graph
+                .matching_dependency_projects(project_id, |_| true)?
+                .into_iter()
+                .map(|project| project.root.clone()),
+        );
+    }
+    Ok(roots)
+}
+
+/// Splits a `^glob` or `!^glob` source into its negation prefix and glob.
+fn split_upstream_source(source: &str) -> Option<(&'static str, &str)> {
+    match source.strip_prefix('!') {
+        Some(rest) => rest.strip_prefix('^').map(|glob| ("!", glob)),
+        None => source.strip_prefix('^').map(|glob| ("", glob)),
+    }
+}
+
+/// `to` relative to `from` as a source pattern prefix: `/`-separated, with any glob
+/// metacharacters in directory names escaped. Empty when they are the same directory.
+fn relative_source_dir(from: &Path, to: &Path) -> String {
+    let from = from.components().collect_vec();
+    let to = to.components().collect_vec();
+    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    from[common..]
+        .iter()
+        .map(|_| "..".to_string())
+        .chain(
+            to[common..]
+                .iter()
+                .map(|part| globset::escape(&part.as_os_str().to_string_lossy())),
+        )
+        .join("/")
+}
+
+fn expand_upstream_sources(sources: &mut Vec<String>, upstream_dirs: &[String]) -> Result<()> {
+    let mut expanded = Vec::new();
+    for source in sources.drain(..) {
+        let Some((negation, glob)) = split_upstream_source(&source) else {
+            expanded.push(source);
+            continue;
+        };
+        if glob.is_empty()
+            || Path::new(glob).has_root()
+            || task_source_gitignore::is_gitignore_entry(glob)
+        {
+            bail!("invalid source {source:?}: `^` must be followed by a relative glob");
+        }
+        expanded.extend(upstream_dirs.iter().map(|dir| {
+            if dir.is_empty() {
+                format!("{negation}{glob}")
+            } else {
+                format!("{negation}{dir}/{glob}")
+            }
+        }));
+    }
+    *sources = expanded;
+    Ok(())
 }
 
 fn daemons_have_template(daemons: Option<&TaskDaemons>) -> bool {
