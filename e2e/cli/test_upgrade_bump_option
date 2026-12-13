@@ -47,7 +47,8 @@ assert_not_contains_text "$(mise outdated 2>&1)" "Newer versions are available"
 
 # but naming the tool reports it
 assert_contains "mise upgrade bumptest 2>&1" "bumptest 1.0.1 → 2.0.0"
-assert_contains "mise outdated bumptest 2>&1" "Newer versions are available outside"
+assert_contains "mise upgrade bumptest 2>&1" "mise upgrade --bump bumptest"
+assert_contains "mise outdated bumptest 2>&1" "mise outdated --bump bumptest"
 
 # without the option the same request bumps
 cat <<'CONFIG' >mise.toml
