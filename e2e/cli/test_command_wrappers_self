@@ -110,3 +110,24 @@ assert "faketool h" "managed:from-wrapper:h"
 eval "$(mise hook-env -s bash --force)"
 assert "faketool i" "managed:from-wrapper:i"
 assert "faketool i" "managed:from-wrapper:i"
+
+# A wrapped program that starts itself by name gets the same program again.
+cat >project-bin/faketool <<'EOF2'
+#!/usr/bin/env bash
+if [ "$1" = again ]; then exec faketool child; fi
+echo "project:${FAKETOOL_HOME:-unset}:$*"
+EOF2
+cat >mise.toml <<'EOF2'
+[env]
+_.path = "project-bin"
+
+[wrappers.faketool]
+command = "faketool"
+env = { FAKETOOL_HOME = "x" }
+EOF2
+mise reshim
+assert "mise x -- faketool again" "project:x:child"
+assert "faketool again" "project:x:child"
+eval "$(mise hook-env -s bash --force)"
+assert "faketool again" "project:x:child"
+assert "faketool again" "project:x:child"

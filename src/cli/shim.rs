@@ -497,6 +497,17 @@ fn render_template(
     })
 }
 
+/// Whether the wrapper configured for `shim_name` names that command as its own.
+fn wraps_itself(config: &Config, ts: &Toolset, shim_name: &str) -> Result<bool> {
+    let wrappers = load_command_wrappers(
+        &config.config_files,
+        ts.versions.values().flat_map(|versions| &versions.requests),
+    )?;
+    Ok(wrappers.iter().any(|(name, wrapper)| {
+        same_command_name(name, shim_name) && same_command_name(wrapper.command(), shim_name)
+    }))
+}
+
 /// Shell completion invokes `usage complete-word` through the `usage` shim, and a usage-rs
 /// tool's generated script invokes `<tool> __complete_word__` through that tool's shim. Either
 /// should use the installed CLI or fail locally, never resolve a floating tool version,
@@ -542,7 +553,9 @@ async fn which_shim(
     }
     // No wrapper here, so a shim in the wrapper directory is another project's: pass the command
     // on. `mise x -- <name>` never picks such a shim, so this is a lookup on `PATH`.
-    if !is_active_command_wrapper(shim_name)
+    // The same goes for what a wrapper naming itself starts under its own name: the program the
+    // wrapper ran is behind the wrapper directory, perhaps in a `_.path` or venv directory.
+    if (!is_active_command_wrapper(shim_name) || wraps_itself(config, &ts, shim_name)?)
         && invoked_from_wrapper_dir(bin_name, &env::PATH_NON_PRISTINE)
         && let Some(bin) = bin_behind_wrapper_dirs(bin_name)
     {
