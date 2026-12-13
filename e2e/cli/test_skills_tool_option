@@ -66,5 +66,5 @@ mise skills sync --dir out --prune
 assert 'test -e out/unwanted; echo $?' "1"
 assert_contains "cat out/wanted/SKILL.md" "# wanted 1.0.0"
 
-# A MISE_<TOOL>_VERSION request replaces the entry, options included.
-assert_contains "MISE_UNWANTED_VERSION=1.0.0 mise skills ls" "unwanted"
+# MISE_<TOOL>_VERSION selects the version and keeps the entry's options.
+assert_not_contains "MISE_UNWANTED_VERSION=1.0.0 mise skills ls" "unwanted"
