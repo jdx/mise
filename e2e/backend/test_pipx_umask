@@ -15,6 +15,11 @@ chmod +x "$HOME/bin/pipx"
 export PATH="$HOME/bin:$PATH"
 export MISE_PYPI_UVX=0
 
+# `stat` takes different flags on macOS
+assert_mode() {
+  assert "ls -ld '$1' | cut -c1-10" "$2"
+}
+
 umask 002
 cat >mise.toml <<EOF
 [tools]
@@ -24,10 +29,15 @@ EOF
 assert_succeed "mise install"
 assert "cat $HOME/pipx.log" "umask=0022"
 install_path="$(mise where pypi:pycowsay)"
-assert "stat -c %A $install_path" "drwxr-xr-x"
-assert "stat -c %A $install_path/venvs" "drwxr-xr-x"
+assert_mode "$install_path" "drwxr-xr-x"
+assert_mode "$install_path/venvs" "drwxr-xr-x"
 # other tools share the installs directory, so it is left alone
-assert "stat -c %A $MISE_DATA_DIR/installs" "drwxrwxr-x"
+assert_mode "$MISE_DATA_DIR/installs" "drwxrwxr-x"
+
+# `--shared` has a directory for the tool above the version
+assert_succeed "mise install --shared $HOME/shared pypi:pycowsay@0.0.0.1"
+assert_mode "$HOME/shared/pypi-pycowsay" "drwxr-xr-x"
+assert_mode "$HOME/shared/pypi-pycowsay/0.0.0.1" "drwxr-xr-x"
 
 # a stricter umask still applies
 umask 077

@@ -2208,10 +2208,12 @@ fn close_to_other_accounts(tv: &ToolVersion) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let install_path = tv.install_path();
-    // The legacy layout has a directory for the tool between the two.
-    let tool_dir = install_path
-        .parent()
-        .filter(|parent| *parent == tv.ba().installs_path());
+    // The legacy layout, `--shared` and `--system` have a directory for the tool
+    // above the version. The parent of an `install-into` destination is the
+    // user's, whatever it is called.
+    let tool_dir = install_path.parent().filter(|parent| {
+        !tv.install_path_is_exact && parent.file_name() == Some(tv.ba().tool_dir_name().as_ref())
+    });
     for dir in tool_dir.into_iter().chain([install_path.as_path()]) {
         let mode = dir.metadata()?.permissions().mode();
         if mode & 0o022 != 0
