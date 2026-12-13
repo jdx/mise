@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use eyre::{WrapErr, bail};
 
@@ -411,10 +412,14 @@ fn stage_source(archive: &Path, build_root: &Path, basename: &str) -> Result<Pat
 }
 
 /// Whether the formula reads from stdin, as one that asks a question does.
+/// A mention in a whole-line comment or inside a longer name does not count.
 fn reads_stdin(formula_rb: &str) -> bool {
-    ["$stdin", "STDIN"]
-        .iter()
-        .any(|name| formula_rb.contains(name))
+    static STDIN: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(\$stdin|\bSTDIN)\b").unwrap());
+    formula_rb
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .any(|line| STDIN.is_match(line))
 }
 
 /// Variables a formula build still inherits from the caller, mirroring the
@@ -878,6 +883,8 @@ mod tests {
         assert!(reads_stdin("answer = $stdin.gets"));
         assert!(reads_stdin("answer = STDIN.gets"));
         assert!(!reads_stdin("system \"make\", \"install\""));
+        assert!(!reads_stdin("  # reads nothing from $stdin or STDIN"));
+        assert!(!reads_stdin("MY_STDIN = 1\nSTDIN_FLAG = $stdin_path"));
     }
 
     /// A formula that warns before a first install asks whether an earlier
