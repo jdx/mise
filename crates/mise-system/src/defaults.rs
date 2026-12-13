@@ -808,7 +808,7 @@ mod macos {
     pub(super) fn write_system(domain: &str, values: &[(String, plist::Value)]) -> Result<()> {
         let location = locate_system(domain);
         for (key, value) in values {
-            set(&location, domain, key, value)?;
+            set(&location, key, value)?;
         }
         synchronize(&location, domain)
     }
@@ -906,7 +906,8 @@ mod macos {
         Ok(Some(plist::Value::from_reader_xml(data.bytes())?))
     }
 
-    fn set(location: &Location, domain: &str, key: &str, value: &plist::Value) -> Result<()> {
+    /// A container's folder must exist first: see `create_container_folder`.
+    fn set(location: &Location, key: &str, value: &plist::Value) -> Result<()> {
         let mut xml = Vec::new();
         plist::to_writer_xml(&mut xml, value)?;
         let data = CFData::from_buffer(&xml);
@@ -914,7 +915,6 @@ mod macos {
             .map_err(|err| eyre::eyre!("failed to parse macOS preference: {err}"))?;
         let value = unsafe { CFPropertyList::wrap_under_create_rule(value) };
         let key = CFString::new(key);
-        create_container_folder(location, domain)?;
         unsafe {
             CFPreferencesSetValue(
                 key.as_concrete_TypeRef(),
@@ -979,7 +979,7 @@ mod macos {
                 defer(&mut failed, id, err);
                 continue;
             }
-            set(location, domain, key, value)?;
+            set(location, key, value)?;
         }
         for (id, location) in &locations {
             if failed.contains_key(id) {
