@@ -129,11 +129,11 @@ under the same name, and a signature without a `file:` field is accepted.
 
 When a recipe declares a checksum file, `mise install` refuses an artifact when
 that file cannot be downloaded or does not list the artifact. `mise lock`
-does the same for each platform it locks, unless a signature or attestation it
-verified covers that artifact. With
+does the same for each platform it locks. With
 [`lockfile_mode = "merge"`](/configuration/settings.html#lockfile_mode) it warns
-and records the entry without a checksum, and the install checks the file
-itself.
+and records the entry without a checksum instead, and the install checks the
+file itself. In either mode, when a signature or attestation that `mise lock`
+verified covers the artifact, it warns and records the artifact's checksum.
 
 The `aqua.*` verification [settings](#settings) are on by default. Some checks
 also have a global setting, such as
