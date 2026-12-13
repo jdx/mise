@@ -7675,13 +7675,13 @@
                 "description": "comment prefix for edit marker lines; inferred from the file extension when omitted"
               },
               "merge": {
-                "description": "edit entry: true sets the keys of source (default: the target's path under dotfiles.root) on a JSON, JSONC, TOML, YAML, or INI target and leaves the target's other keys to the application that also writes it; \"missing\" sets only the keys the target has no value for; the format comes from the target's extension unless \"format\" names it",
+                "description": "tracked file (mode = \"track\"): \"union\" keeps both sides' lines when this machine and another changed the same lines, instead of pausing sync on a conflict; for append-only files. edit entry: true sets the keys of source (default: the target's path under dotfiles.root) on a JSON, JSONC, TOML, YAML, or INI target and leaves the target's other keys to the application that also writes it; \"missing\" sets only the keys the target has no value for; the format comes from the target's extension unless \"format\" names it",
                 "oneOf": [
                   {
                     "type": "boolean"
                   },
                   {
-                    "const": "missing"
+                    "enum": ["missing", "union"]
                   }
                 ]
               },
@@ -8189,6 +8189,27 @@
                     }
                   }
                 ]
+              },
+              {
+                "if": {
+                  "properties": {
+                    "merge": {
+                      "const": "union"
+                    }
+                  },
+                  "required": ["merge"]
+                },
+                "then": {
+                  "properties": {
+                    "mode": {
+                      "const": "track"
+                    },
+                    "encrypt": {
+                      "const": false
+                    }
+                  },
+                  "required": ["mode"]
+                }
               }
             ],
             "anyOf": [
@@ -8463,7 +8484,7 @@
                           "type": "boolean"
                         },
                         {
-                          "const": "missing"
+                          "enum": ["missing", "union"]
                         }
                       ]
                     },
@@ -8924,6 +8945,27 @@
                           }
                         }
                       ]
+                    },
+                    {
+                      "if": {
+                        "properties": {
+                          "merge": {
+                            "const": "union"
+                          }
+                        },
+                        "required": ["merge"]
+                      },
+                      "then": {
+                        "properties": {
+                          "mode": {
+                            "const": "track"
+                          },
+                          "encrypt": {
+                            "const": false
+                          }
+                        },
+                        "required": ["mode"]
+                      }
                     }
                   ],
                   "anyOf": [

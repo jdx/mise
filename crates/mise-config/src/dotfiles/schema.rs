@@ -25,6 +25,7 @@ pub(crate) fn entry_rules(schema: &mut Schema) {
         rule_11(),
         rule_12(),
         rule_13(),
+        rule_14(),
     ];
     schema.insert("allOf".into(), rules.into());
     // an encrypted entry is a whole file from a source, never inline content or an edit
@@ -352,9 +353,26 @@ fn rule_11() -> Value {
     })
 }
 
-/// `merge`: `true`, or `"missing"`.
+/// `merge = "union"` is how a tracked file is synchronized, not an edit.
+fn rule_14() -> Value {
+    json!({
+        "if": {"properties": {"merge": {"const": "union"}}, "required": ["merge"]},
+        "then": {
+            "properties": {
+                "mode": {"const": "track"},
+                "encrypt": {"const": false}
+            },
+            "required": ["mode"]
+        }
+    })
+}
+
+/// `merge`: `true`, `"missing"`, or `"union"`.
 pub(crate) fn merge(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({"oneOf": [{"type": "boolean"}, {"const": super::MergeSetting::MISSING}]})
+    json_schema!({"oneOf": [
+        {"type": "boolean"},
+        {"enum": [super::MergeSetting::MISSING, super::MergeSetting::UNION]}
+    ]})
 }
 
 /// A variant's `os`: one name or a list of them.

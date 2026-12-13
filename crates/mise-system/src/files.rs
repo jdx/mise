@@ -187,6 +187,11 @@ pub struct FilePolicy {
     /// is never shared, instead of the history a setup repository shares.
     #[serde(default)]
     pub local: bool,
+    /// `merge = "union"`: when this machine and another changed the same
+    /// lines of a tracked file, sync keeps both sides' lines instead of
+    /// pausing on a conflict.
+    #[serde(default)]
+    pub union: bool,
     /// Which fields the declaration wrote, so a later layer repeating it
     /// overrides only what it says and inherits the rest.
     pub explicit: ExplicitFields,
@@ -200,6 +205,8 @@ pub struct ExplicitFields {
     #[serde(default)]
     pub allow_plaintext: bool,
     pub variants: bool,
+    #[serde(default)]
+    pub union: bool,
     pub enabled: bool,
     pub exclude: bool,
     pub include: bool,
@@ -214,6 +221,7 @@ impl FilePolicy {
             encrypt: false,
             allow_plaintext: false,
             local: false,
+            union: false,
             explicit: ExplicitFields::default(),
         }
     }
@@ -519,6 +527,11 @@ pub(crate) struct FileTomlTable {
     /// Allow an explicitly tracked credential-named file in plaintext.
     #[serde(default)]
     pub(crate) allow_plaintext: Option<bool>,
+    /// history: `"union"` merges a tracked file by keeping both sides' lines.
+    /// `merge = true` and `"missing"` belong to the edit engine, which claims
+    /// those tables before they reach this one.
+    #[serde(default)]
+    pub(crate) merge: Option<String>,
     /// Platform / profile selectors, with optional deployment destinations
     #[serde(default)]
     pub(crate) variants: Option<Vec<FileVariant>>,
@@ -575,6 +588,9 @@ impl FileRequest {
         if explicit.variants {
             self.variants = later.variants;
         }
+        if explicit.union {
+            self.policy.union = later.policy.union;
+        }
         // **Local stays local.** A layer that declares the path shared again
         // must say so by removing the local declaration, never by repeating
         // the entry: a file someone kept out of shared history is not
@@ -594,6 +610,7 @@ impl FileRequest {
             encrypt: mine.encrypt || explicit.encrypt,
             allow_plaintext: mine.allow_plaintext || explicit.allow_plaintext,
             variants: mine.variants || explicit.variants,
+            union: mine.union || explicit.union,
             enabled: mine.enabled || explicit.enabled,
             exclude: mine.exclude || explicit.exclude,
             include: mine.include || explicit.include,
@@ -1098,9 +1115,10 @@ pub(crate) fn validate_incoming_files(config_files: &ConfigMap) -> Result<()> {
             }
             if value.as_table().is_some_and(|t| {
                 t.get("encrypt").and_then(toml::Value::as_bool) == Some(true)
-                    && ["content", "block", "line", "template", "merge"]
+                    && (["content", "block", "line", "template"]
                         .iter()
                         .any(|key| t.contains_key(*key))
+                        || is_edit_merge(t))
             }) {
                 bail!(
                     "encrypted dotfile {target} requires an external source, not inline content or edits"
@@ -1110,12 +1128,13 @@ pub(crate) fn validate_incoming_files(config_files: &ConfigMap) -> Result<()> {
                 // Managed line/block edits are handled by the edit engine,
                 // not by this whole-file declaration parser.
                 if let Some(table) = value.as_table().filter(|table| {
-                    ["block", "line", "template", "comment", "position", "merge"]
+                    ["block", "line", "template", "comment", "position"]
                         .iter()
                         .any(|key| table.contains_key(*key))
+                        || is_edit_merge(table)
                 }) {
                     // a merge is checked against its own, narrower list below
-                    if !table.contains_key("merge") {
+                    if !is_edit_merge(table) {
                         for key in crate::edits::WHOLE_FILE_KEYS {
                             if table.contains_key(key) {
                                 bail!(
@@ -1124,7 +1143,7 @@ pub(crate) fn validate_incoming_files(config_files: &ConfigMap) -> Result<()> {
                             }
                         }
                     }
-                    if table.contains_key("merge") {
+                    if is_edit_merge(table) {
                         crate::edits::validate_incoming_merge(&target, &value, path)?;
                     }
                     continue;
@@ -1146,6 +1165,7 @@ pub(crate) fn validate_incoming_files(config_files: &ConfigMap) -> Result<()> {
                             | "encrypt"
                             | "allow_plaintext"
                             | "variants"
+                            | "merge"
                             | "enabled"
                             | "remove_empty"
                             | "create_if_missing"
@@ -1184,8 +1204,14 @@ pub(crate) fn validate_incoming_files(config_files: &ConfigMap) -> Result<()> {
                     main_checkout,
                     group,
                     depends,
+                    merge,
                     ..
                 } = *table;
+                if let Some(reason) =
+                    union_problem(merge.as_deref(), mode.as_deref(), encrypt == Some(true))
+                {
+                    bail!("dotfile {target}: {reason}");
+                }
                 if depends.is_some() && matches!(mode.as_deref(), Some("track" | TRACK_LOCAL)) {
                     bail!("dotfile {target}: mode = \"track\" takes no depends");
                 }
@@ -1549,9 +1575,10 @@ fn parse_file_entry(target: &str, value: toml::Value, config: &Path) -> Option<F
     let local = is_track_local_value(&value);
     if value.as_table().is_some_and(|t| {
         t.get("encrypt").and_then(toml::Value::as_bool) == Some(true)
-            && ["content", "block", "line", "template", "merge"]
+            && (["content", "block", "line", "template"]
                 .iter()
                 .any(|key| t.contains_key(*key))
+                || is_edit_merge(t))
     }) {
         record_invalid(
             target,
@@ -1566,9 +1593,10 @@ fn parse_file_entry(target: &str, value: toml::Value, config: &Path) -> Option<F
     // file it meant to edit.
     if value.as_table().is_some_and(|t| {
         t.get("mode").and_then(toml::Value::as_str) == Some("absent")
-            && ["block", "line", "template", "comment", "position", "merge"]
+            && (["block", "line", "template", "comment", "position"]
                 .iter()
                 .any(|key| t.contains_key(*key))
+                || is_edit_merge(t))
     }) {
         record_invalid(
             target,
@@ -1582,7 +1610,7 @@ fn parse_file_entry(target: &str, value: toml::Value, config: &Path) -> Option<F
     // and replace the file the user meant to merge into
     if value
         .as_table()
-        .is_some_and(|t| t.contains_key("format") && !t.contains_key("merge"))
+        .is_some_and(|t| t.contains_key("format") && !is_edit_merge(t))
     {
         record_invalid(target, config, "format is only valid with merge", local);
         return None;
@@ -1609,12 +1637,38 @@ fn parse_file_entry(target: &str, value: toml::Value, config: &Path) -> Option<F
     entry
 }
 
+/// Whether a table's `merge` key asks the edit engine to set keys in a
+/// structured file. `merge = "union"` is the one value that does not: it is how
+/// sync merges a tracked file.
+pub(crate) fn is_edit_merge(table: &toml::Table) -> bool {
+    table
+        .get("merge")
+        .is_some_and(|merge| merge.as_str() != Some(UNION))
+}
+
+/// The `merge` value of a tracked entry whose conflicting lines are all kept.
+pub(crate) const UNION: &str = "union";
+
+/// Why a whole-file entry cannot take the `merge` it declares, if it cannot.
+fn union_problem(merge: Option<&str>, mode: Option<&str>, encrypt: bool) -> Option<&'static str> {
+    merge?;
+    if mode != Some("track") {
+        // `track-local` is never merged with another machine
+        Some("merge = \"union\" requires mode = \"track\"")
+    } else if encrypt {
+        // git merges the committed ciphertext, which union would corrupt
+        Some("merge = \"union\" cannot be combined with encrypt")
+    } else {
+        None
+    }
+}
+
 fn file_entry_from_toml(target_raw: &str, value: toml::Value) -> Option<FileTomlEntry> {
     match &value {
         toml::Value::String(_) => {}
         // a merge is an edit of a structured file, whatever else the table says;
         // the edit parser accepts it or says why not
-        toml::Value::Table(table) if table.contains_key("merge") => return None,
+        toml::Value::Table(table) if is_edit_merge(table) => return None,
         // a block or line edit is never a whole-file entry; the edit parser
         // refuses the whole-file keys it carries instead of this one claiming it
         toml::Value::Table(table)
@@ -1634,6 +1688,7 @@ fn file_entry_from_toml(target_raw: &str, value: toml::Value) -> Option<FileToml
                 || table.contains_key("encrypt")
                 || table.contains_key("allow_plaintext")
                 || table.contains_key("variants")
+                || table.contains_key("merge")
                 || table.contains_key("enabled")
                 || table.contains_key("remove_empty")
                 || table.contains_key("create_if_missing")
@@ -1779,9 +1834,11 @@ fn merge_file_entry(
         main_checkout,
         group,
         depends,
+        merge,
     ) = match entry {
         FileTomlEntry::Source(source) => (
             Some(source),
+            None,
             None,
             None,
             None,
@@ -1822,6 +1879,7 @@ fn merge_file_entry(
                 main_checkout,
                 group,
                 depends,
+                merge,
             } = *table;
             (
                 source,
@@ -1843,6 +1901,7 @@ fn merge_file_entry(
                 main_checkout,
                 group,
                 depends,
+                merge,
             )
         }
     };
@@ -1895,11 +1954,22 @@ fn merge_file_entry(
         );
         return;
     }
+    // `local` has already turned `track-local` into `track`
+    let declared_mode = if local {
+        Some(TRACK_LOCAL)
+    } else {
+        mode.as_deref()
+    };
+    if let Some(reason) = union_problem(merge.as_deref(), declared_mode, encrypt == Some(true)) {
+        record_invalid(&target_raw, &origin.config, reason, local);
+        return;
+    }
     let explicit = ExplicitFields {
         autosave: autosave.is_some(),
         encrypt: encrypt.is_some(),
         allow_plaintext: allow_plaintext.is_some(),
         variants: variants.is_some(),
+        union: merge.is_some(),
         enabled: enabled.is_some(),
         exclude: exclude.is_some(),
         include: include.is_some(),
@@ -1929,6 +1999,7 @@ fn merge_file_entry(
             encrypt: encrypt.unwrap_or(false),
             allow_plaintext: allow_plaintext.unwrap_or(false),
             local,
+            union: merge.as_deref() == Some(UNION),
             explicit,
         }
     };

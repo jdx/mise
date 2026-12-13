@@ -463,6 +463,10 @@ impl TrackedSet {
                         .map(|pattern| pattern.as_str().to_owned())
                         .collect()
                 }),
+                merge: request
+                    .policy
+                    .union
+                    .then(|| crate::files::UNION.to_string()),
             });
             set.manifest.enrollment.sort_by(|a, b| a.path.cmp(&b.path));
             let declared_in = Some(request.origin.config.clone());
@@ -592,6 +596,12 @@ impl TrackedSet {
                 self.invalid.push(PathReason {
                     path: display_path(&entry.path),
                     reason: "overlapping declarations disagree about plaintext tracking".into(),
+                });
+            }
+            if existing.policy.union != entry.policy.union {
+                self.invalid.push(PathReason {
+                    path: display_path(&entry.path),
+                    reason: "overlapping declarations disagree about merge".into(),
                 });
             }
             return;
@@ -3046,6 +3056,7 @@ mod tests {
                 variants: vec![],
                 exclude: None,
                 include: None,
+                merge: None,
             }],
             ..Default::default()
         };
