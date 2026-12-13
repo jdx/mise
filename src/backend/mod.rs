@@ -6703,6 +6703,7 @@ pub trait Backend: Debug + Send + Sync {
         }
 
         self.cleanup_install_dirs(&tv);
+        crate::tool_uninstall_hooks::record_installed(&tv);
         let finished = match self.finish_install_changes(&ctx, &tv).await {
             Ok(()) => {
                 // Keep the incomplete marker through the postinstall hook, so a

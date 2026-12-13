@@ -11,6 +11,8 @@ use crate::config::env_directive::EnvValue;
 // can still place it in opts, so we filter it here as well.
 pub const EPHEMERAL_OPT_KEYS: &[&str] = &[
     "postinstall",
+    "preuninstall",
+    "postuninstall",
     "install_env",
     "depends",
     "install_before",
@@ -678,6 +680,14 @@ impl ToolOptions {
         }
     }
 
+    pub(crate) fn preuninstall(&self) -> Option<&str> {
+        self.opts.get("preuninstall")?.as_str()
+    }
+
+    pub(crate) fn postuninstall(&self) -> Option<&str> {
+        self.opts.get("postuninstall")?.as_str()
+    }
+
     /// Get a scalar value for a key as an owned string.
     pub(crate) fn get_string(&self, key: &str) -> Option<String> {
         self.opts.get(key).and_then(scalar_value_to_string)
@@ -813,6 +823,13 @@ impl ToolOptions {
                         }
                     }
                     _ => return Err("postinstall must be a string or table".to_string()),
+                }
+                self.opts.insert(key.to_string(), value.clone());
+                Ok(true)
+            }
+            "preuninstall" | "postuninstall" => {
+                if !value.is_str() {
+                    return Err(format!("{key} must be a string"));
                 }
                 self.opts.insert(key.to_string(), value.clone());
                 Ok(true)

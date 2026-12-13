@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# A tool's own preuninstall and postuninstall options run for each version mise removes.
+# https://github.com/jdx/mise/discussions/16653
+
+cat <<'EOF2' >mise.toml
+[tools]
+dummy = { version = "1.0.0", preuninstall = 'test -d "$MISE_TOOL_INSTALL_PATH" && echo "PRE $MISE_TOOL_NAME@$MISE_TOOL_VERSION"', postuninstall = 'test -d "$MISE_TOOL_INSTALL_PATH" || echo "POST $MISE_TOOL_NAME@$MISE_TOOL_VERSION"' }
+
+[hooks]
+preuninstall = 'echo "GLOBAL-PRE"'
+postuninstall = 'echo "GLOBAL-POST"'
+EOF2
+
+assert_succeed "mise install"
+assert_contains "mise uninstall --dry-run dummy@1.0.0 2>&1" "Would run preuninstall hook of"
+assert_contains "mise uninstall --dry-run dummy@1.0.0 2>&1" "Would run postuninstall hook of"
+
+# the global hooks surround the tool's own
+mise uninstall dummy@1.0.0 >out.log 2>&1
+assert "grep -oE '(GLOBAL-PRE|PRE dummy@1.0.0|POST dummy@1.0.0|GLOBAL-POST)\$' out.log" "GLOBAL-PRE
+PRE dummy@1.0.0
+POST dummy@1.0.0
+GLOBAL-POST"
+
+# a failing command warns and does not stop the removal
+cat <<'EOF2' >mise.toml
+[tools]
+dummy = { version = "1.0.0", preuninstall = "exit 1" }
+EOF2
+assert_succeed "mise install"
+assert_contains "mise uninstall dummy@1.0.0 2>&1" "preuninstall hook of"
+assert_fail "test -d '$MISE_DATA_DIR/installs/dummy/1.0.0'"
+
+# the commands outlive the config entry that declared them, which is what unuse removes
+cat <<'EOF2' >mise.toml
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "UNUSED $MISE_TOOL_VERSION"' }
+EOF2
+assert_succeed "mise install"
+assert_contains "mise unuse dummy 2>&1" "UNUSED 1.0.0"
+assert_fail "test -d '$MISE_DATA_DIR/installs/dummy/1.0.0'"
+
+# and apply to the versions upgrade replaces, one by one
+cat <<'EOF2' >mise.toml
+[tools]
+dummy = { version = "1", postuninstall = 'echo "UPGRADED $MISE_TOOL_VERSION"' }
+EOF2
+assert_succeed "mise install dummy@1.0.0"
+assert_contains "mise upgrade --prune dummy 2>&1" "UPGRADED 1.0.0"
+
+# adding one to an installed version takes effect on the next install
+cat <<'EOF2' >mise.toml
+[tools]
+dummy = "1.0.0"
+EOF2
+assert_succeed "mise install"
+cat <<'EOF2' >mise.toml
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "ADDED"' }
+EOF2
+assert_succeed "mise install"
+cat <<'EOF2' >mise.toml
+[tools]
+EOF2
+assert_contains "mise uninstall dummy@1.0.0 2>&1" "ADDED"
+
+# removing it from a config that still asks for the version withdraws it
+cat <<'EOF2' >mise.toml
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "WITHDRAWN"' }
+EOF2
+assert_succeed "mise install"
+cat <<'EOF2' >mise.toml
+[tools]
+dummy = "1.0.0"
+EOF2
+assert_not_contains "mise uninstall dummy@1.0.0 2>&1" "WITHDRAWN"

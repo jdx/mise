@@ -17,6 +17,7 @@ use crate::install_before::{
 use crate::install_context::install_dependency_declarations;
 use crate::semver::split_version_prefix;
 use crate::skills::{DeclaredUpgrade, SkillsScope};
+use crate::tool_uninstall_hooks;
 use crate::toolset::is_outdated_version;
 use crate::toolset::outdated_info::OutdatedInfo;
 use crate::toolset::outdated_info::prefixed_latest_query;
@@ -1803,8 +1804,8 @@ impl Upgrade {
         tv: &ToolVersion,
         pr: &dyn SingleReport,
     ) -> Result<()> {
-        tv.backend()?
-            .uninstall_version(config, tv, pr, self.dry_run)
+        let backend = tv.backend()?;
+        tool_uninstall_hooks::uninstall_version(&backend, config, tv, pr, self.dry_run)
             .await
             .wrap_err_with(|| format!("failed to uninstall {tv}"))?;
         pr.finish();

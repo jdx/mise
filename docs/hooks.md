@@ -251,6 +251,9 @@ They run for:
   when a later mise command removes them after
   [`upgrade.prune_after`](/configuration/settings.html#upgrade.prune_after)
 
+To run a command when one specific tool is removed, use that tool's
+[`preuninstall` and `postuninstall` options](/dev-tools/tool-options.html#tool-uninstall-commands).
+
 Removing a tool from a config file while its version stays installed does not
 run them. Neither does a reinstall such as `mise install --force`, nor
 `mise plugins uninstall --purge`.
@@ -358,8 +361,8 @@ and the commands and tasks of `[[watch_files]]` entries.
 [Safe mode](/security.html#safe-mode) (`MISE_SAFE=1`) skips them too. A file
 change that happens while hooks are off does not run its entry later.
 
-The flag, the variable and the setting do not affect a tool's own `postinstall`
-option.
+The flag, the variable and the setting do not affect a tool's own `postinstall`,
+`preuninstall` and `postuninstall` options. Safe mode does.
 
 ## `MISE_INSTALLED_TOOLS` {#mise-installed-tools}
 

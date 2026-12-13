@@ -8,6 +8,7 @@ use crate::config::{Config, Settings};
 use crate::file::display_path;
 use crate::hooks::{self, Hooks, UninstalledToolInfo};
 use crate::runtime_symlinks;
+use crate::tool_uninstall_hooks;
 use crate::toolset::{
     NeededVersions, PrunableTools, PruneScope, RunningProcess, ToolVersion, needed_key,
     prunable_tools_with_sources,
@@ -270,7 +271,7 @@ async fn delete(
             }
             let prefix = format!("{} {} ", tv.style(), style("[dryrun]").bold());
             let pr = mpr.add(&prefix);
-            p.uninstall_version(config, &tv, pr.as_ref(), true).await?;
+            tool_uninstall_hooks::uninstall_version(&p, config, &tv, pr.as_ref(), true).await?;
             pr.finish();
         }
         hooks::run_uninstall_hooks(config, Hooks::Postuninstall, &uninstalling, true).await;
@@ -323,7 +324,8 @@ async fn delete(
         };
         // Checked before removal: the helper may remove the tool directory too.
         let removed_with_sudo = crate::tool_purgatory::needs_sudo_to_remove(&tv.install_path());
-        let result = p.uninstall_version(config, &tv, pr.as_ref(), false).await;
+        let result =
+            tool_uninstall_hooks::uninstall_version(&p, config, &tv, pr.as_ref(), false).await;
         if let Some(tool) = &tool {
             tool.complete(result.as_ref().err().map(|e| e.to_string()).as_deref());
         }

@@ -439,6 +439,14 @@ fn tool() -> Schema {
                                     }
                                 ]
                             },
+                            "preuninstall": {
+                                "description": "command to run before an installed version of the tool is removed",
+                                "type": "string"
+                            },
+                            "postuninstall": {
+                                "description": "command to run after an installed version of the tool is removed",
+                                "type": "string"
+                            },
                             "postinstall": {
                                 "description": "command to run after tool installation, or on every install when requested",
                                 "oneOf": [

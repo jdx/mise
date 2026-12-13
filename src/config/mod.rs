@@ -7085,6 +7085,7 @@ async fn rebuild_shims_and_runtime_symlinks_for_changes(
     link_paths: &[PathBuf],
     lockfile_update_mode: lockfile::LockfileUpdateMode,
 ) -> Result<()> {
+    crate::tool_uninstall_hooks::refresh(config, ts);
     measure!("rebuilding runtime symlinks", {
         runtime_symlinks::rebuild_for_toolset(config, ts, link_paths)
             .await
