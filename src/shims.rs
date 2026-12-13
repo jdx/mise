@@ -57,11 +57,14 @@ fn parse_active_wrappers(value: &str) -> Vec<String> {
 
 /// Whether the command wrapper for `name` is already running in this process tree.
 pub fn is_active_command_wrapper(name: &str) -> bool {
-    env::var(ACTIVE_WRAPPERS_ENV).is_ok_and(|value| {
-        parse_active_wrappers(&value)
-            .iter()
-            .any(|active| same_command_name(active, name))
-    })
+    env::var(ACTIVE_WRAPPERS_ENV).is_ok_and(|value| lists_command_wrapper(&value, name))
+}
+
+/// Whether `value`, an `ACTIVE_WRAPPERS_ENV` value, names the wrapper for `name`.
+pub fn lists_command_wrapper(value: &str, name: &str) -> bool {
+    parse_active_wrappers(value)
+        .iter()
+        .any(|active| same_command_name(active, name))
 }
 
 /// `wrapper_env` plus `name` in the active wrappers, for the command the wrapper runs. The value

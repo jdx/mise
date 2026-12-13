@@ -69,3 +69,25 @@ env = { FAKETOOL_HOME = "x" }
 EOF2
 mise reshim
 assert_fail "mise x -- missingtool" "there is no other missingtool on PATH"
+
+# A program only `_.path` supplies is found too, ahead of one of the same name on PATH.
+mkdir -p project-bin
+cat >project-bin/faketool <<'EOF2'
+#!/usr/bin/env bash
+echo "project:${FAKETOOL_HOME:-unset}:$*"
+EOF2
+chmod +x project-bin/faketool
+cat >mise.toml <<'EOF2'
+[env]
+_.path = "project-bin"
+
+[wrappers.faketool]
+command = "faketool"
+env = { FAKETOOL_HOME = "x" }
+EOF2
+mise reshim
+assert "mise x -- faketool f" "project:x:f"
+assert "faketool f" "project:x:f"
+eval "$(mise hook-env -s bash --force)"
+assert "faketool g" "project:x:g"
+assert "faketool g" "project:x:g"
