@@ -155,13 +155,17 @@ assert "faketool again" "managed:from-wrapper:child"
 eval "$(mise hook-env -s bash --force)"
 assert "faketool again" "managed:from-wrapper:child"
 assert "faketool again" "managed:from-wrapper:child"
-eval "$(mise deactivate)"
+mise deactivate
 eval "$(mise activate bash --shims)"
 assert "faketool again" "managed:from-wrapper:child"
 
+# So does one reached with another copy ahead of the shims on PATH.
+assert "PATH=\"$fake_bin:\$PATH\" mise x -- faketool again" "managed:from-wrapper:child"
+assert "PATH=\"$MISE_DATA_DIR/command-wrappers/bin:$fake_bin:\$PATH\" faketool again" "managed:from-wrapper:child"
+
 # A templated `command` naming itself, and a user directory ahead of the project's on PATH, still
 # give the child the same program.
-eval "$(mise deactivate)"
+mise deactivate
 cat >project-bin/faketool <<'EOF2'
 #!/usr/bin/env bash
 if [ "$1" = again ]; then exec faketool child; fi
