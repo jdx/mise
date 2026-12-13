@@ -88,7 +88,12 @@ impl TestTool {
         let target_tools = self.get_target_tools(&config).await?;
         let mut targets = vec![];
         for (i, (tool, rt)) in target_tools.into_iter().enumerate() {
-            if !should_test_registry_tool(rt) {
+            let configured_backend = config
+                .all_aliases
+                .get(rt.short)
+                .is_some_and(|a| a.backend.is_some())
+                || config.repo_urls.contains_key(rt.short);
+            if !should_test_registry_tool(rt, configured_backend) {
                 continue;
             }
             if *env::TEST_TRANCHE_COUNT > 0 && (i % *env::TEST_TRANCHE_COUNT) != *env::TEST_TRANCHE
@@ -521,8 +526,10 @@ fn require_resolved_version<T>(version: Option<T>, tool: impl Display) -> Result
     version.ok_or_else(|| eyre!("no versions found for {tool}"))
 }
 
-fn should_test_registry_tool(tool: &RegistryTool) -> bool {
-    tool.is_supported_os() && tool.is_supported_platform()
+/// A `[tool_alias]` backend or plugin URL configured for the tool replaces the
+/// registry's backends, so their platform limits no longer apply.
+fn should_test_registry_tool(tool: &RegistryTool, configured_backend: bool) -> bool {
+    tool.is_supported_os() && (configured_backend || tool.is_supported_platform())
 }
 
 struct TestToolTarget {
@@ -557,16 +564,21 @@ mod tests {
     fn unsupported_os_registry_tool_is_skipped() {
         let tool = REGISTRY.get("figma-export").unwrap();
 
-        assert_eq!(should_test_registry_tool(tool), cfg!(target_os = "macos"));
+        assert_eq!(
+            should_test_registry_tool(tool, false),
+            cfg!(target_os = "macos")
+        );
     }
 
     #[test]
     fn registry_tool_without_a_backend_for_this_platform_is_skipped() {
         // blaze lists linux and macos, but publishes arm64 builds only.
-        let tool = REGISTRY.get("blaze").unwrap();
+        let tool = crate::registry::baked_registry().get("blaze").unwrap();
         let arm64 = cfg!(target_arch = "aarch64");
         let os = cfg!(any(target_os = "linux", target_os = "macos"));
 
-        assert_eq!(should_test_registry_tool(tool), os && arm64);
+        assert_eq!(should_test_registry_tool(tool, false), os && arm64);
+        // A backend configured for blaze replaces the registry's platforms.
+        assert_eq!(should_test_registry_tool(tool, true), os);
     }
 }
