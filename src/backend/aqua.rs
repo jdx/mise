@@ -4601,9 +4601,12 @@ impl AquaBackend {
                     }
                     // The package already has the wanted name, so renaming another
                     // executable to it would collide.
+                    // Only an installed name's `.exe` is optional: on other platforms
+                    // `tool.exe` is a different command from `tool`.
                     _ if names.iter().any(|name| {
-                        without_windows_exe_suffix(name).to_lowercase()
-                            == without_windows_exe_suffix(new_name).to_lowercase()
+                        let new_name = new_name.to_lowercase();
+                        name.to_lowercase() == new_name
+                            || without_windows_exe_suffix(name).to_lowercase() == new_name
                     }) =>
                     {
                         bail!(
