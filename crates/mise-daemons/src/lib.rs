@@ -155,6 +155,15 @@ pub struct DaemonSet {
 }
 
 impl Daemon {
+    /// Whether this daemon asks to start with the shell. One that only comes
+    /// along as a dependency of such a daemon does not.
+    pub fn auto_starts(&self) -> bool {
+        self.table
+            .get("auto")
+            .and_then(toml::Value::as_array)
+            .is_some_and(|auto| auto.iter().any(|v| v.as_str() == Some("start")))
+    }
+
     /// Stop advertising this daemon's hostname, because the proxy will not
     /// serve it to this daemon.
     ///
@@ -2403,12 +2412,7 @@ impl DaemonSet {
         let names: Vec<String> = self
             .daemons
             .iter()
-            .filter(|(_, d)| {
-                d.table
-                    .get("auto")
-                    .and_then(toml::Value::as_array)
-                    .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("start")))
-            })
+            .filter(|(_, d)| d.auto_starts())
             .map(|(key, _)| key.clone())
             .collect();
         self.with_dependencies(&names)

@@ -54,6 +54,36 @@ fn key_for(set: &DaemonSet, name: &str) -> Option<String> {
     set.daemons.contains_key(&resolved).then_some(resolved)
 }
 
+/// Add every daemon that `wanted`, names by owning root, depends on, and return
+/// the roots this adds. Only a root's own configuration says what its `depends`
+/// entries reach through its `project` references, so each is loaded in turn.
+pub(super) async fn expand_wanted(
+    config: &Arc<Config>,
+    wanted: &mut IndexMap<PathBuf, IndexSet<String>>,
+) -> Result<Vec<PathBuf>> {
+    let mut added = vec![];
+    let mut queue: Vec<PathBuf> = wanted.keys().cloned().collect();
+    // Names only accumulate, so a dependency cycle runs out of new ones.
+    while let Some(root) = queue.pop() {
+        let scoped = super::glue::config_for_root(config, &root).await?;
+        let names: Vec<String> = wanted[&root].iter().cloned().collect();
+        let reached = scoped.daemons()?.with_dependencies(&names);
+        for daemon in reached.daemons.values() {
+            if !wanted.contains_key(&daemon.root) {
+                added.push(daemon.root.clone());
+            }
+            if wanted
+                .entry(daemon.root.clone())
+                .or_default()
+                .insert(daemon.name.clone())
+            {
+                queue.push(daemon.root.clone());
+            }
+        }
+    }
+    Ok(added)
+}
+
 /// Daemons required by `tasks`, in declaration order, as keys into `set`.
 pub(crate) fn required(tasks: &[Task], set: &DaemonSet) -> Result<IndexSet<String>> {
     let mut names = IndexSet::new();
@@ -184,6 +214,8 @@ pub async fn start(
                 .insert(daemon.name.clone());
         }
     }
+    // A root reached only this way is another project's, like an import.
+    foreign.extend(expand_wanted(config, &mut wanted).await?);
     // Reaching a root through one project's own daemon settles it, whether or
     // not something else reached the same root through an import.
     foreign.retain(|root| !owned.contains(root));

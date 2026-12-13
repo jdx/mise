@@ -7,6 +7,7 @@ use crate::env_diff::EnvMap;
 use crate::shell::Shell;
 use crate::toolset::Toolset;
 use eyre::Result;
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -198,8 +199,10 @@ fn shared_roots(set: &DaemonSet) -> BTreeMap<PathBuf, BTreeSet<String>> {
             .and_then(toml::Value::as_array)
             .is_some_and(|auto| !auto.is_empty());
         // A worktree nested in its main checkout also inherits daemons it does
-        // not redeclare; its shell starts those as it did before.
-        if set.runs_shared(&daemon.root) && (auto || starting.contains(daemon)) {
+        // not redeclare; its shell starts those as it did before. A `project`
+        // reference to one of the main checkout's daemons never starts with it.
+        let here = set.is_shared(daemon) || !daemon.imported;
+        if here && set.runs_shared(&daemon.root) && (auto || starting.contains(daemon)) {
             roots
                 .entry(daemon.root.clone())
                 .or_default()
@@ -226,26 +229,22 @@ async fn share(
 ) -> Result<Shared> {
     let scoped = super::glue::config_for_root(config, root).await?;
     let names: Vec<String> = wanted.iter().cloned().collect();
-    // A shared daemon can depend on a `project` reference of the main checkout.
-    // Pitchfork starts it along with the daemon, so it has to be registered.
-    let reached = scoped.daemons()?.with_dependencies(&names);
-    for other in reached.roots() {
-        if other != root {
-            let needed: Vec<String> = reached
-                .for_root(&other)
-                .daemons
-                .values()
-                .map(|daemon| daemon.name.clone())
-                .collect();
-            let scoped = super::glue::config_for_root(config, &other).await?;
-            register(&scoped, &other, &needed, &needed, force).await?;
-        }
+    // A shared daemon can depend on a `project` reference of the main checkout,
+    // and so on. Pitchfork starts them all with it, so each has to be registered.
+    let mut reached = IndexMap::from([(root.to_path_buf(), wanted.iter().cloned().collect())]);
+    for other in super::tasks::expand_wanted(config, &mut reached).await? {
+        let needed: Vec<String> = reached[&other].iter().cloned().collect();
+        let scoped = super::glue::config_for_root(config, &other).await?;
+        register(&scoped, &other, &needed, &needed, force).await?;
     }
     let set = scoped.daemons()?.for_root(root);
     let auto_starting = set.auto_starting();
-    let join = auto_starting
+    // Dependencies do not count: they come up with the daemon that needs them
+    // however this shell takes part.
+    let join = set
         .daemons
         .values()
+        .filter(|daemon| daemon.auto_starts())
         .all(|daemon| wanted.contains(&daemon.name));
     let start: Vec<String> = auto_starting
         .daemons
