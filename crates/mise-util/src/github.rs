@@ -1850,6 +1850,44 @@ async fn repo_dir_from_api(url: &str, api_url: &str, repo: &str, path: &str) -> 
     })
 }
 
+/// The path of every file in `repo` at `commit`, from one request to the git
+/// trees API. Always asked of GitHub, as mise-versions lists one directory at
+/// a time. A repository too large for GitHub to list whole is an error, so
+/// that a partial answer is never taken for the repository.
+pub async fn list_repo_files(api_url: &str, repo: &str, commit: &str) -> Result<Vec<String>> {
+    #[derive(Deserialize)]
+    struct Tree {
+        tree: Vec<TreeEntry>,
+        #[serde(default)]
+        truncated: bool,
+    }
+    #[derive(Deserialize)]
+    struct TreeEntry {
+        path: String,
+        r#type: String,
+        mode: String,
+    }
+    let url = format!(
+        "{api_url}/repos/{repo}/git/trees/{}?recursive=1",
+        urlencoding::encode(commit)
+    );
+    let headers = get_headers(&url, api_url)?;
+    let tree: Tree = crate::http::HTTP_FETCH
+        .json_with_headers(url, &headers)
+        .await?;
+    eyre::ensure!(
+        !tree.truncated,
+        "{repo} has more files than GitHub lists at once"
+    );
+    Ok(tree
+        .tree
+        .into_iter()
+        // a symlink is a blob too, and is not the file it names
+        .filter(|entry| entry.r#type == "blob" && entry.mode != "120000")
+        .map(|entry| entry.path)
+        .collect())
+}
+
 /// `path` with each segment percent-encoded and the separators kept.
 fn url_path(path: &str) -> String {
     path.split('/')

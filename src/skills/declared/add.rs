@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use eyre::{Report, Result, WrapErr, bail, ensure, eyre};
+use eyre::{Report, Result, bail, ensure, eyre};
 use indexmap::IndexMap;
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -267,6 +267,9 @@ const DEFAULT_DIR: &str = "skills";
 struct Search {
     git_ref: Option<String>,
     dirs: Vec<String>,
+    /// No directory was named, so the whole repository is searched if
+    /// [`DEFAULT_DIR`] holds no skill.
+    anywhere: bool,
 }
 
 /// Every way to read `request` with `all`, the likeliest first.
@@ -285,12 +288,14 @@ fn searches(request: &AddRequest) -> Result<(String, Vec<Search>)> {
                 [] => vec![DEFAULT_DIR.to_string()],
                 _ => paths,
             },
+            anywhere: request.paths.is_empty(),
         }],
         Skills::Tree(tail) => splits(&tail, request.git_ref)?
             .map(|at| {
                 let (git_ref, dir) = split_at(&tail, at);
                 Search {
                     git_ref: Some(git_ref),
+                    anywhere: dir.is_none(),
                     dirs: vec![dir.unwrap_or_else(|| DEFAULT_DIR.to_string())],
                 }
             })
@@ -359,6 +364,98 @@ async fn skills_in(
     })
 }
 
+/// The skills of each of `dirs`, or why one of them holds none.
+async fn skills_in_each(
+    api_url: &str,
+    repo: &str,
+    commit: &str,
+    dirs: &[String],
+) -> Result<Result<Vec<String>, String>> {
+    let mut found = vec![];
+    for dir in dirs {
+        match skills_in(api_url, repo, commit, dir).await? {
+            Ok(skills) => found.extend(skills),
+            Err(why) => return Ok(Err(why)),
+        }
+    }
+    Ok(Ok(found))
+}
+
+/// The skill directories among `files`, the paths of a repository's files, and
+/// whether its root is a skill. A directory inside a skill is part of that
+/// skill, and one under a directory whose name starts with a `.` is taken to
+/// be for work on the repository itself, so neither is listed.
+fn skill_dirs(files: &[String]) -> (Vec<String>, bool) {
+    let found: HashSet<&str> = files
+        .iter()
+        .filter_map(|file| file.strip_suffix("/SKILL.md"))
+        .collect();
+    let inside_a_skill = |dir: &str| {
+        dir.match_indices('/')
+            .any(|(at, _)| found.contains(&dir[..at]))
+    };
+    let dirs = found
+        .iter()
+        .filter(|dir| {
+            dir.split('/')
+                .all(|part| !part.starts_with('.') && file::is_plain_file_name(part))
+        })
+        .filter(|dir| !inside_a_skill(dir))
+        .map(|dir| dir.to_string())
+        .sorted()
+        .collect();
+    (dirs, files.iter().any(|file| file == "SKILL.md"))
+}
+
+/// Every skill of the repository, wherever it is, or why there is none to add.
+async fn skills_anywhere(
+    api_url: &str,
+    repo: &str,
+    commit: &str,
+) -> Result<Result<Vec<String>, String>> {
+    let (dirs, root) = skill_dirs(&github::list_repo_files(api_url, repo, commit).await?);
+    if let Some((name, paths)) = dirs
+        .iter()
+        .into_group_map_by(|dir| dir.rsplit('/').next().unwrap_or(dir))
+        .into_iter()
+        .sorted()
+        .find(|(_, paths)| paths.len() > 1)
+    {
+        bail!(
+            "{repo} has more than one skill named {name}: {}. Name the directory to search, or \
+             add one of them on its own with --name",
+            paths.iter().join(", ")
+        );
+    }
+    Ok(match (dirs.is_empty(), root) {
+        (false, _) => Ok(dirs),
+        (true, true) => Err("its root is a skill itself, so add it without --all".to_string()),
+        (true, false) => Err("no directory in it holds a SKILL.md".to_string()),
+    })
+}
+
+/// Where the skills of a repository are, to say when its root was asked for
+/// and is not one. `None` if the root is a skill, or if that cannot be found
+/// out: this is only told beside the error that was already there.
+async fn skills_elsewhere(
+    config: &Config,
+    path: &Path,
+    (name, decl): &(String, SkillDecl),
+    cutoff: Option<Timestamp>,
+) -> Option<Vec<String>> {
+    let declaration = Declaration::new(config, path, name.clone(), decl.clone());
+    let pin = match declaration.known() {
+        Some(pin) => pin,
+        None => declaration.resolve(cutoff, None, None).await.ok()?,
+    };
+    let api_url = declaration.api_url().ok()?;
+    let files = github::list_repo_files(&api_url, declaration.decl.repo(), &pin.commit)
+        .await
+        .ok()?;
+    let (dirs, root) = skill_dirs(&files);
+    (!root && !dirs.is_empty()).then_some(dirs)
+}
+
 /// The skills `--all` found, and the one commit they were listed at.
 struct Discovered {
     repo: String,
@@ -374,7 +471,7 @@ async fn discover(
 ) -> Result<Discovered> {
     let (repo, searches) = searches(request)?;
     let mut missing = vec![];
-    'searches: for search in searches {
+    for search in searches {
         let git_ref = search.git_ref.as_deref().filter(|r| *r != "HEAD");
         // an entry for the root stands for the repository while its ref is
         // resolved, which checks the ref as writing it would
@@ -391,20 +488,24 @@ async fn discover(
         // `repo` names an Enterprise host too, which the API takes apart
         let api_url = declaration.api_url()?;
         let source = declaration.decl.repo();
-        let mut entries = Candidate::new();
-        for dir in &search.dirs {
-            match skills_in(&api_url, source, &pin.commit, dir).await? {
-                Ok(found) => {
-                    for skill in found {
-                        entries.push(entry(&repo, &skill, git_ref, None)?);
-                    }
-                }
-                Err(why) => {
-                    missing.push(why);
-                    continue 'searches;
-                }
-            }
+        let mut found = skills_in_each(&api_url, source, &pin.commit, &search.dirs).await?;
+        if let Err(why) = &found
+            && search.anywhere
+        {
+            debug!("{why}, so searching all of {repo}");
+            found = skills_anywhere(&api_url, source, &pin.commit).await?;
         }
+        let found = match found {
+            Ok(found) => found,
+            Err(why) => {
+                missing.push(why);
+                continue;
+            }
+        };
+        let entries = found
+            .iter()
+            .map(|skill| entry(&repo, skill, git_ref, None))
+            .collect::<Result<Candidate>>()?;
         return Ok(Discovered { repo, entries, pin });
     }
     bail!("no skill found in {repo}:\n{}", missing.join("\n"))
@@ -626,7 +727,7 @@ pub async fn add_declared(
     if !dry_run {
         config_file::symlink_check_before_write(path)?;
     }
-    let from_repo = |repo: &str| format!("could not add a skill from {repo}");
+    let mut root = None;
     let (repo, entries, listed) = if request.all {
         let Discovered {
             repo,
@@ -678,9 +779,16 @@ pub async fn add_declared(
         (repo, entries, Some(pin))
     } else {
         let (repo, candidates) = candidates(&request)?;
-        let entries = select(config, path, candidates, cutoff, dry_run)
-            .await
-            .wrap_err_with(|| from_repo(&repo))?;
+        // the repository alone was asked for, which is the skill at its root
+        root = candidates
+            .first()
+            .and_then(|entries| entries.iter().exactly_one().ok())
+            .filter(|(name, decl)| decl.path_for(name) == ROOT_PATH)
+            .cloned();
+        let entries = match select(config, path, candidates, cutoff, dry_run).await {
+            Ok(entries) => entries,
+            Err(err) => return Err(not_at_root(config, path, &repo, root, cutoff, err).await),
+        };
         (repo, entries, None)
     };
     let names = entries.iter().map(|(name, _)| name.clone()).collect_vec();
@@ -702,9 +810,10 @@ pub async fn add_declared(
         }
         return Ok(names);
     }
-    let fetched = fetch_all(config, path, &entries, cutoff, listed.as_ref())
-        .await
-        .wrap_err_with(|| from_repo(&repo))?;
+    let fetched = match fetch_all(config, path, &entries, cutoff, listed.as_ref()).await {
+        Ok(fetched) => fetched,
+        Err(err) => return Err(not_at_root(config, path, &repo, root, cutoff, err).await),
+    };
     // Re-read under the lock, as fetching leaves time for another write, and
     // held until the pins are written: another run replacing an entry in
     // between would have its pin replaced by ours.
@@ -754,6 +863,31 @@ pub async fn add_declared(
         return Err(err);
     }
     Ok(names)
+}
+
+/// `err`, which kept a skill of `repo` from being added, with where the skills
+/// of the repository are if it was `root` that was asked for and they are not
+/// there.
+async fn not_at_root(
+    config: &Config,
+    path: &Path,
+    repo: &str,
+    root: Option<(String, SkillDecl)>,
+    cutoff: Option<Timestamp>,
+    err: Report,
+) -> Report {
+    let elsewhere = match &root {
+        Some(root) => skills_elsewhere(config, path, root, cutoff).await,
+        None => None,
+    };
+    match elsewhere {
+        Some(dirs) => err.wrap_err(format!(
+            "{repo} has no skill at its root. Its skills are in {}: name one of those \
+             directories after the repository, or add them all with --all",
+            dirs.join(", ")
+        )),
+        None => err.wrap_err(format!("could not add a skill from {repo}")),
+    }
 }
 
 /// Put the config file back as it was before the save, which wrote to
@@ -982,11 +1116,21 @@ mod tests {
                 .unwrap()
                 .1
                 .into_iter()
-                .map(|s| (s.git_ref, s.dirs.join(" ")))
+                .map(|s| {
+                    let dirs = s.dirs.join(" ");
+                    let dirs = match s.anywhere {
+                        true => format!("{dirs}, then anywhere"),
+                        false => dirs,
+                    };
+                    (s.git_ref, dirs)
+                })
                 .collect::<Vec<_>>()
         };
         for source in ["github:o/r", "https://github.com/o/r"] {
-            assert_eq!(search(source, &[]), vec![(None, "skills".to_string())]);
+            assert_eq!(
+                search(source, &[]),
+                vec![(None, "skills, then anywhere".to_string())]
+            );
         }
         assert_eq!(search("github:o/r", &["."]), vec![(None, ".".to_string())]);
         assert_eq!(
@@ -995,7 +1139,10 @@ mod tests {
         );
         assert_eq!(
             search("https://github.com/o/r/tree/main", &[]),
-            vec![(Some("main".to_string()), "skills".to_string())]
+            vec![(
+                Some("main".to_string()),
+                "skills, then anywhere".to_string()
+            )]
         );
         assert_eq!(
             search("https://github.com/o/r/tree/release/1.x/s", &[]),
@@ -1004,6 +1151,38 @@ mod tests {
                 (Some("release/1.x".to_string()), "s".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn skills_are_found_wherever_a_repository_keeps_them() {
+        let dirs = |files: &[&str]| {
+            let files = files.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+            skill_dirs(&files)
+        };
+        let (found, root) = dirs(&[
+            "README.md",
+            "ark/type/skills/arktype/SKILL.md",
+            "ark/type/skills/arktype/references/a.md",
+            // part of the skill above
+            "ark/type/skills/arktype/examples/inner/SKILL.md",
+            // beside it, with a name that sorts between the two
+            "ark/type/skills/arktype-extra/SKILL.md",
+            // for work on the repository
+            ".agents/skills/release/SKILL.md",
+            "docs/.hidden/SKILL.md",
+            // not a skill's own file
+            "docs/NOT-SKILL.md",
+            "docs/SKILL.md.txt",
+        ]);
+        assert_eq!(
+            found,
+            vec!["ark/type/skills/arktype", "ark/type/skills/arktype-extra"]
+        );
+        assert!(!root);
+        // the root is not what `--all` adds, and the rest is not inside it
+        let (found, root) = dirs(&["SKILL.md", "more/other/SKILL.md"]);
+        assert_eq!(found, vec!["more/other"]);
+        assert!(root);
     }
 
     #[test]

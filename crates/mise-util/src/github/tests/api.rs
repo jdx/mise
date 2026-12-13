@@ -688,3 +688,35 @@ async fn test_resolve_commit_before_follows_a_branch_back_to_the_cutoff() {
     );
     assert!(resolve("main", "2026-01-01T00:00:00Z", None).await.is_err());
 }
+
+#[tokio::test]
+async fn list_repo_files_lists_files_and_refuses_a_partial_tree() {
+    let mut server = mockito::Server::new_async().await;
+    let whole = server
+        .mock("GET", "/repos/o/r/git/trees/abc")
+        .match_query(mockito::Matcher::UrlEncoded("recursive".into(), "1".into()))
+        .with_body(
+            r#"{"truncated": false, "tree": [
+                {"path": "a", "type": "tree", "mode": "040000"},
+                {"path": "a/SKILL.md", "type": "blob", "mode": "100644"},
+                {"path": "b", "type": "blob", "mode": "120000"},
+                {"path": "sub", "type": "commit", "mode": "160000"}
+            ]}"#,
+        )
+        .create_async()
+        .await;
+    let files = list_repo_files(&server.url(), "o/r", "abc").await.unwrap();
+    assert_eq!(files, vec!["a/SKILL.md"]);
+    whole.assert_async().await;
+
+    server
+        .mock("GET", "/repos/o/big/git/trees/abc")
+        .match_query(mockito::Matcher::Any)
+        .with_body(r#"{"truncated": true, "tree": []}"#)
+        .create_async()
+        .await;
+    let err = list_repo_files(&server.url(), "o/big", "abc")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("more files than GitHub lists"));
+}
