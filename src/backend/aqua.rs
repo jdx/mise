@@ -815,17 +815,21 @@ impl Backend for AquaBackend {
         if let Some((needed, host)) = unmet_glibc(&srcs).await {
             let problem = format!("{filename} needs glibc {needed}, but this host has {host}");
             // A lockfile pin is the user's choice of archive, so it is not swapped. A
-            // locked URL that was rejected above as stale pins nothing.
+            // URL rejected above as stale pins nothing, but a checksum beside it
+            // still does: the archive just passed it, and another one would not.
             let pinned = validated_url.is_some()
                 || requested
                     .lock_platforms
                     .get(&self.get_platform_key())
-                    .is_some_and(PlatformInfo::is_pinned_without_url);
+                    .is_some_and(|p| p.checksum.is_some());
             if !pinned && self.replaced_registry_asset(&original_pkg, &v, &filename)? {
                 info!(
                     "{}: {problem}; using the asset the registry names",
                     tv.style()
                 );
+                // Files are reused by name, and a checksum file can have one name
+                // for both builds while listing only the archive it came with.
+                file::remove_all(requested.download_path())?;
                 return self
                     .keeping_registry_asset()
                     .install_version_(ctx, requested)
