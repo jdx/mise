@@ -172,6 +172,26 @@ impl Deps {
         Self::new_with_cycle_limit(config, tasks, Some(1), TaskFetcher::new).await
     }
 
+    /// Every task the first root reaches through `depends`, transitively. The root's
+    /// `depends_post` and `wait_for` must be cleared, or their edges are followed too.
+    pub(crate) fn depends_of_first_root(&self) -> Vec<&Task> {
+        let Some(root) = self
+            .all_in_creation_order()
+            .first()
+            .and_then(|task| self.node_idx(task))
+        else {
+            return vec![];
+        };
+        let mut search = petgraph::visit::Dfs::new(&self.graph, root);
+        let mut tasks = vec![];
+        while let Some(index) = search.next(&self.graph) {
+            if index != root {
+                tasks.push(&self.graph[index]);
+            }
+        }
+        tasks
+    }
+
     /// Builds the graph for a command that inspects it without running it, such as
     /// `mise tasks deps`. A `git::` task file that experimental gates is left unfetched (see
     /// [`TaskFetcher`]) instead of failing the graph.

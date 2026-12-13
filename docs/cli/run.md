@@ -29,7 +29,7 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
 ## Flags
 - **`--affected`** — Run matching tasks only where Git changes affect them
 
-  Counts committed changes between the base and head revisions, plus staged, unstaged, and untracked changes in the working tree when the head revision is the checked-out commit. Under a monorepo root (`monorepo_root = true`), runs the tasks in the affected projects. Otherwise runs the tasks whose `sources` or defining config file include a changed file, and the tasks that declare no `sources`.
+  Counts committed changes between the base and head revisions, plus staged, unstaged, and untracked changes in the working tree when the head revision is the checked-out commit. Under a monorepo root (`monorepo_root = true`), runs the tasks in the affected projects, and tasks whose `depends` or `sources` reach a change. Otherwise runs the tasks whose `sources` or defining config file include a changed file, and the tasks that declare no `sources`.
 - **`--affected-base <REV>`** — Git base revision for `--affected`
 
   Defaults to `MISE_AFFECTED_BASE`, CI metadata, or `HEAD~1`.

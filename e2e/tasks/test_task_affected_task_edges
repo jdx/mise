@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# --affected also follows what a monorepo task declares: its `depends` and `sources`.
+
+export MISE_EXPERIMENTAL=1
+
+git init -q
+git config user.email mise@example.com
+git config user.name mise
+
+cat >mise.toml <<'TOML'
+monorepo_root = true
+
+[monorepo]
+config_roots = ["lib", "app", "reader", "other", "web"]
+
+[tasks.test]
+run = "echo root"
+TOML
+
+mkdir -p lib/src app reader other web
+echo v1 >lib/src/value.txt
+cat >lib/mise.toml <<'TOML'
+[tasks.build]
+run = "mkdir -p out && cp src/value.txt out/value.txt"
+sources = ["src/**"]
+outputs = ["out/**"]
+TOML
+# Depends on lib's build and reads its output.
+cat >app/mise.toml <<'TOML'
+[tasks.test]
+run = "cat ../lib/out/value.txt"
+depends = ["//lib:build"]
+sources = ["../lib/out/**"]
+TOML
+# Only reads lib's files.
+cat >reader/mise.toml <<'TOML'
+[tasks.test]
+run = "cat ../lib/src/value.txt"
+sources = ["../lib/src/**"]
+TOML
+cat >other/mise.toml <<'TOML'
+[tasks.test]
+run = "echo other"
+sources = ["src/**"]
+TOML
+cat >web/mise.toml <<'TOML'
+[tasks.test]
+run = "echo web"
+depends = ["//app:test"]
+TOML
+printf 'out/\n' >.gitignore
+git add -A
+git commit -qm init
+
+echo v2 >lib/src/value.txt
+git commit -qam 'lib: v2'
+
+# No config root has a manifest, so there are no projects: a change selects all of
+# them, and so every config root's tasks.
+assert_contains "mise run --affected --affected-explain --dry-run test 2>&1" "workspace-global path: lib/src/value.txt"
+assert_contains "mise run --force -o prefix --affected test 2>&1" "[//other:test] other"
+assert_contains "mise run --force -o prefix --affected test 2>&1" "[//app:test] v2"
+
+# With projects declared, the manifest graph selects lib alone, and the tasks that
+# depend on it or read its files follow.
+cat >>mise.toml <<'TOML'
+
+[monorepo.projects."custom:lib"]
+root = "lib"
+
+[monorepo.projects."custom:app"]
+root = "app"
+
+[monorepo.projects."custom:reader"]
+root = "reader"
+
+[monorepo.projects."custom:other"]
+root = "other"
+
+[monorepo.projects."custom:web"]
+root = "web"
+TOML
+git commit -qam 'declare projects'
+echo v3 >lib/src/value.txt
+git commit -qam 'lib: v3'
+
+output="$(mise run --affected --affected-explain --dry-run test 2>&1)"
+assert_contains "echo '$output'" "depends on affected task: //lib:build"
+# web reaches lib through app.
+assert_contains "echo '$output'" "//web:test
+    depends on affected task: //lib:build"
+assert_contains "echo '$output'" "changed source: lib/src/value.txt"
+assert_not_contains "echo '$output'" "//other:test"
+
+json="mise run --affected --affected-json test"
+assert "$json | jq -r '.tasks[].name'" "//app:test
+//reader:test
+//web:test"
+assert "$json | jq -c '.tasks[0].reasons'" '[{"type":"affected-dependency","task":"//lib:build"}]'
+assert "$json | jq -c '.tasks[1].reasons'" '[{"type":"changed-source","path":"lib/src/value.txt"}]'
+
+# --skip-deps changes what runs, not what is affected.
+assert_contains "mise run --force -o prefix --affected --skip-deps //app:test 2>&1" "[//app:test] v2"
+
+# An ignored file selects nothing, even as a task's source.
+sed -i.bak 's/^config_roots = .*/&\naffected_ignore = ["lib\/src\/**"]/' mise.toml
+rm mise.toml.bak
+git commit -qam 'ignore lib sources'
+echo v4 >lib/src/value.txt
+git commit -qam 'lib: v4'
+assert "$json | jq -c '.tasks'" "[]"

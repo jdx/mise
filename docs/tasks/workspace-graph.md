@@ -293,6 +293,28 @@ mise selects:
 Then mise runs the matching tasks in those projects. Their dependencies run as
 usual, so a selected task can still run a prerequisite in an unchanged project.
 
+### Tasks that depend on or read another project {#affected-task-edges}
+
+A matching task is also selected, whatever its project, when:
+
+- a task it depends on through `depends`, directly or transitively, is
+  affected. A test with `depends = ["//lib:build"]` runs after a change in
+  `lib`;
+- a changed file matches its `sources`, such as `../api/openapi.json`. Only
+  files Git reports as changed can match, so list the generating task in
+  `depends` to follow a generated or ignored file. Files that match
+  `affected_ignore`, and lockfiles and root workspace manifests that mise
+  attributes to projects, do not count. Nor do `sources` that use the task's
+  arguments.
+
+This selects the task and the tasks that depend on it. It adds no edge to the
+project graph, so the other tasks in its project stay unselected.
+
+A config root without a manifest or a
+[`[monorepo.projects]`](#project-overrides) entry is not a project. Its tasks
+are selected as above, when a change selects every project, and, for a config
+root below the monorepo root, when a file in it changes.
+
 Outside a monorepo root, `--affected` has no projects to select, so it selects
 tasks by their `sources` instead. See
 [Run the tasks a change affects](/tasks/running-tasks.html#affected-tasks).
@@ -317,6 +339,11 @@ Affected tasks:
 `--affected-json` prints the same selection as an object with the `base` and
 `head` revisions, the affected `projects` with their roots and reasons, and the
 matched `tasks` with their project IDs.
+
+A task that is selected outside an affected project has an empty `projects`
+list and lists its `reasons` (`changed-source`, `affected-dependency`,
+`changed-path`, or `global-path`). `--affected-explain` prints the same under
+the task.
 
 Each task also lists its `dependencies`: every task that running it also runs,
 through `depends` and `depends_post`, transitively, with the projects that own
