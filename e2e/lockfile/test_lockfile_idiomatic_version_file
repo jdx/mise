@@ -115,6 +115,22 @@ assert_contains "mise install --locked --dry-run dummy 2>&1" "would install"
 assert "mise install --locked"
 assert_not_contains "cat mise.lock" '[[tools.dummy]]'
 
+# A version named on the command line borrows the version file's policy.
+assert "mise --locked x dummy -- true"
+
+# An entry left from before opting out pins neither a command-line version nor
+# the backend.
+cat <<'EOF' >>mise.lock
+
+[[tools.dummy]]
+version = "1.0.0"
+backend = "asdf:tiny"
+specifiers = ["1"]
+EOF
+
+assert_contains "mise install --dry-run dummy@1 2>&1" "dummy@1.1.0"
+assert_not_contains "mise tool dummy" "asdf:tiny"
+
 unset MISE_LOCKFILE_IDIOMATIC_VERSION_FILES
 
 rm -f mise.toml mise.lock .dummy-version

@@ -1105,7 +1105,7 @@ impl ToolVersion {
     /// order, forbid resolving this request outside the lockfile.
     fn locked_by(config: &Config, request: &ToolRequest, opts: &ResolveOptions) -> (bool, bool) {
         let invocation_locked =
-            opts.locked || config.invocation_locked_for(request.source(), Settings::get().locked);
+            opts.locked || config.invocation_locked_for_request(request, Settings::get().locked);
         let tool_config_locked = request.tool_config_locked(config, opts.use_locked_version);
         (invocation_locked, tool_config_locked)
     }

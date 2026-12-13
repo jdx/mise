@@ -392,7 +392,7 @@ impl Lock {
                     // A locked install enforces the lockfile only for the
                     // scopes in `locked_scopes`, never for the global override
                     // config, unless `tool_config.locked` says so.
-                    && (config.invocation_locked_for(request.source(), true)
+                    && (config.invocation_locked_for_request(request, true)
                         || request.tool_config_locked(config, true))
             })
             .collect();

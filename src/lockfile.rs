@@ -7468,6 +7468,25 @@ fn derive_lockfile_discovery(config: &Config) -> LockfileDiscovery {
     }
 }
 
+/// The tools that no lockfile pins because `lockfile_idiomatic_version_files`
+/// is off: those whose highest-precedence declaration is a version file.
+fn tools_pinned_by_version_files(config: &Config) -> HashSet<String> {
+    let mut pinned = HashSet::new();
+    if Settings::get().lockfile_idiomatic_version_files {
+        return pinned;
+    }
+    let mut seen = HashSet::new();
+    for cf in config.config_files.values() {
+        let is_version_file = cf.source().is_idiomatic_version_file();
+        for tool in cf.declared_tool_names() {
+            if seen.insert(tool.clone()) && is_version_file {
+                pinned.insert(tool);
+            }
+        }
+    }
+    pinned
+}
+
 fn read_all_lockfiles(config: &Config) -> Arc<Lockfile> {
     warn_outdated_lockfiles(config);
     // Derived once per config: this runs on every backend-identity lookup, and
@@ -7521,6 +7540,19 @@ fn read_all_lockfiles(config: &Config) -> Arc<Lockfile> {
     let roots_end = all.len();
     for legacy_path in legacy_lockfiles {
         push_existing_lockfile(config, &mut all, legacy_path);
+    }
+    // Lookups that no config file owns, such as a command-line version or the
+    // choice of backend, must not take up an entry left from before opting out.
+    let unlocked = tools_pinned_by_version_files(config);
+    for lockfile in &mut all {
+        if unlocked
+            .iter()
+            .any(|tool| lockfile.tools.contains_key(tool))
+        {
+            Arc::make_mut(lockfile)
+                .tools
+                .retain(|tool, _| !unlocked.contains(tool));
+        }
     }
     // Highest precedence first: the innermost root's lockfiles, each root in
     // its own order, then the legacy lockfiles.

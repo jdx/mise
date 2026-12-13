@@ -274,15 +274,27 @@ pub(crate) fn is_loaded() -> bool {
 }
 
 impl Config {
+    /// [`Self::invocation_locked_for`] for a request, which may borrow the
+    /// lockfile of another source, as a tool named on the command line does.
+    pub fn invocation_locked_for_request(
+        &self,
+        request: &ToolRequest,
+        invocation_locked: bool,
+    ) -> bool {
+        // No lockfile holds these, so requiring an entry could never succeed.
+        if request.lockfile_owner_source().is_idiomatic_version_file()
+            && !Settings::get().lockfile_idiomatic_version_files
+        {
+            return false;
+        }
+        self.invocation_locked_for(request.source(), invocation_locked)
+    }
+
     /// Whether invocation-wide locked mode applies to a tool's config scope.
     /// Sources outside configuration files remain locked because they have no
     /// scope that can be excluded.
     pub fn invocation_locked_for(&self, source: &ToolSource, invocation_locked: bool) -> bool {
         if !invocation_locked {
-            return false;
-        }
-        // No lockfile holds these, so requiring an entry could never succeed.
-        if source.is_idiomatic_version_file() && !Settings::get().lockfile_idiomatic_version_files {
             return false;
         }
         let Some(path) = source.path() else {
