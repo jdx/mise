@@ -5,6 +5,12 @@ printf node >"$MISE_CACHE_DIR/node/old"
 printf python >"$MISE_CACHE_DIR/python/old"
 touch -t 202001010000 "$MISE_CACHE_DIR/node/old" "$MISE_CACHE_DIR/python/old"
 
+MISE_CACHE_PRUNE_AGE=1s mise cache prune node --dry-run
+
+if [[ ! -e $MISE_CACHE_DIR/node/old || ! -e $MISE_CACHE_DIR/python/old ]]; then
+  fail "cache prune preview removed a file"
+fi
+
 MISE_CACHE_PRUNE_AGE=1s mise cache prune node
 
 if [[ -e $MISE_CACHE_DIR/node/old ]]; then
