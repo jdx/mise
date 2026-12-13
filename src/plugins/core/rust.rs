@@ -2844,11 +2844,14 @@ targets = ["wasm32-wasip1", " wasm32-wasip1 "]
     #[test]
     fn rust_runtime_skips_exported_proxy_links_on_path() {
         let root = tempfile::tempdir().unwrap();
-        let links = rust_proxies_root().join("0123456789abcdef");
+        file::create_dir_all(rust_proxies_root()).unwrap();
+        let links = tempfile::tempdir_in(rust_proxies_root()).unwrap();
         let external = root.path().join("external");
+        create_proxy_dir(links.path(), &[RUSTUP_BIN, CARGO_BIN, RUSTC_BIN]);
         create_proxy_dir(&external, &[RUSTUP_BIN, CARGO_BIN, RUSTC_BIN]);
 
-        let found = external_rustup_bin_dir(&[links, external.clone()], |_| true);
+        let paths = [links.path().to_path_buf(), external.clone()];
+        let found = external_rustup_bin_dir(&paths, |_| true);
 
         assert_eq!(found, Some(external));
     }
