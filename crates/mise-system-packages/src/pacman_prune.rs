@@ -79,22 +79,32 @@ fn parse_keep_file(contents: &str) -> impl Iterator<Item = String> + '_ {
 /// names.
 pub async fn prune_plan(scope: PruneScope, keep: &[String]) -> Result<Vec<PrunePackage>> {
     let packages = parse_local_packages(&super::pacman::pacman_info().await?);
-    let foreign = super::aur::foreign_packages()
-        .await?
+    let (foreign, warnings) = super::aur::query_foreign_packages().await?;
+    // packages of a repository without a usable database look like AUR builds
+    let unusable = unusable_databases(&warnings);
+    if !unusable.is_empty() {
+        bail!(
+            "pacman cannot read every sync database, so it may report repository packages as \
+             foreign; run `sudo pacman -Sy` or fix /etc/pacman.conf first:\n{}",
+            unusable.join("\n")
+        );
+    }
+    let foreign = foreign
         .lines()
         .filter_map(|line| line.split_once(' ').map(|(name, _)| name.to_string()))
         .collect::<HashSet<_>>();
-    // without sync databases every package looks like an AUR build
-    if !packages.is_empty() && packages.iter().all(|p| foreign.contains(&p.name)) {
-        bail!(
-            "pacman reports every installed package as foreign, so its sync databases are \
-             missing; run `sudo pacman -Sy` first"
-        );
-    }
     let mut keep = keep.to_vec();
     keep.extend(ALWAYS_KEEP.iter().map(|name| name.to_string()));
     keep.extend(kernel_packages(Path::new("/usr/lib/modules"))?);
     Ok(plan(scope, &packages, &foreign, &keep))
+}
+
+/// The lines of pacman's stderr that report a sync database it could not use.
+fn unusable_databases(stderr: &str) -> Vec<&str> {
+    stderr
+        .lines()
+        .filter(|line| line.starts_with("error:") || line.contains("database file for"))
+        .collect()
 }
 
 /// Remove the planned packages in one transaction. Without `-n`, pacman saves
@@ -346,6 +356,14 @@ Version         : 1.0-1
             removed(PruneScope::Aur, &[]),
             ["aur-app", "aur-lib", "aur-stray"]
         );
+    }
+
+    #[test]
+    fn test_unusable_databases() {
+        let stderr = "warning: database file for 'core' does not exist (use '-Sy' to download)\n\
+                      error: could not open file core.db: Unrecognized archive format\n\
+                      warning: config file /etc/pacman.conf, line 9: directive 'x' not recognized.\n";
+        assert_eq!(unusable_databases(stderr).len(), 2);
     }
 
     #[test]
