@@ -119,6 +119,9 @@ pub struct ToolVersion {
     /// The source repository the lockfile pins this `npm:` tool's package to.
     pub npm_provenance: Option<crate::lockfile::PackageProvenance>,
     pub uv_python: Option<(PathBuf, String)>,
+    /// This install rebuilds an environment made without a uv graph, so it must
+    /// not resolve one, which would move it to another directory.
+    pub(crate) rebuild_without_uv_graph: bool,
     /// Install satisfaction computed during dry-run installs.
     pub install_satisfied: Option<bool>,
 }
@@ -250,6 +253,7 @@ impl ToolVersion {
             npm_provenance: None,
             uv_lock: None,
             uv_python: None,
+            rebuild_without_uv_graph: false,
             install_satisfied: None,
         }
     }

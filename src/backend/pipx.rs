@@ -850,7 +850,11 @@ impl Backend for PIPXBackend {
             if ctx.locked {
                 return Err(self.missing_uv_graph_error(&tv));
             }
-            if ctx.dry_run {
+            // Index sources reach uv only through a graph.
+            if ctx.dry_run
+                || (tv.rebuild_without_uv_graph
+                    && !PipxOptions::new(&request_options).has_index_options())
+            {
                 return Ok(tv);
             }
             if !self.uv_lock_options_supported(&tv) {
@@ -1692,7 +1696,8 @@ impl PIPXBackend {
     /// An environment made from a uv graph is named by that graph and the
     /// interpreter it was built with, so it is never rebuilt in place. When a
     /// configured version is missing for the new interpreter, it is built from
-    /// what the lockfile records. Other environments are reinstalled.
+    /// what the lockfile records. Other environments are reinstalled where they
+    /// are, without resolving a graph.
     pub async fn reinstall_all(
         config: &Arc<Config>,
         invocation_locked: bool,
@@ -1719,25 +1724,13 @@ impl PIPXBackend {
             })
             .map(|(b, tv)| (b, tv, false))
             .collect_vec();
-        let mut rebuild = vec![];
-        for (b, tv) in installed {
-            if tv.uv_lock.is_some()
+        let rebuild = installed.into_iter().filter_map(|(b, mut tv)| {
+            let has_graph = tv.uv_lock.is_some()
                 || tv.uv_install_path_version().is_some()
-                || tv.install_path().join(".mise-uv/uv.lock").exists()
-            {
-                continue;
-            }
-            // Installing this version now would resolve a new graph into another
-            // directory, which no lockfile would record.
-            let pipx = PIPXBackend::from_arg(tv.ba().clone());
-            if pipx.uv_lock_allowed(&tv)
-                && pipx.uv_lock_options_supported(&tv)
-                && pipx.uv_graph_required(config, &tv)?
-            {
-                continue;
-            }
-            rebuild.push((b, tv, true));
-        }
+                || tv.install_path().join(".mise-uv/uv.lock").exists();
+            tv.rebuild_without_uv_graph = true;
+            (!has_graph).then_some((b, tv, true))
+        });
         for (b, tv, force) in missing.into_iter().chain(rebuild) {
             let locked = config.invocation_locked_for(tv.request.source(), invocation_locked)
                 || tv.request.tool_config_locked(config, use_locked_version);
