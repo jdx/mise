@@ -1654,17 +1654,11 @@ async fn upgrade_group(
     let lockfile = group.maintained_lockfile(config);
     // What every project of a shared lockfile declares, as `mise lock` sees
     // it, with this directory at the new commit. A project the move would
-    // leave with two of one name stops it. Without `config_roots` the other
-    // projects cannot be found, and `complete` is false.
+    // leave with two of one name stops it. That takes `config_roots`, without
+    // which the other projects cannot be found and the upgrade is refused.
     let mut writers = vec![];
-    let mut complete = true;
     if let Some(path) = lockfile.filter(|path| is_shared(config, path)) {
-        complete = config.declares_monorepo_config_roots();
-        let files = if complete {
-            config.monorepo_lockfile_union().await?.config_files
-        } else {
-            config.config_files.clone()
-        };
+        let files = config.monorepo_lockfile_union().await?.config_files;
         writers = entries(config, &files, true, false, |p| writes(config, p, path))?;
         // groups already moved in this run stand where `all` has them, which in
         // a dry run the lockfile does not
@@ -1727,17 +1721,14 @@ async fn upgrade_group(
     // Another project may use a skill of a shared lockfile that this one
     // declares over, so those move too.
     let given = needed.clone().map(|d| &d.name).collect_vec();
-    // Unable to find the other projects, any of them may take any skill the
-    // group's entry names, so each needs its own.
     let hidden = names
         .iter()
         .filter(|name| !given.contains(name))
         .filter_map(|name| group.member(config, name, &pin))
         .filter(|member| {
-            !complete
-                || writers
-                    .iter()
-                    .any(|d| !d.is_group() && d.lock_key() == member.lock_key())
+            writers
+                .iter()
+                .any(|d| !d.is_group() && d.lock_key() == member.lock_key())
         })
         .collect_vec();
     let mut entries = vec![];
@@ -1780,7 +1771,7 @@ async fn upgrade_group(
         let gone = before
             .iter()
             .flatten()
-            .filter(|name| auto_prune && complete && !names.contains(name))
+            .filter(|name| auto_prune && !names.contains(name))
             .filter_map(|name| group.member(config, name, &pin))
             .collect_vec();
         // one update, so that no other run comes between the two
