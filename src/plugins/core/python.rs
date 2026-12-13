@@ -2,6 +2,7 @@ use crate::args::BackendArg;
 use crate::backend::options::BackendOptions;
 use crate::backend::platform_target::PlatformTarget;
 use crate::backend::static_helpers::fetch_checksum_from_shasums;
+use crate::backend::static_helpers::is_not_found;
 use crate::backend::static_helpers::lock_checksum;
 use crate::backend::{Backend, VersionCacheManager, VersionInfo};
 use crate::build_time::built_info;
@@ -892,7 +893,8 @@ impl PythonPlugin {
     /// The build `tv`'s lockfile entry for `platform_key` pins by checksum alone, which
     /// safe mode does to a project lockfile. python-build-standalone rebuilds a version in
     /// later releases, so the newest build is not the one pinned once it has done so.
-    /// `None` when the entry is not like that, or no build has its checksum.
+    /// `None` when the entry is not like that, or the build cannot be found: the install
+    /// then selects as usual and the checksum is still enforced.
     async fn find_locked_build(
         &self,
         tv: &ToolVersion,
@@ -906,46 +908,64 @@ impl PythonPlugin {
         let target = PlatformTarget::from_current();
         self.find_precompiled_by_checksum(&tv.version, &target, checksum)
             .await
+            .unwrap_or_else(|err| {
+                warn!("failed to look up the python build mise.lock pins: {err:#}");
+                None
+            })
     }
 
     /// The `(release, filename)` of the build of `version` for `target` that has `checksum`,
-    /// looked up in the `SHA256SUMS` of each release holding one, newest first.
+    /// looked up in the `SHA256SUMS` of each release holding one, newest first. `Ok(None)`
+    /// means no release has it; a failed request is an error, as it could have hidden it.
     async fn find_precompiled_by_checksum(
         &self,
         version: &str,
         target: &PlatformTarget,
         checksum: &str,
-    ) -> Option<(String, String)> {
+    ) -> Result<Option<(String, String)>> {
         // SHA256SUMS can only answer for a sha256 pin.
         if !checksum.starts_with("sha256:") {
-            return None;
+            return Ok(None);
         }
         let platform = python_precompiled_platform_for_target(&Settings::get(), target);
-        let url_path = format!("python-precompiled-{platform}.gz");
-        let raw = versions_host::python_precompiled(&url_path)
-            .await
-            .inspect_err(|err| debug!("failed to list python-build-standalone builds: {err:#}"))
-            .ok()?;
-        for release in python_precompiled_releases(&raw, version, &platform)
-            .into_iter()
-            .rev()
-        {
-            let shasums_url = format!("{PBS_RELEASE_DOWNLOAD_URL}{release}/SHA256SUMS");
-            let Ok(shasums) = HTTP
-                .get_text_cached(&shasums_url)
-                .await
-                .inspect_err(|err| debug!("failed to fetch {shasums_url}: {err:#}"))
-            else {
-                continue;
+        let mut searched = BTreeSet::new();
+        let mut failure = None;
+        // The other x86_64 levels are only listed if the target's own releases do not have it.
+        for index in python_precompiled_search_platforms(&platform) {
+            let url_path = format!("python-precompiled-{index}.gz");
+            let raw = match versions_host::python_precompiled(&url_path).await {
+                Ok(raw) => raw,
+                Err(err) if is_not_found(&err) => continue,
+                Err(err) => {
+                    failure = Some(err);
+                    continue;
+                }
             };
-            if let Some(filename) =
-                python_precompiled_pinned_filename(&shasums, version, &release, &platform, checksum)
+            for release in python_precompiled_releases(&raw, version, &index)
+                .into_iter()
+                .rev()
             {
-                debug!("python {version} is pinned by checksum to {filename}");
-                return Some((release, filename));
+                if !searched.insert(release.clone()) {
+                    continue;
+                }
+                let shasums_url = format!("{PBS_RELEASE_DOWNLOAD_URL}{release}/SHA256SUMS");
+                let shasums = match HTTP.get_text_cached(&shasums_url).await {
+                    Ok(shasums) => shasums,
+                    Err(err) if is_not_found(&err) => continue,
+                    Err(err) => {
+                        failure = Some(err);
+                        continue;
+                    }
+                };
+                if let Some(filename) = python_precompiled_pinned_filename(
+                    &shasums, version, &release, &platform, checksum,
+                ) {
+                    debug!("python {version} is pinned by checksum to {filename}");
+                    return Ok(Some((release, filename)));
+                }
             }
         }
-        None
+        failure.map_or(Ok(None), Err)
     }
 
     fn github_attestations_enabled() -> bool {
@@ -1359,7 +1379,7 @@ impl Backend for PythonPlugin {
         {
             match self
                 .find_precompiled_by_checksum(version, target, checksum)
-                .await
+                .await?
             {
                 Some(build) => Some(build),
                 None => return Ok(pinned.clone()),
@@ -1571,6 +1591,30 @@ fn python_precompiled_releases(manifest: &str, version: &str, platform: &str) ->
         .collect()
 }
 
+/// The level of an x86_64 arch removed, so that `x86_64_v3` reads as `x86_64`.
+fn python_arch_family(arch: &str) -> &str {
+    ["_v2", "_v3", "_v4"]
+        .iter()
+        .find_map(|level| arch.strip_suffix(level))
+        .unwrap_or(arch)
+}
+
+/// The platforms whose indexes can name the release of a pinned build: `platform` first,
+/// then the other x86_64 levels of its OS.
+fn python_precompiled_search_platforms(platform: &str) -> Vec<String> {
+    let mut platforms = vec![platform.to_string()];
+    if let Some((arch, os)) = platform.split_once('-')
+        && python_arch_family(arch) == "x86_64"
+    {
+        for level in ["x86_64", "x86_64_v2", "x86_64_v3", "x86_64_v4"] {
+            if level != arch {
+                platforms.push(format!("{level}-{os}"));
+            }
+        }
+    }
+    platforms
+}
+
 /// The archive in a release's `SHA256SUMS` that has `checksum` and is `release`'s build of
 /// `version` for the OS of `platform`. Any x86_64 microarchitecture level counts: the lock may
 /// pin an `x86_64_v3` build where `platform` names the baseline one, or the other way around.
@@ -1581,13 +1625,6 @@ fn python_precompiled_pinned_filename(
     platform: &str,
     checksum: &str,
 ) -> Option<String> {
-    let family = |arch: &str| {
-        ["_v2", "_v3", "_v4"]
-            .iter()
-            .find_map(|level| arch.strip_suffix(level))
-            .unwrap_or(arch)
-            .to_string()
-    };
     let (arch, os) = platform.split_once('-')?;
     let digest = checksum.strip_prefix("sha256:")?;
     let prefix = format!("cpython-{version}+{release}-");
@@ -1600,7 +1637,7 @@ fn python_precompiled_pinned_filename(
                     .strip_prefix(&prefix)
                     .and_then(|rest| rest.split_once('-'))
                     .is_some_and(|(candidate, rest)| {
-                        family(candidate) == family(arch)
+                        python_arch_family(candidate) == python_arch_family(arch)
                             && rest
                                 .strip_prefix(os)
                                 .is_some_and(|rest| rest.starts_with('-'))
@@ -2309,6 +2346,23 @@ cpython-3.12.15+20261123-x86_64-unknown-linux-gnu-install_only.tar.gz
         );
         assert_eq!(find("x86_64-unknown-linux-musl"), None);
         assert_eq!(find("aarch64-unknown-linux-gnu"), None);
+    }
+
+    #[test]
+    fn searches_other_x86_64_levels_after_the_platform_itself() {
+        assert_eq!(
+            python_precompiled_search_platforms("x86_64_v3-unknown-linux-gnu"),
+            [
+                "x86_64_v3-unknown-linux-gnu",
+                "x86_64-unknown-linux-gnu",
+                "x86_64_v2-unknown-linux-gnu",
+                "x86_64_v4-unknown-linux-gnu"
+            ]
+        );
+        assert_eq!(
+            python_precompiled_search_platforms("aarch64-apple-darwin"),
+            ["aarch64-apple-darwin"]
+        );
     }
 
     #[test]
