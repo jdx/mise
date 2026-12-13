@@ -278,11 +278,24 @@ async fn make_task_executable(
     Ok(task)
 }
 
-fn err_no_scoped_task(
+/// The miss of a lookup limited by `--global` or `--no-global`. It searches only that
+/// scope: [`err_no_task`] would suggest the very task the flag left out.
+async fn err_no_scoped_task(
+    config: &Arc<Config>,
     name: &str,
     tasks: &BTreeMap<String, Task>,
-    globals: GlobalTasks,
-) -> eyre::Report {
+    task_context: &TaskLoadContext,
+) -> Result<Option<Task>> {
+    let globals = task_context.globals;
+    // Both of these are about project files, which `--global` does not look at.
+    if globals == GlobalTasks::Exclude {
+        if tasks.is_empty() {
+            bail_if_untrusted_configs()?;
+        }
+        if let Some(task) = make_task_executable(config, name, Some(task_context)).await? {
+            return Ok(Some(task));
+        }
+    }
     let mut err_msg = format!("no {}task {} found", globals.qualifier(), style::ered(name));
     let similar = similar_tasks(name, tasks);
     if !similar.is_empty() {
@@ -291,7 +304,40 @@ fn err_no_scoped_task(
             err_msg.push_str(&format!("\n  - {task_name}"));
         }
     }
-    eyre!(err_msg)
+    bail!(err_msg)
+}
+
+/// Fail when a config file here was left unloaded for want of trust, so that its tasks are
+/// not reported as missing
+fn bail_if_untrusted_configs() -> Result<()> {
+    use crate::config::config_file::is_path_trusted;
+    use crate::config::{config_files_in_dir, is_tool_versions_file};
+
+    let Some(cwd) = &*dirs::CWD else {
+        return Ok(());
+    };
+    // In safe mode, config is inert and trust is not required, so there
+    // are no untrusted configs to warn about.
+    let safe_mode = config::Settings::safe_mode();
+    let config_files = config_files_in_dir(cwd);
+    let untrusted_configs: Vec<_> = config_files
+        .iter()
+        .filter(|p| !safe_mode && !is_tool_versions_file(p) && !is_path_trusted(p))
+        .collect();
+
+    if !untrusted_configs.is_empty() {
+        let paths = untrusted_configs
+            .iter()
+            .map(display_path)
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!(
+            "Config file(s) in {} are not trusted: {}\nTrust them with `mise trust`. See https://mise.jdx.dev/cli/trust.html for more information.",
+            display_path(cwd),
+            paths
+        );
+    }
+    Ok(())
 }
 
 async fn err_no_task(
@@ -304,34 +350,7 @@ async fn err_no_task(
     let (tasks_for_error, showing_all_tasks) = tasks_for_missing_task_error(config, name).await?;
 
     if tasks_for_error.is_empty() {
-        // Check if there are any untrusted config files in the current directory
-        // that might contain tasks.
-        if let Some(cwd) = &*dirs::CWD {
-            use crate::config::config_file::is_path_trusted;
-            use crate::config::{config_files_in_dir, is_tool_versions_file};
-
-            // In safe mode, config is inert and trust is not required, so there
-            // are no untrusted configs to warn about.
-            let safe_mode = config::Settings::safe_mode();
-            let config_files = config_files_in_dir(cwd);
-            let untrusted_configs: Vec<_> = config_files
-                .iter()
-                .filter(|p| !safe_mode && !is_tool_versions_file(p) && !is_path_trusted(p))
-                .collect();
-
-            if !untrusted_configs.is_empty() {
-                let paths = untrusted_configs
-                    .iter()
-                    .map(display_path)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                bail!(
-                    "Config file(s) in {} are not trusted: {}\nTrust them with `mise trust`. See https://mise.jdx.dev/cli/trust.html for more information.",
-                    display_path(cwd),
-                    paths
-                );
-            }
-        }
+        bail_if_untrusted_configs()?;
 
         if let Some(task) = make_task_executable(config, name, task_context).await? {
             return Ok(Some(task));
@@ -685,16 +704,17 @@ pub async fn get_task_lists(
                 t.starts_with("//") && t.ends_with(":default") && t[2..].matches(':').count() == 1
             };
             let prompts = is_default_task && prompt && console::user_attended_stderr();
-            // The general miss handling searches every scope, so it would suggest the
-            // very task the scope flag left out.
-            if !prompts && globals != GlobalTasks::Include {
-                return Err(err_no_scoped_task(&t, &all_tasks, globals));
-            }
-            if !prompts
-                && let Some(task) = err_no_task(config, &t, effective_context.as_ref()).await?
-            {
-                tasks.push(task.with_args(args));
-                continue;
+            if !prompts {
+                let found = match &effective_context {
+                    Some(ctx) if globals != GlobalTasks::Include => {
+                        err_no_scoped_task(config, &t, &all_tasks, ctx).await?
+                    }
+                    ctx => err_no_task(config, &t, ctx.as_ref()).await?,
+                };
+                if let Some(task) = found {
+                    tasks.push(task.with_args(args));
+                    continue;
+                }
             }
             let picker = Picker {
                 globals,

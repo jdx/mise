@@ -34,6 +34,12 @@ assert_fail_contains "mise run --global sync ::: build" "no global task build fo
 # After the task name a flag belongs to the task, not to `mise run`.
 assert_fail_contains "mise run sync --global" "--global"
 
+# `--no-global` still offers to make a project task file executable.
+mkdir -p mise-tasks
+printf '#!/usr/bin/env bash\necho project script\n' >mise-tasks/script
+assert "mise -q run --yes --no-global script" "project script"
+rm -r mise-tasks
+
 complete_line() {
   mise __complete_word__ --shell fish --line "$1"
 }
@@ -65,3 +71,21 @@ assert_not_contains_text "$names" "build"
 flags="$(complete_line 'mise run --global sync --')"
 assert_contains_text "$flags" "--global-flag"
 assert_not_contains_text "$flags" "--project-flag"
+
+# A global task and the project task of the same name are two tasks in one graph.
+cat <<'TOML' >"$HOME/.config/mise/config.toml"
+[tasks.deploy]
+depends = ["prepare"]
+run = 'echo global deploy'
+TOML
+cat <<'TOML' >mise.toml
+[tasks.deploy]
+run = 'echo project deploy'
+
+[tasks.prepare]
+depends = ["deploy"]
+run = 'echo prepare'
+TOML
+assert "mise -q run --global deploy" "project deploy
+prepare
+global deploy"

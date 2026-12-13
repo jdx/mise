@@ -2153,16 +2153,22 @@ impl Task {
             .collect()
     }
 
+    /// Whether both are the same task, whatever args, env or phase each runs with. A global
+    /// task and the project task that shadows it share a name but are not the same.
+    fn is_same_definition(&self, other: &Task) -> bool {
+        self.name == other.name && self.global == other.global
+    }
+
     pub(crate) fn all_depends(&self, tasks: &BTreeMap<String, Task>) -> Result<Vec<Task>> {
         let tasks_ref = build_task_ref_map(tasks.iter());
-        let mut visited = HashSet::from([self.name.clone()]);
+        let mut visited = HashSet::from([(self.name.clone(), self.global)]);
         self.all_depends_recursive(&tasks_ref, &mut visited)
     }
 
     fn all_depends_recursive(
         &self,
         tasks: &BTreeMap<String, &Task>,
-        visited: &mut HashSet<String>,
+        visited: &mut HashSet<(String, bool)>,
     ) -> Result<Vec<Task>> {
         if let Some(err) = &self.workspace_dependency_error {
             bail!("{err}");
@@ -2174,18 +2180,18 @@ impl Task {
             .filter(|td| !dep_has_usage_ref(td))
             .map(|td| match_tasks_with_context(tasks, td, Some(self)))
             .flatten_ok()
-            .filter_ok(|t| t.name != self.name)
+            .filter_ok(|t| !t.is_same_definition(self))
             .collect::<Result<Vec<_>>>()?;
 
         // Collect transitive dependencies without following the same task twice.
         // Cycle detection happens after the runtime graph has resolved wait_for,
         // depends_post direction, usage templates, args, and environment variants.
         for dep in depends.clone() {
-            if !visited.insert(dep.name.clone()) {
+            if !visited.insert((dep.name.clone(), dep.global)) {
                 continue;
             }
             let mut extra = dep.all_depends_recursive(tasks, visited)?;
-            extra.retain(|t| t.name != self.name); // prevent depending on ourself
+            extra.retain(|t| !t.is_same_definition(self)); // prevent depending on ourself
             depends.extend(extra);
         }
         let depends = depends.into_iter().unique().collect();
@@ -2258,7 +2264,7 @@ impl Task {
                     // gets the correct env/args-variant node.
                     tasks_to_run
                         .iter()
-                        .find(|tr| tr.name == t.name)
+                        .find(|tr| tr.is_same_definition(&t))
                         .map(|tr| (*tr).clone())
                 } else {
                     // Full identity matching: user explicitly wants a specific env/args variant
@@ -4633,7 +4639,9 @@ impl Ord for Task {
         match self.name.cmp(&other.name) {
             Ordering::Equal => match self.args.cmp(&other.args) {
                 Ordering::Equal => match env_key(self).cmp(&env_key(other)) {
-                    Ordering::Equal => self.run_phase.cmp(&other.run_phase),
+                    Ordering::Equal => {
+                        (self.run_phase, self.global).cmp(&(other.run_phase, other.global))
+                    }
                     o => o,
                 },
                 o => o,
@@ -4653,6 +4661,7 @@ impl Hash for Task {
             v.hash(state);
         }
         self.run_phase.hash(state);
+        self.global.hash(state);
     }
 }
 
@@ -4663,6 +4672,7 @@ impl PartialEq for Task {
             && self.args == other.args
             && env_key(self) == env_key(other)
             && self.run_phase == other.run_phase
+            && self.global == other.global
     }
 }
 
