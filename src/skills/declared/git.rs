@@ -19,6 +19,10 @@ use crate::{file, git, github};
 /// As for a GitHub repository, so that naming a large tree fails early.
 const MAX_ENTRIES: usize = 1024;
 
+/// What `ls-remote` appends to a tag to list the commit it stands for. Never
+/// passed to git, as MSYS2 would expand the braces.
+const PEELED: &str = concat!("^{", "}");
+
 /// The transports git may use, which keeps out `ext::` and other helpers that
 /// run commands.
 const PROTOCOLS: &str = "file:http:https:ssh";
@@ -53,8 +57,10 @@ impl GitRepo {
         self.ensure_online()?;
         // every ref is listed, as the pattern that would name a tag's commit
         // holds braces, which MSYS2's git expands
-        let listing = git::ls_remote(&[], &self.url, &[])
+        let args = git::ls_remote_args(&[], &self.url, &[]);
+        let listing = run(command(), &args)
             .await
+            .map(|out| String::from_utf8_lossy(&out).into_owned())
             .wrap_err_with(|| format!("failed to list the refs of {}", self.url))?;
         find_ref(&listing, git_ref).ok_or_else(|| {
             NotFound(format!(
@@ -197,12 +203,15 @@ impl GitRepo {
         self.ensure_online()?;
         if !self.dir.join("HEAD").exists() {
             file::create_dir_all(&self.dir)?;
-            let format = if commit.len() == 64 {
-                "--object-format=sha256"
-            } else {
-                "--object-format=sha1"
-            };
-            self.output(&["init", "--quiet", "--bare", format]).await?;
+            // Git before 2.29 knows no `--object-format`, so it is only given
+            // for SHA-256, and a user's default of that is overridden
+            let mut cmd = command();
+            cmd.env_remove("GIT_DEFAULT_HASH")
+                .args(["-c", "init.defaultObjectFormat=sha1"]);
+            let mut args = vec!["init", "--quiet", "--bare"];
+            args.extend((commit.len() == 64).then_some("--object-format=sha256"));
+            cmd.arg("--git-dir").arg(&self.dir);
+            run(cmd, &args).await?;
         }
         let depth = if !history {
             Some("--depth=1")
@@ -232,6 +241,10 @@ impl GitRepo {
         if !self.has(commit).await {
             return Err(NotFound(format!("{} has no commit {commit}", self.url)).into());
         }
+        // kept even when every ref was taken instead, as the remote may move
+        // them away from a commit a lockfile still pins
+        self.output(&["update-ref", &format!("refs/mise/{commit}"), commit])
+            .await?;
         Ok(())
     }
 
@@ -282,29 +295,41 @@ impl GitRepo {
         Ok(String::from_utf8_lossy(&self.output(args).await?).into_owned())
     }
 
-    /// Run git on the bare repository, away from the current directory's
-    /// config.
+    /// Run git on the bare repository.
     async fn output(&self, args: &[&str]) -> Result<Vec<u8>> {
-        let mut cmd = tokio::process::Command::new("git");
-        git::detach_git_command(cmd.as_std_mut());
-        cmd.arg("--git-dir")
-            .arg(&self.dir)
-            .args(args)
-            .env("GIT_ALLOW_PROTOCOL", PROTOCOLS)
-            // a prompt would hang behind the progress bar
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true);
-        let output = cmd.output().await.wrap_err("failed to run git")?;
-        if !output.status.success() {
-            bail!(
-                "git {} failed: {}",
-                args.first().copied().unwrap_or_default(),
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        Ok(output.stdout)
+        let mut cmd = command();
+        cmd.arg("--git-dir").arg(&self.dir);
+        run(cmd, args).await
     }
+}
+
+/// A git command away from the current directory's config, which never stops
+/// to ask for anything.
+fn command() -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new("git");
+    git::detach_git_command(cmd.as_std_mut());
+    cmd.env("GIT_ALLOW_PROTOCOL", PROTOCOLS)
+        // a prompt would hang behind the progress bar
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    cmd
+}
+
+async fn run(mut cmd: tokio::process::Command, args: &[&str]) -> Result<Vec<u8>> {
+    let output = cmd
+        .args(args)
+        .output()
+        .await
+        .wrap_err("failed to run git")?;
+    if !output.status.success() {
+        bail!(
+            "git {} failed: {}",
+            args.first().copied().unwrap_or_default(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(output.stdout)
 }
 
 /// The commit `git_ref` names in the output of `git ls-remote`, and whether it
@@ -316,8 +341,8 @@ fn find_ref(listing: &str, git_ref: &str) -> Option<(String, bool)> {
             (found == name && github::is_full_commit_sha(sha)).then(|| sha.to_ascii_lowercase())
         })
     };
-    // an annotated tag is listed as itself and, with `^{}`, as its commit
-    let tag = |name: &str| find(&format!("{name}^{{}}")).or_else(|| find(name));
+    // an annotated tag is listed as itself and, suffixed, as its commit
+    let tag = |name: &str| find(&[name, PEELED].concat()).or_else(|| find(name));
     if git_ref == "HEAD" {
         return find("HEAD").map(|sha| (sha, false));
     }
@@ -374,7 +399,7 @@ mod tests {
     #[test]
     fn a_ref_is_found_by_name() {
         let listing = format!(
-            "{A}\tHEAD\n{A}\trefs/heads/main\n{B}\trefs/tags/v1\n{C}\trefs/tags/v1^{{}}\n{B}\trefs/tags/main\n"
+            "{A}\tHEAD\n{A}\trefs/heads/main\n{B}\trefs/tags/v1\n{C}\trefs/tags/v1{PEELED}\n{B}\trefs/tags/main\n"
         );
         let found = |name| find_ref(&listing, name);
         assert_eq!(found("HEAD"), Some((A.to_string(), false)));

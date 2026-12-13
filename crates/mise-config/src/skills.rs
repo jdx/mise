@@ -17,21 +17,20 @@ use serde::{Deserialize, Deserializer};
     "not" = {"required": ["ref", "version"]},
     "if" = {"properties": {"source": {"type": "string", "pattern": "^path:"}}, "required": ["source"]},
     "then" = {"properties": {"path": false, "ref": false, "version": false, "patches": {"type": "array", "maxItems": 0}}},
-    "dependentSchemas" = {"patches": {"anyOf": [
-        {"properties": {"patches": {"type": "array", "maxItems": 0}}},
-        {"properties": {"path": {"type": "string", "pattern": r"^(?!(.*/)?\*$)"}}}
-    ]}},
-    // releases are GitHub's, so a `git::` source takes no `version`
-    "allOf" = [{
-        "if": {"properties": {"source": {"type": "string", "pattern": "^git::"}}, "required": ["source"]},
-        "then": {"properties": {"version": false}}
-    }]
+    "dependentSchemas" = {
+        "patches": {"anyOf": [
+            {"properties": {"patches": {"type": "array", "maxItems": 0}}},
+            {"properties": {"path": {"type": "string", "pattern": r"^(?!(.*/)?\*$)"}}}
+        ]},
+        // releases are GitHub's, so a `git::` source takes no `version`
+        "version": {"properties": {"source": {"not": {"type": "string", "pattern": "^git::"}}}}
+    }
 ))]
 pub struct SkillDecl {
     /// the repository that holds the skill, as `github:owner/repo` (`github:host/owner/repo` for a host in `github.enterprise_hosts`), or `git::<url>` for any repository git can clone, such as `git::ssh://git@host/org/repo.git`; or the skill's directory as `path:dir`, relative to the config root
     #[serde(deserialize_with = "deserialize_source")]
     #[schemars(regex(
-        pattern = r"^(github:(?![Gg][Ii][Tt][Hh][Uu][Bb]\.[Cc][Oo][Mm]/)([A-Za-z0-9][A-Za-z0-9-]*(\.[A-Za-z0-9-]+)+/)?(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?$)[A-Za-z0-9_.-]+|git::(ssh://([^/@:?#\s]+@)?[^/@?#\s-][^/@?#\s]*/|https?://[^/@?#\s-][^/@?#\s]*/|file:///|([^/@:?#\s-][^/@:?#\s]*@)?[^/@:?#\s-][^/@:?#\s]+:(?!:|//))(?!.*//)[^?#\s]+|path:[^\x00-\x1f\x7f-\x9f]+)$"
+        pattern = r"^(github:(?![Gg][Ii][Tt][Hh][Uu][Bb]\.[Cc][Oo][Mm]/)([A-Za-z0-9][A-Za-z0-9-]*(\.[A-Za-z0-9-]+)+/)?(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?$)[A-Za-z0-9_.-]+|git::(ssh://([^/@:?#\s\x00-\x1f\x7f-\x9f-][^/@:?#\s\x00-\x1f\x7f-\x9f]*@)?[^/@?#\s\x00-\x1f\x7f-\x9f-][^/@?#\s\x00-\x1f\x7f-\x9f]*/|https?://[^/@?#\s\x00-\x1f\x7f-\x9f-][^/@?#\s\x00-\x1f\x7f-\x9f]*/|file:///|([^/@:?#\s\x00-\x1f\x7f-\x9f-][^/@:?#\s\x00-\x1f\x7f-\x9f]*@)?[^/@:?#\s\x00-\x1f\x7f-\x9f-][^/@:?#\s\x00-\x1f\x7f-\x9f]+:(?!:|//))(?!.*//)[^?#\s\x00-\x1f\x7f-\x9f]+|path:[^\x00-\x1f\x7f-\x9f]+)$"
     ))]
     pub source: String,
     /// the skill's directory in the repository, the one that holds SKILL.md, or `.` for the repository's root; `skills/<name>` when omitted. A directory followed by `/*`, such as `skills/*`, declares every skill in it, each linked under its directory's name

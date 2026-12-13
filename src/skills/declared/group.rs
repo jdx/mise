@@ -63,7 +63,10 @@ pub(super) struct Truncated {
 async fn list(origin: &Origin, commit: &str, dir: &str) -> Result<github::RepoDir> {
     let listing = origin.list_dir(commit, dir).await?;
     let repo = origin.repo();
-    if listing.entries.len() >= packslip::CONTENTS_API_LIMIT {
+    // only GitHub cuts a listing short; git gives the whole tree
+    if matches!(origin, Origin::GitHub { .. })
+        && listing.entries.len() >= packslip::CONTENTS_API_LIMIT
+    {
         return Err(Truncated {
             dir: dir.to_string(),
             repo: repo.to_string(),

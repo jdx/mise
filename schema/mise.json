@@ -12138,7 +12138,7 @@
           "source": {
             "type": "string",
             "description": "the repository that holds the skill, as `github:owner/repo` (`github:host/owner/repo` for a host in `github.enterprise_hosts`), or `git::<url>` for any repository git can clone, such as `git::ssh://git@host/org/repo.git`; or the skill's directory as `path:dir`, relative to the config root",
-            "pattern": "^(github:(?![Gg][Ii][Tt][Hh][Uu][Bb]\\.[Cc][Oo][Mm]/)([A-Za-z0-9][A-Za-z0-9-]*(\\.[A-Za-z0-9-]+)+/)?(?!\\.\\.?/)[A-Za-z0-9_.-]+/(?!\\.\\.?$)[A-Za-z0-9_.-]+|git::(ssh://([^/@:?#\\s]+@)?[^/@?#\\s-][^/@?#\\s]*/|https?://[^/@?#\\s-][^/@?#\\s]*/|file:///|([^/@:?#\\s-][^/@:?#\\s]*@)?[^/@:?#\\s-][^/@:?#\\s]+:(?!:|//))(?!.*//)[^?#\\s]+|path:[^\\x00-\\x1f\\x7f-\\x9f]+)$"
+            "pattern": "^(github:(?![Gg][Ii][Tt][Hh][Uu][Bb]\\.[Cc][Oo][Mm]/)([A-Za-z0-9][A-Za-z0-9-]*(\\.[A-Za-z0-9-]+)+/)?(?!\\.\\.?/)[A-Za-z0-9_.-]+/(?!\\.\\.?$)[A-Za-z0-9_.-]+|git::(ssh://([^/@:?#\\s\\x00-\\x1f\\x7f-\\x9f-][^/@:?#\\s\\x00-\\x1f\\x7f-\\x9f]*@)?[^/@?#\\s\\x00-\\x1f\\x7f-\\x9f-][^/@?#\\s\\x00-\\x1f\\x7f-\\x9f]*/|https?://[^/@?#\\s\\x00-\\x1f\\x7f-\\x9f-][^/@?#\\s\\x00-\\x1f\\x7f-\\x9f]*/|file:///|([^/@:?#\\s\\x00-\\x1f\\x7f-\\x9f-][^/@:?#\\s\\x00-\\x1f\\x7f-\\x9f]*@)?[^/@:?#\\s\\x00-\\x1f\\x7f-\\x9f-][^/@:?#\\s\\x00-\\x1f\\x7f-\\x9f]+:(?!:|//))(?!.*//)[^?#\\s\\x00-\\x1f\\x7f-\\x9f]+|path:[^\\x00-\\x1f\\x7f-\\x9f]+)$"
           },
           "path": {
             "type": "string",
@@ -12217,26 +12217,18 @@
                 }
               }
             ]
-          }
-        },
-        "allOf": [
-          {
-            "if": {
-              "properties": {
-                "source": {
+          },
+          "version": {
+            "properties": {
+              "source": {
+                "not": {
                   "type": "string",
                   "pattern": "^git::"
                 }
-              },
-              "required": ["source"]
-            },
-            "then": {
-              "properties": {
-                "version": false
               }
             }
           }
-        ]
+        }
       },
       "propertyNames": {
         "pattern": "^(?!\\.)(?!.*[. ]$)(?!([Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|([Cc][Oo][Mm]|[Ll][Pp][Tt])[1-9¹²³]) *(\\.|$))[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f-\\x9f]+$"

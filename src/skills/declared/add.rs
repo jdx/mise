@@ -63,6 +63,8 @@ struct Location {
     source: String,
     /// The `ref` a `git::` source carries.
     git_ref: Option<String>,
+    /// Whether a `git::` source names a directory after `//`.
+    names_dir: bool,
     skills: Skills,
 }
 
@@ -157,6 +159,7 @@ fn parse_location(source: &str, paths: &[String]) -> Result<Location> {
     Ok(Location {
         source: format!("github:{repo}"),
         git_ref: None,
+        names_dir: false,
         skills,
     })
 }
@@ -170,6 +173,7 @@ fn parse_git_location(source: &str, paths: &[String]) -> Result<Location> {
         Some(at) => (&url[..start + at], Some(&url[start + at + 2..])),
         None => (url.as_str(), None),
     };
+    let names_dir = dir.is_some();
     let skills = match dir {
         Some(dir) => {
             ensure!(
@@ -191,6 +195,7 @@ fn parse_git_location(source: &str, paths: &[String]) -> Result<Location> {
     Ok(Location {
         source: format!("git::{url}"),
         git_ref,
+        names_dir,
         skills,
     })
 }
@@ -347,7 +352,7 @@ fn searches(request: &AddRequest) -> Result<(String, Vec<Search>)> {
         Skills::Paths(paths) => vec![Search {
             git_ref: git_ref.clone(),
             dirs: match request.paths {
-                [] => vec![DEFAULT_DIR.to_string()],
+                [] if !location.names_dir => vec![DEFAULT_DIR.to_string()],
                 _ => paths,
             },
         }],
@@ -1073,6 +1078,18 @@ mod tests {
             ]
         );
         assert!(read("git::git@host:r//a", &["b"], None).is_err());
+        let dirs = |source| {
+            let request = AddRequest {
+                source,
+                paths: &[],
+                git_ref: None,
+                name: None,
+                all: true,
+            };
+            searches(&request).unwrap().1.remove(0).dirs
+        };
+        assert_eq!(dirs("git::git@host:r//custom"), ["custom"]);
+        assert_eq!(dirs("git::git@host:r"), ["skills"]);
         assert!(read("git::git@host:r?ref=v1", &[], Some("v2")).is_err());
     }
 
