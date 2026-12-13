@@ -43,7 +43,7 @@ use std::sync::Arc;
 
 use eyre::Result;
 use eyre::bail;
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use serde::Deserialize;
 
 use crate::defaults::{DefaultsRequest, DefaultsScope, DefaultsValue, HostScope, canonical_domain};
@@ -744,6 +744,37 @@ fn config_files_declaring_package_in<'a>(
         }
     }
     paths
+}
+
+/// Names of the packages that any of `config_files` declares present for one of
+/// `managers`, for a prune that removes everything else.
+///
+/// Each file is read on its own. Merging files of unrelated projects would let
+/// one project's `state = "absent"` or override hide what another needs. Fails
+/// when a file's `[bootstrap]` cannot be read whole.
+pub fn declared_present_packages<'a>(
+    config_files: impl IntoIterator<Item = (&'a PathBuf, &'a Arc<dyn crate::host::ConfigFileView>)>,
+    managers: &[&str],
+) -> Result<Vec<String>> {
+    let mut names = IndexSet::new();
+    for (path, cf) in config_files {
+        cf.check_bootstrap_config()?;
+        let file = ConfigMap::from_iter([(path.clone(), cf.clone())]);
+        let mut by_mgr = package_requests_from_config_files(&file, &IndexMap::new(), false).0;
+        for manager in managers {
+            names.extend(
+                by_mgr
+                    .shift_remove(*manager)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|request| {
+                        request.desired == mise_system_packages::PackageDesiredState::Present
+                    })
+                    .map(|request| request.name),
+            );
+        }
+    }
+    Ok(names.into_iter().collect())
 }
 
 /// Return requests for one manager from the current config and every trusted,

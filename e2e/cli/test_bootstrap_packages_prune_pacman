@@ -53,3 +53,22 @@ export MISE_SYSTEM_PACKAGES_PACMAN_KEEP_FILES="$PWD/keep.packages"
 assert_not_contains "mise bootstrap packages prune -m pacman --dry-run" "pacman:distro@"
 export MISE_SYSTEM_PACKAGES_PACMAN_KEEP_FILES="$PWD/missing.packages"
 assert_fail "mise bootstrap packages prune -m pacman --dry-run" "failed to read"
+
+# another project's declarations count, even where this one declares the package absent
+unset MISE_SYSTEM_PACKAGES_PACMAN_KEEP_FILES
+mkdir other
+cat <<EOF >other/mise.toml
+[bootstrap.packages]
+"pacman:stray" = "latest"
+EOF
+(cd other && mise ls >/dev/null)
+cat <<EOF >mise.toml
+[bootstrap.packages]
+"pacman:app" = "latest"
+"pacman:stray" = { state = "absent" }
+EOF
+assert_not_contains "mise bootstrap packages prune -m pacman --dry-run" "pacman:stray@"
+
+# a tracked config that cannot be read stops the prune
+echo "[bootstrap.packages" >other/mise.toml
+assert_fail "mise bootstrap packages prune -m pacman --dry-run" "cannot tell what these configs declare"

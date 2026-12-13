@@ -99,6 +99,10 @@ loader, firmware, microcode or network tools. Declare those, or list them in a
 keep file, before you confirm. `pacman -Qqen` prints the repository packages you
 installed explicitly, which is a starting list.
 
+Each config is read on its own, so a `state = "absent"` entry in one project does
+not remove a package that another declares. Prune fails if a tracked config cannot
+be read, for example because it is untrusted or does not parse.
+
 Unlike `brew`, prune does not go ahead just because there is no terminal to ask
 on: it then fails unless you pass `--yes` or the
 [`yes`](/configuration/settings.html#yes) setting is on, as it is in CI. It removes everything in one `pacman -R`, which saves modified

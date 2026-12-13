@@ -6,6 +6,7 @@
 //! makes `--dry-run` exact and an aborted prune leaves the system unchanged.
 
 use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use eyre::{Result, WrapErr, bail};
@@ -92,7 +93,7 @@ pub async fn prune_plan(scope: PruneScope, keep: &[String]) -> Result<Vec<PruneP
     }
     let mut keep = keep.to_vec();
     keep.extend(ALWAYS_KEEP.iter().map(|name| name.to_string()));
-    keep.extend(kernel_packages(Path::new("/usr/lib/modules")));
+    keep.extend(kernel_packages(Path::new("/usr/lib/modules"))?);
     Ok(plan(scope, &packages, &foreign, &keep))
 }
 
@@ -107,16 +108,25 @@ pub fn apply_prune_plan(plan: &[PrunePackage]) -> Result<()> {
 }
 
 /// Packages of the installed kernels, which each name themselves in
-/// `<modules>/<release>/pkgbase`.
-fn kernel_packages(modules: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(modules) else {
-        return vec![];
+/// `<modules>/<release>/pkgbase`. Anything that cannot be read fails, so that a
+/// kernel is never left off the list of packages to keep.
+fn kernel_packages(modules: &Path) -> Result<Vec<String>> {
+    let context = || format!("failed to read installed kernels in {}", modules.display());
+    let entries = match std::fs::read_dir(modules) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(vec![]),
+        Err(err) => return Err(err).wrap_err_with(context),
     };
-    entries
-        .flatten()
-        .filter_map(|entry| std::fs::read_to_string(entry.path().join("pkgbase")).ok())
-        .map(|name| name.trim().to_string())
-        .collect()
+    let mut names = vec![];
+    for entry in entries {
+        match std::fs::read_to_string(entry.wrap_err_with(context)?.path().join("pkgbase")) {
+            Ok(name) => names.push(name.trim().to_string()),
+            // not a kernel's directory
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(err) => return Err(err).wrap_err_with(context),
+        }
+    }
+    Ok(names)
 }
 
 /// `foo>=1:2.0` -> `foo`
@@ -353,6 +363,16 @@ Version         : 1.0-1
         std::fs::create_dir(&release).unwrap();
         std::fs::write(release.join("pkgbase"), "linux\n").unwrap();
         std::fs::create_dir(dir.path().join("extramodules")).unwrap();
-        assert_eq!(kernel_packages(dir.path()), ["linux"]);
+        std::fs::write(dir.path().join("a-file"), "").unwrap();
+        assert_eq!(kernel_packages(dir.path()).unwrap(), ["linux"]);
+        assert!(
+            kernel_packages(&dir.path().join("none"))
+                .unwrap()
+                .is_empty()
+        );
+
+        // a pkgbase that exists but cannot be read
+        std::fs::create_dir_all(dir.path().join("broken/pkgbase")).unwrap();
+        assert!(kernel_packages(dir.path()).is_err());
     }
 }

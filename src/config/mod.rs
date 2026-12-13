@@ -1753,7 +1753,7 @@ impl Config {
 
     /// The tracked configs, and the ones this process could not read. See
     /// [`TrackedConfigFiles::unread`].
-    pub(crate) async fn get_tracked_config_files_and_unread(&self) -> Result<TrackedConfigFiles> {
+    pub async fn get_tracked_config_files_and_unread(&self) -> Result<TrackedConfigFiles> {
         config_file::with_global_ignored_config_paths(self.load_tracked_config_files()).await
     }
 
@@ -11926,13 +11926,13 @@ fn included_task_definitions(
 
 /// The tracked configs this process has parsed, by path, with the state they were read in.
 /// The tracked configs a command loaded.
-pub(crate) struct TrackedConfigFiles {
-    pub(crate) files: ConfigMap,
+pub struct TrackedConfigFiles {
+    pub files: ConfigMap,
     /// Tracked configs that exist but that this process could not read: untrusted here (a
     /// project trusted only through `MISE_TRUSTED_CONFIG_PATHS` in another process, say) or
     /// failing to parse. What they declare is unknown, so a cleanup that removes whatever no
     /// config wants must leave things alone while any is listed.
-    pub(crate) unread: Vec<PathBuf>,
+    pub unread: Vec<PathBuf>,
 }
 
 type TrackedParse = (
