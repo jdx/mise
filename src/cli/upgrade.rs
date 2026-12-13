@@ -890,7 +890,7 @@ impl Upgrade {
                     // A tool that sets `bump = false` is bumped only when named.
                     let names = bump_outdated
                         .iter()
-                        .map(|o| shell_words::quote(&o.name))
+                        .map(|o| super::outdated::quote_tool_name(&o.name))
                         .join(" ");
                     format!(
                         "Run `mise outdated --bump {names}` to view all, or `mise upgrade --bump {names}` to update the configuration and upgrade."
