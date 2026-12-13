@@ -542,8 +542,13 @@ fn configured_platform_support(config: &Config, tool: &ToolArg, rt: &RegistryToo
             .is_some_and(|a| a.backend.is_some())
             || config.repo_urls.contains_key(short)
     };
-    (tool.ba.has_env_backend_override() || configured(&tool.short) || configured(rt.short))
-        .then(|| rt.is_supported_os())
+    // `tool.short` is already normalized the way backend resolution reads it
+    // (`nodejs` is `node`), and an installed plugin takes precedence over the
+    // registry's backends just as it does at install time.
+    (tool.ba.has_env_backend_override()
+        || configured(&tool.short)
+        || crate::args::plugin_overrides_registry(&tool.short))
+    .then(|| rt.is_supported_os())
 }
 
 /// `configured` is what [`configured_platform_support`] found; without it the

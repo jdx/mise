@@ -280,7 +280,7 @@ pub(crate) fn strip_opts(s: &str) -> String {
 /// A plugin whose backend is disabled by `disable_backends` does not. Existing installations
 /// are left on disk, but a disabled backend must not participate in shorthand resolution
 /// (discussions/6021, discussions/12921).
-fn plugin_overrides_registry(short: &str) -> bool {
+pub fn plugin_overrides_registry(short: &str) -> bool {
     let Some(plugin_type) = install_state::get_plugin_type(short) else {
         return false;
     };
