@@ -253,10 +253,9 @@ does not list them or report them missing. Like other tool options, it can be
 set for one platform only, under `platforms.<os>-<arch>`. The option belongs to the config
 entry that sets it: a project that lists the tool again without it gets the
 tool's skills in the project's directory. A `MISE_<TOOL>_VERSION` variable
-replaces the entry along with all its options, so while one is set for the tool,
-its skills are listed and linked again. Links sync already made stay until a
-sync with `--prune` (or [`skills.prune`](/configuration/settings.html#skills.prune))
-removes them. mise still fetches the skills at install time, so setting the
+selects another version and keeps the entry's options, so the tool's skills stay
+unsynced. Links sync already made stay until a sync with `--prune` (or
+[`skills.prune`](/configuration/settings.html#skills.prune)) removes them. mise still fetches the skills at install time, so setting the
 option back to `true` needs only a sync, not a reinstall; turn off
 [`skills.fetch`](/configuration/settings.html#skills.fetch) to stop fetching
 skills for every tool.
@@ -443,6 +442,46 @@ itself, and any `SKILL.md` inside another skill. Name such a directory to add
 its skills. If two skills share a directory name, mise adds none and lists
 both paths. The search is one request to GitHub's git trees API, and mise stops
 with an error for a repository too large for GitHub to list in one answer.
+
+#### Every skill of a directory {#skill-groups}
+
+A `path` that ends in `/*` declares every skill in a directory, so that one
+entry follows what the repository holds:
+
+```toml
+[skills.anthropics]
+source = "github:anthropics/skills"
+path = "skills/*"
+ref = "main"
+```
+
+Each direct child of the directory that holds a `SKILL.md` is linked under its
+directory's name. The key, `anthropics` here, only labels the entry. `path =
+"*"` takes the skills at the repository's root.
+
+The whole entry stands at one commit, and which skills it has comes with that
+commit, so a skill the repository gains arrives only when the entry moves:
+`mise skills upgrade` lists what it adds and removes, and `--dry-run` shows that
+without changing anything. `mise.lock` records the entry under its label, with
+the names of its skills, and each skill under its own name. Naming one of its
+skills in `mise skills upgrade` moves the whole entry.
+
+- A skill declared on its own wins over one of the same name from a directory,
+  which is how to pin or patch one of them. A directory entry takes no
+  `patches`.
+- Two directory entries of one config file cannot hold a skill of the same
+  name. Across files, the file that ranks higher wins.
+- `ref` and `version` work as for a single skill.
+- Projects of a [monorepo](/tasks/monorepo.html) share a lockfile. Where several
+  take the same directory with the same `ref` or `version`, they stand at one
+  commit: `mise skills upgrade` in one moves it for all of them. That upgrade
+  needs `[monorepo].config_roots`, so it can check the other projects first.
+  A skill declared on its own with the same name, `source`, path, and `ref` or
+  `version` as one of the directory's shares its lock entry: upgrade the
+  directory entry to move both.
+
+To write a separate entry for each skill instead, use
+[`mise skills add --all`](#adding-skills).
 
 #### Following releases {#skill-releases}
 

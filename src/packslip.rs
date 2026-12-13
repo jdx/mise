@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use eyre::{Result, WrapErr, bail, ensure, eyre};
+use eyre::{Result, WrapErr, bail, eyre};
 use itertools::Itertools;
 use packslip::model::{Artifact, Resource, ResourceSource, Statement, resource_fits};
 use reqwest::header::HeaderMap;
@@ -720,6 +720,14 @@ impl<'a> RepoCommit<'a> {
     }
 }
 
+/// The directory fetched as a skill holds no SKILL.md.
+#[derive(Debug, thiserror::Error)]
+#[error("{dir} at {commit} holds no SKILL.md")]
+pub(crate) struct NoSkillMd {
+    dir: String,
+    commit: String,
+}
+
 /// Fetch the skill directory `rel` of the source repository at `commit` into
 /// `dest`; an empty `rel` is the repository's root. Entries that are not
 /// plain files or directories (symlinks, submodules) are left out. A
@@ -753,14 +761,17 @@ pub(crate) async fn fetch_repo_dir(
     while let Some((rel, dest)) = dirs.pop() {
         let listing = list_repo_dir(api_url, repo, commit, &rel, &mut listed).await?;
         if skill_dir {
-            ensure!(
-                listing
-                    .entries
-                    .iter()
-                    .any(|entry| entry.name == "SKILL.md" && entry.kind == "file"),
-                "{} at {commit} holds no SKILL.md",
-                shown_dir(repo, &rel)
-            );
+            if !listing
+                .entries
+                .iter()
+                .any(|entry| entry.name == "SKILL.md" && entry.kind == "file")
+            {
+                return Err(NoSkillMd {
+                    dir: shown_dir(repo, &rel),
+                    commit: commit.to_string(),
+                }
+                .into());
+            }
             skill_dir = false;
         }
         fetch_repo_dir_entries(source, &rel, &dest, listing, pr, &mut dirs).await?;
