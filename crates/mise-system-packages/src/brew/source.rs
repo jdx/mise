@@ -427,8 +427,12 @@ exit(found ? 0 : 1)
 "#;
 
 /// Whether the formula reads from stdin, as one that asks a question does.
+/// Ruby runs with the build's environment, so that the caller's `RUBYOPT` or
+/// `RUBYLIB` cannot change the answer.
 async fn reads_stdin(ruby: &Path, formula_rb: &Path) -> Result<bool> {
     let output = tokio::process::Command::new(ruby)
+        .env_clear()
+        .envs(allowed_inherited_env(std::env::vars_os()))
         .args(["--disable-gems", "-rripper", "-e", STDIN_REFERENCE_RB])
         .arg(formula_rb)
         .output()
