@@ -51,8 +51,11 @@ platforms = ["windows"]
 
 # No filter_bins: mo.exe runs the mole.ps1 next to it, so it can't be copied
 # into a separate bin directory.
+# The zip has no `mole` launcher (upstream's install.ps1 writes one), and
+# PATHEXT does not find mole.ps1, so forward `mole` to mo.exe.
 [backends.options]
 bin_path = "."
+postinstall = '''echo @"%~dp0mo.exe" %*>"%MISE_TOOL_INSTALL_PATH%\mole.cmd"'''
 version_prefix = "V"
 version_regex = '^V\d+\.\d+\.\d+-windows$'
 
