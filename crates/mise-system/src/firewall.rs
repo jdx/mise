@@ -1283,9 +1283,29 @@ fn render_nftables_rule(rule: &FirewallRule, index: usize) -> Vec<String> {
 /// Whether the installed unit is the one this mise would write, so that a unit
 /// from an older version is rewritten although the ruleset has not changed.
 fn nftables_unit_current() -> bool {
-    mise_util::file::which("nft").is_some_and(|nft| {
-        fs::read_to_string(NFT_UNIT_PATH).is_ok_and(|unit| unit == render_nftables_unit(&nft))
-    })
+    match (
+        mise_util::file::which("nft"),
+        mise_util::file::which("systemctl"),
+    ) {
+        (Some(nft), Some(systemctl)) => unit_current(Path::new(NFT_UNIT_PATH), &nft, &systemctl),
+        _ => false,
+    }
+}
+
+/// An apply that stopped before `daemon-reload` leaves the right file on disk
+/// while systemd still holds the old unit.
+fn unit_current(unit: &Path, nft: &Path, systemctl: &Path) -> bool {
+    fs::read_to_string(unit).is_ok_and(|unit| unit == render_nftables_unit(nft))
+        && command_output_path(
+            systemctl,
+            &[
+                "show",
+                "--property=NeedDaemonReload",
+                "--value",
+                "mise-bootstrap-firewall.service",
+            ],
+        )
+        .is_ok_and(|output| output.status.success() && output.stdout.trim_ascii() == b"no")
 }
 
 /// The unit loads the rules before the network comes up, which is early in boot.
@@ -2251,6 +2271,24 @@ mod tests {
         ] {
             assert!(unit.lines().any(|candidate| candidate == line), "{line}");
         }
+    }
+
+    #[test]
+    fn nftables_unit_is_not_current_until_systemd_reloads_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let nft = Path::new("/usr/sbin/nft");
+        let unit = dir.path().join("unit");
+        fs::write(&unit, render_nftables_unit(nft)).unwrap();
+        let systemctl = |answer: &str| {
+            let path = dir.path().join(format!("systemctl-{answer}"));
+            fs::write(&path, format!("#!/bin/sh\necho {answer}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        assert!(unit_current(&unit, nft, &systemctl("no")));
+        assert!(!unit_current(&unit, nft, &systemctl("yes")));
+        fs::write(&unit, "[Unit]\n").unwrap();
+        assert!(!unit_current(&unit, nft, &systemctl("no")));
     }
 
     #[test]
