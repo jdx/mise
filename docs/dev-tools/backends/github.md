@@ -325,6 +325,12 @@ together:
 
 A release without a publication date sorts before every dated one.
 
+Installed versions follow the same order, so after an upgrade `latest` runs the
+newer release even while the previous one is still installed. mise stores each
+installed version's publication date, so this also works offline. A version
+installed before its date was stored gets one the next time mise lists the
+tool's releases.
+
 ### Per-platform options
 
 Set an option under `platforms.<os>-<arch>` to use it on that platform only. A

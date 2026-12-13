@@ -177,10 +177,14 @@ impl LsRemote {
             .into_iter()
             .filter(|v| matches_prefix(&v.version))
             .collect::<Vec<_>>();
-        let hidden_versions = before_date
-            .map(|before| VersionInfo::count_hidden_by_date(&versions_matching_prefix, before))
-            .unwrap_or_default();
-        let versions = filter_versions_by_date(versions_matching_prefix, before_date);
+        let listed_count = versions_matching_prefix.len();
+        let mut versions = filter_versions_by_date(versions_matching_prefix, before_date);
+        if let Some(before) = before_date {
+            plugin
+                .drop_listed_published_after_cutoff(config, &mut versions, before)
+                .await;
+        }
+        let hidden_versions = listed_count - versions.len();
 
         if self.json {
             miseprintln!("{}", serde_json::to_string(&versions)?);
@@ -205,10 +209,14 @@ impl LsRemote {
             let before_date =
                 resolve_before_date_for_backend(config, b.as_ref(), before_date).await?;
             let all_versions = b.list_remote_versions_with_info(config).await?;
+            let listed_count = all_versions.len();
+            let mut shown = filter_versions_by_date(all_versions, before_date);
             if let Some(before) = before_date {
-                hidden_versions += VersionInfo::count_hidden_by_date(&all_versions, before);
+                b.drop_listed_published_after_cutoff(config, &mut shown, before)
+                    .await;
             }
-            for v in filter_versions_by_date(all_versions, before_date) {
+            hidden_versions += listed_count - shown.len();
+            for v in shown {
                 versions.push(VersionOutputAll {
                     tool: tool.clone(),
                     version: v.version,

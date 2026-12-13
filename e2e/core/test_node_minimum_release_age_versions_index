@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+
+# mise-versions' versions index holds each release's listed date, which for
+# Node.js can be days before it went out. An answer the index gives has to be
+# checked against the publish time like one from the full list.
+#
+# A local stand-in serves the versions host and a Node.js mirror, and logs each
+# request.
+
+mkdir -p srv/data
+# 22.0.1 and 22.1.0 are both listed five days ago, but 22.1.0 went out an hour ago
+python3 - <<'PY'
+import json, os, time
+
+now = time.time()
+day = 86400
+releases = [
+    ("22.0.0", 90 * day, 90 * day),
+    ("22.0.1", 5 * day, 5 * day),
+    ("22.1.0", 5 * day, 3600),
+]
+entries = []
+toml = "[versions]\n"
+for version, listed, published in releases:
+    at = int(now - listed) // day * day
+    entries.append([version, at * 1000, 0])
+    date = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(at))
+    toml += f'"{version}" = {{ created_at = {date} }}\n'
+    os.makedirs(f"srv/node/v{version}")
+    shasums = f"srv/node/v{version}/SHASUMS256.txt"
+    open(shasums, "w").close()
+    os.utime(shasums, (now - published, now - published))
+
+with open("srv/data/node.toml", "w") as f:
+    f.write(toml)
+with open("srv/data/index.v1.json", "w") as f:
+    node = {"count": 3, "tail": 0, "versions": entries, "prefixes": {"22": 0}}
+    json.dump({"format": 1, "tools": {"node": node}}, f)
+for tool in ["go", "deno"]:
+    with open(f"srv/data/{tool}.toml", "w") as f:
+        f.write('[versions]\n"1.0.0" = { created_at = 2025-01-01T00:00:00.000Z }\n')
+PY
+
+start_http_server --handler - <<'PY'
+import email.utils
+import http.server
+from pathlib import Path
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def respond(self, body_wanted):
+        path = self.path.split("?")[0]
+        with open("requests.log", "a") as log:
+            log.write(f"{self.command} {path}\n")
+        file = Path("srv") / path.lstrip("/")
+        if not file.is_file():
+            self.send_response(404)
+            self.end_headers()
+            return
+        body = file.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        modified = email.utils.formatdate(file.stat().st_mtime, usegmt=True)
+        self.send_header("Last-Modified", modified)
+        self.end_headers()
+        if body_wanted:
+            self.wfile.write(body)
+
+    def do_GET(self):
+        self.respond(True)
+
+    def do_HEAD(self):
+        self.respond(False)
+
+    def log_message(self, format, *args):
+        pass
+PY
+
+export MISE_NODE_MIRROR_URL="http://127.0.0.1:$HTTP_PORT/node/"
+cat >mise.toml <<TOML
+[settings]
+url_replacements = { "https://mise-versions.jdx.dev" = "http://127.0.0.1:$HTTP_PORT" }
+
+[tools]
+go = "1"
+deno = "1"
+TOML
+
+# The index is fetched once a second tool needs a list; node then reads that copy.
+assert_succeed "mise install --dry-run"
+assert_contains "cat requests.log" "GET /data/index.v1.json"
+
+# 22.1.0 was published after the cutoff, so mise reads the full list to find the
+# release before it.
+: >requests.log
+assert "MISE_MINIMUM_RELEASE_AGE=48h mise latest node" "22.0.1"
+assert_contains "cat requests.log" "HEAD /node/v22.1.0/SHASUMS256.txt"
+assert_contains "cat requests.log" "GET /data/node.toml"
+
+# When the publish time passes the cutoff, the index's answer stands and the full
+# list is not read.
+rm -r "$MISE_CACHE_DIR/node"
+: >requests.log
+assert "MISE_MINIMUM_RELEASE_AGE=1m mise latest node" "22.1.0"
+assert_not_contains "cat requests.log" "GET /data/node.toml"

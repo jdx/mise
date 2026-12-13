@@ -1,0 +1,5 @@
+backends = ["aqua:github/gh-stack"]
+bins = ["gh-stack"]
+description = "GitHub CLI extension for managing stacked pull requests"
+test = { cmd = "gh-stack --version", expected = "{{version}}" }
+version_order = "semver"

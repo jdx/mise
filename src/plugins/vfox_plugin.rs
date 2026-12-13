@@ -375,9 +375,15 @@ impl Plugin for VfoxPlugin {
             let skip_lock = force && !self.get_repo_url(config)?.starts_with("packslip:");
             let plugin_lock = lock_file::get(&self.plugin_path, skip_lock)?;
             self.install(config, pr.as_ref()).await?;
-            let plugin_type =
+            let discovered_type =
                 PluginType::from_plugin_path(&self.plugin_path).unwrap_or(PluginType::Vfox);
-            if plugin_type == PluginType::Package
+            // Only unprefixed declarations let the clone choose the backend.
+            let plugin_type = config
+                .get_configured_plugin_type(&self.name)
+                .unwrap_or(discovered_type);
+            // A built-in manager's name is reserved whether package support
+            // came from discovery or from the explicit configuration.
+            if (plugin_type == PluginType::Package || discovered_type == PluginType::Package)
                 && crate::system::packages::is_builtin_manager_name(&self.name)
             {
                 drop(plugin_lock);

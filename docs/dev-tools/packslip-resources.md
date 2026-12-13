@@ -172,11 +172,44 @@ dirs = [".agents/skills", ".claude/skills", ".github/skills", ".windsurf/skills"
 global_dirs = [".agents/skills", ".claude/skills", ".copilot/skills", ".codeium/windsurf/skills"]
 ```
 
-Every directory gets the same links, and `--prune` and the git exclude block work
+Every directory gets the same links, unless a declared skill
+[names its own](#link-a-skill-into-only-some-directories), and `--prune` and the git exclude block work
 in each. Without [`skills.global_dirs`](/configuration/settings.html#skills.global_dirs),
 the home directory uses the same list as a project. mise no longer visits a
 directory you take off a list, so remove the links there yourself, or run
 `mise skills sync --dir <dir> --prune` with the skills removed.
+
+#### Link a skill into only some directories
+
+A skill that [`[skills]` declares](#declared-skills) can name the directories it
+belongs in with `dirs`. This links `review` into both directories and `triage`
+only into `.claude/skills`:
+
+```toml
+[settings]
+experimental = true
+
+[settings.skills]
+dirs = [".agents/skills", ".claude/skills"]
+
+[skills.review]
+source = "github:example/team-skills"
+
+[skills.triage]
+source = "github:example/team-skills"
+dirs = [".claude/skills"]
+```
+
+Each entry names one of the directories sync already links into: those of
+`skills.dirs`, or `skills.global_dirs` for a skill the global config declares.
+mise warns about one that is not among them and does not link the skill there. If
+you add `dirs` to a skill that is already linked, `mise skills sync --prune`
+removes the links mise made in the other directories. `mise skills sync --dir`
+ignores `dirs` and links every skill into the directory you give it.
+
+Skills that tools ship have no `dirs` and go into every directory. One with the
+same name as a declared skill does not take its place in a directory `dirs`
+leaves out.
 
 ### Keep project links up to date
 
@@ -204,6 +237,28 @@ mise skills sync --dir .agents/skills --prune
 
 Automatic sync needs a mise project root, and changing directories does not
 trigger it. Reload skills in your agent if it does not notice the change.
+
+### Leave out one tool's skills {#leave-out-a-tools-skills}
+
+Installing a tool and handing its skills to your agent are separate choices. Set
+`skills = false` on a tool to keep it while leaving its skills out:
+
+```toml
+[tools]
+"packslip:github.com/jdx/hk" = { version = "latest", skills = false }
+```
+
+`mise skills sync` then links none of that tool's skills, and `mise skills ls`
+does not list them or report them missing. Like other tool options, it can be
+set for one platform only, under `platforms.<os>-<arch>`. The option belongs to the config
+entry that sets it: a project that lists the tool again without it gets the
+tool's skills in the project's directory. A `MISE_<TOOL>_VERSION` variable
+selects another version and keeps the entry's options, so the tool's skills stay
+unsynced. Links sync already made stay until a sync with `--prune` (or
+[`skills.prune`](/configuration/settings.html#skills.prune)) removes them. mise still fetches the skills at install time, so setting the
+option back to `true` needs only a sync, not a reinstall; turn off
+[`skills.fetch`](/configuration/settings.html#skills.fetch) to stop fetching
+skills for every tool.
 
 ### Skill settings {#choose-whether-to-fetch-or-generate-skills}
 
@@ -281,6 +336,37 @@ tool's is not linked in its place while the declared one cannot be fetched.
 `mise install` without a tool argument fetches the skills. A skill that cannot be
 fetched fails the command, after the tools and the other skills are installed.
 
+#### GitHub Enterprise {#enterprise-skills}
+
+A skill can come from a GitHub Enterprise host that you list in
+[`github.enterprise_hosts`](/configuration/settings.html#github.enterprise_hosts).
+List it in your global config, as mise ignores this setting in a project's:
+
+```toml [~/.config/mise/config.toml]
+[settings.github]
+enterprise_hosts = ["github.mycompany.com"]
+```
+
+Then name the host before the repository, in `mise.toml`:
+
+```toml
+[skills.review]
+source = "github:github.mycompany.com/my-org/my-repo"
+path = "skills/review"
+```
+
+or give `mise skills add` the URL, or the same `github:host/owner/repo`:
+
+```sh
+mise skills add https://github.mycompany.com/my-org/my-repo/tree/main/skills/review
+```
+
+mise reads the repository through `https://<host>/api/v3`
+(`https://api.<host>` for a `*.ghe.com` host) with the
+[token it resolves for the host](/dev-tools/github-tokens.html#github-enterprise).
+`ref`, `version`, `patches` and `mise.lock` work as they do for github.com.
+Anyone else who uses the config needs the host listed too.
+
 #### Adding a skill from a URL {#adding-skills}
 
 `mise skills add` writes the entry from the URL of a skill's directory, or of
@@ -323,6 +409,60 @@ outright, and is needed for the root of such a branch.
 With `--path` into another directory, mise runs the command as `--cd` there
 would: that project's settings apply, and the skill is locked and linked there. A
 directory that does not exist yet takes the settings it inherits.
+
+`--all` adds every skill in a directory of the repository, which is `skills`
+unless you name one:
+
+```sh
+mise skills add --all github:anthropics/skills
+mise skills add --all github:org/repo plugins/foo/skills
+mise skills add --all https://github.com/org/repo/tree/main/skills
+```
+
+It writes one entry for each direct child that holds a `SKILL.md`, all fetched
+from the same commit. A skill whose name is already declared is left as it is,
+`ref` and `patches` included, so running the command again adds only what the
+repository has gained.
+
+#### Every skill of a directory {#skill-groups}
+
+A `path` that ends in `/*` declares every skill in a directory, so that one
+entry follows what the repository holds:
+
+```toml
+[skills.anthropics]
+source = "github:anthropics/skills"
+path = "skills/*"
+ref = "main"
+```
+
+Each direct child of the directory that holds a `SKILL.md` is linked under its
+directory's name. The key, `anthropics` here, only labels the entry. `path =
+"*"` takes the skills at the repository's root.
+
+The whole entry stands at one commit, and which skills it has comes with that
+commit, so a skill the repository gains arrives only when the entry moves:
+`mise skills upgrade` lists what it adds and removes, and `--dry-run` shows that
+without changing anything. `mise.lock` records the entry under its label, with
+the names of its skills, and each skill under its own name. Naming one of its
+skills in `mise skills upgrade` moves the whole entry.
+
+- A skill declared on its own wins over one of the same name from a directory,
+  which is how to pin or patch one of them. A directory entry takes no
+  `patches`.
+- Two directory entries of one config file cannot hold a skill of the same
+  name. Across files, the file that ranks higher wins.
+- `ref` and `version` work as for a single skill.
+- Projects of a [monorepo](/tasks/monorepo.html) share a lockfile. Where several
+  take the same directory with the same `ref` or `version`, they stand at one
+  commit: `mise skills upgrade` in one moves it for all of them. That upgrade
+  needs `[monorepo].config_roots`, so it can check the other projects first.
+  A skill declared on its own with the same name, `source`, path, and `ref` or
+  `version` as one of the directory's shares its lock entry: upgrade the
+  directory entry to move both.
+
+To write a separate entry for each skill instead, use
+[`mise skills add --all`](#adding-skills).
 
 #### Following releases {#skill-releases}
 

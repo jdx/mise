@@ -473,7 +473,7 @@ impl Install {
         } else {
             if let Some(monorepo_union) = &monorepo_union {
                 Toolset::ensure_config_plugins_installed_from_urls(
-                    &config,
+                    &install_config,
                     &monorepo_union.repo_urls,
                     self.is_dry_run(),
                 )
@@ -734,7 +734,7 @@ impl Install {
         // This must happen before checking for missing tools so env-only plugins get installed
         if let Some(monorepo_union) = &monorepo_union {
             Toolset::ensure_config_plugins_installed_from_urls(
-                &config,
+                &install_config,
                 &monorepo_union.repo_urls,
                 self.is_dry_run(),
             )

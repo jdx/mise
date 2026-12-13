@@ -1,0 +1,5 @@
+backends = ["aqua:github/gh-actions-lock"]
+bins = ["gh-actions-lock"]
+description = "Generate and verify a lockfile that pins GitHub Actions to exact commits"
+test = { cmd = "gh-actions-lock --version", expected = "{{version}}" }
+version_order = "semver"

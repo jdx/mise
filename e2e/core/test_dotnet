@@ -56,9 +56,23 @@ PATH="$sdk8:$MISE_DATA_DIR/shims:$PATH" DOTNET_ROOT="$sdk8" assert_contains "mis
 
 # Switching back to shared mode must install the SDK into the shared root.
 export MISE_DOTNET_ISOLATED=0
+prior_host_inode=""
+if [ "$(uname -s)" = "Darwin" ]; then
+  prior_host_inode="$(stat -f %i "$MISE_DOTNET_ROOT/dotnet")"
+fi
 assert "mise ls dotnet --json | jq -r '.[] | select(.version == \"9.0.100\") | .installed'" "false"
 assert_contains "mise install --dry-run dotnet@9.0.100 2>&1" "would install"
 assert_contains "mise install dotnet@9.0.100 && mise x dotnet@9.0.100 -- dotnet --version" "9.0.100"
+if [ -n "$prior_host_inode" ]; then
+  # The host must be replaced rather than rewritten in place. The prior SDK
+  # must still run through the new shared host.
+  test "$(stat -f %i "$MISE_DOTNET_ROOT/dotnet")" != "$prior_host_inode"
+  cat >global.json <<'EOF'
+{"sdk":{"version":"8.0.408","rollForward":"disable"}}
+EOF
+  assert_contains "mise x dotnet@9.0.100 -- dotnet --version" "8.0.408"
+  rm -f global.json
+fi
 assert_contains "mise install --dry-run dotnet@9.0.100 2>&1" "already installed"
 MISE_DOTNET_ROOT="$MISE_DATA_DIR/other-dotnet-root" assert_contains "mise install --dry-run dotnet@9.0.100 2>&1" "would install"
 

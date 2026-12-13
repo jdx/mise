@@ -2311,6 +2311,12 @@ fn is_platform_scoped_option(key: &str) -> bool {
     })
 }
 
+/// Platform-scoped options that only choose what mise does with an install,
+/// so setting them for one platform must not move it. Other ephemeral keys
+/// already take part here, and leaving them out now would move the installs
+/// that set them.
+const PLATFORM_NON_IDENTITY_KEYS: &[&str] = &["skills"];
+
 /// The spellings of the platform-scoped options, in the order the option lookups
 /// ([`lookup_platform_value_for_aliases`]) prefer them.
 const PLATFORM_PREFIXES: [&str; 2] = ["platforms", "platform"];
@@ -2327,6 +2333,9 @@ fn current_platform_options(opts: &ToolVersionOptions) -> Vec<(String, String)> 
     };
     let mut out: Vec<(String, String)> = vec![];
     let mut push = |name: &str, value: String| {
+        if PLATFORM_NON_IDENTITY_KEYS.contains(&name) {
+            return;
+        }
         let key = format!("platforms.current.{name}");
         if !out.iter().any(|(k, _)| *k == key) {
             out.push((key, value));
@@ -2700,6 +2709,24 @@ mod tests {
                 ("source".to_string(), "https://gems.example.com".to_string()),
                 ("custom".to_string(), "x".to_string()),
             ])
+        );
+    }
+
+    #[test]
+    fn test_request_identity_options_skip_a_platform_skills_option() {
+        let backend = crate::backend::gem::GemBackend::from_arg("gem:rubocop".into());
+        let platform = crate::backend::platform_target::PlatformTarget::from_current();
+        let key = format!(
+            "platforms_{}_{}_skills",
+            platform.os_name(),
+            platform.arch_name()
+        );
+        let with = test_tool_version(&backend, "1.0.0", &[(key.as_str(), "false")]);
+        let without = test_tool_version(&backend, "1.0.0", &[]);
+        assert!(!with.request.options().skills_enabled());
+        assert_eq!(
+            request_identity_options(&backend, &with),
+            request_identity_options(&backend, &without)
         );
     }
 

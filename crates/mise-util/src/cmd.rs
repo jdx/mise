@@ -661,6 +661,41 @@ fn kill_job(pid: u32) -> bool {
     }
 }
 
+/// Replaces std's "batch file arguments are invalid" with the reason, when that is a line
+/// break in an argument to a `.cmd`/`.bat` file. std refuses to spawn those because
+/// `cmd.exe` would cut the command line off at the line break, so no quoting can pass it.
+pub fn explain_spawn_error(cmd: &std::process::Command, err: std::io::Error) -> std::io::Error {
+    if !cfg!(windows) || err.kind() != std::io::ErrorKind::InvalidInput {
+        return err;
+    }
+    match batch_newline_message(Path::new(cmd.get_program()), cmd.get_args()) {
+        Some(msg) => std::io::Error::new(err.kind(), msg),
+        None => err,
+    }
+}
+
+/// The argument is named by position only: its value may be a secret.
+fn batch_newline_message<'a>(
+    program: &Path,
+    mut args: impl Iterator<Item = &'a OsStr>,
+) -> Option<String> {
+    let extension = program.extension()?;
+    if !extension.eq_ignore_ascii_case("cmd") && !extension.eq_ignore_ascii_case("bat") {
+        return None;
+    }
+    let position = args.position(|arg| {
+        arg.as_encoded_bytes()
+            .iter()
+            .any(|byte| matches!(byte, b'\r' | b'\n'))
+    })?;
+    Some(format!(
+        "cannot run {}: argument {} contains a line break, which cannot be passed to a batch file \
+         (.cmd/.bat). Pass the value on one line, or from a file if the program can read it from one",
+        program.display(),
+        position + 1,
+    ))
+}
+
 #[cfg(windows)]
 fn kill_process_tree(pid: u32) {
     if kill_job(pid) {
@@ -2566,7 +2601,7 @@ impl<'a> CmdLineRunner<'a> {
                 Ok(child) => return Ok(child),
                 Err(err) => match Self::etxtbsy_backoff(&err, &mut attempt) {
                     Some(delay) => std::thread::sleep(delay),
-                    None => return Err(err),
+                    None => return Err(explain_spawn_error(cmd.as_std(), err)),
                 },
             }
         }
@@ -2600,7 +2635,7 @@ impl<'a> CmdLineRunner<'a> {
                 Ok(child) => break child,
                 Err(err) => match Self::etxtbsy_backoff(&err, &mut attempt) {
                     Some(delay) => tokio::time::sleep(delay).await,
-                    None => return Err(err),
+                    None => return Err(explain_spawn_error(self.cmd.as_std(), err)),
                 },
             }
         };
@@ -2648,7 +2683,7 @@ impl<'a> CmdLineRunner<'a> {
                 Ok(child) => return Ok(child),
                 Err(err) => match Self::etxtbsy_backoff(&err, &mut attempt) {
                     Some(delay) => tokio::time::sleep(delay).await,
-                    None => return Err(err),
+                    None => return Err(explain_spawn_error(cmd.as_std(), err)),
                 },
             }
         }
@@ -3229,6 +3264,36 @@ pub async fn cmd_read_async_command(
     let stdout = String::from_utf8(output.stdout)
         .wrap_err_with(|| format!("{program} produced invalid UTF-8 output"))?;
     Ok(stdout.trim_end().to_string())
+}
+
+#[cfg(test)]
+mod batch_args_tests {
+    use super::batch_newline_message;
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    fn message(program: &str, args: &[&str]) -> Option<String> {
+        batch_newline_message(Path::new(program), args.iter().map(OsStr::new))
+    }
+
+    #[test]
+    fn names_the_argument_without_showing_it() {
+        for program in ["az.cmd", "tool.BAT"] {
+            for value in ["secret\nvalue", "secret\rvalue"] {
+                let msg = message(program, &["--description", value]).unwrap();
+                assert!(msg.contains("argument 2 contains a line break"), "{msg}");
+                assert!(msg.contains(program), "{msg}");
+                assert!(!msg.contains("secret"), "{msg}");
+            }
+        }
+    }
+
+    #[test]
+    fn leaves_other_failures_alone() {
+        assert_eq!(message("az.cmd", &["one line"]), None);
+        assert_eq!(message("az.exe", &["two\nlines"]), None);
+        assert_eq!(message("az", &["two\nlines"]), None);
+    }
 }
 
 #[cfg(all(test, unix))]

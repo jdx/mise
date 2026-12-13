@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+
+# index.json dates a Node.js release by its oldest file, which for a security
+# release is days before it goes out. A release-age cutoff has to go by when
+# SHASUMS256.txt was published instead.
+
+MIRROR=$(mktemp -d "${TMPDIR:-/tmp}/node-mirror.XXXXXX")
+
+# 22.0.1 and 22.1.0 are both listed five days ago, but 22.1.0 went out an hour ago
+python3 - "$MIRROR" <<'PY'
+import json, os, sys, time
+
+mirror = sys.argv[1]
+now = time.time()
+day = 86400
+releases = [
+    ("v22.1.0", 5 * day, 3600),
+    ("v22.0.1", 5 * day, 5 * day),
+    ("v22.0.0", 90 * day, 90 * day),
+]
+index = []
+for version, listed, published in releases:
+    date = time.strftime("%Y-%m-%d", time.gmtime(now - listed))
+    index.append({"version": version, "date": date, "files": []})
+    os.mkdir(os.path.join(mirror, version))
+    shasums = os.path.join(mirror, version, "SHASUMS256.txt")
+    open(shasums, "w").close()
+    os.utime(shasums, (now - published, now - published))
+with open(os.path.join(mirror, "index.json"), "w") as f:
+    json.dump(index, f)
+PY
+
+start_http_server --dir "$MIRROR"
+
+export MISE_NODE_MIRROR_URL="http://127.0.0.1:$HTTP_PORT/"
+export MISE_USE_VERSIONS_HOST=0
+export MISE_MINIMUM_RELEASE_AGE=48h
+
+assert "mise latest node" "22.0.1"
+assert "mise latest node@22" "22.0.1"
+assert "mise ls-remote node" "22.0.0
+22.0.1"
+assert "MISE_MINIMUM_RELEASE_AGE=1m mise latest node" "22.1.0"
+# A version named in full is the user's choice
+assert "mise latest node@22.1.0" "22.1.0"
+
+cat <<EOF >mise.toml
+[tools]
+node = "22"
+EOF
+assert_contains "mise install --dry-run 2>&1" "node@22.0.1"
+rm mise.toml
+
+echo '{"devEngines":{"runtime":{"name":"node","version":">=22 <23"}}}' >package.json
+assert_contains "MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=node mise install --dry-run 2>&1" "node@22.0.1"
+
+# A range the cutoff empties says so
+echo '{"devEngines":{"runtime":{"name":"node","version":">=22.1 <23"}}}' >package.json
+assert_fail "MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=node mise install --dry-run" "matching minimum_release_age"
+rm package.json
+
+# Without SHASUMS256.txt the listed date stands
+rm -r "$MISE_CACHE_DIR/node"
+rm "$MIRROR/v22.1.0/SHASUMS256.txt"
+assert "mise latest node" "22.1.0"

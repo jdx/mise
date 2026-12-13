@@ -1208,6 +1208,9 @@ gets no token. List the hosts that should get one:
 enterprise_hosts = ["github.mycompany.com"]
 ```
 
+A [skill](/dev-tools/packslip-resources.html#enterprise-skills) in `[skills]` can
+only come from a listed host.
+
 The token is sent over `https` only, to any port of a listed host, and only on
 paths under `/api/v3`. mise ignores this setting in project config, since a
 repository could otherwise list a host of its choosing. See
@@ -2039,6 +2042,12 @@ Entries are paths or glob patterns, including `**`. A path without glob
 characters also matches everything under it. Relative paths in a `.miserc.toml`
 resolve from the directory that holds it, and relative paths in
 `MISE_IGNORED_CONFIG_PATHS` from the directory where you run mise.
+
+An entry also matches when it reaches a config through a symlink. On Linux, mise
+does not look anything up on a FUSE, automount, NFS or CIFS mount to follow an
+entry unless the config being checked is on that same mount, so an unresponsive mount cannot stall
+your shell. In an autofs map such as `/home`, the config also has to be under the
+same key. Outside that mount, such an entry matches only as written.
 
 Commands that act on every tracked config (`mise prune`, `mise ls --prunable`
 and the stale-version check in `mise upgrade`) honor only the environment
@@ -4151,6 +4160,20 @@ revision, then fails to install. See
 """
 env = "MISE_SPM_ARTIFACTBUNDLE_ONLY"
 type = "Bool"
+
+[status.deps_stale_reminder]
+default = "0s"
+description = "How often an activated shell repeats the stale `[deps]` warning until the provider is up to date."
+docs = """
+By default the warning is shown when you enter the directory and once for each
+change to a provider's `sources`. A positive value such as `1h` also repeats it
+at the first prompt after that much time, for as long as a provider is stale;
+`0s` never repeats it. It has no effect when
+[`status.show_deps_stale`](#status.show_deps_stale) is `false`. See
+[Staleness warnings](/dev-tools/deps.html#staleness-warnings).
+"""
+env = "MISE_STATUS_DEPS_STALE_REMINDER"
+type = "Duration"
 
 [status.missing_tools]
 default = "if_other_versions_installed"

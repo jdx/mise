@@ -40,6 +40,18 @@ assert_not_contains "git --git-dir=$origin show main:config/templates/app.tera" 
 head_before=$(git --git-dir="$origin" rev-parse main)
 assert_succeed "mise bootstrap dotfiles sync"
 assert "git --git-dir=$origin rev-parse main" "$head_before"
+# Public recipients are enough for a local save, but unattended sync still
+# needs an identity to reconcile, even with no incoming changes.
+printf 'public-recipient-only-save\n' >"$HOME/.config/app/value"
+assert_succeed "MISE_AGE_KEY= mise dot save </dev/null"
+repo="$MISE_STATE_DIR/history/repo.git"
+saved=$(git --git-dir="$repo" rev-parse HEAD)
+assert_contains "git --git-dir=$repo show HEAD:home/.config/app/value | head -1" 'mise-encrypted-file-v1'
+assert_fail "MISE_AGE_KEY= mise dot sync </dev/null 2>&1" 'cannot unlock'
+assert "git --git-dir=$origin rev-parse main" "$head_before"
+printf 'private-value-123\n' >"$HOME/.config/app/value"
+assert_succeed "mise dot sync </dev/null"
+assert_succeed "git --git-dir=$origin merge-base --is-ancestor $saved main"
 # No reachable commit carries the protected bytes in plaintext.
 for commit in $(git --git-dir="$origin" rev-list --all); do
   assert_not_contains "git --git-dir=$origin grep -a private-value-123 $commit || true" 'private-value-123'

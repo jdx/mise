@@ -1,0 +1,8 @@
+# skopeo publishes no release binaries; conda-forge builds it for Linux and macOS.
+backends = ["conda:skopeo"]
+bins = ["skopeo"]
+description = "Work with remote container images and image registries: inspect, copy, sign and delete images"
+os = ["linux", "macos"]
+test = { cmd = "skopeo --version", expected = "skopeo version {{version}}" }
+url = "https://github.com/containers/skopeo"
+version_order = "semver"

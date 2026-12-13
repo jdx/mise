@@ -2186,16 +2186,17 @@ async fn hidden_release_details(
     age: Option<&str>,
 ) -> (String, String) {
     let created_at = match tv.backend() {
-        Ok(backend) => backend
-            .list_remote_versions_with_info(config)
-            .await
-            .ok()
-            .and_then(|versions| {
-                versions
-                    .iter()
-                    .find(|v| v.version == hidden_version)
-                    .and_then(|v| v.created_at_timestamp())
-            }),
+        Ok(backend) => {
+            let listed = backend
+                .list_remote_versions_with_info(config)
+                .await
+                .ok()
+                .and_then(|versions| versions.into_iter().find(|v| v.version == hidden_version));
+            match listed {
+                Some(listed) => backend.release_timestamp(config, &listed).await,
+                None => None,
+            }
+        }
         Err(_) => None,
     };
     format_hidden_release_details(created_at, age, jiff::tz::TimeZone::system())

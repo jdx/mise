@@ -692,6 +692,15 @@ warns that the cutoff could not be checked, so you know that version was not hel
 back. Switch to a backend that reports dates, or exclude the tool to silence the
 warning.
 
+Node.js releases are listed under the day their first file was built, which for
+a security release can be days before it is published. For a release listed
+within the 30 days before the cutoff, mise reads when it was published from the
+`Last-Modified` header of its `SHASUMS256.txt` on
+[`node.mirror_url`](/configuration/settings.html#node.mirror_url), and compares
+the cutoff with that. If the header cannot be read, or is more than 30 days
+after the listed date (as on a mirror that uploaded the file again), mise uses
+the listed date, and warns at install when the header could not be read.
+
 A version that comes from a git tag rather than a release, such as an `aqua:`
 package with the `github_tag` version source, is dated by the committer date of
 the tagged commit. Whoever pushes the tag sets that date, so a new tag on a

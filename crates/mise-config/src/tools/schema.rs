@@ -91,7 +91,7 @@ const BACKENDS: &[Backend] = &[
         pattern: "^aqua:",
         description: "a tool installed with the aqua backend",
         options: &["tool_aqua_options"],
-        platforms: None,
+        platforms: Some("tool_http_platforms"),
     },
     Backend {
         def: "tool_cargo",
@@ -185,6 +185,10 @@ const BACKENDS: &[Backend] = &[
         platforms: None,
     },
 ];
+
+/// Options every tool takes that mise also reads per platform, so each platform table
+/// accepts them whatever its backend.
+const SHARED_PLATFORM_KEYS: &[&str] = &["skills"];
 
 const PLATFORM_TABLES: &[PlatformTable] = &[
     PlatformTable {
@@ -360,6 +364,12 @@ fn platform_table(table: &PlatformTable) -> Schema {
             )
         })
         .collect();
+    for key in SHARED_PLATFORM_KEYS {
+        properties.insert(
+            (*key).to_string(),
+            json!({"$ref": format!("#/$defs/tool_options/properties/{key}")}),
+        );
+    }
     for (key, schema) in table.local {
         properties.insert(
             (*key).to_string(),

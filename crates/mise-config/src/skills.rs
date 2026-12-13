@@ -10,24 +10,30 @@ use serde::{Deserialize, Deserializer};
 // The doc comments on these types are their descriptions in schema/mise.json, which editors show
 // to users. Notes for Rust readers go in plain comments.
 
-/// A skill directory, in a GitHub repository or on this machine.
+/// A skill directory, in a GitHub or GitHub Enterprise repository or on this machine.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend(
     "not" = {"required": ["ref", "version"]},
     "if" = {"properties": {"source": {"type": "string", "pattern": "^path:"}}, "required": ["source"]},
-    "then" = {"properties": {"path": false, "ref": false, "version": false, "patches": {"type": "array", "maxItems": 0}}}
+    "then" = {"properties": {"path": false, "ref": false, "version": false, "patches": {"type": "array", "maxItems": 0}}},
+    "dependentSchemas" = {"patches": {"anyOf": [
+        {"properties": {"patches": {"type": "array", "maxItems": 0}}},
+        {"properties": {"path": {"type": "string", "pattern": r"^(?!(.*/)?\*$)"}}}
+    ]}}
 ))]
 pub struct SkillDecl {
-    /// the repository that holds the skill, as `github:owner/repo`, or the skill's directory as `path:dir`, relative to the config root
+    /// the repository that holds the skill, as `github:owner/repo` (`github:host/owner/repo` for a host in `github.enterprise_hosts`), or the skill's directory as `path:dir`, relative to the config root
     #[serde(deserialize_with = "deserialize_source")]
     #[schemars(regex(
-        pattern = r"^(github:(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?$)[A-Za-z0-9_.-]+|path:[^\x00-\x1f\x7f-\x9f]+)$"
+        pattern = r"^(github:(?![Gg][Ii][Tt][Hh][Uu][Bb]\.[Cc][Oo][Mm]/)([A-Za-z0-9][A-Za-z0-9-]*(\.[A-Za-z0-9-]+)+/)?(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?$)[A-Za-z0-9_.-]+|path:[^\x00-\x1f\x7f-\x9f]+)$"
     ))]
     pub source: String,
-    /// the skill's directory in the repository, the one that holds SKILL.md, or `.` for the repository's root; `skills/<name>` when omitted
+    /// the skill's directory in the repository, the one that holds SKILL.md, or `.` for the repository's root; `skills/<name>` when omitted. A directory followed by `/*`, such as `skills/*`, declares every skill in it, each linked under its directory's name
     #[serde(default, deserialize_with = "deserialize_path")]
-    #[schemars(regex(pattern = r"^(\.|(?!.*(^|/)\.{0,2}(/|$))[^\\:\x00-\x1f\x7f-\x9f]+)$"))]
+    #[schemars(regex(
+        pattern = r"^(\.|\*|(?!.*(^|/)\.{0,2}(/|$))(?!(.*/)?\*/)[^\\:\x00-\x1f\x7f-\x9f]+)$"
+    ))]
     pub path: Option<String>,
     /// a branch, tag or commit; the repository's default branch when omitted
     #[serde(default, rename = "ref", deserialize_with = "deserialize_ref")]
@@ -43,6 +49,10 @@ pub struct SkillDecl {
     #[serde(default, deserialize_with = "deserialize_patches")]
     #[schemars(inner(regex(pattern = r"^[^\x00-\x1f\x7f-\x9f]+$")))]
     pub patches: Vec<String>,
+    /// the directories `mise skills sync` links the skill into, from those of the `skills.dirs` setting (`skills.global_dirs` for a global skill); every one of them when omitted
+    #[serde(default, deserialize_with = "deserialize_dirs")]
+    #[schemars(length(min = 1), inner(regex(pattern = r"^[^\x00-\x1f\x7f-\x9f]+$")))]
+    pub dirs: Vec<String>,
 }
 
 impl SkillDecl {
@@ -75,11 +85,21 @@ impl SkillDecl {
         Ok(decl)
     }
 
-    /// `owner/repo` of the GitHub repository `source` names.
-    pub fn repo(&self) -> &str {
+    /// What follows `github:` in `source`.
+    pub fn repo_spec(&self) -> &str {
         self.source
             .strip_prefix(GITHUB_PREFIX)
             .unwrap_or(&self.source)
+    }
+
+    /// The GitHub Enterprise host `source` names, `None` for github.com.
+    pub fn host(&self) -> Option<&str> {
+        split_host(self.repo_spec()).0
+    }
+
+    /// `owner/repo` of the repository `source` names.
+    pub fn repo(&self) -> &str {
+        split_host(self.repo_spec()).1
     }
 
     /// The skill's directory in the repository, for the skill called `name`.
@@ -87,6 +107,15 @@ impl SkillDecl {
         self.path
             .clone()
             .unwrap_or_else(|| format!("skills/{name}"))
+    }
+}
+
+/// The directory of a `path` that declares every skill in it, such as
+/// `skills` for `skills/*`, and [`ROOT_PATH`] for `*` alone.
+pub fn group_dir(path: &str) -> Option<&str> {
+    match path {
+        "*" => Some(ROOT_PATH),
+        _ => path.strip_suffix("/*"),
     }
 }
 
@@ -133,6 +162,26 @@ fn is_skill_name(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
+/// `[host/]owner/repo` as the host, if one is named, and `owner/repo`.
+fn split_host(spec: &str) -> (Option<&str>, &str) {
+    match spec.split_once('/') {
+        Some((host, repo)) if repo.contains('/') => (Some(host), repo),
+        _ => (None, spec),
+    }
+}
+
+/// A host name with a domain, which no GitHub owner can be mistaken for.
+/// github.com is left out: `github:owner/repo` is how its repositories are
+/// written.
+fn is_enterprise_host(host: &str) -> bool {
+    !host.eq_ignore_ascii_case("github.com")
+        && host.contains('.')
+        && host.split('.').all(|label| {
+            !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+        && !host.starts_with('-')
+}
+
 fn is_repo_part(part: &str) -> bool {
     !part.is_empty()
         && part != "."
@@ -155,14 +204,17 @@ fn deserialize_source<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Stri
     let source = String::deserialize(deserializer)?;
     let valid = match source.strip_prefix(PATH_PREFIX) {
         Some(dir) => !dir.is_empty() && !dir.chars().any(char::is_control),
-        None => source
-            .strip_prefix(GITHUB_PREFIX)
-            .and_then(|repo| repo.split_once('/'))
-            .is_some_and(|(owner, repo)| is_repo_part(owner) && is_repo_part(repo)),
+        None => source.strip_prefix(GITHUB_PREFIX).is_some_and(|spec| {
+            let (host, repo) = split_host(spec);
+            host.is_none_or(is_enterprise_host)
+                && repo
+                    .split_once('/')
+                    .is_some_and(|(owner, repo)| is_repo_part(owner) && is_repo_part(repo))
+        }),
     };
     if !valid {
         return Err(D::Error::custom(format!(
-            "invalid skill source {source:?}: expected github:owner/repo or path:dir"
+            "invalid skill source {source:?}: expected github:owner/repo, github:host/owner/repo or path:dir"
         )));
     }
     Ok(source)
@@ -174,10 +226,15 @@ fn deserialize_path<'de, D: Deserializer<'de>>(
     let path = Option::<String>::deserialize(deserializer)?;
     if let Some(path) = &path
         && path != ROOT_PATH
-        && (!has_plain_segments(path) || path.contains(['\\', ':']))
+        && (!has_plain_segments(path)
+            || path.contains(['\\', ':'])
+            || group_dir(path)
+                .unwrap_or(path)
+                .split('/')
+                .any(|segment| segment == "*"))
     {
         return Err(D::Error::custom(format!(
-            "invalid skill path {path:?}: expected a directory relative to the repository root, with `/` between its parts, or `.` for the root"
+            "invalid skill path {path:?}: expected a directory relative to the repository root, with `/` between its parts, or `.` for the root; `*` can only be the last part, for every skill in a directory"
         )));
     }
     Ok(path)
@@ -230,6 +287,21 @@ fn deserialize_patches<'de, D: Deserializer<'de>>(
     Ok(patches)
 }
 
+fn deserialize_dirs<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    let dirs = Vec::<String>::deserialize(deserializer)?;
+    // An empty list would link the skill nowhere, which omitting it never means.
+    if dirs.is_empty()
+        || dirs
+            .iter()
+            .any(|d| d.is_empty() || d.chars().any(char::is_control))
+    {
+        return Err(D::Error::custom(format!(
+            "invalid skill dirs {dirs:?}: expected one or more directories; omit `dirs` to link into every one"
+        )));
+    }
+    Ok(dirs)
+}
+
 /// The `[skills]` table, refusing a name that could not be linked.
 pub fn deserialize_skills<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -249,6 +321,13 @@ pub fn deserialize_skills<'de, D: Deserializer<'de>>(
     }) {
         return Err(D::Error::custom(format!(
             "invalid skill {name:?}: a `path:` source is the skill's directory, so it takes no `path`, `ref`, `version` or `patches`; edit the directory instead"
+        )));
+    }
+    if let Some((name, _)) = skills.iter().find(|(_, decl)| {
+        !decl.patches.is_empty() && decl.path.as_deref().and_then(group_dir).is_some()
+    }) {
+        return Err(D::Error::custom(format!(
+            "invalid skills {name:?}: a `path` with `*` declares several skills, so it takes no `patches`; declare the one to patch on its own"
         )));
     }
     if let Some((name, _)) = skills
@@ -304,6 +383,28 @@ mod tests {
     }
 
     #[test]
+    fn a_path_may_declare_every_skill_of_a_directory() {
+        let skills =
+            parse("[skills.web]\nsource = \"github:o/r\"\npath = \"a/skills/*\"\n").unwrap();
+        assert_eq!(group_dir(&skills["web"].path_for("web")), Some("a/skills"));
+        assert_eq!(group_dir("*"), Some(ROOT_PATH));
+        assert_eq!(group_dir("skills/web"), None);
+        // a `*` inside a name is a literal
+        for path in ["a*b", "a*", "**"] {
+            let body = format!("[skills.web]\nsource = \"github:o/r\"\npath = \"{path}\"\n");
+            let skills = parse(&body).unwrap();
+            assert_eq!(group_dir(&skills["web"].path_for("web")), None, "{path}");
+        }
+        for path in ["a/*/b", "*/a", "*/*"] {
+            let body = format!("[skills.web]\nsource = \"github:o/r\"\npath = \"{path}\"\n");
+            assert!(parse(&body).is_err(), "{path}");
+        }
+        let patched =
+            "[skills.web]\nsource = \"github:o/r\"\npath = \"s/*\"\npatches = [\"a.patch\"]\n";
+        assert!(parse(patched).is_err());
+    }
+
+    #[test]
     fn a_skill_can_be_a_local_directory() {
         let skills = parse("[skills.web]\nsource = \"path:../skills/web\"\n").unwrap();
         assert_eq!(skills["web"].local_dir(), Some("../skills/web"));
@@ -324,6 +425,15 @@ mod tests {
         assert_eq!(skills["web"].patches, ["b.patch", "a.patch"]);
         let skills = parse("[skills.web]\nsource = \"github:o/r\"\n").unwrap();
         assert!(skills["web"].patches.is_empty());
+    }
+
+    #[test]
+    fn a_skill_can_come_from_an_enterprise_host() {
+        let skills = parse("[skills.web]\nsource = \"github:ghe.example.com/o/r\"\n").unwrap();
+        assert_eq!(skills["web"].host(), Some("ghe.example.com"));
+        assert_eq!(skills["web"].repo(), "o/r");
+        let skills = parse("[skills.web]\nsource = \"github:o/r\"\n").unwrap();
+        assert_eq!(skills["web"].host(), None);
     }
 
     #[test]
@@ -348,6 +458,15 @@ mod tests {
     }
 
     #[test]
+    fn a_skill_names_its_directories() {
+        for source in ["github:o/r", "path:x"] {
+            let body =
+                format!("[skills.web]\nsource = \"{source}\"\ndirs = [\".claude/skills\"]\n");
+            assert_eq!(parse(&body).unwrap()["web"].dirs, [".claude/skills"]);
+        }
+    }
+
+    #[test]
     fn values_that_would_escape_are_refused() {
         for body in [
             "[skills.web]\nsource = \"o/r\"\n",
@@ -360,6 +479,10 @@ mod tests {
             "[skills.web]\nsource = \"github:o/r\"\npatches = [\"\"]\n",
             "[skills.web]\nsource = \"github:o\"\n",
             "[skills.web]\nsource = \"github:o/r/s\"\n",
+            "[skills.web]\nsource = \"github:github.com/o/r\"\n",
+            "[skills.web]\nsource = \"github:GitHub.com/o/r\"\n",
+            "[skills.web]\nsource = \"github:a..b/o/r\"\n",
+            "[skills.web]\nsource = \"github:ghe.example.com/o/r/s\"\n",
             "[skills.web]\nsource = \"github:../r\"\n",
             "[skills.web]\nsource = \"github:o/r\"\npath = \"../x\"\n",
             "[skills.web]\nsource = \"github:o/r\"\npath = \"/x\"\n",
@@ -381,6 +504,9 @@ mod tests {
             "[skills.lpt1]\nsource = \"github:o/r\"\n",
             "[skills.\"COM¹\"]\nsource = \"github:o/r\"\n",
             "[skills.web]\nsource = \"github:o/r\"\nbranch = \"main\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\ndirs = []\n",
+            "[skills.web]\nsource = \"github:o/r\"\ndirs = [\"\"]\n",
+            "[skills.web]\nsource = \"github:o/r\"\ndirs = \".claude/skills\"\n",
             "[skills.web]\nsource = \"github:o/r\"\nref = \"main\"\nversion = \"2\"\n",
             "[skills.web]\nsource = \"github:o/r\"\nversion = \"\"\n",
             "[skills.web]\nsource = \"github:o/r\"\nversion = \"ref:main\"\n",

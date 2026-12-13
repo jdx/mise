@@ -54,26 +54,26 @@ The rendered output is not encrypted. Set its
 
 mise encrypts file contents before it stores them in Git. File names and
 public metadata stay visible, and the files you edit or restore stay
-unencrypted. Missing keys or recipients stop the operation; mise never falls
-back to saving plaintext.
+unencrypted. Missing recipients stop encryption; missing identities stop
+decryption. mise never falls back to saving plaintext.
 
 mise encrypts each saved version to every recipient in the list. A machine
-whose recipient is missing can still transfer the encrypted history but cannot
-read those files: a pull that has to inspect or apply one fails with
-`cannot unlock <path>` instead of skipping it.
+without a matching identity can save new encrypted versions locally, but
+cannot read the saved versions. Both sync and pull can fail with
+`cannot unlock <path>` instead of skipping a file they need to read.
 
 ## Choose recipients {#choose-recipients}
 
 A recipient is a public key. Every machine that must read the history needs
 its own recipient in the list. mise accepts these forms:
 
-| Recipient        | Example                        | Notes                                                    |
-| ---------------- | ------------------------------ | -------------------------------------------------------- |
-| age post-quantum | `age1pq1...`                   | From `age-keygen` (age 1.4 and later). Works unattended. |
-| age x25519       | `age1qyqszq...`                | From `age-keygen -pq=false`. Works unattended.           |
-| SSH public key   | `ssh-ed25519 AAAAC3Nza...`     | Your existing key, if it has no passphrase.              |
-| Tagged age       | `age1tag1...`, `age1tagpq1...` | Works unattended.                                        |
-| age plugin       | `age1yubikey1...`              | Interactive only; see the warning below.                 |
+| Recipient        | Example                        | Notes                                                       |
+| ---------------- | ------------------------------ | ----------------------------------------------------------- |
+| age post-quantum | `age1pq1...`                   | From `age-keygen` (age 1.4 and later). Works unattended.    |
+| age x25519       | `age1qyqszq...`                | From `age-keygen -pq=false`. Works unattended.              |
+| SSH public key   | `ssh-ed25519 AAAAC3Nza...`     | Your existing key, if it has no passphrase.                 |
+| Tagged age       | `age1tag1...`, `age1tagpq1...` | Can encrypt unattended; decryption depends on the identity. |
+| age plugin       | `age1yubikey1...`              | Interactive only; see the warning below.                    |
 
 age does not put a post-quantum recipient in the same file as a classic one
 (x25519, SSH, `age1tag1...`, or a plugin): a list that mixes them fails to
@@ -95,6 +95,24 @@ list that contains any plugin recipient stops automatic saving with
 when native recipients are in the list too. For files the watcher saves, use
 only the age, tagged, and SSH forms.
 :::
+
+### Save and sync without a terminal {#save-and-sync-without-a-terminal}
+
+Tagged recipients such as `age1tagpq1...` are public keys. The watcher and
+`mise dot save` can encrypt to them without the hardware or its private
+identity. Publishing those saves with `mise dot sync` is different: sync
+reads encrypted versions to reconcile with the origin, even when there are
+no edits from another machine. `mise dot sync --fetch-only` also reconciles.
+
+mise does not start hardware identity plugins without an interactive
+terminal, even if the device is set up not to ask for a PIN or touch.
+If all your recipients rely on hardware identities, local saves can
+continue in the background, but run sync and pull from a terminal with a
+matching identity and its age plugin installed. For unattended sync, include
+a compatible software recipient and make its matching identity available to
+the service. Add that recipient before saving. For an existing hardware-only
+setup, [re-encrypt the saved versions](#change-recipients) and sync from a
+terminal to publish the new versions before relying on background sync.
 
 ### Use an existing SSH key {#use-an-existing-ssh-key}
 

@@ -1,0 +1,4 @@
+backends = ["aqua:immanuwell/dockerfile-roast"]
+description = "Opinionated Dockerfile linter"
+test = { cmd = "droast --version", expected = "droast {{version}}" }
+version_order = "semver"

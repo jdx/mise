@@ -333,6 +333,10 @@ impl Plugin for AsdfPlugin {
                     self.name
                 );
             };
+            // Only unprefixed declarations let the clone choose the backend.
+            let plugin_type = config
+                .get_configured_plugin_type(&self.name)
+                .unwrap_or(plugin_type);
             install_state::add_plugin(&self.name, plugin_type).await?;
             backend::remove(&self.name);
             Ok(())

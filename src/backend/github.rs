@@ -1193,6 +1193,7 @@ impl TagFilter<'_> {
 /// releases, but never moves back past `in_use`, the tag in use, while that
 /// release is still listed: a withdrawn one holds nothing back.
 pub(crate) async fn resolve_release_tag(
+    api_url: &str,
     repo: &str,
     query: &str,
     cutoff: Option<Timestamp>,
@@ -1201,17 +1202,17 @@ pub(crate) async fn resolve_release_tag(
     let backend = UnifiedGitBackend::from_arg(BackendArg::from(format!("github:{repo}")));
     // every release, since a version may name an old one, and a newer match
     // must not hide it
-    let listing = github::list_complete_release_versions(repo).await?;
+    let listing = github::list_complete_release_versions(api_url, repo).await?;
     let mut releases = listing.releases;
     for tag in unlisted_tags(repo, &releases, listing.cut_short, query, in_use) {
-        if let Some(release) = find_release(repo, &tag).await? {
+        if let Some(release) = find_release(api_url, repo, &tag).await? {
             list_release(&mut releases, release.into());
         }
     }
     // the release the repository marks as latest, which is not always the one
     // published last
     let marked = if query == "latest" {
-        find_release(repo, "latest").await?
+        find_release(api_url, repo, "latest").await?
     } else {
         None
     };
@@ -1226,8 +1227,12 @@ pub(crate) async fn resolve_release_tag(
 /// The release `repo` has for `tag`, or with `latest` the one it marks so.
 /// `None` only where there is none: any other failure is an error, as choosing
 /// without the release could pick a different one.
-async fn find_release(repo: &str, tag: &str) -> Result<Option<github::GithubRelease>> {
-    match github::get_release(repo, tag).await {
+async fn find_release(
+    api_url: &str,
+    repo: &str,
+    tag: &str,
+) -> Result<Option<github::GithubRelease>> {
+    match github::get_release_for_url_with_versions_host(api_url, repo, tag, true).await {
         // listings drop drafts, so one found by its tag counts no more
         Ok(release) => Ok(Some(release).filter(|r| !r.draft)),
         Err(err) if crate::versions_host::is_not_found(&err) => {
@@ -1248,8 +1253,9 @@ fn bare_query(query: &str) -> &str {
 }
 
 /// Tags to ask for one by one because the listing lacks them: the release in
-/// use, and where the listing was cut short and has no release tagged as
-/// `query` in full, each tag that would be.
+/// use, and where the listing was cut short, each tag that would be `query` in
+/// full. One of those being listed does not stop the others being asked for:
+/// another may be newer than a cached list.
 fn unlisted_tags(
     repo: &str,
     releases: &[github::ReleaseVersion],
@@ -1266,10 +1272,9 @@ fn unlisted_tags(
             query.to_string(),
             format!("v{query}"),
             format!("{name}@{query}"),
+            format!("{repo}@{query}"),
         ];
-        if !full.iter().any(|tag| listed(tag)) {
-            tags.extend(full);
-        }
+        tags.extend(full.into_iter().filter(|tag| !listed(tag)));
     }
     if let Some(tag) = in_use
         && !listed(tag)
@@ -4809,13 +4814,14 @@ mod release_tag_tests {
     fn releases_a_cut_short_listing_lacks_are_asked_for() {
         let mut releases = vec![release("v2.1.0", 8, false)];
         let tags = unlisted_tags("o/r", &releases, true, "2", Some("v1.9.0"));
-        assert_eq!(tags, ["2", "v2", "r@2", "v1.9.0"]);
+        assert_eq!(tags, ["2", "v2", "r@2", "o/r@2", "v1.9.0"]);
         // what is found there then wins over the newer longer matches
         list_release(&mut releases, release("v2", 2, false));
         let tag = UnifiedGitBackend::from_arg(BackendArg::from("github:o/r"))
             .select_release_tag(&releases, "2", None, None, None);
         assert_eq!(tag.unwrap(), "v2");
-        assert!(unlisted_tags("o/r", &releases, true, "2", Some("v2")).is_empty());
+        let others = unlisted_tags("o/r", &releases, true, "2", Some("v2"));
+        assert_eq!(others, ["2", "r@2", "o/r@2"]);
     }
 
     #[test]
@@ -4844,7 +4850,7 @@ mod release_tag_tests {
         assert_eq!(tag.unwrap(), "r@2");
         assert_eq!(select("v1", None, None).unwrap(), "v1.5.1");
         let tags = unlisted_tags("o/r", &[], true, "v2", None);
-        assert_eq!(tags, ["2", "v2", "r@2"]);
+        assert_eq!(tags, ["2", "v2", "r@2", "o/r@2"]);
     }
 
     #[test]

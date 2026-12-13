@@ -1,0 +1,6 @@
+backends = ["aqua:fish-shell/fish-shell"]
+description = "The user-friendly command line shell"
+# fish ships prebuilt binaries only from 4.0, and only for Linux and macOS.
+os = ["linux", "macos"]
+test = { cmd = "fish --version", expected = "fish, version {{version}}" }
+version_order = "semver"

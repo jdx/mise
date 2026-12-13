@@ -1,26 +1,32 @@
-//! Windows process helpers for preserving startup data supplied by a parent process.
+//! Windows process helpers for launches `std::process::Command` cannot express.
 //!
 //! libuv stores its CRT file-descriptor table in `STARTUPINFO.lpReserved2`. The normal
 //! `std::process::Command` path constructs a new `STARTUPINFO`, which is right for ordinary
 //! launches but loses an inherited Node.js IPC descriptor on a shim dispatch.
+//!
+//! `Command` also starts the child's command line with the program exactly as given. For a
+//! program mise resolved, that is its full path, which can push a line that fit for mise's caller
+//! over the Windows limit. [`status_as`] starts the same file under a shorter first word.
 
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, BorrowedHandle, OwnedHandle};
 use std::os::windows::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::ptr;
 use std::slice;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0,
+    CloseHandle, ERROR_FILENAME_EXCED_RANGE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+    SetHandleInformation, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, GetExitCodeProcess, GetStartupInfoW, INFINITE, PROCESS_INFORMATION,
-    STARTUPINFOW, WaitForSingleObject,
+    STARTF_USESTDHANDLES, STARTUPINFOW, WaitForSingleObject,
 };
 
 unsafe extern "C" {
@@ -137,11 +143,16 @@ fn crt_handle_width(table: &[u8], count: usize) -> Option<usize> {
 /// Run a command while retaining the caller's `STARTUPINFO`, including libuv's CRT descriptor
 /// table. Call this only when [`has_inherited_node_ipc`] is true; regular commands should keep
 /// using the standard process runner.
+///
+/// `argv0` is the first word of the child's command line: `program` itself, or a shorter name for
+/// it once [`is_command_line_too_long`] says the line did not fit (see [`status_as`]). A launch
+/// that fails leaves the IPC descriptor open, so it can be tried again.
 pub fn status_with_inherited_node_ipc(
     program: &OsStr,
-    args: impl IntoIterator<Item = OsString>,
+    argv0: &OsStr,
+    args: &[OsString],
 ) -> io::Result<ExitStatus> {
-    let mut command_line = command_line(program, args)?;
+    let mut command_line = command_line(argv0, args)?;
     command_line.push(0);
     let mut application_name = wide_nul(program)?;
     let ipc = inherited_node_ipc();
@@ -180,24 +191,128 @@ pub fn status_with_inherited_node_ipc(
         };
         // The process handle remains needed for the wait. The primary thread does not.
         let _ = CloseHandle(process_info.hThread);
-        let wait = WaitForSingleObject(process_info.hProcess, INFINITE);
-        if wait != WAIT_OBJECT_0 {
-            let err = io::Error::last_os_error();
-            let _ = CloseHandle(process_info.hProcess);
-            return Err(err);
-        }
-
-        let mut code = 0;
-        if GetExitCodeProcess(process_info.hProcess, &mut code) == 0 {
-            let err = io::Error::last_os_error();
-            let _ = CloseHandle(process_info.hProcess);
-            return Err(err);
-        }
-        let _ = CloseHandle(process_info.hProcess);
+        let status = wait_for_exit(process_info.hProcess)?;
         match cleanup_error {
             Some(err) => Err(err),
-            None => Ok(ExitStatus::from_raw(code)),
+            None => Ok(status),
         }
+    }
+}
+
+/// Whether a launch failed because Windows refused the length of what it was asked to start.
+///
+/// `CreateProcessW` reports a command line over 32,767 characters as
+/// `ERROR_FILENAME_EXCED_RANGE` (os error 206, "The filename or extension is too long").
+pub fn is_command_line_too_long(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(ERROR_FILENAME_EXCED_RANGE as i32)
+}
+
+/// Run the file `program` with `argv0` as the first word of its command line, the way a shell
+/// runs a program it found on `PATH`: the line names the program as the caller typed it.
+///
+/// `std::process::Command` cannot do this: its line starts with the program as given, so running
+/// a resolved path makes the tool's line longer than the one mise received by the length of the
+/// tool's directory. Callers fill the line on purpose. cargo passes a `rustc-wrapper` its whole
+/// argument list and switches to an `@argfile` only once Windows refuses to start the wrapper, so
+/// a line cargo had just started a mise shim with was then too long for the tool behind the shim.
+///
+/// This is the retry for a launch [`is_command_line_too_long`] rejected, not the normal runner:
+/// the tool sees `argv0` where it otherwise sees its own path. The child gets its standard
+/// streams the way `Command::status` passes them, as inheritable copies named in `STARTUPINFO`,
+/// so it works after [`disinherit_std_handles`]. Not for batch files, which `Command` runs
+/// through `cmd.exe` with escaping of its own.
+pub fn status_as(program: &OsStr, argv0: &OsStr, args: &[OsString]) -> io::Result<ExitStatus> {
+    let mut command_line = command_line(argv0, args)?;
+    command_line.push(0);
+    let mut application_name = wide_nul(program)?;
+    let stdio = [
+        inheritable_std_handle(STD_INPUT_HANDLE)?,
+        inheritable_std_handle(STD_OUTPUT_HANDLE)?,
+        inheritable_std_handle(STD_ERROR_HANDLE)?,
+    ];
+    // A stream this process does not have stays null, as `Command` leaves it.
+    let [stdin, stdout, stderr] = stdio.each_ref().map(|handle| {
+        handle
+            .as_ref()
+            .map_or(ptr::null_mut(), |h| h.as_raw_handle())
+    });
+
+    // SAFETY: both strings are NUL-terminated and outlive the call, `startup_info` names handles
+    // `stdio` keeps open across it, and the process handle is closed by `wait_for_exit`.
+    unsafe {
+        let mut startup_info: STARTUPINFOW = std::mem::zeroed();
+        startup_info.cb = size_of::<STARTUPINFOW>() as u32;
+        startup_info.dwFlags = STARTF_USESTDHANDLES;
+        startup_info.hStdInput = stdin;
+        startup_info.hStdOutput = stdout;
+        startup_info.hStdError = stderr;
+        let mut process_info: PROCESS_INFORMATION = std::mem::zeroed();
+        if CreateProcessW(
+            application_name.as_mut_ptr(),
+            command_line.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            1,
+            0,
+            ptr::null(),
+            ptr::null(),
+            &startup_info,
+            &mut process_info,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // The child has its own copies now. Holding these through the wait would keep a pipe
+        // the child closed open for whoever reads it.
+        drop(stdio);
+        let _ = CloseHandle(process_info.hThread);
+        wait_for_exit(process_info.hProcess)
+    }
+}
+
+/// An inheritable copy of one of this process's standard handles, or `None` if it has none.
+fn inheritable_std_handle(id: u32) -> io::Result<Option<OwnedHandle>> {
+    // SAFETY: `GetStdHandle` has no preconditions.
+    let handle = unsafe { GetStdHandle(id) };
+    // `INVALID_HANDLE_VALUE` is also the pseudo-handle of the current process, which would
+    // duplicate into a real process handle.
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Ok(None);
+    }
+    // SAFETY: mise never closes its standard handles, so this one is open for the borrow.
+    let copy = unsafe { BorrowedHandle::borrow_raw(handle) }.try_clone_to_owned()?;
+    // SAFETY: `copy` is a handle this function owns.
+    if unsafe {
+        SetHandleInformation(
+            copy.as_raw_handle(),
+            HANDLE_FLAG_INHERIT,
+            HANDLE_FLAG_INHERIT,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Some(copy))
+}
+
+/// Wait for a started process and take its exit code.
+///
+/// # Safety
+///
+/// `process` must be a process handle the caller owns. It is closed before this returns.
+unsafe fn wait_for_exit(process: HANDLE) -> io::Result<ExitStatus> {
+    // SAFETY: `process` is a live process handle, per this function's contract.
+    unsafe {
+        let mut code = 0;
+        let result = if WaitForSingleObject(process, INFINITE) != WAIT_OBJECT_0
+            || GetExitCodeProcess(process, &mut code) == 0
+        {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(ExitStatus::from_raw(code))
+        };
+        let _ = CloseHandle(process);
+        result
     }
 }
 
@@ -213,15 +328,15 @@ fn wide_nul(value: &OsStr) -> io::Result<Vec<u16>> {
     Ok(wide)
 }
 
-fn command_line(program: &OsStr, args: impl IntoIterator<Item = OsString>) -> io::Result<Vec<u16>> {
+fn command_line(argv0: &OsStr, args: &[OsString]) -> io::Result<Vec<u16>> {
     let mut command = Vec::new();
     // This is the same argv0 spelling std uses. Windows paths cannot contain `"`.
     command.push('"' as u16);
-    append_wide(&mut command, program)?;
+    append_wide(&mut command, argv0)?;
     command.push('"' as u16);
     for arg in args {
         command.push(' ' as u16);
-        append_argument(&mut command, &arg)?;
+        append_argument(&mut command, arg)?;
     }
     Ok(command)
 }
@@ -276,7 +391,29 @@ fn append_argument(command: &mut Vec<u16>, value: &OsStr) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CRT_FOPEN, CRT_FPIPE, crt_handle_width, inherited_node_ipc_fd_from_table};
+    use std::ffi::{OsStr, OsString};
+
+    use super::{
+        CRT_FOPEN, CRT_FPIPE, command_line, crt_handle_width, inherited_node_ipc_fd_from_table,
+        is_command_line_too_long,
+    };
+
+    #[test]
+    fn command_line_starts_with_argv0_not_the_program_path() {
+        let args = [OsString::from("-c"), OsString::from("a b")];
+        let line = command_line(OsStr::new("sccache"), &args).unwrap();
+        assert_eq!(String::from_utf16(&line).unwrap(), r#""sccache" -c "a b""#);
+    }
+
+    #[test]
+    fn recognizes_the_error_for_a_line_over_the_limit() {
+        assert!(is_command_line_too_long(
+            &std::io::Error::from_raw_os_error(206)
+        ));
+        assert!(!is_command_line_too_long(
+            &std::io::Error::from_raw_os_error(2)
+        ));
+    }
 
     #[test]
     fn detects_parent_crt_handle_width() {

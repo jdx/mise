@@ -113,6 +113,9 @@ impl Latest {
             backend = ba.backend()?;
         }
         let latest_version = if installed {
+            // Config options such as `version_order` decide which installed
+            // version is newest.
+            config.get_tool_request_set().await?;
             backend.latest_installed_version(prefix)?
         } else {
             backend.latest_version(&config, prefix, before_date).await?
