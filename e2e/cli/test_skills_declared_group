@@ -292,3 +292,17 @@ assert_succeed "cmp mise.lock ../mise.lock.old"
 sed -i.bak '/^config_roots/d' mise.toml
 assert_fail "cd packages/a && mise skills upgrade --minimum-release-age 2026-09-30" "config_roots is required"
 assert_succeed "cmp mise.lock ../mise.lock.old"
+
+# A skill one project locked on its own holds its entry: another project's
+# directory cannot lock it at a newer commit without moving both.
+sed -i.bak '/^lockfile = true/a config_roots = ["packages/*"]' mise.toml
+rm mise.lock
+printf '[skills.entire-search]\nsource = "github:jdx/mise"\npath = ".agents/skills/entire-search"\nversion = "latest"\n' >packages/a/mise.toml
+: >packages/b/mise.toml
+assert_succeed "MISE_MINIMUM_RELEASE_AGE=2026-09-10 mise lock"
+cp mise.lock ../mise.lock.old
+printf '[skills.of-b]\nsource = "github:jdx/mise"\npath = ".agents/skills/*"\nversion = "latest"\n' >packages/b/mise.toml
+assert_fail "MISE_MINIMUM_RELEASE_AGE=2026-09-30 mise lock" "at different commits"
+assert_succeed "cmp mise.lock ../mise.lock.old"
+assert_succeed "MISE_MINIMUM_RELEASE_AGE=2026-09-30 mise lock --bump"
+assert_succeed "mise lock --check"

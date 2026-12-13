@@ -1885,6 +1885,30 @@ impl Target {
         Ok(())
     }
 
+    /// Refuse a skill of a group that would need the lock entry of one
+    /// declared on its own in another project at a different commit.
+    fn check_member_pins(&self) -> Result<()> {
+        for member in self.declarations.iter().filter(|d| d.member.is_some()) {
+            let Some(pin) = member.known() else {
+                continue;
+            };
+            let apart = self
+                .current()
+                .filter(|d| {
+                    d.member.is_none() && !d.is_group() && d.lock_key() == member.lock_key()
+                })
+                .filter_map(Declaration::known)
+                .any(|own| !own.commit.eq_ignore_ascii_case(&pin.commit));
+            ensure!(
+                !apart,
+                "skill {} is declared on its own and in a directory at different commits, which {} cannot hold; run `mise lock --bump` to move both",
+                member.name,
+                display_path(&self.lockfile)
+            );
+        }
+        Ok(())
+    }
+
     /// The declarations to lock, the same one in two projects only once.
     fn distinct(&self) -> impl Iterator<Item = &Declaration> {
         self.declarations
@@ -2084,6 +2108,9 @@ pub async fn lock_declared(
             target.declarations = declarations;
             if shared {
                 target.check_group_pins()?;
+                if !bump {
+                    target.check_member_pins()?;
+                }
             }
         }
         let stale = if prune {

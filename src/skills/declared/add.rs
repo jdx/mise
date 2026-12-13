@@ -310,8 +310,13 @@ fn searches(request: &AddRequest) -> Result<(String, Vec<Search>)> {
 }
 
 /// The skills `--all` finds in `dir`, or why there are none to add.
-async fn search_dir(repo: &str, commit: &str, dir: &str) -> Result<Result<Vec<String>, String>> {
-    let found = match skills_in(repo, commit, dir).await {
+async fn search_dir(
+    api_url: &str,
+    repo: &str,
+    commit: &str,
+    dir: &str,
+) -> Result<Result<Vec<String>, String>> {
+    let found = match skills_in(api_url, repo, commit, dir).await {
         Ok(found) => found,
         Err(err) if is_not_found(&err) => return Ok(Err(format!("{dir}: {err:#}"))),
         Err(err) => return Err(err),
@@ -352,9 +357,11 @@ async fn discover(
             }
             Err(err) => return Err(err),
         };
+        let api_url = declaration.api_url()?;
+        let name = declaration.decl.repo();
         let mut entries = Candidate::new();
         for dir in &search.dirs {
-            match search_dir(&repo, &pin.commit, dir).await? {
+            match search_dir(&api_url, name, &pin.commit, dir).await? {
                 Ok(found) => {
                     for skill in found {
                         entries.push(entry(&repo, &skill, git_ref, None)?);
