@@ -1722,7 +1722,10 @@ impl PIPXBackend {
                     })
                     && !b.is_version_installed(config, tv, true)
             })
-            .map(|(b, tv)| (b, tv, false))
+            .map(|(b, mut tv)| {
+                tv.rebuild_without_uv_graph = true;
+                (b, tv, false)
+            })
             .collect_vec();
         let rebuild = installed.into_iter().filter_map(|(b, mut tv)| {
             let has_graph = tv.uv_lock.is_some()
