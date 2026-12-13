@@ -101,3 +101,34 @@ EOF2
 (cd project && MISE_SAFE=1 mise install)
 (cd project && mise trust)
 assert_not_contains "mise uninstall dummy@1.0.0 2>&1" "FROM-SAFE-MODE"
+
+# a dry run shows the command without rendering what is left of it to render
+cat <<EOF2 >mise.toml
+[tools]
+dummy = { version = "1.0.0", preuninstall = '{% raw %}{{ exec(command="touch $PWD/rendered") }}{% endraw %}' }
+EOF2
+mise trust
+mise install
+assert_contains "mise uninstall --dry-run dummy@1.0.0 2>&1" "exec(command="
+mise install dummy@2.0.0
+assert_succeed "mise prune --dry-run dummy"
+assert_fail "test -e rendered"
+mise uninstall --all dummy
+assert "test -e rendered"
+
+# an upgrade with nothing to install records an edited command, and previews it
+cat <<'EOF2' >mise.toml
+[tools]
+dummy = "1"
+EOF2
+mise install
+cat <<'EOF2' >mise.toml
+[tools]
+dummy = { version = "1", postuninstall = 'echo "EDITED"' }
+EOF2
+mise trust
+mise upgrade dummy
+cat <<'EOF2' >mise.toml
+[tools]
+EOF2
+assert_contains "mise uninstall --all dummy 2>&1" "EDITED"

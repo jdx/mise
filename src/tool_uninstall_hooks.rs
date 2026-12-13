@@ -6,6 +6,7 @@
 //! directory, never in the installation itself, where a downloaded archive could plant
 //! one.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -64,7 +65,22 @@ fn records_dir() -> PathBuf {
 
 /// The same installation, however its path was reached. Only valid while it exists.
 fn identity(install_path: &Path) -> PathBuf {
-    std::fs::canonicalize(install_path).unwrap_or_else(|_| install_path.to_path_buf())
+    match std::fs::canonicalize(install_path) {
+        // A version link into the install store names the installation it points to.
+        Ok(target) if crate::install_layout::resolver::is_primary_install(&target) => target,
+        _ => slot(install_path),
+    }
+}
+
+/// `install_path` with its parent resolved but not itself: every Rust version links to the
+/// same Cargo directory, and each still needs a record of its own.
+fn slot(install_path: &Path) -> PathBuf {
+    match (install_path.parent(), install_path.file_name()) {
+        (Some(parent), Some(name)) => std::fs::canonicalize(parent)
+            .unwrap_or_else(|_| parent.to_path_buf())
+            .join(name),
+        _ => install_path.to_path_buf(),
+    }
 }
 
 fn record_path(identity: &Path) -> PathBuf {
@@ -133,28 +149,56 @@ async fn declaring_config(
     })
 }
 
+/// What the config says about one installation, which more than one of its requests can
+/// ask for: the commands any of them declares, or else the word of whichever one the
+/// recorded commands came from.
+fn declared(requested: &[ToolVersion], recorded: Option<&Commands>) -> Option<Commands> {
+    let all = requested.iter().map(Commands::new).collect::<Vec<_>>();
+    all.iter()
+        .find(|commands| !commands.is_empty())
+        .or_else(|| {
+            all.iter()
+                .find(|commands| recorded.is_some_and(|r| r.source == commands.source))
+        })
+        .or(all.first())
+        .cloned()
+}
+
+/// The installed versions the config's own files ask for, by installation.
+fn configured_installs(config: &Arc<Config>, ts: &Toolset) -> BTreeMap<PathBuf, Vec<ToolVersion>> {
+    let mut installs = BTreeMap::<PathBuf, Vec<ToolVersion>>::new();
+    for (_, tv) in ts.list_current_installed_versions(config) {
+        // A command line or environment request is not a config's word on anything.
+        if tv.request.source().path().is_some() {
+            installs
+                .entry(identity(&tv.install_path()))
+                .or_default()
+                .push(tv);
+        }
+    }
+    installs
+}
+
 /// Bring the records of installed versions up to date with the config that asks for them.
-pub(crate) fn refresh(config: &Arc<Config>, ts: &Toolset) {
+pub fn refresh(config: &Arc<Config>, ts: &Toolset) {
     if Settings::safe_mode() {
         return;
     }
     let have_records = records_dir().exists();
-    for (_, tv) in ts.list_current_installed_versions(config) {
-        // A command line or environment request is not a config's word on anything.
-        if tv.request.source().path().is_none() {
+    for (identity, requested) in configured_installs(config, ts) {
+        if !have_records && requested.iter().all(|tv| Commands::new(tv).is_empty()) {
             continue;
         }
-        let declared = Commands::new(&tv);
-        if declared.is_empty() && !have_records {
-            continue;
-        }
-        let path = record_path(&identity(&tv.install_path()));
+        let path = record_path(&identity);
         let recorded = read_record(&path);
-        let merged = Commands::merge(Some(declared), recorded.clone());
+        let merged = Commands::merge(declared(&requested, recorded.as_ref()), recorded.clone());
         if merged != recorded
             && let Err(err) = write_record(&path, merged.as_ref())
         {
-            warn!("failed to record the uninstall hooks of {tv}: {err:#}");
+            warn!(
+                "failed to record the uninstall hooks of {}: {err:#}",
+                requested[0]
+            );
         }
     }
 }
@@ -165,6 +209,7 @@ struct Prepared {
     preuninstall: Option<String>,
     postuninstall: Option<String>,
     env: Vec<(String, std::ffi::OsString)>,
+    env_remove: BTreeSet<String>,
 }
 
 /// Remove a version, running its `preuninstall` before and its `postuninstall` after.
@@ -176,51 +221,70 @@ pub async fn uninstall_version(
     pr: &dyn SingleReport,
     dry_run: bool,
 ) -> Result<()> {
+    if dry_run {
+        preview(config, tv).await;
+        return backend.uninstall_version(config, tv, pr, true).await;
+    }
     let prepared = prepare(backend, config, tv).await;
     let run = |name: &'static str, script: &Option<String>| {
         let Some((prepared, script)) = prepared.as_ref().zip(script.as_ref()) else {
             return;
         };
-        if dry_run {
-            info!("Would run {name} hook of {tv}");
-            return;
-        }
         pr.set_message(format!("running {name} hook"));
-        if let Err(err) = execute(script, &prepared.env, pr) {
+        if let Err(err) = execute(script, prepared, pr) {
             warn!("{name} hook of {tv} failed: {err:#}");
         }
     };
     let preuninstall = prepared.as_ref().and_then(|p| p.preuninstall.clone());
     run("preuninstall", &preuninstall);
     let install_path = tv.install_path();
-    let result = backend.uninstall_version(config, tv, pr, dry_run).await;
+    let result = backend.uninstall_version(config, tv, pr, false).await;
+    let gone = matches!(
+        std::fs::symlink_metadata(&install_path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+    );
+    // Before `postuninstall`, which may run for long enough for the version to be
+    // installed again, with a record of its own.
+    if gone
+        && let Some(prepared) = &prepared
+        && let Err(err) = write_record(&prepared.record, None)
+    {
+        warn!("failed to forget the uninstall hooks of {tv}: {err:#}");
+    }
     // An uninstall can fail after removing the installation, while cleaning up the
     // download or cache, and a retry would find nothing to uninstall.
-    let removed = result.is_ok()
-        || matches!(
-            std::fs::symlink_metadata(&install_path),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound
-        );
-    if removed {
+    if result.is_ok() || gone {
         let postuninstall = prepared.as_ref().and_then(|p| p.postuninstall.clone());
         run("postuninstall", &postuninstall);
-        if !dry_run
-            && let Some(prepared) = &prepared
-            && let Err(err) = write_record(&prepared.record, None)
-        {
-            warn!("failed to forget the uninstall hooks of {tv}: {err:#}");
-        }
     }
     result
 }
 
-async fn prepare(
-    backend: &Arc<dyn Backend>,
-    config: &Arc<Config>,
-    tv: &ToolVersion,
-) -> Option<Prepared> {
-    let install_path = tv.install_path();
-    let identity = identity(&install_path);
+/// Say which commands removing `tv` would run, as written: rendering a template can
+/// run a command, which a dry run must not.
+pub async fn preview(config: &Arc<Config>, tv: &ToolVersion) {
+    let Some(found) = find(config, tv).await else {
+        return;
+    };
+    for (name, script) in [
+        ("preuninstall", found.commands.preuninstall),
+        ("postuninstall", found.commands.postuninstall),
+    ] {
+        if let Some(script) = script {
+            info!("Would run {name} hook of {tv}: {script}");
+        }
+    }
+}
+
+/// The commands that apply to the removal of one installation.
+struct Found {
+    record: PathBuf,
+    commands: Commands,
+    ts: Toolset,
+}
+
+async fn find(config: &Arc<Config>, tv: &ToolVersion) -> Option<Found> {
+    let identity = identity(&tv.install_path());
     let record = record_path(&identity);
     let recorded = read_record(&record);
     let configured = match config.get_tool_request_set().await {
@@ -244,15 +308,10 @@ async fn prepare(
         return None;
     }
     let ts = crate::hooks::config_toolset(config, "uninstall").await;
-    let requested = ts
-        .list_current_installed_versions(config)
-        .into_iter()
-        .map(|(_, tv)| tv)
-        .find(|other| {
-            other.request.source().path().is_some()
-                && self::identity(&other.install_path()) == identity
-        });
-    let commands = Commands::merge(requested.as_ref().map(Commands::new), recorded)?;
+    let requested = configured_installs(config, &ts)
+        .remove(&identity)
+        .unwrap_or_default();
+    let commands = Commands::merge(declared(&requested, recorded.as_ref()), recorded)?;
     // A record outlives the trust it was made under.
     if let Some(source) = &commands.source
         && !is_path_trusted(source)
@@ -264,13 +323,31 @@ async fn prepare(
         return None;
     }
 
-    let env = match hook_env(backend, config, &ts, tv, commands.source.as_deref()).await {
-        Ok(env) => env,
-        Err(err) => {
-            warn!("failed to prepare the uninstall hooks of {tv}: {err:#}");
-            return None;
-        }
-    };
+    Some(Found {
+        record,
+        commands,
+        ts,
+    })
+}
+
+async fn prepare(
+    backend: &Arc<dyn Backend>,
+    config: &Arc<Config>,
+    tv: &ToolVersion,
+) -> Option<Prepared> {
+    let Found {
+        record,
+        commands,
+        ts,
+    } = find(config, tv).await?;
+    let (env, env_remove) =
+        match hook_env(backend, config, &ts, tv, commands.source.as_deref()).await {
+            Ok(env) => env,
+            Err(err) => {
+                warn!("failed to prepare the uninstall hooks of {tv}: {err:#}");
+                return None;
+            }
+        };
     // Rendered before the removal, so a template can still refer to the version.
     let render = async |script: Option<String>| -> Option<String> {
         let script = script?;
@@ -292,6 +369,7 @@ async fn prepare(
         preuninstall: render(commands.preuninstall.clone()).await,
         postuninstall: render(commands.postuninstall.clone()).await,
         env,
+        env_remove,
     })
 }
 
@@ -301,7 +379,7 @@ async fn hook_env(
     ts: &Toolset,
     tv: &ToolVersion,
     source: Option<&Path>,
-) -> Result<Vec<(String, std::ffi::OsString)>> {
+) -> Result<(Vec<(String, std::ffi::OsString)>, BTreeSet<String>)> {
     let tv_exact = tv.clone().with_locked();
     // Each part is best effort: cleanup should run with what can still be resolved.
     let mut vars = backend
@@ -337,6 +415,9 @@ async fn hook_env(
         path_env.add(path);
     }
 
+    // A removal started from a task must not hand that task's secrets to the command.
+    let mut env_remove = BTreeSet::new();
+    mise_util::env::strip_inherited_secrets_for_child(&mut vars, &mut env_remove);
     let mut env: Vec<(String, std::ffi::OsString)> = vars
         .into_iter()
         .map(|(key, value)| (key, value.into()))
@@ -359,14 +440,10 @@ async fn hook_env(
         set("MISE_GLOBAL_CONFIG_FILE", global_config_path().into());
         set("MISE_CONFIG_ROOT", root.into());
     }
-    Ok(env)
+    Ok((env, env_remove))
 }
 
-fn execute(
-    script: &str,
-    env: &[(String, std::ffi::OsString)],
-    pr: &dyn SingleReport,
-) -> Result<()> {
+fn execute(script: &str, prepared: &Prepared, pr: &dyn SingleReport) -> Result<()> {
     let shell = Settings::get().default_inline_shell()?;
     let (program, shell_args) = shell
         .split_first()
@@ -374,12 +451,16 @@ fn execute(
     let mut runner = CmdLineRunner::new(program)
         .with_pr(pr)
         .cmd_body_args(shell_args, script);
-    for (key, value) in env {
+    for key in &prepared.env_remove {
+        runner = runner.env_remove(key);
+    }
+    for (key, value) in &prepared.env {
         runner = runner.env(key, value);
     }
     // A relative path in the command names the project's own file, wherever the
     // removal was started from.
-    let root = env
+    let root = prepared
+        .env
         .iter()
         .find(|(key, _)| key == "MISE_CONFIG_ROOT")
         .map(|(_, root)| PathBuf::from(root))
@@ -403,6 +484,21 @@ mod tests {
             postuninstall: None,
             source: Some(source.into()),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn versions_linked_to_one_directory_keep_their_own_records() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().join("cargo");
+        std::fs::create_dir(&shared).unwrap();
+        for version in ["1", "2"] {
+            std::os::unix::fs::symlink(&shared, tmp.path().join(version)).unwrap();
+        }
+        assert_ne!(
+            identity(&tmp.path().join("1")),
+            identity(&tmp.path().join("2"))
+        );
     }
 
     #[test]

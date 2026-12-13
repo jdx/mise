@@ -532,6 +532,10 @@ impl Upgrade {
             .with_args(&self.tool)
             .build(&config)
             .await?;
+        // An upgrade with nothing to install still takes in edited uninstall commands.
+        if !self.is_dry_run() {
+            tool_uninstall_hooks::refresh(&config, &ts);
+        }
         // Compute before_date once to ensure consistency when using relative durations
         let before_date = self.get_before_date()?;
         let opts = ResolveOptions {
@@ -1264,9 +1268,12 @@ impl Upgrade {
                         UninstalledToolInfo::from(&tv)
                     })
                     .collect::<Vec<_>>();
-                for hook in [Hooks::Preuninstall, Hooks::Postuninstall] {
-                    hooks::run_uninstall_hooks(config, hook, &uninstalling, true).await;
+                hooks::run_uninstall_hooks(config, Hooks::Preuninstall, &uninstalling, true).await;
+                for (o, current) in &to_remove {
+                    let tv = ToolVersion::new(o.tool_version.request.clone(), current.clone());
+                    tool_uninstall_hooks::preview(config, &tv).await;
                 }
+                hooks::run_uninstall_hooks(config, Hooks::Postuninstall, &uninstalling, true).await;
             }
             for o in &outdated {
                 miseprintln!("Would install {}@{}", o.name, o.latest);
