@@ -544,6 +544,10 @@ These are skipped without an error, so resolution commands keep working:
   [`minimum_release_age`](#minimum-release-age): a project value applies when it
   holds releases back at least as long as global or system config does, or the
   24-hour default when neither sets one. A shorter project value is ignored.
+  `MISE_MINIMUM_RELEASE_AGE`, when set, takes the place of the global value.
+- A `minimum_release_age` tool option that would shorten that wait, unless
+  global or system config declares the tool and no project requests it. To
+  shorten the wait for one command, use `--minimum-release-age`.
 - The `packslip:` backend's
   [`trust = "vendor"`](/dev-tools/backends/packslip.html#trust) option, unless a
   `[tools]` entry of global or system config sets it for the same tool, so a

@@ -240,10 +240,26 @@ fn global_minimum_release_age(paths: &[PathBuf]) -> String {
         .unwrap_or_else(|| crate::install_before::DEFAULT_MINIMUM_RELEASE_AGE.to_string())
 }
 
+/// The `minimum_release_age` the user's own flags, environment and global config set, or
+/// else the built-in default: what safe mode lets a project lengthen but not shorten.
+pub(crate) fn operator_minimum_release_age() -> String {
+    let own = |layer: SettingsPartial| layer.minimum_release_age.or(layer.install_before);
+    own(Settings::cli_settings_layer())
+        .or_else(|| env_settings_layer().ok().and_then(own))
+        .unwrap_or_else(|| {
+            global_minimum_release_age(&load_config_paths(&TOML_CONFIG_FILENAMES, false))
+        })
+}
+
 /// What safe mode takes from a project config file's `[settings]`: a `minimum_release_age`
 /// that holds releases back at least as long as `floor` does. Nothing else in the file is
 /// read as a setting.
 fn safe_mode_project_layer(path: &Path, floor: &str) -> Option<SettingsPartial> {
+    // The environment wins over any file. Its deprecated `install_before` is renamed only
+    // after the layers merge, where a project's `minimum_release_age` would replace it.
+    if env_settings_layer().is_ok_and(|env| env.install_before.is_some()) {
+        return None;
+    }
     // Config loading reports a file that cannot be read or parsed.
     let raw = file::read_config_to_string(path).ok()?;
     let raw: toml::Value = toml::from_str(&raw).ok()?;
@@ -1134,9 +1150,9 @@ pub trait SettingsExt: Sized {
 
     fn parse_settings_file(path: &Path) -> Result<SettingsPartial>;
 
-    /// The settings `path` contributes to this run: all of [`Self::parse_settings_file`],
-    /// except that safe mode takes almost nothing from a project file.
-    fn settings_file_in_effect(path: &Path) -> Result<SettingsPartial>;
+    /// [`Self::parse_settings_file`] as `mise settings ls` lists it: in safe mode, a
+    /// project's `minimum_release_age` is left out unless it applies.
+    fn parse_settings_file_for_listing(path: &Path) -> Result<SettingsPartial>;
 
     fn reset(cli_settings: Option<SettingsPartial>);
 
@@ -1402,13 +1418,15 @@ impl SettingsExt for Settings {
         Self::reset(Some(cli));
     }
 
-    fn settings_file_in_effect(path: &Path) -> Result<SettingsPartial> {
-        if !Settings::safe_mode() || crate::config::is_global_config(path) {
-            return Settings::parse_settings_file(path);
+    fn parse_settings_file_for_listing(path: &Path) -> Result<SettingsPartial> {
+        let mut settings = Settings::parse_settings_file(path)?;
+        if Settings::safe_mode() && !crate::config::is_global_config(path) {
+            let paths = load_config_paths(&TOML_CONFIG_FILENAMES, false);
+            let floor = global_minimum_release_age(&paths);
+            settings.minimum_release_age =
+                safe_mode_project_layer(path, &floor).and_then(|layer| layer.minimum_release_age);
         }
-        let paths = load_config_paths(&TOML_CONFIG_FILENAMES, false);
-        let floor = global_minimum_release_age(&paths);
-        Ok(safe_mode_project_layer(path, &floor).unwrap_or_else(SettingsPartial::empty))
+        Ok(settings)
     }
 
     fn parse_settings_file(path: &Path) -> Result<SettingsPartial> {

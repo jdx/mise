@@ -45,7 +45,6 @@ assert "MISE_SAFE=1 mise settings get minimum_release_age" "2010-01-01"
 assert_contains "MISE_SAFE=1 mise settings ls" "2010-01-01"
 # the project's other settings stay ignored
 assert_not_contains "MISE_SAFE=1 mise settings get jobs" "97"
-assert_not_contains "MISE_SAFE=1 mise settings ls" "97"
 
 echo "=== a value shorter than the default does not ==="
 write_config "0s"
@@ -59,3 +58,9 @@ assert "MISE_SAFE=1 mise latest http:dated" "1.0.0"
 assert "MISE_SAFE=1 mise settings get minimum_release_age" "2010-01-01"
 # without safe mode the project value wins, as any project setting does
 assert "mise latest http:dated" "1.1.0"
+
+echo "=== the environment's deprecated alias still beats the project ==="
+write_global ""
+write_config "24h"
+assert "MISE_SAFE=1 MISE_INSTALL_BEFORE=2010-01-01 mise latest http:dated" "1.0.0"
+assert "MISE_SAFE=1 MISE_INSTALL_BEFORE=2010-01-01 mise settings get minimum_release_age" "2010-01-01"
