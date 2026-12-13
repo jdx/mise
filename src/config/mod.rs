@@ -9050,6 +9050,41 @@ struct DeclaredTaskRoot<'a> {
     configs: Vec<&'a Arc<dyn ConfigFile>>,
     cascaded_task_config: Option<CascadedTaskConfig>,
     default_includes: Option<Vec<String>>,
+    /// Whether the tasks of this root are global ones
+    global: bool,
+}
+
+/// Whether `path` is in a task folder of the global scope: a default one, or one that a
+/// global, system or override config includes. The file need not be executable.
+pub(crate) fn is_in_global_task_include(config_files: &ConfigMap, path: &Path) -> bool {
+    is_global_task_include_path(path)
+        || declared_task_roots(config_files)
+            .iter()
+            .filter(|root| root.global)
+            .any(|root| {
+                let Ok(plan) = resolve_task_include_plan(
+                    &root.dir,
+                    &root.configs,
+                    root_cascaded_task_config(&root.configs, root.cascaded_task_config.as_ref()),
+                    root.default_includes.clone(),
+                    config_files,
+                    TaskConfigEntries::Literal,
+                ) else {
+                    return false;
+                };
+                plan.includes
+                    .iter()
+                    .filter(|include| !is_remote_task_include(include))
+                    .flat_map(|include| {
+                        expand_bounded_task_include(
+                            &plan.resolve_dir,
+                            include,
+                            &plan.excludes,
+                            plan.bounds.as_deref(),
+                        )
+                    })
+                    .any(|include| path_is_spelled_in_dir(path, &include))
+            })
 }
 
 /// The task roots that task discovery loads for the current directory, read with
@@ -9097,6 +9132,7 @@ fn declared_task_roots(config_files: &ConfigMap) -> Vec<DeclaredTaskRoot<'_>> {
         };
         push_declared_task_roots(&mut roots, &dir, configs, cascaded_task_config, None);
     }
+    let first_global = roots.len();
     // The global tasks, then the override tasks, each with configs seen once.
     let tiers = [
         (
@@ -9138,6 +9174,9 @@ fn declared_task_roots(config_files: &ConfigMap) -> Vec<DeclaredTaskRoot<'_>> {
                 default_includes,
             );
         }
+    }
+    for root in &mut roots[first_global..] {
+        root.global = true;
     }
     roots
 }
@@ -9186,6 +9225,7 @@ fn push_declared_task_roots<'a>(
                 .take()
                 .unwrap_or_else(|| folder_cascaded_task_config.clone()),
             default_includes: default_includes.take().flatten(),
+            global: false,
         });
     }
 }

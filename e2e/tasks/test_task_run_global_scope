@@ -111,3 +111,20 @@ includes = ["~/.config/mise/tasks"]
 TOML
 assert_fail "mise run --yes --no-global script"
 assert_fail "test -x '$HOME/.config/mise/tasks/script'"
+
+# Nor the other folders of the global scope: `~/mise-tasks` and a global config's includes.
+mkdir -p "$HOME/mise-tasks" "$HOME/shared-tasks"
+printf '#!/usr/bin/env bash\necho home\n' >"$HOME/mise-tasks/home-script"
+printf '#!/usr/bin/env bash\necho shared\n' >"$HOME/shared-tasks/shared-script"
+cat <<'TOML' >"$HOME/.config/mise/config.toml"
+[task_config]
+includes = ["mise-tasks", "shared-tasks"]
+TOML
+cat <<'TOML' >mise.toml
+[task_config]
+includes = ["~/mise-tasks", "~/shared-tasks"]
+TOML
+assert_fail "mise run --yes --no-global home-script"
+assert_fail "mise run --yes --no-global shared-script"
+assert_fail "test -x '$HOME/mise-tasks/home-script'"
+assert_fail "test -x '$HOME/shared-tasks/shared-script'"

@@ -222,7 +222,7 @@ async fn make_task_executable(
         find_non_executable_task_files(std::slice::from_ref(root), &excludes)
             .into_iter()
             .find(|path| {
-                !(skip_global && config::is_global_task_include_path(path))
+                !(skip_global && config::is_in_global_task_include(&config.config_files, path))
                     && Task::new(path, root, &task_dir).is_ok_and(|task| task.is_match(task_name))
             })
     }) else {
