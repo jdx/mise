@@ -151,16 +151,25 @@ impl MonorepoAffected {
                 }
             }
         }
-        // Sources that use the task's arguments cannot be known yet.
-        let sources_known = !task
+        // A source that uses the task's arguments cannot be known yet; the others can.
+        // A dependency's are already rendered with its arguments' values, so the template
+        // each was rendered from says so too.
+        let raw_sources = task.raw_sources.as_deref().unwrap_or_default();
+        let sources = task
             .sources
             .iter()
-            .any(|source| super::tera_template_has_usage_ref(source));
-        if sources_known && !task.sources.is_empty() && !self.source_paths.is_empty() {
+            .enumerate()
+            .filter(|(index, source)| {
+                !std::iter::once(*source)
+                    .chain(raw_sources.get(*index))
+                    .any(|source| super::tera_template_has_usage_ref(source))
+            })
+            .map(|(_, source)| source)
+            .collect::<Vec<_>>();
+        if !sources.is_empty() && !self.source_paths.is_empty() {
             let cwd = task_cwd(task, config).await?;
             let cwd = resolve_dirs(&lexical_normalize(&self.root.join(cwd)));
-            let patterns = task
-                .sources
+            let patterns = sources
                 .iter()
                 .flat_map(|source| resolve_pattern(&cwd, source))
                 .collect::<Vec<_>>();
@@ -178,42 +187,77 @@ impl MonorepoAffected {
         Ok(causes)
     }
 
+    /// The affected tasks that `task` depends on, directly or transitively.
+    async fn affected_dependencies(
+        &self,
+        task: &Task,
+        config: &Arc<Config>,
+        args_last: &[String],
+    ) -> Result<BTreeSet<AffectedTaskCause>> {
+        let mut causes = BTreeSet::new();
+        if task.depends.is_empty() {
+            return Ok(causes);
+        }
+        let mut task = task.clone();
+        if !args_last.is_empty() {
+            task.args.extend(args_last.iter().cloned());
+            task.trailing_args = args_last.to_vec();
+        }
+        // Only what the task needs, so leave what runs after it or orders it out of the graph.
+        task.depends_post.clear();
+        task.wait_for.clear();
+        let deps = Deps::new_for_inspection(config, vec![task]).await?;
+        for dependency in deps.depends_of_first_root() {
+            if !dependency.global
+                && (self.in_affected_project(dependency)
+                    || !self.direct_causes(dependency, config).await?.is_empty())
+            {
+                causes.insert(AffectedTaskCause::AffectedDependency {
+                    task: dependency.display_name.clone(),
+                });
+            }
+        }
+        Ok(causes)
+    }
+
     /// Whether the changes select `task`, and why. The causes are empty for a task its
     /// affected project selects, whose reasons are the project's. `args_last` are the
     /// arguments after `--`, which can name a dependency.
+    ///
+    /// This looks at every matching task, including ones the changes have nothing to do
+    /// with, so a task that cannot be checked warns instead of failing the command.
     pub async fn select(
         &self,
         task: &Task,
         config: &Arc<Config>,
         args_last: &[String],
-    ) -> Result<Option<BTreeSet<AffectedTaskCause>>> {
+    ) -> Option<BTreeSet<AffectedTaskCause>> {
         if self.in_affected_project(task) {
-            return Ok(Some(BTreeSet::new()));
+            return Some(BTreeSet::new());
         }
-        let mut causes = self.direct_causes(task, config).await?;
-        if !task.depends.is_empty() {
-            let mut task = task.clone();
-            if !args_last.is_empty() {
-                task.args.extend(args_last.iter().cloned());
-                task.trailing_args = args_last.to_vec();
-            }
-            // Only what the task needs: not what runs after it, or merely before it.
-            task.depends_post.clear();
-            task.wait_for.clear();
-            let deps = Deps::new_for_inspection(config, vec![task]).await?;
-            for dependency in deps.depends_of_first_root() {
-                if !dependency.global
-                    && (self.in_affected_project(dependency)
-                        || !self.direct_causes(dependency, config).await?.is_empty())
-                {
-                    causes.insert(AffectedTaskCause::AffectedDependency {
-                        task: dependency.display_name.clone(),
-                    });
-                }
+        let mut causes = BTreeSet::new();
+        for found in [
+            self.direct_causes(task, config).await,
+            self.affected_dependencies(task, config, args_last).await,
+        ] {
+            match found {
+                Ok(found) => causes.extend(found),
+                Err(err) => warn!(
+                    "--affected: cannot check whether {} is affected: {err:#}",
+                    task.display_name
+                ),
             }
         }
-        Ok((!causes.is_empty()).then_some(causes))
+        (!causes.is_empty()).then_some(causes)
     }
+}
+
+/// The files that changed inside the changed submodules of the checkout at `root`, which
+/// `changes` lists only as the submodules' own paths.
+pub fn submodule_file_changes(root: &Path, changes: &WorkspaceChanges) -> BTreeSet<PathBuf> {
+    let mut expanded = changes.clone();
+    add_submodule_changes(root, &mut expanded, 0);
+    expanded.paths.difference(&changes.paths).cloned().collect()
 }
 
 /// The changed files of each Git checkout a task's files are in, read once per checkout.

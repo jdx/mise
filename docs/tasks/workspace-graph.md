@@ -304,8 +304,11 @@ A matching task is also selected, whatever its project, when:
   files Git reports as changed can match, so list the generating task in
   `depends` to follow a generated or ignored file. Files that match
   `affected_ignore`, and lockfiles and root workspace manifests that mise
-  attributes to projects, do not count. Nor do `sources` that use the task's
-  arguments.
+  attributes to projects, do not count. A `sources` entry that uses the task's
+  arguments is not matched.
+
+If mise cannot resolve a task's dependencies, it warns and does not select the
+task through them.
 
 This selects the task and the tasks that depend on it. It adds no edge to the
 project graph, so the other tasks in its project stay unselected.

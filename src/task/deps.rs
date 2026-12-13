@@ -172,21 +172,21 @@ impl Deps {
         Self::new_with_cycle_limit(config, tasks, Some(1), TaskFetcher::new).await
     }
 
-    /// Every task the first root reaches through `depends`, transitively. The root's
-    /// `depends_post` and `wait_for` must be cleared, or their edges are followed too.
+    /// Every task the first root reaches through `depends` alone, transitively. The graph
+    /// also has edges for `wait_for` and `depends_post`, which are not prerequisites.
     pub(crate) fn depends_of_first_root(&self) -> Vec<&Task> {
-        let Some(root) = self
-            .all_in_creation_order()
-            .first()
-            .and_then(|task| self.node_idx(task))
-        else {
+        let Some(root) = self.creation_order.first() else {
             return vec![];
         };
-        let mut search = petgraph::visit::Dfs::new(&self.graph, root);
+        let mut seen = HashSet::from([root]);
+        let mut pending = vec![root];
         let mut tasks = vec![];
-        while let Some(index) = search.next(&self.graph) {
-            if index != root {
-                tasks.push(&self.graph[index]);
+        while let Some(key) = pending.pop() {
+            for dependency in self.dep_edges.get(key).into_iter().flatten() {
+                if seen.insert(dependency) {
+                    tasks.extend(self.tasks.get(dependency));
+                    pending.push(dependency);
+                }
             }
         }
         tasks
