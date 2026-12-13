@@ -61,15 +61,31 @@ impl Tracker {
         Self::list_unreadable_in(&TRACKED_CONFIGS)
     }
 
+    /// Fails when the list itself cannot be read, rather than reporting nothing unreadable.
     fn list_unreadable_in(dir: &Path) -> Result<Vec<PathBuf>> {
         let mut output = vec![];
-        if !dir.exists() {
+        if !dir.try_exists()? {
             return Ok(output);
         }
         for entry in read_dir(dir)? {
-            match Self::tracked_path(&entry?.path()) {
+            let entry = entry?.path();
+            // `tracked_path` alone takes an entry it may not look at for one mise did not write
+            let tracked = fs::symlink_metadata(&entry)
+                .map_err(eyre::Report::from)
+                .and_then(|_| Self::tracked_path(&entry));
+            match tracked {
                 Ok(Some(path)) if is_unreadable(&path) => output.push(path),
-                _ => {}
+                Ok(_) => {}
+                // removed by another mise since the listing
+                Err(err)
+                    if err
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) => {}
+                Err(err) => {
+                    return Err(
+                        err.wrap_err(format!("failed to read tracking entry {}", entry.display()))
+                    );
+                }
             }
         }
         Ok(output)
@@ -453,6 +469,26 @@ mod tests {
             assert!(entry.is_symlink());
         }
         fs::set_permissions(&project, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(Tracker::list_unreadable_in(&dir).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unsearchable_list_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("tracked");
+        let config = tmp.path().join("mise.toml");
+        fs::write(&config, "").unwrap();
+        let entry = track(&dir, &config);
+
+        // listable, but its entries cannot be looked at
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o400)).unwrap();
+        // root searches any directory, so there is nothing to test as root
+        if fs::symlink_metadata(&entry).is_err() {
+            assert!(Tracker::list_unreadable_in(&dir).is_err());
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(Tracker::list_unreadable_in(&dir).unwrap().is_empty());
     }
 }
