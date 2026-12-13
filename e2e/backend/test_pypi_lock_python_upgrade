@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Upgrading Python rebuilds a locked `pypi:` tool from the graph mise.lock
+# records, not from a new resolution the lockfile never sees.
+# https://github.com/jdx/mise/issues/16714
+set -euo pipefail
+
+export MISE_PYTHON_COMPILE=0
+export MISE_PYTHON_GITHUB_ATTESTATIONS=0
+export MISE_HIDE_PROGRESS=1
+
+mise install uv@0.12.10 python@3.12.11 python@3.12.12
+python3 "$ROOT/e2e/fixtures/pypi/server.py" "$PWD/index" &
+server_pid=$!
+trap 'kill "$server_pid"' EXIT
+for _ in {1..100}; do
+  [[ -s index/port ]] && break
+  sleep 0.1
+done
+port=$(cat index/port)
+
+write_config() {
+  cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[tools]
+uv = "0.12.10"
+python = "$1"
+"pypi:mise-lock-cli" = "latest"
+
+[settings]
+minimum_release_age = "0"
+pypi.registry_url = "http://127.0.0.1:$port/pypi/{}/json"
+EOF
+}
+
+write_config 3.12.11
+mise -C "$HOME" lock --global
+mise -C "$HOME" install
+assert_contains "mise -C '$HOME' exec -- lock-cli" 'dependency=1.0.0'
+
+cp "$MISE_CONFIG_DIR/locks/pypi-mise-lock-cli/1.0.0/uv.lock" before.graph
+
+# The lockfile still pins the old Python, and a new dependency has been published.
+write_config 3.12
+touch index/publish
+mise -C "$HOME" --yes upgrade python
+assert_contains "mise -C '$HOME' current python" '3.12.'
+assert_not_contains "mise -C '$HOME' current python" '3.12.11'
+assert_empty "mise -C '$HOME' ls --missing"
+assert_contains "mise -C '$HOME' exec -- lock-cli" 'dependency=1.0.0'
+assert_succeed "cmp before.graph '$MISE_CONFIG_DIR/locks/pypi-mise-lock-cli/1.0.0/uv.lock'"
