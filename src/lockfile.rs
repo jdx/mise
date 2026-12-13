@@ -6290,8 +6290,11 @@ fn configured_target_platforms(
         return Ok(None);
     };
     let mut platforms: BTreeSet<Platform> = configured.into_iter().collect();
-    if !is_global_lockfile(lockfile_path) && Settings::lockfile_platforms_from_global_config_only()?
-    {
+    // A linked global config dir can name its lockfile by the checkout's path.
+    let is_global = is_global_lockfile(lockfile_path)
+        || Config::maybe_get()
+            .is_some_and(|config| global_config_keeps_lockfile(&config, lockfile_path));
+    if !is_global && Settings::lockfile_platforms_from_global_config_only()? {
         platforms.extend(parse_platform_keys(existing_keys));
     }
     Ok(Some(platforms))

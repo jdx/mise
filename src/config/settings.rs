@@ -264,6 +264,9 @@ pub(crate) fn is_bootstrapping() -> bool {
 /// Caches the resolved `safe` value from the most recent settings load so
 static CLI_SETTINGS: Mutex<Option<SettingsPartial>> = Mutex::new(None);
 static EXPLICIT_INLINE_SHELL: RwLock<Option<bool>> = RwLock::new(None);
+/// Cached answer of `Settings::lockfile_platforms_from_global_config_only`, which every
+/// tool an install locks asks. Cleared whenever settings change.
+static LOCKFILE_PLATFORMS_GLOBAL_ONLY: RwLock<Option<bool>> = RwLock::new(None);
 /// Resolved `trusted_config_paths` entries. Unlike `canonicalize_cached` this remembers entries
 /// that don't exist: each lookup can be a slow autofs/network call, and every config checked in
 /// the process would repeat it. Cleared whenever settings change, so a path created since is seen.
@@ -1421,6 +1424,7 @@ impl SettingsExt for Settings {
 
     fn reset(cli_settings: Option<SettingsPartial>) {
         *EXPLICIT_INLINE_SHELL.write().unwrap() = None;
+        *LOCKFILE_PLATFORMS_GLOBAL_ONLY.write().unwrap() = None;
         *CLI_SETTINGS.lock().unwrap() = cli_settings;
         mise_settings::clear();
         // Clear caches that depend on settings and environment
@@ -1431,6 +1435,7 @@ impl SettingsExt for Settings {
 
     fn reload() -> Result<()> {
         *EXPLICIT_INLINE_SHELL.write().unwrap() = None;
+        *LOCKFILE_PLATFORMS_GLOBAL_ONLY.write().unwrap() = None;
         crate::config::config_file::config_root::reset();
         crate::toolset::install_state::reset_tools();
         TRUSTED_PATHS_RESOLVED.lock().unwrap().clear();
@@ -1439,6 +1444,7 @@ impl SettingsExt for Settings {
 
     fn override_with(updater: impl FnOnce(&mut SettingsPartial)) -> Result<()> {
         *EXPLICIT_INLINE_SHELL.write().unwrap() = None;
+        *LOCKFILE_PLATFORMS_GLOBAL_ONLY.write().unwrap() = None;
         let mut lock = CLI_SETTINGS.lock().unwrap();
         let previous = lock.clone();
         updater(lock.get_or_insert_with(SettingsPartial::empty));
@@ -1453,26 +1459,26 @@ impl SettingsExt for Settings {
     }
 
     fn lockfile_platforms_from_global_config_only() -> Result<bool> {
-        if env_settings_layer()?.lockfile_platforms.is_some() {
-            return Ok(false);
+        if let Some(cached) = *LOCKFILE_PLATFORMS_GLOBAL_ONLY.read().unwrap() {
+            return Ok(cached);
         }
-        // Settings warnings were already printed when these files were first loaded.
-        let _quiet = QuietIgnoredSettings::new();
-        let safe_mode = Settings::safe_mode();
-        let project_sets_it = load_config_paths(&TOML_CONFIG_FILENAMES, false)
-            .into_iter()
-            .filter(|path| !safe_mode && !crate::config::is_global_config(path))
-            .filter(|path| {
-                !matches!(
-                    super::config_file::detect_config_file_type_by_filename(path),
-                    Some(super::config_file::ConfigFileType::ToolVersions)
-                )
-            })
-            .any(|path| {
-                parse_settings_file_once(&path)
-                    .is_ok_and(|layer| layer.lockfile_platforms.is_some())
-            });
-        Ok(!project_sets_it)
+        let global_only = env_settings_layer()?.lockfile_platforms.is_none() && {
+            // Settings warnings were already printed when these files were first loaded.
+            let _quiet = QuietIgnoredSettings::new();
+            let layers_setting_it = |trust| {
+                Self::settings_layers_from(None, trust)
+                    .iter()
+                    .filter(|layer| layer.lockfile_platforms.is_some())
+                    .count()
+            };
+            // The layers the loaded settings came from, so an untrusted project file
+            // counts no more here than it did there. Any beyond the global ones is a
+            // project's.
+            layers_setting_it(SettingsTrustPolicy::TrustedOnly)
+                == layers_setting_it(SettingsTrustPolicy::GlobalOnly)
+        };
+        *LOCKFILE_PLATFORMS_GLOBAL_ONLY.write().unwrap() = Some(global_only);
+        Ok(global_only)
     }
 
     fn lockfile_platforms(&self) -> Result<Option<Vec<Platform>>> {
