@@ -69,7 +69,7 @@ pub(crate) fn required(tasks: &[Task], set: &DaemonSet) -> Result<IndexSet<Strin
             crate::task::TaskDaemons::All(true) => set
                 .daemons
                 .iter()
-                .filter(|(_, d)| !d.imported)
+                .filter(|(_, d)| !d.imported || set.is_shared(d))
                 .map(|(key, _)| key.clone())
                 .collect(),
             crate::task::TaskDaemons::One(name) => vec![name.clone()],
