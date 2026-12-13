@@ -52,12 +52,16 @@ fn required<Elf: FileHeader<Endian = Endianness>>(
     let strings_end = strings.checked_add(entry(elf::DT_STRSZ)?)?;
     let mut offset = offset_of(entry(elf::DT_VERNEED)?)?;
     let mut newest: Option<(Vec<u32>, String)> = None;
-    // Both chains are linked by forward offsets from an untrusted file: each
-    // step either moves on or ends the walk.
+    // Both chains are linked by offsets from an untrusted file, and entries may
+    // share records, so their product is not bounded by the file's size. A real
+    // table lists each 16-byte record once.
+    let mut records = data.len().ok()? / 16;
     for _ in 0..entry(elf::DT_VERNEEDNUM)? {
+        records = records.checked_sub(1)?;
         let need: &elf::Verneed<Endianness> = data.read_at(offset).ok()?;
         let mut aux_offset = offset.checked_add(need.vn_aux.get(endian).into())?;
         for _ in 0..need.vn_cnt.get(endian) {
+            records = records.checked_sub(1)?;
             let aux: &elf::Vernaux<Endianness> = data.read_at(aux_offset).ok()?;
             let name = strings.checked_add(aux.vna_name.get(endian).into())?;
             let version = data
@@ -124,6 +128,68 @@ mod tests {
         let script = dir.path().join("script");
         std::fs::write(&script, "#!/bin/sh\necho GLIBC_2.99\n").unwrap();
         assert_eq!(required_glibc(&script), None);
+    }
+
+    /// An ELF file whose `needs` version entries all list the same `versions`
+    /// records, each naming `GLIBC_2.34`.
+    fn elf_with_shared_records(needs: u16, versions: u16) -> Vec<u8> {
+        const STRINGS: u64 = 256;
+        const RECORDS: u64 = 272;
+        fn put(out: &mut Vec<u8>, value: u64, size: usize) {
+            out.extend_from_slice(&value.to_le_bytes()[..size]);
+        }
+        let len = RECORDS + 16 * u64::from(needs + versions);
+        let mut out = b"\x7fELF\x02\x01\x01".to_vec();
+        out.resize(16, 0);
+        for (value, size) in [(3, 2), (62, 2), (1, 4), (0, 8), (64, 8), (0, 8), (0, 4)] {
+            put(&mut out, value, size);
+        }
+        for value in [64, 56, 2, 0, 0, 0] {
+            put(&mut out, value, 2);
+        }
+        // PT_LOAD for the whole file, then PT_DYNAMIC.
+        for (kind, offset, size) in [(1, 0, len), (2, 176, 80)] {
+            put(&mut out, kind, 4);
+            put(&mut out, 0, 4);
+            for value in [offset, offset, offset, size, size, 8] {
+                put(&mut out, value, 8);
+            }
+        }
+        for (tag, value) in [
+            (5, STRINGS),
+            (10, 12),
+            (0x6fff_fffe, RECORDS),
+            (0x6fff_ffff, u64::from(needs)),
+            (0, 0),
+        ] {
+            put(&mut out, tag, 8);
+            put(&mut out, value, 8);
+        }
+        out.extend_from_slice(b"\0GLIBC_2.34\0");
+        out.resize(RECORDS as usize, 0);
+        for need in 0..needs {
+            put(&mut out, 1, 2);
+            put(&mut out, u64::from(versions), 2);
+            put(&mut out, 0, 4);
+            put(&mut out, 16 * u64::from(needs - need), 4);
+            put(&mut out, if need + 1 < needs { 16 } else { 0 }, 4);
+        }
+        for version in 0..versions {
+            put(&mut out, 0, 8);
+            put(&mut out, 1, 4);
+            put(&mut out, if version + 1 < versions { 16 } else { 0 }, 4);
+        }
+        out
+    }
+
+    #[test]
+    fn gives_up_on_a_table_that_revisits_its_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("elf");
+        std::fs::write(&path, elf_with_shared_records(1, 10)).unwrap();
+        assert_eq!(required_glibc(&path).as_deref(), Some("2.34"));
+        std::fs::write(&path, elf_with_shared_records(10, 10)).unwrap();
+        assert_eq!(required_glibc(&path), None);
     }
 
     #[test]
