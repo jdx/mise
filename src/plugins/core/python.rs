@@ -22,7 +22,7 @@ use crate::{dirs, file, plugins, sysconfig, versions_host};
 use async_trait::async_trait;
 use eyre::{bail, eyre};
 use itertools::Itertools;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock as Lazy;
 use std::sync::{Arc, OnceLock};
@@ -926,17 +926,23 @@ impl PythonPlugin {
             .await
             .inspect_err(|err| debug!("failed to list python-build-standalone builds: {err:#}"))
             .ok()?;
-        for (release, filenames) in python_precompiled_builds(&raw, version, &platform)
+        for release in python_precompiled_releases(&raw, version, &platform)
             .into_iter()
             .rev()
         {
             let shasums_url = format!("{PBS_RELEASE_DOWNLOAD_URL}{release}/SHA256SUMS");
-            for filename in filenames {
-                let published = fetch_checksum_from_shasums(&shasums_url, &filename).await;
-                if published.as_deref() == Some(checksum) {
-                    debug!("python {version} is pinned by checksum to {filename}");
-                    return Some((release, filename));
-                }
+            let Ok(shasums) = HTTP
+                .get_text_cached(&shasums_url)
+                .await
+                .inspect_err(|err| debug!("failed to fetch {shasums_url}: {err:#}"))
+            else {
+                continue;
+            };
+            if let Some(filename) =
+                python_precompiled_pinned_filename(&shasums, version, &release, &platform, checksum)
+            {
+                debug!("python {version} is pinned by checksum to {filename}");
+                return Some((release, filename));
             }
         }
         None
@@ -1554,22 +1560,54 @@ fn parse_python_precompiled_line(line: &str) -> Option<(String, String, String)>
     ))
 }
 
-/// The archives of `version` for `platform` in a python-build-standalone index, by release.
-fn python_precompiled_builds(
-    manifest: &str,
-    version: &str,
-    platform: &str,
-) -> BTreeMap<String, Vec<String>> {
-    let mut builds: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (_, release, filename) in manifest
+/// The releases with a build of `version` for `platform` in a python-build-standalone index.
+fn python_precompiled_releases(manifest: &str, version: &str, platform: &str) -> BTreeSet<String> {
+    manifest
         .lines()
         .filter(|line| line.contains(platform))
         .flat_map(parse_python_precompiled_line)
         .filter(|(candidate, _, _)| candidate == version)
-    {
-        builds.entry(release).or_default().push(filename);
-    }
-    builds
+        .map(|(_, release, _)| release)
+        .collect()
+}
+
+/// The archive in a release's `SHA256SUMS` that has `checksum` and is `release`'s build of
+/// `version` for the OS of `platform`. Any x86_64 microarchitecture level counts: the lock may
+/// pin an `x86_64_v3` build where `platform` names the baseline one, or the other way around.
+fn python_precompiled_pinned_filename(
+    shasums: &str,
+    version: &str,
+    release: &str,
+    platform: &str,
+    checksum: &str,
+) -> Option<String> {
+    let family = |arch: &str| {
+        ["_v2", "_v3", "_v4"]
+            .iter()
+            .find_map(|level| arch.strip_suffix(level))
+            .unwrap_or(arch)
+            .to_string()
+    };
+    let (arch, os) = platform.split_once('-')?;
+    let digest = checksum.strip_prefix("sha256:")?;
+    let prefix = format!("cpython-{version}+{release}-");
+    crate::hash::parse_shasums(shasums)
+        .into_iter()
+        .filter(|(filename, hash)| {
+            hash.eq_ignore_ascii_case(digest)
+                && parse_python_precompiled_line(filename).is_some()
+                && filename
+                    .strip_prefix(&prefix)
+                    .and_then(|rest| rest.split_once('-'))
+                    .is_some_and(|(candidate, rest)| {
+                        family(candidate) == family(arch)
+                            && rest
+                                .strip_prefix(os)
+                                .is_some_and(|rest| rest.starts_with('-'))
+                    })
+        })
+        .map(|(filename, _)| filename)
+        .min()
 }
 
 /// The `<arch>-<os>` python-build-standalone names `target`'s builds with. Settings decide for
@@ -2232,17 +2270,45 @@ plugins/python-build/share/python-build/patches/3.14.5/foo.patch
     }
 
     #[test]
-    fn lists_python_precompiled_builds_by_release() {
+    fn lists_python_precompiled_releases() {
         let manifest = "\
 cpython-3.12.16+20261208-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz
 cpython-3.12.16+20261201-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz
 cpython-3.12.16+20261201-x86_64-unknown-linux-gnu-install_only.tar.gz
-cpython-3.12.16+20261201-x86_64_v3-unknown-linux-gnu-install_only.tar.gz
 cpython-3.12.15+20261123-x86_64-unknown-linux-gnu-install_only.tar.gz
 ";
-        let builds = python_precompiled_builds(manifest, "3.12.16", "x86_64-unknown-linux-gnu");
-        assert_eq!(builds.keys().collect::<Vec<_>>(), ["20261201", "20261208"]);
-        assert_eq!(builds["20261201"].len(), 2);
+        let releases = python_precompiled_releases(manifest, "3.12.16", "x86_64-unknown-linux-gnu");
+        assert_eq!(
+            releases.into_iter().collect::<Vec<_>>(),
+            ["20261201", "20261208"]
+        );
+    }
+
+    #[test]
+    fn finds_python_precompiled_archive_by_checksum_across_x86_64_levels() {
+        let digest = "a".repeat(64);
+        let checksum = format!("sha256:{digest}");
+        let filename = "cpython-3.12.16+20261201-x86_64_v3-unknown-linux-gnu-install_only.tar.gz";
+        let shasums = format!("{digest}  {filename}\n");
+        let find = |platform: &str| {
+            python_precompiled_pinned_filename(&shasums, "3.12.16", "20261201", platform, &checksum)
+        };
+        for platform in ["x86_64-unknown-linux-gnu", "x86_64_v2-unknown-linux-gnu"] {
+            assert_eq!(find(platform).as_deref(), Some(filename));
+        }
+        let uppercase = format!("sha256:{}", digest.to_uppercase());
+        assert!(
+            python_precompiled_pinned_filename(
+                &shasums,
+                "3.12.16",
+                "20261201",
+                "x86_64-unknown-linux-gnu",
+                &uppercase
+            )
+            .is_some()
+        );
+        assert_eq!(find("x86_64-unknown-linux-musl"), None);
+        assert_eq!(find("aarch64-unknown-linux-gnu"), None);
     }
 
     #[test]
