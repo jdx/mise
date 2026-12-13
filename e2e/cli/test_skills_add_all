@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+
+# `mise skills add --all` writes an entry for each skill in a directory of a
+# repository. The fixtures are skills jdx/hk and this repository held at a
+# commit.
+hk=06dd1db4f1dfb9d39fb39438bb127426fb9530c8
+mise_sha=0fcd81954543cce79e4777fda01ad3d32872efcf
+
+mkdir project
+cd project || exit 1
+git init -q .
+cat >mise.toml <<EOF
+[settings]
+lockfile = true
+EOF
+
+# without a directory, `skills` is searched
+assert_contains "mise skills add --all --dry-run github:jdx/hk --ref $hk 2>&1" "Would add skill hk-debug"
+assert_not_contains "cat mise.toml" "skills"
+assert_fail "mise skills add --all github:jdx/hk skills/hk-debug --ref $hk" "add it without --all"
+assert_fail "mise skills add --all github:jdx/mise src --ref $mise_sha" "no skill found"
+assert_fail "mise skills add --all --name x github:jdx/hk" "--name"
+
+assert_succeed "mise skills add --all github:jdx/hk --ref $hk"
+assert_contains "cat mise.toml" "[skills.hk-configure]"
+assert_contains "cat mise.toml" "[skills.hk-debug]"
+assert_contains "cat mise.lock" "[[skills.hk-configure]]"
+assert_contains "cat mise.lock" "[[skills.hk-debug]]"
+
+# A lock entry left from a removed declaration gives way to the listed commit.
+old=81f19c7fe800cde61b2b0903160b5b6642ff68b4
+sed -i.bak "s/ref = \"$hk\"/ref = \"main\"/" mise.toml mise.lock
+sed -i.bak "s/commit = \"$hk\"/commit = \"$old\"/" mise.lock
+cat >mise.toml <<EOF
+[settings]
+lockfile = true
+EOF
+assert_succeed "mise skills add --all github:jdx/hk --ref main"
+assert_not_contains "cat mise.lock" "$old"
+
+# What is declared is left as it is, and the rest of a directory is added.
+cat >mise.toml <<EOF
+[settings]
+lockfile = true
+
+[skills.pr-description]
+source = "github:jdx/hk"
+path = "skills/hk-debug"
+ref = "$hk"
+EOF
+assert_contains "mise skills add --all https://github.com/jdx/mise/tree/$mise_sha/.agents/skills 2>&1" "left as they are: pr-description"
+assert_contains "cat mise.toml" "[skills.registry-submission]"
+assert_contains "cat mise.toml" 'path = ".agents/skills/registry-submission"'
+assert_contains "cat mise.toml" 'path = "skills/hk-debug"'
+assert_contains "cat mise.lock" "[[skills.registry-submission]]"
+cp mise.toml mise.toml.before
+assert_succeed "mise skills add --all github:jdx/mise .agents/skills --ref $mise_sha"
+assert_succeed "cmp mise.toml mise.toml.before"
+
+# A skill another global file declares is not declared a second time.
+mkdir -p "$MISE_CONFIG_DIR/conf.d"
+cat >"$MISE_CONFIG_DIR/conf.d/skills.toml" <<EOF
+[skills.hk-debug]
+source = "github:jdx/hk"
+ref = "$hk"
+EOF
+assert_succeed "mise skills add --global --all github:jdx/hk --ref $hk"
+assert_contains "cat $MISE_CONFIG_DIR/config.toml" "[skills.hk-configure]"
+assert_not_contains "cat $MISE_CONFIG_DIR/config.toml" "hk-debug"
+
+# An override file replaces what the global config says, so what it declares is
+# still added there.
+cat >"$MISE_CONFIG_DIR/config.override.toml" <<EOF
+[skills.hk-configure]
+source = "github:jdx/hk"
+ref = "$hk"
+EOF
+rm "$MISE_CONFIG_DIR/config.toml"
+assert_succeed "mise skills add --global --all github:jdx/hk --ref $hk"
+assert_contains "cat $MISE_CONFIG_DIR/config.toml" "[skills.hk-configure]"
+
+# Skills that cannot be locked are taken out of the config again, so that a
+# rerun adds them. A lockfile that is a directory cannot be written.
+mkdir ../unlockable
+cd ../unlockable || exit 1
+git init -q .
+printf '[settings]\nlockfile = true\n' >mise.toml
+cp mise.toml mise.toml.before
+mkdir mise.lock
+assert_fail "mise skills add --all github:jdx/hk --ref $hk"
+assert_succeed "cmp mise.toml mise.toml.before"
+
+# A config that is a link to a file still to be made stays one.
+rm mise.toml mise.toml.before
+ln -s target.toml mise.toml
+assert_fail "MISE_LOCKFILE=1 mise skills add --all github:jdx/hk --ref $hk"
+assert_succeed "test -L mise.toml"
+assert_fail "test -e target.toml"

@@ -7610,6 +7610,8 @@ alone is the skill whose SKILL.md is at its root. Each skill is fetched,
 written to `[skills]` under its directory's name (the repository's for the
 root), and recorded in `mise.lock` as `mise install` would. Nothing is
 written if one of them cannot be fetched. An entry that already has the name is replaced.
+With `--all`, every skill in a directory of the repository is added instead,
+and entries that are already there are kept.
 
 See https://mise.jdx.dev/dev-tools/packslip-resources.html#adding-skills
 """#
@@ -7629,6 +7631,13 @@ The branch, tag or commit to write as `ref`
 Without it, a URL gives its own and `github:owner/repo` follows the default branch. With a URL whose branch name holds a `/`, it says where the name ends.
 """#
             arg <REF>
+        }
+        flag --all help="Add every skill in the directories named, or in `skills` when none is named" conflicts=--name {
+            long_help #"""
+Add every skill in the directories named, or in `skills` when none is named
+
+Only their direct children that hold a SKILL.md are added. A skill that is already declared is left as it is, so running it again adds what the repository has gained.
+"""#
         }
         flag --name help="The name to add the skill under, over its directory's" {
             arg <NAME>
@@ -7651,6 +7660,7 @@ For a host in the `github.enterprise_hosts` setting, its URL or `github:host/own
         arg "[PATH]…" help="Directories of the repository that each hold a SKILL.md; `.` for the root" required=#false var=#true
         example "mise skills add https://github.com/anthropics/skills/tree/main/skills/pdf" help="Add the skill a URL points to"
         example "mise skills add github:jdx/hk skills/hk-configure skills/hk-debug" help="Add several skills of one repository"
+        example "mise skills add --all github:anthropics/skills" help="Add every skill in a repository's `skills` directory"
         example "mise skills add -g https://github.com/org/repo/tree/v1.2.0/skills/foo" help="Add a skill to the global config"
         complete path type=path
     }
