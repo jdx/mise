@@ -267,12 +267,17 @@ fn first_on_path<'a>(bin_name: &str, dirs: impl Iterator<Item = &'a PathBuf>) ->
 fn bin_behind_wrapper_dirs(bin_name: &str) -> Option<PathBuf> {
     // `env::PATH` is this `PATH` without what a parent mise added, the wrapper directory and
     // the tool directories included, so it is not what the lookup ran on.
-    let bin = first_on_path(
-        looked_up_name(bin_name),
+    program_on(
+        bin_name,
         env::PATH_NON_PRISTINE
             .iter()
             .filter(|dir| !file::is_command_wrapper_dir(dir)),
-    )?;
+    )
+}
+
+/// The first `bin_name` on `dirs`, unless it is one of mise's shims.
+fn program_on<'a>(bin_name: &str, dirs: impl Iterator<Item = &'a PathBuf>) -> Option<PathBuf> {
+    let bin = first_on_path(looked_up_name(bin_name), dirs)?;
     let mise_bin = file::canonicalize_or_self(&env::MISE_BIN);
     let is_mise_shim = is_shim_file(&bin)
         || file::is_active_mise_shim(&bin)
@@ -401,28 +406,8 @@ async fn command_wrapper_for(
     let Some((name, wrapper)) = wrapper else {
         return Ok(None);
     };
-    // Like the file's other values, a wrapper renders with its file's `config_root` and resolves
-    // relative paths from the file's directory.
-    let source = command_wrapper_source(&config.config_files, name)?;
-    let dir = match source.as_deref().and_then(Path::parent) {
-        Some(dir) => dir.to_path_buf(),
-        None => env::current_dir()?,
-    };
-    let with_source = |ctx: &tera::Context| {
-        let mut ctx = ctx.clone();
-        if let Some(source) = &source {
-            insert_config_file_template_vars(&mut ctx, source);
-        }
-        ctx
-    };
-    // `command` renders from `vars` and the process environment only: the full toolset context
-    // needs the project's tools installed, and the command may be what installs them.
-    let command = render_template(
-        wrapper.command(),
-        &with_source(&config.tera_ctx),
-        &dir,
-        source.as_deref(),
-    )?;
+    let (source, dir) = wrapper_source(config, name)?;
+    let command = render_wrapper_command(config, wrapper, source.as_deref(), &dir)?;
     if command.trim().is_empty() {
         bail!(
             "command wrapper command rendered blank: {:?}",
@@ -453,7 +438,7 @@ async fn command_wrapper_for(
         })));
     }
     // The toolset context carries the resolved project `[env]`, which `config.tera_ctx` lacks.
-    let mut ctx = with_source(ts.tera_ctx(config).await?);
+    let mut ctx = with_source(ts.tera_ctx(config).await?.clone(), source.as_deref());
     // What the user typed after the command name, for `args` and `env` only.
     ctx.insert("argv", call_args);
     let args = wrapper
@@ -476,6 +461,42 @@ async fn command_wrapper_for(
         args,
         env,
     })))
+}
+
+/// The file that declares the wrapper for `name`, and the directory its values render from.
+/// Like the file's other values, a wrapper renders with its file's `config_root` and resolves
+/// relative paths from the file's directory.
+fn wrapper_source(config: &Config, name: &str) -> Result<(Option<PathBuf>, PathBuf)> {
+    let source = command_wrapper_source(&config.config_files, name)?;
+    let dir = match source.as_deref().and_then(Path::parent) {
+        Some(dir) => dir.to_path_buf(),
+        None => env::current_dir()?,
+    };
+    Ok((source, dir))
+}
+
+/// `ctx` with the variables of the file that declares the wrapper.
+fn with_source(mut ctx: tera::Context, source: Option<&Path>) -> tera::Context {
+    if let Some(source) = source {
+        insert_config_file_template_vars(&mut ctx, source);
+    }
+    ctx
+}
+
+/// `command` renders from `vars` and the process environment only: the full toolset context
+/// needs the project's tools installed, and the command may be what installs them.
+fn render_wrapper_command(
+    config: &Config,
+    wrapper: &CommandWrapper,
+    source: Option<&Path>,
+    dir: &Path,
+) -> Result<String> {
+    render_template(
+        wrapper.command(),
+        &with_source(config.tera_ctx.clone(), source),
+        dir,
+        source,
+    )
 }
 
 /// Render a wrapper value as a template, so a wrapper can use `vars` and the path functions
@@ -503,9 +524,34 @@ fn wraps_itself(config: &Config, ts: &Toolset, shim_name: &str) -> Result<bool> 
         &config.config_files,
         ts.versions.values().flat_map(|versions| &versions.requests),
     )?;
-    Ok(wrappers.iter().any(|(name, wrapper)| {
-        same_command_name(name, shim_name) && same_command_name(wrapper.command(), shim_name)
-    }))
+    let Some((name, wrapper)) = wrappers
+        .iter()
+        .find(|(name, _)| same_command_name(name, shim_name))
+    else {
+        return Ok(false);
+    };
+    let (source, dir) = wrapper_source(config, name)?;
+    let command = render_wrapper_command(config, wrapper, source.as_deref(), &dir)?;
+    Ok(same_command_name(&command, shim_name))
+}
+
+/// The program a wrapper naming itself ran, for what it starts under its own name: looked up as
+/// `mise x` looks it up, with the directories mise adds ahead of the inherited ones.
+async fn self_wrapped_program(
+    config: &Arc<Config>,
+    ts: &Toolset,
+    bin_name: &str,
+) -> Result<Option<PathBuf>> {
+    let (_, _, configured) = ts.env_with_path_removals_and_paths(config).await?;
+    let shims = file::ShimsDirs::current();
+    let (added, inherited): (Vec<_>, Vec<_>) = env::PATH_NON_PRISTINE
+        .iter()
+        .filter(|dir| !file::is_command_wrapper_dir(dir) && !shims.contains(dir))
+        .partition(|dir| {
+            configured.iter().any(|path| file::paths_eq(path, dir))
+                || !env::PATH.iter().any(|path| file::paths_eq(path, dir))
+        });
+    Ok(program_on(bin_name, added.into_iter().chain(inherited)))
 }
 
 /// Shell completion invokes `usage complete-word` through the `usage` shim, and a usage-rs
@@ -553,14 +599,20 @@ async fn which_shim(
     }
     // No wrapper here, so a shim in the wrapper directory is another project's: pass the command
     // on. `mise x -- <name>` never picks such a shim, so this is a lookup on `PATH`.
-    // The same goes for what a wrapper naming itself starts under its own name: the program the
-    // wrapper ran is behind the wrapper directory, perhaps in a `_.path` or venv directory.
-    if (!is_active_command_wrapper(shim_name) || wraps_itself(config, &ts, shim_name)?)
-        && invoked_from_wrapper_dir(bin_name, &env::PATH_NON_PRISTINE)
-        && let Some(bin) = bin_behind_wrapper_dirs(bin_name)
-    {
-        trace!("shim[{bin_name}] PATH {bin}", bin = display_path(&bin));
-        return Ok((ShimCommand::PathLookup(bin), ts));
+    // What a wrapper naming itself starts under its own name gets the program the wrapper ran,
+    // which may be in a `_.path` or venv directory.
+    if invoked_from_wrapper_dir(bin_name, &env::PATH_NON_PRISTINE) {
+        let bin = if !is_active_command_wrapper(shim_name) {
+            bin_behind_wrapper_dirs(bin_name)
+        } else if wraps_itself(config, &ts, shim_name)? {
+            self_wrapped_program(config, &ts, bin_name).await?
+        } else {
+            None
+        };
+        if let Some(bin) = bin {
+            trace!("shim[{bin_name}] PATH {bin}", bin = display_path(&bin));
+            return Ok((ShimCommand::PathLookup(bin), ts));
+        }
     }
     // A configured tool may intentionally override an executable bundled by another installed
     // tool (for example, a pinned npm overrides Node's npm). Install a missing provider declared
