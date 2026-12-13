@@ -513,6 +513,8 @@ impl PythonPlugin {
         {
             debug!("using lockfile URL for platform {platform_key}: {url}");
             url
+        } else if let Some((tag, filename)) = self.find_locked_build(tv, &platform_key).await {
+            format!("{PBS_RELEASE_DOWNLOAD_URL}{tag}/{filename}")
         } else {
             let precompiled_versions = self.fetch_precompiled_remote_versions().await?;
             let precompile_info = precompiled_versions
@@ -865,28 +867,14 @@ impl PythonPlugin {
         locked_filename: Option<&str>,
     ) -> eyre::Result<Option<(String, String)>> {
         let settings = Settings::get();
-
-        // Use settings-aware arch/os for the current platform,
-        // target-based defaults for other platforms
-        let (arch, os) = if target.is_current() {
-            (python_arch(&settings).to_string(), python_os(&settings))
-        } else {
-            (
-                python_arch_for_target(target).to_string(),
-                python_os_for_target(target).to_string(),
-            )
-        };
-
-        let platform = format!("{arch}-{os}");
-        let url_path = format!("python-precompiled-{arch}-{os}.gz");
+        let platform = python_precompiled_platform_for_target(&settings, target);
+        let url_path = format!("python-precompiled-{platform}.gz");
         let raw = versions_host::python_precompiled(&url_path).await?;
 
         let flavor = settings.python.precompiled_flavor.clone();
 
-        // Prefer the PBS artifact already recorded in the lockfile so a plain
-        // `mise lock` refreshes the same artifact. `mise lock --bump` resolves
-        // without the existing lockfile, so locked_filename is None and the
-        // newest build wins.
+        // Prefer the PBS artifact already recorded in the lockfile so refreshing
+        // an entry keeps the same artifact.
         let result =
             select_python_precompiled(&raw, version, &platform, flavor.as_deref(), locked_filename);
         if let Some(locked_filename) = locked_filename
@@ -899,6 +887,59 @@ impl PythonPlugin {
             );
         }
         Ok(result)
+    }
+
+    /// The build `tv`'s lockfile entry for `platform_key` pins by checksum alone, which
+    /// safe mode does to a project lockfile. python-build-standalone rebuilds a version in
+    /// later releases, so the newest build is not the one pinned once it has done so.
+    /// `None` when the entry is not like that, or no build has its checksum.
+    async fn find_locked_build(
+        &self,
+        tv: &ToolVersion,
+        platform_key: &str,
+    ) -> Option<(String, String)> {
+        let checksum = tv
+            .lock_platforms
+            .get(platform_key)
+            .filter(|pi| pi.is_pinned_without_url())
+            .and_then(|pi| pi.checksum.as_deref())?;
+        let target = PlatformTarget::from_current();
+        self.find_precompiled_by_checksum(&tv.version, &target, checksum)
+            .await
+    }
+
+    /// The `(release, filename)` of the build of `version` for `target` that has `checksum`,
+    /// looked up in the `SHA256SUMS` of each release holding one, newest first.
+    async fn find_precompiled_by_checksum(
+        &self,
+        version: &str,
+        target: &PlatformTarget,
+        checksum: &str,
+    ) -> Option<(String, String)> {
+        // SHA256SUMS can only answer for a sha256 pin.
+        if !checksum.starts_with("sha256:") {
+            return None;
+        }
+        let platform = python_precompiled_platform_for_target(&Settings::get(), target);
+        let url_path = format!("python-precompiled-{platform}.gz");
+        let raw = versions_host::python_precompiled(&url_path)
+            .await
+            .inspect_err(|err| debug!("failed to list python-build-standalone builds: {err:#}"))
+            .ok()?;
+        for (release, filenames) in python_precompiled_builds(&raw, version, &platform)
+            .into_iter()
+            .rev()
+        {
+            let shasums_url = format!("{PBS_RELEASE_DOWNLOAD_URL}{release}/SHA256SUMS");
+            for filename in filenames {
+                let published = fetch_checksum_from_shasums(&shasums_url, &filename).await;
+                if published.as_deref() == Some(checksum) {
+                    debug!("python {version} is pinned by checksum to {filename}");
+                    return Some((release, filename));
+                }
+            }
+        }
+        None
     }
 
     fn github_attestations_enabled() -> bool {
@@ -1301,11 +1342,28 @@ impl Backend for PythonPlugin {
             .and_then(|info| info.url.as_deref())
             .and_then(|url| python_precompiled_filename_from_url(url, version));
 
-        // Look up the precompiled release for this version and target platform
-        let Some((tag, filename)) = self
-            .fetch_precompiled_for_target(version, target, locked_filename.as_deref())
-            .await?
-        else {
+        // A checksum-only entry (safe mode keeps no URL) pins a build. Only that build may
+        // replace the entry: a newer one would re-pin it.
+        let pinned = tv
+            .lock_platforms
+            .get(&target.to_key())
+            .filter(|pi| pi.is_pinned_without_url());
+        let build = if let Some(pinned) = pinned
+            && let Some(checksum) = pinned.checksum.as_deref()
+        {
+            match self
+                .find_precompiled_by_checksum(version, target, checksum)
+                .await
+            {
+                Some(build) => Some(build),
+                None => return Ok(pinned.clone()),
+            }
+        } else {
+            // Look up the precompiled release for this version and target platform
+            self.fetch_precompiled_for_target(version, target, locked_filename.as_deref())
+                .await?
+        };
+        let Some((tag, filename)) = build else {
             return Ok(PlatformInfo::default());
         };
 
@@ -1494,6 +1552,38 @@ fn parse_python_precompiled_line(line: &str) -> Option<(String, String, String)>
         caps[2].to_string(),
         caps[0].to_string(),
     ))
+}
+
+/// The archives of `version` for `platform` in a python-build-standalone index, by release.
+fn python_precompiled_builds(
+    manifest: &str,
+    version: &str,
+    platform: &str,
+) -> BTreeMap<String, Vec<String>> {
+    let mut builds: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (_, release, filename) in manifest
+        .lines()
+        .filter(|line| line.contains(platform))
+        .flat_map(parse_python_precompiled_line)
+        .filter(|(candidate, _, _)| candidate == version)
+    {
+        builds.entry(release).or_default().push(filename);
+    }
+    builds
+}
+
+/// The `<arch>-<os>` python-build-standalone names `target`'s builds with. Settings decide for
+/// the current platform, the target's own values for every other one.
+fn python_precompiled_platform_for_target(settings: &Settings, target: &PlatformTarget) -> String {
+    if target.is_current() {
+        format!("{}-{}", python_arch(settings), python_os(settings))
+    } else {
+        format!(
+            "{}-{}",
+            python_arch_for_target(target),
+            python_os_for_target(target)
+        )
+    }
 }
 
 fn select_python_precompiled(
@@ -2139,6 +2229,20 @@ plugins/python-build/share/python-build/patches/3.14.5/foo.patch
                 "{url}"
             );
         }
+    }
+
+    #[test]
+    fn lists_python_precompiled_builds_by_release() {
+        let manifest = "\
+cpython-3.12.16+20261208-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz
+cpython-3.12.16+20261201-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz
+cpython-3.12.16+20261201-x86_64-unknown-linux-gnu-install_only.tar.gz
+cpython-3.12.16+20261201-x86_64_v3-unknown-linux-gnu-install_only.tar.gz
+cpython-3.12.15+20261123-x86_64-unknown-linux-gnu-install_only.tar.gz
+";
+        let builds = python_precompiled_builds(manifest, "3.12.16", "x86_64-unknown-linux-gnu");
+        assert_eq!(builds.keys().collect::<Vec<_>>(), ["20261201", "20261208"]);
+        assert_eq!(builds["20261201"].len(), 2);
     }
 
     #[test]

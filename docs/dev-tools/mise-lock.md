@@ -218,6 +218,11 @@ does not install anything or change `mise.toml`. Exact pins resolve to
 themselves and stay as they are; use [`mise upgrade --bump`](/cli/upgrade.html)
 to rewrite pins in `mise.toml`.
 
+A tool whose version does not change keeps its locked URL and checksum, even
+when the publisher has since rebuilt that version, as python-build-standalone
+does for Python. To take the newer build, remove the tool's entry from
+`mise.lock` and run `mise lock`.
+
 ```sh
 # mise.toml has node = "24", locked at 24.10.0, and 24.11.0 is out
 mise lock --bump             # mise.lock now has 24.11.0; mise.toml still says "24"
