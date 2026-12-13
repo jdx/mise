@@ -237,7 +237,13 @@ pub(crate) async fn apply_defaults_with_report(
         skipped_reason: None,
         follow_up: hint,
     };
-    Ok((report, unwritten_error(&unwritten)))
+    let write_error = unwritten_error(&unwritten);
+    // said here as well, since a later step that fails ends the run before
+    // the caller reports it
+    if let Some(err) = &write_error {
+        warn!("defaults: {err}");
+    }
+    Ok((report, write_error))
 }
 
 fn unwritten_error(unwritten: &[system::defaults::UnwrittenDomain]) -> Option<eyre::Report> {

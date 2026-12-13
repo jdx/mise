@@ -1739,30 +1739,53 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn test_unwritable_container_does_not_stop_other_domains() {
-        let id = uuid::Uuid::now_v7();
-        let blocked = format!("com.mise.blocked-test.{id}");
-        let other = format!("com.mise.unblocked-test.{id}");
-        let request = |domain: &str| DefaultsRequest {
-            domain: domain.to_string(),
-            ..scoped("", DefaultsScope::User, HostScope::Any)
-        };
-        // a file where the container keeps its data cannot be written into
-        let container = macos::preferences_home()
-            .join("Library/Containers")
-            .join(&blocked);
-        std::fs::create_dir_all(&container).unwrap();
-        std::fs::write(container.join("Data"), "").unwrap();
-        let requests = [request(&blocked), request(&other)];
-        let result = write_all(&requests);
-        let current = read(&other, "Key", HostScope::Any);
-        macos::remove(&other, "Key", HostScope::Any).unwrap();
-        std::fs::remove_dir_all(&container).unwrap();
-        let unwritten = result.unwrap();
-        assert_eq!(unwritten.len(), 1, "{unwritten:?}");
-        assert_eq!(unwritten[0].keys, ["Key"]);
-        assert!(unwritten[0].covers(&requests[0]));
-        assert!(!unwritten[0].covers(&requests[1]));
-        assert_eq!(current.unwrap(), Some(plist::Value::Boolean(true)));
+        use std::os::unix::fs::PermissionsExt;
+        // a file where the container keeps its data fails while its folder is
+        // made; a read-only preferences folder fails when it is synchronized
+        for fails_to_synchronize in [false, true] {
+            let id = uuid::Uuid::now_v7();
+            let blocked = format!("com.mise.blocked-test.{id}");
+            let other = format!("com.mise.unblocked-test.{id}");
+            let request = |domain: &str| DefaultsRequest {
+                domain: domain.to_string(),
+                ..scoped("", DefaultsScope::User, HostScope::Any)
+            };
+            let container = macos::preferences_home()
+                .join("Library/Containers")
+                .join(&blocked);
+            let prefs = container.join("Data/Library/Preferences");
+            let set_mode = |mode| {
+                std::fs::set_permissions(&prefs, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            if fails_to_synchronize {
+                std::fs::create_dir_all(&prefs).unwrap();
+                set_mode(0o500);
+            } else {
+                std::fs::create_dir_all(&container).unwrap();
+                std::fs::write(container.join("Data"), "").unwrap();
+            }
+            // the blocked domain is first, so the other is written after its failure
+            let requests = [request(&blocked), request(&other)];
+            let result = write_all(&requests);
+            let current = read(&other, "Key", HostScope::Any);
+            macos::remove(&other, "Key", HostScope::Any).unwrap();
+            if fails_to_synchronize {
+                set_mode(0o700);
+            }
+            std::fs::remove_dir_all(&container).unwrap();
+            let unwritten = result.unwrap();
+            assert_eq!(unwritten.len(), 1, "{unwritten:?}");
+            assert_eq!(unwritten[0].keys, ["Key"]);
+            assert!(unwritten[0].covers(&requests[0]));
+            assert!(!unwritten[0].covers(&requests[1]));
+            let error = unwritten[0].error.to_string();
+            assert_eq!(
+                error.starts_with("failed to synchronize"),
+                fails_to_synchronize,
+                "{error}"
+            );
+            assert_eq!(current.unwrap(), Some(plist::Value::Boolean(true)));
+        }
     }
 
     /// The sandbox round trip expects ByHost files named with this UUID, so it must match
