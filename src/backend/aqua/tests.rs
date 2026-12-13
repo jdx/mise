@@ -2295,13 +2295,24 @@ fn test_rename_exe_does_not_suggest_a_name_the_package_already_has() {
         .to_string();
     assert!(err.contains("rename_exe = {"), "{err}");
 
-    // On Windows the installed names have `.exe`, which the option may omit.
+    // Only Windows lets a command leave its suffix out.
     let links = AquaBackend::srcs_for_platform(&pkg, "1.0.0", root, "windows", "amd64").unwrap();
-    for name in ["kubectl-krew", "kubectl-krew.exe"] {
+    for (name, not_needed) in [("kubectl-krew.exe", true), ("kubectl-krew", cfg!(windows))] {
         let err = AquaBackend::renamed_links(links.clone(), &toml::Value::String(name.into()))
             .unwrap_err()
             .to_string();
-        assert!(err.contains("hint: remove rename_exe"), "{err}");
+        assert_eq!(err.contains("hint: remove rename_exe"), not_needed, "{err}");
+    }
+    for file in ["tool.cmd", "tool.exe"] {
+        let pkg = files_pkg(&[(file, None), ("other", None)]);
+        let err = renamed_dsts(&pkg, root, r#""tool""#)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err.contains("hint: remove rename_exe"),
+            cfg!(windows),
+            "{err}"
+        );
     }
 }
 
