@@ -353,13 +353,16 @@ impl Toolset {
                 if tvl.requests.contains(tr) {
                     continue;
                 }
-                // Use matching config options when available. If selection is
-                // ambiguous, preserve options already carried by the request.
+                // A late request (such as one from `mise use`) needs the original
+                // declaration, not options borrowed by the active env version.
+                let candidates = if matches!(tvl.source, ToolSource::Environment(..)) {
+                    self.pre_env_requests.get(tr.ba()).unwrap_or(&tvl.requests)
+                } else {
+                    &tvl.requests
+                };
+                // If selection is ambiguous, preserve options already on the request.
                 if let Some(config_options) =
-                    super::tool_request_set::configured_options_for_runtime_request(
-                        &tvl.requests,
-                        tr,
-                    )
+                    super::tool_request_set::configured_options_for_runtime_request(candidates, tr)
                 {
                     tr.apply_config_options(config_options);
                 }
