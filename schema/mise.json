@@ -12126,6 +12126,15 @@
               "type": "string",
               "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$"
             }
+          },
+          "dirs": {
+            "type": "array",
+            "description": "the directories `mise skills sync` links the skill into, from those of the `skills.dirs` setting (`skills.global_dirs` for a global skill); every one of them when omitted",
+            "items": {
+              "type": "string",
+              "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$"
+            },
+            "minItems": 1
           }
         },
         "required": ["source"],
