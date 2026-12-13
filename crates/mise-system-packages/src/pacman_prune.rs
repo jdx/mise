@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
 use eyre::{Result, WrapErr, bail};
 use mise_ui::sudo;
@@ -95,7 +96,7 @@ pub async fn prune_plan(scope: PruneScope, keep: &[String]) -> Result<Vec<PruneP
         .collect::<HashSet<_>>();
     let mut keep = keep.to_vec();
     keep.extend(ALWAYS_KEEP.iter().map(|name| name.to_string()));
-    keep.extend(kernel_packages(Path::new("/usr/lib/modules"))?);
+    keep.extend(owners(&kernel_files(Path::new("/usr/lib/modules"))?).await?);
     Ok(plan(scope, &packages, &foreign, &keep))
 }
 
@@ -117,23 +118,54 @@ pub fn apply_prune_plan(plan: &[PrunePackage]) -> Result<()> {
     sudo::run("pacman", &super::pacman::remove_args(&names), &[])
 }
 
-/// Packages of the installed kernels, which each name themselves in
-/// `<modules>/<release>/pkgbase`. Anything that cannot be read fails, so that a
-/// kernel is never left off the list of packages to keep.
-fn kernel_packages(modules: &Path) -> Result<Vec<String>> {
+/// The `<modules>/<release>/pkgbase` file of each installed kernel. Anything
+/// that cannot be read fails, so that a kernel is never missed.
+fn kernel_files(modules: &Path) -> Result<Vec<PathBuf>> {
     let context = || format!("failed to read installed kernels in {}", modules.display());
     let entries = match std::fs::read_dir(modules) {
         Ok(entries) => entries,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(vec![]),
         Err(err) => return Err(err).wrap_err_with(context),
     };
-    let mut names = vec![];
+    let mut files = vec![];
     for entry in entries {
-        match std::fs::read_to_string(entry.wrap_err_with(context)?.path().join("pkgbase")) {
-            Ok(name) => names.push(name.trim().to_string()),
+        let file = entry.wrap_err_with(context)?.path().join("pkgbase");
+        match std::fs::metadata(&file) {
+            Ok(_) => files.push(file),
             // not a kernel's directory
             Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
             Err(err) => return Err(err).wrap_err_with(context),
+        }
+    }
+    Ok(files)
+}
+
+/// The packages that own `files`. The name inside `pkgbase` is not enough: a
+/// split package's kernel need not be named after it. A file no package owns
+/// has no package to keep.
+async fn owners(files: &[PathBuf]) -> Result<Vec<String>> {
+    let mut names = vec![];
+    for file in files {
+        let output = tokio::process::Command::new("pacman")
+            .args(["-Qqo", "--"])
+            .arg(file)
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .output()
+            .await?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if output.status.success() {
+            names.extend(
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .map(str::to_string),
+            );
+        } else if !stderr.starts_with("error: No package owns") {
+            bail!(
+                "failed to find the package of {}: {}",
+                file.display(),
+                stderr.trim()
+            );
         }
     }
     Ok(names)
@@ -375,22 +407,15 @@ Version         : 1.0-1
     }
 
     #[test]
-    fn test_kernel_packages() {
+    fn test_kernel_files() {
         let dir = tempfile::tempdir().unwrap();
         let release = dir.path().join("7.0.0-arch1-1");
         std::fs::create_dir(&release).unwrap();
         std::fs::write(release.join("pkgbase"), "linux\n").unwrap();
         std::fs::create_dir(dir.path().join("extramodules")).unwrap();
         std::fs::write(dir.path().join("a-file"), "").unwrap();
-        assert_eq!(kernel_packages(dir.path()).unwrap(), ["linux"]);
-        assert!(
-            kernel_packages(&dir.path().join("none"))
-                .unwrap()
-                .is_empty()
-        );
-
-        // a pkgbase that exists but cannot be read
-        std::fs::create_dir_all(dir.path().join("broken/pkgbase")).unwrap();
-        assert!(kernel_packages(dir.path()).is_err());
+        assert_eq!(kernel_files(dir.path()).unwrap(), [release.join("pkgbase")]);
+        assert!(kernel_files(&dir.path().join("none")).unwrap().is_empty());
+        assert!(kernel_files(&release.join("pkgbase")).is_err());
     }
 }

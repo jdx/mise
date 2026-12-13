@@ -2,6 +2,7 @@ use eyre::{Result, bail};
 
 use crate::config::Config;
 use crate::config::Settings;
+use crate::config::SettingsExt;
 use crate::system;
 use crate::system::bootstrap_host;
 use crate::system::history::OperationScope;
@@ -139,6 +140,12 @@ impl SystemPrune {
             .ok_or_else(|| eyre::eyre!("unknown bootstrap package manager 'pacman'"))?;
         if let Some(reason) = pacman.unavailable_reason_async().await {
             bail!("{} is not available: {reason}", self.manager);
+        }
+        if Settings::safe_mode() {
+            bail!(
+                "{}: cannot prune in safe mode, which ignores what project configs declare",
+                self.manager
+            );
         }
         let config = Config::get().await?;
         let tracked = config.get_tracked_config_files_and_unread().await?;

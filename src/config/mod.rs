@@ -1760,16 +1760,23 @@ impl Config {
     async fn load_tracked_config_files(&self) -> Result<TrackedConfigFiles> {
         let mut config_files: ConfigMap = ConfigMap::default();
         let mut unread = vec![];
+        let mut idiomatic_settings_by_root =
+            BTreeMap::<PathBuf, settings::IdiomaticVersionFileSettings>::new();
+        let require_trust_before_detection =
+            Settings::get().paranoid.config() && !Settings::safe_mode();
+        // Only the setting applies here: the persisted ignore list counts a path it cannot
+        // resolve as ignored, which every unreadable one is.
+        unread.extend(
+            Tracker::list_unreadable()?
+                .into_iter()
+                .filter(|path| !config_file::is_config_ignored_via_setting(path)),
+        );
         // A file that is gone needs nothing kept for it.
         let mut skip_unread = |path: &PathBuf| {
             if path.exists() {
                 unread.push(path.clone());
             }
         };
-        let mut idiomatic_settings_by_root =
-            BTreeMap::<PathBuf, settings::IdiomaticVersionFileSettings>::new();
-        let require_trust_before_detection =
-            Settings::get().paranoid.config() && !Settings::safe_mode();
         for path in Tracker::list_all()?.into_iter() {
             if config_path_is_ignored(&path, false) {
                 debug!("skipping ignored tracked config: {}", display_path(&path));

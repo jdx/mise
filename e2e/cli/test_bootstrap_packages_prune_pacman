@@ -79,6 +79,16 @@ cat <<EOF >mise.toml
 EOF
 assert_not_contains "mise bootstrap packages prune -m pacman --dry-run" "pacman:stray@"
 
+# safe mode ignores project declarations, so nothing can be pruned
+assert_fail "MISE_SAFE=1 mise bootstrap packages prune -m pacman --dry-run" "safe mode"
+
+# nor while a tracked project cannot be looked into (root can look into anything)
+if [[ $EUID -ne 0 ]]; then
+	chmod 000 other
+	assert_fail "mise bootstrap packages prune -m pacman --dry-run" "cannot tell what these configs declare"
+	chmod 755 other
+fi
+
 # a tracked config that cannot be read stops the prune
 echo "[bootstrap.packages" >other/mise.toml
 assert_fail "mise bootstrap packages prune -m pacman --dry-run" "cannot tell what these configs declare"
