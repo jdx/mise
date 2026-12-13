@@ -976,7 +976,7 @@ mod macos {
             let location = located(&mut locations, domain, *host)?;
             // only a container has a folder to create
             if let Err(err) = create_container_folder(location, domain) {
-                failed.insert(id, err);
+                defer(&mut failed, id, err);
                 continue;
             }
             set(location, domain, key, value)?;
@@ -989,7 +989,7 @@ mod macos {
                 if location.container.is_none() {
                     return Err(err);
                 }
-                failed.insert(id.clone(), err);
+                defer(&mut failed, id.clone(), err);
             }
         }
         Ok(failed
@@ -1005,6 +1005,17 @@ mod macos {
                 error,
             })
             .collect())
+    }
+
+    /// Keep a container's failure for the caller. It is warned about here too, since a
+    /// later write that fails ends the run without reaching the caller.
+    fn defer(
+        failed: &mut IndexMap<(String, HostScope), eyre::Report>,
+        id: (String, HostScope),
+        err: eyre::Report,
+    ) {
+        warn!("defaults: {err}");
+        failed.insert(id, err);
     }
 
     fn located<'a>(
