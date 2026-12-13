@@ -611,11 +611,12 @@ sources = ["src/**", "^src/**", "!^src/**/*_test.go"]
 
 A task whose project has no upstream projects drops its `^` entries, so a task
 template or root task default can use them for every project. If nothing is left
-in `sources`, the task runs every time.
+in `sources`, the task runs every time. A change in which projects are upstream
+also makes the task run.
 
 `^` works in the `sources` of tasks, task templates and root task defaults. It
-does not work in `task_config.global_inputs`, `task_config.input_groups` or
-remote task files. It requires `monorepo_root = true`.
+does not work in `task_config.global_inputs` or `task_config.input_groups`. It
+requires `monorepo_root = true`.
 
 ## Project overrides
 

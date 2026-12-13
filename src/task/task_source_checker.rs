@@ -618,7 +618,7 @@ fn normalize_parts(match_root: &Path, task_cwd: &Path, prefix: &str, body: &str)
     if rel_str.is_empty() {
         return raw();
     }
-    let rel_str = if rel_str.starts_with('!') {
+    let rel_str = if rel_str.starts_with(['!', '#']) {
         format!("\\{rel_str}")
     } else {
         rel_str.to_string()
@@ -1553,6 +1553,12 @@ pub(crate) async fn sources_are_fresh(
             file::create_dir_all(dir)?;
         }
         let existing_hash = source_existing_hash(task, &root, use_content_hash);
+        // A new edge in the workspace graph adds files that can be older than the outputs.
+        // It also changes the expanded `sources`, and with them the key of the baseline.
+        if existing_hash.is_none() && task.tracks_upstream_sources() {
+            debug!("no stored source hash in {}", source_hash_path.display());
+            return Ok(false);
+        }
         if existing_hash.as_deref().is_some_and(|h| h != source_hash) {
             debug!(
                 "source {} hash mismatch in {}",

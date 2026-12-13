@@ -1703,30 +1703,34 @@ impl Config {
                     }
                     for task in tasks.values_mut() {
                         task.resolve_workspace_task_dependencies(graph, &project_ids_by_root)?;
-                        if !task.has_workspace_sources() {
-                            continue;
-                        }
-                        match task.dir(&config).await {
-                            Ok(dir) => task.resolve_workspace_task_sources(
+                        if task.may_have_upstream_sources() {
+                            let dirs = task.upstream_project_dirs(
                                 graph,
                                 &project_ids_by_root,
                                 &monorepo_root,
-                                dir.as_deref().unwrap_or(&monorepo_root),
-                            )?,
-                            Err(err) => task.set_workspace_source_error(&format!("{err:#}")),
+                            );
+                            task.set_upstream_sources(&config, dirs).await;
                         }
                     }
                 }
                 Some(Err(err)) => {
                     for task in tasks.values_mut() {
                         task.set_workspace_task_dependency_error(err);
+                        if task.may_have_upstream_sources() {
+                            let reason =
+                                format!("the workspace project graph could not be loaded: {err:#}");
+                            task.set_upstream_sources(&config, Err(reason)).await;
+                        }
                     }
                 }
                 _ => {}
             }
         } else {
             for task in tasks.values_mut() {
-                task.set_workspace_source_error("they need `monorepo_root = true`");
+                if task.may_have_upstream_sources() {
+                    let reason = "they need `monorepo_root = true`".to_string();
+                    task.set_upstream_sources(&config, Err(reason)).await;
+                }
             }
         }
         let path_aliases = self.monorepo_path_aliases()?;
