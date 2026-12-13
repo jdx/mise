@@ -677,14 +677,17 @@ fn leads_into(link: &Path, roots: &[PathBuf]) -> bool {
     if !target.is_absolute() {
         return false;
     }
-    let target = resolve_existing(&target);
-    roots
-        .iter()
-        .any(|root| target.starts_with(resolve_existing(root)))
+    // Each directory above the target is compared, rather than where the
+    // target ends up: a skill's directory may itself be a symlink to somewhere
+    // outside the installs, and the link to it is still one into them.
+    let roots: Vec<PathBuf> = roots.iter().map(|root| resolve_existing(root)).collect();
+    target
+        .ancestors()
+        .any(|at| dunce::canonicalize(at).is_ok_and(|real| roots.contains(&real)))
 }
 
 /// `path` with the symlinks in as much of it as exists followed. What is left,
-/// such as a version since uninstalled, is kept as written.
+/// such as an install directory not made yet, is kept as written.
 fn resolve_existing(path: &Path) -> PathBuf {
     path.ancestors()
         .find_map(|at| {
@@ -1444,6 +1447,33 @@ mod tests {
         file::remove_all(&v2).unwrap();
         let report = sync_skills(&target, &[], &aliased, true).unwrap();
         assert_eq!(report.pruned, ["t"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_skill_directory_that_is_a_symlink_is_still_in_the_installs() {
+        let dir = tempfile::tempdir().unwrap();
+        let installs = dir.path().join("installs");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(installs.join("tool/1/skills")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        file::make_symlink(&outside, &installs.join("tool/1/skills/t")).unwrap();
+        let alias = dir.path().join("alias");
+        file::make_symlink(&installs, &alias).unwrap();
+        let skill = Skill {
+            name: "t".into(),
+            tool: "tool".into(),
+            version: "1".into(),
+            path: installs.join("tool/1/skills/t"),
+            local: false,
+            dirs: vec![],
+        };
+        let target = dir.path().join("skills");
+        sync_skills(&target, &[skill], std::slice::from_ref(&installs), true).unwrap();
+
+        let report = sync_skills(&target, &[], &[alias], true).unwrap();
+        assert_eq!(report.pruned, ["t"]);
+        assert!(outside.is_dir(), "only the link goes");
     }
 
     #[test]
