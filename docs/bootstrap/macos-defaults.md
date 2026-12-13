@@ -260,6 +260,24 @@ dictionaries element by element. To change one value inside a dictionary, see
 and times are skipped with a warning, and binary data has no TOML type, so
 neither is supported.
 
+### Templates in values {#templates}
+
+String values under `[bootstrap.settings.macos.defaults]` and in
+`[[bootstrap.settings.macos.defaults_entries]]` are
+[templates](/templates.html), including strings nested in arrays and tables, so
+one config can serve several users and machines:
+
+```toml
+[bootstrap.settings.macos.defaults."com.apple.screencapture"]
+location = "{{ env.HOME }}/Pictures/Screenshots"
+```
+
+Keys are not rendered, and `exec()` is not available. A value that fails to
+render warns and is skipped. macOS geometry strings such as
+`{{0, 0}, {800, 600}}` are kept as written. Wrap any other literal `{{`, `{%`,
+or `{#` in `{% raw %}…{% endraw %}`. Named settings such as
+`[bootstrap.settings.macos.dock]` are not templates.
+
 ### Find a preference's domain and key {#finding-keys}
 
 Change the setting in System Settings and compare the output of
