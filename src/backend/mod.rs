@@ -11008,6 +11008,35 @@ mod option_spec_tests {
     }
 
     #[test]
+    fn platform_overrides_accept_the_shared_skills_option() {
+        for (spec, backend) in [
+            (
+                OptionSpec::with_platforms(&["tool_http_options"], &["tool_http_platforms"]),
+                BackendType::Http,
+            ),
+            (
+                OptionSpec::with_platforms(&["tool_s3_options"], &["tool_s3_platforms"]),
+                BackendType::S3,
+            ),
+            (
+                OptionSpec::with_platforms(&["tool_cargo_options"], &["tool_cargo_platforms"]),
+                BackendType::Cargo,
+            ),
+        ] {
+            let mut o = opts("platform_linux_x64_skills=false");
+            let platform: toml::Table =
+                toml::from_str("[linux-x64]\nskills = false\nnonsense = 1").unwrap();
+            o.opts
+                .insert("platforms".into(), toml::Value::Table(platform));
+            assert_eq!(
+                spec.unknown_keys(&backend, &o),
+                vec!["platforms.nonsense"],
+                "{backend:?}"
+            );
+        }
+    }
+
+    #[test]
     fn http_platform_overrides_accept_headers() {
         let spec = OptionSpec::with_platforms(&["tool_http_options"], &["tool_http_platforms"]);
         let o = opts("platform_linux_x64_headers=x,platform_linux_x64_headers_forward=y");
