@@ -2278,15 +2278,15 @@ impl Task {
             .filter(|td| !dep_has_usage_ref(td))
             .map(|td| match_tasks_with_context(&tasks, td, Some(self)))
             .flatten_ok()
-            .filter_ok(|t| t.name != self.name)
+            .filter_ok(|t| !t.is_same_definition(self))
             .collect::<Result<Vec<_>>>()?;
         let depends = depends
             .into_iter()
-            .filter_ok(|t| t.name != self.name)
+            .filter_ok(|t| !t.is_same_definition(self))
             .collect::<Result<_>>()?;
         let wait_for = wait_for
             .into_iter()
-            .filter_ok(|t| t.name != self.name)
+            .filter_ok(|t| !t.is_same_definition(self))
             .collect::<Result<_>>()?;
         Ok(ResolvedTaskDependencies {
             depends,

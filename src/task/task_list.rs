@@ -216,11 +216,14 @@ async fn make_task_executable(
     };
     let includes = config::task_includes_for_dir(&task_dir, &config.config_files)?;
     let excludes = config::task_excludes_for_dir(&task_dir, &config.config_files)?;
+    // Marking a global file for a `--no-global` run would change a file the run leaves out.
+    let skip_global = task_context.is_some_and(|ctx| ctx.globals == GlobalTasks::Exclude);
     let Some(path) = includes.iter().find_map(|root| {
         find_non_executable_task_files(std::slice::from_ref(root), &excludes)
             .into_iter()
             .find(|path| {
-                Task::new(path, root, &task_dir).is_ok_and(|task| task.is_match(task_name))
+                !(skip_global && config::is_global_task_include_path(path))
+                    && Task::new(path, root, &task_dir).is_ok_and(|task| task.is_match(task_name))
             })
     }) else {
         return Ok(None);

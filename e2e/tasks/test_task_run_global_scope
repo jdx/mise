@@ -89,3 +89,25 @@ TOML
 assert "mise -q run --global deploy" "project deploy
 prepare
 global deploy"
+
+# Under `--global`, a dependency of the same name is the project's task, and is kept.
+cat <<'TOML' >"$HOME/.config/mise/config.toml"
+[tasks.sync]
+depends = ["sync"]
+run = 'echo global sync'
+TOML
+cat <<'TOML' >mise.toml
+[tasks.sync]
+run = 'echo project sync'
+TOML
+assert "mise -q run --global sync" "project sync
+global sync"
+
+# `--no-global` leaves a global task file alone, even when the project includes its folder.
+printf '#!/usr/bin/env bash\necho global script\n' >"$HOME/.config/mise/tasks/script"
+cat <<'TOML' >mise.toml
+[task_config]
+includes = ["~/.config/mise/tasks"]
+TOML
+assert_fail "mise run --yes --no-global script"
+assert_fail "test -x '$HOME/.config/mise/tasks/script'"
