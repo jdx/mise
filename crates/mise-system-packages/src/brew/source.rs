@@ -12,7 +12,6 @@
 use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
 use eyre::{WrapErr, bail};
 
@@ -229,9 +228,14 @@ pub(super) async fn build(
     // terminal: raw mode, because the question has no trailing newline and
     // would never come through line-buffered output. Without a terminal its
     // stdin stays empty and the formula decides what that means.
-    let interactive = reads_stdin(&mise_util::file::read_to_string(&formula_rb)?)
-        && std::io::stdin().is_terminal()
-        && std::io::stdout().is_terminal();
+    let interactive = std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+        && reads_stdin(&ruby, &formula_rb).await?;
+    if interactive {
+        info!(
+            "{name} reads from the terminal: its build output is shown in full, without redaction"
+        );
+    }
     // Keep the progress display from drawing over the question.
     let _progress_pause = interactive
         .then(MultiProgressReport::try_get)
@@ -411,15 +415,26 @@ fn stage_source(archive: &Path, build_root: &Path, basename: &str) -> Result<Pat
     }
 }
 
+/// Exits 0 when the Ruby file in `ARGV[0]` refers to `$stdin` or `STDIN`. Ruby's
+/// own lexer tells a reference, even one interpolated into a heredoc, from a
+/// comment or the text of a string.
+const STDIN_REFERENCE_RB: &str = r#"
+source = File.read(ARGV[0], encoding: "UTF-8")
+found = Ripper.lex(source).any? do |_, type, token|
+  (type == :on_gvar && token == "$stdin") || (type == :on_const && token == "STDIN")
+end
+exit(found ? 0 : 1)
+"#;
+
 /// Whether the formula reads from stdin, as one that asks a question does.
-/// A mention in a whole-line comment or inside a longer name does not count.
-fn reads_stdin(formula_rb: &str) -> bool {
-    static STDIN: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"(\$stdin|\bSTDIN)\b").unwrap());
-    formula_rb
-        .lines()
-        .filter(|line| !line.trim_start().starts_with('#'))
-        .any(|line| STDIN.is_match(line))
+async fn reads_stdin(ruby: &Path, formula_rb: &Path) -> Result<bool> {
+    let output = tokio::process::Command::new(ruby)
+        .args(["--disable-gems", "-rripper", "-e", STDIN_REFERENCE_RB])
+        .arg(formula_rb)
+        .output()
+        .await
+        .wrap_err("failed to check whether the formula reads stdin")?;
+    Ok(output.status.success())
 }
 
 /// Variables a formula build still inherits from the caller, mirroring the
@@ -878,13 +893,28 @@ mod tests {
         assert!(check_buildable(&no_url).is_err());
     }
 
-    #[test]
-    fn only_formulae_that_read_stdin_get_the_terminal() {
-        assert!(reads_stdin("answer = $stdin.gets"));
-        assert!(reads_stdin("answer = STDIN.gets"));
-        assert!(!reads_stdin("system \"make\", \"install\""));
-        assert!(!reads_stdin("  # reads nothing from $stdin or STDIN"));
-        assert!(!reads_stdin("MY_STDIN = 1\nSTDIN_FLAG = $stdin_path"));
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn only_formulae_that_read_stdin_get_the_terminal() -> Result<()> {
+        let Some(ruby) = super::super::tap::test_ruby().await? else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let formula_rb = tmp.path().join("example.rb");
+        for (source, expected) in [
+            ("answer = $stdin.gets", true),
+            ("answer = ::STDIN.gets", true),
+            ("x = <<~EOS\n  #{$stdin.gets}\nEOS\n", true),
+            ("system \"make\", \"install\"", false),
+            ("# reads nothing from $stdin or STDIN", false),
+            ("x = 1 # not $stdin", false),
+            ("puts \"STDIN and $stdin are not required\"", false),
+            ("MY_STDIN = $stdin_path", false),
+        ] {
+            mise_util::file::write(&formula_rb, source)?;
+            assert_eq!(reads_stdin(&ruby, &formula_rb).await?, expected, "{source}");
+        }
+        Ok(())
     }
 
     /// A formula that warns before a first install asks whether an earlier

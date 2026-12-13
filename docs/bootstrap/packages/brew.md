@@ -293,7 +293,7 @@ fails with a `formula uses ...` error instead of building it incorrectly.
 
 Some formulae ask a question while they build, such as a `y/N` confirmation.
 When mise runs in a terminal, a formula that reads stdin gets that terminal, and
-its build output is printed there in full. Without a terminal, as in CI, the
+its build output is printed there in full, without redaction. Without a terminal, as in CI, the
 formula reads no answer and usually cancels the build. `--yes` does not answer a
 formula's questions.
 
