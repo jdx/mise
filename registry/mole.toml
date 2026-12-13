@@ -1,7 +1,9 @@
 bins = ["mo", "mole"]
 description = "Deep clean and optimize your computer"
 os = ["linux", "macos", "windows"]
-test = { cmd = "mo --version", expected = "Mole version {{ version | split(pat='-') | first }}" }
+# Mole refuses to run as root on Linux, which is how registry CI runs, so there
+# the test reads the VERSION file that `mo --version` prints.
+test = { cmd = '''mo --version 2>&1 | grep -q 'without sudo' && cat "$(dirname "$(readlink -f "$(command -v mo)")")/VERSION" || mo --version''', expected = "{{ version | split(pat='-') | first }}" }
 version_order = "semver"
 
 # Mole releases each OS under its own tags and version numbers:
