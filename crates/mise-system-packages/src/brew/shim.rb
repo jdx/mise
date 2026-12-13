@@ -28,6 +28,8 @@
 require "digest/sha2"
 require "etc"
 require "fileutils"
+# IO#wait_readable, which formulae use to time out a prompt
+require "io/wait"
 require "open-uri"
 require "open3"
 require "pathname"
@@ -107,6 +109,21 @@ end
 def odie(message)
   $stderr.puts "Error: #{message}"
   exit 1
+end
+
+# The command readers from Homebrew's Utils that formulae call. As with
+# `system`, an optional leading Hash sets environment variables.
+module Utils
+  def self.popen_read(*args)
+    args = args.map { |arg| arg.is_a?(Hash) ? arg : arg.to_s }
+    IO.popen(args, &:read)
+  end
+
+  def self.safe_popen_read(*args)
+    output = popen_read(*args)
+    raise "command failed: #{args.reject { |arg| arg.is_a?(Hash) }.join(" ")}" unless $?.success?
+    output
+  end
 end
 
 class ShimUnsupportedError < StandardError; end
@@ -512,6 +529,14 @@ class Resource
     # building against an unpatched resource silently produces a wrong
     # artifact — refuse instead
     shim_unsupported!("resource patches")
+  end
+
+  # the verified download itself, for a formula that copies the file rather
+  # than staging it. Like Homebrew's, its name carries a checksum prefix.
+  def cached_download
+    shim_unsupported!("resource with download strategy #{using.inspect}") unless using.nil?
+    raise "resource #{name}: missing url" if @url.nil?
+    MiseDownload.fetch(@url, @sha256, "resource #{name}")
   end
 
   # unpack into `target` (or a tmpdir) and run the optional block there
@@ -1001,6 +1026,15 @@ class Formula
   def build = BuildOptions.new
   def head? = false
   def stable? = true
+
+  # Whether an earlier version of this formula is installed. The keg being
+  # built already exists by now, and only a finished install has a receipt.
+  def any_version_installed?
+    rack = MISE_BREW_CELLAR + name
+    rack.directory? && rack.children.any? do |keg|
+      keg.basename.to_s != MISE_BREW_PKG_VERSION && (keg + "INSTALL_RECEIPT.json").file?
+    end
+  end
 
   def prefix = MISE_BREW_CELLAR + name + MISE_BREW_PKG_VERSION
   def opt_prefix = MISE_BREW_PREFIX + "opt" + name

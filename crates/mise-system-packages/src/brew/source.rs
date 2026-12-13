@@ -10,6 +10,7 @@
 //! build environment points at real kegs in the canonical prefix.
 
 use std::collections::HashMap;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use eyre::{WrapErr, bail};
@@ -21,6 +22,7 @@ use super::resolve::ResolvedFormula;
 use super::tag;
 use eyre::Result;
 use mise_settings::Settings;
+use mise_ui::multi_progress_report::MultiProgressReport;
 use mise_ui::progress_report::SingleReport;
 use mise_util::cmd::CmdLineRunner;
 use mise_util::file::{ExtractOptions, ExtractionFormat};
@@ -222,7 +224,20 @@ pub(super) async fn build(
     pr.set_message("build from source".to_string());
     // Like `brew`, start from a clean environment: toolchain variables from the
     // caller's shell (GOROOT, CC, GOFLAGS, CARGO_HOME, ...) must not reach the build.
+    // A formula that reads an answer, such as a y/N confirmation, gets the
+    // terminal: raw mode, because the question has no trailing newline and
+    // would never come through line-buffered output. Without a terminal its
+    // stdin stays empty and the formula decides what that means.
+    let interactive = reads_stdin(&mise_util::file::read_to_string(&formula_rb)?)
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal();
+    // Keep the progress display from drawing over the question.
+    let _progress_pause = interactive
+        .then(MultiProgressReport::try_get)
+        .flatten()
+        .map(|report| report.pause_progress());
     let cmd = CmdLineRunner::new(&ruby)
+        .raw(interactive)
         .arg(&shim_path)
         .current_dir(&buildpath)
         .env_clear()
@@ -393,6 +408,13 @@ fn stage_source(archive: &Path, build_root: &Path, basename: &str) -> Result<Pat
         [single] if single.is_dir() => Ok(single.clone()),
         _ => Ok(stage),
     }
+}
+
+/// Whether the formula reads from stdin, as one that asks a question does.
+fn reads_stdin(formula_rb: &str) -> bool {
+    ["$stdin", "STDIN"]
+        .iter()
+        .any(|name| formula_rb.contains(name))
 }
 
 /// Variables a formula build still inherits from the caller, mirroring the
@@ -849,6 +871,88 @@ mod tests {
         let mut no_url = formula(&[]);
         no_url.urls.clear();
         assert!(check_buildable(&no_url).is_err());
+    }
+
+    #[test]
+    fn only_formulae_that_read_stdin_get_the_terminal() {
+        assert!(reads_stdin("answer = $stdin.gets"));
+        assert!(reads_stdin("answer = STDIN.gets"));
+        assert!(!reads_stdin("system \"make\", \"install\""));
+    }
+
+    /// A formula that warns before a first install asks whether an earlier
+    /// version exists, copies a resource's download, and reads command output.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn shim_supports_install_checks_and_downloads() -> Result<()> {
+        let Some(ruby) = super::super::tap::test_ruby().await? else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("shim.rb");
+        let formula_rb = tmp.path().join("example.rb");
+        let buildpath = tmp.path().join("build");
+        let cellar = tmp.path().join("Cellar");
+        let cache = tmp.path().join("cache");
+        mise_util::file::create_dir_all(&buildpath)?;
+        mise_util::file::create_dir_all(&cache)?;
+        mise_util::file::write(&shim, SHIM_RB)?;
+        // already in the cache, so nothing is downloaded
+        let sha256 = mise_util::hash::hash_sha256_to_str("wheel");
+        mise_util::file::write(cache.join(format!("{sha256}--model.whl")), "wheel")?;
+        mise_util::file::write(
+            &formula_rb,
+            format!(
+                r#"class Example < Formula
+  resource "model" do
+    url "https://example.invalid/model.whl"
+    sha256 "{sha256}"
+  end
+
+  def install
+    (share/"installed").write(any_version_installed?.to_s)
+    cp resource("model").cached_download, share/"model.whl"
+    (share/"output").write(Utils.safe_popen_read({{ "WORD" => "hi" }}, "sh", "-c", "printf $WORD"))
+    $stdin.wait_readable(1)
+  end
+end
+"#
+            ),
+        )?;
+        let install = |version: &str| -> Result<String> {
+            let output = std::process::Command::new(&ruby)
+                .arg(&shim)
+                .current_dir(&buildpath)
+                .stdin(std::process::Stdio::null())
+                .env("MISE_BREW_PREFIX", tmp.path())
+                .env("MISE_BREW_CELLAR", &cellar)
+                .env("MISE_BREW_FORMULA_FILE", &formula_rb)
+                .env("MISE_BREW_NAME", "example")
+                .env("MISE_BREW_VERSION", version)
+                .env("MISE_BREW_PKG_VERSION", version)
+                .env("MISE_BREW_BUILDPATH", &buildpath)
+                .env("MISE_BREW_CACHE", &cache)
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let share = cellar.join("example").join(version).join("share");
+            assert_eq!(
+                mise_util::file::read_to_string(share.join("model.whl"))?,
+                "wheel"
+            );
+            assert_eq!(mise_util::file::read_to_string(share.join("output"))?, "hi");
+            mise_util::file::read_to_string(share.join("installed"))
+        };
+
+        assert_eq!(install("1.0.0")?, "false");
+        // a keg without a receipt is not an installed version
+        assert_eq!(install("1.1.0")?, "false");
+        mise_util::file::write(cellar.join("example/1.0.0/INSTALL_RECEIPT.json"), "{}")?;
+        assert_eq!(install("2.0.0")?, "true");
+        Ok(())
     }
 
     #[tokio::test]
