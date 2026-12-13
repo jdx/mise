@@ -88,12 +88,7 @@ impl TestTool {
         let target_tools = self.get_target_tools(&config).await?;
         let mut targets = vec![];
         for (i, (tool, rt)) in target_tools.into_iter().enumerate() {
-            let configured = if tool.ba.has_env_backend_override() {
-                Some(true)
-            } else {
-                configured_backend_supported(&config, &tool.short)
-                    .or_else(|| configured_backend_supported(&config, rt.short))
-            };
+            let configured = configured_platform_support(&config, &tool, rt);
             if !should_test_registry_tool(rt, configured) {
                 continue;
             }
@@ -527,29 +522,34 @@ fn require_resolved_version<T>(version: Option<T>, tool: impl Display) -> Result
     version.ok_or_else(|| eyre!("no versions found for {tool}"))
 }
 
-/// Whether the backend that config gives `short` serves this platform, or
-/// `None` when config leaves `short` on its registry backends. A `[tool_alias]`
-/// backend or a plugin URL replaces those backends; an alias to another
-/// registry name goes by that tool's platform support instead.
-fn configured_backend_supported(config: &Config, short: &str) -> Option<bool> {
-    if let Some(backend) = config
-        .all_aliases
-        .get(short)
-        .and_then(|a| a.backend.as_deref())
+/// Whether the backend that config or the environment gives `tool` serves
+/// this OS and platform, or `None` when `tool` stays on `rt`'s registry
+/// backends. An alias to another registry tool goes by that tool's support; a
+/// backend override or plugin URL replaces `rt`'s backends, so only `rt`'s OS
+/// limit still applies.
+fn configured_platform_support(config: &Config, tool: &ToolArg, rt: &RegistryTool) -> Option<bool> {
+    if let Some(target) = tool
+        .ba
+        .aliased_registry_short()
+        .and_then(|name| REGISTRY.get(name.as_str()))
     {
-        return Some(
-            REGISTRY
-                .get(backend)
-                .is_none_or(|rt| rt.is_supported_os() && rt.is_supported_platform()),
-        );
+        return Some(target.is_supported_os() && target.is_supported_platform());
     }
-    config.repo_urls.contains_key(short).then_some(true)
+    let configured = |short: &str| {
+        config
+            .all_aliases
+            .get(short)
+            .is_some_and(|a| a.backend.is_some())
+            || config.repo_urls.contains_key(short)
+    };
+    (tool.ba.has_env_backend_override() || configured(&tool.short) || configured(rt.short))
+        .then(|| rt.is_supported_os())
 }
 
-/// `configured` is whether a backend set in config or the environment serves
-/// this platform; it replaces the registry backends' platform limits.
+/// `configured` is what [`configured_platform_support`] found; without it the
+/// registry tool's own OS and platform limits decide.
 fn should_test_registry_tool(tool: &RegistryTool, configured: Option<bool>) -> bool {
-    tool.is_supported_os() && configured.unwrap_or_else(|| tool.is_supported_platform())
+    configured.unwrap_or_else(|| tool.is_supported_os() && tool.is_supported_platform())
 }
 
 struct TestToolTarget {
@@ -599,7 +599,7 @@ mod tests {
 
         assert_eq!(should_test_registry_tool(tool, None), os && arm64);
         // A backend configured for blaze replaces the registry's platforms.
-        assert_eq!(should_test_registry_tool(tool, Some(true)), os);
+        assert!(should_test_registry_tool(tool, Some(true)));
         assert!(!should_test_registry_tool(tool, Some(false)));
     }
 }

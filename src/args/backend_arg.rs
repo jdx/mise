@@ -743,7 +743,7 @@ impl BackendArg {
     /// Options are stripped for the lookup only — they are read from the alias
     /// entry separately by `get_backend_alias_opts`, so they survive either way.
     /// Legacy spellings are normalised, so `mytool = "nodejs"` finds `node`.
-    fn aliased_registry_short(&self) -> Option<String> {
+    pub fn aliased_registry_short(&self) -> Option<String> {
         if self.has_explicit_backend_identifier() || !config::is_loaded() {
             return None;
         }
