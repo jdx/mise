@@ -10454,6 +10454,11 @@
                           }
                         ]
                       },
+                      "start_on_mount": {
+                        "type": "boolean",
+                        "description": "write StartOnMount, so launchd starts the job every time a filesystem is mounted",
+                        "default": false
+                      },
                       "queue_directories": {
                         "type": "array",
                         "description": "write QueueDirectories (absolute paths; `~` and `~/` are expanded)",
@@ -10660,6 +10665,11 @@
                             }
                           }
                         ]
+                      },
+                      "start_on_mount": {
+                        "type": "boolean",
+                        "description": "write StartOnMount, so launchd starts the job every time a filesystem is mounted",
+                        "default": false
                       },
                       "queue_directories": {
                         "type": "array",

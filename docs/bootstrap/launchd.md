@@ -88,6 +88,21 @@ This runs at 03:00 every day and at 12:00 on Mondays. If you set both
 not empty, and launchd expects the agent to empty them. Each entry must be an
 absolute path, `~`, or a path starting with `~/`.
 
+## Start when a filesystem mounts {#start-on-mount}
+
+`start_on_mount = true` writes launchd's `StartOnMount`, which starts the agent
+every time a filesystem is mounted, such as when you insert an SD card:
+
+```toml
+[bootstrap.macos.launchd.agents.card-sync]
+program = "~/.local/bin/card-sync"
+start_on_mount = true
+```
+
+launchd does not tell the program which volume was mounted, and disk images and
+network shares count too, so the program should check that the volume it wants
+is there and exit if it is not.
+
 ## Start on launch events
 
 `launch_events` writes launchd's `LaunchEvents` dictionary. Nest tables by
@@ -267,6 +282,7 @@ Unloading stops the agent's running process.
 | `start_interval`          | `StartInterval`                          | Seconds                                                                                                                             |
 | `start_calendar_interval` | `StartCalendarInterval`                  | Table or array of tables with `minute`, `hour`, `day`, `weekday`, `month`                                                           |
 | `queue_directories`       | `QueueDirectories`                       | Absolute paths or `~/` paths                                                                                                        |
+| `start_on_mount`          | `StartOnMount`                           | Start each time a filesystem is mounted                                                                                             |
 | `launch_events`           | `LaunchEvents`                           | Tables keyed by stream and event name; properties keep their original case                                                          |
 | `throttle_interval`       | `ThrottleInterval`                       | Minimum seconds between launches                                                                                                    |
 | `process_type`            | `ProcessType`                            | `Background`, `Standard`, `Adaptive`, or `Interactive`                                                                              |
