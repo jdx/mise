@@ -672,7 +672,7 @@ cargo msrv verify              # the minimum supported Rust version
 ## Adding tools to the registry {#adding-tools}
 
 New shorthands are for tools that are already widely used, normally with
-thousands of GitHub stars, and most proposals are declined. Request a
+at least 5,000 GitHub stars, and most proposals are declined. Request a
 new tool in a [Discussion](https://github.com/jdx/mise/discussions); do not
 send a PR. [Adding tools to the registry](/contributing/registry.html) covers the popularity bar, the
 [backend acceptance tiers](/contributing/registry.html#backend-acceptance-tiers),
