@@ -68,6 +68,10 @@ pub struct PackageOptionsTomlConfig {
     /// snap only: install with classic confinement
     #[serde(default)]
     pub classic: Option<bool>,
+    /// brew only: formula build options, as `brew install --with-*` takes them without the leading dashes, e.g. ["with-custom-kernel"]; an entry with options is built from source
+    #[serde(default, deserialize_with = "deserialize_formula_options")]
+    #[schemars(inner(regex(pattern = r"^[^-\s]\S*$")))]
+    pub options: Vec<String>,
     /// desired package state; macports, pacman, scoop, snap, zypper, and dnf layering packages with rpm-ostree support absent
     #[serde(default)]
     pub state: PackageDesiredStateTomlConfig,
@@ -126,6 +130,14 @@ impl PackageTomlConfig {
         match self {
             Self::Options(options) => options.appdir.as_deref(),
             Self::Version(_) => None,
+        }
+    }
+
+    /// The formula build options this entry declares.
+    pub fn formula_options(&self) -> &[String] {
+        match self {
+            Self::Options(options) => &options.options,
+            Self::Version(_) => &[],
         }
     }
 
@@ -216,6 +228,23 @@ where
         return Err(serde::de::Error::custom(
             "os must contain at least one non-empty selector",
         ));
+    }
+    Ok(values)
+}
+
+/// Deserialize formula option names, written without the leading `--`.
+fn deserialize_formula_options<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let values = Vec::<String>::deserialize(deserializer)?;
+    if let Some(value) = values
+        .iter()
+        .find(|v| v.is_empty() || v.starts_with('-') || v.chars().any(char::is_whitespace))
+    {
+        return Err(serde::de::Error::custom(format!(
+            "invalid formula option {value:?}: write the option's name without the leading dashes, e.g. \"with-foo\""
+        )));
     }
     Ok(values)
 }

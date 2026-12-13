@@ -291,6 +291,27 @@ configure, CMake, and Meson builds, resources, and patches. A formula that uses
 something else, such as `virtualenv_install_with_resources` or a VCS download,
 fails with a `formula uses ...` error instead of building it incorrectly.
 
+### Formula options {#formula-options}
+
+Some tap formulae declare build options, which Homebrew takes as
+`brew install --with-*` and `--without-*`. List them in `options`, without the
+leading dashes:
+
+```toml
+[bootstrap.packages]
+"brew:acme/tools/widget" = { options = ["with-extras"] }
+```
+
+An entry with options is always built from source, because bottles are built
+with a formula's default options. Options apply to the formula the entry names,
+not to its dependencies. An option the formula does not declare is an error.
+
+The options are recorded in the keg's receipt. When an installed formula was
+built with a different set, `status` reports `options mismatch` and `apply`
+rebuilds it, keeping the installed keg if the build fails. `upgrade` builds new
+versions with the same options. Removing `options` from an entry leaves the
+installed keg as it is until the next upgrade, which installs the default build.
+
 ## How mise installs a formula {#how-pouring-works}
 
 For each formula, dependencies first, mise downloads the bottle from ghcr.io
@@ -327,6 +348,7 @@ install failure, as in Homebrew.
 | Link conflict                             | Find out which program owns each listed file before you move or delete it. Running `apply` again does not overwrite them. |
 | `formula uses ...` or unsupported feature | mise cannot build this formula. Install it with Homebrew, or remove the entry.                                            |
 | Installed, but the command is not found   | Check that `<prefix>/bin` is on `PATH`, and whether the formula is [keg-only](#keg-only-formulae).                        |
+| `options mismatch` in status              | Run `mise bootstrap packages apply` to [rebuild with the configured options](#formula-options).                           |
 | `needs repair` in status                  | Run `mise bootstrap packages apply` to restore the formula's links.                                                       |
 
 mise does not implement `brew services`.

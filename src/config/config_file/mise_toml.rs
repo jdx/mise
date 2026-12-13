@@ -1649,7 +1649,8 @@ impl MiseToml {
             && (!options.os.is_empty()
                 || !options.env.is_empty()
                 || options.adopt.is_some()
-                || options.appdir.is_some())
+                || options.appdir.is_some()
+                || !options.options.is_empty())
         {
             let mut options = options.clone();
             options.version = version.to_string();
@@ -1693,6 +1694,11 @@ impl MiseToml {
             }
             if let Some(appdir) = &options.appdir {
                 value.insert("appdir", Value::from(appdir));
+            }
+            if !options.options.is_empty() {
+                let mut formula_options = Array::new();
+                formula_options.extend(options.options);
+                value.insert("options", Value::Array(formula_options));
             }
             packages.insert(spec, Item::Value(Value::InlineTable(value)));
             return Ok(());
@@ -5332,6 +5338,7 @@ checksum_url = ["c"]"#,
                 let inherited_without_selector = PackageTomlConfig::Options(Box::new(
                     mise_config::packages::PackageOptionsTomlConfig {
                         version: "1.0.0".to_string(),
+                        options: vec![],
                         os: vec![],
                         env: vec![],
                         adopt: None,
@@ -5355,6 +5362,7 @@ checksum_url = ["c"]"#,
                 let inherited_with_appdir = PackageTomlConfig::Options(Box::new(
                     mise_config::packages::PackageOptionsTomlConfig {
                         version: "1.0.0".to_string(),
+                        options: vec![],
                         os: vec![],
                         env: vec![],
                         adopt: None,

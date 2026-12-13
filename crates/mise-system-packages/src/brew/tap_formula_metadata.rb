@@ -254,6 +254,9 @@ class Formula
                 :runtime_dependencies, :build_dependencies, :keg_only_value,
                 :keg_only_reason_value
 
+    def declared_options = (@declared_options ||= [])
+    def option(name, *) = declared_options << name.to_s
+
     def unsupported_requirements = (@unsupported_requirements ||= [])
     attr_reader :bottle_spec
 
@@ -309,6 +312,10 @@ class Formula
       # because its lone key is a Symbol rather than a String.)
       return if name.is_a?(Symbol)
       kinds = Array(kind)
+      # Homebrew gives each of these an option of its own
+      short_name = name.to_s.split("/").last
+      declared_options << "with-#{short_name}" if kinds.include?(:optional)
+      declared_options << "without-#{short_name}" if kinds.include?(:recommended)
       return if kind == :test || (!kinds.empty? && kinds.all? { |value| value == :test })
       target = kind == :build || kinds.include?(:build) ? @build_dependencies : @runtime_dependencies
       target << name.to_s
@@ -516,6 +523,7 @@ metadata = {
   "ruby_source_path" => ENV.fetch("MISE_BREW_SOURCE_PATH"),
   "ruby_source_checksum" => { "sha256" => ENV.fetch("MISE_BREW_SOURCE_CHECKSUM") },
   "tap_git_head" => ENV.fetch("MISE_BREW_TAP_COMMIT"),
-  "unsupported_requirements" => Formula.unsupported_requirements
+  "unsupported_requirements" => Formula.unsupported_requirements,
+  "options" => klass.declared_options
 }
 puts JSON.generate(metadata)

@@ -38,6 +38,81 @@ pub(super) fn keg_installed(name: &str, pkg_version: &str) -> bool {
     keg_path(name, pkg_version).exists() && linked_version(name).as_deref() == Some(pkg_version)
 }
 
+/// Whether the linked keg was built with exactly `options`. A formula with no
+/// options declared accepts whatever is installed.
+pub(super) fn built_with(name: &str, options: &[String]) -> bool {
+    if options.is_empty() {
+        return true;
+    }
+    let receipt = prefix::prefix()
+        .join("opt")
+        .join(name)
+        .join("INSTALL_RECEIPT.json");
+    let used = std::fs::read(receipt)
+        .ok()
+        .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
+        .and_then(|receipt| receipt.get("used_options")?.as_array().cloned())
+        .unwrap_or_default();
+    let used: std::collections::BTreeSet<&str> = used
+        .iter()
+        .filter_map(|o| o.as_str())
+        .map(|o| o.trim_start_matches('-'))
+        .collect();
+    used == options.iter().map(String::as_str).collect()
+}
+
+/// A keg moved out of its rack while it is rebuilt. Dropping it puts it back.
+/// The prefix's links keep naming the rack path, so they work again with it.
+pub(super) struct SetAsideKeg {
+    keg: PathBuf,
+    aside: PathBuf,
+    restore: bool,
+}
+
+impl SetAsideKeg {
+    pub(super) fn new(name: &str, pkg_version: &str) -> Result<Self> {
+        let keg = keg_path(name, pkg_version);
+        let dir = prefix::prefix().join("var/homebrew/mise-rebuild");
+        mise_util::file::create_dir_all(&dir)?;
+        let aside = dir.join(format!("{name}-{pkg_version}"));
+        if aside.exists() {
+            mise_util::file::remove_all(&aside)?;
+        }
+        std::fs::rename(&keg, &aside)
+            .wrap_err_with(|| format!("failed to set aside {}", keg.display()))?;
+        Ok(Self {
+            keg,
+            aside,
+            restore: true,
+        })
+    }
+
+    /// The rebuild succeeded: delete the old keg.
+    pub(super) fn discard(mut self) -> Result<()> {
+        self.restore = false;
+        mise_util::file::remove_all(&self.aside)
+    }
+}
+
+impl Drop for SetAsideKeg {
+    fn drop(&mut self) {
+        if !self.restore {
+            return;
+        }
+        let restored = match mise_util::file::remove_all(&self.keg) {
+            Ok(()) => std::fs::rename(&self.aside, &self.keg).map_err(Into::into),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = restored {
+            warn!(
+                "failed to restore {} from {}: {err:#}",
+                self.keg.display(),
+                self.aside.display()
+            );
+        }
+    }
+}
+
 /// the version `opt/<name>` points at, if the symlink resolves to an
 /// existing keg
 pub(super) fn linked_version(name: &str) -> Option<String> {
@@ -846,6 +921,15 @@ fn bottle_changed_files(keg: &Path) -> Result<Option<Vec<PathBuf>>> {
     Ok(parsed.changed_files)
 }
 
+/// The declared options that were (`used`) or were not selected, as flags.
+fn option_flags(formula: &super::api::Formula, used: bool) -> Vec<String> {
+    formula
+        .declared_options()
+        .filter(|d| formula.selected_options.iter().any(|s| s == d) == used)
+        .map(|d| format!("--{d}"))
+        .collect()
+}
+
 /// brew-compatible INSTALL_RECEIPT.json so a later-installed real Homebrew
 /// adopts these kegs (brew list/upgrade/uninstall all work). Written for
 /// both poured bottles and source-built kegs; `poured_from_bottle`
@@ -897,8 +981,8 @@ pub(super) fn write_receipt(
         // relocation on the receipt's homebrew_version, and a poured keg's
         // linkage is already final
         "homebrew_version": "5.1.15 (mise)",
-        "used_options": [],
-        "unused_options": [],
+        "used_options": option_flags(&rf.formula, true),
+        "unused_options": option_flags(&rf.formula, false),
         "built_as_bottle": poured_from_bottle,
         "poured_from_bottle": poured_from_bottle,
         "loaded_from_api": true,
@@ -1247,6 +1331,29 @@ mod tests {
     }
 
     /// every consumer of a relative prefix sees it from the working directory
+    #[test]
+    fn set_aside_keg_returns_unless_discarded() -> Result<()> {
+        let _lock = ENV_LOCK.blocking_lock();
+        let tmp = tempfile::tempdir()?;
+        let _guard = BrewPrefixGuard::set(tmp.path());
+        let keg = keg_path("widget", "1.0");
+        mise_util::file::create_dir_all(&keg)?;
+        mise_util::file::write(keg.join("old"), "")?;
+
+        let aside = SetAsideKeg::new("widget", "1.0")?;
+        assert!(!keg.exists());
+        // a partial build
+        mise_util::file::create_dir_all(&keg)?;
+        mise_util::file::write(keg.join("new"), "")?;
+        drop(aside);
+        assert!(keg.join("old").exists());
+        assert!(!keg.join("new").exists());
+
+        SetAsideKeg::new("widget", "1.0")?.discard()?;
+        assert!(!keg.exists());
+        Ok(())
+    }
+
     #[test]
     fn a_relative_prefix_is_made_absolute() {
         let _lock = ENV_LOCK.blocking_lock();

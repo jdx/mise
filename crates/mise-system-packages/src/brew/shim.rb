@@ -393,13 +393,24 @@ end
 Pathname.prepend(MisePathnameWrite)
 
 class BuildOptions
-  def with?(_name) = false
+  # the options the config asks for, without their leading dashes
+  SELECTED = ENV.fetch("MISE_BREW_OPTIONS", "").split.freeze
+
+  # `depends_on "x" => :recommended` is used unless `without-x` is selected
+  def self.recommended = (@recommended ||= [])
+
+  def with?(name)
+    name = name.respond_to?(:option_name) ? name.option_name : name.to_s
+    return true if include?("with-#{name}")
+    self.class.recommended.include?(name) && !include?("without-#{name}")
+  end
+
   def without?(name) = !with?(name)
   def head? = false
   def stable? = true
   def bottle? = false
-  def include?(_name) = false
-  def used_options = []
+  def include?(name) = SELECTED.include?(name.to_s)
+  def used_options = SELECTED.map { |name| "--#{name}" }
   def unused_options = []
 end
 
@@ -866,7 +877,11 @@ class Formula
     def depends_on(*args)
       spec = args.first
       name = spec.is_a?(Hash) ? spec.keys.first : spec
-      declared_dependency_names << name if name.is_a?(String)
+      return unless name.is_a?(String)
+      declared_dependency_names << name
+      if spec.is_a?(Hash) && Array(spec.values.first).include?(:recommended)
+        BuildOptions.recommended << name.split("/").last
+      end
     end
 
     def declared_dependency_names = (@declared_dependency_names ||= [])

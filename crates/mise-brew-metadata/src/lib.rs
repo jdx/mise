@@ -66,6 +66,14 @@ pub struct Formula {
     /// placeholders
     #[serde(default)]
     pub caveats: Option<String>,
+    /// build options the formula declares, as published API JSON writes them
+    /// (`{"option": "--with-foo"}`) or as names from mise's tap evaluator
+    #[serde(default)]
+    pub options: Vec<serde_json::Value>,
+    /// the options `[bootstrap.packages]` asks for, without the leading `--`;
+    /// sorted, and empty for a formula built with its defaults
+    #[serde(skip)]
+    pub selected_options: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -186,6 +194,38 @@ pub struct KegOnlyReason {
 }
 
 impl Formula {
+    /// Names of the declared build options, without the leading `--`.
+    pub fn declared_options(&self) -> impl Iterator<Item = &str> {
+        self.options
+            .iter()
+            .filter_map(|o| o.as_str().or_else(|| o.get("option")?.as_str()))
+            .map(|o| o.trim_start_matches('-'))
+    }
+
+    /// Build with `options`, refusing any the formula does not declare.
+    pub fn select_options(&mut self, options: &[String]) -> Result<()> {
+        let mut options = options.to_vec();
+        options.sort();
+        options.dedup();
+        if let Some(unknown) = options
+            .iter()
+            .find(|o| !self.declared_options().any(|d| d == o.as_str()))
+        {
+            let declared = self.declared_options().collect::<Vec<_>>();
+            let declared = if declared.is_empty() {
+                "it declares none".to_string()
+            } else {
+                format!("it declares: {}", declared.join(", "))
+            };
+            return Err(eyre!(
+                "{}: formula has no option {unknown:?}; {declared}",
+                self.name
+            ));
+        }
+        self.selected_options = options;
+        Ok(())
+    }
+
     /// every name that refers to this formula: canonical, aliases, old names
     pub fn names(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.name.as_str())
@@ -359,6 +399,28 @@ pub fn github_raw_base(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn select_options_takes_only_declared_options() {
+        let mut formula: Formula = serde_json::from_value(serde_json::json!({
+            "name": "widget",
+            "versions": {"stable": "1.0"},
+            // published API JSON, and mise's tap evaluator
+            "options": [{"option": "--with-extras", "description": ""}, "without-docs"],
+        }))
+        .unwrap();
+        let options = ["without-docs", "with-extras", "with-extras"].map(String::from);
+        formula.select_options(&options).unwrap();
+        assert_eq!(formula.selected_options, ["with-extras", "without-docs"]);
+
+        let err = formula
+            .select_options(&["with-nothing".to_string()])
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "widget: formula has no option \"with-nothing\"; it declares: with-extras, without-docs"
+        );
+    }
 
     fn keg_only_formula(reason: Option<&str>) -> Formula {
         let mut json = serde_json::json!({

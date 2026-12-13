@@ -31,6 +31,10 @@ const HOMEBREW_CORE_RAW: &str = "https://raw.githubusercontent.com/Homebrew/home
 
 /// does this formula have a bottle that can be poured on this machine?
 pub(super) fn has_bottle(formula: &Formula) -> bool {
+    // bottles are built with a formula's default options
+    if !formula.selected_options.is_empty() {
+        return false;
+    }
     // undocumented override for testing the source-build pipeline with
     // formulae that do have bottles (comma-separated names)
     if let Ok(force) = mise_util::env::var("MISE_SYSTEM_BREW_FORCE_SOURCE")
@@ -110,6 +114,9 @@ fn pick_tap_bottle<'a>(
 
 /// why `has_bottle` is false, for log/dry-run output
 pub(super) fn missing_bottle_reason(formula: &Formula) -> String {
+    if !formula.selected_options.is_empty() {
+        return format!("options: {}", formula.selected_options.join(", "));
+    }
     match formula.bottle_files() {
         Some(files) if !files.is_empty() => {
             let mut tags: Vec<String> = files.keys().cloned().collect();
@@ -184,7 +191,8 @@ pub(super) async fn build(
     // complete. Recheck after locking because another process may have
     // installed this formula while the downloads above were in progress.
     let _commit_lock = pour::commit_lock(pr)?;
-    if pour::keg_installed(name, &pkg_version) {
+    let installed = pour::keg_installed(name, &pkg_version);
+    if installed && pour::built_with(name, &formula.selected_options) {
         return Ok(());
     }
 
@@ -215,9 +223,16 @@ pub(super) async fn build(
     // Formulae bake the final keg path into binaries, so the build installs
     // straight into the Cellar (same as brew); a failed build removes the keg.
     let keg = pour::keg_path(name, &pkg_version);
-    if keg.exists() {
-        mise_util::file::remove_all(&keg)?;
-    }
+    // A working keg being rebuilt with other options is set aside, and put
+    // back if the new build fails.
+    let previous = if installed {
+        Some(pour::SetAsideKeg::new(name, &pkg_version)?)
+    } else {
+        if keg.exists() {
+            mise_util::file::remove_all(&keg)?;
+        }
+        None
+    };
 
     pr.set_message("build from source".to_string());
     // Like `brew`, start from a clean environment: toolchain variables from the
@@ -271,6 +286,9 @@ pub(super) async fn build(
             );
         }
         return Err(err);
+    }
+    if let Some(previous) = previous {
+        previous.discard()?;
     }
     mise_util::file::remove_all(&build_root)?;
     Ok(())
@@ -535,6 +553,7 @@ fn build_env(
                     .to_string(),
             ),
             ("MISE_BREW_MAKE_JOBS", jobs.to_string()),
+            ("MISE_BREW_OPTIONS", rf.formula.selected_options.join(" ")),
             ("PATH", path.join(":")),
             ("MAKEFLAGS", format!("-j{jobs}")),
             ("HOMEBREW_PREFIX", prefix.display().to_string()),
@@ -623,6 +642,8 @@ mod tests {
             bottle.insert("stable".to_string(), BottleSpec { files });
         }
         Formula {
+            options: vec![],
+            selected_options: vec![],
             name: "test".to_string(),
             tap: None,
             from_tap_source: false,
@@ -1412,6 +1433,60 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
             ),
             (format!("{module}.py"), body.into()),
         ]
+    }
+
+    /// `build.with?` follows the selected options and recommended dependencies.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn shim_build_options_follow_the_selection() -> Result<()> {
+        let Some(ruby) = super::super::tap::test_ruby().await? else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("shim.rb");
+        let formula_rb = tmp.path().join("example.rb");
+        let buildpath = tmp.path().join("build");
+        mise_util::file::create_dir_all(&buildpath)?;
+        mise_util::file::write(&shim, SHIM_RB)?;
+        mise_util::file::write(
+            &formula_rb,
+            r##"
+class Example < Formula
+  depends_on "libfoo" => :recommended
+  depends_on "libbar" => :recommended
+
+  def install
+    answers = %w[extras grammar libfoo libbar].map { |name| "#{name}=#{build.with?(name)}" }
+    prefix.mkpath
+    (prefix/"answers").write answers.join(" ")
+  end
+end
+"##,
+        )?;
+        let cellar = tmp.path().join("Cellar");
+        let output = std::process::Command::new(&ruby)
+            .arg(&shim)
+            .current_dir(&buildpath)
+            .env("MISE_BREW_PREFIX", tmp.path())
+            .env("MISE_BREW_CELLAR", &cellar)
+            .env("MISE_BREW_FORMULA_FILE", &formula_rb)
+            .env("MISE_BREW_NAME", "example")
+            .env("MISE_BREW_VERSION", "1.0.0")
+            .env("MISE_BREW_PKG_VERSION", "1.0.0")
+            .env("MISE_BREW_BUILDPATH", &buildpath)
+            .env("MISE_BREW_CACHE", tmp.path().join("cache"))
+            .env("MISE_BREW_OPTIONS", "with-extras without-libbar")
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            mise_util::file::read_to_string(cellar.join("example/1.0.0/answers"))?,
+            "extras=true grammar=false libfoo=true libbar=false"
+        );
+        Ok(())
     }
 
     /// `virtualenv_install_with_resources` (qmk, and most Python CLI formulae):

@@ -100,7 +100,8 @@ pub use mise_system_packages as packages;
 #[cfg(unix)]
 pub use packages::options::{AppDeclaration, AppSpec};
 pub use packages::options::{
-    ManagerPackageOptions, brew_tap_name, validate_app_cask, validate_app_declaration,
+    ManagerPackageOptions, brew_formula_key, brew_tap_name, validate_app_cask,
+    validate_app_declaration,
 };
 pub mod power;
 // Deleted with the cleanup it guards, which lives in `packages::apt_sources`.
@@ -819,6 +820,26 @@ fn merge_manager_packages(
 ) {
     for mp in manager_packages {
         let manager_name = mp.manager.name().to_string();
+        if let Some(incoming) = mp.options.brew_formula_options()
+            && !incoming.is_empty()
+        {
+            let options = manager_options
+                .entry(manager_name.clone())
+                .or_insert_with(|| ManagerPackageOptions::Brew {
+                    taps: BTreeMap::new(),
+                    formula_options: BTreeMap::new(),
+                });
+            if let ManagerPackageOptions::Brew {
+                formula_options, ..
+            } = options
+            {
+                for (name, values) in incoming {
+                    formula_options
+                        .entry(name.clone())
+                        .or_insert_with(|| values.clone());
+                }
+            }
+        }
         let requests = by_mgr.entry(manager_name.clone()).or_default();
         for request in mp.requests {
             let adopt = mp.options.brew_cask_adopt(&request.name);
@@ -977,6 +998,8 @@ fn package_requests_collecting(
     #[cfg(unix)]
     let mut app_adopt = BTreeSet::new();
     let mut snap_options = BTreeMap::new();
+    #[cfg(unix)]
+    let mut formula_options = BTreeMap::new();
     let available_managers = std::cell::LazyCell::new(available_manager_names);
     let manager_names = std::cell::LazyCell::new(all_manager_names);
     // (manager, package) pairs an unprefixed key declared
@@ -1068,6 +1091,20 @@ fn package_requests_collecting(
                     warn!(
                         "[bootstrap.packages]: appdir is only supported for brew-cask entries; ignoring it for '{spec}'"
                     );
+                }
+                if !package.formula_options().is_empty() {
+                    if mgr != "brew" {
+                        warn!(
+                            "[bootstrap.packages]: options is only supported for brew entries; ignoring it for '{spec}'"
+                        );
+                    }
+                    #[cfg(unix)]
+                    if mgr == "brew" {
+                        formula_options.insert(
+                            brew_formula_key(&name).to_string(),
+                            package.formula_options().to_vec(),
+                        );
+                    }
                 }
                 #[cfg(unix)]
                 if mgr == "brew-cask" && adopt_requested.unwrap_or(brew_adopt) {
@@ -1211,6 +1248,7 @@ fn package_requests_collecting(
                 },
             );
         }
+        insert_formula_options(formula_options, &mut options);
         options
     };
     #[cfg(not(unix))]
@@ -1218,6 +1256,22 @@ fn package_requests_collecting(
     insert_package_sources(config_files, &mut options);
     insert_snap_options(snap_options, &mut options);
     (by_mgr, options)
+}
+
+#[cfg(unix)]
+fn insert_formula_options(
+    formula_options: BTreeMap<String, Vec<String>>,
+    options: &mut IndexMap<String, ManagerPackageOptions>,
+) {
+    if !formula_options.is_empty() {
+        options.insert(
+            "brew".to_string(),
+            ManagerPackageOptions::Brew {
+                taps: BTreeMap::new(),
+                formula_options,
+            },
+        );
+    }
 }
 
 fn insert_snap_options(
@@ -2494,6 +2548,8 @@ fn packages_from_specs_with_config_files(
     let mut app_specs: BTreeMap<String, AppDeclaration> = BTreeMap::new();
     #[cfg(unix)]
     let mut app_adopt = BTreeSet::new();
+    #[cfg(unix)]
+    let mut formula_options = BTreeMap::new();
     let mut by_mgr: IndexMap<String, Vec<PackageRequest>> = IndexMap::new();
     let manager_names = std::cell::LazyCell::new(all_manager_names);
     for spec in specs {
@@ -2550,6 +2606,18 @@ fn packages_from_specs_with_config_files(
         } else {
             None
         };
+        #[cfg(unix)]
+        if mgr == "brew" {
+            // `jq` and `homebrew/core/jq` name one formula in the config too
+            let key = brew_formula_key(&name);
+            if let Some(configured) = package_configs
+                .get(&format!("brew:{key}"))
+                .or_else(|| package_configs.get(&format!("brew:homebrew/core/{key}")))
+                .filter(|configured| !configured.formula_options().is_empty())
+            {
+                formula_options.insert(key.to_string(), configured.formula_options().to_vec());
+            }
+        }
         #[cfg(unix)]
         if mgr == "brew-cask" {
             // The config key as written wins. Failing that, the one other
@@ -2626,6 +2694,7 @@ fn packages_from_specs_with_config_files(
                 },
             );
         }
+        insert_formula_options(formula_options, &mut options);
         options
     };
     #[cfg(not(unix))]
@@ -2992,15 +3061,20 @@ fn resolve_managers(
 ) -> eyre::Result<Vec<ManagerPackages>> {
     #[cfg(unix)]
     if by_mgr.contains_key("brew") && !_brew_taps.is_empty() {
-        manager_options.insert(
-            "brew".into(),
-            ManagerPackageOptions::Brew {
-                taps: _brew_taps
+        let entry =
+            manager_options
+                .entry("brew".into())
+                .or_insert_with(|| ManagerPackageOptions::Brew {
+                    taps: BTreeMap::new(),
+                    formula_options: BTreeMap::new(),
+                });
+        if let ManagerPackageOptions::Brew { taps, .. } = entry {
+            taps.extend(
+                _brew_taps
                     .iter()
-                    .map(|(tap, url)| (tap.clone(), url.clone()))
-                    .collect(),
-            },
-        );
+                    .map(|(tap, url)| (tap.clone(), url.clone())),
+            );
+        }
     }
     let ResolveOpts {
         strict,
@@ -4420,6 +4494,7 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
     #[test]
     fn package_env_selector_matches_active_environments() {
         let package = PackageTomlConfig::Options(Box::new(PackageOptionsTomlConfig {
+            options: vec![],
             version: "latest".to_string(),
             os: vec![],
             env: vec!["desktop".to_string(), "work".to_string()],

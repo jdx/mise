@@ -87,6 +87,11 @@ pub enum PackageState {
     NeedsRepair {
         installed: String,
     },
+    /// installed, but not built with the options the config declares
+    #[cfg(unix)]
+    OptionsMismatch {
+        installed: String,
+    },
     /// installed, but the version pinned in config doesn't match
     VersionMismatch {
         installed: String,

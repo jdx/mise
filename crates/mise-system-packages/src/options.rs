@@ -20,7 +20,11 @@ pub enum ManagerPackageOptions {
         repos: Vec<super::dnf_repos::DnfRepo>,
     },
     #[cfg(unix)]
-    Brew { taps: BTreeMap<String, String> },
+    Brew {
+        taps: BTreeMap<String, String>,
+        /// Build options per formula, keyed by [`brew_formula_key`].
+        formula_options: BTreeMap<String, Vec<String>>,
+    },
     #[cfg(unix)]
     BrewCask {
         adopt: BTreeSet<String>,
@@ -44,6 +48,12 @@ pub enum ManagerPackageOptions {
     },
 }
 
+/// The name formula options are keyed by: `homebrew/core/jq` and `jq` are one
+/// formula.
+pub fn brew_formula_key(name: &str) -> &str {
+    name.strip_prefix("homebrew/core/").unwrap_or(name)
+}
+
 impl ManagerPackageOptions {
     #[cfg(unix)]
     pub fn brew_cask_adopt(&self, name: &str) -> bool {
@@ -56,7 +66,17 @@ impl ManagerPackageOptions {
     #[cfg(unix)]
     pub fn brew_taps(&self) -> Option<&BTreeMap<String, String>> {
         match self {
-            Self::Brew { taps } => Some(taps),
+            Self::Brew { taps, .. } => Some(taps),
+            _ => None,
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn brew_formula_options(&self) -> Option<&BTreeMap<String, Vec<String>>> {
+        match self {
+            Self::Brew {
+                formula_options, ..
+            } => Some(formula_options),
             _ => None,
         }
     }

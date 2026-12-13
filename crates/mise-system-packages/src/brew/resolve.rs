@@ -197,6 +197,7 @@ fn current_keg_installed(formula: &Formula, keg_installed: impl Fn(&str, &str) -
 pub(super) async fn resolve_closure_with_taps(
     roots: &[PackageRequest],
     configured_taps: &BTreeMap<String, String>,
+    formula_options: &BTreeMap<String, Vec<String>>,
     provision_ruby: bool,
     purpose: ClosurePurpose,
 ) -> Result<Vec<ResolvedFormula>> {
@@ -219,7 +220,7 @@ pub(super) async fn resolve_closure_with_taps(
             FormulaKey::new(req.name.clone(), tap_name, tap_url)
         })
         .collect::<Vec<_>>();
-    resolve_closure(&roots, &tap_urls, provision_ruby, purpose).await
+    resolve_closure(&roots, &tap_urls, formula_options, provision_ruby, purpose).await
 }
 
 /// Resolve the runtime closure of `roots` into install order (dependencies
@@ -228,6 +229,7 @@ pub(super) async fn resolve_closure_with_taps(
 async fn resolve_closure(
     roots: &[FormulaKey],
     tap_urls: &BTreeMap<String, String>,
+    formula_options: &BTreeMap<String, Vec<String>>,
     provision_ruby: bool,
     purpose: ClosurePurpose,
 ) -> Result<Vec<ResolvedFormula>> {
@@ -296,6 +298,7 @@ async fn resolve_closure(
                 effective_tap_name.clone(),
                 effective_tap_url.clone(),
             );
+            let root_name = requested.then(|| key.name.clone());
             canonical.insert(key, canonical_key.clone());
             canonical.insert(canonical_key.clone(), canonical_key.clone());
             for alias in &formula.aliases {
@@ -323,8 +326,19 @@ async fn resolve_closure(
                 if tap_inferred {
                     formula.tap.clone_from(&effective_tap_name);
                 }
+                // before the dependencies are read: options mean a source
+                // build, which needs the build dependencies
+                if let Some(options) = root_name
+                    .as_deref()
+                    .and_then(|name| formula_options.get(crate::options::brew_formula_key(name)))
+                {
+                    formula.select_options(options)?;
+                }
                 let tag = dep_tag(&formula, &host_tag);
-                let runtime_only = runtime_only(purpose, &formula, super::pour::keg_installed);
+                let runtime_only = runtime_only(purpose, &formula, |name, version| {
+                    super::pour::keg_installed(name, version)
+                        && super::pour::built_with(name, &formula.selected_options)
+                });
                 if runtime_only {
                     runtime_only_keys.insert(canonical_key.clone());
                 }

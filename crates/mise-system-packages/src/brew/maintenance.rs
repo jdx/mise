@@ -388,6 +388,8 @@ async fn configured_package_closure(
     for rf in resolve::resolve_closure_with_taps(
         configured,
         tap_urls,
+        // options add no runtime dependencies
+        &BTreeMap::new(),
         false,
         resolve::ClosurePurpose::Keep,
     )
