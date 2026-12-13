@@ -68,15 +68,20 @@ pub fn lists_command_wrapper(value: &str, name: &str) -> bool {
 }
 
 /// The entry `ACTIVE_WRAPPERS_ENV` also holds for a running wrapper whose command is its own name.
-/// No command name starts with `=`, so it matches no wrapper's name.
+/// A wrapper's name holds no `/`, so it matches none.
 fn self_wrapper_entry(name: &str) -> String {
-    format!("={name}")
+    format!("/{name}")
 }
 
 /// Whether a wrapper for `name` that runs `name` itself is running in this process tree. That was
 /// decided when it was started: its `command` may render differently in what it starts.
 pub fn is_active_self_wrapper(name: &str) -> bool {
     is_active_command_wrapper(&self_wrapper_entry(name))
+}
+
+/// Whether the wrapper for `name` runs `name` itself: on Windows also as `name.exe`.
+pub fn is_self_command(command: &str, name: &str) -> bool {
+    same_command_name(command_name_without_exe_suffix(command), name)
 }
 
 /// `wrapper_env` plus `name` in the active wrappers, for the command the wrapper runs. The value
@@ -89,7 +94,7 @@ pub fn with_active_command_wrapper(
     let mut active = env::var(ACTIVE_WRAPPERS_ENV)
         .map(|value| parse_active_wrappers(&value))
         .unwrap_or_default();
-    let own_entry = same_command_name(command, name).then(|| self_wrapper_entry(name));
+    let own_entry = is_self_command(command, name).then(|| self_wrapper_entry(name));
     for entry in std::iter::once(name.to_string()).chain(own_entry) {
         if !active
             .iter()

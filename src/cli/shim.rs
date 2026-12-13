@@ -278,12 +278,14 @@ fn bin_behind_wrapper_dirs(bin_name: &str) -> Option<PathBuf> {
 
 /// The first `bin_name` on `dirs`, unless it is one of mise's shims.
 fn program_on<'a>(bin_name: &str, dirs: impl Iterator<Item = &'a PathBuf>) -> Option<PathBuf> {
-    let bin = first_on_path(looked_up_name(bin_name), dirs)?;
+    first_on_path(looked_up_name(bin_name), dirs).filter(|bin| !is_mise_shim(bin))
+}
+
+fn is_mise_shim(bin: &Path) -> bool {
     let mise_bin = file::canonicalize_or_self(&env::MISE_BIN);
-    let is_mise_shim = is_shim_file(&bin)
-        || file::is_active_mise_shim(&bin)
-        || file::canonicalize_cached(&bin).is_some_and(|bin| bin == mise_bin);
-    (!is_mise_shim).then_some(bin)
+    is_shim_file(bin)
+        || file::is_active_mise_shim(bin)
+        || file::canonicalize_cached(bin).is_some_and(|bin| bin == mise_bin)
 }
 
 /// The name the lookup that reached this shim was for, where `bin_name` is the shim's file name
@@ -418,9 +420,7 @@ async fn command_wrapper_for(
     }
     // Naming itself is how a wrapper only adds `args` or `env`: the wrapper is skipped while its
     // command runs, so the name finds the real program. With neither, the entry does nothing.
-    if same_command_name(&command, shim_name)
-        && wrapper.args().is_empty()
-        && wrapper.env().is_empty()
+    if is_self_command(&command, shim_name) && wrapper.args().is_empty() && wrapper.env().is_empty()
     {
         bail!("command wrapper for {shim_name} cannot delegate to itself");
     }
@@ -549,7 +549,13 @@ async fn self_wrapped_program(
         .iter()
         .filter(|dir| !file::is_command_wrapper_dir(dir) && !shims.contains(dir))
         .partition(|dir| !pristine.contains(&lookup_key(dir)));
-    Ok(program_on(bin_name, added.into_iter().chain(inherited)))
+    // Like `exec_program`, look past a shim that is not in a shims directory.
+    let path = std::env::join_paths(added.into_iter().chain(inherited))?;
+    let cwd = crate::dirs::CWD.clone().unwrap_or_default();
+    let found = which::which_in_all(looked_up_name(bin_name), Some(path), cwd)
+        .ok()
+        .and_then(|mut bins| bins.find(|bin| !is_mise_shim(bin)));
+    Ok(found)
 }
 
 /// Shell completion invokes `usage complete-word` through the `usage` shim, and a usage-rs

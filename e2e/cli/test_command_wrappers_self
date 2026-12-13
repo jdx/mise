@@ -201,3 +201,38 @@ env = { FAKETOOL_HOME = "elsewhere" }
 EOF2
 mise reshim
 assert "faketool again" "project:elsewhere:child"
+
+# A link to mise that sits ahead of the project's program does not hide it.
+cat >mise.toml <<'EOF2'
+[env]
+_.path = "project-bin"
+
+[wrappers.faketool]
+command = "faketool"
+env = { FAKETOOL_HOME = "x" }
+EOF2
+mise reshim
+mkdir -p linked-bin
+ln -s "$(command -v mise)" linked-bin/faketool
+assert "PATH=\"$MISE_DATA_DIR/command-wrappers/bin:$PWD/linked-bin:\$PATH\" faketool again" "project:x:child"
+
+# What is recorded about `faketool` naming itself leaves every other wrapper to run.
+cat >project-bin/faketool <<'EOF2'
+#!/usr/bin/env bash
+if [ "$1" = other ]; then exec =faketool; fi
+echo "project:$*"
+EOF2
+cat >mise.toml <<'EOF2'
+[env]
+_.path = "project-bin"
+
+[wrappers.faketool]
+command = "faketool"
+env = { FAKETOOL_HOME = "x" }
+
+[wrappers."=faketool"]
+command = "echo"
+args = ["the other wrapper"]
+EOF2
+mise reshim
+assert "mise x -- faketool other" "the other wrapper"
