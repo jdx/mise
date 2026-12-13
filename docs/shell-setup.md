@@ -153,10 +153,13 @@ so do not generate the script in PowerShell and source it in another shell. See
 shells.
 
 cmd.exe cannot be activated. Put the shims directory on your user `Path`
-instead, then open a new window:
+instead. The commands below ask mise where that directory is, so they follow
+[`MISE_DATA_DIR`](#windows-data-dir) and
+[`MISE_SHIMS_DIR`](/configuration/settings.html#shims_dir). Run them in
+PowerShell, then open a new window:
 
 ```powershell
-$shims = "$env:LOCALAPPDATA\mise\shims"
+$shims = (mise doctor --json | ConvertFrom-Json).dirs.shims
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 if (($userPath -split ';') -notcontains $shims) {
   [Environment]::SetEnvironmentVariable('Path', "$shims;$userPath", 'User')
@@ -165,6 +168,21 @@ if (($userPath -split ';') -notcontains $shims) {
 
 Shims do not set `[env]` variables in the shell itself; see
 [Shims vs PATH](/dev-tools/shims.html#shims-vs-path).
+
+### Keeping tools on another drive {#windows-data-dir}
+
+mise installs tools under `%LOCALAPPDATA%\mise`, however you installed mise
+itself. To use another location, set `MISE_DATA_DIR` as a user environment
+variable, before you add the shims directory to `Path`:
+
+```powershell
+[Environment]::SetEnvironmentVariable('MISE_DATA_DIR', 'D:\mise', 'User')
+$env:MISE_DATA_DIR = 'D:\mise'
+```
+
+Open a new window so other programs see it. This does not move tools that are
+already installed: run `mise install` again, and remove the old shims directory
+from your user `Path` if you added it.
 
 ## Other shells {#other-shells}
 
