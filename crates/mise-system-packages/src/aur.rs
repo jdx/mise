@@ -118,7 +118,7 @@ async fn resolve_foreign_packages(
     Ok(resolved)
 }
 
-async fn foreign_packages() -> Result<String> {
+pub(super) async fn foreign_packages() -> Result<String> {
     let args = ["-Qm"];
     debug!("$ pacman {}", args.join(" "));
     let output = tokio::process::Command::new("pacman")

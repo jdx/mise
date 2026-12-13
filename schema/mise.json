@@ -3461,6 +3461,14 @@
               "type": "string",
               "enum": ["error", "layer"]
             },
+            "pacman_keep_files": {
+              "default": [],
+              "description": "Files of package names that `bootstrap packages prune` keeps for `pacman` and `aur`.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
             "prefer": {
               "description": "Package managers, in order, that an unprefixed `[bootstrap.packages]` key may use.",
               "type": "array",

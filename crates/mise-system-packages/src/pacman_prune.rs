@@ -1,0 +1,358 @@
+//! `mise bootstrap packages prune` for pacman and AUR packages.
+//!
+//! The removal set is computed from the local database without touching
+//! install reasons: everything reachable from the packages to keep stays, and
+//! what is left on the pruned side (repository or foreign packages) goes. That
+//! makes `--dry-run` exact and an aborted prune leaves the system unchanged.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use eyre::{Result, WrapErr, bail};
+use mise_ui::sudo;
+
+/// Never removed, even when undeclared: the Arch base system, pacman, what mise
+/// needs to run it, and mise itself.
+const ALWAYS_KEEP: &[&str] = &["base", "pacman", "sudo", "mise", "yay", "paru"];
+
+/// Which side of the local database prune removes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PruneScope {
+    /// packages found in a configured sync database
+    Pacman,
+    /// foreign packages (`pacman -Qm`), such as AUR builds
+    Aur,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct LocalPackage {
+    name: String,
+    version: String,
+    provides: Vec<String>,
+    /// hard and optional dependencies, without version constraints
+    requires: Vec<String>,
+    groups: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PrunePackage {
+    pub name: String,
+    pub version: String,
+}
+
+/// Read package names from keep files: one per line, `#` starts a comment.
+pub fn read_keep_files(paths: &[PathBuf]) -> Result<Vec<String>> {
+    let mut names = vec![];
+    for path in paths {
+        let path = mise_util::file::replace_path(path);
+        if !path.is_absolute() {
+            bail!(
+                "system_packages.pacman_keep_files: {} must be an absolute path or start with ~/",
+                path.display()
+            );
+        }
+        // a missing file must not silently turn its packages into removals
+        let contents = std::fs::read_to_string(&path).wrap_err_with(|| {
+            format!(
+                "system_packages.pacman_keep_files: failed to read {}",
+                path.display()
+            )
+        })?;
+        names.extend(parse_keep_file(&contents));
+    }
+    Ok(names)
+}
+
+fn parse_keep_file(contents: &str) -> impl Iterator<Item = String> + '_ {
+    contents.lines().flat_map(|line| {
+        line.split('#')
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_string)
+    })
+}
+
+/// The installed packages of `scope` that neither `keep` nor anything kept
+/// needs, sorted by name. `keep` holds package, virtual package and group
+/// names.
+pub async fn prune_plan(scope: PruneScope, keep: &[String]) -> Result<Vec<PrunePackage>> {
+    let packages = parse_local_packages(&super::pacman::pacman_info().await?);
+    let foreign = super::aur::foreign_packages()
+        .await?
+        .lines()
+        .filter_map(|line| line.split_once(' ').map(|(name, _)| name.to_string()))
+        .collect::<HashSet<_>>();
+    // without sync databases every package looks like an AUR build
+    if !packages.is_empty() && packages.iter().all(|p| foreign.contains(&p.name)) {
+        bail!(
+            "pacman reports every installed package as foreign, so its sync databases are \
+             missing; run `sudo pacman -Sy` first"
+        );
+    }
+    let mut keep = keep.to_vec();
+    keep.extend(ALWAYS_KEEP.iter().map(|name| name.to_string()));
+    keep.extend(kernel_packages(Path::new("/usr/lib/modules")));
+    Ok(plan(scope, &packages, &foreign, &keep))
+}
+
+/// Remove the planned packages in one transaction. Without `-n`, pacman saves
+/// modified configuration files as `.pacsave`.
+pub fn apply_prune_plan(plan: &[PrunePackage]) -> Result<()> {
+    if plan.is_empty() {
+        return Ok(());
+    }
+    let names = plan.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+    sudo::run("pacman", &super::pacman::remove_args(&names), &[])
+}
+
+/// Packages of the installed kernels, which each name themselves in
+/// `<modules>/<release>/pkgbase`.
+fn kernel_packages(modules: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(modules) else {
+        return vec![];
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| std::fs::read_to_string(entry.path().join("pkgbase")).ok())
+        .map(|name| name.trim().to_string())
+        .collect()
+}
+
+/// `foo>=1:2.0` -> `foo`
+fn bare_name(dependency: &str) -> &str {
+    dependency
+        .split(['<', '>', '='])
+        .next()
+        .unwrap_or(dependency)
+}
+
+/// Parse `LC_ALL=C pacman -Qi`. Field names start a line; continuation lines
+/// are indented, and may themselves contain `:` (optional dependencies and
+/// epochs).
+fn parse_local_packages(output: &str) -> Vec<LocalPackage> {
+    let mut packages = vec![];
+    let mut package = LocalPackage::default();
+    let mut field = "";
+    for line in output.lines().chain(std::iter::once("")) {
+        if line.trim().is_empty() {
+            let package = std::mem::take(&mut package);
+            if !package.name.is_empty() {
+                packages.push(package);
+            }
+            field = "";
+            continue;
+        }
+        let value = match line.split_once(':') {
+            Some((key, value)) if !line.starts_with(char::is_whitespace) => {
+                field = key.trim_end();
+                value
+            }
+            _ => line,
+        };
+        let value = value.trim();
+        if value == "None" {
+            continue;
+        }
+        let names = || value.split_whitespace().map(|v| bare_name(v).to_string());
+        match field {
+            "Name" => package.name = value.to_string(),
+            "Version" => package.version = value.to_string(),
+            "Provides" => package.provides.extend(names()),
+            "Depends On" => package.requires.extend(names()),
+            "Groups" => package.groups.extend(names()),
+            // one per line: `name: why [installed]`
+            "Optional Deps" => package.requires.extend(
+                value
+                    .split_whitespace()
+                    .next()
+                    .map(|name| bare_name(name.trim_end_matches(':')).to_string()),
+            ),
+            _ => {}
+        }
+    }
+    packages
+}
+
+fn plan(
+    scope: PruneScope,
+    packages: &[LocalPackage],
+    foreign: &HashSet<String>,
+    keep: &[String],
+) -> Vec<PrunePackage> {
+    let mut by_name: HashMap<&str, usize> = HashMap::new();
+    let mut by_provide: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_group: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, package) in packages.iter().enumerate() {
+        by_name.insert(&package.name, i);
+        for provide in &package.provides {
+            by_provide.entry(provide).or_default().push(i);
+        }
+        for group in &package.groups {
+            by_group.entry(group).or_default().push(i);
+        }
+    }
+    let providers = |name: &str| by_provide.get(name).cloned().unwrap_or_default();
+    let prunable = |package: &LocalPackage| {
+        foreign.contains(&package.name) == matches!(scope, PruneScope::Aur)
+    };
+
+    // the other side is left alone, so whatever it depends on has to stay
+    let mut queue = (0..packages.len())
+        .filter(|i| !prunable(&packages[*i]))
+        .collect::<Vec<_>>();
+    for name in keep {
+        // `pacman -S` also takes `repo/name`
+        let name = name.rsplit('/').next().unwrap_or(name);
+        match by_name.get(name) {
+            Some(i) => queue.push(*i),
+            None => {
+                queue.extend(providers(name));
+                queue.extend(by_group.get(name).into_iter().flatten());
+            }
+        }
+    }
+    let mut kept = HashSet::new();
+    while let Some(i) = queue.pop() {
+        if !kept.insert(i) {
+            continue;
+        }
+        // as in pacman, every installed package satisfying a dependency is
+        // required by it
+        for dependency in &packages[i].requires {
+            queue.extend(by_name.get(dependency.as_str()));
+            queue.extend(providers(dependency));
+        }
+    }
+
+    let mut remove = packages
+        .iter()
+        .enumerate()
+        .filter(|(i, package)| !kept.contains(i) && prunable(package))
+        .map(|(_, package)| PrunePackage {
+            name: package.name.clone(),
+            version: package.version.clone(),
+        })
+        .collect::<Vec<_>>();
+    remove.sort_by(|a, b| a.name.cmp(&b.name));
+    remove
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LOCAL: &str = "\
+Name            : app
+Version         : 1:2.0-1
+Provides        : None
+Depends On      : libfoo>=1:1.0  sh
+                  libwrapped.so=1-64
+Optional Deps   : extra: for more features [installed]
+                  absent>=2: not installed
+Groups          : None
+
+Name            : libfoo
+Version         : 1.0-1
+Depends On      : None
+
+Name            : wrapped
+Version         : 1.0-1
+Provides        : libwrapped.so=1-64
+
+Name            : bash
+Version         : 5.3-1
+Provides        : sh
+
+Name            : extra
+Version         : 1.0-1
+
+Name            : grouped
+Version         : 1.0-1
+Groups          : tools
+
+Name            : stray
+Version         : 1.0-1
+Depends On      : stray-lib
+
+Name            : stray-lib
+Version         : 1.0-1
+
+Name            : aur-app
+Version         : 1.0-1
+Depends On      : aur-lib  native-for-aur
+
+Name            : aur-lib
+Version         : 1.0-1
+
+Name            : native-for-aur
+Version         : 1.0-1
+
+Name            : aur-stray
+Version         : 1.0-1
+";
+
+    fn removed(scope: PruneScope, keep: &[&str]) -> Vec<String> {
+        let foreign = ["aur-app", "aur-lib", "aur-stray"]
+            .map(str::to_string)
+            .into_iter()
+            .collect();
+        let keep = keep.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        plan(scope, &parse_local_packages(LOCAL), &foreign, &keep)
+            .into_iter()
+            .map(|package| package.name)
+            .collect()
+    }
+
+    #[test]
+    fn test_plan_keeps_dependencies_of_kept_packages() {
+        assert_eq!(
+            removed(PruneScope::Pacman, &["extra/app", "tools"]),
+            ["stray", "stray-lib"]
+        );
+    }
+
+    #[test]
+    fn test_plan_pacman_keeps_what_foreign_packages_need() {
+        assert_eq!(
+            removed(PruneScope::Pacman, &[]),
+            [
+                "app",
+                "bash",
+                "extra",
+                "grouped",
+                "libfoo",
+                "stray",
+                "stray-lib",
+                "wrapped"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_plan_aur_only_removes_foreign_packages() {
+        assert_eq!(removed(PruneScope::Aur, &["aur-app"]), ["aur-stray"]);
+        assert_eq!(
+            removed(PruneScope::Aur, &[]),
+            ["aur-app", "aur-lib", "aur-stray"]
+        );
+    }
+
+    #[test]
+    fn test_parse_keep_file() {
+        assert_eq!(
+            parse_keep_file("# header\nfirefox\n\n  git # trailing\n").collect::<Vec<_>>(),
+            ["firefox", "git"]
+        );
+    }
+
+    #[test]
+    fn test_kernel_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("7.0.0-arch1-1");
+        std::fs::create_dir(&release).unwrap();
+        std::fs::write(release.join("pkgbase"), "linux\n").unwrap();
+        std::fs::create_dir(dir.path().join("extramodules")).unwrap();
+        assert_eq!(kernel_packages(dir.path()), ["linux"]);
+    }
+}
