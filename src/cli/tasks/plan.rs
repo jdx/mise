@@ -13,7 +13,7 @@ use crate::task::task_plan::{OutputsKind, PlannedTask, TaskPlan};
 /// Takes a task and its arguments the way `mise run` does and prints every
 /// task call the run would make: the task itself, the tasks it depends on and
 /// the tasks its `run` starts, each with the arguments it would get. Templates
-/// such as `{{usage.name}}` are rendered with those arguments.
+/// that use the task's `usage` arguments are rendered with those arguments.
 ///
 /// For each call the plan gives the directory it runs in, its `sources`
 /// patterns and the files they match now, and its `outputs` patterns, whether
@@ -62,14 +62,17 @@ impl TasksPlan {
         let args = std::iter::once(self.task)
             .chain(unescape_task_args(&self.args))
             .collect_vec();
-        let mut roots = get_task_lists(&config, &args, false, false, None).await?;
+        // Like `mise run`, which starts the tasks without their dependencies under
+        // `task.skip_depends`.
+        let skip_deps = Settings::get().task.skip_depends;
+        let mut roots = get_task_lists(&config, &args, false, skip_deps, None).await?;
         // Arguments after `--` go to every task, as `mise run` gives them.
         let args_last = unescape_task_args(&self.args_last);
         for task in &mut roots {
             task.args.extend(args_last.iter().cloned());
             task.trailing_args = args_last.clone();
         }
-        let plan = TaskPlan::build(&config, roots).await?;
+        let plan = TaskPlan::build(&config, roots, skip_deps).await?;
         if self.json {
             miseprintln!("{}", serde_json::to_string_pretty(&plan)?);
         } else {
@@ -90,7 +93,11 @@ fn call(task: &PlannedTask) -> String {
 
 fn display(plan: &TaskPlan) -> Result<()> {
     for task in &plan.tasks {
-        miseprintln!("{}", call(task));
+        if task.skipped {
+            miseprintln!("{} (skipped by task.skip)", call(task));
+        } else {
+            miseprintln!("{}", call(task));
+        }
         miseprintln!("  dir: {}", display_path(&task.dir));
         for kind in [
             TaskEdgeKind::Depends,

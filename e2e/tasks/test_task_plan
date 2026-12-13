@@ -103,18 +103,58 @@ outputs = ["out/{{usage.name}}.o"]
 run = "true"
 
 [tasks.dynamic]
-env = { TARGET = "x" }
+env = { TARGET = "{{vars.target}}" }
 run = [{ task = "compile {{env.TARGET}}" }]
+
+[tasks.literal]
+env = { TARGET = "lit", MODE = "own" }
+run = [{ task = "inherits" }]
+
+[tasks.inherits]
+run = [{ task = "compile {{env.TARGET}}" }]
+
+[tasks.skipme]
+depends = ["lint"]
+run = [{ task = "compile skipped" }]
+
+[tasks.outer]
+depends = ["lint"]
+run = [{ task = "inner" }]
+
+[tasks.inner]
+depends = ["lint"]
+run = "true"
+
+[vars]
+target = "x"
 EOF
 mise tasks plan --json build >plan.json
 assert "jq -c '[.tasks[] | [.name, .args, .env, .outputs.patterns]]' plan.json" \
   '[["build",[],{},[]],["compile",["app"],{"MODE":"fast"},["out/app.o"]],["lint",[],{},[]],["compile",["other"],{},["out/other.o"]]]'
 assert "jq -c '[.edges[] | [.from, .to, .kind, .step]]' plan.json" '[[0,1,"run",1],[0,2,"run",2],[0,3,"run",2]]'
 
-# A `run` entry rendered with the task's own env waits for the run, and the plan says so.
+# A `run` entry rendered with env mise has to evaluate waits for the run, and the plan says so.
 mise tasks plan --json dynamic >plan.json
 assert "jq -c '[.tasks[].name]' plan.json" '["dynamic"]'
 assert "jq -c '.tasks[0].unresolved[0] | [.field, .value]' plan.json" '["run","compile {{env.TARGET}}"]'
 assert_contains "mise tasks plan dynamic" "unresolved run: compile {{env.TARGET}}"
+
+# Plain values of a task's `env` are known, and the tasks its `run` starts inherit them. A
+# call's `env` is what the entry set, not the task's own `env`.
+mise tasks plan --json literal >plan.json
+assert "jq -c '[.tasks[] | [.name, .args, .env]]' plan.json" '[["literal",[],{}],["inherits",[],{}],["compile",["lit"],{}]]'
+assert "jq -c '[.tasks[].unresolved[]]' plan.json" "[]"
+
+# `task.skip`: the task stays in the plan, marked, with what it depends on but not what its
+# `run` would start.
+MISE_TASK_SKIP=skipme mise tasks plan --json skipme >plan.json
+assert "jq -c '[.tasks[] | [.name, .skipped]]' plan.json" '[["skipme",true],["lint",false]]'
+assert_contains "MISE_TASK_SKIP=skipme mise tasks plan skipme" "skipme (skipped by task.skip)"
+
+# `task.skip_depends`: neither the task nor the tasks its `run` starts bring their dependencies.
+mise tasks plan --json outer >plan.json
+assert "jq -c '[.tasks[].name]' plan.json" '["outer","lint","inner"]'
+MISE_TASK_SKIP_DEPENDS=1 mise tasks plan --json outer >plan.json
+assert "jq -c '[.tasks[].name]' plan.json" '["outer","inner"]'
 
 assert_fail "mise tasks plan missing" "no task"

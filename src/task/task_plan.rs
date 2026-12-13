@@ -12,6 +12,7 @@ use eyre::Result;
 use serde::Serialize;
 
 use crate::config::Config;
+use crate::config::env_directive::{EnvDirective, Rendered};
 use crate::task::task_executor::{apply_run_entry_env, resolve_injected_tasks};
 use crate::task::task_source_checker::{task_cwd, task_declared_source_paths};
 use crate::task::{
@@ -47,6 +48,9 @@ pub struct PlannedTask {
     /// The env the call's `depends` or `run` entry sets, not the task's whole environment.
     pub env: BTreeMap<String, String>,
     pub phase: TaskRunPhase,
+    /// The `task.skip` setting names the task: the run does not run it or start the tasks of
+    /// its `run`, but still runs what it depends on.
+    pub skipped: bool,
     pub config_source: PathBuf,
     /// The directory the task runs in, which its `sources` and `outputs` are relative to.
     pub dir: PathBuf,
@@ -105,8 +109,10 @@ pub struct PlannedEdge {
 }
 
 impl TaskPlan {
-    /// Plans a run of `roots`, which carry the arguments the command line gave them.
-    pub async fn build(config: &Arc<Config>, roots: Vec<Task>) -> Result<Self> {
+    /// Plans a run of `roots`, which carry the arguments the command line gave them. With
+    /// `skip_deps` (the `task.skip_depends` setting), the tasks a `run` entry names start
+    /// without their dependencies, as the roots the caller resolved already do.
+    pub async fn build(config: &Arc<Config>, roots: Vec<Task>, skip_deps: bool) -> Result<Self> {
         let mut plan = Self {
             version: VERSION,
             config_files: config.config_files.keys().cloned().collect(),
@@ -116,9 +122,10 @@ impl TaskPlan {
         };
         let mut ids: HashMap<TaskKey, usize> = HashMap::new();
         // Each graph to add: the tasks it is built for and, for the tasks of a `run` entry,
-        // the call and the entry that start them.
-        let mut graphs = VecDeque::from([(roots, None)]);
-        while let Some((tasks, parent)) = graphs.pop_front() {
+        // the call and the entry that start them, and the env of that call, which every task
+        // of the graph inherits.
+        let mut graphs = VecDeque::from([(roots, None, vec![])]);
+        while let Some((tasks, parent, inherited)) = graphs.pop_front() {
             let deps = Deps::new_for_inspection(config, tasks).await?;
             for task in deps.all_in_creation_order() {
                 let key = task_key(task);
@@ -127,9 +134,20 @@ impl TaskPlan {
                 }
                 let id = plan.tasks.len();
                 ids.insert(key, id);
-                let mut planned = planned_task(config, id, task).await?;
-                for (step, tasks) in run_entry_tasks(config, task, &mut planned.unresolved).await? {
-                    graphs.push_back((tasks, Some((id, step))));
+                let task = task.derive_env(&inherited);
+                let mut planned = planned_task(config, id, &task).await?;
+                // A task `task.skip` names does not run, so its `run` starts nothing.
+                if !planned.skipped {
+                    let env: Vec<EnvDirective> = task
+                        .render_env_directives()
+                        .into_iter()
+                        .map(|(directive, _)| directive)
+                        .collect();
+                    let entries =
+                        run_entry_tasks(config, &task, skip_deps, &mut planned.unresolved).await?;
+                    for (step, tasks) in entries {
+                        graphs.push_back((tasks, Some((id, step)), env.clone()));
+                    }
                 }
                 plan.tasks.push(planned);
             }
@@ -164,7 +182,7 @@ impl TaskPlan {
 }
 
 async fn planned_task(config: &Arc<Config>, id: usize, task: &Task) -> Result<PlannedTask> {
-    let (name, args, env, phase) = task_key(task);
+    let (name, args, _, phase) = task_key(task);
     let mut unresolved = vec![];
     // The graph leaves out a dependency whose `{{usage.*}}` it could not render.
     for (field, deps) in [
@@ -205,8 +223,9 @@ async fn planned_task(config: &Arc<Config>, id: usize, task: &Task) -> Result<Pl
         id,
         name,
         args,
-        env: env.into_iter().collect(),
+        env: entry_env(task),
         phase,
+        skipped: task.skipped_by_setting(),
         config_source: task.config_source.clone(),
         dir: task_cwd(task, config).await?,
         sources,
@@ -227,12 +246,46 @@ fn unrendered(field: &'static str, patterns: &[String]) -> Vec<Unresolved> {
         .collect()
 }
 
+/// The env a `depends`, `depends_post` or `run` entry set for the call. mise marks those
+/// values as rendered by the declaring task, which tells them from the task's own `env`.
+fn entry_env(task: &Task) -> BTreeMap<String, String> {
+    task.env
+        .0
+        .iter()
+        .filter_map(|directive| match directive {
+            EnvDirective::Val(key, value, options) if options.rendered == Rendered::Templates => {
+                Some((key.clone(), value.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The values the task's `env` adds to its environment, when they can be read off the
+/// declarations: each is a plain `KEY = "text"`. `None` for anything mise has to evaluate
+/// (a template, a `$VAR`, a file, a script), which happens when the task runs.
+fn literal_env(task: &Task) -> Option<Vec<(String, String)>> {
+    task.render_env_directives()
+        .into_iter()
+        .map(|(directive, _)| match directive {
+            EnvDirective::Val(key, value, options)
+                if !value.contains('$')
+                    && (options.rendered != Rendered::No || !contains_template_syntax(&value)) =>
+            {
+                Some((key, value))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// The tasks each `{ task = "..." }` and `{ tasks = [...] }` entry of the task's `run` starts,
 /// with the position of the entry. An entry whose templates cannot be rendered yet goes to
 /// `unresolved` instead.
 async fn run_entry_tasks(
     config: &Arc<Config>,
     task: &Task,
+    skip_deps: bool,
     unresolved: &mut Vec<Unresolved>,
 ) -> Result<Vec<(usize, Vec<Task>)>> {
     let mut tera = None;
@@ -240,9 +293,10 @@ async fn run_entry_tasks(
     for (step, raw) in task.run().iter().enumerate() {
         let rendered;
         let entry = if raw.has_tera_template() {
-            // The run renders these with the task's own environment, which is not resolved
-            // here: that can run commands.
-            if !task.render_env_directives().is_empty() {
+            // The run renders these with the task's environment. Its `env`, and the env of
+            // the task whose `run` started it, are applied here only where that takes no
+            // evaluation, which can run commands.
+            let Some(env) = literal_env(task) else {
                 unresolved.push(Unresolved {
                     field: "run",
                     value: entry_text(raw),
@@ -251,12 +305,20 @@ async fn run_entry_tasks(
                         .to_string(),
                 });
                 continue;
-            }
+            };
             if tera.is_none() {
                 let mut ctx = task.tera_ctx_for_usage(config).await?;
                 let usage = parse_usage_values_for_inspection(config, task).await?;
                 if !usage.is_empty() {
                     ctx.insert("usage", &usage);
+                }
+                if !env.is_empty() {
+                    let mut all: BTreeMap<String, String> = ctx
+                        .get("env")
+                        .and_then(|env| serde::Deserialize::deserialize(env.clone()).ok())
+                        .unwrap_or_default();
+                    all.extend(env);
+                    ctx.insert("env", &all);
                 }
                 tera = Some((get_tera(task.config_root.as_deref()), ctx));
             }
@@ -287,7 +349,7 @@ async fn run_entry_tasks(
             } => {
                 let spec = resolve_task_pattern(spec, Some(task));
                 let args = (!args.is_empty()).then_some(args.as_slice());
-                let tasks = resolve_injected_tasks(config, &[spec], args, false).await?;
+                let tasks = resolve_injected_tasks(config, &[spec], args, skip_deps).await?;
                 let env: Vec<_> = env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                 apply_run_entry_env(tasks, (!env.is_empty()).then_some(env.as_slice()))?
             }
@@ -296,7 +358,7 @@ async fn run_entry_tasks(
                     .iter()
                     .map(|spec| resolve_task_pattern(spec, Some(task)))
                     .collect();
-                resolve_injected_tasks(config, &specs, None, false).await?
+                resolve_injected_tasks(config, &specs, None, skip_deps).await?
             }
         };
         out.push((step, tasks));

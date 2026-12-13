@@ -185,7 +185,7 @@ in the tree for a single task.
 [`mise tasks plan`](/cli/tasks/plan.html) takes a task and its arguments the way
 `mise run` does and shows every task call that run would make, without running
 any of them. It is experimental, so it needs `experimental = true`. Unlike
-`mise tasks deps`, it knows the arguments: templates such as `{{usage.name}}` in
+`mise tasks deps`, it knows the arguments: templates such as <span v-pre>`{{usage.name}}`</span> in
 `depends`, `sources` and `outputs` are rendered, and the tasks a `run` entry
 starts are part of the plan.
 
@@ -251,6 +251,7 @@ An edge of kind `run` also has `step`, the position of the entry in the task's
 | `name`, `args`  | The task and the arguments this call gives it.                                                   |
 | `env`           | The env a `depends` or `run` entry sets for the call, not the task's whole environment.          |
 | `phase`         | `post` for a task that runs as a `depends_post` and for its dependencies, otherwise `normal`.    |
+| `skipped`       | `true` when the `task.skip` setting names the task: it does not run, what it depends on does.    |
 | `config_source` | The file that defines the task.                                                                  |
 | `dir`           | The directory the task runs in. `sources` and `outputs` are relative to it.                      |
 | `sources`       | `patterns`, rendered, and `files`: what they match now, relative to `dir` where inside it.       |
@@ -259,9 +260,10 @@ An edge of kind `run` also has `step`, the position of the entry in the task's
 
 What an `unresolved` declaration would add is missing from the plan, so check
 that the list is empty before relying on the plan being complete. A declaration
-is unresolved when it uses a `{{usage.*}}` value the call does not set, or when
-it is a `run` entry whose template needs the task's own `env`, which mise
-resolves only when the task runs.
+is unresolved when it uses a <span v-pre>`{{usage.*}}`</span> value the call does not set, or when
+it is a templated `run` entry in a task whose `env` mise has to evaluate when
+the task runs: a template, a `$VAR`, a file or a script. Plain `KEY = "text"`
+values are applied, as are those of the task whose `run` started it.
 
 No task runs and no tool is installed. Config files load as they do for every
 mise command, so `[env]` and the templates in them are evaluated. The plan does

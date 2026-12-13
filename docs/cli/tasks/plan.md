@@ -6,17 +6,18 @@ description: "[experimental] Show what `mise run` would do for a task, without r
 # `mise tasks plan`
 
 - **Usage:** `mise tasks plan [-J --json] <TASK> [ARGS]…`
+- **Effect:** read-only
 - **Source code:** [`src/cli/tasks/plan.rs`](https://github.com/jdx/mise/blob/main/src/cli/tasks/plan.rs)
 
 [experimental] Show what `mise run` would do for a task, without running it
 
-Takes a task and its arguments the way `mise run` does and prints every task call the run would make: the task itself, the tasks it depends on and the tasks its `run` starts, each with the arguments it would get. Templates such as `{{usage.name}}` are rendered with those arguments.
+Takes a task and its arguments the way `mise run` does and prints every task call the run would make: the task itself, the tasks it depends on and the tasks its `run` starts, each with the arguments it would get. Templates that use the task's `usage` arguments are rendered with those arguments.
 
 For each call the plan gives the directory it runs in, its `sources` patterns and the files they match now, and its `outputs` patterns, whether or not anything matches them yet. A declaration mise cannot work out before the task runs is listed as unresolved instead of being left out silently.
 
 No task runs and no tool is installed. Config files are loaded as they are for any mise command, so `[env]` and templates in them are evaluated.
 
-See <https://mise.jdx.dev/tasks/running-tasks.html#planning-a-run>
+See <https://mise.jdx.dev/tasks/architecture.html#plan-a-run>
 
 ## Arguments
 - **`<TASK>`** — Task to plan; separate several tasks with `:::`
