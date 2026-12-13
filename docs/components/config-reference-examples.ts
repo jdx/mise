@@ -62,6 +62,17 @@ postinstall = "corepack enable"
 version = "3.13"
 postinstall = { run = "python -m pip install --upgrade pip", when = "always" }
 `,
+  "tools.<tool>.preuninstall": toml`
+[tools.node]
+version = "22"
+preuninstall = 'echo "removing node $MISE_TOOL_VERSION"'
+`,
+  "tools.<tool>.postuninstall": toml`
+[tools.node]
+version = "22"
+postinstall = 'node --version > ~/.node-"$MISE_TOOL_VERSION"'
+postuninstall = 'rm -f ~/.node-"$MISE_TOOL_VERSION"'
+`,
   "tools.<tool>.install_env": toml`
 [tools.ruby]
 version = "3.4"
