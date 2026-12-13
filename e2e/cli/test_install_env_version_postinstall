@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+
+# An environment version override selects the version without discarding the
+# matching declaration's postinstall hook.
+cat >mise.toml <<'TOML'
+[tools]
+dummy = { version = "1.0.0", postinstall = 'echo "$MISE_TOOL_VERSION" >> installed-versions' }
+TOML
+
+mise install dummy
+mise uninstall dummy
+MISE_DUMMY_VERSION=1.0.0 mise install dummy
+assert "cat installed-versions" $'1.0.0\n1.0.0'
+
+# `mise shell` builds a runtime toolset separately. A sole configured request
+# supplies its options even when the requested version is different.
+eval "$(mise activate bash)"
+mise shell dummy@2.0.0
+mise uninstall dummy@2.0.0
+mise shell dummy@2.0.0
+assert "cat installed-versions" $'1.0.0\n1.0.0\n2.0.0\n2.0.0'
+
+# An explicit version switch must use its own hook even when another version
+# is selected in the environment. Cover the install and shell request paths.
+mkdir multi-version
+cd multi-version
+cat >mise.toml <<'TOML'
+[tools]
+dummy = [
+  { version = "2.0.0", postinstall = 'echo previous >> hook' },
+  { version = "3.0.0", postinstall = 'echo selected >> hook' }
+]
+TOML
+MISE_DUMMY_VERSION=2.0.0 mise install dummy@3.0.0
+assert "cat hook" "selected"
+mise uninstall dummy@3.0.0
+MISE_DUMMY_VERSION=2.0.0 mise shell dummy@3.0.0
+assert "cat hook" $'selected\nselected'
+
+# `mise use` creates the install requests after building its toolset. It must
+# still run the configured hook and retain it when it saves the new version.
+mkdir ../use-version
+cd ../use-version
+cat >mise.toml <<'TOML'
+[tools]
+dummy = { version = "1.0.0", postinstall = 'echo used >> hook' }
+TOML
+mise uninstall dummy@2.0.0
+MISE_DUMMY_VERSION=1.0.0 mise use --pin dummy@2.0.0
+assert "cat hook" "used"
+assert "mise config get tools.dummy.version" "2.0.0"
+assert "mise config get tools.dummy.postinstall" "echo used >> hook"
