@@ -6,10 +6,9 @@ version_order = "source"
 
 [[backends]]
 full = "github:indexable-inc/blaze"
-platforms = ["linux-x64", "linux-arm64", "macos-arm64"]
+# Releases carry aarch64 Linux and macOS builds only, no x86_64.
+platforms = ["linux-arm64", "macos-arm64"]
 
 [backends.options]
-# blaze has no tagged release yet, only the `nightly` prerelease. The
-# `pgo-profiles` prerelease holds profile data, not a build.
-prerelease = true
+# Prereleases are left out: recent ones carry only some platforms' builds.
 version_regex = '^(v\d+\.\d+\.\d+|nightly)$'

@@ -26,9 +26,9 @@ use tokio::task::JoinSet;
 /// MISE_DATA_DIR and MISE_CACHE_DIR directories.
 ///
 /// Registry tools with no `test` entry, or that registry/ marks as unsupported
-/// on this OS, are skipped without output, and the command still exits 0. Pass
-/// --include-non-defined to run `<tool> --version` for tools with no `test`
-/// entry.
+/// on this OS or platform, are skipped without output, and the command still
+/// exits 0. Pass --include-non-defined to run `<tool> --version` for tools
+/// with no `test` entry.
 #[derive(Debug, Clone, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
@@ -522,7 +522,7 @@ fn require_resolved_version<T>(version: Option<T>, tool: impl Display) -> Result
 }
 
 fn should_test_registry_tool(tool: &RegistryTool) -> bool {
-    tool.is_supported_os()
+    tool.is_supported_os() && tool.is_supported_platform()
 }
 
 struct TestToolTarget {
@@ -558,5 +558,15 @@ mod tests {
         let tool = REGISTRY.get("figma-export").unwrap();
 
         assert_eq!(should_test_registry_tool(tool), cfg!(target_os = "macos"));
+    }
+
+    #[test]
+    fn registry_tool_without_a_backend_for_this_platform_is_skipped() {
+        // blaze lists linux and macos, but publishes arm64 builds only.
+        let tool = REGISTRY.get("blaze").unwrap();
+        let arm64 = cfg!(target_arch = "aarch64");
+        let os = cfg!(any(target_os = "linux", target_os = "macos"));
+
+        assert_eq!(should_test_registry_tool(tool), os && arm64);
     }
 }
