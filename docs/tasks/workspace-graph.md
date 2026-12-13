@@ -310,7 +310,8 @@ A matching task is also selected, whatever its project, when:
 mise does not fetch a remote task only to read its script headers. For a
 matched remote task, `sources` count only from its TOML definition, and header
 `depends` are read only when the TOML definition has `depends` too. A remote
-task reached as a dependency is fetched, so its headers count.
+task reached as a dependency is fetched, so its headers count. So do
+those of a matched task that `--tag` makes mise fetch to read its header tags.
 
 If mise cannot resolve a task's dependencies, it warns and does not select the
 task through them.
