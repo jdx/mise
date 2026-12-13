@@ -1549,7 +1549,7 @@ async fn recommends_unsupported_backend(
             continue;
         };
         if let Some(reason) =
-            crate::backend::platform_unsupported_reason(short, full, version).await
+            crate::backend::platform_unsupported_reason(short, full, version, None).await
         {
             debug!("not recommending {full} for {short}@{version}: {reason}");
             return true;

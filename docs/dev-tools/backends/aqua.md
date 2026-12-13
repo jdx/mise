@@ -194,6 +194,35 @@ finds the copy on `PATH` by itself, as with `mise activate`, still runs the
 copy. Each copy records which file it came from when it is installed, so if
 `mise x` still runs the copy, reinstall the tool with `mise install --force`.
 
+### `platforms.<os>-<arch>.url` {#platform-url}
+
+Use this where a package has no build for a platform. mise downloads the URL
+there, the way the [http backend](/dev-tools/backends/http.html) does, with the
+other [http options](/dev-tools/backends/http.html#template-variables) set for that
+platform, such as `bin_path`:
+
+```toml
+[tools."aqua:aws/aws-cli"]
+version = "latest"
+
+[tools."aqua:aws/aws-cli".platforms.windows-x64]
+url = "https://awscli.amazonaws.com/AWSCLIV2-{{ version }}.msi"
+bin_path = "Amazon/AWSCLIV2"
+```
+
+The `aws-cli` registry short name already sets these two options for Windows.
+
+The tool keeps its `aqua:` backend, so one `mise.lock` entry covers every
+platform. The URL is ignored on a platform the package supports, and aqua's
+checksum and provenance checks do not apply where it is used. Neither does
+[`symlink_bins`](#symlink-bins): to limit the executables on `PATH`, set
+`filter_bins` for that platform.
+
+Use only `{{ version }}` in the URL: other template functions, such as `arch()`,
+are evaluated on the machine reading the config, so a lockfile made there can
+record the wrong download for another one. Name the download for each platform
+in its own table instead. `avx2()` is not supported.
+
 ### `rename_exe`
 
 Puts a package's executable on `PATH` under another name. The recipe's `files`
