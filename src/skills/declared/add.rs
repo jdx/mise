@@ -313,8 +313,8 @@ fn holds_skill_md(listing: &github::RepoDir) -> bool {
 }
 
 /// List one directory, refusing a listing that may have been cut short.
-async fn list(repo: &str, commit: &str, dir: &str) -> Result<github::RepoDir> {
-    let listing = github::list_repo_dir(repo, commit, skills::dir_in_repo(dir)).await?;
+async fn list(api_url: &str, repo: &str, commit: &str, dir: &str) -> Result<github::RepoDir> {
+    let listing = github::list_repo_dir(api_url, repo, commit, skills::dir_in_repo(dir)).await?;
     ensure!(
         listing.entries.len() < packslip::CONTENTS_API_LIMIT,
         "{dir} in {repo} lists {} entries, as many as GitHub returns for a directory, so some may be missing",
@@ -325,8 +325,13 @@ async fn list(repo: &str, commit: &str, dir: &str) -> Result<github::RepoDir> {
 
 /// The directories of `dir` that hold a SKILL.md. Only its direct children are
 /// looked at.
-async fn skills_in(repo: &str, commit: &str, dir: &str) -> Result<Result<Vec<String>, String>> {
-    let listing = match list(repo, commit, dir).await {
+async fn skills_in(
+    api_url: &str,
+    repo: &str,
+    commit: &str,
+    dir: &str,
+) -> Result<Result<Vec<String>, String>> {
+    let listing = match list(api_url, repo, commit, dir).await {
         Ok(listing) => listing,
         Err(err) if is_not_found(&err) => return Ok(Err(format!("{dir}: {err:#}"))),
         Err(err) => return Err(err),
@@ -343,7 +348,7 @@ async fn skills_in(repo: &str, commit: &str, dir: &str) -> Result<Result<Vec<Str
             ROOT_PATH => child.name.clone(),
             _ => format!("{dir}/{}", child.name),
         };
-        if holds_skill_md(&list(repo, commit, &path).await?) {
+        if holds_skill_md(&list(api_url, repo, commit, &path).await?) {
             found.push(path);
         }
     }
@@ -383,9 +388,12 @@ async fn discover(
             }
             Err(err) => return Err(err),
         };
+        // `repo` names the host as a source does; the API takes them apart
+        let api_url = declaration.api_url()?;
+        let slug = declaration.decl.repo();
         let mut entries = Candidate::new();
         for dir in &search.dirs {
-            match skills_in(&repo, &pin.commit, dir).await? {
+            match skills_in(&api_url, slug, &pin.commit, dir).await? {
                 Ok(found) => {
                     for skill in found {
                         entries.push(entry(&repo, &skill, git_ref, None)?);
