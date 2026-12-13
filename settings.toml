@@ -2369,6 +2369,12 @@ Applies to `mise lock` without `--platform` and to automatic locking during
 only the platforms you use keeps lockfiles smaller and installs faster. An
 explicit `mise lock --platform` ignores this setting.
 
+In a project config or `MISE_LOCKFILE_PLATFORMS`, the list replaces the
+platforms in the lockfile: when mise regenerates it, entries for unlisted
+platforms are removed. A list set only in global or system config is a personal
+default: it adds its platforms to a project lockfile and keeps the ones already
+recorded there. It still replaces the platforms in your global lockfile.
+
 ```toml
 [settings]
 lockfile_platforms = ["macos-arm64", "linux-x64"]

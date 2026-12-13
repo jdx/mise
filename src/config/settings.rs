@@ -1126,6 +1126,10 @@ pub trait SettingsExt: Sized {
     /// Returns configured lockfile platforms parsed into Platform structs, or None for defaults.
     /// Errors on invalid platform strings (same validation as `mise lock --platform`).
     fn lockfile_platforms(&self) -> Result<Option<Vec<Platform>>>;
+    /// Whether `lockfile_platforms` comes only from global or system config: neither
+    /// `MISE_LOCKFILE_PLATFORMS` nor a project config sets it. Such a list is a
+    /// personal default, so it must not remove platforms from a project's lockfile.
+    fn lockfile_platforms_from_global_config_only() -> Result<bool>;
 
     /// The `trusted_config_paths` entries as written (with `~` expanded), without touching the
     /// filesystem. Entries that are not absolute are left out with a warning: they trust nothing.
@@ -1446,6 +1450,29 @@ impl SettingsExt for Settings {
             *CLI_SETTINGS.lock().unwrap() = previous;
         }
         result
+    }
+
+    fn lockfile_platforms_from_global_config_only() -> Result<bool> {
+        if env_settings_layer()?.lockfile_platforms.is_some() {
+            return Ok(false);
+        }
+        // Settings warnings were already printed when these files were first loaded.
+        let _quiet = QuietIgnoredSettings::new();
+        let safe_mode = Settings::safe_mode();
+        let project_sets_it = load_config_paths(&TOML_CONFIG_FILENAMES, false)
+            .into_iter()
+            .filter(|path| !safe_mode && !crate::config::is_global_config(path))
+            .filter(|path| {
+                !matches!(
+                    super::config_file::detect_config_file_type_by_filename(path),
+                    Some(super::config_file::ConfigFileType::ToolVersions)
+                )
+            })
+            .any(|path| {
+                parse_settings_file_once(&path)
+                    .is_ok_and(|layer| layer.lockfile_platforms.is_some())
+            });
+        Ok(!project_sets_it)
     }
 
     fn lockfile_platforms(&self) -> Result<Option<Vec<Platform>>> {

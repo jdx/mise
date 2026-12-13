@@ -6269,38 +6269,52 @@ fn tool_version_needs_deferred_provenance_retry(
     )
 }
 
+/// The platforms recorded as `keys` that mise can still lock.
+fn parse_platform_keys<'a>(keys: impl IntoIterator<Item = &'a String>) -> BTreeSet<Platform> {
+    keys.into_iter()
+        .filter_map(|key| Platform::parse(key).ok())
+        .filter(|platform| platform.validate().is_ok())
+        .collect()
+}
+
+/// The platforms `lockfile_platforms` selects for `lockfile_path`, or `None` when it is unset.
+///
+/// A list that comes only from global or system config adds to the platforms a project
+/// lockfile already records (`existing_keys`) instead of replacing them: the lockfile is
+/// shared, so one user's preference must not drop another platform's entries.
+fn configured_target_platforms(
+    lockfile_path: &Path,
+    existing_keys: &BTreeSet<String>,
+) -> Result<Option<BTreeSet<Platform>>> {
+    let Some(configured) = Settings::get().lockfile_platforms()? else {
+        return Ok(None);
+    };
+    let mut platforms: BTreeSet<Platform> = configured.into_iter().collect();
+    if !is_global_lockfile(lockfile_path) && Settings::lockfile_platforms_from_global_config_only()?
+    {
+        platforms.extend(parse_platform_keys(existing_keys));
+    }
+    Ok(Some(platforms))
+}
+
 /// Determine target platforms for auto-lock from the pre-install lockfile snapshot.
 ///
 /// If the lockfile had platform entries before this install run, those are authoritative
 /// (plus the current platform). Otherwise — the lockfile was fresh — fall back to the
 /// common platform set so a brand-new lockfile gets cross-platform-populated. The
-/// `lockfile_platforms` setting overrides both paths.
+/// `lockfile_platforms` setting overrides both paths (see [`configured_target_platforms`]).
 fn determine_target_platforms_from_lockfile(
+    lockfile_path: &Path,
     pre_install_keys: &BTreeSet<String>,
 ) -> Result<Vec<Platform>> {
-    if let Some(configured) = Settings::get().lockfile_platforms()? {
-        let mut platforms: BTreeSet<Platform> = configured.into_iter().collect();
-        platforms.insert(Platform::current());
-        return Ok(platforms.into_iter().collect());
+    let mut platforms = match configured_target_platforms(lockfile_path, pre_install_keys)? {
+        Some(configured) => configured,
+        None => parse_platform_keys(pre_install_keys),
+    };
+    if platforms.is_empty() {
+        // Fresh lockfile (or no parseable keys) — populate common defaults.
+        platforms = Platform::common_platforms().into_iter().collect();
     }
-
-    if !pre_install_keys.is_empty() {
-        let mut platforms: BTreeSet<Platform> = BTreeSet::new();
-        for platform_key in pre_install_keys {
-            if let Ok(p) = Platform::parse(platform_key)
-                && p.validate().is_ok()
-            {
-                platforms.insert(p);
-            }
-        }
-        if !platforms.is_empty() {
-            platforms.insert(Platform::current());
-            return Ok(platforms.into_iter().collect());
-        }
-    }
-
-    // Fresh lockfile (or no parseable keys) — populate common defaults + current.
-    let mut platforms: BTreeSet<Platform> = Platform::common_platforms().into_iter().collect();
     platforms.insert(Platform::current());
     Ok(platforms.into_iter().collect())
 }
@@ -6309,28 +6323,18 @@ fn determine_target_platforms_from_lockfile(
 /// If the lockfile already has platform entries, only those are targeted.
 /// Otherwise, falls back to all common platforms + current platform.
 pub fn determine_existing_platforms(lockfile_path: &Path) -> Result<Vec<Platform>> {
-    // If lockfile_platforms setting is configured, use it as the authoritative set
-    if let Some(configured) = Settings::get().lockfile_platforms()? {
-        let mut platforms: BTreeSet<Platform> = configured.into_iter().collect();
+    let existing_keys = Lockfile::read(lockfile_path)
+        .map(|lockfile| lockfile.all_platform_keys())
+        .unwrap_or_default();
+    // If lockfile_platforms setting is configured, it decides the set
+    if let Some(mut platforms) = configured_target_platforms(lockfile_path, &existing_keys)? {
         platforms.insert(Platform::current());
         return Ok(platforms.into_iter().collect());
     }
 
-    if let Ok(lockfile) = Lockfile::read(lockfile_path) {
-        let existing_keys = lockfile.all_platform_keys();
-        if !existing_keys.is_empty() {
-            let mut platforms: BTreeSet<Platform> = BTreeSet::new();
-            for platform_key in existing_keys {
-                if let Ok(p) = Platform::parse(&platform_key)
-                    && p.validate().is_ok()
-                {
-                    platforms.insert(p);
-                }
-            }
-            if !platforms.is_empty() {
-                return Ok(platforms.into_iter().collect());
-            }
-        }
+    let platforms = parse_platform_keys(&existing_keys);
+    if !platforms.is_empty() {
+        return Ok(platforms.into_iter().collect());
     }
     // No lockfile, no platforms yet, or no valid platform keys — use common defaults
     let mut platforms: BTreeSet<Platform> = Platform::common_platforms().into_iter().collect();
@@ -6437,7 +6441,8 @@ pub(crate) async fn auto_lock_new_versions(
                 .get(&lockfile_path)
                 .unwrap_or(&empty_keys)
         };
-        let target_platforms = determine_target_platforms_from_lockfile(pre_install_keys)?;
+        let target_platforms =
+            determine_target_platforms_from_lockfile(&lockfile_path, pre_install_keys)?;
 
         let versions: Vec<_> = versions
             .into_iter()
