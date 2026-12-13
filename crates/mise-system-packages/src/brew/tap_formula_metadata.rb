@@ -76,6 +76,15 @@ class MacOSVersion
   def to_s = @version
 end
 
+# A class body may ask for the macOS release, often inside `on_macos`:
+# `skip_clean "libexec" if MacOS.version >= "27"`.
+module OS
+  module Mac
+    def self.version = MacOSVersion.host
+  end
+end
+MacOS = OS::Mac
+
 module Hardware
   module CPU
     def self.arm? = RUBY_PLATFORM.match?(/arm|aarch64/)

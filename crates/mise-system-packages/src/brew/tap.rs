@@ -1367,6 +1367,10 @@ class Widget < Formula
   depends_on :macos
   depends_on :xcode => :build
   depends_on macos: :sequoia
+  on_macos do
+    skip_clean "libexec" if MacOS.version >= "27"
+    depends_on "current-release" if MacOS.version >= :sequoia && OS::Mac.version < "16"
+  end
   on_sequoia :or_older do
     depends_on "release-boundary"
   end
@@ -1406,7 +1410,12 @@ end
         // fetch a formula called "macos" and fail the run on a 404.
         assert_eq!(
             formula.dependencies,
-            ["libfoo", "release-boundary", "system-release-boundary"]
+            [
+                "libfoo",
+                "current-release",
+                "release-boundary",
+                "system-release-boundary"
+            ]
         );
         assert_eq!(formula.build_dependencies, ["cmake", "ninja"]);
         assert!(formula.keg_only);
