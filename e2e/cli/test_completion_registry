@@ -245,6 +245,39 @@ bash --noprofile --norc bash-refused >bash-refused.out
 assert "cat bash-refused.out" "complete -F __mise_complete_probe probe
 complete -W 'orig1 orig2' probe"
 
+# A script mise does give may complete in place and find nothing to offer.
+# That is the answer, and the completion the command had does not add its own.
+mkdir -p quiet-1.0.0/bin quiet-project
+cat >quiet-1.0.0/bin/quiet <<'EOF'
+#!/bin/sh
+echo ': nothing to offer here'
+EOF
+chmod +x quiet-1.0.0/bin/quiet
+mise link "http:quiet@1.0.0" "$PWD/quiet-1.0.0"
+cat >quiet-project/mise.toml <<'EOF'
+[tools]
+"http:quiet" = "1.0.0"
+
+[completions]
+quiet = { run = "quiet completion {shell}", shells = ["zsh"] }
+EOF
+zsh -f <<'ZSH' >zsh-quiet.out
+set -eu
+cd "$FIXTURE_ROOT/quiet-project"
+autoload -Uz compinit
+compinit -i
+typeset -A compstate
+compstate[nmatches]=0
+compadd() { print -r -- "$@"; }
+_original_quiet() { compadd original-candidate; }
+compdef _original_quiet quiet
+eval "$(mise activate zsh)"
+eval "$(mise hook-env -s zsh --force)"
+_quiet
+print -r -- "still:${_comps[quiet]}"
+ZSH
+assert "cat zsh-quiet.out" "still:_quiet"
+
 # In zsh the completion a command had is usually a function of the name the
 # loader takes, _kubectl.
 zsh -f <<'ZSH' >zsh-fallback.out

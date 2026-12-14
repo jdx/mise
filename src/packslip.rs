@@ -1874,9 +1874,11 @@ if [[ "${{compstate[nmatches]:-0}}" != "$__mise_matches" ]]; then
 elif [[ "$__mise_fn" != _{tool} || "${{functions[_{tool}]}}" != "$__mise_stub" ]]; then
   "$__mise_fn" "$@"
   __mise_ret=$?
-elif [[ -n ${{{saved}:-}} && -z ${{__mise_fallback_{ident}:-}} ]]; then
+elif [[ $__mise_status != 0 && -n ${{{saved}:-}} && -z ${{__mise_fallback_{ident}:-}} ]]; then
   # mise had no script to give. The stub took the place of a completion the
-  # command already had, and that one handles this completion.
+  # command already had, and that one handles this completion. A script mise
+  # did give that completed in place with nothing to offer is the answer, and
+  # is left as it is.
   # What it had may be this stub again, installed as a file. The call below
   # sees this variable and does not fall back a second time.
   local __mise_fallback_{ident}=1
