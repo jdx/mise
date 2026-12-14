@@ -97,6 +97,8 @@ cat <<EOF >mise.toml
 EOF
 mise sbom >sbom.json 2>/dev/null || true
 assert "jq -r '.components[] | [.name, .version // \"none\"] | join(\" \")' sbom.json | sort | paste -sd, -" "asdf:tiny 1.0.0,asdf:tiny none"
+# The two unresolved requests are one component, so look at the sub request's.
+assert "jq -r '.components[] | select(any(.properties[]; .value == \"sub-0.0.1:1.0.1\")) | .version // \"none\"' sbom.json" "none"
 
 # Offline, a core version stays as the config writes it, which can be its tag.
 cat <<EOF >mise.toml
