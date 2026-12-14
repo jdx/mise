@@ -1311,6 +1311,33 @@ struct SourceMetadatas {
     matched_sources: bool,
 }
 
+/// The files `sources` selects, without the files that define the task.
+fn declared_source_metadatas(
+    task: &Task,
+    root: &Path,
+    match_root: &Path,
+) -> Result<Vec<(PathBuf, fs::Metadata)>> {
+    let matcher = build_source_matcher(match_root, root, &task.sources);
+    let glob_patterns = source_glob_patterns(&task.sources);
+    let pruner = DirPruner::for_sources(match_root, root, &task.sources);
+    get_file_metadatas(root, &glob_patterns, &matcher, &pruner)
+}
+
+/// The files a task's `sources` select right now, relative to the task's directory where
+/// they are inside it. Unlike [`task_source_paths`], the files that define the task (its
+/// config files and its script) are not added.
+pub(crate) async fn task_declared_source_paths(
+    task: &Task,
+    config: &Arc<Config>,
+) -> Result<Vec<PathBuf>> {
+    let root = task_cwd(task, config).await?;
+    let match_root = task_source_match_root(&root, config);
+    Ok(declared_source_metadatas(task, &root, &match_root)?
+        .into_iter()
+        .map(|(path, _)| path.strip_prefix(&root).unwrap_or(&path).to_path_buf())
+        .collect())
+}
+
 /// Collect source file metadatas for a task, anchored at the correct workspace root.
 async fn collect_source_metadatas(task: &Task, config: &Arc<Config>) -> Result<SourceMetadatas> {
     let root = task_cwd(task, config).await?;
@@ -1325,11 +1352,7 @@ async fn collect_source_metadatas(task: &Task, config: &Arc<Config>) -> Result<S
     // before the workspace root config (mise.toml) even though
     // the workspace root has a shorter path.
     let match_root_owned = task_source_match_root(&root, config);
-    let match_root = match_root_owned.as_path();
-    let matcher = build_source_matcher(match_root, &root, &task.sources);
-    let glob_patterns = source_glob_patterns(&task.sources);
-    let pruner = DirPruner::for_sources(match_root, &root, &task.sources);
-    let mut source_metadatas = get_file_metadatas(&root, &glob_patterns, &matcher, &pruner)?;
+    let mut source_metadatas = declared_source_metadatas(task, &root, &match_root_owned)?;
     let matched_sources = !source_metadatas.is_empty();
     // Always include every file that contributed to the task definition,
     // regardless of excludes — a stray `!mise.toml` must not silently

@@ -62,6 +62,7 @@ mod task_load_context;
 pub mod task_lock;
 pub mod task_output;
 pub mod task_output_handler;
+pub mod task_plan;
 pub mod task_results_display;
 pub mod task_run_log;
 pub mod task_scheduler;
@@ -170,7 +171,9 @@ use crate::fuzzy::{FuzzyMatcher, FuzzyPattern};
 use crate::toolset::{ToolRequest, ToolSource, ToolVersionOptions, Toolset};
 use crate::ui::style;
 pub(crate) use deps::task_key;
-pub use deps::{Deps, TaskCompletionState, TaskCycleError, TaskDependencyState, TaskKey};
+pub use deps::{
+    Deps, TaskCompletionState, TaskCycleError, TaskDependencyState, TaskEdgeKind, TaskKey,
+};
 use task_dep::{TaskDep, TaskDepExt};
 use task_sources::TaskOutputs;
 pub use task_sources::{RawOutputTemplates, TaskOutputsExt};
@@ -498,6 +501,13 @@ pub struct Task {
     pub raw_sources: Option<Vec<String>>,
     /// Effective environment for deferred source/output path templates.
     pub(crate) raw_path_env: Option<BTreeMap<String, String>>,
+    /// The template context the task's templates rendered with as it loaded. A caller that
+    /// runs no command renders the templates deferred until the arguments are known with it,
+    /// rather than evaluate the task's `vars` and `env` a second time.
+    pub(crate) loaded_tera_ctx: Option<Arc<tera::Context>>,
+    /// The dependencies left as they were written because they call `exec()` where no command
+    /// runs ([`crate::tera::without_exec`]). They name no task to look up.
+    pub(crate) exec_refused_deps: Vec<TaskDep>,
     pub watch: Option<TaskWatchOptions>,
     pub outputs: TaskOutputs,
     /// Experimental local artifact cache configuration.
@@ -2180,7 +2190,7 @@ impl Task {
             .depends
             .iter()
             .chain(self.depends_post.iter())
-            .filter(|td| !dep_has_usage_ref(td))
+            .filter(|td| !self.dep_is_unrendered(td))
             .map(|td| match_tasks_with_context(tasks, td, Some(self)))
             .flatten_ok()
             .filter_ok(|t| !t.is_same_definition(self))
@@ -2246,14 +2256,14 @@ impl Task {
         let depends = self
             .depends
             .iter()
-            .filter(|td| !dep_has_usage_ref(td))
+            .filter(|td| !self.dep_is_unrendered(td))
             .map(|td| match_tasks_with_context(&tasks, td, Some(self)))
             .flatten_ok()
             .collect_vec();
         let wait_for = self
             .wait_for
             .iter()
-            .filter(|td| !dep_has_usage_ref(td))
+            .filter(|td| !self.dep_is_unrendered(td))
             .map(|td| {
                 match_tasks_with_context(&tasks, td, Some(self))
                     .map(|tasks| tasks.into_iter().map(|t| (t, td)).collect_vec())
@@ -2278,7 +2288,7 @@ impl Task {
         let depends_post = self
             .depends_post
             .iter()
-            .filter(|td| !dep_has_usage_ref(td))
+            .filter(|td| !self.dep_is_unrendered(td))
             .map(|td| match_tasks_with_context(&tasks, td, Some(self)))
             .flatten_ok()
             .filter_ok(|t| !t.is_same_definition(self))
@@ -3547,6 +3557,21 @@ impl Task {
     /// [`overlay_vars`] alongside the overlay's own config path, so path-based
     /// directives (e.g. `_.file = ".env"`) keep resolving relative to the
     /// TOML file they were written in rather than the file task's script path.
+    /// Whether the task's own `vars` are plain text, which building its template context
+    /// reads without evaluating anything.
+    pub(crate) fn vars_are_literal(&self) -> bool {
+        let vars = self.vars.0.iter().cloned();
+        let overlay = self.overlay_vars.iter().map(|(d, _)| d.clone());
+        // The `tools = true` ones are not part of the context.
+        literal_directive_values(vars.chain(overlay).filter(|d| !d.options().tools)).is_some()
+    }
+
+    /// Whether `dep` is still a template, which names no task to look up: it waits for the
+    /// arguments, or it calls an `exec()` that was refused.
+    pub(crate) fn dep_is_unrendered(&self, dep: &TaskDep) -> bool {
+        dep_has_usage_ref(dep) || self.exec_refused_deps.contains(dep)
+    }
+
     pub(crate) fn merge_toml_overlay(&mut self, other: Task) {
         for source in other.config_sources() {
             self.add_config_source(source);
@@ -3578,6 +3603,27 @@ impl Task {
         // Preserve each env/var directive's origin so relative paths resolve
         // correctly against the config file they were declared in.
         let overlay_src = other.config_source.clone();
+        // The context the task loaded with stays that of the merged task when the overlay's
+        // `vars` can be added to it as they are written. One that needs evaluating leaves no
+        // context to reuse.
+        if !other.vars.0.is_empty() {
+            // Like the context a run builds, which leaves out the `tools = true` ones.
+            let applied = other.vars.0.iter().filter(|d| !d.options().tools);
+            let added = literal_directive_values(applied.cloned());
+            self.loaded_tera_ctx = match (self.loaded_tera_ctx.take(), added) {
+                (Some(loaded), Some(added)) => {
+                    let mut ctx = tera::Context::clone(&loaded);
+                    let mut vars: IndexMap<String, String> = ctx
+                        .get("vars")
+                        .and_then(|vars| serde::Deserialize::deserialize(vars.clone()).ok())
+                        .unwrap_or_default();
+                    vars.extend(added);
+                    ctx.insert("vars", &vars);
+                    Some(Arc::new(ctx))
+                }
+                _ => None,
+            };
+        }
         self.overlay_env
             .extend(other.env.0.into_iter().map(|d| (d, overlay_src.clone())));
         self.overlay_vars
@@ -3810,6 +3856,9 @@ impl Task {
         self.raw_path_env = tera_ctx
             .get("env")
             .and_then(|value| serde::Deserialize::deserialize(value.clone()).ok());
+        if self.has_usage_runtime_templates() {
+            self.loaded_tera_ctx = Some(Arc::new(tera_ctx.clone()));
+        }
         for a in &mut self.aliases {
             if contains_template_syntax(a) {
                 *a = render_str(&mut tera, a, &tera_ctx)?;
@@ -3828,9 +3877,17 @@ impl Task {
         // Render deps that don't contain {{usage.*}} references. Deps with usage
         // references are deferred until render_runtime_templates_with_usage() is called with
         // the actual arg values from CLI or parent dependency.
-        render_task_deps(&mut self.depends, &mut tera, &tera_ctx, true)?;
-        render_task_deps(&mut self.depends_post, &mut tera, &tera_ctx, true)?;
-        render_task_deps(&mut self.wait_for, &mut tera, &tera_ctx, true)?;
+        let mut refused = vec![];
+        render_task_deps(&mut self.depends, &mut tera, &tera_ctx, true, &mut refused)?;
+        render_task_deps(
+            &mut self.depends_post,
+            &mut tera,
+            &tera_ctx,
+            true,
+            &mut refused,
+        )?;
+        render_task_deps(&mut self.wait_for, &mut tera, &tera_ctx, true, &mut refused)?;
+        self.exec_refused_deps = refused;
         render_task_daemons(self.daemons.as_mut(), &mut tera, &tera_ctx, true)?;
         // A broken `dir` template only affects this task. Leave it unrendered so it is
         // reported where the task is used (`Task::dir`) or by `mise tasks validate`,
@@ -3963,7 +4020,20 @@ impl Task {
         }
         let config_root = self.config_root.clone().unwrap_or_default();
         let mut tera = get_tera(Some(&config_root));
-        let mut tera_ctx = self.tera_ctx(config).await?;
+        // A caller that runs no command gets the context the task loaded with, rather than
+        // have its `vars` and `env` evaluated again, which could run their `exec()` twice.
+        let mut tera_ctx = match (crate::tera::exec_refused(), &self.loaded_tera_ctx) {
+            (Some(_), Some(loaded)) => tera::Context::clone(loaded),
+            // With no context to reuse, building one would evaluate the task's `vars`, and
+            // a script they source would run: the templates stay as they were written.
+            (Some(_), None) if !self.vars_are_literal() => return Ok(()),
+            _ => match self.tera_ctx(config).await {
+                Ok(ctx) => ctx,
+                // No context to render with: the templates stay as they were written.
+                Err(err) if exec_was_refused(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            },
+        };
         if (has_usage_sources || has_usage_outputs)
             && let Some(env) = &self.raw_path_env
         {
@@ -3972,18 +4042,20 @@ impl Task {
         // Insert usage values into the tera context so templates like
         // {{usage.app}} resolve to the actual CLI arg value.
         tera_ctx.insert("usage", usage_values);
+        // A template that calls `exec()` where no command runs stays as it was written.
+        let mut render = |template: &String| -> Result<String> {
+            if !contains_template_syntax(template) {
+                return Ok(template.clone());
+            }
+            match render_str(&mut tera, template, &tera_ctx) {
+                Ok(rendered) => Ok(rendered),
+                Err(err) if exec_was_refused(&err) => Ok(template.clone()),
+                Err(err) => Err(err.into()),
+            }
+        };
 
         if has_usage_sources && let Some(raw) = &self.raw_sources {
-            self.sources = raw
-                .iter()
-                .map(|source| {
-                    if contains_template_syntax(source) {
-                        render_str(&mut tera, source, &tera_ctx)
-                    } else {
-                        Ok(source.clone())
-                    }
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()?;
+            self.sources = raw.iter().map(&mut render).collect::<Result<Vec<_>>>()?;
             if let Some(upstream) = &mut self.upstream_sources {
                 upstream.unexpanded = self.sources.clone();
             }
@@ -3991,10 +4063,11 @@ impl Task {
             Box::pin(self.expand_upstream_sources(config)).await?;
         }
         if has_usage_outputs && let Some(raw) = &self.raw_outputs.templates {
-            self.outputs = TaskOutputs::Files(raw.clone());
-            self.raw_outputs = self.outputs.render(&mut tera, &tera_ctx, false)?;
+            let files = raw.iter().map(&mut render).collect::<Result<Vec<_>>>()?;
+            self.outputs = TaskOutputs::Files(files);
         }
 
+        let mut refused = vec![];
         // Re-render from raw templates (not from already-rendered values).
         // Only restore from raw if the field is non-empty — skip_deps clears
         // depends/depends_post/wait_for and we must not undo that.
@@ -4002,20 +4075,33 @@ impl Task {
             && let Some(raw) = &self.depends_raw
         {
             self.depends = raw.clone();
-            render_task_deps(&mut self.depends, &mut tera, &tera_ctx, false)?;
+            render_task_deps(&mut self.depends, &mut tera, &tera_ctx, false, &mut refused)?;
         }
         if !self.depends_post.is_empty()
             && let Some(raw) = &self.depends_post_raw
         {
             self.depends_post = raw.clone();
-            render_task_deps(&mut self.depends_post, &mut tera, &tera_ctx, false)?;
+            render_task_deps(
+                &mut self.depends_post,
+                &mut tera,
+                &tera_ctx,
+                false,
+                &mut refused,
+            )?;
         }
         if !self.wait_for.is_empty()
             && let Some(raw) = &self.wait_for_raw
         {
             self.wait_for = raw.clone();
-            render_task_deps(&mut self.wait_for, &mut tera, &tera_ctx, false)?;
+            render_task_deps(
+                &mut self.wait_for,
+                &mut tera,
+                &tera_ctx,
+                false,
+                &mut refused,
+            )?;
         }
+        self.exec_refused_deps = refused;
         // Daemon names are plain strings, so the first pass left a name holding
         // a usage reference literal and this one renders it in place; there is
         // no parsed form to restore from.
@@ -4674,6 +4760,8 @@ impl Default for Task {
             sources: vec![],
             raw_sources: None,
             raw_path_env: None,
+            loaded_tera_ctx: None,
+            exec_refused_deps: vec![],
             watch: None,
             outputs: Default::default(),
             cache: Default::default(),
@@ -5152,6 +5240,27 @@ pub(crate) fn dep_has_usage_ref(dep: &TaskDep) -> bool {
         || dep.env.values().any(|v| tera_template_has_usage_ref(v))
 }
 
+/// The values of `directives`, when they can be read off the declarations: each is a plain
+/// `KEY = "text"`. `None` for anything mise has to evaluate (a template, a `$VAR`, a file, a
+/// script), which can run commands.
+pub(crate) fn literal_directive_values(
+    directives: impl IntoIterator<Item = EnvDirective>,
+) -> Option<Vec<(String, String)>> {
+    use crate::config::env_directive::Rendered;
+    directives
+        .into_iter()
+        .map(|directive| match directive {
+            EnvDirective::Val(key, value, options)
+                if !value.contains('$')
+                    && (options.rendered != Rendered::No || !contains_template_syntax(&value)) =>
+            {
+                Some((key, value))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// The directories, relative to the workspace root, of every project the given projects
 /// depend on, directly or transitively.
 fn upstream_project_roots(
@@ -5268,7 +5377,12 @@ fn render_task_daemons(
         if !contains_template_syntax(name) || (skip_usage && tera_template_has_usage_ref(name)) {
             continue;
         }
-        *name = render_str(tera, name, ctx)?;
+        match render_str(tera, name, ctx) {
+            Ok(rendered) => *name = rendered,
+            // Kept as it was written when it calls `exec()` where no command runs.
+            Err(err) if exec_was_refused(&err) => {}
+            Err(err) => return Err(err.into()),
+        }
     }
     Ok(())
 }
@@ -5278,15 +5392,35 @@ fn render_task_deps(
     tera: &mut TeraEngine,
     tera_ctx: &tera::Context,
     defer_usage: bool,
+    refused: &mut Vec<TaskDep>,
 ) -> Result<()> {
     let mut rendered = Vec::with_capacity(deps.len());
     for mut dep in std::mem::take(deps) {
-        if (defer_usage && dep_has_usage_ref(&dep)) || dep.render(tera, tera_ctx)? {
+        if defer_usage && dep_has_usage_ref(&dep) {
             rendered.push(dep);
+            continue;
+        }
+        // Kept as it was written when it calls `exec()` where no command runs.
+        let raw = crate::tera::exec_refused().map(|_| dep.clone());
+        match (dep.render(tera, tera_ctx), raw) {
+            (Ok(true), _) => rendered.push(dep),
+            (Ok(false), _) => {}
+            (Err(err), Some(raw)) if exec_was_refused(&err) => {
+                refused.push(raw.clone());
+                rendered.push(raw);
+            }
+            (Err(err), _) => return Err(err),
         }
     }
     *deps = rendered;
     Ok(())
+}
+
+/// Whether `err` is the `exec()` that a caller which runs no command refused
+/// ([`crate::tera::without_exec`]).
+pub(crate) fn exec_was_refused(err: &(impl std::fmt::Debug + std::fmt::Display)) -> bool {
+    crate::tera::exec_refused()
+        .is_some_and(|why| format!("{err:#}").contains(why) || format!("{err:?}").contains(why))
 }
 
 pub(crate) fn tera_template_has_usage_ref(s: &str) -> bool {
@@ -5428,6 +5562,18 @@ fn usage_values_from_spec(task: &Task, spec: &usage::Spec) -> IndexMap<String, t
     if spec.cmd.args.is_empty() && spec.cmd.flags.is_empty() && spec.cmd.subcommands.is_empty() {
         return IndexMap::new();
     }
+    // A caller that runs no command ([`crate::tera::without_exec`]) binds the arguments
+    // without the spec's commands either: a mount, or the `choices run=` that checks a value.
+    let without_commands;
+    let spec = match crate::tera::exec_refused() {
+        Some(_) => {
+            let mut inert = spec.clone();
+            remove_spec_commands(&mut inert.cmd);
+            without_commands = inert;
+            &without_commands
+        }
+        None => spec,
+    };
     // Build args list with empty first element (usage parser expects argv[0] to be the command)
     let args: Vec<String> = once(String::new())
         .chain(task.args_for_usage_parser(spec, &task.args))
