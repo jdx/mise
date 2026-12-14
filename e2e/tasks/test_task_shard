@@ -113,6 +113,13 @@ shard = ["locked/a.test", "locked/sub/x.test"]
 run = "echo never"
 EOF
   assert_fail_contains "MISE_ENV=literal mise run --shard 1/2 literal 2>&1" "cannot read"
+  # An excluded file under it is never read, so it does not fail the run.
+  cat <<'EOF' >mise.excluded.toml
+[tasks.excluded]
+shard = ["locked/a.test", "locked/sub/x.test", "!locked/sub/**"]
+run = 'echo "got $MISE_SHARD_FILES"'
+EOF
+  assert_contains "MISE_ENV=excluded mise run --shard 1/1 excluded 2>&1" "got locked/a.test"
   chmod 755 locked/sub
 fi
 

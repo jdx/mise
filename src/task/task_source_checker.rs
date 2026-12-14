@@ -2499,6 +2499,10 @@ fn file_metadatas(
                 let Some(file) = entry.map(|entry| entry.into_path()) else {
                     continue;
                 };
+                // An excluded file is never read, so one that cannot be read does not fail.
+                if !is_source(matcher, &file) {
+                    continue;
+                }
                 if let Some(metadata) = listed_metadata(&file, walk_errors)? {
                     metadatas.insert(file, metadata);
                 }
@@ -2508,6 +2512,9 @@ fn file_metadatas(
 
     for path in paths {
         let file = resolve_task_path(root, path);
+        if !is_source(matcher, &file) {
+            continue;
+        }
         if let Some(metadata) = listed_metadata(&file, walk_errors)? {
             metadatas.insert(file, metadata);
         }
