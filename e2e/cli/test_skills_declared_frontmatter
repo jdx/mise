@@ -247,3 +247,36 @@ printf '[skills.other]\nsource = "git::file://%s"\npath = "skills/*"\nref = "mai
 skill pdf '# no frontmatter\n'
 assert_succeed "cd packages/a && mise skills upgrade"
 assert_contains "cat mise.lock" "commit = \"$(git -C "$repo" rev-parse HEAD)\""
+
+# A global config whose root is a project's does not give way to that project's
+# entry of the same name.
+skill pdf '---\nname: pdf\n---\n'
+mkdir -p ../sameroot/packages/a
+cp ../monorepo/mise.toml ../sameroot/
+cd ../sameroot || exit 1
+export MISE_GLOBAL_CONFIG_FILE="$PWD/packages/a/global.toml" MISE_GLOBAL_CONFIG_ROOT="$PWD/packages/a"
+printf '[skills.pdf]\nsource = "git::file://%s"\nref = "main"\n' "$repo" >packages/a/mise.toml
+printf '[skills.pdf]\nsource = "git::file://%s"\nref = "main"\nfrontmatter = { disable-model-invocation = true }\n' "$repo" >packages/a/global.toml
+assert_succeed "mise lock"
+cp mise.lock mise.lock.before
+
+skill pdf '# no frontmatter\n'
+assert_fail "cd packages/a && mise skills upgrade pdf" "could not change the frontmatter of skill pdf"
+assert "cmp mise.lock mise.lock.before"
+unset MISE_GLOBAL_CONFIG_ROOT
+
+# A shared lockfile reached through a symlink is still shared.
+skill pdf '---\nname: pdf\n---\n'
+mkdir -p ../aliased/packages/a
+cp ../monorepo/mise.toml ../aliased/
+ln -s "$PWD/../aliased" ../alias2
+cd ../aliased || exit 1
+export MISE_GLOBAL_CONFIG_FILE="$PWD/../alias2/global.toml"
+printf '[skills.pdf]\nsource = "git::file://%s"\nref = "main"\n' "$repo" >global.toml
+printf '[skills.pdf]\nsource = "git::file://%s"\nref = "main"\nfrontmatter = { disable-model-invocation = true }\n' "$repo" >packages/a/mise.toml
+assert_succeed "mise lock"
+cp mise.lock mise.lock.before
+
+skill pdf '# no frontmatter\n'
+assert_fail "cd packages/a && mise skills upgrade --global pdf" "could not change the frontmatter of skill pdf"
+assert "cmp mise.lock mise.lock.before"

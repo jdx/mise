@@ -892,6 +892,29 @@ fn collect(
     Ok(declarations)
 }
 
+/// Every declaration that writes the lockfile at `path`. Global and project
+/// ones are weighed apart, as each links its own skill of a name, even where
+/// the global config's root is a project's.
+fn writers_of(config: &Config, files: &ConfigMap, path: &Path) -> Result<Vec<Declaration>> {
+    let mut writers = entries(config, files, true, false, |p| {
+        !is_global_config(p) && writes(config, p, path)
+    })?;
+    writers.extend(entries(config, files, true, false, |p| {
+        is_global_config(p) && writes(config, p, path)
+    })?);
+    Ok(writers)
+}
+
+/// [`group::expand`] of [`writers_of`], keeping the two apart.
+fn expand_writers(config: &Config, writers: Vec<Declaration>) -> Result<Vec<Declaration>> {
+    let (global, project): (Vec<_>, Vec<_>) = writers
+        .into_iter()
+        .partition(|d| is_global_config(&d.config));
+    let mut expanded = group::expand(config, project, true, false)?;
+    expanded.extend(group::expand(config, global, true, false)?);
+    Ok(expanded)
+}
+
 /// The `[skills]` entries of the files of `config_files` that `keep` accepts.
 /// Where two files declare a name, the one that ranks higher wins; with
 /// `by_project` each project of a monorepo has its own, as the lockfile they
@@ -1659,17 +1682,16 @@ async fn settle_unlisted(
     // Where the lowest ranked one with changes stands in each project: an
     // entry nothing has listed, or the skill of one already listed, which
     // follows its entry.
-    let mut lowest: IndexMap<PathBuf, usize> = IndexMap::new();
+    let scope = |d: &Declaration| (is_global_config(&d.config), config_root(&d.config));
+    let mut lowest: IndexMap<(bool, PathBuf), usize> = IndexMap::new();
     for (i, d) in writers.iter().enumerate() {
         let listed = d.member.is_some() && d.lock_key() == declaration.lock_key();
         if d.decl.changes_files() && (listed || takes_it(d)) {
-            lowest.insert(config_root(&d.config), i);
+            lowest.insert(scope(d), i);
         }
     }
     for (i, group) in writers.iter_mut().enumerate() {
-        let above = lowest
-            .get(&config_root(&group.config))
-            .is_some_and(|lowest| i <= *lowest);
+        let above = lowest.get(&scope(group)).is_some_and(|lowest| i <= *lowest);
         if !above || !group.is_group() || group.members().is_some() {
             continue;
         }
@@ -1719,9 +1741,9 @@ async fn check_shared_changes(
         return Ok(());
     }
     let files = config.monorepo_lockfile_union().await?.config_files;
-    let mut writers = entries(config, &files, true, false, |p| writes(config, p, path))?;
+    let mut writers = writers_of(config, &files, path)?;
     if settle_unlisted(config, &mut writers, declaration, pin, cutoff).await {
-        writers = group::expand(config, writers, true, false)?;
+        writers = expand_writers(config, writers)?;
     }
     let alike = writers.iter().filter(|d| {
         d.config != declaration.config
@@ -1846,7 +1868,7 @@ async fn upgrade_group(
     let mut writers = vec![];
     if let Some(path) = lockfile.filter(|path| is_shared(config, path)) {
         let files = config.monorepo_lockfile_union().await?.config_files;
-        writers = entries(config, &files, true, false, |p| writes(config, p, path))?;
+        writers = writers_of(config, &files, path)?;
         // groups already moved in this run stand where `all` has them, which in
         // a dry run the lockfile does not
         for other in writers.iter_mut().filter(|d| d.is_group()) {
@@ -2004,11 +2026,11 @@ async fn upgrade_group(
 /// Whether the subprojects of a monorepo all write the lockfile at `path`, so
 /// that one of them cannot speak for the others' entries.
 fn is_shared(config: &Config, path: &Path) -> bool {
-    config
-        .monorepo_lockfile_root()
-        .map(|root| crate::config::monorepo_lockfile_dir(&root))
-        .as_deref()
-        == path.parent()
+    let (Some(root), Some(name)) = (config.monorepo_lockfile_root(), path.file_name()) else {
+        return false;
+    };
+    let shared = crate::config::monorepo_lockfile_dir(&root).join(name);
+    lockfile::same_file_path(&shared, path)
 }
 
 /// Which lockfiles `mise lock` works on, with the config files writing each.
