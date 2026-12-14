@@ -88,7 +88,7 @@ because later commands never prompt for a password; pass `--prune` or run
 - **`--pr-base <BRANCH>`** — Branch the pull request targets [default: the current branch]
 - **`--pr-verify <TASK>`** — Run this task after upgrading, and open no pull request if it fails
 
-  The task runs as with `mise run --force`, so outputs from before the upgrade do not count. A task that changes or creates a config file, or changes a lockfile in the repository, stops the pull request too; other files it writes are not committed.
+  The task runs as with `mise run --force`, so outputs from before the upgrade do not count. A task that changes a config file mise loaded, creates one in the repository, or changes a lockfile in the repository stops the pull request too; other files it writes are not committed.
 - **`--pr-title <TITLE>`** — Title of the pull request and its commit
 
   Defaults to `Upgrade node to 22.3.0` for one tool, or `Upgrade 3 tools (node, python, go)` for several.

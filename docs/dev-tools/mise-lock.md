@@ -302,13 +302,17 @@ the upgrade lives on the branch, and the versions upgraded from stay installed.
   upgrade instead. Without `--bump`, they move within their configured range,
   which changes only `mise.lock`; with it, the requests in `mise.toml` move
   too. A version named on the command line, as in `mise upgrade --pr node@22`,
-  is written to `mise.toml` either way. [`minimum_release_age`](#minimum-release-age), `--exclude` and
+  can change `mise.toml` either way: without `--bump`, its request is
+  rewritten when the version falls outside it.
+  [`minimum_release_age`](#minimum-release-age), `--exclude` and
   `bump = false` apply as they do for any `mise upgrade`, and `--vulnerable`
   limits the pull request to tools with a known vulnerability.
 - **Verification.** `--pr-verify <task>` runs the task after the upgrade, as
   with `mise run --force` so outputs from before the upgrade do not count, and
-  opens no pull request if it fails, or if it changes or creates a config file
-  (conf.d fragments and ignored ones included) or changes a lockfile in the
+  opens no pull request if it fails, if it changes a config file mise loaded
+  (one outside the repository included), if it creates a config file in the
+  directories from the current one up to the repository root (conf.d
+  fragments and ignored ones included), or if it changes a lockfile in the
   repository, so the pull request is what passed. Other files it writes are not
   committed, and the checkout is put back afterwards.
 - **Authentication.** The API calls use the GitHub token mise finds the

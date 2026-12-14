@@ -619,7 +619,9 @@ where
         // A config fragment the task created, such as an ignored
         // `.mise/conf.d/local.toml`, is mise config too. It is removed again.
         // mise caches what its config patterns match; reset, it looks again.
-        Config::reset().await?;
+        // A reset that fails, say on a fragment the task left invalid, is
+        // reported only after that fragment is removed.
+        let reloaded = Config::reset().await;
         let created = config_fragments(&git.root)
             .difference(&fragments)
             .cloned()
@@ -631,6 +633,12 @@ where
         }
         if !status.success() {
             bail!("`mise run {task}` failed, so no pull request was opened");
+        }
+        if !created.is_empty() {
+            bail!(
+                "`mise run {task}` created {}, so no pull request was opened",
+                created.iter().map(display_path).join(", ")
+            );
         }
         // The pull request has to be what passed verification.
         let now = changed_files()?;
@@ -646,7 +654,6 @@ where
             .chain(files.iter().filter(|f| !now.contains(f)))
             .map(|f| f.display().to_string())
             .chain(loaded.changed().iter().map(display_path))
-            .chain(created.iter().map(display_path))
             .unique()
             .collect_vec();
         if !rewritten.is_empty() {
@@ -655,6 +662,7 @@ where
                 rewritten.join(", ")
             );
         }
+        reloaded?;
     }
 
     git.push(repo, &commit, &target.branch)?;
@@ -692,11 +700,18 @@ fn list_dir_files(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+/// A directory as it was: the bytes of its regular files, and every entry
+/// that was in it, links included, so cleanup removes only new ones.
+struct SavedDir {
+    files: DirFiles,
+    entries: BTreeSet<PathBuf>,
+}
+
 /// Files and directories as they were, to compare with and put back afterwards.
 struct SavedFiles {
     files: Vec<SavedFile>,
     /// Each directory's files, or none when the directory was not there.
-    dirs: Vec<(PathBuf, Option<DirFiles>)>,
+    dirs: Vec<(PathBuf, Option<SavedDir>)>,
     /// Directories that were not there above those, deepest first.
     absent: Vec<PathBuf>,
 }
@@ -761,7 +776,13 @@ impl SavedFiles {
         let mut saved_dirs = vec![];
         let mut absent = BTreeSet::new();
         for dir in dirs {
-            let contents = read_dir_files(&dir)?;
+            let contents = match read_dir_files(&dir)? {
+                Some(files) => Some(SavedDir {
+                    files,
+                    entries: list_dir_files(&dir)?.into_iter().collect(),
+                }),
+                None => None,
+            };
             if contents.is_none() {
                 absent.extend(
                     dir.ancestors()
@@ -815,7 +836,11 @@ impl SavedFiles {
                 changed.push(dir.clone());
                 continue;
             };
-            let (now, saved) = (now.unwrap_or_default(), saved.clone().unwrap_or_default());
+            let saved = saved
+                .as_ref()
+                .map(|saved| saved.files.clone())
+                .unwrap_or_default();
+            let now = now.unwrap_or_default();
             changed.extend(
                 now.keys()
                     .chain(saved.keys())
@@ -858,16 +883,17 @@ impl SavedFiles {
             match saved {
                 Some(saved) => {
                     // Listed without reading them, so a file that cannot be
-                    // read is still removed.
+                    // read is still removed. Entries that were there, such as
+                    // a link, are left alone.
                     match list_dir_files(dir) {
                         Ok(now) => {
-                            for path in now.iter().filter(|p| !saved.contains_key(*p)) {
+                            for path in now.iter().filter(|p| !saved.entries.contains(*p)) {
                                 put_back(path, None, false, &mut failures);
                             }
                         }
                         Err(err) => failures.push(format!("{}: {err}", display_path(dir))),
                     }
-                    for (path, bytes) in saved {
+                    for (path, bytes) in &saved.files {
                         put_back(path, Some(bytes), false, &mut failures);
                     }
                 }
@@ -1634,6 +1660,27 @@ mod tests {
         assert!(!config.is_symlink());
         assert_eq!(std::fs::read_to_string(&config).unwrap(), "mine");
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "other");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_restore_keeps_links_that_were_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("locks");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("graph.json"), "old").unwrap();
+        std::os::unix::fs::symlink("missing", dir.join("link")).unwrap();
+        let saved = SavedFiles::read([], [dir.clone()]).unwrap();
+
+        std::fs::write(dir.join("graph.json"), "new").unwrap();
+        std::fs::write(dir.join("added.json"), "added").unwrap();
+        saved.restore().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("graph.json")).unwrap(),
+            "old"
+        );
+        assert!(!dir.join("added.json").exists());
+        assert!(dir.join("link").is_symlink());
     }
 
     #[test]

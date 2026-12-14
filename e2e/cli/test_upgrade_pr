@@ -148,6 +148,9 @@ run = "echo '[env]' >.mise.local.toml"
 
 [tasks.creates-fragment]
 run = "mkdir -p .mise/conf.d && echo '[env]' >.mise/conf.d/verify.toml"
+
+[tasks.creates-invalid-fragment]
+run = "mkdir -p .mise/conf.d && echo 'not toml [' >.mise/conf.d/broken.toml"
 EOF
 mise install dummy@1.0.0
 mise lock
@@ -198,6 +201,8 @@ assert_fail_contains "mise upgrade --bump --pr --pr-verify creates-local" ".mise
 assert_fail "test -e .mise.local.toml"
 assert_fail_contains "mise upgrade --bump --pr --pr-verify creates-fragment" "verify.toml"
 assert_fail "test -e .mise/conf.d/verify.toml"
+assert_fail_contains "mise upgrade --bump --pr --pr-verify creates-invalid-fragment" "broken.toml"
+assert_fail "test -e .mise/conf.d/broken.toml"
 assert "git status --porcelain" "?? notes.txt"
 assert_not_contains "cat $API_LOG" '"POST"'
 assert_fail "git -C $REMOTE rev-parse --verify -q refs/heads/mise/upgrade"
