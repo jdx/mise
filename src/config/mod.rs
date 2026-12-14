@@ -99,25 +99,28 @@ pub fn tool_config_locked_in(config_files: &ConfigMap, path: &Path) -> bool {
     let Some(root) = config_files.get(path).map(|cf| cf.config_root()) else {
         return false;
     };
-    tool_config_locked_at_root(config_files, path, &root)
+    tool_config_locked_at_root(config_files, is_global_config(path), &root)
 }
 /// [`tool_config_locked_in`] for a config that may not be saved yet, such as the
-/// one `mise use` is about to create: the policy its root will put it under.
+/// one `mise use` is about to create: the policy it will be under once saved.
 pub(crate) fn tool_config_locked_once_saved(config_files: &ConfigMap, path: &Path) -> bool {
-    if is_override_config(path) {
-        return false;
+    if is_override_config(path) || config_files.contains_key(path) {
+        return tool_config_locked_in(config_files, path);
     }
-    let root = match config_files.get(path) {
-        Some(cf) => cf.config_root(),
-        None => config_file::config_root::config_root(path),
+    // Discovery does not list a global config that does not exist yet.
+    let is_global = is_global_config_write(path);
+    // Not `config_root` for such a file: it would cache a project root for it.
+    let root = if is_global && !is_conf_d_folder_file(path) {
+        env::MISE_GLOBAL_CONFIG_ROOT.to_path_buf()
+    } else {
+        config_file::config_root::config_root(path)
     };
-    tool_config_locked_at_root(config_files, path, &root)
+    tool_config_locked_at_root(config_files, is_global, &root)
 }
-fn tool_config_locked_at_root(config_files: &ConfigMap, path: &Path, root: &Path) -> bool {
+fn tool_config_locked_at_root(config_files: &ConfigMap, is_global: bool, root: &Path) -> bool {
     // The global config root defaults to $HOME, which can also be the
     // config_root of a local config stored directly in $HOME. Keep those
     // conceptual roots separate even when their path values coincide.
-    let is_global = is_global_config(path);
     config_files.values().any(|cf| {
         is_global_config(cf.get_path()) == is_global
             && cf.config_root() == root

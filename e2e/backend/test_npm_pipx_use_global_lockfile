@@ -43,3 +43,15 @@ echo 'lockfile_version = 5' >locked-root/mise.local.lock
 mise -C locked-root use -p mise.local.toml npm:cowsay@1.4.0
 assert_not_contains "cat locked-root/mise.local.lock" "cowsay"
 assert_fail "compgen -G '$MISE_DATA_DIR/installs/npm-cowsay/1.4.0~aube~*'"
+
+# The same for the global config.toml a first `mise use -g` creates, which
+# discovery does not list until it exists.
+export MISE_CONFIG_DIR="$HOME/locked-global"
+mkdir -p "$MISE_CONFIG_DIR/conf.d" node-project
+printf '[tool_config]\nlocked = true\n' >"$MISE_CONFIG_DIR/conf.d/locked.toml"
+echo 'lockfile_version = 5' >"$MISE_CONFIG_DIR/mise.lock"
+printf '[tools]\nnode = "24"\n' >node-project/mise.toml
+mise -C node-project install node
+mise -C node-project use -g npm:cowsay@1.3.0
+assert_not_contains "cat '$MISE_CONFIG_DIR/mise.lock'" "cowsay"
+assert_fail "compgen -G '$MISE_DATA_DIR/installs/npm-cowsay/1.3.0~aube~*'"
