@@ -1449,7 +1449,12 @@ fn check_trust(path: &Path, canonical: &Path, content_bound: bool, kind: TrustAs
     if kind == TrustAs::Config && IS_TRUSTED.lock().unwrap().contains(canonical) {
         return true;
     }
-    let record = TrustRecord::find(canonical);
+    let mut record = TrustRecord::find(canonical);
+    // A record of a file approval says nothing of a directory that has replaced the file, which
+    // is judged as one with no record of its own.
+    if record.is_for_file() && canonical.is_dir() {
+        record.owned = false;
+    }
     // An env file approved as one is approved for that, never as config: the same path can
     // load as config through a link, a directory that replaced it or a filename setting.
     // Only `trusted_config_paths`, which global config sets, trusts it as config, and global
@@ -1457,9 +1462,7 @@ fn check_trust(path: &Path, canonical: &Path, content_bound: bool, kind: TrustAs
     // linked to it, or a record an older version wrote) takes nothing from it. Such a file is
     // never remembered as trusted, so the memo above cannot answer for it.
     let env_file_approval = kind == TrustAs::Config && record.is_env_file_approval();
-    // Nor is a record of a file approval of a directory that has replaced it.
-    let replaced = record.is_for_file() && canonical.is_dir();
-    let trusted = if env_file_approval || replaced {
+    let trusted = if env_file_approval {
         is_global_config_trusted(path, canonical) || trusted_config_path_matches(canonical)
     } else {
         // `trusted_config_paths` is trusted by configuration and overrides the
@@ -1474,11 +1477,13 @@ fn check_trust(path: &Path, canonical: &Path, content_bound: bool, kind: TrustAs
     };
     // Trust that depends on the file's content is checked again next time: the file can change
     // within one process, and the memo would keep accepting it.
+    // Nor is a file approval remembered: a directory can replace the file.
     if trusted
         && kind == TrustAs::Config
         && !env_file_approval
         && !content_bound
         && !record.has_hash()
+        && !record.is_for_file()
     {
         add_trusted(canonical.to_path_buf());
     }
@@ -1907,7 +1912,8 @@ fn trust_as(path: &Path, kind: TrustAs) -> Result<()> {
     } else {
         None
     };
-    write_trust_record(&canonicalized_path, hash, env_file)
+    let for_file = canonicalized_path.is_file();
+    write_trust_record(&canonicalized_path, hash, env_file, for_file)
 }
 
 /// Moves the approval of `old`, the text the file at `path` held, to `new`, the text mise has
@@ -2004,7 +2010,8 @@ pub fn is_trust_hash_in_writing(name: &str) -> bool {
 
 /// Writes the trust record of `canonicalized_path`, resolved already and not resolved again here:
 /// bound to the content whose sha256 is `hash` when there is one, else trust by path, and an env
-/// file approval when `env_file` is set.
+/// file approval when `env_file` is set. `for_file` says the approval is of a file, as the caller
+/// found it: what is at the path by now does not decide that.
 ///
 /// A record that already says exactly this is left alone, without taking the record lock: a
 /// command that implies trust records it on every run, and must still run where the state
@@ -2013,8 +2020,9 @@ fn write_trust_record(
     canonicalized_path: &Path,
     hash: Option<String>,
     env_file: bool,
+    for_file: bool,
 ) -> Result<()> {
-    if is_trust_record_written(canonicalized_path, hash.as_deref(), env_file) {
+    if is_trust_record_written(canonicalized_path, hash.as_deref(), env_file, for_file) {
         return Ok(());
     }
     let _lock = lock_trust_records()?;
@@ -2043,7 +2051,7 @@ fn write_trust_record(
         file::remove_file(&env_file_path)?;
     }
     let file_path = with_appended_extension(&hashed_path, FILE_APPROVAL);
-    if canonicalized_path.is_file() {
+    if for_file {
         file::write(file_path, "")?;
     } else if file_path.exists() {
         file::remove_file(&file_path)?;
@@ -2073,7 +2081,12 @@ fn write_trust_record(
 /// Whether [`write_trust_record`] with these arguments would find nothing to change: the record
 /// under the current name points at the path, its sidecars say the same, and no record under an
 /// older name is left to migrate. Anything that cannot be read counts as a change.
-fn is_trust_record_written(canonicalized_path: &Path, hash: Option<&str>, env_file: bool) -> bool {
+fn is_trust_record_written(
+    canonicalized_path: &Path,
+    hash: Option<&str>,
+    env_file: bool,
+    for_file: bool,
+) -> bool {
     let record = dirs::TRUSTED_CONFIGS.join(record_name(canonicalized_path));
     let hash_path = with_appended_extension(&record, "hash");
     let hash_is_written = match hash {
@@ -2087,7 +2100,7 @@ fn is_trust_record_written(canonicalized_path: &Path, hash: Option<&str>, env_fi
             .is_ok_and(|exists| exists == env_file)
         && with_appended_extension(&record, FILE_APPROVAL)
             .try_exists()
-            .is_ok_and(|exists| exists == canonicalized_path.is_file())
+            .is_ok_and(|exists| exists == for_file)
         && legacy_records(&dirs::TRUSTED_CONFIGS, canonicalized_path).is_empty()
 }
 
@@ -2145,11 +2158,12 @@ pub fn trust_after_write(before: TrustBeforeWrite, written: &str) -> Result<()> 
             record,
             project,
             content_bound,
+            for_file,
         } => {
             rm_ignored_record(&project)?;
             rm_ignored_record(&record)?;
             let hash = content_bound.then(|| hash::hash_sha256_to_str(written));
-            write_trust_record(&record, hash, false)?;
+            write_trust_record(&record, hash, false, for_file)?;
             if !before.trusted && record == project {
                 granted_resolved_root(record);
             }
@@ -2180,6 +2194,8 @@ enum AfterWrite {
         record: PathBuf,
         project: PathBuf,
         content_bound: bool,
+        /// Whether `record` is the written file rather than its trusted config root.
+        for_file: bool,
     },
 }
 
@@ -2276,6 +2292,7 @@ pub fn trusted_before_write(path: &Path, destination: &Path) -> TrustBeforeWrite
             },
             record,
             content_bound,
+            for_file: !root_trusted,
         }
     };
     TrustBeforeWrite { trusted, after }
@@ -3873,7 +3890,8 @@ mod tests {
             AfterWrite::Record {
                 record: destination.clone(),
                 project: destination.clone(),
-                content_bound: true
+                content_bound: true,
+                for_file: true
             }
         );
         std::fs::write(&destination, written).unwrap();
@@ -3905,6 +3923,7 @@ mod tests {
             record: proj.clone(),
             project: proj.clone(),
             content_bound: false,
+            for_file: false,
         };
         assert_eq!(before.after, decided);
         std::fs::write(&destination, written).unwrap();
@@ -4347,6 +4366,25 @@ mod env_file_trust_tests {
         assert!(env_file_trust_check(&path).unwrap());
     }
 
+    /// Trust of a single written file is not memoized: a directory can replace the file.
+    #[test]
+    fn a_file_approval_is_not_remembered() {
+        let _held = crate::test::SettingsGuard::lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("mise.toml");
+        std::fs::write(&path, "[env]\nA = '1'\n").unwrap();
+
+        trust(&path).unwrap();
+        assert!(is_trusted(&path));
+        assert!(
+            !IS_TRUSTED
+                .lock()
+                .unwrap()
+                .contains(&path.canonicalize().unwrap())
+        );
+        untrust(&path).unwrap();
+    }
+
     /// Config trust bound to the content is not memoized either: the check after an edit
     /// compares the hash again.
     #[test]
@@ -4544,23 +4582,38 @@ mod env_file_trust_tests {
         let canonical = path.canonicalize().unwrap();
         let hash = hash::hash_sha256_to_str("");
 
-        assert!(!is_trust_record_written(&canonical, None, false));
+        assert!(!is_trust_record_written(&canonical, None, false, true));
         trust(&path).unwrap();
-        assert!(is_trust_record_written(&canonical, None, false));
+        assert!(is_trust_record_written(&canonical, None, false, true));
         // a record that would have to say more
-        assert!(!is_trust_record_written(&canonical, Some(&hash), false));
-        assert!(!is_trust_record_written(&canonical, None, true));
+        assert!(!is_trust_record_written(
+            &canonical,
+            Some(&hash),
+            false,
+            true
+        ));
+        assert!(!is_trust_record_written(&canonical, None, true, true));
 
         // a hash left behind, which trust by path removes
         std::fs::write(TrustRecord::find(&canonical).sidecar("hash"), &hash).unwrap();
-        assert!(!is_trust_record_written(&canonical, None, false));
-        assert!(is_trust_record_written(&canonical, Some(&hash), false));
-        assert!(!is_trust_record_written(&canonical, Some("other"), false));
+        assert!(!is_trust_record_written(&canonical, None, false, true));
+        assert!(is_trust_record_written(
+            &canonical,
+            Some(&hash),
+            false,
+            true
+        ));
+        assert!(!is_trust_record_written(
+            &canonical,
+            Some("other"),
+            false,
+            true
+        ));
         trust(&path).unwrap();
-        assert!(is_trust_record_written(&canonical, None, false));
+        assert!(is_trust_record_written(&canonical, None, false, true));
 
         untrust(&path).unwrap();
-        assert!(!is_trust_record_written(&canonical, None, false));
+        assert!(!is_trust_record_written(&canonical, None, false, true));
         Settings::reset(None);
     }
 

@@ -57,9 +57,9 @@ echo "=== untrusting a project keeps the file trust of another one its config li
 mkdir link-target link-holder
 assert "mise -C link-target set FOO=bar"
 ln -s ../link-target/mise.toml link-holder/mise.toml
-mise -C link-holder trust --untrust >/dev/null 2>&1 || true
+assert "mise -C link-holder trust --untrust"
 assert_contains "cd link-target && mise trust --show" "mise.toml: trusted"
-MISE_PARANOID=env_files mise -C link-holder trust --untrust >/dev/null 2>&1 || true
+assert "MISE_PARANOID=env_files mise -C link-holder trust --untrust"
 assert_contains "cd link-target && mise trust --show" "mise.toml: trusted"
 
 echo "=== a directory that replaces a written file is not trusted by its record ==="
@@ -71,6 +71,8 @@ rm mise.toml
 mkdir mise.toml
 echo '[env]' >mise.toml/mise.toml
 assert_contains "cd mise.toml && mise trust --show" "mise.toml: untrusted"
+# but whatever trusts a directory with no record still does
+assert_contains "cd mise.toml && CI=1 mise trust --show" "mise.toml: trusted"
 # untrusting the project removes that record, so a file put back asks again
 assert "mise trust --untrust ."
 rm -r mise.toml
