@@ -189,12 +189,9 @@ fn append_available_tasks(
     }
 }
 
-/// Show an error when a task is not found, with helpful suggestions
-async fn make_task_executable(
-    config: &Arc<Config>,
-    name: &str,
-    task_context: Option<&TaskLoadContext>,
-) -> Result<Option<Task>> {
+/// The first file in this directory's task folders that would be the task `name` if it were
+/// executable
+fn find_non_executable_task(config: &Arc<Config>, name: &str) -> Result<Option<PathBuf>> {
     let Some(cwd) = &*dirs::CWD else {
         return Ok(None);
     };
@@ -216,16 +213,22 @@ async fn make_task_executable(
     };
     let includes = config::task_includes_for_dir(&task_dir, &config.config_files)?;
     let excludes = config::task_excludes_for_dir(&task_dir, &config.config_files)?;
-    // Marking a global file for a `--no-global` run would change a file the run leaves out.
-    let skip_global = task_context.is_some_and(|ctx| ctx.globals == GlobalTasks::Exclude);
-    let Some(path) = includes.iter().find_map(|root| {
+    Ok(includes.iter().find_map(|root| {
         find_non_executable_task_files(std::slice::from_ref(root), &excludes)
             .into_iter()
             .find(|path| {
-                !(skip_global && config::is_in_global_task_include(&config.config_files, path))
-                    && Task::new(path, root, &task_dir).is_ok_and(|task| task.is_match(task_name))
+                Task::new(path, root, &task_dir).is_ok_and(|task| task.is_match(task_name))
             })
-    }) else {
+    }))
+}
+
+/// Offer to make a non-executable file executable so it can run as the task `name`
+async fn make_task_executable(
+    config: &Arc<Config>,
+    name: &str,
+    task_context: Option<&TaskLoadContext>,
+) -> Result<Option<Task>> {
+    let Some(path) = find_non_executable_task(config, name)? else {
         return Ok(None);
     };
 
@@ -281,25 +284,33 @@ async fn make_task_executable(
     Ok(task)
 }
 
-/// The miss of a lookup limited by `--global` or `--no-global`. It searches only that
+/// The error for a lookup limited by `--global` or `--no-global`. It searches only that
 /// scope: [`err_no_task`] would suggest the very task the flag left out.
-async fn err_no_scoped_task(
+///
+/// Unlike [`err_no_task`] it never changes a file's mode: which non-executable files belong
+/// to the scope is only settled by loading them.
+fn err_no_scoped_task(
     config: &Arc<Config>,
     name: &str,
     tasks: &BTreeMap<String, Task>,
-    task_context: &TaskLoadContext,
+    globals: GlobalTasks,
 ) -> Result<Option<Task>> {
-    let globals = task_context.globals;
     // Both of these are about project files, which `--global` does not look at.
+    let mut non_executable = None;
     if globals == GlobalTasks::Exclude {
         if tasks.is_empty() {
             bail_if_untrusted_configs()?;
         }
-        if let Some(task) = make_task_executable(config, name, Some(task_context)).await? {
-            return Ok(Some(task));
-        }
+        non_executable = find_non_executable_task(config, name)?;
     }
     let mut err_msg = format!("no {}task {} found", globals.qualifier(), style::ered(name));
+    if let Some(path) = non_executable {
+        err_msg.push_str(&format!(
+            "\n\nA non-executable file exists at {}. {}",
+            display_path(&path),
+            file::make_executable_hint(&path)
+        ));
+    }
     let similar = similar_tasks(name, tasks);
     if !similar.is_empty() {
         err_msg.push_str("\n\nDid you mean one of these?");
@@ -708,11 +719,10 @@ pub async fn get_task_lists(
             };
             let prompts = is_default_task && prompt && console::user_attended_stderr();
             if !prompts {
-                let found = match &effective_context {
-                    Some(ctx) if globals != GlobalTasks::Include => {
-                        err_no_scoped_task(config, &t, &all_tasks, ctx).await?
-                    }
-                    ctx => err_no_task(config, &t, ctx.as_ref()).await?,
+                let found = if globals == GlobalTasks::Include {
+                    err_no_task(config, &t, effective_context.as_ref()).await?
+                } else {
+                    err_no_scoped_task(config, &t, &all_tasks, globals)?
                 };
                 if let Some(task) = found {
                     tasks.push(task.with_args(args));

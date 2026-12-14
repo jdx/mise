@@ -34,10 +34,11 @@ assert_fail_contains "mise run --global sync ::: build" "no global task build fo
 # After the task name a flag belongs to the task, not to `mise run`.
 assert_fail_contains "mise run sync --global" "--global"
 
-# `--no-global` still offers to make a project task file executable.
+# A scope flag never changes a file's mode; `--no-global` names the file instead.
 mkdir -p mise-tasks
 printf '#!/usr/bin/env bash\necho project script\n' >mise-tasks/script
-assert "mise -q run --yes --no-global script" "project script"
+assert_fail_contains "mise run --yes --no-global script" "A non-executable file exists at"
+assert_fail "test -x mise-tasks/script"
 rm -r mise-tasks
 
 complete_line() {
@@ -102,29 +103,3 @@ run = 'echo project sync'
 TOML
 assert "mise -q run --global sync" "project sync
 global sync"
-
-# `--no-global` leaves a global task file alone, even when the project includes its folder.
-printf '#!/usr/bin/env bash\necho global script\n' >"$HOME/.config/mise/tasks/script"
-cat <<'TOML' >mise.toml
-[task_config]
-includes = ["~/.config/mise/tasks"]
-TOML
-assert_fail "mise run --yes --no-global script"
-assert_fail "test -x '$HOME/.config/mise/tasks/script'"
-
-# Nor the other folders of the global scope: `~/mise-tasks` and a global config's includes.
-mkdir -p "$HOME/mise-tasks" "$HOME/shared-tasks"
-printf '#!/usr/bin/env bash\necho home\n' >"$HOME/mise-tasks/home-script"
-printf '#!/usr/bin/env bash\necho shared\n' >"$HOME/shared-tasks/shared-script"
-cat <<'TOML' >"$HOME/.config/mise/config.toml"
-[task_config]
-includes = ["mise-tasks", "shared-tasks"]
-TOML
-cat <<'TOML' >mise.toml
-[task_config]
-includes = ["~/mise-tasks", "~/shared-tasks"]
-TOML
-assert_fail "mise run --yes --no-global home-script"
-assert_fail "mise run --yes --no-global shared-script"
-assert_fail "test -x '$HOME/mise-tasks/home-script'"
-assert_fail "test -x '$HOME/shared-tasks/shared-script'"
