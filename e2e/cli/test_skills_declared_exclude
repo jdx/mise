@@ -123,6 +123,16 @@ g commit -qam three
 assert_succeed "cd packages/a && mise skills upgrade pdf"
 each_has three
 
+# A project that cannot be read stops the upgrade, as its copy could not be made.
+cp packages/b/mise.toml b.toml
+echo '[skills' >packages/b/mise.toml
+echo more >>"$work/skills/pdf/SKILL.md"
+g commit -qam more
+cp mise.lock mise.lock.before
+assert_fail "cd packages/a && mise skills upgrade pdf" "could not upgrade"
+assert "cmp mise.lock mise.lock.before"
+mv b.toml packages/b/mise.toml
+
 # The same for a directory entry that both projects take.
 for package in a:scripts b:refs; do
   printf '%s\n' '[skills.all]' "source = \"git::$url\"" 'ref = "main"' 'path = "skills/*"' \
