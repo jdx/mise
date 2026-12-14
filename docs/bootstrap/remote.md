@@ -553,8 +553,8 @@ source holds more than 512 MiB or 100,000 files after the excludes apply, naming
 the largest entries so you can exclude them or pick a narrower `--source`. Pass
 `--yes` to send such a directory anyway.
 
-Extended attributes are not sent, so a file reaches the host without the
-quarantine flag or anything else macOS attached to it.
+When you run from a Mac, extended attributes are not sent, so a file reaches
+the host without the quarantine flag or anything else macOS attached to it.
 
 Symbolic links are sent as links. To send a link's target instead, list the
 link, relative to the source, in `copy_link` or pass `--copy-link <PATH>`. A
