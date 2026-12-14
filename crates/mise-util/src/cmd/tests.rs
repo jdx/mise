@@ -1532,3 +1532,11 @@ fn only_a_missing_or_hidden_process_counts_as_gone_in_a_scan() {
     assert!(!gone(nix::errno::Errno::ENFILE));
     assert!(!gone(nix::errno::Errno::ENOMEM));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_process_we_may_not_signal_still_counts_as_there() {
+    assert!(super::probe_found(Ok(())));
+    assert!(super::probe_found(Err(nix::errno::Errno::EPERM)));
+    assert!(!super::probe_found(Err(nix::errno::Errno::ESRCH)));
+}

@@ -971,6 +971,13 @@ fn alive_process_trees(pids: &HashSet<u32>) -> HashSet<u32> {
     alive
 }
 
+/// Whether sending signal 0 found anything. Only `ESRCH` says it did not: a
+/// process we may not signal, such as one run through `sudo`, gives `EPERM`.
+#[cfg(unix)]
+fn probe_found(probe: nix::Result<()>) -> bool {
+    probe != Err(nix::errno::Errno::ESRCH)
+}
+
 #[cfg(unix)]
 fn alive_process_leaders_and_groups(pids: &HashSet<u32>) -> HashSet<u32> {
     #[cfg(target_os = "linux")]
@@ -981,8 +988,8 @@ fn alive_process_leaders_and_groups(pids: &HashSet<u32>) -> HashSet<u32> {
         .copied()
         .filter(|&pid| {
             let pid = nix::unistd::Pid::from_raw(pid as i32);
-            (should_use_pgroup() && nix::sys::signal::killpg(pid, None).is_ok())
-                || nix::sys::signal::kill(pid, None).is_ok()
+            (should_use_pgroup() && probe_found(nix::sys::signal::killpg(pid, None)))
+                || probe_found(nix::sys::signal::kill(pid, None))
         })
         .collect()
 }
