@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+
+# pacman and aur prune, against a fake pacman so it runs on any Linux
+if [[ "$(uname -s)" != "Linux" ]]; then
+  exit 0
+fi
+
+mkdir -p fakebin
+cat <<'SH' >fakebin/pacman
+#!/bin/sh
+case "$*" in
+-Qi)
+	printf '%s\n' \
+		'Name            : app' 'Version         : 1.0-1' 'Depends On      : lib' '' \
+		'Name            : lib' 'Version         : 1.0-1' '' \
+		'Name            : distro' 'Version         : 1.0-1' '' \
+		'Name            : stray' 'Version         : 1.0-1' '' \
+		'Name            : aur-stray' 'Version         : 1.0-1' ''
+	;;
+-Qm)
+	echo 'aur-stray 1.0-1'
+	if [ -e "$PWD/missing-db" ]; then
+		echo "warning: database file for 'core' does not exist (use '-Sy' to download)" >&2
+	fi
+	;;
+# an Arch host has kernels of its own to look up; none is a package here
+"-Qqo -- "*)
+	echo "error: No package owns $3" >&2
+	exit 1
+	;;
+*)
+	echo "unexpected: pacman $*" >&2
+	exit 99
+	;;
+esac
+SH
+chmod +x fakebin/pacman
+export PATH="$PWD/fakebin:$PATH"
+
+# nothing declared would remove everything
+cat <<EOF >mise.toml
+[tools]
+EOF
+assert_fail "mise bootstrap packages prune -m pacman --dry-run" "no config declares"
+
+cat <<EOF >mise.toml
+[bootstrap.packages]
+"pacman:app" = "latest"
+EOF
+assert_contains "mise bootstrap packages prune -m pacman --dry-run" "remove pacman:distro@1.0-1"
+assert_contains "mise bootstrap packages prune -m pacman --dry-run" "remove pacman:stray@1.0-1"
+assert_not_contains "mise bootstrap packages prune -m pacman --dry-run" "pacman:app@"
+assert_not_contains "mise bootstrap packages prune -m pacman --dry-run" "pacman:lib@"
+assert_not_contains "mise bootstrap packages prune -m pacman --dry-run" "aur-stray"
+assert "mise bootstrap packages prune -m aur --dry-run" "remove aur:aur-stray@1.0-1"
+
+# a repository without a database makes its packages look foreign
+touch missing-db
+assert_fail "mise bootstrap packages prune -m aur --dry-run" "cannot read every sync database"
+rm missing-db
+
+# never removes anything unattended without --yes
+assert_fail "env -u CI MISE_YES=0 mise bootstrap packages prune -m pacman </dev/null 2>&1" "without confirmation"
+
+# keep files
+printf '# shipped by the distro\ndistro\n' >keep.packages
+export MISE_SYSTEM_PACKAGES_PACMAN_KEEP_FILES="$PWD/keep.packages"
+assert_not_contains "mise bootstrap packages prune -m pacman --dry-run" "pacman:distro@"
+export MISE_SYSTEM_PACKAGES_PACMAN_KEEP_FILES="$PWD/missing.packages"
+assert_fail "mise bootstrap packages prune -m pacman --dry-run" "failed to read"
+
+# another project's declarations count, even where this one declares the package absent
+unset MISE_SYSTEM_PACKAGES_PACMAN_KEEP_FILES
+mkdir other
+cat <<EOF >other/mise.toml
+[bootstrap.packages]
+"pacman:stray" = "latest"
+EOF
+(cd other && mise ls >/dev/null)
+cat <<EOF >mise.toml
+[bootstrap.packages]
+"pacman:app" = "latest"
+"pacman:stray" = { state = "absent" }
+EOF
+assert_not_contains "mise bootstrap packages prune -m pacman --dry-run" "pacman:stray@"
+
+# safe mode ignores project declarations, so nothing can be pruned
+assert_fail "MISE_SAFE=1 mise bootstrap packages prune -m pacman --dry-run" "safe mode"
+
+# nor while a tracked project cannot be looked into (root can look into anything)
+if [[ $EUID -ne 0 ]]; then
+  chmod 000 other
+  assert_fail "mise bootstrap packages prune -m pacman --dry-run" "cannot tell what these configs declare"
+  chmod 755 other
+fi
+
+# a tracked config that cannot be read stops the prune
+echo "[bootstrap.packages" >other/mise.toml
+assert_fail "mise bootstrap packages prune -m pacman --dry-run" "cannot tell what these configs declare"

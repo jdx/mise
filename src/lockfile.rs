@@ -66,6 +66,8 @@ static PARSED_LOCKFILE_CACHE: Lazy<Mutex<ParsedLockfiles>> = Lazy::new(Default::
 /// path needs, so a miss doesn't repeat that discovery.
 pub(crate) struct LockfileDiscovery {
     cache_key: Vec<PathBuf>,
+    /// [`tools_pinned_by_version_files`], which the merged views leave out.
+    pinned_by_version_files: BTreeSet<String>,
     monorepo_root: Option<PathBuf>,
     legacy_lockfiles: IndexSet<PathBuf>,
     outdated_warning_checked: AtomicBool,
@@ -4271,48 +4273,62 @@ fn lockfile_path_for_tool_source_with_root(
         ToolSource::MiseToml(path) | ToolSource::MiseTomlDaemon(path) => {
             Some(lockfile_path_for_config(path, monorepo_root))
         }
+        // Opted out: the version file is the pin, so no lockfile holds one.
+        ToolSource::IdiomaticVersionFile(_)
+            if !Settings::get().lockfile_idiomatic_version_files =>
+        {
+            None
+        }
         ToolSource::IdiomaticVersionFile(path) => {
-            let loaded = config
-                .config_files
-                .iter()
-                .enumerate()
-                .filter(|(_, (_, cf))| cf.source().is_mise_toml())
-                .filter_map(|(idx, (config_path, cf))| {
-                    let root = cf.project_root().unwrap_or_else(|| cf.config_root());
-                    let is_base = !is_local_config(config_path)
-                        && extract_env_from_config_path(config_path).is_none();
-                    path.starts_with(&root).then(|| {
-                        (
-                            root.components().count(),
-                            is_base,
-                            // Tie-break same-root base configs by config_files order.
-                            idx,
-                            lockfile_path_for_config(config_path, monorepo_root),
-                        )
-                    })
-                })
-                .max_by_key(|(root_depth, is_base, idx, _)| (*root_depth, *is_base, *idx));
-            // From a monorepo root, a sub-project's mise.toml is not loaded, but its
-            // lockfile still owns the version files beneath it.
-            let unloaded = config.monorepo_root().and_then(|root| {
-                let (config_path, depth) = unloaded_monorepo_config(path, &root)?;
-                Some((depth, lockfile_path_for_config(&config_path, monorepo_root)))
-            });
-            match (loaded, unloaded) {
-                (Some((depth, _, _, _)), Some((unloaded_depth, lockfile)))
-                    if unloaded_depth > depth =>
-                {
-                    Some(lockfile)
-                }
-                (Some((_, _, _, lockfile)), _) => Some(lockfile),
-                (None, Some((_, lockfile))) => Some(lockfile),
-                (None, None) => None,
-            }
+            lockfile_path_for_version_file(config, path, monorepo_root)
         }
         // The current directory's monorepo root does not apply to a stub
         // that lives elsewhere; it derives its own.
         ToolSource::ToolStub(path) => lockfile_path_for_tool_stub(path),
         _ => None,
+    }
+}
+
+/// The lockfile a version file's tools belong to, whether or not
+/// `lockfile_idiomatic_version_files` lets them into it.
+pub fn lockfile_path_for_version_file(
+    config: &Config,
+    path: &Path,
+    monorepo_root: Option<&Path>,
+) -> Option<(PathBuf, bool)> {
+    let loaded = config
+        .config_files
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, cf))| cf.source().is_mise_toml())
+        .filter_map(|(idx, (config_path, cf))| {
+            let root = cf.project_root().unwrap_or_else(|| cf.config_root());
+            let is_base = !is_local_config(config_path)
+                && extract_env_from_config_path(config_path).is_none();
+            path.starts_with(&root).then(|| {
+                (
+                    root.components().count(),
+                    is_base,
+                    // Tie-break same-root base configs by config_files order.
+                    idx,
+                    lockfile_path_for_config(config_path, monorepo_root),
+                )
+            })
+        })
+        .max_by_key(|(root_depth, is_base, idx, _)| (*root_depth, *is_base, *idx));
+    // From a monorepo root, a sub-project's mise.toml is not loaded, but its
+    // lockfile still owns the version files beneath it.
+    let unloaded = config.monorepo_root().and_then(|root| {
+        let (config_path, depth) = unloaded_monorepo_config(path, &root)?;
+        Some((depth, lockfile_path_for_config(&config_path, monorepo_root)))
+    });
+    match (loaded, unloaded) {
+        (Some((depth, _, _, _)), Some((unloaded_depth, lockfile))) if unloaded_depth > depth => {
+            Some(lockfile)
+        }
+        (Some((_, _, _, lockfile)), _) => Some(lockfile),
+        (None, Some((_, lockfile))) => Some(lockfile),
+        (None, None) => None,
     }
 }
 
@@ -6269,38 +6285,55 @@ fn tool_version_needs_deferred_provenance_retry(
     )
 }
 
+/// The platforms recorded as `keys` that mise can still lock.
+fn parse_platform_keys<'a>(keys: impl IntoIterator<Item = &'a String>) -> BTreeSet<Platform> {
+    keys.into_iter()
+        .filter_map(|key| Platform::parse(key).ok())
+        .filter(|platform| platform.validate().is_ok())
+        .collect()
+}
+
+/// The platforms `lockfile_platforms` selects for `lockfile_path`, or `None` when it is unset.
+///
+/// A list that comes only from global or system config adds to the platforms a project
+/// lockfile already records (`existing_keys`) instead of replacing them: the lockfile is
+/// shared, so one user's preference must not drop another platform's entries.
+fn configured_target_platforms(
+    lockfile_path: &Path,
+    existing_keys: &BTreeSet<String>,
+) -> Result<Option<BTreeSet<Platform>>> {
+    let Some(configured) = Settings::get().lockfile_platforms()? else {
+        return Ok(None);
+    };
+    let mut platforms: BTreeSet<Platform> = configured.into_iter().collect();
+    // A linked global config dir can name its lockfile by the checkout's path.
+    let is_global = is_global_lockfile(lockfile_path)
+        || Config::maybe_get()
+            .is_some_and(|config| global_config_keeps_lockfile(&config, lockfile_path));
+    if !is_global && Settings::lockfile_platforms_from_global_config_only()? {
+        platforms.extend(parse_platform_keys(existing_keys));
+    }
+    Ok(Some(platforms))
+}
+
 /// Determine target platforms for auto-lock from the pre-install lockfile snapshot.
 ///
 /// If the lockfile had platform entries before this install run, those are authoritative
 /// (plus the current platform). Otherwise — the lockfile was fresh — fall back to the
 /// common platform set so a brand-new lockfile gets cross-platform-populated. The
-/// `lockfile_platforms` setting overrides both paths.
+/// `lockfile_platforms` setting overrides both paths (see [`configured_target_platforms`]).
 fn determine_target_platforms_from_lockfile(
+    lockfile_path: &Path,
     pre_install_keys: &BTreeSet<String>,
 ) -> Result<Vec<Platform>> {
-    if let Some(configured) = Settings::get().lockfile_platforms()? {
-        let mut platforms: BTreeSet<Platform> = configured.into_iter().collect();
-        platforms.insert(Platform::current());
-        return Ok(platforms.into_iter().collect());
+    let mut platforms = match configured_target_platforms(lockfile_path, pre_install_keys)? {
+        Some(configured) => configured,
+        None => parse_platform_keys(pre_install_keys),
+    };
+    if platforms.is_empty() {
+        // Fresh lockfile (or no parseable keys) — populate common defaults.
+        platforms = Platform::common_platforms().into_iter().collect();
     }
-
-    if !pre_install_keys.is_empty() {
-        let mut platforms: BTreeSet<Platform> = BTreeSet::new();
-        for platform_key in pre_install_keys {
-            if let Ok(p) = Platform::parse(platform_key)
-                && p.validate().is_ok()
-            {
-                platforms.insert(p);
-            }
-        }
-        if !platforms.is_empty() {
-            platforms.insert(Platform::current());
-            return Ok(platforms.into_iter().collect());
-        }
-    }
-
-    // Fresh lockfile (or no parseable keys) — populate common defaults + current.
-    let mut platforms: BTreeSet<Platform> = Platform::common_platforms().into_iter().collect();
     platforms.insert(Platform::current());
     Ok(platforms.into_iter().collect())
 }
@@ -6309,28 +6342,18 @@ fn determine_target_platforms_from_lockfile(
 /// If the lockfile already has platform entries, only those are targeted.
 /// Otherwise, falls back to all common platforms + current platform.
 pub fn determine_existing_platforms(lockfile_path: &Path) -> Result<Vec<Platform>> {
-    // If lockfile_platforms setting is configured, use it as the authoritative set
-    if let Some(configured) = Settings::get().lockfile_platforms()? {
-        let mut platforms: BTreeSet<Platform> = configured.into_iter().collect();
+    let existing_keys = Lockfile::read(lockfile_path)
+        .map(|lockfile| lockfile.all_platform_keys())
+        .unwrap_or_default();
+    // If lockfile_platforms setting is configured, it decides the set
+    if let Some(mut platforms) = configured_target_platforms(lockfile_path, &existing_keys)? {
         platforms.insert(Platform::current());
         return Ok(platforms.into_iter().collect());
     }
 
-    if let Ok(lockfile) = Lockfile::read(lockfile_path) {
-        let existing_keys = lockfile.all_platform_keys();
-        if !existing_keys.is_empty() {
-            let mut platforms: BTreeSet<Platform> = BTreeSet::new();
-            for platform_key in existing_keys {
-                if let Ok(p) = Platform::parse(&platform_key)
-                    && p.validate().is_ok()
-                {
-                    platforms.insert(p);
-                }
-            }
-            if !platforms.is_empty() {
-                return Ok(platforms.into_iter().collect());
-            }
-        }
+    let platforms = parse_platform_keys(&existing_keys);
+    if !platforms.is_empty() {
+        return Ok(platforms.into_iter().collect());
     }
     // No lockfile, no platforms yet, or no valid platform keys — use common defaults
     let mut platforms: BTreeSet<Platform> = Platform::common_platforms().into_iter().collect();
@@ -6437,7 +6460,8 @@ pub(crate) async fn auto_lock_new_versions(
                 .get(&lockfile_path)
                 .unwrap_or(&empty_keys)
         };
-        let target_platforms = determine_target_platforms_from_lockfile(pre_install_keys)?;
+        let target_platforms =
+            determine_target_platforms_from_lockfile(&lockfile_path, pre_install_keys)?;
 
         let versions: Vec<_> = versions
             .into_iter()
@@ -7447,21 +7471,48 @@ fn preserve_selected_python_entries(
 fn derive_lockfile_discovery(config: &Config) -> LockfileDiscovery {
     let monorepo_root = config.monorepo_lockfile_root();
     let legacy_lockfiles = monorepo_legacy_lockfile_paths(config);
+    let pinned_by_version_files = tools_pinned_by_version_files(config);
+    // Configs that share lockfiles may leave different tools out of them.
     let cache_key = config
         .config_files
         .keys()
         .map(|path| lockfile_path_for_config(path, monorepo_root.as_deref()).0)
         .chain(legacy_lockfiles.iter().cloned())
         .unique()
+        .chain(
+            pinned_by_version_files
+                .iter()
+                .map(|tool| PathBuf::from(format!("without:{tool}"))),
+        )
         .collect();
     LockfileDiscovery {
         cache_key,
+        pinned_by_version_files,
         monorepo_root,
         legacy_lockfiles,
         outdated_warning_checked: AtomicBool::new(false),
         outdated_warning_suppressed: AtomicBool::new(false),
         locked_backends: Default::default(),
     }
+}
+
+/// The tools that no lockfile pins because `lockfile_idiomatic_version_files`
+/// is off: those whose highest-precedence declaration is a version file.
+pub(crate) fn tools_pinned_by_version_files(config: &Config) -> BTreeSet<String> {
+    let mut pinned = BTreeSet::new();
+    if Settings::get().lockfile_idiomatic_version_files {
+        return pinned;
+    }
+    let mut seen = HashSet::new();
+    for cf in config.config_files.values() {
+        let is_version_file = cf.source().is_idiomatic_version_file();
+        for tool in cf.declared_tool_names() {
+            if seen.insert(tool.clone()) && is_version_file {
+                pinned.insert(tool);
+            }
+        }
+    }
+    pinned
 }
 
 fn read_all_lockfiles(config: &Config) -> Arc<Lockfile> {
@@ -7517,6 +7568,19 @@ fn read_all_lockfiles(config: &Config) -> Arc<Lockfile> {
     let roots_end = all.len();
     for legacy_path in legacy_lockfiles {
         push_existing_lockfile(config, &mut all, legacy_path);
+    }
+    // Lookups that no config file owns, such as a command-line version or the
+    // choice of backend, must not take up an entry left from before opting out.
+    let unlocked = &discovery.pinned_by_version_files;
+    for lockfile in &mut all {
+        if unlocked
+            .iter()
+            .any(|tool| lockfile.tools.contains_key(tool))
+        {
+            Arc::make_mut(lockfile)
+                .tools
+                .retain(|tool, _| !unlocked.contains(tool));
+        }
     }
     // Highest precedence first: the innermost root's lockfiles, each root in
     // its own order, then the legacy lockfiles.

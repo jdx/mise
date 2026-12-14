@@ -246,7 +246,12 @@ impl std::fmt::Display for Locked {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "cannot unlock {}; run mise dot pull interactively with a matching age identity",
+            "cannot unlock {}: none of this machine's age identities decrypts this version. \
+             It keeps the recipients it was encrypted to, so provide a matching identity: \
+             an age key in age.txt, MISE_AGE_KEY, or a file named by the age.key_file or \
+             age.identity_files settings; or an SSH private key without a passphrase at \
+             ~/.ssh/id_ed25519, ~/.ssh/id_rsa, or a path listed in the \
+             age.ssh_identity_files setting. Run interactively if it is a hardware plugin",
             self.0
         )
     }
