@@ -5753,17 +5753,38 @@ async fn get_tags_with_release_dates(
                     target_libc.as_deref(),
                 )
                 .ok()??;
+                // Versions that are not listed need no date
+                if !package_has_asset(&versioned_pkg) {
+                    return None;
+                }
                 Some((tag.clone(), release_repo(&versioned_pkg)?))
             })
             .collect();
         let mut releases = HashMap::new();
+        let mut unreadable = HashSet::new();
         for release_repo in release_repos.values() {
-            if !releases.contains_key(release_repo) {
-                let listed =
-                    github::list_release_versions(github::API_URL, release_repo, false).await?;
-                releases.insert(release_repo.clone(), listed);
+            if releases.contains_key(release_repo) || unreadable.contains(release_repo) {
+                continue;
+            }
+            match github::list_release_versions(github::API_URL, release_repo, false).await {
+                Ok(listed) => {
+                    releases.insert(release_repo.clone(), listed);
+                }
+                // The package's own repository: without it there is nothing to date by
+                Err(e) if *release_repo == repo => return Err(e),
+                Err(e) => {
+                    warn!("could not list the releases of {release_repo}: {e:#}");
+                    unreadable.insert(release_repo.clone());
+                }
             }
         }
+        // An override's repository that cannot be read takes only its own versions out of the
+        // list: undated, they would pass the release-age cutoff.
+        tags.retain(|(tag, _, _)| {
+            release_repos
+                .get(tag)
+                .is_none_or(|release_repo| !unreadable.contains(release_repo))
+        });
         date_by_release(&mut tags, &releases, &release_repos);
         return Ok(tags);
     }
