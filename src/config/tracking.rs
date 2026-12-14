@@ -55,6 +55,42 @@ impl Tracker {
         Self::list_all_in(&TRACKED_CONFIGS, Self::max_age(), SystemTime::now())
     }
 
+    /// The tracked configs whose state cannot be told, such as one in a directory this user
+    /// may not search. They are not in [`Self::list_all`], but they are not gone either.
+    pub(crate) fn list_unreadable() -> Result<Vec<PathBuf>> {
+        Self::list_unreadable_in(&TRACKED_CONFIGS)
+    }
+
+    /// Fails when the list itself cannot be read, rather than reporting nothing unreadable.
+    fn list_unreadable_in(dir: &Path) -> Result<Vec<PathBuf>> {
+        let mut output = vec![];
+        if !dir.try_exists()? {
+            return Ok(output);
+        }
+        for entry in read_dir(dir)? {
+            let entry = entry?.path();
+            // `tracked_path` alone takes an entry it may not look at for one mise did not write
+            let tracked = fs::symlink_metadata(&entry)
+                .map_err(eyre::Report::from)
+                .and_then(|_| Self::tracked_path(&entry));
+            match tracked {
+                Ok(Some(path)) if is_unreadable(&path) => output.push(path),
+                Ok(_) => {}
+                // removed by another mise since the listing
+                Err(err)
+                    if err
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) => {}
+                Err(err) => {
+                    return Err(
+                        err.wrap_err(format!("failed to read tracking entry {}", entry.display()))
+                    );
+                }
+            }
+        }
+        Ok(output)
+    }
+
     pub(crate) fn list_all_stubs() -> Result<Vec<PathBuf>> {
         Self::list_all_in(&TRACKED_STUBS, Self::max_age(), SystemTime::now())
     }
@@ -107,7 +143,7 @@ impl Tracker {
             } else {
                 unused_for() > MISSING_GRACE
             };
-            if expired {
+            if expired && !is_unreadable(&path) {
                 if let Err(err) = remove_file(&entry) {
                     debug!("failed to forget {}: {err}", entry.display());
                 }
@@ -151,7 +187,7 @@ impl Tracker {
                 // and on Windows the entry is a plain file that always exists
                 // no matter what it records.
                 let keep = match Self::tracked_path(&entry)? {
-                    Some(path) => path.is_file(),
+                    Some(path) => path.is_file() || is_unreadable(&path),
                     None => false,
                 };
                 if !keep {
@@ -161,6 +197,14 @@ impl Tracker {
         }
         Ok(())
     }
+}
+
+/// Whether looking `path` up fails for a reason other than it not being there.
+/// `Path::is_file` reports such a file as missing.
+pub(crate) fn is_unreadable(path: &Path) -> bool {
+    use std::io::ErrorKind;
+    fs::metadata(path)
+        .is_err_and(|err| !matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory))
 }
 
 /// When the file an entry records was last used: the entry's own modification
@@ -400,5 +444,51 @@ mod tests {
             .unwrap_or_default();
         assert!(age < DAY, "a stale entry is refreshed, got {age:?}");
         assert_eq!(list(&dir), vec![config]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_entries_are_reported_and_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("tracked");
+        let project = tmp.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let config = project.join("mise.toml");
+        fs::write(&config, "").unwrap();
+        let entry = track(&dir, &config);
+
+        fs::set_permissions(&project, fs::Permissions::from_mode(0o000)).unwrap();
+        // root searches any directory, so there is nothing to test as root
+        if is_unreadable(&config) {
+            assert_eq!(
+                Tracker::list_unreadable_in(&dir).unwrap(),
+                std::slice::from_ref(&config)
+            );
+            Tracker::clean_in(&dir).unwrap();
+            assert!(entry.is_symlink());
+        }
+        fs::set_permissions(&project, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(Tracker::list_unreadable_in(&dir).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unsearchable_list_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("tracked");
+        let config = tmp.path().join("mise.toml");
+        fs::write(&config, "").unwrap();
+        let entry = track(&dir, &config);
+
+        // listable, but its entries cannot be looked at
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o400)).unwrap();
+        // root searches any directory, so there is nothing to test as root
+        if fs::symlink_metadata(&entry).is_err() {
+            assert!(Tracker::list_unreadable_in(&dir).is_err());
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(Tracker::list_unreadable_in(&dir).unwrap().is_empty());
     }
 }

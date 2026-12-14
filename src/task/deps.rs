@@ -17,7 +17,15 @@ use std::{
 use tokio::sync::mpsc;
 
 /// Unique key for a task occurrence, including name, args, env vars, and phase.
-pub type TaskKey = (String, Vec<String>, Vec<(String, String)>, TaskRunPhase);
+/// Name, args, env, run phase, and whether the task is global. `mise run --global` can put a
+/// global task in one graph with the project task that shadows it, and those are two tasks.
+pub type TaskKey = (
+    String,
+    Vec<String>,
+    Vec<(String, String)>,
+    TaskRunPhase,
+    bool,
+);
 
 fn env_key(task: &Task) -> Vec<(String, String)> {
     // A remote file task moves its own `env` into `overlay_env` when it is fetched, so both
@@ -159,34 +167,63 @@ pub(crate) fn task_key(task: &Task) -> TaskKey {
         task.args.clone(),
         env_key(task),
         task.run_phase,
+        task.global,
     )
 }
 
 fn same_task_without_phase(task: &Task, other: &Task) -> bool {
-    task.name == other.name && task.args == other.args && env_key(task) == env_key(other)
+    task.name == other.name
+        && task.global == other.global
+        && task.args == other.args
+        && env_key(task) == env_key(other)
 }
 
 /// manages a dependency graph of tasks so `mise run` knows what to run next
 impl Deps {
     pub async fn new(config: &Arc<Config>, tasks: Vec<Task>) -> eyre::Result<Self> {
-        Self::new_with_cycle_limit(config, tasks, Some(1), TaskFetcher::new).await
+        Self::new_with_cycle_limit(config, tasks, Some(1), TaskFetcher::new, false).await
+    }
+
+    /// Every task the first root reaches through `depends` alone, transitively. The graph
+    /// also has edges for `wait_for` and `depends_post`, which are not prerequisites.
+    pub(crate) fn depends_of_first_root(&self) -> Vec<&Task> {
+        let Some(root) = self.creation_order.first() else {
+            return vec![];
+        };
+        let mut seen = HashSet::from([root]);
+        let mut pending = vec![root];
+        let mut tasks = vec![];
+        while let Some(key) = pending.pop() {
+            for dependency in self.dep_edges.get(key).into_iter().flatten() {
+                if seen.insert(dependency) {
+                    tasks.extend(self.tasks.get(dependency));
+                    pending.push(dependency);
+                }
+            }
+        }
+        tasks
     }
 
     /// Builds the graph for a command that inspects it without running it, such as
     /// `mise tasks deps`. A `git::` task file that experimental gates is left unfetched (see
     /// [`TaskFetcher`]) instead of failing the graph.
     pub async fn new_for_inspection(config: &Arc<Config>, tasks: Vec<Task>) -> eyre::Result<Self> {
-        Self::new_with_cycle_limit(config, tasks, Some(1), TaskFetcher::for_inspection).await
+        Self::new_with_cycle_limit(config, tasks, Some(1), TaskFetcher::for_inspection, false).await
+    }
+
+    /// Like [`Self::new_for_inspection`], but follows `depends` alone at every depth, so a
+    /// `depends_post` or `wait_for` that cannot be resolved does not hide the prerequisites.
+    pub(crate) async fn new_for_depends(config: &Arc<Config>, task: Task) -> eyre::Result<Self> {
+        let fetcher = TaskFetcher::for_inspection;
+        Self::new_with_cycle_limit(config, vec![task], Some(1), fetcher, true).await
     }
 
     /// Like [`Self::new_for_inspection`], but reports every cycle rather than the first, for
     /// `mise tasks validate`. It does not warn about an unfetched `git::` file, since validate
     /// reports each validated one as an issue.
     pub async fn new_for_validation(config: &Arc<Config>, tasks: Vec<Task>) -> eyre::Result<Self> {
-        Self::new_with_cycle_limit(config, tasks, None, |no_cache| {
-            TaskFetcher::for_inspection(no_cache).without_warning()
-        })
-        .await
+        let fetcher = |no_cache| TaskFetcher::for_inspection(no_cache).without_warning();
+        Self::new_with_cycle_limit(config, tasks, None, fetcher, false).await
     }
 
     async fn new_with_cycle_limit(
@@ -194,6 +231,7 @@ impl Deps {
         tasks: Vec<Task>,
         cycle_limit: Option<usize>,
         new_fetcher: fn(bool) -> TaskFetcher,
+        depends_only: bool,
     ) -> eyre::Result<Self> {
         let mut graph = DiGraph::new();
         let mut indexes = HashMap::new();
@@ -224,13 +262,23 @@ impl Deps {
             stack.push(t.clone());
             add_idx(&t, &mut graph);
         }
-        let all_tasks_to_run = resolve_depends(config, tasks).await?;
+        // Only `wait_for` reads these, and collecting them resolves every kind of edge.
+        let all_tasks_to_run = match depends_only {
+            true => vec![],
+            false => resolve_depends(config, tasks).await?,
+        };
         while let Some(mut a) = stack.pop() {
             // Keyed like the graph, not by `Task` equality, which leaves out the overlay env a
             // fetched remote task holds its dependency env in.
             if !seen.insert(task_key(&a)) {
                 // prevent infinite loop
                 continue;
+            }
+            // Cleared before rendering, which leaves an empty list alone, so an argument these
+            // cannot resolve does not stop the walk.
+            if depends_only {
+                a.depends_post.clear();
+                a.wait_for.clear();
             }
             // Re-render runtime templates with usage values (including defaults)
             // so {{usage.*}} resolves before graph construction and freshness checks.

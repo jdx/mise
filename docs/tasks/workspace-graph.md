@@ -293,6 +293,37 @@ mise selects:
 Then mise runs the matching tasks in those projects. Their dependencies run as
 usual, so a selected task can still run a prerequisite in an unchanged project.
 
+### Tasks that depend on or read another project {#affected-task-edges}
+
+A matching task is also selected, whatever its project, when:
+
+- a task it depends on through `depends`, directly or transitively, is
+  affected. A test with `depends = ["//lib:build"]` runs after a change in
+  `lib`;
+- a changed file matches its `sources`, such as `../api/openapi.json`. Only
+  files Git reports as changed can match, so list the generating task in
+  `depends` to follow a generated or ignored file. Files that match
+  `affected_ignore`, and lockfiles and root workspace manifests that mise
+  attributes to projects, do not count. A `sources` entry that uses the task's
+  arguments is not matched.
+
+mise does not fetch a remote task only to read its script headers. For a
+matched remote task, `sources` count only from its TOML definition, and header
+`depends` are read only when the TOML definition has `depends` too. A remote
+task reached as a dependency is fetched, so its headers count. So do
+those of a matched task that `--tag` makes mise fetch to read its header tags.
+
+If mise cannot resolve a task's dependencies, it warns and does not select the
+task through them.
+
+This selects the task and the tasks that depend on it. It adds no edge to the
+project graph, so the other tasks in its project stay unselected.
+
+A config root without a manifest or a
+[`[monorepo.projects]`](#project-overrides) entry is not a project. Its tasks
+are selected as above, when a change selects every project, and, for a config
+root below the monorepo root, when a file in it changes.
+
 Outside a monorepo root, `--affected` has no projects to select, so it selects
 tasks by their `sources` instead. See
 [Run the tasks a change affects](/tasks/running-tasks.html#affected-tasks).
@@ -317,6 +348,12 @@ Affected tasks:
 `--affected-json` prints the same selection as an object with the `base` and
 `head` revisions, the affected `projects` with their roots and reasons, and the
 matched `tasks` with their project IDs.
+
+A task that is selected outside an affected project has an empty `projects`
+list and lists its `reasons` (`changed-source`, `affected-dependency`,
+`changed-path`, or `global-path`). Its `dependencies` are `null` when mise cannot
+resolve them. `--affected-explain` prints the same under
+the task.
 
 Each task also lists its `dependencies`: every task that running it also runs,
 through `depends` and `depends_post`, transitively, with the projects that own
@@ -577,6 +614,46 @@ which do not describe prerequisite work. Upstream dependencies work with
 imported and explicit tasks and use the same scheduler as other `depends`
 entries, with cycle detection, deduplication, parallel execution, and
 propagation of [cache keys](/tasks/caching.html#what-goes-into-the-cache-key).
+
+## Upstream sources
+
+A lockfile records a workspace member by its path, not its contents, so listing
+`uv.lock`, `bun.lock`, `Cargo.lock` or another lockfile in `sources` does not
+make a task stale when the code of a member it uses changes. `--affected`
+selects the task, and the up-to-date check then skips it. Prefix a glob in
+`sources` with `^` to apply it to every upstream project:
+
+```toml
+[tasks.test]
+run = "uv run --frozen pytest"
+sources = ["src/**", "tests/**", "pyproject.toml", "../../uv.lock", "^src/**"]
+```
+
+If the project depends on `packages/store`, which depends on `packages/model`,
+`^src/**` stands for `../model/src/**` and `../store/src/**`. A change in either
+now runs the test. `mise tasks info <task>` shows the expanded list.
+
+You choose which files of an upstream project count, so its tests or README need
+not make its dependents stale. Upstream projects with another layout need
+another entry, such as `^lib/**` or `^pyproject.toml`. An entry that matches
+nothing in a project adds nothing for it.
+
+`!^` excludes files from every upstream project, and as with other
+[exclusions](/tasks/task-configuration.html#excluding-sources) it applies to the
+entries before it:
+
+```toml
+sources = ["src/**", "^src/**", "!^src/**/*_test.go"]
+```
+
+A task whose project has no upstream projects drops its `^` entries, so a task
+template or root task default can use them for every project. If nothing is left
+in `sources`, the task runs every time. A change in which projects are upstream
+also makes the task run.
+
+`^` works in the `sources` of tasks, task templates and root task defaults. It
+does not work in `task_config.global_inputs` or `task_config.input_groups`. It
+requires `monorepo_root = true`.
 
 ## Project overrides
 

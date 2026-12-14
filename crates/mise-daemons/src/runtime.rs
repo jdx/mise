@@ -440,6 +440,35 @@ impl Runtime {
         Ok(serde_json::from_str(&out)?)
     }
 
+    /// Drops the ids, and their port claims, of daemons that are no longer
+    /// declared and that pitchfork no longer knows. There is nothing left to
+    /// query or stop under them, and kept, they would be listed forever and
+    /// fail `status`. A probe that cannot answer keeps the id.
+    pub async fn drop_forgotten(&self, root: &Path, set: &DaemonSet, state: &mut State) {
+        let declared: BTreeSet<&str> = set.daemons.values().map(|d| d.name.as_str()).collect();
+        let mut forgotten = BTreeSet::new();
+        for id in &state.ids {
+            let name = id.rsplit('/').next().unwrap_or(id);
+            if declared.contains(name) {
+                continue;
+            }
+            let args = ["status".into(), id.clone(), "--json".into()];
+            if let Ok(output) = self.raw_output(root, &args).await
+                && !output.status.success()
+                && super::prune::names_this_as_unknown(&String::from_utf8_lossy(&output.stderr), id)
+            {
+                forgotten.insert(id.clone());
+            }
+        }
+        state.ids.retain(|id| !forgotten.contains(id));
+        state.ports.retain(|key, _| {
+            let daemon = claim_daemon(key);
+            !forgotten
+                .iter()
+                .any(|id| id.rsplit('/').next() == Some(daemon))
+        });
+    }
+
     pub async fn supervisor_up(&self, root: &Path) -> Result<bool> {
         let out = self
             .output(
@@ -579,7 +608,7 @@ impl Runtime {
         };
         super::providers::prepare_set(self, &providers, force_registration).await?;
         let lock = super::ProjectLock::acquire(root)?;
-        let previous = read_state(root)?;
+        let mut previous = read_state(root)?;
         // This root's configuration was read under the current profile, whoever
         // asked for it, so that is what the rendered definitions reflect and
         // what has to be recorded. Claiming the profile the root last used would
@@ -621,6 +650,11 @@ impl Runtime {
                 previous.namespace,
                 desired
             );
+        }
+        // Only on an explicit start or registration: a shell hook reaches this
+        // on every prompt, and each undeclared id costs a pitchfork call.
+        if force_registration && !changed {
+            self.drop_forgotten(root, set, &mut previous).await;
         }
         // A daemon dropped from the configuration keeps its id so it can still
         // be queried and stopped, which means it may still be running and

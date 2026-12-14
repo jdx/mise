@@ -4418,6 +4418,31 @@ env = "MISE_SYSTEM_PACKAGES_OSTREE"
 rust_type = "SystemPackagesOstree"
 type = "String"
 
+[system_packages.pacman_keep_files]
+default = []
+description = "Files of package names that `bootstrap packages prune` keeps for `pacman` and `aur`."
+docs = """
+[`mise bootstrap packages prune`](/cli/bootstrap/packages/prune.html) with
+`--manager pacman` or `--manager aur` treats the packages listed in these files
+as declared, along with their dependencies. Use it for a distribution that ships
+its own package list, such as Omarchy:
+
+```toml
+[settings]
+system_packages.pacman_keep_files = ["/usr/share/omarchy/install/omarchy-base.packages"]
+```
+
+Each line holds a package or group name, and `#` starts a comment. Paths are
+absolute or start with `~/`. Set this in a global config: a value in a project
+config is ignored. Prune fails if a file cannot be read. See
+[Prune](/bootstrap/packages/pacman.html#prune).
+"""
+env = "MISE_SYSTEM_PACKAGES_PACMAN_KEEP_FILES"
+global_only = true
+parse_env = "list_by_os_path_separator"
+rust_type = "Vec<PathBuf>"
+type = "ListPath"
+
 [system_packages.prefer]
 description = "Package managers, in order, that an unprefixed `[bootstrap.packages]` key may use."
 docs = """

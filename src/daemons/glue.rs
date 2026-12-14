@@ -432,8 +432,11 @@ impl DaemonSetExt for DaemonSet {
         for daemon in self.daemons.values() {
             // An imported daemon runs out of its own project, which installs and
             // resolves its tool there. Adding it here would force an unrelated
-            // version onto this project's toolset.
-            let Some((tool, version)) = daemon.tool.as_ref().filter(|_| !daemon.imported) else {
+            // version onto this project's toolset. A `main_checkout` daemon is
+            // this project's own, so its clients belong here as they would in
+            // the main checkout.
+            let here = !daemon.imported || self.is_shared(daemon);
+            let Some((tool, version)) = daemon.tool.as_ref().filter(|_| here) else {
                 continue;
             };
             let ba = crate::args::BackendArg::from(tool.as_str());

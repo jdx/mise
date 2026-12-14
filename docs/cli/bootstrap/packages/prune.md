@@ -16,13 +16,26 @@ declared nor needed by a declared formula or cask, including formulae you
 installed with Homebrew itself. Run with `--dry-run` first, or record
 existing formulae with `mise bootstrap packages import`.
 
+For `pacman` and `aur`, removes every repository (`pacman`) or foreign
+(`aur`) package that is neither declared, listed in
+`system_packages.pacman_keep_files` (read from global settings only), nor
+needed by a package that stays,
+including packages you installed yourself. `base`, pacman, sudo, mise, the
+AUR helper and installed kernels always stay.
+
+For `apt` and `dnf`, removes every package that is neither declared nor
+needed by a package that stays, including packages you installed yourself.
+The package manager, sudo, mise, installed kernels and the packages the
+distribution protects always stay.
+
 For `brew-cask`, removes only casks mise installed and can prove are
 unchanged. For a package plugin that supports uninstalling, removes only
 packages mise installed. A package is kept while the current config, or any
-trusted config mise has tracked, still declares it.
+trusted config mise has tracked, still declares it. Prune fails if a tracked
+config cannot be read.
 
 ## Flags
-- **`-m --manager <MANAGER>`** — Package manager to prune: `brew`, `brew-cask`, or a package plugin
+- **`-m --manager <MANAGER>`** — Package manager to prune: `brew`, `brew-cask`, `apt`, `dnf`, `pacman`, `aur`, or a package plugin
 
   **Default:** `brew`
 - **`-n --dry-run`** — Show what would be removed without removing anything
@@ -53,6 +66,30 @@ Preview which casks would be removed
 
 ```
 mise bootstrap packages prune --manager brew-cask --dry-run
+```
+
+Preview which apt packages would be removed
+
+```
+mise bootstrap packages prune --manager apt --dry-run
+```
+
+Preview which dnf packages would be removed
+
+```
+mise bootstrap packages prune --manager dnf --dry-run
+```
+
+Preview which Arch repository packages would be removed
+
+```
+mise bootstrap packages prune --manager pacman --dry-run
+```
+
+Preview which AUR packages would be removed
+
+```
+mise bootstrap packages prune --manager aur --dry-run
 ```
 
 Preview which casks and `zap` files would be removed

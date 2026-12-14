@@ -179,6 +179,9 @@ impl BootstrapConfig for TestConfig {
     async fn get_tracked_config_files(&self) -> Result<ConfigMap> {
         Ok(ConfigMap::default())
     }
+    async fn get_tracked_config_files_and_unread(&self) -> Result<(ConfigMap, Vec<PathBuf>)> {
+        Ok(Default::default())
+    }
     fn without_environments(&self, _: &[String]) -> Arc<dyn BootstrapConfig> {
         Arc::new(TestConfig {
             config_files: self.config_files.clone(),

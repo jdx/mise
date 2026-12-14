@@ -265,7 +265,8 @@ is the explicit cleanup, similar to `brew bundle cleanup`. It removes linked
 formulae that are neither declared nor needed by a declared formula or cask,
 in the current configuration or any trusted config file mise tracks, including
 formulae Homebrew installed. For each, it removes the keg, its `opt` link, and
-its links in the prefix:
+its links in the prefix. It fails while a tracked config
+[cannot be read](/bootstrap/packages/#import-and-prune):
 
 ```sh
 mise bootstrap packages prune --manager brew --dry-run

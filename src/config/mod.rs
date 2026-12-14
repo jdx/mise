@@ -1618,9 +1618,11 @@ impl Config {
         );
 
         // Highest precedence first; the reversed collect lets the last insert win.
+        let globals = ctx.map(|c| c.globals).unwrap_or_default();
         let mut tasks: BTreeMap<String, Task> = load_scoped_tasks(&config, ctx, &task_definitions)
             .await?
             .into_iter()
+            .filter(|t| globals.allows(t.global))
             .rev()
             .inspect(|t| {
                 trace!(
@@ -1632,7 +1634,7 @@ impl Config {
             .map(|t| (t.name.clone(), t))
             .collect();
         let settings = Settings::get();
-        if !settings.task.auto_infer.is_empty() {
+        if !settings.task.auto_infer.is_empty() && globals.allows(false) {
             let inferred_tasks = match workspace_graph.as_ref() {
                 Some(Ok(graph)) => {
                     inferred_workspace_tasks(
@@ -1723,14 +1725,34 @@ impl Config {
                     }
                     for task in tasks.values_mut() {
                         task.resolve_workspace_task_dependencies(graph, &project_ids_by_root)?;
+                        if task.may_have_upstream_sources() {
+                            let dirs = task.upstream_project_dirs(
+                                graph,
+                                &project_ids_by_root,
+                                &monorepo_root,
+                            );
+                            task.set_upstream_sources(&config, dirs).await;
+                        }
                     }
                 }
                 Some(Err(err)) => {
                     for task in tasks.values_mut() {
                         task.set_workspace_task_dependency_error(err);
+                        if task.may_have_upstream_sources() {
+                            let reason =
+                                format!("the workspace project graph could not be loaded: {err:#}");
+                            task.set_upstream_sources(&config, Err(reason)).await;
+                        }
                     }
                 }
                 _ => {}
+            }
+        } else {
+            for task in tasks.values_mut() {
+                if task.may_have_upstream_sources() {
+                    let reason = "they need `monorepo_root = true`".to_string();
+                    task.set_upstream_sources(&config, Err(reason)).await;
+                }
             }
         }
         let path_aliases = self.monorepo_path_aliases()?;
@@ -1773,23 +1795,24 @@ impl Config {
 
     /// The tracked configs, and the ones this process could not read. See
     /// [`TrackedConfigFiles::unread`].
-    pub(crate) async fn get_tracked_config_files_and_unread(&self) -> Result<TrackedConfigFiles> {
+    pub async fn get_tracked_config_files_and_unread(&self) -> Result<TrackedConfigFiles> {
         config_file::with_global_ignored_config_paths(self.load_tracked_config_files()).await
     }
 
     async fn load_tracked_config_files(&self) -> Result<TrackedConfigFiles> {
         let mut config_files: ConfigMap = ConfigMap::default();
         let mut unread = vec![];
-        // A file that is gone needs nothing kept for it.
-        let mut skip_unread = |path: &PathBuf| {
-            if path.exists() {
-                unread.push(path.clone());
-            }
-        };
         let mut idiomatic_settings_by_root =
             BTreeMap::<PathBuf, settings::IdiomaticVersionFileSettings>::new();
         let require_trust_before_detection =
             Settings::get().paranoid.config() && !Settings::safe_mode();
+        // A file that is gone needs nothing kept for it. One that cannot be looked up is
+        // not known to be gone.
+        let mut skip_unread = |path: &PathBuf| {
+            if path.exists() || tracking::is_unreadable(path) {
+                unread.push(path.clone());
+            }
+        };
         for path in Tracker::list_all()?.into_iter() {
             if config_path_is_ignored(&path, false) {
                 debug!("skipping ignored tracked config: {}", display_path(&path));
@@ -1941,6 +1964,15 @@ impl Config {
             }
             if let Some(stamp) = stamp.filter(|_| !uncacheable) {
                 TRACKED_PARSES.lock().unwrap().insert(path, (stamp, parsed));
+            }
+        }
+        // Listed after the configs are read, so one that stops being searchable meanwhile
+        // is not missed by both scans. Only the setting applies here. The persisted ignore list
+        // counts a path it cannot resolve as ignored, and whether `trusted_config_paths`
+        // overrides a recorded ignore cannot be checked for one either.
+        for path in Tracker::list_unreadable()? {
+            if !config_file::is_config_ignored_via_setting(&path) && !unread.contains(&path) {
+                unread.push(path);
             }
         }
         Ok(TrackedConfigFiles {
@@ -11946,13 +11978,13 @@ fn included_task_definitions(
 
 /// The tracked configs this process has parsed, by path, with the state they were read in.
 /// The tracked configs a command loaded.
-pub(crate) struct TrackedConfigFiles {
-    pub(crate) files: ConfigMap,
+pub struct TrackedConfigFiles {
+    pub files: ConfigMap,
     /// Tracked configs that exist but that this process could not read: untrusted here (a
     /// project trusted only through `MISE_TRUSTED_CONFIG_PATHS` in another process, say) or
     /// failing to parse. What they declare is unknown, so a cleanup that removes whatever no
     /// config wants must leave things alone while any is listed.
-    pub(crate) unread: Vec<PathBuf>,
+    pub unread: Vec<PathBuf>,
 }
 
 type TrackedParse = (
@@ -11978,6 +12010,12 @@ struct TrackedFailure {
 /// Tracked configs whose failed `include` this process has already reported.
 static REPORTED_INCLUDE_FAILURES: Lazy<std::sync::Mutex<HashSet<PathBuf>>> =
     Lazy::new(Default::default);
+/// Read every tracked config again, for a caller that must see it as it is now: a file can
+/// stop being readable, or change, without its size or modification time changing.
+pub(crate) fn forget_tracked_parses() {
+    TRACKED_PARSES.lock().unwrap().clear();
+}
+
 static TRACKED_PARSES: Lazy<std::sync::Mutex<HashMap<PathBuf, TrackedParse>>> =
     Lazy::new(Default::default);
 

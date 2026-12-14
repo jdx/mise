@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+
+# `mise lock` over an existing lockfile reads each entry's `url_api` before resolving it again.
+# That must not mark a checksum GitHub supplied as coming from mise-versions (discussion #16720).
+
+export MISE_LOCKFILE=1
+export MISE_USE_VERSIONS_HOST=0
+export MISE_LOCKED_VERIFY_PROVENANCE=1
+
+# This release publishes no attestations, so nothing downloads the artifact at lock time
+cat <<EOF >mise.toml
+[tools]
+"aqua:koalaman/shellcheck" = "0.11.0"
+"github:koalaman/shellcheck" = "0.11.0"
+EOF
+
+mise lock --platform linux-x64
+assert_contains "cat mise.lock" 'checksum = "sha256:'
+assert_contains "cat mise.lock" "url_api = "
+assert_not_contains "cat mise.lock" "checksum_source"
+cp mise.lock mise.lock.fresh
+
+mise lock --platform linux-x64
+assert "diff mise.lock.fresh mise.lock"

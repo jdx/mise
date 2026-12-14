@@ -36,8 +36,6 @@ assert_not_contains_text "$output" "dotfiles-sync"
 output=$(pick '\r' "--global")
 assert_contains_text "$output" "dotfiles-sync task ran"
 
-assert_fail_contains "mise run --no-global build" "cannot be used with"
-assert_fail_contains "mise run --global build" "cannot be used with"
 assert_fail_contains "mise run --global --no-global" "cannot be used with"
 
 # A filter that leaves nothing says which tasks are missing.

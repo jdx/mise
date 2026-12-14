@@ -574,10 +574,7 @@ pub fn packages_from_requests(
         canonical,
         IndexMap::new(),
         &brew_taps,
-        ResolveOpts {
-            strict: true,
-            applies_together: true,
-        },
+        ResolveOpts { strict: true },
     )
 }
 
@@ -590,7 +587,7 @@ pub fn packages_from_requests(
 /// all.
 pub fn packages_from_config(config: &Config) -> Result<Vec<ManagerPackages>> {
     let brew_taps = brew_taps_from_config(config);
-    packages_from_config_files_with_brew_taps(&config.config_files(), &brew_taps, true)
+    packages_from_config_files_with_brew_taps(&config.config_files(), &brew_taps)
 }
 
 /// An unprefixed `[bootstrap.packages]` key that no manager can take.
@@ -611,12 +608,8 @@ pub fn packages_and_unresolved_from_config(
 ) -> Result<(Vec<ManagerPackages>, Vec<UnresolvedPackage>)> {
     let brew_taps = brew_taps_from_config(config);
     let mut unresolved = vec![];
-    let packages = packages_from_config_files_collecting(
-        &config.config_files(),
-        &brew_taps,
-        true,
-        &mut unresolved,
-    )?;
+    let packages =
+        packages_from_config_files_collecting(&config.config_files(), &brew_taps, &mut unresolved)?;
     Ok((packages, unresolved))
 }
 
@@ -671,21 +664,6 @@ pub(crate) fn package_manager_is_enabled(name: &str) -> bool {
         .is_none_or(|names| names.iter().any(|enabled| enabled == name))
 }
 
-/// Aggregate `[bootstrap.packages]` from the current merged config plus every
-/// tracked config file, mirroring the way `mise prune` protects tool versions
-/// still referenced by other projects. Return the merged brew tap URLs even
-/// when no formula is directly configured.
-#[cfg(unix)]
-pub async fn packages_from_config_and_tracked_config_files(
-    config: &Config,
-) -> Result<(Vec<ManagerPackages>, BTreeMap<String, String>)> {
-    let tracked_config_files = config.get_tracked_config_files().await?;
-    packages_from_config_files_and_tracked_config_files(
-        &config.config_files(),
-        &tracked_config_files,
-    )
-}
-
 /// Paths of the current and tracked config files whose `[bootstrap.packages]`
 /// declares `manager:name`, so prune errors can point at a stale entry in
 /// another project.
@@ -736,6 +714,7 @@ fn config_files_declaring_package_in<'a>(
             sys.packages.iter().any(|(spec, package)| {
                 // skipped declarations never reach prune's keep-list
                 package.is_os_supported()
+                    && package.desired() == mise_system_packages::PackageDesiredState::Present
                     && declared_spec(spec, package, manager, &available)
                         .is_some_and(|pkg| pkg == name || (manager == "brew" && pkg == core_name))
             })
@@ -747,216 +726,106 @@ fn config_files_declaring_package_in<'a>(
     paths
 }
 
-/// Return requests for one manager from the current config and every trusted,
-/// loadable tracked config. This does not resolve unrelated managers, which
-/// keeps plugin pruning portable when shared configs contain host-specific
-/// package managers.
-pub async fn package_requests_for_manager_from_config_and_tracked_config_files(
+/// What the current and every tracked config declare for some managers, for a
+/// prune that removes everything else.
+#[derive(Debug, Default)]
+pub struct PruneDeclarations {
+    requests: IndexMap<String, Vec<PackageRequest>>,
+    /// The brew tap URLs of every config, also for dependencies of a declared
+    /// package.
+    pub brew_taps: BTreeMap<String, String>,
+}
+
+impl PruneDeclarations {
+    /// The packages some config declares present for `manager`.
+    pub fn take(&mut self, manager: &str) -> Vec<PackageRequest> {
+        self.requests.shift_remove(manager).unwrap_or_default()
+    }
+}
+
+/// Collect what the current and every tracked config declare for `managers`.
+///
+/// Fails when a tracked config cannot be read, since it may declare any of the
+/// packages a prune would remove. `prune` names the prune in that error.
+pub async fn prune_declarations(
     config: &Config,
-    manager: &str,
-) -> Result<Vec<PackageRequest>> {
-    let tracked = config.get_tracked_config_files().await?;
-    let mut requests =
-        package_requests_from_config_files(&config.config_files(), &IndexMap::new(), false)
-            .0
-            .shift_remove(manager)
-            .unwrap_or_default();
-    for request in package_requests_from_config_files(&tracked, &IndexMap::new(), false)
-        .0
-        .shift_remove(manager)
-        .unwrap_or_default()
-    {
-        if !requests
-            .iter()
-            .any(|existing| existing.name == request.name && existing.version == request.version)
-        {
-            requests.push(request);
-        }
+    prune: &str,
+    managers: &[&str],
+) -> Result<PruneDeclarations> {
+    let (tracked, unread) = config.get_tracked_config_files_and_unread().await?;
+    if !unread.is_empty() {
+        bail!(
+            "{prune}: cannot tell what these configs declare: {}\n\
+             trust or fix them, or add them to the ignored_config_paths setting",
+            unread
+                .iter()
+                .map(mise_util::file::display_path)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
-    Ok(requests)
+    prune_declarations_from_config_files(&config.config_files(), &tracked, managers)
 }
 
-#[cfg(unix)]
-fn packages_from_config_files_and_tracked_config_files(
-    current_config_files: &ConfigMap,
-    tracked_config_files: &ConfigMap,
-) -> Result<(Vec<ManagerPackages>, BTreeMap<String, String>)> {
-    let mut by_mgr: IndexMap<String, Vec<PackageRequest>> = IndexMap::new();
-    let mut manager_options = IndexMap::new();
-    let current_brew_taps = brew_taps_from_config_files(current_config_files);
-    merge_manager_packages(
-        &mut by_mgr,
-        &mut manager_options,
-        packages_from_config_files_with_brew_taps(current_config_files, &current_brew_taps, false)?,
-    );
-
-    let mut tracked_brew_taps = current_brew_taps;
-    for (tap, url) in brew_taps_from_config_files(tracked_config_files) {
-        tracked_brew_taps.insert(tap, url);
-    }
-    merge_manager_packages(
-        &mut by_mgr,
-        &mut manager_options,
-        packages_from_config_files_with_brew_taps(tracked_config_files, &tracked_brew_taps, false)?,
-    );
-
-    let packages = resolve_managers(
-        by_mgr,
-        manager_options,
-        &tracked_brew_taps,
-        ResolveOpts {
-            strict: false,
-            applies_together: false,
-        },
-    )?;
-    Ok((packages, tracked_brew_taps.into_iter().collect()))
-}
-
-#[cfg(unix)]
-fn merge_manager_packages(
-    by_mgr: &mut IndexMap<String, Vec<PackageRequest>>,
-    manager_options: &mut IndexMap<String, ManagerPackageOptions>,
-    manager_packages: Vec<ManagerPackages>,
-) {
-    for mp in manager_packages {
-        let manager_name = mp.manager.name().to_string();
-        if let Some(incoming) = mp.options.brew_formula_options()
-            && !incoming.is_empty()
-        {
-            let options = manager_options
-                .entry(manager_name.clone())
-                .or_insert_with(|| ManagerPackageOptions::Brew {
-                    taps: BTreeMap::new(),
-                    formula_options: BTreeMap::new(),
-                });
-            if let ManagerPackageOptions::Brew {
-                formula_options, ..
-            } = options
-            {
-                for (name, values) in incoming {
-                    formula_options
-                        .entry(name.clone())
-                        .or_insert_with(|| values.clone());
-                }
-            }
-        }
-        let requests = by_mgr.entry(manager_name.clone()).or_default();
-        for request in mp.requests {
-            let adopt = mp.options.brew_cask_adopt(&request.name);
-            let homebrew_metadata = mp.options.brew_cask_homebrew_metadata();
-            let appdir = mp
-                .options
-                .brew_cask_appdir(&request.name)
-                .map(PathBuf::from);
-            let app_spec = mp.options.macos_app_declaration(&request.name).cloned();
-            let snap = match &mp.options {
-                ManagerPackageOptions::Snap { packages } => packages.get(&request.name).cloned(),
-                _ => None,
-            };
-            match requests.iter_mut().find(|existing| {
-                existing.name == request.name && existing.version == request.version
-            }) {
-                Some(existing) if existing.tap_url.is_none() => {
-                    existing.tap_url = request.tap_url;
-                }
-                Some(_) => {}
-                None => {
-                    match manager_name.as_str() {
-                        "brew-cask" if adopt || homebrew_metadata || appdir.is_some() => {
-                            let options = manager_options
-                                .entry(manager_name.clone())
-                                .or_insert_with(|| ManagerPackageOptions::BrewCask {
-                                    adopt: BTreeSet::new(),
-                                    appdirs: BTreeMap::new(),
-                                    homebrew_metadata: false,
-                                });
-                            if let ManagerPackageOptions::BrewCask {
-                                adopt: cask_adopt,
-                                appdirs,
-                                homebrew_metadata: cask_homebrew_metadata,
-                            } = options
-                            {
-                                if adopt {
-                                    cask_adopt.insert(request.name.clone());
-                                }
-                                *cask_homebrew_metadata |= homebrew_metadata;
-                                if let Some(appdir) = appdir {
-                                    appdirs.entry(request.name.clone()).or_insert(appdir);
-                                }
-                            }
-                        }
-                        "macos-app" if adopt || app_spec.is_some() => {
-                            let options = manager_options
-                                .entry(manager_name.clone())
-                                .or_insert_with(|| ManagerPackageOptions::MacosApp {
-                                    specs: BTreeMap::new(),
-                                    adopt: BTreeSet::new(),
-                                });
-                            if let ManagerPackageOptions::MacosApp {
-                                specs,
-                                adopt: app_adopt,
-                            } = options
-                            {
-                                if let Some(spec) = app_spec {
-                                    specs.entry(request.name.clone()).or_insert(spec);
-                                }
-                                if adopt {
-                                    app_adopt.insert(request.name.clone());
-                                }
-                            }
-                        }
-                        "snap" if snap.is_some() => {
-                            let options = manager_options
-                                .entry(manager_name.clone())
-                                .or_insert_with(|| ManagerPackageOptions::Snap {
-                                    packages: BTreeMap::new(),
-                                });
-                            if let (ManagerPackageOptions::Snap { packages }, Some(snap)) =
-                                (options, snap)
-                            {
-                                packages.entry(request.name.clone()).or_insert(snap);
-                            }
-                        }
-                        _ => {}
-                    }
-                    requests.push(request);
+/// Each file is read on its own. Merging files of unrelated projects would let
+/// one project's `state = "absent"` or `os` filter hide what another needs.
+/// Fails when a file's `[bootstrap]` cannot be read whole.
+fn prune_declarations_from_config_files(
+    current: &ConfigMap,
+    tracked: &ConfigMap,
+    managers: &[&str],
+) -> Result<PruneDeclarations> {
+    let mut brew_taps = brew_taps_from_config_files(current);
+    brew_taps.extend(brew_taps_from_config_files(tracked));
+    let mut requests: IndexMap<String, Vec<PackageRequest>> = IndexMap::new();
+    for (path, cf) in current.iter().chain(tracked) {
+        cf.check_bootstrap_config()?;
+        let file = ConfigMap::from_iter([(path.clone(), cf.clone())]);
+        // a file's own tap URL wins over another project's for the same tap
+        let mut file_taps = brew_taps.clone();
+        file_taps.extend(brew_taps_from_config_files(&file));
+        let mut by_mgr = package_requests_from_config_files(&file, &file_taps, false).0;
+        for manager in managers {
+            let merged = requests.entry(manager.to_string()).or_default();
+            for request in by_mgr.shift_remove(*manager).unwrap_or_default() {
+                if request.desired == mise_system_packages::PackageDesiredState::Present
+                    && !merged.iter().any(|existing| {
+                        existing.name == request.name
+                            && existing.version == request.version
+                            && existing.tap_url == request.tap_url
+                    })
+                {
+                    merged.push(request);
                 }
             }
         }
     }
+    Ok(PruneDeclarations {
+        requests,
+        brew_taps: brew_taps.into_iter().collect(),
+    })
 }
 
 /// Aggregate `[bootstrap.packages]` across a specific set of config files.
 pub fn packages_from_config_files(config_files: &ConfigMap) -> Result<Vec<ManagerPackages>> {
-    packages_from_config_files_with_brew_taps(config_files, &IndexMap::new(), true)
+    packages_from_config_files_with_brew_taps(config_files, &IndexMap::new())
 }
 
 fn packages_from_config_files_with_brew_taps(
     config_files: &ConfigMap,
     brew_taps: &IndexMap<String, String>,
-    filter_env: bool,
 ) -> Result<Vec<ManagerPackages>> {
-    packages_from_config_files_collecting(config_files, brew_taps, filter_env, &mut vec![])
+    packages_from_config_files_collecting(config_files, brew_taps, &mut vec![])
 }
 
 fn packages_from_config_files_collecting(
     config_files: &ConfigMap,
     brew_taps: &IndexMap<String, String>,
-    filter_env: bool,
     unresolved: &mut Vec<UnresolvedPackage>,
 ) -> Result<Vec<ManagerPackages>> {
     let (requests, options) =
-        package_requests_collecting(config_files, brew_taps, filter_env, unresolved);
-    resolve_managers(
-        requests,
-        options,
-        brew_taps,
-        ResolveOpts {
-            strict: false,
-            // `filter_env == false` is the prune union across environments
-            applies_together: filter_env,
-        },
-    )
+        package_requests_collecting(config_files, brew_taps, true, unresolved);
+    resolve_managers(requests, options, brew_taps, ResolveOpts { strict: false })
 }
 
 fn package_requests_from_config_files(
@@ -2746,15 +2615,7 @@ fn packages_from_specs_with_config_files(
     let mut options = IndexMap::new();
     insert_package_sources(config_files, &mut options);
     insert_snap_options(snap_options, &mut options);
-    resolve_managers(
-        by_mgr,
-        options,
-        &brew_taps,
-        ResolveOpts {
-            strict: true,
-            applies_together: true,
-        },
-    )
+    resolve_managers(by_mgr, options, &brew_taps, ResolveOpts { strict: true })
 }
 
 /// The equivalent spelling of a cask from the official tap, if it has one.
@@ -3099,14 +2960,6 @@ struct ResolveOpts {
     /// Unknown or settings-excluded managers are hard errors rather than
     /// warnings that skip the entry.
     strict: bool,
-    /// Whether these requests are declarations that apply together on one host.
-    ///
-    /// Prune deliberately unions declarations across environments so it can
-    /// protect whatever any environment declares. Entries that are never active
-    /// at the same time do not contradict each other, and an unrelated
-    /// manager's entries must not block a prune, so that union is not checked
-    /// for one package declared under two spellings.
-    applies_together: bool,
 }
 
 /// The name of every package manager, built in or from a plugin.
@@ -3160,10 +3013,7 @@ fn resolve_managers(
             );
         }
     }
-    let ResolveOpts {
-        strict,
-        applies_together,
-    } = opts;
+    let ResolveOpts { strict } = opts;
     let enabled = mise_settings::Settings::get()
         .system_packages
         .managers
@@ -3187,9 +3037,7 @@ fn resolve_managers(
                 // Two spellings of one package that disagree resolve by
                 // machine state rather than by config, so reject the pair
                 // wherever requests are aggregated — `status` included.
-                if applies_together {
-                    packages::check_name_conflicts(manager.as_ref(), &requests)?;
-                }
+                packages::check_name_conflicts(manager.as_ref(), &requests)?;
                 out.push(ManagerPackages {
                     manager: manager.clone(),
                     requests,
@@ -3422,7 +3270,7 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
 
     #[cfg(unix)]
     #[test]
-    fn test_packages_from_config_files_and_tracked_config_files() -> Result<()> {
+    fn prune_declarations_union_configs_without_merging_them() -> Result<()> {
         let (_current_dir, current) = config_map_from_toml(&[(
             "current.toml",
             r#"
@@ -3431,6 +3279,9 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
 
                 [bootstrap.packages]
                 "brew:jq" = "latest"
+                "brew:ffmpeg" = { state = "absent" }
+                "brew:acme/tools/widget" = { os = "windows" }
+                "brew-cask:firefox" = { state = "absent" }
             "#,
         )])?;
         let (_tracked_dir, tracked) = config_map_from_toml(&[(
@@ -3443,14 +3294,10 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
             "#,
         )])?;
 
-        let (packages, _) =
-            packages_from_config_files_and_tracked_config_files(&current, &tracked)?;
-        let brew = packages
-            .into_iter()
-            .find(|mp| mp.manager.name() == "brew")
-            .unwrap();
-        let requests = brew
-            .requests
+        let mut declared =
+            prune_declarations_from_config_files(&current, &tracked, &["brew", "brew-cask"])?;
+        let requests = declared.take("brew");
+        let requests = requests
             .iter()
             .map(|req| (req.name.as_str(), req.tap_url.as_deref()))
             .collect::<Vec<_>>();
@@ -3466,6 +3313,7 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
                 ("ffmpeg", None),
             ]
         );
+        assert!(declared.take("brew-cask").is_empty());
         Ok(())
     }
 
@@ -3815,83 +3663,6 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
         assert!(validate_app_cask("figma", "../figma", "latest").is_err());
         assert!(validate_app_cask("figma", "Figma", "latest").is_err());
         assert!(validate_app_cask("figma", "", "latest").is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn tracked_macos_app_adoption_keeps_its_declaration() -> Result<()> {
-        let (_current_dir, current) = config_map_from_toml(&[])?;
-        let (_tracked_dir, tracked) = config_map_from_toml(&[(
-            "tracked.toml",
-            r#"
-                [bootstrap.packages]
-                "macos-app:nuvio" = { version = "1.1.20", url = "https://example.com/Nuvio-{{version}}.dmg", sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", artifact = "Nuvio.app", adopt = true }
-            "#,
-        )])?;
-
-        let (packages, _) =
-            packages_from_config_files_and_tracked_config_files(&current, &tracked)?;
-        let apps = packages
-            .into_iter()
-            .find(|packages| packages.manager.name() == "macos-app")
-            .unwrap();
-        assert!(apps.options.macos_app_spec("nuvio").is_some());
-        assert!(apps.options.brew_cask_adopt("nuvio"));
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn tracked_macos_app_without_adoption_keeps_its_declaration() -> Result<()> {
-        let (_current_dir, current) = config_map_from_toml(&[])?;
-        let (_tracked_dir, tracked) = config_map_from_toml(&[(
-            "tracked.toml",
-            r#"
-                [bootstrap.packages]
-                "macos-app:nuvio" = { version = "1.1.20", url = "https://example.com/Nuvio-{{version}}.dmg", sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", artifact = "Nuvio.app" }
-            "#,
-        )])?;
-
-        let (packages, _) =
-            packages_from_config_files_and_tracked_config_files(&current, &tracked)?;
-        let apps = packages
-            .into_iter()
-            .find(|packages| packages.manager.name() == "macos-app")
-            .unwrap();
-        assert!(apps.options.macos_app_spec("nuvio").is_some());
-        assert!(!apps.options.brew_cask_adopt("nuvio"));
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn current_brew_cask_appdir_overrides_a_tracked_duplicate() -> Result<()> {
-        let (_current_dir, current) = config_map_from_toml(&[(
-            "current.toml",
-            r#"
-                [bootstrap.packages]
-                "brew-cask:firefox" = { version = "latest", appdir = "/Applications/current" }
-            "#,
-        )])?;
-        let (_tracked_dir, tracked) = config_map_from_toml(&[(
-            "tracked.toml",
-            r#"
-                [bootstrap.packages]
-                "brew-cask:firefox" = { version = "latest", appdir = "/Applications/tracked" }
-            "#,
-        )])?;
-
-        let (packages, _) =
-            packages_from_config_files_and_tracked_config_files(&current, &tracked)?;
-        let casks = packages
-            .into_iter()
-            .find(|packages| packages.manager.name() == "brew-cask")
-            .unwrap();
-        assert_eq!(
-            casks.options.brew_cask_appdir("firefox"),
-            Some(Path::new("/Applications/current"))
-        );
-        Ok(())
     }
 
     #[cfg(unix)]
@@ -4393,72 +4164,6 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
         assert_eq!(canonical_manager_name("other".into(), &known), "other");
     }
 
-    /// Prune unions declarations across environments so it can protect whatever
-    /// any environment declares, which means entries that are never active at
-    /// the same time land in one list. They are not in conflict, and an
-    /// unrelated manager's entries must not block a brew prune.
-    #[cfg(unix)]
-    #[test]
-    fn the_prune_union_is_not_checked_for_folded_names() -> Result<()> {
-        let (_current_dir, current) = config_map_from_toml(&[(
-            "current.toml",
-            r#"
-                [bootstrap.packages]
-                "brew:jq" = "latest"
-                "winget:Git.Git" = { env = "prod" }
-            "#,
-        )])?;
-        let (_tracked_dir, tracked) = config_map_from_toml(&[(
-            "tracked.toml",
-            r#"
-                [bootstrap.packages]
-                "winget:git.git" = { state = "absent", env = "dev" }
-            "#,
-        )])?;
-
-        let (packages, _) =
-            packages_from_config_files_and_tracked_config_files(&current, &tracked)?;
-        let brew = packages
-            .iter()
-            .find(|mp| mp.manager.name() == "brew")
-            .unwrap();
-        assert_eq!(brew.requests.len(), 1);
-        Ok(())
-    }
-
-    /// The same union, but with both spellings in one config file, which is the
-    /// shape that reaches the `filter_env`-gated aggregation rather than the
-    /// merge of current and tracked configs.
-    #[cfg(unix)]
-    #[test]
-    fn the_prune_union_is_not_checked_within_one_config() -> Result<()> {
-        let (_current_dir, current) = config_map_from_toml(&[(
-            "current.toml",
-            r#"
-                [bootstrap.packages]
-                "brew:jq" = "latest"
-                "winget:Git.Git" = { env = "prod" }
-                "winget:git.git" = { state = "absent", env = "dev" }
-            "#,
-        )])?;
-        let (_tracked_dir, tracked) = config_map_from_toml(&[(
-            "tracked.toml",
-            r#"
-                [bootstrap.packages]
-                "brew:ffmpeg" = "latest"
-            "#,
-        )])?;
-
-        let (packages, _) =
-            packages_from_config_files_and_tracked_config_files(&current, &tracked)?;
-        let brew = packages
-            .iter()
-            .find(|mp| mp.manager.name() == "brew")
-            .unwrap();
-        assert_eq!(brew.requests.len(), 2);
-        Ok(())
-    }
-
     #[cfg(unix)]
     #[test]
     fn folded_package_names_that_disagree_are_rejected() -> Result<()> {
@@ -4625,15 +4330,9 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
         )])?;
 
         assert!(packages_from_config_files(&config_files)?.is_empty());
-        let (packages, _) = packages_from_config_files_and_tracked_config_files(
-            &config_files,
-            &ConfigMap::default(),
-        )?;
-        let brew = packages
-            .into_iter()
-            .find(|packages| packages.manager.name() == "brew")
-            .unwrap();
-        assert_eq!(brew.requests[0].name, "profile-only");
+        let mut declared =
+            prune_declarations_from_config_files(&config_files, &ConfigMap::default(), &["brew"])?;
+        assert_eq!(declared.take("brew")[0].name, "profile-only");
         Ok(())
     }
 

@@ -1,0 +1,261 @@
+#!/usr/bin/env bash
+# --affected also follows what a monorepo task declares: its `depends` and `sources`.
+
+export MISE_EXPERIMENTAL=1
+
+git init -q
+git config user.email mise@example.com
+git config user.name mise
+
+cat >mise.toml <<'TOML'
+monorepo_root = true
+
+[monorepo]
+config_roots = ["lib", "app", "reader", "other", "web"]
+
+[tasks.test]
+run = "echo root"
+TOML
+
+mkdir -p lib/src app reader other web
+echo v1 >lib/src/value.txt
+cat >lib/mise.toml <<'TOML'
+[tasks.build]
+run = "mkdir -p out && cp src/value.txt out/value.txt"
+sources = ["src/**"]
+outputs = ["out/**"]
+TOML
+# Depends on lib's build and reads its output.
+cat >app/mise.toml <<'TOML'
+[tasks.test]
+run = "cat ../lib/out/value.txt"
+depends = ["//lib:build"]
+sources = ["../lib/out/**"]
+TOML
+# Only reads lib's files.
+cat >reader/mise.toml <<'TOML'
+[tasks.test]
+run = "cat ../lib/src/value.txt"
+sources = ["../lib/src/**"]
+TOML
+cat >other/mise.toml <<'TOML'
+[tasks.test]
+run = "echo other"
+sources = ["src/**"]
+TOML
+cat >web/mise.toml <<'TOML'
+[tasks.test]
+run = "echo web"
+depends = ["//app:test"]
+TOML
+printf 'out/\n' >.gitignore
+git add -A
+git commit -qm init
+
+echo v2 >lib/src/value.txt
+git commit -qam 'lib: v2'
+
+# No config root has a manifest, so there are no projects: a change selects all of
+# them, and so every config root's tasks.
+assert_contains "mise run --affected --affected-explain --dry-run test 2>&1" "workspace-global path: lib/src/value.txt"
+assert_contains "mise run --force -o prefix --affected test 2>&1" "[//other:test] other"
+assert_contains "mise run --force -o prefix --affected test 2>&1" "[//app:test] v2"
+
+# With projects declared, the manifest graph selects lib alone, and the tasks that
+# depend on it or read its files follow.
+cat >>mise.toml <<'TOML'
+
+[monorepo.projects."custom:lib"]
+root = "lib"
+
+[monorepo.projects."custom:app"]
+root = "app"
+
+[monorepo.projects."custom:reader"]
+root = "reader"
+
+[monorepo.projects."custom:other"]
+root = "other"
+
+[monorepo.projects."custom:web"]
+root = "web"
+TOML
+git commit -qam 'declare projects'
+echo v3 >lib/src/value.txt
+git commit -qam 'lib: v3'
+
+output="$(mise run --affected --affected-explain --dry-run test 2>&1)"
+assert_contains "echo '$output'" "depends on affected task: //lib:build"
+# web reaches lib through app.
+assert_contains "echo '$output'" "//web:test
+    depends on affected task: //lib:build"
+assert_contains "echo '$output'" "changed source: lib/src/value.txt"
+assert_not_contains "echo '$output'" "//other:test"
+
+json="mise run --affected --affected-json test"
+assert "$json | jq -r '.tasks[].name'" "//app:test
+//reader:test
+//web:test"
+assert "$json | jq -c '.tasks[0].reasons'" '[{"type":"affected-dependency","task":"//lib:build"}]'
+assert "$json | jq -c '.tasks[1].reasons'" '[{"type":"changed-source","path":"lib/src/value.txt"}]'
+
+# --skip-deps changes what runs, not what is affected.
+assert_contains "mise run --force -o prefix --affected --skip-deps //app:test 2>&1" "[//app:test] v2"
+
+# An ignored file selects nothing, even as a task's source.
+sed -i.bak 's/^config_roots = .*/&\naffected_ignore = ["lib\/src\/**"]/' mise.toml
+rm mise.toml.bak
+git commit -qam 'ignore lib sources'
+echo v4 >lib/src/value.txt
+git commit -qam 'lib: v4'
+assert "$json | jq -c '.tasks'" "[]"
+
+# A dependency's `depends_post` and `wait_for` are not prerequisites of the task.
+git init -q ../vendor-src
+git -C ../vendor-src -c user.email=mise@example.com -c user.name=mise commit -qm init --allow-empty
+git -c protocol.file.allow=always submodule --quiet add "$PWD/../vendor-src" lib/vendor
+sed -i.bak '/^affected_ignore/d' mise.toml
+rm mise.toml.bak
+mkdir post vendored args broken
+cat >post/mise.toml <<'TOML'
+[tasks.prepare]
+run = "echo prepare"
+depends_post = ["//lib:build"]
+sources = ["mise.toml"]
+
+[tasks.check]
+run = "echo check"
+depends = ["prepare"]
+sources = ["mise.toml"]
+TOML
+# Reads a file in another project's submodule.
+cat >vendored/mise.toml <<'TOML'
+[tasks.check]
+run = "echo vendored"
+sources = ["../lib/vendor/**"]
+TOML
+# A source that uses an argument does not hide the others.
+cat >args/mise.toml <<'TOML'
+[tasks.check]
+usage = 'arg "[name]" default="x"'
+run = "echo args"
+sources = ["{{usage.name}}.txt", "../lib/src/**"]
+TOML
+# Neither task can resolve its dependencies.
+cat >broken/mise.toml <<'TOML'
+[tasks.check]
+run = "echo broken"
+depends = ["//lib:missing"]
+
+[tasks.cycle]
+run = "echo cycle"
+depends = ["cycle2"]
+sources = ["../lib/src/**"]
+
+[tasks.cycle2]
+run = "echo cycle2"
+depends = ["cycle"]
+TOML
+cat >>mise.toml <<'TOML'
+
+[monorepo.projects."custom:post"]
+root = "post"
+
+[monorepo.projects."custom:vendored"]
+root = "vendored"
+
+[monorepo.projects."custom:args"]
+root = "args"
+
+[monorepo.projects."custom:broken"]
+root = "broken"
+TOML
+sed -i.bak 's/^config_roots = \[/&"post", "vendored", "args", "broken", /' mise.toml
+rm mise.toml.bak
+git add -A
+git commit -qm 'more projects'
+
+echo v5 >lib/src/value.txt
+git commit -qam 'lib: v5'
+check="mise run --affected --affected-json check"
+assert "$check | jq -r '.tasks[].name'" "//args:check"
+assert_contains "$check 2>&1" "cannot check whether //broken:check is affected"
+# The report keeps a task whose dependencies cannot be resolved.
+assert "mise run --affected --affected-json //broken:cycle 2>/dev/null | jq -c '[.tasks[] | [.name, .dependencies]]'" '[["//broken:cycle",null]]'
+# --skip-deps runs a task its sources select, whatever its dependencies.
+assert_contains "mise run --force -o prefix --affected --skip-deps //broken:cycle 2>&1" "[//broken:cycle] cycle"
+
+echo new >lib/vendor/file.txt
+git -C lib/vendor add file.txt
+git -C lib/vendor -c user.email=mise@example.com -c user.name=mise commit -qm file
+git commit -qam 'lib: vendor'
+assert "$check 2>/dev/null | jq -r '.tasks[].name'" "//vendored:check"
+
+# A source that uses an argument is not matched in a dependency either, where it is already
+# rendered. `--tag` leaves other tasks' dependencies alone, and two runs of one task keep
+# their own reasons.
+mkdir usage
+cat >usage/mise.toml <<'TOML'
+[tasks.read]
+usage = 'arg "[file]" default="value.txt"'
+run = "echo read"
+sources = ["../lib/src/{{usage.file}}"]
+
+[tasks.through]
+run = "echo through"
+depends = ["read"]
+
+[tasks.dispatch]
+usage = 'arg "<target>"'
+run = "echo dispatch"
+depends = ["//lib:{{usage.target}}"]
+tags = ["dispatch"]
+
+# Its cleanup names something no argument provides.
+[tasks.cleanup]
+usage = 'arg "<target>"'
+run = "echo cleanup"
+depends = ["//lib:{{usage.target}}"]
+depends_post = ["//lib:{{usage.missing.name}}"]
+TOML
+cat >>lib/mise.toml <<'TOML'
+
+[tasks.one]
+run = "echo one"
+
+[tasks.two]
+run = "echo two"
+TOML
+cat >>mise.toml <<'TOML'
+
+[monorepo.projects."custom:usage"]
+root = "usage"
+TOML
+sed -i.bak 's/^config_roots = \[/&"usage", /' mise.toml
+rm mise.toml.bak
+git add -A
+git commit -qm 'usage project'
+echo v6 >lib/src/value.txt
+git commit -qam 'lib: v6'
+assert "mise run --affected --affected-json through 2>/dev/null | jq -c '.tasks'" "[]"
+assert_not_contains "mise run --affected --affected-json --tag dispatch '//...:*' one 2>&1" "cannot check"
+assert "mise run --affected --affected-json --tag dispatch '//...:*' one 2>/dev/null | jq -c '[.tasks[] | [.name, .reasons[0].task]]'" '[["//usage:dispatch","//lib:one"]]'
+assert "mise run --affected --affected-json //usage:cleanup one 2>/dev/null | jq -c '[.tasks[].reasons[].task]'" '["//lib:one"]'
+assert "mise run --affected --affected-json //usage:dispatch one ::: //usage:dispatch two 2>/dev/null | jq -c '[.tasks[].reasons[].task]'" '["//lib:one","//lib:two"]'
+
+# A dependency's cleanup task that does not exist does not hide what it needs.
+cat >>post/mise.toml <<'TOML'
+
+[tasks.mid]
+run = "echo mid"
+depends = ["//lib:build"]
+depends_post = ["missing"]
+
+[tasks.top]
+run = "echo top"
+depends = ["mid"]
+TOML
+git commit -qam 'cleanup that is missing'
+echo v7 >lib/src/value.txt
+git commit -qam 'lib: v7'
+assert_contains "mise run --force -o prefix --affected --skip-deps //post:top 2>&1" "[//post:top] top"

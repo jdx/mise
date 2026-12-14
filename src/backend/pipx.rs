@@ -850,7 +850,11 @@ impl Backend for PIPXBackend {
             if ctx.locked {
                 return Err(self.missing_uv_graph_error(&tv));
             }
-            if ctx.dry_run {
+            // Index sources reach uv only through a graph.
+            if ctx.dry_run
+                || (tv.rebuild_without_uv_graph
+                    && !PipxOptions::new(&request_options).has_index_options())
+            {
                 return Ok(tv);
             }
             if !self.uv_lock_options_supported(&tv) {
@@ -1117,6 +1121,9 @@ impl Backend for PIPXBackend {
             cmd = cmd.args(user_args);
             cmd.execute()?;
         } else {
+            #[cfg(unix)]
+            close_to_other_accounts(&tv)?;
+
             // pipx forwards install `--pip-args` into shared-library bootstrap
             // (`pip install --upgrade pip>=23.1`), not just the package install. When mise
             // passes `--uploaded-prior-to`, bootstrap pip from ensurepip may not understand
@@ -1174,6 +1181,8 @@ impl Backend for PIPXBackend {
                         self.ba()
                     );
                 }
+                #[cfg(unix)]
+                warn_about_shared_write_access(&tv.install_path());
                 return Err(err);
             }
         }
@@ -1687,35 +1696,69 @@ impl PIPXBackend {
         Ok(registry_url)
     }
 
+    /// Bring `pipx:`/`pypi:` environments up to date after a Python upgrade.
+    ///
+    /// An environment made from a uv graph is named by that graph and the
+    /// interpreter it was built with, so it is never rebuilt in place. When a
+    /// configured version is missing for the new interpreter, it is built from
+    /// what the lockfile records. Other environments are reinstalled where they
+    /// are, without resolving a graph.
     pub async fn reinstall_all(
         config: &Arc<Config>,
         invocation_locked: bool,
         use_locked_version: bool,
     ) -> Result<()> {
         let ts = Arc::new(ToolsetBuilder::new().build(config).await?);
-        let pipx_tools = ts
+        let installed = ts
             .list_installed_versions(config)
             .await?
             .into_iter()
             .filter(|(b, _tv)| b.ba().backend_type() == BackendType::Pipx)
             .collect_vec();
-        for (b, tv) in pipx_tools {
+        let missing = ts
+            .list_current_versions()
+            .into_iter()
+            .filter(|(b, tv)| {
+                b.ba().backend_type() == BackendType::Pipx
+                    && tv.uv_install_identity().is_some()
+                    && installed.iter().any(|(other, old)| {
+                        other.ba() == b.ba()
+                            && old.uv_install_path_version().unwrap_or(&old.version) == tv.version
+                    })
+                    && !b.is_version_installed(config, tv, true)
+            })
+            .map(|(b, mut tv)| {
+                tv.rebuild_without_uv_graph = true;
+                (b, tv, false)
+            })
+            .collect_vec();
+        let rebuild = installed.into_iter().filter_map(|(b, mut tv)| {
+            let has_graph = tv.uv_lock.is_some()
+                || tv.uv_install_path_version().is_some()
+                || tv.install_path().join(".mise-uv/uv.lock").exists();
+            tv.rebuild_without_uv_graph = true;
+            (!has_graph).then_some((b, tv, true))
+        });
+        for (b, tv, force) in missing.into_iter().chain(rebuild) {
             let locked = config.invocation_locked_for_request(&tv.request, invocation_locked)
                 || tv.request.tool_config_locked(config, use_locked_version);
+            let style = tv.style();
             let ctx = InstallContext {
                 config: config.clone(),
                 ts: ts.clone(),
                 pr: MultiProgressReport::get()
-                    .add(&format!("reinstalling {}", tv.style()))
+                    .add(&format!("reinstalling {style}"))
                     .into(),
-                force: true,
+                force,
                 dry_run: false,
                 explicit_yes: false,
                 locked,
                 before_date: None,
                 dependency_context: Default::default(),
             };
-            b.install_version(ctx, tv).await?;
+            if let Err(err) = b.install_version(ctx, tv).await {
+                warn!("failed to reinstall {style}: {err:#}");
+            }
         }
         Ok(())
     }
@@ -1776,6 +1819,10 @@ impl PIPXBackend {
         for arg in args {
             cmd = cmd.arg(arg);
         }
+        // pipx refuses to use what other accounts can write to, and under a umask
+        // like Ubuntu's 002 the directories it creates would be exactly that.
+        #[cfg(unix)]
+        let cmd = cmd.mask_umask(0o022);
         cmd.with_pr(pr)
             .envs(ts.env_with_path_without_tools(config).await?)
             .env_values(tv.install_env())
@@ -2189,6 +2236,74 @@ fn ensure_minor_version_symlink(installs_dir: &Path, full_version_path: &Path) -
     }
 
     Ok(())
+}
+
+/// Take group and other write access off the directories mise made for this tool
+/// alone, which pipx would otherwise reject. Directories other tools share, such
+/// as the installs directory, keep the permissions the user gave them.
+#[cfg(unix)]
+fn close_to_other_accounts(tv: &ToolVersion) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let install_path = tv.install_path();
+    // The legacy layout, `--shared` and `--system` have a directory for the tool
+    // above the version. The parent of an `install-into` destination is the
+    // user's, and the identity layout's is shared, whatever either is called.
+    let tool_dir = install_path.parent().filter(|parent| {
+        !tv.install_path_is_exact
+            && !crate::install_layout::resolver::is_primary_install(&install_path)
+            && parent.file_name() == Some(tv.ba().tool_dir_name().as_ref())
+    });
+    for dir in tool_dir.into_iter().chain([install_path.as_path()]) {
+        let mode = dir.metadata()?.permissions().mode();
+        if mode & 0o022 != 0
+            && let Err(err) =
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode & !0o022))
+        {
+            debug!(
+                "failed to remove write access from {}: {err}",
+                dir.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The directories on the way to `path` that group or others can write to. A
+/// sticky directory does not count: it protects what others own in it.
+#[cfg(unix)]
+fn shared_write_ancestors(path: &Path) -> Vec<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    path.ancestors()
+        .skip(1)
+        .filter(|dir| {
+            dir.metadata().is_ok_and(|metadata| {
+                let mode = metadata.permissions().mode();
+                mode & 0o022 != 0 && mode & 0o1000 == 0
+            })
+        })
+        .map(Path::to_path_buf)
+        .collect()
+}
+
+/// Explain a failed `pipx install` that pipx's permission check may be behind.
+/// mise leaves these directories alone, so the user has to change them.
+#[cfg(unix)]
+fn warn_about_shared_write_access(install_path: &Path) {
+    // Outermost first, the order they are read in a path.
+    let dirs = shared_write_ancestors(install_path)
+        .iter()
+        .rev()
+        .map(|dir| shell_words::quote(&dir.to_string_lossy()).into_owned())
+        .join(" ");
+    if !dirs.is_empty() {
+        warn!(
+            "pipx may refuse to install below a directory that group or others can write to. \
+             If that is why it failed, run:\n  chmod g-w,o-w {dirs}"
+        );
+    }
 }
 
 /// The directories under an install path that may hold a virtualenv. uv and pipx
