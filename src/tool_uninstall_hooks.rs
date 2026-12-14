@@ -24,7 +24,7 @@ use crate::file::display_path;
 use crate::lock_file::LockFile;
 use crate::path_env::PathEnv;
 use crate::tera::{contains_template_syntax, get_tera, render_str};
-use crate::toolset::{ToolVersion, Toolset};
+use crate::toolset::{ResolveOptions, ToolRequestSetBuilder, ToolVersion, Toolset};
 use crate::ui::progress_report::SingleReport;
 use crate::{env, file, hash};
 
@@ -171,7 +171,8 @@ pub(crate) async fn record_installed(config: &Arc<Config>, tv: &ToolVersion) {
         if commands.source.is_none() && !commands.is_empty() {
             commands.source = declaring_config(config, tv, &commands).await;
         }
-        Some(commands)
+        // With no file to check trust for, such as for a task's tool, keep nothing.
+        commands.source.is_some().then_some(commands)
     };
     if let Err(err) = write_record(&path, commands.as_ref()) {
         warn!("failed to record the uninstall hooks of {tv}: {err:#}");
@@ -239,6 +240,14 @@ pub fn refresh(config: &Arc<Config>, ts: &Toolset) {
         // Held from the read, so that the decision is about the record it replaces.
         let update = || -> Result<()> {
             let _lock = lock_records()?;
+            // It may have been removed since, and its record with it.
+            let live = requested.iter().any(|tv| {
+                let path = tv.install_path();
+                !is_gone(&path) && self::identity(&path) == identity
+            });
+            if !live {
+                return Ok(());
+            }
             let recorded = read_record(&path);
             let merged = Commands::merge(declared(&requested, recorded.as_ref()), recorded.clone());
             if merged != recorded {
@@ -255,10 +264,68 @@ pub fn refresh(config: &Arc<Config>, ts: &Toolset) {
     }
 }
 
-/// [`refresh`] from the config's own requests, for a command whose arguments replace some.
+/// [`refresh`] from the config files' own requests, for a command whose arguments
+/// replace some.
 pub async fn refresh_from_config(config: &Arc<Config>) {
-    let ts = crate::hooks::config_toolset(config, "uninstall").await;
-    refresh(config, &ts);
+    refresh(config, &file_toolset(config).await);
+}
+
+/// What the config files ask for, without the arguments and `MISE_<TOOL>_VERSION`
+/// variables that stand in for their requests.
+async fn file_toolset(config: &Arc<Config>) -> Toolset {
+    let requests = ToolRequestSetBuilder::new()
+        .without_runtime_args()
+        .without_runtime_env()
+        .build(config)
+        .await;
+    let mut ts = match requests {
+        Ok(requests) => Toolset::from(requests),
+        Err(err) => {
+            warn!("failed to load tools for uninstall hooks: {err:#}");
+            return Toolset::default();
+        }
+    };
+    let options = ResolveOptions {
+        offline: true,
+        ..ResolveOptions::without_lockfile_warnings()
+    };
+    if let Err(err) = ts.resolve_with_opts(config, &options).await {
+        warn!("failed to resolve tools for uninstall hooks: {err:#}");
+    }
+    ts
+}
+
+/// The record of the installation at `install_path`, named while it is there.
+pub(crate) fn record_of(install_path: &Path) -> PathBuf {
+    record_path(&identity(install_path))
+}
+
+/// Forget the record of an installation that was removed without running its commands.
+pub(crate) fn forget_removed(record: &Path, install_path: &Path) {
+    if let Err(err) = forget_record(record, install_path) {
+        warn!(
+            "failed to forget the uninstall hooks of {}: {err:#}",
+            display_path(install_path)
+        );
+    }
+}
+
+/// Drop what was recorded for a staging directory, which is not where it will live.
+pub(crate) fn discard(install_path: &Path) {
+    if let Err(err) = write_record(&record_of(install_path), None) {
+        debug!("failed to discard a staged uninstall hook record: {err:#}");
+    }
+}
+
+/// Held by the one removal that runs an installation's commands: not waited for, so
+/// that a command which removes the same version again cannot deadlock or rerun them.
+fn claim(record: &Path) -> Option<fslock::LockFile> {
+    LockFile::at(&record.with_extension("claim"))
+        .try_lock()
+        .unwrap_or_else(|err| {
+            warn!("failed to claim an uninstall hook: {err:#}");
+            None
+        })
 }
 
 /// What to run around one removal, gathered while the installation is still there.
@@ -286,8 +353,14 @@ pub async fn uninstall_version(
     }
     let install_path = tv.install_path();
     // Named while the installation is there, and forgotten even if nothing runs.
-    let record = record_path(&identity(&install_path));
-    let prepared = prepare(backend, config, tv).await;
+    let record = record_of(&install_path);
+    let mut prepared = prepare(backend, config, tv).await;
+    // One removal runs the commands. Looking again under the claim keeps a second
+    // one from running them for a version the first has already removed.
+    let claim = prepared.as_ref().and_then(|_| claim(&record));
+    if claim.is_none() || is_gone(&install_path) {
+        prepared = None;
+    }
     let run = |name: &'static str, script: &Option<String>| {
         let Some((prepared, script)) = prepared.as_ref().zip(script.as_ref()) else {
             return;
@@ -303,22 +376,26 @@ pub async fn uninstall_version(
     let gone = is_gone(&install_path);
     // Before `postuninstall`, which may run for long enough for the version to be
     // installed again, with a record of its own.
-    if gone && let Err(err) = forget_record(&record, &install_path) {
-        warn!("failed to forget the uninstall hooks of {tv}: {err:#}");
+    if gone {
+        // Before `postuninstall`, which may run for long enough for the version to be
+        // installed again, with a record of its own.
+        forget_removed(&record, &install_path);
     }
     // An uninstall can fail after removing the installation, while cleaning up the
-    // download or cache, and a retry would find nothing to uninstall.
-    if result.is_ok() || gone {
+    // download or cache, and a retry would find nothing to uninstall. It can also
+    // succeed without removing anything it could not look at.
+    if gone {
         let postuninstall = prepared.as_ref().and_then(|p| p.postuninstall.clone());
         run("postuninstall", &postuninstall);
     }
     result
 }
 
-/// Say which commands removing `tv` would run, as written: rendering a template can
-/// run a command, which a dry run must not.
+/// Say which commands removing `tv` would run, as written. A dry run must run nothing,
+/// so it neither renders them nor loads another project's env, which can run scripts:
+/// an edit that project has not installed with yet does not show.
 pub async fn preview(config: &Arc<Config>, tv: &ToolVersion) {
-    let Some(Applicable { commands, .. }) = applicable(config, tv).await else {
+    let Some(commands) = find(config, tv).await else {
         return;
     };
     for (name, script) in [
@@ -349,6 +426,10 @@ async fn find(config: &Arc<Config>, tv: &ToolVersion) -> Option<Commands> {
         }
     };
     if recorded.is_none() && !configured {
+        return None;
+    }
+    if Settings::no_config() {
+        debug!("skipping uninstall hooks of {tv}: --no-config");
         return None;
     }
     // Suppressed rather than refused, as `[hooks]` are.
@@ -402,7 +483,7 @@ async fn applicable(config: &Arc<Config>, tv: &ToolVersion) -> Option<Applicable
     };
     let ts = crate::hooks::config_toolset(&config, "uninstall").await;
     // While that config asks for the version, what it says now replaces the record.
-    let asking = configured_installs(&config, &ts)
+    let asking = configured_installs(&config, &file_toolset(&config).await)
         .remove(&identity(&tv.install_path()))
         .unwrap_or_default()
         .into_iter()
@@ -455,6 +536,7 @@ async fn prepare(
             let mut tera_ctx = ts.tera_ctx(config).await?.clone();
             if let Some(source) = source {
                 insert_config_file_template_vars(&mut tera_ctx, source);
+                tera_ctx.insert("cwd", &root.to_string_lossy());
             }
             let dir = source.and_then(Path::parent);
             Ok(render_str(&mut get_tera(dir), &script, &tera_ctx)?)
@@ -521,6 +603,7 @@ async fn hook_env(
             Default::default()
         });
     let mut env_remove = BTreeSet::new();
+    let (mut env_paths, mut env_paths_append) = (vec![], vec![]);
     match config.env_results_uncached().await {
         Ok(results) => {
             for (key, (value, _)) in results.env {
@@ -528,9 +611,11 @@ async fn hook_env(
             }
             // What the config unsets must not come back from the caller's environment.
             for key in results.env_remove {
-                vars.remove(&key);
+                vars.retain(|name, _| !mise_util::env::env_key_eq(name, &key));
                 env_remove.insert(key);
             }
+            env_paths = results.env_paths;
+            env_paths_append = results.env_paths_append;
         }
         Err(err) => warn!("uninstall hook: skipping config env: {err:#}"),
     }
@@ -544,9 +629,11 @@ async fn hook_env(
         });
     crate::backend::retain_path_entries(&tv_exact, &mut bin_paths);
     let mut path_env = PathEnv::new();
-    for path in bin_paths
+    for path in env_paths
         .into_iter()
+        .chain(bin_paths)
         .chain(ts.list_paths(config).await)
+        .chain(env_paths_append)
         .chain(env::PATH.iter().cloned())
     {
         path_env.add(path);
@@ -641,6 +728,17 @@ mod tests {
         std::fs::remove_dir(&install).unwrap();
         forget_record(&record, &install).unwrap();
         assert!(!record.exists());
+    }
+
+    #[test]
+    fn one_removal_at_a_time_holds_the_claim() {
+        let tmp = tempfile::tempdir().unwrap();
+        let record = tmp.path().join("record.toml");
+        let held = claim(&record);
+        assert!(held.is_some());
+        assert!(claim(&record).is_none());
+        drop(held);
+        assert!(claim(&record).is_some());
     }
 
     #[test]

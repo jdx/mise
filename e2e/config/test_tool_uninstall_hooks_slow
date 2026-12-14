@@ -204,3 +204,38 @@ dummy = { version = "1.0.0", postuninstall = '{% raw %}echo "NEW=${CALLER:-unset
 EOF2
 (cd a && mise trust)
 assert_contains "cd b && CALLER=leaked mise uninstall dummy@1.0.0 2>&1" "NEW=unset IN=a"
+
+# a dry run does not load the declaring project's env, which can run scripts
+cat <<'EOF2' >a/mise.toml
+[env]
+_.source = "./env.sh"
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "PREVIEWED"' }
+EOF2
+cat <<'EOF2' >a/env.sh
+touch "${BASH_SOURCE[0]%/*}/sourced"
+EOF2
+(cd a && mise trust && mise install)
+rm -f a/sourced
+assert_contains "cd b && mise uninstall --dry-run dummy@1.0.0 2>&1" "PREVIEWED"
+assert_fail "test -e a/sourced"
+assert_succeed "cd b && mise uninstall dummy@1.0.0"
+assert "test -e a/sourced"
+
+# a command that removes its own version again does not run a second time
+cat <<'EOF2' >a/mise.toml
+[tools]
+dummy = { version = "1.0.0", preuninstall = 'echo NESTED >>"$MISE_CONFIG_ROOT/ran"; mise uninstall dummy@1.0.0' }
+EOF2
+rm -f a/env.sh
+(cd a && mise trust && mise install)
+assert_succeed "cd a && mise uninstall dummy@1.0.0"
+assert "cat a/ran" "NESTED"
+
+# --no-config runs no recorded command
+cat <<'EOF2' >a/mise.toml
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "NO-CONFIG"' }
+EOF2
+(cd a && mise trust && mise install)
+assert_not_contains "cd a && mise --no-config uninstall dummy@1.0.0 2>&1" "NO-CONFIG"

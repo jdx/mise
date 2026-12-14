@@ -142,6 +142,7 @@ pub struct ToolRequestSetBuilder {
     enable_tools: Option<BTreeSet<String>>,
     config_files: Option<ConfigMap>,
     skip_runtime_args: bool,
+    skip_runtime_env: bool,
 }
 
 impl ToolRequestSetBuilder {
@@ -185,6 +186,12 @@ impl ToolRequestSetBuilder {
         self
     }
 
+    /// Leave out the `MISE_<TOOL>_VERSION` variables.
+    pub(crate) fn without_runtime_env(mut self) -> Self {
+        self.skip_runtime_env = true;
+        self
+    }
+
     pub(crate) async fn build(&self, config: &Arc<Config>) -> eyre::Result<ToolRequestSet> {
         let mut trs = ToolRequestSet::default();
         trs = self.load_config_files(config, trs).await?;
@@ -203,7 +210,9 @@ impl ToolRequestSetBuilder {
                     .map(|requests| (arg.ba.clone(), requests.clone()))
             })
             .collect();
-        trs = self.load_runtime_env(trs)?;
+        if !self.skip_runtime_env {
+            trs = self.load_runtime_env(trs)?;
+        }
         if !self.skip_runtime_args {
             trs = self.load_runtime_args(trs, &declared, &tool_args)?;
         }
