@@ -307,12 +307,17 @@ impl RemoteExec {
         env: &BTreeMap<String, String>,
     ) -> Result<RemoteJob> {
         // before anything connects: a task whose inputs cannot be sent opens no workspace
-        let files = self.inputs(config, task, dependencies).await?;
+        if self.session.get().is_none() {
+            self.inputs(config, task, dependencies).await?;
+        }
         let session = self.session().await?;
         let id = self.jobs.fetch_add(1, Ordering::Relaxed).to_string();
         // One task at a time: tasks that start together share sources, and two
         // extractions of one file fail on the host.
         let sending = self.sending.lock().await;
+        // Listed under the lock: while another task's outputs are being installed, a
+        // file this task reads can be away for a moment.
+        let files = self.inputs(config, task, dependencies).await?;
         let gone = self.gone();
         if !gone.is_empty() {
             debug!(
@@ -540,16 +545,20 @@ impl RemoteExec {
                 Ok(_) => {
                     gone.insert(path.clone());
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
                     gone.insert(path.clone());
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotADirectory => {
-                    gone.insert(path.clone());
-                    // the host still has a directory where this machine has a file
+                    // Where what is above it is no longer a directory here, the host
+                    // still has that directory. Windows reports this as not found too.
                     let replaced = Path::new(path)
                         .ancestors()
                         .skip(1)
-                        .find(|above| fs::symlink_metadata(self.root.join(above)).is_ok());
+                        .find(|above| fs::symlink_metadata(self.root.join(above)).is_ok())
+                        .filter(|above| !self.root.join(above).is_dir());
                     if let Some(replaced) = replaced.and_then(Path::to_str)
                         && !replaced.is_empty()
                     {
@@ -635,14 +644,19 @@ fn link_targets(root: &Path, file: &Path) -> Vec<(String, PathBuf)> {
         let Ok(target) = fs::read_link(&link) else {
             break;
         };
-        let target = lexical_normalize(&link.parent().unwrap_or(root).join(target));
+        let written = link.parent().unwrap_or(root).join(target);
+        let target = lexical_normalize(&written);
         let Some(path) = workspace_path(root, &target).filter(|path| !path.is_empty()) else {
             break;
         };
-        // where the target really is, with the links in the directories above it followed
+        // Where the target really is, with the links in the directories above it
+        // followed: inside the project, and the file the link leads to as it is
+        // written (`linked-dir/../file` is not `file`).
         let real_root = real_root.get_or_insert_with(|| fs::canonicalize(root));
-        let inside = match (&*real_root, target.parent().map(fs::canonicalize)) {
-            (Ok(real_root), Some(Ok(parent))) => parent.starts_with(real_root),
+        let inside = match (&*real_root, real_directory(&target)) {
+            (Ok(real_root), Some(directory)) => {
+                directory.starts_with(real_root) && real_directory(&written) == Some(directory)
+            }
             _ => false,
         };
         if !inside {
@@ -657,14 +671,25 @@ fn link_targets(root: &Path, file: &Path) -> Vec<(String, PathBuf)> {
     targets
 }
 
+/// The directory `path` is in, with every link on the way followed.
+fn real_directory(path: &Path) -> Option<PathBuf> {
+    fs::canonicalize(path.parent()?).ok()
+}
+
 /// The target the link at `path` in the host's workspace gets for a link to `target`
 /// here. An absolute path into the project would lead nowhere on the host, where the
-/// project is somewhere else, so it becomes a path relative to the link.
+/// project is somewhere else, so it becomes a path relative to the link. One that
+/// reaches its file through a linked directory and `..` stays as it is: its spelling
+/// does not say where it leads.
 fn host_link_target(root: &Path, path: &str, target: PathBuf) -> PathBuf {
     if !target.is_absolute() {
         return target;
     }
-    let Some(inside) = workspace_path(root, &lexical_normalize(&target)) else {
+    let normalized = lexical_normalize(&target);
+    if real_directory(&target) != real_directory(&normalized) {
+        return target;
+    }
+    let Some(inside) = workspace_path(root, &normalized) else {
         return target;
     };
     let above = path.matches('/').count();
@@ -912,25 +937,49 @@ mod tests {
 
     #[test]
     fn an_absolute_link_into_the_project_is_sent_as_a_relative_one() {
-        let root = Path::new("/work/project");
-        let target = |path: &str, target: &str| {
-            host_link_target(root, path, PathBuf::from(target))
+        // absolute on the platform the test runs on
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let target = |path: &str, target: PathBuf| {
+            host_link_target(root, path, target)
                 .to_string_lossy()
                 .into_owned()
         };
+        let file = root.join("data").join("v1.txt");
+        assert_eq!(target("current", file.clone()), "data/v1.txt");
+        assert_eq!(target("a/b/current", file), "../../data/v1.txt");
+        assert_eq!(target("a/self", root.to_path_buf()), "..");
+        assert_eq!(target("self", root.to_path_buf()), ".");
+        // already relative, and a path outside the project
         assert_eq!(
-            target("current", "/work/project/data/v1.txt"),
-            "data/v1.txt"
+            target("a/current", "../data/v1.txt".into()),
+            "../data/v1.txt"
         );
+        let outside = dir.path().parent().unwrap().join("python3");
+        assert_eq!(target("python", outside.clone()), outside.to_string_lossy());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_leads_elsewhere_than_its_spelling_brings_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("deep/sub")).unwrap();
+        fs::write(root.join("deep/file"), "right").unwrap();
+        fs::write(root.join("file"), "wrong").unwrap();
+        std::os::unix::fs::symlink("deep/sub", root.join("sym")).unwrap();
+        // both read `deep/file`, and are spelled like `file`
+        std::os::unix::fs::symlink("sym/../file", root.join("relative")).unwrap();
+        let absolute = root.join("sym/../file");
+        std::os::unix::fs::symlink(&absolute, root.join("absolute")).unwrap();
+        assert_eq!(fs::read_to_string(root.join("relative")).unwrap(), "right");
+
+        assert!(link_targets(root, &root.join("relative")).is_empty());
+        assert!(link_targets(root, &root.join("absolute")).is_empty());
         assert_eq!(
-            target("a/b/current", "/work/project/data/v1.txt"),
-            "../../data/v1.txt"
+            host_link_target(root, "absolute", absolute.clone()),
+            absolute
         );
-        assert_eq!(target("a/self", "/work/project"), "..");
-        assert_eq!(target("self", "/work/project"), ".");
-        // already relative, and a path of the host's own
-        assert_eq!(target("a/current", "../data/v1.txt"), "../data/v1.txt");
-        assert_eq!(target("python", "/usr/bin/python3"), "/usr/bin/python3");
     }
 
     #[cfg(unix)]
