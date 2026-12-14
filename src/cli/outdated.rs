@@ -9,6 +9,7 @@ use crate::toolset::{ConfigScope, OutdatedSelection, ResolveOptions, ToolSource,
 use crate::ui::table;
 use eyre::Result;
 use indexmap::IndexMap;
+use itertools::Itertools;
 use serde::Serialize;
 use tabled::Tabled;
 use tabled::builder::Builder;
@@ -235,6 +236,15 @@ impl Outdated {
             false => self.display_table(outdated, skills, bump_available, all_checked)?,
         }
         checked.warn_unchecked();
+        // A tool nobody maintains is never out of date, and the install warning is long past.
+        for (short, reason) in ts
+            .versions
+            .keys()
+            .filter_map(|ba| ba.registry_deprecation())
+            .unique()
+        {
+            warn!("{short} is deprecated: {reason}");
+        }
         Ok(())
     }
 

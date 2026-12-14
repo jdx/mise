@@ -163,7 +163,7 @@ version_order = "semver"
 | `aliases`         | no              | Other names that resolve to this entry                                                               |
 | `os`              | no              | Operating systems the tool supports (`linux`, `macos`, `windows`); mise skips the tool elsewhere     |
 | `url`             | no              | The project's homepage, when the link inferred from the backends is missing or wrong                 |
-| `deprecated`      | no              | Why the tool should not be used and what to use instead; mise warns when it installs the tool        |
+| `deprecated`      | no              | Why the tool should not be used and what to use instead; see [deprecated tools](#deprecated-tools)   |
 | `idiomatic_files` | no              | Version files the tool reads; see [idiomatic version files](#idiomatic-version-files)                |
 | `detect`          | no              | Files that make the interactive `mise edit` add the tool when they exist in the current directory    |
 | `overrides`       | no              | Tools whose executables this one shadows on `PATH`, as `npm` shadows the npm bundled with `node`     |
@@ -269,8 +269,17 @@ homepage or repository, not a download URL. `mise tool` and
 ### Deprecated tools {#deprecated-tools}
 
 Set `deprecated` to the reason a tool should no longer be used and what to use
-instead, such as when upstream replaced its CLI. The entry keeps working, and
-mise shows the message as a warning whenever it installs the tool.
+instead, such as when upstream replaced its CLI or a maintained fork took over
+from an abandoned project. The entry keeps working. mise shows the message as a
+warning when it installs the tool, and for a tool your config already requests,
+in `mise doctor` and `mise outdated`. `mise tool <tool>` shows it as
+`Deprecated:`.
+
+<!-- schema: skip -->
+
+```toml
+deprecated = "jactionlint is an actively maintained fork of actionlint with upstream fixes merged. Run `mise use jactionlint` instead."
+```
 
 ## Minimum backend versions {#minimum-backend-versions}
 

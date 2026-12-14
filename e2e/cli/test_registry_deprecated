@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+
+# A registry entry marked `deprecated` warns when it is installed. An abandoned tool has no new
+# release to install, so the commands that report on tools already in use say it too.
+notice="actionlint is deprecated: jactionlint is an actively maintained fork"
+
+assert_contains "mise use actionlint@1.7.12 2>&1" "$notice"
+# already installed: nothing installs, so nothing warned here before
+assert_not_contains "mise install 2>&1" "deprecated"
+
+# doctor exits 1 for a shell that mise is not set up in
+eval "$(mise activate bash)" && _mise_hook
+assert_contains "mise doctor 2>&1" "$notice"
+assert_contains "mise doctor --json | jq -r '.warnings[]'" "$notice"
+
+assert_contains "mise outdated 2>&1" "$notice"
+assert_contains "mise outdated actionlint 2>&1" "$notice"
+# the warning stays off stdout, which is the JSON
+assert "mise outdated --json 2>/dev/null" "{}"
+assert_contains "mise outdated --json 2>&1 >/dev/null" "$notice"
+
+assert_contains "mise tool actionlint" "Deprecated:"
+assert_contains "mise tool actionlint --json | jq -r '.deprecated'" "mise use jactionlint"
+
+# the replacement, and a tool nobody deprecated, carry no notice
+assert_not_contains "mise tool jactionlint" "Deprecated:"
+assert "mise tool jactionlint --json | jq -r '.deprecated'" "null"
+
+cat >mise.toml <<'TOML'
+[tools]
+tiny = "1"
+TOML
+mise install
+assert_not_contains "mise doctor 2>&1" "is deprecated"
+assert_not_contains "mise outdated 2>&1" "is deprecated"
