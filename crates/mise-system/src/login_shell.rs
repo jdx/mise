@@ -179,46 +179,74 @@ pub fn apply(request: &LoginShellRequest, dry_run: bool) -> Result<()> {
     };
     let user = target_user()?;
     ensure_shell_listed(&shell, dry_run)?;
-    // decided after `/etc/shells`: a password sudo was given for that write
-    // still counts here
-    let mut sudo = None;
-    let runner = chsh_runner(crate::sudo::is_root(), root_acts_for_sudo_user(), || {
-        let args = chsh_args(&shell, &user.name, ChshRunner::Sudo);
-        sudo = crate::sudo::unprompted("chsh", &args);
-        sudo.is_some()
-    });
-    if let Some(sudo) = sudo {
-        if dry_run {
-            miseprintln!("{}", shell_words::join(sudo.argv()));
-            return Ok(());
-        }
-        // the user's own chsh refuses a shell that is not there; root's sets it
-        // with a warning, and the account can then no longer log in
-        if !is_executable_file(Path::new(&shell)) {
-            eyre::bail!(
-                "login_shell: {shell} is not an executable file, leaving the login shell unchanged"
-            );
-        }
-        let command = shell_words::join(sudo.argv());
-        return chsh_through_sudo(
-            &command,
-            &user.name,
-            || {
-                let output = sudo.run()?;
-                Ok(SudoAttempt {
-                    success: output.status.success(),
-                    stderr: output.stderr,
-                })
-            },
-            || run_chsh(chsh_args(&shell, &user.name, ChshRunner::User)),
-        );
-    }
-    let args = chsh_args(&shell, &user.name, runner);
+    let is_root = crate::sudo::is_root();
+    let sudo = if is_root {
+        None
+    } else {
+        crate::sudo::unprompted("chsh", &chsh_args(&shell, &user.name, ChshRunner::Sudo))
+    };
+    // asked after `/etc/shells`: a password sudo was given for that write
+    // still counts
+    let sudo_expected = || sudo.as_ref().is_some_and(|sudo| sudo.expected_to_run());
     if dry_run {
-        miseprintln!("chsh {}", shell_words::join(&args));
+        // nothing may run, so sudo's own answer picks the command to show
+        let runner = chsh_runner(is_root, root_acts_for_sudo_user(), sudo_expected);
+        match &sudo {
+            Some(sudo) if runner == ChshRunner::Sudo => {
+                miseprintln!("{}", shell_words::join(sudo.argv()))
+            }
+            _ => miseprintln!(
+                "chsh {}",
+                shell_words::join(chsh_args(&shell, &user.name, runner))
+            ),
+        }
         return Ok(());
     }
-    run_chsh(args)
+    let shell_is_executable = is_executable_file(Path::new(&shell));
+    let runner = chsh_runner(is_root, root_acts_for_sudo_user(), || {
+        tries_sudo(sudo.is_some(), shell_is_executable, sudo_expected)
+    });
+    match &sudo {
+        Some(sudo) if runner == ChshRunner::Sudo => {
+            // the user's own chsh refuses a shell that is not there; root's sets
+            // it with a warning, and the account can then no longer log in
+            if !shell_is_executable {
+                eyre::bail!(
+                    "login_shell: {shell} is not an executable file, leaving the login shell unchanged"
+                );
+            }
+            chsh_through_sudo(
+                &shell_words::join(sudo.argv()),
+                &user.name,
+                || {
+                    let output = sudo.run()?;
+                    Ok(SudoAttempt {
+                        success: output.status.success(),
+                        stderr: output.stderr,
+                    })
+                },
+                || run_chsh(chsh_args(&shell, &user.name, ChshRunner::User)),
+            )
+        }
+        _ => run_chsh(chsh_args(&shell, &user.name, runner)),
+    }
+}
+
+/// Whether a real run starts with `sudo chsh`: whenever sudo may be used.
+/// What sudo says beforehand does not rule it out, because that answer can be
+/// a wrong no (see [`crate::sudo::UnpromptedCommand::expected_to_run`]) and
+/// [`chsh_through_sudo`] falls back when sudo refuses.
+///
+/// A shell that is not an executable file is the exception. Root's `chsh`
+/// must not get it, so mise stops with an error if sudo says it would run
+/// `chsh`, and otherwise leaves the path to the user's own `chsh`, which
+/// refuses it.
+fn tries_sudo(
+    sudo_available: bool,
+    shell_is_executable: bool,
+    sudo_expected: impl FnOnce() -> bool,
+) -> bool {
+    sudo_available && (shell_is_executable || sudo_expected())
 }
 
 /// Run `chsh` as the account mise runs as, with the terminal, so it can ask
@@ -238,9 +266,9 @@ struct SudoAttempt {
 }
 
 /// Change the shell with root's `chsh`, and with the user's own when sudo did
-/// not run it: the check that picked sudo is not exact (see
-/// [`crate::sudo::unprompted`]), and the user's own `chsh` is what worked for
-/// that account before mise used sudo here. A failure of `chsh` itself stays
+/// not run it: only the attempt tells whether sudo needs a password for it,
+/// and the user's own `chsh` is what worked for that account before mise
+/// used sudo here. A failure of `chsh` itself stays
 /// an error, since the user's own `chsh` would only ask for a password and
 /// then fail the same way.
 fn chsh_through_sudo(
@@ -317,9 +345,9 @@ enum ChshRunner {
     /// mise is root under sudo: `chsh -s <shell> <user>` changes the shell of
     /// `SUDO_USER`.
     RootForSudoUser,
-    /// mise is not root, and sudo is expected to run `chsh -s <shell> <user>`
-    /// as root with nobody typing a password. Root's `chsh` asks for nothing.
-    /// When sudo refuses after all, [`ChshRunner::User`] takes over.
+    /// mise is not root and may use sudo: `sudo -n chsh -s <shell> <user>`,
+    /// which cannot ask for a password. Root's `chsh` asks for nothing. When
+    /// sudo refuses, [`ChshRunner::User`] takes over.
     Sudo,
     /// The user's own `chsh -s <shell>`. It authenticates the account, which
     /// on Linux (PAM) and macOS means a password prompt, and fails where
@@ -327,10 +355,10 @@ enum ChshRunner {
     User,
 }
 
-/// `elevates` is asked only when mise is not root. When it says no, sudo is
-/// forbidden, missing, would ask for a password itself, or does not allow
-/// `chsh`: the user's own `chsh` then asks at most the same one question, and
-/// also works for an account that has no sudo rights.
+/// `elevates` is asked only when mise is not root: [`tries_sudo`] for a real
+/// run, and sudo's own answer for a dry run. When it says no, the user's own
+/// `chsh` asks at most one question, and also works for an account that has
+/// no sudo rights.
 fn chsh_runner(
     is_root: bool,
     acts_for_sudo_user: bool,
@@ -585,6 +613,23 @@ mod tests {
             args(ChshRunner::RootForSudoUser),
             vec!["-s", "/usr/bin/zsh", "alice"]
         );
+    }
+
+    #[test]
+    fn test_tries_sudo_without_asking_when_the_shell_is_there() {
+        let unasked = || -> bool { panic!("sudo's answer must not gate a real run") };
+        assert!(tries_sudo(true, true, unasked));
+        // sudo is forbidden, missing, or not the elevator
+        assert!(!tries_sudo(false, true, unasked));
+        assert!(!tries_sudo(false, false, unasked));
+    }
+
+    #[test]
+    fn test_tries_sudo_for_a_missing_shell_only_when_sudo_would_run_it() {
+        // selected, so that apply can refuse the shell instead of root's chsh setting it
+        assert!(tries_sudo(true, false, || true));
+        // the user's own chsh refuses it
+        assert!(!tries_sudo(true, false, || false));
     }
 
     /// Runs [`chsh_through_sudo`] with fakes, and says whether the user's own
