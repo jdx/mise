@@ -236,16 +236,32 @@ pub fn status_requests_from_config(
     Vec<ManagedDirectoryRequest>,
     Vec<ResourcePlan>,
 )> {
+    let (mut files, mut directories, unavailable) =
+        prepare_status_requests_from_config(config, secrets)?;
+    inspect_paths(&mut files, &mut directories)?;
+    Ok((files, directories, unavailable))
+}
+
+/// Like [`prepare_requests_from_config`], but a template that needs an
+/// unavailable secret is returned as an `unknown` resource instead of failing.
+/// For previews, which change nothing.
+pub fn prepare_status_requests_from_config(
+    config: &Config,
+    secrets: &super::secrets::SecretValues,
+) -> Result<(
+    Vec<ManagedFileRequest>,
+    Vec<ManagedDirectoryRequest>,
+    Vec<ResourcePlan>,
+)> {
     let mut files = vec![];
     let mut unavailable = vec![];
+    // entries left unrendered, whose declarations are still validated
+    let mut uninspected = vec![];
     let mut directories = directories_from_config(config)?;
-    let directory_states = directories
-        .iter()
-        .map(|directory| (directory.path.as_path(), directory.state))
-        .collect::<std::collections::HashMap<_, _>>();
     for (path, (file, base, origin)) in merged_files_from_config(config)? {
         let state = file.state;
         let phase = file.phase;
+        let (owner, group) = (file.owner.clone(), file.group.clone());
         match ManagedFileRequest::from_toml(
             config,
             path.clone(),
@@ -256,13 +272,8 @@ pub fn status_requests_from_config(
         ) {
             Ok(file) => files.push(file),
             Err(error) if super::secrets::is_unavailable(&error) => {
-                if directory_states.contains_key(path.as_path()) {
-                    bail!(
-                        "managed system path '{}' is declared as both a file and a directory",
-                        path.display()
-                    );
-                }
-                validate_present_ancestors(&path, state, &directory_states)?;
+                // the entry skips the principal checks of the files step
+                validate_numeric_ids("file", &path, owner.as_deref(), group.as_deref())?;
                 unavailable.push(
                     ResourcePlan::new(
                         ResourceId::new("file", path.to_string_lossy().into_owned()),
@@ -273,13 +284,22 @@ pub fn status_requests_from_config(
                     .with_origin(origin)
                     .with_file_phase(phase),
                 );
+                uninspected.push((path, state, phase));
             }
             Err(error) => return Err(error),
         }
     }
     ignore_unsupported_account_principals(config, &mut files, &mut directories);
-    validate_requests(&files, &directories)?;
-    inspect_paths(&mut files, &mut directories)?;
+    let layout = files
+        .iter()
+        .map(declared_layout)
+        .chain(
+            uninspected
+                .iter()
+                .map(|(path, state, phase)| (path.as_path(), *state, *phase)),
+        )
+        .collect::<Vec<_>>();
+    validate_layout(&layout, &directories)?;
     Ok((files, directories, unavailable))
 }
 
@@ -552,34 +572,46 @@ fn validate_requests(
     files: &[ManagedFileRequest],
     directories: &[ManagedDirectoryRequest],
 ) -> Result<()> {
+    let files = files.iter().map(declared_layout).collect::<Vec<_>>();
+    validate_layout(&files, directories)
+}
+
+/// Where a file entry is declared to be and when it is applied, which is known
+/// without rendering it.
+type DeclaredFile<'a> = (&'a Path, ManagedState, ManagedFilePhase);
+
+fn declared_layout(file: &ManagedFileRequest) -> DeclaredFile<'_> {
+    (&file.path, file.declared_state(), file.phase)
+}
+
+fn validate_layout(
+    files: &[DeclaredFile<'_>],
+    directories: &[ManagedDirectoryRequest],
+) -> Result<()> {
     let directory_states = directories
         .iter()
         .map(|directory| (directory.path.as_path(), directory.state))
         .collect::<std::collections::HashMap<_, _>>();
-    for file in files {
-        if directory_states.contains_key(file.path.as_path()) {
+    for &(path, state, _) in files {
+        if directory_states.contains_key(path) {
             bail!(
                 "managed system path '{}' is declared as both a file and a directory",
-                file.path.display()
+                path.display()
             );
         }
-        validate_present_ancestors(&file.path, file.declared_state(), &directory_states)?;
+        validate_present_ancestors(path, state, &directory_states)?;
     }
     for directory in directories {
         validate_present_ancestors(&directory.path, directory.state, &directory_states)?;
     }
-    for (path, state, phase) in files
-        .iter()
-        .map(|file| (&file.path, file.declared_state(), file.phase))
-        .chain(
-            directories
-                .iter()
-                .map(|dir| (&dir.path, dir.state, dir.phase)),
-        )
-    {
+    for (path, state, phase) in files.iter().copied().chain(
+        directories
+            .iter()
+            .map(|dir| (dir.path.as_path(), dir.state, dir.phase)),
+    ) {
         for parent in directories
             .iter()
-            .filter(|dir| path != &dir.path && path.starts_with(&dir.path))
+            .filter(|dir| path != dir.path && path.starts_with(&dir.path))
         {
             let invalid = match (state, parent.state) {
                 (ManagedState::Present, ManagedState::Present) => {
@@ -1099,13 +1131,33 @@ impl PrivilegedPlan {
     }
 }
 
+/// Whether [`apply_with_accounts`] changes anything.
+#[derive(Clone, Copy, Debug)]
+pub enum ApplyMode<'a> {
+    Apply,
+    DryRun {
+        /// Files a preview could not inspect, listed beside its changes
+        not_inspected: &'a [ResourcePlan],
+    },
+}
+
+impl<'a> ApplyMode<'a> {
+    pub fn new(dry_run: bool, not_inspected: &'a [ResourcePlan]) -> Self {
+        if dry_run {
+            Self::DryRun { not_inspected }
+        } else {
+            Self::Apply
+        }
+    }
+}
+
 pub fn apply_with_accounts(
     files: &[ManagedFileRequest],
     directories: &[ManagedDirectoryRequest],
     accounts: Option<&super::accounts::AccountRequests>,
     allow_pending_accounts: bool,
     missing_principals: MissingPrincipals,
-    dry_run: bool,
+    mode: ApplyMode,
     yes: bool,
 ) -> Result<ApplyReport> {
     check_principals(
@@ -1115,7 +1167,19 @@ pub fn apply_with_accounts(
         allow_pending_accounts,
         missing_principals,
     )?;
-    apply_labeled(files, directories, "system files", dry_run, yes, true)
+    let (dry_run, not_inspected) = match mode {
+        ApplyMode::Apply => (false, &[][..]),
+        ApplyMode::DryRun { not_inspected } => (true, not_inspected),
+    };
+    apply_labeled(
+        files,
+        directories,
+        "system files",
+        not_inspected,
+        dry_run,
+        yes,
+        true,
+    )
 }
 
 /// Apply files and directories, naming them `label` in the prompt and the
@@ -1126,6 +1190,7 @@ pub(crate) fn apply_labeled(
     files: &[ManagedFileRequest],
     directories: &[ManagedDirectoryRequest],
     label: &str,
+    not_inspected: &[ResourcePlan],
     dry_run: bool,
     yes: bool,
     elevate: bool,
@@ -1216,7 +1281,10 @@ pub(crate) fn apply_labeled(
                 resource.id, resource.current, resource.desired
             );
         }
-        if plan.actions.is_empty() && unknown.is_empty() {
+        for resource in not_inspected {
+            warn!("would not change {}: {}", resource.id, resource.current);
+        }
+        if plan.actions.is_empty() && unknown.is_empty() && not_inspected.is_empty() {
             info!("{label}: already converged");
         }
         return Ok(report);
@@ -1398,6 +1466,46 @@ pub fn validate_account_principals(
     validate_principals(files, directories, accounts, allow_pending_accounts)
 }
 
+/// An all-digit owner or group that no account can have is never made usable
+/// by an earlier step, so it fails even a dry run.
+#[cfg(unix)]
+fn validate_numeric_ids(
+    kind: &str,
+    path: &Path,
+    owner: Option<&str>,
+    group: Option<&str>,
+) -> Result<()> {
+    if let Some(owner) = owner
+        && is_numeric_id(owner)
+        && numeric_id(owner).is_none()
+    {
+        bail!(
+            "owner '{owner}' of managed {kind} {} is not a usable UID",
+            path.display()
+        );
+    }
+    if let Some(group) = group
+        && is_numeric_id(group)
+        && numeric_id(group).is_none()
+    {
+        bail!(
+            "group '{group}' of managed {kind} {} is not a usable GID",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn validate_numeric_ids(
+    _kind: &str,
+    _path: &Path,
+    _owner: Option<&str>,
+    _group: Option<&str>,
+) -> Result<()> {
+    Ok(())
+}
+
 /// The owners and groups that managed entries name but that neither the
 /// system nor a pending bootstrap account provides, one message each. A
 /// bootstrap account that is absent or cannot be converged is an error.
@@ -1434,45 +1542,34 @@ fn missing_principals(
                 }),
         )
     {
-        if let Some(owner) = owner {
-            if is_numeric_id(owner) && numeric_id(owner).is_none() {
-                bail!(
-                    "owner '{owner}' of managed {kind} {} is not a usable UID",
-                    path.display()
-                );
-            }
-            if user_must_exist(
+        validate_numeric_ids(kind, path, owner, group)?;
+        if let Some(owner) = owner
+            && user_must_exist(
                 "managed system files require owner",
                 owner,
                 accounts,
                 allow_pending_accounts,
-            )? && lookup_user(owner)?.is_none()
-            {
-                missing.push(format!(
-                    "user '{owner}' does not exist; managed {kind} {} names it as its owner",
-                    path.display()
-                ));
-            }
+            )?
+            && lookup_user(owner)?.is_none()
+        {
+            missing.push(format!(
+                "user '{owner}' does not exist; managed {kind} {} names it as its owner",
+                path.display()
+            ));
         }
-        if let Some(group) = group {
-            if is_numeric_id(group) && numeric_id(group).is_none() {
-                bail!(
-                    "group '{group}' of managed {kind} {} is not a usable GID",
-                    path.display()
-                );
-            }
-            if group_must_exist(
+        if let Some(group) = group
+            && group_must_exist(
                 "managed system files require group",
                 group,
                 accounts,
                 allow_pending_accounts,
-            )? && lookup_group(group)?.is_none()
-            {
-                missing.push(format!(
-                    "group '{group}' does not exist; managed {kind} {} names it as its group",
-                    path.display()
-                ));
-            }
+            )?
+            && lookup_group(group)?.is_none()
+        {
+            missing.push(format!(
+                "group '{group}' does not exist; managed {kind} {} names it as its group",
+                path.display()
+            ));
         }
     }
     Ok(missing)
@@ -5517,7 +5614,7 @@ mod tests {
                         None,
                         false,
                         missing,
-                        false,
+                        ApplyMode::Apply,
                         true,
                     )
                     .unwrap_err();
