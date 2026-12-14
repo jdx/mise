@@ -485,6 +485,27 @@ async fn subdir_index_that_decompresses_to_too_much_fails() {
     }
 }
 
+/// A body rattler would hold in memory is refused by the size it says it has,
+/// before any of it is read.
+#[tokio::test]
+async fn shard_index_that_is_too_large_as_sent_fails() {
+    let (mut server, _mocks) = channel().await;
+    let _index = server
+        .mock("GET", "/channel/noarch/repodata_shards.msgpack.zst")
+        .with_body(vec![0; 2 * MIB as usize])
+        .create_async()
+        .await;
+    let cache = tempfile::tempdir().unwrap();
+    let err = versions_of_foo(&server, cache.path()).await.unwrap_err();
+    assert_eq!(
+        err,
+        format!(
+            "response body from {}/channel/noarch/repodata_shards.msgpack.zst is larger than 1.0 MiB",
+            server.url()
+        )
+    );
+}
+
 #[tokio::test]
 async fn encoding_that_was_not_asked_for_fails() {
     let (mut server, _mocks) = channel().await;

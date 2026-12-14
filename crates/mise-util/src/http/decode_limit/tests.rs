@@ -508,3 +508,33 @@ async fn bounded_response_fails_its_body_with_the_limit() {
     }
     assert!(found, "{err:?}");
 }
+
+/// A body its reader would hold in memory is not read when it says it is too
+/// large, and one that is streamed to a file is not held to that limit.
+#[tokio::test]
+async fn bounded_response_that_declares_too_much_is_not_read() {
+    let mut server = mockito::Server::new_async().await;
+    let _mock = server
+        .mock("GET", "/noarch/repodata_shards.msgpack.zst")
+        .with_body(vec![0; 2 * MIB as usize])
+        .create_async()
+        .await;
+    let url = format!("{}/noarch/repodata_shards.msgpack.zst", server.url());
+
+    let budget = budget(MIB, hundredfold);
+    let held = DecodePlan {
+        layers: vec![],
+        in_memory: true,
+    };
+    let response = client().get(&url).send().await.unwrap();
+    assert_eq!(response.content_length(), Some(2 * MIB));
+    let err = bound_decoding(response, &held, &budget).unwrap_err();
+    let expected = format!("response body from {url} is larger than 1.0 MiB");
+    assert_eq!(err.to_string(), expected);
+    assert_eq!(budget.failure().map(ToString::to_string), Some(expected));
+
+    let streamed = DecodePlan::default();
+    let response = client().get(&url).send().await.unwrap();
+    let bounded = bound_decoding(response, &streamed, &budget).unwrap();
+    assert_eq!(bounded.bytes().await.unwrap().len(), 2 * MIB as usize);
+}

@@ -393,6 +393,9 @@ impl Meter {
 /// if its reader holds it in memory, and what the layers of `plan` decompress
 /// it to. The URL, status and headers are those of `response`.
 ///
+/// Fails without reading a body its reader would hold in memory that says it
+/// is larger than the limit, as [`buffer_body`](super::buffer_body) does.
+///
 /// The body also fails when it is not what `plan` says it is, since a reader
 /// that could decompress what this could not would do so unchecked.
 pub fn bound_decoding(
@@ -403,6 +406,15 @@ pub fn bound_decoding(
     type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
     let url = response.url().clone();
+    let limit = budget.limits.in_memory;
+    if plan.in_memory
+        && response
+            .content_length()
+            .is_some_and(|length| length > limit)
+    {
+        let url = log_url(&url).into_owned();
+        return Err(budget.fail(DecodeFailure::TooLarge { url, limit }).into());
+    }
     let mut meter = Meter::new(&url, plan, budget)?;
     let status = response.status();
     let version = response.version();
