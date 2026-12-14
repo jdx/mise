@@ -1687,7 +1687,7 @@ impl Backend for NPMBackend {
             && graph_wanted
             && tv.aube_lock.is_none()
             && (source_lockfile_version.is_some_and(|v| v >= 2)
-                || Self::aube_lock_creation_enabled(&tv))
+                || Self::aube_lock_creation_enabled(&ctx.config, &tv)?)
         {
             tv.aube_lock = Some(self.resolve_aube_lock(&tv).await?);
         }
@@ -1727,7 +1727,7 @@ impl Backend for NPMBackend {
         {
             let source_lockfile_version = self.aube_lockfile_version(config, tv)?;
             if source_lockfile_version.is_some_and(|version| version >= 2)
-                || Self::aube_lock_creation_enabled(tv)
+                || Self::aube_lock_creation_enabled(config, tv)?
             {
                 return Ok(false);
             }
@@ -2174,17 +2174,19 @@ impl NPMBackend {
         redact_credentials(&self.ba().full())
     }
 
-    /// Return whether automatic project-lockfile maintenance should create an
-    /// aube graph for this request. Settings are invocation-wide, but automatic
-    /// lockfile updates deliberately exclude tools owned by global configs.
-    fn aube_lock_creation_enabled(tv: &ToolVersion) -> bool {
-        !tv.resolved_from_lockfile()
+    /// Return whether automatic lockfile maintenance should create an aube
+    /// graph for this request. Settings are invocation-wide, but `lockfile =
+    /// true` deliberately excludes tools owned by global configs: their graphs
+    /// wait for a global lockfile to exist.
+    fn aube_lock_creation_enabled(config: &Config, tv: &ToolVersion) -> Result<bool> {
+        let creates_project_lockfile = !tv.resolved_from_lockfile()
             && Settings::get().lockfile_creation_enabled()
             && !tv
                 .request
                 .source()
                 .path()
-                .is_some_and(crate::config::is_global_config)
+                .is_some_and(crate::config::is_global_config);
+        Ok(creates_project_lockfile || crate::lockfile::generation_will_lock_graph(config, tv)?)
     }
 
     pub(crate) fn uses_embedded_aube() -> bool {

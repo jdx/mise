@@ -123,6 +123,9 @@ pub struct ToolVersion {
     /// graph from the lockfile it must not resolve one, which no lockfile would
     /// record.
     pub(crate) rebuild_without_uv_graph: bool,
+    /// Preparing this install failed to resolve a uv graph and fell back to the
+    /// version alone, so an existing install of the version is as good.
+    pub(crate) uv_graph_unavailable: bool,
     /// Install satisfaction computed during dry-run installs.
     pub install_satisfied: Option<bool>,
 }
@@ -255,6 +258,7 @@ impl ToolVersion {
             uv_lock: None,
             uv_python: None,
             rebuild_without_uv_graph: false,
+            uv_graph_unavailable: false,
             install_satisfied: None,
         }
     }

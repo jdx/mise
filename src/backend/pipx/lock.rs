@@ -204,7 +204,8 @@ impl PIPXBackend {
         }
         let revision = self.uv_lockfile_version(config, tv)?;
         Ok(revision.is_some_and(|v| v >= 2)
-            || (!tv.resolved_from_lockfile() && Settings::get().lockfile_creation_enabled()))
+            || (!tv.resolved_from_lockfile() && Settings::get().lockfile_creation_enabled())
+            || crate::lockfile::generation_will_lock_graph(config, tv)?)
     }
 
     /// Why `--locked` refuses a version whose required uv graph is missing.
