@@ -2793,3 +2793,24 @@ fn test_other_spelling_finds_the_entry_the_filesystem_reached() {
         Some(&OsString::from("tool.exe"))
     );
 }
+
+#[test]
+fn a_release_publish_date_replaces_the_tag_commit_date() {
+    let tag = |name: &str| {
+        (
+            name.to_string(),
+            Some("2020-01-01T00:00:00Z".to_string()),
+            None,
+        )
+    };
+    let mut tags = vec![tag("v2"), tag("v3")];
+    let releases = vec![github::ReleaseVersion {
+        tag_name: "v2".to_string(),
+        released_at: Some("2026-06-01T00:00:00Z".to_string()),
+        prerelease: false,
+        has_assets: true,
+    }];
+    date_by_release(&mut tags, &releases);
+    assert_eq!(tags[0].1.as_deref(), Some("2026-06-01T00:00:00Z"));
+    assert_eq!(tags[1].1, None);
+}

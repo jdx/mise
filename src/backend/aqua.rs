@@ -506,7 +506,16 @@ impl Backend for AquaBackend {
         let Some(tag) = tag else {
             return Ok(None);
         };
-        github::tag_commit_date(&format!("{}/{}", pkg.repo_owner, pkg.repo_name), &tag).await
+        let repo = format!("{}/{}", pkg.repo_owner, pkg.repo_name);
+        if pkg.package_type() == AquaPackageType::GithubRelease {
+            match github::get_release(&repo, &tag).await {
+                Ok(release) => return Ok(Some(release.released_at().to_string())),
+                // A tag without a release has nothing to publish a date for
+                Err(e) if crate::http::error_code(&e) == Some(404) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        github::tag_commit_date(&repo, &tag).await
     }
 
     // No `latest_stable_version` override: the trait tries
@@ -5730,12 +5739,14 @@ async fn get_tags_with_release_dates(
         // already has; the rest stay `None` and are dated one at a time by
         // `fetch_version_created_at`, since a commit lookup per tag is thousands
         // of requests for a repository like aws/aws-cli.
-        let tags = github::list_tags_with_known_dates(
-            &format!("{}/{}", pkg.repo_owner, pkg.repo_name),
-            list_all_github_tags(pkg),
-        )
-        .await?;
-        return Ok(tags.into_iter().map(|t| (t.name, t.date, None)).collect());
+        let repo = format!("{}/{}", pkg.repo_owner, pkg.repo_name);
+        let tags = github::list_tags_with_known_dates(&repo, list_all_github_tags(pkg)).await?;
+        let mut tags: Vec<_> = tags.into_iter().map(|t| (t.name, t.date, None)).collect();
+        if pkg.package_type() == AquaPackageType::GithubRelease {
+            let releases = github::list_release_versions(github::API_URL, &repo, false).await?;
+            date_by_release(&mut tags, &releases);
+        }
+        return Ok(tags);
     }
     let repo = format!("{}/{}", pkg.repo_owner, pkg.repo_name);
     let releases = github::list_release_versions(github::API_URL, &repo, false).await?;
@@ -5743,6 +5754,23 @@ async fn get_tags_with_release_dates(
         .into_iter()
         .map(|r| (r.tag_name, r.released_at, Some(r.prerelease)))
         .collect())
+}
+
+/// Dates each tag by when GitHub published its release, for a package whose versions are tags
+/// but whose files come from releases. A tag's own date is the commit's, which whoever tags
+/// writes, so a backdated commit would pass the release-age cutoff at once. A tag with no
+/// release listed is left undated, and `fetch_version_created_at` asks for its release.
+fn date_by_release(
+    tags: &mut [(String, Option<String>, Option<bool>)],
+    releases: &[github::ReleaseVersion],
+) {
+    let published: HashMap<&str, Option<&String>> = releases
+        .iter()
+        .map(|r| (r.tag_name.as_str(), r.released_at.as_ref()))
+        .collect();
+    for (name, date, _) in tags {
+        *date = published.get(name.as_str()).copied().flatten().cloned();
+    }
 }
 
 /// The version or tag is rendered into registry URL templates (`{{.Version}}`) and checksum and

@@ -717,7 +717,9 @@ package with the `github_tag` version source, is dated by the committer date of
 the tagged commit. Whoever pushes the tag sets that date, so a new tag on a
 backdated commit passes the cutoff at once. To avoid picking up a new tag
 automatically, review a version first, then pin it exactly or record it in
-[`mise.lock`](/dev-tools/mise-lock.html).
+[`mise.lock`](/dev-tools/mise-lock.html). An `aqua:` package that downloads its
+files from GitHub releases is dated by when the tag's release was published,
+even when it lists versions from tags.
 
 A branch of a [declared skill](/dev-tools/packslip-resources.html#upgrading-declared-skills)
 is held back the same way, by committer dates, which whoever pushes sets too.
