@@ -45,6 +45,10 @@ use crate::system::history::sync::apply::{self, ApplyRequest};
     example(
         "mise dot pull --take-remote-all --keep-local ~/.zshrc",
         help = "Take the origin's version of every conflict except one"
+    ),
+    example(
+        "mise dot pull --dry-run --json",
+        help = "Print the plan as JSON, such as to list the conflicts"
     )
 )]
 pub(crate) struct DotfilesPull {
@@ -65,6 +69,10 @@ pub(crate) struct DotfilesPull {
     take_remote: Vec<PathBuf>,
 
     /// Resolve a conflict by keeping this machine's version; the next sync pushes it
+    ///
+    /// The kept version must be saved, except on a machine whose setup was
+    /// adopted with no history of its own: there the file is saved on top of
+    /// the adopted history.
     #[usage(long, value_name = "PATH")]
     keep_local: Vec<PathBuf>,
 
@@ -79,9 +87,20 @@ pub(crate) struct DotfilesPull {
     /// Resolve every remaining conflict by keeping this machine's version
     ///
     /// Paths named by `--take-remote` take the origin's version; every other
-    /// conflict keeps this machine's. Each kept path must already be saved.
+    /// conflict keeps this machine's. Each kept path must already be saved,
+    /// except on a machine adopted with no history of its own.
     #[usage(long, conflicts = "take_remote_all")]
     keep_local_all: bool,
+
+    /// With `--dry-run`, print the plan as JSON
+    ///
+    /// Prints `{"paths": [...]}`, one object per path with its `path`, its
+    /// `action` (`write`, `create`, `delete`, `keep`, `permissions`,
+    /// `skipped`, or `held`), the `reason` a path is held or skipped, the
+    /// `conflict` kind of a path held for a conflict (such as
+    /// `needs-adoption` or `same-hunk`), and its `group`.
+    #[usage(long, requires = "dry_run")]
+    json: bool,
 }
 
 impl DotfilesPull {
@@ -93,7 +112,7 @@ impl DotfilesPull {
         if let Some(reason) = store.unavailable() {
             bail!("cannot apply: {reason}");
         }
-        apply::apply(
+        let outcome = apply::apply(
             &store,
             &tracked,
             &ApplyRequest {
@@ -105,9 +124,16 @@ impl DotfilesPull {
                 keep_local_all: self.keep_local_all,
                 automatic: false,
                 plan_only: false,
+                json: self.json,
             },
         )
         .await?;
+        if self.json {
+            miseprintln!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({ "paths": outcome.plan }))?
+            );
+        }
         Ok(())
     }
 }

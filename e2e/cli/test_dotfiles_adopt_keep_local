@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# `mise bootstrap --adopt --take-remote-all --keep-local <path>` takes the
+# repository's version of every file that differs except the named ones,
+# which keep this machine's version: saved on top of the adopted history and
+# shared by the next sync, even when `--replace-history` discards this
+# machine's own history. `--dry-run --json` lists the conflicts first.
+require_cmd git
+require_cmd jq
+export MISE_HISTORY_NOTIFY=false
+origin="$PWD/keep-origin.git"
+git init -q --bare -b main "$origin"
+echo shared-bindings >~/.bindings
+echo shared-input >~/.input
+echo shared-theme >~/.theme
+assert_succeed "mise dot track ~/.bindings ~/.input ~/.theme --yes"
+assert_succeed "mise dot origin set file://$origin --sync manual --yes"
+
+# a machine with its own home, configuration, and history store
+machine() {
+  local home="$1"
+  shift
+  (
+    cd "$home" || exit
+    env HOME="$home" XDG_CONFIG_HOME="$home/.config" MISE_CONFIG_DIR="$home/.config/mise" \
+      MISE_STATE_DIR="$home/.local/state/mise" MISE_DATA_DIR="$home/.local/share/mise" \
+      MISE_CACHE_DIR="$home/.cache/mise" MISE_TRUSTED_CONFIG_PATHS="$home" mise "$@"
+  )
+}
+new_machine() {
+  local home
+  home="$(dirname "$HOME")/$1"
+  mkdir -p "$home/.config/mise"
+  cat >"$home/.config/mise/config.toml" <<'TOML'
+[dotfiles]
+"~/.bindings" = { mode = "track" }
+"~/.input" = { mode = "track" }
+"~/.theme" = { mode = "track" }
+TOML
+  echo local-bindings >"$home/.bindings"
+  echo local-theme >"$home/.theme"
+  echo "$home"
+}
+export -f machine
+
+# A machine with history of its own, unrelated to the repository's.
+b="$(new_machine b)"
+assert_succeed "machine $b dot save"
+
+# The plan as JSON names each conflict, and nothing goes to stdout but it.
+plan="$(machine "$b" bootstrap --adopt "file://$origin" --replace-history --dry-run --json --only dotfiles 2>/dev/null)"
+assert "jq -r '[.paths[] | select(.conflict != null) | .path] | sort | join(\" \")' <<<'$plan'" "$b/.bindings $b/.theme"
+assert "jq -r '.paths[] | select(.path == \"$b/.bindings\") | [.action, .reason] | join(\",\")' <<<'$plan'" "held,unresolved conflict"
+assert "jq -r '.paths[] | select(.path == \"$b/.input\") | .action' <<<'$plan'" "held"
+assert "cat $b/.bindings" "local-bindings"
+
+# With the choices made, the plan says which file is kept.
+plan="$(machine "$b" bootstrap --adopt "file://$origin" --replace-history --take-remote-all --keep-local "$b/.theme" --dry-run --json --only dotfiles 2>/dev/null)"
+assert "jq -r '.paths[] | select(.path == \"$b/.theme\") | .action' <<<'$plan'" "keep"
+assert "jq -r '.paths[] | select(.path == \"$b/.bindings\") | .action' <<<'$plan'" "write"
+assert "jq -r '.paths[] | select(.path == \"$b/.input\") | .action' <<<'$plan'" "create"
+
+# --keep-local decides only the files it names, so it needs a blanket choice
+assert_fail "machine $b bootstrap --adopt file://$origin --replace-history --keep-local $b/.theme --yes --only dotfiles"
+# and only a file that differs is one to keep
+assert_fail "machine $b bootstrap --adopt file://$origin --replace-history --take-remote-all --keep-local $b/.input --yes --only dotfiles 2>&1" "is not a conflict"
+
+assert_succeed "machine $b bootstrap --adopt file://$origin --replace-history --take-remote-all --keep-local $b/.theme --yes --only dotfiles"
+assert "cat $b/.bindings" "shared-bindings"
+assert "cat $b/.input" "shared-input"
+assert "cat $b/.theme" "local-theme"
+assert_succeed "git --git-dir=$b/.local/state/mise/history/repo.git merge-base --is-ancestor $(git --git-dir="$origin" rev-parse main) main"
+# the kept file is saved on top of the adopted history
+assert "git --git-dir=$b/.local/state/mise/history/repo.git show main:home/.theme" "local-theme"
+# nothing is left to decide, and a later pull does not take it back
+assert "machine $b dot pull --dry-run --json | jq -r '[.paths[] | select(.path == \"$b/.theme\")] | length'" "0"
+assert_succeed "machine $b dot pull --yes"
+assert "cat $b/.theme" "local-theme"
+
+# The next sync shares the kept file; the first machine receives it.
+assert_succeed "machine $b dot sync"
+assert "git --git-dir=$origin show main:home/.theme" "local-theme"
+assert_succeed "mise dot sync"
+assert_succeed "mise dot pull --yes"
+assert "cat ~/.theme" "local-theme"
+assert "cat ~/.bindings" "shared-bindings"
+
+# A new machine without history of its own keeps a file the same way, even
+# before it declares the tracked files itself: they arrive with the setup.
+c="$(new_machine c)"
+rm "$c/.config/mise/config.toml"
+assert_succeed "machine $c bootstrap --adopt file://$origin --take-remote-all --keep-local $c/.bindings --yes --only dotfiles"
+assert "cat $c/.bindings" "local-bindings"
+assert "cat $c/.theme" "local-theme"
+assert "cat $c/.input" "shared-input"
+assert_succeed "machine $c dot sync"
+assert "git --git-dir=$origin show main:home/.bindings" "local-bindings"
+
+# An adoption paused on its conflicts is decided the same way by a pull.
+d="$(new_machine d)"
+echo d-bindings >"$d/.bindings"
+assert_fail "machine $d bootstrap --adopt file://$origin --yes --only dotfiles"
+assert_succeed "machine $d dot pull --take-remote-all --keep-local $d/.bindings --yes"
+assert "cat $d/.bindings" "d-bindings"
+assert "cat $d/.input" "shared-input"
+assert "git --git-dir=$d/.local/state/mise/history/repo.git show main:home/.bindings" "d-bindings"
+
+# `mise dot pull --dry-run --json` lists the conflicts on a connected machine.
+echo edited-here >~/.input
+assert_succeed "mise dot save"
+echo edited-there >"$c/.input"
+assert_succeed "machine $c dot save"
+assert_succeed "machine $c dot sync"
+assert_succeed "mise dot sync"
+assert "mise dot pull --dry-run --json | jq -r '.paths[] | select(.conflict != null) | [.path, .action, .reason, .conflict] | join(\",\")'" "$HOME/.input,held,unresolved conflict,same-hunk"
+assert_fail "mise dot pull --json"

@@ -141,6 +141,8 @@ impl Ssh {
                         dry_run: self.repository_dry_run,
                         replace_history: false,
                         take_remote_all: false,
+                        keep_local: vec![],
+                        json: false,
                     },
                 )
                 .await?;

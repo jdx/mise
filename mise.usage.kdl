@@ -675,15 +675,31 @@ A repository of global config (`config.toml`, `conf.d/`, `tasks/`) is cloned int
         long_help #"""
 Discard this machine's dotfile history and adopt the repository's
 
-Use it with `--adopt` when the two histories are unrelated. Files that differ from the repository still stop the adoption until you resolve them, or add `--take-remote-all` to take the repository's version of each.
+Use it with `--adopt` when the two histories are unrelated. Files that differ from the repository still stop the adoption until you resolve them, or add `--take-remote-all` to take the repository's version of each, with `--keep-local` for the ones to keep as they are here.
 """#
     }
     flag --take-remote-all help="Take the setup repository's version of every existing file that differs while adopting" requires=--adopt {
         long_help #"""
 Take the setup repository's version of every existing file that differs while adopting
 
-The replaced versions are saved first, so `mise dot undo` restores them.
+The replaced versions are saved first, so `mise dot undo` restores them. Paths named by `--keep-local` keep this machine's version instead.
 """#
+    }
+    flag --keep-local help="Keep this machine's version of a file that differs while adopting" var=#true requires=--take-remote-all {
+        long_help #"""
+Keep this machine's version of a file that differs while adopting
+
+Repeat it for each file. The file is not written: it is saved on top of the adopted history, and the next `mise dot sync` shares it, as with `mise dot pull --keep-local`. Every other file that differs takes the repository's version, so it needs `--take-remote-all`. A path that does not differ from the repository is an error.
+"""#
+        arg <PATH>
+    }
+    flag --json help="With `--adopt` and `--dry-run`, print the dotfile plan as JSON" {
+        long_help #"""
+With `--adopt` and `--dry-run`, print the dotfile plan as JSON
+
+Prints `{"paths": [...]}` on stdout, one object per path with its `path`, its `action` (`write`, `create`, `delete`, `keep`, `permissions`, `skipped`, or `held`), the `reason` a path is held or skipped, the `conflict` kind of a path held for a conflict (such as `needs-adoption`), and its `group`. The rest of the preview goes to stderr, and the bootstrap of the incoming configuration is not previewed. Only for a setup repository shared with `mise dot origin set`.
+"""#
+        requires "--adopt" "--dry-run"
     }
     flag --from-dir help="Directory for the `--from` checkout (default: `$MISE_DATA_DIR/bootstrap-repo`)" requires=--from {
         arg <DIR>
@@ -1387,6 +1403,11 @@ In `sync` mode the watcher pulls on its own when there are no conflicts. When in
                 arg <PATH>
             }
             flag --keep-local help="Resolve a conflict by keeping this machine's version; the next sync pushes it" var=#true {
+                long_help #"""
+Resolve a conflict by keeping this machine's version; the next sync pushes it
+
+The kept version must be saved, except on a machine whose setup was adopted with no history of its own: there the file is saved on top of the adopted history.
+"""#
                 arg <PATH>
             }
             flag --take-remote-all help="Resolve every remaining conflict with the origin's version" conflicts=--keep-local-all {
@@ -1400,7 +1421,14 @@ Paths named by `--keep-local` keep this machine's version; every other conflict 
                 long_help #"""
 Resolve every remaining conflict by keeping this machine's version
 
-Paths named by `--take-remote` take the origin's version; every other conflict keeps this machine's. Each kept path must already be saved.
+Paths named by `--take-remote` take the origin's version; every other conflict keeps this machine's. Each kept path must already be saved, except on a machine adopted with no history of its own.
+"""#
+            }
+            flag --json help="With `--dry-run`, print the plan as JSON" requires=--dry-run {
+                long_help #"""
+With `--dry-run`, print the plan as JSON
+
+Prints `{"paths": [...]}`, one object per path with its `path`, its `action` (`write`, `create`, `delete`, `keep`, `permissions`, `skipped`, or `held`), the `reason` a path is held or skipped, the `conflict` kind of a path held for a conflict (such as `needs-adoption` or `same-hunk`), and its `group`.
 """#
             }
             flag "-h --help" help="Print help" action=help builtin=#true
@@ -1409,6 +1437,7 @@ Paths named by `--take-remote` take the origin's version; every other conflict k
             example "mise dot pull --take-remote ~/.zshrc" help="Resolve a conflict with the origin's version"
             example "mise dot pull --keep-local ~/.zshrc" help="Resolve a conflict by keeping this machine's version"
             example "mise dot pull --take-remote-all --keep-local ~/.zshrc" help="Take the origin's version of every conflict except one"
+            example "mise dot pull --dry-run --json" help="Print the plan as JSON, such as to list the conflicts"
         }
         cmd recover help="Recover an interrupted dotfile operation" effect=destructive {
             long_help #"""
@@ -3125,6 +3154,8 @@ future logins, not to the shell running this command.
     example "mise bootstrap --from https://github.com/example/dotfiles.git --from-dir ~/.dotfiles --config-dir .config/mise" help="Clone a dotfiles repository and link ~/.config/mise to its .config/mise"
     example "mise bootstrap --adopt example/mise-config" help="Clone global config into ~/.config/mise, then apply it"
     example "mise bootstrap --adopt example/setup --replace-history --yes" help="Use a setup repository's dotfile history instead of this machine's"
+    example "mise bootstrap --adopt example/setup --replace-history --take-remote-all --keep-local ~/.zshrc --yes" help="Take the repository's version of every differing file except ~/.zshrc"
+    example "mise bootstrap --adopt example/setup --dry-run --json" help="Print the dotfile plan of an adoption as JSON"
     example "mise bootstrap --update" help="Refresh package metadata and fast-forward repositories first"
 }
 cmd cache help="Manage the mise cache" effect=read {
@@ -4139,6 +4170,11 @@ In `sync` mode the watcher pulls on its own when there are no conflicts. When in
             arg <PATH>
         }
         flag --keep-local help="Resolve a conflict by keeping this machine's version; the next sync pushes it" var=#true {
+            long_help #"""
+Resolve a conflict by keeping this machine's version; the next sync pushes it
+
+The kept version must be saved, except on a machine whose setup was adopted with no history of its own: there the file is saved on top of the adopted history.
+"""#
             arg <PATH>
         }
         flag --take-remote-all help="Resolve every remaining conflict with the origin's version" conflicts=--keep-local-all {
@@ -4152,7 +4188,14 @@ Paths named by `--keep-local` keep this machine's version; every other conflict 
             long_help #"""
 Resolve every remaining conflict by keeping this machine's version
 
-Paths named by `--take-remote` take the origin's version; every other conflict keeps this machine's. Each kept path must already be saved.
+Paths named by `--take-remote` take the origin's version; every other conflict keeps this machine's. Each kept path must already be saved, except on a machine adopted with no history of its own.
+"""#
+        }
+        flag --json help="With `--dry-run`, print the plan as JSON" requires=--dry-run {
+            long_help #"""
+With `--dry-run`, print the plan as JSON
+
+Prints `{"paths": [...]}`, one object per path with its `path`, its `action` (`write`, `create`, `delete`, `keep`, `permissions`, `skipped`, or `held`), the `reason` a path is held or skipped, the `conflict` kind of a path held for a conflict (such as `needs-adoption` or `same-hunk`), and its `group`.
 """#
         }
         flag "-h --help" help="Print help" action=help builtin=#true
@@ -4161,6 +4204,7 @@ Paths named by `--take-remote` take the origin's version; every other conflict k
         example "mise dot pull --take-remote ~/.zshrc" help="Resolve a conflict with the origin's version"
         example "mise dot pull --keep-local ~/.zshrc" help="Resolve a conflict by keeping this machine's version"
         example "mise dot pull --take-remote-all --keep-local ~/.zshrc" help="Take the origin's version of every conflict except one"
+        example "mise dot pull --dry-run --json" help="Print the plan as JSON, such as to list the conflicts"
     }
     cmd recover help="Recover an interrupted dotfile operation" effect=destructive {
         long_help #"""

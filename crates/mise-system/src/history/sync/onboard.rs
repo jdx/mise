@@ -38,6 +38,12 @@ pub struct Onboarding {
     /// saving the replaced version first, as `mise dot pull
     /// --take-remote-all` does.
     pub take_remote_all: bool,
+    /// Conflicts that keep this machine's version instead, as `mise dot
+    /// pull --keep-local` does. Without history of its own, the machine
+    /// saves them on top of the adopted history and shares them next.
+    pub keep_local: Vec<std::path::PathBuf>,
+    /// Return the dry run's plan in [`Outcome::plan`], keeping stdout for it.
+    pub json: bool,
 }
 
 pub struct Outcome {
@@ -49,6 +55,21 @@ pub struct Outcome {
     pub durable_access: bool,
     /// Any unresolved setup path prevents running bootstrap declarations.
     pub setup_held: bool,
+    /// The dry run's plan, path by path, when [`Onboarding::json`] asked
+    /// for it.
+    pub plan: Vec<apply::PlanEntry>,
+}
+
+/// What a person reads about the setup: on stdout, or on stderr when stdout
+/// carries a machine-readable plan.
+macro_rules! say {
+    ($json:expr, $($arg:tt)*) => {
+        if $json {
+            calm_io::stderrln!($($arg)*)?;
+        } else {
+            miseprintln!($($arg)*);
+        }
+    };
 }
 
 #[derive(Debug)]
@@ -158,18 +179,34 @@ fn preview_config_path(
     )
 }
 
+/// What `mise bootstrap --adopt` asked for.
+pub struct Adopt<'a> {
+    pub url: &'a str,
+    /// The branch `?ref=` named; else the repository's default branch.
+    pub branch: Option<&'a str>,
+    pub yes: bool,
+    pub dry_run: bool,
+    pub replace_history: bool,
+    pub take_remote_all: bool,
+    pub keep_local: Vec<std::path::PathBuf>,
+    pub json: bool,
+}
+
 /// `mise bootstrap --adopt <url>`: `Some` when the repository is
 /// history-managed and this machine was set up from it (or would be, on a
 /// dry run); `None` leaves the ordinary clone to the caller. `branch` is the
 /// one `?ref=` named, else the repository's default branch is probed.
-pub async fn from_git(
-    url: &str,
-    branch: Option<&str>,
-    yes: bool,
-    dry_run: bool,
-    replace_history: bool,
-    take_remote_all: bool,
-) -> Result<Option<Outcome>> {
+pub async fn from_git(adopt: Adopt<'_>) -> Result<Option<Outcome>> {
+    let Adopt {
+        url,
+        branch,
+        yes,
+        dry_run,
+        replace_history,
+        take_remote_all,
+        keep_local,
+        json,
+    } = adopt;
     // Fail on a credential-bearing URL here: probing treats an unusable URL as
     // "not a setup repository", which would silently fall back to an ordinary
     // clone that persists the secret in `.git/config`.
@@ -209,6 +246,8 @@ pub async fn from_git(
             dry_run,
             replace_history,
             take_remote_all,
+            keep_local,
+            json,
         },
     )
     .await?;
@@ -319,18 +358,22 @@ pub async fn run(store: &Store, onboarding: &Onboarding) -> Result<Outcome> {
         },
         None => format::FORMAT,
     };
-    miseprintln!(
+    let json = onboarding.json;
+    say!(
+        json,
         "{} is a mise setup repository (format {}); branch {}.",
         onboarding.origin,
         repository_format,
         onboarding.branch
     );
-    miseprintln!("Sync mode {}", mode.disclosure());
-    miseprintln!(
+    say!(json, "Sync mode {}", mode.disclosure());
+    say!(
+        json,
         "Only explicitly enrolled files are restored to their native paths. Existing files that differ pause the whole setup until you resolve them. Recreating tools, services, and templates requires their configuration and sources to be explicitly tracked too."
     );
     if config_dir.join(".git").exists() {
-        miseprintln!(
+        say!(
+            json,
             "{} is a git checkout: it is not converted or committed to; files written there appear as ordinary working-tree changes.",
             display_path(&config_dir)
         );
@@ -349,7 +392,8 @@ pub async fn run(store: &Store, onboarding: &Onboarding) -> Result<Outcome> {
         None
     };
     if let Some(replacement) = &preview_replacement {
-        miseprintln!(
+        say!(
+            json,
             "Would replace local history {} with origin {}.",
             short_oid(&replacement.local),
             short_oid(&replacement.remote)
@@ -367,18 +411,21 @@ pub async fn run(store: &Store, onboarding: &Onboarding) -> Result<Outcome> {
     // the decision the confirmed run makes for files that exist and differ
     let mut decided = ApplyRequest::automatic();
     decided.take_remote_all = onboarding.take_remote_all;
+    decided.keep_local = onboarding.keep_local.clone();
     let mut preview = decided.clone();
     preview.automatic = false;
     preview.dry_run = true;
     preview.plan_only = true;
-    apply::apply(&planning_store, &tracked, &preview).await?;
+    preview.json = json;
+    let previewed = apply::apply(&planning_store, &tracked, &preview).await?;
     if onboarding.dry_run {
         let preview_config = Some(preview_configuration(&planning_store)?);
-        miseprintln!("Dry run: nothing was changed.");
+        say!(json, "Dry run: nothing was changed.");
         return Ok(Outcome {
             preview_config,
             durable_access: true,
             setup_held: false,
+            plan: previewed.plan,
         });
     }
     // everything else here is journaled and undoable, so the plan above is
@@ -420,7 +467,8 @@ pub async fn run(store: &Store, onboarding: &Onboarding) -> Result<Outcome> {
         seed_confirmed_fetch_locked(store, &planning_store)?;
         let replacement = detach_local_history(store)?;
         if let Some(replacement) = &replacement {
-            miseprintln!(
+            say!(
+                json,
                 "Replacing local history {} with origin {}.",
                 short_oid(&replacement.local),
                 short_oid(&replacement.remote)
@@ -431,7 +479,8 @@ pub async fn run(store: &Store, onboarding: &Onboarding) -> Result<Outcome> {
         let result = async {
             run::sync_locked(store, &tracked, &request)?;
             // With `--take-remote-all`, the application saves the files it
-            // replaces on top of the adopted history before writing them.
+            // replaces, and those `--keep-local` keeps, on top of the
+            // adopted history before writing the rest.
             let applied =
                 apply::apply_locked_with_scope(store, &tracked, &decided, Some(operation)).await?;
             if applied.held > 0 && onboarding.take_remote_all {
@@ -442,7 +491,7 @@ pub async fn run(store: &Store, onboarding: &Onboarding) -> Result<Outcome> {
             }
             if applied.held > 0 {
                 bail!(
-                    "cannot replace local history while {} path(s) need a decision; retry with `--take-remote-all` to take the repository's version of each (the replaced versions are saved first, so `mise dot undo` restores them), or move the conflicting files aside",
+                    "cannot replace local history while {} path(s) need a decision; retry with `--take-remote-all` to take the repository's version of each (the replaced versions are saved first, so `mise dot undo` restores them), adding `--keep-local <path>` for each file to keep as it is here, or move the conflicting files aside",
                     applied.held
                 );
             }
@@ -498,7 +547,8 @@ pub async fn run(store: &Store, onboarding: &Onboarding) -> Result<Outcome> {
             || status.application_failure.is_some()
             || status.validation_error.is_some()
     };
-    miseprintln!(
+    say!(
+        json,
         "Wrote {} file(s) from {}{}.",
         applied.written,
         onboarding.origin,
@@ -514,6 +564,7 @@ pub async fn run(store: &Store, onboarding: &Onboarding) -> Result<Outcome> {
         preview_config: None,
         durable_access,
         setup_held,
+        plan: vec![],
     })
 }
 

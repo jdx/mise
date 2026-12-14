@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# A configuration file kept with `--keep-local` while adopting is never
+# written, so a version in the repository that does not parse does not stop
+# the adoption, and the repository's files arrive even though it does not
+# declare them.
+require_cmd git
+require_cmd jq
+export MISE_HISTORY_NOTIFY=false
+origin="$PWD/config-origin.git"
+git init -q --bare -b main "$origin"
+echo shared-input >~/.input
+mkdir -p ~/.app
+echo shared-settings >~/.app/settings.conf
+echo shared-cache >~/.app/cache.conf
+mkdir -p ~/.config/mise/conf.d
+printf '[env]\nSHARED = "1"\n' >~/.config/mise/conf.d/base.toml
+assert_succeed "mise dot track ~/.input ~/.app ~/.config/mise/config.toml ~/.config/mise/conf.d --yes"
+assert_succeed "mise dot origin set file://$origin --sync manual --yes"
+# committed straight into the repository, as no mise would save it
+git clone -q "$origin" "$PWD/broken-client"
+echo 'not = = toml' >>"$PWD/broken-client/config/config.toml"
+git -C "$PWD/broken-client" -c user.name=test -c user.email=test@example.com commit -qam 'invalid config'
+git -C "$PWD/broken-client" push -q origin main
+
+home="$(dirname "$HOME")/e"
+mkdir -p "$home/.config/mise"
+cat >"$home/.config/mise/config.toml" <<'TOML'
+[dotfiles]
+"~/.input" = { mode = "track" }
+"~/.config/mise/config.toml" = { mode = "track" }
+TOML
+kept="$(cat "$home/.config/mise/config.toml")"
+machine() {
+  (
+    cd "$home" || exit
+    env HOME="$home" XDG_CONFIG_HOME="$home/.config" MISE_CONFIG_DIR="$home/.config/mise" \
+      MISE_STATE_DIR="$home/.local/state/mise" MISE_DATA_DIR="$home/.local/share/mise" \
+      MISE_CACHE_DIR="$home/.cache/mise" MISE_TRUSTED_CONFIG_PATHS="$home" mise "$@"
+  )
+}
+export home
+export -f machine
+
+plan="$(machine bootstrap --adopt "file://$origin" --take-remote-all --keep-local "$home/.config/mise/config.toml" --dry-run --json --only dotfiles 2>/dev/null)"
+assert "jq -r '.paths[] | select(.path == \"$home/.config/mise/config.toml\") | .action' <<<'$plan'" "keep"
+assert "jq -r '.paths[] | select(.path == \"$home/.input\") | .action' <<<'$plan'" "create"
+assert_succeed "machine bootstrap --adopt file://$origin --take-remote-all --keep-local $home/.config/mise/config.toml --yes --only dotfiles"
+assert "cat $home/.config/mise/config.toml" "$kept"
+assert "cat $home/.input" "shared-input"
+# the kept configuration does not declare ~/.app, which arrives all the same
+assert "cat $home/.app/settings.conf" "shared-settings"
+assert "cat $home/.app/cache.conf" "shared-cache"
+
+# Configuration taken alongside the kept one still has its sources checked: a
+# template whose source the repository lacks holds the setup.
+mkdir -p "$PWD/broken-client/config/conf.d"
+cat >"$PWD/broken-client/config/conf.d/render.toml" <<'TOML'
+[dotfiles."~/.rendered"]
+mode = "template"
+source = "templates/required.tera"
+TOML
+git -C "$PWD/broken-client" add config/conf.d/render.toml
+git -C "$PWD/broken-client" -c user.name=test -c user.email=test@example.com commit -qm 'template without its source'
+git -C "$PWD/broken-client" push -q origin main
+home="$(dirname "$HOME")/f"
+mkdir -p "$home/.config/mise"
+cp "$(dirname "$HOME")/e/.config/mise/config.toml" "$home/.config/mise/config.toml"
+assert_fail "machine bootstrap --adopt file://$origin --take-remote-all --keep-local $home/.config/mise/config.toml --yes --only dotfiles"
+assert_contains "machine dot status" "missing required source"
+assert_fail "test -e $home/.config/mise/conf.d/render.toml"

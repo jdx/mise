@@ -1682,12 +1682,22 @@ A repository of global config (`config.toml`, `conf.d/`, `tasks/`) is cloned int
 \fB\-\-replace\-history\fR
 Discard this machine's dotfile history and adopt the repository's
 
-Use it with `\-\-adopt` when the two histories are unrelated. Files that differ from the repository still stop the adoption until you resolve them, or add `\-\-take\-remote\-all` to take the repository's version of each.
+Use it with `\-\-adopt` when the two histories are unrelated. Files that differ from the repository still stop the adoption until you resolve them, or add `\-\-take\-remote\-all` to take the repository's version of each, with `\-\-keep\-local` for the ones to keep as they are here.
 .TP
 \fB\-\-take\-remote\-all\fR
 Take the setup repository's version of every existing file that differs while adopting
 
-The replaced versions are saved first, so `mise dot undo` restores them.
+The replaced versions are saved first, so `mise dot undo` restores them. Paths named by `\-\-keep\-local` keep this machine's version instead.
+.TP
+\fB\-\-keep\-local\fR \fI<PATH>\fR
+Keep this machine's version of a file that differs while adopting
+
+Repeat it for each file. The file is not written: it is saved on top of the adopted history, and the next `mise dot sync` shares it, as with `mise dot pull \-\-keep\-local`. Every other file that differs takes the repository's version, so it needs `\-\-take\-remote\-all`. A path that does not differ from the repository is an error.
+.TP
+\fB\-\-json\fR
+With `\-\-adopt` and `\-\-dry\-run`, print the dotfile plan as JSON
+
+Prints `{"paths": [...]}` on stdout, one object per path with its `path`, its `action` (`write`, `create`, `delete`, `keep`, `permissions`, `skipped`, or `held`), the `reason` a path is held or skipped, the `conflict` kind of a path held for a conflict (such as `needs\-adoption`), and its `group`. The rest of the preview goes to stderr, and the bootstrap of the incoming configuration is not previewed. Only for a setup repository shared with `mise dot origin set`.
 .TP
 \fB\-\-from\-dir\fR \fI<DIR>\fR
 Directory for the `\-\-from` checkout (default: `$MISE_DATA_DIR/bootstrap\-repo`)
@@ -1826,6 +1836,18 @@ Use a setup repository's dotfile history instead of this machine's
 .PP
 .RS 4
 mise bootstrap \-\-adopt example/setup \-\-replace\-history \-\-yes
+.RE
+.PP
+Take the repository's version of every differing file except ~/.zshrc
+.PP
+.RS 4
+mise bootstrap \-\-adopt example/setup \-\-replace\-history \-\-take\-remote\-all \-\-keep\-local ~/.zshrc \-\-yes
+.RE
+.PP
+Print the dotfile plan of an adoption as JSON
+.PP
+.RS 4
+mise bootstrap \-\-adopt example/setup \-\-dry\-run \-\-json
 .RE
 .PP
 Refresh package metadata and fast\-forward repositories first
@@ -6132,6 +6154,8 @@ Resolve a conflict with the origin's version
 .TP
 \fB\-\-keep\-local\fR \fI<PATH>\fR
 Resolve a conflict by keeping this machine's version; the next sync pushes it
+
+The kept version must be saved, except on a machine whose setup was adopted with no history of its own: there the file is saved on top of the adopted history.
 .TP
 \fB\-\-take\-remote\-all\fR
 Resolve every remaining conflict with the origin's version
@@ -6141,7 +6165,12 @@ Paths named by `\-\-keep\-local` keep this machine's version; every other confli
 \fB\-\-keep\-local\-all\fR
 Resolve every remaining conflict by keeping this machine's version
 
-Paths named by `\-\-take\-remote` take the origin's version; every other conflict keeps this machine's. Each kept path must already be saved.
+Paths named by `\-\-take\-remote` take the origin's version; every other conflict keeps this machine's. Each kept path must already be saved, except on a machine adopted with no history of its own.
+.TP
+\fB\-\-json\fR
+With `\-\-dry\-run`, print the plan as JSON
+
+Prints `{"paths": [...]}`, one object per path with its `path`, its `action` (`write`, `create`, `delete`, `keep`, `permissions`, `skipped`, or `held`), the `reason` a path is held or skipped, the `conflict` kind of a path held for a conflict (such as `needs\-adoption` or `same\-hunk`), and its `group`.
 .TP
 \fB\-h, \-\-help\fR
 Print help
@@ -6174,6 +6203,12 @@ Take the origin's version of every conflict except one
 .PP
 .RS 4
 mise dot pull \-\-take\-remote\-all \-\-keep\-local ~/.zshrc
+.RE
+.PP
+Print the plan as JSON, such as to list the conflicts
+.PP
+.RS 4
+mise dot pull \-\-dry\-run \-\-json
 .RE
 .SH "MISE DOTFILES RECOVER"
 Recover an interrupted dotfile operation
