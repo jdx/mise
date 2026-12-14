@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# `mise sbom` prints a CycloneDX bill of materials of the configured tools.
+# Everything here comes from the config and mise.lock, so it runs offline.
+
+export MISE_OFFLINE=1
+mkdir -p .git
+
+cat <<EOF >mise.toml
+[tools]
+"github:jqlang/jq" = "1.7"
+"npm:lodash" = "4.17.15"
+node = "24.1.0"
+zig = "0.13.0"
+EOF
+
+cat <<EOF >mise.lock
+lockfile_version = 5
+
+[[tools."github:jqlang/jq"]]
+version = "1.7"
+backend = "github:jqlang/jq"
+specifiers = ["1.7"]
+
+[tools."github:jqlang/jq"."platforms.linux-x64"]
+checksum = "sha256:5942c9b0934e510ee61eb3e30273f1b3fe2590df93933a93d7c58b81d19c8ff5"
+url = "https://github.com/jqlang/jq/releases/download/jq-1.7/jq-linux-amd64"
+
+[tools."github:jqlang/jq"."platforms.macos-arm64"]
+checksum = "sha256:0bbe619e663e0de2c550be2fe0d240d076799d6f8a652b70fa04aea8a8362e8a"
+url = "https://github.com/jqlang/jq/releases/download/jq-1.7/jq-macos-arm64"
+EOF
+
+mise sbom >sbom.json 2>sbom.log
+assert "jq -r '[.bomFormat, .specVersion, .version] | join(\" \")' sbom.json" "CycloneDX 1.6 1"
+assert "jq -r '.components | length' sbom.json" "4"
+assert_contains "jq -r .serialNumber sbom.json" "urn:uuid:"
+assert "jq -r '.metadata.component.name' sbom.json" "$(basename "$PWD")"
+
+cat <<'EOF' >component.jq
+.components[] | select(.name == $name)
+EOF
+# The package URL of a release uses the tag mise.lock downloads from.
+assert "jq -r --arg name github:jqlang/jq -f component.jq sbom.json | jq -r .purl" "pkg:github/jqlang/jq@jq-1.7"
+assert "jq -r --arg name npm:lodash -f component.jq sbom.json | jq -r .purl" "pkg:npm/lodash@4.17.15"
+assert "jq -r --arg name node -f component.jq sbom.json | jq -r .purl" "pkg:github/nodejs/node@v24.1.0"
+# Every locked platform is listed, not only this one.
+assert "jq -r --arg name github:jqlang/jq -f component.jq sbom.json | jq -r '[.externalReferences[] | select(.type == \"distribution\") | .comment] | join(\",\")'" "linux-x64,macos-arm64"
+assert "jq -r --arg name github:jqlang/jq -f component.jq sbom.json | jq -r '.externalReferences[] | select(.comment == \"macos-arm64\") | .hashes[0].content'" "0bbe619e663e0de2c550be2fe0d240d076799d6f8a652b70fa04aea8a8362e8a"
+# A tool with no lockfile entry and no known identity is still listed.
+assert "jq -r --arg name zig -f component.jq sbom.json | jq -r '[.version, .purl // \"none\", (.properties[] | select(.name == \"mise:locked\") | .value), (.properties[] | select(.name == \"mise:source\") | .value)] | join(\" \")'" "0.13.0 none false mise.toml"
+assert_contains "cat sbom.log" "listed without a package URL, no known identity: zig@0.13.0"
+
+# --no-global leaves global tools out, as it does for `mise audit`.
+cat <<EOF >"$MISE_CONFIG_DIR/config.toml"
+[tools]
+"npm:left-pad" = "1.3.0"
+EOF
+assert "set -o pipefail; mise sbom 2>/dev/null | jq -r '.components | length'" "5"
+assert "set -o pipefail; mise sbom --no-global 2>/dev/null | jq -r '.components | length'" "4"
+rm "$MISE_CONFIG_DIR/config.toml"
+
+# A version that does not resolve is listed without one, and the command fails.
+cat <<EOF >mise.toml
+[tools]
+zig = "latest"
+EOF
+rm mise.lock
+assert_fail_contains "mise sbom 2>&1" "listed without a version, it did not resolve: zig@latest"
+mise sbom >sbom.json 2>/dev/null || true
+assert "jq -r '.components[] | [.name, .version // \"none\"] | join(\" \")' sbom.json" "zig none"
+
+# Each request resolves on its own. One that `os` excludes is not resolved, so it
+# cannot keep a later one from resolving.
+cat <<EOF >mise.toml
+[tools]
+zig = [{ version = "latest", os = ["no-such-os"] }, "0.13.0"]
+EOF
+assert "set -o pipefail; mise sbom 2>/dev/null | jq -r '.components[] | [.name, .version // \"none\"] | join(\" \")'" "zig 0.13.0"
+
+# A channel with no concrete version, and requests that nothing can expand without
+# their plugin, are listed without one beside the tools that did resolve.
+cat <<EOF >mise.toml
+[tools]
+rust = "nightly"
+"asdf:https://github.com/jdx/mise-tiny" = ["latest", "prefix:1", "1"]
+zig = "0.13.0"
+EOF
+assert_fail_contains "mise sbom 2>&1" "listed without a version, it did not resolve"
+mise sbom >sbom.json 2>/dev/null || true
+assert "jq -r '.components[] | [.name, .version // \"none\"] | join(\" \")' sbom.json | sort | paste -sd, -" "asdf:https://github.com/jdx/mise-tiny none,rust none,zig 0.13.0"
+
+# A version installed before its plugin was removed is still known.
+mkdir -p "$MISE_DATA_DIR/installs/asdf-tiny/1.0.0"
+cat <<EOF >mise.toml
+[tools]
+"asdf:tiny" = ["1.0.0", "2", "sub-0.0.1:1.0.1"]
+EOF
+mise sbom >sbom.json 2>/dev/null || true
+assert "jq -r '.components[] | [.name, .version // \"none\"] | join(\" \")' sbom.json | sort | paste -sd, -" "asdf:tiny 1.0.0,asdf:tiny none"
+# The two unresolved requests are one component, so look at the sub request's.
+assert "jq -r '.components[] | select(any(.properties[]; .value == \"sub-0.0.1:1.0.1\")) | .version // \"none\"' sbom.json" "none"
+
+# Offline, a core version stays as the config writes it, which can be its tag.
+cat <<EOF >mise.toml
+[tools]
+bun = "bun-v1.2.0"
+erlang = "OTP-27.0"
+node = "v24.1.0"
+EOF
+assert "set -o pipefail; mise sbom 2>/dev/null | jq -r '.components[].purl' | sort | paste -sd, -" "pkg:github/erlang/otp@OTP-27.0,pkg:github/nodejs/node@v24.1.0,pkg:github/oven-sh/bun@bun-v1.2.0"
+
+# Another backend's version is not given the prefix a second time.
+cat <<EOF >mise.toml
+[tools]
+"github:oven-sh/bun" = "bun-v1.2.0"
+EOF
+assert "set -o pipefail; mise sbom 2>/dev/null | jq -r '.components[].purl'" "pkg:github/oven-sh/bun"
+
+# --monorepo lists the tools of every config root, each version once.
+mkdir -p a b
+cat <<EOF >mise.toml
+monorepo_root = true
+[monorepo]
+config_roots = ["a", "b"]
+EOF
+cat <<EOF >a/mise.toml
+[tools]
+"npm:lodash" = "4.17.15"
+EOF
+cat <<EOF >b/mise.toml
+[tools]
+"npm:lodash" = "4.17.15"
+zig = "0.13.0"
+EOF
+assert "set -o pipefail; mise sbom 2>/dev/null | jq -r '.components | length'" "0"
+assert "set -o pipefail; mise sbom --monorepo 2>/dev/null | jq -r '.components[].name' | sort | paste -sd, -" "npm:lodash,zig"
+assert "set -o pipefail; mise sbom --monorepo 2>/dev/null | jq -r '.components[] | select(.name == \"npm:lodash\") | [.properties[] | select(.name == \"mise:source\") | .value] | join(\",\")'" "a/mise.toml,b/mise.toml"

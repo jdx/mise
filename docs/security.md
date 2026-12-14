@@ -196,22 +196,29 @@ these are `mise run`, the `mise <task>` shorthand, `mise install`,
 `mise exec`, `mise watch`, and `mise daemons start`, `restart` and `register`.
 They record trust for every non-global config they load, including configs in
 parent directories, as if you had run `mise trust`. A config on the ignore list
-stays ignored. Asking one of these commands for its own help, as in
-`mise run --help`, records nothing. Neither does a command mise starts on your
+stays ignored.
+
+Asking for help or a preview records nothing: `mise run --help`, a task's help
+with `mise run <task> --help`, `mise watch --manual`, and a dry run such as
+`mise run --dry-run` or `mise install --dry-run`. Nor does a `mise <task>`
+shorthand that names no task, such as a mistyped command. These still load config,
+so one that needs trust prompts or fails as above. Neither does a command mise starts on your
 behalf: the `mise x` a shim runs for a tool, the `mise run` of a task hook or a
 [`watch_files`](/hooks.html#watch-files-hook) task, a task the
 [MCP server](/mcp.html) runs, or the run that `mise run --at` starts at another
 revision.
 
 mise also trusts a config file when it writes one, for example with
-[`mise use`](/cli/use.html) or [`mise set`](/cli/set.html). That trust covers
-the file's whole config root, so if another config file there is not trusted
-yet, such as a `mise.local.toml` or a `mise.staging.toml`, mise asks about it
-first, the way it does when that file loads. In safe mode a write records no
-trust, and neither does a write to global or system config, which is trusted
-without a record: writing `~/.config/mise/config.toml` does not trust a
-`mise.toml` in your home directory, and does not undo `mise trust --ignore` for
-it.
+[`mise use`](/cli/use.html) or [`mise set`](/cli/set.html). That trust covers the
+file it wrote and nothing else in the project. Templated task files, scripts and
+version files with a `path:` version there still need `mise trust`, and so does a
+config file you add later. A project that is trusted already stays trusted as a
+whole. If another config file in the config root needs trust, such as a
+`mise.local.toml` or a `mise.staging.toml`, mise asks about it before writing,
+the way it does when that file loads. In safe mode a write records no trust, and
+neither does a write to global or system config, which is trusted without a
+record: writing `~/.config/mise/config.toml` does not trust a `mise.toml` in your
+home directory, and does not undo `mise trust --ignore` for it.
 
 When a project config file is a symlink, or sits in a linked directory of the
 project such as a `.config` or `.mise` that leads out of it, mise writes through
@@ -669,6 +676,89 @@ signature before it replaces the binary. See
 for the checks and [Updating mise](/installing-mise.html#updating) for the
 commands.
 
+## Software bill of materials
+
+[`mise sbom`](/cli/sbom.html) prints a [CycloneDX](https://cyclonedx.org/) 1.6
+JSON document of the tools a project uses, for a security or compliance process
+that asks for one:
+
+```sh
+mise lock
+```
+
+```sh
+mise sbom --no-global > mise.cdx.json
+```
+
+It covers the same tools as [`mise audit`](/cli/audit.html), which checks them
+for known vulnerabilities, and takes the same `--monorepo` and `--no-global`
+flags. Without `--no-global` it also lists the tools of your global config. A
+tool whose [`os`](/dev-tools/#tool-options) excludes the machine you run
+it on is left out, with a warning.
+
+Each tool version is one component. The same version from two sources, such as
+two registries set with tool options, is two, and `mise:option:*` properties say
+which:
+
+| Field                | Content                                                                                  |
+| -------------------- | ---------------------------------------------------------------------------------------- |
+| `name`, `version`    | The name in your config and the version it resolves to                                   |
+| `purl`               | The [package URL](https://github.com/package-url/purl-spec), when the tool has one       |
+| `externalReferences` | A `distribution` for each locked artifact (URL, hash, platform) and the `vcs` repository |
+| `properties`         | `mise:backend`, `mise:requested`, `mise:source`, `mise:locked`, provenance and signer    |
+
+For example, the jq entry of a project that asks for `"github:jqlang/jq" = "1.7"`
+and has locked Linux, shortened:
+
+```json
+{
+  "type": "application",
+  "bom-ref": "pkg:github/jqlang/jq@jq-1.7",
+  "name": "github:jqlang/jq",
+  "version": "1.7",
+  "purl": "pkg:github/jqlang/jq@jq-1.7",
+  "externalReferences": [
+    { "type": "vcs", "url": "https://github.com/jqlang/jq" },
+    {
+      "type": "distribution",
+      "url": "https://github.com/jqlang/jq/releases/download/jq-1.7/jq-linux-amd64",
+      "comment": "linux-x64",
+      "hashes": [{ "alg": "SHA-256", "content": "5942c9b0…" }]
+    }
+  ],
+  "properties": [{ "name": "mise:source", "value": "mise.toml" }]
+}
+```
+
+**Platforms.** The document lists the artifacts of every platform in
+[`mise.lock`](/dev-tools/mise-lock.html), not only the current one, so it
+describes what the project can install wherever it is generated. Run
+[`mise lock`](/cli/lock.html) first: a tool without a lockfile entry is listed
+with no artifacts and `mise:locked` set to `false`.
+
+**Versions that do not resolve.** When mise cannot tell which version a request
+means, the tool is listed without one and the command exits with status 1. That
+is so for a rolling channel that cannot be looked up, and for an asdf or vfox
+plugin that is not installed, unless `mise.lock` records the version or that
+version is installed.
+
+**Package URLs.** npm, pipx, cargo, gem and dotnet tools get the URL of their
+registry package; `go:` tools of their module, taken to end before `/cmd/`; tools
+released from GitHub (github, aqua, packslip) and the core node, python, deno,
+bun and erlang of their repository and release tag; core go is
+`pkg:golang/stdlib`. The release tag is the one `mise.lock` downloads from, or
+else the one the tool's version list records; when mise cannot tell it, such as
+offline with nothing locked, the URL has no version. GitLab releases use
+`pkg:generic` with a `vcs_url`. Other tools, and packages from a private
+registry, have none and are listed all the same.
+
+**Limits.** The document lists what mise installs, not what is inside it: the
+dependencies of an npm or Python package or of a conda environment are not
+listed, and neither are licenses. Its dependency completeness is marked
+`unknown`. Download URLs have logins and credential parameters removed (for a
+forge on a custom API, the URL is the API one mise downloads from), and
+config paths are given relative to the repository, or to `~`.
+
 ## Minimum release age
 
 mise skips versions published more recently than a cutoff when it picks a
@@ -717,7 +807,9 @@ package with the `github_tag` version source, is dated by the committer date of
 the tagged commit. Whoever pushes the tag sets that date, so a new tag on a
 backdated commit passes the cutoff at once. To avoid picking up a new tag
 automatically, review a version first, then pin it exactly or record it in
-[`mise.lock`](/dev-tools/mise-lock.html).
+[`mise.lock`](/dev-tools/mise-lock.html). An `aqua:` package that downloads its
+files from GitHub releases is dated by when the tag's release was published,
+even when it lists versions from tags.
 
 A branch of a [declared skill](/dev-tools/packslip-resources.html#upgrading-declared-skills)
 is held back the same way, by committer dates, which whoever pushes sets too.

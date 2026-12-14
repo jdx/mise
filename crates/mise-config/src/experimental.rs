@@ -68,10 +68,14 @@ experimental! {
     SPINEL = "the spinel backend", revisit "2027.12.0";
     /// A task's `cache` and `[task_config].cache`.
     TASK_CACHE = "task artifact caching", revisit "2027.6.0";
+    /// A task's `retry` and `mise run --retry`.
+    TASK_RETRY = "task retries", revisit "2027.12.0";
     /// `[task_config].global_env` and `global_pass_through_env`.
     TASK_GLOBAL_ENV = "global task environment configuration", revisit "2027.6.0";
     /// `[task_config].global_inputs` and `input_groups`.
     TASK_INPUT_GROUPS = "task input groups", revisit "2027.6.0";
+    /// A task's `matrix` and `mise run --matrix`.
+    TASK_MATRIX = "task matrix runs", revisit "2027.12.0";
     /// A task's `pass_through_env`.
     TASK_PASS_THROUGH_ENV = "task environment pass-through", revisit "2027.6.0";
 }
@@ -85,6 +89,7 @@ pub const OTHERS: &[(&str, &str)] = &[
     ("identity install layout", "2027.12.0"),
     ("remote task sources", "2027.3.0"),
     ("task plan", "2027.12.0"),
+    ("upgrade pull requests", "2027.12.0"),
 ];
 
 /// Every experimental feature, by the name of its constant or its entry in [`OTHERS`], and
@@ -162,6 +167,11 @@ mod tests {
             "mise tasks plan",
             "the `mise tasks plan` command",
             "task plan",
+        ),
+        (
+            "mise upgrade --pr",
+            "the `--pr` flag of `mise upgrade`",
+            "upgrade pull requests",
         ),
     ];
 

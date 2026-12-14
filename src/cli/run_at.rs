@@ -240,7 +240,7 @@ fn submodules_allowed(worktree: &Path, subdir: &Path) -> bool {
                 || crate::config::config_paths_in_dir(&dir)
                     .iter()
                     .filter(|file| !crate::config::is_project_link_to_global_config(file))
-                    .any(|file| config_file::is_path_trusted(file))
+                    .any(|file| config_file::vouches_for_project(file))
         })
 }
 

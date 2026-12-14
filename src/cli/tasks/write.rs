@@ -667,10 +667,10 @@ fn is_already_trusted(path: &Path) -> bool {
         || config_file::is_path_trusted(path)
 }
 
-/// Writes config file `path` the way `mise set` does: asks for trust beforehand, for the files the
-/// record will cover, and records trust for the file's config root after. Returns whether the
-/// write newly trusted that root.
-pub(super) fn write_config(path: &Path, content: &str) -> Result<bool> {
+/// Writes config file `path` the way `mise set` does: asks for trust beforehand and records trust
+/// for the file after (see [`config_file::trust_after_write`]). Returns what the write newly
+/// trusted, if anything.
+pub(super) fn write_config(path: &Path, content: &str) -> Result<Option<PathBuf>> {
     let already_trusted = is_already_trusted(path);
     config_file::symlink_check_before_write(path)?;
     config_file::trust_check_before_write(path)?;
@@ -682,8 +682,9 @@ pub(super) fn write_config(path: &Path, content: &str) -> Result<bool> {
     }
     let trusted_before = config_file::trusted_before_write(path, &destination);
     file::write(&destination, content)?;
+    let recorded = trusted_before.recorded_for(path);
     config_file::trust_after_write(trusted_before, content)?;
-    Ok(!already_trusted)
+    Ok(recorded.filter(|_| !already_trusted))
 }
 
 /// What a command did to a task.
@@ -715,9 +716,10 @@ pub(super) struct Report {
     pub(super) path: PathBuf,
     /// The task's table as it now is, or as it was before `mise tasks rm`. A file task has none.
     pub(super) table: Option<serde_json::Value>,
-    /// Whether this command trusted the config root of `path`, which it did not need before.
+    /// Whether this command trusted `path` or its config root, which was not trusted before.
     pub(super) newly_trusted: bool,
-    /// The config root that was trusted, when `newly_trusted` is set.
+    /// What was trusted, when `newly_trusted` is set: `path`, or its config root when the
+    /// command trusted the whole root.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) trust_root: Option<PathBuf>,
     pub(super) dry_run: bool,
@@ -742,9 +744,9 @@ impl Report {
         Ok(self)
     }
 
-    pub(super) fn trusted(mut self, newly_trusted: bool) -> Self {
-        self.newly_trusted = newly_trusted;
-        self.trust_root = newly_trusted.then(|| config_file::config_trust_root(&self.path));
+    pub(super) fn trusted(mut self, trusted: Option<PathBuf>) -> Self {
+        self.newly_trusted = trusted.is_some();
+        self.trust_root = trusted;
         self
     }
 
@@ -761,11 +763,13 @@ impl Report {
             Action::Removed => info!("task {task} {would}removed from {path}"),
         }
         if let Some(root) = &self.trust_root {
-            info!(
-                "trusted {} so that mise loads {path}; `mise trust --untrust {}` undoes it",
-                display_path(root),
-                display_path(root)
-            );
+            let reason = if *root == self.path {
+                String::new()
+            } else {
+                format!(" so that mise loads {path}")
+            };
+            let root = display_path(root);
+            info!("trusted {root}{reason}; `mise trust --untrust {root}` undoes it");
         }
     }
 }

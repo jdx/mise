@@ -15,6 +15,13 @@ retries = { backoff = "exponential", count = 4, delay = "1s", max-delay = "10s" 
 filter = 'package(mise-cache-core) & test(tests::retries_wait_for_retry_after)'
 slow-timeout = { period = "1s", terminate-after = 3 }
 
+# Each of these has rattler download the index of a conda subdir that mise
+# refuses. rattler asks again for a download that failed, after a wait it picks
+# at random between nothing and a second, so that wait is part of the test.
+[[profile.default.overrides]]
+filter = 'package(mise) & test(backend::conda::repodata_tests::subdir_index_that_decompresses_to_too_much_fails)'
+slow-timeout = { period = "1s", terminate-after = 3 }
+
 # This test lets a health check time out, then waits 1.5s to prove the child the
 # check started (which writes a marker after 1s) was stopped with it. That wait
 # is the point of the test, so it runs past the ordinary ceiling by design.

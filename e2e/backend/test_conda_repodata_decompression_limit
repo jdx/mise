@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+
+# A conda channel cannot have mise decompress repodata without limit: a shard
+# index of 4 KiB that decodes to more than the 128 MiB rattler may hold in
+# memory fails, and leaves nothing in the cache. An honest index is read as it
+# was, whether it is zstd on the server or gzip on the wire.
+#
+# test_conda_repodata_decompression_limit_slow has the limit on what is
+# written to the cache, which takes 256 MiB to reach.
+
+CHANNEL_ROOT="$TMPDIR/conda-channels"
+mkdir -p "$CHANNEL_ROOT"
+start_http_server --dir "$CHANNEL_ROOT" \
+  --handler "$ROOT/e2e/fixtures/conda_repodata_channels.py" honest-zst honest-gzip shard-index
+CHANNELS="http://127.0.0.1:$HTTP_PORT"
+
+# Each tool has its own name: versions are cached by tool, not by channel.
+tool() {
+  echo "MISE_CONDA_CHANNEL=$CHANNELS/$1 mise ls-remote conda:$1"
+}
+
+assert "$(tool honest-zst)" "1.0"
+assert "$(tool honest-gzip)" "1.0"
+
+assert_fail "$(tool shard-index)" "response body from $CHANNELS/shard-index/noarch/repodata_shards.msgpack.zst decompresses to more than 128.0 MiB"
+assert_empty "find '$MISE_CACHE_DIR/conda' -type f -size +1024k"

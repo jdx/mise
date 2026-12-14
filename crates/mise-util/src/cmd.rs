@@ -390,6 +390,8 @@ pub struct CmdLineRunner<'a> {
     observe_stdout: Option<OutputObserver<'a>>,
     /// Called once, after the process started and before its output is read.
     on_spawn: Option<Box<dyn FnOnce() + Send + 'a>>,
+    /// Asked once the process is registered, see [`Self::stop_once_registered_if`].
+    stop_check: Option<Box<dyn Fn() -> bool + Send + Sync + 'a>>,
     observe_stderr: Option<OutputObserver<'a>>,
     timeout: Option<Duration>,
     sandbox: Option<crate::sandbox::SandboxConfig>,
@@ -1658,6 +1660,7 @@ impl<'a> CmdLineRunner<'a> {
             stderr_as_stdout: false,
             observe_stdout: None,
             on_spawn: None,
+            stop_check: None,
             observe_stderr: None,
             timeout: None,
             sandbox: None,
@@ -1803,6 +1806,12 @@ impl<'a> CmdLineRunner<'a> {
         }
     }
 
+    /// Whether [`CmdLineRunner::terminate_all`] has begun, after which a command
+    /// is killed as it starts.
+    pub fn is_terminating() -> bool {
+        TERMINATING.load(Ordering::SeqCst)
+    }
+
     /// Stop every running command the way a per-command timeout does: SIGTERM,
     /// then SIGKILL for whatever has not exited after the grace period. Windows
     /// has no graceful stop yet, so it force-kills the trees at once. Commands
@@ -1921,6 +1930,27 @@ impl<'a> CmdLineRunner<'a> {
     pub fn with_stderr_observer<F: Fn(&str) + Send + 'a>(mut self, observer: F) -> Self {
         self.observe_stderr = Some(chain_observers(self.observe_stderr.take(), observer));
         self
+    }
+
+    /// Stop the command with SIGTERM, as [`Self::kill_unspared`] does, when `stop` says so
+    /// once the process is registered. A caller that checked `stop` before the spawn covers
+    /// the gap until the process could be signalled: a sweep that ran meanwhile missed it.
+    pub fn stop_once_registered_if<F: Fn() -> bool + Send + Sync + 'a>(mut self, stop: F) -> Self {
+        self.stop_check = Some(Box::new(stop));
+        self
+    }
+
+    /// Called right after the process is registered, see [`Self::stop_once_registered_if`].
+    fn stop_if_asked(&self, pid: Option<u32>) {
+        let (Some(pid), Some(stop)) = (pid, &self.stop_check) else {
+            return;
+        };
+        if stop() {
+            #[cfg(unix)]
+            signal_process_tree(pid, nix::sys::signal::SIGTERM);
+            #[cfg(windows)]
+            kill_process_tree(pid);
+        }
     }
 
     /// Run `on_spawn` once the process has started. It does not run when the command is
@@ -2175,6 +2205,7 @@ impl<'a> CmdLineRunner<'a> {
             .wrap_err_with(|| format!("failed to execute command: {self}"))?;
         let id = cp.id();
         let command = register_running_pid(id, self.spared);
+        self.stop_if_asked(Some(id));
         trace!("Started process: {id} for {}", self.get_program());
         let (tx, rx) = channel();
         if let Some(stdout) = cp.stdout.take() {
@@ -2382,6 +2413,7 @@ impl<'a> CmdLineRunner<'a> {
             .wrap_err_with(|| format!("failed to execute command: {self}"))?;
         let id = cp.id;
         let command = register_running_pid(id, self.spared);
+        self.stop_if_asked(Some(id));
         if is_cancelled() {
             #[cfg(unix)]
             signal_process_tree(id, nix::sys::signal::SIGINT);
@@ -2651,6 +2683,7 @@ impl<'a> CmdLineRunner<'a> {
             .wrap_err_with(|| format!("failed to execute command: {self}"))?;
         let id = cp.id().unwrap_or_default();
         let _running_pid = RunningPidGuard::with_spared(cp.id(), self.spared);
+        self.stop_if_asked(cp.id());
         trace!("Started process: {id} for {}", self.get_program());
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
@@ -2853,6 +2886,7 @@ impl<'a> CmdLineRunner<'a> {
             .wrap_err_with(|| format!("failed to execute command: {self}"))?;
         let id = cp.id();
         let _running_pid = RunningPidGuard::with_spared(id, self.spared);
+        self.stop_if_asked(id);
         trace!(
             "Started process: {} for {}",
             id.unwrap_or_default(),
@@ -2911,6 +2945,7 @@ impl<'a> CmdLineRunner<'a> {
             .wrap_err_with(|| format!("failed to execute command: {self}"))?;
         let id = cp.id().unwrap_or_default();
         let _running_pid = RunningPidGuard::with_spared(cp.id(), self.spared);
+        self.stop_if_asked(cp.id());
         if let Some(text) = self.stdin.take()
             && let Some(mut stdin) = cp.stdin.take()
         {
@@ -2972,6 +3007,7 @@ impl<'a> CmdLineRunner<'a> {
         // Tracked, so that `kill_all` reaches it when a signal or a panic ends
         // mise but did not reach the terminal's process group.
         let running = RunningPidGuard::with_spared(Some(cp.id()), self.spared);
+        self.stop_if_asked(Some(cp.id()));
         let timeout_guard = self
             .timeout
             .map(|t| TimeoutGuard::new(t, cp.id(), self.interruptible()));
@@ -3016,6 +3052,7 @@ impl<'a> CmdLineRunner<'a> {
         // Not tracked, but its PID may have been an earlier command's.
         #[cfg(unix)]
         let command = claim_untracked_pid(id);
+        self.stop_if_asked(Some(id));
         if is_cancelled() {
             #[cfg(unix)]
             signal_process_tree(id, nix::sys::signal::SIGINT);

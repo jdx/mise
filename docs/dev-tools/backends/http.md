@@ -302,8 +302,9 @@ version_date_next_expr = 'fromJSON(body).nextPageToken != nil ? split(url, "&pag
 version_date_expr = 'map(flatten(map(bodies, { fromJSON(#).items })), { [split(#.name, "/")[1], #.timeCreated] })'
 ```
 
-`version_date_url` and `version_date_next_expr` require `version_date_expr`, and
-all three are sent the same `headers` as `version_list_url`.
+`version_date_url` and `version_date_next_expr` require `version_date_expr`. Like
+`version_list_url`, `version_date_url` is fetched with the tool's
+[`headers`](#headers).
 
 ### `version_order` {#version-order}
 
@@ -438,7 +439,8 @@ such a credential to `headers` or netrc.
 ### `headers`
 
 Extra request headers for the download and for the
-[`version_list_url`](#version-list-url) and [`checksum_url`](#checksum-url)
+[`version_list_url`](#version-list-url),
+[`version_date_url`](#version-date-expr) and [`checksum_url`](#checksum-url)
 requests. Use it for a server that needs a bearer token, such as an OCI blob on
 `ghcr.io`, or an API key header, such as Artifactory's. Values are templates,
 so a secret can come from the environment:
@@ -458,10 +460,37 @@ mise redacts header values from debug output and does not record them with the
 installation, and headers do not change where a tool is installed. A `headers`
 entry replaces any token mise would otherwise send to the same host.
 
-mise sends headers only to the host in `url`. When the server redirects to a
-different host, port or scheme, mise drops every header for the rest of the
-redirect chain, which is what GHCR's signed blob URLs need. Headers survive a
-redirect within the same origin.
+mise sends the headers to each URL the tool sets: `url`, `version_list_url`,
+`version_date_url` and `checksum_url`, on whichever host each one is. When a
+server redirects to a different host, port or scheme, mise drops every header
+for the rest of the redirect chain, which is what GHCR's signed blob URLs need.
+Headers survive a redirect within the same origin.
+
+#### On a registry tool {#headers-registry}
+
+A [registry](/registry.html) tool that this backend installs, such as
+`sentinel`, has URLs of its own. Set only `headers` on it and they go to those
+URLs. Set a URL option as well and the headers are for the URLs you set: a URL
+that is still the registry's gets them only when it has the same scheme, host
+and port as one of yours.
+
+```toml
+[tools.sentinel]
+version = "latest"
+url = 'https://mirror.corp.example/sentinel_{{ version }}_{{ os(macos="darwin") }}_{{ arch(x64="amd64") }}.zip'
+headers = { Authorization = "Bearer {{ env.MIRROR_TOKEN }}" }
+```
+
+Here the download from `mirror.corp.example` carries the token. The version
+list, the release dates and the checksums still come from the registry's URLs
+on `releases.hashicorp.com` and `api.releases.hashicorp.com`, and those requests
+carry no headers. To read them from the mirror too, set `version_list_url`,
+`version_date_url` and `checksum_url`. With `MISE_DEBUG=1`, mise logs each
+request it kept the headers from.
+
+Some registry entries set `url` per platform. That one is downloaded even when
+you add a top-level `url`, so it is fetched without your headers; set
+`platforms.<os>-<arch>.url` to replace it.
 
 ### `headers_forward` {#headers-forward}
 

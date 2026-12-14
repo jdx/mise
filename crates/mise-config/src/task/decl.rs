@@ -69,6 +69,10 @@ pub struct TaskDecl {
     #[serde(default)]
     #[schemars(schema_with = "super::schema::task_props_tools")]
     pub tools: IndexMap<String, TaskToolValue>,
+    /// run the task once per combination of these tool versions, e.g. `{ node = ["20", "22"] }`
+    #[serde(default)]
+    #[schemars(transform = crate::experimental::TASK_MATRIX.labels())]
+    pub matrix: IndexMap<String, Vec<String>>,
     /// do not display this task
     #[schemars(extend("default" = false))]
     pub hide: Option<bool>,
@@ -134,6 +138,10 @@ pub struct TaskDecl {
     /// timeout for this task
     #[serde(default)]
     pub timeout: Option<String>,
+    /// how many times to run the task's commands again after they fail; a task that fails and then passes is reported as flaky
+    #[serde(default)]
+    #[schemars(transform = crate::experimental::TASK_RETRY.labels())]
+    pub retry: Option<u32>,
     #[serde(default)]
     #[schemars(with = "Option<TaskLockDecl>")]
     pub lock: Option<TaskLock>,
@@ -261,9 +269,13 @@ pub struct TaskTemplate {
     #[serde(default)]
     pub tools: IndexMap<String, TaskToolValue>,
     #[serde(default)]
+    pub matrix: IndexMap<String, Vec<String>>,
+    #[serde(default)]
     pub usage: String,
     #[serde(default)]
     pub timeout: Option<String>,
+    #[serde(default)]
+    pub retry: Option<u32>,
     #[serde(default)]
     pub lock: Option<TaskLock>,
     #[serde(default)]

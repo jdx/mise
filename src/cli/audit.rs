@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use console::style;
 use eyre::{Result, ensure};
@@ -8,8 +8,7 @@ use serde::Serialize;
 
 use crate::args::ToolArg;
 use crate::audit::{self, Finding, Severity, Unchecked, sarif};
-use crate::config::Config;
-use crate::toolset::{ConfigScope, ToolsetBuilder};
+use crate::cli::project_tools::{ProjectTools, Resolution};
 use crate::ui::table::MiseTable;
 use crate::{dirs, exit};
 
@@ -125,23 +124,20 @@ impl Audit {
                 "TOOL@VERSION cannot be combined with --monorepo. Name the tool alone."
             );
         }
-        let config = Config::get().await?;
-        // One config per directory to audit.
-        let configs = if self.monorepo {
-            config.monorepo_config_hierarchies().await?
-        } else {
-            vec![config.clone()]
-        };
-        let scope = if self.no_global {
-            ConfigScope::LocalOnly
-        } else {
-            ConfigScope::All
-        };
-        let tool_set = self
-            .tool
-            .iter()
-            .map(|t| t.ba.clone())
-            .collect::<HashSet<_>>();
+        let ProjectTools {
+            configs,
+            items,
+            unresolved,
+            configured,
+            ..
+        } = ProjectTools::collect(
+            &self.tool,
+            self.monorepo,
+            self.no_global,
+            "mise audit",
+            Resolution::Toolset,
+        )
+        .await?;
         // The files each config includes, for SARIF to find a tool in.
         let mut includes = HashMap::new();
         for (path, cf) in configs.iter().flat_map(|c| &c.config_files) {
@@ -155,63 +151,6 @@ impl Audit {
                     .collect_vec()
             });
         }
-        let mut configured = HashSet::new();
-        let mut items = vec![];
-        let mut unresolved = IndexSet::new();
-        for dir_config in &configs {
-            let ts = ToolsetBuilder::new()
-                .with_args(&self.tool)
-                .with_scope(scope)
-                .build(dir_config)
-                .await?;
-            // Which backend a tool name stands for is read from the config of
-            // the current directory, so a directory that disagrees would be
-            // checked as the wrong tool.
-            for ba in ts
-                .versions
-                .keys()
-                .filter(|ba| tool_set.is_empty() || tool_set.contains(*ba))
-            {
-                ensure!(
-                    dir_config.aliased_backend(&ba.short) == config.aliased_backend(&ba.short),
-                    "not checked: [tool_alias] gives {} another backend in some directories of the \
-                     monorepo. Define it in the monorepo root's config, or run `mise audit` in each \
-                     directory.",
-                    ba.short
-                );
-            }
-            configured.extend(
-                ts.versions
-                    .iter()
-                    .filter(|(_, tvl)| !tvl.requests.is_empty())
-                    .map(|(ba, _)| ba.clone()),
-            );
-            items.extend(
-                ts.list_current_versions()
-                    .into_iter()
-                    .filter(|(_, tv)| tool_set.is_empty() || tool_set.contains(tv.ba()))
-                    // A version can resolve to another backend than its group's.
-                    .map(|(backend, tv)| (tv.backend().unwrap_or(backend), tv)),
-            );
-            // A version that failed to resolve was only warned about. Don't let
-            // it drop out of the audit unnoticed.
-            unresolved.extend(
-                ts.versions
-                    .iter()
-                    .filter(|(ba, _)| tool_set.is_empty() || tool_set.contains(*ba))
-                    .flat_map(|(ba, tvl)| {
-                        // Requests resolve in order, one version each, and
-                        // resolution stops at the first failure. Comparing the
-                        // requests themselves would not work: a lockfile can
-                        // rewrite a request's options.
-                        tvl.requests
-                            .iter()
-                            .skip(tvl.versions.len())
-                            .filter(|r| r.is_os_supported())
-                            .map(move |r| format!("{ba}@{}", r.version()))
-                    }),
-            );
-        }
         for t in &self.tool {
             let hint = if self.monorepo {
                 String::new()
@@ -224,6 +163,14 @@ impl Audit {
                 t.ba
             );
         }
+        let unresolved = unresolved
+            .iter()
+            .map(|(ba, request)| format!("{ba}@{}", request.version()))
+            .collect::<IndexSet<_>>();
+        let items = items
+            .into_iter()
+            .map(|(backend, tv, _)| (backend, tv))
+            .collect();
         let report = audit::scan(items).await?;
         let format = match self.format {
             _ if self.json => AuditFormat::Json,

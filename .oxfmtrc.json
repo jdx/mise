@@ -32,6 +32,7 @@
     "src/assets/bash_zsh_support/",
     "tasks.md",
     "test/data",
+    "test/fixtures/cyclonedx/*.json",
     "tmp",
     "release-notes/",
     "**/*.toml",

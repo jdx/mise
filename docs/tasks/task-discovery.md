@@ -77,9 +77,11 @@ like a project's task directories when you work under your home directory.
 ### Trust
 
 Loading a task file can run code when the file contains Tera template syntax,
-because mise renders templates while it loads tasks. In a directory with no
-trusted config file, such a file, or one that lists `secrets`, must be trusted
-before mise loads it, the same way an untrusted config file must be. In
+because mise renders templates while it loads tasks. Unless the project is
+trusted, such a file, or one that lists `secrets`, must be trusted before mise
+loads it, the same way an untrusted config file must be. A config file that is
+trusted only because `mise use` or `mise set` wrote it does not count: run
+`mise trust` to trust the project. In
 [paranoid mode](/paranoid.html), every task file outside global and system
 config needs trust of its own, bound to its content, also beside a trusted
 config: run `mise trust <file>` for each one. See [configuration trust](/security.html#configuration-trust).
