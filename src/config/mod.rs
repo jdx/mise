@@ -6904,7 +6904,7 @@ pub(crate) fn default_task_dirs_trusted_from(start: &Path) -> bool {
             || config_file::is_trusted(dir)
             || config_files_in_dir(dir)
                 .iter()
-                .any(|path| !is_global_config(path) && is_path_trusted(path))
+                .any(|path| !is_global_config(path) && config_file::vouches_for_project(path))
             || task_dirs.iter().all(|task_dir| {
                 // the files the task loader reads: TOML and executables
                 collect_task_files(task_dir, &[]).is_ok_and(|files| {
@@ -6988,7 +6988,7 @@ pub fn task_is_trusted(config: &Config, task: &Task) -> bool {
             // `$HOME`, which it does not vouch for
             !is_global_config(path)
                 && task.config_root.as_deref() == Some(cf.config_root().as_path())
-                && is_path_trusted(path)
+                && config_file::vouches_for_project(path)
         });
     base_is_trusted
         && task
@@ -10967,9 +10967,12 @@ fn resolve_task_include_plan(
     // Only the global loader passes default includes: they are global config's defaults, also
     // when no global config file exists and so none is at this root.
     let global_defaults = default_includes.is_some();
-    // a config can only vouch for task include files when it was actually
-    // trusted — safe configs load without trust and cannot vouch for anything
-    let require_task_include_trust = !configs.iter().any(|cf| is_path_trusted(cf.get_path()));
+    // a config can only vouch for task include files when its root was actually
+    // trusted — safe configs load without trust, and trust in one file, as a
+    // write records, vouches for nothing beside it
+    let require_task_include_trust = !configs
+        .iter()
+        .any(|cf| config_file::vouches_for_project(cf.get_path()));
     // `is_global` is whether the includes are global config's: the config that declared
     // them, not any config at this root, which a project config can share with global
     // config (`~/mise.toml`). Includes that cascade from an ancestor are a project's.
@@ -11260,8 +11263,8 @@ pub(crate) fn ensure_remote_task_source_pinned(source: &str) -> Result<()> {
 /// A downloaded remote task file renders like a local one, so it needs the
 /// trust of the config that names it under the same rule as a local include.
 pub(crate) fn trust_check_remote_task_file(config_source: &Path, file: &Path) -> Result<()> {
-    if !is_path_trusted(config_source) && remote_task_file_requires_trust(file) {
-        trust_check(config_source)?;
+    if remote_task_file_requires_trust(file) {
+        config_file::trust_check_project(config_source)?;
     }
     Ok(())
 }

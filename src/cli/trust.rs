@@ -617,7 +617,27 @@ pub(super) fn untrust_config_file(
     } else if is_global_config(&path) {
         vec![]
     } else {
-        recorded_nested_roots(&roots)
+        // A config write records trust for the file it wrote, so those records go with the
+        // project's as well.
+        let mut recorded = recorded_nested_roots(&roots);
+        if let Some(project) = roots.first() {
+            // Only records of files: a directory below the project is a nested root, found
+            // above, or a project of its own that keeps its trust.
+            recorded.extend(
+                config_file::trusted_configs_of_project(project)
+                    .into_iter()
+                    .filter(|recorded| !recorded.is_dir()),
+            );
+        }
+        recorded
+            .into_iter()
+            .filter(|recorded| {
+                !roots
+                    .iter()
+                    .any(|root| root.canonicalize().is_ok_and(|root| root == *recorded))
+            })
+            .unique()
+            .collect()
     };
     // In paranoid mode a project whose only configs are reached through links has none to revoke.
     if roots.is_empty() && recorded.is_empty() {
@@ -633,12 +653,9 @@ pub(super) fn untrust_config_file(
     for identity in &recorded {
         config_file::untrust_recorded(identity)?;
     }
-    // `mise trust` also approved the file itself when only `env_files` is on.
-    if path.is_file()
-        && path != cfr
-        && Settings::get().paranoid.env_files()
-        && !Settings::get().paranoid.config()
-    {
+    // The file named may have a record of its own, from a config write or because `mise trust`
+    // approved it as well as its root when only `env_files` is on.
+    if path.is_file() && path != cfr && !Settings::get().paranoid.config() {
         config_file::untrust(&path)?;
     }
     let untrusted: Vec<PathBuf> = roots
@@ -1255,9 +1272,13 @@ impl Trust {
     }
 
     fn show(&self) -> Result<()> {
-        let trusted = config::load_config_paths(&self.config_filenames, true)
+        let paths: Vec<PathBuf> = config::load_config_paths(&self.config_filenames, true)
             .into_iter()
             .filter(|p| !is_global_config(p))
+            .collect();
+        let trusted = paths
+            .iter()
+            .cloned()
             .unique_by(|p| config_trust_root(p))
             // The same check as loading: in paranoid mode a linked config's target record does
             // not count, and `trusted_config_paths` can trust the project that holds the link.
@@ -1269,18 +1290,25 @@ impl Trust {
                 } else {
                     !needs_trust(&root)
                 };
-                (display_path_escaped(&root), trusted)
+                (root, trusted)
             })
             .rev()
             .collect::<Vec<_>>();
         if trusted.is_empty() {
             info!("No trusted config files found.");
         }
-        for (dp, trusted) in trusted {
+        for (root, trusted) in trusted {
+            let dp = display_path_escaped(&root);
             if trusted {
                 miseprintln!("{dp}: trusted");
             } else {
                 miseprintln!("{dp}: untrusted");
+                // A file in an untrusted root can be trusted by itself, as one mise wrote is.
+                for file in paths.iter().filter(|p| {
+                    **p != root && config_trust_root(p) == root && config_file::is_path_trusted(p)
+                }) {
+                    miseprintln!("{}: trusted", display_path_escaped(file));
+                }
             }
         }
         Ok(())

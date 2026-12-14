@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# mise tasks add and mise tasks set trust the config root they write, as mise set does, and say so.
+# mise tasks add and mise tasks set trust the config file they write, as mise set does, and say so.
 export MISE_TRUSTED_CONFIG_PATHS=""
 export MISE_YES=0
 unset CI GITHUB_ACTIONS GITHUB_ACTION 2>/dev/null || true
@@ -15,11 +15,10 @@ assert_json "mise tasks add --json build -- make" "{
   \"path\": \"$PWD/mise.toml\",
   \"table\": {\"run\": \"make\"},
   \"newly_trusted\": true,
-  \"trust_root\": \"$PWD\",
+  \"trust_root\": \"$PWD/mise.toml\",
   \"dry_run\": false
 }"
-assert_contains "mise trust --show" "trusted"
-assert_not_contains "mise trust --show" "untrusted"
+assert_contains "mise trust --show" "mise.toml: trusted"
 assert_json "mise tasks set --json build --hide" "{
   \"task\": \"build\",
   \"action\": \"updated\",
@@ -31,10 +30,10 @@ assert_json "mise tasks set --json build --hide" "{
 }"
 cd .. || exit 1
 
-echo "=== the human output names the trusted root ==="
+echo "=== the human output names the trusted file ==="
 mkdir human
 cd human || exit 1
-assert_contains "mise tasks add build -- make 2>&1" "trusted ~/workdir/human so that mise loads ~/workdir/human/mise.toml"
+assert_contains "mise tasks add build -- make 2>&1" "trusted ~/workdir/human/mise.toml; "
 assert_not_contains "mise tasks add lint -- make lint 2>&1" "trusted"
 cd .. || exit 1
 

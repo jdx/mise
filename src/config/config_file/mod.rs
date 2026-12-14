@@ -885,6 +885,19 @@ pub fn is_path_trusted(path: &Path) -> bool {
     is_trusted_given_link(path, config_root::linked_project(path))
 }
 
+/// Whether trust in the config at `path` also covers what else its project holds: task files,
+/// the files a config names, and a virtualenv or other directory in it.
+///
+/// That takes trust in the config's root. A file can also be trusted by itself, as the one
+/// `mise set` writes is (see [`trust_after_write`]). That decides about the file alone: it loads
+/// as trusted and speaks for nothing beside it.
+pub fn vouches_for_project(path: &Path) -> bool {
+    is_path_trusted(path)
+        && (config::is_global_config(path)
+            || is_trusted(&config_trust_root(path))
+            || is_trusted_via_config_paths(path))
+}
+
 /// [`is_path_trusted`] for `path`, a file the caller knows is a script, such as the one a task
 /// runs, which [`config_root::linked_project_of_script`] judges whatever its name.
 pub fn is_script_trusted(path: &Path) -> bool {
@@ -920,7 +933,7 @@ pub fn is_project_dir_trusted(config: &Config, dir: &Path) -> bool {
     let trusted_config_here = config.config_files.iter().any(|(path, cf)| {
         cf.project_root().as_deref() == Some(dir)
             && !config::is_project_link_to_global_config(path)
-            && is_path_trusted(path)
+            && vouches_for_project(path)
     });
     trusted_config_here || (!Settings::get().paranoid.config() && is_trusted(dir))
 }
@@ -1128,6 +1141,16 @@ fn trust_and_reload_settings_or_roll_back(config_root: &Path) -> eyre::Result<()
 /// Checks whether a config may load, prompting for trust when appropriate.
 /// Automatic yes decisions cannot grant trust in paranoid mode.
 pub fn trust_check(path: &Path) -> eyre::Result<()> {
+    trust_check_unless(path, is_path_trusted)
+}
+
+/// [`trust_check`] for a use of config `path` that reaches beyond the file itself, such as
+/// rendering a task file it names: it asks unless the config [`vouches_for_project`].
+pub(crate) fn trust_check_project(path: &Path) -> eyre::Result<()> {
+    trust_check_unless(path, vouches_for_project)
+}
+
+fn trust_check_unless(path: &Path, decided: fn(&Path) -> bool) -> eyre::Result<()> {
     // In safe mode, config is inert (no code execution, no env injection — see
     // MISE_SAFE / the `safe` setting), so loading an untrusted config is
     // harmless and no trust is required. `safe` is global-only, so a project
@@ -1168,7 +1191,7 @@ pub fn trust_check(path: &Path) -> eyre::Result<()> {
     let strict = STRICT_TRUST.load(Ordering::Relaxed);
     // No command is exempt: `mise trust` decides about config without loading it, and the
     // word `trust` in argv says nothing about who is asking (`docker trust …` through a shim).
-    if is_path_trusted(path) || mise_util::testing::in_tests() {
+    if decided(path) || mise_util::testing::in_tests() {
         return Ok(());
     }
     if *REQUIRE_EXPLICIT_TRUST {
@@ -2070,8 +2093,11 @@ fn has_trust_hash(path: &Path) -> bool {
     TrustRecord::find(&record_identity(path)).has_hash()
 }
 
-/// Records trust for the root of a config file mise has just written for the user, as
-/// `mise use` and `mise set` do. Safe mode loads config without a trust decision, so a write
+/// Records trust for a config file mise has just written for the user, as `mise use` and
+/// `mise set` do. The write is a decision about that file, so the record is the file's own: a
+/// record for its config root would also cover files in the project that nobody was asked
+/// about, such as task files, or a config that only another directory's `.miserc.toml` lists.
+/// Only a root that is trusted already keeps being recorded as a whole. Safe mode loads config without a trust decision, so a write
 /// there has none to record and leaves trust as it was. Global config is trusted without a
 /// record, and its trust root is the home directory: a record for it would trust a project
 /// in `~`, and clear a decision to ignore that project.
@@ -2093,12 +2119,17 @@ pub fn trust_after_write(before: TrustBeforeWrite, written: &str) -> Result<()> 
         // added. One the file had already, bound to the content the write replaced, is renewed
         // for the new content.
         AfterWrite::Renew(destination) => renew_trust_record(&destination, written)?,
-        AfterWrite::Record { root, file } => {
-            rm_ignored_record(&root)?;
-            let hash = file.then(|| hash::hash_sha256_to_str(written));
-            write_trust_record(&root, hash, false)?;
-            if !before.trusted {
-                granted_resolved_root(root);
+        AfterWrite::Record {
+            record,
+            project,
+            content_bound,
+        } => {
+            rm_ignored_record(&project)?;
+            rm_ignored_record(&record)?;
+            let hash = content_bound.then(|| hash::hash_sha256_to_str(written));
+            write_trust_record(&record, hash, false)?;
+            if !before.trusted && record == project {
+                granted_resolved_root(record);
             }
         }
     }
@@ -2120,15 +2151,35 @@ enum AfterWrite {
     /// Renew the paranoid record of this resolved file outside the project: see
     /// [`renewable_destination`].
     Renew(PathBuf),
-    /// Record trust for `root`, the write's trust root resolved. In paranoid mode that is the
-    /// file the write goes to, and the record is bound to its content (`file`).
-    Record { root: PathBuf, file: bool },
+    /// Record trust for `record`, resolved: the file the write goes to, or its config root when
+    /// that root is trusted already. `project` is the config root, whose ignore the write lifts.
+    /// In paranoid mode both are the file, and the record is bound to its content.
+    Record {
+        record: PathBuf,
+        project: PathBuf,
+        content_bound: bool,
+    },
 }
 
 impl TrustBeforeWrite {
     /// Whether the trust [`trust_after_write`] records was there before the write.
     pub fn trusted(&self) -> bool {
         self.trusted
+    }
+
+    /// What the write of `path` records trust for, spelled as the caller knows it: the file, or
+    /// its config root when that was trusted already. `None` when there is nothing to record.
+    pub fn recorded_for(&self, path: &Path) -> Option<PathBuf> {
+        match &self.after {
+            AfterWrite::Record {
+                record, project, ..
+            } => Some(if record == project {
+                config_trust_root(path)
+            } else {
+                path.to_path_buf()
+            }),
+            AfterWrite::Nothing | AfterWrite::Renew(_) => None,
+        }
     }
 }
 
@@ -2165,48 +2216,56 @@ fn renew_trust_record(destination: &Path, written: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether the trust [`trust_after_write`] records for `path` is already there, asked before the
-/// write. It has to be asked then: in paranoid mode the record is the file's own and bound to its
+/// Whether `path` is trusted already, asked before the write. It has to be asked then: in paranoid mode the record is the file's own and bound to its
 /// content, so once the write changes the file it no longer counts. The file's trust in paranoid
 /// mode is also the trust loading goes by, a linked project's `trusted_config_paths` included.
-/// Otherwise the record is the config root's, so the root's own trust has to be there already
-/// too: a file record does not make the root's new record trust from before. Either way the file
-/// has to load as trusted, so a nested root of an ignored project, which its directory's trust
-/// does not cover, counts as newly trusted.
+/// Otherwise the config root's own trust has to be there already: a file's record is not trust
+/// in its root. Either way the file has to load as trusted, so a nested root of an ignored
+/// project, which its directory's trust does not cover, counts as newly trusted.
 ///
 /// It also decides, before the write, which record [`trust_after_write`] writes and for which
 /// resolved path. `destination` is the file [`checked_write_destination`] approved for the
-/// write, which is asked about rather than where `path` leads now. In paranoid mode the record
-/// is that file's own; otherwise it is the trust root's, resolved now. A write through a link
+/// write, which is asked about rather than where `path` leads now. The record is that file's
+/// own unless its root is trusted already, in which case it is the root's. A write through a link
 /// out of the project adds no record and only renews one the destination had: see
 /// [`renewable_destination`].
 pub fn trusted_before_write(path: &Path, destination: &Path) -> TrustBeforeWrite {
     // Asked of the settings first: `config_trust_root` takes the file as the root in paranoid
     // mode only once they are loaded.
-    let file = Settings::get().paranoid.config();
+    let content_bound = Settings::get().paranoid.config();
     let config_root = config_trust_root(path);
-    let trusted = is_path_trusted(path) && (file || is_trusted(&config_root));
+    let root_trusted = !content_bound && is_trusted(&config_root);
+    let trusted = is_path_trusted(path) && (content_bound || root_trusted);
     let after = if Settings::safe_mode() || config::is_global_config_write(path) {
         AfterWrite::Nothing
     } else if write_leaves_its_project(path, destination) {
         renewable_destination(destination).map_or(AfterWrite::Nothing, AfterWrite::Renew)
     } else {
-        let root = if file { destination } else { &config_root };
+        let record = record_identity(if root_trusted {
+            &config_root
+        } else {
+            destination
+        });
         AfterWrite::Record {
-            root: record_identity(root),
-            file,
+            project: if content_bound {
+                record.clone()
+            } else {
+                record_identity(&config_root)
+            },
+            record,
+            content_bound,
         }
     };
     TrustBeforeWrite { trusted, after }
 }
 
-/// Asks for the trust that [`trust_after_write`] is about to record, before the write.
+/// Asks for the trust a write needs, before the write.
 ///
-/// That record is for the whole config root, so it also covers the other config files there.
+/// The other config files in the config root are asked about as well as the one written.
 /// A command that loads the full config (`mise use`) has checked them already, but `mise set`,
-/// `mise unset` and `mise tasks add` read only the file they edit: a sibling mise refused to
-/// load (`mise.local.toml`, `.config/mise/conf.d/*.toml`, a profile of another `MISE_ENV`)
-/// would start to load without anyone having decided to trust it. Each one that needs trust
+/// `mise unset` and `mise tasks add` read only the file they edit, and would otherwise leave a
+/// sibling mise refuses to load (`mise.local.toml`, `.config/mise/conf.d/*.toml`, a profile of
+/// another `MISE_ENV`) to be found later. Each one that needs trust
 /// goes through [`trust_check`], which prompts, or fails without a terminal, like any other
 /// untrusted config. So does the file itself, for a writer that edits it as text.
 ///
@@ -2302,7 +2361,7 @@ fn write_leaves_its_project(path: &Path, destination: &Path) -> bool {
 fn trusted_before_this_command(path: &Path, linked_project: Option<&Path>) -> bool {
     match linked_project {
         Some(project) => is_trusted(project) && !trusted_by_this_command(project),
-        None => is_path_trusted(path) && !trusted_by_this_command(&config_trust_root(path)),
+        None => vouches_for_project(path) && !trusted_by_this_command(&config_trust_root(path)),
     }
 }
 
@@ -3785,8 +3844,9 @@ mod tests {
         assert_eq!(
             before.after,
             AfterWrite::Record {
-                root: destination.clone(),
-                file: true
+                record: destination.clone(),
+                project: destination.clone(),
+                content_bound: true
             }
         );
         std::fs::write(&destination, written).unwrap();
@@ -3809,13 +3869,15 @@ mod tests {
         untrust(&path).unwrap();
         Settings::reset(None);
 
-        // Without paranoid mode the record is the project's, resolved before the write: a
-        // project directory swapped for a link meanwhile does not move it to where that leads.
+        // Without paranoid mode a trusted project's record stays its own, resolved before the
+        // write: a project directory swapped for a link meanwhile does not move it to where
+        // that leads.
         let destination = checked_write_destination(&path).unwrap();
         let before = trusted_before_write(&path, &destination);
         let decided = AfterWrite::Record {
-            root: proj.clone(),
-            file: false,
+            record: proj.clone(),
+            project: proj.clone(),
+            content_bound: false,
         };
         assert_eq!(before.after, decided);
         std::fs::write(&destination, written).unwrap();

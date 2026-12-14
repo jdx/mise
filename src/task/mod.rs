@@ -1638,7 +1638,7 @@ impl Task {
     }
 
     fn sources_are_trusted(&self, config: &Config) -> bool {
-        use crate::config::config_file::{is_path_trusted, is_trusted};
+        use crate::config::config_file::{is_path_trusted, is_trusted, vouches_for_project};
         let safe_mode = config::Settings::safe_mode();
         let trusted = |path: &Path| {
             self.config_source_is_global(path) || (!safe_mode && is_path_trusted(path))
@@ -1650,7 +1650,7 @@ impl Task {
                         || config.config_files.values().chain(&self.cf).any(|cf| {
                             cf.config_root() == root
                                 && !config::is_global_config(cf.get_path())
-                                && is_path_trusted(cf.get_path())
+                                && vouches_for_project(cf.get_path())
                         })
                 })
         };
