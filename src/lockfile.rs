@@ -8614,7 +8614,11 @@ pub(crate) fn generation_will_lock_graph(config: &Config, tv: &ToolVersion) -> R
     else {
         return Ok(false);
     };
-    if config.tool_config_locked(source) {
+    // `mise use` installs before it saves a new config file, and the lock pass
+    // that follows applies the policy of that file's root.
+    if source.path().is_some_and(|path| {
+        crate::config::tool_config_locked_once_saved(&config.config_files, path)
+    }) {
         return Ok(false);
     }
     let Some((path, _)) = lockfile_path_for_tool_source(config, source) else {

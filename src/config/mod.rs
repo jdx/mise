@@ -99,6 +99,21 @@ pub fn tool_config_locked_in(config_files: &ConfigMap, path: &Path) -> bool {
     let Some(root) = config_files.get(path).map(|cf| cf.config_root()) else {
         return false;
     };
+    tool_config_locked_at_root(config_files, path, &root)
+}
+/// [`tool_config_locked_in`] for a config that may not be saved yet, such as the
+/// one `mise use` is about to create: the policy its root will put it under.
+pub(crate) fn tool_config_locked_once_saved(config_files: &ConfigMap, path: &Path) -> bool {
+    if is_override_config(path) {
+        return false;
+    }
+    let root = match config_files.get(path) {
+        Some(cf) => cf.config_root(),
+        None => config_file::config_root::config_root(path),
+    };
+    tool_config_locked_at_root(config_files, path, &root)
+}
+fn tool_config_locked_at_root(config_files: &ConfigMap, path: &Path, root: &Path) -> bool {
     // The global config root defaults to $HOME, which can also be the
     // config_root of a local config stored directly in $HOME. Keep those
     // conceptual roots separate even when their path values coincide.

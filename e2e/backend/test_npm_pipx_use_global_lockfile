@@ -34,3 +34,12 @@ MISE_LOCKFILE=0 mise -C "$HOME" exec pipx:pycowsay@0.0.0.1 -- pycowsay hi
 mise use -g pipx:pycowsay@0.0.0.1
 assert_not_contains "mise ls pipx:pycowsay" "(missing)"
 assert_contains "mise -C '$HOME' exec -- pycowsay hi" "hi"
+
+# A config file `mise use` has yet to create is already under its root's
+# `tool_config.locked`, so the lockfile will not record a graph: install none.
+mkdir locked-root
+printf '[tool_config]\nlocked = true\n' >locked-root/mise.toml
+echo 'lockfile_version = 5' >locked-root/mise.local.lock
+mise -C locked-root use -p mise.local.toml npm:cowsay@1.4.0
+assert_not_contains "cat locked-root/mise.local.lock" "cowsay"
+assert_fail "compgen -G '$MISE_DATA_DIR/installs/npm-cowsay/1.4.0~aube~*'"
