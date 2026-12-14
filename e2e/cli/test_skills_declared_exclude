@@ -140,6 +140,15 @@ assert_fail "cd packages/a && mise skills upgrade pdf" "did not match any config
 assert "cmp mise.lock mise.lock.before"
 mv root.toml mise.toml
 
+# And one of several that cannot be read, which discovery only warns about.
+cp mise.toml root.toml
+ln -s loop loop
+sed 's|\["packages/\*"\]|["packages/*", "loop/c"]|' root.toml >mise.toml
+assert_fail "cd packages/a && mise skills upgrade pdf" "cannot read"
+assert "cmp mise.lock mise.lock.before"
+mv root.toml mise.toml
+rm loop
+
 # The same for a directory entry that both projects take.
 for package in a:scripts b:refs; do
   printf '%s\n' '[skills.all]' "source = \"git::$url\"" 'ref = "main"' 'path = "skills/*"' \

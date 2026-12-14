@@ -1711,7 +1711,7 @@ async fn altered_sharing(
     path: &Path,
     declaration: &Declaration,
 ) -> Result<Vec<Declaration>> {
-    if !config.has_monorepo_config_roots() {
+    if !config.readable_monorepo_config_roots()? {
         return Ok(vec![]);
     }
     let files = config.monorepo_lockfile_union().await?.config_files;

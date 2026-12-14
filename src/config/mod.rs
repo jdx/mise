@@ -1298,12 +1298,18 @@ impl Config {
         self.monorepo_config_root_dirs(Some(filenames))
     }
 
-    /// Whether `[monorepo].config_roots` names anything, whether or not it can
-    /// be resolved.
-    pub(crate) fn has_monorepo_config_roots(&self) -> bool {
-        find_monorepo_config(&self.config_files)
-            .and_then(|config| config.monorepo.config_roots)
-            .is_some_and(|roots| !roots.is_empty())
+    /// Whether `[monorepo].config_roots` names anything, an error if part of
+    /// what it names cannot be read. Discovery only warns about such a part and
+    /// goes on without it, which is not enough where every project matters.
+    pub(crate) fn readable_monorepo_config_roots(&self) -> Result<bool> {
+        let Some(config) = find_monorepo_config(&self.config_files) else {
+            return Ok(false);
+        };
+        let patterns = config.monorepo.config_roots.unwrap_or_default();
+        for pattern in &patterns {
+            check_config_root_readable(&config.root, pattern)?;
+        }
+        Ok(!patterns.is_empty())
     }
 
     /// Resolve `[monorepo].config_roots`.
@@ -2656,6 +2662,34 @@ fn monorepo_config_root_dirs_for(
         bail!("[monorepo].config_roots did not match any config roots");
     }
     Ok(roots)
+}
+
+/// Fail on a directory of a `config_roots` pattern that is there and cannot be
+/// read. One that is not there holds no project.
+fn check_config_root_readable(root: &Path, pattern: &str) -> Result<()> {
+    let readable = |dir: &Path| match std::fs::read_dir(dir) {
+        Err(err)
+            if !matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Err(err)
+                .wrap_err_with(|| format!("[monorepo].config_roots: cannot read {}", dir.display()))
+        }
+        _ => Ok(()),
+    };
+    let literal: PathBuf = Path::new(pattern)
+        .components()
+        .take_while(|part| !part.as_os_str().to_string_lossy().contains('*'))
+        .collect();
+    readable(&root.join(literal))?;
+    if pattern.contains('*') {
+        for entry in glob::glob(&root.join(pattern).to_string_lossy())? {
+            readable(&entry?)?;
+        }
+    }
+    Ok(())
 }
 
 static MONOREPO_LOCKFILE_ROOT_FROM_DIR: Lazy<Mutex<HashMap<PathBuf, Option<PathBuf>>>> =
