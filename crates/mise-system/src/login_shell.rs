@@ -5,7 +5,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use eyre::Result;
+use eyre::{Result, WrapErr};
 
 /// The shell as written in config: an absolute path, or a bare name such as
 /// `fish` that is resolved to an executable when the shell is checked or applied.
@@ -295,6 +295,10 @@ struct SudoAttempt {
 /// used sudo here. A failure of `chsh` itself stays
 /// an error, since the user's own `chsh` would only ask for a password and
 /// then fail the same way.
+///
+/// When the user's own `chsh` fails as well, the error carries what the sudo
+/// attempt wrote: if that was a failure of `chsh` taken for a refusal by
+/// sudo, it is the message that explains both.
 fn chsh_through_sudo(
     command: &str,
     user_name: &str,
@@ -310,21 +314,41 @@ fn chsh_through_sudo(
             }
             eyre::bail!("`{command}` failed");
         }
+        Ok(attempt) if attempt.stderr.trim().is_empty() => "no message".to_string(),
         Ok(attempt) => attempt.stderr.trim().replace('\n', "; "),
         Err(error) => format!("{error:#}"),
     };
     info!("login_shell: sudo did not run chsh ({reason}), running chsh as {user_name}");
-    own_chsh()
+    own_chsh().wrap_err_with(|| {
+        format!(
+            "login_shell: `{command}` did not run ({reason}), and chsh as {user_name} failed too"
+        )
+    })
 }
 
+/// What shadow's `chsh` writes without its name in front (`src/chsh.c`), on
+/// paths that root reaches: a denial by SELinux policy, a failed `setuid(0)`,
+/// and, in builds that read the shell lists with libeconf, a list that cannot
+/// be read.
+const UNPREFIXED_CHSH_FAILURES: &[&str] = &[
+    "You may not change the shell for ",
+    "Cannot change ID to root.",
+    "Cannot parse shell files: ",
+    "Cannot evaluate entries in shell files: ",
+];
+
 /// Whether `chsh` ran and failed, rather than sudo refusing to run it. `chsh`
-/// starts its messages with its name on Linux (shadow, util-linux) and macOS;
-/// sudo starts its own with `sudo:` or `Sorry,`. Anything else counts as sudo
-/// not running it, so that the user's own `chsh` gets its turn.
+/// starts its messages with its name on Linux (shadow, util-linux) and macOS,
+/// apart from [`UNPREFIXED_CHSH_FAILURES`]; sudo starts its own with `sudo:`
+/// or `Sorry,`. Anything else counts as sudo not running it, so that the
+/// user's own `chsh` gets its turn.
 fn chsh_reported_failure(stderr: &str) -> bool {
-    stderr
-        .lines()
-        .any(|line| line.trim_start().starts_with("chsh:"))
+    stderr.lines().map(str::trim_start).any(|line| {
+        line.starts_with("chsh:")
+            || UNPREFIXED_CHSH_FAILURES
+                .iter()
+                .any(|message| line.starts_with(message))
+    })
 }
 
 #[cfg(unix)]
@@ -744,10 +768,19 @@ mod tests {
             Err(eyre::eyre!("chsh exited with non-zero status: exit code 1")),
         );
         assert!(ran_own);
+        // the error names both attempts, so the first is never lost
+        let error = result.unwrap_err();
+        let chain: Vec<String> = error.chain().map(|cause| cause.to_string()).collect();
         assert_eq!(
-            result.unwrap_err().to_string(),
-            "chsh exited with non-zero status: exit code 1"
+            chain,
+            [
+                "login_shell: `sudo -n chsh -s /usr/bin/zsh alice` did not run (sudo: a password is required), and chsh as alice failed too",
+                "chsh exited with non-zero status: exit code 1",
+            ]
         );
+        // sudo said nothing
+        let (result, _) = through_sudo(sudo_attempt(false, ""), Err(eyre::eyre!("no")));
+        assert!(result.unwrap_err().to_string().contains("(no message)"));
     }
 
     #[test]
@@ -756,6 +789,12 @@ mod tests {
             "chsh: user 'alice' does not exist in /etc/passwd\n",
             "chsh: cannot lock /etc/passwd; try again later.\n",
             "chsh: /usr/bin/zhs: non-standard shell\n",
+            // shadow writes these without its name; the first is an SELinux
+            // denial, which root gets too
+            "You may not change the shell for 'alice'.\n",
+            "Cannot change ID to root.\n",
+            "Cannot parse shell files: Parse error",
+            "Cannot evaluate entries in shell files: Key not found",
         ] {
             let (result, ran_own) = through_sudo(sudo_attempt(false, failure), Ok(()));
             assert_eq!(

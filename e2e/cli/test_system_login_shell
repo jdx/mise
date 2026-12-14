@@ -185,6 +185,9 @@ EOF
     assert "cat '$CHSH_LOG'" "-s $shell"
   done
 
+  # and when the user's own chsh fails too, the error still says what sudo said
+  assert_fail "FAKE_SUDO=listed FAKE_CHSH_FAIL=1 MISE_LOG_LEVEL=error mise bootstrap user apply --yes" "did not run (sudo: a password is required), and chsh as $user failed too"
+
   # sudo is turned off: it is not tried
   rm -f "$SUDO_LOG" "$CHSH_LOG"
   assert_succeed "FAKE_SUDO=nopasswd MISE_SYSTEM_PACKAGES_SUDO=0 mise bootstrap user apply --yes"
