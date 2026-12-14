@@ -20,6 +20,8 @@ export const values: Record<string, string> = {
   "skills.<key>.ref": '"main"',
   "skills.<key>.exclude": '["scripts/**"]',
   "skills.<key>.patches": '["patches/web-design-guidelines.patch"]',
+  "skills.<key>.frontmatter": "{ disable-model-invocation = true }",
+  "skills.<key>.frontmatter_remove": '["allowed-tools"]',
   "skills.<key>.dirs": '[".claude/skills"]',
 
   // ---------------------------------------------------------------- tools

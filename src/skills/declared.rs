@@ -14,6 +14,7 @@ use jiff::Timestamp;
 use mise_config::skills::{self, Exclude, SkillDecl, group_dir};
 
 mod add;
+mod frontmatter;
 mod git;
 mod group;
 mod patch;
@@ -74,8 +75,9 @@ impl Origin {
 
 /// Where fetched skills are kept, as
 /// `github.com/<owner>/<repo>/<commit>/<path>/<name>`, with the repository path
-/// encoded as one directory. A skill with `exclude` or `patches` is kept as it
-/// is linked in `github.com/<owner>/<repo>/patched/<digest>/<name>` too.
+/// encoded as one directory. A skill with `exclude`, `patches` or `frontmatter`
+/// changes is kept as it is linked in
+/// `github.com/<owner>/<repo>/patched/<digest>/<name>` too.
 pub(super) fn store_dir() -> PathBuf {
     dirs::DATA.join("skills")
 }
@@ -151,7 +153,8 @@ struct Fetched {
     /// The digest of the files fetched, which the lockfile records.
     checksum: String,
     /// The directory to link: the files fetched, or a copy of them without
-    /// the entry's excluded files and with its patches applied.
+    /// the entry's excluded files and with its patches and frontmatter changes
+    /// applied.
     dir: PathBuf,
 }
 
@@ -423,11 +426,6 @@ impl Declaration {
             .collect()
     }
 
-    /// Whether the entry links a copy that differs from the files fetched.
-    fn is_altered(&self) -> bool {
-        !self.decl.exclude.is_empty() || !self.decl.patches.is_empty()
-    }
-
     fn exclude(&self) -> Result<Exclude> {
         Ok(Exclude::new(&self.decl.exclude)?)
     }
@@ -484,15 +482,17 @@ impl Declaration {
     }
 
     /// Where the skill at `commit` is kept without the excluded files and with
-    /// `patches` applied. The digest covers what those files come from, so a
-    /// changed glob or patch makes another copy and never alters one a project
-    /// links.
+    /// `patches` and the frontmatter changes applied. The digest covers what
+    /// those files come from, so a changed glob, patch or key makes another
+    /// copy and never alters one a project links.
     fn patched_dir(&self, commit: &str, patches: &[(PathBuf, Vec<u8>)]) -> PathBuf {
         let mut hasher = blake3::Hasher::new();
         let path = self.path();
+        let frontmatter = frontmatter::digest_parts(&self.decl);
         let parts = [commit.as_bytes(), path.as_bytes()]
             .into_iter()
-            .chain(patches.iter().map(|(_, patch)| patch.as_slice()));
+            .chain(patches.iter().map(|(_, patch)| patch.as_slice()))
+            .chain(frontmatter.iter().map(String::as_bytes));
         for part in parts {
             hasher.update(&(part.len() as u64).to_le_bytes());
             hasher.update(part);
@@ -512,9 +512,9 @@ impl Declaration {
     }
 
     /// `fetched` as the entry links it: the fetched files, or the copy its
-    /// `exclude` and `patches` make, if that is in the store.
+    /// `exclude`, patches and frontmatter changes make, if that is in the store.
     fn as_linked(&self, fetched: Fetched) -> Option<Fetched> {
-        if !self.is_altered() {
+        if !self.decl.changes_files() {
             return Some(fetched);
         }
         let patches = self.read_patches().ok()?;
@@ -524,9 +524,10 @@ impl Declaration {
     }
 
     /// Leave the excluded files out of the fetched skill and apply the entry's
-    /// patches, in a copy of its own, unless that copy is already in the store.
+    /// patches and then its frontmatter changes, in a copy of its own, unless
+    /// that copy is already in the store.
     fn alter(&self, fetched: Fetched, pr: &dyn SingleReport) -> Result<Fetched> {
-        if !self.is_altered() {
+        if !self.decl.changes_files() {
             return Ok(fetched);
         }
         self.warn_unmatched(&fetched.dir, &fetched.pin);
@@ -534,10 +535,11 @@ impl Declaration {
         let dest = self.patched_dir(&fetched.pin.commit, &patches);
         let _lock = store_lock(&dest).lock()?;
         if finished_digest(&dest).is_none() {
-            pr.set_message(if self.decl.patches.is_empty() {
-                "leave out excluded files".into()
-            } else {
-                "apply patches".into()
+            let patches_only = !self.decl.changes_frontmatter();
+            pr.set_message(match (self.decl.patches.is_empty(), patches_only) {
+                (true, true) => "leave out excluded files".into(),
+                (false, true) => "apply patches".into(),
+                _ => "apply changes".into(),
             });
             let exclude = self.exclude()?;
             let staging = packslip::staging_dir(&dest)?;
@@ -558,6 +560,13 @@ impl Declaration {
                     "the patches of skill {} leave it without SKILL.md",
                     self.name
                 );
+                frontmatter::apply(&staging, &self.decl).wrap_err_with(|| {
+                    format!(
+                        "could not change the frontmatter of skill {} at {}",
+                        self.name,
+                        fetched.pin.label()
+                    )
+                })?;
                 Ok((tree_digest(&staging)?, sources_digest(&staging)?))
             })();
             put_in_store(&staging, &dest, built, &self.name)?;
@@ -569,7 +578,7 @@ impl Declaration {
     }
 
     /// Whether the store's copy of the skill, or of the skill with its patches
-    /// applied, was changed after mise wrote it.
+    /// and frontmatter changes applied, was changed after mise wrote it.
     fn edited(&self) -> bool {
         self.known().is_some_and(|pin| {
             is_edited(&self.skill_dir(&pin.commit))
@@ -622,13 +631,19 @@ impl Declaration {
             format!("its files were changed after mise fetched them; {next}")
         } else if !Settings::get().skills.fetch {
             "skills.fetch is off, so mise does not fetch it".into()
-        } else if self.is_altered() && self.known().is_some_and(|pin| self.stored(&pin).is_some()) {
-            let what = if self.decl.patches.is_empty() {
-                "its excluded files are not left out yet"
-            } else {
-                "its patches are not applied yet"
+        } else if self.decl.changes_files()
+            && self.known().is_some_and(|pin| self.stored(&pin).is_some())
+        {
+            let what = match (
+                !self.decl.patches.is_empty(),
+                self.decl.changes_frontmatter(),
+            ) {
+                (false, false) => "excluded files are not left out",
+                (true, false) => "patches are not applied",
+                (false, true) => "frontmatter changes are not applied",
+                (true, true) => "patches and frontmatter changes are not applied",
             };
-            format!("{what}; run `mise install` to apply them")
+            format!("its {what} yet; run `mise install` to apply them")
         } else {
             "run `mise install` to fetch it".into()
         }
@@ -714,8 +729,9 @@ impl Declaration {
         })
     }
 
-    /// What a lock entry records of the declaration. Patches are not part of
-    /// it, so projects that patch one skill differently share an entry.
+    /// What a lock entry records of the declaration. Patches and frontmatter
+    /// changes are not part of it, so projects that change one skill
+    /// differently share an entry.
     fn lock_key(&self) -> (&str, &str, String, Option<&str>, Option<&str>) {
         (
             &self.name,
@@ -956,6 +972,29 @@ fn collect(
         }
     }
     Ok(declarations)
+}
+
+/// Every declaration that writes the lockfile at `path`. Global and project
+/// ones are weighed apart, as each links its own skill of a name, even where
+/// the global config's root is a project's.
+fn writers_of(config: &Config, files: &ConfigMap, path: &Path) -> Result<Vec<Declaration>> {
+    let mut writers = entries(config, files, true, false, |p| {
+        !is_global_config(p) && writes(config, p, path)
+    })?;
+    writers.extend(entries(config, files, true, false, |p| {
+        is_global_config(p) && writes(config, p, path)
+    })?);
+    Ok(writers)
+}
+
+/// [`group::expand`] of [`writers_of`], keeping the two apart.
+fn expand_writers(config: &Config, writers: Vec<Declaration>) -> Result<Vec<Declaration>> {
+    let (global, project): (Vec<_>, Vec<_>) = writers
+        .into_iter()
+        .partition(|d| is_global_config(&d.config));
+    let mut expanded = group::expand(config, project, true, false)?;
+    expanded.extend(group::expand(config, global, true, false)?);
+    Ok(expanded)
 }
 
 /// The `[skills]` entries of the files of `config_files` that `keep` accepts.
@@ -1676,16 +1715,12 @@ async fn upgrade(
     let fetched = fetch(declaration, Some(pin), None, None, pr.as_ref())
         .await
         .inspect_err(|_| pr.finish_with_icon("not upgraded".into(), ProgressIcon::Error))?;
-    // Every project that shares the entry needs its own copy at the new
-    // commit, and its patches must apply before the entry moves.
+    // Other projects may share the entry. Each needs its own copy at the new
+    // commit, and its changes must apply before the entry moves.
     if let Some(path) = lockfile.filter(|_| shared) {
-        for other in altered_sharing(config, path, declaration).await? {
-            other
-                .stored(&fetched.pin)
-                .ok_or_else(|| eyre!("skill {} is not in the store", other.name))
-                .and_then(|files| other.alter(files, pr.as_ref()))
-                .inspect_err(|_| pr.finish_with_icon("not upgraded".into(), ProgressIcon::Error))?;
-        }
+        check_shared_changes(config, declaration, path, &fetched.pin, cutoff, pr.as_ref())
+            .await
+            .inspect_err(|_| pr.finish_with_icon("not upgraded".into(), ProgressIcon::Error))?;
     }
     // written even where `tool_config.locked` keeps installs from doing so
     if let Some(path) = lockfile {
@@ -1711,30 +1746,101 @@ async fn upgrade(
     Ok(true)
 }
 
-/// The declarations of other projects that `declaration`'s entry in the shared
-/// lockfile at `path` answers too and that link a copy of their own. A project
-/// that cannot be found or read is an error, as its copy could not be made.
-/// None are looked for without `[monorepo].config_roots` to name the projects.
-async fn altered_sharing(
-    config: &Arc<Config>,
-    path: &Path,
+/// Give the directory entries of `writers` that nothing has listed what they
+/// need for the precedence of an install to say whether one takes
+/// `declaration`'s skill, with changes, at `pin`. Returns whether one might.
+///
+/// One that names the skill's directory holds it at `pin`, so it needs no
+/// lookup. Those ranked above it in its project are listed, and one that
+/// cannot be is taken not to hold the skill, so that it stops no upgrade.
+async fn settle_unlisted(
+    config: &Config,
+    writers: &mut [Declaration],
     declaration: &Declaration,
-) -> Result<Vec<Declaration>> {
+    pin: &Pin,
+    cutoff: Option<Timestamp>,
+) -> bool {
+    let takes_it = |d: &Declaration| {
+        d.is_group()
+            && d.members().is_none()
+            && d.member(config, &declaration.name, pin)
+                .is_some_and(|m| m.lock_key() == declaration.lock_key())
+    };
+    // Where the lowest ranked one with changes stands in each project: an
+    // entry nothing has listed, or the skill of one already listed, which
+    // follows its entry.
+    let scope = |d: &Declaration| (is_global_config(&d.config), config_root(&d.config));
+    let mut lowest: IndexMap<(bool, PathBuf), usize> = IndexMap::new();
+    for (i, d) in writers.iter().enumerate() {
+        let listed = d.member.is_some() && d.lock_key() == declaration.lock_key();
+        if d.decl.changes_files() && (listed || takes_it(d)) {
+            lowest.insert(scope(d), i);
+        }
+    }
+    for (i, group) in writers.iter_mut().enumerate() {
+        let above = lowest.get(&scope(group)).is_some_and(|lowest| i <= *lowest);
+        if !above || !group.is_group() || group.members().is_some() {
+            continue;
+        }
+        let listed = if takes_it(group) {
+            Ok(group::Listed {
+                pin: pin.clone(),
+                names: vec![declaration.name.clone()],
+            })
+        } else {
+            async {
+                let pin = match group.known() {
+                    Some(pin) => pin,
+                    None => group.resolve(cutoff, None, None).await?,
+                };
+                let names = group
+                    .list_members(&pin.commit, group.locked.is_some())
+                    .await?;
+                Ok::<_, eyre::Report>(group::Listed { pin, names })
+            }
+            .await
+        };
+        match listed {
+            Ok(listed) => group.settled = Some(listed),
+            Err(err) => debug!("could not list skills {}: {err:#}", group.name),
+        }
+    }
+    !lowest.is_empty()
+}
+
+/// Apply, at `pin`, the changes of every other project that shares
+/// `declaration`'s entry in the lockfile at `path`. A project that cannot be
+/// found or read is an error, as its copy could not be made. None are looked
+/// for without `[monorepo].config_roots` to name the projects.
+async fn check_shared_changes(
+    config: &Arc<Config>,
+    declaration: &Declaration,
+    path: &Path,
+    pin: &Pin,
+    cutoff: Option<Timestamp>,
+    pr: &dyn SingleReport,
+) -> Result<()> {
     if !config.readable_monorepo_config_roots()? {
-        return Ok(vec![]);
+        return Ok(());
     }
     let files = config.monorepo_lockfile_union().await?.config_files;
-    Ok(
-        entries(config, &files, true, false, |p| writes(config, p, path))?
-            .into_iter()
-            .filter(|d| {
-                d.config != declaration.config
-                    && !d.is_group()
-                    && d.is_altered()
-                    && d.lock_key() == declaration.lock_key()
-            })
-            .collect(),
-    )
+    let mut writers = writers_of(config, &files, path)?;
+    if settle_unlisted(config, &mut writers, declaration, pin, cutoff).await {
+        writers = expand_writers(config, writers)?;
+    }
+    let alike = writers.iter().filter(|d| {
+        d.config != declaration.config
+            && !d.is_group()
+            && d.decl.changes_files()
+            && d.lock_key() == declaration.lock_key()
+    });
+    for other in alike.unique_by(|d| &d.config) {
+        let files = other
+            .stored(pin)
+            .ok_or_else(|| eyre!("skill {} is not in the store", other.name))?;
+        other.alter(files, pr)?;
+    }
+    Ok(())
 }
 
 fn change(current: Option<&Pin>, pin: &Pin) -> String {
@@ -1847,7 +1953,7 @@ async fn upgrade_group(
         // a project that discovery passes over would not get its copy
         config.readable_monorepo_config_roots()?;
         let files = config.monorepo_lockfile_union().await?.config_files;
-        writers = entries(config, &files, true, false, |p| writes(config, p, path))?;
+        writers = writers_of(config, &files, path)?;
         // groups already moved in this run stand where `all` has them, which in
         // a dry run the lockfile does not
         for other in writers.iter_mut().filter(|d| d.is_group()) {
@@ -1927,13 +2033,19 @@ async fn upgrade_group(
         let fetched = fetch(member, member.known(), None, expected, pr.as_ref())
             .await
             .inspect_err(|_| pr.finish_with_icon("not upgraded".into(), ProgressIcon::Error))?;
-        // Every project that shares the entry needs its own copy at the new
-        // commit, whether it takes the skill on its own or from this
-        // directory, and its patches must apply before anything moves.
-        let alike = proposed
-            .iter()
-            .chain(&writers)
-            .filter(|d| !d.is_group() && d.lock_key() == member.lock_key());
+        // Those declared on their own or taken from the directory share the
+        // entry, in whichever project. Each needs its own copy at the new
+        // commit, and its changes must apply before anything moves. One that
+        // another lockfile pins, as a global one may be, stays put.
+        let pinned_in = member.maintained_lockfile(config);
+        let alike = proposed.iter().chain(&writers).filter(|d| {
+            !d.is_group()
+                && d.lock_key() == member.lock_key()
+                && (d.config == member.config
+                    || pinned_in
+                        .zip(d.lockfile.as_deref())
+                        .is_some_and(|(a, b)| lockfile::same_file_path(a, b)))
+        });
         for own in alike.unique_by(|d| &d.config) {
             let built = own
                 .stored(&fetched.pin)
@@ -1999,11 +2111,11 @@ async fn upgrade_group(
 /// Whether the subprojects of a monorepo all write the lockfile at `path`, so
 /// that one of them cannot speak for the others' entries.
 fn is_shared(config: &Config, path: &Path) -> bool {
-    config
-        .monorepo_lockfile_root()
-        .map(|root| crate::config::monorepo_lockfile_dir(&root))
-        .as_deref()
-        == path.parent()
+    let (Some(root), Some(name)) = (config.monorepo_lockfile_root(), path.file_name()) else {
+        return false;
+    };
+    let shared = crate::config::monorepo_lockfile_dir(&root).join(name);
+    lockfile::same_file_path(&shared, path)
 }
 
 /// Which lockfiles `mise lock` works on, with the config files writing each.
@@ -2121,7 +2233,7 @@ impl Target {
             .filter(move |d| {
                 d.config != declaration.config
                     && d.is_remote()
-                    && d.is_altered()
+                    && d.decl.changes_files()
                     && d.lock_key() == declaration.lock_key()
             })
             .unique_by(|d| &d.config)
@@ -2156,9 +2268,7 @@ fn targets(
         // only read to tell which pins are still wanted, never fetched, so
         // what a run may not use does not fail it
         let writers = if shared {
-            entries(config, config_files, true, false, |path| {
-                writes(config, path, lockfile)
-            })?
+            writers_of(config, config_files, lockfile)?
         } else {
             vec![]
         };

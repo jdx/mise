@@ -53,6 +53,11 @@ const GAPS: &[Gap] = &[
         reason: "where `{{ secrets.* }}` may appear is checked on the decoded document; a schema \
                  cannot see inside template strings",
     },
+    Gap::ParserOnly {
+        error: "both sets and removes the frontmatter key",
+        reason: "`frontmatter` and `frontmatter_remove` of a skill cannot name one key; a schema \
+                 cannot compare the keys of one property with the items of another",
+    },
 ];
 
 /// Configs that both the parser and the schema must reject.
@@ -341,7 +346,12 @@ fn check(validator: &jsonschema::Validator, body: &str) -> Option<Outcome> {
         },
     )
     .err()
-    .map(|e| format!("{e:#}"));
+    .map(|e| {
+        match e.downcast_ref::<crate::config::config_file::diagnostic::MiseDiagnostic>() {
+            Some(diagnostic) => format!("{e:#}: {}", diagnostic.detail),
+            None => format!("{e:#}"),
+        }
+    });
     // `[bootstrap.settings.macos]` is read after the rest, so what it rejects is reported here
     if let Some(moved) = moved {
         unknown.extend(

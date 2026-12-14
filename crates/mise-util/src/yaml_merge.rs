@@ -38,6 +38,43 @@ pub fn merge_yaml(target: &str, source: &str) -> Result<String> {
     Ok(merged)
 }
 
+/// Remove the top-level `keys` from the mapping `text` holds, leaving the rest
+/// as written. A key that is not there is not an error.
+pub fn remove_yaml_keys(text: &str, keys: &[String]) -> Result<String> {
+    let file = YamlFile::from_str(text).map_err(|e| eyre!("failed to parse the YAML: {e}"))?;
+    let Some(map) = root_mapping(&file, "target", true)? else {
+        bail!("the YAML must hold a mapping at the top level");
+    };
+    let mut expected = match yaml::from_str::<yaml::Value>(text) {
+        Ok(yaml::Value::Mapping(map)) => map,
+        Ok(yaml::Value::Null) => yaml::Mapping::new(),
+        _ => bail!("the YAML must hold a mapping at the top level"),
+    };
+    let mut removed = false;
+    for key in keys {
+        if expected
+            .shift_remove(&yaml::Value::from(key.as_str()))
+            .is_some()
+        {
+            map.remove(key.as_str());
+            removed = true;
+        }
+    }
+    if !removed {
+        return Ok(text.to_string());
+    }
+    let changed = file.to_string();
+    let found = match yaml::from_str::<yaml::Value>(&changed) {
+        Ok(yaml::Value::Mapping(map)) => map,
+        Ok(yaml::Value::Null) => yaml::Mapping::new(),
+        _ => bail!("removing the keys in place did not produce a valid document"),
+    };
+    if found != expected {
+        bail!("removing the keys in place would change other values, for example through an alias");
+    }
+    Ok(changed)
+}
+
 /// Check the edited text parses to exactly the target with the source merged
 /// in. The edits are surgical, so this guards against a syntax-tree edit that
 /// corrupts the document instead of trusting it. It also catches edits whose

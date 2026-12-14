@@ -1,0 +1,284 @@
+#!/usr/bin/env bash
+
+# `frontmatter` and `frontmatter_remove` change the YAML at the top of a fetched
+# skill's SKILL.md in a copy of its own. The fixture is a skill this repository
+# held at a release.
+sha=0fcd81954543cce79e4777fda01ad3d32872efcf
+skill=.agents/skills/registry-submission
+linked=.agents/skills/registry-submission/SKILL.md
+
+mkdir project
+cd project || exit 1
+cat >mise.toml <<EOF
+[skills.registry-submission]
+source = "github:jdx/mise"
+path = "$skill"
+ref = "$sha"
+frontmatter = { disable-model-invocation = true, description = "Team rules.", metadata = { owner = "me" } }
+EOF
+
+assert_contains "mise lock 2>&1" "locked ${sha:0:12}"
+assert_contains "mise skills sync" "linked"
+assert_contains "cat $linked" "disable-model-invocation: true"
+assert_contains "cat $linked" "description: Team rules."
+assert_contains "cat $linked" "owner: me"
+assert_contains "cat $linked" "name: registry-submission"
+
+# The lockfile pins what was fetched, not the changed copy.
+assert_contains "cat mise.lock" "commit = \"$sha\""
+assert_not_contains "cat mise.lock" "frontmatter"
+
+# A changed entry is applied to a fresh copy by the next install.
+cat >mise.toml <<EOF
+[skills.registry-submission]
+source = "github:jdx/mise"
+path = "$skill"
+ref = "$sha"
+frontmatter_remove = ["description"]
+EOF
+assert_contains "mise skills ls 2>&1" "its frontmatter changes are not applied yet"
+assert_succeed "mise install"
+assert_succeed "mise skills sync"
+assert_not_contains "cat $linked" "description:"
+assert_not_contains "cat $linked" "disable-model-invocation"
+
+# Each skill of a directory entry takes the changes.
+cat >mise.toml <<EOF
+[skills.all]
+source = "github:jdx/mise"
+path = ".agents/skills/*"
+ref = "$sha"
+frontmatter = { disable-model-invocation = true }
+EOF
+assert_succeed "mise install"
+assert_succeed "mise skills sync"
+assert_contains "cat $linked" "disable-model-invocation: true"
+assert "mise skills ls --json | jq '[.[] | select(.path | contains(\"/patched/\") | not)] | length'" "0"
+
+# A `path:` skill is edited where it is, so it takes no frontmatter.
+# schema: invalid
+cat >mise.toml <<EOF
+[skills.local]
+source = "path:skills/local"
+frontmatter = { model = "m" }
+EOF
+assert_fail "mise skills ls" "edit the directory instead"
+
+# Projects of a monorepo share a lock entry for a directory, so an upgrade from
+# a project that changes nothing still checks the others' changes.
+repo="$HOME/remote/repo"
+git init -q -b main "$repo"
+skill() {
+  mkdir -p "$repo/skills/$1"
+  printf '%b' "$2" >"$repo/skills/$1/SKILL.md"
+  git -C "$repo" add -A
+  GIT_COMMITTER_DATE=2020-01-01T00:00:00Z git -C "$repo" \
+    -c user.name=t -c user.email=t@example.com commit -qm "$1"
+}
+skill pdf '---\nname: pdf\n---\n'
+
+mkdir -p ../monorepo/packages/a ../monorepo/packages/b
+cd ../monorepo || exit 1
+cat >mise.toml <<'EOF'
+monorepo_root = true
+
+[monorepo]
+lockfile = true
+config_roots = ["packages/*"]
+EOF
+for package in a b; do
+  printf '[skills.all]\nsource = "git::file://%s"\npath = "skills/*"\nref = "main"\n' "$repo" >"packages/$package/mise.toml"
+done
+echo 'frontmatter = { disable-model-invocation = true }' >>packages/b/mise.toml
+assert_succeed "mise lock"
+cp mise.lock mise.lock.before
+
+skill bare '# no frontmatter\n'
+assert_fail "cd packages/a && mise skills upgrade" "could not change the frontmatter of skill bare"
+assert "cmp mise.lock mise.lock.before"
+
+skill bare '---\nname: bare\n---\n'
+assert_succeed "cd packages/a && mise skills upgrade"
+assert_succeed "cd packages/b && MISE_LOCKED=1 mise install && mise skills sync"
+assert_contains "cat packages/b/.agents/skills/bare/SKILL.md" "disable-model-invocation: true"
+
+# The same goes for a skill each project declares on its own.
+cd ../project || exit 1
+mkdir -p ../single/packages/a ../single/packages/b
+cp ../monorepo/mise.toml ../single/
+cd ../single || exit 1
+for package in a b; do
+  printf '[skills.pdf]\nsource = "git::file://%s"\nref = "main"\n' "$repo" >"packages/$package/mise.toml"
+done
+echo 'frontmatter = { disable-model-invocation = true }' >>packages/b/mise.toml
+assert_succeed "mise lock"
+cp mise.lock mise.lock.before
+
+skill pdf '# no frontmatter\n'
+assert_fail "cd packages/a && mise skills upgrade" "could not change the frontmatter of skill pdf"
+assert "cmp mise.lock mise.lock.before"
+
+skill pdf '---\nname: pdf\n---\nnew\n'
+assert_succeed "cd packages/a && mise skills upgrade"
+assert_succeed "cd packages/b && MISE_LOCKED=1 mise install && mise skills sync"
+assert_contains "cat packages/b/.agents/skills/pdf/SKILL.md" "disable-model-invocation: true"
+
+# One key cannot be both set and removed, which the schema cannot say.
+cd ../project || exit 1
+cat >mise.toml <<'EOF'
+[skills.pdf]
+source = "github:anthropics/skills"
+frontmatter = { model = "m" }
+frontmatter_remove = ["model"]
+EOF
+assert_fail "mise skills ls" "both sets and removes the frontmatter key"
+
+# A global entry of the same directory is pinned on its own, so its changes are
+# not checked when a project's entry moves.
+skill pdf '---\nname: pdf\n---\n'
+mkdir -p ../apart
+cd ../apart || exit 1
+mkdir -p "$MISE_CONFIG_DIR"
+printf '[skills.globalset]\nsource = "git::file://%s"\npath = "skills/*"\nref = "main"\nfrontmatter = { disable-model-invocation = true }\n' "$repo" >"$MISE_CONFIG_DIR/config.toml"
+printf '[settings]\nlockfile = true\n[skills.projectset]\nsource = "git::file://%s"\npath = "skills/*"\nref = "main"\n' "$repo" >mise.toml
+assert_succeed "mise install"
+
+skill pdf '# no frontmatter\n'
+assert_succeed "mise skills upgrade projectset"
+assert_contains "cat mise.lock" "commit = \"$(git -C "$repo" rev-parse HEAD)\""
+
+# A sibling's directory entry that was never listed is checked too.
+skill pdf '---\nname: pdf\n---\n'
+mkdir -p ../unlisted/packages/a ../unlisted/packages/b
+cp ../monorepo/mise.toml ../unlisted/
+rm "$MISE_CONFIG_DIR/config.toml"
+cd ../unlisted || exit 1
+printf '[skills.pdf]\nsource = "git::file://%s"\nref = "main"\n' "$repo" >packages/a/mise.toml
+assert_succeed "mise lock"
+cp mise.lock mise.lock.before
+printf '[skills.all]\nsource = "git::file://%s"\npath = "skills/*"\nref = "main"\nfrontmatter = { disable-model-invocation = true }\n' "$repo" >packages/b/mise.toml
+
+skill pdf '# no frontmatter\n'
+assert_fail "cd packages/a && mise skills upgrade" "could not change the frontmatter of skill pdf"
+assert "cmp mise.lock mise.lock.before"
+
+# A global config file kept beside the project's writes the same mise.lock, so
+# it is checked even before that file exists.
+skill pdf '---\nname: pdf\n---\n'
+mkdir -p ../beside
+cd ../beside || exit 1
+export MISE_GLOBAL_CONFIG_FILE="$PWD/global.toml"
+printf '[skills.globalset]\nsource = "git::file://%s"\npath = "skills/*"\nref = "main"\nfrontmatter = { disable-model-invocation = true }\n' "$repo" >global.toml
+printf '[settings]\nlockfile = true\n[skills.projectset]\nsource = "git::file://%s"\npath = "skills/*"\nref = "main"\n' "$repo" >mise.toml
+assert_succeed "mise install"
+rm mise.lock
+
+skill pdf '# no frontmatter\n'
+assert_fail "mise skills upgrade projectset" "could not change the frontmatter of skill pdf"
+assert_fail "test -e mise.lock"
+
+# An unlisted entry that a higher-ranked one takes the skill from is not used,
+# so it is not checked.
+unset MISE_GLOBAL_CONFIG_FILE
+skill pdf '---\nname: pdf\n---\n'
+other="$HOME/remote/other"
+git init -q -b main "$other"
+mkdir -p "$other/skills/pdf"
+printf -- '---\nname: pdf\n---\nother\n' >"$other/skills/pdf/SKILL.md"
+git -C "$other" add -A
+GIT_COMMITTER_DATE=2020-01-01T00:00:00Z git -C "$other" \
+  -c user.name=t -c user.email=t@example.com commit -qm other
+
+mkdir -p ../shadowed/packages/a ../shadowed/packages/b/.config
+cp ../monorepo/mise.toml ../shadowed/
+cd ../shadowed || exit 1
+printf '[skills.pdf]\nsource = "git::file://%s"\nref = "main"\n' "$repo" >packages/a/mise.toml
+printf '[skills.other]\nsource = "git::file://%s"\npath = "skills/*"\nref = "main"\n' "$other" >packages/b/mise.toml
+assert_succeed "mise lock"
+printf '[skills.all]\nsource = "git::file://%s"\npath = "skills/*"\nref = "main"\nfrontmatter = { disable-model-invocation = true }\n' "$repo" >packages/b/.config/mise.toml
+
+skill pdf '# no frontmatter\n'
+assert_succeed "cd packages/a && mise skills upgrade"
+assert_contains "cat mise.lock" "commit = \"$(git -C "$repo" rev-parse HEAD)\""
+
+# An unlisted entry of another project that cannot take the skill is not looked
+# up, so it cannot stop the upgrade.
+skill pdf '---\nname: pdf\n---\n'
+mkdir -p ../unrelated/packages/a ../unrelated/packages/b ../unrelated/packages/c
+cp ../monorepo/mise.toml ../unrelated/
+cd ../unrelated || exit 1
+printf '[skills.pdf]\nsource = "git::file://%s"\nref = "main"\n' "$repo" >packages/a/mise.toml
+assert_succeed "mise lock"
+printf '[skills.all]\nsource = "git::file://%s"\npath = "skills/*"\nref = "main"\nfrontmatter = { disable-model-invocation = true }\n' "$repo" >packages/b/mise.toml
+printf '[skills.gone]\nsource = "git::file://%s/missing"\npath = "skills/*"\n' "$HOME" >packages/c/mise.toml
+
+skill pdf '---\nname: pdf\n---\nnewer\n'
+assert_succeed "cd packages/a && mise skills upgrade"
+assert_contains "cat mise.lock" "commit = \"$(git -C "$repo" rev-parse HEAD)\""
+
+# A lockfile is the same one however its directory is spelled.
+skill pdf '---\nname: pdf\n---\n'
+mkdir -p ../linked
+ln -s "$PWD/../linked" ../alias
+cd ../linked || exit 1
+export MISE_GLOBAL_CONFIG_FILE="$PWD/../alias/global.toml"
+printf '[skills.globalset]\nsource = "git::file://%s"\npath = "skills/*"\nref = "main"\nfrontmatter = { disable-model-invocation = true }\n' "$repo" >global.toml
+printf '[settings]\nlockfile = true\n[skills.projectset]\nsource = "git::file://%s"\npath = "skills/*"\nref = "main"\n' "$repo" >mise.toml
+assert_succeed "mise install"
+
+skill pdf '# no frontmatter\n'
+assert_fail "mise skills upgrade projectset" "could not change the frontmatter of skill pdf"
+
+# An unlisted entry also overrides a lower one whose skills are already known.
+unset MISE_GLOBAL_CONFIG_FILE
+skill pdf '---\nname: pdf\n---\n'
+mkdir -p ../overridden/packages/a ../overridden/packages/b/.config
+cp ../monorepo/mise.toml ../overridden/
+cd ../overridden || exit 1
+printf '[skills.pdf]\nsource = "git::file://%s"\nref = "main"\n' "$repo" >packages/a/mise.toml
+assert_succeed "mise lock"
+cp mise.lock mise.lock.before
+printf '[skills.all]\nsource = "git::file://%s"\npath = "skills/*"\nref = "main"\nfrontmatter = { disable-model-invocation = true }\n' "$repo" >packages/b/.config/mise.toml
+# listed, and then not in the lockfile
+assert_succeed "cd packages/b && mise install"
+cp mise.lock.before mise.lock
+printf '[skills.other]\nsource = "git::file://%s"\npath = "skills/*"\nref = "main"\n' "$other" >packages/b/mise.toml
+
+skill pdf '# no frontmatter\n'
+assert_succeed "cd packages/a && mise skills upgrade"
+assert_contains "cat mise.lock" "commit = \"$(git -C "$repo" rev-parse HEAD)\""
+
+# A global config whose root is a project's does not give way to that project's
+# entry of the same name.
+skill pdf '---\nname: pdf\n---\n'
+mkdir -p ../sameroot/packages/a
+cp ../monorepo/mise.toml ../sameroot/
+cd ../sameroot || exit 1
+export MISE_GLOBAL_CONFIG_FILE="$PWD/packages/a/global.toml" MISE_GLOBAL_CONFIG_ROOT="$PWD/packages/a"
+printf '[skills.pdf]\nsource = "git::file://%s"\nref = "main"\n' "$repo" >packages/a/mise.toml
+printf '[skills.pdf]\nsource = "git::file://%s"\nref = "main"\nfrontmatter = { disable-model-invocation = true }\n' "$repo" >packages/a/global.toml
+assert_succeed "mise lock"
+cp mise.lock mise.lock.before
+
+skill pdf '# no frontmatter\n'
+assert_fail "cd packages/a && mise skills upgrade pdf" "could not change the frontmatter of skill pdf"
+assert "cmp mise.lock mise.lock.before"
+assert_fail "cd packages/a && mise lock --bump" "could not lock skill pdf"
+assert "cmp mise.lock mise.lock.before"
+unset MISE_GLOBAL_CONFIG_ROOT
+
+# A shared lockfile reached through a symlink is still shared.
+skill pdf '---\nname: pdf\n---\n'
+mkdir -p ../aliased/packages/a
+cp ../monorepo/mise.toml ../aliased/
+ln -s "$PWD/../aliased" ../alias2
+cd ../aliased || exit 1
+export MISE_GLOBAL_CONFIG_FILE="$PWD/../alias2/global.toml"
+printf '[skills.pdf]\nsource = "git::file://%s"\nref = "main"\n' "$repo" >global.toml
+printf '[skills.pdf]\nsource = "git::file://%s"\nref = "main"\nfrontmatter = { disable-model-invocation = true }\n' "$repo" >packages/a/mise.toml
+assert_succeed "mise lock"
+cp mise.lock mise.lock.before
+
+skill pdf '# no frontmatter\n'
+assert_fail "cd packages/a && mise skills upgrade --global pdf" "could not change the frontmatter of skill pdf"
+assert "cmp mise.lock mise.lock.before"
