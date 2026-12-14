@@ -2513,8 +2513,17 @@ impl Task {
         let task_dir = file::desymlink_path(&task_dir);
         let dirs = dirs
             .iter()
-            .map(|dir| relative_source_dir(&task_dir, dir))
-            .collect_vec();
+            .map(|dir| {
+                relative_source_dir(&task_dir, dir).ok_or_else(|| {
+                    eyre!(
+                        "upstream project {} is on a different drive from the task directory {}",
+                        dir.display(),
+                        task_dir.display()
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>>>()
+            .wrap_err_with(|| context.clone())?;
         let mut sources = upstream.unexpanded;
         expand_upstream_sources(&mut sources, &dirs).wrap_err_with(|| context)?;
         self.sources = sources;
@@ -5175,12 +5184,16 @@ fn split_upstream_source(source: &str) -> Option<(&'static str, &str)> {
 }
 
 /// `to` relative to `from` as a source pattern prefix: `/`-separated, with any glob
-/// metacharacters in directory names escaped. Empty when they are the same directory.
-fn relative_source_dir(from: &Path, to: &Path) -> String {
+/// metacharacters in directory names escaped. Empty when they are the same directory,
+/// `None` when no relative path exists, as between two Windows drives.
+fn relative_source_dir(from: &Path, to: &Path) -> Option<String> {
     let from = from.components().collect_vec();
     let to = to.components().collect_vec();
     let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
-    from[common..]
+    if common == 0 {
+        return None;
+    }
+    let relative = from[common..]
         .iter()
         .map(|_| "..".to_string())
         .chain(
@@ -5188,7 +5201,8 @@ fn relative_source_dir(from: &Path, to: &Path) -> String {
                 .iter()
                 .map(|part| globset::escape(&part.as_os_str().to_string_lossy())),
         )
-        .join("/")
+        .join("/");
+    Some(relative)
 }
 
 fn expand_upstream_sources(sources: &mut Vec<String>, upstream_dirs: &[String]) -> Result<()> {
@@ -5481,30 +5495,6 @@ mod tests {
         /// The reported shape: a task template's var reads a value the task supplies, which
         /// the task declares after it. Fails before the fix, where `wrap` renders first and
         /// takes the `default()` branch.
-        #[test]
-        fn upstream_sources_keep_leading_pattern_characters_literal() {
-            use crate::task::expand_upstream_sources;
-
-            let dirs = ["", "!pkg", "#pkg", "../lib"].map(String::from);
-            let mut sources = vec!["^src/**".to_string(), "!^!draft".to_string()];
-
-            expand_upstream_sources(&mut sources, &dirs).unwrap();
-
-            assert_eq!(
-                sources,
-                [
-                    "src/**",
-                    "./!pkg/src/**",
-                    "./#pkg/src/**",
-                    "../lib/src/**",
-                    "!./!draft",
-                    "!./!pkg/!draft",
-                    "!./#pkg/!draft",
-                    "!../lib/!draft",
-                ]
-            );
-        }
-
         #[test]
         fn a_literal_binds_before_the_var_that_reads_it() {
             assert_eq!(
@@ -9815,5 +9805,45 @@ echo "test"
                 "task {name:?} prefix contains bright yellow"
             );
         }
+    }
+
+    #[test]
+    fn upstream_sources_keep_leading_pattern_characters_literal() {
+        use crate::task::expand_upstream_sources;
+
+        let dirs = ["", "!pkg", "#pkg", "../lib"].map(String::from);
+        let mut sources = vec!["^src/**".to_string(), "!^!draft".to_string()];
+
+        expand_upstream_sources(&mut sources, &dirs).unwrap();
+
+        assert_eq!(
+            sources,
+            [
+                "src/**",
+                "./!pkg/src/**",
+                "./#pkg/src/**",
+                "../lib/src/**",
+                "!./!draft",
+                "!./!pkg/!draft",
+                "!./#pkg/!draft",
+                "!../lib/!draft",
+            ]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn upstream_sources_cannot_cross_windows_drives() {
+        use crate::task::relative_source_dir;
+        use std::path::Path;
+
+        assert_eq!(
+            relative_source_dir(Path::new(r"D:\app"), Path::new(r"C:\lib")),
+            None
+        );
+        assert_eq!(
+            relative_source_dir(Path::new(r"C:\app"), Path::new(r"C:\lib")),
+            Some("../lib".to_string())
+        );
     }
 }
