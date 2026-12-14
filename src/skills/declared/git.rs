@@ -198,7 +198,7 @@ impl GitRepo {
         let _lock = super::store_lock(&self.dir).lock()?;
         let shallow = self.dir.join("shallow");
         if self.has(commit).await && !(history && shallow.exists()) {
-            return Ok(());
+            return self.retain(commit).await;
         }
         self.ensure_online()?;
         if !self.dir.join("HEAD").exists() {
@@ -241,8 +241,12 @@ impl GitRepo {
         if !self.has(commit).await {
             return Err(NotFound(format!("{} has no commit {commit}", self.url)).into());
         }
-        // kept even when every ref was taken instead, as the remote may move
-        // them away from a commit a lockfile still pins
+        self.retain(commit).await
+    }
+
+    /// Give `commit` a ref of its own, however it arrived: the remote may move
+    /// the others away from a commit a lockfile still pins.
+    async fn retain(&self, commit: &str) -> Result<()> {
         self.output(&["update-ref", &format!("refs/mise/{commit}"), commit])
             .await?;
         Ok(())
