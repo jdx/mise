@@ -377,7 +377,9 @@ enum Untracked {
 }
 
 /// The untracked files that were there before the run, which git cannot put
-/// back. A directory git lists, such as a nested repository, is left alone.
+/// back. A directory git lists, such as a nested repository, is left alone,
+/// and so is a link on Windows, where a junction or a directory link cannot
+/// be told apart reliably enough to recreate it.
 struct UntrackedFiles(Vec<(PathBuf, Untracked)>);
 
 impl UntrackedFiles {
@@ -387,6 +389,9 @@ impl UntrackedFiles {
             let shown = || format!("reading {}", display_path(&path));
             let meta = std::fs::symlink_metadata(&path).wrap_err_with(shown)?;
             let kept = if meta.file_type().is_symlink() {
+                if cfg!(windows) {
+                    continue;
+                }
                 Untracked::Link(std::fs::read_link(&path).wrap_err_with(shown)?)
             } else if meta.is_file() {
                 Untracked::File(
@@ -434,6 +439,18 @@ impl UntrackedFiles {
                 }
                 match kept {
                     Untracked::File(bytes, permissions) => {
+                        // A file the run made read-only gets its old permissions
+                        // back first, with the owner allowed to write on Unix.
+                        if in_place && meta.as_ref().is_some_and(|m| m.permissions().readonly()) {
+                            #[cfg(unix)]
+                            let writable = {
+                                use std::os::unix::fs::PermissionsExt;
+                                std::fs::Permissions::from_mode(permissions.mode() | 0o200)
+                            };
+                            #[cfg(not(unix))]
+                            let writable = permissions.clone();
+                            std::fs::set_permissions(path, writable)?;
+                        }
                         std::fs::write(path, bytes)?;
                         std::fs::set_permissions(path, permissions.clone())?;
                     }
@@ -452,21 +469,17 @@ impl UntrackedFiles {
     }
 }
 
-/// Creates the symlink `link` to `target` as it was. Windows tells file and
-/// directory links apart, so it links to a directory only if `target` is one.
+/// Creates the symlink `link` to `target` as it was. Links are only saved on
+/// Unix.
 fn file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(target, link)
     }
-    #[cfg(windows)]
+    #[cfg(not(unix))]
     {
-        let resolved = link.parent().unwrap_or(Path::new(".")).join(target);
-        if resolved.is_dir() {
-            std::os::windows::fs::symlink_dir(target, link)
-        } else {
-            std::os::windows::fs::symlink_file(target, link)
-        }
+        let _ = (target, link);
+        Err(std::io::Error::other("links are not restored here"))
     }
 }
 
@@ -548,7 +561,7 @@ where
             .map(|f| std::fs::read(git.root.join(f)).ok())
             .collect_vec();
         // Config git does not see, such as an ignored mise.local.toml, can
-        // change the tools the task runs with too. Files outside the
+        // change the tools the task runs with too. Lockfiles outside the
         // repository are left out: the task's own installs can relock the
         // global lockfile, and the restore puts them back anyway.
         let inside: BTreeSet<PathBuf> = known
@@ -556,7 +569,18 @@ where
             .filter(|path| canonical(path).starts_with(&root))
             .cloned()
             .collect();
-        let loaded = SavedFiles::read(inside.iter().cloned(), sidecar_dirs(&inside))?;
+        // Config files outside it, such as a parent directory's, are
+        // compared too; only lockfiles are left out there.
+        let outside_configs = known.iter().filter(|path| {
+            !canonical(path).starts_with(&root)
+                && !path
+                    .file_name()
+                    .is_some_and(|name| is_lockfile_name(&name.to_string_lossy()))
+        });
+        let loaded = SavedFiles::read(
+            inside.iter().chain(outside_configs).cloned(),
+            sidecar_dirs(&inside),
+        )?;
         // Forced, and without the artifact cache: outputs from before the
         // upgrade must not count as a pass.
         let status = Command::new(&*crate::env::MISE_BIN)
@@ -1482,6 +1506,13 @@ mod tests {
         assert_eq!(std::fs::read_link(&link).unwrap(), file);
 
         use std::os::unix::fs::PermissionsExt;
+        let notes = UntrackedFiles::read([file.clone()]).unwrap();
+        std::fs::write(&file, "edited").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        notes.restore().unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "notes");
+        assert!(!std::fs::metadata(&file).unwrap().permissions().readonly());
+
         let script = tmp.path().join("run.sh");
         std::fs::write(&script, "#!/bin/sh").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
