@@ -1461,3 +1461,60 @@ fn a_reaped_command_is_not_signalled_by_its_pid() {
     assert!(before);
     assert!(!after);
 }
+
+#[cfg(unix)]
+#[test]
+fn only_pids_known_from_a_leftover_record_are_retained() {
+    // No process has these PIDs, so no other test uses them.
+    let (leftover, listed, raw) = (u32::MAX - 3, u32::MAX - 4, u32::MAX - 5);
+    let commands = [leftover, listed, raw].map(super::claim_pid);
+    for (command, started) in commands.iter().zip([None, None, Some("x".to_string())]) {
+        super::STOPPING_DESCENDANTS.lock().unwrap().insert(
+            *command,
+            super::Stopping {
+                command_started: started,
+                descendants: Default::default(),
+            },
+        );
+    }
+    let retained = super::retained_pids(&[listed].into());
+    for command in commands {
+        super::STOPPING_DESCENDANTS.lock().unwrap().remove(&command);
+    }
+    assert!(retained.contains(&leftover));
+    assert!(!retained.contains(&listed));
+    assert!(!retained.contains(&raw));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_timed_out_hash_command_takes_its_process_group_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("pid");
+    // Ignores SIGTERM and holds neither output pipe.
+    let script = format!(
+        "(trap '' TERM; exec sleep 30) >/dev/null 2>&1 & echo $! > '{}'; wait",
+        pid_file.display()
+    );
+    let err = super::CmdLineRunner::new("sh")
+        .args(["-c", &script])
+        .with_timeout(std::time::Duration::from_millis(500))
+        .execute_hashes_async(1024)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("timed out"), "{err}");
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let table = super::process_table().unwrap();
+    let alive = table.iter().any(|p| p.pid == pid as u32);
+    if alive {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    assert!(!alive);
+}

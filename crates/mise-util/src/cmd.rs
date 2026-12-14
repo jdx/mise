@@ -765,6 +765,26 @@ fn mark_reaped(command: CommandId) {
     }
 }
 
+/// The PIDs that only a leftover record knows: not among those `listed` in
+/// [`RUNNING_PIDS`], and with no command under them still to be reaped. A reaped
+/// command is no longer running, and its PID may be another process's by now, so
+/// only what its record lists is to be signalled. One not listed and not yet
+/// reaped is a raw command, signalled like the listed ones.
+#[cfg(unix)]
+fn retained_pids(listed: &HashSet<u32>) -> HashSet<u32> {
+    let stopping = STOPPING_DESCENDANTS.lock().unwrap();
+    let unreaped = |pid| {
+        stopping
+            .get(&current_command(pid))
+            .is_some_and(|recorded| recorded.command_started.is_some())
+    };
+    stopping
+        .keys()
+        .map(|command| command.0)
+        .filter(|&pid| !listed.contains(&pid) && !unreaped(pid))
+        .collect()
+}
+
 /// Wait for what [`signal_descendants`] signalled for `command` to exit, so that
 /// mise does not report a task as stopped while it is still writing to the
 /// terminal. Gives up at `deadline`, which a command with piped output shares
@@ -1777,24 +1797,8 @@ impl<'a> CmdLineRunner<'a> {
             // Kept past the leaders' exit: a shell that dies on SIGTERM leaves
             // RUNNING_PIDS while a child ignoring it keeps the group alive.
             let mut pids: HashSet<u32> = RUNNING_PIDS.lock().unwrap().keys().copied().collect();
-            // A command that has been reaped is no longer running, but what it
-            // left behind is still recorded. Its PID may be another process's
-            // by now, so only what is recorded is signalled. One not listed and
-            // not yet reaped is a raw command, signalled like the listed ones.
-            let retained: HashSet<u32> = {
-                let stopping = STOPPING_DESCENDANTS.lock().unwrap();
-                let unreaped = |pid| {
-                    stopping
-                        .get(&current_command(pid))
-                        .is_some_and(|recorded| recorded.command_started.is_some())
-                };
-                stopping
-                    .keys()
-                    .map(|command| command.0)
-                    .filter(|&pid| !pids.contains(&pid) && !unreaped(pid))
-                    .collect()
-            };
-            pids.extend(STOPPING_DESCENDANTS.lock().unwrap().keys().map(|c| c.0));
+            let retained = retained_pids(&pids);
+            pids.extend(&retained);
             let stop = |pid, signal| {
                 if retained.contains(&pid) {
                     signal_recorded(|command| command.0 == pid, signal);
@@ -2771,6 +2775,14 @@ impl<'a> CmdLineRunner<'a> {
         #[cfg(unix)]
         if let Some(command) = _running_pid.0 {
             wait_for_descendants(command, drain_deadline).await;
+        }
+        // Likewise for its own process group, which the shell can leave behind.
+        #[cfg(unix)]
+        if timed_out_by_exit.is_some() {
+            let group = HashSet::from([id]);
+            while !alive_process_trees(&group).is_empty() && Instant::now() < drain_deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
         if let Some(guard) = &timeout_guard {
             guard.cancel();
