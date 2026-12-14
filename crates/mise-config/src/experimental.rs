@@ -82,6 +82,7 @@ pub const OTHERS: &[(&str, &str)] = &[
     ("OpenTelemetry export", "2027.12.0"),
     ("environment cache", "2027.6.0"),
     ("identity install layout", "2027.12.0"),
+    ("remote task execution", "2027.12.0"),
     ("remote task sources", "2027.3.0"),
     ("task plan", "2027.12.0"),
 ];
@@ -156,6 +157,11 @@ mod tests {
             "mise tasks plan",
             "the `mise tasks plan` command",
             "task plan",
+        ),
+        (
+            "remote task execution",
+            "the `--on` flag of `mise run`",
+            "remote task execution",
         ),
     ];
 

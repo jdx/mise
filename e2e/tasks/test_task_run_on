@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+
+# `mise run --on <host>` sends a task's declared inputs to a host, runs the task there and
+# brings its declared outputs back. The host here is this machine behind a stand-in `ssh`
+# that runs the remote command locally, in a directory outside the project.
+
+mkdir -p fakebin project/src project/smoke
+ssh_log="$PWD/ssh.log"
+remote_stage="/tmp/mise-bootstrap.e2e-run-on-$$"
+export SSH_LOG="$ssh_log"
+export REMOTE_STAGE="$remote_stage"
+mise_bin=$(command -v mise)
+
+# Runs the remote command locally, as a host would: without this machine's copy of the
+# variables the tests set.
+cat >fakebin/ssh <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"$SSH_LOG"
+unset MODE LOCAL_ONLY
+while test "$#" -gt 0; do
+  case "$1" in
+  -o | -p | -i | -S)
+    shift 2
+    ;;
+  -tt | -T)
+    shift
+    ;;
+  -O)
+    exit 0
+    ;;
+  *)
+    shift
+    exec sh -c "$1"
+    ;;
+  esac
+done
+EOF
+chmod +x fakebin/ssh
+
+cat >fakebin/mktemp <<'EOF'
+#!/bin/sh
+case "${2:-}" in
+/tmp/mise-bootstrap.*) ;;
+*)
+  PATH=/usr/bin:/bin command mktemp "$@"
+  exit $?
+  ;;
+esac
+mkdir -p "$REMOTE_STAGE"
+printf '%s\n' "$REMOTE_STAGE"
+EOF
+chmod +x fakebin/mktemp
+export PATH="$PWD/fakebin:$PATH"
+
+cat >project/mise.toml <<EOF
+[settings]
+experimental = true
+
+[bootstrap.remote.hosts.box]
+host = "box.test"
+remote_mise = "$mise_bin"
+
+[env]
+FROM_CONFIG = "config-value"
+
+[tasks.build]
+run = '''
+mkdir -p dist
+printf '%s|%s|%s\n' "\$(cat src/input.txt)" "\$FROM_CONFIG" "\${LOCAL_ONLY:-unset}" >dist/out.txt
+pwd >dist/where.txt
+if test -e not-a-source.txt; then echo "an undeclared file was sent" >&2; exit 9; fi
+touch undeclared-output.txt
+echo built
+'''
+sources = ["src/**"]
+outputs = ["dist"]
+
+[tasks.smoke]
+depends = ["build"]
+run = '''
+cat dist/out.txt
+cat smoke/case.txt
+'''
+sources = ["smoke/**"]
+outputs = []
+
+[tasks.fail]
+run = "echo nope; exit 7"
+sources = ["src/**"]
+outputs = []
+
+[tasks.args]
+run = 'printf "<%s>\n" "\$@"'
+sources = ["src/**"]
+outputs = []
+
+[tasks.cached]
+run = '''
+mkdir -p out
+printf '%s\n' "\${MODE:-unset}" >out/mode.txt
+echo "mode \${MODE:-unset}"
+'''
+sources = ["src/**"]
+outputs = ["out"]
+cache = { enabled = true, env = ["MODE"] }
+
+[tasks.no-sources]
+run = "echo never"
+
+[tasks.interactive]
+run = "echo never"
+sources = ["src/**"]
+interactive = true
+EOF
+cd project || exit 1
+printf 'hello\n' >src/input.txt
+printf 'case one\n' >smoke/case.txt
+touch not-a-source.txt
+
+# The task runs on the host, in the staging directory, with the config's environment and
+# without this machine's. Its output arrives here and its declared output comes back.
+assert_contains "LOCAL_ONLY=here mise run --on box build 2>&1" "built"
+assert "cat dist/out.txt" "hello|config-value|unset"
+assert "cat dist/where.txt" "$remote_stage/project"
+# What the task wrote without declaring it stays on the host, whose directory is gone.
+assert_fail "test -e undeclared-output.txt"
+assert_fail "test -e $remote_stage"
+assert_contains "cat $ssh_log" "run --skip-deps --force --task-cache off"
+# What the host's mise records about the run goes with the directory too.
+assert_contains "cat $ssh_log" "MISE_STATE_DIR=$remote_stage/state"
+
+# An up-to-date task is skipped here, without a connection.
+: >"$ssh_log"
+assert_contains "mise run --on box build 2>&1" "sources up-to-date, skipping"
+assert "cat $ssh_log" ""
+
+# A failing task fails the run with its exit status, and the host is still cleaned up.
+assert_fail_contains "mise run --on box fail 2>&1" "nope"
+assert 'mise run --on box fail >/dev/null 2>&1 || echo $?' "7"
+# reported once, by this machine
+assert "(mise run --on box fail 2>&1 || true) | grep -c 'task failed'" "1"
+assert_fail "test -e $remote_stage"
+
+# Arguments reach the task as the words they were given as.
+assert "mise run --on box args one 'two words' -- --three 2>/dev/null" "<one>
+<two words>
+<--three>"
+
+# Tasks that start together and share sources each get them once.
+printf 'together\n' >src/input.txt
+assert_succeed "mise run --on box --jobs 4 build ::: args a ::: args b ::: args c"
+assert "cat dist/out.txt" "together|config-value|unset"
+printf 'hello\n' >src/input.txt
+assert_succeed "mise run --on box build"
+
+# A dependency that is up to date does not run; its outputs are sent for the task that
+# reads them. One that is stale runs on the host first.
+: >"$ssh_log"
+assert "mise run --on box smoke 2>/dev/null" "hello|config-value|unset
+case one"
+assert_not_contains "cat $ssh_log" "--outputs-archive"
+printf 'changed\n' >src/input.txt
+printf 'case two\n' >smoke/case.txt
+assert "mise run --on box smoke 2>/dev/null" "built
+changed|config-value|unset
+case two"
+assert "cat dist/out.txt" "changed|config-value|unset"
+
+# A variable the task names as a cache-key input goes to the host with this machine's
+# value, in a file, never on a command line. The result is stored in this machine's task
+# cache, so a later run without --on restores it.
+: >"$ssh_log"
+assert_contains "MODE=fast-mode mise run --on box cached 2>&1" "mode fast-mode"
+assert "cat out/mode.txt" "fast-mode"
+assert_not_contains "cat $ssh_log" "fast-mode"
+rm -rf out
+: >"$ssh_log"
+assert_contains "MODE=fast-mode mise run cached 2>&1" "restored outputs from cache"
+assert "cat out/mode.txt" "fast-mode"
+assert "cat $ssh_log" ""
+# The variable is unset on the host when it is unset here.
+assert_contains "mise run --on box cached 2>&1" "mode unset"
+
+# A dry run connects to nothing.
+: >"$ssh_log"
+printf 'again\n' >src/input.txt
+assert_succeed "mise run --on box --dry-run build"
+assert "cat $ssh_log" ""
+
+# What cannot be sent is refused before anything connects.
+assert_fail_contains "mise run --on box no-sources 2>&1" "task no-sources cannot run with --on: it declares no"
+assert_fail_contains "mise run --on box interactive 2>&1" "a task on a host gets no terminal"
+assert_fail_contains "mise run --on box --raw build 2>&1" "--on cannot be combined with --raw"
+assert_fail_contains "mise run --on box --deny-net build 2>&1" "--on cannot be combined with the --allow-* and --deny-* flags"
+assert_fail_contains "mise run --on 'bad host' build 2>&1" "neither an inventory host nor an SSH destination"
+assert "cat $ssh_log" ""
+
+# The feature is experimental.
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise run --on box build 2>&1" "experimental"

@@ -63,6 +63,7 @@ pub mod task_lock;
 pub mod task_output;
 pub mod task_output_handler;
 pub mod task_plan;
+pub mod task_remote_exec;
 pub mod task_results_display;
 pub mod task_run_log;
 pub mod task_scheduler;

@@ -1556,6 +1556,12 @@ pub(crate) fn validate_config(task: &Task, root: &Path) -> Result<()> {
             task.name
         );
     }
+    validate_output_patterns(task, root)
+}
+
+/// Check that every output the task declares is a path beneath `root` that mise can
+/// archive and put back, which is what storing or sending the outputs relies on.
+pub(crate) fn validate_output_patterns(task: &Task, root: &Path) -> Result<()> {
     let patterns = task.outputs.patterns();
     if !patterns.is_empty() && output_glob_patterns(&patterns).is_empty() {
         bail!(
@@ -1582,6 +1588,88 @@ pub(crate) fn validate_config(task: &Task, root: &Path) -> Result<()> {
     build_output_matcher(root, &patterns)
         .wrap_err_with(|| format!("task {} has an invalid cache output pattern", task.name))?;
     Ok(())
+}
+
+/// Archive the outputs `task` declares, as they are beneath `root` now, into `path`: the
+/// archive a cache entry holds. An output that does not exist is left out.
+pub fn pack_outputs(task: &Task, root: &Path, path: &Path) -> Result<()> {
+    validate_output_patterns(task, root)?;
+    let roots = remove_nested_roots(resolve_output_roots(task, root, false)?);
+    for output in &roots {
+        ensure_no_symlink_ancestors(root, output)?;
+    }
+    let roots = roots
+        .into_iter()
+        .filter(|output| fs::symlink_metadata(root.join(output)).is_ok())
+        .collect_vec();
+    let patterns = task.outputs.patterns();
+    write_archive(
+        path,
+        root,
+        &roots,
+        &build_output_matcher(root, &patterns)?,
+        &DirPruner::for_outputs(root, &patterns),
+    )?;
+    Ok(())
+}
+
+/// Replace the outputs of `task` beneath `root` with those in `archive`, which
+/// [`pack_outputs`] wrote on another machine. The archive is held to the task's declared
+/// outputs the way a cache entry is: one that holds anything else changes nothing and fails.
+/// A declared output the archive lacks is removed, so `root` ends up with the outputs the
+/// other machine had. Returns the output roots that were installed.
+pub(crate) fn install_output_archive(
+    task: &Task,
+    root: &Path,
+    archive: &Path,
+) -> Result<Vec<PathBuf>> {
+    validate_output_patterns(task, root)?;
+    let _output_lock =
+        crate::lock_file::LockFile::new(&root.join(".mise-task-artifact-cache-output")).lock()?;
+    let staging = tempfile::Builder::new()
+        .prefix(".mise-task-cache-")
+        .tempdir_in(root)?;
+    file::untar(
+        archive,
+        staging.path(),
+        ExtractionFormat::TarZst,
+        &ExtractOptions {
+            preserve_mtime: false,
+            ..Default::default()
+        },
+    )?;
+    let roots = remove_nested_roots(resolve_output_roots(task, staging.path(), false)?)
+        .into_iter()
+        .filter(|output| fs::symlink_metadata(staging.path().join(output)).is_ok())
+        .collect_vec();
+    // `ensure_declared_outputs` checks what is beneath the roots; nothing may be beside them.
+    for entry in WalkDir::new(staging.path())
+        .min_depth(1)
+        .follow_links(false)
+    {
+        let entry = entry?;
+        let rel = entry.path().strip_prefix(staging.path())?;
+        if !roots
+            .iter()
+            .any(|output| rel.starts_with(output) || output.starts_with(rel))
+        {
+            bail!("the archive contains undeclared output {}", rel.display());
+        }
+    }
+    for rel in &roots {
+        ensure_no_symlink_ancestors(staging.path(), rel)?;
+        ensure_no_symlink_ancestors(root, rel)?;
+    }
+    let output_matcher = build_output_matcher(root, &task.outputs.patterns())?;
+    ensure_declared_outputs(task, staging.path(), &roots, &output_matcher)?;
+    let mut remove = resolve_output_roots(task, root, false)?;
+    remove.extend(roots.iter().cloned());
+    let remove = remove_nested_roots(remove);
+    for rel in &remove {
+        ensure_no_symlink_ancestors(root, rel)?;
+    }
+    install_transactionally(root, staging.path(), &roots, &remove, Some(&output_matcher))?;
+    Ok(roots)
 }
 
 fn ensure_safe_relative(path: &Path) -> Result<()> {
