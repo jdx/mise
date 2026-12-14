@@ -55,6 +55,37 @@ impl FormulaKey {
     }
 }
 
+/// The options the config declares for `formula`, under any of its names. They
+/// belong to the formula, so they apply when it is a dependency too, and
+/// whichever spelling resolved it first.
+fn configured_options<'a>(
+    formula: &Formula,
+    formula_options: &'a BTreeMap<String, Vec<String>>,
+) -> Result<Option<&'a Vec<String>>> {
+    let tap = formula.tap.as_deref().filter(|tap| *tap != "homebrew/core");
+    let mut found: Option<&Vec<String>> = None;
+    for name in formula.names() {
+        let key = match tap {
+            Some(tap) => format!("{tap}/{name}"),
+            None => name.to_string(),
+        };
+        let Some(options) = formula_options.get(&key) else {
+            continue;
+        };
+        let same = |a: &[String], b: &[String]| {
+            a.iter().collect::<HashSet<_>>() == b.iter().collect::<HashSet<_>>()
+        };
+        if found.is_some_and(|found| !same(found, options)) {
+            bail!(
+                "{}: [bootstrap.packages] declares different options under its names",
+                formula.name
+            );
+        }
+        found = Some(options);
+    }
+    Ok(found)
+}
+
 fn accept_resolved_alias_failures(
     failed: Vec<(FormulaKey, bool, Report)>,
     canonical: &HashMap<FormulaKey, FormulaKey>,
@@ -298,7 +329,6 @@ async fn resolve_closure(
                 effective_tap_name.clone(),
                 effective_tap_url.clone(),
             );
-            let root_name = requested.then(|| key.name.clone());
             canonical.insert(key, canonical_key.clone());
             canonical.insert(canonical_key.clone(), canonical_key.clone());
             for alias in &formula.aliases {
@@ -328,10 +358,7 @@ async fn resolve_closure(
                 }
                 // before the dependencies are read: options mean a source
                 // build, which needs the build dependencies
-                if let Some(options) = root_name
-                    .as_deref()
-                    .and_then(|name| formula_options.get(crate::options::brew_formula_key(name)))
-                {
+                if let Some(options) = configured_options(&formula, formula_options)? {
                     formula.select_options(options)?;
                 }
                 let tag = dep_tag(&formula, &host_tag);
@@ -784,5 +811,35 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(err.to_string(), "metadata failed");
+    }
+
+    /// Options belong to the formula, however it was reached.
+    #[test]
+    fn configured_options_follow_every_name_of_a_formula() {
+        let formula: Formula = serde_json::from_value(serde_json::json!({
+            "name": "widget",
+            "tap": "acme/tools",
+            "aliases": ["gadget"],
+            "versions": {"stable": "1.0"},
+        }))
+        .unwrap();
+        let options = |keys: &[(&str, &str)]| {
+            keys.iter()
+                .map(|(key, option)| (key.to_string(), vec![option.to_string()]))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let by_alias = options(&[("acme/tools/gadget", "with-extras")]);
+        assert_eq!(
+            configured_options(&formula, &by_alias).unwrap(),
+            Some(&vec!["with-extras".to_string()])
+        );
+        // a bare name is a core formula, not this tap's
+        let core = options(&[("widget", "with-extras")]);
+        assert_eq!(configured_options(&formula, &core).unwrap(), None);
+        let conflicting = options(&[
+            ("acme/tools/widget", "with-extras"),
+            ("acme/tools/gadget", "with-docs"),
+        ]);
+        assert!(configured_options(&formula, &conflicting).is_err());
     }
 }

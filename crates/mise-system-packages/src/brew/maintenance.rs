@@ -534,6 +534,18 @@ fn unlink_and_remove_keg(candidate: &PruneCandidate) -> Result<()> {
     Ok(())
 }
 
+/// Remove the prefix links into a rebuilt keg whose files it no longer ships.
+pub(super) fn remove_dangling_links(name: &str, keg: &Path) -> Result<()> {
+    let prefix_path = prefix::prefix();
+    for link in links_into_keg(name, keg)? {
+        if !link.exists() {
+            file::remove_file(&link)?;
+            remove_empty_parents(&link, &prefix_path)?;
+        }
+    }
+    Ok(())
+}
+
 fn links_into_keg(name: &str, keg: &Path) -> Result<Vec<PathBuf>> {
     let prefix_path = prefix::prefix();
     let mut links = BTreeSet::new();

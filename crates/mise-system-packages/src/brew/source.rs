@@ -289,6 +289,7 @@ pub(super) async fn build(
     }
     if let Some(previous) = previous {
         previous.discard()?;
+        super::maintenance::remove_dangling_links(name, &keg)?;
     }
     mise_util::file::remove_all(&build_root)?;
     Ok(())
@@ -1452,11 +1453,13 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
             &formula_rb,
             r##"
 class Example < Formula
+  option "without-docs"
+  option "without-man"
   depends_on "libfoo" => :recommended
   depends_on "libbar" => :recommended
 
   def install
-    answers = %w[extras grammar libfoo libbar].map { |name| "#{name}=#{build.with?(name)}" }
+    answers = %w[extras grammar libfoo libbar docs man].map { |name| "#{name}=#{build.with?(name)}" }
     prefix.mkpath
     (prefix/"answers").write answers.join(" ")
   end
@@ -1475,7 +1478,10 @@ end
             .env("MISE_BREW_PKG_VERSION", "1.0.0")
             .env("MISE_BREW_BUILDPATH", &buildpath)
             .env("MISE_BREW_CACHE", tmp.path().join("cache"))
-            .env("MISE_BREW_OPTIONS", "with-extras without-libbar")
+            .env(
+                "MISE_BREW_OPTIONS",
+                "with-extras without-libbar without-man",
+            )
             .output()?;
         assert!(
             output.status.success(),
@@ -1484,7 +1490,7 @@ end
         );
         assert_eq!(
             mise_util::file::read_to_string(cellar.join("example/1.0.0/answers"))?,
-            "extras=true grammar=false libfoo=true libbar=false"
+            "extras=true grammar=false libfoo=true libbar=false docs=true man=false"
         );
         Ok(())
     }

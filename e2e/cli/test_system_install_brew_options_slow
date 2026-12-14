@@ -23,6 +23,7 @@ class Widget < Formula
     odie "asked to fail" if build.with?("broken")
     (bin/"widget").write "#!/bin/sh\necho #{build.with?("extras") ? "extras" : "plain"}\n"
     chmod 0755, bin/"widget"
+    (bin/"widget-extra").write "#!/bin/sh\n" if build.with?("extras")
   end
 end
 EOF
@@ -68,6 +69,27 @@ assert "$widget" "extras"
 assert_contains "cat $receipt" '"--with-extras"'
 assert_not_contains "mise bootstrap packages status" "mismatch"
 assert_contains "mise bootstrap packages apply --yes 2>&1" "already"
+
+# a command only the previous build shipped leaves no dangling link
+extra="$MISE_SYSTEM_BREW_PREFIX/bin/widget-extra"
+assert_succeed "test -L $extra"
+config '{ options = ["with-broken"] }'
+sed -i 's/odie "asked to fail" if build.with?("broken")/nil/' "$tap/fixture/Formula/widget.rb"
+formula_sha="$(sha256sum "$tap/fixture/Formula/widget.rb" | cut -d' ' -f1)"
+sed -i "s/\"sha256\":\"[0-9a-f]*\"/\"sha256\":\"$formula_sha\"/" "$tap/api/formula/widget.json"
+mise bootstrap packages apply --yes
+assert "$widget" "plain"
+assert_fail "test -L $extra"
+config '{ options = ["with-extras"] }'
+mise bootstrap packages apply --yes
+sed -i 's/^    nil$/    odie "asked to fail" if build.with?("broken")/' "$tap/fixture/Formula/widget.rb"
+formula_sha="$(sha256sum "$tap/fixture/Formula/widget.rb" | cut -d' ' -f1)"
+sed -i "s/\"sha256\":\"[0-9a-f]*\"/\"sha256\":\"$formula_sha\"/" "$tap/api/formula/widget.json"
+
+# a targeted apply reads the options of an unprefixed entry
+printf '[bootstrap.packages]\nwidget = { names = { brew = "example/tools/widget" }, options = ["with-broken"] }\n' >mise.toml
+MISE_SYSTEM_PACKAGES_PREFER=brew \
+  assert_contains "mise bootstrap packages apply --dry-run brew:example/tools/widget" "options: with-broken"
 
 # a failed rebuild keeps the installed keg
 config '{ options = ["with-broken"] }'

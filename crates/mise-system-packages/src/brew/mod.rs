@@ -264,6 +264,10 @@ impl BrewManager {
             // also on a no-op install, so racks an older mise left behind
             // disappear without waiting for a bottle to be poured
             pour::remove_legacy_rack_locks();
+            mise_util::file::run_blocking(|| {
+                let _lock = pour::commit_lock(&QuietReport::new())?;
+                pour::recover_set_aside_kegs()
+            })?;
         }
         if to_pour.is_empty() {
             info!("brew: all formulae already poured");

@@ -69,15 +69,49 @@ pub(super) struct SetAsideKeg {
     restore: bool,
 }
 
+fn set_aside_root() -> PathBuf {
+    prefix::prefix().join("var/homebrew/mise-rebuild")
+}
+
+/// Finish a rebuild that was interrupted. A keg with a receipt was built in
+/// full, so the set-aside one is obsolete; otherwise the set-aside keg is the
+/// only good copy and goes back. The caller holds the commit lock.
+pub(super) fn recover_set_aside_kegs() -> Result<()> {
+    let root = set_aside_root();
+    if !root.is_dir() {
+        return Ok(());
+    }
+    for rack in mise_util::file::ls(&root)? {
+        for aside in mise_util::file::ls(&rack)? {
+            let (Some(name), Some(version)) = (rack.file_name(), aside.file_name()) else {
+                continue;
+            };
+            let keg = prefix::cellar().join(name).join(version);
+            if keg.join("INSTALL_RECEIPT.json").exists() {
+                mise_util::file::remove_all(&aside)?;
+                continue;
+            }
+            if keg.exists() {
+                mise_util::file::remove_all(&keg)?;
+            }
+            if let Some(parent) = keg.parent() {
+                mise_util::file::create_dir_all(parent)?;
+            }
+            std::fs::rename(&aside, &keg)
+                .wrap_err_with(|| format!("failed to restore {}", keg.display()))?;
+        }
+    }
+    Ok(())
+}
+
 impl SetAsideKeg {
     pub(super) fn new(name: &str, pkg_version: &str) -> Result<Self> {
+        // never overwrite a keg an earlier run left behind
+        recover_set_aside_kegs()?;
         let keg = keg_path(name, pkg_version);
-        let dir = prefix::prefix().join("var/homebrew/mise-rebuild");
+        let dir = set_aside_root().join(name);
         mise_util::file::create_dir_all(&dir)?;
-        let aside = dir.join(format!("{name}-{pkg_version}"));
-        if aside.exists() {
-            mise_util::file::remove_all(&aside)?;
-        }
+        let aside = dir.join(pkg_version);
         std::fs::rename(&keg, &aside)
             .wrap_err_with(|| format!("failed to set aside {}", keg.display()))?;
         Ok(Self {
@@ -1348,6 +1382,22 @@ mod tests {
         drop(aside);
         assert!(keg.join("old").exists());
         assert!(!keg.join("new").exists());
+
+        // interrupted mid-build: the partial keg gives way to the saved one
+        std::mem::forget(SetAsideKeg::new("widget", "1.0")?);
+        mise_util::file::create_dir_all(&keg)?;
+        mise_util::file::write(keg.join("new"), "")?;
+        recover_set_aside_kegs()?;
+        assert!(keg.join("old").exists());
+        assert!(!keg.join("new").exists());
+
+        // interrupted after the build wrote its receipt: the new keg stays
+        std::mem::forget(SetAsideKeg::new("widget", "1.0")?);
+        mise_util::file::create_dir_all(&keg)?;
+        mise_util::file::write(keg.join("INSTALL_RECEIPT.json"), "{}")?;
+        recover_set_aside_kegs()?;
+        assert!(keg.join("INSTALL_RECEIPT.json").exists());
+        assert!(!keg.join("old").exists());
 
         SetAsideKeg::new("widget", "1.0")?.discard()?;
         assert!(!keg.exists());

@@ -982,6 +982,8 @@ fn package_requests_collecting(
     IndexMap<String, ManagerPackageOptions>,
 ) {
     let merged = package_configs_from_config_files(config_files);
+    #[cfg(unix)]
+    let formula_options = configured_formula_options(&merged, filter_env);
     let mut by_mgr: IndexMap<String, Vec<PackageRequest>> = IndexMap::new();
     #[cfg(unix)]
     let brew_adopt = brew_adopt_from_config_files(config_files);
@@ -998,8 +1000,6 @@ fn package_requests_collecting(
     #[cfg(unix)]
     let mut app_adopt = BTreeSet::new();
     let mut snap_options = BTreeMap::new();
-    #[cfg(unix)]
-    let mut formula_options = BTreeMap::new();
     let available_managers = std::cell::LazyCell::new(available_manager_names);
     let manager_names = std::cell::LazyCell::new(all_manager_names);
     // (manager, package) pairs an unprefixed key declared
@@ -1092,19 +1092,10 @@ fn package_requests_collecting(
                         "[bootstrap.packages]: appdir is only supported for brew-cask entries; ignoring it for '{spec}'"
                     );
                 }
-                if !package.formula_options().is_empty() {
-                    if mgr != "brew" {
-                        warn!(
-                            "[bootstrap.packages]: options is only supported for brew entries; ignoring it for '{spec}'"
-                        );
-                    }
-                    #[cfg(unix)]
-                    if mgr == "brew" {
-                        formula_options.insert(
-                            brew_formula_key(&name).to_string(),
-                            package.formula_options().to_vec(),
-                        );
-                    }
+                if !package.formula_options().is_empty() && mgr != "brew" {
+                    warn!(
+                        "[bootstrap.packages]: options is only supported for brew entries; ignoring it for '{spec}'"
+                    );
                 }
                 #[cfg(unix)]
                 if mgr == "brew-cask" && adopt_requested.unwrap_or(brew_adopt) {
@@ -1256,6 +1247,41 @@ fn package_requests_collecting(
     insert_package_sources(config_files, &mut options);
     insert_snap_options(snap_options, &mut options);
     (by_mgr, options)
+}
+
+/// The formula build options of every enabled brew entry, keyed by formula.
+/// An entry with a prefix outranks an unprefixed one for the same formula.
+#[cfg(unix)]
+fn configured_formula_options(
+    package_configs: &IndexMap<String, PackageTomlConfig>,
+    filter_env: bool,
+) -> BTreeMap<String, Vec<String>> {
+    let available_managers = std::cell::LazyCell::new(available_manager_names);
+    let manager_names = std::cell::LazyCell::new(all_manager_names);
+    let (explicit, unprefixed): (Vec<_>, Vec<_>) = package_configs
+        .iter()
+        .filter(|(_, package)| !package.formula_options().is_empty())
+        .filter(|(_, package)| package.is_os_supported())
+        .filter(|(_, package)| {
+            !filter_env || package.is_env_supported(crate::host::mise_env_with_auto())
+        })
+        .partition(|(spec, _)| spec.contains(':'));
+    let mut formula_options = BTreeMap::new();
+    for (spec, package) in explicit.into_iter().chain(unprefixed) {
+        let parsed = if spec.contains(':') {
+            parse_spec(spec)
+        } else {
+            resolve_unprefixed(spec, package, &available_managers)
+        };
+        // an entry that does not resolve is reported where it is requested
+        let Ok((mgr, name)) = parsed else { continue };
+        if canonical_manager_name(mgr, &manager_names) == "brew" {
+            formula_options
+                .entry(brew_formula_key(&name).to_string())
+                .or_insert_with(|| package.formula_options().to_vec());
+        }
+    }
+    formula_options
 }
 
 #[cfg(unix)]
@@ -2548,8 +2574,10 @@ fn packages_from_specs_with_config_files(
     let mut app_specs: BTreeMap<String, AppDeclaration> = BTreeMap::new();
     #[cfg(unix)]
     let mut app_adopt = BTreeSet::new();
+    // every configured formula, not only those named on the command line: one
+    // of them may be installed as a dependency
     #[cfg(unix)]
-    let mut formula_options = BTreeMap::new();
+    let formula_options = configured_formula_options(&package_configs, true);
     let mut by_mgr: IndexMap<String, Vec<PackageRequest>> = IndexMap::new();
     let manager_names = std::cell::LazyCell::new(all_manager_names);
     for spec in specs {
@@ -2606,18 +2634,6 @@ fn packages_from_specs_with_config_files(
         } else {
             None
         };
-        #[cfg(unix)]
-        if mgr == "brew" {
-            // `jq` and `homebrew/core/jq` name one formula in the config too
-            let key = brew_formula_key(&name);
-            if let Some(configured) = package_configs
-                .get(&format!("brew:{key}"))
-                .or_else(|| package_configs.get(&format!("brew:homebrew/core/{key}")))
-                .filter(|configured| !configured.formula_options().is_empty())
-            {
-                formula_options.insert(key.to_string(), configured.formula_options().to_vec());
-            }
-        }
         #[cfg(unix)]
         if mgr == "brew-cask" {
             // The config key as written wins. Failing that, the one other

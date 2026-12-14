@@ -398,11 +398,16 @@ class BuildOptions
 
   # `depends_on "x" => :recommended` is used unless `without-x` is selected
   def self.recommended = (@recommended ||= [])
+  # the names the formula gives `option`; `without-x` means x is on by default
+  def self.declared = (@declared ||= [])
 
   def with?(name)
     name = name.respond_to?(:option_name) ? name.option_name : name.to_s
     return true if include?("with-#{name}")
-    self.class.recommended.include?(name) && !include?("without-#{name}")
+    return false if self.class.declared.include?("with-#{name}")
+    default_on = self.class.recommended.include?(name) ||
+      self.class.declared.include?("without-#{name}")
+    default_on && !include?("without-#{name}")
   end
 
   def without?(name) = !with?(name)
@@ -893,7 +898,7 @@ class Formula
     def fails_with(*, &) = nil
     def needs(*); end
     def env(*); end
-    def option(*, **); end
+    def option(name, *) = BuildOptions.declared << name.to_s
     def deprecated_option(*); end
     def pour_bottle?(*, &) = nil
     def allow_network_access!(*); end

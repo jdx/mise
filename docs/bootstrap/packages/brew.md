@@ -304,7 +304,9 @@ leading dashes:
 
 An entry with options is always built from source, because bottles are built
 with a formula's default options. Options apply to the formula the entry names,
-not to its dependencies. An option the formula does not declare is an error.
+including when another formula installs it as a dependency. They do not pass
+on to that formula's own dependencies. An option the formula does not declare is
+an error.
 
 The options are recorded in the keg's receipt. When an installed formula was
 built with a different set, `status` reports `options mismatch` and `apply`
