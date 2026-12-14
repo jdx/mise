@@ -29,7 +29,7 @@ use crate::{
 };
 
 /// Lockfile ownership is independent of the request's original provenance.
-#[derive(Debug, Default, Clone, Hash, PartialEq, Eq)]
+#[derive(Debug, Default, Clone)]
 pub enum LockfileScope {
     /// Preserve ordinary source-based reads, including merged reads for CLI requests.
     #[default]
@@ -41,6 +41,32 @@ pub enum LockfileScope {
     /// A command-line request that borrows the lockfile like `Source` and whose
     /// install the command then writes to it, as `mise upgrade tool@version` does.
     Recorded(ToolSource),
+}
+
+impl LockfileScope {
+    /// Whether an install writes a lockfile does not change which request this
+    /// is, so `Recorded` compares equal to `Source`.
+    fn identity(&self) -> (u8, Option<&ToolSource>) {
+        match self {
+            Self::Default => (0, None),
+            Self::Source(source) | Self::Recorded(source) => (1, Some(source)),
+            Self::NoOwner => (2, None),
+        }
+    }
+}
+
+impl PartialEq for LockfileScope {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity() == other.identity()
+    }
+}
+
+impl Eq for LockfileScope {}
+
+impl std::hash::Hash for LockfileScope {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.identity().hash(state);
+    }
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -1310,6 +1336,22 @@ mod tests {
     use pretty_assertions::assert_str_eq;
     use std::sync::Arc;
     use test_log::test;
+
+    #[test]
+    fn a_recorded_request_stays_the_same_request() {
+        let owner = ToolSource::MiseToml("mise.toml".into());
+        let mut request =
+            ToolRequest::new(Arc::new("node".into()), "22", ToolSource::Argument).unwrap();
+        request.set_lockfile_scope(LockfileScope::Source(owner.clone()));
+        let mut recorded = request.clone();
+        recorded.record_in_lockfile();
+        assert!(matches!(
+            recorded.lockfile_scope(),
+            LockfileScope::Recorded(_)
+        ));
+        assert_eq!(recorded, request);
+        assert_eq!(recorded.lockfile_source(), Some(&owner));
+    }
 
     #[test]
     fn only_a_global_config_request_is_a_global_config_tool() {

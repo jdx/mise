@@ -8589,43 +8589,18 @@ pub(crate) fn version_for_request(config: &Config, request: &ToolRequest) -> Res
     ))
 }
 
-/// Whether `tv` is a command-line request that no lockfile will ever record,
-/// such as `mise exec tool@version` overriding the configured version.
+/// Whether `tv` is a command-line request that no lockfile will record, such as
+/// `mise exec tool@version` or `mise install tool@version`. Only the commands
+/// that mark a request as recorded write an argument to a lockfile.
 ///
 /// A dependency graph is part of the install directory's name, and later
 /// lookups only learn of it from the lockfile. So such a request must not take
 /// on a graph from the entry it overrides, or from `lockfile = true`: what it
 /// installs would be missing right away.
-pub(crate) fn is_one_off_request(config: &Config, tv: &ToolVersion) -> Result<bool> {
-    let request = &tv.request;
-    if tv.resolved_from_lockfile()
-        || !matches!(request.source(), ToolSource::Argument)
-        || matches!(request.lockfile_scope(), LockfileScope::Recorded(_))
-    {
-        return Ok(false);
-    }
-    // The highest-precedence config file that declares the tool decides.
-    for cf in config.config_files.values() {
-        let tool_requests = cf.to_tool_request_set()?;
-        let Some((_, declared)) = tool_requests
-            .tools
-            .iter()
-            .find(|(ba, _)| ba.short == request.ba().short)
-        else {
-            continue;
-        };
-        // A declaration that names this version, or that nothing pins yet, can
-        // still be locked to what the argument installs.
-        for declaration in declared {
-            if declaration.version() == tv.version
-                || declaration.lockfile_resolve(config)?.is_none()
-            {
-                return Ok(false);
-            }
-        }
-        return Ok(true);
-    }
-    Ok(true)
+pub(crate) fn is_one_off_request(tv: &ToolVersion) -> bool {
+    !tv.resolved_from_lockfile()
+        && matches!(tv.request.source(), ToolSource::Argument)
+        && !matches!(tv.request.lockfile_scope(), LockfileScope::Recorded(_))
 }
 
 /// Whether generate mode records a dependency graph for `tv` once it is

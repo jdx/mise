@@ -111,7 +111,7 @@ impl PIPXBackend {
         }
         match Self::graph_lockfile_version(config, &tv.request)? {
             Some(revision) => Ok(Some(revision)),
-            None if crate::lockfile::is_one_off_request(config, tv)? => Ok(None),
+            None if crate::lockfile::is_one_off_request(tv) => Ok(None),
             None => Self::replaced_entry_lockfile_version(config, &tv.request),
         }
     }
@@ -207,7 +207,7 @@ impl PIPXBackend {
         Ok(revision.is_some_and(|v| v >= 2)
             || (!tv.resolved_from_lockfile()
                 && Settings::get().lockfile_creation_enabled()
-                && !crate::lockfile::is_one_off_request(config, tv)?)
+                && !crate::lockfile::is_one_off_request(tv))
             || crate::lockfile::generation_will_lock_graph(config, tv)?)
     }
 
