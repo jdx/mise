@@ -70,9 +70,17 @@ impl TaskResultsDisplay {
     }
 
     /// List the tasks that passed only on a retry, whatever else happened: a flaky task
-    /// passed, so nothing else says so at the end of the run.
+    /// passed, so nothing else says so at the end of the run. A silent task, which shows
+    /// only errors, is left out.
     fn print_flaky_summary(&self) {
-        let flaky = self.flaky_tasks.lock().unwrap().clone();
+        let flaky: Vec<_> = self
+            .flaky_tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(task, _)| !self.output_handler.silent(Some(task)))
+            .cloned()
+            .collect();
         if flaky.is_empty() {
             return;
         }

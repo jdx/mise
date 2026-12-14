@@ -48,6 +48,18 @@ run = [{ task = "child" }]
 retry = 1
 env.PASS_ON = "2"
 run = "./attempt.sh child"
+
+[tasks.caller]
+run = [{ task = "child" }]
+
+[tasks.fails]
+depends_post = ["cleanup"]
+run = "exit 3"
+
+[tasks.cleanup]
+retry = 1
+env.PASS_ON = "2"
+run = "./attempt.sh cleanup"
 EOF
 
 # A task that fails and then passes is flaky: the run passes, the task that
@@ -95,7 +107,21 @@ assert "cat prompt.count" "1"
 assert_contains "mise run parent 2>&1" "[child] passed on attempt 2"
 assert "cat child.count" "2"
 
-# Retries are experimental.
+# A run that is stopping after a failure still retries the cleanup it owes.
+assert_fail "mise run fails"
+assert "cat cleanup.count" "2"
+
+# --silent shows errors only: no retry warning, no flaky list.
 rm flaky.count
+mise run --silent flaky >silent.txt 2>&1
+assert "cat flaky.count" "2"
+assert_not_contains "cat silent.txt" "retrying"
+assert_not_contains "cat silent.txt" "passed only on a retry"
+
+# Retries are experimental, the flag too, and a task a run entry starts as well.
+rm flaky.count child.count
 assert_fail_contains "MISE_EXPERIMENTAL=0 mise run flaky 2>&1" "task retries is experimental"
 assert_fail_contains "MISE_EXPERIMENTAL=0 mise run --retry 1 plain 2>&1" "task retries is experimental"
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise run --retry 0 plain 2>&1" "task retries is experimental"
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise run caller 2>&1" "task retries is experimental"
+assert_fail "test -e child.count"

@@ -335,9 +335,11 @@ so `duration_ms - lock_wait_ms` is the time it spent on everything else.
 `lock_wait_ms` is `0` for a task that did not wait, including one without a
 `lock`, and `null` for one that never started.
 
-`attempts` is how many times the task's commands ran: more than `1` when it was
-[retried](/tasks/task-configuration.html#retry), and `null` when they never ran,
-such as for a skipped or cached task.
+`attempts` is how many times mise started the task's commands: more than `1`
+when it was [retried](/tasks/task-configuration.html#retry), and `null` when it
+started none, such as for a skipped or cached task or one with only
+dependencies. A task that a Ctrl-C or `--timeout` stopped counts the attempt it
+was in.
 
 A task's `status` is one of:
 

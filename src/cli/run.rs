@@ -2655,7 +2655,7 @@ impl Run {
             Settings::get()
                 .ensure_experimental(mise_config::experimental::TASK_PASS_THROUGH_ENV.what)?;
         }
-        if self.retry.or(task.retry).is_some_and(|retry| retry > 0) {
+        if self.retry.is_some() || task.retry.is_some_and(|retry| retry > 0) {
             Settings::get().ensure_experimental(mise_config::experimental::TASK_RETRY.what)?;
         }
         if let Some(path) = &task.file

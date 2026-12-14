@@ -781,6 +781,9 @@ impl OutputHandler {
             },
             SummaryOutcome::Flaky(attempt) => {
                 KeepOrderState::print_lines(&lines);
+                if self.quiet(Some(task)) {
+                    return;
+                }
                 let msg = match duration {
                     Some(Some(d)) => format!(
                         "flaky: passed on attempt {attempt} in {}",

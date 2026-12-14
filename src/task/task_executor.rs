@@ -652,7 +652,13 @@ impl TaskExecutor {
     /// entries) is not retried: those tasks retry on their own, and a failure of theirs has
     /// already failed the run. An interactive task is not retried either, as the person at
     /// the terminal is there to see it fail; nor is a dry run, which runs nothing.
-    fn retries(&self, task: &Task, is_file: bool) -> u32 {
+    ///
+    /// Checked here, where every task runs, so a task a `run` entry starts needs
+    /// `experimental` for its `retry` as one named on the command line does.
+    fn retries(&self, task: &Task, is_file: bool) -> Result<u32> {
+        if self.retry.is_some() || task.retry.is_some_and(|retry| retry > 0) {
+            Settings::get().ensure_experimental(mise_config::experimental::TASK_RETRY.what)?;
+        }
         let retries = self.retry.or(task.retry).unwrap_or(0);
         if retries == 0
             || self.dry_run
@@ -663,14 +669,16 @@ impl TaskExecutor {
                     .iter()
                     .all(|entry| matches!(entry, crate::task::RunEntry::Script(_))))
         {
-            return 0;
+            return Ok(0);
         }
-        retries
+        Ok(retries)
     }
 
     /// Whether a failed attempt may run again. Not once the run is stopping: after Ctrl-C,
     /// `--timeout`, or another task failing without `--continue-on-error`, the failure is
-    /// mise stopping the task, and a new attempt would only be stopped again.
+    /// mise stopping the task, and a new attempt would only be stopped again. A
+    /// `depends_post` cleanup that runs after a failure (`allow_during_interruption`) is
+    /// spared from that failure's kill, so it still retries.
     fn may_retry(&self, err: &Report, allow_during_interruption: bool) -> bool {
         !crate::errors::Error::is_sigint(err)
             && !crate::errors::Error::is_task_interrupted_before_start(err)
@@ -678,7 +686,9 @@ impl TaskExecutor {
             && !crate::ui::ctrlc::is_cancelled()
             && !CmdLineRunner::is_terminating()
             && !self.is_interrupted()
-            && (self.continue_on_error || self.failed_tasks.lock().unwrap().is_empty())
+            && (self.continue_on_error
+                || allow_during_interruption
+                || self.failed_tasks.lock().unwrap().is_empty())
     }
 
     pub fn is_stopping(&self) -> bool {
@@ -1546,13 +1556,20 @@ impl TaskExecutor {
         };
 
         let timer = std::time::Instant::now();
-        let retries = self.retries(task, task_file.is_some());
+        let retries = self.retries(task, task_file.is_some())?;
         let mut attempt: u32 = 1;
+        // A task with only dependencies runs no commands, so it makes no attempt.
+        let has_commands = task_file.is_some() || !task.run().is_empty();
 
         // Every run entry's output goes to the task's log, which is written whether the
         // entries pass or fail, so the body runs in a block that the error leaves. The log
         // keeps every attempt's output.
         let exec_result: Result<()> = loop {
+            // Recorded as each attempt starts, so a run that ends while it runs (`--timeout`)
+            // still reports the attempts that began.
+            if has_commands && let (Some(report), Some(id)) = (&self.run_report, report_id) {
+                report.record_attempts(id, attempt);
+            }
             let attempt_result: Result<()> = async {
                 if let Some(file) = &task_file {
                     let exec_start = std::time::Instant::now();
@@ -1623,29 +1640,28 @@ impl TaskExecutor {
                         Some(code) => format!("exited with status {code}"),
                         None => err.to_string(),
                     };
-                    self.eprint(
-                        task,
-                        &prefix,
-                        &format!(
-                            "{} attempt {attempt} of {} {status}, retrying",
-                            style::eyellow("WARN"),
-                            retries + 1
-                        ),
-                    );
+                    if !self.quiet(Some(task)) {
+                        self.eprint(
+                            task,
+                            &prefix,
+                            &format!(
+                                "{} attempt {attempt} of {} {status}, retrying",
+                                style::eyellow("WARN"),
+                                u64::from(retries) + 1
+                            ),
+                        );
+                    }
                     // Only the passing attempt's output is stored in the artifact cache.
                     if let Some(output) = &output_capture {
                         output.lock().unwrap().clear();
                     }
-                    attempt += 1;
+                    attempt = attempt.saturating_add(1);
                 }
                 result => break result,
             }
         };
         // Kept across attempts, and released as soon as the last one ends.
         drop(confirm_guard);
-        if let (Some(report), Some(id)) = (&self.run_report, report_id) {
-            report.record_attempts(id, attempt);
-        }
         if !self.dry_run {
             self.finish_run_log(config, task, &prefix, &run_log, exec_result.is_err());
         }
@@ -1755,7 +1771,7 @@ impl TaskExecutor {
             did_work: true,
             cache_key,
             restored: false,
-            attempts: attempt,
+            attempts: if has_commands { attempt } else { 0 },
         })
     }
 
