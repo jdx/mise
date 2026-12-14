@@ -369,9 +369,10 @@ struct Start {
     untracked: UntrackedFiles,
 }
 
-/// An untracked file as it was: its bytes, or where it linked to.
+/// An untracked file as it was: its bytes and permissions, or where it
+/// linked to.
 enum Untracked {
-    File(Vec<u8>),
+    File(Vec<u8>, std::fs::Permissions),
     Link(PathBuf),
 }
 
@@ -388,7 +389,10 @@ impl UntrackedFiles {
             let kept = if meta.file_type().is_symlink() {
                 Untracked::Link(std::fs::read_link(&path).wrap_err_with(shown)?)
             } else if meta.is_file() {
-                Untracked::File(std::fs::read(&path).wrap_err_with(shown)?)
+                Untracked::File(
+                    std::fs::read(&path).wrap_err_with(shown)?,
+                    meta.permissions(),
+                )
             } else {
                 continue;
             };
@@ -402,9 +406,12 @@ impl UntrackedFiles {
         for (path, kept) in &self.0 {
             let meta = std::fs::symlink_metadata(path).ok();
             let is_link = meta.as_ref().is_some_and(|m| m.file_type().is_symlink());
+            let is_file = meta.as_ref().is_some_and(|m| m.is_file());
             let unchanged = match kept {
-                Untracked::File(bytes) => {
-                    !is_link && std::fs::read(path).ok().as_ref() == Some(bytes)
+                Untracked::File(bytes, permissions) => {
+                    is_file
+                        && std::fs::read(path).ok().as_ref() == Some(bytes)
+                        && meta.as_ref().map(|m| m.permissions()).as_ref() == Some(permissions)
                 }
                 Untracked::Link(target) => {
                     is_link && std::fs::read_link(path).ok().as_ref() == Some(target)
@@ -414,17 +421,23 @@ impl UntrackedFiles {
                 continue;
             }
             let result = (|| -> Result<()> {
-                if meta.is_some_and(|m| !m.is_dir()) {
-                    std::fs::remove_file(path)?;
+                // A regular file that was one is written in place, which
+                // keeps its permissions; anything else in the way (a link,
+                // or a file where a link was) is removed first. On Windows a
+                // directory link is removed as a directory.
+                let in_place = is_file && matches!(kept, Untracked::File(..));
+                if meta.is_some() && !in_place {
+                    std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path))?;
                 }
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
                 match kept {
-                    Untracked::File(bytes) => std::fs::write(path, bytes)?,
-                    Untracked::Link(target) => {
-                        crate::file::make_symlink(target, path)?;
+                    Untracked::File(bytes, permissions) => {
+                        std::fs::write(path, bytes)?;
+                        std::fs::set_permissions(path, permissions.clone())?;
                     }
+                    Untracked::Link(target) => file_symlink(target, path)?,
                 }
                 Ok(())
             })();
@@ -436,6 +449,24 @@ impl UntrackedFiles {
             bail!("{}", failures.join("; "));
         }
         Ok(())
+    }
+}
+
+/// Creates the symlink `link` to `target` as it was. Windows tells file and
+/// directory links apart, so it links to a directory only if `target` is one.
+fn file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
+    }
+    #[cfg(windows)]
+    {
+        let resolved = link.parent().unwrap_or(Path::new(".")).join(target);
+        if resolved.is_dir() {
+            std::os::windows::fs::symlink_dir(target, link)
+        } else {
+            std::os::windows::fs::symlink_file(target, link)
+        }
     }
 }
 
@@ -463,7 +494,7 @@ where
         .saved
         .changed()
         .into_iter()
-        .filter(|path| !canonical(path).starts_with(&root) && start.saved.has(path))
+        .filter(|path| !canonical(path).starts_with(&root) && start.saved.has_file(path))
         .filter(|path| {
             !path
                 .file_name()
@@ -658,9 +689,17 @@ impl SavedFiles {
 
     /// Whether `path` is one of the files saved.
     fn has(&self, path: &Path) -> bool {
+        self.has_file(path) || {
+            let path = canonical(path);
+            self.dirs.iter().any(|(dir, _)| path.starts_with(dir))
+        }
+    }
+
+    /// Whether `path` is one of the files saved by name, not one found in a
+    /// saved sidecar directory.
+    fn has_file(&self, path: &Path) -> bool {
         let path = canonical(path);
         self.files.iter().any(|(saved, _)| canonical(saved) == path)
-            || self.dirs.iter().any(|(dir, _)| path.starts_with(dir))
     }
 
     /// The files that are no longer as they were, added and removed ones too.
@@ -1441,6 +1480,17 @@ mod tests {
         saved.restore().unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "notes");
         assert_eq!(std::fs::read_link(&link).unwrap(), file);
+
+        use std::os::unix::fs::PermissionsExt;
+        let script = tmp.path().join("run.sh");
+        std::fs::write(&script, "#!/bin/sh").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let saved = UntrackedFiles::read([script.clone()]).unwrap();
+        std::fs::remove_file(&script).unwrap();
+        std::fs::write(&script, "changed").unwrap();
+        saved.restore().unwrap();
+        let mode = std::fs::metadata(&script).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
     }
 
     #[test]
