@@ -2,3 +2,6 @@ backends = ["aqua:restic/restic"]
 description = "Fast, secure, efficient backup program"
 test = { cmd = "restic version", expected = "restic {{version}}" }
 version_order = "semver"
+
+[completions]
+restic = "restic generate --{shell}-completion -"

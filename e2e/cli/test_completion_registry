@@ -1,0 +1,410 @@
+#!/usr/bin/env bash
+
+# A registry entry's `completions` say how its tool prints a completion script.
+# mise takes them as the default for a tool installed by its shorthand, and
+# when it has no script to give, the completion the command had answers.
+
+export MISE_OFFLINE=1
+export CALL_LOG="$PWD/calls"
+export FIXTURE_ROOT="$PWD"
+
+# A tool from another backend, for the cases that declare a command themselves.
+mkdir -p 1.0.0/bin empty
+cat >1.0.0/bin/probe <<'EOF'
+#!/bin/sh
+echo "probe $*" >>"$CALL_LOG"
+[ "$1" = completion ] || exit 0
+case "$2" in
+bash) echo "complete -W 'version1.0.0' probe" ;;
+zsh) echo "_probe() { compadd 'version1.0.0'; }; compdef _probe probe" ;;
+fish) echo "complete -c probe -f -a 'version1.0.0'" ;;
+esac
+EOF
+chmod +x 1.0.0/bin/probe
+mise link "http:probe@1.0.0" "$PWD/1.0.0"
+
+# The registry lists how its tools print their completions. A tool installed by
+# its shorthand gets that with no [completions] entry of its own.
+mkdir -p kubectl-1.0.0/bin registry-default registry-replaced registry-off
+cat >kubectl-1.0.0/bin/kubectl <<'EOF'
+#!/bin/sh
+echo "complete -W '$1-$2' kubectl"
+EOF
+chmod +x kubectl-1.0.0/bin/kubectl
+mise link kubectl@1.0.0 "$PWD/kubectl-1.0.0"
+cat >registry-default/mise.toml <<'EOF'
+[tools]
+kubectl = "1.0.0"
+EOF
+assert_contains "mise -C registry-default hook-env -s bash --force" "__mise_complete_kubectl"
+assert "mise -C registry-default completion bash --tool kubectl" "complete -W 'completion-bash' kubectl"
+# Like the table, the registry's completions are experimental.
+assert_not_contains "MISE_EXPERIMENTAL=0 mise -C registry-default hook-env -s bash --force 2>&1" "__mise_complete_kubectl"
+assert_fail "MISE_EXPERIMENTAL=0 mise -C registry-default completion bash --tool kubectl" "mise does not know the bash completion"
+# The registry's entry is for its own tool. Where another tool provides the
+# command, there is no script to print for it, so no loader either.
+mkdir -p registry-shadowed impostor-1.0.0/bin
+cp kubectl-1.0.0/bin/kubectl impostor-1.0.0/bin/kubectl
+mise link "http:impostor@1.0.0" "$PWD/impostor-1.0.0"
+cat >registry-shadowed/mise.toml <<'EOF'
+[tools]
+"http:impostor" = "1.0.0"
+kubectl = "1.0.0"
+EOF
+assert_not_contains "mise -C registry-shadowed hook-env -s bash --force" "__mise_complete_kubectl"
+cat >registry-shadowed/mise.toml <<'EOF'
+[tools]
+kubectl = "1.0.0"
+"http:impostor" = "1.0.0"
+EOF
+assert_contains "mise -C registry-shadowed hook-env -s bash --force" "__mise_complete_kubectl"
+
+# The config has the last word over the registry.
+cat >registry-replaced/mise.toml <<'EOF'
+[tools]
+kubectl = "1.0.0"
+
+[completions]
+kubectl = "kubectl replaced {shell}"
+EOF
+assert "mise -C registry-replaced completion bash --tool kubectl" "complete -W 'replaced-bash' kubectl"
+cat >registry-off/mise.toml <<'EOF'
+[tools]
+kubectl = "1.0.0"
+
+[completions]
+kubectl = false
+EOF
+assert_not_contains "mise -C registry-off hook-env -s bash --force" "__mise_complete_kubectl"
+assert_fail "mise -C registry-off completion bash --tool kubectl" "turns off completions for kubectl"
+
+# The registry gives the command line of the latest release. An older version
+# may not have it: one exits non-zero, another prints something else. mise has
+# no script for either, and the completion the command had before its loader
+# takes over again.
+mkdir -p kubectl-0.9.0/bin kubectl-0.8.0/bin registry-old registry-older
+cat >kubectl-0.9.0/bin/kubectl <<'EOF'
+#!/bin/sh
+echo "unknown command: $1" >&2
+exit 1
+EOF
+cat >kubectl-0.8.0/bin/kubectl <<'EOF'
+#!/bin/sh
+echo "NAME  TYPE  ADDRESS"
+EOF
+chmod +x kubectl-0.9.0/bin/kubectl kubectl-0.8.0/bin/kubectl
+mise link kubectl@0.9.0 "$PWD/kubectl-0.9.0"
+mise link kubectl@0.8.0 "$PWD/kubectl-0.8.0"
+cat >registry-old/mise.toml <<'EOF'
+[tools]
+kubectl = "0.9.0"
+EOF
+cat >registry-older/mise.toml <<'EOF'
+[tools]
+kubectl = "0.8.0"
+EOF
+assert_fail "mise -C registry-old completion bash --tool kubectl" "printed no script"
+assert_fail "mise -C registry-older completion bash --tool kubectl" "did not print a bash completion script"
+# What was not a script is not cached as one either.
+assert_fail "mise -C registry-older completion bash --tool kubectl" "did not print a bash completion script"
+
+# A version without the command has its own exit status, which is how a
+# loader tells it from a failure that may pass.
+assert 'mise -C registry-old completion bash --tool kubectl 2>/dev/null; echo $?' "3"
+assert 'mise -C registry-older completion bash --tool kubectl 2>/dev/null; echo $?' "3"
+assert 'mise -C empty completion bash --tool kubectl 2>/dev/null; echo $?' "1"
+
+# A config's own command line may print anything a shell can read. What it
+# cached is not what the registry takes for the same command line.
+mkdir registry-older-declared
+cat >registry-older-declared/mise.toml <<'EOF'
+[tools]
+kubectl = "0.8.0"
+
+[completions]
+kubectl = "kubectl completion {shell}"
+EOF
+assert "mise -C registry-older-declared completion bash --tool kubectl" "NAME  TYPE  ADDRESS"
+assert_fail "mise -C registry-older completion bash --tool kubectl" "did not print a bash completion script"
+
+for project in registry-old registry-older; do
+  cat >bash-fallback <<'BASH'
+set -eu
+cd "$FIXTURE_ROOT/$PROJECT"
+complete -W original kubectl
+eval "$(mise activate bash)"
+eval "$(mise hook-env -s bash --force)"
+complete -p kubectl
+# Readline calls the loader and retries after status 124. Before 4.1 bash
+# does not retry, and the loader runs the registration itself.
+__mise_complete_kubectl || test "$?" = 124
+complete -p kubectl
+cd ../empty
+eval "$(mise hook-env -s bash --force)"
+complete -p kubectl
+BASH
+  PROJECT=$project bash --noprofile --norc bash-fallback >bash-fallback.out
+  assert "sed -n 1p bash-fallback.out" "complete -F __mise_complete_kubectl kubectl"
+  assert "sed -n 2p bash-fallback.out" "complete -W 'original' kubectl"
+  assert "sed -n 3p bash-fallback.out" "complete -W 'original' kubectl"
+done
+
+# A failure that may pass, here a config that does not parse, is no reason to
+# hide the completion the command had either: that one answers, and the loader
+# is back at the next prompt to ask mise again.
+mkdir registry-broken
+cat >registry-broken/mise.toml <<'EOF'
+[tools]
+kubectl = "1.0.0"
+EOF
+cat >bash-transient <<'BASH'
+set -eu
+cd "$FIXTURE_ROOT/registry-broken"
+complete -W original kubectl
+eval "$(mise activate bash)"
+eval "$(mise hook-env -s bash --force)"
+cp mise.toml mise.toml.good
+printf '[tools\n' >mise.toml
+__mise_complete_kubectl || test "$?" = 124
+complete -p kubectl
+# What bash runs at the next prompt.
+__mise_complete_kubectl_restub
+complete -p kubectl
+cp mise.toml.good mise.toml
+BASH
+bash --noprofile --norc bash-transient >bash-transient.out
+assert "cat bash-transient.out" "complete -W 'original' kubectl
+complete -F __mise_complete_kubectl kubectl"
+
+mkdir probe-broken
+printf '[tools]\n"http:probe" = "1.0.0"\n\n[completions]\nprobe = "probe completion {shell}"\n' >probe-broken/mise.toml
+zsh -f <<'ZSH' >zsh-transient.out
+set -eu
+cd "$FIXTURE_ROOT/probe-broken"
+autoload -Uz compinit
+compinit -i
+typeset -A compstate
+compstate[nmatches]=0
+compadd() { print -r -- "$@"; }
+_probe() { compadd original-candidate; }
+compdef _probe probe
+eval "$(mise activate zsh)"
+eval "$(mise hook-env -s zsh --force)"
+cp mise.toml mise.toml.good
+printf '[tools\n' >mise.toml
+_probe
+[[ ${functions[_probe]} == *"mise completion zsh"* ]] && print -r -- loader-still-registered
+cp mise.toml.good mise.toml
+_probe
+ZSH
+assert "cat zsh-transient.out" "original-candidate
+loader-still-registered
+version1.0.0"
+
+if command -v fish >/dev/null; then
+  fish --no-config <<'FISH' >fish-transient.out
+cd "$FIXTURE_ROOT/probe-broken"
+complete -c probe -f -a original
+mise activate fish | source
+mise hook-env -s fish --force | source
+cp mise.toml mise.toml.good
+printf '[tools\n' >mise.toml
+echo "broken:"(complete -C 'probe ')
+complete -c probe | string match -q '*__mise_load_probe*'; and echo loader-still-registered
+cp mise.toml.good mise.toml
+echo "mended:"(complete -C 'probe ')
+FISH
+  assert "cat fish-transient.out" "broken:original
+loader-still-registered
+mended:version1.0.0"
+fi
+
+# Nor is a command line mise refuses to run: asking again gives the same, so
+# it has the status of a tool with no script and the loader steps aside.
+mkdir refused
+cat >refused/mise.toml <<'EOF'
+[tools]
+"http:probe" = "1.0.0"
+
+[completions]
+probe = "env COMPLETE={shell} probe"
+EOF
+assert_fail "mise -C refused completion bash --tool probe" "runs env, which is not an executable"
+assert 'mise -C refused completion bash --tool probe 2>/dev/null; echo $?' "3"
+cat >bash-refused <<'BASH'
+set -eu
+cd "$FIXTURE_ROOT/refused"
+complete -W 'orig1 orig2' probe
+eval "$(mise activate bash)"
+eval "$(mise hook-env -s bash --force)"
+complete -p probe
+__mise_complete_probe || test "$?" = 124
+complete -p probe
+BASH
+bash --noprofile --norc bash-refused >bash-refused.out
+assert "cat bash-refused.out" "complete -F __mise_complete_probe probe
+complete -W 'orig1 orig2' probe"
+
+# A script mise does give may complete in place and find nothing to offer.
+# That is the answer, and the completion the command had does not add its own.
+mkdir -p quiet-1.0.0/bin quiet-project
+cat >quiet-1.0.0/bin/quiet <<'EOF'
+#!/bin/sh
+echo ': nothing to offer here'
+EOF
+chmod +x quiet-1.0.0/bin/quiet
+mise link "http:quiet@1.0.0" "$PWD/quiet-1.0.0"
+cat >quiet-project/mise.toml <<'EOF'
+[tools]
+"http:quiet" = "1.0.0"
+
+[completions]
+quiet = { run = "quiet completion {shell}", shells = ["zsh"] }
+EOF
+zsh -f <<'ZSH' >zsh-quiet.out
+set -eu
+cd "$FIXTURE_ROOT/quiet-project"
+autoload -Uz compinit
+compinit -i
+typeset -A compstate
+compstate[nmatches]=0
+compadd() { print -r -- "$@"; }
+_original_quiet() { compadd original-candidate; }
+compdef _original_quiet quiet
+eval "$(mise activate zsh)"
+eval "$(mise hook-env -s zsh --force)"
+_quiet
+print -r -- "still:${_comps[quiet]}"
+ZSH
+assert "cat zsh-quiet.out" "still:_quiet"
+
+# In zsh the completion a command had is usually a function of the name the
+# loader takes, _kubectl.
+zsh -f <<'ZSH' >zsh-fallback.out
+set -eu
+cd "$FIXTURE_ROOT/registry-old"
+autoload -Uz compinit
+compinit -i
+typeset -A compstate
+compstate[nmatches]=0
+compadd() { print -r -- "$@"; }
+_kubectl() { compadd original-candidate; }
+compdef _kubectl kubectl
+eval "$(mise activate zsh)"
+eval "$(mise hook-env -s zsh --force)"
+[[ ${functions[_kubectl]} == *"mise completion zsh"* ]] && print -r -- loader-registered
+_kubectl
+[[ ${functions[_kubectl]} == *original-candidate* ]] && print -r -- original-restored
+_kubectl
+cd ../empty
+eval "$(mise hook-env -s zsh --force)"
+print -r -- "after-leaving:${_comps[kubectl]}"
+ZSH
+assert_contains 'cat zsh-fallback.out' 'loader-registered'
+assert_contains 'cat zsh-fallback.out' 'original-restored'
+assert 'grep -c "^original-candidate$" zsh-fallback.out' '2'
+assert_contains 'cat zsh-fallback.out' 'after-leaving:_kubectl'
+
+# What the command had may be mise's own loader, installed as a file with
+# `mise completion --tool --install`. Falling back to it would ask mise the
+# same question again, without end.
+mise -C registry-old completion bash --tool kubectl --install 2>bash.install
+bash_stub="$(sed -n 's/^installing to //p' bash.install)"
+cat >bash-own-loader <<'BASH'
+set -eu
+cd "$FIXTURE_ROOT/registry-old"
+source "${BASH_STUB/#\~/$HOME}"
+eval "$(mise activate bash)"
+eval "$(mise hook-env -s bash --force)"
+__mise_complete_kubectl && echo "status:0" || echo "status:$?"
+complete -p kubectl
+BASH
+BASH_STUB="$bash_stub" timeout 30 bash --noprofile --norc bash-own-loader >bash-own-loader.out
+assert "cat bash-own-loader.out" "status:0
+complete -F __mise_complete_kubectl kubectl"
+
+mise -C registry-old completion zsh --tool kubectl --install 2>zsh.install
+zsh_stub="$(sed -n 's/^installing to //p' zsh.install)"
+ZSH_STUB="$zsh_stub" timeout 30 zsh -f <<'ZSH' >zsh-own-loader.out
+set -eu
+cd "$FIXTURE_ROOT/registry-old"
+fpath=("${${ZSH_STUB/#\~/$HOME}:h}" $fpath)
+autoload -Uz compinit
+compinit -i -D
+typeset -A compstate
+compstate[nmatches]=0
+compadd() { print -r -- "$@"; }
+print -r -- "before:${_comps[kubectl]}"
+eval "$(mise activate zsh)"
+eval "$(mise hook-env -s zsh --force)"
+_kubectl
+print -r -- "finished"
+ZSH
+assert "cat zsh-own-loader.out" "before:_kubectl
+finished"
+
+# More often still it is a file on fpath that zsh has not loaded yet.
+mkdir zsh-functions
+cat >zsh-functions/_kubectl <<'EOF'
+#compdef kubectl
+compadd autoloaded-candidate
+EOF
+zsh -f <<'ZSH' >zsh-autoload.out
+set -eu
+cd "$FIXTURE_ROOT/registry-old"
+fpath=("$FIXTURE_ROOT/zsh-functions" $fpath)
+autoload -Uz compinit
+compinit -i -D
+typeset -A compstate
+compstate[nmatches]=0
+compadd() { print -r -- "$@"; }
+print -r -- "before:${_comps[kubectl]}"
+eval "$(mise activate zsh)"
+eval "$(mise hook-env -s zsh --force)"
+[[ ${functions[_kubectl]} == *"mise completion zsh"* ]] && print -r -- loader-registered
+_kubectl
+_kubectl
+ZSH
+assert_contains 'cat zsh-autoload.out' 'before:_kubectl'
+assert_contains 'cat zsh-autoload.out' 'loader-registered'
+assert 'grep -c "^autoloaded-candidate$" zsh-autoload.out' '2'
+
+if command -v fish >/dev/null; then
+  fish --no-config <<'FISH' >fish-fallback.out
+cd "$FIXTURE_ROOT/registry-old"
+complete -c kubectl -f -a original
+mise activate fish | source
+mise hook-env -s fish --force | source
+echo first:(complete -C 'kubectl ' | string join ,)
+echo second:(complete -C 'kubectl ' | string join ,)
+complete -c kubectl
+FISH
+  assert_contains 'cat fish-fallback.out' 'first:original'
+  assert_contains 'cat fish-fallback.out' 'second:original'
+  assert_not_contains 'cat fish-fallback.out' '__mise_load_kubectl' # With no completion of its own to go back to, the loader stays.
+  fish --no-config <<'FISH' >fish-nothing-saved.out
+cd "$FIXTURE_ROOT/registry-old"
+mise activate fish | source
+mise hook-env -s fish --force | source
+complete -C 'kubectl ' >/dev/null
+complete -c kubectl
+FISH
+  assert_contains 'cat fish-nothing-saved.out' '__mise_load_kubectl'
+fi
+
+if command -v pwsh >/dev/null; then
+  cat >fallback.ps1 <<'PWSH'
+$ErrorActionPreference = 'Stop'
+$mise = (Get-Command mise -CommandType Application | Select-Object -First 1).Source
+Set-Location "$env:FIXTURE_ROOT/registry-old"
+Register-ArgumentCompleter -Native -CommandName kubectl -ScriptBlock { 'original' }
+& $mise activate pwsh | Out-String | Invoke-Expression
+& $mise hook-env -s pwsh --force | Out-String | Invoke-Expression
+if (-not (Test-Path Function:__mise_load_kubectl)) { throw 'missing completion registration' }
+'first:' + ((TabExpansion2 -inputScript 'kubectl ' -cursorColumn 8).CompletionMatches.CompletionText -join ',')
+'second:' + ((TabExpansion2 -inputScript 'kubectl ' -cursorColumn 8).CompletionMatches.CompletionText -join ',')
+PWSH
+  pwsh -NoProfile -File fallback.ps1 >pwsh-fallback.out
+  assert_contains 'cat pwsh-fallback.out' 'first:original'
+  assert_contains 'cat pwsh-fallback.out' 'second:original'
+fi

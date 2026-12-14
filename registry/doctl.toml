@@ -2,3 +2,6 @@ backends = ["aqua:digitalocean/doctl"]
 description = "The official command line interface for the DigitalOcean API"
 test = { cmd = "doctl version", expected = "doctl version {{version}}" }
 version_order = "semver"
+
+[completions]
+doctl = "doctl completion {shell}"

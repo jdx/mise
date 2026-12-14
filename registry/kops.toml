@@ -1,3 +1,6 @@
 backends = ["aqua:kubernetes/kops"]
 description = "Kubernetes Operations (kops) - Production Grade K8s Installation, Upgrades, and Management"
 version_order = "semver"
+
+[completions]
+kops = "kops completion {shell}"

@@ -1,3 +1,6 @@
 backends = ["aqua:okteto/okteto"]
 description = "Develop your applications directly in your Kubernetes Cluster"
 version_order = "semver"
+
+[completions]
+okteto = "okteto completion {shell}"

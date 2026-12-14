@@ -2,3 +2,6 @@ backends = ["aqua:gitleaks/gitleaks"]
 description = "Find secrets with Gitleaks"
 test = { cmd = "gitleaks --version", expected = "gitleaks version {{version}}" }
 version_order = "semver"
+
+[completions]
+gitleaks = "gitleaks completion {shell}"

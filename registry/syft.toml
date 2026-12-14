@@ -1,3 +1,6 @@
 backends = ["aqua:anchore/syft"]
 description = "CLI tool and library for generating a Software Bill of Materials from container images and filesystems"
 version_order = "semver"
+
+[completions]
+syft = "syft completion {shell}"

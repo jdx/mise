@@ -1,3 +1,10 @@
 backends = ["aqua:tree-sitter/tree-sitter"]
 description = "An incremental parsing system for programming tools"
 version_order = "semver"
+
+[completions]
+tree-sitter = { run = "tree-sitter complete --shell {shell}", shells = [
+  "bash",
+  "zsh",
+  "fish",
+] }

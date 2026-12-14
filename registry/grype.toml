@@ -2,3 +2,6 @@ backends = ["aqua:anchore/grype"]
 description = "A vulnerability scanner for container images and filesystems"
 test = { cmd = "grype --version", expected = "{{version}}" }
 version_order = "semver"
+
+[completions]
+grype = { run = "grype completion {shell}", shells = ["bash", "zsh", "fish"] }

@@ -1,3 +1,6 @@
 backends = ["aqua:antonmedv/fx"]
 description = "Command-line tool and terminal JSON viewer"
 version_order = "semver"
+
+[completions]
+fx = { run = "fx --comp {shell}", shells = ["bash", "zsh", "fish"] }

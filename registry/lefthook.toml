@@ -20,3 +20,10 @@ idiomatic_files = [
 ]
 test = { cmd = "lefthook version", expected = "{{version}}" }
 version_order = "semver"
+
+[completions]
+lefthook = { run = "lefthook completion {shell}", shells = [
+  "bash",
+  "zsh",
+  "fish",
+] }

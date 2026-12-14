@@ -2,3 +2,6 @@ backends = ["aqua:superfly/flyctl"]
 bins = ["flyctl"]
 description = "Command line tools for fly.io services"
 version_order = "semver"
+
+[completions]
+flyctl = "flyctl completion {shell}"

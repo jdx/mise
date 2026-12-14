@@ -6,3 +6,6 @@ bins = ["ghorg"]
 description = "Quickly clone an entire org/users repositories into one directory - Supports GitHub, GitLab, Bitbucket, and more"
 test = { cmd = "ghorg version", expected = "v{{version}}" }
 version_order = "semver"
+
+[completions]
+ghorg = "ghorg completion {shell}"

@@ -3,3 +3,7 @@ description = "An extremely fast Python package installer and resolver, written 
 detect = ["uv.lock"]
 test = { cmd = "uv --version", expected = "uv {{version}}" }
 version_order = "semver"
+
+[completions]
+uv = "uv generate-shell-completion {shell}"
+uvx = "uvx --generate-shell-completion {shell}"

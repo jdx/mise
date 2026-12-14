@@ -2,3 +2,6 @@ backends = ["aqua:nektos/act"]
 description = "Run your GitHub Actions locally"
 test = { cmd = "act --version", expected = "act version {{version}}" }
 version_order = "semver"
+
+[completions]
+act = "act completion {shell}"

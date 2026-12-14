@@ -1495,26 +1495,39 @@ async fn run_tool(
 
 /// Run vendor resource generation outside the user's project, without
 /// input, under a deadline. Empty output is a failed source, never a cache hit.
-async fn run_resource_command(
+///
+/// A command that ran to its end and exited non-zero or printed nothing fails with
+/// [`NoScript`](crate::tool_completions::NoScript): running it again gives the same. One
+/// that could not be started, or passed the deadline or the size limit, fails with an
+/// ordinary error.
+pub(crate) async fn run_resource_command(
     path: &Path,
     args: &[String],
     env: &BTreeMap<String, String>,
     install_path: &Path,
     timeout: std::time::Duration,
 ) -> Result<String> {
+    use crate::tool_completions::NoScript;
+
     let work = tempfile::tempdir()?;
     let output = CmdLineRunner::new(path)
         .args(args)
         .envs(env)
         .prepend_path(vec![install_path.join(MISE_BINS_DIR)])?
         .current_dir(work.path())
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
         .with_timeout(timeout)
-        .read_isolated(4 * 1024 * 1024)
+        .output_isolated(4 * 1024 * 1024)
         .await?;
+    if !output.status.success() {
+        return Err(NoScript(format!(
+            "command exited with non-zero status: {}",
+            output.status
+        ))
+        .into());
+    }
+    let output = String::from_utf8(output.stdout)?.trim_end().to_string();
     if output.trim().is_empty() {
-        bail!("resource command produced no output");
+        return Err(NoScript("resource command produced no output".to_string()).into());
     }
     Ok(output)
 }
@@ -1570,10 +1583,30 @@ fn completion_cache_path(install_path: &Path, tool: &str, shell: &str) -> Result
 pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) -> Result<String> {
     let ts = config.get_toolset().await?;
     let (backend, tv) = find_tool(config, ts, tool).await?;
+    // `tool` is a command (`rg`) or names the tool (`ripgrep`, its backend id). The
+    // declarations are keyed by command, so the second is resolved to the command they
+    // have for that tool.
+    let named = packslip::command_name(tool);
+    let resolved = match backend.which_spawnable(config, &tv, named).await? {
+        Some(_) => None,
+        None => crate::tool_completions::command_of(config, &backend, &tv, shell).await?,
+    };
+    let command = resolved.as_deref().unwrap_or(named);
+    // What `[completions]` declares for the command replaces what the release ships.
+    if let Some(script) =
+        crate::tool_completions::script(config, &backend, &tv, command, shell).await?
+    {
+        return Ok(script);
+    }
     let install_path = tv.install_path();
     let Some(statement) = statement(&install_path)? else {
+        if let Some(script) =
+            crate::tool_completions::registry_script(config, &backend, &tv, command, shell).await?
+        {
+            return Ok(script);
+        }
         bail!(
-            "{} was not installed from a packslip, so mise does not know its completions",
+            "mise does not know the {shell} completion of {}: it was not installed from a packslip, and neither [completions] nor the registry says how {command} prints one",
             tv.style()
         );
     };
@@ -1587,9 +1620,16 @@ pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) ->
         &install_path,
         shell,
         artifact.as_ref(),
-        Some(tool),
+        Some(command),
     );
     if sources.is_empty() {
+        // What the registry says about the command is the default for what the release
+        // does not describe.
+        if let Some(script) =
+            crate::tool_completions::registry_script(config, &backend, &tv, command, shell).await?
+        {
+            return Ok(script);
+        }
         if declares_completion(&statement, shell) {
             bail!(
                 "the packslip of {} declares a {shell} completion, but none of the files it names are in the install: the resource fetch failed or was skipped",
@@ -1607,12 +1647,15 @@ pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) ->
     // an exec entry says so. Because it runs the tool, its result is
     // cached beside the install so the command runs once per version and
     // shell rather than at every tab.
-    let bin = completion_bin(&statement, Some(tool)).ok_or_else(|| {
+    let bin = completion_bin(&statement, Some(command)).ok_or_else(|| {
         eyre!(
             "{} provides several executables; name the command to complete",
             tv.style()
         )
     })?;
+    // The request may have named the tool, and this is the first place its command is
+    // known: one the config turns off stays off.
+    crate::tool_completions::ensure_not_off(config, bin, shell)?;
     let cache = completion_cache_path(&install_path, bin, shell)?;
     // Nothing below happens until a source that runs the tool comes up. A
     // system or shared install is read-only, and a completion that is simply
@@ -1622,6 +1665,9 @@ pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) ->
     // where the install cannot be written to and so cannot be locked.
     let mut generating: Option<Option<fslock::LockFile>> = None;
     let mut skipped = Vec::new();
+    // Whether asking again could end differently: a source failed for a reason other
+    // than its generator having run and printed no script.
+    let mut may_pass = false;
     for source in sources {
         let ran_tool = matches!(
             source,
@@ -1685,14 +1731,22 @@ pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) ->
                 }
                 return Ok(script);
             }
-            Err(err) => skipped.push(err.to_string()),
+            Err(err) => {
+                may_pass |= !crate::tool_completions::is_no_script(&err);
+                skipped.push(err.to_string());
+            }
         }
     }
-    bail!(
+    let message = format!(
         "no usable {shell} completion for {}: {}",
         tv.style(),
         skipped.join("; ")
-    )
+    );
+    if may_pass {
+        bail!(message);
+    }
+    // Every source is a file with nothing in it or a generator that ran and gave none.
+    Err(crate::tool_completions::NoScript(message).into())
 }
 
 /// Take turns generating, so that of the shells completing one command at
@@ -1703,7 +1757,7 @@ pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) ->
 /// A read-only install cannot be locked and does not need to be: nothing
 /// will be cached there either, so each shell generates its own script
 /// rather than being refused a completion.
-async fn lock_generation(cache: &Path) -> Option<fslock::LockFile> {
+pub(crate) async fn lock_generation(cache: &Path) -> Option<fslock::LockFile> {
     let lock_path = cache.with_extension("lock");
     let taken = tokio::task::spawn_blocking(move || -> Result<fslock::LockFile> {
         if let Some(dir) = lock_path.parent() {
@@ -1752,13 +1806,23 @@ pub(crate) fn completion_ident(tool: &str) -> String {
 /// keeps the registrations of a version that is no longer the active one.
 pub fn stub(tool: &str, shell: usage_rs::complete::Shell) -> Result<String> {
     use usage_rs::complete::Shell;
-    let note = format!("mise completes {tool} from the packslip of whichever version is active");
+    let note = format!("mise completes {tool} with whichever version of it is active");
     let by = format!(
         "@generated by usage's installer for `mise completion {} --tool {tool} --install`",
         shell.as_str()
     );
     let ident = completion_ident(tool);
     let loader = format!("__mise_load_{ident}");
+    // Where activation registers this stub, it first saves the completion the command
+    // had under this name ([`completions::saved_name`]). A stub installed as a file has
+    // nothing saved, and the name is unset.
+    let saved = completions::saved_name(tool);
+    let no_script = crate::tool_completions::NO_SCRIPT_STATUS;
+    // What the fish loader's child shell exits with for any other failure of mise's.
+    let other_failure = no_script + 1;
+    let helpers = completions::zsh_helpers_name(tool);
+    let forget = completions::zsh_forget_helpers(tool);
+    let shadowed = completions::zsh_shadowed_name(tool);
     let stub = match shell {
         Shell::Zsh => format!(
             r#"#compdef {tool}
@@ -1770,8 +1834,51 @@ local __mise_stub="${{functions[_{tool}]}}"
 local __mise_matches="${{compstate[nmatches]:-0}}"
 # Loaded in a function of its own: a `return` in the vendor's script ends
 # that function, not this one, so the stub is always put back below.
+local __mise_status=0
 {loader}() {{
-  eval "$(command mise completion zsh --tool '{tool}' 2>/dev/null)"
+  local __mise_script
+  __mise_script="$(command mise completion zsh --tool '{tool}' 2>/dev/null)" || __mise_status=$?
+  # A vendor's script may define a helper function only where none of that
+  # name exists yet, as the ones clap generates do, and would then complete
+  # with the helpers of another version, or of the completion the command
+  # had before. So the shell's functions are first put back as they were
+  # before the script read last.
+  {forget}
+  local -a __mise_before __mise_names
+  local __mise_name
+  if [[ -n $__mise_script ]]; then
+    # The names this script defines are found in a subshell that keeps only
+    # the functions zsh has not loaded yet. Functions of those names in this
+    # shell are set aside, to be put back when this script is forgotten.
+    # The script's own commands may fail there, where compdef is gone too.
+    __mise_names=(${{(f)"$({{
+      for __mise_name in ${{(k)functions}}; do
+        [[ ${{functions[$__mise_name]}} == 'builtin autoload -X'* ]] || unfunction -- $__mise_name
+      done
+      {{
+        eval "$__mise_script"
+      }} always {{
+        for __mise_name in ${{(k)functions}}; do
+          [[ ${{functions[$__mise_name]}} == 'builtin autoload -X'* ]] || print -r -- $__mise_name
+        done
+      }}
+    }} 2>/dev/null)"}}) || :
+    typeset -gA {shadowed}
+    for __mise_name in $__mise_names; do
+      if [[ $__mise_name != '_{tool}' && $__mise_name != '{loader}' ]] && (( ${{+functions[$__mise_name]}} )); then
+        {shadowed}[$__mise_name]=${{functions[$__mise_name]}}
+        unfunction -- $__mise_name
+      fi
+    done
+  fi
+  # The functions the script defines are noted, to be removed with it.
+  __mise_before=(${{(k)functions}})
+  {{
+    eval "$__mise_script"
+  }} always {{
+    typeset -ga {helpers}
+    {helpers}=(${{${{(k)functions}}:|__mise_before}})
+  }}
 }}
 {loader} "$@"
 local __mise_fn="${{_comps[{tool}]:-_{tool}}}"
@@ -1784,6 +1891,31 @@ if [[ "${{compstate[nmatches]:-0}}" != "$__mise_matches" ]]; then
 elif [[ "$__mise_fn" != _{tool} || "${{functions[_{tool}]}}" != "$__mise_stub" ]]; then
   "$__mise_fn" "$@"
   __mise_ret=$?
+elif [[ $__mise_status != 0 && -n ${{{saved}:-}} && -z ${{__mise_fallback_{ident}:-}} ]]; then
+  # mise had no script to give. The stub took the place of a completion the
+  # command already had, and that one handles this completion. A script mise
+  # did give that completed in place with nothing to offer is the answer, and
+  # is left as it is.
+  # What it had may be this stub again, installed as a file. The call below
+  # sees this variable and does not fall back a second time.
+  local __mise_fallback_{ident}=1
+  if [[ -n ${{{saved}_function:-}} ]]; then
+    functions[_{tool}]="${{{saved}_function}}"
+  else
+    unfunction _{tool}
+  fi
+  compdef "${{{saved}}}" '{tool}'
+  if (( ${{+functions[${{{saved}}}]}} )); then
+    "${{{saved}}}" "$@"
+    __mise_ret=$?
+  fi
+  # That status says mise has no script for this version of {tool} and will
+  # not have one by asking again, so the completion it had stays until mise
+  # next registers. Any other failure may pass, and the stub is put back
+  # below to ask again at the next completion.
+  if [[ $__mise_status == {no_script} ]]; then
+    return $__mise_ret
+  fi
 fi
 functions[_{tool}]="$__mise_stub"
 compdef _{tool} '{tool}'
@@ -1798,38 +1930,95 @@ return $__mise_ret
 # The vendor's script registers its own completer, which handles this
 # completion; the stub is put back at the next prompt, so the next asks mise
 # again.
+# Hands a completion to the registration now in place for {tool}.
+{func}_hand_over() {{
+  # Since 4.1 bash retries a completion whose function returns 124, with the
+  # registration then current, options and all.
+  if ((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 1))); then
+    return 124
+  fi
+  # An older bash, such as the 3.2 of macOS, does not retry and would offer
+  # nothing, so the registration is run from here: its function, or the
+  # words compgen makes of its other options.
+  local __mise_spec __mise_function=' -F ([^ ]+)' __mise_options='^complete(( -o [a-z]+)*)'
+  __mise_spec=$(complete -p '{tool}' 2>/dev/null)
+  # bash 4.0 has compopt, which gives the completion in progress the
+  # registration's options. Before it nothing does, and they apply from the
+  # next completion at this prompt on.
+  if [[ $__mise_spec =~ $__mise_options ]] && type compopt >/dev/null 2>&1; then
+    local __mise_option
+    for __mise_option in ${{BASH_REMATCH[1]}}; do
+      [[ $__mise_option == -o ]] || compopt -o "$__mise_option" 2>/dev/null
+    done
+  fi
+  if [[ $__mise_spec =~ $__mise_function ]]; then
+    "${{BASH_REMATCH[1]}}" "$@"
+    return 0
+  fi
+  __mise_spec=${{__mise_spec#complete }}
+  # compgen splits a word list with the shell's own IFS, so only its output
+  # is read a line at a time.
+  local __mise_word
+  COMPREPLY=()
+  while IFS= read -r __mise_word; do
+    COMPREPLY[${{#COMPREPLY[@]}}]=$__mise_word
+  done < <(eval "compgen ${{__mise_spec% *}} -- \"\$2\"" 2>/dev/null)
+  return 0
+}}
+# Puts the stub back at the next prompt.
+{func}_restub_later() {{
+  {func}_restub() {{
+    # Runs first at the prompt, so this is the last command's status,
+    # which a prompt that shows it must get back unchanged.
+    local __mise_status=$?
+    complete -F {func} '{tool}'
+    if declare -p PROMPT_COMMAND 2>/dev/null | grep -q '^declare -a'; then
+      local __mise_i
+      for __mise_i in "${{!PROMPT_COMMAND[@]}}"; do
+        [[ ${{PROMPT_COMMAND[__mise_i]}} == "{func}_restub" ]] && unset 'PROMPT_COMMAND[__mise_i]'
+      done
+    else
+      PROMPT_COMMAND=${{PROMPT_COMMAND//{func}_restub;/}}
+    fi
+    return $__mise_status
+  }}
+  if declare -p PROMPT_COMMAND 2>/dev/null | grep -q '^declare -a'; then
+    PROMPT_COMMAND=("{func}_restub" "${{PROMPT_COMMAND[@]}}")
+  else
+    PROMPT_COMMAND="{func}_restub;${{PROMPT_COMMAND:-}}"
+  fi
+}}
 {func}() {{
-  eval "$(command mise completion bash --tool '{tool}' 2>/dev/null)"
+  local __mise_script __mise_status=0
+  __mise_script=$(command mise completion bash --tool '{tool}' 2>/dev/null) || __mise_status=$?
+  eval "$__mise_script"
   local __mise_spec
   __mise_spec=$(complete -p '{tool}' 2>/dev/null)
   if [[ -n $__mise_spec && $__mise_spec != *{func}* ]]; then
-    # The vendor's registration is in place now, options and all. Hand this
-    # completion to it: 124 makes bash retry with the current registration.
-    # The stub comes back at the next prompt, so later completions ask mise
-    # again and a version switch is followed.
-    {func}_restub() {{
-      # Runs first at the prompt, so this is the last command's status,
-      # which a prompt that shows it must get back unchanged.
-      local __mise_status=$?
-      complete -F {func} '{tool}'
-      if declare -p PROMPT_COMMAND 2>/dev/null | grep -q '^declare -a'; then
-        local __mise_i
-        for __mise_i in "${{!PROMPT_COMMAND[@]}}"; do
-          [[ ${{PROMPT_COMMAND[__mise_i]}} == "{func}_restub" ]] && unset 'PROMPT_COMMAND[__mise_i]'
-        done
-      else
-        PROMPT_COMMAND=${{PROMPT_COMMAND//{func}_restub;/}}
-      fi
-      return $__mise_status
-    }}
-    if declare -p PROMPT_COMMAND 2>/dev/null | grep -q '^declare -a'; then
-      PROMPT_COMMAND=("{func}_restub" "${{PROMPT_COMMAND[@]}}")
-    else
-      PROMPT_COMMAND="{func}_restub;${{PROMPT_COMMAND:-}}"
-    fi
-    return 124
+    # The vendor's registration is in place now, options and all, and this
+    # completion is handed to it below. The stub comes back at the next
+    # prompt, so later completions ask mise again and a version switch is
+    # followed.
+    {func}_restub_later
+    {func}_hand_over "$@"
+    return $?
   fi
-  # Nothing usable came back; stay registered and offer nothing this time.
+  # mise had no script to give. Where the stub took the place of a completion
+  # the command already had, that one is put back and handles this
+  # completion. Not when what it had was this loader, from a stub installed
+  # as a file: bash would retry into it without end.
+  if [[ -n ${{{saved}:-}} && ${{{saved}}} != *{func}* ]]; then
+    complete -r '{tool}' 2>/dev/null || :
+    eval "${{{saved}}}"
+    # That status says mise has no script for this version of {tool} and will
+    # not have one by asking again, so the completion it had stays until mise
+    # next registers. Any other failure may pass, and the stub comes back at
+    # the next prompt to ask again.
+    [[ $__mise_status == {no_script} ]] || {func}_restub_later
+    {func}_hand_over "$@"
+    return $?
+  fi
+  # With nothing to go back to, stay registered and offer nothing this time.
   complete -F {func} '{tool}'
   return 0
 }}
@@ -1843,6 +2032,8 @@ complete -F {func} '{tool}'
 # The vendor's script is read in a child shell, once per completion, so its
 # registrations and helper functions never outlive the version they came
 # from and a version switch in another directory is followed at the next tab.
+# It is piped straight into `source`: held in a variable first, a script of
+# several hundred kilobytes takes seconds to read.
 function {loader}
     set -l __mise_fish (status fish-path)
     set -l __mise_line (commandline --current-process --cut-at-cursor | string collect --allow-empty)
@@ -1850,8 +2041,30 @@ function {loader}
     $__mise_fish --no-config -c '
         set fish_complete_path
         command mise completion fish --tool $argv[1] 2>/dev/null | source
+        set -l __mise_status $pipestatus[1]
+        test $__mise_status -eq {no_script}; and exit {no_script}
+        test $__mise_status -ne 0; and exit {other_failure}
         complete --do-complete "$argv[2]"
+        exit 0
     ' -- '{tool}' $__mise_line
+    set -l __mise_status $status
+    # mise had no script to give. Where the stub took the place of completions
+    # the command already had, those are put back and handle this completion.
+    if test $__mise_status -ne 0; and set -q {saved}[1]; and not string match -q -- '*{loader}*' ${saved}
+        complete -e -c '{tool}'
+        for __mise_rule in ${saved}
+            eval $__mise_rule
+        end
+        complete --do-complete "$__mise_line"
+        # That status says mise has no script for this version of {tool} and
+        # will not have one by asking again, so the completions it had stay
+        # until mise next registers. Any other failure may pass, and the stub
+        # is put back to ask again at the next completion.
+        if test $__mise_status -ne {no_script}
+            complete -e -c '{tool}'
+            complete -c '{tool}' -f -a '({loader})'
+        end
+    end
 end
 complete -c '{tool}' -f -a '({loader})'
 "#
@@ -1868,16 +2081,34 @@ function global:{loader} {{
     # this completer again through TabExpansion2, without end.
     if ($global:{loader}_busy) {{ return }}
     $global:{loader}_busy = $true
+    $__mise_stay = $true
+    $__mise_handed = $false
     try {{
         $__mise_script = @(& mise completion powershell --tool '{tool}' 2>$null) -join "`n"
+        $__mise_status = $LASTEXITCODE
+        $__mise_saved = Get-Variable -Scope Global -Name '{saved}' -ValueOnly -ErrorAction Ignore
         if ($__mise_script) {{
             Invoke-Expression $__mise_script
+        }} elseif ($null -ne $__mise_saved) {{
+            # mise had no script to give. This completer took the place of one
+            # the command already had, and that one handles this completion.
+            Register-ArgumentCompleter -Native -CommandName '{tool}' -ScriptBlock $__mise_saved
+            $__mise_handed = $true
+            # That status says mise has no script for this version of {tool}
+            # and will not have one by asking again, so the completer it had
+            # stays until mise next registers. Any other failure may pass, and
+            # this one is put back below to ask again.
+            if ($__mise_status -eq {no_script}) {{ $__mise_stay = $false }}
+        }}
+        if ($__mise_script -or $__mise_handed) {{
             $__mise_cursor = $cursorPosition - $commandAst.Extent.StartOffset
             $__mise_line = $commandAst.Extent.Text.PadRight([Math]::Max($commandAst.Extent.Text.Length, $__mise_cursor))
             (TabExpansion2 -inputScript $__mise_line -cursorColumn $__mise_cursor).CompletionMatches
         }}
     }} finally {{
-        Register-ArgumentCompleter -Native -CommandName '{tool}' -ScriptBlock $function:{loader}
+        if ($__mise_stay) {{
+            Register-ArgumentCompleter -Native -CommandName '{tool}' -ScriptBlock $function:{loader}
+        }}
         $global:{loader}_busy = $false
     }}
 }}
@@ -1896,6 +2127,34 @@ Register-ArgumentCompleter -Native -CommandName '{tool}' -ScriptBlock $function:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A loader falls back for good only where asking again gives the same, so a
+    /// generator that ran and gave no script is told apart from one that did not finish.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_generator_that_finished_has_no_script() {
+        let install = tempfile::tempdir().unwrap();
+        let run = |script: &'static str, timeout: u64| {
+            let install = install.path().to_path_buf();
+            async move {
+                run_resource_command(
+                    Path::new("/bin/sh"),
+                    &["-c".to_string(), script.to_string()],
+                    &BTreeMap::new(),
+                    &install,
+                    std::time::Duration::from_millis(timeout),
+                )
+                .await
+            }
+        };
+        assert_eq!(run("echo script", 5000).await.unwrap(), "script");
+        let failed = run("exit 1", 5000).await.unwrap_err();
+        assert!(crate::tool_completions::is_no_script(&failed), "{failed}");
+        let silent = run("true", 5000).await.unwrap_err();
+        assert!(crate::tool_completions::is_no_script(&silent), "{silent}");
+        let slow = run("sleep 5", 200).await.unwrap_err();
+        assert!(!crate::tool_completions::is_no_script(&slow), "{slow}");
+    }
 
     #[tokio::test]
     async fn test_fetch_text_returns_the_body_of_a_reachable_url() {
@@ -3275,9 +3534,16 @@ mod tests {
         assert!(
             pwsh.matches("Register-ArgumentCompleter -Native -CommandName 'rg'")
                 .count()
-                == 2,
-            "registered once, and put back after delegating: {pwsh}"
+                == 3,
+            "registered once, put back after delegating, and the previous completer restored when mise has no script: {pwsh}"
         );
+        // Every shell hands a completion mise has no script for back to what the
+        // command had, under the name activation saved it by.
+        let saved = completions::saved_name("rg");
+        for shell in [Shell::Zsh, Shell::Bash, Shell::Fish, Shell::PowerShell] {
+            let stub = stub("rg", shell).unwrap();
+            assert!(stub.contains(&saved), "{stub}");
+        }
         let fish = stub("rg", Shell::Fish).unwrap();
         assert!(
             fish.contains("complete -c 'rg' -f -a '(__mise_load_rg)'"),
@@ -3303,6 +3569,18 @@ mod tests {
         assert!(
             bash.contains("return 124"),
             "non-function registrations: {bash}"
+        );
+        assert!(
+            bash.contains("BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 1"),
+            "bash before 4.1 does not retry on 124: {bash}"
+        );
+        assert!(
+            fish.contains("--tool $argv[1] 2>/dev/null | source"),
+            "a large script is not held in a variable: {fish}"
+        );
+        assert!(
+            zsh.contains("unfunction -- ${__mise_helpers_rg[@]:-}"),
+            "the helpers of the version read last go first: {zsh}"
         );
         assert!(
             bash.contains("__mise_complete_cargo_2dnextest_restub"),

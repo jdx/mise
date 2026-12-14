@@ -1,3 +1,6 @@
 backends = ["aqua:norwoodj/helm-docs"]
 description = "A tool for automatically generating markdown documentation for helm charts"
 version_order = "semver"
+
+[completions]
+helm-docs = "helm-docs completion {shell}"

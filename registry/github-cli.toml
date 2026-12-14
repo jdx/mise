@@ -3,3 +3,6 @@ backends = ["aqua:cli/cli"]
 description = "GitHub’s official command line tool"
 test = { cmd = "gh --version", expected = "gh version {{version}}" }
 version_order = "semver"
+
+[completions]
+gh = "gh completion -s {shell}"

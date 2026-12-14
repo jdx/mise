@@ -5,3 +5,6 @@ backends = [
 description = "An extremely fast Python type checker and language server, written in Rust"
 test = { cmd = "ty --version", expected = "ty {{version}}" }
 version_order = "semver"
+
+[completions]
+ty = "ty generate-shell-completion {shell}"

@@ -17,3 +17,10 @@ bins = [
 description = "Pulumi - Infrastructure as Code in any programming language"
 test = { cmd = "pulumi version", expected = "v{{version}}" }
 version_order = "semver"
+
+[completions]
+pulumi = { run = "pulumi gen-completion {shell}", shells = [
+  "bash",
+  "zsh",
+  "fish",
+] }

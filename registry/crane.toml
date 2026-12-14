@@ -3,3 +3,6 @@ bins = ["crane", "gcrane", "krane"]
 description = "Go library and CLIs for working with container registries"
 test = { cmd = "crane version", expected = "{{version}}" }
 version_order = "semver"
+
+[completions]
+crane = "crane completion {shell}"

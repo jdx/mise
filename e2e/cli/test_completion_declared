@@ -1,0 +1,406 @@
+#!/usr/bin/env bash
+
+# `[completions]` declares the command that prints a completion script for a
+# command of a tool from any backend. mise registers a loader while the tool is
+# active, and runs the declared command only when the shell completes it.
+
+export MISE_OFFLINE=1
+export CALL_LOG="$PWD/calls"
+export FIXTURE_ROOT="$PWD"
+
+for version in 1.0.0 2.0.0; do
+  mkdir -p "$version/bin" "project-$version"
+  cat >"$version/bin/probe" <<EOF
+#!/bin/sh
+echo "probe \$*" >>"\$CALL_LOG"
+[ "\$1" = completion ] || exit 0
+case "\$2" in
+bash) echo "complete -W 'version$version' probe" ;;
+zsh) echo "_probe() { compadd 'version$version'; }; compdef _probe probe" ;;
+fish) echo "complete -c probe -f -a 'version$version'" ;;
+esac
+EOF
+  chmod +x "$version/bin/probe"
+  mise link "http:probe@$version" "$PWD/$version"
+  printf '[tools]\n"http:probe" = "%s"\n' "$version" >"project-$version/mise.toml"
+done
+mkdir empty
+
+# A project can declare the completion itself.
+mkdir declared
+cat >declared/mise.toml <<'EOF'
+[tools]
+"http:probe" = "1.0.0"
+
+[completions]
+probe = "probe completion {shell}"
+EOF
+assert_contains "mise -C declared hook-env -s bash --force" "__mise_complete_probe"
+assert "mise -C declared completion bash --tool probe" "complete -W 'version1.0.0' probe"
+# Safe mode loads project config nobody trusted, so it takes no command from it.
+assert_not_contains "MISE_SAFE=1 mise -C declared hook-env -s bash --force" "__mise_complete_probe"
+# The table is experimental.
+assert_not_contains "MISE_EXPERIMENTAL=0 mise -C declared hook-env -s bash --force 2>/dev/null" "__mise_complete_probe"
+assert_contains "MISE_EXPERIMENTAL=0 mise -C declared hook-env -s bash --force 2>&1" "[completions] is experimental"
+# Registering ran nothing; printing the script ran the tool once.
+assert "cat '$CALL_LOG'" 'probe completion bash'
+
+# Declared once in global config, it follows the tool into every project.
+cat >"$MISE_CONFIG_DIR/config.toml" <<'EOF'
+[completions]
+probe = "probe completion {shell}"
+EOF
+
+# Existing completions return when the tool leaves the active toolset or mise
+# deactivates.
+cat >bash-session <<'BASH'
+set -eu
+cd "$FIXTURE_ROOT/project-1.0.0"
+complete -W original probe
+eval "$(mise activate bash)"
+eval "$(mise hook-env -s bash --force)"
+complete -p probe
+# Simulate Readline calling its loader and retrying after status 124.
+__mise_complete_probe || test "$?" = 124
+complete -p probe
+cd ../project-2.0.0
+eval "$(mise hook-env -s bash --force)"
+__mise_complete_probe || test "$?" = 124
+complete -p probe
+cd ../empty
+eval "$(mise hook-env -s bash --force)"
+complete -p probe
+cd ../project-1.0.0
+eval "$(mise hook-env -s bash --force)"
+eval "$(command mise deactivate)"
+complete -p probe
+BASH
+bash --noprofile --norc bash-session >bash.out
+assert_contains 'cat bash.out' '__mise_complete_probe'
+assert_contains 'cat bash.out' 'version1.0.0'
+assert_contains 'cat bash.out' 'version2.0.0'
+assert 'grep -c original bash.out' '2'
+# Each version prints its script once: 1.0.0 did above, 2.0.0 does here, and a
+# second session reads what is cached for both.
+assert "grep -c . '$CALL_LOG'" '2'
+bash --noprofile --norc bash-session >bash-again.out
+assert_contains 'cat bash-again.out' 'version1.0.0'
+assert_contains 'cat bash-again.out' 'version2.0.0'
+assert "grep -c . '$CALL_LOG'" '2'
+
+zsh -f <<'ZSH' >zsh.out
+set -eu
+cd "$FIXTURE_ROOT/project-1.0.0"
+autoload -Uz compinit
+compinit -i
+_original_probe() { :; }
+compdef _original_probe probe
+eval "$(mise activate zsh)"
+eval "$(mise hook-env -s zsh --force)"
+print -r -- "${_comps[probe]}"
+# Exercise the loader with a stand-in for zsh's completion context.
+typeset -A compstate
+compstate[nmatches]=0
+compadd() { print -r -- "$@"; }
+_probe
+cd ../project-2.0.0
+eval "$(mise hook-env -s zsh --force)"
+_probe
+cd ../empty
+eval "$(mise hook-env -s zsh --force)"
+print -r -- "${_comps[probe]}"
+cd ../project-1.0.0
+eval "$(mise hook-env -s zsh --force)"
+eval "$(command mise deactivate)"
+print -r -- "${_comps[probe]}"
+ZSH
+assert_contains 'cat zsh.out' 'version1.0.0'
+assert_contains 'cat zsh.out' 'version2.0.0'
+assert 'grep -c _original_probe zsh.out' '2'
+
+# A zsh script may define its helper functions only where they are not defined
+# yet, as the ones clap generates do. The helpers of the version loaded first
+# must not answer for the next one, or outlive the tool. A second command is
+# registered beside it, and none of this prints anything of its own.
+for version in 1.0.0 2.0.0; do
+  mkdir -p "guarded-$version/bin" "guarded-project-$version"
+  cat >"guarded-$version/bin/guarded" <<EOF
+#!/bin/sh
+cat <<'SCRIPT'
+#compdef guarded
+_guarded() { _guarded_commands; }
+(( \$+functions[_guarded_commands] )) ||
+_guarded_commands() { compadd 'helper$version'; }
+if [ "\$funcstack[1]" = "_guarded" ]; then _guarded "\$@"; else compdef _guarded guarded; fi
+SCRIPT
+EOF
+  chmod +x "guarded-$version/bin/guarded"
+  mise link "http:guarded@$version" "$PWD/guarded-$version"
+  cat >"guarded-project-$version/mise.toml" <<EOF
+[tools]
+"http:guarded" = "$version"
+"http:probe" = "$version"
+
+[completions]
+guarded = { run = "guarded completion {shell}", shells = ["zsh"] }
+EOF
+done
+zsh -f <<'ZSH' >zsh-helpers.out
+set -eu
+cd "$FIXTURE_ROOT/guarded-project-2.0.0"
+autoload -Uz compinit
+compinit -i
+typeset -A compstate
+compstate[nmatches]=0
+compadd() { print -r -- "$@"; }
+eval "$(mise activate zsh)"
+eval "$(mise hook-env -s zsh --force)"
+print -r -- "registered:${_comps[guarded]} ${_comps[probe]}"
+_guarded
+cd ../guarded-project-1.0.0
+eval "$(mise hook-env -s zsh --force)"
+_guarded
+cd ../guarded-project-2.0.0
+eval "$(mise hook-env -s zsh --force)"
+_guarded
+cd ../empty
+eval "$(mise hook-env -s zsh --force)"
+print -r -- "helper-after-leaving:${+functions[_guarded_commands]}"
+ZSH
+assert "cat zsh-helpers.out" "registered:_guarded _probe
+helper2.0.0
+helper1.0.0
+helper2.0.0
+helper-after-leaving:0"
+
+# The shell may already have helpers of those names, from a completion of its
+# own for the command. They do not answer for the tool's version either, and
+# they are back when the tool has gone.
+zsh -f <<'ZSH' >zsh-foreign.out
+set -eu
+cd "$FIXTURE_ROOT/empty"
+autoload -Uz compinit
+compinit -i
+typeset -A compstate
+compstate[nmatches]=0
+compadd() { print -r -- "$@"; }
+_guarded() { _guarded_commands; }
+_guarded_commands() { compadd 'foreign-helper'; }
+compdef _guarded guarded
+eval "$(mise activate zsh)"
+_guarded
+cd ../guarded-project-1.0.0
+eval "$(mise hook-env -s zsh --force)"
+_guarded
+_guarded
+cd ../guarded-project-2.0.0
+eval "$(mise hook-env -s zsh --force)"
+_guarded
+cd ../empty
+eval "$(mise hook-env -s zsh --force)"
+_guarded
+ZSH
+assert "cat zsh-foreign.out" "foreign-helper
+helper1.0.0
+helper1.0.0
+helper2.0.0
+foreign-helper"
+
+if command -v fish >/dev/null; then
+  fish --no-config <<'FISH' >fish.out
+cd "$FIXTURE_ROOT/project-1.0.0"
+complete -c probe -f -a original
+mise activate fish | source
+mise hook-env -s fish --force | source
+complete -C 'probe '
+cd ../project-2.0.0
+mise hook-env -s fish --force | source
+complete -C 'probe '
+cd ../empty
+mise hook-env -s fish --force | source
+complete -C 'probe '
+FISH
+  assert_contains 'cat fish.out' 'version1.0.0'
+  assert_contains 'cat fish.out' 'version2.0.0'
+  assert 'grep -c original fish.out' '1'
+fi
+
+# A changed command line is not answered from the cache of the old one.
+mkdir changed
+cat >changed/mise.toml <<'EOF'
+[tools]
+"http:probe" = "1.0.0"
+
+[completions]
+probe = "probe completion {shell} --verbose"
+EOF
+assert_succeed "mise -C changed completion bash --tool probe"
+assert_contains "cat '$CALL_LOG'" 'probe completion bash --verbose'
+
+# A project replaces what global config declares: here, with a command that
+# prints a script for zsh only, so bash keeps whatever completion it had.
+mkdir zsh-only
+cat >zsh-only/mise.toml <<'EOF'
+[tools]
+"http:probe" = "1.0.0"
+
+[completions]
+probe = { run = "probe completion {shell}", shells = ["zsh"] }
+EOF
+assert_not_contains "mise -C zsh-only hook-env -s bash --force" "__mise_complete_probe"
+assert_contains "mise -C zsh-only hook-env -s zsh --force" "compdef _probe 'probe'"
+assert_fail "mise -C zsh-only completion bash --tool probe" "says how probe prints one"
+
+# ...or turns it off.
+mkdir off
+cat >off/mise.toml <<'EOF'
+[tools]
+"http:probe" = "1.0.0"
+
+[completions]
+probe = false
+EOF
+assert_not_contains "mise -C off hook-env -s bash --force" "__mise_complete_probe"
+assert_fail "mise -C off completion bash --tool probe" "turns off completions for probe"
+
+# The command starts with an executable of the tool that provides the
+# completed command; nothing else is run for it.
+mkdir other-program
+cat >other-program/mise.toml <<'EOF'
+[tools]
+"http:probe" = "1.0.0"
+
+[completions]
+probe = "sh -c 'echo ran-a-shell'"
+EOF
+assert_fail "mise -C other-program completion bash --tool probe" "runs sh, which is not an executable of"
+# Not by a path either, which would leave the tool's directories.
+mkdir path-program
+cat >path-program/mise.toml <<'EOF'
+[tools]
+"http:probe" = "1.0.0"
+
+[completions]
+probe = "/bin/sh -c 'echo ran-a-shell'"
+EOF
+assert_fail "mise -C path-program completion bash --tool probe" "not a path"
+
+# A completion asked for by the tool's name finds the command declared for it.
+assert "mise -C declared completion bash --tool http:probe" "complete -W 'version1.0.0' probe"
+
+# Asked for by the name of a tool with several commands, mise wants the command,
+# unless all but one are turned off.
+mkdir -p pair-1.0.0/bin pair-both pair-one
+for bin in one two; do
+  cat >"pair-1.0.0/bin/$bin" <<'EOF'
+#!/bin/sh
+echo "complete -W '$(basename "$0")-$2' $(basename "$0")"
+EOF
+  chmod +x "pair-1.0.0/bin/$bin"
+done
+mise link "http:pair@1.0.0" "$PWD/pair-1.0.0"
+cat >pair-both/mise.toml <<'EOF'
+[tools]
+"http:pair" = "1.0.0"
+
+[completions]
+one = "one completion {shell}"
+two = "two completion {shell}"
+EOF
+assert_fail "mise -C pair-both completion bash --tool http:pair" "has completions for several commands (one, two)"
+cat >pair-one/mise.toml <<'EOF'
+[tools]
+"http:pair" = "1.0.0"
+
+[completions]
+one = "one completion {shell}"
+two = false
+EOF
+assert "mise -C pair-one completion bash --tool http:pair" "complete -W 'one-bash' one"
+
+# A declared command replaces the completion a packslip release ships for the
+# same command, and false turns that one off too.
+python3 <<'PY'
+import json
+from pathlib import Path
+root = Path('slip')
+(root / 'bin').mkdir(parents=True)
+program = root / 'bin/slip'
+program.write_text("#!/bin/sh\necho \"complete -W 'declared' slip\"\n")
+program.chmod(0o755)
+(root / 'slip.bash').write_text("complete -W 'shipped' slip\n")
+statement = {
+    '_type': 'https://in-toto.io/Statement/v1',
+    'subject': [{'name': 'slip.tar.gz', 'digest': {'sha256': 'a' * 64}}],
+    'predicateType': 'https://packslip.dev/release/v1',
+    'predicate': {
+        'project': 'github.com/test/slip', 'version': '1.0.0',
+        'published_at': '2026-09-01T00:00:00Z',
+        'artifacts': [{'name': 'slip.tar.gz', 'size': 1, 'format': 'tar.gz', 'bin': ['bin/slip']}],
+        'resources': [{'kind': 'completion', 'bin': 'slip', 'shell': 'bash', 'archive': 'slip.bash'}],
+        'identity': {'scheme': 'sigstore-oidc', 'key_id': 'https://github.com/test/slip/.github/workflows/release.yml@refs/tags/v1.0.0', 'issuer': 'https://token.actions.githubusercontent.com'},
+    },
+}
+(root / '.mise-packslip.json').write_text(json.dumps(statement))
+PY
+mise link "packslip:test/slip@1.0.0" "$PWD/slip"
+mkdir slip-shipped slip-declared slip-off
+cat >slip-shipped/mise.toml <<'EOF'
+[tools]
+"packslip:test/slip" = "1.0.0"
+EOF
+cat >slip-declared/mise.toml <<'EOF'
+[tools]
+"packslip:test/slip" = "1.0.0"
+
+[completions]
+slip = "slip completion {shell}"
+EOF
+cat >slip-off/mise.toml <<'EOF'
+[tools]
+"packslip:test/slip" = "1.0.0"
+
+[completions]
+slip = false
+EOF
+assert "mise -C slip-shipped completion bash --tool slip" "complete -W 'shipped' slip"
+assert "mise -C slip-declared completion bash --tool slip" "complete -W 'declared' slip"
+assert_contains "mise -C slip-shipped hook-env -s bash --force" "__mise_complete_slip"
+assert_not_contains "mise -C slip-off hook-env -s bash --force" "__mise_complete_slip"
+# Asked for by the tool's id, the command is the same one, and stays off.
+assert "mise -C slip-shipped completion bash --tool packslip:test/slip" "complete -W 'shipped' slip"
+assert_fail "mise -C slip-off completion bash --tool packslip:test/slip" "turns off completions for slip"
+
+# A release's own generator that runs and prints no script has the status of a
+# tool with no script. One that does not finish in time has the status of any
+# other failure, which a unit test checks without the wait.
+python3 <<'PY'
+import json
+from pathlib import Path
+root = Path('gen')
+(root / 'bin').mkdir(parents=True)
+program = root / 'bin/gen'
+program.write_text('#!/bin/sh\ncase "$(cat "$(dirname "$0")/../mode")" in\nfail) exit 1 ;;\nesac\n')
+program.chmod(0o755)
+statement = {
+    '_type': 'https://in-toto.io/Statement/v1',
+    'subject': [{'name': 'gen.tar.gz', 'digest': {'sha256': 'a' * 64}}],
+    'predicateType': 'https://packslip.dev/release/v1',
+    'predicate': {
+        'project': 'github.com/test/gen', 'version': '1.0.0',
+        'published_at': '2026-09-01T00:00:00Z',
+        'artifacts': [{'name': 'gen.tar.gz', 'size': 1, 'format': 'tar.gz', 'bin': ['bin/gen']}],
+        'resources': [{'kind': 'completion', 'bin': 'gen', 'shells': ['bash'], 'exec': ['gen', 'completion', '{shell}']}],
+        'identity': {'scheme': 'sigstore-oidc', 'key_id': 'https://github.com/test/gen/.github/workflows/release.yml@refs/tags/v1.0.0', 'issuer': 'https://token.actions.githubusercontent.com'},
+    },
+}
+(root / '.mise-packslip.json').write_text(json.dumps(statement))
+PY
+mise link "packslip:test/gen@1.0.0" "$PWD/gen"
+mkdir gen-project
+cat >gen-project/mise.toml <<'EOF'
+[tools]
+"packslip:test/gen" = "1.0.0"
+EOF
+echo fail >gen/mode
+assert 'mise -C gen-project completion bash --tool gen 2>/dev/null; echo $?' "3"

@@ -2,3 +2,6 @@ backends = ["aqua:sigstore/gitsign"]
 description = "Keyless Git signing using Sigstore"
 test = { cmd = "gitsign --version", expected = "gitsign version v{{version}}" }
 version_order = "semver"
+
+[completions]
+gitsign = "gitsign completion {shell}"

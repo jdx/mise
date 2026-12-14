@@ -575,6 +575,10 @@ These are skipped without an error, so resolution commands keep working:
   directories.
 - Project [`[skills]`](/dev-tools/packslip-resources.html#declared-skills), so a
   repository cannot have mise download instructions for your coding agent.
+- Project [`[completions]`](/dev-tools/packslip-resources.html#declared-completions),
+  so a repository cannot declare a completion command. A declaration from your
+  global config or the registry still runs the executable of the tool version
+  the project selects.
 - Project `[bootstrap]`, `[dotfiles]` and `[dotfile_groups]`, and the
   `[bootstrap] config_roots` a project selects, because applying them writes
   files into your home directory, clones repositories and installs packages.

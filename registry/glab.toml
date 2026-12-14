@@ -13,3 +13,6 @@ platforms = ["windows"]
 
 [[backends]]
 full = "asdf:jdx/mise-glab"
+
+[completions]
+glab = "glab completion -s {shell}"

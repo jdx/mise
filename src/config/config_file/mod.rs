@@ -397,6 +397,11 @@ pub trait ConfigFile: Debug + Send + Sync {
         Ok(Default::default())
     }
 
+    /// What this file's `[completions]` says about each command.
+    fn completions(&self) -> IndexMap<String, mise_config::completions::CompletionDecl> {
+        Default::default()
+    }
+
     fn task_config(&self) -> &TaskConfig {
         static DEFAULT_TASK_CONFIG: Lazy<TaskConfig> = Lazy::new(TaskConfig::default);
         &DEFAULT_TASK_CONFIG

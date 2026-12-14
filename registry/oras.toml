@@ -1,3 +1,6 @@
 backends = ["aqua:oras-project/oras"]
 description = "ORAS CLI"
 version_order = "semver"
+
+[completions]
+oras = "oras completion {shell}"

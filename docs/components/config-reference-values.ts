@@ -251,6 +251,8 @@ export const values: Record<string, string> = {
   "wrappers.<command>.args": '["--locked"]',
   "wrappers.<command>.env": '{ CARGO_TERM_COLOR = "always" }',
   "wrappers.<command>.env.<NAME>": '"always"',
+  "completions.<key>.run": '"kubectl completion {shell}"',
+  "completions.<key>.shells": '["bash", "zsh", "fish"]',
   "plugins.<name>": '"https://github.com/my-org/asdf-my-tool"',
   "secrets.fnox.profile": '"production"',
 

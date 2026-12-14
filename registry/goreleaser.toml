@@ -9,3 +9,6 @@ idiomatic_files = [
   { path = "goreleaser.yaml", version_regex = '''(?m)^\s*version\s*:\s*["']?v?([0-9]+)''' },
 ]
 version_order = "semver"
+
+[completions]
+goreleaser = "goreleaser completion {shell}"

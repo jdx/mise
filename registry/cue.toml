@@ -1,3 +1,6 @@
 backends = ["aqua:cue-lang/cue"]
 description = "The home of the CUE language! Validate and define text-based and dynamic configuration"
 version_order = "semver"
+
+[completions]
+cue = "cue completion {shell}"

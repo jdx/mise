@@ -3,3 +3,6 @@ bins = ["xh"]
 description = "Friendly and fast tool for sending HTTP requests"
 test = { cmd = "xh -V", expected = "xh {{version}}" }
 version_order = "semver"
+
+[completions]
+xh = "xh --generate=complete-{shell}"

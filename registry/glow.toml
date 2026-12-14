@@ -1,3 +1,6 @@
 backends = ["aqua:charmbracelet/glow", "asdf:mise-plugins/asdf-glow"]
 description = "Render markdown on the CLI, with pizzazz"
 version_order = "semver"
+
+[completions]
+glow = "glow completion {shell}"
