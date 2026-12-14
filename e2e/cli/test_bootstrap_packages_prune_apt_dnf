@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+
+# apt and dnf prune, against fake package managers so it runs on any Linux
+if [[ "$(uname -s)" != "Linux" ]]; then
+  exit 0
+fi
+
+mkdir -p fakebin
+cat <<'SH' >fakebin/dpkg-query
+#!/bin/sh
+printf 'ii |app|amd64|\nii |stray|amd64|\n'
+SH
+cat <<'SH' >fakebin/dpkg
+#!/bin/sh
+echo amd64
+SH
+cat <<'SH' >fakebin/apt-get
+#!/bin/sh
+case "$*" in
+"-s -o Dir::State::extended_states="*" autoremove")
+	states="${3#*=}"
+	# only what is not declared is marked automatic
+	grep -q 'Package: stray' "$states" && ! grep -q 'Package: app' "$states" || exit 1
+	echo 'Remv stray [1.0]'
+	;;
+"-y "*" remove stray")
+	touch "$PWD/removed"
+	;;
+"-s "*" remove stray")
+	echo 'Remv stray [1.0]'
+	;;
+*)
+	echo "unexpected: apt-get $*" >&2
+	exit 99
+	;;
+esac
+SH
+cat <<'SH' >fakebin/rpm
+#!/bin/sh
+case "$1" in
+-qa)
+	printf 'P\t%s\tx86_64\t1.0-1\n' app member stray
+	;;
+-e)
+	[ "$2" = --test ]
+	;;
+*)
+	echo "unexpected: rpm $*" >&2
+	exit 99
+	;;
+esac
+SH
+cat <<'SH' >fakebin/dnf
+#!/bin/sh
+case "$*" in
+"-q group info tools")
+	printf 'Group: Tools\n Mandatory Packages:\n   member\n'
+	;;
+"-q group info nope")
+	echo 'Warning: Group nope does not exist.'
+	;;
+*)
+	echo "unexpected: dnf $*" >&2
+	exit 99
+	;;
+esac
+SH
+cat <<'SH' >fakebin/sudo
+#!/bin/sh
+while [ "${1#*=}" != "$1" ] || [ "${1#-}" != "$1" ]; do shift; done
+exec "$@"
+SH
+chmod +x fakebin/*
+export PATH="$PWD/fakebin:$PATH"
+
+# nothing declared would remove everything
+cat <<EOF >mise.toml
+[tools]
+EOF
+assert_fail "mise bootstrap packages prune -m apt --dry-run" "no config declares"
+assert_fail "mise bootstrap packages prune -m dnf --dry-run" "no config declares"
+
+cat <<EOF >mise.toml
+[bootstrap.packages]
+"apt:app" = "latest"
+"dnf:app" = "latest"
+"dnf:@tools" = "latest"
+EOF
+assert "mise bootstrap packages prune -m apt --dry-run" "remove apt:stray@1.0"
+assert "mise bootstrap packages prune -m dnf --dry-run" "remove dnf:stray.x86_64@1.0-1"
+
+# removing reads the declarations again, then takes what was previewed
+mise bootstrap packages prune -m apt --yes
+assert "test -e removed"
+
+# never removes anything unattended without --yes
+assert_fail "env -u CI MISE_YES=0 mise bootstrap packages prune -m apt </dev/null 2>&1" "without confirmation"
+assert_fail "env -u CI MISE_YES=0 mise bootstrap packages prune -m dnf </dev/null 2>&1" "without confirmation"
+
+# environment groups are no more supported here than by apply
+cat <<EOF >mise.toml
+[bootstrap.packages]
+"dnf:@^server-product-environment" = "latest"
+EOF
+assert_fail "mise bootstrap packages prune -m dnf --dry-run" "are not supported"
+
+# a group whose members are unknown stops the prune
+cat <<EOF >mise.toml
+[bootstrap.packages]
+"dnf:@nope" = "latest"
+EOF
+assert_fail "mise bootstrap packages prune -m dnf --dry-run" "does not know the group"

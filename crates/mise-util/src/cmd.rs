@@ -2655,15 +2655,19 @@ impl<'a> CmdLineRunner<'a> {
         let mut cp = self
             .spawn_with_etxtbsy_retry()
             .map_err(|err| self.name_missing_program(err))?;
+        // Tracked, so that `kill_all` reaches it when a signal or a panic ends
+        // mise but did not reach the terminal's process group.
+        let running = RunningPidGuard::with_spared(Some(cp.id()), self.spared);
         let timeout_guard = self
             .timeout
             .map(|t| TimeoutGuard::new(t, cp.id(), self.interruptible()));
         let status = cp.wait()?;
-        #[cfg(windows)]
-        forget_job(cp.id());
         let timed_out_by_exit = timed_out_at_exit(timeout_guard.as_ref());
+        // Before it is unregistered, which forgets what it left running.
         #[cfg(unix)]
         wait_for_descendants_blocking(cp.id());
+        // Also forgets its Windows job.
+        drop(running);
         if let Some(g) = &timeout_guard {
             g.cancel();
         }

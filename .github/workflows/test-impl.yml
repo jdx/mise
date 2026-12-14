@@ -391,7 +391,14 @@ jobs:
       # The self-hosted Macs have these installed as part of their host setup.
       - name: Install test tools
         if: needs.classify-changes.outputs.macos-self-hosted != 'true'
-        run: brew install fd tmux
+        # A stale Homebrew on a hosted image can crash while pouring a newer
+        # bottle, so update it first. An image's own tmux is good enough for the
+        # e2e test: upgrading it pulls in a chain of dependencies.
+        env:
+          HOMEBREW_NO_INSTALL_UPGRADE: "1"
+        run: |
+          brew update
+          brew install fd tmux
       - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
       - run: |
           mbx build --all-features --ignore-rust-version

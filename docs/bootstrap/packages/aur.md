@@ -70,5 +70,21 @@ not fetch or review the PKGBUILD for you.
 
 ## Remove packages
 
-mise does not remove AUR packages. Deleting an entry leaves the package
-installed; run `pacman -R` yourself.
+Deleting an entry leaves the package installed, and `state = "absent"` is not
+supported. To remove every undeclared foreign package, see
+[Prune](#prune).
+
+## Prune undeclared packages {#prune}
+
+```sh
+mise bootstrap packages prune --manager aur --dry-run
+mise bootstrap packages prune --manager aur
+```
+
+Prune removes the foreign packages (`pacman -Qm`) that nothing keeps. That
+includes AUR packages you installed yourself, packages built from a local
+`PKGBUILD`, and packages whose repository is no longer configured. It refuses to
+run while pacman reports a missing or unreadable sync database, which would make
+that repository's packages look foreign. It never
+removes repository packages, and it keeps the same packages as
+[pacman prune](/bootstrap/packages/pacman.html#prune).
