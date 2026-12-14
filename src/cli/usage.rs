@@ -45,29 +45,6 @@ fn complete_forwarded_commands(cmd: &mut usage::SpecCommand) {
     }
 }
 
-/// Complete the `manager:package` arguments of `bootstrap packages upgrade` and `apply` from
-/// `[bootstrap.packages]`.
-///
-/// Set on these two commands only: `use`, `where` and `deps add` also take a `PACKAGE`, which
-/// need not be one the config already declares.
-fn complete_configured_packages(cmd: &mut usage::SpecCommand) {
-    let Some(packages) = cmd
-        .subcommands
-        .get_mut("bootstrap")
-        .and_then(|bootstrap| bootstrap.subcommands.get_mut("packages"))
-    else {
-        return;
-    };
-    for name in ["apply", "upgrade"] {
-        let args = packages.subcommands.get_mut(name).into_iter();
-        for arg in args.flat_map(|sub| &mut sub.args) {
-            let mut complete = usage::SpecComplete::new("package");
-            complete.run = Some("mise bootstrap packages status --complete".to_string());
-            arg.complete = Some(complete);
-        }
-    }
-}
-
 /// mise's own usage spec, with everything clap cannot express applied.
 ///
 /// Shared with `mise mcp`, which answers "what does this command do" from the
@@ -111,7 +88,6 @@ pub(super) fn spec() -> usage::Spec {
         // so it is applied to the derived spec; see command_effects.
         crate::cli::command_effects::apply(&mut spec);
         complete_forwarded_commands(&mut spec.cmd);
-        complete_configured_packages(&mut spec.cmd);
 
         spec.restamp();
 

@@ -120,7 +120,7 @@ pub(crate) fn apply_macos_host(
 )]
 pub(crate) struct SystemInstall {
     /// Packages as `manager:package`; defaults to every package in `[bootstrap.packages]`
-    #[usage(value_name = "PACKAGE")]
+    #[usage(value_name = "PACKAGE", complete = complete_packages)]
     packages: Vec<String>,
 
     /// Only apply packages for this built-in or plugin manager
@@ -142,6 +142,13 @@ pub(crate) struct SystemInstall {
     /// this flag.
     #[usage(long)]
     update: bool,
+}
+
+fn complete_packages(
+    _: &<SystemInstall as usage_rs::spec::CommandArgs>::Partial,
+    ctx: &usage_rs::complete::CompleteCtx<'_>,
+) -> Vec<usage_rs::complete::Candidate<'static>> {
+    super::complete_configured_packages(ctx)
 }
 
 impl SystemInstall {

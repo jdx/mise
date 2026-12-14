@@ -2744,17 +2744,6 @@ impl Bootstrap {
         )
     }
 
-    /// Whether this command's positional arguments are completed from `[bootstrap.packages]`.
-    pub(super) fn takes_configured_packages(&self) -> bool {
-        matches!(
-            self.command,
-            Some(Commands::Packages(BootstrapPackages {
-                command: BootstrapPackagesCommands::Apply(_)
-                    | BootstrapPackagesCommands::Upgrade(_),
-            }))
-        )
-    }
-
     pub(super) fn is_dry_run(&self) -> bool {
         self.dry_run
     }

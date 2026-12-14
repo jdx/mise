@@ -77,4 +77,14 @@ done
 
 # a typed -C wins over MISE_CD, which still applies without one
 assert_contains_text "$(MISE_CD="$PWD/other" mise __complete_word__ --shell fish --line 'mise bootstrap packages upgrade ')" "fake:elsewhere"
-assert_not_contains_text "$(MISE_CD="$PWD/other" mise __complete_word__ --shell fish --line "mise -C $PWD bootstrap packages upgrade ")" "fake:elsewhere"
+typed="$(MISE_CD="$PWD/other" mise __complete_word__ --shell fish --line "mise -C $PWD bootstrap packages upgrade ")"
+assert_contains_text "$typed" "fake:spotify-bin"
+assert_not_contains_text "$typed" "fake:elsewhere"
+
+# .miserc.toml is read where the command starts, not in the -C directory
+echo 'env = ["work"]' >.miserc.toml
+echo 'env = ["personal"]' >other/.miserc.toml
+assert_contains_text "$(mise __complete_word__ --shell fish --line 'mise -C other bootstrap packages upgrade ')" "fake:work-only"
+
+# the completer a `usage`-generated script runs
+assert_contains_text "$(mise __complete_word__ --candidates package '--line=mise bootstrap packages upgrade ')" "fake:spotify-bin"
