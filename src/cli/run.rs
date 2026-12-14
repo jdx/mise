@@ -1478,7 +1478,6 @@ impl Run {
         // Before any tool, dependency or daemon starts.
         if let Some(shard) = &self.shard {
             shard.parse::<crate::task::task_shard::Shard>()?;
-            Settings::get().ensure_experimental(mise_config::experimental::TASK_SHARD.what)?;
         }
 
         if let Some(rev) = &self.at {
@@ -1491,6 +1490,11 @@ impl Run {
                 report_writer,
             )
             .await;
+        }
+
+        // After `--at`, whose child checks the setting of the revision it runs.
+        if self.shard.is_some() {
+            Settings::get().ensure_experimental(mise_config::experimental::TASK_SHARD.what)?;
         }
 
         // Unescape task args early so we can check for help flags

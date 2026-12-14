@@ -2505,14 +2505,15 @@ fn file_metadatas(
             for entry in files {
                 let entry = match walk_errors {
                     WalkErrors::Skip => entry.ok(),
-                    // A path a `!` entry excludes is never read, so an error on it does not
-                    // fail the walk.
+                    // A file a `!` entry excludes is never read, so an error on it does not
+                    // fail the walk. A directory is not skipped that way: excluding it leaves
+                    // the files below it selected, and the pruner already keeps the walk out
+                    // of one whose whole subtree is excluded.
                     WalkErrors::Fail => match entry {
                         Err(err)
                             if err.path().is_some_and(|path| {
-                                let is_dir = fs::symlink_metadata(path)
-                                    .is_ok_and(|metadata| metadata.is_dir());
-                                matcher.excluded(path, is_dir)
+                                fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.is_dir())
+                                    && matcher.excluded(path, false)
                             }) =>
                         {
                             None

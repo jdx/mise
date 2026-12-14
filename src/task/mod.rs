@@ -4061,7 +4061,8 @@ impl Task {
             outputs
                 .iter()
                 .any(|output| tera_template_has_usage_ref(output))
-        }) || has_usage_deps(&self.depends_raw)
+        }) || self.shard.iter().any(|s| tera_template_has_usage_ref(s))
+            || has_usage_deps(&self.depends_raw)
             || has_usage_deps(&self.depends_post_raw)
             || has_usage_deps(&self.wait_for_raw)
             || self
@@ -4099,6 +4100,7 @@ impl Task {
                 .iter()
                 .any(|output| tera_template_has_usage_ref(output))
         });
+        let has_usage_shard = self.shard.iter().any(|s| tera_template_has_usage_ref(s));
         if !self.has_usage_runtime_templates() {
             return Ok(());
         }
@@ -4118,7 +4120,7 @@ impl Task {
                 Err(err) => return Err(err),
             },
         };
-        if (has_usage_sources || has_usage_outputs)
+        if (has_usage_sources || has_usage_outputs || has_usage_shard)
             && let Some(env) = &self.raw_path_env
         {
             tera_ctx.insert("env", env);
@@ -4149,6 +4151,13 @@ impl Task {
         if has_usage_outputs && let Some(raw) = &self.raw_outputs.templates {
             let files = raw.iter().map(&mut render).collect::<Result<Vec<_>>>()?;
             self.outputs = TaskOutputs::Files(files);
+        }
+        // The first pass left a `shard` pattern that refers to `usage` as written; it is
+        // rendered in place now that the arguments are known.
+        for pattern in &mut self.shard {
+            if tera_template_has_usage_ref(pattern) {
+                *pattern = render(pattern)?;
+            }
         }
 
         let mut refused = vec![];

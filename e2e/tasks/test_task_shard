@@ -128,6 +128,13 @@ shard = ["locked/*.test", "!locked/link.test"]
 run = 'echo "got $MISE_SHARD_FILES"'
 EOF
   assert_contains "MISE_ENV=excludedlink mise run --shard 1/1 excludedlink 2>&1" "got locked/a.test"
+  # Excluding a directory leaves the files below it selected, so one that cannot be read fails.
+  cat <<'EOF' >mise.excludeddir.toml
+[tasks.excludeddir]
+shard = ["locked/**/*.test", "!locked/sub"]
+run = "echo never"
+EOF
+  assert_fail "MISE_ENV=excludeddir mise run --shard 1/1 excludeddir"
   chmod 755 locked/sub
 fi
 
@@ -141,6 +148,15 @@ shard = ["tests/{{ env.SHARD_DIR }}/*.test"]
 run = 'echo "got $MISE_SHARD_FILES" | tr "\n" " "'
 EOF
 assert_contains "MISE_ENV=templated mise run --shard 1/1 templated 2>&1" "got tests/integration/d.test tests/integration/e.test"
+
+# A `shard` pattern can use the task's arguments.
+cat <<'EOF' >mise.usaged.toml
+[tasks.usaged]
+usage = 'arg "<dir>"'
+shard = ["tests/{{ usage.dir }}/*.test"]
+run = 'echo "got $MISE_SHARD_FILES" | tr "\n" " "'
+EOF
+assert_contains "MISE_ENV=usaged mise run --shard 1/1 usaged integration 2>&1" "got tests/integration/d.test tests/integration/e.test"
 
 # A file name with a newline cannot go in MISE_SHARD_FILES, so the run fails.
 if [[ "$(uname -s)" != MINGW* && "$(uname -s)" != MSYS* && "$(uname -s)" != CYGWIN* ]]; then
