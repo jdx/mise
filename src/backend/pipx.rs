@@ -850,7 +850,11 @@ impl Backend for PIPXBackend {
             if ctx.locked {
                 return Err(self.missing_uv_graph_error(&tv));
             }
-            if ctx.dry_run {
+            // Index sources reach uv only through a graph.
+            if ctx.dry_run
+                || (tv.rebuild_without_uv_graph
+                    && !PipxOptions::new(&request_options).has_index_options())
+            {
                 return Ok(tv);
             }
             if !self.uv_lock_options_supported(&tv) {
@@ -1687,35 +1691,69 @@ impl PIPXBackend {
         Ok(registry_url)
     }
 
+    /// Bring `pipx:`/`pypi:` environments up to date after a Python upgrade.
+    ///
+    /// An environment made from a uv graph is named by that graph and the
+    /// interpreter it was built with, so it is never rebuilt in place. When a
+    /// configured version is missing for the new interpreter, it is built from
+    /// what the lockfile records. Other environments are reinstalled where they
+    /// are, without resolving a graph.
     pub async fn reinstall_all(
         config: &Arc<Config>,
         invocation_locked: bool,
         use_locked_version: bool,
     ) -> Result<()> {
         let ts = Arc::new(ToolsetBuilder::new().build(config).await?);
-        let pipx_tools = ts
+        let installed = ts
             .list_installed_versions(config)
             .await?
             .into_iter()
             .filter(|(b, _tv)| b.ba().backend_type() == BackendType::Pipx)
             .collect_vec();
-        for (b, tv) in pipx_tools {
+        let missing = ts
+            .list_current_versions()
+            .into_iter()
+            .filter(|(b, tv)| {
+                b.ba().backend_type() == BackendType::Pipx
+                    && tv.uv_install_identity().is_some()
+                    && installed.iter().any(|(other, old)| {
+                        other.ba() == b.ba()
+                            && old.uv_install_path_version().unwrap_or(&old.version) == tv.version
+                    })
+                    && !b.is_version_installed(config, tv, true)
+            })
+            .map(|(b, mut tv)| {
+                tv.rebuild_without_uv_graph = true;
+                (b, tv, false)
+            })
+            .collect_vec();
+        let rebuild = installed.into_iter().filter_map(|(b, mut tv)| {
+            let has_graph = tv.uv_lock.is_some()
+                || tv.uv_install_path_version().is_some()
+                || tv.install_path().join(".mise-uv/uv.lock").exists();
+            tv.rebuild_without_uv_graph = true;
+            (!has_graph).then_some((b, tv, true))
+        });
+        for (b, tv, force) in missing.into_iter().chain(rebuild) {
             let locked = config.invocation_locked_for_request(&tv.request, invocation_locked)
                 || tv.request.tool_config_locked(config, use_locked_version);
+            let style = tv.style();
             let ctx = InstallContext {
                 config: config.clone(),
                 ts: ts.clone(),
                 pr: MultiProgressReport::get()
-                    .add(&format!("reinstalling {}", tv.style()))
+                    .add(&format!("reinstalling {style}"))
                     .into(),
-                force: true,
+                force,
                 dry_run: false,
                 explicit_yes: false,
                 locked,
                 before_date: None,
                 dependency_context: Default::default(),
             };
-            b.install_version(ctx, tv).await?;
+            if let Err(err) = b.install_version(ctx, tv).await {
+                warn!("failed to reinstall {style}: {err:#}");
+            }
         }
         Ok(())
     }
