@@ -181,29 +181,98 @@ pub fn apply(request: &LoginShellRequest, dry_run: bool) -> Result<()> {
     ensure_shell_listed(&shell, dry_run)?;
     // decided after `/etc/shells`: a password sudo was given for that write
     // still counts here
-    let runner = chsh_runner(
-        crate::sudo::is_root(),
-        root_acts_for_sudo_user(),
-        crate::sudo::runs_without_prompt,
-    );
-    let args = chsh_args(&shell, &user.name, runner);
-    if runner == ChshRunner::Sudo {
+    let mut sudo = None;
+    let runner = chsh_runner(crate::sudo::is_root(), root_acts_for_sudo_user(), || {
+        let args = chsh_args(&shell, &user.name, ChshRunner::Sudo);
+        sudo = crate::sudo::unprompted("chsh", &args);
+        sudo.is_some()
+    });
+    if let Some(sudo) = sudo {
         if dry_run {
-            miseprintln!("{}", shell_words::join(crate::sudo::argv("chsh", &args)));
+            miseprintln!("{}", shell_words::join(sudo.argv()));
             return Ok(());
         }
-        return crate::sudo::run("chsh", &args, &[]);
+        // the user's own chsh refuses a shell that is not there; root's sets it
+        // with a warning, and the account can then no longer log in
+        if !is_executable_file(Path::new(&shell)) {
+            eyre::bail!(
+                "login_shell: {shell} is not an executable file, leaving the login shell unchanged"
+            );
+        }
+        let command = shell_words::join(sudo.argv());
+        return chsh_through_sudo(
+            &command,
+            &user.name,
+            || {
+                let output = sudo.run()?;
+                Ok(SudoAttempt {
+                    success: output.status.success(),
+                    stderr: output.stderr,
+                })
+            },
+            || run_chsh(chsh_args(&shell, &user.name, ChshRunner::User)),
+        );
     }
-    let display = shell_words::join(&args);
+    let args = chsh_args(&shell, &user.name, runner);
     if dry_run {
-        miseprintln!("chsh {display}");
+        miseprintln!("chsh {}", shell_words::join(&args));
         return Ok(());
     }
-    info!("$ chsh {display}");
+    run_chsh(args)
+}
+
+/// Run `chsh` as the account mise runs as, with the terminal, so it can ask
+/// for the account password.
+fn run_chsh(args: Vec<String>) -> Result<()> {
+    info!("$ chsh {}", shell_words::join(&args));
     mise_util::cmd::CmdLineRunner::new("chsh")
         .args(args)
         .raw(true)
         .execute()
+}
+
+/// How `sudo chsh` ended, with what sudo and `chsh` wrote to stderr.
+struct SudoAttempt {
+    success: bool,
+    stderr: String,
+}
+
+/// Change the shell with root's `chsh`, and with the user's own when sudo did
+/// not run it: the check that picked sudo is not exact (see
+/// [`crate::sudo::unprompted`]), and the user's own `chsh` is what worked for
+/// that account before mise used sudo here. A failure of `chsh` itself stays
+/// an error, since the user's own `chsh` would only ask for a password and
+/// then fail the same way.
+fn chsh_through_sudo(
+    command: &str,
+    user_name: &str,
+    attempt: impl FnOnce() -> Result<SudoAttempt>,
+    own_chsh: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let reason = match attempt() {
+        Ok(attempt) if attempt.success || chsh_reported_failure(&attempt.stderr) => {
+            // warnings of a chsh that worked, or the reason it failed
+            eprint!("{}", attempt.stderr);
+            if attempt.success {
+                return Ok(());
+            }
+            eyre::bail!("`{command}` failed");
+        }
+        Ok(attempt) => attempt.stderr.trim().replace('\n', "; "),
+        Err(error) => format!("{error:#}"),
+    };
+    info!("login_shell: sudo did not run chsh ({reason}), running chsh as {user_name}");
+    own_chsh()
+}
+
+/// Whether `chsh` ran and failed, rather than sudo refusing to run it. `chsh`
+/// starts its messages with its name on Linux (shadow, util-linux) and macOS;
+/// sudo starts its own with `sudo:` or `Sorry,`. Anything else counts as sudo
+/// not running it, so that the user's own `chsh` gets its turn.
+fn chsh_reported_failure(stderr: &str) -> bool {
+    stderr
+        .lines()
+        .any(|line| line.trim_start().starts_with("chsh:"))
 }
 
 #[cfg(unix)]
@@ -248,8 +317,9 @@ enum ChshRunner {
     /// mise is root under sudo: `chsh -s <shell> <user>` changes the shell of
     /// `SUDO_USER`.
     RootForSudoUser,
-    /// mise is not root, and sudo gets to root with nobody typing a password:
-    /// `sudo chsh -s <shell> <user>`. Root's `chsh` asks for nothing.
+    /// mise is not root, and sudo is expected to run `chsh -s <shell> <user>`
+    /// as root with nobody typing a password. Root's `chsh` asks for nothing.
+    /// When sudo refuses after all, [`ChshRunner::User`] takes over.
     Sudo,
     /// The user's own `chsh -s <shell>`. It authenticates the account, which
     /// on Linux (PAM) and macOS means a password prompt, and fails where
@@ -258,9 +328,9 @@ enum ChshRunner {
 }
 
 /// `elevates` is asked only when mise is not root. When it says no, sudo is
-/// forbidden, missing, or would ask for a password itself: the user's own
-/// `chsh` then asks at most the same one question, and also works for an
-/// account that has no sudo rights.
+/// forbidden, missing, would ask for a password itself, or does not allow
+/// `chsh`: the user's own `chsh` then asks at most the same one question, and
+/// also works for an account that has no sudo rights.
 fn chsh_runner(
     is_root: bool,
     acts_for_sudo_user: bool,
@@ -515,5 +585,93 @@ mod tests {
             args(ChshRunner::RootForSudoUser),
             vec!["-s", "/usr/bin/zsh", "alice"]
         );
+    }
+
+    /// Runs [`chsh_through_sudo`] with fakes, and says whether the user's own
+    /// chsh was run.
+    fn through_sudo(attempt: Result<SudoAttempt>, own_chsh: Result<()>) -> (Result<()>, bool) {
+        let mut ran_own = false;
+        let result = chsh_through_sudo(
+            "sudo -n chsh -s /usr/bin/zsh alice",
+            "alice",
+            || attempt,
+            || {
+                ran_own = true;
+                own_chsh
+            },
+        );
+        (result, ran_own)
+    }
+
+    fn sudo_attempt(success: bool, stderr: &str) -> Result<SudoAttempt> {
+        Ok(SudoAttempt {
+            success,
+            stderr: stderr.to_string(),
+        })
+    }
+
+    #[test]
+    fn test_chsh_through_sudo_stops_when_sudo_ran_it() {
+        let (result, ran_own) = through_sudo(sudo_attempt(true, ""), Ok(()));
+        assert!(result.is_ok());
+        assert!(!ran_own);
+        // a warning from root's chsh is not a failure
+        let warning = "chsh: Warning: /usr/bin/zsh is an invalid shell\n";
+        let (result, ran_own) = through_sudo(sudo_attempt(true, warning), Ok(()));
+        assert!(result.is_ok());
+        assert!(!ran_own);
+    }
+
+    #[test]
+    fn test_chsh_through_sudo_falls_back_when_sudo_refuses() {
+        for refusal in [
+            // sudo: allowed to list, but running needs a password
+            "sudo: a password is required\n",
+            // sudo: the rule that passed the check does not cover the command
+            "Sorry, user alice is not allowed to execute '/usr/bin/chsh -s /usr/bin/zsh alice' as root on box.\n",
+            // sudo-rs
+            "sudo: interactive authentication is required\n",
+            "sudo: I'm sorry alice. I'm afraid I can't do that\n",
+            "sudo: chsh: command not found\n",
+            "",
+        ] {
+            let (result, ran_own) = through_sudo(sudo_attempt(false, refusal), Ok(()));
+            assert!(result.is_ok(), "{refusal}");
+            assert!(ran_own, "{refusal}");
+        }
+        // sudo could not be started at all
+        let (result, ran_own) = through_sudo(Err(eyre::eyre!("No such file or directory")), Ok(()));
+        assert!(result.is_ok());
+        assert!(ran_own);
+    }
+
+    #[test]
+    fn test_chsh_through_sudo_reports_the_users_own_chsh_failing() {
+        let (result, ran_own) = through_sudo(
+            sudo_attempt(false, "sudo: a password is required\n"),
+            Err(eyre::eyre!("chsh exited with non-zero status: exit code 1")),
+        );
+        assert!(ran_own);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "chsh exited with non-zero status: exit code 1"
+        );
+    }
+
+    #[test]
+    fn test_chsh_through_sudo_keeps_a_failure_of_chsh_itself() {
+        for failure in [
+            "chsh: user 'alice' does not exist in /etc/passwd\n",
+            "chsh: cannot lock /etc/passwd; try again later.\n",
+            "chsh: /usr/bin/zhs: non-standard shell\n",
+        ] {
+            let (result, ran_own) = through_sudo(sudo_attempt(false, failure), Ok(()));
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "`sudo -n chsh -s /usr/bin/zsh alice` failed",
+                "{failure}"
+            );
+            assert!(!ran_own, "{failure}");
+        }
     }
 }

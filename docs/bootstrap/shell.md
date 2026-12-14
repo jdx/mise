@@ -251,23 +251,40 @@ mise needs passwordless sudo, and it never elevates when
 
 Your own `chsh -s /opt/homebrew/bin/fish` asks for your account password on
 Linux and macOS, even when sudo needs none, and it fails in a run that has no
-terminal to ask on. Root's `chsh` asks for nothing. So mise picks the command by
-whether sudo works without asking you anything:
+terminal to ask on. Root's `chsh` asks for nothing. So mise first asks sudo
+whether it may run this `chsh` command without a password
+(`sudo -n -l chsh -s /opt/homebrew/bin/fish <user>`, which runs nothing):
 
-- If it does, mise runs `sudo chsh -s /opt/homebrew/bin/fish <user>`. That is
-  the case with a `NOPASSWD` rule, while sudo still remembers a password you
-  typed earlier in the run, and in a run without a terminal that gets the sudo
-  password from [`--ask-sudo-password`](/bootstrap/remote.html#sudo) or a
-  `SUDO_ASKPASS` helper.
+- If sudo says yes, mise runs `sudo -n chsh -s /opt/homebrew/bin/fish <user>`.
+  That is the case with a `NOPASSWD` rule that covers `chsh`, and while sudo
+  still remembers a password you typed earlier in the run. `-n` keeps sudo from
+  ever asking here.
+- In a run without a terminal that has a `SUDO_ASKPASS` helper, which includes
+  [`--ask-sudo-password`](/bootstrap/remote.html#sudo), mise runs
+  `sudo -A chsh -s /opt/homebrew/bin/fish <user>` and the helper answers.
 - Otherwise mise runs your own `chsh -s /opt/homebrew/bin/fish`, which asks for
   your password in a terminal and fails without one. That is the case when sudo
-  would ask for a password, is not installed, or is turned off with
-  `system_packages.sudo = false`. mise does not use `doas` or `run0` for this
-  step.
+  does not allow `chsh`, would ask for a password, is not installed, or is
+  turned off with `system_packages.sudo = false`. mise does not use `doas` or
+  `run0` for this step.
 
-`apply --dry-run` prints the command for the state sudo is in at that moment. A
-full `mise bootstrap --dry-run` can therefore show plain `chsh` where the real
-run uses `sudo chsh`, because an earlier step asked for the sudo password.
+sudo's answer is not always right. With a `NOPASSWD` rule for some other
+command, sudo can list `chsh` as allowed and still need a password to run it.
+When sudo then refuses, mise says so and runs your own `chsh` as in the last
+case. An error from `chsh` itself, such as a locked `/etc/passwd`, ends the
+step.
+
+Root's `chsh` sets a shell that does not exist, with only a warning, and the
+account can then no longer log in. Before mise runs it through sudo, the path
+must therefore be an executable file; otherwise the step fails and the login
+shell stays as it is.
+
+`apply --dry-run` prints the command mise would start with, for the state sudo
+is in at that moment, and it never asks a `SUDO_ASKPASS` helper. The real run
+can end on a different command in two cases: when sudo refuses as described
+above, and in a full `mise bootstrap --dry-run`, which can show plain `chsh`
+where the real run uses `sudo -n chsh` because an earlier step asked for the
+sudo password.
 
 This changes only the account's login shell. It does not affect the shell you
 are in, so `mise bootstrap` ends with a follow-up reminding you to start a new
