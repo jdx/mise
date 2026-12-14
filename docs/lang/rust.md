@@ -97,6 +97,11 @@ shared by every toolchain. To pin a Rust CLI per project, install it with the
 [`cargo:` backend](/dev-tools/backends/cargo.html), such as
 `mise use cargo:ripgrep`.
 
+That directory also holds rustup's `rust-analyzer` proxy, which fails unless the
+toolchain has the `rust-analyzer` component. To update rust-analyzer separately
+from the toolchain, run `mise use rust-analyzer`. The standalone binary then
+comes before the proxy, whichever of the two is listed first.
+
 ## Environment variables
 
 | Variable           | Value                                    |
