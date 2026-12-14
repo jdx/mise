@@ -328,15 +328,23 @@ pub(crate) fn forget_removed(record: &Path, install_path: &Path) {
     }
 }
 
-/// Forget the record of an installation that `mise link --force` is about to replace.
-/// A version link into the install store only loses the link: its record is the store's.
-pub fn forget_replaced(install_path: &Path) {
-    if identity(install_path) == slot(install_path) {
-        discard(install_path);
+/// Run `remove` on an installation that `mise link --force` replaces, forgetting its
+/// record once it is gone. A version link into the install store only loses the link:
+/// its record is the store's.
+pub fn remove_replaced(
+    install_path: &Path,
+    remove: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let record = (identity(install_path) == slot(install_path)).then(|| record_of(install_path));
+    let result = remove(install_path);
+    if let Some(record) = record {
+        forget_removed(&record, install_path);
     }
+    result
 }
 
 /// Drop what was recorded for a staging directory, which is not where it will live.
+#[cfg(unix)]
 pub(crate) fn discard(install_path: &Path) {
     if let Err(err) = write_record(&record_of(install_path), None) {
         debug!("failed to discard a staged uninstall hook record: {err:#}");
@@ -347,15 +355,18 @@ fn claim_path(record: &Path) -> PathBuf {
     record.with_extension("claim")
 }
 
-/// Held by the one removal that runs an installation's commands: not waited for, so
-/// that a command which removes the same version again cannot deadlock or rerun them.
-fn claim(record: &Path) -> Option<fslock::LockFile> {
-    LockFile::at(&claim_path(record))
-        .try_lock()
-        .unwrap_or_else(|err| {
-            warn!("failed to claim an uninstall hook: {err:#}");
-            None
-        })
+/// Held by the one removal of an installation that is under way: not waited for, so that
+/// a command which removes the same version again cannot deadlock or rerun them.
+/// A claim that cannot be taken at all does not keep the version from being removed.
+fn claim(record: &Path) -> Result<Option<fslock::LockFile>, ()> {
+    match LockFile::at(&claim_path(record)).try_lock() {
+        Ok(Some(claim)) => Ok(Some(claim)),
+        Ok(None) => Err(()),
+        Err(err) => {
+            warn!("failed to claim an uninstall: {err:#}");
+            Ok(None)
+        }
+    }
 }
 
 /// What to run around one removal, gathered while the installation is still there.
@@ -385,15 +396,10 @@ pub async fn uninstall_version(
     // Named while the installation is there, and forgotten even if nothing runs.
     let record = record_of(&install_path);
     let commands = find(config, tv).await;
-    // One removal at a time, whether or not it has commands of its own to run, so that
-    // the version stays in place while another's `preuninstall` runs.
-    let _claim = if commands.is_some() || claim_path(&record).exists() {
-        let Some(claim) = claim(&record) else {
-            bail!("{tv} is already being uninstalled, and its uninstall hooks are running");
-        };
-        Some(claim)
-    } else {
-        None
+    // One removal at a time, with or without commands of its own, so that the version
+    // stays in place while another's `preuninstall` runs.
+    let Ok(_claim) = claim(&record) else {
+        bail!("{tv} is already being uninstalled");
     };
     // Looking again under the claim keeps a second removal from running the commands
     // for a version the first has already removed.
@@ -681,6 +687,21 @@ async fn hook_env(
     // `tools = true` entries, which can refer to the tools' own paths.
     let mut tera_env = env::PRISTINE_ENV.clone();
     tera_env.extend(vars.clone());
+    for key in &env_remove {
+        remove_var(&mut tera_env, key);
+    }
+    let tool_paths = ts.list_paths(config).await;
+    let mut tools_path = PathEnv::new();
+    for path in env_paths
+        .iter()
+        .chain(&bin_paths)
+        .chain(&tool_paths)
+        .chain(&env_paths_append)
+        .chain(env::PATH.iter())
+    {
+        tools_path.add(path.clone());
+    }
+    tera_env.insert(env::PATH_KEY.to_string(), tools_path.to_string());
     let mut tera_ctx = config.tera_ctx.clone();
     tera_ctx.insert("env", &tera_env);
     tera_ctx.insert("tools", &ts.build_tools_tera_map(config));
@@ -696,7 +717,8 @@ async fn hook_env(
                 remove_var(&mut vars, &key);
                 env_remove.insert(key);
             }
-            env_paths.extend(results.env_paths);
+            // Ahead of the others, as in `final_env`.
+            env_paths.splice(0..0, results.env_paths);
             env_paths_append.extend(results.env_paths_append);
         }
         Err(err) => warn!("uninstall hook: skipping env that needs tools: {err:#}"),
@@ -706,7 +728,7 @@ async fn hook_env(
     for path in env_paths
         .into_iter()
         .chain(bin_paths)
-        .chain(ts.list_paths(config).await)
+        .chain(tool_paths)
         .chain(env_paths_append)
         .chain(env::PATH.iter().cloned())
     {
@@ -814,10 +836,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let record = tmp.path().join("record.toml");
         let held = claim(&record);
-        assert!(held.is_some());
-        assert!(claim(&record).is_none());
+        assert!(matches!(held, Ok(Some(_))));
+        assert!(claim(&record).is_err());
         drop(held);
-        assert!(claim(&record).is_some());
+        assert!(matches!(claim(&record), Ok(Some(_))));
     }
 
     #[test]

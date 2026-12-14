@@ -295,3 +295,21 @@ EOF2
 rm -f a/sources
 assert_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "GOT=tools-env"
 assert "wc -l <a/sources | tr -d ' '" "1"
+
+# what the config unsets stays unset for `tools = true` entries, and their scripts find
+# the tools
+cat <<'EOF2' >a/mise.toml
+[env]
+CACHE_DIR = false
+DERIVED = { value = "{{ env.CACHE_DIR | default(value='unset') }}", tools = true }
+_.source = { path = "./tools.sh", tools = true }
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "DERIVED=$DERIVED FOUND=$FOUND"' }
+EOF2
+cat <<'EOF2' >a/tools.sh
+export FOUND="$(command -v dummy)"
+EOF2
+(cd a && mise trust && mise install)
+assert_contains "cd b && CACHE_DIR=/caller mise uninstall dummy@1.0.0 2>&1" "DERIVED=unset FOUND="
+(cd a && mise install)
+assert_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "installs/dummy/1.0.0/bin/dummy"

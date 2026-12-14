@@ -1379,6 +1379,8 @@ impl Config {
             }
             Err(err) if best_effort => {
                 warn!("failed to resolve env of {}: {err:#}", display_path(dir));
+                // Nothing, rather than a later ask reading the cache.
+                let _ = config.env.set(EnvResults::default());
             }
             Err(err) => return Err(err),
         }
