@@ -322,6 +322,7 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("prune", Destructive),
     ("registry", Read),
     ("reshim", Write),
+    ("sbom", Read),
     ("search", Read),
     ("secrets", Read),
     ("secrets ls", Read),

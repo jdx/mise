@@ -2797,7 +2797,7 @@ pub fn extract_limit(input: &Path) -> Result<u64> {
 }
 
 /// [`extract_limit`] for `size` bytes of input.
-fn extract_limit_for_size(size: u64) -> u64 {
+pub(crate) fn extract_limit_for_size(size: u64) -> u64 {
     let ratio = Settings::get().extract_max_ratio;
     if ratio <= 0 {
         return u64::MAX;

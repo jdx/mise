@@ -820,7 +820,8 @@ pub async fn resolve_depends(config: &Arc<Config>, tasks: Vec<Task>) -> Result<V
     tasks
         .into_iter()
         .map(|t| {
-            let depends = t.all_depends(&all_tasks)?;
+            // As the run graph does, a dependency with a `matrix` is each of its cells.
+            let depends = crate::task::task_matrix::expand_all(t.all_depends(&all_tasks)?)?;
             Ok(once(t).chain(depends).collect::<Vec<_>>())
         })
         .flatten_ok()

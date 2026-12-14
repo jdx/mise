@@ -173,14 +173,14 @@ impl TasksAdd {
             self.allow_replace(&path)?;
             Action::Replaced
         };
-        let newly_trusted = if action != Action::Unchanged && !self.dry_run {
+        let trusted = if action != Action::Unchanged && !self.dry_run {
             write::write_config(&path, &after)?
         } else {
-            false
+            None
         };
         Ok(Report::new(&self.task, action, Kind::Toml, &path)
             .with_table(new)?
-            .trusted(newly_trusted))
+            .trusted(trusted))
     }
 
     /// Lets the add replace the existing task at `path`, which needs `--force`. Without it the

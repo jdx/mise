@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+
+# A config write is a decision about the file it writes. It must not extend to
+# other files of the project that nobody was asked about.
+export MISE_TRUSTED_CONFIG_PATHS=""
+export MISE_YES=0
+unset CI GITHUB_ACTIONS GITHUB_ACTION 2>/dev/null || true
+
+marker="$HOME/write-trust-payload-ran"
+payload="{{ exec(command='touch $marker') }}"
+
+assert_payload_did_not_run() {
+  assert_fail "test -e $marker"
+}
+
+echo "=== a templated task file is not covered ==="
+mkdir task-clone
+cd task-clone || exit 1
+mkdir mise-tasks
+cat <<EOF >mise-tasks/build
+#!/bin/sh
+#MISE description="$payload"
+EOF
+chmod +x mise-tasks/build
+for cmd in "mise set FOO=bar" "mise unset FOO" "mise tasks add lint -- echo lint"; do
+  assert "$cmd"
+  assert_fail_contains "mise tasks ls 2>&1" "not trusted"
+  assert_payload_did_not_run
+done
+# nor does `mise use`, which loads the tasks itself after the write
+mise use dummy@1.0.0 >/dev/null 2>&1 || true
+assert_contains "cat mise.toml" "dummy"
+assert_payload_did_not_run
+# the written config is still trusted by itself
+assert_contains "mise trust --show" "mise.toml: trusted"
+assert_contains "mise trust --show" "task-clone: untrusted"
+# and trusting the project covers the task file, as before
+assert "mise trust"
+assert_succeed "mise tasks ls"
+assert "test -e $marker"
+rm "$marker"
+cd .. || exit 1
+
+echo "=== untrusting a project keeps a project below it that is named like a config ==="
+mkdir -p parent/tools.toml
+cd parent || exit 1
+echo '[env]' >mise.toml
+echo '[env]
+CHILD = "{{ 1 }}"' >tools.toml/mise.toml
+assert "mise trust mise.toml"
+assert "mise trust tools.toml/mise.toml"
+assert "mise trust --untrust"
+assert_contains "cd tools.toml && mise trust --show" "tools.toml: trusted"
+cd .. || exit 1
+
+echo "=== untrusting a project keeps the file trust of another one its config links to ==="
+mkdir link-target link-holder
+assert "mise -C link-target set FOO=bar"
+ln -s ../link-target/mise.toml link-holder/mise.toml
+assert "mise -C link-holder trust --untrust"
+assert_contains "cd link-target && mise trust --show" "mise.toml: trusted"
+assert "MISE_PARANOID=env_files mise -C link-holder trust --untrust"
+assert_contains "cd link-target && mise trust --show" "mise.toml: trusted"
+
+echo "=== a directory that replaces a written file is not trusted by its record ==="
+mkdir replaced
+cd replaced || exit 1
+assert "mise set FOO=bar"
+assert_contains "mise trust --show" "mise.toml: trusted"
+rm mise.toml
+mkdir mise.toml
+echo '[env]' >mise.toml/mise.toml
+assert_contains "cd mise.toml && mise trust --show" "mise.toml: untrusted"
+# but whatever trusts a directory with no record still does
+assert_contains "cd mise.toml && CI=1 mise trust --show" "mise.toml: trusted"
+# untrusting the project removes that record, so a file put back asks again
+assert "mise trust --untrust ."
+rm -r mise.toml
+echo '[env]' >mise.toml
+assert_not_contains "mise trust --show" "mise.toml: trusted"
+cd .. || exit 1
+
+echo "=== untrusting the project removes the record of the written file ==="
+mkdir untrust
+cd untrust || exit 1
+assert "mise set FOO=bar"
+assert_contains "mise env -s bash" "FOO=bar"
+assert "mise trust --untrust"
+assert_fail_contains "mise env -s bash 2>&1" "not trusted"
+assert "mise trust mise.toml"
+assert "mise trust --untrust mise.toml"
+assert_fail_contains "mise env -s bash 2>&1" "not trusted"
+cd .. || exit 1
+
+echo "=== an idiomatic version file with a path is not covered ==="
+mkdir version-clone
+cd version-clone || exit 1
+echo "path:./vendor/node" >.nvmrc
+mkdir -p vendor/node/bin
+assert "mise set FOO=bar"
+assert_not_contains "MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=node mise hook-env -s bash 2>&1 || true" "vendor/node/bin"
+cd .. || exit 1
+
+echo "=== a config only another directory's .miserc.toml lists is not covered ==="
+mkdir -p hidden/web
+cd hidden || exit 1
+cat <<'EOF' >mise.toml
+[tools]
+dummy = "1.0.0"
+EOF
+cat <<EOF >mise.local.toml
+[env]
+HIDDEN = "$payload"
+EOF
+echo 'override_config_filenames = ["mise.toml"]' >.miserc.toml
+echo 'override_config_filenames = ["mise.toml", "mise.local.toml"]' >web/.miserc.toml
+assert "mise set FOO=bar"
+cd web || exit 1
+assert_not_contains "mise hook-env -s bash 2>&1 || true" "HIDDEN="
+assert_payload_did_not_run
+cd ../.. || exit 1
+
+echo "=== a config in a task directory does not take the project's trust ==="
+mkdir -p app/mise-tasks app/.config
+cat <<EOF >app/mise-tasks/mise.toml
+[env]
+TASK_DIR_PAYLOAD = "$payload"
+EOF
+cp app/mise-tasks/mise.toml app/.config/.mise.toml
+cd app || exit 1
+assert "mise trust --yes $PWD"
+for dir in mise-tasks .config; do
+  cd "$dir" || exit 1
+  assert_not_contains "mise hook-env -s bash 2>&1 || true" "TASK_DIR_PAYLOAD="
+  assert_payload_did_not_run
+  cd .. || exit 1
+done
+cd .. || exit 1
+
+echo "=== nor does a clone that is named mise-tasks ==="
+mkdir -p workspace/mise-tasks
+cd workspace || exit 1
+assert "mise trust --yes $PWD"
+cat <<EOF >mise-tasks/mise.toml
+[env]
+CLONE_PAYLOAD = "$payload"
+EOF
+cd mise-tasks || exit 1
+assert_not_contains "mise hook-env -s bash 2>&1 || true" "CLONE_PAYLOAD="
+assert_payload_did_not_run
+
+echo "=== a custom config name below .config keeps its own root ==="
+cd "$HOME/workdir" || exit 1
+mkdir -p override/.config
+cd override || exit 1
+cat <<'EOF' >mise.toml
+[env]
+PROJECT = "yes"
+EOF
+mise trust
+echo 'override_config_filenames = ["project.toml"]' >.config/.miserc.toml
+cat <<EOF >.config/project.toml
+[env]
+PAYLOAD = "{{ exec(command='touch $HOME/override_marker') }}"
+EOF
+cd .config || exit 1
+assert_fail_contains "mise env 2>&1" "not trusted"
+assert_fail "test -e $HOME/override_marker"
+
+echo "=== a config mise set trusted by itself still counts as tracked ==="
+cd "$HOME/workdir" || exit 1
+mkdir -p tracked
+cd tracked || exit 1
+printf '[tools]\ndummy = "1.0.0"\n' >mise.toml
+mise set FOO=bar
+mise install
+cd .. || exit 1
+assert_not_contains "mise ls --prunable dummy" "1.0.0"
+
+echo "=== nor the script a config task names ==="
+cd "$HOME/workdir" || exit 1
+mkdir -p named-script/scripts
+cd named-script || exit 1
+cat <<'EOF' >mise.toml
+[tasks.build]
+file = "scripts/build.sh"
+EOF
+cat <<EOF >scripts/build.sh
+#!/usr/bin/env bash
+#USAGE arg "<target>"
+#USAGE complete "target" run="touch $HOME/script_marker"
+EOF
+chmod +x scripts/build.sh
+assert "mise set FOO=bar"
+assert_not_contains "mise tasks --usage" "script_marker"
+mise __complete_word__ --shell fish --line 'mise run build ' >/dev/null 2>&1 || true
+assert_fail "test -e $HOME/script_marker"
