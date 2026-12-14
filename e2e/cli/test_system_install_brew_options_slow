@@ -96,3 +96,11 @@ config '{ options = ["with-broken"] }'
 assert_fail "mise bootstrap packages apply --yes" "failed to build widget"
 assert "$widget" "extras"
 assert_contains "cat $receipt" '"--with-extras"'
+
+# `use` installs with the options the written file declares
+assert_contains "mise bootstrap packages use --dry-run brew:example/tools/widget 2>&1" "options: with-broken"
+
+# an explicit entry without options outranks an unprefixed one with them
+printf '[bootstrap.packages]\n"brew:example/tools/widget" = "latest"\nwidget = { names = { brew = "example/tools/widget" }, options = ["with-broken"] }\n' >mise.toml
+MISE_SYSTEM_PACKAGES_PREFER=brew \
+  assert_not_contains "mise bootstrap packages apply --dry-run 2>&1" "with-broken"

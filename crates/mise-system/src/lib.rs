@@ -1249,8 +1249,11 @@ fn package_requests_collecting(
     (by_mgr, options)
 }
 
-/// The formula build options of every enabled brew entry, keyed by formula.
-/// An entry with a prefix outranks an unprefixed one for the same formula.
+/// The formula build options of the enabled brew entries, keyed by formula.
+/// One entry decides for each formula, chosen as the request loop chooses:
+/// entries with a prefix first, the later (more local) spelling winning, then
+/// unprefixed ones, those that install before those that remove. The winner
+/// decides even when it has no options.
 #[cfg(unix)]
 fn configured_formula_options(
     package_configs: &IndexMap<String, PackageTomlConfig>,
@@ -1258,30 +1261,44 @@ fn configured_formula_options(
 ) -> BTreeMap<String, Vec<String>> {
     let available_managers = std::cell::LazyCell::new(available_manager_names);
     let manager_names = std::cell::LazyCell::new(all_manager_names);
-    let (explicit, unprefixed): (Vec<_>, Vec<_>) = package_configs
+    let absent = |package: &PackageTomlConfig| {
+        package.desired() == mise_system_packages::PackageDesiredState::Absent
+    };
+    let (explicit, mut unprefixed): (Vec<_>, Vec<_>) = package_configs
         .iter()
-        .filter(|(_, package)| !package.formula_options().is_empty())
         .filter(|(_, package)| package.is_os_supported())
         .filter(|(_, package)| {
             !filter_env || package.is_env_supported(crate::host::mise_env_with_auto())
         })
         .partition(|(spec, _)| spec.contains(':'));
-    let mut formula_options = BTreeMap::new();
-    for (spec, package) in explicit.into_iter().chain(unprefixed) {
+    unprefixed.sort_by_key(|(_, package)| absent(package));
+    let brew_formula = |spec: &str, package: &PackageTomlConfig| {
         let parsed = if spec.contains(':') {
             parse_spec(spec)
         } else {
             resolve_unprefixed(spec, package, &available_managers)
         };
         // an entry that does not resolve is reported where it is requested
-        let Ok((mgr, name)) = parsed else { continue };
-        if canonical_manager_name(mgr, &manager_names) == "brew" {
-            formula_options
-                .entry(brew_formula_key(&name).to_string())
-                .or_insert_with(|| package.formula_options().to_vec());
+        let (mgr, name) = parsed.ok()?;
+        (canonical_manager_name(mgr, &manager_names) == "brew")
+            .then(|| brew_formula_key(&name).to_string())
+    };
+    let mut winners: BTreeMap<String, &PackageTomlConfig> = BTreeMap::new();
+    for (spec, package) in explicit {
+        if let Some(formula) = brew_formula(spec, package) {
+            winners.insert(formula, package);
         }
     }
-    formula_options
+    for (spec, package) in unprefixed {
+        if let Some(formula) = brew_formula(spec, package) {
+            winners.entry(formula).or_insert(package);
+        }
+    }
+    winners
+        .into_iter()
+        .filter(|(_, package)| !absent(package) && !package.formula_options().is_empty())
+        .map(|(formula, package)| (formula, package.formula_options().to_vec()))
+        .collect()
 }
 
 #[cfg(unix)]
@@ -2976,6 +2993,31 @@ pub fn attach_snap_options(
         }
     }
     Ok(())
+}
+
+/// Attach the formula options the written file declares to the brew requests of
+/// `use`, for the same reason as [`attach_snap_options`].
+#[cfg(unix)]
+pub fn attach_formula_options(
+    declared: &IndexMap<String, PackageTomlConfig>,
+    mgrs: &mut [ManagerPackages],
+) {
+    let formula_options = configured_formula_options(declared, true);
+    for mp in mgrs.iter_mut().filter(|mp| mp.manager.name() == "brew") {
+        match &mut mp.options {
+            ManagerPackageOptions::Brew {
+                formula_options: current,
+                ..
+            } => *current = formula_options.clone(),
+            _ if !formula_options.is_empty() => {
+                mp.options = ManagerPackageOptions::Brew {
+                    taps: BTreeMap::new(),
+                    formula_options: formula_options.clone(),
+                };
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Give the apt and dnf entries of `mgrs` the `[bootstrap.apt.sources]` and

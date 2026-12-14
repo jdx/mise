@@ -41,12 +41,12 @@ pub(super) fn keg_installed(name: &str, pkg_version: &str) -> bool {
 /// Whether the linked keg was built with exactly `options`. A formula with no
 /// options declared accepts whatever is installed.
 pub(super) fn built_with(name: &str, options: &[String]) -> bool {
-    if options.is_empty() {
-        return true;
-    }
     // a rebuild that has not committed, whether running or interrupted
     if has_set_aside_keg(name) {
         return false;
+    }
+    if options.is_empty() {
+        return true;
     }
     let receipt = prefix::prefix()
         .join("opt")
@@ -70,7 +70,6 @@ pub(super) fn built_with(name: &str, options: &[String]) -> bool {
 pub(super) struct SetAsideKeg {
     name: String,
     pkg_version: String,
-    aside: PathBuf,
     restore: bool,
 }
 
@@ -82,41 +81,59 @@ fn has_set_aside_keg(name: &str) -> bool {
     std::fs::read_dir(set_aside_root().join(name)).is_ok_and(|mut dir| dir.next().is_some())
 }
 
-/// Put back the keg of a rebuild that did not commit, with its links. The
-/// caller holds the commit lock.
+/// The record of one rebuild, kept until it commits or is fully undone: the
+/// old keg until it is back in the rack, and whether it was left unlinked.
+fn set_aside_record(name: &str, pkg_version: &str) -> PathBuf {
+    set_aside_root().join(name).join(pkg_version)
+}
+
+const SAVED_KEG: &str = "keg";
+const SAVED_UNLINKED: &str = "unlinked";
+
+/// Undo every rebuild that did not commit. The caller holds the commit lock.
 pub(super) fn recover_set_aside_kegs() -> Result<()> {
     let root = set_aside_root();
     if !root.is_dir() {
         return Ok(());
     }
     for rack in mise_util::file::ls(&root)? {
-        for aside in mise_util::file::ls(&rack)? {
+        for record in mise_util::file::ls(&rack)? {
             let (Some(name), Some(version)) = (
                 rack.file_name().and_then(|n| n.to_str()),
-                aside.file_name().and_then(|v| v.to_str()),
+                record.file_name().and_then(|v| v.to_str()),
             ) else {
                 continue;
             };
-            restore_keg(name, version, &aside)?;
+            restore_keg(name, version)?;
         }
     }
     Ok(())
 }
 
 /// Replace whatever a rebuild left in the rack with the set-aside keg, and
-/// link it again: a failed link step removes links it had taken over.
-fn restore_keg(name: &str, pkg_version: &str, aside: &Path) -> Result<()> {
+/// link it again: a failed link step removes links it had taken over. The
+/// record goes last, so an interrupted or failed restore is retried.
+fn restore_keg(name: &str, pkg_version: &str) -> Result<()> {
+    let record = set_aside_record(name, pkg_version);
+    let saved = record.join(SAVED_KEG);
     let keg = keg_path(name, pkg_version);
+    if saved.exists() {
+        if keg.exists() {
+            mise_util::file::remove_all(&keg)?;
+        }
+        if let Some(rack) = keg.parent() {
+            mise_util::file::create_dir_all(rack)?;
+        }
+        std::fs::rename(&saved, &keg)
+            .wrap_err_with(|| format!("failed to restore {}", keg.display()))?;
+    }
     if keg.exists() {
-        mise_util::file::remove_all(&keg)?;
+        // the record, not the keg's marker: an earlier restore of an unlinked
+        // keg leaves the marker behind even once the keg is linked again
+        link_keg(name, pkg_version, record.join(SAVED_UNLINKED).exists())?;
+        super::maintenance::remove_dangling_links(name, &keg)?;
     }
-    if let Some(rack) = keg.parent() {
-        mise_util::file::create_dir_all(rack)?;
-    }
-    std::fs::rename(aside, &keg)
-        .wrap_err_with(|| format!("failed to restore {}", keg.display()))?;
-    link_keg(name, pkg_version, keg.join(KEG_ONLY_MARKER).exists())?;
-    super::maintenance::remove_dangling_links(name, &keg)
+    mise_util::file::remove_all(&record)
 }
 
 impl SetAsideKeg {
@@ -124,31 +141,39 @@ impl SetAsideKeg {
         // never overwrite a keg an earlier run left behind
         recover_set_aside_kegs()?;
         let keg = keg_path(name, pkg_version);
-        let dir = set_aside_root().join(name);
-        mise_util::file::create_dir_all(&dir)?;
-        let aside = dir.join(pkg_version);
-        std::fs::rename(&keg, &aside)
+        let record = set_aside_record(name, pkg_version);
+        mise_util::file::create_dir_all(&record)?;
+        // A keg Homebrew left unlinked, such as a keg-only one, carries no
+        // marker; restoring it must not link it.
+        if record_keg(name, &prefix::linked_keg_record(name)).is_none()
+            && !has_public_link_into(&keg)
+        {
+            mise_util::file::write(record.join(SAVED_UNLINKED), "")?;
+        }
+        std::fs::rename(&keg, record.join(SAVED_KEG))
             .wrap_err_with(|| format!("failed to set aside {}", keg.display()))?;
         Ok(Self {
             name: name.to_string(),
             pkg_version: pkg_version.to_string(),
-            aside,
             restore: true,
         })
     }
 
     /// The rebuild succeeded: delete the old keg.
     pub(super) fn discard(mut self) -> Result<()> {
+        let trash_root = prefix::prefix().join("var/homebrew/mise-rebuild-discard");
+        mise_util::file::create_dir_all(&trash_root)?;
+        let trash = tempfile::tempdir_in(&trash_root)?;
+        // One rename commits, so recovery never restores a partly deleted
+        // keg. If it fails, dropping `self` undoes the rebuild.
+        let record = set_aside_record(&self.name, &self.pkg_version);
+        std::fs::rename(&record, trash.path().join("record"))
+            .wrap_err_with(|| format!("failed to discard {}", record.display()))?;
         self.restore = false;
-        // move it out in one step, so that recovery never restores a keg
-        // that is partly deleted
-        let trash = prefix::prefix().join("var/homebrew/mise-rebuild-discard");
-        if trash.exists() {
-            mise_util::file::remove_all(&trash)?;
+        if let Err(err) = trash.close() {
+            warn!("failed to delete a replaced keg: {err}");
         }
-        std::fs::rename(&self.aside, &trash)
-            .wrap_err_with(|| format!("failed to discard {}", self.aside.display()))?;
-        mise_util::file::remove_all(&trash)
+        Ok(())
     }
 }
 
@@ -157,12 +182,12 @@ impl Drop for SetAsideKeg {
         if !self.restore {
             return;
         }
-        if let Err(err) = restore_keg(&self.name, &self.pkg_version, &self.aside) {
+        if let Err(err) = restore_keg(&self.name, &self.pkg_version) {
             warn!(
                 "failed to restore {} {} from {}: {err:#}",
                 self.name,
                 self.pkg_version,
-                self.aside.display()
+                set_aside_record(&self.name, &self.pkg_version).display()
             );
         }
     }
@@ -1387,6 +1412,38 @@ mod tests {
 
     /// every consumer of a relative prefix sees it from the working directory
     #[test]
+    fn failed_rebuild_keeps_files_behind_a_directory_link() -> Result<()> {
+        let _lock = ENV_LOCK.blocking_lock();
+        let tmp = tempfile::tempdir()?;
+        let _guard = BrewPrefixGuard::set(tmp.path());
+        let keg = keg_path("widget", "1.0");
+        let headers = keg.join("include/widget");
+        mise_util::file::create_dir_all(&headers)?;
+        mise_util::file::write(headers.join("common.h"), "")?;
+        mise_util::file::write(headers.join("old.h"), "")?;
+        // linked wholesale, as brew does
+        link_keg("widget", "1.0", true)?;
+        mise_util::file::create_dir_all(tmp.path().join("include"))?;
+        symlink(&headers, tmp.path().join("include/widget"))?;
+
+        let aside = SetAsideKeg::new("widget", "1.0")?;
+        mise_util::file::create_dir_all(&headers)?;
+        mise_util::file::write(headers.join("common.h"), "")?;
+        mise_util::file::create_dir_all(keg.join("share/late"))?;
+        mise_util::file::write(keg.join("share/late/file"), "")?;
+        // linking fails after the directory link has been replaced
+        mise_util::file::create_dir_all(tmp.path().join("share"))?;
+        mise_util::file::write(tmp.path().join("share/late"), "")?;
+        assert!(link_keg("widget", "1.0", false).is_err());
+        assert!(!tmp.path().join("include/widget/old.h").exists());
+        drop(aside);
+
+        assert!(tmp.path().join("include/widget/common.h").exists());
+        assert!(tmp.path().join("include/widget/old.h").exists());
+        Ok(())
+    }
+
+    #[test]
     fn set_aside_keg_returns_unless_discarded() -> Result<()> {
         let _lock = ENV_LOCK.blocking_lock();
         let tmp = tempfile::tempdir()?;
@@ -1429,6 +1486,25 @@ mod tests {
         recover_set_aside_kegs()?;
         assert!(keg.join("old").exists());
         assert!(!keg.join("INSTALL_RECEIPT.json").exists());
+
+        // a keg that was never linked publicly stays that way
+        std::fs::remove_file(&command)?;
+        std::fs::remove_file(tmp.path().join("var/homebrew/linked/widget"))?;
+        std::fs::remove_file(keg.join(KEG_ONLY_MARKER)).ok();
+        drop(SetAsideKeg::new("widget", "1.0")?);
+        assert!(!command.exists());
+
+        // a failed relink keeps the record, and the next recovery finishes it
+        link_keg("widget", "1.0", false)?;
+        let aside = SetAsideKeg::new("widget", "1.0")?;
+        std::fs::remove_file(&command)?;
+        mise_util::file::write(&command, "someone else's")?;
+        drop(aside);
+        assert!(keg.join("old").exists());
+        assert!(!built_with("widget", &[]));
+        std::fs::remove_file(&command)?;
+        recover_set_aside_kegs()?;
+        assert!(command.is_symlink());
 
         SetAsideKeg::new("widget", "1.0")?.discard()?;
         assert!(!keg.exists());

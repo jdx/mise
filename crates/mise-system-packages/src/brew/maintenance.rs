@@ -590,12 +590,21 @@ fn symlink_points_into(link: &Path, keg: &Path) -> bool {
     // canonicalize the parent only, for path spelling (/var -> /private/var);
     // the final component must stay unresolved
     let resolved = match (target.parent(), target.file_name()) {
-        (Some(dir), Some(name)) => std::fs::canonicalize(dir)
-            .map(|d| d.join(name))
-            .unwrap_or_else(|_| target.clone()),
+        (Some(dir), Some(name)) => canonicalize_existing(dir).join(name),
         _ => target.clone(),
     };
     resolved.starts_with(file::desymlink_path(keg))
+}
+
+/// `dir` with its deepest existing ancestor canonicalized. A rebuild can drop
+/// whole directories, and their links must still be recognized.
+fn canonicalize_existing(dir: &Path) -> PathBuf {
+    dir.ancestors()
+        .find_map(|ancestor| {
+            let real = std::fs::canonicalize(ancestor).ok()?;
+            Some(real.join(dir.strip_prefix(ancestor).ok()?))
+        })
+        .unwrap_or_else(|| dir.to_path_buf())
 }
 
 fn remove_empty_parents(path: &Path, stop: &Path) -> Result<()> {

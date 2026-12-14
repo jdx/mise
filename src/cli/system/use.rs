@@ -134,9 +134,11 @@ impl SystemUse {
             read_only: self.dry_run,
         })?;
         // Read the file being written, loaded or not (`--path`, `--env`):
-        // its own entry is what keeps snap options.
+        // its own entry is what keeps snap and formula options.
         let declared = system::declared_packages_in_file(&path)?;
         system::attach_snap_options(&declared, &mut mgrs)?;
+        #[cfg(unix)]
+        system::attach_formula_options(&declared, &mut mgrs);
         if self.dry_run {
             for (key, version) in &entries {
                 miseprintln!("{}: \"{key}\" = \"{version}\"", display_path(&path));

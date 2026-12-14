@@ -259,16 +259,23 @@ impl BrewManager {
                 );
             }
         }
-        let to_pour = formulae_to_pour(&closure, pour::keg_installed)?;
         if !opts.dry_run {
             // also on a no-op install, so racks an older mise left behind
             // disappear without waiting for a bottle to be poured
             pour::remove_legacy_rack_locks();
+        }
+        // Decide what to pour under the commit lock, after recovery, so that
+        // a concurrent rebuild that has not committed is never taken as
+        // installed. A prefix that is not set up yet has nothing to wait for.
+        let to_pour = if !opts.dry_run && prefix::can_commit() {
             mise_util::file::run_blocking(|| {
                 let _lock = pour::commit_lock(&QuietReport::new())?;
-                pour::recover_set_aside_kegs()
-            })?;
-        }
+                pour::recover_set_aside_kegs()?;
+                formulae_to_pour(&closure, pour::keg_installed)
+            })?
+        } else {
+            formulae_to_pour(&closure, pour::keg_installed)?
+        };
         if to_pour.is_empty() {
             info!("brew: all formulae already poured");
             return Ok(());
@@ -589,9 +596,9 @@ impl SystemPackageManager for BrewManager {
         manager_options: &ManagerPackageOptions,
     ) -> Result<Vec<PackageStatus>> {
         let mut statuses = self.installed(pkgs).await?;
-        let Some(formula_options) = manager_options.brew_formula_options() else {
-            return Ok(statuses);
-        };
+        // without options too: an unfinished rebuild is never installed
+        let none = BTreeMap::new();
+        let formula_options = manager_options.brew_formula_options().unwrap_or(&none);
         for status in &mut statuses {
             let (PackageState::Installed { version }
             | PackageState::NeedsRepair { installed: version }) = &status.state
