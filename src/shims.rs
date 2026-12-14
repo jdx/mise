@@ -57,24 +57,51 @@ fn parse_active_wrappers(value: &str) -> Vec<String> {
 
 /// Whether the command wrapper for `name` is already running in this process tree.
 pub fn is_active_command_wrapper(name: &str) -> bool {
-    env::var(ACTIVE_WRAPPERS_ENV).is_ok_and(|value| {
-        parse_active_wrappers(&value)
-            .iter()
-            .any(|active| same_command_name(active, name))
-    })
+    env::var(ACTIVE_WRAPPERS_ENV).is_ok_and(|value| lists_command_wrapper(&value, name))
+}
+
+/// Whether `value`, an `ACTIVE_WRAPPERS_ENV` value, names the wrapper for `name`.
+pub fn lists_command_wrapper(value: &str, name: &str) -> bool {
+    parse_active_wrappers(value)
+        .iter()
+        .any(|active| same_command_name(active, name))
+}
+
+/// The entry `ACTIVE_WRAPPERS_ENV` also holds for a running wrapper whose command is its own name.
+/// A wrapper's name holds no `/`, so it matches none.
+fn self_wrapper_entry(name: &str) -> String {
+    format!("/{name}")
+}
+
+/// Whether a wrapper for `name` that runs `name` itself is running in this process tree. That was
+/// decided when it was started: its `command` may render differently in what it starts.
+pub fn is_active_self_wrapper(name: &str) -> bool {
+    is_active_command_wrapper(&self_wrapper_entry(name))
+}
+
+/// Whether the wrapper for `name` runs `name` itself: on Windows also as `name.exe`.
+pub fn is_self_command(command: &str, name: &str) -> bool {
+    same_command_name(command_name_without_exe_suffix(command), name)
 }
 
 /// `wrapper_env` plus `name` in the active wrappers, for the command the wrapper runs. The value
 /// is sorted and holds no PID, so it is the same for every run of a wrapped command.
 pub fn with_active_command_wrapper(
     name: &str,
+    command: &str,
     mut wrapper_env: BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
     let mut active = env::var(ACTIVE_WRAPPERS_ENV)
         .map(|value| parse_active_wrappers(&value))
         .unwrap_or_default();
-    if !active.iter().any(|active| same_command_name(active, name)) {
-        active.push(name.to_string());
+    let own_entry = is_self_command(command, name).then(|| self_wrapper_entry(name));
+    for entry in std::iter::once(name.to_string()).chain(own_entry) {
+        if !active
+            .iter()
+            .any(|active| same_command_name(active, &entry))
+        {
+            active.push(entry);
+        }
     }
     active.sort();
     wrapper_env.insert(
