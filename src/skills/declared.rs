@@ -1883,7 +1883,7 @@ async fn upgrade_group(
             !d.is_group()
                 && d.lock_key() == member.lock_key()
                 && (d.config == member.config
-                    || pinned_in.is_some() && d.maintained_lockfile(config) == pinned_in)
+                    || pinned_in.is_some() && d.lockfile.as_deref() == pinned_in)
         });
         for own in alike.unique_by(|d| &d.config) {
             let built = own

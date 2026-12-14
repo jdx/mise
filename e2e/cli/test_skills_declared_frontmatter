@@ -161,3 +161,18 @@ printf '[skills.all]\nsource = "git::file://%s"\npath = "skills/*"\nref = "main"
 skill pdf '# no frontmatter\n'
 assert_fail "cd packages/a && mise skills upgrade" "could not change the frontmatter of skill pdf"
 assert "cmp mise.lock mise.lock.before"
+
+# A global config file kept beside the project's writes the same mise.lock, so
+# it is checked even before that file exists.
+skill pdf '---\nname: pdf\n---\n'
+mkdir -p ../beside
+cd ../beside || exit 1
+export MISE_GLOBAL_CONFIG_FILE="$PWD/global.toml"
+printf '[skills.globalset]\nsource = "git::file://%s"\npath = "skills/*"\nref = "main"\nfrontmatter = { disable-model-invocation = true }\n' "$repo" >global.toml
+printf '[settings]\nlockfile = true\n[skills.projectset]\nsource = "git::file://%s"\npath = "skills/*"\nref = "main"\n' "$repo" >mise.toml
+assert_succeed "mise install"
+rm mise.lock
+
+skill pdf '# no frontmatter\n'
+assert_fail "mise skills upgrade projectset" "could not change the frontmatter of skill pdf"
+assert_fail "test -e mise.lock"
