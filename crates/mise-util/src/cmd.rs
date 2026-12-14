@@ -864,17 +864,22 @@ fn process_table() -> Option<Vec<ProcessEntry>> {
         };
         match std::fs::read(entry.path().join("stat")) {
             Ok(stat) => table.extend(parse_stat(pid, &stat)),
-            // The process is gone, or is hidden from us and so is not ours.
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-                ) || err.raw_os_error() == Some(nix::errno::Errno::ESRCH as i32) => {}
-            // Out of file descriptors or memory: the process may well be there.
+            Err(err) if is_gone_or_hidden(&err) => {}
             Err(_) => return None,
         }
     }
     Some(table)
+}
+
+/// Whether a failed read of a `/proc/PID/stat` says the process is gone, or is
+/// hidden from us and so is not ours. Other failures, such as running out of file
+/// descriptors or memory, leave it possibly there.
+#[cfg(target_os = "linux")]
+fn is_gone_or_hidden(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+    ) || err.raw_os_error() == Some(nix::errno::Errno::ESRCH as i32)
 }
 
 #[cfg(target_os = "linux")]
@@ -983,21 +988,24 @@ fn alive_process_leaders_and_groups(pids: &HashSet<u32>) -> HashSet<u32> {
 }
 
 /// Signal 0 also reaches zombies, which an init that never reaps keeps around,
-/// so read process states instead. `None` when /proc cannot be read.
+/// so read process states instead. `None` when /proc cannot be read in full.
 #[cfg(target_os = "linux")]
 fn alive_process_trees_procfs(pids: &HashSet<u32>) -> Option<HashSet<u32>> {
     let use_pgroup = should_use_pgroup();
     let entries = std::fs::read_dir("/proc").ok()?;
     let mut alive = HashSet::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.ok()?;
         let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else {
             continue;
         };
+        let stat = match std::fs::read(entry.path().join("stat")) {
+            Ok(stat) => stat,
+            Err(err) if is_gone_or_hidden(&err) => continue,
+            Err(_) => return None,
+        };
         // Read as bytes: a name cut off mid-character must not hide a process.
-        let Some(process) = std::fs::read(entry.path().join("stat"))
-            .ok()
-            .and_then(|stat| parse_stat(pid, &stat))
-        else {
+        let Some(process) = parse_stat(pid, &stat) else {
             continue;
         };
         if pids.contains(&pid) {

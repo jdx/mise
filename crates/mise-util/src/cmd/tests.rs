@@ -1518,3 +1518,17 @@ async fn a_timed_out_hash_command_takes_its_process_group_with_it() {
     }
     assert!(!alive);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_a_missing_or_hidden_process_counts_as_gone_in_a_scan() {
+    let gone = |errno: nix::errno::Errno| {
+        super::is_gone_or_hidden(&std::io::Error::from_raw_os_error(errno as i32))
+    };
+    assert!(gone(nix::errno::Errno::ENOENT));
+    assert!(gone(nix::errno::Errno::ESRCH));
+    assert!(gone(nix::errno::Errno::EACCES));
+    assert!(!gone(nix::errno::Errno::EMFILE));
+    assert!(!gone(nix::errno::Errno::ENFILE));
+    assert!(!gone(nix::errno::Errno::ENOMEM));
+}
