@@ -65,6 +65,8 @@ pub trait BootstrapConfig {
     fn redact(&self, input: &str) -> String;
     /// The config files tracked by `mise dot`, loaded on demand.
     async fn get_tracked_config_files(&self) -> Result<ConfigMap>;
+    /// The tracked config files, and the paths of those that exist but could not be read.
+    async fn get_tracked_config_files_and_unread(&self) -> Result<(ConfigMap, Vec<PathBuf>)>;
     /// This configuration without the files declared only for `environments`.
     fn without_environments(&self, environments: &[String]) -> Arc<dyn BootstrapConfig>;
 }
@@ -108,6 +110,9 @@ impl<T: BootstrapConfig + ?Sized> BootstrapConfig for Arc<T> {
     }
     async fn get_tracked_config_files(&self) -> Result<ConfigMap> {
         (**self).get_tracked_config_files().await
+    }
+    async fn get_tracked_config_files_and_unread(&self) -> Result<(ConfigMap, Vec<PathBuf>)> {
+        (**self).get_tracked_config_files_and_unread().await
     }
     fn without_environments(&self, environments: &[String]) -> Arc<dyn BootstrapConfig> {
         (**self).without_environments(environments)

@@ -89,6 +89,8 @@ pub struct TaskRunContext<'a> {
     pub covered: Cover,
     /// Set once the task's env has been resolved and its secrets registered for redaction.
     pub env_resolved: Option<Arc<AtomicBool>>,
+    /// This execution's entry in the run report, when the run writes one.
+    pub report_id: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -877,6 +879,7 @@ impl TaskExecutor {
             injected,
             covered,
             env_resolved,
+            report_id,
         } = ctx;
         // Every task reaches this point before it runs, whether it was named, a dependency, or
         // the rendered name of a `run` entry, so this is where a run that must not execute
@@ -1389,6 +1392,10 @@ impl TaskExecutor {
                 }
                 *permit = None;
                 confirm_guard = None;
+                let report = self.run_report.as_ref().zip(report_id);
+                if let Some((report, id)) = report {
+                    report.start_lock_wait(id);
+                }
                 let held = acquisition
                     .wait(
                         self.lock_timeout,
@@ -1396,7 +1403,12 @@ impl TaskExecutor {
                         |line| self.eprint(task, &prefix, line),
                         || Self::check_interruption(allow_during_interruption),
                     )
-                    .await?;
+                    .await;
+                // Before the error leaves: what a failed task does next is not lock wait.
+                if let Some((report, id)) = report {
+                    report.end_lock_wait(id);
+                }
+                let held = held?;
                 let permit_now = if needs_permit {
                     match semaphore.clone().try_acquire_owned() {
                         Ok(p) => Some(p),
@@ -1985,35 +1997,7 @@ impl TaskExecutor {
             allow_during_interruption,
             covered,
         } = ctx;
-        let mut to_run: Vec<Task> = vec![];
-        for mut t in tasks {
-            // Apply entry-level env via with_dependency_env (high priority,
-            // consistent with depends/depends_post) so it overrides the
-            // sub-task's own declared env. The parent rendered the entry's templates, so the
-            // sub-task does not render the result again.
-            if let Some(env) = override_env {
-                let env_directives: Vec<EnvDirective> = env
-                    .iter()
-                    .map(|(k, v)| EnvDirective::rendered(k.clone(), v.clone(), Rendered::Templates))
-                    .collect();
-                t = t.with_dependency_env(&env_directives);
-                if let Some(config_root) = t.config_root.clone() {
-                    let env_map: IndexMap<String, String> = env.iter().cloned().collect();
-                    t.outputs.re_render_with_env(
-                        &mut t.raw_outputs,
-                        &mut t.raw_path_env,
-                        &env_map,
-                        &config_root,
-                    )?;
-                } else {
-                    trace!(
-                        "re_render_with_env skipped: task {} has no config_root",
-                        t.name
-                    );
-                }
-            }
-            to_run.push(t);
-        }
+        let to_run = apply_run_entry_env(tasks, override_env)?;
         let sub_deps = Deps::new_pruned(config, to_run, completion_state).await?;
         // Scheduling an injected task installs its tools before `run_task_sched` looks at it,
         // so a run that must not execute untrusted tasks refuses the whole sub-graph here,
@@ -4185,6 +4169,44 @@ pub(crate) async fn resolve_injected_tasks(
         }
     }
     Ok(resolved)
+}
+
+/// Give the tasks a `run` entry starts the entry's `env`.
+///
+/// It is applied like the env of a `depends` entry (high priority, and part of the task's
+/// identity), so it overrides the sub-task's own declared env. The parent rendered the entry's
+/// templates, so the sub-task does not render the result again.
+pub(crate) fn apply_run_entry_env(
+    tasks: Vec<Task>,
+    env: Option<&[(String, String)]>,
+) -> Result<Vec<Task>> {
+    let Some(env) = env else {
+        return Ok(tasks);
+    };
+    let env_directives: Vec<EnvDirective> = env
+        .iter()
+        .map(|(k, v)| EnvDirective::rendered(k.clone(), v.clone(), Rendered::Templates))
+        .collect();
+    let env_map: IndexMap<String, String> = env.iter().cloned().collect();
+    let mut to_run = vec![];
+    for t in tasks {
+        let mut t = t.with_dependency_env(&env_directives);
+        if let Some(config_root) = t.config_root.clone() {
+            t.outputs.re_render_with_env(
+                &mut t.raw_outputs,
+                &mut t.raw_path_env,
+                &env_map,
+                &config_root,
+            )?;
+        } else {
+            trace!(
+                "re_render_with_env skipped: task {} has no config_root",
+                t.name
+            );
+        }
+        to_run.push(t);
+    }
+    Ok(to_run)
 }
 
 #[cfg(test)]

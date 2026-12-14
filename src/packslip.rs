@@ -1102,6 +1102,7 @@ pub(crate) fn skills_of(
                     path,
                     local: false,
                     dirs: vec![],
+                    excluded: vec![],
                 },
             )),
             // Declared, and nothing on disk behind it. Silently dropping it

@@ -848,7 +848,8 @@ fn prepare(
                 .map(|(path, object)| (path.clone(), object.clone()))
                 .collect(),
         };
-        let mut plans = reconcile::reconcile(repo, shared, &selected, &sync_state, unsaved)?;
+        let mut plans =
+            reconcile::reconcile(repo, shared, &selected, &sync_state, unsaved, &set.manifest)?;
         // Old acknowledgements are not authority to delete a path this
         // machine no longer declares or selects.
         plans.retain(|plan| {
@@ -1490,6 +1491,7 @@ mod capture_tests {
                 variants: vec![],
                 exclude: None,
                 include: None,
+                merge: None,
             }],
             ..Default::default()
         }

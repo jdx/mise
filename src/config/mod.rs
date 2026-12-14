@@ -1298,6 +1298,20 @@ impl Config {
         self.monorepo_config_root_dirs(Some(filenames))
     }
 
+    /// Whether `[monorepo].config_roots` names anything, an error if part of
+    /// what it names cannot be read. Discovery only warns about such a part and
+    /// goes on without it, which is not enough where every project matters.
+    pub(crate) fn readable_monorepo_config_roots(&self) -> Result<bool> {
+        let Some(config) = find_monorepo_config(&self.config_files) else {
+            return Ok(false);
+        };
+        let patterns = config.monorepo.config_roots.unwrap_or_default();
+        for pattern in &patterns {
+            check_config_root_readable(&config.root, pattern)?;
+        }
+        Ok(!patterns.is_empty())
+    }
+
     /// Resolve `[monorepo].config_roots`.
     ///
     /// `None` matches any existing directory and is used for lockfile migration
@@ -1543,14 +1557,32 @@ impl Config {
         Ok(map)
     }
 
-    /// An alias that needs no network: a configured or backend-provided one.
+    /// Whether `v` asks for the latest release: `latest` itself, or an alias
+    /// for it loaded with the config or listed in the registry. It does not ask
+    /// the backend for aliases, so it cannot fail.
+    pub fn asks_for_latest(&self, ba: &BackendArg, v: &str) -> bool {
+        v == "latest"
+            || self
+                .all_aliases
+                .get(&ba.short)
+                .and_then(|aliases| aliases.versions.get(v))
+                .map(String::as_str)
+                .or_else(|| ba.registry_version_alias(v))
+                == Some("latest")
+    }
+
+    /// An alias that needs no network: a configured, backend-provided or
+    /// registry one.
     pub fn resolve_static_alias(&self, backend: &ABackend, v: &str) -> Result<Option<String>> {
         if let Some(plugin_aliases) = self.all_aliases.get(&backend.ba().short)
             && let Some(alias) = plugin_aliases.versions.get(v)
         {
             return Ok(Some(alias.clone()));
         }
-        Ok(backend.get_aliases()?.get(v).cloned())
+        if let Some(alias) = backend.get_aliases()?.get(v) {
+            return Ok(Some(alias.clone()));
+        }
+        Ok(backend.ba().registry_version_alias(v).map(String::from))
     }
 
     pub async fn resolve_alias(&self, backend: &ABackend, v: &str) -> Result<String> {
@@ -1619,7 +1651,10 @@ impl Config {
 
         // Highest precedence first; the reversed collect lets the last insert win.
         let globals = ctx.map(|c| c.globals).unwrap_or_default();
-        let mut tasks: BTreeMap<String, Task> = load_scoped_tasks(&config, ctx, &task_definitions)
+        // Loaded tasks are cached and shared, so they load alike for every command, also one
+        // that runs no command of its own (`mise tasks plan`).
+        let loading = load_scoped_tasks(&config, ctx, &task_definitions);
+        let mut tasks: BTreeMap<String, Task> = Box::pin(crate::tera::with_exec(loading))
             .await?
             .into_iter()
             .filter(|t| globals.allows(t.global))
@@ -1806,16 +1841,10 @@ impl Config {
             BTreeMap::<PathBuf, settings::IdiomaticVersionFileSettings>::new();
         let require_trust_before_detection =
             Settings::get().paranoid.config() && !Settings::safe_mode();
-        // Only the setting applies here: the persisted ignore list counts a path it cannot
-        // resolve as ignored, which every unreadable one is.
-        unread.extend(
-            Tracker::list_unreadable()?
-                .into_iter()
-                .filter(|path| !config_file::is_config_ignored_via_setting(path)),
-        );
-        // A file that is gone needs nothing kept for it.
+        // A file that is gone needs nothing kept for it. One that cannot be looked up is
+        // not known to be gone.
         let mut skip_unread = |path: &PathBuf| {
-            if path.exists() {
+            if path.exists() || tracking::is_unreadable(path) {
                 unread.push(path.clone());
             }
         };
@@ -1970,6 +1999,15 @@ impl Config {
             }
             if let Some(stamp) = stamp.filter(|_| !uncacheable) {
                 TRACKED_PARSES.lock().unwrap().insert(path, (stamp, parsed));
+            }
+        }
+        // Listed after the configs are read, so one that stops being searchable meanwhile
+        // is not missed by both scans. Only the setting applies here. The persisted ignore list
+        // counts a path it cannot resolve as ignored, and whether `trusted_config_paths`
+        // overrides a recorded ignore cannot be checked for one either.
+        for path in Tracker::list_unreadable()? {
+            if !config_file::is_config_ignored_via_setting(&path) && !unread.contains(&path) {
+                unread.push(path);
             }
         }
         Ok(TrackedConfigFiles {
@@ -2627,6 +2665,91 @@ fn monorepo_config_root_dirs_for(
         bail!("[monorepo].config_roots did not match any config roots");
     }
     Ok(roots)
+}
+
+/// Fail on a directory of a `config_roots` pattern that is there and cannot be
+/// read. One that is not there holds no project, and what discovery refuses,
+/// a pattern or a match that leads out of the root, is none of its business.
+fn check_config_root_readable(root: &Path, pattern: &str) -> Result<()> {
+    if escapes_config_root(pattern) || pattern.contains("**") {
+        return Ok(());
+    }
+    let canonical_root = root.canonicalize()?;
+    let readable = |dir: &Path| {
+        let outside = match dir.canonicalize() {
+            Ok(dir) => !dir.starts_with(&canonical_root),
+            Err(_) => !follow_links(dir).starts_with(follow_links(root)),
+        };
+        if outside {
+            return Ok(());
+        }
+        match std::fs::read_dir(dir) {
+            Err(err)
+                if !matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Err(err).wrap_err_with(|| {
+                    format!("[monorepo].config_roots: cannot read {}", dir.display())
+                })
+            }
+            _ => Ok(()),
+        }
+    };
+    let literal: PathBuf = Path::new(pattern)
+        .components()
+        .take_while(|part| !part.as_os_str().to_string_lossy().contains('*'))
+        .collect();
+    readable(&root.join(literal))?;
+    if pattern.contains('*')
+        && let Ok(entries) = glob::glob(&root.join(pattern).to_string_lossy())
+    {
+        for entry in entries {
+            match entry {
+                Ok(dir) => readable(&dir)?,
+                Err(err) => readable(err.path())?,
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Where `path` leads, following each link in turn for as long as they can be
+/// read, so that a path that cannot be resolved still says where it is.
+fn follow_links(path: &Path) -> PathBuf {
+    // as many as Linux follows, so that a loop ends
+    const MAX_LINKS: usize = 40;
+    let parts = |path: &Path| {
+        path.components()
+            .map(|part| part.as_os_str().to_owned())
+            .collect_vec()
+    };
+    let mut resolved = PathBuf::new();
+    // the parts still to walk, the next one last
+    let mut rest = parts(path);
+    rest.reverse();
+    let mut links = 0;
+    while let Some(part) = rest.pop() {
+        if part == "." {
+            continue;
+        }
+        // what is resolved holds no link, so this is its parent
+        if part == ".." {
+            resolved.pop();
+            continue;
+        }
+        let next = resolved.join(&part);
+        match std::fs::read_link(&next) {
+            Ok(target) if links < MAX_LINKS => {
+                links += 1;
+                // an absolute target starts over when its root is joined
+                rest.extend(parts(&target).into_iter().rev());
+            }
+            _ => resolved = next,
+        }
+    }
+    resolved
 }
 
 static MONOREPO_LOCKFILE_ROOT_FROM_DIR: Lazy<Mutex<HashMap<PathBuf, Option<PathBuf>>>> =
@@ -7690,6 +7813,15 @@ fn expand_bootstrap_config_roots(root: &Path, patterns: &[String]) -> Result<Vec
     )
 }
 
+fn escapes_config_root(pattern: &str) -> bool {
+    Path::new(pattern).components().any(|component| {
+        matches!(
+            component,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    })
+}
+
 /// Expands safe, single-level config-root patterns for a named config section.
 fn expand_config_roots_inner_for(
     section: &str,
@@ -7713,12 +7845,7 @@ fn expand_config_roots_inner_for(
 
     for pattern in patterns {
         // Reject absolute paths and parent directory escapes.
-        if Path::new(pattern).components().any(|component| {
-            matches!(
-                component,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        }) {
+        if escapes_config_root(pattern) {
             warn!(
                 "[{section}].config_roots: '{}' must be a relative path within the config root",
                 pattern
@@ -11212,6 +11339,36 @@ mod tests;
 
 /// Deliberately not inside the `#[cfg(unix)]` module above: `first_config_file` only inspects
 /// path components, so it behaves the same everywhere and is worth compiling on Windows too.
+#[cfg(all(test, unix))]
+mod follow_links_tests {
+    use std::os::unix::fs::symlink;
+
+    use super::follow_links;
+
+    #[test]
+    fn links_are_followed_from_where_they_really_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("repo/deep/er")).unwrap();
+        // a chain that only leaves the repository on its second link
+        symlink("../hop/inner", root.join("repo/deep/chain")).unwrap();
+        symlink("../outside", root.join("repo/hop")).unwrap();
+        assert_eq!(
+            follow_links(&root.join("repo/deep/chain")),
+            root.join("outside/inner")
+        );
+        // `..` is relative to where an earlier link lands, not to its name
+        symlink("deep/er", root.join("repo/short")).unwrap();
+        symlink("../../there", root.join("repo/deep/er/back")).unwrap();
+        assert_eq!(
+            follow_links(&root.join("repo/short/back")),
+            root.join("repo/there")
+        );
+        symlink("loop", root.join("repo/loop")).unwrap();
+        assert!(follow_links(&root.join("repo/loop/c")).starts_with(root.join("repo")));
+    }
+}
+
 #[cfg(test)]
 mod write_target_tests {
     use super::*;
@@ -12007,6 +12164,12 @@ struct TrackedFailure {
 /// Tracked configs whose failed `include` this process has already reported.
 static REPORTED_INCLUDE_FAILURES: Lazy<std::sync::Mutex<HashSet<PathBuf>>> =
     Lazy::new(Default::default);
+/// Read every tracked config again, for a caller that must see it as it is now: a file can
+/// stop being readable, or change, without its size or modification time changing.
+pub(crate) fn forget_tracked_parses() {
+    TRACKED_PARSES.lock().unwrap().clear();
+}
+
 static TRACKED_PARSES: Lazy<std::sync::Mutex<HashMap<PathBuf, TrackedParse>>> =
     Lazy::new(Default::default);
 

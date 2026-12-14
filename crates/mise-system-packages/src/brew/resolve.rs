@@ -55,6 +55,37 @@ impl FormulaKey {
     }
 }
 
+/// The options the config declares for `formula`, under any of its names. They
+/// belong to the formula, so they apply when it is a dependency too, and
+/// whichever spelling resolved it first.
+fn configured_options<'a>(
+    formula: &Formula,
+    formula_options: &'a BTreeMap<String, Vec<String>>,
+) -> Result<Option<&'a Vec<String>>> {
+    let tap = formula.tap.as_deref().filter(|tap| *tap != "homebrew/core");
+    let mut found: Option<&Vec<String>> = None;
+    for name in formula.names() {
+        let key = match tap {
+            Some(tap) => format!("{tap}/{name}"),
+            None => name.to_string(),
+        };
+        let Some(options) = formula_options.get(&key) else {
+            continue;
+        };
+        let same = |a: &[String], b: &[String]| {
+            a.iter().collect::<HashSet<_>>() == b.iter().collect::<HashSet<_>>()
+        };
+        if found.is_some_and(|found| !same(found, options)) {
+            bail!(
+                "{}: [bootstrap.packages] declares different options under its names",
+                formula.name
+            );
+        }
+        found = Some(options);
+    }
+    Ok(found)
+}
+
 fn accept_resolved_alias_failures(
     failed: Vec<(FormulaKey, bool, Report)>,
     canonical: &HashMap<FormulaKey, FormulaKey>,
@@ -197,6 +228,7 @@ fn current_keg_installed(formula: &Formula, keg_installed: impl Fn(&str, &str) -
 pub(super) async fn resolve_closure_with_taps(
     roots: &[PackageRequest],
     configured_taps: &BTreeMap<String, String>,
+    formula_options: &BTreeMap<String, Vec<String>>,
     provision_ruby: bool,
     purpose: ClosurePurpose,
 ) -> Result<Vec<ResolvedFormula>> {
@@ -219,7 +251,7 @@ pub(super) async fn resolve_closure_with_taps(
             FormulaKey::new(req.name.clone(), tap_name, tap_url)
         })
         .collect::<Vec<_>>();
-    resolve_closure(&roots, &tap_urls, provision_ruby, purpose).await
+    resolve_closure(&roots, &tap_urls, formula_options, provision_ruby, purpose).await
 }
 
 /// Resolve the runtime closure of `roots` into install order (dependencies
@@ -228,6 +260,7 @@ pub(super) async fn resolve_closure_with_taps(
 async fn resolve_closure(
     roots: &[FormulaKey],
     tap_urls: &BTreeMap<String, String>,
+    formula_options: &BTreeMap<String, Vec<String>>,
     provision_ruby: bool,
     purpose: ClosurePurpose,
 ) -> Result<Vec<ResolvedFormula>> {
@@ -323,8 +356,16 @@ async fn resolve_closure(
                 if tap_inferred {
                     formula.tap.clone_from(&effective_tap_name);
                 }
+                // before the dependencies are read: options mean a source
+                // build, which needs the build dependencies
+                if let Some(options) = configured_options(&formula, formula_options)? {
+                    formula.select_options(options)?;
+                }
                 let tag = dep_tag(&formula, &host_tag);
-                let runtime_only = runtime_only(purpose, &formula, super::pour::keg_installed);
+                let runtime_only = runtime_only(purpose, &formula, |name, version| {
+                    super::pour::keg_installed(name, version)
+                        && super::pour::built_with(name, &formula.selected_options)
+                });
                 if runtime_only {
                     runtime_only_keys.insert(canonical_key.clone());
                 }
@@ -770,5 +811,35 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(err.to_string(), "metadata failed");
+    }
+
+    /// Options belong to the formula, however it was reached.
+    #[test]
+    fn configured_options_follow_every_name_of_a_formula() {
+        let formula: Formula = serde_json::from_value(serde_json::json!({
+            "name": "widget",
+            "tap": "acme/tools",
+            "aliases": ["gadget"],
+            "versions": {"stable": "1.0"},
+        }))
+        .unwrap();
+        let options = |keys: &[(&str, &str)]| {
+            keys.iter()
+                .map(|(key, option)| (key.to_string(), vec![option.to_string()]))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let by_alias = options(&[("acme/tools/gadget", "with-extras")]);
+        assert_eq!(
+            configured_options(&formula, &by_alias).unwrap(),
+            Some(&vec!["with-extras".to_string()])
+        );
+        // a bare name is a core formula, not this tap's
+        let core = options(&[("widget", "with-extras")]);
+        assert_eq!(configured_options(&formula, &core).unwrap(), None);
+        let conflicting = options(&[
+            ("acme/tools/widget", "with-extras"),
+            ("acme/tools/gadget", "with-docs"),
+        ]);
+        assert!(configured_options(&formula, &conflicting).is_err());
     }
 }

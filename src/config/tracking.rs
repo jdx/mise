@@ -201,7 +201,7 @@ impl Tracker {
 
 /// Whether looking `path` up fails for a reason other than it not being there.
 /// `Path::is_file` reports such a file as missing.
-fn is_unreadable(path: &Path) -> bool {
+pub(crate) fn is_unreadable(path: &Path) -> bool {
     use std::io::ErrorKind;
     fs::metadata(path)
         .is_err_and(|err| !matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory))

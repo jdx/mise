@@ -81,6 +81,7 @@ pub const OTHERS: &[(&str, &str)] = &[
     ("environment cache", "2027.6.0"),
     ("identity install layout", "2027.12.0"),
     ("remote task sources", "2027.3.0"),
+    ("task plan", "2027.12.0"),
 ];
 
 /// Every experimental feature, by the name of its constant or its entry in [`OTHERS`], and
@@ -149,6 +150,11 @@ mod tests {
         ),
         ("mise oci push", "the `mise oci push` command", "OCI"),
         ("mise oci run", "the `mise oci run` command", "OCI"),
+        (
+            "mise tasks plan",
+            "the `mise tasks plan` command",
+            "task plan",
+        ),
     ];
 
     /// The settings `settings.toml` labels experimental, by the start of their name, and the

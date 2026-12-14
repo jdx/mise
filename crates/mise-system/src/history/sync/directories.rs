@@ -367,6 +367,7 @@ mod tests {
                     variants: vec![variant("linux"), variant("macos")],
                     exclude: None,
                     include: None,
+                    merge: None,
                 },
                 Enrollment {
                     path: file.tree_path(&file.path)?,
@@ -376,6 +377,7 @@ mod tests {
                     variants: vec![],
                     exclude: None,
                     include: None,
+                    merge: None,
                 },
             ],
             permissions: std::collections::BTreeMap::from([
@@ -492,6 +494,7 @@ mod tests {
                 ],
                 exclude: None,
                 include: None,
+                merge: None,
             }],
             permissions: std::collections::BTreeMap::from([(containing.clone(), 0o700)]),
             ..Default::default()
@@ -508,6 +511,7 @@ mod tests {
                 variants: vec![linux()],
                 exclude: None,
                 include: None,
+                merge: None,
             }],
             permissions: std::collections::BTreeMap::from([(own.clone(), 0o750)]),
             ..Default::default()
@@ -576,6 +580,7 @@ mod tests {
                 variants: vec![],
                 exclude: None,
                 include: None,
+                merge: None,
             }],
             ..Default::default()
         };
@@ -661,6 +666,7 @@ mod tests {
                     variants: vec![],
                     exclude: None,
                     include: None,
+                    merge: None,
                 },
                 // a nested enrollment for another platform only
                 Enrollment {
@@ -674,6 +680,7 @@ mod tests {
                     }],
                     exclude: None,
                     include: None,
+                    merge: None,
                 },
             ],
             ..Default::default()
@@ -756,6 +763,7 @@ mod tests {
                     variants: vec![],
                     exclude: None,
                     include: None,
+                    merge: None,
                 },
                 Enrollment {
                     path: outer.tree_path(&platform)?,
@@ -765,6 +773,7 @@ mod tests {
                     variants: vec![variant("linux"), variant("macos")],
                     exclude: None,
                     include: None,
+                    merge: None,
                 },
             ],
             permissions: std::collections::BTreeMap::from([
@@ -836,6 +845,7 @@ mod tests {
                     variants: vec![],
                     exclude: None,
                     include: None,
+                    merge: None,
                 },
                 Enrollment {
                     path: outer.tree_path(&settings.path)?,
@@ -845,6 +855,7 @@ mod tests {
                     variants: vec![variant("linux"), variant("macos")],
                     exclude: None,
                     include: None,
+                    merge: None,
                 },
             ],
             permissions: std::collections::BTreeMap::from([(outer.tree_path(&private)?, 0o700)]),
@@ -917,6 +928,7 @@ mod tests {
             variants,
             exclude: None,
             include: None,
+            merge: None,
         };
         // adopted: the directory is enrolled per platform with no record of
         // its own, and carries another platform's containing record
@@ -1055,6 +1067,7 @@ mod tests {
                 variants: vec![variant("linux"), variant("macos")],
                 exclude: None,
                 include: None,
+                merge: None,
             }],
             permissions: std::collections::BTreeMap::from([
                 (containing.replacen("home/", "home@linux/", 1), 0o700),
@@ -1075,6 +1088,7 @@ mod tests {
                 variants: vec![],
                 exclude: None,
                 include: None,
+                merge: None,
             }],
             permissions: std::collections::BTreeMap::from([(containing.clone(), 0o750)]),
             ..Default::default()
@@ -1151,6 +1165,7 @@ mod tests {
                     variants: vec![],
                     exclude: None,
                     include: None,
+                    merge: None,
                 },
                 Enrollment {
                     path: containing.clone(),
@@ -1165,6 +1180,7 @@ mod tests {
                         .to_vec(),
                     exclude: None,
                     include: None,
+                    merge: None,
                 },
             ],
             // the local head: the enrolled stream's record was dropped (the
@@ -1240,6 +1256,7 @@ mod tests {
             variants,
             exclude: None,
             include: None,
+            merge: None,
         };
         // the local head knows the directory only as a containing parent
         let local = Manifest {
@@ -1347,6 +1364,7 @@ mod tests {
                     .to_vec(),
                 exclude: None,
                 include: None,
+                merge: None,
             }],
             permissions: std::collections::BTreeMap::from([(containing.clone(), 0o700)]),
             ..Default::default()
@@ -1435,6 +1453,7 @@ mod tests {
                 variants: vec![],
                 exclude: None,
                 include: None,
+                merge: None,
             }],
             ..Default::default()
         };

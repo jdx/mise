@@ -39,6 +39,10 @@ pub struct Skill {
     /// the directories synced. Empty links it into every one.
     #[serde(skip)]
     pub dirs: Vec<PathBuf>,
+    /// The files `exclude` leaves out of a `[skills]` entry, relative to the
+    /// skill's directory.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub excluded: Vec<String>,
 }
 
 /// A declared skill that mise does not hold. Without this, a skill that never
@@ -954,6 +958,7 @@ mod tests {
             version: "1".into(),
             path: PathBuf::from(name),
             local: false,
+            excluded: vec![],
             dirs: vec![],
         };
         let mut skills = DeclaredSkills {
@@ -982,6 +987,7 @@ mod tests {
             path: PathBuf::from(tool),
             local: false,
             dirs: dirs.iter().map(PathBuf::from).collect(),
+            excluded: vec![],
         };
         let skills = vec![
             skill("web", "declared", &["claude"]),
@@ -1023,6 +1029,7 @@ mod tests {
             path: path.to_path_buf(),
             local: false,
             dirs: vec![],
+            excluded: vec![],
         };
         let target = dir.path().join("project/.claude/skills");
 
@@ -1230,6 +1237,7 @@ mod tests {
             path: fetched.clone(),
             local: false,
             dirs: vec![],
+            excluded: vec![],
         };
         sync_skills(&target, &[skill], &roots, false).unwrap();
         let web = target.join("web");
@@ -1319,6 +1327,7 @@ mod tests {
             path: installed.clone(),
             local: false,
             dirs: vec![],
+            excluded: vec![],
         };
         let target = dir.path().join("skills");
         sync_skills(&target, &[skill], &roots, false).unwrap();
@@ -1346,6 +1355,7 @@ mod tests {
             path: path.to_path_buf(),
             local: true,
             dirs: vec![],
+            excluded: vec![],
         };
         let skills = [skill("kept", &source), skill("moved", &moved)];
         let claude = dir.path().join("project/.claude/skills");
@@ -1414,6 +1424,7 @@ mod tests {
             path,
             local: false,
             dirs: vec![],
+            excluded: vec![],
         };
         let target = dir.path().join("skills");
         let roots = [installs];
@@ -1467,6 +1478,7 @@ mod tests {
             path: installs.join("tool/1/skills/t"),
             local: false,
             dirs: vec![],
+            excluded: vec![],
         };
         let target = dir.path().join("skills");
         sync_skills(&target, &[skill], std::slice::from_ref(&installs), true).unwrap();
@@ -1492,6 +1504,7 @@ mod tests {
             path: source,
             local: false,
             dirs: vec![],
+            excluded: vec![],
         };
         let target = dir.path().join("skills");
         sync_skills(&target, &[skill], std::slice::from_ref(&installs), true).unwrap();
@@ -1514,6 +1527,7 @@ mod tests {
             path: source,
             local: false,
             dirs: vec![],
+            excluded: vec![],
         };
         let target = dir.path().join("skills");
         let roots = [installs];

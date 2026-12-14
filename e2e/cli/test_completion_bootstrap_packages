@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+
+# `bootstrap packages upgrade` and `apply` complete the `manager:package` names
+# `[bootstrap.packages]` declares.
+
+# a package manager plugin, so the test does not depend on the host's managers
+mkdir -p "$MISE_DATA_DIR/plugins/fake/hooks"
+cat >"$MISE_DATA_DIR/plugins/fake/metadata.lua" <<'LUA'
+PLUGIN = {
+  name = "fake",
+  version = "0.1.0",
+  homepage = "",
+  license = "MIT",
+  description = "fake package manager",
+  minRuntimeVersion = "0.3.0",
+  notes = {},
+  legacyFilenames = {},
+}
+LUA
+printf '[package-manager]\n' >"$MISE_DATA_DIR/plugins/fake/mise.plugin.toml"
+cat >"$MISE_DATA_DIR/plugins/fake/hooks/package_installed.lua" <<'LUA'
+function PLUGIN:PackageInstalled(ctx)
+  return { packages = {} }
+end
+LUA
+cat >"$MISE_DATA_DIR/plugins/fake/hooks/package_install.lua" <<'LUA'
+function PLUGIN:PackageInstall(ctx)
+  return {}
+end
+LUA
+
+cat >mise.toml <<'TOML'
+[bootstrap.packages]
+"fake:spotify-bin" = "latest"
+"fake:pinned" = "1.2.3"
+"fake:gone" = { state = "absent" }
+# winget is only available on Windows
+"winget:Git.Git" = "latest"
+TOML
+
+for command in upgrade apply; do
+  for shell in bash zsh fish; do
+    packages="$(mise __complete_word__ --shell "$shell" --line "mise bootstrap packages $command ")"
+    assert_contains_text "$packages" "fake:spotify-bin"
+    assert_contains_text "$packages" "fake:pinned"
+    assert_not_contains_text "$packages" "1.2.3"
+    assert_not_contains_text "$packages" "fake:gone"
+    assert_not_contains_text "$packages" "winget:"
+  done
+done
+
+# a partly typed name, and a second package after the first
+assert_contains_text "$(mise __complete_word__ --shell fish --line 'mise bootstrap packages upgrade fake:spot')" "fake:spotify-bin"
+assert_contains_text "$(mise __complete_word__ --shell fish --line 'mise bootstrap packages up fake:pinned fake:')" "fake:spotify-bin"
+
+# `use` adds new packages, so it does not offer the configured ones
+assert_not_contains_text "$(mise __complete_word__ --shell fish --line 'mise bootstrap packages use ')" "fake:spotify-bin"
+
+# -C and -E on the line select the config, as they do when the command runs
+mkdir -p other
+cat >other/mise.toml <<'TOML'
+[bootstrap.packages]
+"fake:elsewhere" = "latest"
+TOML
+cat >mise.work.toml <<'TOML'
+[bootstrap.packages]
+"fake:work-only" = "latest"
+TOML
+
+assert_not_contains_text "$(mise __complete_word__ --shell fish --line 'mise bootstrap packages upgrade ')" "fake:work-only"
+for line in 'mise -E work bootstrap packages upgrade ' 'mise bootstrap packages apply --env=work ' 'mise -P work bootstrap packages up '; do
+  assert_contains_text "$(mise __complete_word__ --shell fish --line "$line")" "fake:work-only"
+done
+for line in 'mise -C other bootstrap packages upgrade ' 'mise --cd=other bootstrap packages apply '; do
+  assert_contains_text "$(mise __complete_word__ --shell fish --line "$line")" "fake:elsewhere"
+done
+
+# a typed -C wins over MISE_CD, which still applies without one
+assert_contains_text "$(MISE_CD="$PWD/other" mise __complete_word__ --shell fish --line 'mise bootstrap packages upgrade ')" "fake:elsewhere"
+typed="$(MISE_CD="$PWD/other" mise __complete_word__ --shell fish --line "mise -C $PWD bootstrap packages upgrade ")"
+assert_contains_text "$typed" "fake:spotify-bin"
+assert_not_contains_text "$typed" "fake:elsewhere"
+
+# .miserc.toml is read where the command starts, not in the -C directory
+echo 'env = ["work"]' >.miserc.toml
+echo 'env = ["personal"]' >other/.miserc.toml
+assert_contains_text "$(mise __complete_word__ --shell fish --line 'mise -C other bootstrap packages upgrade ')" "fake:work-only"
+
+# --manager on the line narrows the candidates to that manager's packages
+for flags in '--manager fake' '-m fake' '--manager=fake'; do
+  assert_contains_text "$(mise __complete_word__ --shell fish --line "mise bootstrap packages upgrade $flags ")" "fake:spotify-bin"
+done
+for command in upgrade apply; do
+  assert_not_contains_text "$(mise __complete_word__ --shell fish --line "mise bootstrap packages $command --manager apt ")" "fake:"
+done
+
+# --no-config on the line leaves no configured packages to offer
+for command in upgrade apply; do
+  assert_not_contains_text "$(mise __complete_word__ --shell fish --line "mise --no-config bootstrap packages $command ")" "fake:"
+done
+
+# the completer a `usage`-generated script runs
+assert_contains_text "$(mise __complete_word__ --candidates package '--line=mise bootstrap packages upgrade ')" "fake:spotify-bin"

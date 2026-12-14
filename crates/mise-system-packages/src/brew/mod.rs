@@ -55,10 +55,10 @@ pub struct BrewManager {}
 pub use api::failed_formula_name;
 pub use cask::paths::package_app_dir;
 pub use cask::{
-    BrewCaskManager, apply_cask_prune_plan, cask_formula_dependencies, cask_prune_plan,
-    plan_cask_zap,
+    BrewCaskManager, CaskPrunePlan, apply_cask_prune_plan, cask_formula_dependencies,
+    cask_prune_plan, plan_cask_zap,
 };
-pub use maintenance::{apply_prune_plan, default_tap_url, linked_formulae, prune_plan};
+pub use maintenance::{PrunePlan, apply_prune_plan, default_tap_url, linked_formulae, prune_plan};
 
 /// Resolve a canonical formula name or owner/tap/name to its installed opt path using local records.
 /// Qualified names identify the rack by their final component; aliases and tap provenance are not resolved.
@@ -108,7 +108,9 @@ fn formulae_to_pour(
     let mut to_pour = vec![];
     for rf in closure {
         let pkg_version = rf.formula.pkg_version()?;
-        if !keg_installed(&rf.formula.name, &pkg_version) {
+        if !keg_installed(&rf.formula.name, &pkg_version)
+            || !pour::built_with(&rf.formula.name, &rf.formula.selected_options)
+        {
             to_pour.push(rf.clone());
         }
     }
@@ -174,6 +176,7 @@ impl BrewManager {
         pkgs: &[PackageRequest],
         opts: &InstallOpts,
         tap_urls: &BTreeMap<String, String>,
+        formula_options: &BTreeMap<String, Vec<String>>,
     ) -> Result<()> {
         let mut poured = vec![];
         // printed when this returns, below everything else
@@ -184,13 +187,27 @@ impl BrewManager {
                 .into_iter()
                 .map(normalize_core_request)
                 .collect::<Vec<_>>();
-            self.install_via_pour(&core, opts, tap_urls, &mut poured, &caveats)
-                .await?;
+            self.install_via_pour(
+                &core,
+                opts,
+                tap_urls,
+                formula_options,
+                &mut poured,
+                &caveats,
+            )
+            .await?;
         }
         if !tapped.is_empty() {
             let tapped = tapped.into_iter().cloned().collect::<Vec<_>>();
-            self.install_via_pour(&tapped, opts, tap_urls, &mut poured, &caveats)
-                .await?;
+            self.install_via_pour(
+                &tapped,
+                opts,
+                tap_urls,
+                formula_options,
+                &mut poured,
+                &caveats,
+            )
+            .await?;
         }
         // only once every dependent is in place, and after ld.so has moved
         // waits for the commit lock and walks the prefix
@@ -206,6 +223,7 @@ impl BrewManager {
         pkgs: &[PackageRequest],
         opts: &InstallOpts,
         tap_urls: &BTreeMap<String, String>,
+        formula_options: &BTreeMap<String, Vec<String>>,
         poured: &mut Vec<(String, Option<String>)>,
         caveats: &Caveats,
     ) -> Result<()> {
@@ -222,6 +240,7 @@ impl BrewManager {
         let closure = resolve::resolve_closure_with_taps(
             pkgs,
             tap_urls,
+            formula_options,
             !opts.dry_run,
             resolve::ClosurePurpose::Install,
         )
@@ -240,12 +259,23 @@ impl BrewManager {
                 );
             }
         }
-        let to_pour = formulae_to_pour(&closure, pour::keg_installed)?;
         if !opts.dry_run {
             // also on a no-op install, so racks an older mise left behind
             // disappear without waiting for a bottle to be poured
             pour::remove_legacy_rack_locks();
         }
+        // Decide what to pour under the commit lock, after recovery, so that
+        // a concurrent rebuild that has not committed is never taken as
+        // installed. A prefix that is not set up yet has nothing to wait for.
+        let to_pour = if !opts.dry_run && prefix::can_commit() {
+            mise_util::file::run_blocking(|| {
+                let _lock = pour::commit_lock(&QuietReport::new())?;
+                pour::recover_set_aside_kegs()?;
+                formulae_to_pour(&closure, pour::keg_installed)
+            })?
+        } else {
+            formulae_to_pour(&closure, pour::keg_installed)?
+        };
         if to_pour.is_empty() {
             info!("brew: all formulae already poured");
             return Ok(());
@@ -560,6 +590,30 @@ impl SystemPackageManager for BrewManager {
         Ok(statuses)
     }
 
+    async fn installed_with_options(
+        &self,
+        pkgs: &[PackageRequest],
+        manager_options: &ManagerPackageOptions,
+    ) -> Result<Vec<PackageStatus>> {
+        let mut statuses = self.installed(pkgs).await?;
+        // without options too: an unfinished rebuild is never installed
+        let none = BTreeMap::new();
+        let formula_options = manager_options.brew_formula_options().unwrap_or(&none);
+        for status in &mut statuses {
+            let (PackageState::Installed { version }
+            | PackageState::NeedsRepair { installed: version }) = &status.state
+            else {
+                continue;
+            };
+            if !built_as_requested(&status.request, formula_options) {
+                status.state = PackageState::OptionsMismatch {
+                    installed: version.clone(),
+                };
+            }
+        }
+        Ok(statuses)
+    }
+
     async fn install(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
         self.install_with_options(pkgs, opts, &ManagerPackageOptions::None)
             .await
@@ -573,13 +627,20 @@ impl SystemPackageManager for BrewManager {
     ) -> Result<()> {
         let defaults = BTreeMap::new();
         let tap_urls = manager_options.brew_taps().unwrap_or(&defaults);
-        let repaired = self.repair_records(pkgs, opts)?;
+        let formula_options = manager_options
+            .brew_formula_options()
+            .cloned()
+            .unwrap_or_default();
+        let mut repaired = self.repair_records(pkgs, opts)?;
+        // a repaired keg still has to be rebuilt when its options differ
+        repaired.retain(|request| built_as_requested(request, &formula_options));
         let remaining = pkgs
             .iter()
             .filter(|request| !repaired.contains(request))
             .cloned()
             .collect::<Vec<_>>();
-        self.pour_all(&remaining, opts, tap_urls).await
+        self.pour_all(&remaining, opts, tap_urls, &formula_options)
+            .await
     }
 
     async fn upgrade(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
@@ -595,14 +656,35 @@ impl SystemPackageManager for BrewManager {
     ) -> Result<()> {
         let defaults = BTreeMap::new();
         let tap_urls = manager_options.brew_taps().unwrap_or(&defaults);
-        let repaired = self.repair_records(pkgs, opts)?;
+        let formula_options = manager_options
+            .brew_formula_options()
+            .cloned()
+            .unwrap_or_default();
+        let mut repaired = self.repair_records(pkgs, opts)?;
+        // a repaired keg still has to be rebuilt when its options differ
+        repaired.retain(|request| built_as_requested(request, &formula_options));
         let remaining = pkgs
             .iter()
             .filter(|request| request.version.is_none() || !repaired.contains(request))
             .cloned()
             .collect::<Vec<_>>();
-        self.pour_all(&remaining, opts, tap_urls).await
+        self.pour_all(&remaining, opts, tap_urls, &formula_options)
+            .await
     }
+}
+
+/// Whether the installed keg has the options the config declares for it.
+fn built_as_requested(
+    request: &PackageRequest,
+    formula_options: &BTreeMap<String, Vec<String>>,
+) -> bool {
+    let mut options = formula_options
+        .get(crate::options::brew_formula_key(&request.name))
+        .cloned()
+        .unwrap_or_default();
+    options.sort();
+    options.dedup();
+    pour::built_with(request_formula_name(&request.name), &options)
 }
 
 fn is_tapped_formula(name: &str) -> bool {

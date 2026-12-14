@@ -7688,13 +7688,13 @@
                 "description": "comment prefix for edit marker lines; inferred from the file extension when omitted"
               },
               "merge": {
-                "description": "edit entry: true sets the keys of source (default: the target's path under dotfiles.root) on a JSON, JSONC, TOML, YAML, or INI target and leaves the target's other keys to the application that also writes it; \"missing\" sets only the keys the target has no value for; the format comes from the target's extension unless \"format\" names it",
+                "description": "tracked file (mode = \"track\"): \"union\" keeps both sides' lines when this machine and another changed the same lines, instead of pausing sync on a conflict; for append-only files. edit entry: true sets the keys of source (default: the target's path under dotfiles.root) on a JSON, JSONC, TOML, YAML, or INI target and leaves the target's other keys to the application that also writes it; \"missing\" sets only the keys the target has no value for; the format comes from the target's extension unless \"format\" names it",
                 "oneOf": [
                   {
                     "type": "boolean"
                   },
                   {
-                    "const": "missing"
+                    "enum": ["missing", "union"]
                   }
                 ]
               },
@@ -8202,6 +8202,32 @@
                     }
                   }
                 ]
+              },
+              {
+                "if": {
+                  "properties": {
+                    "merge": {
+                      "const": "union"
+                    }
+                  },
+                  "required": ["merge"]
+                },
+                "then": {
+                  "properties": {
+                    "mode": {
+                      "const": "track"
+                    },
+                    "encrypt": {
+                      "const": false
+                    },
+                    "block": false,
+                    "line": false,
+                    "position": false,
+                    "template": false,
+                    "comment": false
+                  },
+                  "required": ["mode"]
+                }
               }
             ],
             "anyOf": [
@@ -10002,6 +10028,14 @@
                   "classic": {
                     "type": "boolean",
                     "description": "snap only: install with classic confinement"
+                  },
+                  "options": {
+                    "type": "array",
+                    "description": "brew only: formula build options, as `brew install --with-*` takes them without the leading dashes, e.g. [\"with-custom-kernel\"]; an entry with options is built from source",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[^-\\s]\\S*$"
+                    }
                   },
                   "state": {
                     "type": "string",
@@ -12178,6 +12212,14 @@
             "description": "a release to follow instead of a `ref`: `latest`, or a version or version prefix such as `2`, matched against the repository's GitHub releases as for a `github:` tool",
             "pattern": "^(?!-)(?!system$)[^\\s:\\x00-\\x1f\\x7f-\\x9f]+$"
           },
+          "exclude": {
+            "type": "array",
+            "description": "globs, relative to the skill's directory, of files to leave out of the skill mise links, such as `scripts/**`; a glob that matches a directory leaves out everything in it. `SKILL.md` cannot be left out",
+            "items": {
+              "type": "string",
+              "pattern": "^(?!/)(?!.*//)(?!(.*/)?\\.\\.?(/|$))[^\\\\\\x00-\\x1f\\x7f-\\x9f]+$"
+            }
+          },
           "patches": {
             "type": "array",
             "description": "patch files to apply, in order, to the skill mise fetched, relative to the config root; each is a unified diff such as `git diff` writes, with its paths relative to the skill's directory",
@@ -12227,6 +12269,10 @@
             "path": false,
             "ref": false,
             "version": false,
+            "exclude": {
+              "type": "array",
+              "maxItems": 0
+            },
             "patches": {
               "type": "array",
               "maxItems": 0

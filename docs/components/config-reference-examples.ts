@@ -1320,6 +1320,10 @@ os = "linux"
 [bootstrap.packages.openssl]
 names = { apt = "libssl-dev" }
 `,
+  "bootstrap.packages.<key>.options": toml`
+[bootstrap.packages]
+"brew:acme/tools/widget" = { options = ["with-extras"] }
+`,
   "bootstrap.packages.<key>.names": toml`
 [bootstrap.packages.openssl]
 names = { apt = "libssl-dev", dnf = "openssl-devel" }

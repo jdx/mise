@@ -1,0 +1,358 @@
+#!/usr/bin/env bash
+
+# `mise tasks plan` resolves one invocation without running it: the calls with their
+# arguments, what links them, and the files each declares.
+
+cat <<'EOF' >mise.toml
+[tasks.target]
+usage = 'arg "<path>"'
+depends = ["prepare {{usage.path}}"]
+depends_post = ["cleanup"]
+run = [{ task = "nested" }, "touch ran-target"]
+sources = ["{{usage.path}}.in"]
+outputs = ["{{usage.path}}.out", "future/*.bin"]
+
+[tasks.prepare]
+usage = 'arg "<path>"'
+run = "touch ran-prepare"
+sources = ["{{usage.path}}.in", "*.txt", "!skip.txt"]
+outputs = ["{{usage.path}}.dep"]
+
+[tasks.nested]
+depends = ["leaf"]
+run = "touch ran-nested"
+outputs = ["nested.out"]
+
+[tasks.leaf]
+run = "touch ran-leaf"
+outputs = { auto = true }
+
+[tasks.cleanup]
+run = "touch ran-cleanup"
+EOF
+touch sample.in keep.txt skip.txt
+
+# The command is experimental.
+assert_fail "MISE_EXPERIMENTAL=0 mise tasks plan --json target sample" "mise tasks plan is experimental"
+
+mise tasks plan --json target sample >plan.json
+# The id of the call with this name.
+id() { jq --arg name "$1" '.tasks[] | select(.name == $name) | .id' plan.json; }
+
+assert "jq -c .version plan.json" "1"
+assert "jq -c .config_files plan.json" "[\"$PWD/mise.toml\"]"
+assert "jq -c '[.tasks[].name] | sort' plan.json" '["cleanup","leaf","nested","prepare","target"]'
+assert "jq -c '.roots == [$(id target)]' plan.json" "true"
+
+# `{{usage.path}}` is rendered with the arguments of each call, the dependency's included.
+assert "jq -c '.tasks[] | select(.name == \"target\") | [.args, .dir, .phase]' plan.json" "[[\"sample\"],\"$PWD\",\"normal\"]"
+assert "jq -c '.tasks[] | select(.name == \"prepare\") | .args' plan.json" '["sample"]'
+assert "jq -c '.tasks[] | select(.name == \"cleanup\") | .phase' plan.json" '"post"'
+
+# Sources: the rendered patterns and the files they select now, without the config file.
+assert "jq -c '.tasks[] | select(.name == \"target\") | .sources' plan.json" '{"patterns":["sample.in"],"files":["sample.in"]}'
+assert "jq -c '.tasks[] | select(.name == \"prepare\") | .sources' plan.json" '{"patterns":["sample.in","*.txt","!skip.txt"],"files":["keep.txt","sample.in"]}'
+assert "jq -c '.tasks[] | select(.name == \"nested\") | .sources' plan.json" '{"patterns":[],"files":[]}'
+
+# Outputs: every rule, including the ones nothing matches yet.
+assert "jq -c '.tasks[] | select(.name == \"target\") | .outputs' plan.json" '{"kind":"files","patterns":["sample.out","future/*.bin"]}'
+assert "jq -c '.tasks[] | select(.name == \"prepare\") | .outputs' plan.json" '{"kind":"files","patterns":["sample.dep"]}'
+assert "jq -c '.tasks[] | select(.name == \"leaf\") | .outputs' plan.json" '{"kind":"auto","patterns":[]}'
+assert "jq -c '[.tasks[].unresolved[]]' plan.json" "[]"
+
+# Edges name the declaration, and a `run` entry its position.
+assert "jq -c '.edges | map(select(.from == $(id target))) | sort_by(.kind)' plan.json" \
+  "[{\"from\":$(id target),\"to\":$(id prepare),\"kind\":\"depends\"},{\"from\":$(id target),\"to\":$(id cleanup),\"kind\":\"depends_post\"},{\"from\":$(id target),\"to\":$(id nested),\"kind\":\"run\",\"step\":0}]"
+# The dependencies of a task a `run` entry starts are part of the plan too.
+assert "jq -c '.edges | map(select(.from == $(id nested)))' plan.json" \
+  "[{\"from\":$(id nested),\"to\":$(id leaf),\"kind\":\"depends\"}]"
+
+# Nothing ran.
+assert "ls | grep -c '^ran-' || true" "0"
+
+# The same task called with different arguments is two calls.
+mise tasks plan --json prepare one ::: prepare two >plan.json
+assert "jq -c '[.tasks[] | [.name, .args[0], .outputs.patterns[0]]]' plan.json" '[["prepare","one","one.dep"],["prepare","two","two.dep"]]'
+assert "jq -c '.roots' plan.json" "[0,1]"
+
+# The text form.
+assert "mise tasks plan nested" "nested
+  dir: ~/workdir
+  depends: leaf
+  outputs: nested.out
+leaf
+  dir: ~/workdir
+  outputs: auto"
+
+# A `run` entry's args, env and templates.
+cat <<'EOF' >mise.toml
+[tasks.build]
+usage = 'arg "<name>" default="app"'
+run = [
+  "true",
+  { task = "compile", args = ["{{usage.name}}"], env = { MODE = "fast" } },
+  { tasks = ["lint", "compile other"] },
+]
+
+[tasks.compile]
+usage = 'arg "<name>"'
+run = "true"
+outputs = ["out/{{usage.name}}.o"]
+
+[tasks.lint]
+run = "true"
+
+[tasks.dynamic]
+env = { TARGET = "{{vars.target}}" }
+run = [{ task = "compile {{env.TARGET}}" }]
+
+[tasks.literal]
+env = { TARGET = "lit", MODE = "own" }
+run = [{ task = "inherits" }]
+
+[tasks.inherits]
+run = [{ task = "compile {{env.TARGET}}" }]
+
+[tasks.skipme]
+depends = ["lint"]
+run = [{ task = "compile skipped" }]
+
+[tasks.outer]
+depends = ["lint"]
+run = [{ task = "inner" }]
+
+[tasks.inner]
+depends = ["lint"]
+run = "true"
+
+[tasks.spaced]
+run = [{ task = "compile", args = ["app"], env = { MODE = "hello world" } }]
+
+[tasks.varexec]
+vars = { X = "{{ exec(command='touch ran-vars; echo lint') }}" }
+run = [{ task = "{{vars.X}}" }]
+
+[tasks.varplain]
+vars = { X = "lint" }
+run = [{ task = "{{vars.X}}" }]
+
+[tasks.both]
+depends = ["one", "two"]
+
+[tasks.one]
+env = { TARGET = "one" }
+run = [{ task = "inherits" }]
+
+[tasks.two]
+env = { TARGET = "two" }
+run = [{ task = "inherits" }]
+
+[tasks.both_bridged]
+depends = ["one_bridged", "two_bridged"]
+
+[tasks.one_bridged]
+env = { TARGET = "one" }
+run = [{ task = "bridge" }]
+
+[tasks.two_bridged]
+env = { TARGET = "two" }
+run = [{ task = "bridge" }]
+
+[tasks.bridge]
+run = [{ task = "inherits" }]
+
+[tasks.script_exec]
+run = ["{{ exec(command='touch ran-script') }}", { task = "{{ 'lint' }}" }]
+
+[tasks.choices_run]
+usage = 'arg "<target>" { choices run="touch ran-choices; echo lint"; }'
+run = [{ task = "{{usage.target}}" }]
+
+[tasks.deferred_exec]
+usage = 'arg "<name>"'
+sources = ["{{usage.name}}.in", "{{usage.name}}-{{ exec(command='touch ran-src; echo x') }}.in"]
+outputs = ["{{usage.name}}.out", "{{usage.name}}-{{ exec(command='touch ran-out; echo x') }}.out"]
+depends = ["compile {{usage.name}}", "compile {{usage.name}}{{ exec(command='touch ran-dep') }}"]
+run = "true"
+
+[tasks.deferred_vars_exec]
+usage = 'arg "<name>"'
+vars = { X = "{{ exec(command='echo ran >>count-vars; echo x') }}" }
+sources = ["{{config_root}}/{{usage.name}}.in"]
+outputs = ["{{usage.name}}.out", "{{usage.name}}-{{vars.X}}.out"]
+depends = ["compile {{usage.name}}", "compile {{vars.X}}", "compile {{usage.name}}{{vars.X}}"]
+run = "true"
+
+[tasks.loaded_exec_dep]
+usage = 'arg "<name>"'
+sources = ["{{usage.name}}.in"]
+depends = [
+  { task = "{{ exec(command='echo lint') }}" },
+  "compile {{usage.name}}",
+  { task = "compile", args = ["{% raw %}{{name}}{% endraw %}"] },
+]
+run = "true"
+
+[tasks.overlaid]
+vars = { EXTRA = "new", MODE = { value = "tool", tools = true } }
+sources = ["{{usage.name}}-{{vars.EXTRA}}.in"]
+
+[tasks.described]
+description = "a file task with a table that adds no vars"
+
+[tasks.flagged]
+usage = '''
+flag "--json"
+flag "--mode <mode>"
+'''
+outputs = ["{{usage.mode}}-{{usage.json}}.out"]
+run = "true"
+
+[tasks.exec_output]
+outputs = ["{{ exec(command='echo made') }}.out"]
+run = "true"
+
+[tasks.calls_exec_output]
+run = [{ task = "exec_output", env = { MODE = "fast" } }]
+
+[tasks.execs]
+run = [{ task = "{{ exec(command='touch ran-exec; echo lint') }}" }]
+
+[vars]
+target = "x"
+EOF
+mise tasks plan --json build >plan.json
+assert "jq -c '[.tasks[] | [.name, .args, .env, .outputs.patterns]]' plan.json" \
+  '[["build",[],{},[]],["compile",["app"],{"MODE":"fast"},["out/app.o"]],["lint",[],{},[]],["compile",["other"],{},["out/other.o"]]]'
+assert "jq -c '[.edges[] | [.from, .to, .kind, .step]]' plan.json" '[[0,1,"run",1],[0,2,"run",2],[0,3,"run",2]]'
+
+# A `run` entry rendered with env mise has to evaluate waits for the run, and the plan says so.
+mise tasks plan --json dynamic >plan.json
+assert "jq -c '[.tasks[].name]' plan.json" '["dynamic"]'
+assert "jq -c '.tasks[0].unresolved[0] | [.field, .value]' plan.json" '["run","compile {{env.TARGET}}"]'
+assert_contains "mise tasks plan dynamic" "unresolved run: compile {{env.TARGET}}"
+
+# Plain values of a task's `env` are known, and the tasks its `run` starts inherit them. A
+# call's `env` is what the entry set, not the task's own `env`.
+mise tasks plan --json literal >plan.json
+assert "jq -c '[.tasks[] | [.name, .args, .env]]' plan.json" '[["literal",[],{}],["inherits",[],{}],["compile",["lit"],{}]]'
+assert "jq -c '[.tasks[].unresolved[]]' plan.json" "[]"
+
+# `task.skip`: the task stays in the plan, marked, with what it depends on but not what its
+# `run` would start.
+MISE_TASK_SKIP=skipme mise tasks plan --json skipme >plan.json
+assert "jq -c '[.tasks[] | [.name, .skipped]]' plan.json" '[["skipme",true],["lint",false]]'
+assert_contains "MISE_TASK_SKIP=skipme mise tasks plan skipme" "skipme (skipped by task.skip)"
+
+# `task.skip_depends`: neither the task nor the tasks its `run` starts bring their dependencies.
+mise tasks plan --json outer >plan.json
+assert "jq -c '[.tasks[].name]' plan.json" '["outer","lint","inner"]'
+MISE_TASK_SKIP_DEPENDS=1 mise tasks plan --json outer >plan.json
+assert "jq -c '[.tasks[].name]' plan.json" '["outer","inner"]'
+
+# A `run` entry that calls `exec()` is not rendered: planning runs no command.
+mise tasks plan --json execs >plan.json
+assert "jq -c '[.tasks[].name]' plan.json" '["execs"]'
+assert "jq -c '.tasks[0].unresolved[0] | [.field, (.reason | test(\"planning runs none\"))]' plan.json" '["run",true]'
+assert "ls | grep -c '^ran-' || true" "0"
+
+# Nor are a task's `vars` evaluated to render one; plain ones are used.
+mise tasks plan --json varexec >plan.json
+assert "jq -c '[[.tasks[].name], .tasks[0].unresolved[0].field]' plan.json" '[["varexec"],"run"]'
+assert "ls | grep -c '^ran-' || true" "0"
+mise tasks plan --json varplain >plan.json
+assert "jq -c '[.tasks[].name]' plan.json" '["varplain","lint"]'
+
+# A task two others start with different env runs once, with the env of whichever comes
+# first, so its templated entry is not certain.
+mise tasks plan --json both >plan.json
+assert "jq -c '.tasks[] | select(.name == \"inherits\") | [.unresolved[].field]' plan.json" '["run"]'
+
+# The same through a task in between that has no template of its own.
+mise tasks plan --json both_bridged >plan.json
+assert "jq -c '.tasks[] | select(.name == \"inherits\") | [.unresolved[].field]' plan.json" '["run"]'
+assert "jq -c '.tasks[] | select(.name == \"bridge\") | .unresolved' plan.json" '[]'
+
+# No command runs to read a task's arguments either: not an `exec()` in a script beside
+# the entry, not the `choices run=` that would check a value.
+mise tasks plan --json script_exec >plan.json
+assert "jq -c '[.tasks[].name]' plan.json" '["script_exec","lint"]'
+mise tasks plan --json choices_run lint >plan.json
+assert "jq -c '[.tasks[].name]' plan.json" '["choices_run","lint"]'
+assert "ls | grep -c '^ran-' || true" "0"
+
+# A declaration that waits for the arguments and calls `exec()` is unresolved; the others
+# of the task resolve.
+mise tasks plan --json deferred_exec app >plan.json
+assert "jq -c '[.tasks[] | [.name, .args]]' plan.json" '[["deferred_exec",["app"]],["compile",["app"]]]'
+assert "jq -c '.tasks[0] | [.outputs.patterns[0], [.unresolved[].field]]' plan.json" '["app.out",["depends","sources","outputs"]]'
+assert "jq -c '[.tasks[0].unresolved[].reason | test(\"planning runs none\")]' plan.json" '[true,true,true]'
+assert "ls | grep -c '^ran-' || true" "0"
+
+# A task's `vars` are evaluated when it loads, as for any mise command, so a declaration that
+# uses them with an argument resolves, next to those the task loaded with.
+mise tasks plan --json deferred_vars_exec app >plan.json
+assert "jq -c '[.tasks[] | [.name, .args]]' plan.json" '[["deferred_vars_exec",["app"]],["compile",["app"]],["compile",["x"]],["compile",["appx"]]]'
+assert "jq -c '.tasks[0] | [.sources.patterns, .outputs.patterns, .unresolved]' plan.json" "[[\"$PWD/app.in\"],[\"app.out\",\"app-x.out\"],[]]"
+
+# Planning does not evaluate those `vars` again: their command runs as often as for a
+# command that only loads the tasks.
+rm -f count-vars
+mise tasks ls >/dev/null
+loaded="$(wc -l <count-vars)"
+rm -f count-vars
+mise tasks plan deferred_vars_exec app >/dev/null
+assert "wc -l <count-vars" "$loaded"
+
+# Nor does a dependency that calls `exec()` and waits for no argument, in a task whose other
+# declarations do: it is unresolved, not a task name to look up. An argument that renders to
+# braces is an argument like any other.
+mise tasks plan --json loaded_exec_dep app >plan.json
+assert "jq -c '[.tasks[] | [.name, .args]]' plan.json" '[["loaded_exec_dep",["app"]],["compile",["app"]],["compile",["{{name}}"]]]'
+assert "jq -c '.tasks[0] | [.sources.patterns, [.unresolved[] | [.field, (.reason | test(\"planning runs none\"))]]]' plan.json" '[["app.in"],[["depends",true]]]'
+
+# A file task whose config table adds `vars` renders with them, except a `tools = true` one,
+# which a run leaves out of the templates too.
+mkdir -p mise-tasks
+cat <<'SCRIPT' >mise-tasks/overlaid
+#!/usr/bin/env bash
+#MISE vars={MODE="plain"}
+#MISE sources=["{{usage.name}}-{{vars.MODE}}.in"]
+#USAGE arg "<name>"
+true
+SCRIPT
+chmod +x mise-tasks/overlaid
+mise tasks plan --json overlaid app >plan.json
+assert "jq -c '.tasks[0] | [.sources.patterns, .unresolved]' plan.json" '[["app-plain.in","app-new.in"],[]]'
+
+# A table that adds no `vars` leaves the file task's own as they loaded: their command does
+# not run again, and the source that uses them resolves.
+cat <<'SCRIPT' >mise-tasks/described
+#!/usr/bin/env bash
+#MISE vars={X="{{ exec(command='echo ran >>count-described; echo x') }}"}
+#MISE sources=["{{usage.name}}-{{vars.X}}.in"]
+#USAGE arg "<name>"
+true
+SCRIPT
+chmod +x mise-tasks/described
+: >count-described
+mise tasks ls >/dev/null
+loaded="$(wc -l <count-described)"
+: >count-described
+mise tasks plan --json described app >plan.json
+assert "jq -c '.tasks[0] | [.sources.patterns, .unresolved]' plan.json" '[["app-x.in"],[]]'
+assert "wc -l <count-described" "$loaded"
+
+# Flags after the task name are the task's, also one the planner has itself.
+assert "mise tasks plan flagged --mode fast --json | grep outputs" "  outputs: fast-true.out"
+
+# A task started with env renders its outputs with that env, so one that calls `exec()` is
+# unresolved: the value it loaded with may not be the one the run gives it.
+mise tasks plan --json calls_exec_output >plan.json
+assert "jq -c '.tasks[1] | [.name, .env, [.unresolved[] | [.field, (.reason | test(\"planning runs none\"))]]]' plan.json" '["exec_output",{"MODE":"fast"},[["outputs",true]]]'
+
+# The text form keeps argument boundaries.
+assert_contains "mise tasks plan compile 'a b'" "compile 'a b'"
+assert_contains "mise tasks plan spaced" "run: MODE='hello world' compile app"
+
+assert_fail "mise tasks plan missing" "no task"

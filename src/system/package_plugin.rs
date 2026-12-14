@@ -323,7 +323,8 @@ impl PackagePluginManager {
             | PackageState::NeedsRepair { installed: version }
             | PackageState::VersionMismatch { installed: version } => Some(version.clone()),
             #[cfg(unix)]
-            PackageState::InstalledAutoUpdates { version } => Some(version.clone()),
+            PackageState::InstalledAutoUpdates { version }
+            | PackageState::OptionsMismatch { installed: version } => Some(version.clone()),
             PackageState::Missing => None,
             #[cfg(unix)]
             PackageState::Unavailable { .. } => None,
@@ -418,11 +419,10 @@ impl PackagePluginManager {
     pub async fn apply_prune_plan(&self, plan: &PluginPrunePlan) -> Result<usize> {
         let _lock = self.operation_lock()?;
         let config = crate::system::host::reload_config().await?;
-        let configured =
-            crate::system::package_requests_for_manager_from_config_and_tracked_config_files(
-                &config, &self.name,
-            )
-            .await?;
+        let prune = self.name.as_str();
+        let configured = crate::system::prune_declarations(&config, prune, &[prune])
+            .await?
+            .take(prune);
         let mut state = self.load_state()?;
         let mut state_changed = false;
         let stale_requests = plan

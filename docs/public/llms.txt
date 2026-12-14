@@ -478,6 +478,7 @@
 - [mise tasks info](https://mise.jdx.dev/cli/tasks/info.html): Show a task's definition
 - [mise tasks log](https://mise.jdx.dev/cli/tasks/log.html): Print the output of a task's last run
 - [mise tasks ls](https://mise.jdx.dev/cli/tasks/ls.html): List available tasks
+- [mise tasks plan](https://mise.jdx.dev/cli/tasks/plan.html): [experimental] Show what mise run would do for a task, without running it
 - [mise tasks rm](https://mise.jdx.dev/cli/tasks/rm.html): Remove tasks
 - [mise tasks set](https://mise.jdx.dev/cli/tasks/set.html): Change fields of an existing TOML task
 - [mise tasks validate](https://mise.jdx.dev/cli/tasks/validate.html): Check task definitions for errors

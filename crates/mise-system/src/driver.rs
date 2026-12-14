@@ -357,6 +357,10 @@ async fn run_manager(
                     PackageState::InstalledAutoUpdates { version } => {
                         Some((s.request.name.clone(), version.clone()))
                     }
+                    #[cfg(unix)]
+                    PackageState::OptionsMismatch { installed } => {
+                        Some((s.request.name.clone(), installed.clone()))
+                    }
                     PackageState::Missing => None,
                     #[cfg(unix)]
                     PackageState::Unavailable { .. } => None,
@@ -371,7 +375,22 @@ async fn run_manager(
                     .manager
                     .installed_with_options(&targets, &mp.options)
                     .await?;
-                let changed: Vec<String> = after
+                // a rebuild with other options keeps the version
+                #[cfg(unix)]
+                let rebuilt: Vec<String> = after
+                    .iter()
+                    .filter(|a| matches!(a.state, PackageState::Installed { .. }))
+                    .filter(|a| {
+                        statuses.iter().any(|s| {
+                            s.request.name == a.request.name
+                                && matches!(s.state, PackageState::OptionsMismatch { .. })
+                        })
+                    })
+                    .map(|a| format!("{} (rebuilt)", a.request.name))
+                    .collect();
+                #[cfg(not(unix))]
+                let rebuilt: Vec<String> = vec![];
+                let mut changed: Vec<String> = after
                     .iter()
                     .filter_map(|s| match &s.state {
                         PackageState::Installed { version }
@@ -387,12 +406,20 @@ async fn run_manager(
                             (old != version)
                                 .then(|| format!("{} {old} -> {version}", s.request.name))
                         }
+                        #[cfg(unix)]
+                        PackageState::OptionsMismatch { .. } => None,
                         PackageState::Missing => None,
                         #[cfg(unix)]
                         PackageState::Unavailable { .. } => None,
                         PackageState::Unresolved { .. } => None,
                     })
                     .collect();
+                for entry in rebuilt {
+                    let name = entry.trim_end_matches(" (rebuilt)");
+                    if !changed.iter().any(|c| c.starts_with(&format!("{name} "))) {
+                        changed.push(entry);
+                    }
+                }
                 if changed.is_empty() {
                     info!("{name}: already up to date");
                 } else {

@@ -32,10 +32,17 @@ pub(crate) struct SystemStatus {
     /// Exit with status 1 if any package differs from the config (all are still listed)
     #[usage(long, verbatim_doc_comment)]
     missing: bool,
+
+    /// Print the `manager:package` names `upgrade` and `apply` accept, for shell completions
+    #[usage(long, hide = true)]
+    complete: bool,
 }
 
 impl SystemStatus {
     pub(crate) async fn run(self) -> Result<()> {
+        if self.complete {
+            return complete().await;
+        }
         let config = Config::get().await?;
         let (mgrs, unresolved) = system::packages_and_unresolved_from_config(&config)?;
         let mut any_missing = false;
@@ -98,7 +105,8 @@ impl SystemStatus {
                         (version.clone(), "unexpectedly installed", None)
                     }
                     #[cfg(unix)]
-                    (PackageState::InstalledAutoUpdates { version }, true) => {
+                    (PackageState::InstalledAutoUpdates { version }, true)
+                    | (PackageState::OptionsMismatch { installed: version }, true) => {
                         any_missing = true;
                         (version.clone(), "unexpectedly installed", None)
                     }
@@ -112,6 +120,11 @@ impl SystemStatus {
                     (PackageState::Missing, false) => {
                         any_missing = true;
                         ("".to_string(), "missing", None)
+                    }
+                    #[cfg(unix)]
+                    (PackageState::OptionsMismatch { installed }, false) => {
+                        any_missing = true;
+                        (installed.clone(), "options mismatch", None)
                     }
                     (PackageState::NeedsRepair { installed }, false) => {
                         any_missing = true;
@@ -226,6 +239,25 @@ impl SystemStatus {
         }
         Ok(())
     }
+}
+
+/// Completion candidates for `bootstrap packages upgrade` and `apply`: the configured packages
+/// that can be named on this machine. Only config is read; no package manager is queried.
+///
+/// Entries declared absent are left out, since naming a package asks for it to be present.
+async fn complete() -> Result<()> {
+    let config = Config::get().await?;
+    for mp in system::packages_from_config(&config)? {
+        if mp.disabled || mp.manager.unavailable_reason_async().await.is_some() {
+            continue;
+        }
+        for req in &mp.requests {
+            if req.desired == PackageDesiredState::Present {
+                miseprintln!("{}:{}", mp.manager.name(), req.name);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The table's package column: the request, followed by the manager's

@@ -180,6 +180,104 @@ mise run --dry-run deploy          # each command, in execution order, without r
 tasks are selected. A post-dependency appears as `<name> (post)`, including
 in the tree for a single task.
 
+### Plan a run {#plan-a-run}
+
+[`mise tasks plan`](/cli/tasks/plan.html) takes a task and its arguments the way
+`mise run` does and shows every task call that run would make, without running
+any of them. It is experimental, so it needs `experimental = true`. Unlike
+`mise tasks deps`, it knows the arguments: templates such as <span v-pre>`{{usage.name}}`</span> in
+`depends`, `sources` and `outputs` are rendered, and the tasks a `run` entry
+starts are part of the plan.
+
+```mise-toml [mise.toml]
+[tasks.package]
+usage = 'arg "<name>"'
+depends = ["compile {{usage.name}}"]
+run = [{ task = "checksum" }, "tar -cf {{usage.name}}.tar build"]
+sources = ["build/{{usage.name}}.o"]
+outputs = ["{{usage.name}}.tar"]
+
+[tasks.compile]
+usage = 'arg "<name>"'
+run = "cc -c src/{{usage.name}}.c -o build/{{usage.name}}.o"
+sources = ["src/{{usage.name}}.c"]
+outputs = ["build/{{usage.name}}.o"]
+
+[tasks.checksum]
+run = "sha256sum build/* > build/SHA256SUMS"
+outputs = ["build/SHA256SUMS"]
+```
+
+```sh
+$ mise tasks plan package app
+package app
+  dir: ~/src/myproj
+  depends: compile app
+  run: checksum
+  sources: build/app.o
+  outputs: app.tar
+compile app
+  dir: ~/src/myproj
+  sources: src/app.c
+    src/app.c
+  outputs: build/app.o
+checksum
+  dir: ~/src/myproj
+  outputs: build/SHA256SUMS
+```
+
+The files under `sources` are the ones the patterns match now; `build/app.o`
+does not exist yet, so `package` lists none. `outputs` lists every pattern,
+whether or not anything matches it yet.
+
+`mise tasks plan --json` prints the same plan for another program to read, for
+example a launcher that copies the declared files to another machine before
+running the task there:
+
+| Field          | Contents                                                                           |
+| -------------- | ---------------------------------------------------------------------------------- |
+| `version`      | `1`. It goes up when a field changes meaning or is removed, not when one is added. |
+| `config_files` | Every config file mise loaded, and those that define the planned tasks.            |
+| `roots`        | The `id` of each task named on the command line.                                   |
+| `tasks`        | One entry per call: a task with different arguments or `env` is a separate entry.  |
+| `edges`        | `from` declares `to`. `kind` is `depends`, `depends_post`, `wait_for` or `run`.    |
+
+An edge of kind `run` also has `step`, the position of the entry in the task's
+`run`. Each entry of `tasks` has:
+
+| Field           | Contents                                                                                         |
+| --------------- | ------------------------------------------------------------------------------------------------ |
+| `id`            | The position of the call in `tasks`, which `roots` and `edges` refer to.                         |
+| `name`, `args`  | The task and the arguments this call gives it.                                                   |
+| `env`           | The env a `depends` or `run` entry sets for the call, not the task's whole environment.          |
+| `phase`         | `post` for a task that runs as a `depends_post` and for its dependencies, otherwise `normal`.    |
+| `skipped`       | `true` when the `task.skip` setting names the task: it does not run, what it depends on does.    |
+| `config_source` | The file that defines the task.                                                                  |
+| `dir`           | The directory the task runs in. `sources` and `outputs` are relative to it.                      |
+| `sources`       | `patterns`, rendered, and `files`: what they match now, relative to `dir` where inside it.       |
+| `outputs`       | `patterns`, rendered, and `kind`: `files`, `auto` (`outputs = { auto = true }`) or `none`.       |
+| `unresolved`    | Declarations mise cannot work out before the task runs, each with `field`, `value` and `reason`. |
+
+What an `unresolved` declaration would add is missing from the plan, so check
+that the list is empty before relying on the plan being complete. A declaration
+is unresolved when it uses a <span v-pre>`{{usage.*}}`</span> value the call does not set, or when
+it is a templated `run` entry in a task whose `env` mise has to evaluate when
+the task runs: a template, a `$VAR`, a file or a script. The same goes for the
+task's `vars`. Plain `KEY = "text"` values are applied, as are those of the task
+whose `run` started it. A `run` entry whose template calls `exec()` is
+unresolved too, and so is a templated entry of a task that several tasks start
+with different `env`.
+
+No task runs and no tool is installed. Config files load as they do for every
+mise command, so `[env]` and the templates in them are evaluated. The plan does
+not check which tasks are up to date: a task the run would skip is listed, with
+the tasks its `run` starts, like any other. Reading a task's arguments runs
+nothing either: an `exec()` in one of its scripts fails, and a `choices run=`
+command is not asked whether a value is allowed. Loading a task is the
+exception, as for any mise command: when its `depends`, `sources` or `outputs`
+are templates, mise evaluates the task's `vars` and `env` to render them, and
+an `exec()` there runs.
+
 ### Why a task ran or was skipped
 
 A task with `sources` and `outputs` is skipped while its outputs are up to date.

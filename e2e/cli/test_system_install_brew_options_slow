@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+
+# Formula build options: an entry with `options` is built from source with
+# them, and rebuilt when they change. A local server stands in for the tap.
+if [[ "$(uname)" != "Linux" ]] || ! command -v cc >/dev/null 2>&1; then
+  exit 0
+fi
+case "$(uname -m)" in
+  x86_64 | aarch64) ;;
+  *) exit 0 ;;
+esac
+
+export MISE_SYSTEM_BREW_PREFIX="$HOME/brew-options-prefix"
+tap="$TMPDIR/options-tap"
+mkdir -p "$tap"/{api/formula,fixture/Formula,src/widget-1.0}
+
+cat >"$tap/fixture/Formula/widget.rb" <<'EOF'
+class Widget < Formula
+  option "with-extras", "Also install the extras"
+  option "with-broken", "Fail the build"
+
+  def install
+    odie "asked to fail" if build.with?("broken")
+    (bin/"widget").write "#!/bin/sh\necho #{build.with?("extras") ? "extras" : "plain"}\n"
+    chmod 0755, bin/"widget"
+    (bin/"widget-extra").write "#!/bin/sh\n" if build.with?("extras")
+  end
+end
+EOF
+echo widget >"$tap/src/widget-1.0/README"
+tar -czf "$tap/widget-1.0.tar.gz" -C "$tap/src" widget-1.0
+start_http_server --dir "$tap"
+
+source_sha="$(sha256sum "$tap/widget-1.0.tar.gz" | cut -d' ' -f1)"
+formula_sha="$(sha256sum "$tap/fixture/Formula/widget.rb" | cut -d' ' -f1)"
+cat >"$tap/api/formula/widget.json" <<EOF
+{"name":"widget","tap":"example/tools","versions":{"stable":"1.0"},
+ "options":[{"option":"--with-extras","description":""},{"option":"--with-broken","description":""}],
+ "urls":{"stable":{"url":"http://127.0.0.1:$HTTP_PORT/widget-1.0.tar.gz","checksum":"$source_sha"}},
+ "ruby_source_path":"Formula/widget.rb","ruby_source_checksum":{"sha256":"$formula_sha"},
+ "tap_git_head":"fixture"}
+EOF
+
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[settings.url_replacements]
+"https://raw.githubusercontent.com/example/homebrew-tools/HEAD/api/formula" = "http://127.0.0.1:$HTTP_PORT/api/formula"
+"https://raw.githubusercontent.com/example/homebrew-tools/" = "http://127.0.0.1:$HTTP_PORT/"
+EOF
+
+config() {
+  printf '[bootstrap.packages]\n"brew:example/tools/widget" = %s\n' "$1" >mise.toml
+}
+widget="$MISE_SYSTEM_BREW_PREFIX/bin/widget"
+receipt="$MISE_SYSTEM_BREW_PREFIX/opt/widget/INSTALL_RECEIPT.json"
+
+config '{ options = ["with-nothing"] }'
+assert_fail "mise bootstrap packages apply --dry-run" 'formula has no option "with-nothing"'
+
+config '"latest"'
+mise bootstrap packages apply --yes
+assert "$widget" "plain"
+
+# the same version, now wanted with an option
+config '{ options = ["with-extras"] }'
+assert_contains "mise bootstrap packages status" "options mismatch"
+assert_contains "mise bootstrap packages apply --dry-run" "options: with-extras"
+mise bootstrap packages apply --yes
+assert "$widget" "extras"
+assert_contains "cat $receipt" '"--with-extras"'
+assert_not_contains "mise bootstrap packages status" "mismatch"
+assert_contains "mise bootstrap packages apply --yes 2>&1" "already"
+
+# a command only the previous build shipped leaves no dangling link
+extra="$MISE_SYSTEM_BREW_PREFIX/bin/widget-extra"
+assert_succeed "test -L $extra"
+config '{ options = ["with-broken"] }'
+sed -i 's/odie "asked to fail" if build.with?("broken")/nil/' "$tap/fixture/Formula/widget.rb"
+formula_sha="$(sha256sum "$tap/fixture/Formula/widget.rb" | cut -d' ' -f1)"
+sed -i "s/\"sha256\":\"[0-9a-f]*\"/\"sha256\":\"$formula_sha\"/" "$tap/api/formula/widget.json"
+mise bootstrap packages apply --yes
+assert "$widget" "plain"
+assert_fail "test -L $extra"
+config '{ options = ["with-extras"] }'
+mise bootstrap packages apply --yes
+sed -i 's/^    nil$/    odie "asked to fail" if build.with?("broken")/' "$tap/fixture/Formula/widget.rb"
+formula_sha="$(sha256sum "$tap/fixture/Formula/widget.rb" | cut -d' ' -f1)"
+sed -i "s/\"sha256\":\"[0-9a-f]*\"/\"sha256\":\"$formula_sha\"/" "$tap/api/formula/widget.json"
+
+# a targeted apply reads the options of an unprefixed entry
+printf '[bootstrap.packages]\nwidget = { names = { brew = "example/tools/widget" }, options = ["with-broken"] }\n' >mise.toml
+MISE_SYSTEM_PACKAGES_PREFER=brew \
+  assert_contains "mise bootstrap packages apply --dry-run brew:example/tools/widget" "options: with-broken"
+
+# a failed rebuild keeps the installed keg
+config '{ options = ["with-broken"] }'
+assert_fail "mise bootstrap packages apply --yes" "failed to build widget"
+assert "$widget" "extras"
+assert_contains "cat $receipt" '"--with-extras"'
+
+# `use` installs with the options the written file declares
+assert_contains "mise bootstrap packages use --dry-run brew:example/tools/widget 2>&1" "options: with-broken"
+# including an entry that `use` turns from absent to present
+config '{ state = "absent", options = ["with-broken"] }'
+assert_contains "mise bootstrap packages use --dry-run brew:example/tools/widget 2>&1" "options: with-broken"
+
+# `use -g` installs what the effective config selects, not only the global file
+config '{ options = ["with-broken"] }'
+assert_contains "mise bootstrap packages use -g --dry-run brew:example/tools/widget 2>&1" "options: with-broken"
+
+# a real `use` reads them from the config it has just written
+config '{ options = ["with-broken"] }'
+assert_fail "mise bootstrap packages use --yes brew:example/tools/widget" "failed to build widget"
+assert "$widget" "extras"
+
+# an explicit entry without options outranks an unprefixed one with them
+printf '[bootstrap.packages]\n"brew:example/tools/widget" = "latest"\nwidget = { names = { brew = "example/tools/widget" }, options = ["with-broken"] }\n' >mise.toml
+MISE_SYSTEM_PACKAGES_PREFER=brew \
+  assert_not_contains "mise bootstrap packages apply --dry-run 2>&1" "with-broken"

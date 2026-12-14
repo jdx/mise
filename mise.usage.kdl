@@ -1941,6 +1941,7 @@ For example, apt runs `apt-get update` and dnf adds `--refresh`. brew, brew-cask
             example "mise bootstrap packages apply --manager apt --yes" help="Apply only apt packages, without a prompt"
             example "mise bootstrap packages apply apt:curl" help="On Debian or Ubuntu, install one package without adding it to config"
             example "mise bootstrap packages apply brew:jq brew-cask:firefox" help="On macOS, install a formula and a cask without adding them to config"
+            complete package run="mise __complete_word__ --candidates package --line={{ words | shell_join | shell_quote }}"
         }
         cmd brew subcommand_required=#true help="Manage Homebrew tap URLs in `[bootstrap.brew.taps]`" effect=read {
             long_help #"""
@@ -2049,7 +2050,8 @@ existing formulae with `mise bootstrap packages import`.
 
 For `pacman` and `aur`, removes every repository (`pacman`) or foreign
 (`aur`) package that is neither declared, listed in
-`system_packages.pacman_keep_files`, nor needed by a package that stays,
+`system_packages.pacman_keep_files` (read from global settings only), nor
+needed by a package that stays,
 including packages you installed yourself. `base`, pacman, sudo, mise, the
 AUR helper and installed kernels always stay.
 
@@ -2061,7 +2063,8 @@ distribution protects always stay.
 For `brew-cask`, removes only casks mise installed and can prove are
 unchanged. For a package plugin that supports uninstalling, removes only
 packages mise installed. A package is kept while the current config, or any
-trusted config mise has tracked, still declares it.
+trusted config mise has tracked, still declares it. Prune fails if a tracked
+config cannot be read.
 """#
             flag "-m --manager" help="Package manager to prune: `brew`, `brew-cask`, `apt`, `dnf`, `pacman`, `aur`, or a package plugin" default=brew {
                 arg <MANAGER>
@@ -2097,6 +2100,7 @@ Only files inside your home directory are touched, empty directories are removed
             alias ls list
             flag "-J --json" help="Output in JSON format"
             flag --missing help="Exit with status 1 if any package differs from the config (all are still listed)"
+            flag --complete help="Print the `manager:package` names `upgrade` and `apply` accept, for shell completions" hide=#true
             flag "-h --help" help="Print help" action=help builtin=#true
             example "mise bootstrap packages status" help="List every configured package and its state"
             example "mise bootstrap packages status --json" help="Print the state as JSON"
@@ -2127,6 +2131,7 @@ Name packages as `manager:package` to upgrade only those.
             example "mise bootstrap packages upgrade" help="Upgrade every configured package that is already installed"
             example "mise bootstrap packages upgrade --manager apt --yes" help="Upgrade only apt packages, without a prompt"
             example "mise bootstrap packages upgrade brew:postgresql@17" help="Upgrade one Homebrew formula"
+            complete package run="mise __complete_word__ --candidates package --line={{ words | shell_join | shell_quote }}"
         }
         cmd use help="Add packages to `[bootstrap.packages]` and install them" effect=write {
             alias u
@@ -6746,7 +6751,7 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
         long_help #"""
 Run matching tasks only where Git changes affect them
 
-Counts committed changes between the base and head revisions, plus staged, unstaged, and untracked changes in the working tree when the head revision is the checked-out commit. Under a monorepo root (`monorepo_root = true`), runs the tasks in the affected projects. Otherwise runs the tasks whose `sources` or defining config file include a changed file, and the tasks that declare no `sources`.
+Counts committed changes between the base and head revisions, plus staged, unstaged, and untracked changes in the working tree when the head revision is the checked-out commit. Under a monorepo root (`monorepo_root = true`), runs the tasks in the affected projects, and tasks whose `depends` or `sources` reach a change. Otherwise runs the tasks whose `sources` or defining config file include a changed file, and the tasks that declare no `sources`.
 """#
     }
     flag --affected-base help="Git base revision for `--affected`" requires=--affected {
@@ -8172,6 +8177,27 @@ Show global tasks alongside the project's tasks, even when
         example "mise tasks ls --tag lint" help="List the tasks tagged \"lint\""
         example "mise tasks ls --name-only | fzf" help="Pick a task name interactively"
     }
+    cmd plan help="[experimental] Show what `mise run` would do for a task, without running it" effect=read unknown_flags=value {
+        long_help #"""
+[experimental] Show what `mise run` would do for a task, without running it
+
+Takes a task and its arguments the way `mise run` does and prints every task call the run would make: the task itself, the tasks it depends on and the tasks its `run` starts, each with the arguments it would get. Templates that use the task's `usage` arguments are rendered with those arguments.
+
+For each call the plan gives the directory it runs in, its `sources` patterns and the files they match now, and its `outputs` patterns, whether or not anything matches them yet. A declaration mise cannot work out before the task runs is listed as unresolved instead of being left out silently.
+
+No task runs and no tool is installed. Config files are loaded as they are for any mise command, so `[env]` and templates in them are evaluated. The plan does not check which tasks are up to date: it lists a task the run would skip, and the tasks its `run` starts, like any other.
+
+See https://mise.jdx.dev/tasks/architecture.html#plan-a-run
+"""#
+        flag "-J --json" help="Output the plan as JSON"
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg <TASK> help="Task to plan; separate several tasks with `:::`" double_dash=automatic
+        arg "[ARGS]…" help="Arguments for the task; `:::` starts the next task" required=#false var=#true
+        arg "[-- ARGS_LAST]…" help="Arguments after `--`, passed to every task named" required=#false var=#true hide=#true
+        example "mise tasks plan build" help="Show the tasks \"build\" would run, with their sources and outputs"
+        example "mise tasks plan --json deploy staging" help="Print the plan of \"deploy staging\" as JSON"
+        example "mise tasks plan lint ::: test" help="Plan a run of two tasks"
+    }
     cmd run hide=#true disable_help_flag=#true restart_token=::: help="Run tasks; an alias for `mise run`" unknown_flags=value {
         alias r
         long_help #"""
@@ -8183,7 +8209,7 @@ Takes the same arguments and flags as `mise run`. See `mise run --help` or https
             long_help #"""
 Run matching tasks only where Git changes affect them
 
-Counts committed changes between the base and head revisions, plus staged, unstaged, and untracked changes in the working tree when the head revision is the checked-out commit. Under a monorepo root (`monorepo_root = true`), runs the tasks in the affected projects. Otherwise runs the tasks whose `sources` or defining config file include a changed file, and the tasks that declare no `sources`.
+Counts committed changes between the base and head revisions, plus staged, unstaged, and untracked changes in the working tree when the head revision is the checked-out commit. Under a monorepo root (`monorepo_root = true`), runs the tasks in the affected projects, and tasks whose `depends` or `sources` reach a change. Otherwise runs the tasks whose `sources` or defining config file include a changed file, and the tasks that declare no `sources`.
 """#
         }
         flag --affected-base help="Git base revision for `--affected`" requires=--affected {

@@ -123,6 +123,9 @@ pub(crate) fn resolve(
                 if enrolled.allow_plaintext.is_none() {
                     enrolled.allow_plaintext = reconciled.allow_plaintext;
                 }
+                if enrolled.merge.is_none() {
+                    enrolled.merge = reconciled.merge.clone();
+                }
             }
             manifest.enrollment.retain(|entry| entry.path != portable);
             manifest.enrollment.push(enrolled);
@@ -230,6 +233,11 @@ fn reconcile(
                 if entry.include != old.include {
                     existing.include = entry.include.clone();
                 }
+                // as for `include`, dropping the key is how union is
+                // turned off again
+                if entry.merge != old.merge {
+                    existing.merge = entry.merge.clone();
+                }
             } else {
                 // **A declaration that says nothing about selection does
                 // not clear it.** Without a cache to compare against the
@@ -244,7 +252,11 @@ fn reconcile(
                 let exclude = existing.exclude.clone();
                 let include = existing.include.clone();
                 let allow_plaintext = existing.allow_plaintext;
+                let merge = existing.merge.clone();
                 *existing = entry.clone();
+                if existing.merge.is_none() {
+                    existing.merge = merge;
+                }
                 if existing.exclude.is_none() {
                     existing.exclude = exclude;
                 }
@@ -368,6 +380,7 @@ mod tests {
                 variants: vec![],
                 exclude: None,
                 include: None,
+                merge: None,
             }],
             ..Default::default()
         }
@@ -384,6 +397,21 @@ mod tests {
 
         let revoked = reconcile(&saved, &silent, Some(&saved), &[]);
         assert_eq!(revoked.enrollment[0].allow_plaintext, None);
+    }
+
+    #[test]
+    fn union_merge_can_be_added_to_and_removed_from_an_enrolled_entry() {
+        let plain = manifest("home/notes");
+        let mut union = plain.clone();
+        union.enrollment[0].merge = Some("union".into());
+
+        let added = reconcile(&plain, &union, Some(&plain), &[]);
+        assert_eq!(added, union);
+        let removed = reconcile(&union, &plain, Some(&union), &[]);
+        assert_eq!(removed, plain);
+        // a machine that never declared it does not turn it off
+        assert_eq!(reconcile(&union, &plain, Some(&plain), &[]), union);
+        assert_eq!(reconcile(&union, &plain, None, &[]), union);
     }
 
     /// **Where an entry's `exclude` list comes from is reconcile's

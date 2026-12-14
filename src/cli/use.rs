@@ -345,7 +345,10 @@ impl Use {
                 let request_options = target.request_options()?;
                 match target.tool.tvr.clone() {
                     Some(tvr) => {
-                        if tvr.version() == "latest" && !Settings::get().locked {
+                        // An alias for `latest`, such as `flutter@stable`, asks for the same.
+                        if config.asks_for_latest(tvr.ba(), &tvr.version())
+                            && !Settings::get().locked
+                        {
                             // user specified `@latest` so we should resolve the latest version
                             // TODO: this should only happen on this tool, not all of them
                             resolve_options.latest_versions = true;

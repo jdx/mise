@@ -415,6 +415,29 @@ pub async fn with_templates_trusted<T>(
     TRUSTED_TEMPLATES.scope(trusted, future).await
 }
 
+tokio::task_local! {
+    static EXEC_REFUSED: Option<&'static str>;
+}
+
+/// Runs `future` so that the `exec()` template function fails with `why` instead of running
+/// its command, in whichever renderer a template reaches it. It is for a command that
+/// describes what would run, such as `mise tasks plan`, where the templates of a task render
+/// in many places with renderers of their own.
+pub async fn without_exec<T>(why: &'static str, future: impl std::future::Future<Output = T>) -> T {
+    EXEC_REFUSED.scope(Some(why), future).await
+}
+
+/// Runs `future` with `exec()` as it is outside [`without_exec`]. It is for work that has to
+/// come out the same for every command, such as loading task definitions, which are cached.
+pub async fn with_exec<T>(future: impl std::future::Future<Output = T>) -> T {
+    EXEC_REFUSED.scope(None, future).await
+}
+
+/// Why `exec()` is refused, inside [`without_exec`].
+pub fn exec_refused() -> Option<&'static str> {
+    EXEC_REFUSED.try_with(|why| *why).ok().flatten()
+}
+
 /// Whether the current task runs inside [`with_trusted_templates`].
 pub fn in_trusted_templates() -> bool {
     TRUSTED_TEMPLATES
@@ -2209,6 +2232,9 @@ pub fn tera1_exec(
     env: EnvMap,
 ) -> impl Fn(&HashMap<String, JsonValue>) -> tera1::Result<JsonValue> {
     move |args: &HashMap<String, JsonValue>| -> tera1::Result<JsonValue> {
+        if let Some(why) = exec_refused() {
+            return Err(tera1_err(why));
+        }
         let command = json_str_arg(args, "command")?;
         let shell = crate::shells::default_inline_shell(&Settings::get())
             .map_err(|e| tera1_err(e.to_string()))?;
@@ -2339,6 +2365,9 @@ pub fn tera_exec(
     env: EnvMap,
 ) -> impl Fn(Kwargs, &State) -> TeraResult<Value> {
     move |args: Kwargs, _: &State| -> TeraResult<Value> {
+        if let Some(why) = exec_refused() {
+            return Err(tera_err(why));
+        }
         let cache = args.get::<String>("cache_key")?;
         let cache_duration = match args.get::<String>("cache_duration")? {
             Some(duration) => match duration::parse_duration(&duration) {

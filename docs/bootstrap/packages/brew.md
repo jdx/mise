@@ -265,7 +265,8 @@ is the explicit cleanup, similar to `brew bundle cleanup`. It removes linked
 formulae that are neither declared nor needed by a declared formula or cask,
 in the current configuration or any trusted config file mise tracks, including
 formulae Homebrew installed. For each, it removes the keg, its `opt` link, and
-its links in the prefix:
+its links in the prefix. It fails while a tracked config
+[cannot be read](/bootstrap/packages/#import-and-prune):
 
 ```sh
 mise bootstrap packages prune --manager brew --dry-run
@@ -296,6 +297,29 @@ When mise runs in a terminal, a formula that reads stdin gets that terminal, and
 its build output is printed there in full, without redaction. Without a terminal, as in CI, the
 formula reads no answer and usually cancels the build. `--yes` does not answer a
 formula's questions.
+
+### Formula options {#formula-options}
+
+Some tap formulae declare build options, which Homebrew takes as
+`brew install --with-*` and `--without-*`. List them in `options`, without the
+leading dashes:
+
+```toml
+[bootstrap.packages]
+"brew:acme/tools/widget" = { options = ["with-extras"] }
+```
+
+An entry with options is always built from source, because bottles are built
+with a formula's default options. Options apply to the formula the entry names,
+including when another formula installs it as a dependency. They do not pass
+on to that formula's own dependencies. An option the formula does not declare is
+an error.
+
+The options are recorded in the keg's receipt. When an installed formula was
+built with a different set, `status` reports `options mismatch` and `apply`
+rebuilds it, keeping the installed keg if the build fails. `upgrade` builds new
+versions with the same options. Removing `options` from an entry leaves the
+installed keg as it is until the next upgrade, which installs the default build.
 
 ## How mise installs a formula {#how-pouring-works}
 
@@ -333,6 +357,7 @@ install failure, as in Homebrew.
 | Link conflict                             | Find out which program owns each listed file before you move or delete it. Running `apply` again does not overwrite them. |
 | `formula uses ...` or unsupported feature | mise cannot build this formula. Install it with Homebrew, or remove the entry.                                            |
 | Installed, but the command is not found   | Check that `<prefix>/bin` is on `PATH`, and whether the formula is [keg-only](#keg-only-formulae).                        |
+| `options mismatch` in status              | Run `mise bootstrap packages apply` to [rebuild with the configured options](#formula-options).                           |
 | `needs repair` in status                  | Run `mise bootstrap packages apply` to restore the formula's links.                                                       |
 
 mise does not implement `brew services`.

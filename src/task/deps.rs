@@ -120,6 +120,18 @@ impl TaskCompletionState {
     }
 }
 
+/// The declaration that links two tasks of a graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskEdgeKind {
+    Depends,
+    DependsPost,
+    WaitFor,
+    /// A `{ task = "..." }` or `{ tasks = [...] }` entry of `run`. The graph itself has none:
+    /// the task starts them when it reaches the entry.
+    Run,
+}
+
 #[derive(Debug)]
 pub struct Deps {
     pub graph: DiGraph<Task, ()>,
@@ -133,6 +145,8 @@ pub struct Deps {
     tasks: HashMap<TaskKey, Task>, // every task the graph was built with, kept after it leaves the graph
     post_dep_parents: HashMap<TaskKey, HashSet<TaskKey>>, // maps each post-subtree task to its triggering parents
     creation_order: Vec<TaskKey>, // every node in the order the graph created it, see `all_in_creation_order`
+    roots: Vec<TaskKey>,          // the tasks the graph was built for, in the order they were named
+    declared_edges: Vec<(TaskKey, TaskKey, TaskEdgeKind)>, // see `declared_edges`
     tx: mpsc::UnboundedSender<Option<Task>>,
     // not clone, notify waiters via tx None
 }
@@ -181,24 +195,49 @@ fn same_task_without_phase(task: &Task, other: &Task) -> bool {
 /// manages a dependency graph of tasks so `mise run` knows what to run next
 impl Deps {
     pub async fn new(config: &Arc<Config>, tasks: Vec<Task>) -> eyre::Result<Self> {
-        Self::new_with_cycle_limit(config, tasks, Some(1), TaskFetcher::new).await
+        Self::new_with_cycle_limit(config, tasks, Some(1), TaskFetcher::new, false).await
+    }
+
+    /// Every task the first root reaches through `depends` alone, transitively. The graph
+    /// also has edges for `wait_for` and `depends_post`, which are not prerequisites.
+    pub(crate) fn depends_of_first_root(&self) -> Vec<&Task> {
+        let Some(root) = self.creation_order.first() else {
+            return vec![];
+        };
+        let mut seen = HashSet::from([root]);
+        let mut pending = vec![root];
+        let mut tasks = vec![];
+        while let Some(key) = pending.pop() {
+            for dependency in self.dep_edges.get(key).into_iter().flatten() {
+                if seen.insert(dependency) {
+                    tasks.extend(self.tasks.get(dependency));
+                    pending.push(dependency);
+                }
+            }
+        }
+        tasks
     }
 
     /// Builds the graph for a command that inspects it without running it, such as
     /// `mise tasks deps`. A `git::` task file that experimental gates is left unfetched (see
     /// [`TaskFetcher`]) instead of failing the graph.
     pub async fn new_for_inspection(config: &Arc<Config>, tasks: Vec<Task>) -> eyre::Result<Self> {
-        Self::new_with_cycle_limit(config, tasks, Some(1), TaskFetcher::for_inspection).await
+        Self::new_with_cycle_limit(config, tasks, Some(1), TaskFetcher::for_inspection, false).await
+    }
+
+    /// Like [`Self::new_for_inspection`], but follows `depends` alone at every depth, so a
+    /// `depends_post` or `wait_for` that cannot be resolved does not hide the prerequisites.
+    pub(crate) async fn new_for_depends(config: &Arc<Config>, task: Task) -> eyre::Result<Self> {
+        let fetcher = TaskFetcher::for_inspection;
+        Self::new_with_cycle_limit(config, vec![task], Some(1), fetcher, true).await
     }
 
     /// Like [`Self::new_for_inspection`], but reports every cycle rather than the first, for
     /// `mise tasks validate`. It does not warn about an unfetched `git::` file, since validate
     /// reports each validated one as an issue.
     pub async fn new_for_validation(config: &Arc<Config>, tasks: Vec<Task>) -> eyre::Result<Self> {
-        Self::new_with_cycle_limit(config, tasks, None, |no_cache| {
-            TaskFetcher::for_inspection(no_cache).without_warning()
-        })
-        .await
+        let fetcher = |no_cache| TaskFetcher::for_inspection(no_cache).without_warning();
+        Self::new_with_cycle_limit(config, tasks, None, fetcher, false).await
     }
 
     async fn new_with_cycle_limit(
@@ -206,6 +245,7 @@ impl Deps {
         tasks: Vec<Task>,
         cycle_limit: Option<usize>,
         new_fetcher: fn(bool) -> TaskFetcher,
+        depends_only: bool,
     ) -> eyre::Result<Self> {
         let mut graph = DiGraph::new();
         let mut indexes = HashMap::new();
@@ -214,6 +254,8 @@ impl Deps {
         let mut direct_post_parents: HashMap<TaskKey, HashSet<TaskKey>> = HashMap::new();
         let mut dep_edges: HashMap<TaskKey, HashSet<TaskKey>> = HashMap::new();
         let mut wait_edges = Vec::new();
+        let mut roots = Vec::new();
+        let mut declared_edges = Vec::new();
 
         let mut add_idx = |task: &Task, graph: &mut DiGraph<Task, ()>| {
             *indexes
@@ -235,14 +277,27 @@ impl Deps {
             let t = fetch_remote_task(&fetcher, config, t.clone().with_run_phase(phase)).await?;
             stack.push(t.clone());
             add_idx(&t, &mut graph);
+            if !roots.contains(&task_key(&t)) {
+                roots.push(task_key(&t));
+            }
         }
-        let all_tasks_to_run = resolve_depends(config, tasks).await?;
+        // Only `wait_for` reads these, and collecting them resolves every kind of edge.
+        let all_tasks_to_run = match depends_only {
+            true => vec![],
+            false => resolve_depends(config, tasks).await?,
+        };
         while let Some(mut a) = stack.pop() {
             // Keyed like the graph, not by `Task` equality, which leaves out the overlay env a
             // fetched remote task holds its dependency env in.
             if !seen.insert(task_key(&a)) {
                 // prevent infinite loop
                 continue;
+            }
+            // Cleared before rendering, which leaves an empty list alone, so an argument these
+            // cannot resolve does not stop the walk.
+            if depends_only {
+                a.depends_post.clear();
+                a.wait_for.clear();
             }
             // Re-render runtime templates with usage values (including defaults)
             // so {{usage.*}} resolves before graph construction and freshness checks.
@@ -278,6 +333,7 @@ impl Deps {
                     .entry(task_key(&a))
                     .or_default()
                     .insert(task_key(&b));
+                declared_edges.push((task_key(&a), task_key(&b), TaskEdgeKind::Depends));
                 stack.push(b.clone());
             }
             for b in resolved.wait_for {
@@ -291,6 +347,7 @@ impl Deps {
                     .entry(task_key(&b))
                     .or_default()
                     .insert(task_key(&a));
+                declared_edges.push((task_key(&a), task_key(&b), TaskEdgeKind::DependsPost));
                 stack.push(b.clone());
             }
         }
@@ -350,6 +407,11 @@ impl Deps {
                 });
             if let Some(target_idx) = target_idx {
                 graph.update_edge(waiting_idx, target_idx, ());
+                declared_edges.push((
+                    waiting_key,
+                    task_key(&graph[target_idx]),
+                    TaskEdgeKind::WaitFor,
+                ));
             }
         }
         let cycles = find_cycles(&graph, cycle_limit);
@@ -401,7 +463,20 @@ impl Deps {
             tasks,
             post_dep_parents,
             creation_order,
+            roots,
+            declared_edges,
         })
+    }
+
+    /// The tasks the graph was built for, in the order they were named.
+    pub(crate) fn roots(&self) -> &[TaskKey] {
+        &self.roots
+    }
+
+    /// Every link a declaration of a task made, as the declaring task, the task it names and
+    /// the field that names it. A `wait_for` that matched no task of the graph made none.
+    pub(crate) fn declared_edges(&self) -> &[(TaskKey, TaskKey, TaskEdgeKind)] {
+        &self.declared_edges
     }
 
     /// Create a sub-graph that prunes tasks already completed by the caller.
@@ -857,6 +932,8 @@ mod tests {
             tasks: HashMap::new(),
             post_dep_parents,
             creation_order: Vec::new(),
+            roots: Vec::new(),
+            declared_edges: Vec::new(),
             tx,
         }
     }

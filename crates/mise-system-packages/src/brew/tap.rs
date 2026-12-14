@@ -1450,6 +1450,35 @@ end
         Ok(serde_json::from_str(&runner.read().await?)?)
     }
 
+    /// `option`, and the options Homebrew gives optional and recommended
+    /// dependencies, are what `[bootstrap.packages]` options are checked against.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn reads_declared_formula_options() -> Result<()> {
+        let Some(ruby) = test_ruby().await? else {
+            return Ok(());
+        };
+        let formula = formula_metadata(
+            &ruby,
+            "widget",
+            r#"
+class Widget < Formula
+  url "https://example.com/widget-1.0.tar.gz"
+  sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  option "with-extras", "Build the extras"
+  depends_on "libfoo" => :optional
+  depends_on "acme/tools/libbar" => :recommended
+end
+"#,
+        )
+        .await?;
+        assert_eq!(
+            formula.declared_options().collect::<Vec<_>>(),
+            ["with-extras", "with-libfoo", "without-libbar"]
+        );
+        Ok(())
+    }
+
     /// A tap's `bottle do` block becomes bottle files using Homebrew's URL rules.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]

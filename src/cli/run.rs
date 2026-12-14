@@ -128,7 +128,8 @@ pub(crate) struct Run {
     /// Counts committed changes between the base and head revisions, plus staged,
     /// unstaged, and untracked changes in the working tree when the head revision
     /// is the checked-out commit. Under a monorepo root (`monorepo_root = true`),
-    /// runs the tasks in the affected projects. Otherwise runs the tasks whose
+    /// runs the tasks in the affected projects, and tasks whose `depends` or
+    /// `sources` reach a change. Otherwise runs the tasks whose
     /// `sources` or defining config file include a changed file, and the tasks
     /// that declare no `sources`.
     #[usage(long)]
@@ -727,15 +728,31 @@ fn config_scope_dir(root: &std::path::Path, relative: &std::path::Path) -> PathB
         .unwrap_or_default()
 }
 
+/// What `--affected` prints about its selection.
+#[derive(Clone, Copy)]
+struct AffectedReport<'a> {
+    /// `--affected-explain`
+    explain: bool,
+    /// `--affected-json`
+    json: bool,
+    /// The arguments after `--`, which the run attaches to each selected task.
+    args_last: &'a [String],
+}
+
 async fn get_affected_task_list(
     config: &Arc<Config>,
     args: &[String],
     only: bool,
     revisions: crate::task::workspace::git::WorkspaceGitRevisions,
-    explain: bool,
-    json: Option<&[String]>,
+    report: AffectedReport<'_>,
     tags: TagSelection<'_>,
 ) -> Result<Vec<Task>> {
+    let AffectedReport {
+        explain,
+        json,
+        args_last,
+    } = report;
+    let json = json.then_some(args_last);
     let Some(workspace_root) = config.monorepo_root() else {
         return get_source_affected_task_list(config, args, only, revisions, explain, json, tags)
             .await;
@@ -817,6 +834,19 @@ async fn get_affected_task_list(
         .collect::<BTreeSet<_>>();
     let included_config_projects =
         included_config_projects(config, &workspace_root, &graph, &included_changes).await?;
+    let mut source_paths = regular_paths
+        .iter()
+        .filter(|path| {
+            !manifest_projects.contains_key(*path) && !lockfile_projects.contains_key(*path)
+        })
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    // Projects own a submodule as one path, but `sources` name the files in it.
+    source_paths.extend(
+        crate::task::task_affected::submodule_file_changes(&workspace_root, &changes)
+            .into_iter()
+            .filter(|path| !ignore.ignores(path)),
+    );
     let affected = graph.affected_projects_for_changes(
         &workspace_root,
         regular_paths,
@@ -825,27 +855,40 @@ async fn get_affected_task_list(
         &manifest_projects,
         &included_config_projects,
     )?;
-    let affected_roots = affected
-        .projects()
-        .map(|(id, _)| id)
-        .filter_map(|id| graph.get(id))
-        .map(|project| crate::file::desymlink_path(&workspace_root.join(&project.root)))
-        .collect::<BTreeSet<_>>();
+    let selection = crate::task::task_affected::MonorepoAffected::new(
+        &workspace_root,
+        &graph,
+        &affected,
+        included_changes,
+        source_paths,
+    );
 
     let args = affected_task_args(args);
-    let mut tasks = get_task_lists(config, &args, true, only, None, GlobalTasks::Include).await?;
+    // `--skip-deps` drops dependencies from the run, not from what a task needs, so load
+    // them for the selection and drop them afterwards.
+    let mut candidates =
+        get_task_lists(config, &args, true, false, None, GlobalTasks::Include).await?;
+    candidates.retain(|task| !task.global);
+    // Before the selection, so a task `--tag` leaves out has its dependencies left alone.
+    // Unlike a plain run, finding no task here is not an error: nothing affected may have one.
+    keep_tagged(config, &mut candidates, tags.tags, tags.no_cache).await?;
     // Restrict only the task-pattern matches. `Run::run` calls `resolve_depends`
     // after this returns, so prerequisites from unaffected projects remain intact.
-    tasks.retain(|task| {
-        !task.global
-            && task
-                .config_root
-                .as_deref()
-                .map(crate::file::desymlink_path)
-                .is_some_and(|root| affected_roots.contains(&root))
-    });
-    // Unlike a plain run, finding no task here is not an error: nothing affected may have one.
-    keep_tagged(config, &mut tasks, tags.tags, tags.no_cache).await?;
+    let mut tasks = Vec::new();
+    // One entry per selected task: two may share a name and differ in arguments.
+    let mut causes = Vec::new();
+    for mut task in candidates {
+        let Some(task_causes) = selection.select(&task, config, args_last).await else {
+            continue;
+        };
+        if only {
+            task.depends.clear();
+            task.depends_post.clear();
+            task.wait_for.clear();
+        }
+        tasks.push(task);
+        causes.push(task_causes);
+    }
     if let Some(args_last) = json {
         display_affected_json(
             config,
@@ -853,7 +896,10 @@ async fn get_affected_task_list(
             &workspace_root,
             &graph,
             &affected,
-            &tasks,
+            SelectedTasks {
+                tasks: &tasks,
+                causes: &causes,
+            },
             DependencyInspection {
                 skip_deps: only,
                 args_last,
@@ -861,7 +907,14 @@ async fn get_affected_task_list(
         )
         .await?;
     } else if explain {
-        display_affected_explanation(&revisions, &workspace_root, &graph, &affected, &tasks)?;
+        display_affected_explanation(
+            &revisions,
+            &workspace_root,
+            &graph,
+            &affected,
+            &tasks,
+            &causes,
+        )?;
     }
     Ok(tasks)
 }
@@ -1064,7 +1117,20 @@ struct AffectedProjectOutput<'a> {
 struct AffectedTaskOutput<'a> {
     name: &'a str,
     projects: Vec<&'a crate::task::workspace::ProjectId>,
-    dependencies: Vec<AffectedDependencyOutput<'a>>,
+    /// `null` when they cannot be resolved, which an empty list would not say.
+    dependencies: Option<Vec<AffectedDependencyOutput<'a>>>,
+    /// Why a task outside the affected projects was selected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasons: Option<&'a BTreeSet<crate::task::task_affected::AffectedTaskCause>>,
+}
+
+/// The tasks `--affected` selected in a monorepo.
+#[derive(Clone, Copy)]
+struct SelectedTasks<'a> {
+    tasks: &'a [Task],
+    /// Why each of `tasks` was selected, in their order; empty for one its affected
+    /// project selected.
+    causes: &'a [BTreeSet<crate::task::task_affected::AffectedTaskCause>],
 }
 
 async fn display_affected_json(
@@ -1073,9 +1139,10 @@ async fn display_affected_json(
     workspace_root: &std::path::Path,
     graph: &crate::task::workspace::WorkspaceProjectGraph,
     affected: &crate::task::workspace::AffectedProjects,
-    tasks: &[Task],
+    selected: SelectedTasks<'_>,
     inspection: DependencyInspection<'_>,
 ) -> Result<()> {
+    let SelectedTasks { tasks, causes } = selected;
     // A dependency can belong to any project, affected or not.
     let mut all_projects_by_root = BTreeMap::<PathBuf, Vec<_>>::new();
     for project in graph.projects() {
@@ -1113,15 +1180,27 @@ async fn display_affected_json(
         })
         .collect();
     let mut outputs = Vec::with_capacity(tasks.len());
-    for task in tasks {
-        let dependencies = affected_task_dependencies(config, task, inspection)
-            .await?
-            .into_iter()
-            .map(|dependency| AffectedDependencyOutput {
-                projects: Some(projects_of(&dependency)),
-                name: dependency.display_name,
-            })
-            .collect();
+    for (task, causes) in tasks.iter().zip(causes) {
+        let dependencies = match affected_task_dependencies(config, task, inspection).await {
+            Ok(dependencies) => Some(
+                dependencies
+                    .into_iter()
+                    .map(|dependency| AffectedDependencyOutput {
+                        projects: Some(projects_of(&dependency)),
+                        name: dependency.display_name,
+                    })
+                    .collect(),
+            ),
+            // A task its own declarations selected must not cost the rest of the report.
+            Err(err) if !causes.is_empty() => {
+                warn!(
+                    "--affected: cannot resolve the dependencies of {}: {err:#}",
+                    task.display_name
+                );
+                None
+            }
+            Err(err) => return Err(err),
+        };
         outputs.push(AffectedTaskOutput {
             name: &task.display_name,
             projects: task
@@ -1132,6 +1211,7 @@ async fn display_affected_json(
                 .cloned()
                 .unwrap_or_default(),
             dependencies,
+            reasons: (!causes.is_empty()).then_some(causes),
         });
     }
     let mut tasks = outputs;
@@ -1152,7 +1232,9 @@ fn display_affected_explanation(
     graph: &crate::task::workspace::WorkspaceProjectGraph,
     affected: &crate::task::workspace::AffectedProjects,
     tasks: &[Task],
+    causes: &[BTreeSet<crate::task::task_affected::AffectedTaskCause>],
 ) -> Result<()> {
+    use crate::task::task_affected::AffectedTaskCause;
     use crate::task::workspace::AffectedProjectReason;
 
     miseprintln!(
@@ -1199,7 +1281,7 @@ fn display_affected_explanation(
         "Affected tasks:{}",
         if tasks.is_empty() { " none" } else { "" }
     );
-    for task in tasks {
+    for (task, causes) in tasks.iter().zip(causes) {
         miseprintln!("  {}", display_affected_text(&task.display_name));
         if let Some(ids) = task
             .config_root
@@ -1209,6 +1291,25 @@ fn display_affected_explanation(
         {
             for id in ids {
                 miseprintln!("    affected project: {id}");
+            }
+        }
+        for cause in causes {
+            match cause {
+                AffectedTaskCause::ChangedSource { path } => {
+                    miseprintln!("    changed source: {}", display_affected_path(path));
+                }
+                AffectedTaskCause::AffectedDependency { task } => {
+                    miseprintln!(
+                        "    depends on affected task: {}",
+                        display_affected_text(task)
+                    );
+                }
+                AffectedTaskCause::ChangedPath { path } => {
+                    miseprintln!("    changed path: {}", display_affected_path(path));
+                }
+                AffectedTaskCause::GlobalPath { path } => {
+                    miseprintln!("    workspace-global path: {}", display_affected_path(path));
+                }
             }
         }
     }
@@ -1409,8 +1510,11 @@ impl Run {
                 &args,
                 self.skip_deps,
                 self.affected_revisions(),
-                self.affected_explain,
-                self.affected_json.then_some(self.args_last.as_slice()),
+                AffectedReport {
+                    explain: self.affected_explain,
+                    json: self.affected_json,
+                    args_last: &self.args_last,
+                },
                 TagSelection {
                     tags: &self.tag,
                     no_cache: self.no_cache,
@@ -2040,6 +2144,7 @@ impl Run {
                 injected,
                 covered,
                 env_resolved,
+                report_id,
             }))
             .catch_unwind()
             .await

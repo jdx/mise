@@ -166,6 +166,22 @@ impl SystemUse {
             return Ok(());
         }
 
+        // the options a later apply would read, from the config as now written
+        #[cfg(unix)]
+        {
+            let (config, unwritten) = if self.dry_run {
+                let change = system::UnwrittenPackages {
+                    path: &path,
+                    declared: &declared,
+                    written: &entries,
+                };
+                (config, Some(change))
+            } else {
+                (crate::config::Config::reset().await?, None)
+            };
+            system::attach_formula_options(&config, unwritten, &mut mgrs);
+        }
+
         // unlike `mise bootstrap packages apply apt:x`, an unavailable manager is not
         // an error here: writing apt: entries from a mac into a shared repo
         // config is the point of a declarative file. Say so (except in

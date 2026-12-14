@@ -240,6 +240,23 @@ fn codegen_registry(aqua_packages: &[RegistryPackageRow]) {
                 panic!("[{short}] 'version_order' must be explicitly set to 'source' or 'semver'")
             }
         };
+        let version_aliases = info
+            .get("version_aliases")
+            .map(|version_aliases| {
+                version_aliases
+                    .as_table()
+                    .unwrap()
+                    .iter()
+                    .map(|(from, to)| {
+                        format!(
+                            "({}, {})",
+                            raw_string_literal(from),
+                            raw_string_literal(to.as_str().unwrap())
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let aliases = info
             .get("aliases")
             .cloned()
@@ -578,8 +595,9 @@ fn codegen_registry(aqua_packages: &[RegistryPackageRow]) {
             })
             .unwrap_or_default();
         let rt = format!(
-            r#"RegistryTool{{short: "{short}", description: {description}, url: {url}, deprecated: {deprecated}, version_order: {version_order}, backends: &[{backends}], bins: &[{bins}], aliases: &[{aliases}], test: &{test}, os: &[{os}], idiomatic_files: &[{idiomatic_files}], detect: &[{detect}], overrides: &[{overrides}]}}"#,
+            r#"RegistryTool{{short: "{short}", description: {description}, url: {url}, deprecated: {deprecated}, version_order: {version_order}, version_aliases: &[{version_aliases}], backends: &[{backends}], bins: &[{bins}], aliases: &[{aliases}], test: &{test}, os: &[{os}], idiomatic_files: &[{idiomatic_files}], detect: &[{detect}], overrides: &[{overrides}]}}"#,
             version_order = version_order,
+            version_aliases = version_aliases.join(", "),
             description = description
                 .map(|d| format!("Some({})", raw_string_literal(&d)))
                 .unwrap_or("None".to_string()),

@@ -79,6 +79,11 @@ steps. A `merge = "missing"` template is the exception: it needs a secret only
 for a key the target lacks, which is known when apply reaches that entry, so an
 unavailable secret stops the run there and earlier changes stay.
 
+A dry run changes nothing, so `mise bootstrap --dry-run` and
+`mise bootstrap files apply --dry-run` do not stop at a `[bootstrap.files]`
+template whose secret is unavailable. They report it as not inspected and go on
+to preview everything else.
+
 `secret()` inserts the value as it is. It does not quote or escape it for a
 shell, JSON, TOML, or any other format, so the `.env` example above works only
 for values that fit on one line without quoting. Encode the value for the format

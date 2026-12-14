@@ -367,7 +367,7 @@ mise skills add https://github.mycompany.com/my-org/my-repo/tree/main/skills/rev
 mise reads the repository through `https://<host>/api/v3`
 (`https://api.<host>` for a `*.ghe.com` host) with the
 [token it resolves for the host](/dev-tools/github-tokens.html#github-enterprise).
-`ref`, `version`, `patches` and `mise.lock` work as they do for github.com.
+`ref`, `version`, `exclude`, `patches` and `mise.lock` work as they do for github.com.
 Anyone else who uses the config needs the host listed too.
 
 #### Other git repositories {#git-skills}
@@ -484,7 +484,7 @@ skills in `mise skills upgrade` moves the whole entry.
   of its skills.
 - Two directory entries of one config file cannot hold a skill of the same
   name. Across files, the file that ranks higher wins.
-- `ref` and `version` work as for a single skill.
+- `ref`, `version` and `exclude` work as for a single skill.
 - Projects of a [monorepo](/tasks/monorepo.html) share a lockfile. Where several
   take the same directory with the same `ref` or `version`, they stand at one
   commit: `mise skills upgrade` in one moves it for all of them. That upgrade
@@ -516,6 +516,38 @@ longer ones: where `v2` is the only release whose version is `2`, `version =
 listed newest wins. The release needs no assets, because mise reads the skill
 from the source at its tag. A skill takes `ref` or `version`, not both. Tags
 with no GitHub release, and other tag prefixes such as `cli-2.0.0`, need `ref`.
+
+#### Leaving files out {#excluding-skill-files}
+
+`exclude` keeps some of a repository skill's files out of the skill mise links,
+such as scripts you don't want an agent to run, or large references you don't
+need:
+
+```toml
+[skills.pdf]
+source = "github:anthropics/skills"
+ref = "main"
+exclude = ["scripts/**"]
+```
+
+Each entry is a glob matched against paths relative to the skill's directory,
+with `/` between their parts. `*` stays within one name and `**` crosses
+directories, so `*.md` matches the Markdown files at the top of the skill and
+`**/*.md` matches all of them. A glob that matches a directory leaves out
+everything in it. A glob that matches `SKILL.md` is an error, so write one such
+as `refs/**/*.md` to leave out other Markdown files. On a directory entry
+(`path = "skills/*"`) the globs apply to each of its skills. On a single skill,
+mise warns when a glob matches nothing.
+
+`exclude` limits which files are in the linked skill, not what its instructions
+say: `SKILL.md` may still tell the agent to run a script that is not there. It
+is not a sandbox either. The full skill stays in mise's data directory, which is
+what `mise.lock` pins, and `mise skills sync` links a copy without the excluded
+files. `mise skills ls --json` lists what was left out under `excluded`. After
+you change `exclude`, run `mise install` and then `mise skills sync`.
+
+`exclude` applies before [`patches`](#patching-skills), so a patch cannot change
+a file that was left out.
 
 #### Patching a fetched skill {#patching-skills}
 
@@ -618,7 +650,8 @@ The directory holds `SKILL.md`. A relative path starts at the
 [config root](/configuration.html#config-root) of the file
 that declares it, which for a project's `mise.toml` is the directory it is in,
 and for the global config is your home directory. Absolute paths and a leading
-`~` work too. It takes no `path`, `ref`, `version`, `patches` or `frontmatter`, and
+`~` work too. It takes no `path`, `ref`, `version`, `exclude`, `patches` or
+`frontmatter`, and
 `mise outdated` and `mise skills upgrade` leave it alone.
 
 Name the directory itself: a source that goes through a link `mise skills sync`

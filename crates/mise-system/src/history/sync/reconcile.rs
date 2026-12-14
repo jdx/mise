@@ -22,6 +22,7 @@ use eyre::Result;
 use serde::{Deserialize, Serialize};
 
 use super::state::{SyncRecord, SyncState};
+use crate::history::manifest::Manifest;
 use crate::history::shadow::HistoryRepo;
 
 /// A blob with its mode.
@@ -211,6 +212,7 @@ pub(crate) fn reconcile(
     upstream: &Upstream,
     state: &SyncState,
     unsaved: &BTreeSet<String>,
+    manifest: &Manifest,
 ) -> Result<Vec<PathPlan>> {
     let mut paths: BTreeSet<&String> = BTreeSet::new();
     paths.extend(shared.keys());
@@ -340,7 +342,8 @@ pub(crate) fn reconcile(
                 }
             }
             (true, true) => {
-                let merged = merge(repo, a.as_ref(), s, t)?;
+                let union = manifest.union_merges(branch_path);
+                let merged = merge(repo, a.as_ref(), s, t, union)?;
                 match merged {
                     Merged::Clean(object) => {
                         let object_version = version(object.as_ref());
@@ -422,6 +425,7 @@ fn merge(
     base: Option<&Object>,
     ours: Option<&Object>,
     theirs: Option<&Object>,
+    union: bool,
 ) -> Result<Merged> {
     Ok(match (ours, theirs) {
         (None, None) => Merged::Clean(None),
@@ -443,7 +447,7 @@ fn merge(
             let base_bytes = repo.cat_object(&base.1)?;
             let ours_bytes = repo.cat_object(&o.1)?;
             let theirs_bytes = repo.cat_object(&t.1)?;
-            match repo.merge3(&base_bytes, &ours_bytes, &theirs_bytes)? {
+            match repo.merge3(&base_bytes, &ours_bytes, &theirs_bytes, union)? {
                 Some(merged) => {
                     let oid = repo.transient_blob_id(&merged)?;
                     // Merge the executable bit relative to the base too. OR-ing
@@ -483,7 +487,7 @@ mod tests {
         let ours = ("120000".into(), repo.hash_blob(b"local-target").unwrap());
         let theirs = ("100644".into(), repo.hash_blob(b"remote contents").unwrap());
         assert!(matches!(
-            merge(&repo, None, Some(&ours), Some(&theirs)).unwrap(),
+            merge(&repo, None, Some(&ours), Some(&theirs), false).unwrap(),
             Merged::Conflict(ConflictKind::TypeChange)
         ));
     }
@@ -495,12 +499,12 @@ mod tests {
         let ours = ("120000".into(), repo.hash_blob(b"local-target").unwrap());
         let theirs = ("120000".into(), repo.hash_blob(b"remote-target").unwrap());
         assert!(matches!(
-            merge(&repo, None, Some(&ours), Some(&theirs)).unwrap(),
+            merge(&repo, None, Some(&ours), Some(&theirs), false).unwrap(),
             Merged::Conflict(ConflictKind::LinkTarget)
         ));
         let file = ("100644".into(), theirs.1.clone());
         assert!(matches!(
-            merge(&repo, None, Some(&ours), Some(&file)).unwrap(),
+            merge(&repo, None, Some(&ours), Some(&file), false).unwrap(),
             Merged::Conflict(ConflictKind::TypeChange)
         ));
     }
@@ -547,6 +551,7 @@ mod tests {
                     },
                     &[("tracked/home/script".into(), state)].into(),
                     &BTreeSet::new(),
+                    &Manifest::default(),
                 )
                 .unwrap();
                 let merged = plans[0].publish.as_ref().unwrap().as_ref().unwrap();
@@ -588,17 +593,41 @@ mod tests {
                 },
             )]
             .into();
-            let first = reconcile(&repo, &shared, &incoming, &state, &BTreeSet::new()).unwrap();
+            let first = reconcile(
+                &repo,
+                &shared,
+                &incoming,
+                &state,
+                &BTreeSet::new(),
+                &Manifest::default(),
+            )
+            .unwrap();
             assert!(first[0].is_noop());
             assert_eq!(first[0].next.acknowledged, local);
             let state = [(path.clone(), first[0].next.clone())].into();
-            let repeated = reconcile(&repo, &shared, &incoming, &state, &BTreeSet::new()).unwrap();
+            let repeated = reconcile(
+                &repo,
+                &shared,
+                &incoming,
+                &state,
+                &BTreeSet::new(),
+                &Manifest::default(),
+            )
+            .unwrap();
             assert!(repeated.iter().all(PathPlan::is_noop));
             let files = Upstream {
                 files: [(path.clone(), obj("new-file"))].into(),
                 commit: Some("files-head".into()),
             };
-            let next = reconcile(&repo, &shared, &files, &state, &BTreeSet::new()).unwrap();
+            let next = reconcile(
+                &repo,
+                &shared,
+                &files,
+                &state,
+                &BTreeSet::new(),
+                &Manifest::default(),
+            )
+            .unwrap();
             assert!(next[0].conflict.is_none());
             assert!(next[0].publish.is_none());
             assert_eq!(next[0].apply, Some(Some(obj("new-file"))));
@@ -622,6 +651,7 @@ mod tests {
             &upstream,
             &BTreeMap::new(),
             &BTreeSet::new(),
+            &Manifest::default(),
         )
         .unwrap();
         assert_eq!(plans.len(), 1);
@@ -639,6 +669,7 @@ mod tests {
             &upstream,
             &BTreeMap::new(),
             &BTreeSet::new(),
+            &Manifest::default(),
         )
         .unwrap();
         assert!(plans[0].conflict.is_none());
@@ -659,7 +690,15 @@ mod tests {
             },
         )]
         .into();
-        let plans = reconcile(&repo, &shared, &upstream, &state, &BTreeSet::new()).unwrap();
+        let plans = reconcile(
+            &repo,
+            &shared,
+            &upstream,
+            &state,
+            &BTreeSet::new(),
+            &Manifest::default(),
+        )
+        .unwrap();
         assert!(plans[0].apply.is_none());
         assert_eq!(plans[0].skipped.as_deref(), Some(NESTED_NOT_SHARED));
         // content acknowledged here that became a repository upstream: the
@@ -671,7 +710,15 @@ mod tests {
             commit: Some("upstream".into()),
         };
         let state = [(path(), rec(Some("plain"), Some("plain"), Some("plain")))].into();
-        let plans = reconcile(&repo, &plain, &upstream, &state, &BTreeSet::new()).unwrap();
+        let plans = reconcile(
+            &repo,
+            &plain,
+            &upstream,
+            &state,
+            &BTreeSet::new(),
+            &Manifest::default(),
+        )
+        .unwrap();
         assert!(plans[0].apply.is_none());
         assert!(plans[0].conflict.is_none());
         assert_eq!(plans[0].skipped.as_deref(), Some(NESTED_NOT_SHARED));
@@ -693,8 +740,15 @@ mod tests {
             files: [(path(), pointer("aaaa"))].into(),
             commit: Some("upstream".into()),
         };
-        let plans =
-            reconcile(&repo, &plain, &upstream, &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        let plans = reconcile(
+            &repo,
+            &plain,
+            &upstream,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &Manifest::default(),
+        )
+        .unwrap();
         assert!(plans[0].skipped.is_none());
         assert!(plans[0].conflict.is_some());
         assert!(plans[0].apply.is_none());
@@ -709,6 +763,7 @@ mod tests {
             &upstream,
             &BTreeMap::new(),
             &BTreeSet::new(),
+            &Manifest::default(),
         )
         .unwrap();
         assert!(plans[0].is_noop());
@@ -731,7 +786,15 @@ mod tests {
         )]
         .into();
         let shared = [("tracked/home/script".into(), changed.clone())].into();
-        let plans = reconcile(&repo, &shared, &upstream, &state, &BTreeSet::new()).unwrap();
+        let plans = reconcile(
+            &repo,
+            &shared,
+            &upstream,
+            &state,
+            &BTreeSet::new(),
+            &Manifest::default(),
+        )
+        .unwrap();
         assert_eq!(plans[0].publish, Some(Some(changed)));
         assert!(plans[0].apply.is_none());
         // Without a baseline, differing modes need adoption even with identical bytes.
@@ -741,6 +804,7 @@ mod tests {
             &upstream,
             &SyncState::new(),
             &BTreeSet::new(),
+            &Manifest::default(),
         )
         .unwrap();
         assert_eq!(
@@ -780,7 +844,15 @@ mod tests {
             .iter()
             .map(|(p, r)| (p.to_string(), r.clone()))
             .collect();
-        reconcile(repo, &shared, &upstream, &state, &BTreeSet::new()).unwrap()
+        reconcile(
+            repo,
+            &shared,
+            &upstream,
+            &state,
+            &BTreeSet::new(),
+            &Manifest::default(),
+        )
+        .unwrap()
     }
 
     #[test]
