@@ -293,6 +293,7 @@ impl Doctor {
         self.analyze_plugin_drift(&config);
         self.analyze_backend_mismatches().await;
         self.analyze_system_deps(ts).await;
+        self.analyze_deprecated_tools(ts);
         self.analyze_new_version().await;
         self.analyze_tool_updates().await;
         #[cfg(all(windows, feature = "self_update"))]
@@ -446,6 +447,7 @@ impl Doctor {
             self.analyze_plugin_drift(&config);
             if let Ok(ts) = config.get_toolset().await {
                 self.analyze_system_deps(ts).await;
+                self.analyze_deprecated_tools(ts);
             }
         }
 
@@ -542,6 +544,18 @@ impl Doctor {
                 self.warnings.push(msg);
             }
         }
+    }
+
+    /// Installing a tool the registry marks `deprecated` warns once, and a tool nobody maintains
+    /// has no new release to install, so whoever already has it would never be told.
+    fn analyze_deprecated_tools(&mut self, ts: &Toolset) {
+        self.warnings.extend(
+            ts.versions
+                .keys()
+                .filter_map(|ba| ba.registry_deprecation())
+                .unique()
+                .map(|(short, reason)| format!("{short} is deprecated: {reason}")),
+        );
     }
 
     /// Both outputs render `self.warnings`, so a check only one path runs is a hole in the other.

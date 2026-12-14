@@ -785,6 +785,20 @@ impl BackendArg {
         REGISTRY.get(&self.registry_short())
     }
 
+    /// The registry's `deprecated` notice for this tool: its shorthand and why not to use it.
+    ///
+    /// Only when the resolved backend is one of the entry's own, so a plugin that overrides
+    /// the shorthand is not told about a CLI it doesn't install.
+    pub fn registry_deprecation(&self) -> Option<(&'static str, &'static str)> {
+        let tool = self.registry_tool()?;
+        let reason = tool.deprecated?;
+        let full = self.full_without_opts();
+        tool.backends
+            .iter()
+            .any(|rb| split_bracketed_opts(rb.full).map_or(rb.full, |(name, _)| name) == full)
+            .then_some((tool.short, reason))
+    }
+
     fn has_explicit_backend_identifier(&self) -> bool {
         self.resolution.explicit && self.short.contains(':')
     }
@@ -1551,6 +1565,29 @@ mod tests {
 
         let explicit: BackendArg = "vfox:jdx/vfox-tiny".into();
         assert!(explicit.registry_tool().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_registry_deprecation_follows_the_resolved_backend() {
+        let _config = Config::get().await.unwrap();
+
+        let (short, reason) = BackendArg::from("actionlint")
+            .registry_deprecation()
+            .unwrap();
+        assert_eq!(short, "actionlint");
+        assert!(reason.contains("jactionlint"), "{reason}");
+
+        assert!(
+            BackendArg::from("jactionlint")
+                .registry_deprecation()
+                .is_none()
+        );
+        // a plugin that takes over the shorthand installs something else
+        let overridden = BackendArg::new(
+            "actionlint".to_string(),
+            Some("asdf:actionlint".to_string()),
+        );
+        assert!(overridden.registry_deprecation().is_none());
     }
 
     #[tokio::test]

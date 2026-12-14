@@ -13,9 +13,10 @@ use mise_util::redactions::redact_output_in_arg;
 /// Show information about a tool
 ///
 /// Shows the tool's backend, its description and project URL when known, the
-/// installed, active, and requested versions, the config file that requests it,
-/// its tool options, and the backend's security features. Pass a field flag
-/// such as `--backend` to print one field, or `--json` for all of them.
+/// registry's notice when it marks the tool deprecated, the installed, active,
+/// and requested versions, the config file that requests it, its tool options,
+/// and the backend's security features. Pass a field flag such as `--backend`
+/// to print one field, or `--json` for all of them.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
@@ -117,6 +118,9 @@ impl Tool {
             backend: redact(&ba.full()),
             description: description.map(|d| redact(&d)),
             url: ba.registry_tool().and_then(|rt| rt.url).map(str::to_string),
+            deprecated: ba
+                .registry_deprecation()
+                .map(|(_, reason)| reason.to_string()),
             installed_versions: ts
                 .list_installed_versions(&config)
                 .await?
@@ -243,6 +247,9 @@ impl Tool {
             if let Some(url) = info.url {
                 table.push(("URL:", url));
             }
+            if let Some(deprecated) = info.deprecated {
+                table.push(("Deprecated:", deprecated));
+            }
             // Bold currently active versions within the installed list for clarity
             let active_set = info
                 .active_versions
@@ -330,6 +337,8 @@ struct ToolInfo {
     backend: String,
     description: Option<String>,
     url: Option<String>,
+    /// Why the registry says not to use this tool, and what to use instead
+    deprecated: Option<String>,
     installed_versions: Vec<String>,
     requested_versions: Option<Vec<String>>,
     active_versions: Option<Vec<String>>,

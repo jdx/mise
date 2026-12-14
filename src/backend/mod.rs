@@ -12,7 +12,7 @@ use tokio::sync::Mutex as TokioMutex;
 
 use jiff::{SignedDuration, Timestamp};
 
-use crate::args::{BackendArg, ToolVersionType, split_bracketed_opts};
+use crate::args::{BackendArg, ToolVersionType};
 use crate::cmd::CmdLineRunner;
 use crate::config::config_file::config_root;
 use crate::config::{Config, Settings, SettingsExt, global_config_path};
@@ -6320,19 +6320,9 @@ pub trait Backend: Debug + Send + Sync {
         if tv.request.uses_resolved_version_as_pathname() {
             crate::toolset::tool_request::validate_installable_version(&tv.version)?;
         }
-        // Read the entry through the BackendArg so a tool alias reaches it, and only warn
-        // when the resolved backend is one of its own, so a plugin that overrides the
-        // shorthand doesn't get a warning about a CLI it doesn't install.
-        if let Some((rt, reason)) = self
-            .ba()
-            .registry_tool()
-            .and_then(|rt| rt.deprecated.map(|reason| (rt, reason)))
-            && rt.backends.iter().any(|rb| {
-                split_bracketed_opts(rb.full).map_or(rb.full, |(name, _)| name)
-                    == self.ba().full_without_opts()
-            })
-        {
-            warn_once!("{} is deprecated: {reason}", rt.short);
+        // Read through the BackendArg so a tool alias reaches the registry entry.
+        if let Some((short, reason)) = self.ba().registry_deprecation() {
+            warn_once!("{short} is deprecated: {reason}");
         }
         // Toolset installs preflight these options before doing any work, but direct callers
         // such as `install-into` must be protected here too, before `prepare_install_version`,
