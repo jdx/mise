@@ -1164,7 +1164,23 @@ pub fn parse_http_date(raw: &str) -> Option<jiff::Timestamp> {
     let raw = raw.trim();
     // jiff also takes whitespace around the colons (`23:59 :60`), so look at
     // the date with it removed. A minute of 60 is rejected by jiff anyway.
-    let compact: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    // RFC 2822 comments such as `(note:60)` are not part of the time, so they
+    // are left out too.
+    let mut depth = 0usize;
+    let compact: String = raw
+        .chars()
+        .filter(|&c| {
+            match c {
+                '(' => depth += 1,
+                ')' if depth > 0 => {
+                    depth -= 1;
+                    return false;
+                }
+                _ => {}
+            }
+            depth == 0 && !c.is_ascii_whitespace()
+        })
+        .collect();
     let leap_second = compact.match_indices(":60").any(|(i, _)| {
         !compact[i + 3..]
             .chars()

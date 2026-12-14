@@ -1507,6 +1507,17 @@ fn http_dates_with_a_leap_second_are_not_ordered() {
     assert_eq!(parse_http_date("Sat, 31 Dec 2016 23 : 59 : 60 GMT"), None);
     assert_eq!(parse_http_date("Sat, 31 Dec 2016 23:59:60 +0000"), None);
     assert!(parse_http_date("Sat, 31 Dec 2016 23 : 59 : 59 GMT").is_some());
+    // A comment is not the time, so `:60` inside one is not a leap second.
+    assert!(parse_http_date("Sat, 31 Dec 2016 23:59:59 GMT (note:60)").is_some());
+    assert!(parse_http_date("Sat, 31 Dec 2016 23:59:59 GMT (a (b:60))").is_some());
+    assert_eq!(
+        parse_http_date("Sat, 31 Dec 2016 23:59:60 GMT (note)"),
+        None
+    );
+    assert!(is_strong_last_modified(
+        "Sat, 31 Dec 2016 23:59:59 GMT (note:60)",
+        "Sun, 01 Jan 2017 00:00:59 GMT"
+    ));
     assert!(!is_strong_last_modified(
         "Sat, 31 Dec 2016 23:59 :60 GMT",
         "Sun, 01 Jan 2017 00:00:59 GMT"
