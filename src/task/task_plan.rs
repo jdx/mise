@@ -121,6 +121,8 @@ impl TaskPlan {
             edges: vec![],
         };
         let mut ids: HashMap<TaskKey, usize> = HashMap::new();
+        // The env each call inherited, by its id.
+        let mut inherited_env: Vec<Vec<EnvDirective>> = vec![];
         // Each graph to add: the tasks it is built for and, for the tasks of a `run` entry,
         // the call and the entry that start them, and the env of that call, which every task
         // of the graph inherits.
@@ -129,11 +131,18 @@ impl TaskPlan {
             let deps = Deps::new_for_inspection(config, tasks).await?;
             for task in deps.all_in_creation_order() {
                 let key = task_key(task);
-                if ids.contains_key(&key) {
+                if let Some(&id) = ids.get(&key) {
+                    // The run starts a call once, with the env of whichever task reaches it
+                    // first, which the plan cannot tell. Its templated entries were rendered
+                    // with one of them.
+                    if inherited_env[id] != inherited {
+                        note_other_env(&mut plan.tasks[id], task);
+                    }
                     continue;
                 }
                 let id = plan.tasks.len();
                 ids.insert(key, id);
+                inherited_env.push(inherited.clone());
                 let task = task.derive_env(&inherited);
                 let mut planned = planned_task(config, id, &task).await?;
                 // A task `task.skip` names does not run, so its `run` starts nothing.
@@ -246,6 +255,29 @@ fn unrendered(field: &'static str, patterns: &[String]) -> Vec<Unresolved> {
         .collect()
 }
 
+/// Records that `task`, already planned as `planned`, is also started with another env.
+fn note_other_env(planned: &mut PlannedTask, task: &Task) {
+    const REASON: &str = "more than one task starts this one, each with a different environment, \
+                          and the entry is rendered with that of whichever starts it first";
+    if planned.skipped || task.file.is_some() {
+        return;
+    }
+    for entry in task.run().iter().filter(|entry| entry.has_tera_template()) {
+        let value = entry_text(entry);
+        let noted = planned
+            .unresolved
+            .iter()
+            .any(|u| u.field == "run" && u.value == value);
+        if !noted {
+            planned.unresolved.push(Unresolved {
+                field: "run",
+                value,
+                reason: REASON.to_string(),
+            });
+        }
+    }
+}
+
 /// The env a `depends`, `depends_post` or `run` entry set for the call. mise marks those
 /// values as rendered by the declaring task, which tells them from the task's own `env`.
 fn entry_env(task: &Task) -> BTreeMap<String, String> {
@@ -261,13 +293,15 @@ fn entry_env(task: &Task) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// The values the task's `env` adds to its environment, when they can be read off the
-/// declarations: each is a plain `KEY = "text"`. `None` for anything mise has to evaluate
-/// (a template, a `$VAR`, a file, a script), which happens when the task runs.
-fn literal_env(task: &Task) -> Option<Vec<(String, String)>> {
-    task.render_env_directives()
+/// The values of `directives`, when they can be read off the declarations: each is a plain
+/// `KEY = "text"`. `None` for anything mise has to evaluate (a template, a `$VAR`, a file, a
+/// script), which can run commands.
+fn literal_values(
+    directives: impl IntoIterator<Item = EnvDirective>,
+) -> Option<Vec<(String, String)>> {
+    directives
         .into_iter()
-        .map(|(directive, _)| match directive {
+        .map(|directive| match directive {
             EnvDirective::Val(key, value, options)
                 if !value.contains('$')
                     && (options.rendered != Rendered::No || !contains_template_syntax(&value)) =>
@@ -277,6 +311,19 @@ fn literal_env(task: &Task) -> Option<Vec<(String, String)>> {
             _ => None,
         })
         .collect()
+}
+
+/// The values the task's `env` adds to its environment, when no evaluation is needed.
+fn literal_env(task: &Task) -> Option<Vec<(String, String)>> {
+    literal_values(task.render_env_directives().into_iter().map(|(d, _)| d))
+}
+
+/// Whether the task's own `vars` are plain text. Building the template context evaluates
+/// them, so it is built only when they are.
+fn vars_are_literal(task: &Task) -> bool {
+    let vars = task.vars.0.iter().cloned();
+    let overlay = task.overlay_vars.iter().map(|(d, _)| d.clone());
+    literal_values(vars.chain(overlay)).is_some()
 }
 
 /// The tasks each `{ task = "..." }` and `{ tasks = [...] }` entry of the task's `run` starts,
@@ -310,6 +357,16 @@ async fn run_entry_tasks(
                 });
                 continue;
             };
+            if !vars_are_literal(task) {
+                unresolved.push(Unresolved {
+                    field: "run",
+                    value: entry_text(raw),
+                    reason: "it is rendered with the task's `vars`, which are resolved when the \
+                             task runs"
+                        .to_string(),
+                });
+                continue;
+            }
             if tera.is_none() {
                 let mut ctx = task.tera_ctx_for_usage(config).await?;
                 let usage = parse_usage_values_for_inspection(config, task).await?;

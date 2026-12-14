@@ -128,6 +128,25 @@ run = "true"
 [tasks.spaced]
 run = [{ task = "compile", args = ["app"], env = { MODE = "hello world" } }]
 
+[tasks.varexec]
+vars = { X = "{{ exec(command='touch ran-vars; echo lint') }}" }
+run = [{ task = "{{vars.X}}" }]
+
+[tasks.varplain]
+vars = { X = "lint" }
+run = [{ task = "{{vars.X}}" }]
+
+[tasks.both]
+depends = ["one", "two"]
+
+[tasks.one]
+env = { TARGET = "one" }
+run = [{ task = "inherits" }]
+
+[tasks.two]
+env = { TARGET = "two" }
+run = [{ task = "inherits" }]
+
 [tasks.execs]
 run = [{ task = "{{ exec(command='touch ran-exec; echo lint') }}" }]
 
@@ -168,6 +187,18 @@ mise tasks plan --json execs >plan.json
 assert "jq -c '[.tasks[].name]' plan.json" '["execs"]'
 assert "jq -c '.tasks[0].unresolved[0] | [.field, (.reason | test(\"planning runs none\"))]' plan.json" '["run",true]'
 assert "ls | grep -c '^ran-' || true" "0"
+
+# Nor are a task's `vars` evaluated to render one; plain ones are used.
+mise tasks plan --json varexec >plan.json
+assert "jq -c '[[.tasks[].name], .tasks[0].unresolved[0].field]' plan.json" '[["varexec"],"run"]'
+assert "ls | grep -c '^ran-' || true" "0"
+mise tasks plan --json varplain >plan.json
+assert "jq -c '[.tasks[].name]' plan.json" '["varplain","lint"]'
+
+# A task two others start with different env runs once, with the env of whichever comes
+# first, so its templated entry is not certain.
+mise tasks plan --json both >plan.json
+assert "jq -c '.tasks[] | select(.name == \"inherits\") | [.unresolved[].field]' plan.json" '["run"]'
 
 # The text form keeps argument boundaries.
 assert_contains "mise tasks plan compile 'a b'" "compile 'a b'"

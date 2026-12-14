@@ -21,7 +21,9 @@ use crate::task::task_plan::{OutputsKind, PlannedTask, TaskPlan};
 /// the task runs is listed as unresolved instead of being left out silently.
 ///
 /// No task runs and no tool is installed. Config files are loaded as they are
-/// for any mise command, so `[env]` and templates in them are evaluated.
+/// for any mise command, so `[env]` and templates in them are evaluated. The
+/// plan does not check which tasks are up to date: it lists a task the run
+/// would skip, and the tasks its `run` starts, like any other.
 ///
 /// See https://mise.jdx.dev/tasks/architecture.html#plan-a-run
 #[derive(Debug, usage_rs::Args)]
