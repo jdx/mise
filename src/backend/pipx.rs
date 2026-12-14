@@ -881,6 +881,10 @@ impl Backend for PIPXBackend {
                         "{} dependency graph unavailable; installing with version-only resolution: {error}",
                         self.ba.short
                     );
+                    // Not with `indexes` or `sources`, which have no version-only
+                    // install.
+                    tv.uv_graph_unavailable =
+                        !PipxOptions::new(&request_options).has_index_options();
                     return Ok(tv);
                 }
             }
@@ -946,7 +950,8 @@ impl Backend for PIPXBackend {
                 // installation that does not exist.
                 if !selected_python
                     && !locked
-                    && !crate::lockfile::generation_will_lock_graph(config, tv)?
+                    && (tv.uv_graph_unavailable
+                        || !crate::lockfile::generation_will_lock_graph(config, tv)?)
                     && self.is_version_installed(config, tv, check_symlink)
                 {
                     return Ok(true);

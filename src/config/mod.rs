@@ -109,9 +109,14 @@ pub(crate) fn tool_config_locked_once_saved(config_files: &ConfigMap, path: &Pat
     }
     // Discovery does not list a global config that does not exist yet.
     let is_global = is_global_config_write(path);
-    // Not `config_root` for such a file: it would cache a project root for it.
-    let root = if is_global && !is_conf_d_folder_file(path) {
-        env::MISE_GLOBAL_CONFIG_ROOT.to_path_buf()
+    let root = if is_global {
+        // A folder fragment is its own root, spelled as discovery will find it.
+        // `config_root` would cache a project root for an undiscovered file.
+        let spelled = global_folder_fragment(path).unwrap_or_else(|| path.to_path_buf());
+        match spelled.parent() {
+            Some(folder) if is_conf_d_folder_file(&spelled) => folder.to_path_buf(),
+            _ => env::MISE_GLOBAL_CONFIG_ROOT.to_path_buf(),
+        }
     } else {
         config_file::config_root::config_root(path)
     };
