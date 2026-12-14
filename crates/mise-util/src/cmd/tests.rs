@@ -1314,3 +1314,15 @@ fn only_the_recorded_processes_are_killed_once_a_pid_is_taken_over() {
     );
     assert!(spared);
 }
+
+#[cfg(unix)]
+#[test]
+fn an_untracked_command_leaves_no_earlier_entry_under_its_pid() {
+    // No process has this PID.
+    let pid = u32::MAX - 1;
+    let earlier = super::RunningPidGuard::new(Some(pid));
+    super::claim_untracked_pid(pid);
+    let listed = super::RUNNING_PIDS.lock().unwrap().contains_key(&pid);
+    drop(earlier);
+    assert!(!listed);
+}

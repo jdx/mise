@@ -553,6 +553,15 @@ fn claim_pid(pid: u32) -> CommandId {
     (pid, *generation)
 }
 
+/// [`claim_pid`] for a command that is not listed in [`RUNNING_PIDS`]. An entry
+/// still there belongs to an earlier command, which can no longer remove it.
+#[cfg(unix)]
+fn claim_untracked_pid(pid: u32) -> CommandId {
+    let mut pids = RUNNING_PIDS.lock().unwrap();
+    pids.remove(&pid);
+    claim_pid(pid)
+}
+
 /// The newest command started under `pid`.
 fn current_command(pid: u32) -> CommandId {
     let generations = PID_GENERATIONS.lock().unwrap();
@@ -2804,6 +2813,7 @@ impl<'a> CmdLineRunner<'a> {
         let timeout_guard = self
             .timeout
             .map(|t| TimeoutGuard::new(t, cp.id(), self.interruptible()));
+        #[cfg(unix)]
         let command = current_command(cp.id());
         let status = cp.wait()?;
         let timed_out_by_exit = timed_out_at_exit(timeout_guard.as_ref());
@@ -2843,7 +2853,7 @@ impl<'a> CmdLineRunner<'a> {
         let id = cp.id;
         // Not tracked, but its PID may have been an earlier command's.
         #[cfg(unix)]
-        let command = claim_pid(id);
+        let command = claim_untracked_pid(id);
         if is_cancelled() {
             #[cfg(unix)]
             signal_process_tree(id, nix::sys::signal::SIGINT);
