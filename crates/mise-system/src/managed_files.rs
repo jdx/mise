@@ -255,11 +255,9 @@ pub fn prepare_status_requests_from_config(
 )> {
     let mut files = vec![];
     let mut unavailable = vec![];
+    // entries left unrendered, whose declarations are still validated
+    let mut uninspected = vec![];
     let mut directories = directories_from_config(config)?;
-    let directory_states = directories
-        .iter()
-        .map(|directory| (directory.path.as_path(), directory.state))
-        .collect::<std::collections::HashMap<_, _>>();
     for (path, (file, base, origin)) in merged_files_from_config(config)? {
         let state = file.state;
         let phase = file.phase;
@@ -274,13 +272,6 @@ pub fn prepare_status_requests_from_config(
         ) {
             Ok(file) => files.push(file),
             Err(error) if super::secrets::is_unavailable(&error) => {
-                if directory_states.contains_key(path.as_path()) {
-                    bail!(
-                        "managed system path '{}' is declared as both a file and a directory",
-                        path.display()
-                    );
-                }
-                validate_present_ancestors(&path, state, &directory_states)?;
                 // the entry skips the principal checks of the files step
                 validate_numeric_ids("file", &path, owner.as_deref(), group.as_deref())?;
                 unavailable.push(
@@ -293,12 +284,22 @@ pub fn prepare_status_requests_from_config(
                     .with_origin(origin)
                     .with_file_phase(phase),
                 );
+                uninspected.push((path, state, phase));
             }
             Err(error) => return Err(error),
         }
     }
     ignore_unsupported_account_principals(config, &mut files, &mut directories);
-    validate_requests(&files, &directories)?;
+    let layout = files
+        .iter()
+        .map(declared_layout)
+        .chain(
+            uninspected
+                .iter()
+                .map(|(path, state, phase)| (path.as_path(), *state, *phase)),
+        )
+        .collect::<Vec<_>>();
+    validate_layout(&layout, &directories)?;
     Ok((files, directories, unavailable))
 }
 
@@ -571,34 +572,46 @@ fn validate_requests(
     files: &[ManagedFileRequest],
     directories: &[ManagedDirectoryRequest],
 ) -> Result<()> {
+    let files = files.iter().map(declared_layout).collect::<Vec<_>>();
+    validate_layout(&files, directories)
+}
+
+/// Where a file entry is declared to be and when it is applied, which is known
+/// without rendering it.
+type DeclaredFile<'a> = (&'a Path, ManagedState, ManagedFilePhase);
+
+fn declared_layout(file: &ManagedFileRequest) -> DeclaredFile<'_> {
+    (&file.path, file.declared_state(), file.phase)
+}
+
+fn validate_layout(
+    files: &[DeclaredFile<'_>],
+    directories: &[ManagedDirectoryRequest],
+) -> Result<()> {
     let directory_states = directories
         .iter()
         .map(|directory| (directory.path.as_path(), directory.state))
         .collect::<std::collections::HashMap<_, _>>();
-    for file in files {
-        if directory_states.contains_key(file.path.as_path()) {
+    for &(path, state, _) in files {
+        if directory_states.contains_key(path) {
             bail!(
                 "managed system path '{}' is declared as both a file and a directory",
-                file.path.display()
+                path.display()
             );
         }
-        validate_present_ancestors(&file.path, file.declared_state(), &directory_states)?;
+        validate_present_ancestors(path, state, &directory_states)?;
     }
     for directory in directories {
         validate_present_ancestors(&directory.path, directory.state, &directory_states)?;
     }
-    for (path, state, phase) in files
-        .iter()
-        .map(|file| (&file.path, file.declared_state(), file.phase))
-        .chain(
-            directories
-                .iter()
-                .map(|dir| (&dir.path, dir.state, dir.phase)),
-        )
-    {
+    for (path, state, phase) in files.iter().copied().chain(
+        directories
+            .iter()
+            .map(|dir| (dir.path.as_path(), dir.state, dir.phase)),
+    ) {
         for parent in directories
             .iter()
-            .filter(|dir| path != &dir.path && path.starts_with(&dir.path))
+            .filter(|dir| path != dir.path && path.starts_with(&dir.path))
         {
             let invalid = match (state, parent.state) {
                 (ManagedState::Present, ManagedState::Present) => {
