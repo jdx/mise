@@ -1353,6 +1353,12 @@ impl Run {
         matches!(self.task.as_deref(), Some("-h" | "--help"))
     }
 
+    /// Whether the task's arguments ask for its help, which runs nothing unless the task takes
+    /// its arguments raw.
+    pub(crate) fn asks_task_help(&self) -> bool {
+        is_task_help(&self.args)
+    }
+
     pub(crate) async fn run(mut self) -> Result<()> {
         let report_path = self
             .report_file
@@ -1435,8 +1441,7 @@ impl Run {
         // Check if --help or -h is in the task args BEFORE toolset/deps
         // NOTE: Only check self.args, not self.args_last, because args_last contains
         // arguments after explicit -- which should always be passed through to the task
-        let has_help_in_task_args =
-            self.args.contains(&"--help".to_string()) || self.args.contains(&"-h".to_string());
+        let has_help_in_task_args = self.asks_task_help();
 
         let mut config = Config::get().await?;
 
@@ -2873,6 +2878,13 @@ fn render_usage_help(spec: &usage::Spec, args: &[String]) -> String {
         usage::docs::cli::Style::PLAIN
     };
     usage::docs::cli::render_help_styled(spec, cmd, true, style)
+}
+
+/// Whether `args`, a task's arguments as parsed, ask for the task's help.
+pub(crate) fn is_task_help(args: &[String]) -> bool {
+    unescape_task_args(args)
+        .iter()
+        .any(|arg| arg == "--help" || arg == "-h")
 }
 
 #[cfg(test)]

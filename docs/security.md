@@ -196,8 +196,13 @@ these are `mise run`, the `mise <task>` shorthand, `mise install`,
 `mise exec`, `mise watch`, and `mise daemons start`, `restart` and `register`.
 They record trust for every non-global config they load, including configs in
 parent directories, as if you had run `mise trust`. A config on the ignore list
-stays ignored. Asking one of these commands for its own help, as in
-`mise run --help`, records nothing. Neither does a command mise starts on your
+stays ignored.
+
+Asking for help or a preview records nothing: `mise run --help`, a task's help
+with `mise run <task> --help`, `mise watch --manual`, and a dry run such as
+`mise run --dry-run` or `mise install --dry-run`. Nor does a `mise <task>`
+shorthand that names no task, such as a mistyped command. These still load config,
+so one that needs trust prompts or fails as above. Neither does a command mise starts on your
 behalf: the `mise x` a shim runs for a tool, the `mise run` of a task hook or a
 [`watch_files`](/hooks.html#watch-files-hook) task, a task the
 [MCP server](/mcp.html) runs, or the run that `mise run --at` starts at another
