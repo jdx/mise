@@ -1626,7 +1626,28 @@ impl Task {
     /// a `file` task names: what the definition alone declares, such as its `vars`, `env` and
     /// the input groups its config cascades, needs no more.
     pub(crate) fn definition_is_trusted(&self, config: &Config) -> bool {
+        self.trust_typed_project_for_script();
         self.sources_are_trusted(config) || self.trust_typed_sources(config)
+    }
+
+    /// A config `mise set` wrote in an untrusted project is trusted as a file alone, which speaks
+    /// for no script it names (see `vouches_for_project`). A command typed on a terminal trusts
+    /// the project for that script all the same, as it would have before the write.
+    fn trust_typed_project_for_script(&self) {
+        use crate::config::config_file::{is_path_trusted, vouches_for_project};
+        if self.file.is_none() || !self.file_needs_own_trust() {
+            return;
+        }
+        let files_alone = self.config_sources().into_iter().filter(|path| {
+            !self.config_source_is_global(path)
+                && is_path_trusted(path)
+                && !vouches_for_project(path)
+        });
+        for path in files_alone {
+            if let Err(err) = config::config_file::trust_typed_task_source(path) {
+                warn!("could not trust {}: {err:#}", display_path(path));
+            }
+        }
     }
 
     fn trust_typed_sources(&self, config: &Config) -> bool {
@@ -1647,7 +1668,7 @@ impl Task {
     }
 
     fn sources_are_trusted(&self, config: &Config) -> bool {
-        use crate::config::config_file::{is_path_trusted, is_trusted};
+        use crate::config::config_file::{is_path_trusted, is_trusted, vouches_for_project};
         let safe_mode = config::Settings::safe_mode();
         let trusted = |path: &Path| {
             self.config_source_is_global(path) || (!safe_mode && is_path_trusted(path))
@@ -1659,7 +1680,7 @@ impl Task {
                         || config.config_files.values().chain(&self.cf).any(|cf| {
                             cf.config_root() == root
                                 && !config::is_global_config(cf.get_path())
-                                && is_path_trusted(cf.get_path())
+                                && vouches_for_project(cf.get_path())
                         })
                 })
         };
@@ -1691,11 +1712,20 @@ impl Task {
         !(self.file_from_discovery
             || self.remote_file_source.is_some()
             || task_fetcher::TaskFetcher::is_unfetched_remote_task(self)
-            || !config::Settings::get().paranoid.config()
+            || (!config::Settings::get().paranoid.config() && !self.is_trusted_as_file_alone())
             || self
                 .config_sources()
                 .into_iter()
                 .all(|p| self.config_source_is_global(p)))
+    }
+
+    /// Whether a config defining this task is trusted by itself, as one `mise set` wrote is, so
+    /// its trust speaks for no script beside it (see `vouches_for_project`).
+    fn is_trusted_as_file_alone(&self) -> bool {
+        use crate::config::config_file::{is_path_trusted, vouches_for_project};
+        self.config_sources().into_iter().any(|p| {
+            !self.config_source_is_global(p) && is_path_trusted(p) && !vouches_for_project(p)
+        })
     }
 
     /// Fails when paranoid mode reaches `file`, the script this task runs, through a link inside

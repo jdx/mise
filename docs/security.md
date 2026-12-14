@@ -204,14 +204,16 @@ behalf: the `mise x` a shim runs for a tool, the `mise run` of a task hook or a
 revision.
 
 mise also trusts a config file when it writes one, for example with
-[`mise use`](/cli/use.html) or [`mise set`](/cli/set.html). That trust covers
-the file's whole config root, so if another config file there is not trusted
-yet, such as a `mise.local.toml` or a `mise.staging.toml`, mise asks about it
-first, the way it does when that file loads. In safe mode a write records no
-trust, and neither does a write to global or system config, which is trusted
-without a record: writing `~/.config/mise/config.toml` does not trust a
-`mise.toml` in your home directory, and does not undo `mise trust --ignore` for
-it.
+[`mise use`](/cli/use.html) or [`mise set`](/cli/set.html). That trust covers the
+file it wrote and nothing else in the project. Templated task files, scripts and
+version files with a `path:` version there still need `mise trust`, and so does a
+config file you add later. A project that is trusted already stays trusted as a
+whole. If another config file in the config root needs trust, such as a
+`mise.local.toml` or a `mise.staging.toml`, mise asks about it before writing,
+the way it does when that file loads. In safe mode a write records no trust, and
+neither does a write to global or system config, which is trusted without a
+record: writing `~/.config/mise/config.toml` does not trust a `mise.toml` in your
+home directory, and does not undo `mise trust --ignore` for it.
 
 When a project config file is a symlink, or sits in a linked directory of the
 project such as a `.config` or `.mise` that leads out of it, mise writes through
