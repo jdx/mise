@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+
+# https://github.com/jdx/mise/discussions/16728
+# A task whose stdin is a terminal stays in mise's process group. When a sibling
+# fails, what that task started must be stopped too, not only its shell, and
+# before mise exits.
+
+require_cmd script
+
+# macOS's script(1) wants a terminal on its own stdin, which the harness does not
+# have.
+if ! script -qec true /dev/null >/dev/null 2>&1; then
+  echo "skipping: script(1) cannot allocate a pty here" >&2
+  exit 0
+fi
+
+# `fail` waits for `slow` to be running, so a loaded machine cannot reorder them.
+cat <<'EOF' >mise.toml
+[tasks.fail]
+run = "while [ ! -s slow.pid ]; do sleep 0.1; done; exit 1"
+
+[tasks.slow]
+run = "sh -c 'echo $$ >slow.pid; exec sleep 60'; echo never"
+
+[tasks.ok]
+run = "true"
+
+[tasks.ci]
+run = [{ task = "ok" }, { tasks = ["fail", "slow"] }]
+EOF
+
+# Looks for the process while the pty is still open: closing it would hang up
+# whatever mise had left running.
+cat <<'EOF' >check.sh
+"$@"
+echo "mise-exit=$?"
+# A zombie has stopped, even where nothing reaps it.
+pid="$(cat slow.pid)"
+case "$pid" in
+"" | *[!0-9]*) echo NO-PID ;;
+*)
+  case "$(ps -o state= -p "$pid")" in
+  "" | Z*) ;;
+  *) echo STILL-RUNNING ;;
+  esac
+  ;;
+esac
+EOF
+
+for command in "mise run ci" "mise run --output interleave fail ::: slow"; do
+  rm -f slow.pid
+  output="$(timeout 60 script -qec "bash check.sh $command" /dev/null </dev/null 2>&1)"
+  assert_contains_text "$output" "mise-exit=1"
+  assert_not_contains_text "$output" "STILL-RUNNING"
+  assert_not_contains_text "$output" "NO-PID"
+done
+
+# A task timeout escalates to SIGKILL, also for what ignores SIGTERM after the
+# task's shell has exited.
+cat <<'EOF' >mise.toml
+[tasks.stubborn]
+run = "sh -c 'trap \"\" TERM; echo $$ >slow.pid; exec sleep 60'; echo never"
+timeout = "1s"
+
+[tasks.stubborn-raw]
+run = "sh -c 'trap \"\" TERM; echo $$ >slow.pid; exec sleep 60'; echo never"
+timeout = "1s"
+raw = true
+EOF
+
+for task in stubborn stubborn-raw; do
+  rm -f slow.pid
+  output="$(timeout 60 script -qec "bash check.sh mise run $task" /dev/null </dev/null 2>&1)"
+  assert_contains_text "$output" "mise-exit="
+  assert_not_contains_text "$output" "STILL-RUNNING"
+  assert_not_contains_text "$output" "NO-PID"
+done
+
+# A run timeout that arrives while mise is waiting on a failed sibling still
+# escalates to SIGKILL: the wait gives up after ten seconds, before that.
+cat <<'EOF' >mise.toml
+[tasks.fail]
+run = "while [ ! -s slow.pid ]; do sleep 0.1; done; exit 1"
+
+[tasks.stubborn]
+run = "sh -c 'trap \"\" TERM; echo $$ >slow.pid; exec sleep 60'; echo never"
+EOF
+
+rm -f slow.pid
+output="$(timeout 60 script -qec "bash check.sh mise run --timeout 8s --output interleave fail ::: stubborn" /dev/null </dev/null 2>&1)"
+assert_contains_text "$output" "mise-exit="
+assert_not_contains_text "$output" "STILL-RUNNING"
+assert_not_contains_text "$output" "NO-PID"

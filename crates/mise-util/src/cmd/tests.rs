@@ -1170,6 +1170,45 @@ async fn execute_async_closes_an_unwritten_stdin_pipe() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn finds_what_a_command_sharing_our_process_group_started() {
+    // `wait` keeps the shell as the parent of the `sleep`.
+    let mut shell = std::process::Command::new("sh")
+        .args(["-c", "sleep 30 & wait"])
+        .spawn()
+        .unwrap();
+    let pgrp = nix::unistd::getpgrp().as_raw() as u32;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut found = Vec::new();
+    while found.is_empty() && std::time::Instant::now() < deadline {
+        found = super::descendants_in_group(&super::process_table().unwrap(), shell.id(), pgrp);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // Read before the `sleep` is gone: a record of it names its start time.
+    let table = super::process_table().unwrap();
+    let recorded: std::collections::HashMap<u32, String> = table
+        .iter()
+        .filter(|p| found.contains(&p.pid))
+        .map(|p| (p.pid, p.started.clone()))
+        .collect();
+    for &pid in &found {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    let _ = shell.kill();
+    let _ = shell.wait();
+    assert_eq!(found.len(), 1);
+    assert_eq!(super::still_running(&table, &recorded, pgrp), found);
+    let reused = found
+        .iter()
+        .map(|&pid| (pid, "another".to_string()))
+        .collect();
+    assert!(super::still_running(&table, &reused, pgrp).is_empty());
+}
+
 /// A raw command is tracked while it runs, so `kill_all` can reach it.
 #[cfg(unix)]
 #[test]
@@ -1205,4 +1244,299 @@ fn a_raw_command_is_tracked_while_it_runs() {
     running.join().unwrap().unwrap();
     assert!(tracked);
     assert!(!super::RUNNING_PIDS.lock().unwrap().contains_key(&pid));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_command_does_not_share_the_record_of_an_earlier_one_under_its_pid() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let earlier = super::claim_pid(pid);
+    super::STOPPING_DESCENDANTS.lock().unwrap().insert(
+        earlier,
+        super::Stopping {
+            command_started: None,
+            descendants: Default::default(),
+        },
+    );
+    let later = super::claim_pid(pid);
+    // Not taken for the exited command, so it can still be signalled.
+    let signal_pid = super::signal_descendants(pid, nix::sys::signal::Signal::SIGTERM);
+    // Finishing drops its own record and not the other command's.
+    super::STOPPING_DESCENDANTS.lock().unwrap().insert(
+        later,
+        super::Stopping {
+            command_started: None,
+            descendants: Default::default(),
+        },
+    );
+    super::forget_descendants(later);
+    let dropped = !super::STOPPING_DESCENDANTS
+        .lock()
+        .unwrap()
+        .contains_key(&later);
+    let kept = super::STOPPING_DESCENDANTS.lock().unwrap().remove(&earlier);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(signal_pid);
+    assert!(dropped);
+    assert!(kept.is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn only_the_recorded_processes_are_killed_once_a_pid_is_taken_over() {
+    let sleep = || {
+        std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap()
+    };
+    let (mut recorded, mut reused) = (sleep(), sleep());
+    let table = super::process_table().unwrap();
+    let started = |pid| {
+        let process = table.iter().find(|p| p.pid == pid).unwrap();
+        process.started.clone()
+    };
+    // No command has this PID, so no other test uses the key.
+    let command = (u32::MAX, 1);
+    super::STOPPING_DESCENDANTS.lock().unwrap().insert(
+        command,
+        super::Stopping {
+            command_started: None,
+            descendants: [
+                (recorded.id(), started(recorded.id())),
+                (reused.id(), "another".to_string()),
+            ]
+            .into(),
+        },
+    );
+    super::kill_recorded_descendants(command);
+    super::STOPPING_DESCENDANTS.lock().unwrap().remove(&command);
+    let status = recorded.wait().unwrap();
+    // A signal takes a moment to end a process, so watch it for a while.
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut spared = true;
+    while spared && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        spared = reused.try_wait().unwrap().is_none();
+    }
+    let _ = reused.kill();
+    let _ = reused.wait();
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(nix::sys::signal::Signal::SIGKILL as i32)
+    );
+    assert!(spared);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_untracked_command_leaves_no_earlier_entry_under_its_pid() {
+    // No process has this PID.
+    let pid = u32::MAX - 1;
+    let earlier = super::RunningPidGuard::new(Some(pid));
+    super::claim_untracked_pid(pid);
+    let listed = super::RUNNING_PIDS.lock().unwrap().contains_key(&pid);
+    drop(earlier);
+    assert!(!listed);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_record_is_kept_while_something_in_it_is_still_running() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let table = super::process_table().unwrap();
+    let process = table.iter().find(|p| p.pid == child.id()).unwrap();
+    // No command has this PID, so no other test uses the key.
+    let command = (u32::MAX - 2, 1);
+    super::STOPPING_DESCENDANTS.lock().unwrap().insert(
+        command,
+        super::Stopping {
+            command_started: None,
+            descendants: [(child.id(), process.started.clone())].into(),
+        },
+    );
+    let recorded = || {
+        super::STOPPING_DESCENDANTS
+            .lock()
+            .unwrap()
+            .contains_key(&command)
+    };
+    super::forget_descendants(command);
+    let kept = recorded();
+    let _ = child.kill();
+    let _ = child.wait();
+    super::forget_descendants(command);
+    assert!(kept);
+    assert!(!recorded());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+#[test]
+fn a_child_is_unreaped_until_it_has_been_waited_for() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let running = super::is_unreaped_child(pid);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(running);
+    assert!(!super::is_unreaped_child(pid));
+    // Our parent is certainly not our child.
+    assert!(!super::is_unreaped_child(
+        std::os::unix::process::parent_id()
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_leftover_record_signals_what_it_lists_and_not_its_pid() {
+    let sleep = || {
+        std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap()
+    };
+    // `holder` stands for an unrelated process now using the command's PID.
+    let (mut listed, mut holder) = (sleep(), sleep());
+    let table = super::process_table().unwrap();
+    let process = table.iter().find(|p| p.pid == listed.id()).unwrap();
+    let pid = holder.id();
+    let command = (pid, u32::MAX);
+    super::STOPPING_DESCENDANTS.lock().unwrap().insert(
+        command,
+        super::Stopping {
+            command_started: None,
+            descendants: [(listed.id(), process.started.clone())].into(),
+        },
+    );
+    super::signal_recorded(|of| of.0 == pid, nix::sys::signal::Signal::SIGKILL);
+    super::STOPPING_DESCENDANTS.lock().unwrap().remove(&command);
+    let status = listed.wait().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let spared = holder.try_wait().unwrap().is_none();
+    let _ = holder.kill();
+    let _ = holder.wait();
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(nix::sys::signal::Signal::SIGKILL as i32)
+    );
+    assert!(spared);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reaped_command_is_not_signalled_by_its_pid() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let table = super::process_table().unwrap();
+    let process = table.iter().find(|p| p.pid == pid).unwrap();
+    let command = super::claim_pid(pid);
+    super::STOPPING_DESCENDANTS.lock().unwrap().insert(
+        command,
+        super::Stopping {
+            command_started: Some(process.started.clone()),
+            descendants: Default::default(),
+        },
+    );
+    let signal = nix::sys::signal::Signal::SIGTERM;
+    let before = super::signal_descendants(pid, signal);
+    super::mark_reaped(command);
+    let after = super::signal_descendants(pid, signal);
+    super::STOPPING_DESCENDANTS.lock().unwrap().remove(&command);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(before);
+    assert!(!after);
+}
+
+#[cfg(unix)]
+#[test]
+fn only_pids_known_from_a_leftover_record_are_retained() {
+    // No process has these PIDs, so no other test uses them.
+    let (leftover, listed, raw) = (u32::MAX - 3, u32::MAX - 4, u32::MAX - 5);
+    let commands = [leftover, listed, raw].map(super::claim_pid);
+    for (command, started) in commands.iter().zip([None, None, Some("x".to_string())]) {
+        super::STOPPING_DESCENDANTS.lock().unwrap().insert(
+            *command,
+            super::Stopping {
+                command_started: started,
+                descendants: Default::default(),
+            },
+        );
+    }
+    let retained = super::retained_pids(&[listed].into());
+    for command in commands {
+        super::STOPPING_DESCENDANTS.lock().unwrap().remove(&command);
+    }
+    assert!(retained.contains(&leftover));
+    assert!(!retained.contains(&listed));
+    assert!(!retained.contains(&raw));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_timed_out_hash_command_takes_its_process_group_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("pid");
+    // Ignores SIGTERM and holds neither output pipe.
+    let script = format!(
+        "(trap '' TERM; exec sleep 30) >/dev/null 2>&1 & echo $! > '{}'; wait",
+        pid_file.display()
+    );
+    let err = super::CmdLineRunner::new("sh")
+        .args(["-c", &script])
+        .with_timeout(std::time::Duration::from_millis(500))
+        .execute_hashes_async(1024)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("timed out"), "{err}");
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let table = super::process_table().unwrap();
+    let alive = table.iter().any(|p| p.pid == pid as u32);
+    if alive {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    assert!(!alive);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_a_missing_or_hidden_process_counts_as_gone_in_a_scan() {
+    let gone = |errno: nix::errno::Errno| {
+        super::is_gone_or_hidden(&std::io::Error::from_raw_os_error(errno as i32))
+    };
+    assert!(gone(nix::errno::Errno::ENOENT));
+    assert!(gone(nix::errno::Errno::ESRCH));
+    assert!(gone(nix::errno::Errno::EACCES));
+    assert!(!gone(nix::errno::Errno::EMFILE));
+    assert!(!gone(nix::errno::Errno::ENFILE));
+    assert!(!gone(nix::errno::Errno::ENOMEM));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_process_we_may_not_signal_still_counts_as_there() {
+    assert!(super::probe_found(Ok(())));
+    assert!(super::probe_found(Err(nix::errno::Errno::EPERM)));
+    assert!(!super::probe_found(Err(nix::errno::Errno::ESRCH)));
 }
