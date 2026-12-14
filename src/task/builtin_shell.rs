@@ -16,6 +16,9 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::Path;
 
+use deno_task_shell::parser::{
+    CommandInner, PipelineInner, Sequence, SequentialList, SimpleCommand, Word,
+};
 use eyre::Result;
 
 use crate::config::Settings;
@@ -69,8 +72,8 @@ pub(crate) fn file_args(shell: &mut Vec<String>) {
 /// returning the exit code. `None` when they do not.
 ///
 /// `-c SCRIPT [ARGS...]` runs `SCRIPT`; `FILE [ARGS...]` runs the contents of `FILE`. Any
-/// `ARGS` are quoted and appended to the script, as `mise run` appends a task's arguments to
-/// an inline script.
+/// `ARGS` become arguments of the script's last command, as `mise run` appends a task's
+/// arguments to an inline script.
 pub fn try_run(args: &[String]) -> Option<i32> {
     if args.get(1).map(String::as_str) != Some(SUBCOMMAND) {
         return None;
@@ -95,8 +98,10 @@ fn run(args: &[String]) -> Result<i32> {
         ),
         [] => eyre::bail!("usage: mise {SUBCOMMAND} -c SCRIPT [ARGS...] | FILE [ARGS...]"),
     };
-    let script = with_args(&script, forwarded);
-    let list = match deno_task_shell::parser::parse(&script) {
+    let list = match deno_task_shell::parser::parse(&script)
+        .map_err(|err| err.to_string())
+        .and_then(|list| with_args(list, forwarded))
+    {
         Ok(list) => list,
         Err(err) => {
             // `sh` exits 2 on a syntax error
@@ -118,13 +123,52 @@ fn run(args: &[String]) -> Result<i32> {
     })))
 }
 
-/// `script` with `args` quoted for the shell and appended to its last command. The
-/// newline a file ends with is dropped first, or the arguments would be a command of their own.
-fn with_args(script: &str, args: &[String]) -> String {
+/// `list` with `args` added, each as one quoted word, to the arguments of its last command:
+/// the one that ends `a && b | c`, and the one a trailing comment or newline follows.
+///
+/// They are added to the parsed script, not to its text, so a comment, a trailing `\` or a
+/// newline at the end of a file cannot swallow them or make them a command of their own.
+fn with_args(
+    mut list: SequentialList,
+    args: &[String],
+) -> std::result::Result<SequentialList, String> {
     if args.is_empty() {
-        script.to_string()
-    } else {
-        format!("{} {}", script.trim_end(), join_args(args))
+        return Ok(list);
+    }
+    let words = args.iter().map(|arg| Word::new_string(arg));
+    let Some(item) = list.items.last_mut() else {
+        return Err("it has no command to pass arguments to".to_string());
+    };
+    let mut sequence = &mut item.sequence;
+    loop {
+        match sequence {
+            Sequence::BooleanList(list) => sequence = &mut list.next,
+            Sequence::ShellVar(var) => {
+                // `NAME=value args`, as `sh -c` reads the appended text: a command with
+                // `NAME` in its environment
+                let var = var.clone();
+                *sequence = SimpleCommand {
+                    env_vars: vec![var],
+                    args: words.collect(),
+                }
+                .into();
+                return Ok(list);
+            }
+            Sequence::Pipeline(pipeline) => {
+                let mut inner = &mut pipeline.inner;
+                while let PipelineInner::PipeSequence(pipe) = inner {
+                    inner = &mut pipe.next;
+                }
+                let PipelineInner::Command(command) = inner else {
+                    unreachable!("the loop above ends on a command")
+                };
+                let CommandInner::Simple(simple) = &mut command.inner else {
+                    return Err("its last command is a subshell, which takes no arguments".into());
+                };
+                simple.args.extend(words);
+                return Ok(list);
+            }
+        }
     }
 }
 
@@ -214,32 +258,33 @@ mod tests {
 
     #[test]
     fn forwarded_args_are_quoted_for_the_shell() {
-        assert_eq!(with_args("echo", &[]), "echo");
+        assert_eq!(join_args(&[]), "");
         assert_eq!(
-            with_args("echo", &sv(&["plain-1.0", "a b", "it's", ""])),
-            r#"echo plain-1.0 'a b' 'it'"'"'s' ''"#
+            join_args(&sv(&["plain-1.0", "a b", "it's", ""])),
+            r#"plain-1.0 'a b' 'it'"'"'s' ''"#
         );
     }
 
-    /// Each argument parses back as one word holding exactly that argument.
-    #[test]
-    fn the_shell_reads_back_what_with_args_writes() {
-        use deno_task_shell::parser::{Sequence, WordPart};
-        let args = sv(&[
-            "a b", "it's", "''", "$HOME", "*", "a\\b", "c\"d", "`x`", "~", "{a,b}", "#x", "",
-            "x;y", "\\'",
-        ]);
-        let list = deno_task_shell::parser::parse(&with_args("echo\n", &args)).unwrap();
-        let [item] = list.items.as_slice() else {
-            panic!("one command expected")
-        };
-        let Sequence::Pipeline(pipeline) = &item.sequence else {
+    /// The words of the last command of `script` once `args` are added: the shell's own
+    /// parse, as literal text.
+    fn last_command_words(script: &str, args: &[String]) -> Vec<String> {
+        use deno_task_shell::parser::WordPart;
+        let list = with_args(deno_task_shell::parser::parse(script).unwrap(), args).unwrap();
+        let mut sequence = &list.items.last().unwrap().sequence;
+        while let Sequence::BooleanList(list) = sequence {
+            sequence = &list.next;
+        }
+        let Sequence::Pipeline(pipeline) = sequence else {
             panic!("a pipeline expected")
         };
-        let deno_task_shell::parser::PipelineInner::Command(command) = &pipeline.inner else {
+        let mut inner = &pipeline.inner;
+        while let PipelineInner::PipeSequence(pipe) = inner {
+            inner = &pipe.next;
+        }
+        let PipelineInner::Command(command) = inner else {
             panic!("a command expected")
         };
-        let deno_task_shell::parser::CommandInner::Simple(simple) = &command.inner else {
+        let CommandInner::Simple(simple) = &command.inner else {
             panic!("a simple command expected")
         };
         fn text(parts: &[WordPart]) -> String {
@@ -252,11 +297,42 @@ mod tests {
                 })
                 .collect()
         }
-        let words = simple.args[1..]
-            .iter()
-            .map(|word| text(word.parts()))
-            .collect::<Vec<_>>();
-        assert_eq!(words, args);
+        simple.args.iter().map(|word| text(word.parts())).collect()
+    }
+
+    /// Each argument reaches the last command as one word holding exactly that argument.
+    #[test]
+    fn forwarded_args_reach_the_last_command_unchanged() {
+        let args = sv(&[
+            "a b", "it's", "''", "$HOME", "*", "a\\b", "c\"d", "`x`", "~", "{a,b}", "#x", "",
+            "x;y", "\\'",
+        ]);
+        let mut expected = sv(&["echo"]);
+        expected.extend(args.iter().cloned());
+        assert_eq!(last_command_words("echo", &args), expected);
+    }
+
+    /// What ends a file, a newline or a comment, does not take the arguments.
+    #[test]
+    fn forwarded_args_skip_what_ends_the_file() {
+        let args = sv(&["a b"]);
+        for script in ["echo got\n", "echo got # note\n", "echo got\n# footer\n"] {
+            assert_eq!(
+                last_command_words(script, &args),
+                sv(&["echo", "got", "a b"])
+            );
+        }
+        assert_eq!(
+            last_command_words("true && echo got | cat -", &args),
+            sv(&["cat", "-", "a b"])
+        );
+    }
+
+    #[test]
+    fn forwarded_args_need_a_simple_last_command() {
+        let parse = |script| deno_task_shell::parser::parse(script).unwrap();
+        assert!(with_args(parse("(echo got)"), &sv(&["x"])).is_err());
+        assert!(with_args(parse("(echo got)"), &[]).is_ok());
     }
 
     #[test]

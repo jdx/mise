@@ -80,6 +80,7 @@ mkdir -p mise-tasks
 cat >mise-tasks/from-file <<'EOF'
 #MISE shell="mise"
 mkdir -p made-by-file && echo file-task-ran
+# The arguments go to the command above, not into this comment.
 EOF
 cat >mise-tasks/file-unsupported <<'EOF'
 #MISE shell="mise"
@@ -90,7 +91,7 @@ export MISE_USE_FILE_SHELL_FOR_EXECUTABLE_TASKS=1
 assert_fail "mise run file-unsupported" "built-in shell cannot run this script"
 assert "mise run --quiet from-file" "file-task-ran"
 assert "test -d made-by-file && echo yes" "yes"
-# The file ends with a newline, and the arguments still go to its last command.
+# The file ends with a comment, and the arguments still go to its last command.
 assert "mise run --quiet from-file -- 'a b'" "file-task-ran a b"
 unset MISE_USE_FILE_SHELL_FOR_EXECUTABLE_TASKS
 
