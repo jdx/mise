@@ -304,13 +304,14 @@ entry cannot name a subcommand or a shell the tool does not have.
 
 ### Project URL {#project-url}
 
-The registry page links each tool name to a project URL inferred from the first
-backend that has one: the repository for `aqua`, `github` and similar backends,
-or the package page for `npm`, `cargo` and other package registries. `http` and
-`packslip` have no inferable URL. Set `url` when no backend gives a link or the
-link is wrong, such as for a tool published from a monorepo. It must be a
-homepage or repository, not a download URL. `mise tool` and
-`mise registry --json` show it too.
+The registry page and `mise search` link each tool to a project URL inferred
+from the first backend that has one: the repository for `aqua`, `github` and
+similar backends, the repository or the vendor's host for `packslip`, or the
+package page for `npm`, `cargo` and other package registries. `http`, `s3` and
+`aqua` packages named after a host (such as `aqua:oracle.com/sqlcl`) have no
+inferable URL. Set `url` when no backend gives a link or the link is wrong, such
+as for a tool published from a monorepo. It must be a homepage or repository,
+not a download URL. `mise tool` and `mise registry --json` show only `url`.
 
 ### Deprecated tools {#deprecated-tools}
 
