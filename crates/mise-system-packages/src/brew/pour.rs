@@ -130,8 +130,14 @@ fn restore_keg(name: &str, pkg_version: &str) -> Result<()> {
     if keg.exists() {
         // the record, not the keg's marker: an earlier restore of an unlinked
         // keg leaves the marker behind even once the keg is linked again
-        link_keg(name, pkg_version, record.join(SAVED_UNLINKED).exists())?;
-        super::maintenance::remove_dangling_links(name, &keg)?;
+        let unlinked = record.join(SAVED_UNLINKED).exists();
+        link_keg(name, pkg_version, unlinked)?;
+        if unlinked {
+            // the replacement may have linked itself before it was undone
+            super::maintenance::remove_public_links(name, &keg)?;
+        } else {
+            super::maintenance::remove_dangling_links(name, &keg)?;
+        }
     }
     remove_record(&record)
 }
@@ -1509,6 +1515,16 @@ mod tests {
         std::fs::remove_file(keg.join(KEG_ONLY_MARKER)).ok();
         drop(SetAsideKeg::new("widget", "1.0")?);
         assert!(!command.exists());
+
+        // also when the replacement linked itself before it was undone
+        let aside = SetAsideKeg::new("widget", "1.0")?;
+        mise_util::file::create_dir_all(keg.join("bin"))?;
+        mise_util::file::write(keg.join("bin/widget"), "")?;
+        link_keg("widget", "1.0", false)?;
+        drop(aside);
+        assert!(!command.is_symlink());
+        assert!(!prefix::linked_keg_record("widget").is_symlink());
+        assert_eq!(linked_version("widget").as_deref(), Some("1.0"));
 
         // a failed relink keeps the record, and the next recovery finishes it
         link_keg("widget", "1.0", false)?;

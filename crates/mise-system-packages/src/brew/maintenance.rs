@@ -546,6 +546,19 @@ pub(super) fn remove_dangling_links(name: &str, keg: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Unlink a keg from the prefix, keeping its `opt/<name>` link.
+pub(super) fn remove_public_links(name: &str, keg: &Path) -> Result<()> {
+    let prefix_path = prefix::prefix();
+    let opt = prefix_path.join("opt").join(name);
+    for link in links_into_keg(name, keg)? {
+        if link != opt {
+            file::remove_file(&link)?;
+            remove_empty_parents(&link, &prefix_path)?;
+        }
+    }
+    Ok(())
+}
+
 fn links_into_keg(name: &str, keg: &Path) -> Result<Vec<PathBuf>> {
     let prefix_path = prefix::prefix();
     let mut links = BTreeSet::new();
