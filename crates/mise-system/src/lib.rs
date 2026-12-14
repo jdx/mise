@@ -2487,9 +2487,9 @@ pub fn packages_from_specs_with_config(
 /// The unprefixed entry that declares the app `macos-app:<name>`, under its own spelling or the
 /// one it gives that manager.
 ///
-/// Only an entry with a cask or a download can declare an app. One enabled here wins over one
-/// for another OS or environment, and one that installs over one that removes, as when the whole
-/// config is read.
+/// Only an entry with a cask or a download can declare an app. One that is valid wins over one
+/// the whole config would skip, then one enabled here over one for another OS or environment,
+/// and one that installs over one that removes.
 fn unprefixed_app_declaration<'a>(
     package_configs: &'a IndexMap<String, PackageTomlConfig>,
     name: &str,
@@ -2503,9 +2503,22 @@ fn unprefixed_app_declaration<'a>(
         })
         .map(|(_, package)| package)
         .min_by_key(|package| {
+            // the checks a named package goes through, so that a bad entry hides no good one
+            let valid = match package.app_cask() {
+                Some((cask, version)) => {
+                    !package.has_app_download_fields()
+                        && validate_app_cask(name, cask, version).is_ok()
+                }
+                None => package
+                    .app_fields()
+                    .is_some_and(|(url, sha256, artifact, version)| {
+                        AppSpec::parse(name, url, sha256, artifact, version).is_ok()
+                    }),
+            };
             let active = package.is_os_supported()
                 && package.is_env_supported(crate::host::mise_env_with_auto());
             (
+                !valid,
                 !active,
                 package.desired() == mise_system_packages::PackageDesiredState::Absent,
             )
@@ -3867,6 +3880,8 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
                 [bootstrap.packages]
                 figma = "latest"
                 blank = { url = "   ", names = { macos-app = "figma" } }
+                pinned = { cask = "old", version = "1", names = { macos-app = "figma" } }
+                unverified = { url = "https://example.com/F.zip", names = { macos-app = "figma" } }
                 inactive = { cask = "old", names = { macos-app = "figma" }, env = "no-such-env" }
                 active = { cask = "figma", names = { macos-app = "figma" }, adopt = true }
             "#,

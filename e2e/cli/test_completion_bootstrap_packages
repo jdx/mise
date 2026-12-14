@@ -94,5 +94,10 @@ for command in upgrade apply; do
   assert_not_contains_text "$(mise __complete_word__ --shell fish --line "mise bootstrap packages $command --manager apt ")" "fake:"
 done
 
+# --no-config on the line leaves no configured packages to offer
+for command in upgrade apply; do
+  assert_not_contains_text "$(mise __complete_word__ --shell fish --line "mise --no-config bootstrap packages $command ")" "fake:"
+done
+
 # the completer a `usage`-generated script runs
 assert_contains_text "$(mise __complete_word__ --candidates package '--line=mise bootstrap packages upgrade ')" "fake:spotify-bin"

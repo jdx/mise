@@ -13,7 +13,7 @@ pub(super) mod r#where;
 /// Complete the `manager:package` arguments of `upgrade` and `apply` from `[bootstrap.packages]`.
 ///
 /// Completion runs before any config is loaded, so another mise lists the packages. It gets the
-/// line's `-C`, `-E` and `-P` as arguments, and so selects config as the command itself would.
+/// line's `-C`, `-E`, `-P`, `--no-config` and `--no-env` as arguments, and so selects config as the command itself would.
 fn complete_configured_packages(
     ctx: &usage_rs::complete::CompleteCtx<'_>,
     manager: Option<&[u8]>,
@@ -37,6 +37,12 @@ fn complete_configured_packages(
     }
     for profile in cli.profile.into_iter().flatten() {
         child.arg("-P").arg(profile);
+    }
+    if cli.no_config {
+        child.arg("--no-config");
+    }
+    if cli.no_env {
+        child.arg("--no-env");
     }
     let output = child
         .args(["bootstrap", "packages", "status", "--complete"])
