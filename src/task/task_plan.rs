@@ -17,7 +17,7 @@ use crate::task::task_executor::{apply_run_entry_env, resolve_injected_tasks};
 use crate::task::task_source_checker::{task_cwd, task_declared_source_paths};
 use crate::task::{
     Deps, RunEntry, RunEntryExt, Task, TaskEdgeKind, TaskKey, TaskOutputs, TaskRunPhase,
-    parse_usage_values_for_inspection, resolve_task_pattern, task_key,
+    literal_directive_values, parse_usage_values_for_inspection, resolve_task_pattern, task_key,
 };
 use crate::tera::{contains_template_syntax, get_tera_without_exec};
 
@@ -339,37 +339,15 @@ fn entry_env(task: &Task) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// The values of `directives`, when they can be read off the declarations: each is a plain
-/// `KEY = "text"`. `None` for anything mise has to evaluate (a template, a `$VAR`, a file, a
-/// script), which can run commands.
-fn literal_values(
-    directives: impl IntoIterator<Item = EnvDirective>,
-) -> Option<Vec<(String, String)>> {
-    directives
-        .into_iter()
-        .map(|directive| match directive {
-            EnvDirective::Val(key, value, options)
-                if !value.contains('$')
-                    && (options.rendered != Rendered::No || !contains_template_syntax(&value)) =>
-            {
-                Some((key, value))
-            }
-            _ => None,
-        })
-        .collect()
-}
-
 /// The values the task's `env` adds to its environment, when no evaluation is needed.
 fn literal_env(task: &Task) -> Option<Vec<(String, String)>> {
-    literal_values(task.render_env_directives().into_iter().map(|(d, _)| d))
+    literal_directive_values(task.render_env_directives().into_iter().map(|(d, _)| d))
 }
 
 /// Whether the task's own `vars` are plain text. Building the template context evaluates
 /// them, so it is built only when they are.
 fn vars_are_literal(task: &Task) -> bool {
-    let vars = task.vars.0.iter().cloned();
-    let overlay = task.overlay_vars.iter().map(|(d, _)| d.clone());
-    literal_values(vars.chain(overlay)).is_some()
+    task.vars_are_literal()
 }
 
 /// The tasks each `{ task = "..." }` and `{ tasks = [...] }` entry of the task's `run` starts,

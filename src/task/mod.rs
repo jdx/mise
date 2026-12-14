@@ -3420,6 +3420,14 @@ impl Task {
     /// [`overlay_vars`] alongside the overlay's own config path, so path-based
     /// directives (e.g. `_.file = ".env"`) keep resolving relative to the
     /// TOML file they were written in rather than the file task's script path.
+    /// Whether the task's own `vars` are plain text, which building its template context
+    /// reads without evaluating anything.
+    pub(crate) fn vars_are_literal(&self) -> bool {
+        let vars = self.vars.0.iter().cloned();
+        let overlay = self.overlay_vars.iter().map(|(d, _)| d.clone());
+        literal_directive_values(vars.chain(overlay)).is_some()
+    }
+
     /// Whether `dep` is still a template, which names no task to look up: it waits for the
     /// arguments, or it calls an `exec()` that was refused.
     pub(crate) fn dep_is_unrendered(&self, dep: &TaskDep) -> bool {
@@ -3457,6 +3465,25 @@ impl Task {
         // Preserve each env/var directive's origin so relative paths resolve
         // correctly against the config file they were declared in.
         let overlay_src = other.config_source.clone();
+        // The context the task loaded with stays that of the merged task when the overlay's
+        // `vars` can be added to it as they are written. One that needs evaluating leaves no
+        // context to reuse.
+        if !other.vars.0.is_empty() {
+            let added = literal_directive_values(other.vars.0.iter().cloned());
+            self.loaded_tera_ctx = match (self.loaded_tera_ctx.take(), added) {
+                (Some(loaded), Some(added)) => {
+                    let mut ctx = tera::Context::clone(&loaded);
+                    let mut vars: IndexMap<String, String> = ctx
+                        .get("vars")
+                        .and_then(|vars| serde::Deserialize::deserialize(vars.clone()).ok())
+                        .unwrap_or_default();
+                    vars.extend(added);
+                    ctx.insert("vars", &vars);
+                    Some(Arc::new(ctx))
+                }
+                _ => None,
+            };
+        }
         self.overlay_env
             .extend(other.env.0.into_iter().map(|d| (d, overlay_src.clone())));
         self.overlay_vars
@@ -3549,8 +3576,6 @@ impl Task {
         if self.raw_path_env.is_none() {
             self.raw_path_env = other.raw_path_env;
         }
-        // Neither task's context is that of the merged one, whose `vars` are those of both.
-        self.loaded_tera_ctx = None;
         if other.watch.is_some() {
             self.watch = other.watch;
         }
@@ -3859,6 +3884,9 @@ impl Task {
         // have its `vars` and `env` evaluated again, which could run their `exec()` twice.
         let mut tera_ctx = match (crate::tera::exec_refused(), &self.loaded_tera_ctx) {
             (Some(_), Some(loaded)) => tera::Context::clone(loaded),
+            // With no context to reuse, building one would evaluate the task's `vars`, and
+            // a script they source would run: the templates stay as they were written.
+            (Some(_), None) if !self.vars_are_literal() => return Ok(()),
             _ => match self.tera_ctx(config).await {
                 Ok(ctx) => ctx,
                 // No context to render with: the templates stay as they were written.
@@ -5060,6 +5088,27 @@ pub(crate) fn dep_has_usage_ref(dep: &TaskDep) -> bool {
     tera_template_has_usage_ref(&dep.task)
         || dep.args.iter().any(|a| tera_template_has_usage_ref(a))
         || dep.env.values().any(|v| tera_template_has_usage_ref(v))
+}
+
+/// The values of `directives`, when they can be read off the declarations: each is a plain
+/// `KEY = "text"`. `None` for anything mise has to evaluate (a template, a `$VAR`, a file, a
+/// script), which can run commands.
+pub(crate) fn literal_directive_values(
+    directives: impl IntoIterator<Item = EnvDirective>,
+) -> Option<Vec<(String, String)>> {
+    use crate::config::env_directive::Rendered;
+    directives
+        .into_iter()
+        .map(|directive| match directive {
+            EnvDirective::Val(key, value, options)
+                if !value.contains('$')
+                    && (options.rendered != Rendered::No || !contains_template_syntax(&value)) =>
+            {
+                Some((key, value))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 fn daemons_have_template(daemons: Option<&TaskDaemons>) -> bool {
