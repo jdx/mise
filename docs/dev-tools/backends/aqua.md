@@ -85,6 +85,10 @@ Paths given through `MISE_AQUA_REGISTRIES` must be absolute `file://` URLs. For
 a repository or directory, mise reads `registry.yaml` at its root, or
 `registry.yml` if that is missing.
 
+Lists from several config files are combined. The registries of a
+higher-precedence file are searched first, so a project can add its own registry
+while keeping the ones your global or system config lists.
+
 Remote sources are cached for
 [`aqua.registry_cache_ttl`](/dev-tools/backends/aqua.html#aqua.registry_cache_ttl). Local sources are read
 again each time mise loads the registry, so edits take effect immediately.

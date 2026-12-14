@@ -660,9 +660,18 @@ impl Backend for AquaBackend {
         {
             let url = validated_url;
             let filename = get_filename_from_url(&url);
-            // Determine which version variant was used based on the URL or filename
-            // Check for version_prefix (e.g., "jq-" for jq), "v" prefix, or raw version
-            let v = if let Some(prefix) = &pkg.version_prefix {
+            // Determine which version variant was used. A GitHub release URL names it as the
+            // tag, while the asset name can add a `v` of its own (Godot releases
+            // `Godot_v4.8-stable_linux.x86_64.zip` under `4.8-stable`). Otherwise guess from
+            // the URL or filename: version_prefix (e.g., "jq-" for jq), "v" prefix, or raw
+            // version
+            let tag = (pkg.package_type() == AquaPackageType::GithubRelease)
+                .then(|| github_release_tag_from_url(&url))
+                .flatten()
+                .filter(|tag| *tag == v || v_prefixed.as_ref() == Some(tag));
+            let v = if let Some(tag) = tag {
+                tag
+            } else if let Some(prefix) = &pkg.version_prefix {
                 let prefixed_version = format!("{prefix}{}", tv.version);
                 if url.contains(&prefixed_version) || filename.contains(&prefixed_version) {
                     prefixed_version

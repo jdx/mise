@@ -373,6 +373,11 @@ impl ConfigFile for ToolVersions {
     fn to_tool_request_set(&self) -> eyre::Result<ToolRequestSet> {
         Ok(self.tools.lock().unwrap().clone())
     }
+
+    fn declared_tool_names(&self) -> Vec<String> {
+        let trs = self.tools.lock().unwrap();
+        trs.tools.keys().map(|ba| ba.short.clone()).collect()
+    }
 }
 
 /// Whether each line of a file renders to the line of the same number. That fails

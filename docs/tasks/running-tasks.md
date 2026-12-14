@@ -71,6 +71,20 @@ The selector also lists global tasks: those defined in the global config, such a
 mise run --no-global
 ```
 
+The flags also apply to a task you name. `--global` runs the global task even
+when the project has a task of the same name, and `--no-global` fails if the
+project has no task by that name. They choose which task a name refers to; that
+task's dependencies resolve as usual. Shell completion offers only the tasks in
+the chosen scope, so these work as aliases:
+
+```sh
+alias mrp='mise run --no-global' # project tasks
+alias mm='mise run --global'     # global tasks
+```
+
+Put the flag before the task name. After it, `--global` is an argument to the
+task.
+
 `mise tasks ls` takes the same `--no-global` and `--global` flags. To leave
 global tasks out of `mise tasks ls` by default, set
 [`task.ls_global`](/configuration/settings.html#task.ls_global) to `false`;

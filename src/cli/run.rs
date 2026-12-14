@@ -215,19 +215,25 @@ pub(crate) struct Run {
     #[usage(long, conflicts = ["task", "affected"])]
     pub all: bool,
 
-    /// Open the task picker with only the global tasks
+    /// Use only the global tasks
+    ///
+    /// A task you name is looked up among the global tasks, so it runs even when the
+    /// project has a task of the same name. With no task name, opens the task picker.
     ///
     /// Global tasks come from the global config, such as `~/.config/mise/config.toml`,
     /// and the global task directory, `~/.config/mise/tasks`.
-    #[usage(long, conflicts = ["task", "affected", "tag", "no_global"])]
+    #[usage(long, conflicts = ["affected", "tag", "no_global"])]
     pub global: bool,
 
-    /// Open the task picker without the global tasks
+    /// Leave out the global tasks
+    ///
+    /// A task you name is looked up without the global tasks. With no task name, opens
+    /// the task picker.
     ///
     /// Global tasks come from the global config, such as `~/.config/mise/config.toml`,
     /// and the global task directory, `~/.config/mise/tasks`.
     /// Combine with `--all` or `--multi` to filter those pickers too.
-    #[usage(long, conflicts = ["task", "affected", "tag", "global"])]
+    #[usage(long, conflicts = ["affected", "tag", "global"])]
     pub no_global: bool,
 
     /// Open the task picker as a checklist and run every task you check
@@ -860,7 +866,8 @@ async fn get_affected_task_list(
     let args = affected_task_args(args);
     // `--skip-deps` drops dependencies from the run, not from what a task needs, so load
     // them for the selection and drop them afterwards.
-    let mut candidates = get_task_lists(config, &args, true, false, None).await?;
+    let mut candidates =
+        get_task_lists(config, &args, true, false, None, GlobalTasks::Include).await?;
     candidates.retain(|task| !task.global);
     // Before the selection, so a task `--tag` leaves out has its dependencies left alone.
     // Unlike a plain run, finding no task here is not an error: nothing affected may have one.
@@ -926,7 +933,7 @@ async fn get_source_affected_task_list(
     use crate::task::task_affected::affected_task_reasons;
 
     let mut repos = crate::task::task_affected::AffectedRepos::new(&revisions, config)?;
-    let mut tasks = get_task_lists(config, args, true, only, None).await?;
+    let mut tasks = get_task_lists(config, args, true, only, None, GlobalTasks::Include).await?;
     // As in a monorepo, finding no tagged task is not an error.
     keep_tagged(config, &mut tasks, tags.tags, tags.no_cache).await?;
     // As in a monorepo, only the pattern matches are filtered: `Run::run` resolves their
@@ -1318,16 +1325,22 @@ fn display_affected_text(text: &str) -> String {
 }
 
 impl Run {
-    /// How the task picker opens, when a flag asks for it instead of a named task
-    fn picker(&self) -> Option<Picker> {
-        let globals = if self.global {
+    /// The scope `--global` or `--no-global` asks for
+    fn globals(&self) -> GlobalTasks {
+        if self.global {
             GlobalTasks::Only
         } else if self.no_global {
             GlobalTasks::Exclude
         } else {
             GlobalTasks::Include
-        };
-        (self.all || self.multi || globals != GlobalTasks::Include).then_some(Picker {
+        }
+    }
+
+    /// How the task picker opens, when a flag asks for it instead of a named task
+    fn picker(&self) -> Option<Picker> {
+        let globals = self.globals();
+        let scope_only = globals != GlobalTasks::Include && self.task.is_none();
+        (self.all || self.multi || scope_only).then_some(Picker {
             all: self.all,
             multi: self.multi,
             globals,
@@ -1439,7 +1452,8 @@ impl Run {
                 )
                 .collect_vec();
 
-            let mut task_list = get_task_lists(&config, &args, false, false, None).await?;
+            let mut task_list =
+                get_task_lists(&config, &args, false, false, None, self.globals()).await?;
             // Help is for the task `--tag` would run.
             retain_tagged(&config, &mut task_list, &self.tag, &args, self.no_cache).await?;
 
@@ -1508,7 +1522,15 @@ impl Run {
             )
             .await?
         } else {
-            get_task_lists(&config, &args, true, self.skip_deps, self.picker()).await?
+            get_task_lists(
+                &config,
+                &args,
+                true,
+                self.skip_deps,
+                self.picker(),
+                self.globals(),
+            )
+            .await?
         };
         if !self.affected {
             retain_tagged(&config, &mut task_list, &self.tag, &args, self.no_cache).await?;

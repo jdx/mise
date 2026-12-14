@@ -60,10 +60,14 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
 
   It runs in the worktree's copy of the directory mise was started from (not a task's `dir`), outside mise's environment, with `MISE_RUN_AT_SOURCE` set to the repository the worktree came from. `--timeout` does not limit it, only the tasks after it.
 - **`--all`** — Open the task picker with tasks from every project in the monorepo
-- **`--global`** — Open the task picker with only the global tasks
+- **`--global`** — Use only the global tasks
+
+  A task you name is looked up among the global tasks, so it runs even when the project has a task of the same name. With no task name, opens the task picker.
 
   Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`.
-- **`--no-global`** — Open the task picker without the global tasks
+- **`--no-global`** — Leave out the global tasks
+
+  A task you name is looked up without the global tasks. With no task name, opens the task picker.
 
   Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`. Combine with `--all` or `--multi` to filter those pickers too.
 - **`--multi`** — Open the task picker as a checklist and run every task you check

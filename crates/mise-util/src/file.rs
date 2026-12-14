@@ -1960,7 +1960,7 @@ fn remove_open_link(file: File) -> std::io::Result<()> {
         FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
     };
 
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     let removed = unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle(),

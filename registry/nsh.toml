@@ -1,0 +1,6 @@
+backends = ["github:longbridge/nsh"]
+bins = ["nsh"]
+description = "Native UI framework and toolchain for Rust and TSX apps"
+os = ["linux", "macos", "windows"]
+test = { cmd = "nsh --version", expected = "nsh {{version}}" }
+version_order = "semver"

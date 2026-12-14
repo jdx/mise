@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+
+# A locked GitHub release URL names its tag, and the asset name can add a `v` of its own: Godot
+# releases `Godot_v4.8-stable_linux.x86_64.zip` under `4.8-stable`. Installing from mise.lock
+# must not take `v4.8-stable` for the version, which doubles the `v` in the recipe's file paths.
+
+export MISE_AQUA_BAKED_REGISTRY=0
+export MISE_USE_VERSIONS_HOST=0
+unset GITHUB_TOKEN GH_TOKEN MISE_GITHUB_TOKEN GITHUB_API_TOKEN
+
+detect_platform
+
+D=server/gh/acme/tool/releases/download/4.8-stable
+mkdir -p "$D" payload
+printf '#!/bin/sh\necho acme-tool\n' >payload/Tool_v4.8-stable
+chmod +x payload/Tool_v4.8-stable
+tar -czf "$D/Tool_v4.8-stable.tar.gz" -C payload Tool_v4.8-stable
+
+dl="https://github.com/acme/tool/releases/download/4.8-stable"
+cat <<JSON >server/release.json
+{"tag_name": "4.8-stable", "draft": false, "prerelease": false, "created_at": "2026-01-02T00:00:00Z",
+ "assets": [
+  {"name": "Tool_v4.8-stable.tar.gz", "browser_download_url": "$dl/Tool_v4.8-stable.tar.gz", "url": "https://api.github.com/repos/acme/tool/releases/assets/1"}
+ ]}
+JSON
+printf '[%s]\n' "$(cat server/release.json)" >server/releases.json
+
+start_http_server --dir server --handler - <<'PY'
+class Handler(TestHandler):
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path == "/api/repos/acme/tool/releases":
+            self.path = "/releases.json"
+        elif path == "/api/repos/acme/tool/releases/tags/4.8-stable":
+            self.path = "/release.json"
+        super().do_GET()
+PY
+export MISE_URL_REPLACEMENTS="{\"https://api.github.com\":\"http://127.0.0.1:$HTTP_PORT/api\",\"https://github.com\":\"http://127.0.0.1:$HTTP_PORT/gh\"}"
+
+REGISTRY_DIR="$PWD/aqua-registry-local"
+mkdir -p "$REGISTRY_DIR"
+cat <<'YAML' >"$REGISTRY_DIR/registry.yaml"
+packages:
+  - type: github_release
+    repo_owner: acme
+    repo_name: tool
+    asset: Tool_v{{.Version}}.{{.Format}}
+    format: tar.gz
+    files:
+      - name: tool
+        src: "{{.AssetWithoutExt}}"
+YAML
+export MISE_AQUA_REGISTRY_URL="file://$REGISTRY_DIR"
+
+cat <<'TOML' >mise.toml
+[tools]
+"aqua:acme/tool" = "4.8-stable"
+TOML
+
+cat <<TOML >mise.lock
+[[tools."aqua:acme/tool"]]
+version = "4.8-stable"
+backend = "aqua:acme/tool"
+
+[tools."aqua:acme/tool"."platforms.$MISE_PLATFORM"]
+url = "https://github.com/acme/tool/releases/download/4.8-stable/Tool_v4.8-stable.tar.gz"
+TOML
+
+assert "mise install"
+assert "mise x -- tool" "acme-tool"

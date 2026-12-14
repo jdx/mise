@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+
+# Safe mode drops a project's [settings], except a minimum_release_age that holds
+# releases back at least as long as global config or the default does.
+# https://github.com/jdx/mise/issues/16733
+
+FIXTURE_DIR="$TMPDIR/safe-release-age"
+mkdir -p "$FIXTURE_DIR"
+cat <<'JSON' >"$FIXTURE_DIR/releases.json"
+{"releases":[
+  {"version":"1.0.0","published":"2000-01-01T00:00:00Z"},
+  {"version":"1.1.0","published":"2020-01-01T00:00:00Z"}
+]}
+JSON
+
+start_http_server --dir "$FIXTURE_DIR"
+BASE="http://localhost:$HTTP_PORT"
+
+# The tool is global: safe mode refuses a project tool's version_expr.
+write_global() {
+  cat <<TOML >"$MISE_CONFIG_DIR/config.toml"
+[settings]
+$1
+
+[tools."http:dated"]
+version = "1"
+url = "$BASE/tool"
+version_list_url = "$BASE/releases.json"
+version_expr = 'map(fromJSON(body).releases, { #.version })'
+version_date_expr = 'map(fromJSON(body).releases, { [#.version, #.published] })'
+TOML
+}
+
+write_config() {
+  printf '[settings]\nminimum_release_age = "%s"\njobs = 97\n' "$1" >mise.toml
+}
+
+mkdir -p "$MISE_CONFIG_DIR"
+write_global ""
+
+echo "=== a stricter project value applies in safe mode ==="
+write_config "2010-01-01"
+assert "MISE_SAFE=1 mise latest http:dated" "1.0.0"
+assert "MISE_SAFE=1 mise settings get minimum_release_age" "2010-01-01"
+assert_contains "MISE_SAFE=1 mise settings ls" "2010-01-01"
+# the project's other settings stay ignored
+assert_not_contains "MISE_SAFE=1 mise settings get jobs" "97"
+
+echo "=== a value shorter than the default does not ==="
+write_config "0s"
+assert_fail "MISE_SAFE=1 mise settings get minimum_release_age"
+assert_not_contains "MISE_SAFE=1 mise settings ls" "minimum_release_age"
+
+echo "=== nor one shorter than global config's ==="
+write_global 'minimum_release_age = "2010-01-01"'
+write_config "1d"
+assert "MISE_SAFE=1 mise latest http:dated" "1.0.0"
+assert "MISE_SAFE=1 mise settings get minimum_release_age" "2010-01-01"
+# without safe mode the project value wins, as any project setting does
+assert "mise latest http:dated" "1.1.0"
+
+echo "=== the environment's deprecated alias still beats the project ==="
+write_global ""
+write_config "24h"
+assert "MISE_SAFE=1 MISE_INSTALL_BEFORE=2010-01-01 mise latest http:dated" "1.0.0"
+assert "MISE_SAFE=1 MISE_INSTALL_BEFORE=2010-01-01 mise settings get minimum_release_age" "2010-01-01"

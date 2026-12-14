@@ -127,7 +127,9 @@ mise skills sync --dir .agents/skills
 These are symlinks into the active tool version's install directory, not
 portable copies, so they should not be committed; have each developer run sync
 on their own machine. mise records the links it owns in `.mise-skills.json` in
-the same directory.
+the same directory. A link stays recorded while it points where mise pointed it,
+and sync leaves any other link or file alone. If sync reports that a link into
+mise's installs is not recorded, remove the link and sync again.
 
 Inside a git repository, sync lists those links and `.mise-skills.json` in the
 repository's `.git/info/exclude`, in a block marked `mise skills` that it keeps
@@ -253,10 +255,9 @@ does not list them or report them missing. Like other tool options, it can be
 set for one platform only, under `platforms.<os>-<arch>`. The option belongs to the config
 entry that sets it: a project that lists the tool again without it gets the
 tool's skills in the project's directory. A `MISE_<TOOL>_VERSION` variable
-replaces the entry along with all its options, so while one is set for the tool,
-its skills are listed and linked again. Links sync already made stay until a
-sync with `--prune` (or [`skills.prune`](/configuration/settings.html#skills.prune))
-removes them. mise still fetches the skills at install time, so setting the
+selects another version and keeps the entry's options, so the tool's skills stay
+unsynced. Links sync already made stay until a sync with `--prune` (or
+[`skills.prune`](/configuration/settings.html#skills.prune)) removes them. mise still fetches the skills at install time, so setting the
 option back to `true` needs only a sync, not a reinstall; turn off
 [`skills.fetch`](/configuration/settings.html#skills.fetch) to stop fetching
 skills for every tool.
@@ -297,7 +298,8 @@ failed at install time, in which case reinstalling the tool fetches it.
 ### Skills from a repository or a directory {#declared-skills}
 
 `[skills]` declares skills that no tool ships: a directory holding `SKILL.md`
-in a GitHub repository, or [on this machine](#local-skills). It is experimental, so turn on
+in a GitHub repository, [another git repository](#git-skills), or [on this
+machine](#local-skills). It is experimental, so turn on
 [`experimental`](/configuration/settings.html#experimental) first.
 
 ```toml
@@ -367,6 +369,34 @@ mise reads the repository through `https://<host>/api/v3`
 [token it resolves for the host](/dev-tools/github-tokens.html#github-enterprise).
 `ref`, `version`, `patches` and `mise.lock` work as they do for github.com.
 Anyone else who uses the config needs the host listed too.
+
+#### Other git repositories {#git-skills}
+
+`git::<url>` takes a skill from any repository git can clone, such as one on
+GitLab, Gitea or your own server, or a GitHub repository you only reach over
+SSH:
+
+```toml
+[skills.review]
+source = "git::ssh://git@git.example.com/my-org/my-repo.git"
+path = "skills/review"
+ref = "v1.2.0"
+```
+
+The URL is `ssh://`, `git@host:path`, `https://`, `http://` or `file://`. The
+skill's directory and ref go in `path` and `ref`, as for GitHub. `mise skills add`
+also takes them in the source, the way plugin sources are written:
+
+```sh
+mise skills add "git::ssh://git@git.example.com/my-org/my-repo.git//skills/review?ref=v1.2.0"
+```
+
+git does the fetching, so it authenticates as it does anywhere else: your SSH
+agent and configuration, or your credential helpers. mise never prompts for a
+password, and a URL cannot hold one. `patches`, `mise.lock` and
+`mise skills upgrade` work as they do for GitHub. `version` does not, since it
+follows GitHub releases; pin a tag with `ref` instead. Files stored with Git LFS
+are fetched as their pointer files.
 
 #### Adding a skill from a URL {#adding-skills}
 

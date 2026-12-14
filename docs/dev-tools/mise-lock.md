@@ -91,6 +91,10 @@ Each config file writes to the lockfile beside it:
 | An idiomatic version file such as `.nvmrc`                            | The lockfile of the nearest `mise.toml` whose directory contains it | Yes                                          |
 | `.tool-versions`                                                      | None                                                                |                                              |
 
+To keep an idiomatic version file as the only pin, set
+[`lockfile_idiomatic_version_files`](/configuration/settings.html#lockfile_idiomatic_version_files)
+to `false`.
+
 The rule follows the config file's location: `.config/mise.toml` uses
 `.config/mise.lock`, and the files in a `conf.d/` directory share one lockfile
 in its parent directory.
@@ -434,6 +438,10 @@ current platform when that setting is set. Otherwise it refreshes the platforms
 already in the lockfile, or writes the common platforms for a new lockfile.
 [Locked tool stubs](/dev-tools/tool-stubs.html#locked-tool-stub) follow the
 same rules, using their project's `mise.lock`.
+
+A `lockfile_platforms` list in a project config removes unlisted platforms when
+the lockfile is regenerated. One set only in your global or system config does
+not: it adds its platforms to the ones the project lockfile already has.
 
 ## Lockfiles in CI and Docker {#ci-cd}
 
