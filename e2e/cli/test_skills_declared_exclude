@@ -89,3 +89,23 @@ source = "path:skills/local"
 exclude = ["scripts/**"]
 EOF
 assert_fail "mise skills ls" "edit the directory instead"
+
+# Projects of a monorepo that share a lock entry each get their own copy when
+# `mise lock` moves it, whatever their `exclude`.
+mkdir -p ../monorepo/packages/a ../monorepo/packages/b
+cd ../monorepo || exit 1
+git init -q .
+printf '%s\n' 'monorepo_root = true' '[settings]' 'experimental = true' \
+  '[monorepo]' 'lockfile = true' 'config_roots = ["packages/*"]' >mise.toml
+for package in a:scripts b:refs; do
+  printf '%s\n' '[skills.pdf]' "source = \"git::$url\"" 'ref = "main"' \
+    "exclude = [\"${package#*:}\"]" >"packages/${package%:*}/mise.toml"
+done
+assert_succeed "mise lock"
+echo two >>"$work/skills/pdf/SKILL.md"
+g commit -qam two
+assert_succeed "mise lock --bump"
+for package in a b; do
+  assert_not_contains "cd packages/$package && mise skills ls 2>&1" "are not left out yet"
+  assert_contains "cd packages/$package && cat \"\$(mise skills ls --json | jq -r '.[0].path')/SKILL.md\"" "two"
+done

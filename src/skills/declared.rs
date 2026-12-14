@@ -2037,11 +2037,11 @@ impl Target {
     }
 
     /// The other declarations that `declaration`'s lock entry answers too
-    /// and that have patches to check against what it pins: of this run, and
-    /// of every other project that writes the lockfile. Each project reads its
-    /// patches from its own config root, so the same names in two projects may
-    /// be different files.
-    fn patched_alike<'a>(
+    /// and that link a copy of their own of what it pins: of this run, and of
+    /// every other project that writes the lockfile. Each project has its own
+    /// `exclude`, and reads its patches from its own config root, so the same
+    /// names in two projects may make different copies.
+    fn altered_alike<'a>(
         &'a self,
         declaration: &'a Declaration,
     ) -> impl Iterator<Item = &'a Declaration> {
@@ -2051,7 +2051,7 @@ impl Target {
             .filter(move |d| {
                 d.config != declaration.config
                     && d.is_remote()
-                    && !d.decl.patches.is_empty()
+                    && d.is_altered()
                     && d.lock_key() == declaration.lock_key()
             })
             .unique_by(|d| &d.config)
@@ -2287,8 +2287,9 @@ pub async fn lock_declared(
                 };
                 let skill = fetch(declaration, pin, cutoff, None, pr.as_ref()).await?;
                 // the entry pins every project that shares it, so each one's
-                // patches must apply at that commit before it is written
-                for other in target.patched_alike(declaration) {
+                // copy is made at that commit, and its patches must apply,
+                // before it is written
+                for other in target.altered_alike(declaration) {
                     let fetched = other.stored(&skill.pin).ok_or_else(|| {
                         eyre!("skill {name} at {} is not in the store", skill.pin.label())
                     })?;
