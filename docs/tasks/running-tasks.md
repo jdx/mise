@@ -221,6 +221,7 @@ These [`mise run`](/cli/run.html) flags change how a run proceeds:
 | `-c`, `--continue-on-error`   | Keep running after a task fails. See [When a task fails](#when-a-task-fails).                                                                                                                                       |
 | `--skip-deps`                 | Run only the named tasks, without their dependencies.                                                                                                                                                               |
 | `--timeout <DURATION>`        | Stop the whole run after a duration such as `30s` or `5m`. Overrides the [`task.timeout`](/configuration/settings.html#task.timeout) setting.                                                                       |
+| `--retry <N>`                 | Run a failed task's commands again, up to N more times, in place of each task's own [`retry`](/tasks/task-configuration.html#retry). Experimental.                                                                  |
 | `--report-file <PATH>`        | Write a JSON report of every task's result when the run ends. See [Run report](#run-report).                                                                                                                        |
 | `-C`, `--cd <DIR>`            | Run as if mise started in another directory.                                                                                                                                                                        |
 | `-t`, `--tool <TOOL@VERSION>` | Add a tool to the run, such as `--tool node@24`.                                                                                                                                                                    |
@@ -252,6 +253,22 @@ With `--continue-on-error`, running tasks finish and the remaining tasks still
 start, including tasks that depend on the failed one. At the end, mise lists the
 failed tasks and exits with a non-zero status.
 
+A task with [`retry`](/tasks/task-configuration.html#retry), or a run with
+`--retry`, runs a failed task's commands again before any of this happens. A
+task that then passes is flaky: mise prints which attempt passed and lists the
+flaky tasks at the end of the run, and the run still succeeds.
+
+```console
+$ mise run --retry 2 test
+[test] $ ./run-tests.sh
+[test] 1 test failed
+[test] WARN attempt 1 of 3 exited with status 1, retrying
+[test] $ ./run-tests.sh
+[test] all tests passed
+WARN 1 task(s) passed only on a retry (flaky):
+[test] passed on attempt 2
+```
+
 ### Run report
 
 `mise run --report-file <PATH>` writes a JSON report when the run ends, whether
@@ -280,7 +297,8 @@ combined with `--dry-run`.
       "duration_ms": 2,
       "started_at": "2026-11-04T12:00:00.100Z",
       "ended_at": "2026-11-04T12:00:00.102Z",
-      "lock_wait_ms": 0
+      "lock_wait_ms": 0,
+      "attempts": null
     },
     {
       "name": "test",
@@ -290,7 +308,8 @@ combined with `--dry-run`.
       "duration_ms": 1300,
       "started_at": "2026-11-04T12:00:00.110Z",
       "ended_at": "2026-11-04T12:00:01.410Z",
-      "lock_wait_ms": 0
+      "lock_wait_ms": 0,
+      "attempts": 1
     },
     {
       "name": "deploy",
@@ -300,7 +319,8 @@ combined with `--dry-run`.
       "duration_ms": null,
       "started_at": null,
       "ended_at": null,
-      "lock_wait_ms": null
+      "lock_wait_ms": null,
+      "attempts": null
     }
   ]
 }
@@ -315,11 +335,16 @@ so `duration_ms - lock_wait_ms` is the time it spent on everything else.
 `lock_wait_ms` is `0` for a task that did not wait, including one without a
 `lock`, and `null` for one that never started.
 
+`attempts` is how many times the task's commands ran: more than `1` when it was
+[retried](/tasks/task-configuration.html#retry), and `null` when they never ran,
+such as for a skipped or cached task.
+
 A task's `status` is one of:
 
 | Status      | Meaning                                                                                                       |
 | ----------- | ------------------------------------------------------------------------------------------------------------- |
 | `passed`    | It ran and exited 0.                                                                                          |
+| `flaky`     | It failed, then passed when it was [retried](/tasks/task-configuration.html#retry).                           |
 | `failed`    | It ran, or failed to start, and did not succeed. `exit_code` is its exit status, or `null` when it had none.  |
 | `cancelled` | mise stopped it: Ctrl-C, `--timeout`, or another task failing.                                                |
 | `skipped`   | It did not need to run: its [outputs were up to date](#skip-tasks-that-are-up-to-date), or `skip_if` was met. |
@@ -402,6 +427,9 @@ $ mise run --output summary test
 [test:lint] ERROR task failed
 ```
 
+A task that passed only when it was
+[retried](/tasks/task-configuration.html#retry) prints all of its output, the
+failed attempts included, followed by `[name] flaky: passed on attempt 2`.
 A task that mise stopped because another one failed prints
 `[name] cancelled`, and a dry run prints the commands it would run. mise holds
 the last 64 KiB of each task's output, and prints what it holds for tasks still

@@ -7017,6 +7017,14 @@ Overrides the `task.timeout` setting.
 """#
         arg <TIMEOUT>
     }
+    flag --retry help="Run a failed task's commands again, up to N more times" {
+        long_help #"""
+Run a failed task's commands again, up to N more times
+
+Replaces every task's own `retry`; `--retry 0` turns retries off. A task that fails and then passes is reported as flaky. Experimental.
+"""#
+        arg <N>
+    }
     flag --lock-timeout help="Fail a task that waits longer than this for a lock, e.g. 30s or 5m" {
         long_help #"""
 Fail a task that waits longer than this for a lock, e.g. 30s or 5m
@@ -8476,6 +8484,14 @@ Stop the run if it takes longer than this, e.g. 30s or 5m
 Overrides the `task.timeout` setting.
 """#
             arg <TIMEOUT>
+        }
+        flag --retry help="Run a failed task's commands again, up to N more times" {
+            long_help #"""
+Run a failed task's commands again, up to N more times
+
+Replaces every task's own `retry`; `--retry 0` turns retries off. A task that fails and then passes is reported as flaky. Experimental.
+"""#
+            arg <N>
         }
         flag --lock-timeout help="Fail a task that waits longer than this for a lock, e.g. 30s or 5m" {
             long_help #"""

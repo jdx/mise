@@ -1803,6 +1803,12 @@ impl<'a> CmdLineRunner<'a> {
         }
     }
 
+    /// Whether [`CmdLineRunner::terminate_all`] has begun, after which a command
+    /// is killed as it starts.
+    pub fn is_terminating() -> bool {
+        TERMINATING.load(Ordering::SeqCst)
+    }
+
     /// Stop every running command the way a per-command timeout does: SIGTERM,
     /// then SIGKILL for whatever has not exited after the grace period. Windows
     /// has no graceful stop yet, so it force-kills the trees at once. Commands

@@ -524,6 +524,9 @@ pub struct Task {
     pub tools: IndexMap<String, TaskToolValue>,
     pub usage: String,
     pub timeout: Option<String>,
+    /// [experimental] How many more times its commands run after they fail; see
+    /// `TaskExecutor::retries`.
+    pub retry: Option<u32>,
     /// The resources this task holds while its commands run; see `task_lock`.
     pub lock: Option<TaskLock>,
     /// A shell command checked before the task runs; exiting 0 skips the task.
@@ -3738,6 +3741,9 @@ impl Task {
         if other.timeout.is_some() {
             self.timeout = other.timeout;
         }
+        if other.retry.is_some() {
+            self.retry = other.retry;
+        }
         if other.lock.is_some() {
             self.lock = other.lock;
         }
@@ -4695,6 +4701,7 @@ impl Task {
             tools: decl.tools,
             usage: decl.usage,
             timeout: decl.timeout,
+            retry: decl.retry,
             lock: decl.lock,
             skip_if: decl.skip_if,
             run: decl.run,
@@ -4784,6 +4791,7 @@ impl Default for Task {
             tools: Default::default(),
             usage: "".to_string(),
             timeout: None,
+            retry: None,
             lock: None,
             skip_if: None,
             remote_file_source: None,

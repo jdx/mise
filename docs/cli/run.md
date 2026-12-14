@@ -171,6 +171,9 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
 - **`--timeout <TIMEOUT>`** — Stop the run if it takes longer than this, e.g. 30s or 5m
 
   Overrides the `task.timeout` setting.
+- **`--retry <N>`** — Run a failed task's commands again, up to N more times
+
+  Replaces every task's own `retry`; `--retry 0` turns retries off. A task that fails and then passes is reported as flaky. Experimental.
 - **`--lock-timeout <LOCK_TIMEOUT>`** — Fail a task that waits longer than this for a lock, e.g. 30s or 5m
 
   Overrides the `task.lock_timeout` setting.

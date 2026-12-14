@@ -479,6 +479,13 @@ pub(crate) struct Run {
     #[usage(long)]
     pub timeout: Option<String>,
 
+    /// Run a failed task's commands again, up to N more times
+    ///
+    /// Replaces every task's own `retry`; `--retry 0` turns retries off. A task
+    /// that fails and then passes is reported as flaky. Experimental.
+    #[usage(long, value_name = "N")]
+    pub retry: Option<u32>,
+
     /// Fail a task that waits longer than this for a lock, e.g. 30s or 5m
     ///
     /// Overrides the `task.lock_timeout` setting.
@@ -1976,6 +1983,7 @@ impl Run {
         let results_display = crate::task::task_results_display::TaskResultsDisplay::new(
             this.output_handler.clone().unwrap(),
             this.executor.as_ref().unwrap().failed_tasks.clone(),
+            this.executor.as_ref().unwrap().flaky_tasks.clone(),
             this.continue_on_error,
             this.timings(),
             this.is_interrupted(),
@@ -2297,6 +2305,7 @@ impl Run {
                 // An interrupted task's output may be all there is to go on;
                 // one stopped because a sibling failed says nothing more.
                 let outcome = match &result {
+                    Ok(outcome) if outcome.attempts > 1 => SummaryOutcome::Flaky(outcome.attempts),
                     Ok(_) => SummaryOutcome::Passed,
                     Err(_) if interrupted || RUN_TIMED_OUT.load(Ordering::SeqCst) => {
                         SummaryOutcome::Failed
@@ -2515,6 +2524,7 @@ impl Run {
             secrets_denied: self.secrets_denied,
             cli_secrets: self.cli_secrets.take(),
             affected: self.affected.then(|| self.affected_revisions()),
+            retry: self.retry,
             sandbox: crate::sandbox::SandboxConfig::from_settings_and_cli(
                 &Settings::get().sandbox,
                 self.deny_all,
@@ -2644,6 +2654,9 @@ impl Run {
         if !task.pass_through_env.is_empty() {
             Settings::get()
                 .ensure_experimental(mise_config::experimental::TASK_PASS_THROUGH_ENV.what)?;
+        }
+        if self.retry.or(task.retry).is_some_and(|retry| retry > 0) {
+            Settings::get().ensure_experimental(mise_config::experimental::TASK_RETRY.what)?;
         }
         if let Some(path) = &task.file
             && path.exists()
