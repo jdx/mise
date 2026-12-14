@@ -1,5 +1,6 @@
-//! Selects tasks for `mise run --affected` outside a monorepo, by matching the changed files
-//! against each task's `sources`.
+//! Selects tasks for `mise run --affected`. Outside a monorepo, the changed files are matched
+//! against each task's `sources`. In a monorepo, projects are selected by the workspace graph,
+//! and [`MonorepoAffected`] adds the tasks that reach a change through what they declare.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -12,11 +13,13 @@ use crate::config::Config;
 use crate::dirs;
 use crate::git::Git;
 use crate::task::Task;
+use crate::task::deps::Deps;
 use crate::task::task_source_checker::{
     build_source_matcher, is_source, lexical_normalize, parent_dir_pops_glob, task_cwd,
 };
 use crate::task::task_source_gitignore::is_gitignore_entry;
 use crate::task::workspace::git::{WorkspaceChanges, WorkspaceGitRevisions};
+use crate::task::workspace::{AffectedProjects, WorkspaceProjectGraph};
 
 /// Why `--affected` selected a task in a project without a monorepo root.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -41,6 +44,239 @@ pub enum AffectedTaskReason {
     NoSources,
     /// A `sources` entry uses the task's arguments, which are not known yet.
     ArgumentSources,
+}
+
+/// Why `--affected` selected a monorepo task whose own project is not affected.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum AffectedTaskCause {
+    /// A changed file matches the task's `sources`.
+    ChangedSource {
+        #[serde(serialize_with = "serialize_lossy")]
+        path: PathBuf,
+    },
+    /// A task it depends on, directly or transitively, is affected.
+    AffectedDependency { task: String },
+    /// The task's config root is not a project, and a changed file is in it.
+    ChangedPath {
+        #[serde(serialize_with = "serialize_lossy")]
+        path: PathBuf,
+    },
+    /// The task's config root is not a project, and a changed file selects every project.
+    GlobalPath {
+        #[serde(serialize_with = "serialize_lossy")]
+        path: PathBuf,
+    },
+}
+
+/// What a monorepo's changed files select, for judging one task at a time.
+///
+/// The workspace graph only has edges between projects, taken from manifests and
+/// `[monorepo.projects]`. A task states more: the tasks it depends on and the files it reads.
+/// Those select that task alone, and add no edge to the project graph.
+pub struct MonorepoAffected {
+    root: PathBuf,
+    project_roots: BTreeSet<PathBuf>,
+    affected_roots: BTreeSet<PathBuf>,
+    changed_paths: BTreeSet<PathBuf>,
+    source_paths: BTreeSet<PathBuf>,
+    global_paths: BTreeSet<PathBuf>,
+}
+
+impl MonorepoAffected {
+    /// `changed_paths` are the changes that are not ignored, and `source_paths` those of
+    /// them a task's `sources` may select: a lockfile or root workspace manifest that a
+    /// provider attributes to projects is not among them. All paths are relative to `root`.
+    pub fn new(
+        root: &Path,
+        graph: &WorkspaceProjectGraph,
+        affected: &AffectedProjects,
+        changed_paths: BTreeSet<PathBuf>,
+        source_paths: BTreeSet<PathBuf>,
+    ) -> Self {
+        let root = crate::file::desymlink_path(root);
+        let project_root = |project: &crate::task::workspace::WorkspaceProject| {
+            crate::file::desymlink_path(&root.join(&project.root))
+        };
+        let project_roots = graph.projects().map(project_root).collect();
+        let affected_roots = affected
+            .projects()
+            .filter_map(|(id, _)| graph.get(id))
+            .map(project_root)
+            .collect();
+        Self {
+            project_roots,
+            affected_roots,
+            changed_paths,
+            source_paths,
+            global_paths: affected.global_paths().clone(),
+            root,
+        }
+    }
+
+    fn in_affected_project(&self, task: &Task) -> bool {
+        task.config_root
+            .as_deref()
+            .map(crate::file::desymlink_path)
+            .is_some_and(|root| self.affected_roots.contains(&root))
+    }
+
+    /// Why the changes select `task` by itself, apart from its project and dependencies.
+    async fn direct_causes(
+        &self,
+        task: &Task,
+        config: &Arc<Config>,
+    ) -> Result<BTreeSet<AffectedTaskCause>> {
+        let mut causes = BTreeSet::new();
+        // A config root without a manifest or `[monorepo.projects]` entry is in no
+        // project, so nothing else would ever select its tasks.
+        if let Some(config_root) = task.config_root.as_deref() {
+            let config_root = crate::file::desymlink_path(config_root);
+            if !self.project_roots.contains(&config_root) {
+                causes.extend(
+                    self.global_paths
+                        .iter()
+                        .cloned()
+                        .map(|path| AffectedTaskCause::GlobalPath { path }),
+                );
+                // Every change is under the monorepo root, so only global ones count there.
+                if config_root != self.root {
+                    causes.extend(
+                        self.changed_paths
+                            .iter()
+                            .filter(|path| self.root.join(path).starts_with(&config_root))
+                            .cloned()
+                            .map(|path| AffectedTaskCause::ChangedPath { path }),
+                    );
+                }
+            }
+        }
+        // A source that uses the task's arguments cannot be known yet; the others can.
+        // A dependency's are already rendered with its arguments' values, so the template
+        // each was rendered from says so too.
+        let raw_sources = task.raw_sources.as_deref().unwrap_or_default();
+        let sources = task
+            .sources
+            .iter()
+            .enumerate()
+            .filter(|(index, source)| {
+                !std::iter::once(*source)
+                    .chain(raw_sources.get(*index))
+                    .any(|source| super::tera_template_has_usage_ref(source))
+            })
+            .map(|(_, source)| source)
+            .collect::<Vec<_>>();
+        if !sources.is_empty() && !self.source_paths.is_empty() {
+            // A `dir` that cannot render fails when the task runs; it keeps the other causes.
+            let cwd = match task_cwd(task, config).await {
+                Ok(cwd) => cwd,
+                Err(err) => {
+                    warn!(
+                        "--affected: cannot match the sources of {}: {err:#}",
+                        task.display_name
+                    );
+                    return Ok(causes);
+                }
+            };
+            let cwd = resolve_dirs(&lexical_normalize(&self.root.join(cwd)));
+            let patterns = sources
+                .iter()
+                .flat_map(|source| resolve_pattern(&cwd, source))
+                .collect::<Vec<_>>();
+            causes.extend(
+                changed_sources(
+                    &resolve_dirs(&self.root),
+                    &cwd,
+                    &patterns,
+                    &self.source_paths,
+                )
+                .into_iter()
+                .map(|path| AffectedTaskCause::ChangedSource { path }),
+            );
+        }
+        Ok(causes)
+    }
+
+    /// The affected tasks that `task` depends on, directly or transitively.
+    async fn affected_dependencies(
+        &self,
+        task: &Task,
+        config: &Arc<Config>,
+        args_last: &[String],
+    ) -> Result<BTreeSet<AffectedTaskCause>> {
+        let mut causes = BTreeSet::new();
+        if task.depends.is_empty() {
+            return Ok(causes);
+        }
+        let mut task = task.clone();
+        if !args_last.is_empty() {
+            task.args.extend(args_last.iter().cloned());
+            task.trailing_args = args_last.to_vec();
+        }
+        let deps = Deps::new_for_depends(config, task).await?;
+        for dependency in deps.depends_of_first_root() {
+            if dependency.global {
+                continue;
+            }
+            // One that cannot be checked does not hide the others.
+            let affected = self.in_affected_project(dependency)
+                || match self.direct_causes(dependency, config).await {
+                    Ok(found) => !found.is_empty(),
+                    Err(err) => {
+                        warn!(
+                            "--affected: cannot check whether {} is affected: {err:#}",
+                            dependency.display_name
+                        );
+                        false
+                    }
+                };
+            if affected {
+                causes.insert(AffectedTaskCause::AffectedDependency {
+                    task: dependency.display_name.clone(),
+                });
+            }
+        }
+        Ok(causes)
+    }
+
+    /// Whether the changes select `task`, and why. The causes are empty for a task its
+    /// affected project selects, whose reasons are the project's. `args_last` are the
+    /// arguments after `--`, which can name a dependency.
+    ///
+    /// This looks at every matching task, including ones the changes have nothing to do
+    /// with, so a task that cannot be checked warns instead of failing the command.
+    pub async fn select(
+        &self,
+        task: &Task,
+        config: &Arc<Config>,
+        args_last: &[String],
+    ) -> Option<BTreeSet<AffectedTaskCause>> {
+        if self.in_affected_project(task) {
+            return Some(BTreeSet::new());
+        }
+        let mut causes = BTreeSet::new();
+        for found in [
+            self.direct_causes(task, config).await,
+            self.affected_dependencies(task, config, args_last).await,
+        ] {
+            match found {
+                Ok(found) => causes.extend(found),
+                Err(err) => warn!(
+                    "--affected: cannot check whether {} is affected: {err:#}",
+                    task.display_name
+                ),
+            }
+        }
+        (!causes.is_empty()).then_some(causes)
+    }
+}
+
+/// The files that changed inside the changed submodules of the checkout at `root`, which
+/// `changes` lists only as the submodules' own paths.
+pub fn submodule_file_changes(root: &Path, changes: &WorkspaceChanges) -> BTreeSet<PathBuf> {
+    let mut expanded = changes.clone();
+    add_submodule_changes(root, &mut expanded, 0);
+    expanded.paths.difference(&changes.paths).cloned().collect()
 }
 
 /// The changed files of each Git checkout a task's files are in, read once per checkout.
