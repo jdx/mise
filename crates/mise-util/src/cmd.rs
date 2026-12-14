@@ -638,8 +638,11 @@ fn has_stopping_descendants(pid: u32) -> bool {
 /// possibly after the command's own wait has given up.
 #[cfg(unix)]
 fn forget_descendants(pid: u32) {
+    // Checked under the lock `terminate_all` takes to set it, so it cannot start
+    // between the check and the removal.
+    let mut stopping = STOPPING_DESCENDANTS.lock().unwrap();
     if !TERMINATING.load(Ordering::SeqCst) {
-        STOPPING_DESCENDANTS.lock().unwrap().remove(&pid);
+        stopping.remove(&pid);
     }
 }
 
@@ -1596,12 +1599,20 @@ impl<'a> CmdLineRunner<'a> {
     /// has no graceful stop yet, so it force-kills the trees at once. Commands
     /// started from here on are killed as they start, for the rest of the process.
     pub async fn terminate_all() {
-        TERMINATING.store(true, Ordering::SeqCst);
+        {
+            // See `forget_descendants`.
+            #[cfg(unix)]
+            let _records = STOPPING_DESCENDANTS.lock().unwrap();
+            TERMINATING.store(true, Ordering::SeqCst);
+        }
         #[cfg(unix)]
         {
             // Kept past the leaders' exit: a shell that dies on SIGTERM leaves
             // RUNNING_PIDS while a child ignoring it keeps the group alive.
             let mut pids: HashSet<u32> = RUNNING_PIDS.lock().unwrap().keys().copied().collect();
+            // A command that has finished waiting is no longer running, but
+            // what it left behind is still recorded.
+            pids.extend(STOPPING_DESCENDANTS.lock().unwrap().keys().copied());
             for &pid in &pids {
                 signal_process_tree(pid, nix::sys::signal::SIGTERM);
             }
