@@ -1403,10 +1403,12 @@ impl TaskExecutor {
                         |line| self.eprint(task, &prefix, line),
                         || Self::check_interruption(allow_during_interruption),
                     )
-                    .await?;
+                    .await;
+                // Before the error leaves: what a failed task does next is not lock wait.
                 if let Some((report, id)) = report {
                     report.end_lock_wait(id);
                 }
+                let held = held?;
                 let permit_now = if needs_permit {
                     match semaphore.clone().try_acquire_owned() {
                         Ok(p) => Some(p),
