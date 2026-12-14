@@ -335,7 +335,19 @@ impl TaskFetcher {
                 );
                 remote.overlay_vars.clone_from(&original.overlay_vars);
                 remote.render(config, &config_root).await?;
-                remote.merge_toml_overlay(original.clone());
+                let mut overlay = original.clone();
+                // Merge the sources as declared: the script can change `dir`, which the
+                // expansion of `^` sources is relative to.
+                if let Some(upstream) = &original.upstream_sources {
+                    overlay.restore_unexpanded_sources(upstream);
+                }
+                remote.merge_toml_overlay(overlay);
+                remote.upstream_sources = original.upstream_sources.clone();
+                if let Some(upstream) = &mut remote.upstream_sources {
+                    upstream.set_unexpanded(remote.sources.clone());
+                }
+                remote.workspace_dependency_error = original.workspace_dependency_error.clone();
+                remote.expand_upstream_sources_or_record(config).await;
 
                 // Preserve runtime state that is not task metadata and therefore is
                 // intentionally not handled by merge_toml_overlay().
