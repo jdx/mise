@@ -1169,3 +1169,29 @@ async fn execute_async_closes_an_unwritten_stdin_pipe() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn finds_what_a_command_sharing_our_process_group_started() {
+    // `wait` keeps the shell as the parent of the `sleep`.
+    let mut shell = std::process::Command::new("sh")
+        .args(["-c", "sleep 30 & wait"])
+        .spawn()
+        .unwrap();
+    let pgrp = nix::unistd::getpgrp().as_raw() as u32;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut found = Vec::new();
+    while found.is_empty() && std::time::Instant::now() < deadline {
+        found = super::descendants_in_group(&super::process_table(), shell.id(), pgrp);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    for &pid in &found {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    let _ = shell.kill();
+    let _ = shell.wait();
+    assert_eq!(found.len(), 1);
+}
