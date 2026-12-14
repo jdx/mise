@@ -162,9 +162,10 @@ pub(crate) async fn script(
     if !declared.decl.covers(shell) {
         return Ok(None);
     }
+    ensure_not_off(config, command, shell)?;
     let source = display_path(&declared.source);
     let Some(run) = declared.decl.run() else {
-        bail!("[completions] in {source} turns off completions for {command}");
+        return Ok(None);
     };
     let line = CommandLine {
         run,
@@ -174,6 +175,20 @@ pub(crate) async fn script(
     generate(config, backend, tv, command, shell, &line)
         .await
         .map(Some)
+}
+
+/// Fails where `[completions]` turns the completions of `command` off in `shell`.
+pub(crate) fn ensure_not_off(config: &Arc<Config>, command: &str, shell: &str) -> Result<()> {
+    if let Some(declared) = declared(config).get(command)
+        && declared.decl.covers(shell)
+        && declared.decl.run().is_none()
+    {
+        bail!(
+            "[completions] in {} turns off completions for {command}",
+            display_path(&declared.source)
+        );
+    }
+    Ok(())
 }
 
 /// The `shell` completion script of `command` as the registry says the tool prints it, or

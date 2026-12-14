@@ -279,6 +279,9 @@ assert "mise -C slip-shipped completion bash --tool slip" "complete -W 'shipped'
 assert "mise -C slip-declared completion bash --tool slip" "complete -W 'declared' slip"
 assert_contains "mise -C slip-shipped hook-env -s bash --force" "__mise_complete_slip"
 assert_not_contains "mise -C slip-off hook-env -s bash --force" "__mise_complete_slip"
+# Asked for by the tool's id, the command is the same one, and stays off.
+assert "mise -C slip-shipped completion bash --tool packslip:test/slip" "complete -W 'shipped' slip"
+assert_fail "mise -C slip-off completion bash --tool packslip:test/slip" "turns off completions for slip"
 
 # The registry lists how its tools print their completions. A tool installed by
 # its shorthand gets that with no [completions] entry of its own.
@@ -452,6 +455,44 @@ assert_contains 'cat zsh-fallback.out' 'original-restored'
 assert 'grep -c "^original-candidate$" zsh-fallback.out' '2'
 assert_contains 'cat zsh-fallback.out' 'after-leaving:_kubectl'
 
+# What the command had may be mise's own loader, installed as a file with
+# `mise completion --tool --install`. Falling back to it would ask mise the
+# same question again, without end.
+mise -C registry-old completion bash --tool kubectl --install 2>bash.install
+bash_stub="$(sed -n 's/^installing to //p' bash.install)"
+cat >bash-own-loader <<'BASH'
+set -eu
+cd "$FIXTURE_ROOT/registry-old"
+source "${BASH_STUB/#\~/$HOME}"
+eval "$(mise activate bash)"
+eval "$(mise hook-env -s bash --force)"
+__mise_complete_kubectl && echo "status:0" || echo "status:$?"
+complete -p kubectl
+BASH
+BASH_STUB="$bash_stub" timeout 30 bash --noprofile --norc bash-own-loader >bash-own-loader.out
+assert "cat bash-own-loader.out" "status:0
+complete -F __mise_complete_kubectl kubectl"
+
+mise -C registry-old completion zsh --tool kubectl --install 2>zsh.install
+zsh_stub="$(sed -n 's/^installing to //p' zsh.install)"
+ZSH_STUB="$zsh_stub" timeout 30 zsh -f <<'ZSH' >zsh-own-loader.out
+set -eu
+cd "$FIXTURE_ROOT/registry-old"
+fpath=("${${ZSH_STUB/#\~/$HOME}:h}" $fpath)
+autoload -Uz compinit
+compinit -i -D
+typeset -A compstate
+compstate[nmatches]=0
+compadd() { print -r -- "$@"; }
+print -r -- "before:${_comps[kubectl]}"
+eval "$(mise activate zsh)"
+eval "$(mise hook-env -s zsh --force)"
+_kubectl
+print -r -- "finished"
+ZSH
+assert "cat zsh-own-loader.out" "before:_kubectl
+finished"
+
 # More often still it is a file on fpath that zsh has not loaded yet.
 mkdir zsh-functions
 cat >zsh-functions/_kubectl <<'EOF'
@@ -490,7 +531,15 @@ complete -c kubectl
 FISH
   assert_contains 'cat fish-fallback.out' 'first:original'
   assert_contains 'cat fish-fallback.out' 'second:original'
-  assert_not_contains 'cat fish-fallback.out' '__mise_load_kubectl'
+  assert_not_contains 'cat fish-fallback.out' '__mise_load_kubectl' # With no completion of its own to go back to, the loader stays.
+  fish --no-config <<'FISH' >fish-nothing-saved.out
+cd "$FIXTURE_ROOT/registry-old"
+mise activate fish | source
+mise hook-env -s fish --force | source
+complete -C 'kubectl ' >/dev/null
+complete -c kubectl
+FISH
+  assert_contains 'cat fish-nothing-saved.out' '__mise_load_kubectl'
 fi
 
 if command -v pwsh >/dev/null; then

@@ -1638,6 +1638,9 @@ pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) ->
             tv.style()
         )
     })?;
+    // The request may have named the tool, and this is the first place its command is
+    // known: one the config turns off stays off.
+    crate::tool_completions::ensure_not_off(config, bin, shell)?;
     let cache = completion_cache_path(&install_path, bin, shell)?;
     // Nothing below happens until a source that runs the tool comes up. A
     // system or shared install is read-only, and a completion that is simply
@@ -1817,12 +1820,15 @@ if [[ "${{compstate[nmatches]:-0}}" != "$__mise_matches" ]]; then
 elif [[ "$__mise_fn" != _{tool} || "${{functions[_{tool}]}}" != "$__mise_stub" ]]; then
   "$__mise_fn" "$@"
   __mise_ret=$?
-elif [[ $__mise_status == {no_script} && -n ${{{saved}:-}} ]]; then
+elif [[ $__mise_status == {no_script} && -n ${{{saved}:-}} && -z ${{__mise_fallback_{ident}:-}} ]]; then
   # That status says this version of {tool} prints no completion script.
   # The stub took the place of a completion the command already had, so
   # that one is put back and handles this completion; the stub returns
   # when mise next registers. Any other failure may pass, and leaves the
   # stub where it is.
+  # What it had may be this stub again, installed as a file. The call below
+  # sees this variable and does not fall back a second time.
+  local __mise_fallback_{ident}=1
   if [[ -n ${{{saved}_function:-}} ]]; then
     functions[_{tool}]="${{{saved}_function}}"
   else
@@ -1885,7 +1891,9 @@ return $__mise_ret
   # no completion script: where the stub took the place of a completion the
   # command already had, that one is put back and handles this completion,
   # and the stub returns when mise next registers.
-  if [[ $__mise_status == {no_script} && -n ${{{saved}:-}} ]]; then
+  # Not when what it had was this loader, from a stub installed as a file:
+  # bash would retry into it without end.
+  if [[ $__mise_status == {no_script} && -n ${{{saved}:-}} && ${{{saved}}} != *{func}* ]]; then
     complete -r '{tool}' 2>/dev/null || :
     eval "${{{saved}}}"
     return 124
@@ -1919,7 +1927,7 @@ function {loader}
     # Where the stub took the place of completions the command already had,
     # those are put back and handle this completion; the stub returns when
     # mise next registers. Any other failure may pass, and leaves the stub.
-    if test $status -eq {no_script}; and set -q {saved}
+    if test $status -eq {no_script}; and set -q {saved}[1]; and not string match -q -- '*{loader}*' ${saved}
         complete -e -c '{tool}'
         for __mise_rule in ${saved}
             eval $__mise_rule
