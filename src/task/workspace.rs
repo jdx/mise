@@ -489,9 +489,16 @@ pub enum AffectedProjectReason {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct AffectedProjects {
     projects: BTreeMap<ProjectId, BTreeSet<AffectedProjectReason>>,
+    /// Changed files that select every project, kept even when there is none.
+    #[serde(skip)]
+    global_paths: BTreeSet<PathBuf>,
 }
 
 impl AffectedProjects {
+    pub(crate) fn global_paths(&self) -> &BTreeSet<PathBuf> {
+        &self.global_paths
+    }
+
     /// Returns affected projects and their reasons in stable project-ID order.
     pub fn projects(
         &self,
@@ -1034,7 +1041,10 @@ impl WorkspaceProjectGraph {
                 }
             }
         }
-        Ok(AffectedProjects { projects })
+        Ok(AffectedProjects {
+            projects,
+            global_paths,
+        })
     }
 
     /// Projects selected by a change to a root workspace manifest, such as the

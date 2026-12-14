@@ -37,6 +37,15 @@ pub(crate) fn entry_rules(schema: &mut Schema) {
     );
 }
 
+/// [`entry_rules`] plus the rule for a tracked entry's `merge = "union"`, which a
+/// dotfile group entry does not offer.
+pub(crate) fn tracked_entry_rules(schema: &mut Schema) {
+    entry_rules(schema);
+    if let Some(Value::Array(rules)) = schema.get_mut("allOf") {
+        rules.push(rule_14());
+    }
+}
+
 /// A merge edits a structured file, so it takes none of the whole-file or line keys except
 /// `permissions`, which sets the mode of a target the merge creates.
 fn rule_0() -> Value {
@@ -352,8 +361,35 @@ fn rule_11() -> Value {
     })
 }
 
-/// `merge`: `true`, or `"missing"`.
+/// `merge = "union"` is how a tracked file is synchronized, not an edit.
+fn rule_14() -> Value {
+    json!({
+        "if": {"properties": {"merge": {"const": "union"}}, "required": ["merge"]},
+        "then": {
+            "properties": {
+                "mode": {"const": "track"},
+                "encrypt": {"const": false},
+                "block": false,
+                "line": false,
+                "position": false,
+                "template": false,
+                "comment": false
+            },
+            "required": ["mode"]
+        }
+    })
+}
+
+/// `merge`: `true`, `"missing"`, or `"union"`.
 pub(crate) fn merge(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"oneOf": [
+        {"type": "boolean"},
+        {"enum": [super::MergeSetting::MISSING, super::MergeSetting::UNION]}
+    ]})
+}
+
+/// A group entry's `merge`: groups hold no tracked entries, so no `"union"`.
+pub(crate) fn group_merge(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"oneOf": [{"type": "boolean"}, {"const": super::MergeSetting::MISSING}]})
 }
 

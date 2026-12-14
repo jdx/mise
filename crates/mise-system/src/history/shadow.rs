@@ -2256,7 +2256,80 @@ impl HistoryRepo {
             .filter(|path| !path.is_empty())
             .map(str::to_owned)
             .collect();
-        Ok((tree, conflicts))
+        self.merge_union_paths(local, remote, tree, conflicts)
+    }
+
+    /// Resolves the conflicts of `merge = "union"` files in a merged tree, the
+    /// same way reconciliation merges them: Git's own result holds conflict
+    /// markers, which would otherwise be adopted alongside other files.
+    fn merge_union_paths(
+        &self,
+        local: &str,
+        remote: &str,
+        tree: String,
+        conflicts: Vec<String>,
+    ) -> Result<(String, Vec<String>)> {
+        use super::manifest::Manifest;
+        if conflicts.is_empty() {
+            return Ok((tree, conflicts));
+        }
+        let bases = self.merge_bases(local, remote)?;
+        let [base] = bases.as_slice() else {
+            return Ok((tree, conflicts));
+        };
+        let (Some(before), Some(ours), Some(theirs)) = (
+            Manifest::read(self, base)?,
+            Manifest::read(self, local)?,
+            Manifest::read(self, remote)?,
+        ) else {
+            return Ok((tree, conflicts));
+        };
+        // entries that disagree about their settings are reported by the
+        // callers that merge the manifest itself
+        let Ok(manifest) = Manifest::merge(&before, &ours, &theirs) else {
+            return Ok((tree, conflicts));
+        };
+        let mut overlays = vec![];
+        let mut unresolved = vec![];
+        for path in conflicts {
+            let versions = if manifest.union_merges(&path) {
+                (
+                    self.object_at(base, &path)?,
+                    self.object_at(local, &path)?,
+                    self.object_at(remote, &path)?,
+                )
+            } else {
+                (None, None, None)
+            };
+            let (Some(b), Some(o), Some(t)) = versions else {
+                unresolved.push(path);
+                continue;
+            };
+            let regular = |mode: &str| matches!(mode, "100644" | "100755");
+            if ![&b.0, &o.0, &t.0].into_iter().all(|mode| regular(mode)) {
+                unresolved.push(path);
+                continue;
+            }
+            let merged = self.merge3(
+                &self.cat_object(&b.1)?,
+                &self.cat_object(&o.1)?,
+                &self.cat_object(&t.1)?,
+                true,
+            )?;
+            let Some(merged) = merged else {
+                unresolved.push(path);
+                continue;
+            };
+            let mode = if o.0 == b.0 { t.0 } else { o.0 };
+            overlays.push(Overlay {
+                object: Some((mode, self.hash_blob(&merged)?)),
+                path,
+            });
+        }
+        if overlays.is_empty() {
+            return Ok((tree, unresolved));
+        }
+        Ok((self.compose(&tree, &overlays)?, unresolved))
     }
 
     /// Every object, including blobs of earlier versions, reachable from `head`.
@@ -2328,6 +2401,7 @@ impl HistoryRepo {
         base: &[u8],
         ours: &[u8],
         theirs: &[u8],
+        union: bool,
     ) -> Result<Option<Vec<u8>>> {
         for content in [base, ours, theirs] {
             if content.contains(&0) {
@@ -2343,19 +2417,17 @@ impl HistoryRepo {
         std::fs::write(&b, base)?;
         std::fs::write(&o, ours)?;
         std::fs::write(&t, theirs)?;
-        let output = self.git.output_unchecked(PlumbingCall::new([
-            "merge-file",
-            "-p",
-            "-L",
-            "local",
-            "-L",
-            "base",
-            "-L",
-            "remote",
-            &o.to_string_lossy(),
-            &b.to_string_lossy(),
-            &t.to_string_lossy(),
-        ]))?;
+        let mut args = vec!["merge-file", "-p"];
+        if union {
+            args.push("--union");
+        }
+        let (o, b, t) = (
+            o.to_string_lossy(),
+            b.to_string_lossy(),
+            t.to_string_lossy(),
+        );
+        args.extend(["-L", "local", "-L", "base", "-L", "remote", &o, &b, &t]);
+        let output = self.git.output_unchecked(PlumbingCall::new(args))?;
         // exit status is the number of conflicts; negative on error
         match output.status.code() {
             Some(0) => Ok(Some(output.stdout)),
@@ -2757,6 +2829,7 @@ mod tests {
                 variants: vec![],
                 exclude: Some(vec!["sessions/**".into()]),
                 include: None,
+                merge: None,
             }],
             ..Default::default()
         };
@@ -2786,6 +2859,47 @@ mod tests {
         }
     }
 
+    /// The merged repository tree is adopted alongside the files a pull
+    /// writes, so a union file must not hold conflict markers in it.
+    #[test]
+    fn merged_trees_keep_both_sides_of_union_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = repo(tmp.path());
+        let manifest = super::super::manifest::Manifest {
+            enrollment: vec![super::super::manifest::Enrollment {
+                path: "home/notes".into(),
+                autosave: true,
+                encrypt: false,
+                allow_plaintext: None,
+                variants: vec![],
+                exclude: None,
+                include: None,
+                merge: Some("union".into()),
+            }],
+            ..Default::default()
+        };
+        let commit = |index: &str, plain: &str, parents: Vec<&str>| {
+            let blob = |content: &str| repo.hash_blob(content.as_bytes()).unwrap();
+            let tree = repo
+                .write_tree(&[
+                    ("100644".into(), blob(index), "home/notes/index".into()),
+                    ("100644".into(), blob(plain), "home/.plain".into()),
+                ])
+                .unwrap();
+            let tree = manifest.write(&repo, &tree).unwrap();
+            repo.commit_tree(&tree, parents, "test").unwrap()
+        };
+        let base = commit("start\n", "start\n", vec![]);
+        let local = commit("start\nlocal\n", "local\n", vec![&base]);
+        let remote = commit("start\nremote\n", "remote\n", vec![&base]);
+
+        let (tree, conflicts) = repo.merge_tree(&local, &remote).unwrap();
+
+        assert_eq!(conflicts, vec!["home/.plain".to_string()]);
+        let (_, oid) = repo.object_at(&tree, "home/notes/index").unwrap().unwrap();
+        assert_eq!(repo.cat_object(&oid).unwrap(), b"start\nlocal\nremote\n");
+    }
+
     #[test]
     fn omitted_capture_paths_survive_rebuilding_from_git() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2799,6 +2913,7 @@ mod tests {
                 variants: vec![],
                 exclude: None,
                 include: None,
+                merge: None,
             }],
             ..Default::default()
         };
@@ -3267,6 +3382,7 @@ mod tests {
             variants,
             exclude: None,
             include: None,
+            merge: None,
         };
         let containing = outer.tree_path(&private)?;
         let permissions = std::collections::BTreeMap::from([(containing.clone(), 0o700)]);
@@ -3331,6 +3447,7 @@ mod tests {
                 variants: vec![],
                 exclude: None,
                 include: None,
+                merge: None,
             }],
             ..Default::default()
         };

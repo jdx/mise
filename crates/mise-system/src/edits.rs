@@ -375,7 +375,7 @@ pub(crate) fn group_edit(
     config_path: &Path,
 ) -> Result<EditRequest> {
     if let Some(table) = value.as_table() {
-        let is_merge = table.contains_key("merge");
+        let is_merge = crate::files::is_edit_merge(table);
         // a merge may set the mode of a target it creates
         for key in WHOLE_FILE_KEYS {
             if table.contains_key(key) && !(is_merge && key == "permissions") {
@@ -426,7 +426,7 @@ pub(crate) fn validate_incoming_merge(
 
 fn edit_entry_from_toml(path_and_id: &str, value: toml::Value) -> Option<EditTomlEntry> {
     match &value {
-        toml::Value::Table(table) if table.contains_key("merge") => {
+        toml::Value::Table(table) if crate::files::is_edit_merge(table) => {
             // a merge edits one structured file, so every key that shapes a
             // whole-file entry is a mistake worth naming, not silently dropped
             for key in merge_rejected_keys() {

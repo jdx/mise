@@ -4433,7 +4433,8 @@ system_packages.pacman_keep_files = ["/usr/share/omarchy/install/omarchy-base.pa
 ```
 
 Each line holds a package or group name, and `#` starts a comment. Paths are
-absolute or start with `~/`. Prune fails if a file cannot be read. See
+absolute or start with `~/`. Set this in a global config: a value in a project
+config is ignored. Prune fails if a file cannot be read. See
 [Prune](/bootstrap/packages/pacman.html#prune).
 """
 env = "MISE_SYSTEM_PACKAGES_PACMAN_KEEP_FILES"

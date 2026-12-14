@@ -39,6 +39,7 @@ A whole-file entry is keyed by its target path, absolute or starting with
 | `autosave`          | boolean         | Track only: `false` saves the path only on `mise dot save <path>`. See [Save some files only on request](/dotfiles/history.html#save-on-request).                                                                                 |
 | `encrypt`           | boolean         | Track only: encrypt contents before saving them to Git. See [Encrypted files](/dotfiles/encryption.html).                                                                                                                         |
 | `allow_plaintext`   | boolean         | Track only: save a credential-named file that you track directly in plaintext. See [Credential filter](#credential-filtering-and-omissions).                                                                                      |
+| `merge`             | `"union"`       | Track only: keep both sides' lines instead of pausing on a conflict. See [Keep both sides of append-only files](/dotfiles/sync.html#union-merge).                                                                                 |
 
 A `[dotfiles]` entry takes no `group` key; declare a group's entries under
 [`[dotfile_groups.<name>.entries]`](/dotfiles/groups.html#group-entries).
@@ -86,7 +87,7 @@ and mise warns and ignores an edit that sets it. Every kind except `track` and
 | Permissions only | `permissions`, `variants` (selectors and `target`)                                                                                                                  | `autosave`                       |
 | `absent`         | `variants` (selectors and `target`)                                                                                                                                 | `autosave`                       |
 | `fnox`           | `permissions`, `variants` (selectors and `target`)                                                                                                                  | `autosave`                       |
-| `track`          | `exclude`, `include`, `autosave`, `encrypt`, `allow_plaintext`, `variants` (selectors only)                                                                         |                                  |
+| `track`          | `exclude`, `include`, `autosave`, `encrypt`, `allow_plaintext`, `merge`, `variants` (selectors only)                                                                |                                  |
 | `track-local`    | `exclude`, `include`, `autosave`, `allow_plaintext`                                                                                                                 |                                  |
 
 For `encrypt`, `relative`, and `main_checkout`, the table means the `true`

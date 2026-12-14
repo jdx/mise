@@ -2651,6 +2651,7 @@ mod tests {
                     variants: vec![],
                     exclude: None,
                     include: None,
+                    merge: None,
                 }],
                 ..Default::default()
             },
@@ -2719,6 +2720,7 @@ mod tests {
                     variants: vec![],
                     exclude: None,
                     include: None,
+                    merge: None,
                 }],
                 ..Default::default()
             },

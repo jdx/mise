@@ -1543,14 +1543,32 @@ impl Config {
         Ok(map)
     }
 
-    /// An alias that needs no network: a configured or backend-provided one.
+    /// Whether `v` asks for the latest release: `latest` itself, or an alias
+    /// for it loaded with the config or listed in the registry. It does not ask
+    /// the backend for aliases, so it cannot fail.
+    pub fn asks_for_latest(&self, ba: &BackendArg, v: &str) -> bool {
+        v == "latest"
+            || self
+                .all_aliases
+                .get(&ba.short)
+                .and_then(|aliases| aliases.versions.get(v))
+                .map(String::as_str)
+                .or_else(|| ba.registry_version_alias(v))
+                == Some("latest")
+    }
+
+    /// An alias that needs no network: a configured, backend-provided or
+    /// registry one.
     pub fn resolve_static_alias(&self, backend: &ABackend, v: &str) -> Result<Option<String>> {
         if let Some(plugin_aliases) = self.all_aliases.get(&backend.ba().short)
             && let Some(alias) = plugin_aliases.versions.get(v)
         {
             return Ok(Some(alias.clone()));
         }
-        Ok(backend.get_aliases()?.get(v).cloned())
+        if let Some(alias) = backend.get_aliases()?.get(v) {
+            return Ok(Some(alias.clone()));
+        }
+        Ok(backend.ba().registry_version_alias(v).map(String::from))
     }
 
     pub async fn resolve_alias(&self, backend: &ABackend, v: &str) -> Result<String> {
@@ -1806,16 +1824,10 @@ impl Config {
             BTreeMap::<PathBuf, settings::IdiomaticVersionFileSettings>::new();
         let require_trust_before_detection =
             Settings::get().paranoid.config() && !Settings::safe_mode();
-        // Only the setting applies here: the persisted ignore list counts a path it cannot
-        // resolve as ignored, which every unreadable one is.
-        unread.extend(
-            Tracker::list_unreadable()?
-                .into_iter()
-                .filter(|path| !config_file::is_config_ignored_via_setting(path)),
-        );
-        // A file that is gone needs nothing kept for it.
+        // A file that is gone needs nothing kept for it. One that cannot be looked up is
+        // not known to be gone.
         let mut skip_unread = |path: &PathBuf| {
-            if path.exists() {
+            if path.exists() || tracking::is_unreadable(path) {
                 unread.push(path.clone());
             }
         };
@@ -1970,6 +1982,15 @@ impl Config {
             }
             if let Some(stamp) = stamp.filter(|_| !uncacheable) {
                 TRACKED_PARSES.lock().unwrap().insert(path, (stamp, parsed));
+            }
+        }
+        // Listed after the configs are read, so one that stops being searchable meanwhile
+        // is not missed by both scans. Only the setting applies here. The persisted ignore list
+        // counts a path it cannot resolve as ignored, and whether `trusted_config_paths`
+        // overrides a recorded ignore cannot be checked for one either.
+        for path in Tracker::list_unreadable()? {
+            if !config_file::is_config_ignored_via_setting(&path) && !unread.contains(&path) {
+                unread.push(path);
             }
         }
         Ok(TrackedConfigFiles {
@@ -12007,6 +12028,12 @@ struct TrackedFailure {
 /// Tracked configs whose failed `include` this process has already reported.
 static REPORTED_INCLUDE_FAILURES: Lazy<std::sync::Mutex<HashSet<PathBuf>>> =
     Lazy::new(Default::default);
+/// Read every tracked config again, for a caller that must see it as it is now: a file can
+/// stop being readable, or change, without its size or modification time changing.
+pub(crate) fn forget_tracked_parses() {
+    TRACKED_PARSES.lock().unwrap().clear();
+}
+
 static TRACKED_PARSES: Lazy<std::sync::Mutex<HashMap<PathBuf, TrackedParse>>> =
     Lazy::new(Default::default);
 

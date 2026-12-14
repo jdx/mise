@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+
+# brew, brew-cask and package plugin prune keep what any tracked config declares,
+# and stop while one of those configs cannot be read
+
+case "$(uname -s):$(uname -m)" in
+  Linux:x86_64 | Linux:aarch64) hash=(sha256sum) ;;
+  Darwin:arm64) hash=(shasum -a 256) ;;
+  *) exit 0 ;;
+esac
+
+export MISE_SYSTEM_BREW_PREFIX="$PWD/brew-prefix"
+prefix="$MISE_SYSTEM_BREW_PREFIX"
+
+# Homebrew metadata for the declared formula and cask
+metadata="$PWD/metadata"
+mkdir -p "$metadata"/{formula,cask}
+checksum=0000000000000000000000000000000000000000000000000000000000000000
+printf '{"name":"kept","versions":{"stable":"1"},"urls":{"stable":{"url":"https://example.invalid/source.tar.gz","checksum":"%s"}},"ruby_source_path":"Formula/kept.rb","ruby_source_checksum":{"sha256":"%s"},"tap_git_head":"fixture"}\n' \
+  "$checksum" "$checksum" >"$metadata/formula/kept.json"
+printf '[%s]\n' "$(cat "$metadata/formula/kept.json")" >"$metadata/formula.json"
+printf '%s\n' '{"token":"kept-app","version":"1","url":"https://example.invalid/app.zip","sha256":"no_check"}' \
+  >"$metadata/cask/kept-app.json"
+printf '[%s]\n' "$(cat "$metadata/cask/kept-app.json")" >"$metadata/cask.json"
+start_http_server --dir "$metadata"
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[settings.url_replacements]
+"https://formulae.brew.sh/api" = "http://127.0.0.1:$HTTP_PORT"
+EOF
+
+# installed formulae
+mkdir -p "$prefix/opt" "$prefix/bin"
+for name in kept stray; do
+  mkdir -p "$prefix/Cellar/$name/1"
+  printf '%s\n' '{"installed_on_request":true,"source":{"tap":"homebrew/core"}}' \
+    >"$prefix/Cellar/$name/1/INSTALL_RECEIPT.json"
+  ln -s "../Cellar/$name/1" "$prefix/opt/$name"
+done
+
+# casks mise installed
+for token in kept-app stray-app; do
+  version_dir="$prefix/Caskroom/$token/1"
+  binary="$version_dir/bin/$token"
+  target="$prefix/bin/$token"
+  mkdir -p "$version_dir/bin"
+  printf '#!/bin/sh\n' >"$binary"
+  ln -s "$binary" "$target"
+  digest="$(printf %s "$binary" | "${hash[@]}" | cut -d' ' -f1)"
+  cat >"$version_dir/.mise-cask.toml" <<EOF
+schema_version = 3
+version = "1"
+binaries = ["$target"]
+prune_safe = true
+
+[[targets]]
+path = "$target"
+
+[targets.fingerprint]
+kind = "symlink"
+digest = "$digest"
+EOF
+done
+
+# a package plugin that owns the packages it installed
+mkdir -p plugin/hooks
+cat >plugin/metadata.lua <<'LUA'
+PLUGIN = {
+  name = "fake",
+  version = "0.1.0",
+  homepage = "",
+  license = "MIT",
+  description = "fake package manager",
+  minRuntimeVersion = "0.3.0",
+  notes = {},
+  legacyFilenames = {},
+}
+LUA
+printf '[package-manager]\n' >plugin/mise.plugin.toml
+cat >plugin/hooks/package_installed.lua <<'LUA'
+function PLUGIN:PackageInstalled(ctx)
+  local packages = {}
+  for _, package in ipairs(ctx.packages) do
+    local f = io.open(os.getenv("HOME") .. "/.fake-packages/" .. package.name, "r")
+    if f then
+      f:close()
+      table.insert(packages, { name = package.name, state = "installed", version = "1" })
+    else
+      table.insert(packages, { name = package.name, state = "missing" })
+    end
+  end
+  return { packages = packages }
+end
+LUA
+cat >plugin/hooks/package_install.lua <<'LUA'
+function PLUGIN:PackageInstall(ctx)
+  local cmd = require("cmd")
+  cmd.exec("mkdir -p " .. os.getenv("HOME") .. "/.fake-packages")
+  for _, package in ipairs(ctx.packages) do
+    cmd.exec("touch " .. os.getenv("HOME") .. "/.fake-packages/" .. package.name)
+  end
+  return {}
+end
+LUA
+cat >plugin/hooks/package_uninstall.lua <<'LUA'
+function PLUGIN:PackageUninstall(ctx)
+  for _, package in ipairs(ctx.packages) do
+    os.remove(os.getenv("HOME") .. "/.fake-packages/" .. package.name)
+  end
+  return {}
+end
+LUA
+assert "mise plugin link -f fake $PWD/plugin" ""
+
+cat <<EOF >mise.toml
+[bootstrap.packages]
+"fake:kept" = "latest"
+"fake:stray" = "latest"
+EOF
+assert "mise bootstrap packages apply --yes" ""
+
+# another project declares the packages to keep
+mkdir other
+cat <<EOF >other/mise.toml
+[bootstrap.packages]
+"brew:kept" = "latest"
+"brew-cask:kept-app" = "latest"
+"fake:kept" = "latest"
+EOF
+(cd other && mise ls >/dev/null)
+
+assert_kept() {
+  local output
+  output="$(mise bootstrap packages prune --manager brew --dry-run 2>&1)"
+  assert_contains_text "$output" "remove brew:stray@1"
+  assert_not_contains_text "$output" "remove brew:kept@1"
+  output="$(mise bootstrap packages prune --manager brew-cask --dry-run 2>&1)"
+  assert_contains_text "$output" "remove brew-cask:stray-app@1"
+  assert_not_contains_text "$output" "remove brew-cask:kept-app@1"
+  output="$(mise bootstrap packages prune --manager fake --dry-run 2>&1)"
+  assert_contains_text "$output" "remove fake:stray@1"
+  assert_not_contains_text "$output" "remove fake:kept@1"
+}
+
+# this project removing a package does not remove it from the other one
+cat <<EOF >mise.toml
+[bootstrap.packages]
+"brew:kept" = { state = "absent" }
+"brew-cask:kept-app" = { state = "absent" }
+"fake:kept" = { state = "absent" }
+EOF
+assert_kept
+
+# neither does restricting the same key to another OS
+cat <<EOF >mise.toml
+[bootstrap.packages]
+"brew:kept" = { os = "windows" }
+"brew-cask:kept-app" = { os = "windows" }
+"fake:kept" = { os = "windows" }
+EOF
+assert_kept
+
+# a package declared while the confirmation prompt is open stays
+cat >confirm.py <<'PY'
+import os, pty, sys
+
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp("mise", ["mise", "bootstrap", "packages", "prune", "--manager", sys.argv[1]])
+# the second argument is a command to run while the prompt is open
+output = b""
+while b"prune " not in output or b"?" not in output:
+    output += os.read(fd, 1024)
+os.system(sys.argv[2])
+os.write(fd, b"y")
+try:
+    while chunk := os.read(fd, 1024):
+        output += chunk
+except OSError:
+    pass
+sys.stdout.buffer.write(output)
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+PY
+# metadata for stray, which only the recheck asks for
+sed 's/kept/stray/g' "$metadata/formula/kept.json" >"$metadata/formula/stray.json"
+sed 's/kept/stray/g' "$metadata/cask/kept-app.json" >"$metadata/cask/stray-app.json"
+printf '[%s,%s]\n' "$(cat "$metadata/formula/kept.json")" "$(cat "$metadata/formula/stray.json")" \
+  >"$metadata/formula.json"
+printf '[%s,%s]\n' "$(cat "$metadata/cask/kept-app.json")" "$(cat "$metadata/cask/stray-app.json")" \
+  >"$metadata/cask.json"
+for case in "brew brew:stray" "brew-cask brew-cask:stray-app"; do
+  : >mise.toml
+  declare="printf '[bootstrap.packages]\\n\"${case#* }\" = \"latest\"\\n' >mise.toml"
+  env -u CI MISE_YES=0 python3 confirm.py "${case% *}" "$declare"
+done
+assert_succeed "test -d $prefix/Cellar/stray/1"
+assert_succeed "test -d $prefix/Caskroom/stray-app"
+
+# root can read and search anything
+if [[ $EUID -ne 0 ]]; then
+  # nor does a config that stops being readable while the prompt is open
+  : >mise.toml
+  assert_fail "env -u CI MISE_YES=0 python3 confirm.py brew 'chmod 000 other/mise.toml'" \
+    "cannot tell what these configs declare"
+  assert_succeed "test -d $prefix/Cellar/stray/1"
+  chmod 644 other/mise.toml
+
+  # a project that cannot be searched stops the prune until the setting ignores it
+  mkdir ignored
+  echo '[tools]' >ignored/mise.toml
+  (cd ignored && mise ls >/dev/null)
+  chmod 000 ignored
+  assert_fail "mise bootstrap packages prune --manager brew --dry-run" "cannot tell what these configs declare"
+  assert_succeed "MISE_IGNORED_CONFIG_PATHS=$PWD/ignored mise bootstrap packages prune --manager brew --dry-run"
+  chmod 755 ignored
+fi
+
+# safe mode ignores project declarations, so nothing can be pruned
+for manager in brew brew-cask fake; do
+  assert_fail "MISE_SAFE=1 mise bootstrap packages prune --manager $manager --dry-run" "safe mode"
+done
+
+# a tracked config that cannot be read stops the prune
+: >mise.toml
+echo "[bootstrap.packages" >other/mise.toml
+for manager in brew brew-cask fake; do
+  assert_fail "mise bootstrap packages prune --manager $manager --yes" "cannot tell what these configs declare"
+done
+assert_succeed "test -d $prefix/Cellar/kept/1"
+assert_succeed "test -d $prefix/Caskroom/kept-app"
+assert_succeed "test -f $HOME/.fake-packages/kept"

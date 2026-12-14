@@ -445,6 +445,16 @@ impl TrackedSet {
                 });
                 continue;
             }
+            // Each declaration was checked alone; layers can still combine
+            // them. Both are recorded, since leaving `merge` out would read as
+            // removing it everywhere; `union_merges` ignores it meanwhile.
+            if request.policy.encrypt && request.policy.union {
+                set.invalid.push(PathReason {
+                    path: display_path(&target),
+                    reason: "merge = \"union\" cannot be combined with encrypt; merge is ignored"
+                        .into(),
+                });
+            }
             set.manifest.enrollment.retain(|entry| entry.path != path);
             set.manifest.enrollment.push(super::manifest::Enrollment {
                 path,
@@ -463,6 +473,10 @@ impl TrackedSet {
                         .map(|pattern| pattern.as_str().to_owned())
                         .collect()
                 }),
+                merge: request
+                    .policy
+                    .union
+                    .then(|| crate::files::UNION.to_string()),
             });
             set.manifest.enrollment.sort_by(|a, b| a.path.cmp(&b.path));
             let declared_in = Some(request.origin.config.clone());
@@ -592,6 +606,12 @@ impl TrackedSet {
                 self.invalid.push(PathReason {
                     path: display_path(&entry.path),
                     reason: "overlapping declarations disagree about plaintext tracking".into(),
+                });
+            }
+            if existing.policy.union != entry.policy.union {
+                self.invalid.push(PathReason {
+                    path: display_path(&entry.path),
+                    reason: "overlapping declarations disagree about merge".into(),
                 });
             }
             return;
@@ -3046,6 +3066,7 @@ mod tests {
                 variants: vec![],
                 exclude: None,
                 include: None,
+                merge: None,
             }],
             ..Default::default()
         };

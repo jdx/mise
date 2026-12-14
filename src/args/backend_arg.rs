@@ -1086,6 +1086,13 @@ impl BackendArg {
             .unwrap_or_default()
     }
 
+    pub(crate) fn registry_version_alias(&self, version: &str) -> Option<&'static str> {
+        let full = self.full_without_opts();
+        REGISTRY
+            .get(self.registry_short().as_str())
+            .and_then(|tool| tool.version_alias(&full, version))
+    }
+
     pub(crate) fn registry_version_order(&self) -> Option<VersionOrder> {
         let full = self.full_without_opts();
         REGISTRY
