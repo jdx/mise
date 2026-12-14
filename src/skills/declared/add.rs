@@ -385,17 +385,28 @@ async fn search_dir(
     origin: &Origin,
     commit: &str,
     dir: &str,
-) -> Result<Result<Vec<String>, String>> {
+) -> Result<Result<Vec<String>, NoSkills>> {
+    let none = |why, is_skill| Ok(Err(NoSkills { why, is_skill }));
     let found = match skills_in(origin, commit, dir).await {
         Ok(found) => found,
-        Err(err) if is_not_found(&err) => return Ok(Err(format!("{dir}: {err:#}"))),
+        Err(err) if is_not_found(&err) => return none(format!("{dir}: {err:#}"), false),
         Err(err) => return Err(err),
     };
-    Ok(match (found.paths.is_empty(), found.is_skill) {
-        (false, _) => Ok(found.paths),
-        (true, true) => Err(format!("{dir} is a skill itself, so add it without --all")),
-        (true, false) => Err(format!("{dir} holds no directory with a SKILL.md")),
-    })
+    match (found.paths.is_empty(), found.is_skill) {
+        (false, _) => Ok(Ok(found.paths)),
+        (true, true) => none(
+            format!("{dir} is a skill itself, so add it without --all"),
+            true,
+        ),
+        (true, false) => none(format!("{dir} holds no directory with a SKILL.md"), false),
+    }
+}
+
+/// Why a directory `--all` searched has no skills to add.
+struct NoSkills {
+    why: String,
+    /// It is a skill itself, which is added by its own path.
+    is_skill: bool,
 }
 
 /// The skills of each of `dirs`, or why one of them holds none.
@@ -403,7 +414,7 @@ async fn skills_in_each(
     origin: &Origin,
     commit: &str,
     dirs: &[String],
-) -> Result<Result<Vec<String>, String>> {
+) -> Result<Result<Vec<String>, NoSkills>> {
     let mut found = vec![];
     for dir in dirs {
         match search_dir(origin, commit, dir).await? {
@@ -534,14 +545,16 @@ async fn discover(
             Err(err) => return Err(err),
         };
         let origin = declaration.origin()?;
-        let mut found = skills_in_each(&origin, &pin.commit, &search.dirs).await?;
-        if let Err(why) = &found
-            && search.anywhere
-        {
-            debug!("{why}, so searching all of {source}");
-            let writable = |dir: &str| addable(&source, dir, git_ref);
-            found = skills_anywhere(&origin, &pin.commit, writable).await?;
-        }
+        let found = match skills_in_each(&origin, &pin.commit, &search.dirs).await? {
+            Ok(found) => Ok(found),
+            // a `skills` that is one skill is still not what `--all` adds
+            Err(none) if search.anywhere && !none.is_skill => {
+                debug!("{}, so searching all of {source}", none.why);
+                let writable = |dir: &str| addable(&source, dir, git_ref);
+                skills_anywhere(&origin, &pin.commit, writable).await?
+            }
+            Err(none) => Err(none.why),
+        };
         let found = match found {
             Ok(found) => found,
             Err(why) => {
@@ -950,25 +963,40 @@ async fn not_at_root(
         Some(root) if not_a_skill => skills_elsewhere(config, path, root, cutoff).await,
         _ => None,
     };
-    match elsewhere {
-        Some(dirs) => err.wrap_err(format!(
-            "{repo} has no skill at its root. Its skills are in {}: name those directories \
-             after the repository to add them",
-            dirs.iter().map(|dir| as_argument(dir)).join(", ")
+    match (elsewhere, &root) {
+        (Some(dirs), Some((_, decl))) => err.wrap_err(format!(
+            "{repo} has no skill at its root. Its skills are in {}. Add them with: {}",
+            dirs.join(", "),
+            add_command(decl, &dirs)
         )),
-        None => err.wrap_err(format!("could not add a skill from {repo}")),
+        _ => err.wrap_err(format!("could not add a skill from {repo}")),
     }
 }
 
+/// The command that adds the skills in `dirs` of the repository `root` names.
+/// The repository is written as `[skills]` holds it, which takes paths beside
+/// it where a URL of the repository's page does not.
+fn add_command(root: &SkillDecl, dirs: &[String]) -> String {
+    let mut args = vec!["mise".to_string(), "skills".into(), "add".into()];
+    if let Some(git_ref) = &root.git_ref {
+        args.extend(["--ref".to_string(), git_ref.clone()]);
+    }
+    args.push(root.source.clone());
+    // a path that starts with a `-` is not an option
+    if dirs.iter().any(|dir| dir.starts_with('-')) {
+        args.push("--".into());
+    }
+    args.extend(dirs.iter().map(|dir| as_argument(dir)));
+    shell_words::join(args)
+}
+
 /// The skill directory `dir` as a path to give on the command line, where one
-/// that ends in `SKILL.md` is read as the file of the directory above it, and
-/// one with a space needs quotes.
+/// that ends in `SKILL.md` is read as the file of the directory above it.
 fn as_argument(dir: &str) -> String {
-    let path = match skill_path(dir) == dir {
+    match skill_path(dir) == dir {
         true => dir.to_string(),
         false => format!("{dir}/SKILL.md"),
-    };
-    shell_words::quote(&path).into_owned()
+    }
 }
 
 /// Put the config file back as it was before the save, which wrote to
@@ -1279,7 +1307,19 @@ mod tests {
         assert_eq!(as_argument("pkg/deep"), "pkg/deep");
         assert_eq!(as_argument("pkg/SKILL.md"), "pkg/SKILL.md/SKILL.md");
         assert_eq!(skill_path(&as_argument("pkg/SKILL.md")), "pkg/SKILL.md");
-        assert_eq!(as_argument("pkg/my skill"), "'pkg/my skill'");
+        let command = |source: &str, git_ref, dirs: &[&str]| {
+            let (_, root) = entry(source, ROOT_PATH, git_ref, None).unwrap();
+            let dirs = dirs.iter().map(|d| d.to_string()).collect::<Vec<_>>();
+            add_command(&root, &dirs)
+        };
+        assert_eq!(
+            command("github:o/r", Some("v1"), &["pkg/my skill", "pkg/SKILL.md"]),
+            "mise skills add --ref v1 github:o/r 'pkg/my skill' pkg/SKILL.md/SKILL.md"
+        );
+        assert_eq!(
+            command("git::ssh://git@host/o/r.git", None, &["-pkg/deep"]),
+            "mise skills add git::ssh://git@host/o/r.git -- -pkg/deep"
+        );
         assert!(!addable("github:o/r", "pkg/a\\b", None));
     }
 
