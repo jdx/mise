@@ -565,6 +565,9 @@ files to split in the task's [`shard`](/tasks/task-configuration.html#shard),
 and pass each job its slice with `--shard K/N`:
 
 ```mise-toml [mise.toml]
+[settings]
+experimental = true
+
 [tasks.test]
 shard = ["tests/**/*_test.py"]
 run = "pytest $MISE_SHARD_FILES"
@@ -592,7 +595,13 @@ $ mise run --shard 2/4 test
 The task receives its slice in `MISE_SHARD_FILES`, one path per line, relative
 to the task's directory, and the shard in `MISE_SHARD` (`2/4`). mise does not
 look inside the files or run the tests itself: the task decides what to do with
-its list. The shards together list every file exactly once.
+its list. The shards together list every file exactly once. An unquoted
+`$MISE_SHARD_FILES` splits on spaces too; if a path can hold one, split the list
+on newlines instead:
+
+```sh
+printf '%s\n' "$MISE_SHARD_FILES" | tr '\n' '\0' | xargs -0 pytest
+```
 
 mise sorts the files by path and deals them out in turn, so the slices hold the
 same number of files, give or take one, and every job computes the same slices
@@ -602,13 +611,16 @@ job are not available to the others. A file added or removed moves other files
 between shards.
 
 - A shard with no files skips the task instead of running it with an empty
-  list, which many test runners would take as "run everything".
+  list, which many test runners would take as "run everything". When the
+  task's `shard` patterns match no files at all, the run fails instead, so a
+  mistyped pattern does not make every job pass.
 - Tasks that do not list `shard` files, such as the task's dependencies, run in
   full in every shard. When no task of the run lists any, mise warns.
 - A shard run does not skip the task for
-  [up-to-date sources](#skip-tasks-that-are-up-to-date), does not record its
-  sources as up to date, and does not use the
-  [artifact cache](/tasks/caching.html): each shard runs different files.
+  [up-to-date sources](#skip-tasks-that-are-up-to-date), does not use the
+  [artifact cache](/tasks/caching.html), and marks the task's sources as out of
+  date, so the next run without `--shard` runs every file even if the shard
+  wrote newer outputs: each shard runs different files.
 
 `--shard` composes with [`--affected`](#affected-tasks): `--affected` decides
 whether the task runs at all, and `--shard` picks its slice of the full list.

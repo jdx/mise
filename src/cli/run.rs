@@ -1418,6 +1418,10 @@ impl Run {
             .unwrap_or_else(|| default_task.to_string());
 
         Settings::ensure_not_safe("running tasks")?;
+        // Before any tool, dependency or daemon starts.
+        if let Some(shard) = &self.shard {
+            shard.parse::<crate::task::task_shard::Shard>()?;
+        }
 
         if let Some(rev) = &self.at {
             let args = crate::cli::run_at_child_args(&env::ARGS.read().unwrap());

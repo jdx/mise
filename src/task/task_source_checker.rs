@@ -1856,6 +1856,25 @@ fn source_existing_hash(task: &Task, root: &Path, content_hash: bool) -> Option<
     }
 }
 
+/// Records that a run changed the task's outputs without doing all of its work (one slice
+/// under `mise run --shard`), so the next check finds the sources stale whatever the
+/// outputs' timestamps say. The next full run's `save_checksum` replaces it.
+pub(crate) async fn mark_sources_stale(task: &Task, config: &Arc<Config>) -> Result<()> {
+    if task.sources.is_empty() {
+        return Ok(());
+    }
+    let root = task_cwd(task, config).await?;
+    for content_hash in [false, true] {
+        let path = sources_hash_path(task, &root, content_hash);
+        if let Some(dir) = path.parent() {
+            file::create_dir_all(dir)?;
+        }
+        // Never a hash, so it never matches one.
+        file::write(&path, "partial")?;
+    }
+    Ok(())
+}
+
 /// Path to the stored fingerprint of the dependencies a task last completed against.
 fn dependencies_hash_path(task: &Task, root: &Path) -> PathBuf {
     dirs::STATE

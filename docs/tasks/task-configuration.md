@@ -1019,6 +1019,9 @@ run = "vitest run $MISE_SHARD_FILES"
 ```
 
 Without `--shard` the task runs as usual and `MISE_SHARD_FILES` is not set.
+An unquoted `$MISE_SHARD_FILES` splits on spaces too; see
+[splitting a task across CI jobs](/tasks/running-tasks.html#sharding) for paths
+that can hold one.
 
 ### `lock`
 

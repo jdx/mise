@@ -62,7 +62,8 @@ impl Shard {
             .map(|file| (file.replace('\\', "/"), file))
             .collect();
         files.sort();
-        files.dedup_by(|a, b| a.0 == b.0);
+        // On the original path: on Unix `a\b` and `a/b` are two files.
+        files.dedup_by(|a, b| a.1 == b.1);
         files
             .into_iter()
             .enumerate()
@@ -146,5 +147,16 @@ mod tests {
         let windows = vec![r"a\b.rs".to_string(), "a-b.rs".to_string()];
         assert_eq!(shard.slice(unix), ["a-b.rs"]);
         assert_eq!(shard.slice(windows), ["a-b.rs"]);
+    }
+
+    #[test]
+    fn a_backslash_name_is_a_file_of_its_own() {
+        // On Unix `a\b.rs` is one file name, not `b.rs` in `a`.
+        let files = vec!["a/b.rs".to_string(), r"a\b.rs".to_string()];
+        let mut all: Vec<String> = (1..=2)
+            .flat_map(|index| Shard { index, total: 2 }.slice(files.clone()))
+            .collect();
+        all.sort();
+        assert_eq!(all, ["a/b.rs", r"a\b.rs"]);
     }
 }

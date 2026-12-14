@@ -138,6 +138,9 @@ pub(crate) struct ParallelParent {
     /// What `--secrets` or `--secrets-all` granted the task. The script is part of the task,
     /// so it receives the same grant, which its generated name would not find.
     pub cli_grant: Option<crate::secrets::SecretGrant>,
+    /// Under `mise run --shard`, the slice the task chose. The script runs that slice rather
+    /// than looking for the files again.
+    pub shard_slice: Option<(task_shard::Shard, Vec<String>)>,
 }
 
 pub(crate) struct ResolvedTaskDependencies {
