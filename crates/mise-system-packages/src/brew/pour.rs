@@ -44,6 +44,10 @@ pub(super) fn built_with(name: &str, options: &[String]) -> bool {
     if options.is_empty() {
         return true;
     }
+    // a rebuild that has not committed, whether running or interrupted
+    if has_set_aside_keg(name) {
+        return false;
+    }
     let receipt = prefix::prefix()
         .join("opt")
         .join(name)
@@ -64,7 +68,8 @@ pub(super) fn built_with(name: &str, options: &[String]) -> bool {
 /// A keg moved out of its rack while it is rebuilt. Dropping it puts it back.
 /// The prefix's links keep naming the rack path, so they work again with it.
 pub(super) struct SetAsideKeg {
-    keg: PathBuf,
+    name: String,
+    pkg_version: String,
     aside: PathBuf,
     restore: bool,
 }
@@ -73,9 +78,12 @@ fn set_aside_root() -> PathBuf {
     prefix::prefix().join("var/homebrew/mise-rebuild")
 }
 
-/// Finish a rebuild that was interrupted. A keg with a receipt was built in
-/// full, so the set-aside one is obsolete; otherwise the set-aside keg is the
-/// only good copy and goes back. The caller holds the commit lock.
+fn has_set_aside_keg(name: &str) -> bool {
+    std::fs::read_dir(set_aside_root().join(name)).is_ok_and(|mut dir| dir.next().is_some())
+}
+
+/// Put back the keg of a rebuild that did not commit, with its links. The
+/// caller holds the commit lock.
 pub(super) fn recover_set_aside_kegs() -> Result<()> {
     let root = set_aside_root();
     if !root.is_dir() {
@@ -83,25 +91,32 @@ pub(super) fn recover_set_aside_kegs() -> Result<()> {
     }
     for rack in mise_util::file::ls(&root)? {
         for aside in mise_util::file::ls(&rack)? {
-            let (Some(name), Some(version)) = (rack.file_name(), aside.file_name()) else {
+            let (Some(name), Some(version)) = (
+                rack.file_name().and_then(|n| n.to_str()),
+                aside.file_name().and_then(|v| v.to_str()),
+            ) else {
                 continue;
             };
-            let keg = prefix::cellar().join(name).join(version);
-            if keg.join("INSTALL_RECEIPT.json").exists() {
-                mise_util::file::remove_all(&aside)?;
-                continue;
-            }
-            if keg.exists() {
-                mise_util::file::remove_all(&keg)?;
-            }
-            if let Some(parent) = keg.parent() {
-                mise_util::file::create_dir_all(parent)?;
-            }
-            std::fs::rename(&aside, &keg)
-                .wrap_err_with(|| format!("failed to restore {}", keg.display()))?;
+            restore_keg(name, version, &aside)?;
         }
     }
     Ok(())
+}
+
+/// Replace whatever a rebuild left in the rack with the set-aside keg, and
+/// link it again: a failed link step removes links it had taken over.
+fn restore_keg(name: &str, pkg_version: &str, aside: &Path) -> Result<()> {
+    let keg = keg_path(name, pkg_version);
+    if keg.exists() {
+        mise_util::file::remove_all(&keg)?;
+    }
+    if let Some(rack) = keg.parent() {
+        mise_util::file::create_dir_all(rack)?;
+    }
+    std::fs::rename(aside, &keg)
+        .wrap_err_with(|| format!("failed to restore {}", keg.display()))?;
+    link_keg(name, pkg_version, keg.join(KEG_ONLY_MARKER).exists())?;
+    super::maintenance::remove_dangling_links(name, &keg)
 }
 
 impl SetAsideKeg {
@@ -115,7 +130,8 @@ impl SetAsideKeg {
         std::fs::rename(&keg, &aside)
             .wrap_err_with(|| format!("failed to set aside {}", keg.display()))?;
         Ok(Self {
-            keg,
+            name: name.to_string(),
+            pkg_version: pkg_version.to_string(),
             aside,
             restore: true,
         })
@@ -124,7 +140,15 @@ impl SetAsideKeg {
     /// The rebuild succeeded: delete the old keg.
     pub(super) fn discard(mut self) -> Result<()> {
         self.restore = false;
-        mise_util::file::remove_all(&self.aside)
+        // move it out in one step, so that recovery never restores a keg
+        // that is partly deleted
+        let trash = prefix::prefix().join("var/homebrew/mise-rebuild-discard");
+        if trash.exists() {
+            mise_util::file::remove_all(&trash)?;
+        }
+        std::fs::rename(&self.aside, &trash)
+            .wrap_err_with(|| format!("failed to discard {}", self.aside.display()))?;
+        mise_util::file::remove_all(&trash)
     }
 }
 
@@ -133,14 +157,11 @@ impl Drop for SetAsideKeg {
         if !self.restore {
             return;
         }
-        let restored = match mise_util::file::remove_all(&self.keg) {
-            Ok(()) => std::fs::rename(&self.aside, &self.keg).map_err(Into::into),
-            Err(err) => Err(err),
-        };
-        if let Err(err) = restored {
+        if let Err(err) = restore_keg(&self.name, &self.pkg_version, &self.aside) {
             warn!(
-                "failed to restore {} from {}: {err:#}",
-                self.keg.display(),
+                "failed to restore {} {} from {}: {err:#}",
+                self.name,
+                self.pkg_version,
                 self.aside.display()
             );
         }
@@ -1371,15 +1392,20 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let _guard = BrewPrefixGuard::set(tmp.path());
         let keg = keg_path("widget", "1.0");
-        mise_util::file::create_dir_all(&keg)?;
+        mise_util::file::create_dir_all(keg.join("bin"))?;
         mise_util::file::write(keg.join("old"), "")?;
+        mise_util::file::write(keg.join("bin/widget"), "")?;
+        link_keg("widget", "1.0", false)?;
+        let command = tmp.path().join("bin/widget");
 
         let aside = SetAsideKeg::new("widget", "1.0")?;
         assert!(!keg.exists());
         // a partial build
         mise_util::file::create_dir_all(&keg)?;
         mise_util::file::write(keg.join("new"), "")?;
+        std::fs::remove_file(&command)?;
         drop(aside);
+        assert!(command.exists(), "the restored keg is linked again");
         assert!(keg.join("old").exists());
         assert!(!keg.join("new").exists());
 
@@ -1391,13 +1417,18 @@ mod tests {
         assert!(keg.join("old").exists());
         assert!(!keg.join("new").exists());
 
-        // interrupted after the build wrote its receipt: the new keg stays
+        // a receipt does not commit a rebuild: linking may not have happened
+        let options = ["with-extras".to_string()];
         std::mem::forget(SetAsideKeg::new("widget", "1.0")?);
         mise_util::file::create_dir_all(&keg)?;
-        mise_util::file::write(keg.join("INSTALL_RECEIPT.json"), "{}")?;
+        mise_util::file::write(
+            keg.join("INSTALL_RECEIPT.json"),
+            r#"{"used_options":["--with-extras"]}"#,
+        )?;
+        assert!(!built_with("widget", &options));
         recover_set_aside_kegs()?;
-        assert!(keg.join("INSTALL_RECEIPT.json").exists());
-        assert!(!keg.join("old").exists());
+        assert!(keg.join("old").exists());
+        assert!(!keg.join("INSTALL_RECEIPT.json").exists());
 
         SetAsideKeg::new("widget", "1.0")?.discard()?;
         assert!(!keg.exists());
