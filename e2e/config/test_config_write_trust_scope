@@ -59,6 +59,8 @@ assert "mise -C link-target set FOO=bar"
 ln -s ../link-target/mise.toml link-holder/mise.toml
 mise -C link-holder trust --untrust >/dev/null 2>&1 || true
 assert_contains "cd link-target && mise trust --show" "mise.toml: trusted"
+MISE_PARANOID=env_files mise -C link-holder trust --untrust >/dev/null 2>&1 || true
+assert_contains "cd link-target && mise trust --show" "mise.toml: trusted"
 
 echo "=== a directory that replaces a written file is not trusted by its record ==="
 mkdir replaced
