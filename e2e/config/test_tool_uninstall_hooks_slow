@@ -1,0 +1,377 @@
+#!/usr/bin/env bash
+# A tool's own preuninstall and postuninstall options run for each version mise removes.
+# https://github.com/jdx/mise/discussions/16653
+
+cat <<'EOF2' >mise.toml
+[tools]
+dummy = { version = "1.0.0", preuninstall = 'test -d "$MISE_TOOL_INSTALL_PATH" && echo "PRE $MISE_TOOL_NAME@$MISE_TOOL_VERSION"', postuninstall = 'test -d "$MISE_TOOL_INSTALL_PATH" || echo "POST $MISE_TOOL_NAME@$MISE_TOOL_VERSION"' }
+
+[hooks]
+preuninstall = 'echo "GLOBAL-PRE"'
+postuninstall = 'echo "GLOBAL-POST"'
+EOF2
+
+assert_succeed "mise install"
+assert_contains "mise uninstall --dry-run dummy@1.0.0 2>&1" "Would run preuninstall hook of"
+assert_contains "mise uninstall --dry-run dummy@1.0.0 2>&1" "Would run postuninstall hook of"
+
+# the global hooks surround the tool's own
+mise uninstall dummy@1.0.0 >out.log 2>&1
+assert "grep -oE '(GLOBAL-PRE|PRE dummy@1.0.0|POST dummy@1.0.0|GLOBAL-POST)\$' out.log" "GLOBAL-PRE
+PRE dummy@1.0.0
+POST dummy@1.0.0
+GLOBAL-POST"
+
+# a failing command warns and does not stop the removal
+cat <<'EOF2' >mise.toml
+[tools]
+dummy = { version = "1.0.0", preuninstall = "exit 1" }
+EOF2
+assert_succeed "mise install"
+assert_contains "mise uninstall dummy@1.0.0 2>&1" "preuninstall hook of"
+assert_fail "test -d '$MISE_DATA_DIR/installs/dummy/1.0.0'"
+
+# the commands outlive the config entry that declared them, which is what unuse removes
+cat <<'EOF2' >mise.toml
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "UNUSED $MISE_TOOL_VERSION"' }
+EOF2
+assert_succeed "mise install"
+assert_contains "mise unuse dummy 2>&1" "UNUSED 1.0.0"
+assert_fail "test -d '$MISE_DATA_DIR/installs/dummy/1.0.0'"
+
+# and apply to the versions upgrade replaces, one by one
+cat <<'EOF2' >mise.toml
+[tools]
+dummy = { version = "1", postuninstall = 'echo "UPGRADED $MISE_TOOL_VERSION"' }
+EOF2
+assert_succeed "mise install dummy@1.0.0"
+assert_contains "mise upgrade --prune dummy 2>&1" "UPGRADED 1.0.0"
+
+# adding one to an installed version takes effect on the next install
+cat <<'EOF2' >mise.toml
+[tools]
+dummy = "1.0.0"
+EOF2
+assert_succeed "mise install"
+cat <<'EOF2' >mise.toml
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "ADDED"' }
+EOF2
+assert_succeed "mise install"
+cat <<'EOF2' >mise.toml
+[tools]
+EOF2
+assert_contains "mise uninstall dummy@1.0.0 2>&1" "ADDED"
+
+# removing it from a config that still asks for the version withdraws it
+cat <<'EOF2' >mise.toml
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "WITHDRAWN"' }
+EOF2
+assert_succeed "mise install"
+cat <<'EOF2' >mise.toml
+[tools]
+dummy = "1.0.0"
+EOF2
+assert_not_contains "mise uninstall dummy@1.0.0 2>&1" "WITHDRAWN"
+
+# a recorded command needs the config that declared it to still be trusted
+unset CI
+export MISE_TRUSTED_CONFIG_PATHS=""
+mkdir project
+cat <<'EOF2' >project/mise.toml
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "FROM-PROJECT"' }
+EOF2
+(cd project && mise trust && mise install)
+assert_contains "mise uninstall --dry-run dummy@1.0.0 2>&1" "Would run postuninstall hook of"
+(cd project && mise trust --untrust)
+output="$(mise uninstall dummy@1.0.0 2>&1)"
+assert_contains "echo '$output'" "is not trusted"
+assert_not_contains "echo '$output'" "FROM-PROJECT"
+
+# and safe mode, which loads configs without trust, records nothing
+echo '[tools]' >project/mise.toml
+mise install dummy@1.0.0
+cat <<'EOF2' >project/mise.toml
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "FROM-SAFE-MODE"' }
+EOF2
+(cd project && MISE_SAFE=1 mise install)
+(cd project && mise trust)
+assert_not_contains "mise uninstall dummy@1.0.0 2>&1" "FROM-SAFE-MODE"
+
+# a dry run shows the command without rendering what is left of it to render
+cat <<EOF2 >mise.toml
+[tools]
+dummy = { version = "1.0.0", preuninstall = '{% raw %}{{ exec(command="touch $PWD/rendered") }}{% endraw %}' }
+EOF2
+mise trust
+mise install
+assert_contains "mise uninstall --dry-run dummy@1.0.0 2>&1" "exec(command="
+rm -rf project # its config still asks for 1.0.0, which would keep it from being pruned
+cat <<'EOF2' >mise.toml
+[tools]
+dummy = "2.0.0"
+EOF2
+mise trust
+mise install
+assert_contains "mise prune --dry-run dummy 2>&1" "exec(command="
+assert_fail "test -e rendered"
+mise uninstall --all dummy
+assert "test -e rendered"
+
+# an upgrade with nothing to install records an edited command, and previews it
+cat <<'EOF2' >mise.toml
+[tools]
+dummy = "1"
+EOF2
+mise install
+cat <<'EOF2' >mise.toml
+[tools]
+dummy = { version = "1", postuninstall = 'echo "EDITED"' }
+EOF2
+mise trust
+mise upgrade dummy
+cat <<'EOF2' >mise.toml
+[tools]
+EOF2
+assert_contains "mise uninstall --all dummy 2>&1" "EDITED"
+
+# naming a version on upgrade still records the config's command
+cat <<'EOF2' >mise.toml
+[tools]
+dummy = "1.0.0"
+EOF2
+mise install
+cat <<'EOF2' >mise.toml
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "NAMED"' }
+EOF2
+mise trust
+mise upgrade dummy@1.0.0
+cat <<'EOF2' >mise.toml
+[tools]
+EOF2
+assert_contains "mise uninstall --all dummy 2>&1" "NAMED"
+
+# a command gets the env and root of the project that declared it, not of the one removing
+mkdir a b
+cat <<'EOF2' >a/mise.toml
+[env]
+CACHE_DIR = "cache-of-a"
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "CACHE=$CACHE_DIR ROOT=${MISE_PROJECT_ROOT##*/}"' }
+EOF2
+cat <<'EOF2' >b/mise.toml
+[env]
+CACHE_DIR = "cache-of-b"
+EOF2
+rm mise.toml
+(cd a && mise trust && mise install)
+(cd b && mise trust)
+assert_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "CACHE=cache-of-a ROOT=a"
+
+# a parent config that loads without trust, and a required variable that is not set
+# where the removal happens, do not stop the command
+mkdir -p outer/inner
+printf '[tools]\n' >outer/mise.toml
+cat <<'EOF2' >outer/inner/mise.toml
+[env]
+NEEDED = { required = true }
+CACHE_DIR = "cache-of-inner"
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "INNER=$CACHE_DIR"' }
+EOF2
+(cd outer/inner && mise trust && NEEDED=1 mise install)
+assert_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "INNER=cache-of-inner"
+
+# the declaring project's current word counts while it still asks for the version,
+# and its unset variables and config root apply
+cat <<'EOF2' >a/mise.toml
+[env]
+CALLER = false
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "OLD"' }
+EOF2
+(cd a && mise trust && mise install)
+cat <<'EOF2' >a/mise.toml
+[env]
+CALLER = false
+[tools]
+dummy = { version = "1.0.0", postuninstall = '{% raw %}echo "NEW=${CALLER:-unset} IN={{ config_root | basename }}"{% endraw %}' }
+EOF2
+(cd a && mise trust)
+assert_contains "cd b && CALLER=leaked mise uninstall dummy@1.0.0 2>&1" "NEW=unset IN=a"
+
+# a dry run does not load the declaring project's env, which can run scripts
+cat <<'EOF2' >a/mise.toml
+[env]
+_.source = "./env.sh"
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "PREVIEWED"' }
+EOF2
+cat <<'EOF2' >a/env.sh
+touch "${BASH_SOURCE[0]%/*}/sourced"
+EOF2
+(cd a && mise trust && mise install)
+rm -f a/sourced
+assert_contains "cd b && mise uninstall --dry-run dummy@1.0.0 2>&1" "PREVIEWED"
+assert_fail "test -e a/sourced"
+assert_succeed "cd b && mise uninstall dummy@1.0.0"
+assert "test -e a/sourced"
+
+# a command that removes its own version again does not run a second time
+cat <<'EOF2' >a/mise.toml
+[tools]
+dummy = { version = "1.0.0", preuninstall = 'echo NESTED >>"$MISE_CONFIG_ROOT/ran"; mise uninstall dummy@1.0.0 || echo REFUSED >>"$MISE_CONFIG_ROOT/ran"; test -d "$MISE_TOOL_INSTALL_PATH" && echo STILL >>"$MISE_CONFIG_ROOT/ran"' }
+EOF2
+rm -f a/env.sh
+(cd a && mise trust && mise install)
+assert_succeed "cd a && mise uninstall dummy@1.0.0"
+assert "cat a/ran" "NESTED
+REFUSED
+STILL"
+
+# --no-config runs no recorded command
+cat <<'EOF2' >a/mise.toml
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "NO-CONFIG"' }
+EOF2
+(cd a && mise trust && mise install)
+assert_not_contains "cd a && mise --no-config uninstall dummy@1.0.0 2>&1" "NO-CONFIG"
+
+# a version override does not hide the file that declares the command
+cat <<'EOF2' >a/mise.toml
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "OVERRIDDEN"' }
+EOF2
+(cd a && mise trust && MISE_DUMMY_VERSION=1.0.0 mise install)
+printf '[tools]\n' >a/mise.toml
+(cd a && mise trust)
+assert_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "OVERRIDDEN"
+
+# naming the version on the command line still records what its config declares, and a
+# preview that names it reads the config rather than the record
+cat <<'EOF2' >mise.toml
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "NAMED-INSTALL"' }
+EOF2
+mise trust
+mise install dummy@1.0.0
+assert_contains "mise uninstall --dry-run dummy@1.0.0 2>&1" "Would run postuninstall hook of"
+cat <<'EOF2' >mise.toml
+[tools]
+EOF2
+assert_contains "mise uninstall dummy@1.0.0 2>&1" "NAMED-INSTALL"
+
+# another file's pin does not hide that the declaring one withdrew its command, its
+# `tools = true` env reaches the command, and its scripts run once
+cat <<'EOF2' >a/mise.toml
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "HIDDEN"' }
+EOF2
+(cd a && mise trust && mise install)
+cat <<'EOF2' >a/mise.toml
+[tools]
+dummy = "1.0.0"
+EOF2
+printf '[tools]\ndummy = "2.0.0"\n' >a/mise.local.toml
+(cd a && mise trust mise.toml && mise trust mise.local.toml)
+assert_not_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "HIDDEN"
+rm a/mise.local.toml
+cat <<'EOF2' >a/mise.toml
+[env]
+_.source = "./env.sh"
+FROM_TOOLS = { value = "tools-env", tools = true }
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "GOT=$FROM_TOOLS"' }
+EOF2
+cat <<'EOF2' >a/env.sh
+echo ran >>"${BASH_SOURCE[0]%/*}/sources"
+EOF2
+(cd a && mise trust && mise install)
+rm -f a/sources
+assert_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "GOT=tools-env"
+assert "wc -l <a/sources | tr -d ' '" "1"
+
+# what the config unsets stays unset for `tools = true` entries, and their scripts find
+# the tools
+cat <<'EOF2' >a/mise.toml
+[env]
+CACHE_DIR = false
+DERIVED = { value = "{{ env.CACHE_DIR | default(value='unset') }}", tools = true }
+_.source = { path = "./tools.sh", tools = true }
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "DERIVED=$DERIVED FOUND=$FOUND"' }
+EOF2
+cat <<'EOF2' >a/tools.sh
+export FOUND="$(command -v dummy)"
+EOF2
+(cd a && mise trust && mise install)
+assert_contains "cd b && CACHE_DIR=/caller mise uninstall dummy@1.0.0 2>&1" "DERIVED=unset FOUND="
+(cd a && mise install)
+assert_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "installs/dummy/1.0.0/bin/dummy"
+
+# a `redact = true` value from a `tools = true` entry stays out of the command's output
+cat <<'EOF2' >a/mise.toml
+[env]
+TOOLS_SECRET = { value = "disposable-private-value", tools = true, redact = true }
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "SECRET=$TOOLS_SECRET"' }
+EOF2
+(cd a && mise trust && mise install)
+assert_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "SECRET="
+(cd a && mise install)
+assert_not_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "disposable-private-value"
+
+# nor does a redacted value the command inherits from the caller
+cat <<'EOF2' >a/mise.toml
+[env]
+CALLER_SECRET = { required = true, tools = true, redact = true }
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "CALLER=$CALLER_SECRET"' }
+EOF2
+(cd a && mise trust && CALLER_SECRET=caller-private-value mise install)
+assert_contains "cd b && CALLER_SECRET=caller-private-value mise uninstall dummy@1.0.0 2>&1" "CALLER="
+(cd a && CALLER_SECRET=caller-private-value mise install)
+assert_not_contains "cd b && CALLER_SECRET=caller-private-value mise uninstall dummy@1.0.0 2>&1" "caller-private-value"
+
+# a later `tools = true` entry is redacted by its own rules, whatever an earlier entry
+# excluded or unset
+cat <<'EOF2' >a/mise.toml
+[[env]]
+REPLACED = { value = "public", redact = false }
+UNSET_FIRST = false
+[[env]]
+REPLACED = { value = "replaced-private-value", tools = true, redact = true }
+UNSET_FIRST = { value = "reassigned-private-value", tools = true, redact = true }
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "GOT=$REPLACED $UNSET_FIRST"' }
+EOF2
+(cd a && mise trust && mise install)
+assert_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "GOT="
+(cd a && mise install)
+assert_not_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "private-value"
+
+# the declaring project's redacted vars stay out of the output, and a template sees the
+# env the command gets, without running its scripts again
+cat <<'EOF2' >a/mise.toml
+[vars]
+SECRET = { value = "disposable-vars-private", redact = true }
+[env]
+COPY = "{{ vars.SECRET }}"
+_.source = { path = "./count.sh", tools = true }
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "COPY=$COPY COUNT={% raw %}{{ env.COUNT }}{% endraw %}:$COUNT"' }
+EOF2
+cat <<'EOF2' >a/count.sh
+echo ran >>"${BASH_SOURCE[0]%/*}/counted"
+export COUNT="$(wc -l <"${BASH_SOURCE[0]%/*}/counted" | tr -d ' ')"
+EOF2
+(cd a && mise trust && mise install)
+rm -f a/counted
+assert_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "COUNT=1:1"
+(cd a && mise install)
+assert_not_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "disposable-vars-private"

@@ -13,6 +13,7 @@ use crate::config::project::{nearest_project_tool_requests, tool_request_set};
 use crate::config::{Config, Settings};
 use crate::file::display_path;
 use crate::hooks::{self, Hooks, UninstalledToolInfo};
+use crate::tool_uninstall_hooks;
 use crate::toolset::{ToolRequest, ToolSource, ToolVersion, Toolset, ToolsetBuilder};
 use crate::ui::install_progress::removal_progress;
 use crate::ui::multi_progress_report::MultiProgressReport;
@@ -227,9 +228,14 @@ impl Uninstall {
                 Some(tool) => tool.reporter(),
                 None => mpr.add(&tv.style()),
             };
-            let result = plugin
-                .uninstall_version(&config, &tv, pr.as_ref(), self.is_dry_run())
-                .await;
+            let result = tool_uninstall_hooks::uninstall_version(
+                &plugin,
+                &config,
+                &tv,
+                pr.as_ref(),
+                self.is_dry_run(),
+            )
+            .await;
             if let Some(tool) = &tool {
                 tool.complete(result.as_ref().err().map(|e| e.to_string()).as_deref());
             }

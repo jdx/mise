@@ -872,7 +872,7 @@ impl Toolset {
         Ok((env, env_results))
     }
 
-    pub(super) async fn load_post_env(
+    pub(crate) async fn load_post_env(
         &self,
         config: &Arc<Config>,
         ctx: tera::Context,

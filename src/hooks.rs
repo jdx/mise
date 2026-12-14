@@ -432,6 +432,11 @@ pub(crate) async fn toolset_for_install_hooks(
 /// installing or removing a tool should not wait on lookups for the others. A failure costs
 /// the hook some of its environment, never its run.
 async fn config_toolset_for_hooks(config: &Arc<Config>, hook: Hooks) -> Toolset {
+    config_toolset(config, &hook.to_string()).await
+}
+
+/// [`config_toolset_for_hooks`] for a hook named by `hook`, which need not be in `[hooks]`.
+pub(crate) async fn config_toolset(config: &Arc<Config>, hook: &str) -> Toolset {
     let mut ts = match config.get_tool_request_set().await {
         Ok(requests) => Toolset::from(requests.clone()),
         Err(err) => {

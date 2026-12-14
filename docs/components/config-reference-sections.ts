@@ -167,6 +167,14 @@ const keyGuides: Record<string, Guide> = {
     text: "Tool postinstall commands",
     link: "/dev-tools/tool-options.html#tool-postinstall-commands",
   },
+  "tools.<tool>.preuninstall": {
+    text: "Tool uninstall commands",
+    link: "/dev-tools/tool-options.html#tool-uninstall-commands",
+  },
+  "tools.<tool>.postuninstall": {
+    text: "Tool uninstall commands",
+    link: "/dev-tools/tool-options.html#tool-uninstall-commands",
+  },
   "tools.<tool>.install_env": {
     text: "Variables in tool options",
     link: "/dev-tools/tool-options.html#templates-in-tool-configuration",

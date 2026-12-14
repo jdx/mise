@@ -2649,7 +2649,7 @@ fn script_link_check(script: &Path, root: &Path, follow_own_link: bool) -> Resul
 }
 
 /// Whether a config file, as it is on disk, loads only once trusted.
-fn config_requires_trust(path: &Path) -> bool {
+pub(crate) fn config_requires_trust(path: &Path) -> bool {
     if config::is_tool_versions_file(path)
         || matches!(
             detect_config_file_type_by_filename(path),

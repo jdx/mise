@@ -95,7 +95,9 @@ impl Link {
             if !file::is_symlink_to(&target, &path) {
                 if target.exists() {
                     if self.force {
-                        remove_all(&target)?;
+                        crate::tool_uninstall_hooks::remove_replaced(&target, |path| {
+                            remove_all(path)
+                        })?;
                     } else {
                         return Err(eyre!(
                             "Tool version {} already exists, use {} to overwrite",

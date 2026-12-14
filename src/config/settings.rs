@@ -78,6 +78,9 @@ pub(crate) struct DirView {
     pub(crate) names: Vec<PathBuf>,
     /// The files found for them, in the order they load.
     pub(crate) files: Vec<PathBuf>,
+    /// Warn about a missing required variable instead of failing, so that the rest
+    /// of the env still resolves.
+    pub(crate) tolerate_missing_required: bool,
 }
 
 impl DirView {
@@ -87,6 +90,7 @@ impl DirView {
             no_env: settings.no_env.unwrap_or(false),
             names: settings.env_file.iter().flatten().cloned().collect(),
             files,
+            tolerate_missing_required: false,
         }
     }
 

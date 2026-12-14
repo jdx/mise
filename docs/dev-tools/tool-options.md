@@ -33,6 +33,8 @@ of a core tool, such as Node.js, on its [language page](/core-tools.html).
 | `depends`             | Install these tools first; see [Tool dependencies](#tool-dependencies).                                                                                                                                                                                                                                                                     |
 | `install_env`         | Environment variables for the commands that install the tool (build scripts, package managers, plugin hooks) and for its `postinstall`. mise also reads GitHub, GitLab, and Forgejo token variables from it when it resolves and downloads the tool; see [tokens](/dev-tools/github-tokens.html).                                           |
 | `postinstall`         | A command to run after the tool installs; see [Tool postinstall commands](#tool-postinstall-commands).                                                                                                                                                                                                                                      |
+| `preuninstall`        | A command to run before mise removes an installed version of the tool; see [Tool uninstall commands](#tool-uninstall-commands).                                                                                                                                                                                                             |
+| `postuninstall`       | The same, after the version is removed.                                                                                                                                                                                                                                                                                                     |
 | `lazy`, `lazy_bins`   | Install the tool the first time one of its commands runs; see [Lazy tools](/dev-tools/shims.html#lazy-tools).                                                                                                                                                                                                                               |
 | `auto_update`         | In global config only, update the tool before it runs; see [Automatic tool updates](/dev-tools/#automatic-tool-updates).                                                                                                                                                                                                                    |
 | `minimum_release_age` | Select only versions released at least this long ago (a duration such as `3d`) or before a date. A version with no release date is not held back, and mise warns when it installs one; see [minimum release age](/security.html#minimum-release-age).                                                                                       |
@@ -256,6 +258,57 @@ first. It also receives:
   project is active.
 
 A failing `postinstall` fails the install.
+
+## Tool uninstall commands {#tool-uninstall-commands}
+
+`preuninstall` and `postuninstall` run when mise removes an installed version of
+this tool, for example to clean up files that `postinstall` created outside the
+install directory:
+
+```toml [mise.toml]
+[tools]
+node = { version = "24", postinstall = 'node --version > ~/.node-"$MISE_TOOL_VERSION"', postuninstall = 'rm -f ~/.node-"$MISE_TOOL_VERSION"' }
+```
+
+They run once for each version removed, even when other versions of the tool stay
+installed, by the same commands as the
+[`[hooks]` uninstall hooks](/hooks.html#preuninstall-postuninstall-hook):
+`mise uninstall`, `mise prune`, `mise unuse` and `mise upgrade`. The global
+`preuninstall` runs before them and the global `postuninstall` after them.
+
+mise records the commands when it installs the version, and updates the record
+when `mise install`, `mise use` or `mise upgrade` finds the version already
+installed. They still run after you take the tool out of the config, which
+`mise unuse` does before it removes anything. While a config still asks for the
+version, its commands are the ones that run.
+
+::: warning
+Because the record travels with the installed version, a project's uninstall
+commands run even when you remove the version from outside that project.
+:::
+
+A command runs only while the config file that declared it is
+[trusted](/cli/trust.html). After `mise trust --untrust`, once the project is
+deleted, or when another `.toml` config that applies to that project needs trust
+and does not have it, mise warns and removes the version without running it.
+Nothing is recorded in safe mode.
+
+Each command is a string. There is no `when`: they run only when a version is
+removed. They start in the config root of the file that declared them, when that
+directory still exists, and get the environment that directory's config gives,
+wherever you remove the version from: its `[env]` values where those still
+resolve, and the tool's `bin` directory and configured tools on `PATH`. They
+also get `MISE_TOOL_NAME`, `MISE_TOOL_VERSION`, `MISE_TOOL_INSTALL_PATH`,
+`MISE_CONFIG_FILE`, `MISE_CONFIG_ROOT` and `MISE_PROJECT_ROOT`. They do not get
+the tool's `install_env`, which mise does not record. Templates are rendered
+before the version is removed.
+
+A failing command warns and does not stop the removal. Safe mode skips them.
+`--dry-run` says which would run without loading another project's config, so it
+can show a command that project has changed since it last installed the version.
+A reinstall such as `mise install --force` does not run them. While one removal
+is running a version's commands, another removal of the same version, including
+one a command starts itself, fails and leaves the version in place.
 
 ## Next steps {#next-steps}
 

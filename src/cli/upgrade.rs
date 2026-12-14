@@ -17,6 +17,7 @@ use crate::install_before::{
 use crate::install_context::install_dependency_declarations;
 use crate::semver::split_version_prefix;
 use crate::skills::{DeclaredUpgrade, SkillsScope};
+use crate::tool_uninstall_hooks;
 use crate::toolset::is_outdated_version;
 use crate::toolset::outdated_info::OutdatedInfo;
 use crate::toolset::outdated_info::prefixed_latest_query;
@@ -529,6 +530,11 @@ impl Upgrade {
             .with_args(&self.tool)
             .build(&config)
             .await?;
+        // An upgrade with nothing to install still takes in edited uninstall commands.
+        if !self.is_dry_run() {
+            // From the config's own requests: a tool named with a version replaces them.
+            tool_uninstall_hooks::refresh_from_config(&config).await;
+        }
         // Compute before_date once to ensure consistency when using relative durations
         let before_date = self.get_before_date()?;
         let opts = ResolveOptions {
@@ -1263,9 +1269,12 @@ impl Upgrade {
                         UninstalledToolInfo::from(&tv)
                     })
                     .collect::<Vec<_>>();
-                for hook in [Hooks::Preuninstall, Hooks::Postuninstall] {
-                    hooks::run_uninstall_hooks(config, hook, &uninstalling, true).await;
+                hooks::run_uninstall_hooks(config, Hooks::Preuninstall, &uninstalling, true).await;
+                for (o, current) in &to_remove {
+                    let tv = ToolVersion::new(o.tool_version.request.clone(), current.clone());
+                    tool_uninstall_hooks::preview(config, &tv).await;
                 }
+                hooks::run_uninstall_hooks(config, Hooks::Postuninstall, &uninstalling, true).await;
             }
             for o in &outdated {
                 miseprintln!("Would install {}@{}", o.name, o.latest);
@@ -1803,8 +1812,8 @@ impl Upgrade {
         tv: &ToolVersion,
         pr: &dyn SingleReport,
     ) -> Result<()> {
-        tv.backend()?
-            .uninstall_version(config, tv, pr, self.dry_run)
+        let backend = tv.backend()?;
+        tool_uninstall_hooks::uninstall_version(&backend, config, tv, pr, self.dry_run)
             .await
             .wrap_err_with(|| format!("failed to uninstall {tv}"))?;
         pr.finish();

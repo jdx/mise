@@ -1337,37 +1337,76 @@ impl Config {
         let mut hierarchies = vec![];
         for dir in self.monorepo_root().into_iter().chain(roots).unique() {
             let config_files = load_config_hierarchy(&dir, &idiomatic_filenames).await?;
-            // The directory's vars, resolved without those of the current one.
-            let mut vars_config = self.with_config_files(config_files.clone());
-            let own = Arc::get_mut(&mut vars_config).expect("a new config is not shared");
-            own.tera_ctx.remove("vars");
-            own.vars.clear();
-            let view = settings::DirView::resolve_from(&dir)?;
-            own.dir_view = Some(view.clone());
-            let vars: IndexMap<String, String> = load_vars(&vars_config)
-                .await?
-                .vars
-                .into_iter()
-                .map(|(key, (value, _))| (key, value))
-                .collect();
-            for cf in config_files.values() {
-                cf.set_template_view(&dir, &vars);
-            }
-            let mut config = self.with_config_files(config_files);
-            let own = Arc::get_mut(&mut config).expect("a new config is not shared");
-            own.tera_ctx.insert("vars", &vars);
-            own.vars = vars;
-            own.aliases = load_aliases(&own.config_files)?;
-            own.all_aliases = own.load_all_aliases();
-            own.dir_view = Some(view);
-            // Not from the env cache, whose key does not tell directories apart.
-            let env = config.load_env(false).await?;
-            for cf in config.config_files.values() {
-                cf.set_template_env(&env);
-            }
-            hierarchies.push(config);
+            hierarchies.push(self.seen_from(&dir, config_files, false).await?);
         }
         Ok(hierarchies)
+    }
+
+    /// The config of `config_files`, the hierarchy of `dir`, seen from there rather than
+    /// from the current directory: its vars, env, dotenv files and aliases.
+    /// With `best_effort`, vars or env that do not resolve are left out with a warning.
+    pub(crate) async fn seen_from(
+        &self,
+        dir: &Path,
+        config_files: ConfigMap,
+        best_effort: bool,
+    ) -> Result<Arc<Self>> {
+        // The directory's vars, resolved without those of the current one.
+        let mut vars_config = self.with_config_files(config_files.clone());
+        let own = Arc::get_mut(&mut vars_config).expect("a new config is not shared");
+        own.tera_ctx.remove("vars");
+        own.vars.clear();
+        let mut view = settings::DirView::resolve_from(dir)?;
+        view.tolerate_missing_required = best_effort;
+        own.dir_view = Some(view.clone());
+        let vars_results = match load_vars(&vars_config).await {
+            Ok(results) => results,
+            Err(err) if best_effort => {
+                warn!("failed to resolve vars of {}: {err:#}", display_path(dir));
+                EnvResults::default()
+            }
+            Err(err) => return Err(err),
+        };
+        let redactions = vars_results.redactions;
+        let redaction_exclusions = vars_results.redaction_exclusions;
+        let vars: IndexMap<String, String> = vars_results
+            .vars
+            .into_iter()
+            .map(|(key, (value, _))| (key, value))
+            .collect();
+        for cf in config_files.values() {
+            cf.set_template_view(dir, &vars);
+        }
+        let mut config = self.with_config_files(config_files);
+        let own = Arc::get_mut(&mut config).expect("a new config is not shared");
+        own.tera_ctx.insert("vars", &vars);
+        own.vars = vars;
+        own.aliases = load_aliases(&own.config_files)?;
+        own.all_aliases = own.load_all_aliases();
+        own.dir_view = Some(view);
+        // As when a config loads: what is redacted here stays out of output.
+        config.add_redactions_excluding(
+            config.redaction_keys().into_iter().chain(redactions),
+            &config.vars.clone().into_iter().collect(),
+            &redaction_exclusions,
+        );
+        // Not from the env cache, whose key does not tell directories apart.
+        match config.load_env(false).await {
+            Ok(env) => {
+                for cf in config.config_files.values() {
+                    cf.set_template_env(&env);
+                }
+                // Kept, so that nothing asking this config again reruns its scripts.
+                let _ = config.env.set(env);
+            }
+            Err(err) if best_effort => {
+                warn!("failed to resolve env of {}: {err:#}", display_path(dir));
+                // Nothing, rather than a later ask reading the cache.
+                let _ = config.env.set(EnvResults::default());
+            }
+            Err(err) => return Err(err),
+        }
+        Ok(config)
     }
 
     pub async fn monorepo_union_tool_request_set(self: &Arc<Self>) -> Result<ToolRequestSet> {
@@ -2185,7 +2224,8 @@ impl Config {
             EnvResolveOptions {
                 vars: false,
                 tools: ToolsFilter::NonToolsOnly,
-                warn_on_missing_required: *env::WARN_ON_MISSING_REQUIRED_ENV,
+                warn_on_missing_required: *env::WARN_ON_MISSING_REQUIRED_ENV
+                    || dotenv.tolerate_missing_required,
             },
         )
         .await?;
@@ -7257,6 +7297,7 @@ async fn rebuild_shims_and_runtime_symlinks_for_changes(
     link_paths: &[PathBuf],
     lockfile_update_mode: lockfile::LockfileUpdateMode,
 ) -> Result<()> {
+    crate::tool_uninstall_hooks::refresh(config, ts);
     measure!("rebuilding runtime symlinks", {
         runtime_symlinks::rebuild_for_toolset(config, ts, link_paths)
             .await

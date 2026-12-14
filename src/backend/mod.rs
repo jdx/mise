@@ -6610,8 +6610,16 @@ pub trait Backend: Debug + Send + Sync {
         ctx.pr.start_operations_weighted(&weights);
 
         if will_uninstall {
-            self.uninstall_version_unlocked(&ctx.config, &tv, ctx.pr.as_ref(), false)
-                .await?;
+            // A reinstall runs no uninstall commands, and the old record goes with
+            // the old files, so that a failed replacement is not left holding it.
+            let install_path = tv.install_path();
+            let record = crate::tool_uninstall_hooks::record_of(&install_path);
+            let removed = self
+                .uninstall_version_unlocked(&ctx.config, &tv, ctx.pr.as_ref(), false)
+                .await;
+            // Also when it failed only after the files were gone.
+            crate::tool_uninstall_hooks::forget_removed(&record, &install_path);
+            removed?;
             ctx.pr.next_operation();
         }
 
@@ -6704,8 +6712,10 @@ pub trait Backend: Debug + Send + Sync {
         }
 
         self.cleanup_install_dirs(&tv);
+        let mut postinstalled = false;
         let finished = match self.finish_install_changes(&ctx, &tv).await {
             Ok(()) => {
+                postinstalled = true;
                 // Keep the incomplete marker through the postinstall hook, so a
                 // failed hook leaves a version no later resolution selects. A
                 // verification failure is the backend's to track (packslip keeps
@@ -6725,9 +6735,14 @@ pub trait Backend: Debug + Send + Sync {
             // complete, and the next install repairs it.
             if allocated.is_some() {
                 crate::install_layout::resolver::unpublish(&install_path);
+            } else if postinstalled {
+                // Only verification failed, and the version stays in use.
+                crate::tool_uninstall_hooks::record_installed(&ctx.config, &tv).await;
             }
             return Err(err);
         }
+        // Only now: a failed install must not leave commands behind to run later.
+        crate::tool_uninstall_hooks::record_installed(&ctx.config, &tv).await;
         // A refresh of an unlocked request changes what every project that makes the
         // same request selects; say so rather than leave it implied.
         let selection_note = (ctx.force && allocated.as_ref().is_some_and(|a| a.selects.is_some()))

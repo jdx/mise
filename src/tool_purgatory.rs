@@ -321,9 +321,14 @@ pub async fn auto_prune() -> Result<()> {
         if let Some((backend, tv)) = prunable_by_path.get(install_path) {
             let info = UninstalledToolInfo::from(tv);
             let pr = mpr.add(&format!("uninstall {display}"));
-            match backend
-                .uninstall_version(&config, tv, pr.as_ref(), false)
-                .await
+            match crate::tool_uninstall_hooks::uninstall_version(
+                backend,
+                &config,
+                tv,
+                pr.as_ref(),
+                false,
+            )
+            .await
             {
                 Ok(()) => {
                     pr.finish();
