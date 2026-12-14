@@ -354,3 +354,24 @@ EOF2
 assert_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "GOT="
 (cd a && mise install)
 assert_not_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "private-value"
+
+# the declaring project's redacted vars stay out of the output, and a template sees the
+# env the command gets, without running its scripts again
+cat <<'EOF2' >a/mise.toml
+[vars]
+SECRET = { value = "disposable-vars-private", redact = true }
+[env]
+COPY = "{{ vars.SECRET }}"
+_.source = { path = "./count.sh", tools = true }
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "COPY=$COPY COUNT={% raw %}{{ env.COUNT }}{% endraw %}:$COUNT"' }
+EOF2
+cat <<'EOF2' >a/count.sh
+echo ran >>"${BASH_SOURCE[0]%/*}/counted"
+export COUNT="$(wc -l <"${BASH_SOURCE[0]%/*}/counted" | tr -d ' ')"
+EOF2
+(cd a && mise trust && mise install)
+rm -f a/counted
+assert_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "COUNT=1:1"
+(cd a && mise install)
+assert_not_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "disposable-vars-private"

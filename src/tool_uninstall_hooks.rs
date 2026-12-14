@@ -582,6 +582,15 @@ async fn prepare(
             return None;
         }
     };
+    // What the command will see, so that a template cannot disagree with it, and so that
+    // env scripts do not run a second time just to render one.
+    let mut template_env = env::PRISTINE_ENV.clone();
+    for key in &env_remove {
+        remove_var(&mut template_env, key);
+    }
+    for (key, value) in &env {
+        template_env.insert(key.clone(), value.to_string_lossy().into_owned());
+    }
     // Rendered before the removal, so a template can still refer to the version.
     let render = async |script: Option<String>| -> Option<String> {
         let script = script?;
@@ -589,7 +598,9 @@ async fn prepare(
             return Some(script);
         }
         let rendered: Result<String> = async {
-            let mut tera_ctx = ts.tera_ctx(config).await?.clone();
+            let mut tera_ctx = config.tera_ctx.clone();
+            tera_ctx.insert("env", &template_env);
+            tera_ctx.insert("tools", &ts.build_tools_tera_map(config));
             if let Some(source) = source {
                 insert_config_file_template_vars(&mut tera_ctx, source);
                 tera_ctx.insert("cwd", &root.to_string_lossy());

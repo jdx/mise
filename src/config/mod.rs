@@ -1353,6 +1353,8 @@ impl Config {
             }
             Err(err) => return Err(err),
         };
+        let redactions = vars_results.redactions;
+        let redaction_exclusions = vars_results.redaction_exclusions;
         let vars: IndexMap<String, String> = vars_results
             .vars
             .into_iter()
@@ -1368,6 +1370,12 @@ impl Config {
         own.aliases = load_aliases(&own.config_files)?;
         own.all_aliases = own.load_all_aliases();
         own.dir_view = Some(view);
+        // As when a config loads: what is redacted here stays out of output.
+        config.add_redactions_excluding(
+            config.redaction_keys().into_iter().chain(redactions),
+            &config.vars.clone().into_iter().collect(),
+            &redaction_exclusions,
+        );
         // Not from the env cache, whose key does not tell directories apart.
         match config.load_env(false).await {
             Ok(env) => {
