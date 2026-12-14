@@ -297,20 +297,23 @@ the upgrade lives on the branch, and the versions upgraded from stay installed.
   description instead of opening another. Do not push your own commits to the
   branch.
 - **Which versions.** Only tools from the project's config are upgraded, as with
-  `--no-global`. Without `--bump`, they move within their configured range,
+  `--no-global`. If the upgrade changes a config file outside the repository,
+  such as a parent directory's, no pull request is opened; name the tools to
+  upgrade instead. Without `--bump`, they move within their configured range,
   which changes only `mise.lock`; with it, the requests in `mise.toml` move
   too. [`minimum_release_age`](#minimum-release-age), `--exclude` and
   `bump = false` apply as they do for any `mise upgrade`, and `--vulnerable`
   limits the pull request to tools with a known vulnerability.
-- **Verification.** `--pr-verify <task>` runs the task after the upgrade and
+- **Verification.** `--pr-verify <task>` runs the task after the upgrade, as
+  with `mise run --force` so outputs from before the upgrade do not count, and
   opens no pull request if it fails, or if it changes a config file or
   lockfile, so the pull request is what passed. Other files it writes are not
-  committed.
+  committed, and the checkout is put back afterwards.
 - **Authentication.** The API calls use the GitHub token mise finds the
   [usual way](/dev-tools/github-tokens.html), such as `GITHUB_TOKEN`. git
   pushes with its own credentials, and to github.com falls back to the same
-  token. The `origin` remote names the repository, and must push to the same
-  one; a host other than github.com is taken for a GitHub Enterprise Server,
+  token. The `origin` remote names the repository, and every URL it
+  pushes to must be that repository; a host other than github.com is taken for a GitHub Enterprise Server,
   whose push needs git credentials of its own.
 
 `--pr-base` sets the branch the pull request targets (the current branch by

@@ -252,7 +252,9 @@ pub(crate) struct Upgrade {
 
     /// Run this task after upgrading, and open no pull request if it fails
     ///
-    /// What the task writes is not committed.
+    /// The task runs as with `mise run --force`, so outputs from before the
+    /// upgrade do not count. A task that changes a config file or lockfile
+    /// stops the pull request too; other files it writes are not committed.
     #[usage(long, requires = "pr", value_name = "TASK")]
     pr_verify: Option<String>,
 

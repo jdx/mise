@@ -2,9 +2,9 @@
 
 # `mise upgrade --pr` commits the upgrade to a branch, pushes it, and opens a
 # pull request through the GitHub API; a later run updates that pull request
-# instead of opening another. A stand-in for the GitHub API answers on loopback,
-# and the push goes to a local bare repository. The dummy backend offers 1.0.0,
-# 1.1.0, and 2.0.0.
+# instead of opening another. A stand-in for GitHub answers on loopback: the
+# API, and git's smart HTTP protocol (through git http-backend) for a local bare
+# repository. The dummy backend offers 1.0.0, 1.1.0, and 2.0.0.
 
 export MISE_LOCKFILE=1
 # CI sets MISE_GITHUB_TOKEN, which mise prefers, so every token variable is set.
@@ -13,12 +13,19 @@ unset GITHUB_API_TOKEN MISE_GITHUB_ENTERPRISE_TOKEN
 API_LOG="$PWD/api.log"
 touch "$API_LOG"
 
-start_http_server --handler - "$API_LOG" <<'PY'
+git init -q --bare -b main git/acme/app.git
+git -C git/acme/app.git config http.receivepack true
+REMOTE="$PWD/git/acme/app.git"
+
+start_http_server --handler - "$API_LOG" "$PWD/git" <<'PY'
 import http.server
 import json
+import os
+import subprocess
 import sys
 
 LOG = sys.argv[1]
+GIT_ROOT = sys.argv[2]
 PULLS = []
 API = "/api/v3/repos/acme/app/pulls"
 
@@ -48,13 +55,55 @@ class Handler(http.server.BaseHTTPRequestHandler):
             f.write(json.dumps(entry) + "\n")
         return body
 
+    def git(self):
+        path, _, query = self.path.partition("?")
+        length = int(self.headers.get("Content-Length") or 0)
+        env = dict(
+            os.environ,
+            GIT_PROJECT_ROOT=GIT_ROOT,
+            GIT_HTTP_EXPORT_ALL="1",
+            REQUEST_METHOD=self.command,
+            PATH_INFO=path,
+            QUERY_STRING=query,
+            CONTENT_TYPE=self.headers.get("Content-Type", ""),
+            CONTENT_LENGTH=str(length),
+            HTTP_CONTENT_ENCODING=self.headers.get("Content-Encoding", ""),
+            GIT_PROTOCOL=self.headers.get("Git-Protocol", ""),
+            REMOTE_ADDR="127.0.0.1",
+        )
+        out = subprocess.run(
+            ["git", "http-backend"],
+            input=self.rfile.read(length),
+            env=env,
+            capture_output=True,
+        ).stdout
+        sep = b"\r\n\r\n" if b"\r\n\r\n" in out else b"\n\n"
+        head, _, data = out.partition(sep)
+        status, headers = 200, []
+        for line in head.decode().splitlines():
+            name, _, value = line.partition(":")
+            if name.lower() == "status":
+                status = int(value.split()[0])
+            else:
+                headers.append((name, value.strip()))
+        self.send_response(status)
+        for name, value in headers:
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_GET(self):
+        if self.path.startswith("/acme/app.git/"):
+            return self.git()
         self.record()
         if self.path.startswith(API + "?") and "head=acme%3Amise%2Fupgrade" in self.path:
             return self.send(200, [p for p in PULLS if p["state"] == "open"])
         self.send(404, {"message": "Not Found"})
 
     def do_POST(self):
+        if self.path.startswith("/acme/app.git/"):
+            return self.git()
         body = self.record()
         if self.path != API:
             return self.send(404, {"message": "Not Found"})
@@ -71,15 +120,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send(200, PULLS[number - 1])
 PY
 
-git init -q --bare -b main remote.git
-REMOTE="$PWD/remote.git"
 mkdir project
 cd project || exit 1
 git init -q -b main
 git config user.email test@example.com
 git config user.name Test
-git remote add origin "http://127.0.0.1:$HTTP_PORT/acme/app.git"
-git remote set-url --push origin "$REMOTE"
+ORIGIN="http://127.0.0.1:$HTTP_PORT/acme/app.git"
+git remote add origin "$ORIGIN"
 cat >mise.toml <<'EOF'
 [tools]
 dummy = "1.0.0"
@@ -88,19 +135,23 @@ dummy = "1.0.0"
 run = "exit 1"
 
 [tasks.writes]
-run = "touch task-output"
+run = "touch task-output && git add task-output && echo more >>notes.txt && : >.gitignore"
 
 [tasks.edits]
 run = "echo \"# edited-by-$((1 + 1))\" >>mise.toml"
 
 [tasks.edits-local]
 run = "echo '# local edit' >>mise.local.toml"
+
+[tasks.creates-local]
+run = "echo '[env]' >.mise.local.toml"
 EOF
 mise install dummy@1.0.0
 mise lock
 assert_contains "cat mise.lock" 'version = "1.0.0"'
 git add -A
 git commit -qm init
+echo notes >notes.txt
 
 # It is experimental, and needs a clean checkout to commit from.
 assert_fail_contains "MISE_EXPERIMENTAL=0 mise upgrade --bump --pr" "experimental"
@@ -115,26 +166,36 @@ touch mise.staging.lock
 assert_fail_contains "mise upgrade --bump --pr" "mise.staging.lock"
 rm mise.staging.lock
 
+# Every URL git pushes to has to be the repository the pull request is for.
+git remote set-url --add --push origin "$ORIGIN"
+git remote set-url --add --push origin "$PWD/../elsewhere.git"
+assert_fail_contains "mise upgrade --bump --pr" "elsewhere.git"
+git config --unset-all remote.origin.pushurl
+
 # A failing verification task opens no pull request, and the checkout is put
 # back as it was.
 assert_fail_contains "mise upgrade --bump --pr --pr-verify fail" "no pull request was opened"
 assert_contains "cat mise.toml" 'dummy = "1.0.0"'
-assert_empty "git status --porcelain"
+assert "git status --porcelain" "?? notes.txt"
 assert_not_contains "cat $API_LOG" '"POST"'
+assert_fail "git -C $REMOTE rev-parse --verify -q refs/heads/mise/upgrade"
 
 # So does a verification task that changes a config file: the pull request
 # has to be what passed. That includes an ignored local config, which git does
 # not see; it is put back as it was.
 assert_fail_contains "mise upgrade --bump --pr --pr-verify edits" "changed mise.toml"
-assert_empty "git status --porcelain"
-echo 'mise.local.*' >.gitignore
+assert "git status --porcelain" "?? notes.txt"
+echo '*mise.local.*' >.gitignore
 printf '[env]\nLOCAL = "1"\n' >mise.local.toml
 git add .gitignore
 git commit -qm "ignore local config"
 assert_fail_contains "mise upgrade --bump --pr --pr-verify edits-local" "mise.local.toml"
 assert_not_contains "cat mise.local.toml" "local edit"
-assert_empty "git status --porcelain"
+assert_fail_contains "mise upgrade --bump --pr --pr-verify creates-local" ".mise.local.toml"
+assert_fail "test -e .mise.local.toml"
+assert "git status --porcelain" "?? notes.txt"
 assert_not_contains "cat $API_LOG" '"POST"'
+assert_fail "git -C $REMOTE rev-parse --verify -q refs/heads/mise/upgrade"
 
 # The upgrade is committed to mise/upgrade and pushed, a pull request is opened,
 # and the checkout is left as it was.
@@ -143,7 +204,7 @@ assert_contains "git -C $REMOTE show mise/upgrade:mise.toml" 'dummy = "2.0.0"'
 assert_contains "git -C $REMOTE show mise/upgrade:mise.lock" 'version = "2.0.0"'
 assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "Upgrade dummy to 2.0.0"
 assert "git -C $REMOTE rev-parse mise/upgrade^" "$(git rev-parse HEAD)"
-assert_empty "git status --porcelain"
+assert "git status --porcelain" "?? notes.txt"
 assert "git branch --show-current" "main"
 assert_contains "cat mise.toml" 'dummy = "1.0.0"'
 assert_contains "grep '\"POST\"' $API_LOG" '"auth": "Bearer test-token"'
@@ -155,16 +216,22 @@ assert_contains "grep '\"POST\"' $API_LOG" '### Files'
 assert_contains "grep '\"POST\"' $API_LOG" 'mise.lock'
 
 # A second run updates the open pull request. Other files the verification
-# task writes are neither committed nor left in the checkout.
+# task writes, stages or changes are neither committed nor left as it left
+# them, and a file .gitignore hid stays when the task empties .gitignore.
 assert_contains "mise upgrade --bump --pr --pr-verify writes --pr-title 'chore(deps): upgrade tools'" "https://github.example/acme/app/pull/1"
 assert_not_contains "git -C $REMOTE show mise/upgrade:mise.toml" "edited-by-2"
-assert_empty "git status --porcelain"
+assert_fail "git -C $REMOTE cat-file -e mise/upgrade:task-output"
+assert "git status --porcelain" "?? notes.txt"
+assert "cat notes.txt" "notes"
+assert_contains "cat mise.local.toml" 'LOCAL = "1"'
+assert "cat .gitignore" "*mise.local.*"
 assert "grep -c '\"POST\"' $API_LOG" "1"
 assert_contains "grep '\"PATCH\"' $API_LOG" '/api/v3/repos/acme/app/pulls/1'
 assert_contains "grep '\"PATCH\"' $API_LOG" '"title": "chore(deps): upgrade tools"'
 assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "chore(deps): upgrade tools"
 
 # Nothing to upgrade: no pull request.
+rm notes.txt
 git checkout -q -b up-to-date
 sed -i.bak 's/1.0.0/2.0.0/' mise.toml
 rm mise.toml.bak
