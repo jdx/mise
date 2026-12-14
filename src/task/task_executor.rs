@@ -4166,7 +4166,7 @@ pub(crate) async fn resolve_injected_tasks(
                 t.wait_for.clear();
             }
             // A task with a `matrix` runs as each of its cells.
-            resolved.extend(t.expand_matrix(&Default::default())?);
+            resolved.extend(crate::task::task_matrix::expand_all(vec![t])?);
         }
     }
     Ok(resolved)

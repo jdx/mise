@@ -161,11 +161,7 @@ async fn fetch_remote_task(
     config: &Arc<Config>,
     task: Task,
 ) -> eyre::Result<Task> {
-    if !task
-        .file
-        .as_ref()
-        .is_some_and(|f| TaskFetcher::is_remote_source(&f.to_string_lossy()))
-    {
+    if !task.awaits_fetch() {
         return Ok(task);
     }
     let run_phase = task.run_phase;

@@ -138,8 +138,11 @@ impl Task {
             // A tool the settings leave out is dropped from the toolset without a word, so every
             // cell would run the same tools under a label that says otherwise. The backend can
             // depend on the version, so each one is checked.
+            // The cell writes its version under the name the task's tools already give the
+            // tool, and that is the name the settings filter.
+            let key = tool_key(self.tools.keys(), tool);
             for version in versions {
-                let arg = TaskToolValue::String(version.clone()).to_tool_arg(tool)?;
+                let arg = TaskToolValue::String(version.clone()).to_tool_arg(&key)?;
                 if !crate::toolset::tool_enabled_for_backend(
                     enable_tools.as_ref(),
                     &disable_tools,
@@ -196,6 +199,13 @@ impl Task {
         task
     }
 
+    /// Whether this task's `file` is a remote source not fetched yet.
+    pub(crate) fn awaits_fetch(&self) -> bool {
+        self.file.as_ref().is_some_and(|f| {
+            crate::task::task_fetcher::TaskFetcher::is_remote_source(&f.to_string_lossy())
+        })
+    }
+
     /// The label of the cell this copy of the task runs, if it is one.
     pub(crate) fn matrix_label(&self) -> Option<String> {
         self.matrix_cell.as_ref().map(cell_label)
@@ -226,7 +236,13 @@ fn same_tool(a: &str, b: &str) -> bool {
 pub(crate) fn expand_all(tasks: Vec<Task>) -> Result<Vec<Task>> {
     let mut expanded = Vec::with_capacity(tasks.len());
     for task in tasks {
-        expanded.extend(task.expand_matrix(&MatrixAxes::new())?);
+        // A remote file task's `#MISE` header can declare its matrix and the options of its
+        // tools, so it is expanded once the graph has fetched it.
+        if task.awaits_fetch() {
+            expanded.push(task);
+        } else {
+            expanded.extend(task.expand_matrix(&MatrixAxes::new())?);
+        }
     }
     Ok(expanded)
 }
