@@ -994,7 +994,7 @@ impl Toolset {
         let pre_resolve_backend = tr.backend()?;
         backend::ensure_backend_enabled(&pre_resolve_backend.get_type())?;
         let mut resolve_options = opts.resolve_options.clone();
-        if should_refresh_remote_versions(tr, &pre_resolve_backend, &resolve_options) {
+        if should_refresh_remote_versions(config, tr, &pre_resolve_backend, &resolve_options) {
             resolve_options.refresh_remote_versions = true;
         }
         let resolved = crate::ui::resolve_progress::scope(
@@ -1496,7 +1496,7 @@ async fn installed_version_newer_than_cutoff(
         || opts.install_dir.is_some()
         || !resolve_options.latest_versions
         || matches!(tr.source(), ToolSource::Argument)
-        || !matches!(tr, ToolRequest::Version { version, .. } if version == "latest")
+        || !matches!(tr, ToolRequest::Version { version, .. } if config.asks_for_latest(tr.ba(), version))
     {
         return None;
     }
@@ -1544,6 +1544,7 @@ async fn installed_version_newer_than_cutoff(
 /// GitHub releases listing only returns the most recent ~30), turning a
 /// previously-resolvable prefix query into "no versions found".
 fn should_refresh_remote_versions(
+    config: &Config,
     tr: &ToolRequest,
     backend: &crate::backend::ABackend,
     opts: &ResolveOptions,
@@ -1552,7 +1553,7 @@ fn should_refresh_remote_versions(
         return false;
     }
     match tr {
-        ToolRequest::Version { version, .. } => version == "latest",
+        ToolRequest::Version { version, .. } => config.asks_for_latest(tr.ba(), version),
         ToolRequest::Prefix { prefix, .. } => {
             backend.list_installed_versions_matching(prefix).is_empty()
         }

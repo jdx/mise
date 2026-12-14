@@ -346,11 +346,9 @@ impl Use {
                 match target.tool.tvr.clone() {
                     Some(tvr) => {
                         // An alias for `latest`, such as `flutter@stable`, asks for the same.
-                        let is_latest = tvr.version() == "latest"
-                            || config
-                                .loaded_alias(tvr.ba(), &tvr.version())
-                                .is_some_and(|v| v == "latest");
-                        if is_latest && !Settings::get().locked {
+                        if config.asks_for_latest(tvr.ba(), &tvr.version())
+                            && !Settings::get().locked
+                        {
                             // user specified `@latest` so we should resolve the latest version
                             // TODO: this should only happen on this tool, not all of them
                             resolve_options.latest_versions = true;

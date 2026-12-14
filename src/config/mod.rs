@@ -1523,15 +1523,18 @@ impl Config {
         Ok(map)
     }
 
-    /// An alias already at hand: one loaded with the config or from the
-    /// registry. Unlike [`Self::resolve_static_alias`] it does not ask the
-    /// backend, so it cannot fail.
-    pub fn loaded_alias(&self, ba: &BackendArg, v: &str) -> Option<String> {
-        self.all_aliases
-            .get(&ba.short)
-            .and_then(|aliases| aliases.versions.get(v))
-            .cloned()
-            .or_else(|| ba.registry_version_alias(v).map(String::from))
+    /// Whether `v` asks for the latest release: `latest` itself, or an alias
+    /// for it loaded with the config or listed in the registry. It does not ask
+    /// the backend for aliases, so it cannot fail.
+    pub fn asks_for_latest(&self, ba: &BackendArg, v: &str) -> bool {
+        v == "latest"
+            || self
+                .all_aliases
+                .get(&ba.short)
+                .and_then(|aliases| aliases.versions.get(v))
+                .map(String::as_str)
+                .or_else(|| ba.registry_version_alias(v))
+                == Some("latest")
     }
 
     /// An alias that needs no network: a configured, backend-provided or
