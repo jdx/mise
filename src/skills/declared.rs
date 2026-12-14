@@ -1656,7 +1656,22 @@ async fn check_shared_changes(
     }
     let files = config.monorepo_lockfile_union().await?.config_files;
     let writers = entries(config, &files, true, false, |p| writes(config, p, path))?;
-    let alike = writers.iter().filter(|d| {
+    // A directory entry nothing has listed has no members yet, but it takes
+    // this skill if it names the directory, unless its project declares one.
+    let unlisted = writers
+        .iter()
+        .filter(|d| d.is_group() && d.members().is_none())
+        .filter(|group| {
+            !writers.iter().any(|d| {
+                !d.is_group()
+                    && d.member.is_none()
+                    && d.name == declaration.name
+                    && config_root(&d.config) == config_root(&group.config)
+            })
+        })
+        .filter_map(|group| group.member(config, &declaration.name, pin))
+        .collect_vec();
+    let alike = writers.iter().chain(&unlisted).filter(|d| {
         d.config != declaration.config
             && !d.is_group()
             && d.decl.changes_files()
