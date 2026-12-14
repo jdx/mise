@@ -1495,3 +1495,20 @@ fn last_modified_is_strong_only_a_minute_before_the_response() {
         date
     ));
 }
+
+#[test]
+fn http_dates_with_a_leap_second_are_not_ordered() {
+    // jiff reads second 60 as 59, which would make these two dates equal.
+    assert_eq!(parse_http_date("Sat, 31 Dec 2016 23:59:60 GMT"), None);
+    assert!(parse_http_date("Sat, 31 Dec 2016 23:59:59 GMT").is_some());
+    assert!(parse_http_date("  Sat, 31 Dec 2016 23:59:59 GMT ").is_some());
+    // A leap second is never a strong validator, on either side.
+    assert!(!is_strong_last_modified(
+        "Sat, 31 Dec 2016 23:59:60 GMT",
+        "Sun, 01 Jan 2017 12:00:00 GMT"
+    ));
+    assert!(!is_strong_last_modified(
+        "Sat, 31 Dec 2016 12:00:00 GMT",
+        "Sat, 31 Dec 2016 23:59:60 GMT"
+    ));
+}
