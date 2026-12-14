@@ -2183,9 +2183,7 @@ fn targets(
         // only read to tell which pins are still wanted, never fetched, so
         // what a run may not use does not fail it
         let writers = if shared {
-            entries(config, config_files, true, false, |path| {
-                writes(config, path, lockfile)
-            })?
+            writers_of(config, config_files, lockfile)?
         } else {
             vec![]
         };

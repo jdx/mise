@@ -263,6 +263,8 @@ cp mise.lock mise.lock.before
 skill pdf '# no frontmatter\n'
 assert_fail "cd packages/a && mise skills upgrade pdf" "could not change the frontmatter of skill pdf"
 assert "cmp mise.lock mise.lock.before"
+assert_fail "cd packages/a && mise lock --bump" "could not lock skill pdf"
+assert "cmp mise.lock mise.lock.before"
 unset MISE_GLOBAL_CONFIG_ROOT
 
 # A shared lockfile reached through a symlink is still shared.
