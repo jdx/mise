@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+
+# `exclude` leaves files out of the skill mise links, while mise.lock pins the
+# files fetched.
+work="$HOME/work"
+git init -q -b main "$work"
+g() {
+  GIT_COMMITTER_DATE="2020-01-01T00:00:00Z" \
+    git -C "$work" -c user.name=t -c user.email=t@example.com "$@"
+}
+for name in pdf web; do
+  mkdir -p "$work/skills/$name/scripts/lib" "$work/skills/$name/refs"
+  printf -- '---\nname: %s\n---\nbody\n' "$name" >"$work/skills/$name/SKILL.md"
+  echo run >"$work/skills/$name/scripts/run.sh"
+  echo util >"$work/skills/$name/scripts/lib/util.sh"
+  echo big >"$work/skills/$name/refs/big.md"
+done
+g add -A
+g commit -qm one
+url="file://$work"
+
+mkdir project
+cd project || exit 1
+git init -q .
+config() {
+  printf '%s\n' '[settings]' 'experimental = true' 'lockfile = true' \
+    '[skills.pdf]' "source = \"git::$url\"" 'ref = "main"' "$@" >mise.toml
+}
+links=.agents/skills
+
+config
+assert_succeed "mise install"
+assert_succeed "mise skills sync"
+assert "cat $links/pdf/scripts/run.sh" "run"
+cp mise.lock mise.lock.whole
+whole=$(mise skills ls --json | jq -r '.[0].path')
+
+# The full copy is not linked while the one without the files is missing.
+config 'exclude = ["scripts/**"]'
+assert_contains "mise skills ls 2>&1" "its excluded files are not left out yet"
+assert_succeed "mise install"
+assert_succeed "mise skills sync"
+assert "test -f $links/pdf/SKILL.md"
+assert "cat $links/pdf/refs/big.md" "big"
+assert_fail "test -e $links/pdf/scripts"
+assert "mise skills ls --json | jq -c '.[0].excluded'" '["scripts/lib/util.sh","scripts/run.sh"]'
+# the lockfile is the same, and so are the files fetched
+assert "cmp mise.lock mise.lock.whole"
+assert "cat $whole/scripts/run.sh" "run"
+
+# A glob that matches nothing is reported.
+config 'exclude = ["nope/**"]'
+assert_contains "mise install 2>&1" 'exclude "nope/**" matches no file'
+
+# A patch applies to what is left, and may add a file back.
+mkdir patches
+cat >patches/run.patch <<'PATCH'
+diff --git a/scripts/run.sh b/scripts/run.sh
+new file mode 100644
+--- /dev/null
++++ b/scripts/run.sh
+@@ -0,0 +1 @@
++ours
+PATCH
+config 'exclude = ["scripts", "refs/"]' 'patches = ["patches/run.patch"]'
+assert_succeed "mise install"
+assert_succeed "mise skills sync"
+assert "cat $links/pdf/scripts/run.sh" "ours"
+assert_fail "test -e $links/pdf/scripts/lib"
+assert_fail "test -e $links/pdf/refs"
+assert "mise skills ls --json | jq -c '.[0].excluded'" '["refs/big.md","scripts/lib/util.sh"]'
+
+# The globs of a directory entry apply to each of its skills.
+printf '%s\n' '[settings]' 'experimental = true' \
+  '[skills.all]' "source = \"git::$url\"" 'ref = "main"' 'path = "skills/*"' \
+  'exclude = ["scripts/**"]' >mise.toml
+assert_succeed "mise install"
+assert_succeed "mise skills sync"
+for name in pdf web; do
+  assert "cat $links/$name/refs/big.md" "big"
+  assert_fail "test -e $links/$name/scripts"
+done
+
+# A `path:` skill is linked where it is, so nothing can be left out of it.
+# schema: invalid
+cat >mise.toml <<EOF
+[skills.local]
+source = "path:skills/local"
+exclude = ["scripts/**"]
+EOF
+assert_fail "mise skills ls" "edit the directory instead"

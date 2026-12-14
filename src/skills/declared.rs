@@ -11,7 +11,7 @@ use eyre::{Result, WrapErr, bail, ensure, eyre};
 use indexmap::IndexMap;
 use itertools::Itertools;
 use jiff::Timestamp;
-use mise_config::skills::{self, SkillDecl, group_dir};
+use mise_config::skills::{self, Exclude, SkillDecl, group_dir};
 
 mod add;
 mod git;
@@ -65,8 +65,8 @@ impl Origin {
 
 /// Where fetched skills are kept, as
 /// `github.com/<owner>/<repo>/<commit>/<path>/<name>`, with the repository path
-/// encoded as one directory. A skill with `patches` is kept patched as
-/// `github.com/<owner>/<repo>/patched/<digest>/<name>` too.
+/// encoded as one directory. A skill with `exclude` or `patches` is kept as it
+/// is linked in `github.com/<owner>/<repo>/patched/<digest>/<name>` too.
 pub(super) fn store_dir() -> PathBuf {
     dirs::DATA.join("skills")
 }
@@ -141,8 +141,8 @@ struct Fetched {
     pin: Pin,
     /// The digest of the files fetched, which the lockfile records.
     checksum: String,
-    /// The directory to link: the files fetched, or a copy of them with the
-    /// entry's patches applied.
+    /// The directory to link: the files fetched, or a copy of them without
+    /// the entry's excluded files and with its patches applied.
     dir: PathBuf,
 }
 
@@ -379,7 +379,7 @@ impl Declaration {
             .join(&self.name)
     }
 
-    /// The skill at `pin` as fetched, without its patches, if it is in the
+    /// The skill at `pin` as fetched, before `exclude` and `patches`, if it is in the
     /// store and [finished](finished_digest).
     fn stored(&self, pin: &Pin) -> Option<Fetched> {
         let dir = self.skill_dir(&pin.commit);
@@ -414,9 +414,41 @@ impl Declaration {
             .collect()
     }
 
-    /// Where the skill at `commit` is kept with `patches` applied. The digest
-    /// covers what the patched files come from, so a changed patch makes
-    /// another copy and never alters one a project links.
+    /// Whether the entry links a copy that differs from the files fetched.
+    fn is_altered(&self) -> bool {
+        !self.decl.exclude.is_empty() || !self.decl.patches.is_empty()
+    }
+
+    fn exclude(&self) -> Result<Exclude> {
+        Ok(Exclude::new(&self.decl.exclude)?)
+    }
+
+    /// The files of the fetched skill in `from` that `exclude` keeps out of
+    /// the copy in `linked`.
+    fn excluded_paths(&self, from: &Path, linked: &Path) -> Vec<String> {
+        if self.decl.exclude.is_empty() {
+            return vec![];
+        }
+        let Ok(exclude) = self.exclude() else {
+            return vec![];
+        };
+        walkdir::WalkDir::new(from)
+            .sort_by_file_name()
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry.file_type().is_file())
+            .filter_map(|entry| Some(slashed(entry.path().strip_prefix(from).ok()?)))
+            // a patch may add a file back
+            .filter(|name| {
+                !is_left_behind(name) && exclude.is_excluded(name) && !linked.join(name).exists()
+            })
+            .collect()
+    }
+
+    /// Where the skill at `commit` is kept without the excluded files and with
+    /// `patches` applied. The digest covers what those files come from, so a
+    /// changed glob or patch makes another copy and never alters one a project
+    /// links.
     fn patched_dir(&self, commit: &str, patches: &[(PathBuf, Vec<u8>)]) -> PathBuf {
         let mut hasher = blake3::Hasher::new();
         let path = self.path();
@@ -427,16 +459,24 @@ impl Declaration {
             hasher.update(&(part.len() as u64).to_le_bytes());
             hasher.update(part);
         }
+        if !self.decl.exclude.is_empty() {
+            // no part is this long, so a glob is never read as a patch
+            hasher.update(&u64::MAX.to_le_bytes());
+            for glob in &self.decl.exclude {
+                hasher.update(&(glob.len() as u64).to_le_bytes());
+                hasher.update(glob.as_bytes());
+            }
+        }
         self.repo_dir()
             .join("patched")
             .join(hasher.finalize().to_hex().as_str())
             .join(&self.name)
     }
 
-    /// `fetched` as the entry links it: the fetched files, or the copy with
-    /// its patches applied, if that is in the store.
+    /// `fetched` as the entry links it: the fetched files, or the copy its
+    /// `exclude` and `patches` make, if that is in the store.
     fn as_linked(&self, fetched: Fetched) -> Option<Fetched> {
-        if self.decl.patches.is_empty() {
+        if !self.is_altered() {
             return Some(fetched);
         }
         let patches = self.read_patches().ok()?;
@@ -445,20 +485,36 @@ impl Declaration {
         Some(Fetched { dir, ..fetched })
     }
 
-    /// Apply the entry's patches to the fetched skill, in a copy of its own,
-    /// unless that copy is already in the store.
-    fn patch(&self, fetched: Fetched, pr: &dyn SingleReport) -> Result<Fetched> {
-        if self.decl.patches.is_empty() {
+    /// Leave the excluded files out of the fetched skill and apply the entry's
+    /// patches, in a copy of its own, unless that copy is already in the store.
+    fn alter(&self, fetched: Fetched, pr: &dyn SingleReport) -> Result<Fetched> {
+        if !self.is_altered() {
             return Ok(fetched);
         }
         let patches = self.read_patches()?;
         let dest = self.patched_dir(&fetched.pin.commit, &patches);
         let _lock = store_lock(&dest).lock()?;
         if finished_digest(&dest).is_none() {
-            pr.set_message("apply patches".into());
+            pr.set_message(if self.decl.patches.is_empty() {
+                "leave out excluded files".into()
+            } else {
+                "apply patches".into()
+            });
+            let exclude = self.exclude()?;
             let staging = packslip::staging_dir(&dest)?;
             let built = (|| {
-                copy_skill(&fetched.dir, &staging)?;
+                let unmatched = copy_skill(&fetched.dir, &staging, &exclude)?;
+                // a skill of a group need not hold what its siblings do
+                if self.member.is_none() {
+                    for index in unmatched {
+                        warn!(
+                            "skill {}: exclude {:?} matches no file at {}",
+                            self.name,
+                            self.decl.exclude[index],
+                            fetched.pin.label()
+                        );
+                    }
+                }
                 for (path, patch) in &patches {
                     patch::apply(&staging, patch).wrap_err_with(|| {
                         format!(
@@ -538,10 +594,13 @@ impl Declaration {
             format!("its files were changed after mise fetched them; {next}")
         } else if !Settings::get().skills.fetch {
             "skills.fetch is off, so mise does not fetch it".into()
-        } else if !self.decl.patches.is_empty()
-            && self.known().is_some_and(|pin| self.stored(&pin).is_some())
-        {
-            "its patches are not applied yet; run `mise install` to apply them".into()
+        } else if self.is_altered() && self.known().is_some_and(|pin| self.stored(&pin).is_some()) {
+            let what = if self.decl.patches.is_empty() {
+                "its excluded files are not left out yet"
+            } else {
+                "its patches are not applied yet"
+            };
+            format!("{what}; run `mise install` to apply them")
         } else {
             "run `mise install` to fetch it".into()
         }
@@ -953,6 +1012,7 @@ pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkil
                     path: dir,
                     local: true,
                     dirs,
+                    excluded: vec![],
                 }),
                 Some(why) => skills.missing.push(MissingSkill {
                     name: declaration.name,
@@ -970,6 +1030,8 @@ pub(super) fn skills(config: &Config, scope: SkillsScope) -> Result<DeclaredSkil
         }
         match declaration.fetched() {
             Some(fetched) => skills.found.push(Skill {
+                excluded: declaration
+                    .excluded_paths(&declaration.skill_dir(&fetched.pin.commit), &fetched.dir),
                 name: declaration.name,
                 tool: declaration.decl.source,
                 version: fetched.pin.label().to_string(),
@@ -1806,7 +1868,7 @@ async fn upgrade_group(
             let built = own
                 .stored(&fetched.pin)
                 .ok_or_else(|| eyre!("skill {} is not in the store", own.name))
-                .and_then(|files| own.patch(files, pr.as_ref()));
+                .and_then(|files| own.alter(files, pr.as_ref()));
             built
                 .inspect_err(|_| pr.finish_with_icon("not upgraded".into(), ProgressIcon::Error))?;
         }
@@ -2230,7 +2292,7 @@ pub async fn lock_declared(
                     let fetched = other.stored(&skill.pin).ok_or_else(|| {
                         eyre!("skill {name} at {} is not in the store", skill.pin.label())
                     })?;
-                    other.patch(fetched, pr.as_ref())?;
+                    other.alter(fetched, pr.as_ref())?;
                 }
                 Ok::<_, eyre::Report>(skill)
             }
@@ -2375,7 +2437,7 @@ async fn fetch(
             }
         }
     };
-    let fetched = declaration.patch(fetched, pr)?;
+    let fetched = declaration.alter(fetched, pr)?;
     // Remembered only once the skill is there, so a branch that did not hold
     // it yet is asked again. A lockfile's commit says nothing about where the
     // branch is, so it is not remembered.
@@ -2436,28 +2498,42 @@ fn finished_digest(dir: &Path) -> Option<String> {
     is_intact(dir, &checksum).then_some(checksum)
 }
 
-/// Copy the skill at `from` to `to`, leaving out the caches it gained, with
-/// files that can be written, so that patches can change them.
-fn copy_skill(from: &Path, to: &Path) -> Result<()> {
+/// A path under a skill with `/` between its parts, on every platform.
+fn slashed(path: &Path) -> String {
+    path.components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .join("/")
+}
+
+/// Copy the skill at `from` to `to`, leaving out the caches it gained and what
+/// `exclude` matches, with files that can be written, so that patches can
+/// change them. Returns the indexes of the globs that matched no file.
+fn copy_skill(from: &Path, to: &Path, exclude: &Exclude) -> Result<BTreeSet<usize>> {
+    let mut unmatched: BTreeSet<usize> = (0..exclude.glob_count()).collect();
+    file::create_dir_all(to)?;
     for entry in walkdir::WalkDir::new(from).min_depth(1) {
         let entry = entry?;
         let rel = entry.path().strip_prefix(from)?;
-        let name = rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy())
-            .join("/");
-        if is_left_behind(&name) {
+        let name = slashed(rel);
+        // a directory is made with its first file, so none is left empty
+        if !entry.file_type().is_file() || is_left_behind(&name) {
+            continue;
+        }
+        let matching = exclude.matching(&name);
+        if !matching.is_empty() {
+            for index in matching {
+                unmatched.remove(&index);
+            }
             continue;
         }
         let dest = to.join(rel);
-        if entry.file_type().is_dir() {
-            file::create_dir_all(&dest)?;
-        } else if entry.file_type().is_file() {
-            file::copy(entry.path(), &dest)?;
-            make_writable(&dest)?;
+        if let Some(parent) = dest.parent() {
+            file::create_dir_all(parent)?;
         }
+        file::copy(entry.path(), &dest)?;
+        make_writable(&dest)?;
     }
-    Ok(())
+    Ok(unmatched)
 }
 
 #[cfg(unix)]

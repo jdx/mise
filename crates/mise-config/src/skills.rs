@@ -1,7 +1,8 @@
 //! `[skills]`: agent skills mise fetches from a repository, optionally with
-//! local patches, or links from a local directory, keyed by the name each one
-//! is linked under.
+//! files left out or local patches, or links from a local directory, keyed by
+//! the name each one is linked under.
 
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use indexmap::IndexMap;
 use schemars::JsonSchema;
 use serde::de::Error as _;
@@ -16,7 +17,7 @@ use serde::{Deserialize, Deserializer};
 #[schemars(extend(
     "not" = {"required": ["ref", "version"]},
     "if" = {"properties": {"source": {"type": "string", "pattern": "^path:"}}, "required": ["source"]},
-    "then" = {"properties": {"path": false, "ref": false, "version": false, "patches": {"type": "array", "maxItems": 0}}},
+    "then" = {"properties": {"path": false, "ref": false, "version": false, "exclude": {"type": "array", "maxItems": 0}, "patches": {"type": "array", "maxItems": 0}}},
     "dependentSchemas" = {
         "patches": {"anyOf": [
             {"properties": {"patches": {"type": "array", "maxItems": 0}}},
@@ -49,6 +50,12 @@ pub struct SkillDecl {
     #[serde(default, deserialize_with = "deserialize_version")]
     #[schemars(regex(pattern = r"^(?!-)(?!system$)[^\s:\x00-\x1f\x7f-\x9f]+$"))]
     pub version: Option<String>,
+    /// globs, relative to the skill's directory, of files to leave out of the skill mise links, such as `scripts/**`; a glob that matches a directory leaves out everything in it. `SKILL.md` cannot be left out
+    #[serde(default, deserialize_with = "deserialize_exclude")]
+    #[schemars(inner(regex(
+        pattern = r"^(?!.*(^|/)\.{0,2}(/|$)(?!$))[^\\\x00-\x1f\x7f-\x9f]+$"
+    )))]
+    pub exclude: Vec<String>,
     /// patch files to apply, in order, to the skill mise fetched, relative to the config root; each is a unified diff such as `git diff` writes, with its paths relative to the skill's directory
     #[serde(default, deserialize_with = "deserialize_patches")]
     #[schemars(inner(regex(pattern = r"^[^\x00-\x1f\x7f-\x9f]+$")))]
@@ -138,6 +145,49 @@ pub fn dir_in_repo(path: &str) -> &str {
 const GITHUB_PREFIX: &str = "github:";
 const PATH_PREFIX: &str = "path:";
 const GIT_PREFIX: &str = "git::";
+
+/// Matches the files an `exclude` list leaves out of a skill, by their paths
+/// relative to it with `/` between the parts.
+#[derive(Debug)]
+pub struct Exclude {
+    set: GlobSet,
+}
+
+impl Exclude {
+    pub fn new(globs: &[String]) -> Result<Self, globset::Error> {
+        let mut set = GlobSetBuilder::new();
+        for glob in globs {
+            set.add(exclude_glob(glob)?);
+        }
+        Ok(Self { set: set.build()? })
+    }
+
+    /// The indexes of the globs that match `path` or a directory it is in.
+    pub fn matching(&self, path: &str) -> Vec<usize> {
+        let ancestors = path.match_indices('/').map(|(i, _)| &path[..i]);
+        ancestors
+            .chain([path])
+            .flat_map(|part| self.set.matches(part))
+            .collect()
+    }
+
+    /// How many globs there are.
+    pub fn glob_count(&self) -> usize {
+        self.set.len()
+    }
+
+    pub fn is_excluded(&self, path: &str) -> bool {
+        !self.matching(path).is_empty()
+    }
+}
+
+// `*` stops at a `/`, so `*.md` is the skill's own Markdown files and `**/*.md`
+// all of them.
+fn exclude_glob(glob: &str) -> Result<globset::Glob, globset::Error> {
+    GlobBuilder::new(glob.strip_suffix('/').unwrap_or(glob))
+        .literal_separator(true)
+        .build()
+}
 
 /// A URL git clones over SSH, HTTP or from this machine. Its directory and ref
 /// are the entry's `path` and `ref`, and it holds no password, as it is written
@@ -319,6 +369,31 @@ fn deserialize_version<'de, D: Deserializer<'de>>(
     Ok(version)
 }
 
+fn deserialize_exclude<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let globs = Vec::<String>::deserialize(deserializer)?;
+    for glob in &globs {
+        let invalid =
+            |why: &str| D::Error::custom(format!("invalid skill exclude {glob:?}: {why}"));
+        // a `\` would be an escape on Unix and a separator on Windows
+        if !has_plain_segments(glob.strip_suffix('/').unwrap_or(glob)) || glob.contains('\\') {
+            return Err(invalid(
+                "expected a glob relative to the skill's directory, with `/` between its parts",
+            ));
+        }
+        let matcher = exclude_glob(glob)
+            .map_err(|err| invalid(&err.to_string()))?
+            .compile_matcher();
+        if matcher.is_match("SKILL.md") {
+            return Err(invalid(
+                "it matches SKILL.md, which a skill cannot be without",
+            ));
+        }
+    }
+    Ok(globs)
+}
+
 fn deserialize_patches<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<String>, D::Error> {
@@ -364,10 +439,11 @@ pub fn deserialize_skills<'de, D: Deserializer<'de>>(
             && (s.path.is_some()
                 || s.git_ref.is_some()
                 || s.version.is_some()
+                || !s.exclude.is_empty()
                 || !s.patches.is_empty())
     }) {
         return Err(D::Error::custom(format!(
-            "invalid skill {name:?}: a `path:` source is the skill's directory, so it takes no `path`, `ref`, `version` or `patches`; edit the directory instead"
+            "invalid skill {name:?}: a `path:` source is the skill's directory, so it takes no `path`, `ref`, `version`, `exclude` or `patches`; edit the directory instead"
         )));
     }
     if let Some((name, _)) = skills.iter().find(|(_, decl)| {
@@ -480,6 +556,26 @@ mod tests {
         assert_eq!(skills["web"].patches, ["b.patch", "a.patch"]);
         let skills = parse("[skills.web]\nsource = \"github:o/r\"\n").unwrap();
         assert!(skills["web"].patches.is_empty());
+    }
+
+    #[test]
+    fn a_skill_leaves_out_files_by_glob() {
+        let body = "[skills.web]\nsource = \"github:o/r\"\npath = \"s/*\"\nexclude = [\"scripts/\", \"*.txt\", \"**/*.py\"]\n";
+        let exclude = Exclude::new(&parse(body).unwrap()["web"].exclude).unwrap();
+        for path in ["scripts/a.sh", "scripts/b/c", "a.txt", "a.py", "x/y/a.py"] {
+            assert!(exclude.is_excluded(path), "{path}");
+        }
+        for path in ["SKILL.md", "scripts.md", "refs/a.txt", "a/scripts/b"] {
+            assert!(!exclude.is_excluded(path), "{path}");
+        }
+        for glob in [
+            "SKILL.md", "*", "**", "*.md", "**/*.md", "", "/a", "../a", "a//b", "./a", "a\\b", "a[",
+        ] {
+            let body = format!("[skills.web]\nsource = \"github:o/r\"\nexclude = ['{glob}']\n");
+            assert!(parse(&body).is_err(), "{glob}");
+        }
+        let local = "[skills.web]\nsource = \"path:x\"\nexclude = [\"a\"]\n";
+        assert!(parse(local).is_err());
     }
 
     #[test]

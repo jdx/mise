@@ -7260,6 +7260,7 @@ name = "mise-config"
 version = "0.1.0"
 dependencies = [
  "eyre",
+ "globset",
  "heck",
  "indexmap 2.14.2",
  "mise-bootstrap",
