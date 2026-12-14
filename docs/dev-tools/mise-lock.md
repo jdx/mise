@@ -439,6 +439,10 @@ already in the lockfile, or writes the common platforms for a new lockfile.
 [Locked tool stubs](/dev-tools/tool-stubs.html#locked-tool-stub) follow the
 same rules, using their project's `mise.lock`.
 
+A `lockfile_platforms` list in a project config removes unlisted platforms when
+the lockfile is regenerated. One set only in your global or system config does
+not: it adds its platforms to the ones the project lockfile already has.
+
 ## Lockfiles in CI and Docker {#ci-cd}
 
 Commit `mise.lock` for CI jobs and Docker builds. Besides installing the same
