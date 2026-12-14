@@ -55,3 +55,22 @@ assert_contains_text "$(mise __complete_word__ --shell fish --line 'mise bootstr
 
 # `use` adds new packages, so it does not offer the configured ones
 assert_not_contains_text "$(mise __complete_word__ --shell fish --line 'mise bootstrap packages use ')" "fake:spotify-bin"
+
+# -C and -E on the line select the config, as they do when the command runs
+mkdir -p other
+cat >other/mise.toml <<'TOML'
+[bootstrap.packages]
+"fake:elsewhere" = "latest"
+TOML
+cat >mise.work.toml <<'TOML'
+[bootstrap.packages]
+"fake:work-only" = "latest"
+TOML
+
+assert_not_contains_text "$(mise __complete_word__ --shell fish --line 'mise bootstrap packages upgrade ')" "fake:work-only"
+for line in 'mise -E work bootstrap packages upgrade ' 'mise bootstrap packages apply --env=work ' 'mise -P work bootstrap packages up '; do
+  assert_contains_text "$(mise __complete_word__ --shell fish --line "$line")" "fake:work-only"
+done
+for line in 'mise -C other bootstrap packages upgrade ' 'mise --cd=other bootstrap packages apply '; do
+  assert_contains_text "$(mise __complete_word__ --shell fish --line "$line")" "fake:elsewhere"
+done

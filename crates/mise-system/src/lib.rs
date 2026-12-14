@@ -2514,8 +2514,18 @@ fn packages_from_specs_with_config_files(
         let mut app_version = None;
         #[cfg(unix)]
         if mgr == "macos-app" {
+            // The prefixed key wins. Failing that, an unprefixed key may declare it, under
+            // its own spelling or the one it gives this manager.
             let configured = package_configs
                 .get(&format!("{mgr}:{name}"))
+                .or_else(|| {
+                    package_configs
+                        .iter()
+                        .find(|(key, package)| {
+                            !key.contains(':') && package.name_for(&mgr).unwrap_or(key) == name
+                        })
+                        .map(|(_, package)| package)
+                })
                 .ok_or_else(|| {
                     eyre::eyre!(
                         "macos-app:{name} is not declared in [bootstrap.packages]; it needs a cask, or url, sha256, artifact, and an explicit version"
@@ -3762,6 +3772,25 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
         // The pinned version must reach the request, or status compares
         // against nothing.
         assert_eq!(apps.requests[0].version.as_deref(), Some("1.1.20"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_app_explicit_cli_spec_finds_an_unprefixed_declaration() -> Result<()> {
+        let (_dir, config_files) = config_map_from_toml(&[(
+            "mise.toml",
+            r#"
+                [bootstrap.packages]
+                figma = { cask = "figma" }
+                editor = { cask = "zed", names = { macos-app = "zed" } }
+            "#,
+        )])?;
+        let packages = packages_from_specs_with_config_files(
+            &["macos-app:figma".to_string(), "macos-app:zed".to_string()],
+            &config_files,
+        )?;
+        assert_eq!(packages[0].requests.len(), 2);
         Ok(())
     }
 

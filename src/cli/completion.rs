@@ -41,7 +41,39 @@ pub(crate) fn completion_request(argv: &[OsString]) -> Option<String> {
         run_mise_by_path(&mut spec, exe);
     }
     tell_task_mounts_the_word(&mut spec.cmd, word, exe.as_deref().unwrap_or("mise"));
+    apply_typed_config_context(request);
     complete_spec(&spec, request).ok().or_else(compiled)
+}
+
+/// Have the configured-package completer read the config the line being completed selects.
+///
+/// Its `run=` is a new `mise` with a fixed command, which sees neither `-C` nor `-E` from the
+/// line. A child inherits the working directory and environment, so set those here instead of
+/// writing typed text into a script.
+fn apply_typed_config_context(request: &usage_rs::complete::CompletionRequest) {
+    let words = &request.split.words;
+    let argv = words
+        .iter()
+        .take(request.split.cword)
+        .map(std::ffi::OsStr::new)
+        .collect::<Vec<_>>();
+    // A line that does not parse yet, such as one ending in a flag that wants a value, has no
+    // package to complete at the cursor.
+    let Ok(cli) = Cli::parse_from_argv(&argv) else {
+        return;
+    };
+    if !matches!(&cli.command, Some(super::Commands::Bootstrap(cmd)) if cmd.takes_configured_packages())
+    {
+        return;
+    }
+    if let Some(envs) = cli.env.or(cli.profile) {
+        crate::env::set_var("MISE_ENV", envs.join(","));
+    }
+    if let Some(dir) = cli.cd {
+        // The words are as typed, so the shell has not expanded a `~` yet. A directory that
+        // does not exist leaves the completer where it is.
+        let _ = std::env::set_current_dir(crate::file::replace_path(dir));
+    }
 }
 
 /// Start the running mise, written as `exe`, wherever a completer or mount of `spec` starts
