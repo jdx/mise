@@ -204,16 +204,13 @@ if [[ $EUID -ne 0 ]]; then
   assert_succeed "test -d $prefix/Cellar/stray/1"
   chmod 644 other/mise.toml
 
-  # an ignored project is not waited for, even once it cannot be searched
+  # a project that cannot be searched stops the prune until the setting ignores it
   mkdir ignored
   echo '[tools]' >ignored/mise.toml
   (cd ignored && mise ls >/dev/null)
   chmod 000 ignored
   assert_fail "mise bootstrap packages prune --manager brew --dry-run" "cannot tell what these configs declare"
-  chmod 755 ignored
-  assert_succeed "mise trust --ignore ignored"
-  chmod 000 ignored
-  assert_succeed "mise bootstrap packages prune --manager brew --dry-run"
+  assert_succeed "MISE_IGNORED_CONFIG_PATHS=$PWD/ignored mise bootstrap packages prune --manager brew --dry-run"
   chmod 755 ignored
 fi
 

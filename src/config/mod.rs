@@ -1925,9 +1925,11 @@ impl Config {
             }
         }
         // Listed after the configs are read, so one that stops being searchable meanwhile
-        // is not missed by both scans.
+        // is not missed by both scans. Only the setting applies here. The persisted ignore list
+        // counts a path it cannot resolve as ignored, and whether `trusted_config_paths`
+        // overrides a recorded ignore cannot be checked for one either.
         for path in Tracker::list_unreadable()? {
-            if !unreadable_config_is_ignored(&path) && !unread.contains(&path) {
+            if !config_file::is_config_ignored_via_setting(&path) && !unread.contains(&path) {
                 unread.push(path);
             }
         }
@@ -4692,17 +4694,6 @@ fn is_default_config_dir_override_filtered(path: &Path) -> bool {
 
 pub(crate) fn config_dir_is_ignored(dir: &Path, include_ignored: bool) -> bool {
     !include_ignored && config_file::is_ignored_via_setting(dir)
-}
-
-/// [`config_path_is_ignored`] for a config that cannot be looked up, where only an ignore
-/// someone asked for counts.
-fn unreadable_config_is_ignored(path: &Path) -> bool {
-    if config_file::is_config_ignored_via_setting(path) {
-        return true;
-    }
-    let recorded = config_file::is_recorded_ignored(path)
-        || (!is_global_config(path) && config_file::is_recorded_ignored(&config_trust_root(path)));
-    recorded && !config_file::is_trusted_via_config_paths(path)
 }
 
 pub(crate) fn config_path_is_ignored(path: &Path, include_ignored: bool) -> bool {
