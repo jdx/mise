@@ -1142,26 +1142,56 @@ impl CondaBackend {
                 .prefix_placeholder
                 .as_ref()
                 .map(|placeholder| placeholder.placeholder.as_str());
-            limit.take(Self::linked_size(metadata.len(), placeholder, prefix_len))?;
+            let shebang_len = match placeholder {
+                Some(_) => Self::shebang_line_len(&package_dir.join(&entry.relative_path))?,
+                None => 0,
+            };
+            limit.take(Self::linked_size(
+                metadata.len(),
+                placeholder,
+                prefix_len,
+                shebang_len,
+            ))?;
         }
         Ok(())
     }
 
+    /// The length of the first line of the file at `path` when rattler reads it as a shebang,
+    /// else 0.
+    fn shebang_line_len(path: &Path) -> std::io::Result<u64> {
+        use std::io::{BufRead, Read};
+
+        let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
+        let mut start = Vec::new();
+        (&mut file).take(2).read_to_end(&mut start)?;
+        if start != b"#!" {
+            return Ok(0);
+        }
+        Ok(2 + file.skip_until(b'\n')? as u64)
+    }
+
     /// The most a file of `len` bytes can take once linked into an environment whose path is
-    /// `prefix_len` bytes long.
-    fn linked_size(len: u64, placeholder: Option<&str>, prefix_len: u64) -> u64 {
+    /// `prefix_len` bytes long. `shebang_len` is what [`Self::shebang_line_len`] found.
+    fn linked_size(len: u64, placeholder: Option<&str>, prefix_len: u64, shebang_len: u64) -> u64 {
         // the fixed text of the `'''exec'` lines rattler can turn a python shebang into
         const SHEBANG_WRAPPER: u64 = 64;
 
         // rattler looks for the placeholder as UTF-8, UTF-16 and UTF-32. In each
         // of them the path is at most this many times as long as the placeholder,
         // and it skips an empty one.
-        match placeholder.map(|placeholder| placeholder.chars().count() as u64) {
-            Some(chars) if chars > 0 => len
-                .saturating_mul(prefix_len.div_ceil(chars).max(1))
-                .saturating_add(SHEBANG_WRAPPER),
-            _ => len,
+        let chars = placeholder.map_or(0, |placeholder| placeholder.chars().count() as u64);
+        if chars == 0 {
+            return len;
         }
+        let linked = len.saturating_mul(prefix_len.div_ceil(chars).max(1));
+        if shebang_len == 0 {
+            return linked;
+        }
+        // rattler reads a shebang line lossily, so each byte of it that is not UTF-8 is
+        // written as the three bytes of a replacement character
+        linked
+            .saturating_add(shebang_len.saturating_mul(2))
+            .saturating_add(SHEBANG_WRAPPER)
     }
 
     /// Counts what rattler writes for the entry points of the noarch python package
@@ -4203,21 +4233,33 @@ mod tests {
         assert!(!prefix.join("share/second").exists());
     }
 
-    /// A rewritten python shebang can take more lines than replacing the placeholder does.
+    /// A rewritten python shebang can take more lines than replacing the placeholder does,
+    /// and a shebang line that is not UTF-8 is longer once rattler has decoded it.
     #[test]
-    fn a_placeholder_file_is_charged_for_a_wrapped_shebang() {
-        let script = "#!/opt/old/bin/python\n";
-        // what rattler writes for it when the path of the environment has a space
-        let linked = "#!/bin/sh\n'''exec' \"/opt/new env/bin/python\" \"$0\" \"$@\" #'''\n";
+    fn a_placeholder_file_is_charged_for_its_rewritten_shebang() {
+        let temp = tempfile::tempdir().unwrap();
         let prefix_len = "/opt/new env".len() as u64;
+        let charged = |content: &[u8]| {
+            let path = temp.path().join("script");
+            std::fs::write(&path, content).unwrap();
+            let shebang_len = CondaBackend::shebang_line_len(&path).unwrap();
+            let len = content.len() as u64;
+            CondaBackend::linked_size(len, Some("/opt/old"), prefix_len, shebang_len)
+        };
 
-        let charged = CondaBackend::linked_size(script.len() as u64, Some("/opt/old"), prefix_len);
-        assert!(
-            charged >= linked.len() as u64,
-            "{charged} < {}",
-            linked.len()
-        );
-        assert_eq!(CondaBackend::linked_size(100, None, prefix_len), 100);
+        // what rattler writes for this when the path of the environment has a space
+        let linked = "#!/bin/sh\n'''exec' \"/opt/new env/bin/python\" \"$0\" \"$@\" #'''\n";
+        assert!(charged(b"#!/opt/old/bin/python\n") >= linked.len() as u64);
+
+        let mut invalid = b"#!".to_vec();
+        invalid.extend([0xff; 100]);
+        invalid.push(b'\n');
+        let decoded = String::from_utf8_lossy(&invalid).len() as u64;
+        assert!(charged(&invalid) >= decoded);
+
+        // no shebang: only the placeholder grows the file
+        assert_eq!(charged(b"prefix=/opt/old\n"), 2 * 16);
+        assert_eq!(CondaBackend::linked_size(100, None, prefix_len, 0), 100);
     }
 
     /// rattler writes a script for each entry point of a noarch python package, which
