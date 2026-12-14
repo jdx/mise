@@ -166,7 +166,12 @@ pub(crate) async fn script(
     let Some(run) = declared.decl.run() else {
         bail!("[completions] in {source} turns off completions for {command}");
     };
-    generate(config, backend, tv, command, shell, run, &source)
+    let line = CommandLine {
+        run,
+        source: &source,
+        registry: false,
+    };
+    generate(config, backend, tv, command, shell, &line)
         .await
         .map(Some)
 }
@@ -183,21 +188,28 @@ pub(crate) async fn registry_script(
     let Some(completion) = registry_default(tv, command, shell) else {
         return Ok(None);
     };
-    generate(
-        config,
-        backend,
-        tv,
-        command,
-        shell,
-        completion.run,
-        "mise's registry",
-    )
-    .await
-    .map(Some)
+    let line = CommandLine {
+        run: completion.run,
+        source: "mise's registry",
+        registry: true,
+    };
+    generate(config, backend, tv, command, shell, &line)
+        .await
+        .map(Some)
 }
 
-/// Runs `run`, which `source` gives as the completion of `command`, and returns the script
-/// it prints for `shell`.
+/// A command line that prints a completion script, and where it is written.
+struct CommandLine<'a> {
+    /// The command line, in which `{shell}` stands for the shell.
+    run: &'a str,
+    /// Where it is written, for messages.
+    source: &'a str,
+    /// Whether it is the registry's, which has to print what `mise test-tool` holds it
+    /// to; a config's may print anything a shell can read.
+    registry: bool,
+}
+
+/// Runs `line`, the completion of `command`, and returns the script it prints for `shell`.
 ///
 /// This happens when a shell completes `command`, which is when the user was about to run
 /// the tool anyway. The output is cached with the tool version, so the tool runs once per
@@ -208,9 +220,13 @@ async fn generate(
     tv: &ToolVersion,
     command: &str,
     shell: &str,
-    run: &str,
-    source: &str,
+    line: &CommandLine<'_>,
 ) -> Result<String> {
+    let CommandLine {
+        run,
+        source,
+        registry,
+    } = *line;
     let argv = argv(run, shell)
         .wrap_err_with(|| format!("the completion of {command} in {source} is not a command"))?;
     let path = executable(config, backend, tv, command, &argv, source).await?;
@@ -230,6 +246,16 @@ async fn generate(
                 argv.join(" ")
             )
         })?;
+    // The registry's command line is the one the latest release takes. An older version
+    // may not know it, and some print something else and exit 0, which must not be
+    // cached or read by the shell as a completion script.
+    if registry && !looks_like_script(shell, &script) {
+        bail!(
+            "`{}`, the completion of {command} in {source}, did not print a {shell} completion script: {} may be a version without it",
+            argv.join(" "),
+            tv.style()
+        );
+    }
     if let Some(dir) = cache.parent()
         && file::create_dir_all(dir).is_ok()
     {

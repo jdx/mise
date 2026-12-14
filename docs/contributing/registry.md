@@ -294,6 +294,10 @@ into words and runs it without a shell), and should only print the script: no
 network access, no files written. Leave the key out for a tool that has no such
 command, or whose script only works after the tool has installed something else.
 
+Write the command line the latest release takes. Entries are not tied to a
+version range: with an older version that lacks the command, mise finds it has
+no script and hands the completion back to whatever the shell had before.
+
 [`mise test-tool`](#tool-testing) runs every command of the table for every shell
 it claims and fails unless each prints a completion script for that shell, so an
 entry cannot name a subcommand or a shell the tool does not have.

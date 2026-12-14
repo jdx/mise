@@ -1769,6 +1769,10 @@ pub fn stub(tool: &str, shell: usage_rs::complete::Shell) -> Result<String> {
     );
     let ident = completion_ident(tool);
     let loader = format!("__mise_load_{ident}");
+    // Where activation registers this stub, it first saves the completion the command
+    // had under this name ([`completions::saved_name`]). A stub installed as a file has
+    // nothing saved, and the name is unset.
+    let saved = completions::saved_name(tool);
     let stub = match shell {
         Shell::Zsh => format!(
             r#"#compdef {tool}
@@ -1794,6 +1798,21 @@ if [[ "${{compstate[nmatches]:-0}}" != "$__mise_matches" ]]; then
 elif [[ "$__mise_fn" != _{tool} || "${{functions[_{tool}]}}" != "$__mise_stub" ]]; then
   "$__mise_fn" "$@"
   __mise_ret=$?
+elif [[ -n ${{{saved}:-}} ]]; then
+  # mise has no script for this version of {tool}. The stub took the place of
+  # a completion the command already had, so that one is put back and
+  # handles this completion; the stub returns when mise next registers.
+  if [[ -n ${{{saved}_function:-}} ]]; then
+    functions[_{tool}]="${{{saved}_function}}"
+  else
+    unfunction _{tool}
+  fi
+  compdef "${{{saved}}}" '{tool}'
+  if (( ${{+functions[${{{saved}}}]}} )); then
+    "${{{saved}}}" "$@"
+    return $?
+  fi
+  return 0
 fi
 functions[_{tool}]="$__mise_stub"
 compdef _{tool} '{tool}'
@@ -1839,7 +1858,16 @@ return $__mise_ret
     fi
     return 124
   fi
-  # Nothing usable came back; stay registered and offer nothing this time.
+  # Nothing usable came back: mise has no script for this version of {tool}.
+  # Where the stub took the place of a completion the command already had,
+  # that one is put back and handles this completion; the stub returns when
+  # mise next registers.
+  if [[ -n ${{{saved}:-}} ]]; then
+    complete -r '{tool}' 2>/dev/null || :
+    eval "${{{saved}}}"
+    return 124
+  fi
+  # Otherwise stay registered and offer nothing this time.
   complete -F {func} '{tool}'
   return 0
 }}
@@ -1859,9 +1887,21 @@ function {loader}
     # An empty completion path keeps the child from autoloading this stub.
     $__mise_fish --no-config -c '
         set fish_complete_path
-        command mise completion fish --tool $argv[1] 2>/dev/null | source
+        set -l __mise_script (command mise completion fish --tool $argv[1] 2>/dev/null | string collect)
+        test -n "$__mise_script"; or exit 3
+        printf "%s\n" $__mise_script | source
         complete --do-complete "$argv[2]"
     ' -- '{tool}' $__mise_line
+    # mise has no script for this version of {tool}. Where the stub took the
+    # place of completions the command already had, those are put back and
+    # handle this completion; the stub returns when mise next registers.
+    if test $status -eq 3; and set -q {saved}
+        complete -e -c '{tool}'
+        for __mise_rule in ${saved}
+            eval $__mise_rule
+        end
+        complete --do-complete "$__mise_line"
+    end
 end
 complete -c '{tool}' -f -a '({loader})'
 "#
@@ -1878,16 +1918,29 @@ function global:{loader} {{
     # this completer again through TabExpansion2, without end.
     if ($global:{loader}_busy) {{ return }}
     $global:{loader}_busy = $true
+    $__mise_stay = $true
     try {{
         $__mise_script = @(& mise completion powershell --tool '{tool}' 2>$null) -join "`n"
+        $__mise_saved = Get-Variable -Scope Global -Name '{saved}' -ValueOnly -ErrorAction Ignore
         if ($__mise_script) {{
             Invoke-Expression $__mise_script
+        }} elseif ($null -ne $__mise_saved) {{
+            # mise has no script for this version of {tool}. This completer took
+            # the place of one the command already had, so that one is put back
+            # and handles this completion; this one returns when mise next
+            # registers.
+            Register-ArgumentCompleter -Native -CommandName '{tool}' -ScriptBlock $__mise_saved
+            $__mise_stay = $false
+        }}
+        if ($__mise_script -or -not $__mise_stay) {{
             $__mise_cursor = $cursorPosition - $commandAst.Extent.StartOffset
             $__mise_line = $commandAst.Extent.Text.PadRight([Math]::Max($commandAst.Extent.Text.Length, $__mise_cursor))
             (TabExpansion2 -inputScript $__mise_line -cursorColumn $__mise_cursor).CompletionMatches
         }}
     }} finally {{
-        Register-ArgumentCompleter -Native -CommandName '{tool}' -ScriptBlock $function:{loader}
+        if ($__mise_stay) {{
+            Register-ArgumentCompleter -Native -CommandName '{tool}' -ScriptBlock $function:{loader}
+        }}
         $global:{loader}_busy = $false
     }}
 }}
@@ -3285,9 +3338,16 @@ mod tests {
         assert!(
             pwsh.matches("Register-ArgumentCompleter -Native -CommandName 'rg'")
                 .count()
-                == 2,
-            "registered once, and put back after delegating: {pwsh}"
+                == 3,
+            "registered once, put back after delegating, and the previous completer restored when mise has no script: {pwsh}"
         );
+        // Every shell hands a completion mise has no script for back to what the
+        // command had, under the name activation saved it by.
+        let saved = completions::saved_name("rg");
+        for shell in [Shell::Zsh, Shell::Bash, Shell::Fish, Shell::PowerShell] {
+            let stub = stub("rg", shell).unwrap();
+            assert!(stub.contains(&saved), "{stub}");
+        }
         let fish = stub("rg", Shell::Fish).unwrap();
         assert!(
             fish.contains("complete -c 'rg' -f -a '(__mise_load_rg)'"),

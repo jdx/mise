@@ -186,6 +186,11 @@ Here `kubectl`, `uv`, and `uvx` complete, because `registry/kubectl.toml` and
 `registry/uv.toml` each have a `completions` table. The
 [registry guide](/contributing/registry.html#completions) describes the key.
 
+The registry gives the command line that the tool's latest release takes. An
+older version may not have that command, or not for your shell. mise then has
+no script for it, and when you press Tab the completion the command had in
+that shell before mise registered its own takes over again.
+
 The registry is the default, not the last word. For one command and shell, mise
 uses your `[completions]` entry if there is one (`false` turns the command
 off), then the completion a packslip release ships, then the registry. A tool

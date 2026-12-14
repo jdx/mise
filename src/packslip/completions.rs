@@ -123,6 +123,13 @@ pub async fn activate(config: &Arc<Config>, ts: &Toolset, shell: &str) -> String
     )
 }
 
+/// The shell variable activation saves a command's previous completion in before it
+/// registers the stub. The cleanup restores from it, and so does a stub that finds mise has
+/// no script for the active version.
+pub(crate) fn saved_name(command: &str) -> String {
+    format!("__mise_completion_{}", crate::hash::hash_to_str(&command))
+}
+
 /// `compinit` is whether zsh may run `compinit -i` itself when `compdef` is
 /// missing. A shell whose plugin manager defers `compinit` turns it off, and
 /// registration is then skipped until `compdef` exists.
@@ -176,7 +183,7 @@ if ($__mise_completion_table_ready) {
         let Ok(stub) = super::stub(command, shell) else {
             continue;
         };
-        let saved = format!("__mise_completion_{}", crate::hash::hash_to_str(command));
+        let saved = saved_name(command);
         match shell {
             Shell::Bash => {
                 output.push_str(&format!(
