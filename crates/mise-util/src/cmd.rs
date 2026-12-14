@@ -612,9 +612,9 @@ fn signal_descendants(pid: u32, signal: nix::sys::signal::Signal) -> bool {
     let own_pgrp = own_pgrp.as_raw() as u32;
     let Some(table) = process_table() else {
         // Nothing can be identified. A command with a record may have exited
-        // and left its PID to another process; one without is signalled as if
-        // it had started nothing.
-        return recorded.is_none();
+        // and left its PID to another process, unless it has yet to be reaped;
+        // one without is signalled as if it had started nothing.
+        return recorded.is_none() || is_unreaped_child(pid);
     };
     let started = table.iter().find(|p| p.pid == pid).map(|p| &p.started);
     let exited = recorded
@@ -658,6 +658,39 @@ fn signal_descendants(pid: u32, signal: nix::sys::signal::Signal) -> bool {
         let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(target as i32), signal);
     }
     !exited
+}
+
+/// Whether `pid` is a child of ours that has not been reaped, and so cannot have
+/// been given to another process. Asking takes no file descriptor, unlike
+/// [`process_table`].
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "freebsd"
+))]
+fn is_unreaped_child(pid: u32) -> bool {
+    use nix::libc;
+    // SAFETY: `siginfo_t` is plain data that `waitid` fills in, and `WNOWAIT`
+    // leaves the child to be reaped by whoever is waiting for it.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, options) == 0
+    }
+}
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "freebsd"
+    ))
+))]
+fn is_unreaped_child(_pid: u32) -> bool {
+    false
 }
 
 /// SIGKILL what is recorded for `command` without touching its PID, which a

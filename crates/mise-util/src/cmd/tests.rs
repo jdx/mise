@@ -1377,3 +1377,22 @@ fn a_record_is_kept_while_something_in_it_is_still_running() {
     assert!(kept);
     assert!(!recorded());
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+#[test]
+fn a_child_is_unreaped_until_it_has_been_waited_for() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let running = super::is_unreaped_child(pid);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(running);
+    assert!(!super::is_unreaped_child(pid));
+    // Our parent is certainly not our child.
+    assert!(!super::is_unreaped_child(
+        std::os::unix::process::parent_id()
+    ));
+}
