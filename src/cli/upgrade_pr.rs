@@ -348,6 +348,9 @@ where
             .iter()
             .map(|f| std::fs::read(git.root.join(f)).ok())
             .collect_vec();
+        // Config git does not see, such as an ignored mise.local.toml, can
+        // change the tools the task runs with too.
+        let loaded = SavedFiles::read(&known);
         let status = Command::new(&*crate::env::MISE_BIN)
             .args(["run", task])
             .envs(crate::env::mise_env_for_child())
@@ -365,11 +368,14 @@ where
                 None => true,
             })
             .chain(files.iter().filter(|f| !now.contains(f)))
+            .map(|f| f.display().to_string())
+            .chain(loaded.changed().map(|p| display_path(p)))
+            .unique()
             .collect_vec();
         if !rewritten.is_empty() {
             bail!(
                 "`mise run {task}` changed {}, so no pull request was opened",
-                rewritten.iter().map(|p| p.display()).join(", ")
+                rewritten.join(", ")
             );
         }
     }
@@ -397,6 +403,14 @@ impl SavedFiles {
                 .map(|path| (path.clone(), std::fs::read(path).ok()))
                 .collect(),
         )
+    }
+
+    /// The files whose bytes are no longer the saved ones.
+    fn changed(&self) -> impl Iterator<Item = &PathBuf> {
+        self.0
+            .iter()
+            .filter(|(path, saved)| &std::fs::read(path).ok() != saved)
+            .map(|(path, _)| path)
     }
 
     fn restore(&self) -> Result<()> {

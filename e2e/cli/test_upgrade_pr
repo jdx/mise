@@ -92,6 +92,9 @@ run = "touch task-output"
 
 [tasks.edits]
 run = "echo \"# edited-by-$((1 + 1))\" >>mise.toml"
+
+[tasks.edits-local]
+run = "echo '# local edit' >>mise.local.toml"
 EOF
 mise install dummy@1.0.0
 mise lock
@@ -120,8 +123,16 @@ assert_empty "git status --porcelain"
 assert_not_contains "cat $API_LOG" '"POST"'
 
 # So does a verification task that changes a config file: the pull request
-# has to be what passed.
+# has to be what passed. That includes an ignored local config, which git does
+# not see; it is put back as it was.
 assert_fail_contains "mise upgrade --bump --pr --pr-verify edits" "changed mise.toml"
+assert_empty "git status --porcelain"
+echo 'mise.local.*' >.gitignore
+printf '[env]\nLOCAL = "1"\n' >mise.local.toml
+git add .gitignore
+git commit -qm "ignore local config"
+assert_fail_contains "mise upgrade --bump --pr --pr-verify edits-local" "mise.local.toml"
+assert_not_contains "cat mise.local.toml" "local edit"
 assert_empty "git status --porcelain"
 assert_not_contains "cat $API_LOG" '"POST"'
 
