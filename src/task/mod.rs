@@ -2178,7 +2178,7 @@ impl Task {
             .depends
             .iter()
             .chain(self.depends_post.iter())
-            .filter(|td| !dep_has_usage_ref(td))
+            .filter(|td| !dep_is_unrendered(td))
             .map(|td| match_tasks_with_context(tasks, td, Some(self)))
             .flatten_ok()
             .filter_ok(|t| t.name != self.name)
@@ -2243,14 +2243,14 @@ impl Task {
         let depends = self
             .depends
             .iter()
-            .filter(|td| !dep_has_usage_ref(td))
+            .filter(|td| !dep_is_unrendered(td))
             .map(|td| match_tasks_with_context(&tasks, td, Some(self)))
             .flatten_ok()
             .collect_vec();
         let wait_for = self
             .wait_for
             .iter()
-            .filter(|td| !dep_has_usage_ref(td))
+            .filter(|td| !dep_is_unrendered(td))
             .map(|td| {
                 match_tasks_with_context(&tasks, td, Some(self))
                     .map(|tasks| tasks.into_iter().map(|t| (t, td)).collect_vec())
@@ -2275,7 +2275,7 @@ impl Task {
         let depends_post = self
             .depends_post
             .iter()
-            .filter(|td| !dep_has_usage_ref(td))
+            .filter(|td| !dep_is_unrendered(td))
             .map(|td| match_tasks_with_context(&tasks, td, Some(self)))
             .flatten_ok()
             .filter_ok(|t| t.name != self.name)
@@ -5029,6 +5029,19 @@ pub(crate) fn dep_has_usage_ref(dep: &TaskDep) -> bool {
     tera_template_has_usage_ref(&dep.task)
         || dep.args.iter().any(|a| tera_template_has_usage_ref(a))
         || dep.env.values().any(|v| tera_template_has_usage_ref(v))
+}
+
+/// Whether `dep` is still a template, which names no task to look up: it waits for the
+/// arguments, or, for a caller that runs no command ([`crate::tera::without_exec`]), it calls
+/// the `exec()` that was refused.
+pub(crate) fn dep_is_unrendered(dep: &TaskDep) -> bool {
+    let refused = || {
+        crate::tera::exec_refused().is_some()
+            && (contains_template_syntax(&dep.task)
+                || dep.args.iter().any(|a| contains_template_syntax(a))
+                || dep.env.values().any(|v| contains_template_syntax(v)))
+    };
+    dep_has_usage_ref(dep) || refused()
 }
 
 fn daemons_have_template(daemons: Option<&TaskDaemons>) -> bool {

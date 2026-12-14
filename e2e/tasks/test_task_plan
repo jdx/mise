@@ -183,6 +183,12 @@ outputs = ["{{usage.name}}.out", "{{usage.name}}-{{vars.X}}.out"]
 depends = ["compile {{usage.name}}", "compile {{vars.X}}", "compile {{usage.name}}{{vars.X}}"]
 run = "true"
 
+[tasks.loaded_exec_dep]
+usage = 'arg "<name>"'
+sources = ["{{usage.name}}.in"]
+depends = [{ task = "{{ exec(command='echo lint') }}" }, "compile {{usage.name}}"]
+run = "true"
+
 [tasks.execs]
 run = [{ task = "{{ exec(command='touch ran-exec; echo lint') }}" }]
 
@@ -271,6 +277,12 @@ loaded="$(wc -l <count-vars)"
 rm -f count-vars
 mise tasks plan deferred_vars_exec app >/dev/null
 assert "wc -l <count-vars" "$loaded"
+
+# Nor does a dependency that calls `exec()` and waits for no argument, in a task whose other
+# declarations do: it is unresolved, not a task name to look up.
+mise tasks plan --json loaded_exec_dep app >plan.json
+assert "jq -c '[.tasks[] | [.name, .args]]' plan.json" '[["loaded_exec_dep",["app"]],["compile",["app"]]]'
+assert "jq -c '.tasks[0] | [.sources.patterns, [.unresolved[] | [.field, (.reason | test(\"planning runs none\"))]]]' plan.json" '[["app.in"],[["depends",true]]]'
 
 # The text form keeps argument boundaries.
 assert_contains "mise tasks plan compile 'a b'" "compile 'a b'"
