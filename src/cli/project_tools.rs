@@ -29,8 +29,9 @@ pub(crate) struct ProjectTools {
     pub(crate) config: Arc<Config>,
     /// One config per directory looked at.
     pub(crate) configs: Vec<Arc<Config>>,
-    /// Each tool version, with the backend it resolved to.
-    pub(crate) items: Vec<(ABackend, ToolVersion)>,
+    /// Each tool version, with the backend it resolved to and the config that
+    /// asks for it.
+    pub(crate) items: Vec<(ABackend, ToolVersion, Arc<Config>)>,
     /// Requests that resolved to no version.
     pub(crate) unresolved: Vec<(Arc<BackendArg>, ToolRequest)>,
     /// The tools a version is asked of.
@@ -104,12 +105,12 @@ impl ProjectTools {
                 }
                 let resolved = parallel::parallel(requests, |(config, ba, request)| async move {
                     let item = resolve(&config, &request).await;
-                    Ok((ba, request, item))
+                    Ok((config, ba, request, item))
                 })
                 .await?;
-                for (ba, request, item) in resolved {
+                for (config, ba, request, item) in resolved {
                     match item {
-                        Some(item) => items.push(item),
+                        Some((backend, tv)) => items.push((backend, tv, config)),
                         None => unresolved.push((ba, request)),
                     }
                 }
@@ -120,7 +121,7 @@ impl ProjectTools {
                     .into_iter()
                     .filter(|(_, tv)| wanted(tv.ba()))
                     // A version can resolve to another backend than its group's.
-                    .map(|(backend, tv)| (tv.backend().unwrap_or(backend), tv)),
+                    .map(|(backend, tv)| (tv.backend().unwrap_or(backend), tv, dir_config.clone())),
             );
             for (ba, tvl) in ts.versions.iter().filter(|(ba, _)| wanted(ba)) {
                 // A version that failed to resolve was only warned about.

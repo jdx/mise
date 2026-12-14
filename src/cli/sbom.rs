@@ -79,8 +79,8 @@ impl Sbom {
             .map_or_else(|| "project".into(), |n| n.to_string_lossy().into_owned());
 
         let mut bom = Bom::new(project);
-        for (backend, tv) in &tools.items {
-            bom.add(backend, tv, &root).await;
+        for (backend, tv, config) in &tools.items {
+            bom.add(config, backend, tv, &root).await;
         }
         for (ba, request) in &tools.unresolved {
             bom.add_unresolved(ba, request, &root);

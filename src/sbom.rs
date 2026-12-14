@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use indexmap::{IndexMap, IndexSet};
 use mise_util::redactions::strip_credentials_in_value;
@@ -190,7 +191,13 @@ impl Bom {
 
     /// Adds a resolved tool version. `root` is the directory config paths are
     /// given relative to.
-    pub async fn add(&mut self, backend: &ABackend, tv: &ToolVersion, root: &Path) {
+    pub async fn add(
+        &mut self,
+        config: &Arc<Config>,
+        backend: &ABackend,
+        tv: &ToolVersion,
+        root: &Path,
+    ) {
         let queries = audit::advisory_queries(backend, tv).await;
         let mut release = tv.clone();
         release.strip_install_path_identity();
@@ -199,7 +206,7 @@ impl Bom {
                 let urls = tv.lock_platforms.values().filter_map(|i| i.url.as_deref());
                 match known_tag(repo, version, urls) {
                     Some(tag) => Some(tag),
-                    None => listed_tag(backend, repo, version).await,
+                    None => listed_tag(config, backend, repo, version).await,
                 }
             }
             None => None,
@@ -482,7 +489,13 @@ fn known_tag<'a>(
         "erlang/otp" => "OTP-",
         _ => return None,
     };
-    Some(format!("{prefix}{version}"))
+    // Offline, a version stays as the config writes it, which can be the tag or
+    // have its `v`.
+    let bare = version
+        .strip_prefix(prefix)
+        .or_else(|| version.strip_prefix('v'))
+        .unwrap_or(version);
+    Some(format!("{prefix}{bare}"))
 }
 
 /// The tag in a source archive URL,
@@ -501,15 +514,20 @@ fn release_tag_from_archive_url(url: &str, repo_web_url: &str) -> Option<String>
     urlencoding::decode(tag).ok().map(|tag| tag.into_owned())
 }
 
-/// The release tag the tool's version list records for `version`. `None` when
+/// The release tag the tool's version list records for `version`, listed with
+/// the options of the `config` that asks for the tool. `None` when
 /// mise cannot tell: a package URL does not name a guessed tag.
-async fn listed_tag(backend: &ABackend, repo_url: &str, version: &str) -> Option<String> {
+async fn listed_tag(
+    config: &Arc<Config>,
+    backend: &ABackend,
+    repo_url: &str,
+    version: &str,
+) -> Option<String> {
     // A git install names the tag itself.
     if matches!(backend.get_type(), BackendType::Cargo | BackendType::Pipx) {
         return Some(version.to_string());
     }
-    let config = Config::get().await.ok()?;
-    let versions = match backend.list_remote_versions_with_info(&config).await {
+    let versions = match backend.list_remote_versions_with_info(config).await {
         Ok(versions) => versions,
         Err(err) => {
             debug!("no release tag for {}@{version}: {err:#}", backend.id());

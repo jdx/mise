@@ -383,3 +383,18 @@ fn an_artifact_of_a_custom_forge_is_downloaded_from_its_api() {
     assert_eq!(download_url(Some(browser), Some(public)), Some(browser));
     assert_eq!(download_url(Some(browser), None), Some(browser));
 }
+
+#[test]
+fn a_core_tag_does_not_double_the_prefix_of_the_version() {
+    let tag = |repo: &str, version| {
+        known_tag(
+            &format!("https://github.com/{repo}"),
+            version,
+            std::iter::empty(),
+        )
+    };
+    assert_eq!(tag("nodejs/node", "24.1.0").as_deref(), Some("v24.1.0"));
+    assert_eq!(tag("nodejs/node", "v24.1.0").as_deref(), Some("v24.1.0"));
+    assert_eq!(tag("oven-sh/bun", "v1.2.0").as_deref(), Some("bun-v1.2.0"));
+    assert_eq!(tag("erlang/otp", "OTP-27.0").as_deref(), Some("OTP-27.0"));
+}
