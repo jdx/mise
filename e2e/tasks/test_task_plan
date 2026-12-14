@@ -189,6 +189,10 @@ sources = ["{{usage.name}}.in"]
 depends = [{ task = "{{ exec(command='echo lint') }}" }, "compile {{usage.name}}"]
 run = "true"
 
+[tasks.overlaid]
+vars = { EXTRA = "new" }
+sources = ["{{usage.name}}-{{vars.EXTRA}}.in"]
+
 [tasks.execs]
 run = [{ task = "{{ exec(command='touch ran-exec; echo lint') }}" }]
 
@@ -283,6 +287,18 @@ assert "wc -l <count-vars" "$loaded"
 mise tasks plan --json loaded_exec_dep app >plan.json
 assert "jq -c '[.tasks[] | [.name, .args]]' plan.json" '[["loaded_exec_dep",["app"]],["compile",["app"]]]'
 assert "jq -c '.tasks[0] | [.sources.patterns, [.unresolved[] | [.field, (.reason | test(\"planning runs none\"))]]]' plan.json" '[["app.in"],[["depends",true]]]'
+
+# A file task whose config table adds `vars` renders with them.
+mkdir -p mise-tasks
+cat <<'SCRIPT' >mise-tasks/overlaid
+#!/usr/bin/env bash
+#MISE sources=["{{usage.name}}.in"]
+#USAGE arg "<name>"
+true
+SCRIPT
+chmod +x mise-tasks/overlaid
+mise tasks plan --json overlaid app >plan.json
+assert "jq -c '.tasks[0] | [.sources.patterns, .unresolved]' plan.json" '[["app.in","app-new.in"],[]]'
 
 # The text form keeps argument boundaries.
 assert_contains "mise tasks plan compile 'a b'" "compile 'a b'"

@@ -3540,9 +3540,8 @@ impl Task {
         if self.raw_path_env.is_none() {
             self.raw_path_env = other.raw_path_env;
         }
-        if self.loaded_tera_ctx.is_none() {
-            self.loaded_tera_ctx = other.loaded_tera_ctx;
-        }
+        // Neither task's context is that of the merged one, whose `vars` are those of both.
+        self.loaded_tera_ctx = None;
         if other.watch.is_some() {
             self.watch = other.watch;
         }
