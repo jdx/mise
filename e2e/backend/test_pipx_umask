@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+
+# pipx refuses to use what other accounts can write to, which under Ubuntu's
+# default umask is every directory mise and pipx create.
+# https://github.com/jdx/mise/issues/16713
+
+mkdir -p "$HOME/bin"
+cat >"$HOME/bin/pipx" <<'EOF'
+#!/usr/bin/env bash
+echo "umask=$(umask)" >"$HOME/pipx.log"
+mkdir -p "$PIPX_HOME/venvs"
+[[ -z ${PIPX_FAIL-} ]]
+EOF
+chmod +x "$HOME/bin/pipx"
+export PATH="$HOME/bin:$PATH"
+export MISE_PYPI_UVX=0
+
+# `stat` takes different flags on macOS
+assert_mode() {
+  assert "ls -ld '$1' | cut -c1-10" "$2"
+}
+
+umask 002
+cat >mise.toml <<EOF
+[tools]
+"pypi:pycowsay" = "0.0.0.2"
+EOF
+
+assert_succeed "mise install"
+assert "cat $HOME/pipx.log" "umask=0022"
+install_path="$(mise where pypi:pycowsay)"
+assert_mode "$install_path" "drwxr-xr-x"
+assert_mode "$install_path/venvs" "drwxr-xr-x"
+# other tools share the installs directory, so it is left alone
+assert_mode "$MISE_DATA_DIR/installs" "drwxrwxr-x"
+
+# an installs directory named like the tool is still shared
+mkdir -p "$HOME/store/pypi-pycowsay"
+chmod g+w "$HOME/store/pypi-pycowsay"
+assert_succeed "MISE_EXPERIMENTAL=1 MISE_INSTALL_LAYOUT=identity MISE_INSTALLS_DIR=$HOME/store/pypi-pycowsay mise install"
+assert_mode "$HOME/store/pypi-pycowsay" "drwxrwxr-x"
+
+# `--shared` has a directory for the tool above the version
+assert_succeed "mise install --shared $HOME/shared pypi:pycowsay@0.0.0.1"
+assert_mode "$HOME/shared/pypi-pycowsay" "drwxr-xr-x"
+assert_mode "$HOME/shared/pypi-pycowsay/0.0.0.1" "drwxr-xr-x"
+
+# a stricter umask still applies
+umask 077
+assert_succeed "mise install --force"
+assert "cat $HOME/pipx.log" "umask=0077"
+
+umask 002
+chmod g+w "$MISE_DATA_DIR/installs"
+assert_fail "PIPX_FAIL=1 mise install --force" "chmod g-w,o-w"
