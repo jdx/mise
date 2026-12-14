@@ -28,5 +28,6 @@ bins = [
   "perror",
 ]
 description = "MySQL Database"
-test = { cmd = "mysql --version", expected = "{{version}}" }
+# A fourth version component is a package revision that mysql does not report.
+test = { cmd = "mysql --version", expected = "{{ (version | split(pat='.'))[0:3] | join(sep='.') }}" }
 version_order = "semver"
