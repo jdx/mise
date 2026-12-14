@@ -1535,6 +1535,10 @@ pub(crate) async fn sources_are_fresh(
         if source_metadatas.is_empty() {
             return Ok(false);
         }
+        if partial_run_path(task, &root).exists() {
+            debug!("task {} last ran only one shard of its files", task.name);
+            return Ok(false);
+        }
 
         if let Some(current) = dependency_snapshot {
             let deps_hash_path = dependencies_hash_path(task, &root);
@@ -1733,6 +1737,8 @@ pub(crate) async fn save_checksum(
         }
         file::write(&path, &hash)?;
     }
+    // This run did all of the task's work.
+    let _ = std::fs::remove_file(partial_run_path(task, &root));
     // Persist the state each dependency with sources had when this task started, so a later
     // invocation notices a dependency that ran on its own since, including one that finished
     // while this task was running.
@@ -1858,21 +1864,27 @@ fn source_existing_hash(task: &Task, root: &Path, content_hash: bool) -> Option<
 
 /// Records that a run changed the task's outputs without doing all of its work (one slice
 /// under `mise run --shard`), so the next check finds the sources stale whatever the
-/// outputs' timestamps say. The next full run's `save_checksum` replaces it.
+/// outputs' timestamps say. The next full run's `save_checksum` removes it.
+///
+/// A file of its own: the source hash file is also the baseline `only_changed` measures
+/// from, which must stay at the last complete run.
 pub(crate) async fn mark_sources_stale(task: &Task, config: &Arc<Config>) -> Result<()> {
     if task.sources.is_empty() {
         return Ok(());
     }
-    let root = task_cwd(task, config).await?;
-    for content_hash in [false, true] {
-        let path = sources_hash_path(task, &root, content_hash);
-        if let Some(dir) = path.parent() {
-            file::create_dir_all(dir)?;
-        }
-        // Never a hash, so it never matches one.
-        file::write(&path, "partial")?;
+    let path = partial_run_path(task, &task_cwd(task, config).await?);
+    if let Some(dir) = path.parent() {
+        file::create_dir_all(dir)?;
     }
+    file::write(&path, "")?;
     Ok(())
+}
+
+/// The marker [`mark_sources_stale`] writes.
+fn partial_run_path(task: &Task, root: &Path) -> PathBuf {
+    dirs::STATE
+        .join("task-sources")
+        .join(format!("{}-partial", task_state_key(task, root)))
 }
 
 /// Path to the stored fingerprint of the dependencies a task last completed against.

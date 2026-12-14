@@ -1044,11 +1044,6 @@ impl TaskExecutor {
                 crate::task::task_shard::SHARD_FILES_ENV.to_string(),
                 files.join("\n"),
             );
-            // The slice's outputs must not make a later full run look up to date, so the
-            // sources are marked stale until one completes.
-            if !parallel_script {
-                crate::task::task_source_checker::mark_sources_stale(task, config).await?;
-            }
         }
         // A granted secret registers its redaction only once fnox returns it, below, so a
         // task with a grant that skips or stops before then keeps its args out of history.
@@ -1569,6 +1564,13 @@ impl TaskExecutor {
             covered,
             sandbox_tmp: sandbox_tmp.as_ref(),
         };
+
+        // The slice's outputs must not make a later full run look up to date, so the sources
+        // are marked stale until one completes. Only now, once the task is about to run: a dry
+        // run, a met `skip_if` or a declined confirmation changes no output.
+        if sliced && !parallel_script && !self.dry_run {
+            crate::task::task_source_checker::mark_sources_stale(task, config).await?;
+        }
 
         let timer = std::time::Instant::now();
 
@@ -2754,14 +2756,16 @@ impl TaskExecutor {
                 filtered.insert(task_lock::LOCKS_ENV.to_string(), locks.clone());
             }
             // The task's slice under `--shard`, which mise sets for it: without it a test
-            // runner would run every file.
+            // runner would run every file. filter_env can read an allowed name back from
+            // mise's own environment, so a task with no slice drops what it found there.
             for key in [
                 crate::task::task_shard::SHARD_ENV,
                 crate::task::task_shard::SHARD_FILES_ENV,
             ] {
-                if let Some(value) = env.get(key) {
-                    filtered.insert(key.to_string(), value.clone());
-                }
+                match env.get(key) {
+                    Some(value) => filtered.insert(key.to_string(), value.clone()),
+                    None => filtered.remove(key),
+                };
             }
             // filter_env reads allowed names back from mise's own process
             // environment, which still holds inherited secrets. `env_remove`
