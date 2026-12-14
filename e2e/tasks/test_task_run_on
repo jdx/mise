@@ -170,6 +170,10 @@ sources = ["../outside.txt"]
 run = "echo never"
 sources = ["linked/**"]
 
+[tasks.with-daemons]
+depends = ["build"]
+daemons = true
+
 [tasks.no-sources]
 run = "echo never"
 
@@ -298,6 +302,8 @@ assert_fail_contains "mise run --on box overrides 2>&1" "task has-env cannot run
 assert_fail_contains "mise run --on box cells 2>&1" "task cells cannot run with --on: it has a"
 printf 'outside\n' >../outside.txt
 assert_fail_contains "mise run --on box outside 2>&1" "is outside"
+# a task that only groups its dependencies would still start its daemons here
+assert_fail_contains "mise run --on box with-daemons 2>&1" "task with-daemons cannot run with --on: it requires"
 # also beneath a directory of the project that is a link to somewhere else
 mkdir -p ../private
 printf 'secret\n' >../private/key.txt

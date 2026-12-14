@@ -144,14 +144,8 @@ fn unsupported(task: &Task) -> Option<&'static str> {
     if task.args.iter().any(|arg| arg == ":::") {
         return Some("one of its arguments is `:::`");
     }
-    let needs_daemons = task.daemons.as_ref().is_some_and(|daemons| match daemons {
-        TaskDaemons::All(all) => *all,
-        named => !named.names().is_empty(),
-    });
-    if needs_daemons {
-        return Some(
-            "it requires `daemons`, which mise would start on this machine and not on the host",
-        );
+    if let Some(why) = requires_daemons(task) {
+        return Some(why);
     }
     if task.matrix_cell.is_some() || !task.matrix.is_empty() {
         return Some(
@@ -159,6 +153,20 @@ fn unsupported(task: &Task) -> Option<&'static str> {
         );
     }
     None
+}
+
+/// Why `task` cannot be part of a run on a host, when it requires daemons. This holds
+/// for a task that only groups its dependencies too: its daemons are for them.
+fn requires_daemons(task: &Task) -> Option<&'static str> {
+    task.daemons
+        .as_ref()
+        .is_some_and(|daemons| match daemons {
+            TaskDaemons::All(all) => *all,
+            named => !named.names().is_empty(),
+        })
+        .then_some(
+            "it requires `daemons`, which mise would start on this machine and not on the host",
+        )
 }
 
 /// `path` relative to `root`, as the host writes it: its parts joined with `/`.
@@ -192,7 +200,11 @@ impl RemoteExec {
         let defined = config.tasks().await?;
         for task in tasks {
             if task.run().is_empty() && task.file.is_none() {
-                // only groups its dependencies: nothing of it runs anywhere
+                // Only groups its dependencies: nothing of it runs anywhere. Its
+                // daemons would still start here, for dependencies that run there.
+                if let Some(why) = requires_daemons(task) {
+                    bail!("task {} cannot run with --on: {why}", task.name);
+                }
                 continue;
             }
             if let Some(why) = unsupported(task) {
