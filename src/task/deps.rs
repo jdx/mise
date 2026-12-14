@@ -174,6 +174,17 @@ async fn fetch_remote_task(
     Ok(tasks.remove(0).with_run_phase(run_phase))
 }
 
+/// [`fetch_remote_task`], then the cells of a task with a `matrix`: a remote file task whose
+/// `matrix` comes from its fetched `#MISE` header runs as each of its cells, like any other.
+async fn fetch_remote_dependency(
+    fetcher: &TaskFetcher,
+    config: &Arc<Config>,
+    task: Task,
+) -> eyre::Result<Vec<Task>> {
+    let task = fetch_remote_task(fetcher, config, task).await?;
+    crate::task::task_matrix::expand_all(vec![task])
+}
+
 /// Extract a hashable key from a task, including env vars set via dependencies
 pub(crate) fn task_key(task: &Task) -> TaskKey {
     (
@@ -274,11 +285,15 @@ impl Deps {
                 TaskRunPhase::Script => TaskRunPhase::Script,
                 TaskRunPhase::Normal | TaskRunPhase::Post => TaskRunPhase::Normal,
             };
-            let t = fetch_remote_task(&fetcher, config, t.clone().with_run_phase(phase)).await?;
-            stack.push(t.clone());
-            add_idx(&t, &mut graph);
-            if !roots.contains(&task_key(&t)) {
-                roots.push(task_key(&t));
+            let t = t.clone().with_run_phase(phase);
+            // A root with a `matrix` is expanded before it gets here, unless the matrix comes
+            // from the `#MISE` header of a remote file, which a `run` entry starts unfetched.
+            for t in fetch_remote_dependency(&fetcher, config, t).await? {
+                stack.push(t.clone());
+                add_idx(&t, &mut graph);
+                if !roots.contains(&task_key(&t)) {
+                    roots.push(task_key(&t));
+                }
             }
         }
         // Only `wait_for` reads these, and collecting them resolves every kind of edge.
@@ -325,8 +340,12 @@ impl Deps {
             // (add_idx may have returned an existing index with an unfetched task)
             graph[a_idx] = a.clone();
             let resolved = a.resolve_depends(config, &all_tasks_to_run).await?;
+            let mut depends = vec![];
             for b in resolved.depends {
-                let b = fetch_remote_task(&fetcher, config, b.with_run_phase(a.run_phase)).await?;
+                let b = b.with_run_phase(a.run_phase);
+                depends.extend(fetch_remote_dependency(&fetcher, config, b).await?);
+            }
+            for b in depends {
                 let b_idx = add_idx(&b, &mut graph);
                 graph.update_edge(a_idx, b_idx, ());
                 dep_edges
@@ -339,9 +358,12 @@ impl Deps {
             for b in resolved.wait_for {
                 wait_edges.push((task_key(&a), b));
             }
+            let mut depends_post = vec![];
             for b in resolved.depends_post {
-                let b = fetch_remote_task(&fetcher, config, b.with_run_phase(TaskRunPhase::Post))
-                    .await?;
+                let b = b.with_run_phase(TaskRunPhase::Post);
+                depends_post.extend(fetch_remote_dependency(&fetcher, config, b).await?);
+            }
+            for b in depends_post {
                 add_idx(&b, &mut graph);
                 direct_post_parents
                     .entry(task_key(&b))

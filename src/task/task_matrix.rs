@@ -19,6 +19,7 @@ use eyre::{Result, bail};
 use indexmap::IndexMap;
 use itertools::Itertools;
 
+use crate::args::BackendArg;
 use crate::config::Settings;
 use crate::config::env_directive::{EnvDirective, Rendered};
 use crate::task::{Task, TaskToolValue, TaskToolValueExt, TaskToolValueMap};
@@ -99,12 +100,17 @@ pub fn github_matrix_json(cells: &[MatrixCell]) -> Result<String> {
 
 impl Task {
     /// The tools and versions this task runs with: its `matrix`, where `overrides` (the
-    /// `--matrix` flags) replace the versions of each tool they name and add the tools it
-    /// does not have.
+    /// `--matrix` flags) replace the versions of each tool they name, under whatever name the
+    /// matrix gives it, and add the tools it does not have.
     pub fn matrix_axes(&self, overrides: &MatrixAxes) -> MatrixAxes {
         let mut axes = self.matrix.clone();
         for (tool, versions) in overrides {
-            axes.insert(tool.clone(), versions.clone());
+            let key = axes
+                .keys()
+                .find(|key| same_tool(key, tool))
+                .cloned()
+                .unwrap_or_else(|| tool.clone());
+            axes.insert(key, versions.clone());
         }
         axes
     }
@@ -158,19 +164,25 @@ impl Task {
             .collect())
     }
 
-    /// This task with the versions of `cell`. A tool the task already declares keeps its
-    /// options and gets the cell's version.
+    /// This task with the versions of `cell`. A tool the task already declares, under any of
+    /// its names, keeps its options and gets the cell's version in place of its own.
     fn with_matrix_cell(&self, cell: MatrixCell) -> Task {
         let mut task = self.clone();
         for (tool, version) in &cell {
-            let value = match task.tools.get(tool) {
+            let key = task
+                .tools
+                .keys()
+                .find(|key| same_tool(key, tool))
+                .cloned()
+                .unwrap_or_else(|| tool.clone());
+            let value = match task.tools.get(&key) {
                 Some(TaskToolValue::Map(map)) => TaskToolValue::Map(TaskToolValueMap {
                     version: version.clone(),
                     opts: map.opts.clone(),
                 }),
                 _ => TaskToolValue::String(version.clone()),
             };
-            task.tools.insert(tool.clone(), value);
+            task.tools.insert(key, value);
         }
         task.env.0.push(EnvDirective::rendered(
             MATRIX_ENV.to_string(),
@@ -185,6 +197,15 @@ impl Task {
     pub(crate) fn matrix_label(&self) -> Option<String> {
         self.matrix_cell.as_ref().map(cell_label)
     }
+}
+
+/// Whether two tool names, such as `node`, `nodejs` and `core:node`, name the same tool.
+fn same_tool(a: &str, b: &str) -> bool {
+    a == b
+        || matches!(
+            (a.parse::<BackendArg>(), b.parse::<BackendArg>()),
+            (Ok(a), Ok(b)) if a.full() == b.full()
+        )
 }
 
 /// [`Task::expand_matrix`] for each of `tasks`, without overrides: what the dependencies and
@@ -290,6 +311,31 @@ mod tests {
             other => panic!("expected a table, got {other:?}"),
         }
         assert_eq!(task.matrix_label().as_deref(), Some("node@20"));
+    }
+
+    #[test]
+    fn a_cell_replaces_a_tool_declared_under_another_name() {
+        let task = Task {
+            tools: IndexMap::from([(
+                "nodejs".to_string(),
+                TaskToolValue::String("18".to_string()),
+            )]),
+            ..Default::default()
+        };
+        let cell = MatrixCell::from([("node".to_string(), "20".to_string())]);
+        let task = task.with_matrix_cell(cell);
+        assert_eq!(task.tools.len(), 1, "{:?}", task.tools);
+        assert!(matches!(&task.tools["nodejs"], TaskToolValue::String(v) if v == "20"));
+    }
+
+    #[test]
+    fn an_override_replaces_a_tool_under_another_name() {
+        let task = Task {
+            matrix: axes(&[("node", &["20", "22"])]),
+            ..Default::default()
+        };
+        let merged = task.matrix_axes(&axes(&[("nodejs", &["24"])]));
+        assert_eq!(merged, axes(&[("node", &["24"])]));
     }
 
     #[test]

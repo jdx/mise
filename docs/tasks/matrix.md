@@ -93,10 +93,12 @@ their dependencies.
 ## Caching
 
 The [artifact cache](/tasks/caching.html) key includes the resolved tool
-versions, so each cell has its own key and its own entry. A second
-`mise run test` restores each cell from its entry. Two cells whose versions
-resolve the same way, such as `22` and `lts` while Node 22 is the LTS release,
-share one entry.
+versions and the task's own environment, which holds `MISE_TASK_MATRIX`, so
+each cell has its own key and its own entry. A second `mise run test` restores
+each cell from its entry, and a new release that a request such as `lts` now
+resolves to is a cache miss. Cells are told apart by the versions as written:
+`22` and `lts` get separate entries even while they resolve to the same
+release.
 
 The other tools in the task's toolset are part of the key too, as they are for
 any task. A tool that the `enable_tools` or `disable_tools` settings leave out
@@ -142,5 +144,5 @@ jobs:
 ```
 
 A tool name that is not a plain word is read with brackets, such as
-`${{ matrix['npm:typescript'] }}`. `--matrix` flags change the printed cells too.
+<code v-pre>${{ matrix['npm:typescript'] }}</code>. `--matrix` flags change the printed cells too.
 The tasks you name must share one matrix.

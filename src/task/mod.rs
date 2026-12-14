@@ -2281,28 +2281,35 @@ impl Task {
                     .map(|tasks| tasks.into_iter().map(|t| (t, td)).collect_vec())
             })
             .flatten_ok()
-            .map_ok(|(t, td)| {
+            .map(|r| {
+                let (t, td) = r?;
                 if td.env.is_empty() && td.args.is_empty() {
                     // Name-based matching: wait for any running instance of this task
                     // regardless of env/args variant (e.g., "VERBOSE=1 setup" matches "setup").
                     // Return the actual task from tasks_to_run so the dependency graph
                     // gets the correct env/args-variant node.
-                    let mut running = tasks_to_run.iter().filter(|tr| tr.is_same_definition(&t));
-                    match running.next() {
-                        // Every cell of a matrix task, which runs as all of them.
-                        Some(first) if first.matrix_cell.is_some() => once(*first)
-                            .chain(running.filter(|tr| tr.matrix_cell.is_some()).copied())
-                            .cloned()
-                            .collect_vec(),
-                        first => first.map(|tr| (*tr).clone()).into_iter().collect_vec(),
-                    }
-                } else {
-                    // Full identity matching: user explicitly wants a specific env/args variant
-                    tasks_to_run
-                        .contains(&t)
-                        .then_some(t)
+                    let running = tasks_to_run
+                        .iter()
+                        .filter(|tr| tr.is_same_definition(&t))
+                        .collect_vec();
+                    // A matrix task runs as each of its cells, and every one is waited for.
+                    let take = if running.iter().any(|tr| tr.matrix_cell.is_some()) {
+                        running.len()
+                    } else {
+                        1
+                    };
+                    Ok(running
                         .into_iter()
-                        .collect_vec()
+                        .take(take)
+                        .map(|tr| (*tr).clone())
+                        .collect_vec())
+                } else {
+                    // Full identity matching: user explicitly wants a specific env/args variant,
+                    // which a matrix task runs as each of its cells.
+                    Ok(task_matrix::expand_all(vec![t])?
+                        .into_iter()
+                        .filter(|t| tasks_to_run.contains(t))
+                        .collect_vec())
                 }
             })
             .flatten_ok()

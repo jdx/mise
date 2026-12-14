@@ -23,6 +23,18 @@ outputs = []
 [tasks.ci]
 depends = ["test"]
 run = "echo ci-done"
+
+[tasks.slow]
+matrix = { tiny = ["1", "2"] }
+run = "sleep 1; printf '%s\n' \"$MISE_TASK_MATRIX\" >> slow.txt"
+
+[tasks.after-slow]
+wait_for = ["slow"]
+run = "wc -l < slow.txt | tr -d ' ' > after.txt"
+
+[tasks.both]
+depends = ["slow", "after-slow"]
+run = "true"
 EOF
 
 printf 'one\n' >input.txt
@@ -59,6 +71,10 @@ rm -f runs.txt
 assert_contains "mise run --force ci" "ci-done"
 assert "sort runs.txt" "tiny@1
 tiny@2"
+
+# wait_for on a matrix task waits for every cell.
+mise run both
+assert "cat after.txt" "2"
 
 # The run report has an entry per cell.
 rm -f runs.txt

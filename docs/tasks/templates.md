@@ -135,7 +135,8 @@ set a property, these rules apply:
 An empty list on the task inherits the template's value for `run`,
 `run_windows`, `depends`, `depends_post`, `wait_for`, and `sources`, so
 `depends = []` does not clear the template's dependencies. Use a separate
-template for tasks that need none. `outputs = []` does declare that the task
+template for tasks that need none. Likewise, `matrix = {}` keeps the
+template's matrix. `outputs = []` does declare that the task
 writes no files, and `cache = { enabled = false }` turns off inherited caching.
 
 ### Example: deep merge for tools

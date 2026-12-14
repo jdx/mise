@@ -1585,9 +1585,6 @@ impl Run {
             return Ok(());
         }
         let matrix_overrides = crate::task::task_matrix::parse_matrix_args(&self.matrix)?;
-        if self.matrix_json {
-            return print_matrix_json(&task_list, &matrix_overrides);
-        }
         warn_secrets_flag_in_task_args(&task_list);
 
         // Args after -- go directly to tasks (no prefix). They are also
@@ -1629,6 +1626,10 @@ impl Run {
             fetcher.fetch_tasks(&config, &mut task_list),
         )
         .await?;
+        // After the fetch: a remote file task's `matrix` can come from its `#MISE` header.
+        if self.matrix_json {
+            return print_matrix_json(&task_list, &matrix_overrides);
+        }
 
         // Re-render sources, outputs, and dependencies with this invocation's
         // usage arg/flag values before resolving the execution graph. A task `task.skip`

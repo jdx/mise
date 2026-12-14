@@ -374,6 +374,7 @@ impl TaskFetcher {
                 // Preserve runtime state that is not task metadata and therefore is
                 // intentionally not handled by merge_toml_overlay().
                 remote.global = original.global;
+                remote.matrix_cell = original.matrix_cell.clone();
                 remote.remote_file_source = Some(source);
                 *t = remote;
             }
