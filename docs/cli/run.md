@@ -102,7 +102,7 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
   Redactions are not applied, and tasks run one at a time. Set the `raw` setting to make this the default.
 - **`--report-file <PATH>`** — Write a JSON report of every task the run scheduled to this file when the run ends
 
-  Written on success, failure, Ctrl-C and `--timeout`. Each task gets a status (`passed`, `failed`, `cancelled`, `skipped`, `cached` or `not_run`), its exit code, duration and timestamps. Tasks the run starts do not inherit `MISE_TASK_REPORT_FILE`.
+  Written on success, failure, Ctrl-C and `--timeout`. Each task gets a status (`passed`, `flaky`, `failed`, `cancelled`, `skipped`, `cached` or `not_run`), its exit code, duration and timestamps. Tasks the run starts do not inherit `MISE_TASK_REPORT_FILE`.
 
   **Environment Variable:** `MISE_TASK_REPORT_FILE`
 - **`--secrets <SECRET>`** — [experimental] Give the named tasks these secrets (comma-separated); their dependencies and subtasks do not get them
@@ -118,6 +118,12 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
 
   **Environment Variable:** `MISE_SILENT`
 - **`-t --tool <TOOL@VERSION>`** — Extra tools to use with the tasks, e.g. node@24 python@3.13
+- **`--matrix <TOOL=VERSIONS>`** — [experimental] Run the named tasks once per version of a tool, e.g. `node=20,22`
+
+  Repeat the flag for more tools: the tasks run once per combination. These versions replace those the task's `matrix` lists for the same tool, so one version per tool runs a single cell. Put this flag before the task name.
+- **`--matrix-json`** — [experimental] Print the matrix cells of the named task as JSON without running it
+
+  The JSON is what GitHub Actions' `strategy.matrix` takes: `{"include":[{"node":"20"},{"node":"22"}]}`.
 - **`--allow-env <VAR>`** — Allow a specific env var through (implies `--deny-env` for everything else)
 
   Supports wildcards, such as `--allow-env='MYAPP_*'`.
@@ -174,6 +180,9 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
 - **`--shard <K/N>`** — Run one slice of each task's `shard` files, such as 3/8 for the third of 8
 
   A task that lists files in `shard` gets this shard's share of them in `MISE_SHARD_FILES`, one per line; other tasks run in full. The files are split by path, so every machine computes the same slices. Experimental.
+- **`--retry <N>`** — Run a failed task's commands again, up to N more times
+
+  Replaces every task's own `retry`; `--retry 0` turns retries off. A task that fails and then passes is reported as flaky. Experimental.
 - **`--lock-timeout <LOCK_TIMEOUT>`** — Fail a task that waits longer than this for a lock, e.g. 30s or 5m
 
   Overrides the `task.lock_timeout` setting.

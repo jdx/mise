@@ -116,6 +116,11 @@ struct TaskExecContext<'a> {
     /// The private temp directory of a task that runs under `cache.sandbox`,
     /// shared by all of its run entries.
     sandbox_tmp: Option<&'a Arc<tempfile::TempDir>>,
+    /// Called as each of the task's commands is about to start, to count its attempt.
+    on_spawn: Option<&'a (dyn Fn() + Sync)>,
+    /// The commands run for a retry, which a run stopping because another task failed does
+    /// not start.
+    retry: bool,
 }
 
 struct TaskRunEntriesContext<'a> {
@@ -123,7 +128,9 @@ struct TaskRunEntriesContext<'a> {
     exec: TaskExecContext<'a>,
     task_env: &'a [(String, String)],
     sched_tx: Arc<mpsc::UnboundedSender<SchedMsg>>,
-    existing_guard: Option<RuntimeLockGuard<'static>>,
+    /// The task's hold on the terminal, taken here if it has none. Left with the caller, so
+    /// a retry runs under the same hold.
+    guard: &'a mut Option<RuntimeLockGuard<'static>>,
     completion_state: &'a TaskCompletionState,
     semaphore: Arc<Semaphore>,
     permit: &'a mut Option<OwnedSemaphorePermit>,
@@ -529,13 +536,19 @@ pub struct TaskExecutorConfig {
     pub affected: Option<WorkspaceGitRevisions>,
     /// `mise run --shard`: the slice of each task's `shard` files this run executes.
     pub shard: Option<crate::task::task_shard::Shard>,
+    /// `mise run --retry`: replaces every task's own `retry`.
+    pub retry: Option<u32>,
 }
+
+/// The tasks that failed and then passed on a retry, with the attempt that passed.
+pub type FlakyTasks = Arc<StdMutex<Vec<(Task, u32)>>>;
 
 /// Executes tasks with proper context, environment, and output handling
 pub struct TaskExecutor {
     pub context_builder: TaskContextBuilder,
     pub output_handler: OutputHandler,
     pub failed_tasks: FailedTasks,
+    pub flaky_tasks: FlakyTasks,
     pub cache_stats: Arc<StdMutex<TaskCacheStats>>,
     interrupted: AtomicBool,
 
@@ -560,6 +573,7 @@ pub struct TaskExecutor {
     cli_secrets: Option<crate::secrets::CliSecretGrant>,
     affected: Option<WorkspaceGitRevisions>,
     shard: Option<crate::task::task_shard::Shard>,
+    retry: Option<u32>,
     /// Forwards task stdout/stderr to the OTEL log pipeline (when enabled).
     pub output_forwarder: Option<crate::otel::TaskOutputForwarder>,
     /// What `mise run --report-file` writes; tasks a `run` entry injects are listed in it.
@@ -572,6 +586,9 @@ pub struct TaskRunOutcome {
     pub cache_key: Option<String>,
     /// The task's result came from the artifact cache instead of running it.
     pub restored: bool,
+    /// How many times its commands ran: 0 when they did not run, more than 1 when they
+    /// passed only on a retry.
+    pub attempts: u32,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -604,6 +621,7 @@ impl TaskExecutor {
             context_builder,
             output_handler,
             failed_tasks: Arc::new(StdMutex::new(Vec::new())),
+            flaky_tasks: Arc::new(StdMutex::new(Vec::new())),
             cache_stats: Arc::new(StdMutex::new(TaskCacheStats::default())),
             interrupted: AtomicBool::new(false),
             force: config.force,
@@ -626,6 +644,7 @@ impl TaskExecutor {
             cli_secrets: config.cli_secrets,
             affected: config.affected,
             shard: config.shard,
+            retry: config.retry,
             output_forwarder: None,
             run_report: None,
         }
@@ -635,6 +654,44 @@ impl TaskExecutor {
     /// daemon marker, then what the launcher said.
     fn secrets_denied_from(configured: Option<SecretsDenied>) -> Option<SecretsDenied> {
         crate::secrets::denied_from_env().or(configured)
+    }
+
+    /// How many times a failed task's commands run again: `mise run --retry`, else its own
+    /// `retry`. A task that runs other tasks (`{ task }`, `{ tasks }` or `{ parallel }`
+    /// entries) is not retried: those tasks retry on their own, and a failure of theirs has
+    /// already failed the run. An interactive task is not retried either, as the person at
+    /// the terminal is there to see it fail; nor is a dry run, which runs nothing.
+    fn retries(&self, task: &Task, is_file: bool) -> u32 {
+        let retries = self.retry.or(task.retry).unwrap_or(0);
+        if retries == 0
+            || self.dry_run
+            || task.interactive
+            || (!is_file
+                && !task
+                    .run()
+                    .iter()
+                    .all(|entry| matches!(entry, crate::task::RunEntry::Script(_))))
+        {
+            return 0;
+        }
+        retries
+    }
+
+    /// Whether a failed attempt may run again. Not once the run is stopping: after Ctrl-C,
+    /// `--timeout`, or another task failing without `--continue-on-error`, the failure is
+    /// mise stopping the task, and a new attempt would only be stopped again. A
+    /// `depends_post` cleanup that runs after a failure (`allow_during_interruption`) is
+    /// spared from that failure's kill, so it still retries.
+    fn may_retry(&self, err: &Report, allow_during_interruption: bool) -> bool {
+        !crate::errors::Error::is_sigint(err)
+            && !crate::errors::Error::is_task_interrupted_before_start(err)
+            && Self::check_interruption(allow_during_interruption).is_ok()
+            && !crate::ui::ctrlc::is_cancelled()
+            && !CmdLineRunner::is_terminating()
+            && !self.is_interrupted()
+            && (self.continue_on_error
+                || allow_during_interruption
+                || self.failed_tasks.lock().unwrap().is_empty())
     }
 
     pub fn is_stopping(&self) -> bool {
@@ -895,6 +952,12 @@ impl TaskExecutor {
                 crate::errors::Untrusted::NotTrusted,
             )
             .into());
+        }
+        // Checked here, where every task runs and before it can be skipped or restored from
+        // the cache, so a task a `run` entry starts needs `experimental` for its `retry` as
+        // one named on the command line does.
+        if self.retry.is_some() || task.retry.is_some_and(|retry| retry > 0) {
+            Settings::get().ensure_experimental(mise_config::experimental::TASK_RETRY.what)?;
         }
         let prefix = task.estyled_prefix();
         let total_start = std::time::Instant::now();
@@ -1213,6 +1276,7 @@ impl TaskExecutor {
                                 did_work: false,
                                 cache_key: Some(cache.key().to_string()),
                                 restored: false,
+                                attempts: 0,
                             });
                         }
                         // The run may change the outputs and fail before it marks its key, so
@@ -1253,6 +1317,7 @@ impl TaskExecutor {
                             did_work: false,
                             cache_key: Some(cache.key().to_string()),
                             restored: false,
+                            attempts: 0,
                         });
                     }
                     if bypass_cache {
@@ -1313,6 +1378,7 @@ impl TaskExecutor {
                                         did_work: true,
                                         cache_key: Some(cache.key().to_string()),
                                         restored: true,
+                                        attempts: 0,
                                     });
                                 }
                                 TaskCacheRestore::Miss(reason) => reason,
@@ -1563,6 +1629,8 @@ impl TaskExecutor {
             secrets: spawn_secrets.as_ref(),
             covered,
             sandbox_tmp: sandbox_tmp.as_ref(),
+            on_spawn: None,
+            retry: false,
         };
 
         // The slice's outputs must not make a later full run look up to date, so the sources
@@ -1573,75 +1641,135 @@ impl TaskExecutor {
         }
 
         let timer = std::time::Instant::now();
+        let retries = self.retries(task, task_file.is_some());
+        let mut attempt: u32 = 1;
+        // Whether a command of this task started, in any attempt. A task with only
+        // dependencies runs none, so it makes no attempt.
+        let started = AtomicBool::new(false);
 
         // Every run entry's output goes to the task's log, which is written whether the
-        // entries pass or fail, so the body runs in a block that the error leaves.
-        let exec_result: Result<()> = async {
-            if let Some(file) = task_file {
-                let exec_start = std::time::Instant::now();
-                Self::check_interruption(allow_during_interruption)?;
-                if !parallel_script {
-                    remove_auto_output(task, config).await?;
+        // entries pass or fail, so the body runs in a block that the error leaves. The log
+        // keeps every attempt's output.
+        let exec_result: Result<()> = loop {
+            // Recorded as the attempt's first command starts, so a run that ends while it
+            // runs (`--timeout`) still reports the attempts that began, and one that ends
+            // while the task waits for the terminal reports none.
+            let this_attempt = attempt;
+            let run_report = &self.run_report;
+            let started = &started;
+            let on_spawn = move || {
+                started.store(true, Ordering::Relaxed);
+                if let (Some(report), Some(id)) = (run_report, report_id) {
+                    report.record_attempts(id, this_attempt);
                 }
-                self.exec_file(config, &file, confirm_guard, exec_ctx)
-                    .await?;
-                trace!(
-                    "task {} exec_file took {}ms (total {}ms)",
-                    task.name,
-                    exec_start.elapsed().as_millis(),
-                    total_start.elapsed().as_millis()
-                );
-            } else {
-                let rendered_run_scripts = task
-                    .render_run_scripts_with_args(
-                        config,
-                        self.cd.clone(),
-                        &task.args,
-                        &env,
-                        template_extras.clone(),
-                        self.shell.clone(),
+            };
+            let exec_ctx = TaskExecContext {
+                on_spawn: Some(&on_spawn),
+                retry: attempt > 1,
+                ..exec_ctx
+            };
+            let attempt_result: Result<()> = async {
+                if let Some(file) = &task_file {
+                    let exec_start = std::time::Instant::now();
+                    Self::check_interruption(allow_during_interruption)?;
+                    if !parallel_script {
+                        remove_auto_output(task, config).await?;
+                    }
+                    self.exec_file(config, file, &mut confirm_guard, exec_ctx)
+                        .await?;
+                    trace!(
+                        "task {} exec_file took {}ms (total {}ms)",
+                        task.name,
+                        exec_start.elapsed().as_millis(),
+                        total_start.elapsed().as_millis()
+                    );
+                } else {
+                    let rendered_run_scripts = task
+                        .render_run_scripts_with_args(
+                            config,
+                            self.cd.clone(),
+                            &task.args,
+                            &env,
+                            template_extras.clone(),
+                            self.shell.clone(),
+                        )
+                        .await?;
+
+                    let exec_start = std::time::Instant::now();
+                    Self::check_interruption(allow_during_interruption)?;
+                    if !parallel_script {
+                        remove_auto_output(task, config).await?;
+                    }
+                    self.exec_task_run_entries(
+                        rendered_run_scripts,
+                        TaskRunEntriesContext {
+                            config,
+                            exec: exec_ctx,
+                            task_env: &task_env,
+                            sched_tx: sched_tx.clone(),
+                            guard: &mut confirm_guard,
+                            completion_state: &completion_state,
+                            semaphore: semaphore.clone(),
+                            permit: &mut *permit,
+                            holds_locks: task_locks.as_ref().is_some_and(|held| !held.is_empty()),
+                            template_extras: &template_extras,
+                            cli_grant: self
+                                .cli_secrets
+                                .as_ref()
+                                .and_then(|cli| cli.for_task(task, injected)),
+                        },
                     )
                     .await?;
-
-                let exec_start = std::time::Instant::now();
-                Self::check_interruption(allow_during_interruption)?;
-                if !parallel_script {
-                    remove_auto_output(task, config).await?;
+                    trace!(
+                        "task {} exec_task_run_entries took {}ms (total {}ms)",
+                        task.name,
+                        exec_start.elapsed().as_millis(),
+                        total_start.elapsed().as_millis()
+                    );
                 }
-                self.exec_task_run_entries(
-                    rendered_run_scripts,
-                    TaskRunEntriesContext {
-                        config,
-                        exec: exec_ctx,
-                        task_env: &task_env,
-                        sched_tx,
-                        existing_guard: confirm_guard,
-                        completion_state: &completion_state,
-                        semaphore,
-                        permit,
-                        holds_locks: task_locks.as_ref().is_some_and(|held| !held.is_empty()),
-                        template_extras: &template_extras,
-                        cli_grant: self
-                            .cli_secrets
-                            .as_ref()
-                            .and_then(|cli| cli.for_task(task, injected)),
-                    },
-                )
-                .await?;
-                trace!(
-                    "task {} exec_task_run_entries took {}ms (total {}ms)",
-                    task.name,
-                    exec_start.elapsed().as_millis(),
-                    total_start.elapsed().as_millis()
-                );
+                Ok(())
             }
-            Ok(())
-        }
-        .await;
+            .await;
+            match attempt_result {
+                Err(err)
+                    if attempt <= retries && self.may_retry(&err, allow_during_interruption) =>
+                {
+                    let status = match crate::errors::Error::get_exit_status(&err) {
+                        Some(code) => format!("exited with status {code}"),
+                        None => err.to_string(),
+                    };
+                    if !self.quiet(Some(task)) {
+                        self.eprint(
+                            task,
+                            &prefix,
+                            &format!(
+                                "{} attempt {attempt} of {} {status}, retrying",
+                                style::eyellow("WARN"),
+                                u64::from(retries) + 1
+                            ),
+                        );
+                    }
+                    // Only the passing attempt's output is stored in the artifact cache.
+                    if let Some(output) = &output_capture {
+                        output.lock().unwrap().clear();
+                    }
+                    attempt = attempt.saturating_add(1);
+                }
+                result => break result,
+            }
+        };
+        // Kept across attempts, and released as soon as the last one ends.
+        drop(confirm_guard);
         if !self.dry_run {
             self.finish_run_log(config, task, &prefix, &run_log, exec_result.is_err());
         }
         exec_result?;
+        if attempt > 1 {
+            self.flaky_tasks
+                .lock()
+                .unwrap()
+                .push((task.clone(), attempt));
+        }
         if let (Some(sink), Some(output)) = (&task.parallel_parent.output_sink, &output_capture) {
             (sink.0)(std::mem::take(&mut *output.lock().unwrap()));
         }
@@ -1741,6 +1869,11 @@ impl TaskExecutor {
             did_work: true,
             cache_key,
             restored: false,
+            attempts: if started.load(Ordering::Relaxed) {
+                attempt
+            } else {
+                0
+            },
         })
     }
 
@@ -1778,7 +1911,7 @@ impl TaskExecutor {
             exec,
             task_env,
             sched_tx,
-            existing_guard,
+            guard,
             completion_state,
             semaphore,
             permit,
@@ -1830,11 +1963,9 @@ impl TaskExecutor {
         // Use an existing guard (e.g. from confirmation) or acquire a new one.
         // The lock is held across consecutive script entries for exclusivity
         // and temporarily dropped around inject_and_wait to avoid deadlocking.
-        let mut guard = match existing_guard {
-            Some(g) => Some(g),
-            None if exec.covered.is_covered() => None,
-            None => Some(acquire_runtime_lock(task.interactive).await),
-        };
+        if guard.is_none() && !exec.covered.is_covered() {
+            *guard = Some(acquire_runtime_lock(task.interactive).await);
+        }
         // numbers the scripts of `parallel` entries across the whole `run` list
         let mut parallel_scripts = 0;
         for raw_entry in task.run() {
@@ -1851,7 +1982,7 @@ impl TaskExecutor {
                 RunEntry::Script(_) => {
                     if let Some((script, args)) = script_iter.next() {
                         if guard.is_none() && !exec.covered.is_covered() {
-                            guard = Some(acquire_runtime_lock(task.interactive).await);
+                            *guard = Some(acquire_runtime_lock(task.interactive).await);
                         }
                         self.exec_script(&script, &args, exec).await?;
                     }
@@ -1882,7 +2013,7 @@ impl TaskExecutor {
                     // under them.
                     let had_permit = !covers_children.is_covered() && permit.take().is_some();
                     if !covers_children.is_covered() {
-                        guard = None;
+                        *guard = None;
                     }
                     let completed = self
                         .inject_and_wait(
@@ -1973,7 +2104,7 @@ impl TaskExecutor {
                         .collect();
                     let had_permit = !covers_children.is_covered() && permit.take().is_some();
                     if !covers_children.is_covered() {
-                        guard = None; // drop lock before waiting on the scripts
+                        *guard = None; // drop lock before waiting on the scripts
                     }
                     trace!("inject start: {} parallel scripts", scripts.len());
                     let script_keys: HashSet<_> =
@@ -2025,7 +2156,7 @@ impl TaskExecutor {
                         .collect();
                     let had_permit = !covers_children.is_covered() && permit.take().is_some();
                     if !covers_children.is_covered() {
-                        guard = None; // drop lock before waiting on sub-tasks
+                        *guard = None; // drop lock before waiting on sub-tasks
                     }
                     let completed = self
                         .inject_and_wait(
@@ -2583,7 +2714,7 @@ impl TaskExecutor {
         &self,
         config: &Arc<Config>,
         file: &Path,
-        guard: Option<RuntimeLockGuard<'static>>,
+        guard: &mut Option<RuntimeLockGuard<'static>>,
         ctx: TaskExecContext<'_>,
     ) -> Result<()> {
         let args = ctx.task.args.iter().cloned().collect_vec();
@@ -2599,11 +2730,9 @@ impl TaskExecutor {
             self.eprint(ctx.task, ctx.prefix, &cmd);
         }
 
-        let _guard = if guard.is_some() || ctx.covered.is_covered() {
-            guard
-        } else {
-            Some(acquire_runtime_lock(ctx.task.interactive).await)
-        };
+        if guard.is_none() && !ctx.covered.is_covered() {
+            *guard = Some(acquire_runtime_lock(ctx.task.interactive).await);
+        }
         self.exec(file, &args, ctx).await
     }
 
@@ -2679,7 +2808,10 @@ impl TaskExecutor {
             secrets,
             covered: _,
             sandbox_tmp,
+            on_spawn,
+            retry,
         } = ctx;
+
         let sandbox_tmp = sandbox_tmp.map(|dir| dir.path());
         #[cfg(not(windows))]
         let _ = cmd_verbatim;
@@ -2816,6 +2948,20 @@ impl TaskExecutor {
         } else {
             (program, args.to_vec())
         };
+        // A retry decided before another task failed starts no command once the run is
+        // stopping for that failure. It fails like the attempt before it, not as an
+        // interruption: the task ran, and its cleanup and history still apply. A failure
+        // between this check and the spawn is caught once the command is registered, and
+        // the command is stopped as the failure's sweep stops the others.
+        let failed_tasks = self.failed_tasks.clone();
+        let stops_retry = retry && !allow_during_interruption && !self.continue_on_error;
+        let retry_stopped = move || stops_retry && !failed_tasks.lock().unwrap().is_empty();
+        if retry_stopped() {
+            bail!("not retried: the run is stopping because another task failed");
+        }
+        if let Some(on_spawn) = on_spawn {
+            on_spawn();
+        }
         let runner = CmdLineRunner::new(program.clone());
         // On Windows, `cmd_verbatim` means `args` are already wrapped for cmd.exe
         // and must be appended to the command line without std's MSVCRT-style
@@ -3193,6 +3339,7 @@ impl TaskExecutor {
         let result = cmd
             // Cleanup the run owes keeps running when another task fails.
             .spare_from_failure_kill(allow_during_interruption)
+            .stop_once_registered_if(retry_stopped)
             .with_on_spawn(move || spawned_log.mark_spawned(logs_output))
             .execute_async_with_cancel_check(|| {
                 !allow_during_interruption && crate::ui::ctrlc::is_cancelled()
@@ -4275,7 +4422,8 @@ pub(crate) async fn resolve_injected_tasks(
                 t.depends_post.clear();
                 t.wait_for.clear();
             }
-            resolved.push(t);
+            // A task with a `matrix` runs as each of its cells.
+            resolved.extend(crate::task::task_matrix::expand_all(vec![t])?);
         }
     }
     Ok(resolved)

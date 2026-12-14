@@ -281,12 +281,11 @@ To decide one file at a time, name it:
 mise dot pull --take-remote ~/.zshrc
 ```
 
-To keep this machine's version of a file, save it first. `--keep-local`
-publishes this machine's saved version, and a new machine has not saved one
-yet:
+To keep this machine's version of a file, name it with `--keep-local`. A new
+machine has no history of its own yet, so mise leaves the file as it is, saves
+it on top of the adopted history, and the next `mise dot sync` shares it:
 
 ```sh
-mise dot save ~/.zshrc
 mise dot pull --keep-local ~/.zshrc
 ```
 
@@ -297,6 +296,24 @@ repository's version of everything except `~/.zshrc`:
 mise dot pull --take-remote-all --keep-local ~/.zshrc
 ```
 
+Adoption takes the same choices up front. `--keep-local` needs
+`--take-remote-all` there, because adoption cannot leave a file undecided:
+
+```sh
+mise bootstrap --adopt you/setup --take-remote-all --keep-local ~/.zshrc
+```
+
+To find the files that differ from a script, preview the adoption as JSON. Each
+path held for a conflict has a `conflict` kind; the rest of the preview goes to
+stderr:
+
+```sh
+mise bootstrap --adopt you/setup --dry-run --json | jq -r '.paths[] | select(.conflict) | .path'
+```
+
+On a machine that is already connected, `mise dot pull --dry-run --json` prints
+the same plan.
+
 Moving the conflicting files aside before `mise bootstrap --adopt` avoids these
 decisions, because mise writes a missing file directly.
 
@@ -304,14 +321,18 @@ If this machine already saved history of its own, for example because it
 tracked the same files before you shared them, adoption stops because the two
 histories are unrelated. `--replace-history` discards this machine's history
 and adopts the repository's. Files that differ still need a decision, so
-combine it with `--take-remote-all`:
+combine it with `--take-remote-all`, and `--keep-local` for the ones to keep:
 
 ```sh
-mise bootstrap --adopt you/setup --replace-history --take-remote-all
+mise bootstrap --adopt you/setup --replace-history --take-remote-all --keep-local ~/.zshrc
 ```
 
+Leave out `--keep-local` to take the repository's version of every file that
+differs.
+
 mise saves the versions it replaces first, on top of the adopted history, so
-`mise dot undo` restores them. `--force-dotfiles` is unrelated: it applies to
+`mise dot undo` restores them. A kept file is saved there too, and the next
+`mise dot sync` shares it. `--force-dotfiles` is unrelated: it applies to
 `[dotfiles]` link and copy targets, not to shared history.
 
 ### Check the connection

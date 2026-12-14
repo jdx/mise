@@ -275,9 +275,7 @@ fn is_tool_option_env_key(key: &str) -> bool {
 /// config override a `mise trust --ignore` of the root. Global config does not
 /// vouch for a directory, and safe mode trusts none.
 fn dir_is_trusted(config: &Config, dir: &Path) -> bool {
-    use crate::config::config_file::{
-        is_ignored, is_ignored_via_setting, is_path_trusted, is_trusted,
-    };
+    use crate::config::config_file::{is_ignored, is_ignored_via_setting, is_trusted};
     if Settings::safe_mode() {
         return false;
     }
@@ -289,7 +287,9 @@ fn dir_is_trusted(config: &Config, dir: &Path) -> bool {
         return false;
     };
     config.config_files.values().any(|cf| {
-        if crate::config::is_global_config(cf.get_path()) || !is_path_trusted(cf.get_path()) {
+        if crate::config::is_global_config(cf.get_path())
+            || !crate::config::config_file::vouches_for_project(cf.get_path())
+        {
             return false;
         }
         let Ok(root) = cf.config_root().canonicalize() else {

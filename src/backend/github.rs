@@ -606,7 +606,7 @@ async fn release_file_url(
 /// `url_api` when a release file is downloaded from it alone: an API URL on a
 /// custom API (GitHub Enterprise, a self-hosted GitLab or Forgejo). The public
 /// forges serve the browser URL first (#14465).
-fn custom_api_download_url(url_api: &str) -> Option<&str> {
+pub(crate) fn custom_api_download_url(url_api: &str) -> Option<&str> {
     (!url_api.is_empty() && !is_public_forge_api_url(url_api)).then_some(url_api)
 }
 

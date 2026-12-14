@@ -875,6 +875,9 @@ Run tasks and their dependencies
 \fIAliases: \fRr
 .RE
 .TP
+\fBsbom\fR
+Print a software bill of materials (SBOM) for the project's tools
+.TP
 \fBsearch\fR
 Search for available tools
 .TP
@@ -1679,12 +1682,22 @@ A repository of global config (`config.toml`, `conf.d/`, `tasks/`) is cloned int
 \fB\-\-replace\-history\fR
 Discard this machine's dotfile history and adopt the repository's
 
-Use it with `\-\-adopt` when the two histories are unrelated. Files that differ from the repository still stop the adoption until you resolve them, or add `\-\-take\-remote\-all` to take the repository's version of each.
+Use it with `\-\-adopt` when the two histories are unrelated. Files that differ from the repository still stop the adoption until you resolve them, or add `\-\-take\-remote\-all` to take the repository's version of each, with `\-\-keep\-local` for the ones to keep as they are here.
 .TP
 \fB\-\-take\-remote\-all\fR
 Take the setup repository's version of every existing file that differs while adopting
 
-The replaced versions are saved first, so `mise dot undo` restores them.
+The replaced versions are saved first, so `mise dot undo` restores them. Paths named by `\-\-keep\-local` keep this machine's version instead.
+.TP
+\fB\-\-keep\-local\fR \fI<PATH>\fR
+Keep this machine's version of a file that differs while adopting
+
+Repeat it for each file. The file is not written: it is saved on top of the adopted history, and the next `mise dot sync` shares it, as with `mise dot pull \-\-keep\-local`. Every other file that differs takes the repository's version, so it needs `\-\-take\-remote\-all`. A path that does not differ from the repository is an error.
+.TP
+\fB\-\-json\fR
+With `\-\-adopt` and `\-\-dry\-run`, print the dotfile plan as JSON
+
+Prints `{"paths": [...]}` on stdout, one object per path with its `path`, its `action` (`write`, `create`, `delete`, `keep`, `permissions`, `skipped`, or `held`), the `reason` a path is held or skipped, the `conflict` kind of a path held for a conflict (such as `needs\-adoption`), and its `group`. The rest of the preview goes to stderr, and the bootstrap of the incoming configuration is not previewed. Only for a setup repository shared with `mise dot origin set`.
 .TP
 \fB\-\-from\-dir\fR \fI<DIR>\fR
 Directory for the `\-\-from` checkout (default: `$MISE_DATA_DIR/bootstrap\-repo`)
@@ -1823,6 +1836,18 @@ Use a setup repository's dotfile history instead of this machine's
 .PP
 .RS 4
 mise bootstrap \-\-adopt example/setup \-\-replace\-history \-\-yes
+.RE
+.PP
+Take the repository's version of every differing file except ~/.zshrc
+.PP
+.RS 4
+mise bootstrap \-\-adopt example/setup \-\-replace\-history \-\-take\-remote\-all \-\-keep\-local ~/.zshrc \-\-yes
+.RE
+.PP
+Print the dotfile plan of an adoption as JSON
+.PP
+.RS 4
+mise bootstrap \-\-adopt example/setup \-\-dry\-run \-\-json
 .RE
 .PP
 Refresh package metadata and fast\-forward repositories first
@@ -6129,6 +6154,8 @@ Resolve a conflict with the origin's version
 .TP
 \fB\-\-keep\-local\fR \fI<PATH>\fR
 Resolve a conflict by keeping this machine's version; the next sync pushes it
+
+The kept version must be saved, except on a machine whose setup was adopted with no history of its own: there the file is saved on top of the adopted history.
 .TP
 \fB\-\-take\-remote\-all\fR
 Resolve every remaining conflict with the origin's version
@@ -6138,7 +6165,12 @@ Paths named by `\-\-keep\-local` keep this machine's version; every other confli
 \fB\-\-keep\-local\-all\fR
 Resolve every remaining conflict by keeping this machine's version
 
-Paths named by `\-\-take\-remote` take the origin's version; every other conflict keeps this machine's. Each kept path must already be saved.
+Paths named by `\-\-take\-remote` take the origin's version; every other conflict keeps this machine's. Each kept path must already be saved, except on a machine adopted with no history of its own.
+.TP
+\fB\-\-json\fR
+With `\-\-dry\-run`, print the plan as JSON
+
+Prints `{"paths": [...]}`, one object per path with its `path`, its `action` (`write`, `create`, `delete`, `keep`, `permissions`, `skipped`, or `held`), the `reason` a path is held or skipped, the `conflict` kind of a path held for a conflict (such as `needs\-adoption` or `same\-hunk`), and its `group`.
 .TP
 \fB\-h, \-\-help\fR
 Print help
@@ -6171,6 +6203,12 @@ Take the origin's version of every conflict except one
 .PP
 .RS 4
 mise dot pull \-\-take\-remote\-all \-\-keep\-local ~/.zshrc
+.RE
+.PP
+Print the plan as JSON, such as to list the conflicts
+.PP
+.RS 4
+mise dot pull \-\-dry\-run \-\-json
 .RE
 .SH "MISE DOTFILES RECOVER"
 Recover an interrupted dotfile operation
@@ -7321,6 +7359,12 @@ dispatch, and pushes to the current branch. It prints YAML unless you pass
 \-\-write, which saves `.github/workflows/<NAME>.yml` in the repository root and
 replaces an existing file. Define the task and review the triggers before
 committing the workflow.
+
+With \-\-upgrade\-pr, the workflow instead runs `mise upgrade \-\-bump \-\-pr` every
+Monday and on manual dispatch, which keeps one pull request open with the
+newest versions of the project's tools; \-\-task then names a task that must
+pass before the pull request is opened or updated. See
+https://mise.jdx.dev/dev\-tools/mise\-lock.html#upgrade\-pull\-requests
 .PP
 \fBUsage:\fR mise generate github\-action [OPTIONS]
 .PP
@@ -7328,19 +7372,18 @@ committing the workflow.
 .PP
 .TP
 \fB\-t, \-\-task\fR \fI<TASK>\fR
-The task to run when the workflow is triggered
-.RS
-\fIDefault: \fRci
-.RE
+The task to run when the workflow is triggered [default: ci]
+
+With \-\-upgrade\-pr, the task that verifies the upgrade, and no task by default.
 .TP
 \fB\-w, \-\-write\fR
 Write the workflow to `.github/workflows/<NAME>.yml` instead of printing it
 .TP
 \fB\-\-name\fR \fI<NAME>\fR
-Name of the workflow and its file
-.RS
-\fIDefault: \fRci
-.RE
+Name of the workflow and its file [default: ci, or mise\-upgrade with \-\-upgrade\-pr]
+.TP
+\fB\-\-upgrade\-pr\fR
+Generate a scheduled workflow that opens a pull request upgrading the project's tools
 .TP
 \fB\-h, \-\-help\fR
 Print help
@@ -7362,6 +7405,12 @@ Save a workflow that runs the lint task as .github/workflows/lint.yml
 .PP
 .RS 4
 mise generate github\-action \-\-task lint \-\-name lint \-\-write
+.RE
+.PP
+Save a weekly workflow that opens a tool upgrade pull request as .github/workflows/mise\-upgrade.yml
+.PP
+.RS 4
+mise generate github\-action \-\-upgrade\-pr \-\-write
 .RE
 .SH "MISE GENERATE INSTALL-SCRIPT"
 Generate a script that downloads and runs a pinned mise
@@ -10082,7 +10131,7 @@ Redactions are not applied, and tasks run one at a time. Set the `raw` setting t
 \fB\-\-report\-file\fR \fI<PATH>\fR
 Write a JSON report of every task the run scheduled to this file when the run ends
 
-Written on success, failure, Ctrl\-C and `\-\-timeout`. Each task gets a status (`passed`, `failed`, `cancelled`, `skipped`, `cached` or `not_run`), its exit code, duration and timestamps. Tasks the run starts do not inherit `MISE_TASK_REPORT_FILE`.
+Written on success, failure, Ctrl\-C and `\-\-timeout`. Each task gets a status (`passed`, `flaky`, `failed`, `cancelled`, `skipped`, `cached` or `not_run`), its exit code, duration and timestamps. Tasks the run starts do not inherit `MISE_TASK_REPORT_FILE`.
 .RS
 \fIEnvironment: \fR\fBMISE_TASK_REPORT_FILE\fR
 .RE
@@ -10110,6 +10159,16 @@ Do not show any output except for errors
 .TP
 \fB\-t, \-\-tool\fR \fI<TOOL@VERSION>\fR
 Extra tools to use with the tasks, e.g. node@24 python@3.13
+.TP
+\fB\-\-matrix\fR \fI<TOOL=VERSIONS>\fR
+[experimental] Run the named tasks once per version of a tool, e.g. `node=20,22`
+
+Repeat the flag for more tools: the tasks run once per combination. These versions replace those the task's `matrix` lists for the same tool, so one version per tool runs a single cell. Put this flag before the task name.
+.TP
+\fB\-\-matrix\-json\fR
+[experimental] Print the matrix cells of the named task as JSON without running it
+
+The JSON is what GitHub Actions' `strategy.matrix` takes: `{"include":[{"node":"20"},{"node":"22"}]}`.
 .TP
 \fB\-\-allow\-env\fR \fI<VAR>\fR
 Allow a specific env var through (implies `\-\-deny\-env` for everything else)
@@ -10217,6 +10276,11 @@ Run one slice of each task's `shard` files, such as 3/8 for the third of 8
 
 A task that lists files in `shard` gets this shard's share of them in `MISE_SHARD_FILES`, one per line; other tasks run in full. The files are split by path, so every machine computes the same slices. Experimental.
 .TP
+\fB\-\-retry\fR \fI<N>\fR
+Run a failed task's commands again, up to N more times
+
+Replaces every task's own `retry`; `\-\-retry 0` turns retries off. A task that fails and then passes is reported as flaky. Experimental.
+.TP
 \fB\-\-lock\-timeout\fR \fI<LOCK_TIMEOUT>\fR
 Fail a task that waits longer than this for a lock, e.g. 30s or 5m
 
@@ -10292,6 +10356,66 @@ Give "deploy" the DEPLOY_KEY secret (experimental); its dependencies do not get 
 .PP
 .RS 4
 mise run \-\-secrets DEPLOY_KEY deploy
+.RE
+.SH "MISE SBOM"
+Print a software bill of materials (SBOM) for the project's tools
+
+Writes a CycloneDX 1.6 JSON document listing each tool version the current
+config uses, for handing to a security or compliance process. It reads the
+same set of tools as `mise audit`, and identifies them the same way.
+
+A tool has a package URL (`purl`) when `mise audit` can look it up: npm,
+pipx, cargo, gem, go and dotnet packages, tools released from a GitHub or
+GitLab repository (github, gitlab, aqua, packslip), and the core tools go,
+node, python, deno, bun and erlang. Other tools are listed without one.
+
+Download URLs, checksums and provenance come from `mise.lock`, for every
+platform it has locked rather than only this one. Run `mise lock` first.
+A tool without a lockfile entry is still listed, with no downloads.
+
+The libraries inside a tool, such as the dependencies of an npm package, are
+not listed, and neither are licenses, which mise does not know.
+
+The document is printed even when a version does not resolve, listing that
+tool without a version, and then the command exits with status 1.
+.PP
+\fBUsage:\fR mise sbom [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-monorepo\fR
+Also list the tools of every config root in `[monorepo].config_roots`
+
+Requires `monorepo_root = true` and an explicit `config_roots` list in the
+monorepo root's config. Uses the active MISE_ENV.
+.RS
+\fIEnvironment: \fR\fBMISE_MONOREPO\fR
+.RE
+.TP
+\fB\-\-no\-global\fR
+Skip tools from global and system configs and `MISE_<TOOL>_VERSION` environment variables
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBExamples:\fR
+.PP
+Write the bill of materials for the current project
+.PP
+.RS 4
+mise sbom > mise.cdx.json
+.RE
+.PP
+Leave out your global tools
+.PP
+.RS 4
+mise sbom \-\-no\-global > mise.cdx.json
+.RE
+.PP
+List the tools of every project in a monorepo
+.PP
+.RS 4
+mise sbom \-\-monorepo \-\-no\-global > mise.cdx.json
 .RE
 .SH "MISE SEARCH"
 Search for available tools
@@ -13132,6 +13256,31 @@ Connect the install commands' stdin, stdout, and stderr to the terminal
 
 Implies `\-\-jobs=1`.
 .TP
+\fB\-\-pr\fR
+Commit the upgrade to a branch and open a GitHub pull request for it
+
+Upgrades as usual, then commits what changed in the project's config files and lockfiles to the `mise/upgrade` branch (`\-\-pr\-branch`), pushes it to the `origin` remote, and opens a pull request against the current branch (`\-\-pr\-base`). The description lists each tool's old and new version, a link to the release notes where the backend knows one, and the advisories `mise audit` reports for the old version but not the new.
+
+All upgrades go into one pull request. A later run force\-pushes the same branch and rewrites the open pull request instead of opening another. Only project config is upgraded, as with `\-\-no\-global`, and the versions upgraded from stay installed: the checkout is left as it was, and the upgrade lives on the branch.
+
+Needs a clean working tree and a GitHub token (see https://mise.jdx.dev/dev\-tools/github\-tokens.html). Experimental.
+.TP
+\fB\-\-pr\-branch\fR \fI<BRANCH>\fR
+Branch to push the upgrade to [default: mise/upgrade]
+.TP
+\fB\-\-pr\-base\fR \fI<BRANCH>\fR
+Branch the pull request targets [default: the current branch]
+.TP
+\fB\-\-pr\-verify\fR \fI<TASK>\fR
+Run this task after upgrading, and open no pull request if it fails
+
+The task runs as with `mise run \-\-force`, so outputs from before the upgrade do not count. A task that changes a config file mise loaded, creates one in the repository, or changes a lockfile in the repository stops the pull request too; other files it writes are not committed.
+.TP
+\fB\-\-pr\-title\fR \fI<TITLE>\fR
+Title of the pull request and its commit
+
+Defaults to `Upgrade node to 22.3.0` for one tool, or `Upgrade 3 tools (node, python, go)` for several.
+.TP
 \fB\-h, \-\-help\fR
 Print help
 \fBArguments:\fR
@@ -13189,6 +13338,12 @@ Upgrade claude within the global config's request, leaving project config alone
 .PP
 .RS 4
 mise upgrade \-\-global claude
+.RE
+.PP
+Open a GitHub pull request that upgrades every tool and relocks mise.lock
+.PP
+.RS 4
+mise upgrade \-\-bump \-\-pr
 .RE
 .SH "MISE USE"
 Install a tool and add it to configuration

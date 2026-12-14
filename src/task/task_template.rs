@@ -27,6 +27,7 @@ impl Task {
     /// Merge semantics:
     /// - run, run_windows: Local overrides completely (if non-empty)
     /// - tools: Deep merge (local tools added/override template)
+    /// - matrix: Local overrides completely (if non-empty)
     /// - env: Deep merge (template first, then local overrides)
     /// - tags: Union (template first, then local)
     /// - vars: Deep merge (template first, then local overrides)
@@ -76,6 +77,11 @@ impl Task {
             merged_tools.insert(tool.clone(), version.clone());
         }
         self.tools = merged_tools;
+
+        // matrix: only use template if local is empty
+        if self.matrix.is_empty() {
+            self.matrix = template.matrix.clone();
+        }
 
         // env: deep merge (template first, then local overrides)
         let mut merged_env = template.env.clone();
@@ -208,6 +214,11 @@ impl Task {
         // timeout: use template only if local not set
         if self.timeout.is_none() {
             self.timeout = template.timeout.clone();
+        }
+
+        // retry: use template only if local not set
+        if self.retry.is_none() {
+            self.retry = template.retry;
         }
 
         // lock: use template only if local not set
