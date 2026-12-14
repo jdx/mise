@@ -395,9 +395,9 @@ enum Untracked {
 }
 
 /// The untracked files that were there before the run, which git cannot put
-/// back. A directory git lists, such as a nested repository, is left alone,
-/// and so is a link on Windows, where a junction or a directory link cannot
-/// be told apart reliably enough to recreate it.
+/// back. A directory git lists, such as a nested repository, is left alone.
+/// A link on Windows, where a junction or a directory link cannot be told
+/// apart reliably enough to recreate it, is refused.
 struct UntrackedFiles(Vec<(PathBuf, Untracked)>);
 
 impl UntrackedFiles {
@@ -408,7 +408,10 @@ impl UntrackedFiles {
             let meta = std::fs::symlink_metadata(&path).wrap_err_with(shown)?;
             let kept = if meta.file_type().is_symlink() {
                 if cfg!(windows) {
-                    continue;
+                    bail!(
+                        "commit, ignore or remove {} before `mise upgrade --pr`: an untracked link cannot be put back on Windows",
+                        display_path(&path)
+                    );
                 }
                 Untracked::Link(std::fs::read_link(&path).wrap_err_with(shown)?)
             } else if meta.is_file() {
