@@ -1704,15 +1704,14 @@ async fn upgrade(
 
 /// The declarations of other projects that `declaration`'s entry in the shared
 /// lockfile at `path` answers too and that link a copy of their own. A project
-/// that cannot be read is an error, as its copy could not be made. None are
-/// found without a `[monorepo].config_roots` that names the projects.
+/// that cannot be found or read is an error, as its copy could not be made.
+/// None are looked for without `[monorepo].config_roots` to name the projects.
 async fn altered_sharing(
     config: &Arc<Config>,
     path: &Path,
     declaration: &Declaration,
 ) -> Result<Vec<Declaration>> {
-    if let Err(err) = config.monorepo_config_root_dirs(None) {
-        debug!("the other projects of the lockfile are not known: {err:#}");
+    if !config.has_monorepo_config_roots() {
         return Ok(vec![]);
     }
     let files = config.monorepo_lockfile_union().await?.config_files;

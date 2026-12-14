@@ -1298,6 +1298,14 @@ impl Config {
         self.monorepo_config_root_dirs(Some(filenames))
     }
 
+    /// Whether `[monorepo].config_roots` names anything, whether or not it can
+    /// be resolved.
+    pub(crate) fn has_monorepo_config_roots(&self) -> bool {
+        find_monorepo_config(&self.config_files)
+            .and_then(|config| config.monorepo.config_roots)
+            .is_some_and(|roots| !roots.is_empty())
+    }
+
     /// Resolve `[monorepo].config_roots`.
     ///
     /// `None` matches any existing directory and is used for lockfile migration
