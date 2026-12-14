@@ -615,7 +615,7 @@ pub struct Task {
     pub(crate) workspace_dependency_error: Option<String>,
 
     /// What `^glob` sources expand to, for a task that has or may come to have them.
-    pub(crate) upstream_sources: Option<UpstreamSources>,
+    pub(crate) upstream_sources: Option<Box<UpstreamSources>>,
 
     /// Args supplied after a literal `--` separator on the command line.
     /// Tracked separately from `args` so the usage parser can be bypassed
@@ -2464,16 +2464,16 @@ impl Task {
         config: &Arc<Config>,
         dirs: Result<Vec<PathBuf>, String>,
     ) {
-        self.upstream_sources = Some(UpstreamSources {
+        self.upstream_sources = Some(Box::new(UpstreamSources {
             dirs,
             unexpanded: self.sources.clone(),
             error: None,
-        });
+        }));
         self.expand_upstream_sources_or_record(config).await;
     }
 
     pub(crate) async fn expand_upstream_sources_or_record(&mut self, config: &Arc<Config>) {
-        let error = self.expand_upstream_sources(config).await.err();
+        let error = Box::pin(self.expand_upstream_sources(config)).await.err();
         if let Some(upstream) = &mut self.upstream_sources {
             upstream.error = error.map(|err| format!("{err:#}"));
         }
@@ -2495,7 +2495,7 @@ impl Task {
         if !self.tracks_upstream_sources() {
             return Ok(());
         }
-        let Some(upstream) = self.upstream_sources.clone() else {
+        let Some(upstream) = self.upstream_sources.as_deref().cloned() else {
             return Ok(());
         };
         let context = format!(
@@ -3980,7 +3980,8 @@ impl Task {
             if let Some(upstream) = &mut self.upstream_sources {
                 upstream.unexpanded = self.sources.clone();
             }
-            self.expand_upstream_sources(config).await?;
+            // Boxed, here and below: inline it overflows the stack of nested task runs.
+            Box::pin(self.expand_upstream_sources(config)).await?;
         }
         if has_usage_outputs && let Some(raw) = &self.raw_outputs.templates {
             self.outputs = TaskOutputs::Files(raw.clone());
