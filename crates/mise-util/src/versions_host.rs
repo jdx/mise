@@ -1035,15 +1035,21 @@ fn pin_github_release_assets(
     Ok(())
 }
 
-/// API asset URLs whose asset ID and digest mise-versions chose. Only these
-/// need their identity confirmed before use (see `github::checked_api_asset_url`),
-/// and only their digest may not pick a kept download (see
-/// `digest_download_pin`); GitHub's own release data, such as for private
-/// repos, is taken as given.
-/// Filled when mise-versions data is pinned, again from each
-/// `GithubAsset::from_versions_host` when a release comes out of a cache, and
-/// from every lockfile that is read (see `remember_locked_asset_api_url`).
+/// API asset URLs whose asset ID and digest mise-versions chose. Their asset ID
+/// is confirmed before use (see `asset_api_url_needs_confirmation`), their
+/// digest may not pick a kept download (see `digest_download_pin`), and `mise
+/// lock` marks a checksum taken from it. GitHub's own release data, such as for
+/// private repos, is taken as given. Filled when mise-versions data is pinned,
+/// and again from each `GithubAsset::from_versions_host` when a release comes
+/// out of a cache.
 static MIRRORED_ASSET_API_URLS: LazyLock<std::sync::Mutex<HashSet<String>>> =
+    LazyLock::new(Default::default);
+
+/// API asset URLs read from lockfiles (see `remember_locked_asset_api_url`).
+/// Kept apart from `MIRRORED_ASSET_API_URLS`: a lockfile entry does not say
+/// where its asset ID came from, and it says nothing about where the digest in
+/// a release fetched now came from.
+static LOCKED_ASSET_API_URLS: LazyLock<std::sync::Mutex<HashSet<String>>> =
     LazyLock::new(Default::default);
 
 pub fn remember_mirrored_asset_api_url(url: &str) {
@@ -1071,7 +1077,10 @@ pub fn remember_locked_asset_api_url(url: &str) {
                 && matches!(segments[..], ["repos", _, _, "releases", "assets", _])
         });
     if is_asset {
-        remember_mirrored_asset_api_url(url);
+        LOCKED_ASSET_API_URLS
+            .lock()
+            .unwrap()
+            .insert(url.to_string());
     }
 }
 
@@ -1106,6 +1115,12 @@ fn is_plain_asset_api_url(url: &str) -> bool {
 
 pub fn is_mirrored_asset_api_url(url: &str) -> bool {
     MIRRORED_ASSET_API_URLS.lock().unwrap().contains(url)
+}
+
+/// Whether the asset ID in `url` must be confirmed before use: mise-versions
+/// supplied it, or may have supplied it to the lockfile it was read from.
+pub fn asset_api_url_needs_confirmation(url: &str) -> bool {
+    is_mirrored_asset_api_url(url) || LOCKED_ASSET_API_URLS.lock().unwrap().contains(url)
 }
 
 /// A release asset's `digest`, when it may serve as a download pin, which hands
@@ -1745,9 +1760,11 @@ mod tests {
     #[test]
     fn test_remember_locked_asset_api_url() {
         let asset = "https://api.github.com/repos/jdx/locked/releases/assets/1";
-        assert!(!is_mirrored_asset_api_url(asset));
+        assert!(!asset_api_url_needs_confirmation(asset));
         remember_locked_asset_api_url(asset);
-        assert!(is_mirrored_asset_api_url(asset));
+        assert!(asset_api_url_needs_confirmation(asset));
+        // Being in a lockfile does not say mise-versions supplied it.
+        assert!(!is_mirrored_asset_api_url(asset));
         // Nothing GitHub could be asked about as a release asset.
         for other in [
             "https://api.github.com/repos/jdx/locked/contents/releases/assets/1?ref=v1.0.0",
@@ -1756,7 +1773,7 @@ mod tests {
             "https://gitlab.com/api/v4/projects/jdx%2Flocked/releases/assets/1",
         ] {
             remember_locked_asset_api_url(other);
-            assert!(!is_mirrored_asset_api_url(other), "{other}");
+            assert!(!asset_api_url_needs_confirmation(other), "{other}");
             assert!(!is_plain_asset_api_url(other), "{other}");
         }
         assert!(is_plain_asset_api_url(asset));
@@ -1768,7 +1785,7 @@ mod tests {
         ] {
             assert!(!is_plain_asset_api_url(odd), "{odd}");
             remember_locked_asset_api_url(odd);
-            assert!(is_mirrored_asset_api_url(odd), "{odd}");
+            assert!(asset_api_url_needs_confirmation(odd), "{odd}");
         }
         // Not plain, and not an asset either.
         for other in [

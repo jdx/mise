@@ -1169,3 +1169,40 @@ async fn execute_async_closes_an_unwritten_stdin_pipe() {
         }
     }
 }
+
+/// A raw command is tracked while it runs, so `kill_all` can reach it.
+#[cfg(unix)]
+#[test]
+fn a_raw_command_is_tracked_while_it_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("pid");
+    let release = dir.path().join("release");
+    let script =
+        r#"echo $$ > "$0.tmp" && mv "$0.tmp" "$0"; while [ ! -e "$1" ]; do sleep 0.05; done"#;
+    let command = super::CmdLineRunner::new("sh")
+        .args(["-c", script])
+        .arg(&pid_file)
+        .arg(&release)
+        .raw(true);
+    let running = std::thread::spawn(move || command.execute());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !pid_file.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let pid: u32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // the pid is registered just after the spawn, which the script can beat
+    while !super::RUNNING_PIDS.lock().unwrap().contains_key(&pid)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let tracked = super::RUNNING_PIDS.lock().unwrap().contains_key(&pid);
+    std::fs::write(&release, "").unwrap();
+    running.join().unwrap().unwrap();
+    assert!(tracked);
+    assert!(!super::RUNNING_PIDS.lock().unwrap().contains_key(&pid));
+}

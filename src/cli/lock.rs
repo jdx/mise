@@ -1420,6 +1420,14 @@ impl Lock {
             .tool
             .iter()
             .filter(|arg| {
+                !check::names_pinned_tool(
+                    &arg.ba,
+                    run.setup.config,
+                    run.setup.effective_config_files,
+                    targets.iter().map(|target| target.lockfile_path.as_path()),
+                )
+            })
+            .filter(|arg| {
                 !targets.iter().flat_map(|t| &t.tools).any(|(ba, _)| {
                     (!arg.ba.short.contains(':') && arg.ba.short == ba.short)
                         || arg.ba.full() == ba.full()

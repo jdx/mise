@@ -24,6 +24,34 @@ pub fn is_workspace_project_task(task: &str) -> bool {
     })
 }
 
+/// Which global tasks (from `~/.config/mise/config.toml` and the like) to load
+#[derive(Debug, Clone, Copy, Default, Hash, PartialEq, Eq)]
+pub enum GlobalTasks {
+    #[default]
+    Include,
+    Only,
+    Exclude,
+}
+
+impl GlobalTasks {
+    pub(crate) fn allows(self, global: bool) -> bool {
+        match self {
+            Self::Include => true,
+            Self::Only => global,
+            Self::Exclude => !global,
+        }
+    }
+
+    /// The word that goes before "task" in a message about this scope
+    pub(crate) fn qualifier(self) -> &'static str {
+        match self {
+            Self::Include => "",
+            Self::Only => "global ",
+            Self::Exclude => "non-global ",
+        }
+    }
+}
+
 /// Context for loading tasks with optional filtering hints
 #[derive(Debug, Clone, Default, Hash, Eq, PartialEq)]
 pub struct TaskLoadContext {
@@ -34,6 +62,10 @@ pub struct TaskLoadContext {
     /// If true, load all tasks from the entire monorepo (for `mise tasks ls --all`)
     /// If false (default), only load tasks from current directory hierarchy
     pub load_all: bool,
+
+    /// The scope to load from. It applies before tasks of the same name are merged, so
+    /// [`GlobalTasks::Only`] finds a global task that a project task shadows.
+    pub globals: GlobalTasks,
 }
 
 impl TaskLoadContext {
@@ -42,6 +74,7 @@ impl TaskLoadContext {
         Self {
             path_hints: vec![],
             load_all: true,
+            globals: GlobalTasks::Include,
         }
     }
 
@@ -51,11 +84,13 @@ impl TaskLoadContext {
             Self {
                 path_hints: vec![hint],
                 load_all: false,
+                globals: GlobalTasks::Include,
             }
         } else {
             Self {
                 path_hints: vec![],
                 load_all: true,
+                globals: GlobalTasks::Include,
             }
         }
     }
@@ -79,6 +114,7 @@ impl TaskLoadContext {
         Self {
             path_hints: path_hints_set.into_iter().collect(),
             load_all,
+            globals: GlobalTasks::Include,
         }
     }
 

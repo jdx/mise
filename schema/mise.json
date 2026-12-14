@@ -2627,6 +2627,11 @@
           "description": "Remove lockfile tools that are absent from the active configuration.",
           "type": "boolean"
         },
+        "lockfile_idiomatic_version_files": {
+          "default": true,
+          "description": "Lock tools whose version comes from an idiomatic version file.",
+          "type": "boolean"
+        },
         "lockfile_mode": {
           "default": "generate",
           "description": "How lockfiles are written: rebuilt from the current requests, or entry by entry.",
@@ -3460,6 +3465,14 @@
               "description": "What mise does with `dnf:` packages on an image-based Fedora host such as Silverblue or Bazzite.",
               "type": "string",
               "enum": ["error", "layer"]
+            },
+            "pacman_keep_files": {
+              "default": [],
+              "description": "Files of package names that `bootstrap packages prune` keeps for `pacman` and `aur`.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
             },
             "prefer": {
               "description": "Package managers, in order, that an unprefixed `[bootstrap.packages]` key may use.",
@@ -6267,7 +6280,7 @@
           "enum": ["source", "semver", "published_at"]
         },
         "bump": {
-          "description": "false keeps the tool out of `mise upgrade --bump` and `mise outdated --bump`, which then treat it like a plain upgrade",
+          "description": "false keeps the tool out of `mise upgrade --bump` and `mise outdated --bump`, which then treat it like a plain upgrade, and out of the note about newer versions outside the configured ranges",
           "$ref": "#/$defs/tool_bool"
         },
         "skills": {
@@ -10462,6 +10475,11 @@
                           }
                         ]
                       },
+                      "start_on_mount": {
+                        "type": "boolean",
+                        "description": "write StartOnMount, so launchd starts the job every time a filesystem is mounted",
+                        "default": false
+                      },
                       "queue_directories": {
                         "type": "array",
                         "description": "write QueueDirectories (absolute paths; `~` and `~/` are expanded)",
@@ -10668,6 +10686,11 @@
                             }
                           }
                         ]
+                      },
+                      "start_on_mount": {
+                        "type": "boolean",
+                        "description": "write StartOnMount, so launchd starts the job every time a filesystem is mounted",
+                        "default": false
                       },
                       "queue_directories": {
                         "type": "array",
@@ -12140,13 +12163,13 @@
       "description": "[experimental] agent skills from a GitHub repository or a local directory, linked with `mise skills sync` and keyed by the name each is linked under",
       "additionalProperties": {
         "type": "object",
-        "description": "A skill directory, in a GitHub or GitHub Enterprise repository or on this machine.",
+        "description": "A skill directory, in a GitHub, GitHub Enterprise or other git repository, or on this machine.",
         "additionalProperties": false,
         "properties": {
           "source": {
             "type": "string",
-            "description": "the repository that holds the skill, as `github:owner/repo` (`github:host/owner/repo` for a host in `github.enterprise_hosts`), or the skill's directory as `path:dir`, relative to the config root",
-            "pattern": "^(github:(?![Gg][Ii][Tt][Hh][Uu][Bb]\\.[Cc][Oo][Mm]/)([A-Za-z0-9][A-Za-z0-9-]*(\\.[A-Za-z0-9-]+)+/)?(?!\\.\\.?/)[A-Za-z0-9_.-]+/(?!\\.\\.?$)[A-Za-z0-9_.-]+|path:[^\\x00-\\x1f\\x7f-\\x9f]+)$"
+            "description": "the repository that holds the skill, as `github:owner/repo` (`github:host/owner/repo` for a host in `github.enterprise_hosts`), or `git::<url>` for any repository git can clone, such as `git::ssh://git@host/org/repo.git`; or the skill's directory as `path:dir`, relative to the config root",
+            "pattern": "^(github:(?![Gg][Ii][Tt][Hh][Uu][Bb]\\.[Cc][Oo][Mm]/)([A-Za-z0-9][A-Za-z0-9-]*(\\.[A-Za-z0-9-]+)+/)?(?!\\.\\.?/)[A-Za-z0-9_.-]+/(?!\\.\\.?$)[A-Za-z0-9_.-]+|git::(ssh://([^/@:?#\\s\\x00-\\x1f\\x7f-\\x9f-][^/@:?#\\s\\x00-\\x1f\\x7f-\\x9f]*@)?[^/@?#\\s\\x00-\\x1f\\x7f-\\x9f-][^/@?#\\s\\x00-\\x1f\\x7f-\\x9f]*/|https?://[^/@?#\\s\\x00-\\x1f\\x7f-\\x9f-][^/@?#\\s\\x00-\\x1f\\x7f-\\x9f]*/|file:///|([^/@:?#\\s\\x00-\\x1f\\x7f-\\x9f-][^/@:?#\\s\\x00-\\x1f\\x7f-\\x9f]*@)?[^/@:?#\\s\\x00-\\x1f\\x7f-\\x9f-][^/@:?#\\s\\x00-\\x1f\\x7f-\\x9f]+:(?!:|//))(?!.*//)[^?#\\s\\x00-\\x1f\\x7f-\\x9f]+|path:[^\\x00-\\x1f\\x7f-\\x9f]+)$"
           },
           "path": {
             "type": "string",
@@ -12225,6 +12248,16 @@
                 }
               }
             ]
+          },
+          "version": {
+            "properties": {
+              "source": {
+                "not": {
+                  "type": "string",
+                  "pattern": "^git::"
+                }
+              }
+            }
           }
         }
       },
@@ -12641,6 +12674,10 @@
               "url": {
                 "type": "string",
                 "description": "URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as <NAME>_URL and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later."
+              },
+              "main_checkout": {
+                "type": "boolean",
+                "description": "In a linked Git worktree, use the daemon this project declares in the repository's main checkout instead of running one per worktree: the same process, port and data. A worktree of a bare repository has no main checkout and runs its own."
               }
             },
             "required": ["run"],
@@ -12771,6 +12808,10 @@
               "url": {
                 "type": "string",
                 "description": "URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as <NAME>_URL and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later."
+              },
+              "main_checkout": {
+                "type": "boolean",
+                "description": "In a linked Git worktree, use the daemon this project declares in the repository's main checkout instead of running one per worktree: the same process, port and data. A worktree of a bare repository has no main checkout and runs its own."
               }
             },
             "required": ["task"],
@@ -12879,6 +12920,10 @@
               },
               "proxy_idle_timeout": {
                 "$ref": "#/$defs/daemon_proxy_idle_timeout"
+              },
+              "main_checkout": {
+                "type": "boolean",
+                "description": "In a linked Git worktree, use the daemon this project declares in the repository's main checkout instead of running one per worktree: the same process, port and data. A worktree of a bare repository has no main checkout and runs its own."
               }
             },
             "required": ["preset", "version"],
@@ -13034,6 +13079,10 @@
               "url": {
                 "type": "string",
                 "description": "URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as <NAME>_URL and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later."
+              },
+              "main_checkout": {
+                "type": "boolean",
+                "description": "In a linked Git worktree, use the daemon this project declares in the repository's main checkout instead of running one per worktree: the same process, port and data. A worktree of a bare repository has no main checkout and runs its own."
               }
             },
             "required": ["image"],

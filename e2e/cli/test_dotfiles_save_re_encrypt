@@ -64,6 +64,9 @@ assert "mise dot --local history --json | jq length" "$local_before"
 
 assert_contains "mise dot save --re-encrypt 2>&1" 'history: re-encrypted 2 files to the current recipients'
 assert_succeed "mise bootstrap dotfiles sync"
+# The checkpoint before the re-encryption keeps its recipients, so comparing
+# against it says which version the new key alone cannot read.
+assert_fail "MISE_AGE_KEY=$KEY2 mise dot history diff latest --patch 2>&1" 'comparing needs the version in checkpoint'
 new_machine c
 assert_succeed "./c bootstrap --adopt file://$origin --yes --only dotfiles"
 # The saved version, never the unsaved live edit.

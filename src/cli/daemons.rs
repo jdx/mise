@@ -469,7 +469,7 @@ impl Daemons {
                 let root = roots[index].clone();
                 index += 1;
                 let scoped = crate::daemons::glue::config_for_root(&config, &root).await?;
-                if project_root.starts_with(&root) {
+                if project_root.starts_with(&root) && !loaded.runs_shared(&root) {
                     scoped.seed_daemons(loaded.for_root(&root));
                 }
                 let declarations = scoped.daemons()?;
@@ -577,8 +577,11 @@ impl Daemons {
             // from it. An ancestor of this project is not that: its daemons are
             // declared in this project's own hierarchy, and the merged view is
             // what decides which of them a nearer config has taken over.
-            let foreign = !requested.daemons.is_empty()
-                && requested.daemons.values().all(|daemon| daemon.imported);
+            // So is a main checkout running a shared daemon, even one this
+            // project is nested in and so partly inherits.
+            let foreign = loaded.runs_shared(&root)
+                || (!requested.daemons.is_empty()
+                    && requested.daemons.values().all(|daemon| daemon.imported));
             // Which daemons a root owns comes from the merged view, the same way
             // the auto lifecycle and task-required daemons resolve them, so a
             // name a nearer project redefines is registered and started once.

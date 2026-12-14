@@ -22,6 +22,10 @@ Daemons are experimental. Enable them with `experimental = true` under
 | Works with  | Any daemon                      | The `postgres`, `cockroachdb`, and `nats` presets               |
 | Platforms   | All                             | Not Windows                                                     |
 
+To share one daemon across the Git worktrees of one repository, use
+[`main_checkout = true`](/daemons/worktrees.html#share-one-daemon-across-worktrees)
+instead.
+
 ## Use a daemon from another project
 
 Use `project` to run a daemon that another checkout defines, without copying

@@ -15,12 +15,14 @@ use eyre::Result;
 
 pub mod apk;
 pub mod apt;
+pub mod apt_prune;
 pub mod apt_sources;
 pub(crate) mod aur;
 #[cfg(unix)]
 pub mod brew;
 pub(crate) mod choco;
 pub mod dnf;
+pub mod dnf_prune;
 pub mod dnf_repos;
 pub(crate) mod flatpak;
 pub mod host;
@@ -29,6 +31,7 @@ pub mod mas;
 pub mod nix;
 pub mod options;
 pub(crate) mod pacman;
+pub mod pacman_prune;
 pub(crate) mod scoop;
 pub mod snap;
 pub(crate) mod winget;

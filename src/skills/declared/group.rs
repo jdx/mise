@@ -13,10 +13,10 @@ use std::path::{Path, PathBuf};
 use eyre::{Result, bail, ensure};
 use itertools::Itertools;
 use jiff::Timestamp;
-use mise_config::skills::{self, ROOT_PATH, SkillDecl, group_dir};
+use mise_config::skills::{ROOT_PATH, SkillDecl, group_dir};
 
 use super::add::is_not_found;
-use super::{Declaration, Pin, is_global_config};
+use super::{Declaration, Origin, Pin, is_global_config};
 use crate::config::Config;
 use crate::config::config_file::config_root::config_root;
 use crate::lockfile::Lockfile;
@@ -60,9 +60,13 @@ pub(super) struct Truncated {
 }
 
 /// List one directory, refusing a listing that may have been cut short.
-async fn list(api_url: &str, repo: &str, commit: &str, dir: &str) -> Result<github::RepoDir> {
-    let listing = github::list_repo_dir(api_url, repo, commit, skills::dir_in_repo(dir)).await?;
-    if listing.entries.len() >= packslip::CONTENTS_API_LIMIT {
+async fn list(origin: &Origin, commit: &str, dir: &str) -> Result<github::RepoDir> {
+    let listing = origin.list_dir(commit, dir).await?;
+    let repo = origin.repo();
+    // only GitHub cuts a listing short; git gives the whole tree
+    if matches!(origin, Origin::GitHub { .. })
+        && listing.entries.len() >= packslip::CONTENTS_API_LIMIT
+    {
         return Err(Truncated {
             dir: dir.to_string(),
             repo: repo.to_string(),
@@ -92,13 +96,9 @@ pub(super) struct ChildListing {
 }
 
 /// The direct children of `dir` that hold a SKILL.md.
-pub(super) async fn skills_in(
-    api_url: &str,
-    repo: &str,
-    commit: &str,
-    dir: &str,
-) -> Result<DirSkills> {
-    let listing = list(api_url, repo, commit, dir).await?;
+pub(super) async fn skills_in(origin: &Origin, commit: &str, dir: &str) -> Result<DirSkills> {
+    let repo = origin.repo();
+    let listing = list(origin, commit, dir).await?;
     let mut paths = vec![];
     for child in &listing.entries {
         if child.kind != "dir"
@@ -111,7 +111,7 @@ pub(super) async fn skills_in(
             ROOT_PATH => child.name.clone(),
             _ => format!("{dir}/{}", child.name),
         };
-        let child = list(api_url, repo, commit, &path)
+        let child = list(origin, commit, &path)
             .await
             .map_err(|err| ChildListing {
                 path: path.clone(),
@@ -160,7 +160,7 @@ fn member_decl(group: &SkillDecl, dir: &str, name: &str) -> Option<SkillDecl> {
         ROOT_PATH => name.to_string(),
         _ => format!("{dir}/{name}"),
     };
-    let mut decl = SkillDecl::new(name, group.repo_spec(), &path, group.git_ref.as_deref()).ok()?;
+    let mut decl = SkillDecl::new(name, &group.source, &path, group.git_ref.as_deref()).ok()?;
     decl.path = Some(path);
     decl.version = group.version.clone();
     decl.dirs = group.dirs.clone();
@@ -219,7 +219,7 @@ impl Declaration {
         let repo = self.decl.repo();
         let dir = self.group_dir().unwrap_or_else(|| ROOT_PATH.to_string());
         let mut names = vec![];
-        let paths = match skills_in(&self.api_url()?, repo, commit, &dir).await {
+        let paths = match skills_in(&self.origin()?, commit, &dir).await {
             Ok(found) => found.paths,
             Err(err) if held && is_not_found(&err) => vec![],
             Err(err) => return Err(err),

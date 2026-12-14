@@ -8,7 +8,7 @@ description: Rules for adding a new tool or shorthand to mise's `registry/` — 
 **Most new registry additions from agents get rejected.** Before adding a new tool to `registry/`, understand the rules:
 
 - **mise does not host self-written, personal, niche, or low-popularity tools.** The registry is curated for tools that are _already_ widely used. "It works" or "it has tests" is not the bar.
-- **There is a high bar for new registry additions: tools generally need thousands of GitHub stars, not hundreds.** jdx will reject projects that do not meet this popularity bar and will not give a reason. Per [contributing/registry.md](../../../docs/contributing/registry.md): "@jdx won't explain why a given tool wasn't accepted." There is no appeal, no checklist, no second chance — the PR is closed and that's it.
+- **There is a high bar for new registry additions: tools generally need at least 5,000 GitHub stars; one or two thousand is not enough.** jdx will reject projects that do not meet this popularity bar and will not give a reason. Per [contributing/registry.md](../../../docs/contributing/registry.md): "@jdx won't explain why a given tool wasn't accepted." There is no appeal, no checklist, no second chance — the PR is closed and that's it.
 - **Wasted PRs are the default outcome** for tools the agent or user has not vetted against this bar. Do not submit one speculatively.
 
 ## Required check for new registry additions
@@ -21,7 +21,7 @@ Before adding a new tool or shorthand to `registry/`, verify that it meets the p
    - Download counts on relevant package registries (npm `npmjs.com/package/x`, crates.io, PyPI, Homebrew analytics, etc.)
    - Whether the project shows up in third-party docs, awesome-lists, or other tools
 2. **Apply the bar.** Skip personal or internal tools, forks, and tools with a small audience. Look for:
-   - GitHub stars in the thousands, not hundreds
+   - At least 5,000 GitHub stars
    - Active maintenance (recent releases, not abandoned)
    - Real third-party usage (referenced in docs, blog posts, other tools, package registries)
    - Recognizable in its ecosystem

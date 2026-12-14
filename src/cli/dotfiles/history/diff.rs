@@ -65,7 +65,7 @@ impl HistoryDiff {
             bail!("comparing checkpoints requires git");
         };
         let path = self.path.as_deref().map(display_arg);
-        let (from, to, label) =
+        let (from, to, label, sides) =
             if self.operation {
                 if self.b.is_some() {
                     bail!("--operation takes at most one checkpoint reference");
@@ -97,6 +97,7 @@ impl HistoryDiff {
                         "operation {}: checkpoint {} -> {}",
                         outcome.id, before.id, outcome.id
                     ),
+                    (checkpoint_name(before.id), checkpoint_name(outcome.id)),
                 )
             } else {
                 match (&self.a, &self.b) {
@@ -108,6 +109,7 @@ impl HistoryDiff {
                             tree,
                             current,
                             format!("checkpoint {} -> working tree", latest.id),
+                            (checkpoint_name(latest.id), "the working tree".into()),
                         )
                     }
                     (Some(a), None) => {
@@ -115,11 +117,16 @@ impl HistoryDiff {
                         let previous = entries.iter().rev().find(|entry| {
                             entry.id < a.id && entry.checkpoint.tree.snapshot.is_some()
                         });
-                        let previous = match previous {
-                            Some(previous) => tree_of(previous)?,
-                            None => repo.empty_object("tree")?,
+                        let (previous, name) = match previous {
+                            Some(previous) => (tree_of(previous)?, checkpoint_name(previous.id)),
+                            None => (repo.empty_object("tree")?, "an empty tree".into()),
                         };
-                        (previous, tree_of(&a)?, format!("checkpoint {}", a.id))
+                        (
+                            previous,
+                            tree_of(&a)?,
+                            format!("checkpoint {}", a.id),
+                            (name, checkpoint_name(a.id)),
+                        )
                     }
                     (Some(a), Some(b)) => {
                         let a = super::resolve(a, &entries, path.as_deref())?;
@@ -128,6 +135,7 @@ impl HistoryDiff {
                             tree_of(&a)?,
                             tree_of(&b)?,
                             format!("checkpoint {} -> {}", a.id, b.id),
+                            (checkpoint_name(a.id), checkpoint_name(b.id)),
                         )
                     }
                 }
@@ -160,6 +168,7 @@ impl HistoryDiff {
                 stream: self.patch,
                 color: console::colors_enabled(),
                 paths,
+                sides: Some(sides),
             },
         )?;
         if result.changed {
@@ -174,6 +183,10 @@ impl HistoryDiff {
         }
         Ok(())
     }
+}
+
+fn checkpoint_name(id: impl std::fmt::Display) -> String {
+    format!("checkpoint {id}")
 }
 
 fn tree_of(entry: &crate::system::history::store::Entry) -> Result<String> {
