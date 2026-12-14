@@ -1655,23 +1655,34 @@ async fn check_shared_changes(
         return Ok(());
     }
     let files = config.monorepo_lockfile_union().await?.config_files;
-    let writers = entries(config, &files, true, false, |p| writes(config, p, path))?;
-    // A directory entry nothing has listed has no members yet, but it takes
-    // this skill if it names the directory, unless its project declares one.
-    let unlisted = writers
-        .iter()
-        .filter(|d| d.is_group() && d.members().is_none())
-        .filter(|group| {
-            !writers.iter().any(|d| {
-                !d.is_group()
-                    && d.member.is_none()
-                    && d.name == declaration.name
-                    && config_root(&d.config) == config_root(&group.config)
-            })
-        })
-        .filter_map(|group| group.member(config, &declaration.name, pin))
-        .collect_vec();
-    let alike = writers.iter().chain(&unlisted).filter(|d| {
+    let mut writers = entries(config, &files, true, false, |p| writes(config, p, path))?;
+    // A directory entry nothing has listed has no skills yet. If one would
+    // take this skill at the new commit, list them all, so that the precedence
+    // an install gives them says which of them are used.
+    let takes_it = |d: &Declaration| {
+        d.is_group()
+            && d.members().is_none()
+            && d.decl.changes_files()
+            && d.member(config, &declaration.name, pin)
+                .is_some_and(|m| m.lock_key() == declaration.lock_key())
+    };
+    if writers.iter().any(takes_it) {
+        for group in writers
+            .iter_mut()
+            .filter(|d| d.is_group() && d.members().is_none())
+        {
+            let pin = match group.known() {
+                Some(pin) => pin,
+                None => group.resolve(None, None, None).await?,
+            };
+            let names = group
+                .list_members(&pin.commit, group.locked.is_some())
+                .await?;
+            group.settled = Some(group::Listed { pin, names });
+        }
+        writers = group::expand(config, writers, true, false)?;
+    }
+    let alike = writers.iter().filter(|d| {
         d.config != declaration.config
             && !d.is_group()
             && d.decl.changes_files()
