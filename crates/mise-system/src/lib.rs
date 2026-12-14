@@ -2868,28 +2868,54 @@ pub fn attach_snap_options(
     Ok(())
 }
 
-/// Attach the formula options the written file declares to the brew requests of
-/// `use`, for the same reason as [`attach_snap_options`]. `written` are the
-/// `(key, version)` entries `use` writes: options are read from the file as it
-/// will be, where those entries are present.
+/// Attach the configured formula options to the brew requests of `use`, as a
+/// later apply would read them: every loaded config, with the file at `path`
+/// as `use` will write it. `declared` are that file's entries, `written` the
+/// `(key, version)` entries being written, which become present. Unlike snap
+/// options these are inherited, since they also decide how a dependency that
+/// another config declares is built.
 #[cfg(unix)]
 pub fn attach_formula_options(
+    config: &Config,
+    path: &Path,
+    global: bool,
     declared: &IndexMap<String, PackageTomlConfig>,
     written: &[(String, String)],
     mgrs: &mut [ManagerPackages],
 ) {
-    let mut declared = declared.clone();
+    let mut target = declared.clone();
     for (key, version) in written {
-        match declared.get_mut(key) {
+        match target.get_mut(key) {
             Some(PackageTomlConfig::Options(options)) => {
                 options.state = mise_config::packages::PackageDesiredStateTomlConfig::Present;
             }
             _ => {
-                declared.insert(key.clone(), PackageTomlConfig::Version(version.clone()));
+                target.insert(key.clone(), PackageTomlConfig::Version(version.clone()));
             }
         }
     }
-    let formula_options = configured_formula_options(&declared, true);
+    let config_files = config.config_files();
+    let is_target = |file: &Path| {
+        mise_util::file::desymlink_path(file) == mise_util::file::desymlink_path(path)
+    };
+    let loaded = config_files.keys().any(|file| is_target(file));
+    let mut merged = IndexMap::new();
+    // a new global file ranks below everything loaded, any other new one above
+    if !loaded && global {
+        merged.extend(target.clone());
+    }
+    // config_files is ordered local -> global; reverse for global -> local
+    for (file, cf) in config_files.iter().rev() {
+        if is_target(file) {
+            merged.extend(target.clone());
+        } else if let Some(sys) = cf.bootstrap_config() {
+            merged.extend(sys.packages);
+        }
+    }
+    if !loaded && !global {
+        merged.extend(target);
+    }
+    let formula_options = configured_formula_options(&merged, true);
     for mp in mgrs.iter_mut().filter(|mp| mp.manager.name() == "brew") {
         match &mut mp.options {
             ManagerPackageOptions::Brew {
