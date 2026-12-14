@@ -281,7 +281,10 @@ mise recognizes its export by the `__MISE_GITHUB_OAUTH_EXPORT` variable it sets
 beside it, which holds the variable's name, the host and a SHA-256 hash of the
 token, not the token. If you set the variable to another value yourself, it is
 your token again and applies to every host. Other programs do not read the
-marker: to `gh` or a script, the export is an ordinary `GITHUB_TOKEN`.
+marker: to `gh` or a script, the export is an ordinary `GITHUB_TOKEN`. Where
+mise passes on only part of the environment, as `mise env --redacted` and a
+sandbox with `deny_env` do, the marker goes with the token: if you copy the
+token into another environment yourself, copy the marker too to keep it bound.
 
 `mise token github --oauth --raw` prints the token for a command that needs the
 value. Copying it into `MISE_GITHUB_TOKEN` makes that variable win over OAuth

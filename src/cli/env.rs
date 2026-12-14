@@ -7,6 +7,7 @@ use std::{
 use crate::args::ToolArg;
 use crate::config::Config;
 use crate::env_diff::EnvMap;
+use crate::github::oauth::EXPORT_MARKER_ENV;
 use crate::shell::{ShellType, get_shell};
 use crate::toolset::{InstallOptions, Toolset, ToolsetBuilder};
 use crate::wildcard::wildcard_match;
@@ -165,7 +166,7 @@ impl Env {
         let mut env = ts.env_with_path(config).await?;
 
         if let Some(keys) = redacted_keys {
-            env.retain(|k, _| keys.matches(k));
+            keys.retain(&mut env);
         }
 
         miseprintln!("{}", serde_json::to_string_pretty(&env)?);
@@ -231,7 +232,16 @@ impl Env {
             });
 
         if let Some(keys) = redacted_keys {
+            let marker = keys.export_marker(
+                res.iter()
+                    .filter_map(|(k, v)| Some((k.as_str(), v.get("value")?.as_str()))),
+            );
+            let marker_entry = res.remove(EXPORT_MARKER_ENV);
             res.retain(|k, _| keys.matches(k));
+            if let (Some(marker), Some(mut entry)) = (marker, marker_entry) {
+                entry.insert("value", marker);
+                res.insert(EXPORT_MARKER_ENV.to_string(), entry);
+            }
         }
 
         miseprintln!("{}", serde_json::to_string_pretty(&res)?);
@@ -249,7 +259,7 @@ impl Env {
         let (mut env, mut env_remove) = ts.env_with_path_and_removals(config).await?;
 
         if let Some(keys) = redacted_keys {
-            env.retain(|k, _| keys.matches(k));
+            keys.retain(&mut env);
             env_remove.retain(|k| keys.matches(k));
         }
 
@@ -266,7 +276,7 @@ impl Env {
 
     fn output_dotenv(&self, mut env: EnvMap, redacted_keys: &Option<RedactedKeys>) -> Result<()> {
         if let Some(keys) = redacted_keys {
-            env.retain(|k, _| keys.matches(k));
+            keys.retain(&mut env);
         }
 
         // Render everything first so one unrepresentable name does not leave a partial file.
@@ -291,6 +301,8 @@ impl Env {
     ) -> Result<()> {
         let mut env = ts.env_with_path(config).await?;
 
+        // Values are printed without their names, so there is no token here
+        // for a marker to bind.
         if let Some(keys) = redacted_keys {
             env.retain(|k, _| keys.matches(k));
         }
@@ -316,6 +328,27 @@ impl RedactedKeys {
                 .patterns
                 .iter()
                 .any(|pattern| wildcard_match(key, pattern))
+    }
+
+    /// Reduces `env` to the selected variables. A GitHub OAuth token mise exported keeps the
+    /// marker that binds it to its host: the output is made to be loaded into another
+    /// environment, and a mise that finds the token there without its marker would take it for
+    /// one the user set, for every host.
+    fn retain(&self, env: &mut EnvMap) {
+        let marker = self.export_marker(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        env.retain(|k, _| self.matches(k));
+        if let Some(marker) = marker {
+            env.insert(EXPORT_MARKER_ENV.to_string(), marker);
+        }
+    }
+
+    /// The part of the OAuth export marker among `vars` that binds a variable this selects.
+    fn export_marker<'a>(
+        &self,
+        vars: impl Iterator<Item = (&'a str, &'a str)> + Clone,
+    ) -> Option<String> {
+        let (_, marker) = vars.clone().find(|(k, _)| *k == EXPORT_MARKER_ENV)?;
+        crate::github::oauth::marker_for_kept(marker, vars.filter(|(k, _)| self.matches(k)))
     }
 }
 
@@ -343,6 +376,63 @@ fn fallback_shell() -> ShellType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn redacted_keys(patterns: &[&str]) -> RedactedKeys {
+        RedactedKeys {
+            patterns: patterns.iter().map(|p| p.to_string()).collect(),
+            exclusions: BTreeSet::new(),
+        }
+    }
+
+    /// `--redacted` output that keeps an exported OAuth token keeps the binding beside it, and
+    /// nothing else of the marker.
+    #[test]
+    fn redacted_output_keeps_the_marker_of_an_oauth_token_it_keeps() {
+        let insert_export = crate::github::oauth::test_support::insert_export;
+        let mut full = EnvMap::new();
+        insert_export(&mut full, "GITHUB_TOKEN", "api.github.com", "ghu-exported");
+        let one_binding = full[EXPORT_MARKER_ENV].clone();
+        insert_export(
+            &mut full,
+            "OTHER_TOKEN",
+            "github.mycompany.com",
+            "ghu-other",
+        );
+        full.insert("DB_PASSWORD".to_string(), "hunter2".to_string());
+        full.insert("EDITOR".to_string(), "vi".to_string());
+
+        let mut env = full.clone();
+        redacted_keys(&["GITHUB_TOKEN", "DB_*"]).retain(&mut env);
+        assert_eq!(
+            env,
+            EnvMap::from([
+                ("DB_PASSWORD".to_string(), "hunter2".to_string()),
+                ("GITHUB_TOKEN".to_string(), "ghu-exported".to_string()),
+                (EXPORT_MARKER_ENV.to_string(), one_binding),
+            ])
+        );
+
+        // No exported token is selected: no marker.
+        let mut env = full.clone();
+        redacted_keys(&["DB_*"]).retain(&mut env);
+        assert_eq!(env.keys().collect::<Vec<_>>(), ["DB_PASSWORD"]);
+
+        // The variable holds a token the user set, which the marker does not describe.
+        let mut env = full.clone();
+        env.insert("GITHUB_TOKEN".to_string(), "ghp-user".to_string());
+        redacted_keys(&["GITHUB_TOKEN"]).retain(&mut env);
+        assert_eq!(env.keys().collect::<Vec<_>>(), ["GITHUB_TOKEN"]);
+
+        // A pattern that selects the marker itself still leaves only the kept bindings.
+        let mut env = full.clone();
+        redacted_keys(&["OTHER_TOKEN", "__MISE_*"]).retain(&mut env);
+        let marker = &env[EXPORT_MARKER_ENV];
+        assert!(
+            marker.ends_with(":OTHER_TOKEN:github.mycompany.com"),
+            "{marker}"
+        );
+        assert!(!marker.contains(":GITHUB_TOKEN:"), "{marker}");
+    }
 
     /// Asserted on the output rather than on the enum, which would only restate the `cfg!` above.
     /// What matters is that the syntax is one the platform's shell can run.

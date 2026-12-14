@@ -122,6 +122,38 @@ unset GITHUB_TOKEN
 assert "mise x --deny-env --allow-env GITHUB_TOKEN -- printenv GITHUB_TOKEN" "ghu-native-oauth-token"
 assert "mise x --deny-env --allow-env GITHUB_TOKEN -- mise token github github.com" "github.com: (none)"
 
+# `mise env --redacted` prints only the variables marked for redaction. A token
+# it prints keeps its binding, so a shell that evals the output does not hold
+# the token as one for every host
+cat >mise.toml <<'EOF'
+redactions = ["GITHUB_TOKEN"]
+EOF
+assert_contains "mise env --redacted --shell bash" "export GITHUB_TOKEN=ghu-native-oauth-token"
+assert_contains "mise env --redacted --shell bash" "export $MARKER="
+assert_contains "mise env --redacted --json" ":GITHUB_TOKEN:127.0.0.1"
+assert_contains "mise env --redacted --json-extended" ":GITHUB_TOKEN:127.0.0.1"
+assert "mise env --redacted --values" "ghu-native-oauth-token"
+cat >eval-redacted.sh <<'EOF'
+eval "$(mise env --redacted --shell bash)"
+mise token github github.com
+EOF
+assert "bash eval-redacted.sh" "github.com: (none)"
+rm mise.toml eval-redacted.sh
+
+# A script that loads saved `mise env` output puts a token and its marker into
+# the environment mise builds. An export under another name keeps that binding
+mise env --shell bash | grep -E "^export (GITHUB_TOKEN|$MARKER)=" >saved-env.sh
+cat >mise.toml <<'EOF'
+[env]
+_.source = "saved-env.sh"
+EOF
+assert "$OTHER_NAME mise x -- printenv GITHUB_TOKEN MISE_GITHUB_TOKEN" "ghu-native-oauth-token
+ghu-native-oauth-token"
+assert_contains "$OTHER_NAME mise x -- printenv $MARKER" ":GITHUB_TOKEN:127.0.0.1"
+assert_contains "$OTHER_NAME mise x -- printenv $MARKER" ":MISE_GITHUB_TOKEN:127.0.0.1"
+assert_token_stays_with_its_host "$OTHER_NAME mise x --"
+rm mise.toml saved-env.sh
+
 # A shell that evals `mise env` keeps the token and its marker with no record
 # that mise set them. Once the token is refreshed, `mise exec` replaces both, and
 # the older token it replaced is not the user's token for every host.
