@@ -136,6 +136,34 @@ assert_contains "mise run //packages/app:mtime" "checked"
 assert_contains "mise run //packages/app:mtime 2>&1" "$skipped"
 unset MISE_TASK_SOURCE_FRESHNESS_HASH_CONTENTS
 
+# Going back to an earlier set of upstream projects runs the task again, although the
+# baseline of that set is still there.
+export MISE_TASK_SOURCE_FRESHNESS_HASH_CONTENTS=0
+echo '{ "name": "app", "version": "1.0.0", "dependencies": { "lib": "*" } }' >packages/app/package.json
+assert_contains "mise run //packages/app:mtime" "checked"
+assert_contains "mise run //packages/app:mtime 2>&1" "$skipped"
+unset MISE_TASK_SOURCE_FRESHNESS_HASH_CONTENTS
+
+# Glob characters in an upstream directory name stay literal.
+mkdir -p "packages/odd[1]"
+echo '{ "name": "odd", "version": "1.0.0" }' >"packages/odd[1]/package.json"
+echo '{ "name": "app", "version": "1.0.0", "dependencies": { "odd": "*" } }' >packages/app/package.json
+cat <<'EOF' >packages/app/mise.toml
+[tasks.odd]
+run = "echo checked"
+sources = ["^package.json"]
+EOF
+assert_contains "mise run //packages/app:odd" "checked"
+assert_contains "mise run //packages/app:odd 2>&1" "$skipped"
+echo '{ "name": "odd", "version": "1.0.1" }' >"packages/odd[1]/package.json"
+assert_contains "mise run //packages/app:odd" "checked"
+cat <<'EOF' >packages/app/mise.toml
+[tasks.mtime]
+run = "echo checked && touch out"
+sources = ["src/**", "^src/**"]
+outputs = ["out"]
+EOF
+
 # An invalid entry is an error rather than a pattern that matches nothing.
 cat <<'EOF' >packages/core/mise.toml
 [tasks.check]

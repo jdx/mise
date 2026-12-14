@@ -2167,7 +2167,7 @@ impl Task {
         tasks: &BTreeMap<String, &Task>,
         visited: &mut HashSet<String>,
     ) -> Result<Vec<Task>> {
-        if let Some(err) = &self.workspace_dependency_error {
+        if let Some(err) = self.workspace_error() {
             bail!("{err}");
         }
         let mut depends: Vec<Task> = self
@@ -2202,7 +2202,7 @@ impl Task {
     ) -> Result<ResolvedTaskDependencies> {
         use crate::task::TaskLoadContext;
 
-        if let Some(err) = &self.workspace_dependency_error {
+        if let Some(err) = self.workspace_error() {
             bail!("{err}");
         }
         let tasks_to_run: HashSet<&Task> = tasks_to_run.iter().collect();
@@ -2467,14 +2467,25 @@ impl Task {
         self.upstream_sources = Some(UpstreamSources {
             dirs,
             unexpanded: self.sources.clone(),
+            error: None,
         });
         self.expand_upstream_sources_or_record(config).await;
     }
 
     pub(crate) async fn expand_upstream_sources_or_record(&mut self, config: &Arc<Config>) {
-        if let Err(err) = self.expand_upstream_sources(config).await {
-            self.workspace_dependency_error = Some(format!("{err:#}"));
+        let error = self.expand_upstream_sources(config).await.err();
+        if let Some(upstream) = &mut self.upstream_sources {
+            upstream.error = error.map(|err| format!("{err:#}"));
         }
+    }
+
+    /// Why this task cannot run: its `^task` dependencies or `^glob` sources are unknown.
+    fn workspace_error(&self) -> Option<&str> {
+        self.workspace_dependency_error.as_deref().or_else(|| {
+            self.upstream_sources
+                .as_ref()
+                .and_then(|upstream| upstream.error.as_deref())
+        })
     }
 
     /// Expands each `^glob` in the recorded sources to `glob` in every upstream project,
@@ -2495,8 +2506,11 @@ impl Task {
             .dirs
             .map_err(|reason| eyre!("{reason}"))
             .wrap_err_with(|| context.clone())?;
-        let task_dir = self.dir(config).await.wrap_err_with(|| context.clone())?;
-        let task_dir = file::desymlink_path(&task_dir.unwrap_or_default());
+        // The directory the up-to-date check resolves `sources` from.
+        let task_dir = task_source_checker::task_cwd(self, config)
+            .await
+            .wrap_err_with(|| context.clone())?;
+        let task_dir = file::desymlink_path(&task_dir);
         let dirs = dirs
             .iter()
             .map(|dir| relative_source_dir(&task_dir, dir))
@@ -5141,6 +5155,9 @@ pub(crate) struct UpstreamSources {
     /// Absolute project directories, or why they are unknown.
     dirs: Result<Vec<PathBuf>, String>,
     unexpanded: Vec<String>,
+    /// Why the last expansion failed. Kept apart from `workspace_dependency_error`
+    /// because expanding again, with another `dir`, can succeed.
+    error: Option<String>,
 }
 
 impl UpstreamSources {
@@ -5464,6 +5481,30 @@ mod tests {
         /// The reported shape: a task template's var reads a value the task supplies, which
         /// the task declares after it. Fails before the fix, where `wrap` renders first and
         /// takes the `default()` branch.
+        #[test]
+        fn upstream_sources_keep_leading_pattern_characters_literal() {
+            use crate::task::expand_upstream_sources;
+
+            let dirs = ["", "!pkg", "#pkg", "../lib"].map(String::from);
+            let mut sources = vec!["^src/**".to_string(), "!^!draft".to_string()];
+
+            expand_upstream_sources(&mut sources, &dirs).unwrap();
+
+            assert_eq!(
+                sources,
+                [
+                    "src/**",
+                    "./!pkg/src/**",
+                    "./#pkg/src/**",
+                    "../lib/src/**",
+                    "!./!draft",
+                    "!./!pkg/!draft",
+                    "!./#pkg/!draft",
+                    "!../lib/!draft",
+                ]
+            );
+        }
+
         #[test]
         fn a_literal_binds_before_the_var_that_reads_it() {
             assert_eq!(
