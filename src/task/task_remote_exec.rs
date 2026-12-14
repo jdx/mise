@@ -197,8 +197,19 @@ impl RemoteExec {
         tmp: PathBuf,
     ) -> Result<Self> {
         let mut root: Option<PathBuf> = None;
-        let defined = config.tasks().await?;
         for task in tasks {
+            // The host loads a task by its name, as the config defines it. Checked on
+            // the declaration, which is there for a dependency in another config of a
+            // monorepo too, and for a task that only groups its dependencies.
+            let edges = task.depends.iter().chain(&task.depends_post);
+            if let Some(edge) = edges.filter(|_| !no_deps).find(|edge| !edge.env.is_empty()) {
+                bail!(
+                    "task {} cannot run with --on: task {} sets environment variables for it (`depends = [\"NAME=value {}\"]`), which the host would not see",
+                    edge.task,
+                    task.name,
+                    edge.task
+                );
+            }
             if task.run().is_empty() && task.file.is_none() {
                 // Only groups its dependencies: nothing of it runs anywhere. Its
                 // daemons would still start here, for dependencies that run there.
@@ -209,17 +220,6 @@ impl RemoteExec {
             }
             if let Some(why) = unsupported(task) {
                 bail!("task {} cannot run with --on: {why}", task.name);
-            }
-            // The host loads the task by its name, as the config defines it.
-            if defined
-                .get(&task.name)
-                .is_some_and(|defined| task.env.0.len() > defined.env.0.len())
-            {
-                bail!(
-                    "task {} cannot run with --on: the task that depends on it sets environment variables for it (`depends = [\"NAME=value {}\"]`), which the host would not see",
-                    task.name,
-                    task.name
-                );
             }
             let dir = task_cwd(task, config).await?;
             let task_root = task_source_match_root(&dir, config);
@@ -237,6 +237,18 @@ impl RemoteExec {
             if workspace_path(root, &dir).is_none() {
                 bail!(
                     "task {} cannot run with --on: its directory {} is outside {}",
+                    task.name,
+                    display_path(&dir),
+                    display_path(root)
+                );
+            }
+            // also where the directory really is: one linked to somewhere else is not
+            // a directory of the project
+            if fs::canonicalize(&dir)
+                .is_ok_and(|real| !fs::canonicalize(root).is_ok_and(|root| real.starts_with(root)))
+            {
+                bail!(
+                    "task {} cannot run with --on: its directory {} is a link that leaves {}",
                     task.name,
                     display_path(&dir),
                     display_path(root)
@@ -299,7 +311,7 @@ impl RemoteExec {
         let session = session.wrap_err("the connection to the host was given up")??;
         if !session.same_platform() {
             warn!(
-                "remote host '{}' is {}, not this machine's {}-{}: what the tasks build there is for that platform, and their results are not stored in this machine's task cache",
+                "remote host '{}' is {}, not this machine's {}-{}: what the tasks build there is for that platform",
                 session.name(),
                 session.platform(),
                 std::env::consts::OS,
@@ -315,11 +327,12 @@ impl RemoteExec {
             .ok_or_else(|| eyre!("the host's workspace was not kept"))
     }
 
-    /// Whether a task that ran on the host produced what it would have produced here, so
-    /// that its result may be stored under this machine's cache key. False until a task
-    /// has connected.
-    pub(crate) fn same_platform(&self) -> bool {
-        self.session.get().is_some_and(TaskHost::same_platform)
+    /// End what the task of `job` still runs on the host, after its command here ended
+    /// without the task ending there.
+    pub(crate) async fn stop(&self, job: &RemoteJob) {
+        if let Some(session) = self.session.get() {
+            session.stop(Some(&job.id)).await;
+        }
     }
 
     /// Send what `task` reads and build the command that runs it on the host.
@@ -550,6 +563,13 @@ impl RemoteExec {
                     files.insert(path, output);
                 }
             }
+        }
+        // The directory `mise run` was started in, where the host's mise starts too,
+        // also when nothing that is sent lies in it.
+        if !self.cwd.is_empty() {
+            files
+                .entry(self.cwd.clone())
+                .or_insert_with(|| self.root.join(&self.cwd));
         }
         // Sources were checked as they were listed; the config files and the outputs
         // are held to the same: nothing is read through a link that leaves the project.

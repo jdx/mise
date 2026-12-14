@@ -29,7 +29,7 @@ node = "24"
 
 [tasks.build]
 run = ["npm ci", "npm run build"]
-sources = ["package.json", "package-lock.json", "src/**"]
+sources = ["package.json", "package-lock.json", "index.html", "src/**"]
 outputs = ["dist"]
 ```
 
@@ -185,6 +185,10 @@ can run at the same time do so over the same SSH connection.
 A task sees the outputs of its direct dependencies. To read a file that a
 dependency of a dependency wrote, list it in `sources`.
 
+The tasks of one run share the directory on the host, as they share the project
+on your machine. What a task changes or deletes there is what the later tasks of
+the run find, and only its declared `outputs` come back.
+
 ## Tools and `[deps]`
 
 The mise on the host reads the config files that were sent and installs the
@@ -215,9 +219,10 @@ rendered on the host, so <code v-pre>{{ env.HOME }}</code> is the SSH user's hom
 directory.
 
 - Your shell's environment is not sent. The exception is a variable the task
-  names in [`cache.env`](/tasks/caching.html#environment-variables-and-cache-keys)
-  or `task_config.global_env`: it decides the task's result, so the host gets
-  your value for it, or has it unset when it is unset here. The values travel in
+  names in [`cache.env`](/tasks/caching.html#environment-variables-and-cache-keys),
+  to which `task_config.global_env` adds its names for a task that has a `cache`
+  table: it decides the task's result, so the host gets your value for it, or
+  has it unset when it is unset here. The values travel in
   a file that only the SSH user can read and that is removed before the task
   starts. They are never part of a command line.
 - A file that `[env]` loads, such as `_.file = ".env"`, is on the host only when
@@ -240,30 +245,34 @@ whether to run them. Before a task is sent, mise checks its
 your machine. A task that is up to date or has a cache entry is skipped or
 restored without a connection.
 
-After a task ran on the host and its outputs are back, mise records it as it
-records a local run. For a cached task it stores the outputs and the log under
-the task's key, so a later run finds them, with or without `--on`:
+After a task ran on the host and its outputs are back, mise records the task as
+up to date, as it does after a local run. It does not store the result in the
+artifact cache: the cache key holds what your machine resolved (its platform,
+the values your config renders to), and the outputs are what the host made of
+its own. A later run without `--on` therefore runs a cached task on your machine
+once, and stores that:
 
 ```sh
-mise run --on devbox build   # runs on devbox, stores the result here
+mise run --on devbox build   # runs on devbox
 rm -rf dist
-mise run build               # restored outputs from cache 7ede…
+mise run build               # runs here, and stores the result
+rm -rf dist
+mise run --on devbox build   # restored outputs from cache 7ede…, no connection
 ```
 
 ### A host on another platform
 
-The cache key holds your machine's operating system and architecture. When the
-host has another one, mise warns once per run, and does not store the results of
-that run in the task cache:
+When the host has another operating system or architecture than your machine,
+mise warns once per run:
 
 ```text
-mise WARN  remote host 'devbox' is linux-x86_64, not this machine's macos-aarch64: what the tasks build there is for that platform, and their results are not stored in this machine's task cache
+mise WARN  remote host 'devbox' is linux-x86_64, not this machine's macos-aarch64: what the tasks build there is for that platform
 ```
 
 The outputs still come back, and they are the host's: a binary built on a Linux
-host is a Linux binary in your working tree. A task without the artifact cache
-counts as up to date afterwards, since its outputs are newer than its sources;
-run it with `--force` to build it for your own machine.
+host is a Linux binary in your working tree. The task counts as up to date
+afterwards, since its outputs are newer than its sources; run it with `--force`
+to build it for your own machine.
 
 ## Output, timeouts and Ctrl-C
 
@@ -274,7 +283,8 @@ prints on the host while it installs tools arrives on stderr.
 
 A task's [`retry`](/tasks/task-configuration.html#retry) and `--retry` are
 counted on your machine: each attempt sends what changed and runs the task on
-the host once more.
+the host once more. Before that, mise ends what the failed attempt still runs
+on the host, as a `timeout` leaves the task running there.
 
 A task's `timeout`, `--timeout`, and Ctrl-C end the SSH client, which a task
 without a terminal does not notice. Before mise removes the directory of the

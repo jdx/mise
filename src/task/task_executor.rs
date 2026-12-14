@@ -1612,6 +1612,7 @@ impl TaskExecutor {
                         host,
                         &dependency_state.source_dependencies,
                         &mut confirm_guard,
+                        attempt <= retries,
                         exec_ctx,
                     ))
                     .await?;
@@ -1783,8 +1784,9 @@ impl TaskExecutor {
                     display_path(&source)
                 );
                 None
-            } else if host.is_some_and(|host| !host.same_platform()) {
-                // The key says this machine's platform, and the outputs are the host's:
+            } else if host.is_some() {
+                // The key holds what this machine resolved (its platform, the values its
+                // config renders to), and the outputs are what the host made of its own:
                 // nothing is stored under it, and it no longer describes the working tree.
                 if let Err(err) = cache.clear_current() {
                     warn!(
@@ -2666,6 +2668,7 @@ impl TaskExecutor {
         host: &crate::task::task_remote_exec::RemoteExec,
         dependencies: &[Task],
         guard: &mut Option<RuntimeLockGuard<'static>>,
+        retried_on_failure: bool,
         ctx: TaskExecContext<'_>,
     ) -> Result<()> {
         let task = ctx.task;
@@ -2685,21 +2688,32 @@ impl TaskExecutor {
             on_host: true,
             ..ctx
         };
-        self.exec_program(&job.program, &job.args, false, None, None, on_host)
-            .await?;
-        Self::check_interruption(ctx.allow_during_interruption)?;
-        host.finish(config, task, job).await?;
-        // What a host of another platform built is not what any cache key of this
-        // machine describes, also when this run does not look at the cache
-        // (`--task-cache off`) and so has no key to clear the marker through.
-        if !host.same_platform()
-            && let Err(err) = TaskArtifactCache::forget_current(task, config).await
+        if let Err(err) = self
+            .exec_program(&job.program, &job.args, false, None, None, on_host)
+            .await
         {
-            warn!(
-                "task {} artifact cache state update failed: {err}",
-                task.name
-            );
+            // What ended is the SSH client. A `timeout` ends it alone, so the task may
+            // still run on the host, in the directory the next attempt uses.
+            if retried_on_failure {
+                host.stop(&job).await;
+            }
+            return Err(err);
         }
+        Self::check_interruption(ctx.allow_during_interruption)?;
+        // What a host built is not what any cache key of this machine describes, also
+        // when this run does not look at the cache (`--task-cache off`) and so has no
+        // key to clear the marker through. Before the outputs are replaced: with the
+        // marker left, a later run would take the host's outputs for its own.
+        TaskArtifactCache::forget_current(task, config)
+            .await
+            .wrap_err_with(|| {
+                format!(
+                    "task {} ran on {}, but its artifact cache state could not be cleared, so its outputs were not fetched",
+                    task.name,
+                    host.name()
+                )
+            })?;
+        host.finish(config, task, job).await?;
         Ok(())
     }
 

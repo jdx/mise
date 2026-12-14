@@ -334,27 +334,37 @@ impl TaskHost {
         Ok(())
     }
 
+    /// End what still runs on the host of the task with the job `id`, or of every
+    /// task, with the processes they started. A run that timed out or was
+    /// interrupted ended its `ssh`, which a task without a terminal does not
+    /// notice. A host without `ps` keeps the task until it next writes output.
+    pub async fn stop(&self, id: Option<&str>) {
+        if self.staging.is_empty() {
+            return;
+        }
+        let session = self.session(true);
+        let mut stop = vec!["sh", "-c", STOP_SCRIPT, "sh", &self.staging, STOP_GRACE];
+        stop.extend(id);
+        let stop = session.output_async(&stop);
+        match tokio::time::timeout(Duration::from_secs(15), stop).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => warn!(
+                "could not stop every process the tasks started on {}: {error:#}",
+                self.host.name
+            ),
+            Err(_) => warn!(
+                "timed out stopping what the tasks started on {}; some of it may still run there",
+                self.host.name
+            ),
+        }
+    }
+
     /// Remove the workspace and end the connection. Failures only warn: the
     /// tasks have already ended one way or the other.
     pub async fn close(&self) {
         let session = self.session(true);
         if !self.staging.is_empty() {
-            // A run that timed out or was interrupted ended its `ssh`, which a
-            // task without a terminal does not notice. A host without `ps`
-            // keeps the task until it next writes output.
-            let stop = ["sh", "-c", STOP_SCRIPT, "sh", &self.staging, STOP_GRACE];
-            let stop = session.output_async(&stop);
-            match tokio::time::timeout(Duration::from_secs(15), stop).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => warn!(
-                    "could not stop every process the tasks started on {}: {error:#}",
-                    self.host.name
-                ),
-                Err(_) => warn!(
-                    "timed out stopping what the tasks started on {}; some of it may still run there",
-                    self.host.name
-                ),
-            }
+            self.stop(None).await;
             let mut cleanup = Err(eyre!("remote cleanup not attempted"));
             for _ in 0..2 {
                 cleanup = session.cleanup(&self.staging).await;
@@ -378,7 +388,8 @@ impl TaskHost {
 const RECORD_PID_SCRIPT: &str = r#"echo "$$" >"$1" && shift && exec "$@""#;
 
 /// Ends every `mise run` that [`RECORD_PID_SCRIPT`] recorded under the staging
-/// directory `$1` and that still runs, with the processes they started. mise
+/// directory `$1` and that still runs, with the processes they started; with a
+/// job id as `$3`, only the one of that job. mise
 /// ends only the task's own process when it is told to stop, so the script
 /// signals the whole of each tree, all of them before it waits for any. What
 /// is left after `$2` tenths of a second is killed, and the script fails when
@@ -390,7 +401,7 @@ const RECORD_PID_SCRIPT: &str = r#"echo "$$" >"$1" && shift && exec "$@""#;
 /// `lstart` leaves it at the first signal.
 const STOP_SCRIPT: &str = r#"staging=$1
 roots=
-for f in "$staging"/pid-*; do
+for f in "$staging"/pid-${3:-*}; do
   test -f "$f" || continue
   p=$(cat "$f")
   case "$p" in '' | *[!0-9]*) continue ;; esac
@@ -414,10 +425,10 @@ list=$(echo $tree | tr ' ' ',')
 running() {
   ps -o pid= -o stat= -o lstart= -p "$list" 2>/dev/null | awk '$2 !~ /^Z/ { $2 = ""; print }'
 }
-running >"$staging/stopping"
+running >"$staging/stopping-${3:-all}"
 kill -TERM $tree 2>/dev/null
 left() {
-  running | grep -Fxf "$staging/stopping" | awk '{ printf "%s ", $1 }'
+  running | grep -Fxf "$staging/stopping-${3:-all}" | awk '{ printf "%s ", $1 }'
 }
 pause() {
   if sleep 0.1 2>/dev/null; then i=$((i + 1)); else sleep 1 && i=$((i + 10)); fi
@@ -511,13 +522,21 @@ mod tests {
 
         // The tasks are children of this test, which does not look at them while
         // the script runs: it must not wait for a process that has ended.
-        let stopped = Command::new("sh")
-            .args(["-c", STOP_SCRIPT, "sh", staging, "1"])
-            .output()
-            .unwrap();
-        assert!(stopped.status.success(), "{stopped:?}");
+        let stop = |job: &[&str]| {
+            let stopped = Command::new("sh")
+                .args(["-c", STOP_SCRIPT, "sh", staging, "1"])
+                .args(job)
+                .output()
+                .unwrap();
+            assert!(stopped.status.success(), "{stopped:?}");
+        };
+        // one job alone, as before the task is tried again
+        let mut deaf = deaf;
+        stop(&["1"]);
         // their stdout closes once the children they started have ended too
         assert!(!asked.wait_with_output().unwrap().status.success());
+        assert!(deaf.try_wait().unwrap().is_none());
+        stop(&[]);
         assert!(!deaf.wait_with_output().unwrap().status.success());
         assert!(other.try_wait().unwrap().is_none());
         other.kill().unwrap();
