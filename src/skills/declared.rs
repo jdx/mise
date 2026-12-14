@@ -1932,7 +1932,9 @@ async fn upgrade_group(
             !d.is_group()
                 && d.lock_key() == member.lock_key()
                 && (d.config == member.config
-                    || pinned_in.is_some() && d.lockfile.as_deref() == pinned_in)
+                    || pinned_in
+                        .zip(d.lockfile.as_deref())
+                        .is_some_and(|(a, b)| lockfile::same_file_path(a, b)))
         });
         for own in alike.unique_by(|d| &d.config) {
             let built = own
