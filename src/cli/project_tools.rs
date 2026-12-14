@@ -160,9 +160,8 @@ async fn resolve(config: &Arc<Config>, request: &ToolRequest) -> Option<(ABacken
         Ok::<_, eyre::Report>((tv.backend()?, tv))
     };
     match resolved.await {
-        // A plugin that is not installed leaves `latest` as it is, which names
-        // no version.
-        Ok((_, tv)) if tv.version == "latest" => None,
+        // `latest` left as it is names no version.
+        Ok((backend, tv)) if tv.version == "latest" || unexpanded(&backend, &tv) => None,
         Ok(item) => Some(item),
         Err(err) => {
             warn!(
@@ -173,4 +172,18 @@ async fn resolve(config: &Arc<Config>, request: &ToolRequest) -> Option<(ABacken
             None
         }
     }
+}
+
+/// Whether `tv` only repeats what was asked: without its plugin, mise cannot
+/// tell whether `1` or `lts` is a version or names one, so only mise.lock can
+/// say which version a request means.
+fn unexpanded(backend: &ABackend, tv: &ToolVersion) -> bool {
+    !tv.resolved_from_lockfile()
+        && matches!(
+            tv.request,
+            ToolRequest::Version { .. } | ToolRequest::Prefix { .. } | ToolRequest::Sub { .. }
+        )
+        && backend
+            .plugin()
+            .is_some_and(|plugin| !plugin.is_installed())
 }

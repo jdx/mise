@@ -77,12 +77,12 @@ zig = [{ version = "latest", os = ["no-such-os"] }, "0.13.0"]
 EOF
 assert "set -o pipefail; mise sbom 2>/dev/null | jq -r '.components[] | [.name, .version // \"none\"] | join(\" \")'" "zig 0.13.0"
 
-# A channel with no concrete version, and a `latest` that nothing can expand, are
-# listed without one beside the tools that did resolve.
+# A channel with no concrete version, and requests that nothing can expand without
+# their plugin, are listed without one beside the tools that did resolve.
 cat <<EOF >mise.toml
 [tools]
 rust = "nightly"
-"asdf:https://github.com/jdx/mise-tiny" = "latest"
+"asdf:https://github.com/jdx/mise-tiny" = ["latest", "prefix:1", "1"]
 zig = "0.13.0"
 EOF
 assert_fail_contains "mise sbom 2>&1" "listed without a version, it did not resolve"
