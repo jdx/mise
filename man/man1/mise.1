@@ -10082,7 +10082,7 @@ Redactions are not applied, and tasks run one at a time. Set the `raw` setting t
 \fB\-\-report\-file\fR \fI<PATH>\fR
 Write a JSON report of every task the run scheduled to this file when the run ends
 
-Written on success, failure, Ctrl\-C and `\-\-timeout`. Each task gets a status (`passed`, `failed`, `cancelled`, `skipped`, `cached` or `not_run`), its exit code, duration and timestamps. Tasks the run starts do not inherit `MISE_TASK_REPORT_FILE`.
+Written on success, failure, Ctrl\-C and `\-\-timeout`. Each task gets a status (`passed`, `flaky`, `failed`, `cancelled`, `skipped`, `cached` or `not_run`), its exit code, duration and timestamps. Tasks the run starts do not inherit `MISE_TASK_REPORT_FILE`.
 .RS
 \fIEnvironment: \fR\fBMISE_TASK_REPORT_FILE\fR
 .RE
@@ -10211,6 +10211,11 @@ With no task name, selects every task with the tag, as if the task were `**`. Th
 Stop the run if it takes longer than this, e.g. 30s or 5m
 
 Overrides the `task.timeout` setting.
+.TP
+\fB\-\-retry\fR \fI<N>\fR
+Run a failed task's commands again, up to N more times
+
+Replaces every task's own `retry`; `\-\-retry 0` turns retries off. A task that fails and then passes is reported as flaky. Experimental.
 .TP
 \fB\-\-lock\-timeout\fR \fI<LOCK_TIMEOUT>\fR
 Fail a task that waits longer than this for a lock, e.g. 30s or 5m

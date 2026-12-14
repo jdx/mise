@@ -117,6 +117,9 @@ pub enum SummaryOutcome {
     Passed,
     /// It failed: everything it printed, in order.
     Failed,
+    /// It passed on this attempt after failing: everything it printed, as the failure is
+    /// worth a look, then one line.
+    Flaky(u32),
     /// mise stopped it because another task failed or the run was
     /// interrupted: one line, since its output says nothing about the cause.
     Cancelled,
@@ -776,6 +779,20 @@ impl OutputHandler {
                 // would run; nothing for a task that only has dependencies.
                 None => KeepOrderState::print_lines(&lines),
             },
+            SummaryOutcome::Flaky(attempt) => {
+                KeepOrderState::print_lines(&lines);
+                if self.quiet(Some(task)) {
+                    return;
+                }
+                let msg = match duration {
+                    Some(Some(d)) => format!(
+                        "flaky: passed on attempt {attempt} in {}",
+                        crate::ui::time::format_duration(d)
+                    ),
+                    _ => format!("flaky: passed on attempt {attempt}"),
+                };
+                prefix_eprintln!(prefix, "{}", style::eyellow(msg));
+            }
             SummaryOutcome::Cancelled if !self.quiet(Some(task)) => {
                 prefix_eprintln!(prefix, "{}", style::edim("cancelled"));
             }

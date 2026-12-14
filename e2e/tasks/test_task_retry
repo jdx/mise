@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export MISE_EXPERIMENTAL=1
+
+# Each task counts its attempts in a file named after it, and passes once the
+# count reaches PASS_ON (never, when it is 0).
+cat <<'EOF' >attempt.sh
+#!/usr/bin/env bash
+n=$(cat "$1.count" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" >"$1.count"
+echo "$1 attempt $n"
+[[ $PASS_ON != 0 && $n -ge $PASS_ON ]]
+EOF
+chmod +x attempt.sh
+
+cat <<'EOF' >mise.toml
+[tasks.flaky]
+retry = 2
+env.PASS_ON = "2"
+run = "./attempt.sh flaky"
+
+[tasks.after]
+depends = ["flaky"]
+run = "echo after ran"
+
+[tasks.broken]
+retry = 1
+env.PASS_ON = "0"
+run = "./attempt.sh broken"
+
+[tasks.plain]
+env.PASS_ON = "2"
+run = "./attempt.sh plain"
+
+[tasks.prompt]
+interactive = true
+retry = 2
+env.PASS_ON = "2"
+run = "./attempt.sh prompt"
+
+[tasks.parent]
+retry = 2
+run = [{ task = "child" }]
+
+[tasks.child]
+retry = 1
+env.PASS_ON = "2"
+run = "./attempt.sh child"
+
+[tasks.caller]
+run = [{ task = "child" }]
+
+[tasks.skipped]
+retry = 1
+skip_if = "true"
+run = "echo never"
+
+[tasks.skip_caller]
+run = [{ task = "skipped" }]
+
+[tasks.group]
+depends = ["after"]
+
+[tasks.fails]
+depends_post = ["cleanup"]
+run = "exit 3"
+
+[tasks.cleanup]
+retry = 1
+env.PASS_ON = "2"
+run = "./attempt.sh cleanup"
+EOF
+
+assert "mise tasks info flaky --json | jq .retry" "2"
+assert "mise tasks info plain --json | jq .retry" "null"
+
+# A task that fails and then passes is flaky: the run passes, the task that
+# depends on it runs, and the end of the run lists it.
+assert_contains "mise run --report-file report.json after 2>&1" "WARN attempt 1 of 3 exited with status 1, retrying"
+assert "cat flaky.count" "2"
+assert_contains "cat report.json" '"status": "passed"'
+assert_json "jq -c '[.tasks[] | {name, status, attempts}] | sort_by(.name)' report.json" '[
+  {"name": "after", "status": "passed", "attempts": 1},
+  {"name": "flaky", "status": "flaky", "attempts": 2}
+]'
+rm flaky.count
+assert_contains "mise run after 2>&1" "after ran"
+rm flaky.count
+assert_contains "mise run after 2>&1" "1 task(s) passed only on a retry (flaky):
+[flaky] passed on attempt 2"
+
+# Summary output shows what the failed attempt printed, then the flaky line.
+rm flaky.count
+mise run --output summary flaky >summary.txt 2>&1
+assert_contains "cat summary.txt" "[flaky] flaky attempt 1"
+assert_contains "cat summary.txt" "[flaky] flaky: passed on attempt 2"
+
+# A task that keeps failing runs 1 + retry times and fails with its own status.
+code=0
+mise run --report-file report.json broken || code=$?
+assert "echo $code" "1"
+assert "cat broken.count" "2"
+assert "jq -c '.tasks[0] | [.status, .attempts]' report.json" '["failed",2]'
+
+# --retry replaces the tasks' own retry, and --retry 0 turns retries off.
+assert_fail "mise run plain"
+assert "cat plain.count" "1"
+rm plain.count
+assert_contains "mise run --retry 1 plain 2>&1" "passed on attempt 2"
+rm flaky.count
+assert_fail "mise run --retry 0 flaky"
+assert "cat flaky.count" "1"
+
+# An interactive task is not retried.
+assert_fail "mise run prompt"
+assert "cat prompt.count" "1"
+
+# A task that runs other tasks is not retried; they retry on their own.
+assert_contains "mise run parent 2>&1" "[child] passed on attempt 2"
+assert "cat child.count" "2"
+
+# A task with only dependencies starts no commands, so it makes no attempt.
+rm flaky.count
+mise run --report-file report.json group >/dev/null 2>&1
+assert "jq -c '.tasks[] | select(.name == \"group\") | [.status, .attempts]' report.json" '["passed",null]'
+
+# A run that is stopping after a failure still retries the cleanup it owes.
+assert_fail "mise run fails"
+assert "cat cleanup.count" "2"
+
+# --silent shows errors only: no retry warning, no flaky list.
+rm flaky.count
+mise run --silent flaky >silent.txt 2>&1
+assert "cat flaky.count" "2"
+assert_not_contains "cat silent.txt" "retrying"
+assert_not_contains "cat silent.txt" "passed only on a retry"
+
+# Retries are experimental, the flag too, and a task a run entry starts as well.
+rm flaky.count child.count
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise run flaky 2>&1" "task retries is experimental"
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise run --retry 1 plain 2>&1" "task retries is experimental"
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise run --retry 0 plain 2>&1" "task retries is experimental"
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise run caller 2>&1" "task retries is experimental"
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise run skip_caller 2>&1" "task retries is experimental"
+assert_fail "test -e child.count"

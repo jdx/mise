@@ -205,6 +205,11 @@ impl Task {
             self.timeout = template.timeout.clone();
         }
 
+        // retry: use template only if local not set
+        if self.retry.is_none() {
+            self.retry = template.retry;
+        }
+
         // lock: use template only if local not set
         if self.lock.is_none() {
             self.lock = template.lock.clone();
