@@ -345,6 +345,12 @@ before you apply its preferences. macOS protects other apps' containers, so
 your terminal may need Full Disk Access (System Settings > Privacy & Security)
 before `apply` can write them.
 
+A container that cannot be written does not stop the run. mise writes the other
+preferences, continues with the rest of `apply` or `mise bootstrap`, including
+the `post-defaults` and `final` hooks, and then exits with an error that lists
+the preferences it could not write. Grant access, restart your terminal, and run
+it again. Any other failed write stops the run at once.
+
 ## How configs combine {#semantics}
 
 Preferences merge by domain, key, host, and path across the

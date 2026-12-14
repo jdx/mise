@@ -243,6 +243,10 @@ impl ConfigFile for IdiomaticVersionFile {
         Ok(self.tools.clone())
     }
 
+    fn declared_tool_names(&self) -> Vec<String> {
+        self.tools.tools.keys().map(|ba| ba.short.clone()).collect()
+    }
+
     fn watch_files(&self) -> Result<Vec<WatchFile>> {
         Ok(plugins::core::gemfile_watch_patterns(&self.path)
             .into_iter()

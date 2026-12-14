@@ -74,6 +74,12 @@ invalid regular expression produces a warning and is skipped. When no rule
 changes the URL, mise sends the original request. Put specific rules before
 broad ones.
 
+Rules from several config files are combined, so a project can add a rule
+without dropping the global or system ones. Rules from a higher-precedence file
+run first, and its replacement wins for a key that another file also sets.
+`MISE_URL_REPLACEMENTS` replaces the combined rules. See
+[which value wins](/configuration/settings.html#which-value-wins).
+
 URL replacements are routing rules, not an allow list. Use network policy
 outside mise when traffic must never reach an upstream host.
 

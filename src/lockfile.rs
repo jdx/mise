@@ -66,6 +66,8 @@ static PARSED_LOCKFILE_CACHE: Lazy<Mutex<ParsedLockfiles>> = Lazy::new(Default::
 /// path needs, so a miss doesn't repeat that discovery.
 pub(crate) struct LockfileDiscovery {
     cache_key: Vec<PathBuf>,
+    /// [`tools_pinned_by_version_files`], which the merged views leave out.
+    pinned_by_version_files: BTreeSet<String>,
     monorepo_root: Option<PathBuf>,
     legacy_lockfiles: IndexSet<PathBuf>,
     outdated_warning_checked: AtomicBool,
@@ -4271,48 +4273,62 @@ fn lockfile_path_for_tool_source_with_root(
         ToolSource::MiseToml(path) | ToolSource::MiseTomlDaemon(path) => {
             Some(lockfile_path_for_config(path, monorepo_root))
         }
+        // Opted out: the version file is the pin, so no lockfile holds one.
+        ToolSource::IdiomaticVersionFile(_)
+            if !Settings::get().lockfile_idiomatic_version_files =>
+        {
+            None
+        }
         ToolSource::IdiomaticVersionFile(path) => {
-            let loaded = config
-                .config_files
-                .iter()
-                .enumerate()
-                .filter(|(_, (_, cf))| cf.source().is_mise_toml())
-                .filter_map(|(idx, (config_path, cf))| {
-                    let root = cf.project_root().unwrap_or_else(|| cf.config_root());
-                    let is_base = !is_local_config(config_path)
-                        && extract_env_from_config_path(config_path).is_none();
-                    path.starts_with(&root).then(|| {
-                        (
-                            root.components().count(),
-                            is_base,
-                            // Tie-break same-root base configs by config_files order.
-                            idx,
-                            lockfile_path_for_config(config_path, monorepo_root),
-                        )
-                    })
-                })
-                .max_by_key(|(root_depth, is_base, idx, _)| (*root_depth, *is_base, *idx));
-            // From a monorepo root, a sub-project's mise.toml is not loaded, but its
-            // lockfile still owns the version files beneath it.
-            let unloaded = config.monorepo_root().and_then(|root| {
-                let (config_path, depth) = unloaded_monorepo_config(path, &root)?;
-                Some((depth, lockfile_path_for_config(&config_path, monorepo_root)))
-            });
-            match (loaded, unloaded) {
-                (Some((depth, _, _, _)), Some((unloaded_depth, lockfile)))
-                    if unloaded_depth > depth =>
-                {
-                    Some(lockfile)
-                }
-                (Some((_, _, _, lockfile)), _) => Some(lockfile),
-                (None, Some((_, lockfile))) => Some(lockfile),
-                (None, None) => None,
-            }
+            lockfile_path_for_version_file(config, path, monorepo_root)
         }
         // The current directory's monorepo root does not apply to a stub
         // that lives elsewhere; it derives its own.
         ToolSource::ToolStub(path) => lockfile_path_for_tool_stub(path),
         _ => None,
+    }
+}
+
+/// The lockfile a version file's tools belong to, whether or not
+/// `lockfile_idiomatic_version_files` lets them into it.
+pub fn lockfile_path_for_version_file(
+    config: &Config,
+    path: &Path,
+    monorepo_root: Option<&Path>,
+) -> Option<(PathBuf, bool)> {
+    let loaded = config
+        .config_files
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, cf))| cf.source().is_mise_toml())
+        .filter_map(|(idx, (config_path, cf))| {
+            let root = cf.project_root().unwrap_or_else(|| cf.config_root());
+            let is_base = !is_local_config(config_path)
+                && extract_env_from_config_path(config_path).is_none();
+            path.starts_with(&root).then(|| {
+                (
+                    root.components().count(),
+                    is_base,
+                    // Tie-break same-root base configs by config_files order.
+                    idx,
+                    lockfile_path_for_config(config_path, monorepo_root),
+                )
+            })
+        })
+        .max_by_key(|(root_depth, is_base, idx, _)| (*root_depth, *is_base, *idx));
+    // From a monorepo root, a sub-project's mise.toml is not loaded, but its
+    // lockfile still owns the version files beneath it.
+    let unloaded = config.monorepo_root().and_then(|root| {
+        let (config_path, depth) = unloaded_monorepo_config(path, &root)?;
+        Some((depth, lockfile_path_for_config(&config_path, monorepo_root)))
+    });
+    match (loaded, unloaded) {
+        (Some((depth, _, _, _)), Some((unloaded_depth, lockfile))) if unloaded_depth > depth => {
+            Some(lockfile)
+        }
+        (Some((_, _, _, lockfile)), _) => Some(lockfile),
+        (None, Some((_, lockfile))) => Some(lockfile),
+        (None, None) => None,
     }
 }
 
@@ -7447,21 +7463,48 @@ fn preserve_selected_python_entries(
 fn derive_lockfile_discovery(config: &Config) -> LockfileDiscovery {
     let monorepo_root = config.monorepo_lockfile_root();
     let legacy_lockfiles = monorepo_legacy_lockfile_paths(config);
+    let pinned_by_version_files = tools_pinned_by_version_files(config);
+    // Configs that share lockfiles may leave different tools out of them.
     let cache_key = config
         .config_files
         .keys()
         .map(|path| lockfile_path_for_config(path, monorepo_root.as_deref()).0)
         .chain(legacy_lockfiles.iter().cloned())
         .unique()
+        .chain(
+            pinned_by_version_files
+                .iter()
+                .map(|tool| PathBuf::from(format!("without:{tool}"))),
+        )
         .collect();
     LockfileDiscovery {
         cache_key,
+        pinned_by_version_files,
         monorepo_root,
         legacy_lockfiles,
         outdated_warning_checked: AtomicBool::new(false),
         outdated_warning_suppressed: AtomicBool::new(false),
         locked_backends: Default::default(),
     }
+}
+
+/// The tools that no lockfile pins because `lockfile_idiomatic_version_files`
+/// is off: those whose highest-precedence declaration is a version file.
+pub(crate) fn tools_pinned_by_version_files(config: &Config) -> BTreeSet<String> {
+    let mut pinned = BTreeSet::new();
+    if Settings::get().lockfile_idiomatic_version_files {
+        return pinned;
+    }
+    let mut seen = HashSet::new();
+    for cf in config.config_files.values() {
+        let is_version_file = cf.source().is_idiomatic_version_file();
+        for tool in cf.declared_tool_names() {
+            if seen.insert(tool.clone()) && is_version_file {
+                pinned.insert(tool);
+            }
+        }
+    }
+    pinned
 }
 
 fn read_all_lockfiles(config: &Config) -> Arc<Lockfile> {
@@ -7517,6 +7560,19 @@ fn read_all_lockfiles(config: &Config) -> Arc<Lockfile> {
     let roots_end = all.len();
     for legacy_path in legacy_lockfiles {
         push_existing_lockfile(config, &mut all, legacy_path);
+    }
+    // Lookups that no config file owns, such as a command-line version or the
+    // choice of backend, must not take up an entry left from before opting out.
+    let unlocked = &discovery.pinned_by_version_files;
+    for lockfile in &mut all {
+        if unlocked
+            .iter()
+            .any(|tool| lockfile.tools.contains_key(tool))
+        {
+            Arc::make_mut(lockfile)
+                .tools
+                .retain(|tool, _| !unlocked.contains(tool));
+        }
     }
     // Highest precedence first: the innermost root's lockfiles, each root in
     // its own order, then the legacy lockfiles.

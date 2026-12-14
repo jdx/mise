@@ -2627,6 +2627,11 @@
           "description": "Remove lockfile tools that are absent from the active configuration.",
           "type": "boolean"
         },
+        "lockfile_idiomatic_version_files": {
+          "default": true,
+          "description": "Lock tools whose version comes from an idiomatic version file.",
+          "type": "boolean"
+        },
         "lockfile_mode": {
           "default": "generate",
           "description": "How lockfiles are written: rebuilt from the current requests, or entry by entry.",
@@ -10454,6 +10459,11 @@
                           }
                         ]
                       },
+                      "start_on_mount": {
+                        "type": "boolean",
+                        "description": "write StartOnMount, so launchd starts the job every time a filesystem is mounted",
+                        "default": false
+                      },
                       "queue_directories": {
                         "type": "array",
                         "description": "write QueueDirectories (absolute paths; `~` and `~/` are expanded)",
@@ -10660,6 +10670,11 @@
                             }
                           }
                         ]
+                      },
+                      "start_on_mount": {
+                        "type": "boolean",
+                        "description": "write StartOnMount, so launchd starts the job every time a filesystem is mounted",
+                        "default": false
                       },
                       "queue_directories": {
                         "type": "array",

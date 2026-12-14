@@ -930,7 +930,7 @@ impl Backend for PIPXBackend {
                 // No interpreter to replay the graph with: an install made from the
                 // version alone is as good as it gets, so do not retry it every time.
                 let locked = config
-                    .invocation_locked_for(tv.request.source(), Settings::get().locked)
+                    .invocation_locked_for_request(&tv.request, Settings::get().locked)
                     || tv.request.tool_config_locked(config, true);
                 return Ok(!selected_python
                     && !locked
@@ -938,7 +938,7 @@ impl Backend for PIPXBackend {
             }
         } else if self.uv_lock_allowed(tv) {
             let graph_required = self.uv_graph_required(config, tv)?;
-            let locked = config.invocation_locked_for(tv.request.source(), Settings::get().locked)
+            let locked = config.invocation_locked_for_request(&tv.request, Settings::get().locked)
                 || tv.request.tool_config_locked(config, true);
             if graph_required {
                 if !selected_python
@@ -1735,7 +1735,7 @@ impl PIPXBackend {
             (!has_graph).then_some((b, tv, true))
         });
         for (b, tv, force) in missing.into_iter().chain(rebuild) {
-            let locked = config.invocation_locked_for(tv.request.source(), invocation_locked)
+            let locked = config.invocation_locked_for_request(&tv.request, invocation_locked)
                 || tv.request.tool_config_locked(config, use_locked_version);
             let style = tv.style();
             let ctx = InstallContext {

@@ -517,10 +517,9 @@ pub(crate) fn ensure_node_option_unlocked(
     }
     // `--locked` and the `locked` setting both go through `invocation_locked_for`, which
     // exempts tools the global override file declares.
-    let locked = config.invocation_locked_for(
-        request.source(),
-        invocation_locked || Settings::get().locked,
-    ) || request.tool_config_locked(config, true);
+    let locked = config
+        .invocation_locked_for_request(request, invocation_locked || Settings::get().locked)
+        || request.tool_config_locked(config, true);
     if locked {
         eyre::bail!(
             "{} sets the node option, which locked mode does not support yet: mise.lock does not record the selected Node\n\
