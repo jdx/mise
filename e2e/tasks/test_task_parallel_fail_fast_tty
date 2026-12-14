@@ -75,3 +75,19 @@ for task in stubborn stubborn-raw; do
   assert_not_contains_text "$output" "STILL-RUNNING"
   assert_not_contains_text "$output" "NO-PID"
 done
+
+# A run timeout that arrives while mise is waiting on a failed sibling still
+# escalates to SIGKILL: the wait gives up after ten seconds, before that.
+cat <<'EOF' >mise.toml
+[tasks.fail]
+run = "while [ ! -s slow.pid ]; do sleep 0.1; done; exit 1"
+
+[tasks.stubborn]
+run = "sh -c 'trap \"\" TERM; echo $$ >slow.pid; exec sleep 60'; echo never"
+EOF
+
+rm -f slow.pid
+output="$(timeout 60 script -qec "bash check.sh mise run --timeout 8s --output interleave fail ::: stubborn" /dev/null </dev/null 2>&1)"
+assert_contains_text "$output" "mise-exit="
+assert_not_contains_text "$output" "STILL-RUNNING"
+assert_not_contains_text "$output" "NO-PID"

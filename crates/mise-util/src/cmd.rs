@@ -633,6 +633,16 @@ fn has_stopping_descendants(pid: u32) -> bool {
     })
 }
 
+/// Drop the record of what [`signal_descendants`] signalled under `pid`, unless
+/// [`CmdLineRunner::terminate_all`] is running: it escalates from that record,
+/// possibly after the command's own wait has given up.
+#[cfg(unix)]
+fn forget_descendants(pid: u32) {
+    if !TERMINATING.load(Ordering::SeqCst) {
+        STOPPING_DESCENDANTS.lock().unwrap().remove(&pid);
+    }
+}
+
 /// Wait for what [`signal_descendants`] signalled under `pid` to exit, so that
 /// mise does not report a task as stopped while it is still writing to the
 /// terminal. Gives up at `deadline`, which a command with piped output shares
@@ -642,7 +652,7 @@ async fn wait_for_descendants(pid: u32, deadline: Instant) {
     while has_stopping_descendants(pid) && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    STOPPING_DESCENDANTS.lock().unwrap().remove(&pid);
+    forget_descendants(pid);
 }
 
 /// [`wait_for_descendants`], for a command run without a runtime.
@@ -652,7 +662,7 @@ fn wait_for_descendants_blocking(pid: u32) {
     while has_stopping_descendants(pid) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(50));
     }
-    STOPPING_DESCENDANTS.lock().unwrap().remove(&pid);
+    forget_descendants(pid);
 }
 
 /// Those of `recorded` still running in the process group `pgrp`. A PID whose
@@ -1149,7 +1159,7 @@ pub fn kill_all_on_panic() {
 fn unregister_running_pid(pid: u32) {
     RUNNING_PIDS.lock().unwrap().remove(&pid);
     #[cfg(unix)]
-    STOPPING_DESCENDANTS.lock().unwrap().remove(&pid);
+    forget_descendants(pid);
     #[cfg(windows)]
     forget_job(pid);
 }
