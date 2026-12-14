@@ -6,6 +6,9 @@ use crate::backend::static_helpers::{lock_url, with_login_of};
 use crate::backend::{MISE_BINS_DIR, VersionInfo, runtime_path_for_install_path};
 use crate::config::Config;
 use crate::config::Settings;
+use crate::http::decode_limit::{
+    Compression, DecodeBudget, DecodeFailure, DecodeLimits, DecodePlan, bound_decoding,
+};
 use crate::http::{HTTP, apply_url_replacements};
 use crate::install_context::InstallContext;
 use crate::lockfile::{Lockfile, PlatformInfo};
@@ -15,7 +18,9 @@ use crate::{file, hash};
 use async_trait::async_trait;
 use base64::{Engine, prelude::BASE64_STANDARD};
 use eyre::{Result, WrapErr};
-use http::header::{AUTHORIZATION, HeaderValue};
+use http::header::{
+    ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, HeaderValue, TRANSFER_ENCODING,
+};
 use http::{Extensions, StatusCode};
 use itertools::Itertools;
 use mise_util::untrusted_hosts::{current_tool_scope, in_tool_scope};
@@ -93,12 +98,15 @@ struct CondaOptions<'a> {
 }
 
 /// Does for rattler's repodata requests what [`crate::http::Client`] does for mise's
-/// own: applies `url_replacements`, then netrc.
+/// own: applies `url_replacements`, then netrc, and bounds what a response
+/// decompresses to.
 #[derive(Debug)]
 struct HttpPolicyMiddleware {
     /// The safe mode scope of the tool the gateway was made for. rattler fetches on
     /// tasks it spawns, which the scope does not pass to.
     tool_scope: Option<bool>,
+    /// What the responses to the gateway's requests may decompress to between them.
+    budget: Arc<DecodeBudget>,
 }
 
 /// A `url_replacements` rewrite that [`HttpPolicyMiddleware`] refused to send.
@@ -107,6 +115,91 @@ struct HttpPolicyMiddleware {
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 struct UrlReplacementRefused(String);
+
+/// A response that [`HttpPolicyMiddleware`] did not hand to rattler.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct ResponseRefused(String);
+
+/// The names rattler fetches the whole index of a subdir under (its
+/// `Variant::file_name`), as they are or with `.zst` or `.bz2` added.
+const REPODATA_FILES: [&str; 3] = [
+    "repodata.json",
+    "repodata_from_packages.json",
+    "current_repodata.json",
+];
+
+/// What rattler's repodata gateway does with the body of `response`, the
+/// answer to its request for `requested`, so that [`bound_decoding`] can count
+/// what rattler will decompress. The gateway chooses by the URL it asked for,
+/// not by the one that answered.
+///
+/// - The index of a subdir (`repodata.json`, `.zst`, `.bz2`) is streamed to a
+///   file in the cache, through a gzip decoder when the response says it was
+///   sent as gzip and then through the decoder for the file's suffix.
+/// - A `.zst` under any other name is read into memory and decompressed
+///   there: the shard index (`repodata_shards.msgpack.zst`), a shard
+///   (`<sha256>.msgpack.zst`), `run_exports.json.zst`.
+/// - Anything else is read into memory as it is, as is the body of an error
+///   status, which rattler quotes in its message.
+///
+/// The gateway can also download a package a spec names by URL. mise builds
+/// its specs from names and versions only, so there is no such request; one
+/// would be held to the limit of a body that is read into memory.
+///
+/// Fails for a `Content-Encoding` of `gzip` or `zstd` that rattler will not
+/// decode. mise's client decoded those two for rattler until it was told to
+/// decode nothing; the request asked for neither, and rattler could not read
+/// the body. Any other value is left to rattler, as it always was: a server
+/// may send `x-bzip2` with a `.bz2`.
+fn repodata_decode_plan(
+    requested: &url::Url,
+    response: &reqwest::Response,
+) -> Result<DecodePlan, DecodeFailure> {
+    let (status, headers) = (response.status(), response.headers());
+    let name = requested
+        .path_segments()
+        .and_then(|mut segments| segments.next_back())
+        .unwrap_or_default();
+    let (stem, file) = match name.rsplit_once('.') {
+        Some((stem, "zst")) => (stem, Some(Compression::Zstd)),
+        Some((stem, "bz2")) => (stem, Some(Compression::Bzip2)),
+        _ => (name, None),
+    };
+    let streamed = REPODATA_FILES.contains(&stem);
+    let mut plan = DecodePlan {
+        layers: vec![],
+        in_memory: true,
+    };
+    if status.is_client_error() || status.is_server_error() {
+        return Ok(plan);
+    }
+    plan.in_memory = !streamed;
+    // As rattler's `Encoding::from(&Response)` reads it, which it does for
+    // the index of a subdir only.
+    let sent_as_gzip = [CONTENT_ENCODING, TRANSFER_ENCODING]
+        .iter()
+        .any(|header| headers.get_all(header).iter().any(|value| value == "gzip"));
+    if streamed && sent_as_gzip {
+        plan.layers.push(Compression::Gzip);
+    }
+    if let Some(encoding) = headers
+        .get_all(CONTENT_ENCODING)
+        .iter()
+        .find(|value| (*value == "gzip" && !streamed) || *value == "zstd")
+    {
+        return Err(DecodeFailure::unrequested_encoding(
+            response.url(),
+            encoding,
+        ));
+    }
+    if streamed {
+        plan.layers.extend(file);
+    } else if file == Some(Compression::Zstd) {
+        plan.layers.push(Compression::Zstd);
+    }
+    Ok(plan)
+}
 
 /// Apply `url_replacements` to a repodata/package request, applying the same credential
 /// rules [`crate::http::Client`] applies to a rewritten URL: refuse a transport downgrade
@@ -174,10 +267,23 @@ impl Middleware for HttpPolicyMiddleware {
         extensions: &mut Extensions,
         next: Next<'_>,
     ) -> reqwest_middleware::Result<reqwest::Response> {
+        // rattler retries a download whose body failed. One that failed
+        // because it decompresses to too much would do so again, and a server
+        // that sent it is not asked for anything else.
+        if let Some(failure) = self.budget.failure() {
+            return Err(reqwest_middleware::Error::middleware(failure.clone()));
+        }
         let original = request.url().clone();
         let refused = |err: eyre::Report| {
             reqwest_middleware::Error::middleware(UrlReplacementRefused(format!("{err:#}")))
         };
+        // The client decodes no `Content-Encoding`, so that the bytes a
+        // response is sent in can be counted. rattler asks for gzip where it
+        // decodes gzip itself; anywhere else it has to be sent the file as it is.
+        request
+            .headers_mut()
+            .entry(ACCEPT_ENCODING)
+            .or_insert(HeaderValue::from_static("identity"));
         rewrite_request_url(&mut request, apply_url_replacements).map_err(refused)?;
         let anonymous = in_tool_scope(self.tool_scope, || add_netrc_login(&mut request, &original))
             .map_err(refused)?;
@@ -187,18 +293,65 @@ impl Middleware for HttpPolicyMiddleware {
         // As in `crate::http::Client`: a stale netrc login earns a 401 even from a
         // server that serves the channel anonymously, so try once without it. A
         // response from another origin after a redirect never saw the login.
-        match anonymous {
+        let response = match anonymous {
             Some(anonymous)
                 if response.status() == StatusCode::UNAUTHORIZED
                     && response.url().origin() == url.origin() =>
             {
                 debug!("retrying conda request without netrc credentials after 401");
-                next.run(anonymous, extensions).await
+                next.run(anonymous, extensions).await?
             }
-            _ => Ok(response),
+            _ => response,
+        };
+        let plan = repodata_decode_plan(&original, &response)
+            .map_err(|failure| reqwest_middleware::Error::middleware(self.budget.fail(failure)))?;
+        bound_decoding(response, &plan, &self.budget).map_err(|err| {
+            reqwest_middleware::Error::middleware(ResponseRefused(format!("{err:#}")))
+        })
+    }
+}
+
+/// rattler's repodata gateway on a client that bounds what the channel's
+/// responses decompress to.
+///
+/// rattler decompresses what it fetches without a limit of its own: the shard
+/// index and shards into memory, the `repodata.json` of a subdir into the
+/// cache. A channel, which a project's `mise.toml` may name in safe mode,
+/// could otherwise have a few kilobytes take gigabytes of both.
+struct RepodataGateway {
+    gateway: Gateway,
+    budget: Arc<DecodeBudget>,
+}
+
+impl RepodataGateway {
+    fn new(cache_dir: &Path, limits: DecodeLimits) -> Result<Self> {
+        let budget = DecodeBudget::new(limits);
+        let client = MiddlewareClientBuilder::new(HTTP.undecoded()?.clone())
+            .with(HttpPolicyMiddleware {
+                tool_scope: current_tool_scope(),
+                budget: budget.clone(),
+            })
+            .build();
+        let gateway = Gateway::builder()
+            .with_client(client)
+            .with_cache_dir(cache_dir)
+            .finish();
+        Ok(Self { gateway, budget })
+    }
+
+    /// Why a query failed: the response that went over a limit if one did,
+    /// which rattler's own error for the body it could not finish reading
+    /// does not name, and otherwise `err`.
+    fn failure(&self, err: impl std::fmt::Display) -> String {
+        match self.budget.failure() {
+            Some(failure) => failure.to_string(),
+            None => err.to_string(),
         }
     }
 }
+
+#[cfg(test)]
+mod repodata_tests;
 
 impl<'a> CondaOptions<'a> {
     fn new(raw: &'a ToolVersionOptions) -> Self {
@@ -245,16 +398,8 @@ impl CondaBackend {
         Self { ba: Arc::new(ba) }
     }
 
-    fn create_gateway() -> Result<Gateway> {
-        let client = MiddlewareClientBuilder::new(HTTP.reqwest()?.clone())
-            .with(HttpPolicyMiddleware {
-                tool_scope: current_tool_scope(),
-            })
-            .build();
-        Ok(Gateway::builder()
-            .with_client(client)
-            .with_cache_dir(dirs::CACHE.join("conda"))
-            .finish())
+    fn create_gateway() -> Result<RepodataGateway> {
+        RepodataGateway::new(&dirs::CACHE.join("conda"), DecodeLimits::default())
     }
 
     /// Map a mise PlatformTarget to a rattler conda Platform
@@ -370,10 +515,11 @@ impl CondaBackend {
         let gateway = Self::create_gateway()?;
 
         let repodata: Vec<RepoData> = gateway
+            .gateway
             .query([channel], [platform, CondaPlatform::NoArch], specs.to_vec())
             .recursive(true)
             .await
-            .map_err(|e| eyre::eyre!("failed to fetch repodata: {}", e))?
+            .map_err(|e| eyre::eyre!("failed to fetch repodata: {}", gateway.failure(e)))?
             .to_vec();
         Ok(Self::flatten_repodata(&repodata))
     }
@@ -2137,13 +2283,20 @@ impl Backend for CondaBackend {
         let match_spec = MatchSpec::from(conda_package_name(&tool_name)?);
 
         let repodata: Vec<RepoData> = gateway
+            .gateway
             .query(
                 [channel],
                 [current_platform, CondaPlatform::NoArch],
                 [match_spec],
             )
             .await
-            .map_err(|e| eyre::eyre!("failed to list versions for '{}': {}", tool_name, e))?
+            .map_err(|e| {
+                eyre::eyre!(
+                    "failed to list versions for '{}': {}",
+                    tool_name,
+                    gateway.failure(e)
+                )
+            })?
             .to_vec();
 
         let versions = collect_version_infos(

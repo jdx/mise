@@ -30,6 +30,7 @@ use crate::{env, file};
 use mise_settings::Settings;
 
 mod cas;
+pub mod decode_limit;
 
 pub static HTTP: Lazy<Client> = Lazy::new(|| {
     Client::new_shared(
@@ -1388,8 +1389,11 @@ impl Client {
             .map_err(|err| eyre!("Could not initialize the HTTP client: {err}"))
     }
 
-    /// [`Client::reqwest`] with every `Content-Encoding` decoder off.
-    fn undecoded(&self) -> Result<&reqwest::Client> {
+    /// [`Client::reqwest`] with every `Content-Encoding` decoder off: a body
+    /// is the bytes the server sent. For a request that asks for `identity`,
+    /// and for a caller that bounds what a response decompresses to by what
+    /// was received (see [`decode_limit`]).
+    pub fn undecoded(&self) -> Result<&reqwest::Client> {
         // What kept that one from being built would keep this one from it too.
         self.reqwest()?;
         self.undecoded
