@@ -4250,6 +4250,7 @@ impl Bootstrap {
             report_file: None,
             run_report: None,
             timeout: None,
+            shard: None,
             lock_timeout: None,
             skip_deps: false,
             // a dry run must not auto-install tools before the (not actually

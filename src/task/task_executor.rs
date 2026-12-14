@@ -527,6 +527,8 @@ pub struct TaskExecutorConfig {
     pub cli_secrets: Option<crate::secrets::CliSecretGrant>,
     /// The revisions `mise run --affected` compares, passed on to every task of the run.
     pub affected: Option<WorkspaceGitRevisions>,
+    /// `mise run --shard`: the slice of each task's `shard` files this run executes.
+    pub shard: Option<crate::task::task_shard::Shard>,
 }
 
 /// Executes tasks with proper context, environment, and output handling
@@ -557,6 +559,7 @@ pub struct TaskExecutor {
     secrets_denied: Option<SecretsDenied>,
     cli_secrets: Option<crate::secrets::CliSecretGrant>,
     affected: Option<WorkspaceGitRevisions>,
+    shard: Option<crate::task::task_shard::Shard>,
     /// Forwards task stdout/stderr to the OTEL log pipeline (when enabled).
     pub output_forwarder: Option<crate::otel::TaskOutputForwarder>,
     /// What `mise run --report-file` writes; tasks a `run` entry injects are listed in it.
@@ -622,6 +625,7 @@ impl TaskExecutor {
             secrets_denied: Self::secrets_denied_from(config.secrets_denied),
             cli_secrets: config.cli_secrets,
             affected: config.affected,
+            shard: config.shard,
             output_forwarder: None,
             run_report: None,
         }
@@ -916,6 +920,38 @@ impl TaskExecutor {
         // A `{ parallel = [...] }` script is part of its task's run: the task's own sources
         // check and cache entry cover it, so it has none of its own.
         let parallel_script = task.run_phase == TaskRunPhase::Script;
+        // `mise run --shard`: a task that lists `shard` files runs with its slice of them. The
+        // slice is part of the run, not of the task's state: a sliced run neither skips for
+        // fresh sources, nor records them as caught up, nor uses the artifact cache, as the
+        // next shard run on this machine has other files to run.
+        let shard_slice = match self.shard {
+            Some(shard) if !task.shard.is_empty() => {
+                let files = crate::task::task_shard::shard_files(task, config).await?;
+                let total = files.len();
+                let slice = shard.slice(files);
+                // An empty list could make a test runner run everything.
+                if slice.is_empty() {
+                    if !self.quiet(Some(task)) && !parallel_script {
+                        self.eprint(
+                            task,
+                            &prefix,
+                            &format!("no files in shard {shard} of {total} files, skipping"),
+                        );
+                    }
+                    return Ok(TaskRunOutcome::default());
+                }
+                if !self.quiet(Some(task)) && !parallel_script {
+                    self.eprint(
+                        task,
+                        &prefix,
+                        &format!("shard {shard}: {} of {total} files", slice.len()),
+                    );
+                }
+                Some((shard, slice))
+            }
+            _ => None,
+        };
+        let sliced = shard_slice.is_some();
         // The dependency state this run builds on, taken before anything runs so a dependency
         // that finishes in another invocation meanwhile is not recorded as consumed.
         // Only a task with `sources` is judged by freshness or the artifact cache, so only it
@@ -954,6 +990,7 @@ impl TaskExecutor {
         if !artifact_cache_enabled
             && !parallel_script
             && !self.force
+            && !sliced
             && !dependency_did_work
             && sources_are_fresh(task, config, dependency_snapshot.as_deref()).await?
         {
@@ -975,6 +1012,16 @@ impl TaskExecutor {
         } = self
             .prepare_task_context(config, task, otel_span_cx.as_ref())
             .await?;
+        if let Some((shard, files)) = &shard_slice {
+            env.insert(
+                crate::task::task_shard::SHARD_ENV.to_string(),
+                shard.to_string(),
+            );
+            env.insert(
+                crate::task::task_shard::SHARD_FILES_ENV.to_string(),
+                files.join("\n"),
+            );
+        }
         // A granted secret registers its redaction only once fnox returns it, below, so a
         // task with a grant that skips or stops before then keeps its args out of history.
         if grant.is_empty()
@@ -1051,8 +1098,9 @@ impl TaskExecutor {
         } else {
             Some(Vec::new())
         };
-        let artifact_cache = if artifact_cache_enabled && unkeyed_inputs.is_none() {
-            // No key can describe this run, so nothing is looked up, stored or published.
+        let artifact_cache = if artifact_cache_enabled && (sliced || unkeyed_inputs.is_none()) {
+            // No key can describe this run, or it runs only one shard's slice, so nothing is
+            // looked up, stored or published.
             // An earlier key must not keep approving the outputs this run may leave partial.
             if !self.dry_run
                 && let Err(err) = TaskArtifactCache::forget_current(task, config).await
@@ -1594,7 +1642,7 @@ impl TaskExecutor {
 
         // A dry run ran nothing, so it must not record that the task caught up with its
         // dependencies.
-        if !parallel_script && !self.dry_run {
+        if !parallel_script && !self.dry_run && !sliced {
             save_checksum(task, config, dependency_snapshot.as_deref()).await?;
         }
         // A raw or interactive run stores no artifact, but its key still identifies the

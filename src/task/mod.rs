@@ -67,6 +67,7 @@ pub mod task_results_display;
 pub mod task_run_log;
 pub mod task_scheduler;
 mod task_script_parser;
+pub mod task_shard;
 pub mod task_source_checker;
 mod task_source_gitignore;
 pub(crate) mod task_sources;
@@ -496,6 +497,8 @@ pub struct Task {
     pub raw_args: bool,
     pub interactive: bool,
     pub sources: Vec<String>,
+    /// [experimental] The files `mise run --shard` splits between shards; see `task_shard`.
+    pub shard: Vec<String>,
     /// Original unrendered source templates, preserved so they can be
     /// re-rendered once task usage arguments are available.
     pub raw_sources: Option<Vec<String>>,
@@ -3710,6 +3713,9 @@ impl Task {
             .get_or_insert_with(|| self.sources.clone())
             .extend(other_raw_sources);
         self.sources.extend(other.sources);
+        if !other.shard.is_empty() {
+            self.shard = other.shard;
+        }
         // This is a complete ambient snapshot, not an overlay delta. Keep the
         // file task's environment when it has one so path rendering matches
         // command execution; use the TOML task snapshot only as a fallback.
@@ -4684,6 +4690,7 @@ impl Task {
             raw_args: decl.raw_args.unwrap_or(false),
             interactive: decl.interactive.unwrap_or(false),
             sources: decl.sources,
+            shard: decl.shard,
             watch: decl.watch,
             outputs: decl.outputs,
             cache: decl.cache,
@@ -4758,6 +4765,7 @@ impl Default for Task {
             trailing_args: vec![],
             interactive: false,
             sources: vec![],
+            shard: vec![],
             raw_sources: None,
             raw_path_env: None,
             loaded_tera_ctx: None,

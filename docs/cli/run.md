@@ -171,6 +171,9 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
 - **`--timeout <TIMEOUT>`** — Stop the run if it takes longer than this, e.g. 30s or 5m
 
   Overrides the `task.timeout` setting.
+- **`--shard <K/N>`** — Run one slice of each task's `shard` files, such as 3/8 for the third of 8
+
+  A task that lists files in `shard` gets this shard's share of them in `MISE_SHARD_FILES`, one per line; other tasks run in full. The files are split by path, so every machine computes the same slices. Experimental.
 - **`--lock-timeout <LOCK_TIMEOUT>`** — Fail a task that waits longer than this for a lock, e.g. 30s or 5m
 
   Overrides the `task.lock_timeout` setting.

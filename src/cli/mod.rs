@@ -1501,6 +1501,7 @@ impl Cli {
                             .map(PathBuf::from),
                         run_report: None,
                         timeout: None,
+                        shard: None,
                         lock_timeout: None,
                         skip_deps: false,
                         skip_tools: false,

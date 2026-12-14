@@ -479,6 +479,14 @@ pub(crate) struct Run {
     #[usage(long)]
     pub timeout: Option<String>,
 
+    /// Run one slice of each task's `shard` files, such as 3/8 for the third of 8
+    ///
+    /// A task that lists files in `shard` gets this shard's share of them in
+    /// `MISE_SHARD_FILES`, one per line; other tasks run in full. The files are
+    /// split by path, so every machine computes the same slices. Experimental.
+    #[usage(long, value_name = "K/N")]
+    pub shard: Option<String>,
+
     /// Fail a task that waits longer than this for a lock, e.g. 30s or 5m
     ///
     /// Overrides the `task.lock_timeout` setting.
@@ -2475,6 +2483,15 @@ impl Run {
             self.validate_task(task)?;
             self.output_handler.as_mut().unwrap().init_task(task);
         }
+        // Each shard of a CI matrix would otherwise run everything. A task a `run` entry
+        // starts is not in the graph yet, so this can only warn.
+        if let Some(shard) = &self.shard
+            && !tasks.all().any(|task| !task.shard.is_empty())
+        {
+            warn!(
+                "--shard {shard}: no task of this run lists `shard` files, so every task runs in full"
+            );
+        }
 
         Ok(())
     }
@@ -2515,6 +2532,7 @@ impl Run {
             secrets_denied: self.secrets_denied,
             cli_secrets: self.cli_secrets.take(),
             affected: self.affected.then(|| self.affected_revisions()),
+            shard: self.shard.as_deref().map(str::parse).transpose()?,
             sandbox: crate::sandbox::SandboxConfig::from_settings_and_cli(
                 &Settings::get().sandbox,
                 self.deny_all,
@@ -2644,6 +2662,9 @@ impl Run {
         if !task.pass_through_env.is_empty() {
             Settings::get()
                 .ensure_experimental(mise_config::experimental::TASK_PASS_THROUGH_ENV.what)?;
+        }
+        if self.shard.is_some() || !task.shard.is_empty() {
+            Settings::get().ensure_experimental(mise_config::experimental::TASK_SHARD.what)?;
         }
         if let Some(path) = &task.file
             && path.exists()
