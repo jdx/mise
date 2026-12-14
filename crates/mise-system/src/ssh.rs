@@ -1629,7 +1629,15 @@ pub fn apply(requests: &SshRequests, dry_run: bool, yes: bool, force: bool) -> R
         for directory in &others.directories {
             all.add_directory(directory);
         }
-        crate::managed_files::apply_labeled(&all.files, &all.directories, "ssh", true, yes, true)?;
+        crate::managed_files::apply_labeled(
+            &all.files,
+            &all.directories,
+            "ssh",
+            &[],
+            true,
+            yes,
+            true,
+        )?;
         return Ok(());
     }
     for backup in requests
@@ -1674,6 +1682,7 @@ pub fn apply(requests: &SshRequests, dry_run: bool, yes: bool, force: bool) -> R
             &own.files,
             &own.directories,
             "ssh",
+            &[],
             false,
             true,
             false,
@@ -1684,6 +1693,7 @@ pub fn apply(requests: &SshRequests, dry_run: bool, yes: bool, force: bool) -> R
             &others.files,
             &others.directories,
             "ssh",
+            &[],
             false,
             true,
             true,
