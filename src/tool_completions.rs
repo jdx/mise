@@ -217,7 +217,7 @@ pub(crate) async fn registry_script(
 /// completion for that shell. A timeout or a config that does not load is not this.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-pub struct NoScript(String);
+pub struct NoScript(pub(crate) String);
 
 /// The status `mise completion --tool` exits with for [`NoScript`]. It tells a loader
 /// that asking again will not help, so the completion the command had before can take
@@ -405,25 +405,14 @@ async fn print(
     argv: &[String],
     env: &BTreeMap<String, String>,
 ) -> Result<String> {
-    let output = crate::packslip::resource_command_output(
+    crate::packslip::run_resource_command(
         path,
         &argv[1..],
         env,
         &tv.install_path(),
         Duration::from_secs(5),
     )
-    .await?;
-    // From here the tool has run to its end, so what it did is what this version does.
-    if !output.status.success() {
-        return Err(NoScript(format!("the command exited with {}", output.status)).into());
-    }
-    let script = String::from_utf8_lossy(&output.stdout)
-        .trim_end()
-        .to_string();
-    if script.trim().is_empty() {
-        return Err(NoScript("the command printed nothing".to_string()).into());
-    }
-    Ok(script)
+    .await
 }
 
 /// Runs every completion command the registry lists for the tool of `tv`, for each shell it

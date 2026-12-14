@@ -1478,6 +1478,11 @@ async fn run_tool(
 
 /// Run vendor resource generation outside the user's project, without
 /// input, under a deadline. Empty output is a failed source, never a cache hit.
+///
+/// A command that ran to its end and exited non-zero or printed nothing fails with
+/// [`NoScript`](crate::tool_completions::NoScript): running it again gives the same. One
+/// that could not be started, or passed the deadline or the size limit, fails with an
+/// ordinary error.
 pub(crate) async fn run_resource_command(
     path: &Path,
     args: &[String],
@@ -1485,36 +1490,29 @@ pub(crate) async fn run_resource_command(
     install_path: &Path,
     timeout: std::time::Duration,
 ) -> Result<String> {
-    let output = resource_command_output(path, args, env, install_path, timeout).await?;
-    if !output.status.success() {
-        bail!("command exited with non-zero status: {}", output.status);
-    }
-    let output = String::from_utf8(output.stdout)?.trim_end().to_string();
-    if output.trim().is_empty() {
-        bail!("resource command produced no output");
-    }
-    Ok(output)
-}
+    use crate::tool_completions::NoScript;
 
-/// [`run_resource_command`] for a caller that tells a command that ran and failed from one
-/// that could not be run to its end: the exit status and what it printed, or an error when
-/// it could not be started or passed the deadline or the size limit.
-pub(crate) async fn resource_command_output(
-    path: &Path,
-    args: &[String],
-    env: &BTreeMap<String, String>,
-    install_path: &Path,
-    timeout: std::time::Duration,
-) -> Result<std::process::Output> {
     let work = tempfile::tempdir()?;
-    CmdLineRunner::new(path)
+    let output = CmdLineRunner::new(path)
         .args(args)
         .envs(env)
         .prepend_path(vec![install_path.join(MISE_BINS_DIR)])?
         .current_dir(work.path())
         .with_timeout(timeout)
         .output_isolated(4 * 1024 * 1024)
-        .await
+        .await?;
+    if !output.status.success() {
+        return Err(NoScript(format!(
+            "command exited with non-zero status: {}",
+            output.status
+        ))
+        .into());
+    }
+    let output = String::from_utf8(output.stdout)?.trim_end().to_string();
+    if output.trim().is_empty() {
+        return Err(NoScript("resource command produced no output".to_string()).into());
+    }
+    Ok(output)
 }
 
 /// Derive a completion script from a CLI spec with the consumer's own
@@ -1650,6 +1648,9 @@ pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) ->
     // where the install cannot be written to and so cannot be locked.
     let mut generating: Option<Option<fslock::LockFile>> = None;
     let mut skipped = Vec::new();
+    // Whether asking again could end differently: a source failed for a reason other
+    // than its generator having run and printed no script.
+    let mut may_pass = false;
     for source in sources {
         let ran_tool = matches!(
             source,
@@ -1713,14 +1714,22 @@ pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) ->
                 }
                 return Ok(script);
             }
-            Err(err) => skipped.push(err.to_string()),
+            Err(err) => {
+                may_pass |= !crate::tool_completions::is_no_script(&err);
+                skipped.push(err.to_string());
+            }
         }
     }
-    bail!(
+    let message = format!(
         "no usable {shell} completion for {}: {}",
         tv.style(),
         skipped.join("; ")
-    )
+    );
+    if may_pass {
+        bail!(message);
+    }
+    // Every source is a file with nothing in it or a generator that ran and gave none.
+    Err(crate::tool_completions::NoScript(message).into())
 }
 
 /// Take turns generating, so that of the shells completing one command at

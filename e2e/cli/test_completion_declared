@@ -283,6 +283,42 @@ assert_not_contains "mise -C slip-off hook-env -s bash --force" "__mise_complete
 assert "mise -C slip-shipped completion bash --tool packslip:test/slip" "complete -W 'shipped' slip"
 assert_fail "mise -C slip-off completion bash --tool packslip:test/slip" "turns off completions for slip"
 
+# A release's own generator that runs and prints no script has the status a
+# loader falls back on. One that does not finish in time may next time, and
+# has the status of any other failure.
+python3 <<'PY'
+import json
+from pathlib import Path
+root = Path('gen')
+(root / 'bin').mkdir(parents=True)
+program = root / 'bin/gen'
+program.write_text('#!/bin/sh\ncase "$(cat "$(dirname "$0")/../mode")" in\nfail) exit 1 ;;\nslow) sleep 30 ;;\nesac\n')
+program.chmod(0o755)
+statement = {
+    '_type': 'https://in-toto.io/Statement/v1',
+    'subject': [{'name': 'gen.tar.gz', 'digest': {'sha256': 'a' * 64}}],
+    'predicateType': 'https://packslip.dev/release/v1',
+    'predicate': {
+        'project': 'github.com/test/gen', 'version': '1.0.0',
+        'published_at': '2026-09-01T00:00:00Z',
+        'artifacts': [{'name': 'gen.tar.gz', 'size': 1, 'format': 'tar.gz', 'bin': ['bin/gen']}],
+        'resources': [{'kind': 'completion', 'bin': 'gen', 'shells': ['bash'], 'exec': ['gen', 'completion', '{shell}']}],
+        'identity': {'scheme': 'sigstore-oidc', 'key_id': 'https://github.com/test/gen/.github/workflows/release.yml@refs/tags/v1.0.0', 'issuer': 'https://token.actions.githubusercontent.com'},
+    },
+}
+(root / '.mise-packslip.json').write_text(json.dumps(statement))
+PY
+mise link "packslip:test/gen@1.0.0" "$PWD/gen"
+mkdir gen-project
+cat >gen-project/mise.toml <<'EOF'
+[tools]
+"packslip:test/gen" = "1.0.0"
+EOF
+echo fail >gen/mode
+assert 'mise -C gen-project completion bash --tool gen 2>/dev/null; echo $?' "3"
+echo slow >gen/mode
+assert 'mise -C gen-project completion bash --tool gen 2>/dev/null; echo $?' "1"
+
 # The registry lists how its tools print their completions. A tool installed by
 # its shorthand gets that with no [completions] entry of its own.
 mkdir -p kubectl-1.0.0/bin registry-default registry-replaced registry-off
