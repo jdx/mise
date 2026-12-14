@@ -1,7 +1,7 @@
 use crate::backend::backend_type::BackendType;
 use crate::backend::elf_glibc;
 use crate::backend::options::{BackendOptions, VersionOrder};
-use crate::backend::{SecurityFeature, VersionInfo};
+use crate::backend::{PartialReleaseDate, SecurityFeature, VersionInfo};
 
 use crate::args::BackendArg;
 use crate::backend::http::HttpBackend;
@@ -500,6 +500,7 @@ impl Backend for AquaBackend {
         let listed = get_tags_with_release_dates(&pkg).await?;
         let mut dates: Vec<String> = listed.floors.get(version).cloned().into_iter().collect();
         let mut failed = None;
+        let mut undated = None;
         for (tag, _, _) in listed.tags.into_iter().rev() {
             let Ok(Some((v, versioned_pkg))) = versioned_package_from_tag(
                 &pkg,
@@ -514,18 +515,20 @@ impl Backend for AquaBackend {
                 continue;
             }
             match tag_release_date(&pkg, &versioned_pkg, &tag).await {
-                Ok(date) => dates.extend(date),
+                Ok(Some(date)) => dates.push(date),
+                Ok(None) => undated = Some(tag),
                 Err(e) => failed = Some(e),
             }
         }
-        match (
-            newest_date(dates.iter().map(|date| Some(date.as_str()))),
-            failed,
-        ) {
-            (Some(date), _) => Ok(Some(date)),
-            (None, Some(e)) => Err(e),
-            (None, None) => Ok(None),
-        }
+        let Some(at_least) = newest_date(dates.iter().map(|date| Some(date.as_str()))) else {
+            return failed.map_or(Ok(None), Err);
+        };
+        let reason = match (failed, undated) {
+            (Some(e), _) => format!("{e:#}"),
+            (None, Some(tag)) => format!("tag {tag} has no date"),
+            (None, None) => return Ok(Some(at_least)),
+        };
+        Err(PartialReleaseDate { at_least, reason }.into())
     }
 
     // No `latest_stable_version` override: the trait tries

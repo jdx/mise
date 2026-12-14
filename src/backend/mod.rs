@@ -4760,8 +4760,10 @@ pub trait Backend: Debug + Send + Sync {
             None => self
                 .fetch_version_created_at(config, &listed.version)
                 .await
-                .ok()
-                .flatten()
+                .unwrap_or_else(|err| {
+                    err.downcast_ref::<PartialReleaseDate>()
+                        .map(|partial| partial.at_least.clone())
+                })
                 .map(|published| {
                     plausible_publish_time(self.max_publish_delay(), Some(listed), published)
                 }),
@@ -5606,6 +5608,21 @@ pub trait Backend: Debug + Send + Sync {
                         note_undated_release(&tool, candidate, before, None);
                     }
                     created_at
+                }
+                // Part of a date is enough to hold a version back, never to pass it
+                Err(err)
+                    if err
+                        .downcast_ref::<PartialReleaseDate>()
+                        .is_some_and(|partial| {
+                            VersionInfo {
+                                created_at: Some(partial.at_least.clone()),
+                                ..Default::default()
+                            }
+                            .hidden_by_date(before)
+                        }) =>
+                {
+                    err.downcast_ref::<PartialReleaseDate>()
+                        .map(|partial| partial.at_least.clone())
                 }
                 Err(err) => {
                     // Allow a version whose date could not be read, the same as
@@ -8305,6 +8322,8 @@ mod latest_version_tests {
         lazy_dates: BTreeMap<String, String>,
         /// Make every date lookup fail, the way an unreachable proxy or VCS host does.
         lazy_dates_fail: bool,
+        /// Lazy dates are only lower bounds.
+        lazy_dates_partial: bool,
         /// Listed dates may precede publication by this much, the way Node.js's do.
         publish_delay: Option<SignedDuration>,
         stable_calls: AtomicUsize,
@@ -8334,6 +8353,7 @@ mod latest_version_tests {
                 listing_keys: &[],
                 lazy_dates: BTreeMap::new(),
                 lazy_dates_fail: false,
+                lazy_dates_partial: false,
                 publish_delay: None,
                 stable_calls: AtomicUsize::new(0),
                 stable_info_calls: AtomicUsize::new(0),
@@ -8348,6 +8368,11 @@ mod latest_version_tests {
                 .map(|(version, date)| (version.to_string(), date.to_string()))
                 .collect();
             self
+        }
+
+        fn with_partial_lazy_dates(mut self, lazy_dates: &[(&str, &str)]) -> Self {
+            self.lazy_dates_partial = true;
+            self.with_lazy_dates(lazy_dates)
         }
 
         fn with_failing_lazy_dates(mut self) -> Self {
@@ -8433,6 +8458,15 @@ mod latest_version_tests {
             self.lazy_date_calls.fetch_add(1, Ordering::SeqCst);
             if self.lazy_dates_fail {
                 bail!("simulated release-date lookup failure");
+            }
+            if self.lazy_dates_partial
+                && let Some(at_least) = self.lazy_dates.get(version)
+            {
+                return Err(PartialReleaseDate {
+                    at_least: at_least.clone(),
+                    reason: "simulated unread tag".into(),
+                }
+                .into());
             }
             Ok(self.lazy_dates.get(version).cloned())
         }
@@ -9045,6 +9079,26 @@ mod latest_version_tests {
         );
         // This lookup read a date, so the install has nothing to warn about.
         assert_eq!(unchecked_release(&backend.ba().short, "3.0.0"), None);
+    }
+
+    #[tokio::test]
+    async fn test_a_partial_release_date_holds_back_but_never_passes() {
+        let _settings = crate::test::SettingsGuard::lock();
+        let config = Config::get().await.unwrap();
+        let backend = partially_dated_backend("test-partial-date")
+            .with_partial_lazy_dates(&[("3.0.0", "2025-12-01"), ("2.0.0", "2025-01-01")]);
+        let before = parse_into_timestamp("2025-06-01").unwrap();
+
+        assert_eq!(
+            backend
+                .latest_version(&config, Some("latest".to_string()), Some(before))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("2.0.0")
+        );
+        // 2.0.0 may be newer than the part that was read, so install says so
+        assert!(unchecked_release(&backend.ba().short, "2.0.0").is_some());
     }
 
     #[tokio::test]
@@ -10310,6 +10364,7 @@ mod latest_version_tests {
             listing_keys: &[],
             lazy_dates: BTreeMap::new(),
             lazy_dates_fail: false,
+            lazy_dates_partial: false,
             publish_delay: None,
             stable_calls: AtomicUsize::new(0),
             stable_info_calls: AtomicUsize::new(0),
@@ -10346,6 +10401,7 @@ mod latest_version_tests {
             listing_keys: &[],
             lazy_dates: BTreeMap::new(),
             lazy_dates_fail: false,
+            lazy_dates_partial: false,
             publish_delay: None,
             stable_calls: AtomicUsize::new(0),
             stable_info_calls: AtomicUsize::new(0),
@@ -10832,6 +10888,16 @@ fn evict_oldest_release_dates<V>(dates: &mut IndexMap<(String, String), V>, limi
     while dates.len() >= limit {
         dates.shift_remove_index(0);
     }
+}
+
+/// [`Backend::fetch_version_created_at`] could read only part of what dates a version: it is no
+/// older than `at_least`, and may be newer. A cutoff before `at_least` holds the version back;
+/// any other cutoff is left unchecked.
+#[derive(Debug, thiserror::Error)]
+#[error("released at {at_least} or later: {reason}")]
+pub(crate) struct PartialReleaseDate {
+    pub(crate) at_least: String,
+    pub(crate) reason: String,
 }
 
 /// Versions a release-age cutoff let through because no date could be found,
