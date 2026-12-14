@@ -648,8 +648,24 @@ impl Completion {
                 return self.install_tool_stub(tool, shell.into());
             }
             let config = crate::config::Config::get().await?;
-            let script =
-                crate::packslip::completion_script(&config, tool, shell.packslip_name()).await?;
+            let script = match crate::packslip::completion_script(
+                &config,
+                tool,
+                shell.packslip_name(),
+            )
+            .await
+            {
+                Ok(script) => script,
+                // Its own status, by which a shell's loader tells a version of the
+                // tool that has no completion script from a failure that may pass.
+                Err(err) if crate::tool_completions::is_no_script(&err) => {
+                    error!("{err:#}");
+                    return Err(crate::exit::request(
+                        crate::tool_completions::NO_SCRIPT_STATUS,
+                    ));
+                }
+                Err(err) => return Err(err),
+            };
             miseprintln!("{}", script.trim());
             return Ok(());
         }

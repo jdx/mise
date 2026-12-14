@@ -1485,21 +1485,36 @@ pub(crate) async fn run_resource_command(
     install_path: &Path,
     timeout: std::time::Duration,
 ) -> Result<String> {
-    let work = tempfile::tempdir()?;
-    let output = CmdLineRunner::new(path)
-        .args(args)
-        .envs(env)
-        .prepend_path(vec![install_path.join(MISE_BINS_DIR)])?
-        .current_dir(work.path())
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .with_timeout(timeout)
-        .read_isolated(4 * 1024 * 1024)
-        .await?;
+    let output = resource_command_output(path, args, env, install_path, timeout).await?;
+    if !output.status.success() {
+        bail!("command exited with non-zero status: {}", output.status);
+    }
+    let output = String::from_utf8(output.stdout)?.trim_end().to_string();
     if output.trim().is_empty() {
         bail!("resource command produced no output");
     }
     Ok(output)
+}
+
+/// [`run_resource_command`] for a caller that tells a command that ran and failed from one
+/// that could not be run to its end: the exit status and what it printed, or an error when
+/// it could not be started or passed the deadline or the size limit.
+pub(crate) async fn resource_command_output(
+    path: &Path,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    install_path: &Path,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output> {
+    let work = tempfile::tempdir()?;
+    CmdLineRunner::new(path)
+        .args(args)
+        .envs(env)
+        .prepend_path(vec![install_path.join(MISE_BINS_DIR)])?
+        .current_dir(work.path())
+        .with_timeout(timeout)
+        .output_isolated(4 * 1024 * 1024)
+        .await
 }
 
 /// Derive a completion script from a CLI spec with the consumer's own
@@ -1773,6 +1788,7 @@ pub fn stub(tool: &str, shell: usage_rs::complete::Shell) -> Result<String> {
     // had under this name ([`completions::saved_name`]). A stub installed as a file has
     // nothing saved, and the name is unset.
     let saved = completions::saved_name(tool);
+    let no_script = crate::tool_completions::NO_SCRIPT_STATUS;
     let stub = match shell {
         Shell::Zsh => format!(
             r#"#compdef {tool}
@@ -1784,8 +1800,11 @@ local __mise_stub="${{functions[_{tool}]}}"
 local __mise_matches="${{compstate[nmatches]:-0}}"
 # Loaded in a function of its own: a `return` in the vendor's script ends
 # that function, not this one, so the stub is always put back below.
+local __mise_status=0
 {loader}() {{
-  eval "$(command mise completion zsh --tool '{tool}' 2>/dev/null)"
+  local __mise_script
+  __mise_script="$(command mise completion zsh --tool '{tool}' 2>/dev/null)" || __mise_status=$?
+  eval "$__mise_script"
 }}
 {loader} "$@"
 local __mise_fn="${{_comps[{tool}]:-_{tool}}}"
@@ -1798,10 +1817,12 @@ if [[ "${{compstate[nmatches]:-0}}" != "$__mise_matches" ]]; then
 elif [[ "$__mise_fn" != _{tool} || "${{functions[_{tool}]}}" != "$__mise_stub" ]]; then
   "$__mise_fn" "$@"
   __mise_ret=$?
-elif [[ -n ${{{saved}:-}} ]]; then
-  # mise has no script for this version of {tool}. The stub took the place of
-  # a completion the command already had, so that one is put back and
-  # handles this completion; the stub returns when mise next registers.
+elif [[ $__mise_status == {no_script} && -n ${{{saved}:-}} ]]; then
+  # That status says this version of {tool} prints no completion script.
+  # The stub took the place of a completion the command already had, so
+  # that one is put back and handles this completion; the stub returns
+  # when mise next registers. Any other failure may pass, and leaves the
+  # stub where it is.
   if [[ -n ${{{saved}_function:-}} ]]; then
     functions[_{tool}]="${{{saved}_function}}"
   else
@@ -1828,7 +1849,9 @@ return $__mise_ret
 # completion; the stub is put back at the next prompt, so the next asks mise
 # again.
 {func}() {{
-  eval "$(command mise completion bash --tool '{tool}' 2>/dev/null)"
+  local __mise_script __mise_status=0
+  __mise_script=$(command mise completion bash --tool '{tool}' 2>/dev/null) || __mise_status=$?
+  eval "$__mise_script"
   local __mise_spec
   __mise_spec=$(complete -p '{tool}' 2>/dev/null)
   if [[ -n $__mise_spec && $__mise_spec != *{func}* ]]; then
@@ -1858,16 +1881,16 @@ return $__mise_ret
     fi
     return 124
   fi
-  # Nothing usable came back: mise has no script for this version of {tool}.
-  # Where the stub took the place of a completion the command already had,
-  # that one is put back and handles this completion; the stub returns when
-  # mise next registers.
-  if [[ -n ${{{saved}:-}} ]]; then
+  # Nothing usable came back. That status says this version of {tool} prints
+  # no completion script: where the stub took the place of a completion the
+  # command already had, that one is put back and handles this completion,
+  # and the stub returns when mise next registers.
+  if [[ $__mise_status == {no_script} && -n ${{{saved}:-}} ]]; then
     complete -r '{tool}' 2>/dev/null || :
     eval "${{{saved}}}"
     return 124
   fi
-  # Otherwise stay registered and offer nothing this time.
+  # Any other failure may pass: stay registered and offer nothing this time.
   complete -F {func} '{tool}'
   return 0
 }}
@@ -1887,15 +1910,16 @@ function {loader}
     # An empty completion path keeps the child from autoloading this stub.
     $__mise_fish --no-config -c '
         set fish_complete_path
-        set -l __mise_script (command mise completion fish --tool $argv[1] 2>/dev/null | string collect)
-        test -n "$__mise_script"; or exit 3
+        set -l __mise_script (command mise completion fish --tool $argv[1] 2>/dev/null)
+        test $status -eq {no_script}; and exit {no_script}
         printf "%s\n" $__mise_script | source
         complete --do-complete "$argv[2]"
     ' -- '{tool}' $__mise_line
-    # mise has no script for this version of {tool}. Where the stub took the
-    # place of completions the command already had, those are put back and
-    # handle this completion; the stub returns when mise next registers.
-    if test $status -eq 3; and set -q {saved}
+    # That status says this version of {tool} prints no completion script.
+    # Where the stub took the place of completions the command already had,
+    # those are put back and handle this completion; the stub returns when
+    # mise next registers. Any other failure may pass, and leaves the stub.
+    if test $status -eq {no_script}; and set -q {saved}
         complete -e -c '{tool}'
         for __mise_rule in ${saved}
             eval $__mise_rule
@@ -1921,14 +1945,15 @@ function global:{loader} {{
     $__mise_stay = $true
     try {{
         $__mise_script = @(& mise completion powershell --tool '{tool}' 2>$null) -join "`n"
+        $__mise_status = $LASTEXITCODE
         $__mise_saved = Get-Variable -Scope Global -Name '{saved}' -ValueOnly -ErrorAction Ignore
         if ($__mise_script) {{
             Invoke-Expression $__mise_script
-        }} elseif ($null -ne $__mise_saved) {{
-            # mise has no script for this version of {tool}. This completer took
-            # the place of one the command already had, so that one is put back
-            # and handles this completion; this one returns when mise next
-            # registers.
+        }} elseif ($__mise_status -eq {no_script} -and $null -ne $__mise_saved) {{
+            # That status says this version of {tool} prints no completion
+            # script. This completer took the place of one the command already
+            # had, so that one is put back and handles this completion; this
+            # one returns when mise next registers. Any other failure may pass.
             Register-ArgumentCompleter -Native -CommandName '{tool}' -ScriptBlock $__mise_saved
             $__mise_stay = $false
         }}

@@ -198,6 +198,22 @@ pub(crate) async fn registry_script(
         .map(Some)
 }
 
+/// A tool was run for its completion script and printed none: the active version has no
+/// completion for that shell. A timeout or a config that does not load is not this.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct NoScript(String);
+
+/// The status `mise completion --tool` exits with for [`NoScript`]. It tells a loader
+/// that asking again will not help, so the completion the command had before can take
+/// over, where any other failure may pass and leaves the loader in place.
+pub const NO_SCRIPT_STATUS: i32 = 3;
+
+/// Whether `err` says the tool has no completion script ([`NoScript`]).
+pub fn is_no_script(err: &eyre::Report) -> bool {
+    err.chain().any(|cause| cause.is::<NoScript>())
+}
+
 /// A command line that prints a completion script, and where it is written.
 struct CommandLine<'a> {
     /// The command line, in which `{shell}` stands for the shell.
@@ -233,8 +249,11 @@ async fn generate(
     let cache = cache_path(tv, command, shell, &argv, &path);
     let _generating = crate::packslip::lock_generation(&cache).await;
     // An empty entry is what an interrupted generation leaves behind, not a completion.
+    // Nor is one a config's command line cached that the registry would not have taken:
+    // the two share the entry when they are the same command line.
     if let Ok(cached) = file::read_to_string(&cache)
         && !cached.trim().is_empty()
+        && (!registry || looks_like_script(shell, &cached))
     {
         return Ok(cached);
     }
@@ -250,11 +269,12 @@ async fn generate(
     // may not know it, and some print something else and exit 0, which must not be
     // cached or read by the shell as a completion script.
     if registry && !looks_like_script(shell, &script) {
-        bail!(
+        return Err(NoScript(format!(
             "`{}`, the completion of {command} in {source}, did not print a {shell} completion script: {} may be a version without it",
             argv.join(" "),
             tv.style()
-        );
+        ))
+        .into());
     }
     if let Some(dir) = cache.parent()
         && file::create_dir_all(dir).is_ok()
@@ -363,21 +383,32 @@ async fn tools_on_path(config: &Arc<Config>) -> BTreeMap<String, String> {
 
 /// Runs the executable at `path` with the arguments of `argv` and returns what it printed:
 /// in a temporary directory, without input, and under the limits of a packslip release's
-/// generator command.
+/// generator command. [`NoScript`] when it ran and printed nothing or failed.
 async fn print(
     tv: &ToolVersion,
     path: &Path,
     argv: &[String],
     env: &BTreeMap<String, String>,
 ) -> Result<String> {
-    crate::packslip::run_resource_command(
+    let output = crate::packslip::resource_command_output(
         path,
         &argv[1..],
         env,
         &tv.install_path(),
         Duration::from_secs(5),
     )
-    .await
+    .await?;
+    // From here the tool has run to its end, so what it did is what this version does.
+    if !output.status.success() {
+        return Err(NoScript(format!("the command exited with {}", output.status)).into());
+    }
+    let script = String::from_utf8_lossy(&output.stdout)
+        .trim_end()
+        .to_string();
+    if script.trim().is_empty() {
+        return Err(NoScript("the command printed nothing".to_string()).into());
+    }
+    Ok(script)
 }
 
 /// Runs every completion command the registry lists for the tool of `tv`, for each shell it

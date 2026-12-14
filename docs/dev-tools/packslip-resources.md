@@ -189,7 +189,10 @@ Here `kubectl`, `uv`, and `uvx` complete, because `registry/kubectl.toml` and
 The registry gives the command line that the tool's latest release takes. An
 older version may not have that command, or not for your shell. mise then has
 no script for it, and when you press Tab the completion the command had in
-that shell before mise registered its own takes over again.
+that shell before mise registered its own takes over again. `mise completion
+SHELL --tool COMMAND` exits with status 3 in that case, so the loader can tell
+it from a failure that may pass, such as a timeout, after which it asks again
+at the next Tab.
 
 The registry is the default, not the last word. For one command and shell, mise
 uses your `[completions]` entry if there is one (`false` turns the command

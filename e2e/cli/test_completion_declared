@@ -365,6 +365,25 @@ assert_fail "mise -C registry-older completion bash --tool kubectl" "did not pri
 # What was not a script is not cached as one either.
 assert_fail "mise -C registry-older completion bash --tool kubectl" "did not print a bash completion script"
 
+# A version without the command has its own exit status, which is how a
+# loader tells it from a failure that may pass.
+assert 'mise -C registry-old completion bash --tool kubectl 2>/dev/null; echo $?' "3"
+assert 'mise -C registry-older completion bash --tool kubectl 2>/dev/null; echo $?' "3"
+assert 'mise -C empty completion bash --tool kubectl 2>/dev/null; echo $?' "1"
+
+# A config's own command line may print anything a shell can read. What it
+# cached is not what the registry takes for the same command line.
+mkdir registry-older-declared
+cat >registry-older-declared/mise.toml <<'EOF'
+[tools]
+kubectl = "0.8.0"
+
+[completions]
+kubectl = "kubectl completion {shell}"
+EOF
+assert "mise -C registry-older-declared completion bash --tool kubectl" "NAME  TYPE  ADDRESS"
+assert_fail "mise -C registry-older completion bash --tool kubectl" "did not print a bash completion script"
+
 for project in registry-old registry-older; do
   cat >bash-fallback <<'BASH'
 set -eu
@@ -385,6 +404,26 @@ BASH
   assert "sed -n 2p bash-fallback.out" "complete -W 'original' kubectl"
   assert "sed -n 3p bash-fallback.out" "complete -W 'original' kubectl"
 done
+
+# A failure that may pass, here a config that does not parse, leaves the loader
+# where it is: the next completion asks mise again.
+mkdir registry-broken
+cat >registry-broken/mise.toml <<'EOF'
+[tools]
+kubectl = "1.0.0"
+EOF
+cat >bash-transient <<'BASH'
+set -eu
+cd "$FIXTURE_ROOT/registry-broken"
+complete -W original kubectl
+eval "$(mise activate bash)"
+eval "$(mise hook-env -s bash --force)"
+printf '[tools\n' >mise.toml
+__mise_complete_kubectl
+complete -p kubectl
+BASH
+bash --noprofile --norc bash-transient >bash-transient.out
+assert "cat bash-transient.out" "complete -F __mise_complete_kubectl kubectl"
 
 # In zsh the completion a command had is usually a function of the name the
 # loader takes, _kubectl.
@@ -412,6 +451,32 @@ assert_contains 'cat zsh-fallback.out' 'loader-registered'
 assert_contains 'cat zsh-fallback.out' 'original-restored'
 assert 'grep -c "^original-candidate$" zsh-fallback.out' '2'
 assert_contains 'cat zsh-fallback.out' 'after-leaving:_kubectl'
+
+# More often still it is a file on fpath that zsh has not loaded yet.
+mkdir zsh-functions
+cat >zsh-functions/_kubectl <<'EOF'
+#compdef kubectl
+compadd autoloaded-candidate
+EOF
+zsh -f <<'ZSH' >zsh-autoload.out
+set -eu
+cd "$FIXTURE_ROOT/registry-old"
+fpath=("$FIXTURE_ROOT/zsh-functions" $fpath)
+autoload -Uz compinit
+compinit -i -D
+typeset -A compstate
+compstate[nmatches]=0
+compadd() { print -r -- "$@"; }
+print -r -- "before:${_comps[kubectl]}"
+eval "$(mise activate zsh)"
+eval "$(mise hook-env -s zsh --force)"
+[[ ${functions[_kubectl]} == *"mise completion zsh"* ]] && print -r -- loader-registered
+_kubectl
+_kubectl
+ZSH
+assert_contains 'cat zsh-autoload.out' 'before:_kubectl'
+assert_contains 'cat zsh-autoload.out' 'loader-registered'
+assert 'grep -c "^autoloaded-candidate$" zsh-autoload.out' '2'
 
 if command -v fish >/dev/null; then
   fish --no-config <<'FISH' >fish-fallback.out
