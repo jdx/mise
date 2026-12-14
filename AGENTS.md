@@ -14,7 +14,7 @@ Bug reports are only for problems someone ran into while using mise. If a user w
 
 ## Registry Submissions: READ THIS FIRST
 
-**Most new registry additions from agents get rejected.** mise's `registry/` is curated for tools that are already widely used — generally thousands of GitHub stars, not hundreds. jdx closes PRs that miss the bar without giving a reason.
+**Most new registry additions from agents get rejected.** mise's `registry/` is curated for tools that are already widely used — generally at least 5,000 GitHub stars; one or two thousand is not enough. jdx closes PRs that miss the bar without giving a reason.
 
 Before adding a **new** tool or shorthand to `registry/`, follow the `registry-submission` skill ([`.agents/skills/registry-submission/SKILL.md`](.agents/skills/registry-submission/SKILL.md)). In short:
 
