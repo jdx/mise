@@ -42,6 +42,7 @@ pub(crate) fn reset() {
 /// Type alias for tracking failed tasks with their exit codes
 pub(crate) type FailedTasks = Arc<std::sync::Mutex<Vec<(Task, Option<i32>)>>>;
 
+pub mod builtin_shell;
 mod deps;
 pub mod run_report;
 pub mod task_affected;
@@ -3538,7 +3539,7 @@ impl Task {
             Ok(None)
         } else {
             config::Settings::get().maybe_no_profile(&mut shell_cmd);
-            Ok(Some(shell_cmd))
+            Ok(Some(builtin_shell::expand(shell_cmd)?))
         }
     }
 

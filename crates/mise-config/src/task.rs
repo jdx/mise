@@ -671,7 +671,7 @@ pub struct TaskConfig {
     pub cascade: Option<bool>,
     /// default directory to run tasks in defined in this file
     pub dir: Option<String>,
-    /// default shell to run tasks with in this config scope
+    /// default shell to run tasks with in this config scope, or "mise" for the built-in shell
     pub shell: Option<String>,
     #[schemars(with = "Option<shapes::TaskConfigCacheDecl>")]
     pub cache: Option<TaskCacheConfig>,

@@ -322,6 +322,9 @@ enum InlineArgsStyle {
     /// writes a `'` as `'\''` and copies a backslash through, so an argument holding `\'` would
     /// end its own string there and the rest of it would run as commands.
     FishCommandText,
+    /// mise's built-in shell takes its arguments in the command text, but reads no `\'` outside
+    /// quotes, which is how POSIX quoting writes a `'`.
+    BuiltinShellText,
     CmdCommandText,
     SeparateArgv,
     /// An `env` wrapper whose program mise cannot tell, or one that starts cmd, whose quoting is
@@ -401,6 +404,10 @@ fn launched_shell_args_style(
     shell_args: &[String],
     windows: bool,
 ) -> InlineArgsStyle {
+    // The built-in shell reads its arguments from the command text on every platform.
+    if super::builtin_shell::is_builtin_shell(program, shell_args) {
+        return InlineArgsStyle::BuiltinShellText;
+    }
     if crate::path::program_stem(Path::new(program)).as_deref() == Some("fish") {
         return InlineArgsStyle::FishCommandText;
     }
@@ -427,6 +434,7 @@ fn append_inline_args(script: &str, args: &[String], style: InlineArgsStyle) -> 
             .iter()
             .map(|arg| crate::shell::fish_escape(arg.into()))
             .join(" "),
+        InlineArgsStyle::BuiltinShellText => super::builtin_shell::join_args(args),
         InlineArgsStyle::CmdCommandText => args
             .iter()
             .map(|arg| crate::path::escape_arg_for_cmd_line(arg))
@@ -2311,6 +2319,9 @@ impl TaskExecutor {
         let program = program.to_string();
         trace!("using shell: {}", shell.join(" "));
         let mut full_args = shell;
+        // The built-in shell reads a task file given on its own, without the `-c` that its
+        // inline form takes.
+        super::builtin_shell::file_args(&mut full_args);
         // What follows a `-c` is a command string, so the script path alone would *be* the
         // command and the task's arguments would land on `$0` onward. The payload restores the
         // shape the rest of this function assumes: a program, then its arguments. Only an exact
@@ -2371,6 +2382,7 @@ impl TaskExecutor {
                 }
                 InlineArgsStyle::PosixCommandText
                 | InlineArgsStyle::FishCommandText
+                | InlineArgsStyle::BuiltinShellText
                 | InlineArgsStyle::Unknown => {}
             }
         }
@@ -3959,7 +3971,7 @@ pub(super) fn inline_shell(run_shell: Option<&str>) -> Result<Vec<String>> {
         Some(shell) => {
             let mut shell = crate::path::split_shell_command(shell)?;
             Settings::get().maybe_no_profile(&mut shell);
-            Ok(shell)
+            super::builtin_shell::expand(shell)
         }
         None => Settings::get().default_inline_shell(),
     }
