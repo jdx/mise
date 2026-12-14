@@ -147,6 +147,20 @@ run = [{ task = "inherits" }]
 env = { TARGET = "two" }
 run = [{ task = "inherits" }]
 
+[tasks.both_bridged]
+depends = ["one_bridged", "two_bridged"]
+
+[tasks.one_bridged]
+env = { TARGET = "one" }
+run = [{ task = "bridge" }]
+
+[tasks.two_bridged]
+env = { TARGET = "two" }
+run = [{ task = "bridge" }]
+
+[tasks.bridge]
+run = [{ task = "inherits" }]
+
 [tasks.execs]
 run = [{ task = "{{ exec(command='touch ran-exec; echo lint') }}" }]
 
@@ -199,6 +213,11 @@ assert "jq -c '[.tasks[].name]' plan.json" '["varplain","lint"]'
 # first, so its templated entry is not certain.
 mise tasks plan --json both >plan.json
 assert "jq -c '.tasks[] | select(.name == \"inherits\") | [.unresolved[].field]' plan.json" '["run"]'
+
+# The same through a task in between that has no template of its own.
+mise tasks plan --json both_bridged >plan.json
+assert "jq -c '.tasks[] | select(.name == \"inherits\") | [.unresolved[].field]' plan.json" '["run"]'
+assert "jq -c '.tasks[] | select(.name == \"bridge\") | .unresolved' plan.json" '[]'
 
 # The text form keeps argument boundaries.
 assert_contains "mise tasks plan compile 'a b'" "compile 'a b'"

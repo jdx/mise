@@ -4,7 +4,7 @@
 //! `mise tasks plan` prints it. The graph comes from the code `mise run` builds its own with,
 //! so a call here is a call the run would make.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -121,8 +121,11 @@ impl TaskPlan {
             edges: vec![],
         };
         let mut ids: HashMap<TaskKey, usize> = HashMap::new();
-        // The env each call inherited, by its id.
+        // The env each call inherited and the task it is a call of, by its id.
         let mut inherited_env: Vec<Vec<EnvDirective>> = vec![];
+        let mut planned_tasks: Vec<Task> = vec![];
+        // The calls reached again with another inherited env.
+        let mut other_env: Vec<usize> = vec![];
         // Each graph to add: the tasks it is built for and, for the tasks of a `run` entry,
         // the call and the entry that start them, and the env of that call, which every task
         // of the graph inherits.
@@ -132,17 +135,15 @@ impl TaskPlan {
             for task in deps.all_in_creation_order() {
                 let key = task_key(task);
                 if let Some(&id) = ids.get(&key) {
-                    // The run starts a call once, with the env of whichever task reaches it
-                    // first, which the plan cannot tell. Its templated entries were rendered
-                    // with one of them.
                     if inherited_env[id] != inherited {
-                        note_other_env(&mut plan.tasks[id], task);
+                        other_env.push(id);
                     }
                     continue;
                 }
                 let id = plan.tasks.len();
                 ids.insert(key, id);
                 inherited_env.push(inherited.clone());
+                planned_tasks.push(task.clone());
                 let task = task.derive_env(&inherited);
                 let mut planned = planned_task(config, id, &task).await?;
                 // A task `task.skip` names does not run, so its `run` starts nothing.
@@ -180,7 +181,36 @@ impl TaskPlan {
                 }
             }
         }
+        plan.note_other_env(&planned_tasks, other_env);
         Ok(plan)
+    }
+
+    /// Marks what a second inherited env leaves uncertain. The run starts a call once, with
+    /// the env of whichever task reaches it first, which the plan cannot tell, so the
+    /// templated `run` entries of each call in `reached_again` were rendered with one env of
+    /// several. So were those of every task its `run` starts, and of what they depend on and
+    /// start in turn, since they inherit that env.
+    fn note_other_env(&mut self, tasks: &[Task], reached_again: Vec<usize>) {
+        // A call and whether it is below one reached again, where every edge passes the env on.
+        let mut todo: Vec<(usize, bool)> =
+            reached_again.into_iter().map(|id| (id, false)).collect();
+        let mut seen = HashSet::new();
+        while let Some((id, below)) = todo.pop() {
+            if !seen.insert((id, below)) {
+                continue;
+            }
+            note_other_env(&mut self.tasks[id], &tasks[id]);
+            for edge in self.edges.iter().filter(|edge| edge.from == id) {
+                let inherits = match edge.kind {
+                    TaskEdgeKind::Run => true,
+                    TaskEdgeKind::Depends | TaskEdgeKind::DependsPost => below,
+                    TaskEdgeKind::WaitFor => false,
+                };
+                if inherits {
+                    todo.push((edge.to, true));
+                }
+            }
+        }
     }
 
     fn add_edge(&mut self, edge: PlannedEdge) {
