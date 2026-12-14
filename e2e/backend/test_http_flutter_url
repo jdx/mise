@@ -17,3 +17,7 @@ assert_succeed "mise install flutter@3.22.1 --dry-run"
 # The stable channel name stands for the newest stable release
 assert "mise latest flutter@stable" "$(mise latest flutter)"
 assert_contains "mise install flutter@stable --dry-run 2>&1" "flutter@$(mise latest flutter)"
+
+# `use` looks past an older install, as it does for `latest`
+mkdir -p "$MISE_DATA_DIR/installs/flutter/3.22.1/bin"
+assert_contains "mise use flutter@stable --dry-run 2>&1" "flutter@$(mise latest flutter)"

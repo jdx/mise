@@ -1129,6 +1129,7 @@ impl RegistryTool {
     /// backends. A backend the user picked instead may give the name its own
     /// meaning.
     pub(crate) fn version_alias(&self, full: &str, version: &str) -> Option<&'static str> {
+        let full = crate::backend::canonical_backend_full(full);
         self.backends.iter().find(|b| b.full == full)?;
         self.version_aliases
             .iter()
@@ -2645,6 +2646,26 @@ url = "https://example.com/tool-{{ version }}.tar.gz"
             opts.get_nested_string("platforms.linux-x64.asset_pattern"),
             Some("tool-linux.tar.gz".to_string())
         );
+    }
+
+    #[test]
+    fn test_version_alias_applies_to_listed_backends() {
+        let value = toml::from_str::<toml::Value>(
+            r#"
+backends = ["pipx:copier"]
+version_aliases = { stable = "latest" }
+version_order = "source"
+"#,
+        )
+        .unwrap();
+        let (tool, _) = super::parse_registry_tool("test", &value).unwrap();
+
+        // the registry stores `pipx:` as `pypi:`, and either spelling finds it
+        for full in ["pipx:copier", "pypi:copier"] {
+            assert_eq!(tool.version_alias(full, "stable"), Some("latest"));
+        }
+        assert_eq!(tool.version_alias("pipx:other", "stable"), None);
+        assert_eq!(tool.version_alias("pipx:copier", "beta"), None);
     }
 
     #[test]
