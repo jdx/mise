@@ -36,10 +36,26 @@ struct LocalPackage {
     groups: Vec<String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrunePackage {
     pub name: String,
     pub version: String,
+}
+
+/// What is left to remove of an approved plan, given what prune would remove
+/// now. A name goes only if every version it would take now was approved,
+/// since removal by name takes them all.
+pub fn still_approved(approved: &[PrunePackage], current: &[PrunePackage]) -> Vec<PrunePackage> {
+    let changed = current
+        .iter()
+        .filter(|package| !approved.contains(package))
+        .map(|package| package.name.as_str())
+        .collect::<HashSet<_>>();
+    approved
+        .iter()
+        .filter(|package| current.contains(package) && !changed.contains(package.name.as_str()))
+        .cloned()
+        .collect()
 }
 
 /// Read package names from keep files: one per line, `#` starts a comment.
@@ -396,6 +412,23 @@ Version         : 1.0-1
                       error: could not open file core.db: Unrecognized archive format\n\
                       warning: config file /etc/pacman.conf, line 9: directive 'x' not recognized.\n";
         assert_eq!(unusable_databases(stderr).len(), 2);
+    }
+
+    #[test]
+    fn test_still_approved() {
+        let package = |name: &str, version: &str| PrunePackage {
+            name: name.to_string(),
+            version: version.to_string(),
+        };
+        let approved = [package("a", "1"), package("k", "1"), package("k", "2")];
+        // one version of `k` was replaced, so removing `k` would take it too
+        let current = [package("a", "1"), package("k", "2"), package("k", "3")];
+        assert_eq!(still_approved(&approved, &current), [package("a", "1")]);
+        // a version that went away leaves the rest approved
+        assert_eq!(
+            still_approved(&approved, &approved[..2]),
+            [package("a", "1"), package("k", "1")]
+        );
     }
 
     #[test]

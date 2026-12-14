@@ -22,13 +22,18 @@ For `pacman` and `aur`, removes every repository (`pacman`) or foreign
 including packages you installed yourself. `base`, pacman, sudo, mise, the
 AUR helper and installed kernels always stay.
 
+For `apt` and `dnf`, removes every package that is neither declared nor
+needed by a package that stays, including packages you installed yourself.
+The package manager, sudo, mise, installed kernels and the packages the
+distribution protects always stay.
+
 For `brew-cask`, removes only casks mise installed and can prove are
 unchanged. For a package plugin that supports uninstalling, removes only
 packages mise installed. A package is kept while the current config, or any
 trusted config mise has tracked, still declares it.
 
 ## Flags
-- **`-m --manager <MANAGER>`** — Package manager to prune: `brew`, `brew-cask`, `pacman`, `aur`, or a package plugin
+- **`-m --manager <MANAGER>`** — Package manager to prune: `brew`, `brew-cask`, `apt`, `dnf`, `pacman`, `aur`, or a package plugin
 
   **Default:** `brew`
 - **`-n --dry-run`** — Show what would be removed without removing anything
@@ -59,6 +64,18 @@ Preview which casks would be removed
 
 ```
 mise bootstrap packages prune --manager brew-cask --dry-run
+```
+
+Preview which apt packages would be removed
+
+```
+mise bootstrap packages prune --manager apt --dry-run
+```
+
+Preview which dnf packages would be removed
+
+```
+mise bootstrap packages prune --manager dnf --dry-run
 ```
 
 Preview which Arch repository packages would be removed
