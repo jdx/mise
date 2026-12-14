@@ -38,13 +38,7 @@ impl<T: DeserializeOwned> TemplatedExt<T> for Templated<T> {
         if self.rendered || !value_contains_template_syntax(&self.raw) {
             return Ok(self.parsed);
         }
-        let mut ctx = config.bootstrap_tera_ctx(config_path).clone();
-        if ctx.get("config_root").is_none() {
-            let config_root = crate::host::config_root(config_path);
-            ctx.insert("config_root", &config_root.to_string_lossy());
-        }
-        crate::host_context::insert(&mut ctx);
-        self.render_with(&ctx, config_path)
+        self.render_with(&declaration_context(config, config_path), config_path)
     }
 
     /// [`Templated::render`] against an explicit context.
@@ -57,12 +51,14 @@ impl<T: DeserializeOwned> TemplatedExt<T> for Templated<T> {
         remove_ignored_fields(&mut raw, &self.ignored);
         // Flatten the cause into the message: these surface through `warn!`,
         // which prints only the top-level error.
-        render_value(&mut raw, &mut tera, ctx, config_path).map_err(|err| {
-            eyre!(
-                "failed to render template in {}: {err}",
-                config_path.display()
-            )
-        })?;
+        render_value(
+            &mut raw,
+            &mut tera,
+            ctx,
+            config_path,
+            contains_template_syntax,
+        )
+        .map_err(|err| render_error(config_path, err))?;
         T::deserialize(raw).map_err(|err| {
             eyre!(
                 "rendered template is no longer valid in {}: {err}",
@@ -70,6 +66,54 @@ impl<T: DeserializeOwned> TemplatedExt<T> for Templated<T> {
             )
         })
     }
+}
+
+/// The template context for a value declared in `config_path`.
+fn declaration_context(config: &Config, config_path: &Path) -> Context {
+    let mut ctx = config.bootstrap_tera_ctx(config_path).clone();
+    if ctx.get("config_root").is_none() {
+        let config_root = crate::host::config_root(config_path);
+        ctx.insert("config_root", &config_root.to_string_lossy());
+    }
+    crate::host_context::insert(&mut ctx);
+    ctx
+}
+
+fn render_error(config_path: &Path, err: tera::Error) -> eyre::Report {
+    eyre!(
+        "failed to render template in {}: {err}",
+        config_path.display()
+    )
+}
+
+/// Render the strings of a macOS preference value, which has no struct to
+/// reparse into. Cocoa geometry strings are left alone, see
+/// [`is_preference_template`].
+pub(crate) fn render_preference(
+    value: &mut toml::Value,
+    config: &Config,
+    config_path: &Path,
+) -> Result<()> {
+    if !value_contains(value, is_preference_template) {
+        return Ok(());
+    }
+    let ctx = declaration_context(config, config_path);
+    let mut tera = get_tera_without_exec(config_path.parent());
+    render_value(value, &mut tera, &ctx, config_path, is_preference_template)
+        .map_err(|err| render_error(config_path, err))
+}
+
+/// Whether a preference string is a template. macOS stores points, sizes and
+/// rectangles as strings such as `{{0, 0}, {800, 600}}`, so a `{{` followed by
+/// a number and a comma, which no template expression starts with, is literal.
+fn is_preference_template(s: &str) -> bool {
+    s.contains("{%")
+        || s.contains("{#")
+        || s.match_indices("{{").any(|(i, _)| {
+            s[i + 2..]
+                .split_once(',')
+                .is_none_or(|(x, _)| x.trim().parse::<f64>().is_err())
+        })
 }
 
 fn remove_ignored_fields(raw: &mut toml::Value, ignored: &[String]) {
@@ -114,10 +158,14 @@ fn remove_path(value: &mut toml::Value, segments: &[&str]) -> bool {
 }
 
 fn value_contains_template_syntax(value: &toml::Value) -> bool {
+    value_contains(value, contains_template_syntax)
+}
+
+fn value_contains(value: &toml::Value, is_template: fn(&str) -> bool) -> bool {
     match value {
-        toml::Value::String(s) => contains_template_syntax(s),
-        toml::Value::Array(values) => values.iter().any(value_contains_template_syntax),
-        toml::Value::Table(table) => table.values().any(value_contains_template_syntax),
+        toml::Value::String(s) => is_template(s),
+        toml::Value::Array(values) => values.iter().any(|v| value_contains(v, is_template)),
+        toml::Value::Table(table) => table.values().any(|v| value_contains(v, is_template)),
         _ => false,
     }
 }
@@ -127,19 +175,20 @@ fn render_value(
     tera: &mut TeraEngine,
     ctx: &Context,
     config_path: &Path,
-) -> Result<()> {
+    is_template: fn(&str) -> bool,
+) -> tera::TeraResult<()> {
     match value {
-        toml::Value::String(s) if contains_template_syntax(s) => {
+        toml::Value::String(s) if is_template(s) => {
             *s = crate::host::render_config_str(tera, s, ctx, config_path)?;
         }
         toml::Value::Array(values) => {
             for value in values {
-                render_value(value, tera, ctx, config_path)?;
+                render_value(value, tera, ctx, config_path, is_template)?;
             }
         }
         toml::Value::Table(table) => {
             for (_, value) in table.iter_mut() {
-                render_value(value, tera, ctx, config_path)?;
+                render_value(value, tera, ctx, config_path, is_template)?;
             }
         }
         _ => {}
@@ -258,6 +307,27 @@ mod tests {
         assert_eq!(rendered.exec_start.as_deref(), Some("/bin/true"));
         assert_eq!(rendered.environment_file, vec!["-%h/.config/svc.env"]);
         assert_eq!(rendered.nice, Some(10));
+    }
+
+    #[test]
+    fn test_cocoa_geometry_strings_are_not_preference_templates() {
+        for literal in [
+            "{{0, 0}, {800, 600}}",
+            "{{-1440, 25.5}, {1440, 875}}",
+            "{800, 600}",
+            "plain",
+        ] {
+            assert!(!is_preference_template(literal), "{literal}");
+        }
+        for template in [
+            "{{ env.HOME }}",
+            "file://{{env.HOME}}/Downloads/",
+            "{{ get_env(name='A', default='b') }}",
+            "{% if true %}a{% endif %}",
+            "{% raw %}{{date}}{% endraw %}",
+        ] {
+            assert!(is_preference_template(template), "{template}");
+        }
     }
 
     #[test]

@@ -3075,8 +3075,9 @@ impl Bootstrap {
             HashMap::new()
         };
         let mut follow_up = BootstrapFollowUp::new(self.dry_run);
-        // `[bootstrap.settings.macos.expect]` checks that failed: reported once
-        // everything else has run, since mise cannot fix them itself
+        // failed `[bootstrap.settings.macos.expect]` checks, and settings mise
+        // could not write: reported once everything else has run, since they
+        // take a person to fix
         let mut host_check_error = None;
         let mut notified_services = system::services::ServiceNotifications::default();
         let mut dry_run_config_files = None;
@@ -3538,12 +3539,13 @@ impl Bootstrap {
                 debug!("bootstrap: system defaults skipped (only available on macos)");
             } else {
                 info!("bootstrap: system defaults");
-                let report =
+                let (report, write_error) =
                     install::apply_defaults_with_report(defaults, self.dry_run, self.yes, false)
                         .await?;
                 if let Some(hint) = report.follow_up {
                     follow_up.add_macos_defaults(hint);
                 }
+                host_check_error = write_error;
             }
             if let Some(user) = as_user.as_ref().filter(|_| user_share) {
                 as_user::run_part(user, BootstrapPart::Defaults, part_flags)?;
@@ -3556,8 +3558,8 @@ impl Bootstrap {
             }
             if !in_user_part {
                 install::apply_spotlight(&config, self.dry_run, self.yes)?;
-                host_check_error =
-                    install::apply_macos_host(&config, self.dry_run, self.yes)?.check_error;
+                let host = install::apply_macos_host(&config, self.dry_run, self.yes)?;
+                host_check_error = install::join_errors(host_check_error.take(), host.check_error);
             }
             self.run_hooks(&config, &hooks, BootstrapHookPhase::PostDefaults)
                 .await?;
@@ -3773,6 +3775,7 @@ impl Bootstrap {
                     false,
                     skip_deps,
                     None,
+                    Default::default(),
                 )
                 .await?;
                 // Tasks-only config and template-free task files load without trust because
@@ -8820,7 +8823,7 @@ impl BootstrapMacosDefaultsApply {
 
     async fn run_inner(self) -> Result<()> {
         let config = Config::get().await?;
-        install::apply_defaults(
+        let write_error = install::apply_defaults(
             system::defaults_from_config(&config),
             self.dry_run,
             self.yes,
@@ -8833,7 +8836,8 @@ impl BootstrapMacosDefaultsApply {
         )
         .await?;
         install::apply_spotlight(&config, self.dry_run, self.yes)?;
-        match install::apply_macos_host(&config, self.dry_run, self.yes)?.check_error {
+        let host = install::apply_macos_host(&config, self.dry_run, self.yes)?;
+        match install::join_errors(write_error, host.check_error) {
             Some(err) => Err(err),
             None => Ok(()),
         }

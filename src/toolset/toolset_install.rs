@@ -1082,7 +1082,7 @@ impl Toolset {
             force: opts.force,
             dry_run: opts.dry_run,
             explicit_yes: opts.explicit_yes,
-            locked: config.invocation_locked_for(tr.source(), opts.locked)
+            locked: config.invocation_locked_for_request(tr, opts.locked)
                 || (!opts.ignore_tool_config_locked
                     && tr.tool_config_locked(config, resolve_options.use_locked_version)),
             before_date,

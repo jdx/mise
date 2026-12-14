@@ -119,6 +119,10 @@ pub struct ToolVersion {
     /// The source repository the lockfile pins this `npm:` tool's package to.
     pub npm_provenance: Option<crate::lockfile::PackageProvenance>,
     pub uv_python: Option<(PathBuf, String)>,
+    /// This install rebuilds an environment after a Python upgrade. Without a
+    /// graph from the lockfile it must not resolve one, which no lockfile would
+    /// record.
+    pub(crate) rebuild_without_uv_graph: bool,
     /// Install satisfaction computed during dry-run installs.
     pub install_satisfied: Option<bool>,
 }
@@ -250,6 +254,7 @@ impl ToolVersion {
             npm_provenance: None,
             uv_lock: None,
             uv_python: None,
+            rebuild_without_uv_graph: false,
             install_satisfied: None,
         }
     }
@@ -1105,7 +1110,7 @@ impl ToolVersion {
     /// order, forbid resolving this request outside the lockfile.
     fn locked_by(config: &Config, request: &ToolRequest, opts: &ResolveOptions) -> (bool, bool) {
         let invocation_locked =
-            opts.locked || config.invocation_locked_for(request.source(), Settings::get().locked);
+            opts.locked || config.invocation_locked_for_request(request, Settings::get().locked);
         let tool_config_locked = request.tool_config_locked(config, opts.use_locked_version);
         (invocation_locked, tool_config_locked)
     }

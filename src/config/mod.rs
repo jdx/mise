@@ -274,6 +274,26 @@ pub(crate) fn is_loaded() -> bool {
 }
 
 impl Config {
+    /// [`Self::invocation_locked_for`] for a request, which may borrow the
+    /// lockfile of another source, as a tool named on the command line does.
+    pub fn invocation_locked_for_request(
+        &self,
+        request: &ToolRequest,
+        invocation_locked: bool,
+    ) -> bool {
+        // No lockfile holds these, so requiring an entry could never succeed.
+        let owner = request.lockfile_owner_source();
+        if !Settings::get().lockfile_idiomatic_version_files
+            && (owner.is_idiomatic_version_file()
+                || owner.path().is_none()
+                    && crate::lockfile::tools_pinned_by_version_files(self)
+                        .contains(&request.ba().short))
+        {
+            return false;
+        }
+        self.invocation_locked_for(request.source(), invocation_locked)
+    }
+
     /// Whether invocation-wide locked mode applies to a tool's config scope.
     /// Sources outside configuration files remain locked because they have no
     /// scope that can be excluded.
@@ -1598,12 +1618,14 @@ impl Config {
         );
 
         // Highest precedence first; the reversed collect lets the last insert win.
+        let globals = ctx.map(|c| c.globals).unwrap_or_default();
         // Loaded tasks are cached and shared, so they load alike for every command, also one
         // that runs no command of its own (`mise tasks plan`).
         let loading = load_scoped_tasks(&config, ctx, &task_definitions);
         let mut tasks: BTreeMap<String, Task> = Box::pin(crate::tera::with_exec(loading))
             .await?
             .into_iter()
+            .filter(|t| globals.allows(t.global))
             .rev()
             .inspect(|t| {
                 trace!(
@@ -1615,7 +1637,7 @@ impl Config {
             .map(|t| (t.name.clone(), t))
             .collect();
         let settings = Settings::get();
-        if !settings.task.auto_infer.is_empty() {
+        if !settings.task.auto_infer.is_empty() && globals.allows(false) {
             let inferred_tasks = match workspace_graph.as_ref() {
                 Some(Ok(graph)) => {
                     inferred_workspace_tasks(
@@ -1756,23 +1778,30 @@ impl Config {
 
     /// The tracked configs, and the ones this process could not read. See
     /// [`TrackedConfigFiles::unread`].
-    pub(crate) async fn get_tracked_config_files_and_unread(&self) -> Result<TrackedConfigFiles> {
+    pub async fn get_tracked_config_files_and_unread(&self) -> Result<TrackedConfigFiles> {
         config_file::with_global_ignored_config_paths(self.load_tracked_config_files()).await
     }
 
     async fn load_tracked_config_files(&self) -> Result<TrackedConfigFiles> {
         let mut config_files: ConfigMap = ConfigMap::default();
         let mut unread = vec![];
+        let mut idiomatic_settings_by_root =
+            BTreeMap::<PathBuf, settings::IdiomaticVersionFileSettings>::new();
+        let require_trust_before_detection =
+            Settings::get().paranoid.config() && !Settings::safe_mode();
+        // Only the setting applies here: the persisted ignore list counts a path it cannot
+        // resolve as ignored, which every unreadable one is.
+        unread.extend(
+            Tracker::list_unreadable()?
+                .into_iter()
+                .filter(|path| !config_file::is_config_ignored_via_setting(path)),
+        );
         // A file that is gone needs nothing kept for it.
         let mut skip_unread = |path: &PathBuf| {
             if path.exists() {
                 unread.push(path.clone());
             }
         };
-        let mut idiomatic_settings_by_root =
-            BTreeMap::<PathBuf, settings::IdiomaticVersionFileSettings>::new();
-        let require_trust_before_detection =
-            Settings::get().paranoid.config() && !Settings::safe_mode();
         for path in Tracker::list_all()?.into_iter() {
             if config_path_is_ignored(&path, false) {
                 debug!("skipping ignored tracked config: {}", display_path(&path));
@@ -11929,13 +11958,13 @@ fn included_task_definitions(
 
 /// The tracked configs this process has parsed, by path, with the state they were read in.
 /// The tracked configs a command loaded.
-pub(crate) struct TrackedConfigFiles {
-    pub(crate) files: ConfigMap,
+pub struct TrackedConfigFiles {
+    pub files: ConfigMap,
     /// Tracked configs that exist but that this process could not read: untrusted here (a
     /// project trusted only through `MISE_TRUSTED_CONFIG_PATHS` in another process, say) or
     /// failing to parse. What they declare is unknown, so a cleanup that removes whatever no
     /// config wants must leave things alone while any is listed.
-    pub(crate) unread: Vec<PathBuf>,
+    pub unread: Vec<PathBuf>,
 }
 
 type TrackedParse = (

@@ -224,7 +224,7 @@ impl TaskPlan {
 }
 
 async fn planned_task(config: &Arc<Config>, id: usize, task: &Task) -> Result<PlannedTask> {
-    let (name, args, _, phase) = task_key(task);
+    let (name, args, _, phase, _) = task_key(task);
     let mut unresolved = vec![];
     // The graph leaves out a dependency whose `{{usage.*}}` it could not render.
     for (field, deps) in [

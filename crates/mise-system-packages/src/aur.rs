@@ -119,6 +119,12 @@ async fn resolve_foreign_packages(
 }
 
 async fn foreign_packages() -> Result<String> {
+    Ok(query_foreign_packages().await?.0)
+}
+
+/// `pacman -Qm`, with what it printed to stderr. pacman succeeds when a sync
+/// database is missing or broken, and only says so there.
+pub(super) async fn query_foreign_packages() -> Result<(String, String)> {
     let args = ["-Qm"];
     debug!("$ pacman {}", args.join(" "));
     let output = tokio::process::Command::new("pacman")
@@ -136,7 +142,7 @@ async fn foreign_packages() -> Result<String> {
     if !output.status.success() && !no_foreign_packages {
         bail!("pacman -Qm failed: {}", stderr.trim());
     }
-    Ok(stdout.into_owned())
+    Ok((stdout.into_owned(), stderr.into_owned()))
 }
 
 #[async_trait(?Send)]

@@ -56,6 +56,9 @@ pub struct LaunchdTomlConfig {
     /// write one or more StartCalendarInterval schedules
     #[serde(default)]
     pub start_calendar_interval: Option<LaunchdCalendarIntervals>,
+    /// write StartOnMount, so launchd starts the job every time a filesystem is mounted
+    #[serde(default)]
+    pub start_on_mount: bool,
     /// write QueueDirectories (absolute paths; `~` and `~/` are expanded)
     #[serde(default)]
     #[schemars(inner(length(min = 1), regex(pattern = r"^(?:/|~$|~/|\{[{%])")))]

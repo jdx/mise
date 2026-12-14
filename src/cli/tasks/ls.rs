@@ -173,6 +173,7 @@ impl TasksLs {
 
     pub(super) async fn run(self) -> Result<()> {
         use crate::task::TaskLoadContext;
+        use crate::task::task_list::GlobalTasks;
 
         if self.local {
             crate::deprecated_at!(
@@ -187,7 +188,22 @@ impl TasksLs {
 
         // Create context based on --all flag or when generating completions/usage specs
         // to ensure monorepo tasks (e.g., `//app:task`) are available for autocomplete.
-        let ctx = if self.all || self.complete || self.usage {
+        let no_global = self.local || self.no_global;
+        let ctx = if self.complete || self.usage {
+            // `mise run --global <TAB>` offers a global task that a project task shadows,
+            // so these load the scope on its own rather than filter the merged tasks.
+            let globals = if self.global {
+                GlobalTasks::Only
+            } else if no_global {
+                GlobalTasks::Exclude
+            } else {
+                GlobalTasks::Include
+            };
+            Some(TaskLoadContext {
+                globals,
+                ..TaskLoadContext::all()
+            })
+        } else if self.all {
             Some(TaskLoadContext::all())
         } else {
             None
@@ -195,7 +211,6 @@ impl TasksLs {
 
         let all_tasks = config.tasks_with_context(ctx.as_ref()).await?;
 
-        let no_global = self.local || self.no_global;
         let tasks = all_tasks
             .values()
             .filter(|t| self.hidden || !t.hide)

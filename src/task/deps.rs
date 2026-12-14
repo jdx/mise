@@ -17,7 +17,15 @@ use std::{
 use tokio::sync::mpsc;
 
 /// Unique key for a task occurrence, including name, args, env vars, and phase.
-pub type TaskKey = (String, Vec<String>, Vec<(String, String)>, TaskRunPhase);
+/// Name, args, env, run phase, and whether the task is global. `mise run --global` can put a
+/// global task in one graph with the project task that shadows it, and those are two tasks.
+pub type TaskKey = (
+    String,
+    Vec<String>,
+    Vec<(String, String)>,
+    TaskRunPhase,
+    bool,
+);
 
 fn env_key(task: &Task) -> Vec<(String, String)> {
     // A remote file task moves its own `env` into `overlay_env` when it is fetched, so both
@@ -173,11 +181,15 @@ pub(crate) fn task_key(task: &Task) -> TaskKey {
         task.args.clone(),
         env_key(task),
         task.run_phase,
+        task.global,
     )
 }
 
 fn same_task_without_phase(task: &Task, other: &Task) -> bool {
-    task.name == other.name && task.args == other.args && env_key(task) == env_key(other)
+    task.name == other.name
+        && task.global == other.global
+        && task.args == other.args
+        && env_key(task) == env_key(other)
 }
 
 /// manages a dependency graph of tasks so `mise run` knows what to run next

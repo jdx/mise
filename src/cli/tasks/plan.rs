@@ -7,7 +7,7 @@ use crate::cli::unescape_task_args;
 use crate::config::{Config, Settings};
 use crate::file::display_path;
 use crate::task::TaskEdgeKind;
-use crate::task::task_list::get_task_lists;
+use crate::task::task_list::{GlobalTasks, get_task_lists};
 use crate::task::task_plan::{NO_COMMANDS, OutputsKind, PlannedTask, TaskPlan};
 
 /// [experimental] Show what `mise run` would do for a task, without running it
@@ -82,7 +82,15 @@ impl TasksPlan {
         // Like `mise run`, which starts the tasks without their dependencies under
         // `task.skip_depends`.
         let skip_deps = Settings::get().task.skip_depends;
-        let mut roots = get_task_lists(config, &args, false, skip_deps, None).await?;
+        let mut roots = get_task_lists(
+            config,
+            &args,
+            false,
+            skip_deps,
+            None,
+            GlobalTasks::default(),
+        )
+        .await?;
         // Arguments after `--` go to every task, as `mise run` gives them.
         let args_last = unescape_task_args(&self.args_last);
         for task in &mut roots {
