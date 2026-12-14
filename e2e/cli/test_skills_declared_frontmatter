@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+
+# `frontmatter` and `frontmatter_remove` change the YAML at the top of a fetched
+# skill's SKILL.md in a copy of its own. The fixture is a skill this repository
+# held at a release.
+sha=0fcd81954543cce79e4777fda01ad3d32872efcf
+skill=.agents/skills/registry-submission
+linked=.agents/skills/registry-submission/SKILL.md
+
+mkdir project
+cd project || exit 1
+cat >mise.toml <<EOF
+[skills.registry-submission]
+source = "github:jdx/mise"
+path = "$skill"
+ref = "$sha"
+frontmatter = { disable-model-invocation = true, description = "Team rules.", metadata = { owner = "me" } }
+EOF
+
+assert_contains "mise lock 2>&1" "locked ${sha:0:12}"
+assert_contains "mise skills sync" "linked"
+assert_contains "cat $linked" "disable-model-invocation: true"
+assert_contains "cat $linked" "description: Team rules."
+assert_contains "cat $linked" "owner: me"
+assert_contains "cat $linked" "name: registry-submission"
+
+# The lockfile pins what was fetched, not the changed copy.
+assert_contains "cat mise.lock" "commit = \"$sha\""
+assert_not_contains "cat mise.lock" "frontmatter"
+
+# A changed entry is applied to a fresh copy by the next install.
+cat >mise.toml <<EOF
+[skills.registry-submission]
+source = "github:jdx/mise"
+path = "$skill"
+ref = "$sha"
+frontmatter_remove = ["description"]
+EOF
+assert_contains "mise skills ls 2>&1" "its frontmatter changes are not applied yet"
+assert_succeed "mise install"
+assert_succeed "mise skills sync"
+assert_not_contains "cat $linked" "description:"
+assert_not_contains "cat $linked" "disable-model-invocation"
+
+# Each skill of a directory entry takes the changes.
+cat >mise.toml <<EOF
+[skills.all]
+source = "github:jdx/mise"
+path = ".agents/skills/*"
+ref = "$sha"
+frontmatter = { disable-model-invocation = true }
+EOF
+assert_succeed "mise install"
+assert_succeed "mise skills sync"
+assert_contains "cat $linked" "disable-model-invocation: true"
+assert "mise skills ls --json | jq '[.[] | select(.path | contains(\"/patched/\") | not)] | length'" "0"
+
+# A `path:` skill is edited where it is, so it takes no frontmatter.
+# schema: invalid
+cat >mise.toml <<EOF
+[skills.local]
+source = "path:skills/local"
+frontmatter = { model = "m" }
+EOF
+assert_fail "mise skills ls" "edit the directory instead"

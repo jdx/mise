@@ -12186,6 +12186,19 @@
               "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$"
             }
           },
+          "frontmatter": {
+            "type": "object",
+            "description": "keys to set in the YAML frontmatter of the fetched skill's SKILL.md, after `patches`; a table merges into the table of the same name, and any other value replaces upstream's",
+            "additionalProperties": true
+          },
+          "frontmatter_remove": {
+            "type": "array",
+            "description": "keys to remove from the YAML frontmatter of the fetched skill's SKILL.md",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
           "dirs": {
             "type": "array",
             "description": "the directories `mise skills sync` links the skill into, from those of the `skills.dirs` setting (`skills.global_dirs` for a global skill); every one of them when omitted",
@@ -12215,6 +12228,14 @@
             "ref": false,
             "version": false,
             "patches": {
+              "type": "array",
+              "maxItems": 0
+            },
+            "frontmatter": {
+              "type": "object",
+              "maxProperties": 0
+            },
+            "frontmatter_remove": {
               "type": "array",
               "maxItems": 0
             }

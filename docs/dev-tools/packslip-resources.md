@@ -480,7 +480,8 @@ skills in `mise skills upgrade` moves the whole entry.
 
 - A skill declared on its own wins over one of the same name from a directory,
   which is how to pin or patch one of them. A directory entry takes no
-  `patches`.
+  `patches`, but its [`frontmatter`](#skill-frontmatter) changes apply to each
+  of its skills.
 - Two directory entries of one config file cannot hold a skill of the same
   name. Across files, the file that ranks higher wins.
 - `ref` and `version` work as for a single skill.
@@ -556,6 +557,49 @@ and the hunk. `mise skills upgrade` then leaves the skill at its current commit,
 and `mise lock --bump` writes no lockfile, so you can update the patch for the
 new upstream files and run it again.
 
+#### Changing frontmatter {#skill-frontmatter}
+
+A skill's YAML frontmatter decides when and how an agent uses it, so it is often
+all you want to change. `frontmatter` sets keys there, and `frontmatter_remove`
+removes them, with no patch to keep up to date:
+
+```toml
+[skills.pdf]
+source = "github:anthropics/skills"
+frontmatter_remove = ["license"]
+
+[skills.pdf.frontmatter]
+disable-model-invocation = true
+description = "Fill and merge PDF forms. Use only when asked about PDFs."
+metadata = { owner = "me" }
+```
+
+A table merges into upstream's table of the same name, so `metadata.owner` is
+added beside upstream's other `metadata` keys. Any other value replaces the one
+upstream has, and keys you don't name stay as upstream wrote them. The body of
+`SKILL.md` is never changed; use [`patches`](#patching-skills) for that. When an
+entry has both, the patches are applied first.
+
+mise does not check the keys, since they differ between agents. Every skill
+directory links the same copy, so all your agents read the same frontmatter; a
+key only one of them knows, such as Claude Code's `disable-model-invocation`, is
+for the others to ignore.
+
+On a [directory entry](#skill-groups) the changes apply to each of its
+skills. A skill declared on its own takes its own entry's changes instead:
+
+```toml
+[skills.anthropics]
+source = "github:anthropics/skills"
+path = "skills/*"
+frontmatter = { disable-model-invocation = true }
+```
+
+As with patches, `mise install` changes a copy of the fetched skill, and
+`mise.lock` pins the files fetched. The command fails if `SKILL.md` has no
+frontmatter, or has frontmatter that is not valid YAML, such as an unquoted value
+containing `:`. Patch such a skill instead.
+
 #### Local skills {#local-skills}
 
 A `path:` source links a directory where it is, so a skill kept in your
@@ -574,7 +618,7 @@ The directory holds `SKILL.md`. A relative path starts at the
 [config root](/configuration.html#config-root) of the file
 that declares it, which for a project's `mise.toml` is the directory it is in,
 and for the global config is your home directory. Absolute paths and a leading
-`~` work too. It takes no `path`, `ref`, `version` or `patches`, and
+`~` work too. It takes no `path`, `ref`, `version`, `patches` or `frontmatter`, and
 `mise outdated` and `mise skills upgrade` leave it alone.
 
 Name the directory itself: a source that goes through a link `mise skills sync`

@@ -164,6 +164,8 @@ fn member_decl(group: &SkillDecl, dir: &str, name: &str) -> Option<SkillDecl> {
     decl.path = Some(path);
     decl.version = group.version.clone();
     decl.dirs = group.dirs.clone();
+    decl.frontmatter = group.frontmatter.clone();
+    decl.frontmatter_remove = group.frontmatter_remove.clone();
     Some(decl)
 }
 

@@ -1,5 +1,5 @@
 //! `[skills]`: agent skills mise fetches from a repository, optionally with
-//! local patches, or links from a local directory, keyed by the name each one
+//! local patches and frontmatter changes, or links from a local directory, keyed by the name each one
 //! is linked under.
 
 use indexmap::IndexMap;
@@ -11,12 +11,19 @@ use serde::{Deserialize, Deserializer};
 // to users. Notes for Rust readers go in plain comments.
 
 /// A skill directory, in a GitHub, GitHub Enterprise or other git repository, or on this machine.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend(
     "not" = {"required": ["ref", "version"]},
     "if" = {"properties": {"source": {"type": "string", "pattern": "^path:"}}, "required": ["source"]},
-    "then" = {"properties": {"path": false, "ref": false, "version": false, "patches": {"type": "array", "maxItems": 0}}},
+    "then" = {"properties": {
+        "path": false,
+        "ref": false,
+        "version": false,
+        "patches": {"type": "array", "maxItems": 0},
+        "frontmatter": {"type": "object", "maxProperties": 0},
+        "frontmatter_remove": {"type": "array", "maxItems": 0}
+    }},
     "dependentSchemas" = {
         "patches": {"anyOf": [
             {"properties": {"patches": {"type": "array", "maxItems": 0}}},
@@ -53,6 +60,14 @@ pub struct SkillDecl {
     #[serde(default, deserialize_with = "deserialize_patches")]
     #[schemars(inner(regex(pattern = r"^[^\x00-\x1f\x7f-\x9f]+$")))]
     pub patches: Vec<String>,
+    /// keys to set in the YAML frontmatter of the fetched skill's SKILL.md, after `patches`; a table merges into the table of the same name, and any other value replaces upstream's
+    #[serde(default)]
+    #[schemars(with = "serde_json::Map<String, serde_json::Value>")]
+    pub frontmatter: toml::Table,
+    /// keys to remove from the YAML frontmatter of the fetched skill's SKILL.md
+    #[serde(default, deserialize_with = "deserialize_frontmatter_remove")]
+    #[schemars(inner(length(min = 1)))]
+    pub frontmatter_remove: Vec<String>,
     /// the directories `mise skills sync` links the skill into, from those of the `skills.dirs` setting (`skills.global_dirs` for a global skill); every one of them when omitted
     #[serde(default, deserialize_with = "deserialize_dirs")]
     #[schemars(length(min = 1), inner(regex(pattern = r"^[^\x00-\x1f\x7f-\x9f]+$")))]
@@ -87,6 +102,15 @@ impl SkillDecl {
             decl.path = None;
         }
         Ok(decl)
+    }
+
+    /// Whether the entry links a changed copy of what it fetches.
+    pub fn changes_files(&self) -> bool {
+        !self.patches.is_empty() || self.changes_frontmatter()
+    }
+
+    pub fn changes_frontmatter(&self) -> bool {
+        !self.frontmatter.is_empty() || !self.frontmatter_remove.is_empty()
     }
 
     /// The URL of a `git::` source.
@@ -334,6 +358,18 @@ fn deserialize_patches<'de, D: Deserializer<'de>>(
     Ok(patches)
 }
 
+fn deserialize_frontmatter_remove<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let keys = Vec::<String>::deserialize(deserializer)?;
+    if keys.iter().any(String::is_empty) {
+        return Err(D::Error::custom(
+            "invalid skill frontmatter_remove: expected the names of frontmatter keys",
+        ));
+    }
+    Ok(keys)
+}
+
 fn deserialize_dirs<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
     let dirs = Vec::<String>::deserialize(deserializer)?;
     // An empty list would link the skill nowhere, which omitting it never means.
@@ -361,13 +397,10 @@ pub fn deserialize_skills<'de, D: Deserializer<'de>>(
     }
     if let Some((name, _)) = skills.iter().find(|(_, s)| {
         s.local_dir().is_some()
-            && (s.path.is_some()
-                || s.git_ref.is_some()
-                || s.version.is_some()
-                || !s.patches.is_empty())
+            && (s.path.is_some() || s.git_ref.is_some() || s.version.is_some() || s.changes_files())
     }) {
         return Err(D::Error::custom(format!(
-            "invalid skill {name:?}: a `path:` source is the skill's directory, so it takes no `path`, `ref`, `version` or `patches`; edit the directory instead"
+            "invalid skill {name:?}: a `path:` source is the skill's directory, so it takes no `path`, `ref`, `version`, `patches` or `frontmatter`; edit the directory instead"
         )));
     }
     if let Some((name, _)) = skills.iter().find(|(_, decl)| {
@@ -375,6 +408,17 @@ pub fn deserialize_skills<'de, D: Deserializer<'de>>(
     }) {
         return Err(D::Error::custom(format!(
             "invalid skills {name:?}: a `path` with `*` declares several skills, so it takes no `patches`; declare the one to patch on its own"
+        )));
+    }
+    if let Some((name, key)) = skills.iter().find_map(|(name, decl)| {
+        let key = decl
+            .frontmatter_remove
+            .iter()
+            .find(|key| decl.frontmatter.contains_key(key.as_str()))?;
+        Some((name, key))
+    }) {
+        return Err(D::Error::custom(format!(
+            "skill {name:?} both sets and removes the frontmatter key {key:?}"
         )));
     }
     if let Some((name, _)) = skills
@@ -483,6 +527,20 @@ mod tests {
     }
 
     #[test]
+    fn a_skill_changes_its_frontmatter() {
+        let skills = parse(
+            "[skills.web]\nsource = \"github:o/r\"\nfrontmatter = { model = \"m\" }\nfrontmatter_remove = [\"allowed-tools\"]\n",
+        )
+        .unwrap();
+        assert!(skills["web"].changes_files());
+        assert_eq!(skills["web"].frontmatter["model"].as_str(), Some("m"));
+        assert_eq!(skills["web"].frontmatter_remove, ["allowed-tools"]);
+        // unlike a patch, every skill of a directory can take the same keys
+        let group = "[skills.web]\nsource = \"github:o/r\"\npath = \"s/*\"\nfrontmatter = { model = \"m\" }\n";
+        assert!(parse(group).is_ok());
+    }
+
+    #[test]
     fn a_skill_can_come_from_an_enterprise_host() {
         let skills = parse("[skills.web]\nsource = \"github:ghe.example.com/o/r\"\n").unwrap();
         assert_eq!(skills["web"].host(), Some("ghe.example.com"));
@@ -568,6 +626,11 @@ mod tests {
             "[skills.web]\nsource = \"path:x\"\npatches = [\"a.patch\"]\n",
             "[skills.web]\nsource = \"github:o/r\"\npatches = \"a.patch\"\n",
             "[skills.web]\nsource = \"github:o/r\"\npatches = [\"\"]\n",
+            "[skills.web]\nsource = \"path:x\"\nfrontmatter = { model = \"m\" }\n",
+            "[skills.web]\nsource = \"path:x\"\nfrontmatter_remove = [\"model\"]\n",
+            "[skills.web]\nsource = \"github:o/r\"\nfrontmatter = \"model\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\nfrontmatter_remove = [\"\"]\n",
+            "[skills.web]\nsource = \"github:o/r\"\nfrontmatter = { a = 1 }\nfrontmatter_remove = [\"a\"]\n",
             "[skills.web]\nsource = \"github:o\"\n",
             "[skills.web]\nsource = \"github:o/r/s\"\n",
             "[skills.web]\nsource = \"github:github.com/o/r\"\n",

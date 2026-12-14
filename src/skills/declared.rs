@@ -14,6 +14,7 @@ use jiff::Timestamp;
 use mise_config::skills::{self, SkillDecl, group_dir};
 
 mod add;
+mod frontmatter;
 mod git;
 mod group;
 mod patch;
@@ -65,8 +66,8 @@ impl Origin {
 
 /// Where fetched skills are kept, as
 /// `github.com/<owner>/<repo>/<commit>/<path>/<name>`, with the repository path
-/// encoded as one directory. A skill with `patches` is kept patched as
-/// `github.com/<owner>/<repo>/patched/<digest>/<name>` too.
+/// encoded as one directory. A skill with `patches` or `frontmatter` changes is
+/// kept changed as `github.com/<owner>/<repo>/patched/<digest>/<name>` too.
 pub(super) fn store_dir() -> PathBuf {
     dirs::DATA.join("skills")
 }
@@ -142,7 +143,7 @@ struct Fetched {
     /// The digest of the files fetched, which the lockfile records.
     checksum: String,
     /// The directory to link: the files fetched, or a copy of them with the
-    /// entry's patches applied.
+    /// entry's patches and frontmatter changes applied.
     dir: PathBuf,
 }
 
@@ -414,15 +415,18 @@ impl Declaration {
             .collect()
     }
 
-    /// Where the skill at `commit` is kept with `patches` applied. The digest
-    /// covers what the patched files come from, so a changed patch makes
-    /// another copy and never alters one a project links.
+    /// Where the skill at `commit` is kept with `patches` and its frontmatter
+    /// changes applied. The digest covers what the changed files come from, so
+    /// a changed patch or key makes another copy and never alters one a project
+    /// links.
     fn patched_dir(&self, commit: &str, patches: &[(PathBuf, Vec<u8>)]) -> PathBuf {
         let mut hasher = blake3::Hasher::new();
         let path = self.path();
+        let frontmatter = frontmatter::digest_parts(&self.decl);
         let parts = [commit.as_bytes(), path.as_bytes()]
             .into_iter()
-            .chain(patches.iter().map(|(_, patch)| patch.as_slice()));
+            .chain(patches.iter().map(|(_, patch)| patch.as_slice()))
+            .chain(frontmatter.iter().map(String::as_bytes));
         for part in parts {
             hasher.update(&(part.len() as u64).to_le_bytes());
             hasher.update(part);
@@ -434,9 +438,9 @@ impl Declaration {
     }
 
     /// `fetched` as the entry links it: the fetched files, or the copy with
-    /// its patches applied, if that is in the store.
+    /// its patches and frontmatter changes applied, if that is in the store.
     fn as_linked(&self, fetched: Fetched) -> Option<Fetched> {
-        if self.decl.patches.is_empty() {
+        if !self.decl.changes_files() {
             return Some(fetched);
         }
         let patches = self.read_patches().ok()?;
@@ -445,17 +449,18 @@ impl Declaration {
         Some(Fetched { dir, ..fetched })
     }
 
-    /// Apply the entry's patches to the fetched skill, in a copy of its own,
-    /// unless that copy is already in the store.
+    /// Apply the entry's patches and then its frontmatter changes to the
+    /// fetched skill, in a copy of its own, unless that copy is already in the
+    /// store.
     fn patch(&self, fetched: Fetched, pr: &dyn SingleReport) -> Result<Fetched> {
-        if self.decl.patches.is_empty() {
+        if !self.decl.changes_files() {
             return Ok(fetched);
         }
         let patches = self.read_patches()?;
         let dest = self.patched_dir(&fetched.pin.commit, &patches);
         let _lock = store_lock(&dest).lock()?;
         if finished_digest(&dest).is_none() {
-            pr.set_message("apply patches".into());
+            pr.set_message("apply changes".into());
             let staging = packslip::staging_dir(&dest)?;
             let built = (|| {
                 copy_skill(&fetched.dir, &staging)?;
@@ -474,6 +479,13 @@ impl Declaration {
                     "the patches of skill {} leave it without SKILL.md",
                     self.name
                 );
+                frontmatter::apply(&staging, &self.decl).wrap_err_with(|| {
+                    format!(
+                        "could not change the frontmatter of skill {} at {}",
+                        self.name,
+                        fetched.pin.label()
+                    )
+                })?;
                 Ok((tree_digest(&staging)?, sources_digest(&staging)?))
             })();
             put_in_store(&staging, &dest, built, &self.name)?;
@@ -485,7 +497,7 @@ impl Declaration {
     }
 
     /// Whether the store's copy of the skill, or of the skill with its patches
-    /// applied, was changed after mise wrote it.
+    /// and frontmatter changes applied, was changed after mise wrote it.
     fn edited(&self) -> bool {
         self.known().is_some_and(|pin| {
             is_edited(&self.skill_dir(&pin.commit))
@@ -538,10 +550,18 @@ impl Declaration {
             format!("its files were changed after mise fetched them; {next}")
         } else if !Settings::get().skills.fetch {
             "skills.fetch is off, so mise does not fetch it".into()
-        } else if !self.decl.patches.is_empty()
+        } else if self.decl.changes_files()
             && self.known().is_some_and(|pin| self.stored(&pin).is_some())
         {
-            "its patches are not applied yet; run `mise install` to apply them".into()
+            let what = match (
+                self.decl.patches.is_empty(),
+                self.decl.changes_frontmatter(),
+            ) {
+                (true, _) => "frontmatter changes are",
+                (false, true) => "patches and frontmatter changes are",
+                (false, false) => "patches are",
+            };
+            format!("its {what} not applied yet; run `mise install` to apply them")
         } else {
             "run `mise install` to fetch it".into()
         }
@@ -627,8 +647,9 @@ impl Declaration {
         })
     }
 
-    /// What a lock entry records of the declaration. Patches are not part of
-    /// it, so projects that patch one skill differently share an entry.
+    /// What a lock entry records of the declaration. Patches and frontmatter
+    /// changes are not part of it, so projects that change one skill
+    /// differently share an entry.
     fn lock_key(&self) -> (&str, &str, String, Option<&str>, Option<&str>) {
         (
             &self.name,
@@ -1989,7 +2010,7 @@ impl Target {
             .filter(move |d| {
                 d.config != declaration.config
                     && d.is_remote()
-                    && !d.decl.patches.is_empty()
+                    && d.decl.changes_files()
                     && d.lock_key() == declaration.lock_key()
             })
             .unique_by(|d| &d.config)
