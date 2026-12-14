@@ -180,8 +180,9 @@ run = "echo never"
 sources = ["{{config_root}}/src/**"]
 
 [tasks.odd-link]
-run = "echo never"
+run = "cat odd"
 sources = ["odd"]
+outputs = []
 
 [tasks.no-sources]
 run = "echo never"
@@ -226,6 +227,15 @@ assert "(mise run --on box flaky 2>&1 || true) | grep -c 'one-more-try'" "3"
 # Started in a directory of the project that holds nothing to send: the host has it too.
 mkdir -p empty/inside
 assert_contains "(cd empty/inside && mise run --on box --force smoke 2>&1)" "mise run smoke (on box)"
+
+# An absolute link that reads like one file (`file`) and leads to another (`deep/file`)
+# through a linked directory and `..` leads to the same file on the host.
+mkdir -p deep/sub
+ln -s deep/sub sym
+printf 'right\n' >deep/file
+printf 'wrong\n' >file
+ln -s "$PWD/sym/../file" odd
+assert_contains "mise run --on box odd-link 2>&1" "right"
 
 # Arguments reach the task as the words they were given as.
 assert "mise run --on box args one 'two words' -- --three 2>/dev/null" "<one>
@@ -329,12 +339,6 @@ printf 'secret\n' >../private/key.txt
 ln -s ../private linked
 assert_fail_contains "mise run --on box through-link 2>&1" "is reached through a link that leaves"
 assert_fail_contains "mise run --on box linked-dir 2>&1" "is a link that leaves"
-# an absolute link that reads like one file and leads to another
-mkdir -p deep/sub
-ln -s deep/sub sym
-printf 'right\n' >deep/file
-ln -s "$PWD/sym/../file" odd
-assert_fail_contains "mise run --on box odd-link 2>&1" "leads somewhere else than it reads"
 assert_empty "cat $ssh_log"
 
 # The feature is experimental.

@@ -587,16 +587,6 @@ impl RemoteExec {
                 display_path(&self.root)
             );
         }
-        if let Some((file, target)) = files
-            .values()
-            .find_map(|file| Some((file, misleading_link(&self.root, file)?)))
-        {
-            bail!(
-                "task {} cannot run with --on: {}",
-                task.name,
-                misleading(file, &target)
-            );
-        }
         // A link is sent as a link, so the file it leads to goes with it.
         let targets = files
             .values()
@@ -709,38 +699,9 @@ async fn sources(
                 display_path(root)
             );
         }
-        if let Some(target) = misleading_link(root, &source) {
-            bail!(
-                "task {} cannot run with --on: {}",
-                task.name,
-                misleading(&source, &target)
-            );
-        }
         files.insert(path, source);
     }
     Ok(files)
-}
-
-/// The target of the symbolic link `file`, when it is an absolute path into the project
-/// that reaches its file through a linked directory and `..`. Its spelling then names
-/// another file than it leads to, so mise cannot tell the host where it leads; left as
-/// written, it would lead to whatever that path is on the host.
-fn misleading_link(root: &Path, file: &Path) -> Option<PathBuf> {
-    let target = fs::read_link(file)
-        .ok()
-        .filter(|target| target.is_absolute())?;
-    let normalized = lexical_normalize(&target);
-    workspace_path(root, &normalized)?;
-    (real_directory(&target) != real_directory(&normalized)).then_some(target)
-}
-
-/// Why the link `file` with the target that [`misleading_link`] found is not sent.
-fn misleading(file: &Path, target: &Path) -> String {
-    format!(
-        "the link {} points to {}, which goes through a linked directory and `..` and so leads somewhere else than it reads; point it at the file itself",
-        display_path(file),
-        display_path(target)
-    )
 }
 
 /// Whether `file` is in the project and not only spelled so: the directory it is in,
@@ -750,40 +711,40 @@ fn really_inside(real_root: &Path, file: &Path) -> bool {
     real_directory(file).is_none_or(|directory| directory.starts_with(real_root))
 }
 
+/// Where the symbolic link `link` leads, when that is a place in the project: its path
+/// in the host's workspace, and the path here. The directories on the way are followed
+/// as the file system follows them, so this is what the link reads here, however the
+/// link spells it: `linked-dir/../file` is not `file`. The last part is not followed,
+/// as it may be a link itself.
+fn real_target(root: &Path, link: &Path) -> Option<(String, PathBuf)> {
+    let written = link.parent()?.join(fs::read_link(link).ok()?);
+    let real = match written.file_name() {
+        Some(name) => fs::canonicalize(written.parent()?).ok()?.join(name),
+        // ends in `..`: a directory
+        None => fs::canonicalize(&written).ok()?,
+    };
+    let path = workspace_path(&fs::canonicalize(root).ok()?, &real)?;
+    let here = root.join(&path);
+    Some((path, here))
+}
+
 /// The files in the project that the symbolic link `file` leads to, through other links
 /// if need be, by their path in the host's workspace. Empty when `file` is no link. A
 /// link to a directory is followed no further: what is beneath it was not declared. Nor
-/// is one whose target is outside the project, also when it only gets there through a
-/// linked directory on the way.
+/// is one that leads out of the project, also when it only gets there through a linked
+/// directory on the way.
 fn link_targets(root: &Path, file: &Path) -> Vec<(String, PathBuf)> {
     let mut targets = vec![];
     let mut link = file.to_path_buf();
-    let mut real_root = None;
     // as many links as the kernel follows
     for _ in 0..40 {
-        let Ok(target) = fs::read_link(&link) else {
+        let Some((path, target)) = real_target(root, &link) else {
             break;
         };
-        let written = link.parent().unwrap_or(root).join(target);
-        let target = lexical_normalize(&written);
-        let Some(path) = workspace_path(root, &target).filter(|path| !path.is_empty()) else {
-            break;
-        };
-        // Where the target really is, with the links in the directories above it
-        // followed: inside the project, and the file the link leads to as it is
-        // written (`linked-dir/../file` is not `file`).
-        let real_root = real_root.get_or_insert_with(|| fs::canonicalize(root));
-        let inside = match (&*real_root, real_directory(&target)) {
-            (Ok(real_root), Some(directory)) => {
-                directory.starts_with(real_root) && real_directory(&written) == Some(directory)
-            }
-            _ => false,
-        };
-        if !inside {
-            break;
-        }
         match fs::symlink_metadata(&target) {
-            Ok(metadata) if !metadata.is_dir() => targets.push((path, target.clone())),
+            Ok(metadata) if !path.is_empty() && !metadata.is_dir() => {
+                targets.push((path, target.clone()));
+            }
             _ => break,
         }
         link = target;
@@ -796,22 +757,25 @@ fn real_directory(path: &Path) -> Option<PathBuf> {
     fs::canonicalize(path.parent()?).ok()
 }
 
-/// The target the link at `path` in the host's workspace gets for a link to `target`
-/// here. An absolute path into the project would lead nowhere on the host, where the
-/// project is somewhere else, so it becomes a path relative to the link. One that
-/// reaches its file through a linked directory and `..` stays as it is: its spelling
-/// does not say where it leads.
-fn host_link_target(root: &Path, path: &str, target: PathBuf) -> PathBuf {
-    if !target.is_absolute() {
-        return target;
-    }
-    let normalized = lexical_normalize(&target);
-    if real_directory(&target) != real_directory(&normalized) {
-        return target;
-    }
-    let Some(inside) = workspace_path(root, &normalized) else {
-        return target;
+/// The target the symbolic link `file` gets in the host's workspace, where it is
+/// `path`. A link that leads out of the project, or nowhere, is sent as it is written.
+/// So is a relative one whose spelling says where it leads. Any other gets the path
+/// from the link to where it leads here: an absolute path into the project would lead
+/// nowhere on the host, where the project is somewhere else, and one through a linked
+/// directory and `..` reads like another file than it leads to.
+fn host_link_target(root: &Path, path: &str, file: &Path) -> Result<PathBuf> {
+    let target = fs::read_link(file)?;
+    let Some((inside, _)) = real_target(root, file) else {
+        return Ok(target);
     };
+    if !target.is_absolute() {
+        let spelled = file
+            .parent()
+            .and_then(|dir| workspace_path(root, &lexical_normalize(&dir.join(&target))));
+        if spelled.as_deref() == Some(inside.as_str()) {
+            return Ok(target);
+        }
+    }
     let above = path.matches('/').count();
     let mut relative = vec![".."; above];
     if !inside.is_empty() {
@@ -819,7 +783,7 @@ fn host_link_target(root: &Path, path: &str, target: PathBuf) -> PathBuf {
     } else if above == 0 {
         relative.push(".");
     }
-    PathBuf::from(relative.join("/"))
+    Ok(PathBuf::from(relative.join("/")))
 }
 
 /// Add `file`, which is in the project `root`, to the archive as `path`. A symbolic link
@@ -854,7 +818,7 @@ fn append(
     if metadata.file_type().is_symlink() {
         header.set_mode(0o777);
         header.set_size(0);
-        let target = host_link_target(root, path, fs::read_link(file)?);
+        let target = host_link_target(root, path, file)?;
         builder.append_link(&mut header, path, target)?;
     } else if metadata.is_dir() {
         header.set_mode(mode(&metadata));
@@ -1067,28 +1031,38 @@ mod tests {
         assert_eq!(remote.gone(), ["pkg/lib", "pkg/lib/a.txt"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_absolute_link_into_the_project_is_sent_as_a_relative_one() {
-        // absolute on the platform the test runs on
+        use std::os::unix::fs::symlink;
+
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let target = |path: &str, target: PathBuf| {
-            host_link_target(root, path, target)
+        fs::create_dir_all(root.join("data")).unwrap();
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::write(root.join("data/v1.txt"), "1").unwrap();
+        let target = |path: &str, target: &Path| {
+            symlink(target, root.join(path)).unwrap();
+            host_link_target(root, path, &root.join(path))
+                .unwrap()
                 .to_string_lossy()
                 .into_owned()
         };
-        let file = root.join("data").join("v1.txt");
-        assert_eq!(target("current", file.clone()), "data/v1.txt");
-        assert_eq!(target("a/b/current", file), "../../data/v1.txt");
-        assert_eq!(target("a/self", root.to_path_buf()), "..");
-        assert_eq!(target("self", root.to_path_buf()), ".");
+        let file = root.join("data/v1.txt");
+        assert_eq!(target("current", &file), "data/v1.txt");
+        assert_eq!(target("a/b/current", &file), "../../data/v1.txt");
+        assert_eq!(target("a/self", root), "..");
+        assert_eq!(target("self", root), ".");
         // already relative, and a path outside the project
         assert_eq!(
-            target("a/current", "../data/v1.txt".into()),
+            target("a/current", Path::new("../data/v1.txt")),
             "../data/v1.txt"
         );
-        let outside = dir.path().parent().unwrap().join("python3");
-        assert_eq!(target("python", outside.clone()), outside.to_string_lossy());
+        assert_eq!(target("data/latest", Path::new("v1.txt")), "v1.txt");
+        assert_eq!(target("tool", Path::new("/usr/bin/env")), "/usr/bin/env");
+        // leads nowhere: as written
+        let missing = root.join("missing/v1.txt");
+        assert_eq!(target("lost", &missing), missing.to_string_lossy());
     }
 
     #[cfg(unix)]
@@ -1114,38 +1088,50 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_link_that_leads_elsewhere_than_its_spelling_brings_no_file() {
+    fn a_link_is_sent_leading_where_it_leads_here_however_it_is_spelled() {
+        use std::os::unix::fs::symlink;
+
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
+        let root = &dir.path().join("project");
         fs::create_dir_all(root.join("deep/sub")).unwrap();
+        fs::create_dir_all(root.join("links")).unwrap();
         fs::write(root.join("deep/file"), "right").unwrap();
         fs::write(root.join("file"), "wrong").unwrap();
-        std::os::unix::fs::symlink("deep/sub", root.join("sym")).unwrap();
+        symlink("deep/sub", root.join("sym")).unwrap();
         // both read `deep/file`, and are spelled like `file`
-        std::os::unix::fs::symlink("sym/../file", root.join("relative")).unwrap();
-        let absolute = root.join("sym/../file");
-        std::os::unix::fs::symlink(&absolute, root.join("absolute")).unwrap();
+        symlink("sym/../file", root.join("relative")).unwrap();
+        symlink(root.join("sym/../file"), root.join("absolute")).unwrap();
+        // spelled like a file outside the project, and reads `deep/file` too
+        symlink(root.join("sym/../../deep/file"), root.join("links/climbs")).unwrap();
+        // a link to one of those
+        symlink("absolute", root.join("chain")).unwrap();
         assert_eq!(fs::read_to_string(root.join("relative")).unwrap(), "right");
+        assert_eq!(
+            fs::read_to_string(root.join("links/climbs")).unwrap(),
+            "right"
+        );
 
-        assert!(link_targets(root, &root.join("relative")).is_empty());
-        assert!(link_targets(root, &root.join("absolute")).is_empty());
-        assert_eq!(
-            host_link_target(root, "absolute", absolute.clone()),
-            absolute
-        );
-        // The relative one is sent as written and leads the same way on the host. The
-        // absolute one would lead to whatever that path is there, so it is refused.
-        assert_eq!(misleading_link(root, &root.join("relative")), None);
-        assert_eq!(
-            misleading_link(root, &root.join("absolute")),
-            Some(absolute)
-        );
-        // absolute links that say where they lead: into the project, and out of it
-        std::os::unix::fs::symlink(root.join("deep/file"), root.join("plain")).unwrap();
-        std::os::unix::fs::symlink("/usr/bin/env", root.join("tool")).unwrap();
-        assert_eq!(misleading_link(root, &root.join("plain")), None);
-        assert_eq!(misleading_link(root, &root.join("tool")), None);
-        assert_eq!(misleading_link(root, &root.join("file")), None);
+        let paths = |name: &str| {
+            link_targets(root, &root.join(name))
+                .into_iter()
+                .map(|(path, _)| path)
+                .collect::<Vec<_>>()
+        };
+        let sent_as = |name: &str| {
+            host_link_target(root, name, &root.join(name))
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
+        assert_eq!(paths("relative"), ["deep/file"]);
+        assert_eq!(sent_as("relative"), "deep/file");
+        assert_eq!(paths("absolute"), ["deep/file"]);
+        assert_eq!(sent_as("absolute"), "deep/file");
+        assert_eq!(paths("links/climbs"), ["deep/file"]);
+        assert_eq!(sent_as("links/climbs"), "../deep/file");
+        // the link in between is sent the same way, whatever brought it along
+        assert_eq!(paths("chain"), ["absolute", "deep/file"]);
+        assert_eq!(sent_as("chain"), "absolute");
     }
 
     #[cfg(unix)]

@@ -124,9 +124,10 @@ For each task that runs, mise sends:
 
 - the files the task's `sources` select, with the script of a
   [file task](/tasks/file-tasks.html). A symbolic link is sent as a link, along
-  with the file in the project it points to. A link to a directory, or to a
-  file outside the project, is sent alone: declare what the task reads beneath
-  a linked directory;
+  with the file in the project it leads to; an absolute link into the project
+  becomes a relative one, so it leads to the same file on the host. A link to a
+  directory, or to a file outside the project, is sent alone: declare what the
+  task reads beneath a linked directory;
 - the project's config files that mise loaded, and the
   [`mise.lock`](/dev-tools/mise-lock.html) next to each;
 - the declared `outputs` of the tasks it depends on directly, as they are in
