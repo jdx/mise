@@ -326,8 +326,30 @@ fn status_sync(requests: &[DefaultsRequest]) -> Result<Vec<DefaultsStatus>> {
     Ok(out)
 }
 
-/// Write the given entries (already filtered to unset/differing ones)
-pub async fn apply(requests: &[DefaultsRequest], dry_run: bool) -> Result<()> {
+/// A domain whose sandbox container could not be written, which usually takes a
+/// person to fix, by granting the terminal Full Disk Access.
+#[derive(Debug)]
+pub struct UnwrittenDomain {
+    pub domain: String,
+    pub host: HostScope,
+    pub keys: Vec<String>,
+    pub error: eyre::Report,
+}
+
+impl UnwrittenDomain {
+    /// Whether this failure left `request` unwritten.
+    pub fn covers(&self, request: &DefaultsRequest) -> bool {
+        !request.is_system()
+            && canonical_domain(&request.domain) == self.domain
+            && request.host == self.host
+    }
+}
+
+/// Write the given entries (already filtered to unset/differing ones).
+///
+/// A sandbox container that cannot be written does not stop the other entries:
+/// its domain is returned for the caller to report. Any other failure is an error.
+pub async fn apply(requests: &[DefaultsRequest], dry_run: bool) -> Result<Vec<UnwrittenDomain>> {
     validate_requests(requests)?;
     for req in requests {
         if dry_run {
@@ -357,18 +379,19 @@ pub async fn apply(requests: &[DefaultsRequest], dry_run: bool) -> Result<()> {
         }
         debug!("setting macOS preference {req}");
     }
+    let mut unwritten = vec![];
     if dry_run {
-        return Ok(());
+        return Ok(unwritten);
     }
     let (system, user): (Vec<_>, Vec<_>) =
         requests.iter().cloned().partition(|req| req.is_system());
     if !user.is_empty() {
-        tokio::task::spawn_blocking(move || write_all(&user)).await??;
+        unwritten = tokio::task::spawn_blocking(move || write_all(&user)).await??;
     }
     if !system.is_empty() {
         tokio::task::spawn_blocking(move || write_system(&system)).await??;
     }
-    Ok(())
+    Ok(unwritten)
 }
 
 /// The plist `defaults` names for a machine-wide domain, without `.plist`.
@@ -669,13 +692,13 @@ fn command_target(domain: &str, host: HostScope) -> Result<(String, HostScope)> 
 }
 
 #[cfg(target_os = "macos")]
-fn write_all(requests: &[DefaultsRequest]) -> Result<()> {
+fn write_all(requests: &[DefaultsRequest]) -> Result<Vec<UnwrittenDomain>> {
     macos::write_all(requests)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn write_all(_requests: &[DefaultsRequest]) -> Result<()> {
-    Ok(())
+fn write_all(_requests: &[DefaultsRequest]) -> Result<Vec<UnwrittenDomain>> {
+    Ok(vec![])
 }
 
 /// The plist (without `.plist`) a sandboxed app reads a domain from, or None when the
@@ -785,7 +808,7 @@ mod macos {
     pub(super) fn write_system(domain: &str, values: &[(String, plist::Value)]) -> Result<()> {
         let location = locate_system(domain);
         for (key, value) in values {
-            set(&location, domain, key, value)?;
+            set(&location, key, value)?;
         }
         synchronize(&location, domain)
     }
@@ -883,7 +906,8 @@ mod macos {
         Ok(Some(plist::Value::from_reader_xml(data.bytes())?))
     }
 
-    fn set(location: &Location, domain: &str, key: &str, value: &plist::Value) -> Result<()> {
+    /// A container's folder must exist first: see `create_container_folder`.
+    fn set(location: &Location, key: &str, value: &plist::Value) -> Result<()> {
         let mut xml = Vec::new();
         plist::to_writer_xml(&mut xml, value)?;
         let data = CFData::from_buffer(&xml);
@@ -891,11 +915,6 @@ mod macos {
             .map_err(|err| eyre::eyre!("failed to parse macOS preference: {err}"))?;
         let value = unsafe { CFPropertyList::wrap_under_create_rule(value) };
         let key = CFString::new(key);
-        if let Some(parent) = location.container.as_deref().and_then(|path| path.parent()) {
-            // A container that has never saved a preference, or a ByHost one, may not
-            // have its folder yet.
-            std::fs::create_dir_all(parent).map_err(|err| container_error(domain, err))?;
-        }
         unsafe {
             CFPreferencesSetValue(
                 key.as_concrete_TypeRef(),
@@ -904,6 +923,15 @@ mod macos {
                 location.user,
                 location.host,
             );
+        }
+        Ok(())
+    }
+
+    /// A container that has never saved a preference, or a ByHost one, may not have
+    /// its folder yet.
+    fn create_container_folder(location: &Location, domain: &str) -> Result<()> {
+        if let Some(parent) = location.container.as_deref().and_then(|path| path.parent()) {
+            std::fs::create_dir_all(parent).map_err(|err| container_error(domain, err))?;
         }
         Ok(())
     }
@@ -932,20 +960,62 @@ mod macos {
         }
     }
 
-    pub(super) fn write_all(requests: &[DefaultsRequest]) -> Result<()> {
+    pub(super) fn write_all(requests: &[DefaultsRequest]) -> Result<Vec<UnwrittenDomain>> {
         // Resolve each domain once, so an app creating its container during apply
         // cannot split a read, write, and synchronize across two plists.
         let mut locations = IndexMap::new();
         let writes = prepare_writes(requests, |domain, key, host| {
             read_at(located(&mut locations, domain, host)?, key)
         })?;
+        let mut failed = IndexMap::new();
         for ((domain, key, host), value) in &writes {
-            set(located(&mut locations, domain, *host)?, domain, key, value)?;
+            let id = (domain.clone(), *host);
+            if failed.contains_key(&id) {
+                continue;
+            }
+            let location = located(&mut locations, domain, *host)?;
+            // only a container has a folder to create
+            if let Err(err) = create_container_folder(location, domain) {
+                defer(&mut failed, id, err);
+                continue;
+            }
+            set(location, key, value)?;
         }
-        for ((domain, _), location) in &locations {
-            synchronize(location, domain)?;
+        for (id, location) in &locations {
+            if failed.contains_key(id) {
+                continue;
+            }
+            if let Err(err) = synchronize(location, &id.0) {
+                if location.container.is_none() {
+                    return Err(err);
+                }
+                defer(&mut failed, id.clone(), err);
+            }
         }
-        Ok(())
+        Ok(failed
+            .into_iter()
+            .map(|((domain, host), error)| UnwrittenDomain {
+                keys: writes
+                    .keys()
+                    .filter(|(d, _, h)| *d == domain && *h == host)
+                    .map(|(_, key, _)| key.clone())
+                    .collect(),
+                domain,
+                host,
+                error,
+            })
+            .collect())
+    }
+
+    /// Keep a container's failure for the caller. It is warned about here too, since a
+    /// later write that fails ends the run without reaching the caller.
+    fn defer(
+        failed: &mut IndexMap<(String, HostScope), eyre::Report>,
+        id: (String, HostScope),
+        err: eyre::Report,
+    ) {
+        warn!("defaults: {err}");
+        failed.insert(id, err);
     }
 
     fn located<'a>(
@@ -1675,6 +1745,58 @@ mod tests {
             let _ = std::fs::remove_file(plist);
         }
         result.unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_unwritable_container_does_not_stop_other_domains() {
+        use std::os::unix::fs::PermissionsExt;
+        // a file where the container keeps its data fails while its folder is
+        // made; a read-only preferences folder fails when it is synchronized
+        for fails_to_synchronize in [false, true] {
+            let id = uuid::Uuid::now_v7();
+            let blocked = format!("com.mise.blocked-test.{id}");
+            let other = format!("com.mise.unblocked-test.{id}");
+            let request = |domain: &str| DefaultsRequest {
+                domain: domain.to_string(),
+                ..scoped("", DefaultsScope::User, HostScope::Any)
+            };
+            let container = macos::preferences_home()
+                .join("Library/Containers")
+                .join(&blocked);
+            let prefs = container.join("Data/Library/Preferences");
+            let set_mode = |mode| {
+                std::fs::set_permissions(&prefs, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            if fails_to_synchronize {
+                std::fs::create_dir_all(&prefs).unwrap();
+                set_mode(0o500);
+            } else {
+                std::fs::create_dir_all(&container).unwrap();
+                std::fs::write(container.join("Data"), "").unwrap();
+            }
+            // the blocked domain is first, so the other is written after its failure
+            let requests = [request(&blocked), request(&other)];
+            let result = write_all(&requests);
+            let current = read(&other, "Key", HostScope::Any);
+            macos::remove(&other, "Key", HostScope::Any).unwrap();
+            if fails_to_synchronize {
+                set_mode(0o700);
+            }
+            std::fs::remove_dir_all(&container).unwrap();
+            let unwritten = result.unwrap();
+            assert_eq!(unwritten.len(), 1, "{unwritten:?}");
+            assert_eq!(unwritten[0].keys, ["Key"]);
+            assert!(unwritten[0].covers(&requests[0]));
+            assert!(!unwritten[0].covers(&requests[1]));
+            let error = unwritten[0].error.to_string();
+            assert_eq!(
+                error.starts_with("failed to synchronize"),
+                fails_to_synchronize,
+                "{error}"
+            );
+            assert_eq!(current.unwrap(), Some(plist::Value::Boolean(true)));
+        }
     }
 
     /// The sandbox round trip expects ByHost files named with this UUID, so it must match

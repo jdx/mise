@@ -292,6 +292,12 @@ configure, CMake, and Meson builds, resources, and patches. A formula that uses
 something else, such as `virtualenv_install_with_resources` or a VCS download,
 fails with a `formula uses ...` error instead of building it incorrectly.
 
+Some formulae ask a question while they build, such as a `y/N` confirmation.
+When mise runs in a terminal, a formula that reads stdin gets that terminal, and
+its build output is printed there in full, without redaction. Without a terminal, as in CI, the
+formula reads no answer and usually cancels the build. `--yes` does not answer a
+formula's questions.
+
 ## How mise installs a formula {#how-pouring-works}
 
 For each formula, dependencies first, mise downloads the bottle from ghcr.io
