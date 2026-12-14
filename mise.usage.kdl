@@ -2047,12 +2047,23 @@ declared nor needed by a declared formula or cask, including formulae you
 installed with Homebrew itself. Run with `--dry-run` first, or record
 existing formulae with `mise bootstrap packages import`.
 
+For `pacman` and `aur`, removes every repository (`pacman`) or foreign
+(`aur`) package that is neither declared, listed in
+`system_packages.pacman_keep_files`, nor needed by a package that stays,
+including packages you installed yourself. `base`, pacman, sudo, mise, the
+AUR helper and installed kernels always stay.
+
+For `apt` and `dnf`, removes every package that is neither declared nor
+needed by a package that stays, including packages you installed yourself.
+The package manager, sudo, mise, installed kernels and the packages the
+distribution protects always stay.
+
 For `brew-cask`, removes only casks mise installed and can prove are
 unchanged. For a package plugin that supports uninstalling, removes only
 packages mise installed. A package is kept while the current config, or any
 trusted config mise has tracked, still declares it.
 """#
-            flag "-m --manager" help="Package manager to prune: `brew`, `brew-cask`, or a package plugin" default=brew {
+            flag "-m --manager" help="Package manager to prune: `brew`, `brew-cask`, `apt`, `dnf`, `pacman`, `aur`, or a package plugin" default=brew {
                 arg <MANAGER>
             }
             flag "-n --dry-run" help="Show what would be removed without removing anything"
@@ -2075,6 +2086,10 @@ Only files inside your home directory are touched, empty directories are removed
             example "mise bootstrap packages prune --dry-run" help="Preview which Homebrew formulae would be removed"
             example "mise bootstrap packages prune --yes" help="Remove them without a prompt"
             example "mise bootstrap packages prune --manager brew-cask --dry-run" help="Preview which casks would be removed"
+            example "mise bootstrap packages prune --manager apt --dry-run" help="Preview which apt packages would be removed"
+            example "mise bootstrap packages prune --manager dnf --dry-run" help="Preview which dnf packages would be removed"
+            example "mise bootstrap packages prune --manager pacman --dry-run" help="Preview which Arch repository packages would be removed"
+            example "mise bootstrap packages prune --manager aur --dry-run" help="Preview which AUR packages would be removed"
             example "mise bootstrap packages prune --manager brew-cask --zap --dry-run" help="Preview which casks and `zap` files would be removed"
             example "mise bootstrap packages prune --manager vscode --dry-run" help="Preview removals for a package plugin named vscode"
         }
@@ -6800,17 +6815,21 @@ It runs in the worktree's copy of the directory mise was started from (not a tas
         arg <CMD>
     }
     flag --all help="Open the task picker with tasks from every project in the monorepo" conflicts=--affected
-    flag --global help="Open the task picker with only the global tasks" {
+    flag --global help="Use only the global tasks" {
         long_help #"""
-Open the task picker with only the global tasks
+Use only the global tasks
+
+A task you name is looked up among the global tasks, so it runs even when the project has a task of the same name. With no task name, opens the task picker.
 
 Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`.
 """#
         conflicts "--affected" "--tag" "--no-global"
     }
-    flag --no-global help="Open the task picker without the global tasks" {
+    flag --no-global help="Leave out the global tasks" {
         long_help #"""
-Open the task picker without the global tasks
+Leave out the global tasks
+
+A task you name is looked up without the global tasks. With no task name, opens the task picker.
 
 Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`. Combine with `--all` or `--multi` to filter those pickers too.
 """#
@@ -8233,17 +8252,21 @@ It runs in the worktree's copy of the directory mise was started from (not a tas
             arg <CMD>
         }
         flag --all help="Open the task picker with tasks from every project in the monorepo" conflicts=--affected
-        flag --global help="Open the task picker with only the global tasks" {
+        flag --global help="Use only the global tasks" {
             long_help #"""
-Open the task picker with only the global tasks
+Use only the global tasks
+
+A task you name is looked up among the global tasks, so it runs even when the project has a task of the same name. With no task name, opens the task picker.
 
 Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`.
 """#
             conflicts "--affected" "--tag" "--no-global"
         }
-        flag --no-global help="Open the task picker without the global tasks" {
+        flag --no-global help="Leave out the global tasks" {
             long_help #"""
-Open the task picker without the global tasks
+Leave out the global tasks
+
+A task you name is looked up without the global tasks. With no task name, opens the task picker.
 
 Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`. Combine with `--all` or `--multi` to filter those pickers too.
 """#

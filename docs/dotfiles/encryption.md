@@ -209,6 +209,14 @@ machine added later can read the versions saved after the change, not the
 ones before it. Add every machine's recipient before you save private
 contents that all of them must read.
 
+When you replace a key, for example to move to a post-quantum one, keep the old
+identity for as long as you want to read those versions: an age key stays in
+`age.txt`, and an SSH key stays where mise
+[reads it](#use-an-existing-ssh-key). Without it,
+you cannot roll back to them or diff them. That includes
+`mise dot history diff latest` right after `--re-encrypt`, which compares the
+new checkpoint with the one before it.
+
 ## Plaintext already in history {#plaintext-already-in-history}
 
 Encrypting a file that was saved before leaves its earlier plaintext versions

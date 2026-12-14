@@ -13,6 +13,11 @@ cat >"$SERVER_ROOT/rustup-init" <<'INIT'
 set -euo pipefail
 
 mkdir -p "$RUSTUP_HOME" "$CARGO_HOME/bin"
+# mise's own shims and proxies on PATH must not count as an existing Rust install.
+if [[ ${RUSTUP_INIT_SKIP_PATH_CHECK:-} != yes ]]; then
+	echo "rustup-init ran with the PATH check enabled" >&2
+	exit 1
+fi
 echo init >>"$RUSTUP_HOME/init.log"
 # Widen the race so a second mise process would also try to initialize rustup.
 sleep 1

@@ -93,12 +93,15 @@ jobs:
           path: dist/*.zip
           if-no-files-found: error
   # Authenticode-signs mise.exe and mise-shim.exe with SignPath Foundation. Only tag runs submit a
-  # signing request; dry runs pass the unsigned zip through under the name the release job expects.
+  # signing request. Dry runs, and tag runs under any policy but release-signing, pass the unsigned
+  # zip through under the name the release job expects.
   sign-windows:
     needs: [build-tarball-windows]
     name: sign-windows-${{matrix.target}}
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    env:
+      SIGNING_POLICY: ${{ vars.SIGNPATH_SIGNING_POLICY || 'release-signing' }}
     strategy:
       fail-fast: false
       matrix:
@@ -123,16 +126,20 @@ jobs:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
           project-slug: mise
-          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY || 'release-signing' }}
+          signing-policy-slug: ${{ env.SIGNING_POLICY }}
           github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
           wait-for-completion: true
           # The production policy requires a manual approval in SignPath.
           wait-for-completion-timeout-in-seconds: 3600
           output-artifact-directory: signed
+      # Only release-signing uses a certificate Windows trusts. A binary signed with the self-signed
+      # test certificate is worse than an unsigned one: every launch waits about half a second on
+      # the trust check. So test-signed zips are never published.
       - name: Restore the release zip name
         run: |
           src=dist
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then src=signed; fi
+          if [[ "$GITHUB_REF" == refs/tags/v* && "$SIGNING_POLICY" == release-signing ]]; then src=signed; fi
+          echo "publishing the zips in $src/"
           mkdir final
           for f in "$src"/unsigned-*.zip; do
             cp "$f" "final/$(basename "$f" | sed 's/^unsigned-//')"

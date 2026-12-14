@@ -101,6 +101,7 @@ start_calendar_interval = [
 [bootstrap.macos.launchd.agents.queue]
 program = "/bin/echo"
 throttle_interval = 300
+start_on_mount = true
 queue_directories = ["~/Library/Queues/sync", "/var/spool/sync"]
 
 [bootstrap.macos.launchd.agents.proxy]
