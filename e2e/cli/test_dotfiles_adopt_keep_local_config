@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # A configuration file kept with `--keep-local` while adopting is never
 # written, so a version in the repository that does not parse does not stop
-# the adoption.
+# the adoption, and the repository's files arrive even though it does not
+# declare them.
 require_cmd git
 require_cmd jq
 export MISE_HISTORY_NOTIFY=false
 origin="$PWD/config-origin.git"
 git init -q --bare -b main "$origin"
 echo shared-input >~/.input
-assert_succeed "mise dot track ~/.input ~/.config/mise/config.toml --yes"
+mkdir -p ~/.app
+echo shared-settings >~/.app/settings.conf
+echo shared-cache >~/.app/cache.conf
+assert_succeed "mise dot track ~/.input ~/.app ~/.config/mise/config.toml --yes"
 assert_succeed "mise dot origin set file://$origin --sync manual --yes"
 # committed straight into the repository, as no mise would save it
 git clone -q "$origin" "$PWD/broken-client"
@@ -41,3 +45,6 @@ assert "jq -r '.paths[] | select(.path == \"$home/.input\") | .action' <<<'$plan
 assert_succeed "machine bootstrap --adopt file://$origin --take-remote-all --keep-local $home/.config/mise/config.toml --yes --only dotfiles"
 assert "cat $home/.config/mise/config.toml" "$kept"
 assert "cat $home/.input" "shared-input"
+# the kept configuration does not declare ~/.app, which arrives all the same
+assert "cat $home/.app/settings.conf" "shared-settings"
+assert "cat $home/.app/cache.conf" "shared-cache"

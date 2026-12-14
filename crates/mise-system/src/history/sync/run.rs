@@ -912,6 +912,18 @@ fn prepare(
                 tracked,
                 &as_written(status, &plans),
             )?;
+            // **A machine that keeps its own configuration over an adoption
+            // still takes the repository's files.** It has no history yet,
+            // so the declarations read from that configuration are all a
+            // prospective set holds: a new machine's configuration, which
+            // usually declares no dotfiles, would select none of them. Plan
+            // with the repository's enrollment instead; the incoming
+            // configuration bodies above are still validated.
+            let prospective = if keeps_configuration(status) {
+                tracked.clone()
+            } else {
+                prospective
+            };
             plans = reconcile_set(&prospective)?;
             apply_resolutions(repo, status, shared, upstream, &mut plans)?;
             reconcile::skip_pointer_applications(&mut plans, shared);
@@ -980,6 +992,14 @@ fn as_written(status: &SyncStatus, plans: &[PathPlan]) -> Vec<PathPlan> {
             plan
         })
         .collect()
+}
+
+/// Whether a fresh adoption keeps a configuration file as it is here.
+fn keeps_configuration(status: &SyncStatus) -> bool {
+    status
+        .resolutions
+        .iter()
+        .any(|(path, choice)| choice.keep_live && is_configuration(path))
 }
 
 fn apply_resolutions(
