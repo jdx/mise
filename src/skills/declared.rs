@@ -1835,6 +1835,8 @@ async fn upgrade_group(
     // which the other projects cannot be found and the upgrade is refused.
     let mut writers = vec![];
     if let Some(path) = lockfile.filter(|path| is_shared(config, path)) {
+        // a project that discovery passes over would not get its copy
+        config.readable_monorepo_config_roots()?;
         let files = config.monorepo_lockfile_union().await?.config_files;
         writers = entries(config, &files, true, false, |p| writes(config, p, path))?;
         // groups already moved in this run stand where `all` has them, which in

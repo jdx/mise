@@ -188,3 +188,13 @@ echo four >>"$work/skills/pdf/SKILL.md"
 g commit -qam four
 assert_succeed "cd packages/a && mise skills upgrade all"
 each_has four
+
+# It stops as well where part of `config_roots` cannot be read.
+echo five >>"$work/skills/pdf/SKILL.md"
+g commit -qam five
+cp mise.lock mise.lock.before
+ln -s loop loop
+sed 's|\["packages/\*"\]|["packages/*", "loop/c"]|' mise.toml >loop.toml
+mv loop.toml mise.toml
+assert_fail "cd packages/a && mise skills upgrade all" "could not upgrade"
+assert "cmp mise.lock mise.lock.before"
