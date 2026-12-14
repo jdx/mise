@@ -53,7 +53,7 @@ pub struct SkillDecl {
     /// globs, relative to the skill's directory, of files to leave out of the skill mise links, such as `scripts/**`; a glob that matches a directory leaves out everything in it. `SKILL.md` cannot be left out
     #[serde(default, deserialize_with = "deserialize_exclude")]
     #[schemars(inner(regex(
-        pattern = r"^(?!.*(^|/)\.{0,2}(/|$)(?!$))[^\\\x00-\x1f\x7f-\x9f]+$"
+        pattern = r"^(?!/)(?!.*//)(?!(.*/)?\.\.?(/|$))[^\\\x00-\x1f\x7f-\x9f]+$"
     )))]
     pub exclude: Vec<String>,
     /// patch files to apply, in order, to the skill mise fetched, relative to the config root; each is a unified diff such as `git diff` writes, with its paths relative to the skill's directory
@@ -169,11 +169,6 @@ impl Exclude {
             .chain([path])
             .flat_map(|part| self.set.matches(part))
             .collect()
-    }
-
-    /// How many globs there are.
-    pub fn glob_count(&self) -> usize {
-        self.set.len()
     }
 
     pub fn is_excluded(&self, path: &str) -> bool {
@@ -576,6 +571,21 @@ mod tests {
         }
         let local = "[skills.web]\nsource = \"path:x\"\nexclude = [\"a\"]\n";
         assert!(parse(local).is_err());
+    }
+
+    #[test]
+    fn the_exclude_schema_refuses_what_parsing_does() {
+        let schema = serde_json::to_value(schemars::schema_for!(SkillDecl)).unwrap();
+        let items = &schema["properties"]["exclude"]["items"];
+        let validator = jsonschema::validator_for(items).unwrap();
+        for glob in ["scripts/", "a/**", "**/*.py", "...", ".env", "a/.b/c"] {
+            assert!(validator.is_valid(&glob.into()), "{glob}");
+        }
+        for glob in [
+            ".", "..", "/", "/a", "a/.", "a/..", "a//", "a//b", "../a", "a\\b", "",
+        ] {
+            assert!(!validator.is_valid(&glob.into()), "{glob}");
+        }
     }
 
     #[test]

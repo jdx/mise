@@ -440,9 +440,38 @@ impl Declaration {
             .filter_map(|entry| Some(slashed(entry.path().strip_prefix(from).ok()?)))
             // a patch may add a file back
             .filter(|name| {
-                !is_left_behind(name) && exclude.is_excluded(name) && !linked.join(name).exists()
+                !is_left_behind(name) && exclude.is_excluded(name) && !linked.join(name).is_file()
             })
             .collect()
+    }
+
+    /// Warn about the globs of `exclude` that match no file of the fetched
+    /// skill in `from`, as a typo would leave files in. A skill of a group
+    /// need not hold what its siblings do.
+    fn warn_unmatched(&self, from: &Path, pin: &Pin) {
+        if self.member.is_some() || self.decl.exclude.is_empty() {
+            return;
+        }
+        let Ok(exclude) = self.exclude() else {
+            return;
+        };
+        let matched: HashSet<usize> = walkdir::WalkDir::new(from)
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry.file_type().is_file())
+            .filter_map(|entry| Some(slashed(entry.path().strip_prefix(from).ok()?)))
+            .filter(|name| !is_left_behind(name))
+            .flat_map(|name| exclude.matching(&name))
+            .collect();
+        for (index, glob) in self.decl.exclude.iter().enumerate() {
+            if !matched.contains(&index) {
+                warn_once!(
+                    "skill {}: exclude {glob:?} matches no file at {}",
+                    self.name,
+                    pin.label()
+                );
+            }
+        }
     }
 
     /// Where the skill at `commit` is kept without the excluded files and with
@@ -491,6 +520,7 @@ impl Declaration {
         if !self.is_altered() {
             return Ok(fetched);
         }
+        self.warn_unmatched(&fetched.dir, &fetched.pin);
         let patches = self.read_patches()?;
         let dest = self.patched_dir(&fetched.pin.commit, &patches);
         let _lock = store_lock(&dest).lock()?;
@@ -503,18 +533,7 @@ impl Declaration {
             let exclude = self.exclude()?;
             let staging = packslip::staging_dir(&dest)?;
             let built = (|| {
-                let unmatched = copy_skill(&fetched.dir, &staging, &exclude)?;
-                // a skill of a group need not hold what its siblings do
-                if self.member.is_none() {
-                    for index in unmatched {
-                        warn!(
-                            "skill {}: exclude {:?} matches no file at {}",
-                            self.name,
-                            self.decl.exclude[index],
-                            fetched.pin.label()
-                        );
-                    }
-                }
+                copy_skill(&fetched.dir, &staging, &exclude)?;
                 for (path, patch) in &patches {
                     patch::apply(&staging, patch).wrap_err_with(|| {
                         format!(
@@ -1115,6 +1134,8 @@ pub async fn fetch_declared(
             // one that an older mise stored is still writable
             if !dry_run {
                 write_protect(&fetched.dir);
+                declaration
+                    .warn_unmatched(&declaration.skill_dir(&fetched.pin.commit), &fetched.pin);
             }
             continue;
         }
@@ -2508,9 +2529,8 @@ fn slashed(path: &Path) -> String {
 
 /// Copy the skill at `from` to `to`, leaving out the caches it gained and what
 /// `exclude` matches, with files that can be written, so that patches can
-/// change them. Returns the indexes of the globs that matched no file.
-fn copy_skill(from: &Path, to: &Path, exclude: &Exclude) -> Result<BTreeSet<usize>> {
-    let mut unmatched: BTreeSet<usize> = (0..exclude.glob_count()).collect();
+/// change them.
+fn copy_skill(from: &Path, to: &Path, exclude: &Exclude) -> Result<()> {
     file::create_dir_all(to)?;
     for entry in walkdir::WalkDir::new(from).min_depth(1) {
         let entry = entry?;
@@ -2520,11 +2540,7 @@ fn copy_skill(from: &Path, to: &Path, exclude: &Exclude) -> Result<BTreeSet<usiz
         if !entry.file_type().is_file() || is_left_behind(&name) {
             continue;
         }
-        let matching = exclude.matching(&name);
-        if !matching.is_empty() {
-            for index in matching {
-                unmatched.remove(&index);
-            }
+        if exclude.is_excluded(&name) {
             continue;
         }
         let dest = to.join(rel);
@@ -2534,7 +2550,7 @@ fn copy_skill(from: &Path, to: &Path, exclude: &Exclude) -> Result<BTreeSet<usiz
         file::copy(entry.path(), &dest)?;
         make_writable(&dest)?;
     }
-    Ok(unmatched)
+    Ok(())
 }
 
 #[cfg(unix)]

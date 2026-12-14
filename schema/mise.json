@@ -12183,7 +12183,7 @@
             "description": "globs, relative to the skill's directory, of files to leave out of the skill mise links, such as `scripts/**`; a glob that matches a directory leaves out everything in it. `SKILL.md` cannot be left out",
             "items": {
               "type": "string",
-              "pattern": "^(?!.*(^|/)\\.{0,2}(/|$)(?!$))[^\\\\\\x00-\\x1f\\x7f-\\x9f]+$"
+              "pattern": "^(?!/)(?!.*//)(?!(.*/)?\\.\\.?(/|$))[^\\\\\\x00-\\x1f\\x7f-\\x9f]+$"
             }
           },
           "patches": {

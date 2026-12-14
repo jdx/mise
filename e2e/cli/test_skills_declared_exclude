@@ -51,6 +51,8 @@ assert "cat $whole/scripts/run.sh" "run"
 # A glob that matches nothing is reported.
 config 'exclude = ["nope/**"]'
 assert_contains "mise install 2>&1" 'exclude "nope/**" matches no file'
+# and reported again once the copy is stored
+assert_contains "mise install 2>&1" 'exclude "nope/**" matches no file'
 
 # A patch applies to what is left, and may add a file back.
 mkdir patches

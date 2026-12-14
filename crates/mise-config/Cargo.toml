@@ -21,3 +21,6 @@ strum = { version = "0.28", features = ["derive"] }
 toml = { version = "1", features = ["parse", "preserve_order"] }
 toml_edit = { version = "0.25", default-features = false }
 versions = "8"
+
+[dev-dependencies]
+jsonschema = { version = "0.64", default-features = false }
