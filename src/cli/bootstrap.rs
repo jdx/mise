@@ -2967,13 +2967,25 @@ impl Bootstrap {
             let files = system::files::files_from_config(&config)?;
             system::files::preflight_templates(&config, &files, &secrets)?;
         }
+        // a dry run changes nothing, so a template whose secret is unavailable
+        // is reported as not inspected, as `mise bootstrap plan` does
+        let mut not_inspected_files = vec![];
         let managed_system_files = if !files_enabled {
             None
+        } else if self.dry_run {
+            let (files, directories, unavailable) =
+                system::managed_files::prepare_status_requests_from_config(&config, &secrets)?;
+            not_inspected_files = unavailable;
+            Some((files, directories))
         } else {
             Some(system::managed_files::prepare_requests_from_config(
                 &config, &secrets,
             )?)
         };
+        let (pre_packages_not_inspected, post_packages_not_inspected): (Vec<_>, Vec<_>) =
+            not_inspected_files.into_iter().partition(|resource| {
+                resource.phase == Some(system::managed_files::ManagedFilePhase::PrePackages)
+            });
         // Whether an owner or group exists is checked by the files step, after
         // the accounts, packages, and hooks that run before it may create it.
         // A bootstrap account that cannot exist by then fails now.
@@ -3126,7 +3138,10 @@ impl Bootstrap {
                 })
                 .cloned()
                 .collect::<Vec<_>>();
-            if !files.is_empty() || !directories.is_empty() {
+            if !files.is_empty()
+                || !directories.is_empty()
+                || !pre_packages_not_inspected.is_empty()
+            {
                 info!("bootstrap: system files (pre-packages)");
                 system::managed_files::inspect_requests(&mut files, &mut directories)?;
                 let report = system::managed_files::apply_with_accounts(
@@ -3135,7 +3150,10 @@ impl Bootstrap {
                     configured_accounts.as_ref(),
                     allow_pending_accounts,
                     system::managed_files::MissingPrincipals::Fail,
-                    self.dry_run,
+                    system::managed_files::ApplyMode::new(
+                        self.dry_run,
+                        &pre_packages_not_inspected,
+                    ),
                     self.yes,
                 )?;
                 notified_services.extend(report.notified_services);
@@ -3210,7 +3228,8 @@ impl Bootstrap {
                 directory.phase == system::managed_files::ManagedFilePhase::PostPackages
             });
             system::managed_files::inspect_requests(&mut files, &mut directories)?;
-            if files.is_empty() && directories.is_empty() {
+            if files.is_empty() && directories.is_empty() && post_packages_not_inspected.is_empty()
+            {
                 debug!("bootstrap: no [bootstrap.files] or [bootstrap.directories] configured");
             } else {
                 info!("bootstrap: system files");
@@ -3225,7 +3244,10 @@ impl Bootstrap {
                     configured_accounts.as_ref(),
                     allow_pending_accounts,
                     missing_principals,
-                    self.dry_run,
+                    system::managed_files::ApplyMode::new(
+                        self.dry_run,
+                        &post_packages_not_inspected,
+                    ),
                     self.yes,
                 )?;
                 notified_services.extend(report.notified_services);
@@ -5255,7 +5277,13 @@ impl BootstrapFilesApply {
     async fn run_inner(self) -> Result<()> {
         let config = Config::get().await?;
         let secrets = system::secrets::resolve(&config, self.prompt_secrets)?;
-        let (files, directories) = system::managed_files::requests_from_config(&config, &secrets)?;
+        let (files, directories, not_inspected) = if self.dry_run {
+            system::managed_files::status_requests_from_config(&config, &secrets)?
+        } else {
+            let (files, directories) =
+                system::managed_files::requests_from_config(&config, &secrets)?;
+            (files, directories, vec![])
+        };
         let mut services = if files.iter().any(|file| !file.notify.is_empty())
             || directories
                 .iter()
@@ -5284,7 +5312,7 @@ impl BootstrapFilesApply {
             accounts.as_ref(),
             false,
             system::managed_files::MissingPrincipals::Fail,
-            self.dry_run,
+            system::managed_files::ApplyMode::new(self.dry_run, &not_inspected),
             self.yes,
         )?;
         if let Some(services) = &mut services {

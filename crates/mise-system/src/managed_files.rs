@@ -236,6 +236,23 @@ pub fn status_requests_from_config(
     Vec<ManagedDirectoryRequest>,
     Vec<ResourcePlan>,
 )> {
+    let (mut files, mut directories, unavailable) =
+        prepare_status_requests_from_config(config, secrets)?;
+    inspect_paths(&mut files, &mut directories)?;
+    Ok((files, directories, unavailable))
+}
+
+/// Like [`prepare_requests_from_config`], but a template that needs an
+/// unavailable secret is returned as an `unknown` resource instead of failing.
+/// For previews, which change nothing.
+pub fn prepare_status_requests_from_config(
+    config: &Config,
+    secrets: &super::secrets::SecretValues,
+) -> Result<(
+    Vec<ManagedFileRequest>,
+    Vec<ManagedDirectoryRequest>,
+    Vec<ResourcePlan>,
+)> {
     let mut files = vec![];
     let mut unavailable = vec![];
     let mut directories = directories_from_config(config)?;
@@ -279,7 +296,6 @@ pub fn status_requests_from_config(
     }
     ignore_unsupported_account_principals(config, &mut files, &mut directories);
     validate_requests(&files, &directories)?;
-    inspect_paths(&mut files, &mut directories)?;
     Ok((files, directories, unavailable))
 }
 
@@ -1099,13 +1115,33 @@ impl PrivilegedPlan {
     }
 }
 
+/// Whether [`apply_with_accounts`] changes anything.
+#[derive(Clone, Copy, Debug)]
+pub enum ApplyMode<'a> {
+    Apply,
+    DryRun {
+        /// Files a preview could not inspect, listed beside its changes
+        not_inspected: &'a [ResourcePlan],
+    },
+}
+
+impl<'a> ApplyMode<'a> {
+    pub fn new(dry_run: bool, not_inspected: &'a [ResourcePlan]) -> Self {
+        if dry_run {
+            Self::DryRun { not_inspected }
+        } else {
+            Self::Apply
+        }
+    }
+}
+
 pub fn apply_with_accounts(
     files: &[ManagedFileRequest],
     directories: &[ManagedDirectoryRequest],
     accounts: Option<&super::accounts::AccountRequests>,
     allow_pending_accounts: bool,
     missing_principals: MissingPrincipals,
-    dry_run: bool,
+    mode: ApplyMode,
     yes: bool,
 ) -> Result<ApplyReport> {
     check_principals(
@@ -1115,7 +1151,19 @@ pub fn apply_with_accounts(
         allow_pending_accounts,
         missing_principals,
     )?;
-    apply_labeled(files, directories, "system files", dry_run, yes, true)
+    let (dry_run, not_inspected) = match mode {
+        ApplyMode::Apply => (false, &[][..]),
+        ApplyMode::DryRun { not_inspected } => (true, not_inspected),
+    };
+    apply_labeled(
+        files,
+        directories,
+        "system files",
+        not_inspected,
+        dry_run,
+        yes,
+        true,
+    )
 }
 
 /// Apply files and directories, naming them `label` in the prompt and the
@@ -1126,6 +1174,7 @@ pub(crate) fn apply_labeled(
     files: &[ManagedFileRequest],
     directories: &[ManagedDirectoryRequest],
     label: &str,
+    not_inspected: &[ResourcePlan],
     dry_run: bool,
     yes: bool,
     elevate: bool,
@@ -1216,7 +1265,10 @@ pub(crate) fn apply_labeled(
                 resource.id, resource.current, resource.desired
             );
         }
-        if plan.actions.is_empty() && unknown.is_empty() {
+        for resource in not_inspected {
+            warn!("would not change {}: {}", resource.id, resource.current);
+        }
+        if plan.actions.is_empty() && unknown.is_empty() && not_inspected.is_empty() {
             info!("{label}: already converged");
         }
         return Ok(report);
@@ -5517,7 +5569,7 @@ mod tests {
                         None,
                         false,
                         missing,
-                        false,
+                        ApplyMode::Apply,
                         true,
                     )
                     .unwrap_err();

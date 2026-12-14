@@ -678,7 +678,7 @@ pub async fn execute(
             accounts.as_ref(),
             false,
             managed_files::MissingPrincipals::Fail,
-            opts.dry_run,
+            managed_files::ApplyMode::new(opts.dry_run, &[]),
             true,
         )?;
     }
