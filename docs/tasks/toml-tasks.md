@@ -433,9 +433,12 @@ use only sources you trust.
 Shell completion does not download the remote files of a project you have not
 [trusted](/cli/trust.html). Those tasks complete from their TOML alone. Commands
 that list or describe tasks, such as `mise tasks ls` and `mise tasks info`, do
-download them, and for a project you have not trusted that request goes without
-your [netrc](/configuration/settings.html#netrc) login: the project chose the
-URL, so it would otherwise choose which server receives the login.
+download them. For a project you have not trusted, mise sends the request for an
+HTTP(S) task file without your [netrc](/configuration/settings.html#netrc) login:
+the project chose the URL, so it would otherwise choose which server receives the
+login. A host that your own [URL replacements](/url-replacements.html) send the
+request to still gets its login. `git::` task files are not covered, because the
+Git client handles its own credentials.
 
 #### HTTP
 
