@@ -8293,6 +8293,7 @@ echo "hello world"
 #MISE skip_if="test -f done.txt"
 #MISE vars={GREETING="hi"}
 #MISE timeout="5m"
+#MISE retry=2
 #MISE lock=["sim", "test-db"]
 #MISE global=true
 #MISE args=["--verbose"]
@@ -8373,6 +8374,7 @@ echo "test"
 
         assert_eq!(task.vars.0.len(), 1);
         assert_eq!(task.timeout, Some("5m".to_string()));
+        assert_eq!(task.retry, Some(2));
         assert_eq!(
             task.lock,
             Some(super::TaskLock::Names(vec![

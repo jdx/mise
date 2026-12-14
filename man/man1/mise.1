@@ -10212,6 +10212,11 @@ Stop the run if it takes longer than this, e.g. 30s or 5m
 
 Overrides the `task.timeout` setting.
 .TP
+\fB\-\-retry\fR \fI<N>\fR
+Run a failed task's commands again, up to N more times
+
+Replaces every task's own `retry`; `\-\-retry 0` turns retries off. A task that fails and then passes is reported as flaky. Experimental.
+.TP
 \fB\-\-lock\-timeout\fR \fI<LOCK_TIMEOUT>\fR
 Fail a task that waits longer than this for a lock, e.g. 30s or 5m
 
