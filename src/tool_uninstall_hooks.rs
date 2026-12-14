@@ -10,14 +10,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use eyre::{ContextCompat, Result};
+use eyre::{ContextCompat, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::Backend;
 use crate::cmd::CmdLineRunner;
 use crate::config::config_file::{config_root, is_path_trusted};
-use crate::config::{Config, Settings, SettingsExt, global_config_path};
+use crate::config::{Config, Settings, SettingsExt, global_config_path, is_global_config};
 use crate::file::display_path;
+use crate::lock_file::LockFile;
 use crate::path_env::PathEnv;
 use crate::tera::{contains_template_syntax, get_tera, render_str};
 use crate::toolset::{ToolVersion, Toolset};
@@ -100,15 +101,48 @@ fn read_record(path: &Path) -> Option<Commands> {
         .ok()
 }
 
+/// Held while a record is replaced or deleted, so that one process cannot delete what
+/// another has just recorded. In the state directory, which processes with different
+/// cache directories share.
+fn lock_records() -> Result<fslock::LockFile> {
+    LockFile::at(&records_dir().join(".lock")).lock()
+}
+
 fn write_record(path: &Path, commands: Option<&Commands>) -> Result<()> {
     match commands {
         Some(commands) if !commands.is_empty() => {
-            file::create_dir_all(records_dir())?;
+            let _lock = lock_records()?;
             // Atomically: a partly written record would read as no commands at all.
             file::write_atomic(path, toml::to_string(commands)?)?;
         }
-        _ if path.exists() => file::remove_file(path)?,
+        _ if path.exists() => {
+            let _lock = lock_records()?;
+            if path.exists() {
+                file::remove_file(path)?;
+            }
+        }
         _ => {}
+    }
+    Ok(())
+}
+
+fn is_gone(install_path: &Path) -> bool {
+    matches!(
+        std::fs::symlink_metadata(install_path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+/// Delete the record of a removed installation, unless the version has been installed
+/// again, in which case the record is the new installation's. An install creates its
+/// directory before it records, so looking under the lock is enough.
+fn forget_record(path: &Path, install_path: &Path) -> Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let _lock = lock_records()?;
+    if is_gone(install_path) && path.exists() {
+        file::remove_file(path)?;
     }
     Ok(())
 }
@@ -203,6 +237,12 @@ pub fn refresh(config: &Arc<Config>, ts: &Toolset) {
     }
 }
 
+/// [`refresh`] from the config's own requests, for a command whose arguments replace some.
+pub async fn refresh_from_config(config: &Arc<Config>) {
+    let ts = crate::hooks::config_toolset(config, "uninstall").await;
+    refresh(config, &ts);
+}
+
 /// What to run around one removal, gathered while the installation is still there.
 struct Prepared {
     record: PathBuf,
@@ -239,15 +279,12 @@ pub async fn uninstall_version(
     run("preuninstall", &preuninstall);
     let install_path = tv.install_path();
     let result = backend.uninstall_version(config, tv, pr, false).await;
-    let gone = matches!(
-        std::fs::symlink_metadata(&install_path),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound
-    );
+    let gone = is_gone(&install_path);
     // Before `postuninstall`, which may run for long enough for the version to be
     // installed again, with a record of its own.
     if gone
         && let Some(prepared) = &prepared
-        && let Err(err) = write_record(&prepared.record, None)
+        && let Err(err) = forget_record(&prepared.record, &install_path)
     {
         warn!("failed to forget the uninstall hooks of {tv}: {err:#}");
     }
@@ -280,7 +317,6 @@ pub async fn preview(config: &Arc<Config>, tv: &ToolVersion) {
 struct Found {
     record: PathBuf,
     commands: Commands,
-    ts: Toolset,
 }
 
 async fn find(config: &Arc<Config>, tv: &ToolVersion) -> Option<Found> {
@@ -323,11 +359,7 @@ async fn find(config: &Arc<Config>, tv: &ToolVersion) -> Option<Found> {
         return None;
     }
 
-    Some(Found {
-        record,
-        commands,
-        ts,
-    })
+    Some(Found { record, commands })
 }
 
 async fn prepare(
@@ -335,19 +367,37 @@ async fn prepare(
     config: &Arc<Config>,
     tv: &ToolVersion,
 ) -> Option<Prepared> {
-    let Found {
-        record,
-        commands,
-        ts,
-    } = find(config, tv).await?;
-    let (env, env_remove) =
-        match hook_env(backend, config, &ts, tv, commands.source.as_deref()).await {
-            Ok(env) => env,
-            Err(err) => {
-                warn!("failed to prepare the uninstall hooks of {tv}: {err:#}");
-                return None;
-            }
-        };
+    let Found { record, commands } = find(config, tv).await?;
+    let source = commands.source.as_deref();
+    // Never the env of the project the removal happens to run in: a command such as
+    // `rm -rf "$CACHE_DIR"` must get the value of the project that declared it.
+    let root = source
+        .map(config_root::config_root)
+        .unwrap_or_else(|| crate::dirs::HOME.to_path_buf());
+    let config = match declaring_view(config, &root, source).await {
+        Ok(view) => view,
+        Err(err) => {
+            warn!("not running the uninstall hooks of {tv}: {err:#}");
+            return None;
+        }
+    };
+    let config = &config;
+    let ts = crate::hooks::config_toolset(config, "uninstall").await;
+    let (env, env_remove) = match hook_env(
+        backend,
+        config,
+        &ts,
+        tv,
+        source.map(|s| (s, root.as_path())),
+    )
+    .await
+    {
+        Ok(env) => env,
+        Err(err) => {
+            warn!("failed to prepare the uninstall hooks of {tv}: {err:#}");
+            return None;
+        }
+    };
     // Rendered before the removal, so a template can still refer to the version.
     let render = async |script: Option<String>| -> Option<String> {
         let script = script?;
@@ -373,12 +423,41 @@ async fn prepare(
     })
 }
 
+/// The config as mise sees it from `root`, the directory of the declaring config.
+async fn declaring_view(
+    config: &Arc<Config>,
+    root: &Path,
+    source: Option<&Path>,
+) -> Result<Arc<Config>> {
+    let (mut paths, idiomatic_filenames) =
+        crate::config::load_config_hierarchy_from_dir(root).await?;
+    // Such as a `mise.test.toml`, when the removal runs without that `MISE_ENV`.
+    if let Some(source) = source
+        && source.is_file()
+        && !paths.iter().any(|path| path == source)
+    {
+        paths.insert(0, source.to_path_buf());
+    }
+    // Loading another project's files must not trust them on this command's behalf.
+    let mut trusted = vec![];
+    for path in paths {
+        if is_global_config(&path) || is_path_trusted(&path) {
+            trusted.push(path);
+        } else if path.extension().is_some_and(|ext| ext == "toml") {
+            bail!("{} is not trusted", display_path(&path));
+        }
+        // Other untrusted files only pick versions, so the hooks can do without them.
+    }
+    let files = crate::config::load_config_files_from_paths(&trusted, &idiomatic_filenames).await?;
+    config.seen_from(root, files).await
+}
+
 async fn hook_env(
     backend: &Arc<dyn Backend>,
     config: &Arc<Config>,
     ts: &Toolset,
     tv: &ToolVersion,
-    source: Option<&Path>,
+    source: Option<(&Path, &Path)>,
 ) -> Result<(Vec<(String, std::ffi::OsString)>, BTreeSet<String>)> {
     let tv_exact = tv.clone().with_locked();
     // Each part is best effort: cleanup should run with what can still be resolved.
@@ -432,10 +511,8 @@ async fn hook_env(
     set("MISE_NO_HOOKS", "1".into());
     set("MISE_AUTO_INSTALL", "false".into());
     set(crate::secrets::DENIED_MARKER, "hook".into());
-    if let Some(source) = source {
-        let root = config_root::config_root(source);
-        let project_root = config.project_root.as_ref().unwrap_or(&root);
-        set("MISE_PROJECT_ROOT", project_root.into());
+    if let Some((source, root)) = source {
+        set("MISE_PROJECT_ROOT", root.into());
         set("MISE_CONFIG_FILE", source.into());
         set("MISE_GLOBAL_CONFIG_FILE", global_config_path().into());
         set("MISE_CONFIG_ROOT", root.into());
@@ -499,6 +576,20 @@ mod tests {
             identity(&tmp.path().join("1")),
             identity(&tmp.path().join("2"))
         );
+    }
+
+    #[test]
+    fn a_record_outlives_the_removal_if_the_version_is_installed_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let record = tmp.path().join("record.toml");
+        let install = tmp.path().join("1.0.0");
+        std::fs::write(&record, "").unwrap();
+        std::fs::create_dir(&install).unwrap();
+        forget_record(&record, &install).unwrap();
+        assert!(record.exists());
+        std::fs::remove_dir(&install).unwrap();
+        forget_record(&record, &install).unwrap();
+        assert!(!record.exists());
     }
 
     #[test]

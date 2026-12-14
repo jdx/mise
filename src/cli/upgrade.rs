@@ -532,7 +532,8 @@ impl Upgrade {
             .await?;
         // An upgrade with nothing to install still takes in edited uninstall commands.
         if !self.is_dry_run() {
-            tool_uninstall_hooks::refresh(&config, &ts);
+            // From the config's own requests: a tool named with a version replaces them.
+            tool_uninstall_hooks::refresh_from_config(&config).await;
         }
         // Compute before_date once to ensure consistency when using relative durations
         let before_date = self.get_before_date()?;

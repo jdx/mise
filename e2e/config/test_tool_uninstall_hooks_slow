@@ -132,3 +132,37 @@ cat <<'EOF2' >mise.toml
 [tools]
 EOF2
 assert_contains "mise uninstall --all dummy 2>&1" "EDITED"
+
+# naming a version on upgrade still records the config's command
+cat <<'EOF2' >mise.toml
+[tools]
+dummy = "1.0.0"
+EOF2
+mise install
+cat <<'EOF2' >mise.toml
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "NAMED"' }
+EOF2
+mise trust
+mise upgrade dummy@1.0.0
+cat <<'EOF2' >mise.toml
+[tools]
+EOF2
+assert_contains "mise uninstall --all dummy 2>&1" "NAMED"
+
+# a command gets the env and root of the project that declared it, not of the one removing
+mkdir a b
+cat <<'EOF2' >a/mise.toml
+[env]
+CACHE_DIR = "cache-of-a"
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "CACHE=$CACHE_DIR ROOT=${MISE_PROJECT_ROOT##*/}"' }
+EOF2
+cat <<'EOF2' >b/mise.toml
+[env]
+CACHE_DIR = "cache-of-b"
+EOF2
+rm mise.toml
+(cd a && mise trust && mise install)
+(cd b && mise trust)
+assert_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "CACHE=cache-of-a ROOT=a"

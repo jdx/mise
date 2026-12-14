@@ -288,15 +288,17 @@ commands run even when you remove the version from outside that project.
 :::
 
 A command runs only while the config file that declared it is
-[trusted](/cli/trust.html). After `mise trust --untrust`, or once the project is
-deleted, mise warns and removes the version without running it. Nothing is
+[trusted](/cli/trust.html). After `mise trust --untrust`, once the project is
+deleted, or when another `.toml` config that applies to that project is not
+trusted, mise warns and removes the version without running it. Nothing is
 recorded in safe mode.
 
 Each command is a string. There is no `when`: they run only when a version is
 removed. They start in the config root of the file that declared them, when that
-directory still exists, with the tool's `bin` directory and the configured tools
-on `PATH`, the project's `[env]` values where those still resolve, and
-`MISE_TOOL_NAME`, `MISE_TOOL_VERSION`, `MISE_TOOL_INSTALL_PATH`,
+directory still exists, and get the environment that directory's config gives,
+wherever you remove the version from: its `[env]` values where those still
+resolve, and the tool's `bin` directory and configured tools on `PATH`. They
+also get `MISE_TOOL_NAME`, `MISE_TOOL_VERSION`, `MISE_TOOL_INSTALL_PATH`,
 `MISE_CONFIG_FILE`, `MISE_CONFIG_ROOT` and `MISE_PROJECT_ROOT`. They do not get
 the tool's `install_env`, which mise does not record. Templates are rendered
 before the version is removed.

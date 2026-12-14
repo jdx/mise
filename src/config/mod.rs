@@ -1323,37 +1323,43 @@ impl Config {
         let mut hierarchies = vec![];
         for dir in self.monorepo_root().into_iter().chain(roots).unique() {
             let config_files = load_config_hierarchy(&dir, &idiomatic_filenames).await?;
-            // The directory's vars, resolved without those of the current one.
-            let mut vars_config = self.with_config_files(config_files.clone());
-            let own = Arc::get_mut(&mut vars_config).expect("a new config is not shared");
-            own.tera_ctx.remove("vars");
-            own.vars.clear();
-            let view = settings::DirView::resolve_from(&dir)?;
-            own.dir_view = Some(view.clone());
-            let vars: IndexMap<String, String> = load_vars(&vars_config)
-                .await?
-                .vars
-                .into_iter()
-                .map(|(key, (value, _))| (key, value))
-                .collect();
-            for cf in config_files.values() {
-                cf.set_template_view(&dir, &vars);
-            }
-            let mut config = self.with_config_files(config_files);
-            let own = Arc::get_mut(&mut config).expect("a new config is not shared");
-            own.tera_ctx.insert("vars", &vars);
-            own.vars = vars;
-            own.aliases = load_aliases(&own.config_files)?;
-            own.all_aliases = own.load_all_aliases();
-            own.dir_view = Some(view);
-            // Not from the env cache, whose key does not tell directories apart.
-            let env = config.load_env(false).await?;
-            for cf in config.config_files.values() {
-                cf.set_template_env(&env);
-            }
-            hierarchies.push(config);
+            hierarchies.push(self.seen_from(&dir, config_files).await?);
         }
         Ok(hierarchies)
+    }
+
+    /// The config of `config_files`, the hierarchy of `dir`, seen from there rather than
+    /// from the current directory: its vars, env, dotenv files and aliases.
+    pub(crate) async fn seen_from(&self, dir: &Path, config_files: ConfigMap) -> Result<Arc<Self>> {
+        // The directory's vars, resolved without those of the current one.
+        let mut vars_config = self.with_config_files(config_files.clone());
+        let own = Arc::get_mut(&mut vars_config).expect("a new config is not shared");
+        own.tera_ctx.remove("vars");
+        own.vars.clear();
+        let view = settings::DirView::resolve_from(dir)?;
+        own.dir_view = Some(view.clone());
+        let vars: IndexMap<String, String> = load_vars(&vars_config)
+            .await?
+            .vars
+            .into_iter()
+            .map(|(key, (value, _))| (key, value))
+            .collect();
+        for cf in config_files.values() {
+            cf.set_template_view(dir, &vars);
+        }
+        let mut config = self.with_config_files(config_files);
+        let own = Arc::get_mut(&mut config).expect("a new config is not shared");
+        own.tera_ctx.insert("vars", &vars);
+        own.vars = vars;
+        own.aliases = load_aliases(&own.config_files)?;
+        own.all_aliases = own.load_all_aliases();
+        own.dir_view = Some(view);
+        // Not from the env cache, whose key does not tell directories apart.
+        let env = config.load_env(false).await?;
+        for cf in config.config_files.values() {
+            cf.set_template_env(&env);
+        }
+        Ok(config)
     }
 
     pub async fn monorepo_union_tool_request_set(self: &Arc<Self>) -> Result<ToolRequestSet> {
