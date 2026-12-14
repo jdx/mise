@@ -2725,12 +2725,7 @@ impl TaskExecutor {
             on_spawn,
             retry,
         } = ctx;
-        // A retry decided before another task failed: once the run is stopping for that
-        // failure, it starts no command, and one that registers after the stop is signalled.
-        // Checked here and again by the runner, before the spawn and after it registers.
-        let failed_tasks = self.failed_tasks.clone();
-        let stops_retry = retry && !allow_during_interruption && !self.continue_on_error;
-        let retry_stopped = move || stops_retry && !failed_tasks.lock().unwrap().is_empty();
+
         let sandbox_tmp = sandbox_tmp.map(|dir| dir.path());
         #[cfg(not(windows))]
         let _ = cmd_verbatim;
@@ -2866,8 +2861,15 @@ impl TaskExecutor {
         } else {
             (program, args.to_vec())
         };
-        if retry_stopped() {
-            return Err(crate::errors::ProcessError::TaskInterrupted.into());
+        // A retry decided before another task failed starts no command once the run is
+        // stopping for that failure. It fails like the attempt before it, not as an
+        // interruption: the task ran, and its cleanup and history still apply.
+        if retry
+            && !allow_during_interruption
+            && !self.continue_on_error
+            && !self.failed_tasks.lock().unwrap().is_empty()
+        {
+            bail!("not retried: the run is stopping because another task failed");
         }
         if let Some(on_spawn) = on_spawn {
             on_spawn();
@@ -3251,7 +3253,7 @@ impl TaskExecutor {
             .spare_from_failure_kill(allow_during_interruption)
             .with_on_spawn(move || spawned_log.mark_spawned(logs_output))
             .execute_async_with_cancel_check(|| {
-                (!allow_during_interruption && crate::ui::ctrlc::is_cancelled()) || retry_stopped()
+                !allow_during_interruption && crate::ui::ctrlc::is_cancelled()
             })
             .await;
         if let Some(audit) = audit {
