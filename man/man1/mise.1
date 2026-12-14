@@ -10114,6 +10114,16 @@ Do not show any output except for errors
 \fB\-t, \-\-tool\fR \fI<TOOL@VERSION>\fR
 Extra tools to use with the tasks, e.g. node@24 python@3.13
 .TP
+\fB\-\-matrix\fR \fI<TOOL=VERSIONS>\fR
+[experimental] Run the named tasks once per version of a tool, e.g. `node=20,22`
+
+Repeat the flag for more tools: the tasks run once per combination. These versions replace those the task's `matrix` lists for the same tool, so one version per tool runs a single cell. Put this flag before the task name.
+.TP
+\fB\-\-matrix\-json\fR
+[experimental] Print the matrix cells of the named task as JSON without running it
+
+The JSON is what GitHub Actions' `strategy.matrix` takes: `{"include":[{"node":"20"},{"node":"22"}]}`.
+.TP
 \fB\-\-allow\-env\fR \fI<VAR>\fR
 Allow a specific env var through (implies `\-\-deny\-env` for everything else)
 

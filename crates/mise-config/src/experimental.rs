@@ -74,6 +74,8 @@ experimental! {
     TASK_GLOBAL_ENV = "global task environment configuration", revisit "2027.6.0";
     /// `[task_config].global_inputs` and `input_groups`.
     TASK_INPUT_GROUPS = "task input groups", revisit "2027.6.0";
+    /// A task's `matrix` and `mise run --matrix`.
+    TASK_MATRIX = "task matrix runs", revisit "2027.12.0";
     /// A task's `pass_through_env`.
     TASK_PASS_THROUGH_ENV = "task environment pass-through", revisit "2027.6.0";
 }

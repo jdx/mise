@@ -4427,6 +4427,16 @@
             }
           }
         },
+        "matrix": {
+          "type": "object",
+          "description": "[experimental] run the task once per combination of these tool versions, e.g. `{ node = [\"20\", \"22\"] }`",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
         "hide": {
           "type": "boolean",
           "description": "do not display this task",
