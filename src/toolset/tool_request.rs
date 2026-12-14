@@ -775,7 +775,7 @@ impl ToolRequest {
         }
     }
 
-    pub fn lockfile_resolve(&self, config: &Config) -> Result<Option<LockfileTool>> {
+    pub(crate) fn lockfile_resolve(&self, config: &Config) -> Result<Option<LockfileTool>> {
         let (query, prefix_boundary) = self.lockfile_version_query();
         self.lockfile_resolve_with_prefix(config, &query, prefix_boundary, false)
     }

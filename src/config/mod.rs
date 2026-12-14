@@ -1523,6 +1523,17 @@ impl Config {
         Ok(map)
     }
 
+    /// An alias already at hand: one loaded with the config or from the
+    /// registry. Unlike [`Self::resolve_static_alias`] it does not ask the
+    /// backend, so it cannot fail.
+    pub fn loaded_alias(&self, ba: &BackendArg, v: &str) -> Option<String> {
+        self.all_aliases
+            .get(&ba.short)
+            .and_then(|aliases| aliases.versions.get(v))
+            .cloned()
+            .or_else(|| ba.registry_version_alias(v).map(String::from))
+    }
+
     /// An alias that needs no network: a configured, backend-provided or
     /// registry one.
     pub fn resolve_static_alias(&self, backend: &ABackend, v: &str) -> Result<Option<String>> {

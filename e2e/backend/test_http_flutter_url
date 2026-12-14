@@ -21,3 +21,7 @@ assert_contains "mise install flutter@stable --dry-run 2>&1" "flutter@$(mise lat
 # `use` looks past an older install, as it does for `latest`
 mkdir -p "$MISE_DATA_DIR/installs/flutter/3.22.1/bin"
 assert_contains "mise use flutter@stable --dry-run 2>&1" "flutter@$(mise latest flutter)"
+
+# so does a user's own alias for `latest`
+mise tool-alias set flutter newest latest
+assert_contains "mise use flutter@newest --dry-run 2>&1" "flutter@$(mise latest flutter)"
