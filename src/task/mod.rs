@@ -5187,6 +5187,18 @@ fn usage_values_from_spec(task: &Task, spec: &usage::Spec) -> IndexMap<String, t
     if spec.cmd.args.is_empty() && spec.cmd.flags.is_empty() && spec.cmd.subcommands.is_empty() {
         return IndexMap::new();
     }
+    // A caller that runs no command ([`crate::tera::without_exec`]) binds the arguments
+    // without the spec's commands either: a mount, or the `choices run=` that checks a value.
+    let without_commands;
+    let spec = match crate::tera::exec_refused() {
+        Some(_) => {
+            let mut inert = spec.clone();
+            remove_spec_commands(&mut inert.cmd);
+            without_commands = inert;
+            &without_commands
+        }
+        None => spec,
+    };
     // Build args list with empty first element (usage parser expects argv[0] to be the command)
     let args: Vec<String> = once(String::new())
         .chain(task.args_for_usage_parser(spec, &task.args))

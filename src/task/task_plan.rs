@@ -108,6 +108,9 @@ pub struct PlannedEdge {
     pub step: Option<usize>,
 }
 
+/// Why a template's `exec()` fails while a plan is built.
+pub const NO_COMMANDS: &str = "exec() runs a command, and `mise tasks plan` runs none";
+
 impl TaskPlan {
     /// Plans a run of `roots`, which carry the arguments the command line gave them. With
     /// `skip_deps` (the `task.skip_depends` setting), the tasks a `run` entry names start
@@ -424,7 +427,10 @@ async fn run_entry_tasks(
                 Err(err) => {
                     // The engine's own message is about where else `exec()` is refused.
                     let reason = match format!("{err:#}") {
-                        reason if reason.contains("exec() is not available") => {
+                        reason
+                            if reason.contains("exec() is not available")
+                                || reason.contains(NO_COMMANDS) =>
+                        {
                             "it calls `exec()`, which runs a command; planning runs none"
                                 .to_string()
                         }

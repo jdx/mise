@@ -161,6 +161,13 @@ run = [{ task = "bridge" }]
 [tasks.bridge]
 run = [{ task = "inherits" }]
 
+[tasks.script_exec]
+run = ["{{ exec(command='touch ran-script') }}", { task = "{{ 'lint' }}" }]
+
+[tasks.choices_run]
+usage = 'arg "<target>" { choices run="touch ran-choices; echo lint"; }'
+run = [{ task = "{{usage.target}}" }]
+
 [tasks.execs]
 run = [{ task = "{{ exec(command='touch ran-exec; echo lint') }}" }]
 
@@ -218,6 +225,14 @@ assert "jq -c '.tasks[] | select(.name == \"inherits\") | [.unresolved[].field]'
 mise tasks plan --json both_bridged >plan.json
 assert "jq -c '.tasks[] | select(.name == \"inherits\") | [.unresolved[].field]' plan.json" '["run"]'
 assert "jq -c '.tasks[] | select(.name == \"bridge\") | .unresolved' plan.json" '[]'
+
+# No command runs to read a task's arguments either: not an `exec()` in a script beside
+# the entry, not the `choices run=` that would check a value.
+mise tasks plan --json script_exec >plan.json
+assert "jq -c '[.tasks[].name]' plan.json" '["script_exec","lint"]'
+mise tasks plan --json choices_run lint >plan.json
+assert "jq -c '[.tasks[].name]' plan.json" '["choices_run","lint"]'
+assert "ls | grep -c '^ran-' || true" "0"
 
 # The text form keeps argument boundaries.
 assert_contains "mise tasks plan compile 'a b'" "compile 'a b'"

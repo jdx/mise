@@ -1598,7 +1598,10 @@ impl Config {
         );
 
         // Highest precedence first; the reversed collect lets the last insert win.
-        let mut tasks: BTreeMap<String, Task> = load_scoped_tasks(&config, ctx, &task_definitions)
+        // Loaded tasks are cached and shared, so they load alike for every command, also one
+        // that runs no command of its own (`mise tasks plan`).
+        let loading = load_scoped_tasks(&config, ctx, &task_definitions);
+        let mut tasks: BTreeMap<String, Task> = Box::pin(crate::tera::with_exec(loading))
             .await?
             .into_iter()
             .rev()

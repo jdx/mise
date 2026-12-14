@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use eyre::Result;
 use itertools::Itertools;
 
@@ -6,7 +8,7 @@ use crate::config::{Config, Settings};
 use crate::file::display_path;
 use crate::task::TaskEdgeKind;
 use crate::task::task_list::get_task_lists;
-use crate::task::task_plan::{OutputsKind, PlannedTask, TaskPlan};
+use crate::task::task_plan::{NO_COMMANDS, OutputsKind, PlannedTask, TaskPlan};
 
 /// [experimental] Show what `mise run` would do for a task, without running it
 ///
@@ -61,26 +63,33 @@ impl TasksPlan {
     pub(super) async fn run(self) -> Result<()> {
         Settings::get().ensure_experimental("mise tasks plan")?;
         let config = Config::get().await?;
-        let args = std::iter::once(self.task)
-            .chain(unescape_task_args(&self.args))
-            .collect_vec();
-        // Like `mise run`, which starts the tasks without their dependencies under
-        // `task.skip_depends`.
-        let skip_deps = Settings::get().task.skip_depends;
-        let mut roots = get_task_lists(&config, &args, false, skip_deps, None).await?;
-        // Arguments after `--` go to every task, as `mise run` gives them.
-        let args_last = unescape_task_args(&self.args_last);
-        for task in &mut roots {
-            task.args.extend(args_last.iter().cloned());
-            task.trailing_args = args_last.clone();
-        }
-        let plan = TaskPlan::build(&config, roots, skip_deps).await?;
+        // Resolving the tasks to run renders their templates and reads their usage specs, in
+        // many places. None of them runs a command here. Task definitions still load as they
+        // do for any mise command.
+        let plan = Box::pin(crate::tera::without_exec(NO_COMMANDS, self.plan(&config))).await?;
         if self.json {
             miseprintln!("{}", serde_json::to_string_pretty(&plan)?);
         } else {
             display(&plan)?;
         }
         Ok(())
+    }
+
+    async fn plan(&self, config: &Arc<Config>) -> Result<TaskPlan> {
+        let args = std::iter::once(self.task.clone())
+            .chain(unescape_task_args(&self.args))
+            .collect_vec();
+        // Like `mise run`, which starts the tasks without their dependencies under
+        // `task.skip_depends`.
+        let skip_deps = Settings::get().task.skip_depends;
+        let mut roots = get_task_lists(config, &args, false, skip_deps, None).await?;
+        // Arguments after `--` go to every task, as `mise run` gives them.
+        let args_last = unescape_task_args(&self.args_last);
+        for task in &mut roots {
+            task.args.extend(args_last.iter().cloned());
+            task.trailing_args = args_last.clone();
+        }
+        TaskPlan::build(config, roots, skip_deps).await
     }
 }
 
