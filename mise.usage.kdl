@@ -7048,6 +7048,43 @@ Set `task.timings = true` to show it by default.
     complete dir type=dir
     complete path type=path
 }
+cmd sbom help="Print a software bill of materials (SBOM) for the project's tools" effect=read {
+    long_help #"""
+Print a software bill of materials (SBOM) for the project's tools
+
+Writes a CycloneDX 1.6 JSON document listing each tool version the current
+config uses, for handing to a security or compliance process. It reads the
+same set of tools as `mise audit`, and identifies them the same way.
+
+A tool has a package URL (`purl`) when `mise audit` can look it up: npm,
+pipx, cargo, gem, go and dotnet packages, tools released from a GitHub or
+GitLab repository (github, gitlab, aqua, packslip), and the core tools go,
+node, python, deno, bun and erlang. Other tools are listed without one.
+
+Download URLs, checksums and provenance come from `mise.lock`, for every
+platform it has locked rather than only this one. Run `mise lock` first.
+A tool without a lockfile entry is still listed, with no downloads.
+
+The libraries inside a tool, such as the dependencies of an npm package, are
+not listed, and neither are licenses, which mise does not know.
+
+The document is printed even when a version does not resolve, listing that
+tool without a version, and then the command exits with status 1.
+"""#
+    flag --monorepo help="Also list the tools of every config root in `[monorepo].config_roots`" env=MISE_MONOREPO {
+        long_help #"""
+Also list the tools of every config root in `[monorepo].config_roots`
+
+Requires `monorepo_root = true` and an explicit `config_roots` list in the
+monorepo root's config. Uses the active MISE_ENV.
+"""#
+    }
+    flag --no-global help="Skip tools from global and system configs and `MISE_<TOOL>_VERSION` environment variables"
+    flag "-h --help" help="Print help" action=help builtin=#true
+    example "mise sbom > mise.cdx.json" help="Write the bill of materials for the current project"
+    example "mise sbom --no-global > mise.cdx.json" help="Leave out your global tools"
+    example "mise sbom --monorepo --no-global > mise.cdx.json" help="List the tools of every project in a monorepo"
+}
 cmd search help="Search for available tools" effect=read {
     long_help #"""
 Search for available tools

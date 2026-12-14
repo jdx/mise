@@ -5456,7 +5456,7 @@ async fn artifact_url_exists(url: &str) -> bool {
     HTTP.head(url).await.is_ok() || HTTP.get_async(url).await.is_ok()
 }
 
-fn github_release_tag_from_url(url: &str) -> Option<String> {
+pub(crate) fn github_release_tag_from_url(url: &str) -> Option<String> {
     let url = Url::parse(url).ok()?;
     if url.host_str()? != "github.com" {
         return None;

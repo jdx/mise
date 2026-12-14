@@ -915,6 +915,9 @@ export const commands: { [key: string]: Command } = {
   run: {
     hide: false,
   },
+  sbom: {
+    hide: false,
+  },
   search: {
     hide: false,
   },

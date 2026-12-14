@@ -95,6 +95,7 @@ mod outdated;
 mod packslip;
 mod patrons;
 mod plugins;
+mod project_tools;
 pub(crate) mod prune;
 mod publish_system_install;
 mod registry;
@@ -103,6 +104,7 @@ mod render_help;
 mod reshim;
 pub(crate) mod run;
 mod run_at;
+mod sbom;
 mod search;
 mod secrets;
 #[cfg_attr(not(feature = "self_update"), path = "self_update_stub.rs")]
@@ -390,6 +392,7 @@ pub(crate) enum Commands {
     RenderHelp(render_help::RenderHelp),
     Reshim(reshim::Reshim),
     Run(Box<run::Run>),
+    Sbom(sbom::Sbom),
     Search(search::Search),
     Secrets(secrets::Secrets),
     SelfUpdate(self_update::SelfUpdate),
@@ -593,6 +596,7 @@ impl Commands {
             Self::RenderHelp(cmd) => Box::pin(async move { cmd.run() }),
             Self::Reshim(cmd) => Box::pin(cmd.run()),
             Self::Run(cmd) => Box::pin((*cmd).run()),
+            Self::Sbom(cmd) => Box::pin(cmd.run()),
             Self::Search(cmd) => Box::pin(cmd.run()),
             Self::Secrets(cmd) => Box::pin(cmd.run()),
             Self::SelfUpdate(cmd) => Box::pin(cmd.run()),
