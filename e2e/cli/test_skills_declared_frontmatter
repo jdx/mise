@@ -63,3 +63,41 @@ source = "path:skills/local"
 frontmatter = { model = "m" }
 EOF
 assert_fail "mise skills ls" "edit the directory instead"
+
+# Projects of a monorepo share a lock entry for a directory, so an upgrade from
+# a project that changes nothing still checks the others' changes.
+repo="$HOME/remote/repo"
+git init -q -b main "$repo"
+skill() {
+  mkdir -p "$repo/skills/$1"
+  printf '%b' "$2" >"$repo/skills/$1/SKILL.md"
+  git -C "$repo" add -A
+  GIT_COMMITTER_DATE=2020-01-01T00:00:00Z git -C "$repo" \
+    -c user.name=t -c user.email=t@example.com commit -qm "$1"
+}
+skill pdf '---\nname: pdf\n---\n'
+
+mkdir -p ../monorepo/packages/a ../monorepo/packages/b
+cd ../monorepo || exit 1
+cat >mise.toml <<'EOF'
+monorepo_root = true
+
+[monorepo]
+lockfile = true
+config_roots = ["packages/*"]
+EOF
+for package in a b; do
+  printf '[skills.all]\nsource = "git::file://%s"\npath = "skills/*"\nref = "main"\n' "$repo" >"packages/$package/mise.toml"
+done
+echo 'frontmatter = { disable-model-invocation = true }' >>packages/b/mise.toml
+assert_succeed "mise lock"
+cp mise.lock mise.lock.before
+
+skill bare '# no frontmatter\n'
+assert_fail "cd packages/a && mise skills upgrade" "could not change the frontmatter of skill bare"
+assert "cmp mise.lock mise.lock.before"
+
+skill bare '---\nname: bare\n---\n'
+assert_succeed "cd packages/a && mise skills upgrade"
+assert_succeed "cd packages/b && MISE_LOCKED=1 mise install && mise skills sync"
+assert_contains "cat packages/b/.agents/skills/bare/SKILL.md" "disable-model-invocation: true"

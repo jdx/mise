@@ -1817,12 +1817,13 @@ async fn upgrade_group(
         let fetched = fetch(member, member.known(), None, expected, pr.as_ref())
             .await
             .inspect_err(|_| pr.finish_with_icon("not upgraded".into(), ProgressIcon::Error))?;
-        // Those declared on their own share the entry, in whichever project,
-        // so their patches must apply at the new commit before anything moves.
+        // Those declared on their own or taken from the directory share the
+        // entry, in whichever project, so their patches and frontmatter
+        // changes must apply at the new commit before anything moves.
         let alike = proposed
             .iter()
             .chain(&writers)
-            .filter(|d| d.member.is_none() && !d.is_group() && d.lock_key() == member.lock_key());
+            .filter(|d| !d.is_group() && d.lock_key() == member.lock_key());
         for own in alike.unique_by(|d| &d.config) {
             let built = own
                 .stored(&fetched.pin)
