@@ -649,7 +649,9 @@ fn forget_descendants(pid: u32) {
 /// Point a record kept for `pid` at the command that has just started under it.
 /// One kept through [`CmdLineRunner::terminate_all`] can outlast its command,
 /// and would otherwise have the new one taken for exited and left running. What
-/// the old command left behind stays recorded.
+/// the old command left behind stays recorded. Only for a command that is to be
+/// killed: at other times the record still shields it from the old command's
+/// timeout, which knows it by PID alone.
 #[cfg(unix)]
 fn adopt_stopping_record(pid: u32) {
     let mut stopping = STOPPING_DESCENDANTS.lock().unwrap();
@@ -1116,9 +1118,9 @@ static TERMINATING: AtomicBool = AtomicBool::new(false);
 /// `terminate_all` began missed its signals, so it is killed here instead.
 fn register_running_pid(pid: u32, spared: bool) {
     RUNNING_PIDS.lock().unwrap().insert(pid, spared);
-    #[cfg(unix)]
-    adopt_stopping_record(pid);
     if TERMINATING.load(Ordering::SeqCst) {
+        #[cfg(unix)]
+        adopt_stopping_record(pid);
         #[cfg(unix)]
         signal_process_tree(pid, nix::sys::signal::SIGKILL);
         #[cfg(windows)]
