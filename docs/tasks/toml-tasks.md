@@ -431,7 +431,11 @@ file = "scripts/release.sh"
 use only sources you trust.
 
 Shell completion does not download the remote files of a project you have not
-[trusted](/cli/trust.html). Those tasks complete from their TOML alone.
+[trusted](/cli/trust.html). Those tasks complete from their TOML alone. Commands
+that list or describe tasks, such as `mise tasks ls` and `mise tasks info`, do
+download them, and for a project you have not trusted that request goes without
+your [netrc](/configuration/settings.html#netrc) login: the project chose the
+URL, so it would otherwise choose which server receives the login.
 
 #### HTTP
 

@@ -1,7 +1,7 @@
 use crate::config::{Config, Settings, SettingsExt};
 use crate::task::Task;
 use crate::task::task_file_providers::{
-    TaskFileArtifact, TaskFileProviders, TaskFileProvidersBuilder,
+    TaskFileArtifact, TaskFileProvider, TaskFileProviders, TaskFileProvidersBuilder,
 };
 use dashmap::DashMap;
 use eyre::Result;
@@ -71,6 +71,21 @@ fn take_remote_task_artifacts() -> Vec<Arc<OnceCell<TaskFileArtifact>>> {
                 .map(|(_, artifact)| artifact)
         })
         .collect()
+}
+
+/// Fetches the remote file `source` through `provider`. For a task whose config is not
+/// trusted, the request and everything it redirects to go without the user's netrc login.
+async fn fetch_artifact(
+    provider: &dyn TaskFileProvider,
+    source: &str,
+    trusted: bool,
+) -> Result<TaskFileArtifact> {
+    if trusted {
+        provider.get_local_artifact(source).await
+    } else {
+        mise_util::untrusted_hosts::with_untrusted_url_scope(provider.get_local_artifact(source))
+            .await
+    }
 }
 
 /// Set once a command has warned that it left a gated `git::` task file unfetched.
@@ -269,6 +284,11 @@ impl TaskFetcher {
                     crate::config::ensure_remote_task_source_pinned(&source)?;
                 }
 
+                // The URL is the config's choice: its host, scheme, port and path. A config
+                // nobody trusted does not get the user's netrc login sent there, when a
+                // command that only lists or describes tasks reads the file. A command typed
+                // on a terminal trusts the project first, as it does for config.
+                let trusted = t.global || t.is_trusted(config).await;
                 let original = t.clone();
                 let provider = task_file_providers
                     .get_provider(&source)
@@ -287,11 +307,11 @@ impl TaskFetcher {
                         .or_insert_with(|| Arc::new(OnceCell::new()))
                         .clone();
                     artifact
-                        .get_or_try_init(|| async { provider.get_local_artifact(&source).await })
+                        .get_or_try_init(|| fetch_artifact(provider.as_ref(), &source, trusted))
                         .await?
                         .clone()
                 } else {
-                    provider.get_local_artifact(&source).await?
+                    fetch_artifact(provider.as_ref(), &source, trusted).await?
                 };
                 let local_path = artifact.path;
                 crate::config::trust_check_remote_task_file(&original.config_source, &local_path)?;
