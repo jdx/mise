@@ -236,13 +236,13 @@ async fn planned_task(config: &Arc<Config>, id: usize, task: &Task) -> Result<Pl
             let value = dep.to_string();
             unresolved.push(Unresolved {
                 field,
-                reason: unrendered_reason(&value),
+                reason: unrendered_reason(task, &value),
                 value,
             });
         }
     }
     let sources = if task.sources.iter().any(|s| contains_template_syntax(s)) {
-        unresolved.extend(unrendered("sources", &task.sources));
+        unresolved.extend(unrendered(task, "sources", &task.sources));
         PlannedSources {
             patterns: task.sources.clone(),
             files: vec![],
@@ -261,7 +261,7 @@ async fn planned_task(config: &Arc<Config>, id: usize, task: &Task) -> Result<Pl
         },
         patterns: task.outputs.patterns(),
     };
-    unresolved.extend(unrendered("outputs", &outputs.patterns));
+    unresolved.extend(unrendered(task, "outputs", &outputs.patterns));
     Ok(PlannedTask {
         id,
         name,
@@ -277,24 +277,29 @@ async fn planned_task(config: &Arc<Config>, id: usize, task: &Task) -> Result<Pl
     })
 }
 
-fn unrendered(field: &'static str, patterns: &[String]) -> Vec<Unresolved> {
+fn unrendered(task: &Task, field: &'static str, patterns: &[String]) -> Vec<Unresolved> {
     patterns
         .iter()
         .filter(|pattern| contains_template_syntax(pattern))
         .map(|pattern| Unresolved {
             field,
             value: pattern.clone(),
-            reason: unrendered_reason(pattern),
+            reason: unrendered_reason(task, pattern),
         })
         .collect()
 }
 
-/// Why a declaration deferred until the arguments are known is still a template: it needs an
-/// argument the call does not set, or it calls `exec()`, which is refused while planning.
-fn unrendered_reason(template: &str) -> String {
-    match template.contains("exec(") {
-        true => EXEC_REASON,
-        false => "it uses an argument this call does not set",
+/// Why a declaration deferred until the arguments are known is still a template: it calls
+/// `exec()`, which is refused while planning, it reads `vars` or `env` of a task whose own
+/// need evaluating, or it needs an argument the call does not set.
+fn unrendered_reason(task: &Task, template: &str) -> String {
+    let reads_task_values = template.contains("vars") || template.contains("env");
+    if template.contains("exec(") {
+        EXEC_REASON
+    } else if reads_task_values && (!vars_are_literal(task) || literal_env(task).is_none()) {
+        "it is rendered with the task's `vars` or `env`, which are resolved when the task runs"
+    } else {
+        "it uses an argument this call does not set"
     }
     .to_string()
 }

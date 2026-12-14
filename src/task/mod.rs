@@ -3829,11 +3829,14 @@ impl Task {
         }
         let config_root = self.config_root.clone().unwrap_or_default();
         let mut tera = get_tera(Some(&config_root));
-        let mut tera_ctx = match self.tera_ctx(config).await {
-            Ok(ctx) => ctx,
-            // The task's `vars` or `env` call `exec()` where no command runs: every template
-            // deferred to here stays as it was written.
-            Err(err) if exec_was_refused(&err) => return Ok(()),
+        // The task's `vars` or `env` call `exec()` where no command runs: the templates that
+        // use neither render without them, and the others stay as they were written.
+        let (mut tera_ctx, without_task_values) = match self.tera_ctx(config).await {
+            Ok(ctx) => (ctx, false),
+            Err(err) if exec_was_refused(&err) => {
+                let ts = config.get_toolset().await?;
+                (ts.tera_ctx(config).await?.clone(), true)
+            }
             Err(err) => return Err(err),
         };
         if (has_usage_sources || has_usage_outputs)
@@ -3846,7 +3849,9 @@ impl Task {
         tera_ctx.insert("usage", usage_values);
         // A template that calls `exec()` where no command runs stays as it was written.
         let mut render = |template: &String| -> Result<String> {
-            if !contains_template_syntax(template) {
+            if !contains_template_syntax(template)
+                || (without_task_values && uses_vars_or_env(template))
+            {
                 return Ok(template.clone());
             }
             match render_str(&mut tera, template, &tera_ctx) {
@@ -3871,24 +3876,36 @@ impl Task {
             && let Some(raw) = &self.depends_raw
         {
             self.depends = raw.clone();
-            render_task_deps(&mut self.depends, &mut tera, &tera_ctx, false)?;
+            render_deferred_deps(&mut self.depends, &mut tera, &tera_ctx, without_task_values)?;
         }
         if !self.depends_post.is_empty()
             && let Some(raw) = &self.depends_post_raw
         {
             self.depends_post = raw.clone();
-            render_task_deps(&mut self.depends_post, &mut tera, &tera_ctx, false)?;
+            render_deferred_deps(
+                &mut self.depends_post,
+                &mut tera,
+                &tera_ctx,
+                without_task_values,
+            )?;
         }
         if !self.wait_for.is_empty()
             && let Some(raw) = &self.wait_for_raw
         {
             self.wait_for = raw.clone();
-            render_task_deps(&mut self.wait_for, &mut tera, &tera_ctx, false)?;
+            render_deferred_deps(
+                &mut self.wait_for,
+                &mut tera,
+                &tera_ctx,
+                without_task_values,
+            )?;
         }
         // Daemon names are plain strings, so the first pass left a name holding
         // a usage reference literal and this one renders it in place; there is
         // no parsed form to restore from.
-        render_task_daemons(self.daemons.as_mut(), &mut tera, &tera_ctx, false)?;
+        if !without_task_values {
+            render_task_daemons(self.daemons.as_mut(), &mut tera, &tera_ctx, false)?;
+        }
         Ok(())
     }
 
@@ -5063,6 +5080,32 @@ fn render_task_deps(
     }
     *deps = rendered;
     Ok(())
+}
+
+/// [`render_task_deps`] for the dependencies deferred until the arguments are known. With
+/// `without_task_values`, the context lacks the task's own `vars` and `env`, so a dependency
+/// that uses either stays as it was written.
+fn render_deferred_deps(
+    deps: &mut Vec<TaskDep>,
+    tera: &mut TeraEngine,
+    tera_ctx: &tera::Context,
+    without_task_values: bool,
+) -> Result<()> {
+    if !without_task_values {
+        return render_task_deps(deps, tera, tera_ctx, false);
+    }
+    let (mut renderable, kept): (Vec<_>, Vec<_>) = std::mem::take(deps)
+        .into_iter()
+        .partition(|dep| !uses_vars_or_env(&dep.to_string()));
+    render_task_deps(&mut renderable, tera, tera_ctx, false)?;
+    *deps = renderable.into_iter().chain(kept).collect();
+    Ok(())
+}
+
+/// Whether a template may read `vars` or `env`. Any mention counts: it decides what is left
+/// unrendered when those values are not known.
+fn uses_vars_or_env(template: &str) -> bool {
+    template.contains("vars") || template.contains("env")
 }
 
 /// Whether `err` is the `exec()` that a caller which runs no command refused
