@@ -100,6 +100,23 @@ retired_state=$(find "$MISE_STATE_DIR/daemons" -name state.json -exec jq -r --ar
 assert "jq '.ids | length' '$retired_state'" "1"
 mise daemons stop
 
+# With every declaration removed and forgotten, there is nothing left to do.
+printf '[tools]\npitchfork = "system"\n' >mise.toml
+pitchfork clean
+assert_succeed "mise daemons status"
+assert_succeed "mise daemons stop"
+mise daemons register
+pitchfork clean
+mise daemons register
+assert "jq '.ids | length' '$retired_state'" "0"
+assert_fail "mise daemons status api" "no matching project daemons"
+assert_succeed "mise daemons status"
+assert_succeed "mise daemons stop"
+assert_succeed "mise daemons register"
+cp original.toml mise.toml
+mise daemons start
+mise daemons stop
+
 # Evaluate the activation output, preserving each simulated shell's environment.
 hook_session() {
   local key="daemon_session_$1"

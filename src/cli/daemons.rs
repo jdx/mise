@@ -532,6 +532,8 @@ impl Daemons {
         // and project pages `mise daemons urls` prints alongside the daemons.
         let mut listed_roots: Vec<(PathBuf, Option<daemons::urls::RootLabels>)> = Vec::new();
         let mut matched = false;
+        // Whether mise has ever registered daemons for any of these roots.
+        let mut registered = false;
         let mut root_entries: Vec<_> = roots
             .into_iter()
             .zip(root_ids)
@@ -604,6 +606,7 @@ impl Daemons {
                 set.clone()
             };
             let mut previous = runtime::read_state(&root)?;
+            registered |= !previous.namespace.is_empty();
             if set.daemons.is_empty() && previous.ids.is_empty() {
                 continue;
             }
@@ -807,7 +810,15 @@ impl Daemons {
             } else {
                 print_urls(&rows, &listed_roots, proxy)?;
             }
-        } else if !matched {
+        } else if !matched
+            // Every daemon has been removed: there is nothing to report, stop,
+            // or register, which is not the same as a project that has none.
+            && !(registered
+                && selectors.is_empty()
+                && loaded.daemons.is_empty()
+                && loaded.import_errors.is_empty()
+                && matches!(action, "status" | "stop" | "register"))
+        {
             bail!("no matching project daemons; define [daemons] in mise.toml");
         }
         Ok(())
