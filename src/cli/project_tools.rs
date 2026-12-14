@@ -178,14 +178,15 @@ async fn resolve(config: &Arc<Config>, request: &ToolRequest) -> Option<(ABacken
 /// tell whether `1` or `lts` is a version or names one, unless mise.lock records
 /// the version or that very version is installed.
 fn unexpanded(config: &Arc<Config>, backend: &ABackend, tv: &ToolVersion) -> bool {
-    !tv.resolved_from_lockfile()
-        && matches!(
-            tv.request,
-            ToolRequest::Version { .. } | ToolRequest::Prefix { .. } | ToolRequest::Sub { .. }
-        )
-        && backend
-            .plugin()
-            .is_some_and(|plugin| !plugin.is_installed())
+    if tv.resolved_from_lockfile() || backend.plugin().is_none_or(|plugin| plugin.is_installed()) {
+        return false;
+    }
+    match tv.request {
         // A runtime symlink such as `1` is not a version of its own.
-        && !backend.is_version_installed(config, tv, true)
+        ToolRequest::Version { .. } => !backend.is_version_installed(config, tv, true),
+        // These name a version and are never one. What is installed for a
+        // `sub-` request is under the computed version, not under its text.
+        ToolRequest::Prefix { .. } | ToolRequest::Sub { .. } => true,
+        ToolRequest::Ref { .. } | ToolRequest::Path { .. } | ToolRequest::System { .. } => false,
+    }
 }

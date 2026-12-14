@@ -93,7 +93,7 @@ assert "jq -r '.components[] | [.name, .version // \"none\"] | join(\" \")' sbom
 mkdir -p "$MISE_DATA_DIR/installs/asdf-tiny/1.0.0"
 cat <<EOF >mise.toml
 [tools]
-"asdf:tiny" = ["1.0.0", "2"]
+"asdf:tiny" = ["1.0.0", "2", "sub-0.0.1:1.0.1"]
 EOF
 mise sbom >sbom.json 2>/dev/null || true
 assert "jq -r '.components[] | [.name, .version // \"none\"] | join(\" \")' sbom.json | sort | paste -sd, -" "asdf:tiny 1.0.0,asdf:tiny none"
