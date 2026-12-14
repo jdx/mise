@@ -3930,6 +3930,52 @@ packages:
         asset: mkcert-{{.Version}}-{{.OS}}-{{.Arch}}
         format: raw
   - type: github_release
+    repo_owner: Flurit
+    repo_name: applygate
+    description: Allow, ask or block hook for AI coding agents, with a Terraform plan check
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 0.1.4")
+        asset: seatbelt_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        files:
+          - name: seatbelt
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+          cosign:
+            opts:
+              - --certificate-identity-regexp
+              - "^https://github\\.com/Flurit/seatbelt/\\.github/workflows/.+\\.ya?ml@refs/tags/\\Q{{.Version}}\\E$"
+              - --certificate-oidc-issuer
+              - https://token.actions.githubusercontent.com
+            bundle:
+              type: github_release
+              asset: checksums.txt.sigstore.json
+        supported_envs:
+          - linux
+          - darwin
+      - version_constraint: "true"
+        asset: applygate_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+          cosign:
+            opts:
+              - --certificate-identity-regexp
+              - "^https://github\\.com/Flurit/applygate/\\.github/workflows/.+\\.ya?ml@refs/tags/\\Q{{.Version}}\\E$"
+              - --certificate-oidc-issuer
+              - https://token.actions.githubusercontent.com
+            bundle:
+              type: github_release
+              asset: checksums.txt.sigstore.json
+        supported_envs:
+          - linux
+          - darwin
+  - type: github_release
     repo_owner: Fusion
     repo_name: gogo
     description: This is not a package manager
@@ -17014,6 +17060,13 @@ packages:
         supported_envs:
           - linux
           - darwin
+      - version_constraint: semver("<= 0.32.2")
+        asset: pkl-{{.OS}}-{{.Arch}}
+        format: raw
+        windows_arm_emulation: true
+        replacements:
+          arm64: aarch64
+          darwin: macos
       - version_constraint: "true"
         asset: pkl-{{.OS}}-{{.Arch}}
         format: raw
@@ -17021,6 +17074,10 @@ packages:
         replacements:
           arm64: aarch64
           darwin: macos
+        supported_envs:
+          - linux
+          - darwin/arm64
+          - windows
   - name: apple/pkl-go/pkl-gen-go
     type: github_release
     repo_owner: apple
@@ -47268,6 +47325,31 @@ packages:
         format: raw
         github_artifact_attestations:
           signer_workflow: github/gh-actions-lock/.github/workflows/release.yml
+  - type: github_release
+    repo_owner: github
+    repo_name: gh-aw
+    description: GitHub Agentic Workflows
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 0.32.2")
+        asset: "{{.OS}}-{{.Arch}}"
+        format: raw
+      - version_constraint: semver("<= 1.3.1")
+        asset: "{{.OS}}-{{.Arch}}"
+        format: raw
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+      - version_constraint: "true"
+        asset: "{{.OS}}-{{.Arch}}"
+        format: raw
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        github_artifact_attestations:
+          signer_workflow: github/gh-aw/.github/workflows/release.lock.yml
   - type: github_release
     repo_owner: github
     repo_name: gh-ost
@@ -77681,6 +77763,40 @@ packages:
           asset: netbird_{{trimV .Version}}_checksums.txt
           algorithm: sha256
   - type: github_release
+    repo_owner: neves
+    repo_name: boci
+    description: A fast Bun drop-in replacement for the OCI CLI
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: Version == "v0.0.1"
+        asset: boci-{{.OS}}-{{.Arch}}
+        format: raw
+        windows_arm_emulation: true
+        replacements:
+          amd64: x64
+      - version_constraint: "true"
+        asset: boci-{{.OS}}-{{.Arch}}
+        format: raw
+        windows_arm_emulation: true
+        replacements:
+          amd64: x64
+        github_artifact_attestations:
+          signer_workflow: neves/boci/.github/workflows/release.yml
+        checksum:
+          type: github_release
+          asset: SHA256SUMS
+          algorithm: sha256
+        overrides:
+          - goos: linux
+            variants:
+              - key: libc
+                value: glibc
+          - goos: linux
+            asset: boci-{{.OS}}-{{.Arch}}-musl
+            variants:
+              - key: libc
+                value: musl
+  - type: github_release
     repo_owner: newrelic
     repo_name: newrelic-cli
     description: The New Relic Command Line Interface
@@ -91522,6 +91638,15 @@ packages:
           type: github_release
           asset: agent-audit-kit_{{trimV .Version}}_checksums.txt
           algorithm: sha256
+          cosign:
+            bundle:
+              type: github_release
+              asset: agent-audit-kit_{{trimV .Version}}_checksums.txt.sigstore.json
+            opts:
+              - --certificate-identity
+              - https://github.com/sattyamjjain/agent-audit-kit/.github/workflows/release.yml@refs/tags/{{.Version}}
+              - --certificate-oidc-issuer
+              - https://token.actions.githubusercontent.com
         github_artifact_attestations:
           signer_workflow: sattyamjjain/agent-audit-kit/.github/workflows/build-and-attest.yml
         overrides:
@@ -101566,6 +101691,37 @@ packages:
               - suzuki-shunsuke/tfmv
               - --certificate-github-workflow-ref
               - refs/tags/{{.Version}}
+        overrides:
+          - goos: windows
+            format: zip
+  - type: github_release
+    repo_owner: suzuki-shunsuke
+    repo_name: tfpal
+    description: Restrict Terraform and OpenTofu providers to a central allow list
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: "true"
+        asset: tfpal_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: tfpal_{{trimV .Version}}_checksums.txt
+          algorithm: sha256
+          cosign:
+            bundle:
+              type: github_release
+              asset: tfpal_{{trimV .Version}}_checksums.txt.sigstore.json
+            opts:
+              - --certificate-identity-regexp
+              - "^https://github\\.com/suzuki-shunsuke/go-release-workflow/\\.github/workflows/release\\.yaml@.+$"
+              - --certificate-oidc-issuer
+              - https://token.actions.githubusercontent.com
+              - --certificate-github-workflow-repository
+              - suzuki-shunsuke/tfpal
+              - --certificate-github-workflow-ref
+              - refs/tags/{{.Version}}
+        github_artifact_attestations:
+          signer_workflow: suzuki-shunsuke/go-release-workflow/.github/workflows/release.yaml
         overrides:
           - goos: windows
             format: zip
