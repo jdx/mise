@@ -213,6 +213,33 @@ assert_contains "cat '$TMPDIR/hook'" "shop/queue"
 assert_contains "grep 'config add' '$DAEMON_LOG'" "$(cd "$HOME/search" && pwd -P)"
 assert_contains "grep 'config add' '$DAEMON_LOG'" "$(cd "$HOME/storage" && pwd -P)"
 
+# A dependency chain that leads back to the main checkout has its daemon there
+# checked too.
+cp "$HOME/search/mise.toml" "$TMPDIR/search.toml"
+cp "$main_root/mise.toml" "$TMPDIR/main.toml"
+cat >"$HOME/search/mise.toml" <<'TOML'
+[tools]
+pitchfork = "system"
+[daemons_settings]
+namespace = "search"
+[daemons.disk]
+project = "../storage"
+[daemons.helper]
+project = "../shop"
+[daemons.index]
+run = "sleep 30"
+depends = ["disk", "helper"]
+TOML
+cat >>"$main_root/mise.toml" <<'TOML'
+[daemons.helper]
+task = "missing"
+TOML
+unset __MISE_DAEMON_SESSIONS __MISE_DIFF __MISE_SESSION
+mise hook-env -s bash --shell-pid $$ --force >"$TMPDIR/hook" 2>&1
+assert_not_contains "cat '$TMPDIR/hook'" "shop/queue"
+cp "$TMPDIR/search.toml" "$HOME/search/mise.toml"
+cp "$TMPDIR/main.toml" "$main_root/mise.toml"
+
 # A `project` alias of a shared daemon does not take its exports away.
 cat >>mise.toml <<'TOML'
 [daemons.alias]
@@ -262,6 +289,27 @@ unset __MISE_DAEMON_SESSIONS __MISE_DIFF __MISE_SESSION
 mise hook-env -s bash --shell-pid $$ --force >"$TMPDIR/hook"
 assert_contains "cat '$TMPDIR/hook'" "project enter"
 assert_contains "cat '$TMPDIR/hook'" "$deps_root"
+
+# A shared daemon that only an unshared one depends on is not started by the
+# worktree's shell.
+cd "$HOME/deps" || exit 1
+cat >mise.toml <<'TOML'
+[tools]
+pitchfork = "system"
+[daemons.store]
+run = "sleep 30"
+auto = ["stop"]
+main_checkout = true
+[daemons.web]
+run = "sleep 30"
+auto = ["start"]
+depends = ["store"]
+TOML
+git commit -qam store
+cp mise.toml "$HOME/deps-wt/mise.toml"
+cd "$HOME/deps-wt" || exit 1
+mise hook-env -s bash --shell-pid $$ --force >"$TMPDIR/hook"
+assert_not_contains "cat '$TMPDIR/hook'" "/store"
 
 # A worktree of a bare repository has no main checkout, so it runs its own.
 git clone -q --bare "$main_root" "$HOME/bare.git"

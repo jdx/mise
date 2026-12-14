@@ -228,7 +228,6 @@ async fn share(
     force: bool,
 ) -> Result<Shared> {
     let scoped = super::glue::config_for_root(config, root).await?;
-    let names: Vec<String> = wanted.iter().cloned().collect();
     // A shared daemon can depend on a `project` reference of the main checkout,
     // and so on. Pitchfork starts them all with it, so each has to be registered.
     let mut reached = IndexMap::from([(root.to_path_buf(), wanted.iter().cloned().collect())]);
@@ -238,7 +237,6 @@ async fn share(
         register(&scoped, &other, &needed, &needed, force).await?;
     }
     let set = scoped.daemons()?.for_root(root);
-    let auto_starting = set.auto_starting();
     // Dependencies do not count: they come up with the daemon that needs them
     // however this shell takes part.
     let join = set
@@ -246,13 +244,21 @@ async fn share(
         .values()
         .filter(|daemon| daemon.auto_starts())
         .all(|daemon| wanted.contains(&daemon.name));
-    let start: Vec<String> = auto_starting
+    // Likewise: a shared daemon that only an unshared one depends on is not
+    // started for the worktree.
+    let start: Vec<String> = set
         .daemons
         .values()
-        .filter(|daemon| wanted.contains(&daemon.name))
+        .filter(|daemon| daemon.auto_starts() && wanted.contains(&daemon.name))
         .map(|daemon| daemon.name.clone())
         .collect();
-    let (bin, namespace) = register(&scoped, root, &names, &start, force).await?;
+    // What comes up here can lead back to this root through another project, so
+    // check everything reached and prepare everything these starts bring up.
+    let needed: Vec<String> = reached[root].iter().cloned().collect();
+    let mut up = IndexMap::from([(root.to_path_buf(), start.iter().cloned().collect())]);
+    super::tasks::expand_wanted(config, &mut up).await?;
+    let up: Vec<String> = up[root].iter().cloned().collect();
+    let (bin, namespace) = register(&scoped, root, &needed, &up, force).await?;
     Ok(if join {
         Shared::Join(bin)
     } else {
