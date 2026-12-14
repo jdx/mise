@@ -179,6 +179,10 @@ dir = "linked"
 run = "echo never"
 sources = ["{{config_root}}/src/**"]
 
+[tasks.odd-link]
+run = "echo never"
+sources = ["odd"]
+
 [tasks.no-sources]
 run = "echo never"
 
@@ -323,6 +327,12 @@ printf 'secret\n' >../private/key.txt
 ln -s ../private linked
 assert_fail_contains "mise run --on box through-link 2>&1" "is reached through a link that leaves"
 assert_fail_contains "mise run --on box linked-dir 2>&1" "is a link that leaves"
+# an absolute link that reads like one file and leads to another
+mkdir -p deep/sub
+ln -s deep/sub sym
+printf 'right\n' >deep/file
+ln -s "$PWD/sym/../file" odd
+assert_fail_contains "mise run --on box odd-link 2>&1" "leads somewhere else than it reads"
 assert_empty "cat $ssh_log"
 
 # The feature is experimental.

@@ -582,6 +582,16 @@ impl RemoteExec {
                 display_path(&self.root)
             );
         }
+        if let Some((file, target)) = files
+            .values()
+            .find_map(|file| Some((file, misleading_link(&self.root, file)?)))
+        {
+            bail!(
+                "task {} cannot run with --on: {}",
+                task.name,
+                misleading(file, &target)
+            );
+        }
         // A link is sent as a link, so the file it leads to goes with it.
         let targets = files
             .values()
@@ -694,9 +704,38 @@ async fn sources(
                 display_path(root)
             );
         }
+        if let Some(target) = misleading_link(root, &source) {
+            bail!(
+                "task {} cannot run with --on: {}",
+                task.name,
+                misleading(&source, &target)
+            );
+        }
         files.insert(path, source);
     }
     Ok(files)
+}
+
+/// The target of the symbolic link `file`, when it is an absolute path into the project
+/// that reaches its file through a linked directory and `..`. Its spelling then names
+/// another file than it leads to, so mise cannot tell the host where it leads; left as
+/// written, it would lead to whatever that path is on the host.
+fn misleading_link(root: &Path, file: &Path) -> Option<PathBuf> {
+    let target = fs::read_link(file)
+        .ok()
+        .filter(|target| target.is_absolute())?;
+    let normalized = lexical_normalize(&target);
+    workspace_path(root, &normalized)?;
+    (real_directory(&target) != real_directory(&normalized)).then_some(target)
+}
+
+/// Why the link `file` with the target that [`misleading_link`] found is not sent.
+fn misleading(file: &Path, target: &Path) -> String {
+    format!(
+        "the link {} points to {}, which goes through a linked directory and `..` and so leads somewhere else than it reads; point it at the file itself",
+        display_path(file),
+        display_path(target)
+    )
 }
 
 /// Whether `file` is in the project and not only spelled so: the directory it is in,
@@ -1089,6 +1128,19 @@ mod tests {
             host_link_target(root, "absolute", absolute.clone()),
             absolute
         );
+        // The relative one is sent as written and leads the same way on the host. The
+        // absolute one would lead to whatever that path is there, so it is refused.
+        assert_eq!(misleading_link(root, &root.join("relative")), None);
+        assert_eq!(
+            misleading_link(root, &root.join("absolute")),
+            Some(absolute)
+        );
+        // absolute links that say where they lead: into the project, and out of it
+        std::os::unix::fs::symlink(root.join("deep/file"), root.join("plain")).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/env", root.join("tool")).unwrap();
+        assert_eq!(misleading_link(root, &root.join("plain")), None);
+        assert_eq!(misleading_link(root, &root.join("tool")), None);
+        assert_eq!(misleading_link(root, &root.join("file")), None);
     }
 
     #[cfg(unix)]
