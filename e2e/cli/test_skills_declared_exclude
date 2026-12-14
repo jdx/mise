@@ -165,8 +165,17 @@ echo again >>"$work/skills/pdf/SKILL.md"
 g commit -qam again
 assert_succeed "cd packages/a && mise skills upgrade pdf"
 each_has again
-chmod 755 ../outside
+# even where the link leaves the monorepo only through a second one
 rm packages/z
+mkdir links
+ln -s ../../outside links/hop
+ln -s ../links/hop/inner packages/z
+echo chain >>"$work/skills/pdf/SKILL.md"
+g commit -qam chain
+assert_succeed "cd packages/a && mise skills upgrade pdf"
+each_has chain
+chmod 755 ../outside
+rm -r packages/z links
 mv root.toml mise.toml
 
 # The same for a directory entry that both projects take.

@@ -2675,7 +2675,7 @@ fn check_config_root_readable(root: &Path, pattern: &str) -> Result<()> {
     let readable = |dir: &Path| {
         let outside = match dir.canonicalize() {
             Ok(dir) => !dir.starts_with(&canonical_root),
-            Err(_) => links_out_of(dir, root, &canonical_root),
+            Err(_) => !follow_links(dir).starts_with(follow_links(root)),
         };
         if outside {
             return Ok(());
@@ -2712,25 +2712,41 @@ fn check_config_root_readable(root: &Path, pattern: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether a link on the way from `root` to `dir` names a target outside it, as
-/// written: for a `dir` that cannot be resolved to say where it is.
-fn links_out_of(dir: &Path, root: &Path, canonical_root: &Path) -> bool {
-    dir.ancestors()
-        .take_while(|part| *part != root)
-        .filter_map(|link| Some((link.parent()?, std::fs::read_link(link).ok()?)))
-        .any(|(parent, target)| {
-            let mut named = PathBuf::new();
-            for part in parent.join(target).components() {
-                match part {
-                    Component::ParentDir => {
-                        named.pop();
-                    }
-                    Component::CurDir => {}
-                    part => named.push(part),
-                }
+/// Where `path` leads, following each link in turn for as long as they can be
+/// read, so that a path that cannot be resolved still says where it is.
+fn follow_links(path: &Path) -> PathBuf {
+    // as many as Linux follows, so that a loop ends
+    const MAX_LINKS: usize = 40;
+    let parts = |path: &Path| {
+        path.components()
+            .map(|part| part.as_os_str().to_owned())
+            .collect_vec()
+    };
+    let mut resolved = PathBuf::new();
+    // the parts still to walk, the next one last
+    let mut rest = parts(path);
+    rest.reverse();
+    let mut links = 0;
+    while let Some(part) = rest.pop() {
+        if part == "." {
+            continue;
+        }
+        // what is resolved holds no link, so this is its parent
+        if part == ".." {
+            resolved.pop();
+            continue;
+        }
+        let next = resolved.join(&part);
+        match std::fs::read_link(&next) {
+            Ok(target) if links < MAX_LINKS => {
+                links += 1;
+                // an absolute target starts over when its root is joined
+                rest.extend(parts(&target).into_iter().rev());
             }
-            !named.starts_with(root) && !named.starts_with(canonical_root)
-        })
+            _ => resolved = next,
+        }
+    }
+    resolved
 }
 
 static MONOREPO_LOCKFILE_ROOT_FROM_DIR: Lazy<Mutex<HashMap<PathBuf, Option<PathBuf>>>> =
@@ -11320,6 +11336,36 @@ mod tests;
 
 /// Deliberately not inside the `#[cfg(unix)]` module above: `first_config_file` only inspects
 /// path components, so it behaves the same everywhere and is worth compiling on Windows too.
+#[cfg(all(test, unix))]
+mod follow_links_tests {
+    use std::os::unix::fs::symlink;
+
+    use super::follow_links;
+
+    #[test]
+    fn links_are_followed_from_where_they_really_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("repo/deep/er")).unwrap();
+        // a chain that only leaves the repository on its second link
+        symlink("../hop/inner", root.join("repo/deep/chain")).unwrap();
+        symlink("../outside", root.join("repo/hop")).unwrap();
+        assert_eq!(
+            follow_links(&root.join("repo/deep/chain")),
+            root.join("outside/inner")
+        );
+        // `..` is relative to where an earlier link lands, not to its name
+        symlink("deep/er", root.join("repo/short")).unwrap();
+        symlink("../../there", root.join("repo/deep/er/back")).unwrap();
+        assert_eq!(
+            follow_links(&root.join("repo/short/back")),
+            root.join("repo/there")
+        );
+        symlink("loop", root.join("repo/loop")).unwrap();
+        assert!(follow_links(&root.join("repo/loop/c")).starts_with(root.join("repo")));
+    }
+}
+
 #[cfg(test)]
 mod write_target_tests {
     use super::*;
