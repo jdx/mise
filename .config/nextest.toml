@@ -56,6 +56,12 @@ slow-timeout = { period = "1s", terminate-after = 3 }
 filter = 'package(mise-system) & test(remote_rollout::tests::a_timed_out_check_stops_its_children)'
 slow-timeout = { period = "1s", terminate-after = 4 }
 
+# This test times a command out and then waits for the SIGKILL that follows the
+# 5s grace period, so it takes about 5.5s by design.
+[[profile.default.overrides]]
+filter = 'package(mise-util) & test(cmd::tests::a_timed_out_hash_command_takes_its_process_group_with_it)'
+slow-timeout = { period = "2s", terminate-after = 5 }
+
 # This oracle runs the real `mise run` on dozens of generated task graphs, so
 # it takes several seconds. It also checks scheduling that used to depend on
 # timing: a retry could pass a run that the first attempt caught failing, so

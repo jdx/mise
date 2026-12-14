@@ -993,29 +993,18 @@ fn alive_process_trees_procfs(pids: &HashSet<u32>) -> Option<HashSet<u32>> {
         let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else {
             continue;
         };
-        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-            continue;
-        };
-        // "pid (comm) state ppid pgrp ..."; comm may itself contain ") ".
-        let Some(fields) = stat.rfind(')').map(|i| &stat[i + 1..]) else {
-            continue;
-        };
-        let mut fields = fields.split_whitespace();
-        let (Some(state), Some(_ppid), Some(pgrp)) = (fields.next(), fields.next(), fields.next())
+        // Read as bytes: a name cut off mid-character must not hide a process.
+        let Some(process) = std::fs::read(entry.path().join("stat"))
+            .ok()
+            .and_then(|stat| parse_stat(pid, &stat))
         else {
             continue;
         };
-        if state == "Z" {
-            continue;
-        }
         if pids.contains(&pid) {
             alive.insert(pid);
         }
-        if use_pgroup
-            && let Ok(pgrp) = pgrp.parse::<u32>()
-            && pids.contains(&pgrp)
-        {
-            alive.insert(pgrp);
+        if use_pgroup && pids.contains(&process.pgrp) {
+            alive.insert(process.pgrp);
         }
     }
     Some(alive)
@@ -1798,7 +1787,10 @@ impl<'a> CmdLineRunner<'a> {
             // RUNNING_PIDS while a child ignoring it keeps the group alive.
             let mut pids: HashSet<u32> = RUNNING_PIDS.lock().unwrap().keys().copied().collect();
             let retained = retained_pids(&pids);
-            pids.extend(&retained);
+            // A command that has finished waiting is no longer listed, but
+            // what it left behind is still recorded, and a raw command is
+            // never listed.
+            pids.extend(STOPPING_DESCENDANTS.lock().unwrap().keys().map(|c| c.0));
             let stop = |pid, signal| {
                 if retained.contains(&pid) {
                     signal_recorded(|command| command.0 == pid, signal);
