@@ -38,6 +38,9 @@ pub enum LockfileScope {
     Source(ToolSource),
     /// An unconfigured runtime request must not adopt an unrelated pin.
     NoOwner,
+    /// A command-line request that borrows the lockfile like `Source` and whose
+    /// install the command then writes to it, as `mise upgrade tool@version` does.
+    Recorded(ToolSource),
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -290,7 +293,7 @@ impl ToolRequest {
     /// The source whose lockfile this request reads: the one it borrows, else its own.
     pub fn lockfile_owner_source(&self) -> &ToolSource {
         match self.lockfile_scope() {
-            LockfileScope::Source(source) => source,
+            LockfileScope::Source(source) | LockfileScope::Recorded(source) => source,
             _ => self.source(),
         }
     }
@@ -309,8 +312,18 @@ impl ToolRequest {
     pub(crate) fn lockfile_source(&self) -> Option<&ToolSource> {
         match self.lockfile_scope() {
             LockfileScope::Default => Some(self.source()),
-            LockfileScope::Source(source) => Some(source),
+            LockfileScope::Source(source) | LockfileScope::Recorded(source) => Some(source),
             LockfileScope::NoOwner => None,
+        }
+    }
+
+    /// Mark a command-line request whose install will be written to the
+    /// lockfile it reads.
+    pub fn record_in_lockfile(&mut self) {
+        if matches!(self.source(), ToolSource::Argument)
+            && let Some(owner) = self.lockfile_source().cloned()
+        {
+            self.set_lockfile_scope(LockfileScope::Recorded(owner));
         }
     }
 

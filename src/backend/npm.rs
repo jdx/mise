@@ -2048,6 +2048,7 @@ impl NPMBackend {
         }
         match Self::graph_lockfile_version(config, &tv.request)? {
             Some(revision) => Ok(Some(revision)),
+            None if crate::lockfile::is_one_off_request(config, tv)? => Ok(None),
             None => self.bumped_lockfile_version(config, &tv.request),
         }
     }
@@ -2185,7 +2186,8 @@ impl NPMBackend {
                 .request
                 .source()
                 .path()
-                .is_some_and(crate::config::is_global_config);
+                .is_some_and(crate::config::is_global_config)
+            && !crate::lockfile::is_one_off_request(config, tv)?;
         Ok(creates_project_lockfile || crate::lockfile::generation_will_lock_graph(config, tv)?)
     }
 
