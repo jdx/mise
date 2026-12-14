@@ -1,4 +1,5 @@
 //! Register changed definitions and emit non-blocking pitchfork session commands.
+use super::DaemonSet;
 use super::glue::DaemonSetExt;
 use super::runtime::{self, Runtime};
 use crate::config::{Config, Settings, SettingsExt};
@@ -6,9 +7,10 @@ use crate::env_diff::EnvMap;
 use crate::shell::Shell;
 use crate::toolset::Toolset;
 use eyre::Result;
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const SESSION_ENV: &str = "__MISE_DAEMON_SESSIONS";
@@ -70,8 +72,40 @@ pub async fn emit(
             scoped.auto() && !scoped.daemons.values().any(|daemon| daemon.imported)
         })
         .collect();
+    // Main checkouts whose daemons this worktree shares with `main_checkout`.
+    // They go first: a daemon of this worktree may depend on one, so it has to
+    // be registered before this worktree's session starts anything.
+    let mut joined: BTreeSet<PathBuf> = roots.iter().cloned().collect();
+    for (root, wanted) in shared_roots(set) {
+        if roots.contains(&root) {
+            continue;
+        }
+        match share(config, &root, &wanted, force).await {
+            Ok(Shared::Join(bin)) => {
+                output.push_str(&session_command(&bin, &root, pid, true));
+                joined.insert(root.clone());
+                next.roots.insert(root, bin);
+            }
+            Ok(Shared::Start(bin, ids)) => {
+                if !ids.is_empty() {
+                    output.push_str(&start_command(&bin, &root, &ids));
+                }
+                // A shell that came from the main checkout keeps that session.
+                // Leaving it now would autostop what this has just started.
+                if previous.roots.contains_key(&root) {
+                    joined.insert(root);
+                }
+            }
+            Err(err) => {
+                hint_failed(&err);
+                if previous.roots.contains_key(&root) {
+                    joined.insert(root);
+                }
+            }
+        }
+    }
     for (root, bin) in &previous.roots {
-        if !roots.contains(root) {
+        if !joined.contains(root) {
             output.push_str(&session_command(bin, root, pid, false));
         }
     }
@@ -131,11 +165,7 @@ pub async fn emit(
                 next.roots.insert(root, bin);
             }
             Err(err) => {
-                hint!(
-                    "daemons-auto",
-                    "daemon auto lifecycle: {err:#}; inspect with",
-                    "mise daemons status"
-                );
+                hint_failed(&err);
                 // Preserve ownership so departure can still release an existing session.
                 if let Some(bin) = previous.roots.get(&root) {
                     next.roots.insert(root, bin.clone());
@@ -149,17 +179,170 @@ pub async fn emit(
     Ok(output)
 }
 
-fn session_command(bin: &std::path::Path, root: &std::path::Path, pid: u32, enter: bool) -> String {
-    let action = if enter { "enter" } else { "leave" };
-    let command = format!(
-        "unset PITCHFORK_CONFIG; {} project {action} --pid {pid} --directory {} >/dev/null 2>&1 || printf '%s\\n' 'mise: daemon session {action} failed; change directories or re-evaluate mise hook-env --force to retry; inspect mise daemons logs' >&2",
-        super::presets::quote(bin.to_string_lossy()),
-        super::presets::quote(root.to_string_lossy()),
+fn hint_failed(err: &eyre::Report) {
+    hint!(
+        "daemons-auto",
+        "daemon auto lifecycle: {err:#}; inspect with",
+        "mise daemons status"
     );
-    // Background inside a non-interactive sh, not the interactive activation
-    // shell, so it does not add a job or print job-control notifications.
+}
+
+/// The `main_checkout` daemons with an `auto` lifecycle, or needed by a daemon
+/// that starts with the shell, by the main checkout that runs them.
+fn shared_roots(set: &DaemonSet) -> BTreeMap<PathBuf, BTreeSet<String>> {
+    let starting = set.auto_starting();
+    let mut roots: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+    for daemon in set.daemons.values() {
+        let auto = daemon
+            .table
+            .get("auto")
+            .and_then(toml::Value::as_array)
+            .is_some_and(|auto| !auto.is_empty());
+        // A worktree nested in its main checkout also inherits daemons it does
+        // not redeclare; its shell starts those as it did before. A `project`
+        // reference to one of the main checkout's daemons never starts with it.
+        let here = set.is_shared(daemon) || !daemon.imported;
+        if here && set.runs_shared(&daemon.root) && (auto || starting.contains(daemon)) {
+            roots
+                .entry(daemon.root.clone())
+                .or_default()
+                .insert(daemon.name.clone());
+        }
+    }
+    roots
+}
+
+/// How a worktree's shell takes part in its main checkout's daemons.
+enum Shared {
+    /// As a shell in the main checkout does.
+    Join(PathBuf),
+    /// Joining would also start daemons the worktree does not share, so only
+    /// these IDs are started.
+    Start(PathBuf, Vec<String>),
+}
+
+async fn share(
+    config: &Arc<Config>,
+    root: &Path,
+    wanted: &BTreeSet<String>,
+    force: bool,
+) -> Result<Shared> {
+    let scoped = super::glue::config_for_root(config, root).await?;
+    // A shared daemon can depend on a `project` reference of the main checkout,
+    // and so on. Pitchfork starts them all with it, so each has to be registered.
+    let mut reached = IndexMap::from([(root.to_path_buf(), wanted.iter().cloned().collect())]);
+    for other in super::tasks::expand_wanted(config, &mut reached).await? {
+        let needed: Vec<String> = reached[&other].iter().cloned().collect();
+        let scoped = super::glue::config_for_root(config, &other).await?;
+        register(&scoped, &other, &needed, &needed, force).await?;
+    }
+    let set = scoped.daemons()?.for_root(root);
+    // Dependencies do not count: they come up with the daemon that needs them
+    // however this shell takes part.
+    let join = set
+        .daemons
+        .values()
+        .filter(|daemon| daemon.auto_starts())
+        .all(|daemon| wanted.contains(&daemon.name));
+    // Likewise: a shared daemon that only an unshared one depends on is not
+    // started for the worktree.
+    let start: Vec<String> = set
+        .daemons
+        .values()
+        .filter(|daemon| daemon.auto_starts() && wanted.contains(&daemon.name))
+        .map(|daemon| daemon.name.clone())
+        .collect();
+    // What comes up here can lead back to this root through another project, so
+    // check everything reached and prepare everything these starts bring up.
+    let needed: Vec<String> = reached[root].iter().cloned().collect();
+    let mut up = IndexMap::from([(root.to_path_buf(), start.iter().cloned().collect())]);
+    super::tasks::expand_wanted(config, &mut up).await?;
+    let up: Vec<String> = up[root].iter().cloned().collect();
+    let (bin, namespace) = register(&scoped, root, &needed, &up, force).await?;
+    Ok(if join {
+        Shared::Join(bin)
+    } else {
+        let ids = start
+            .iter()
+            .map(|name| format!("{namespace}/{name}"))
+            .collect();
+        Shared::Start(bin, ids)
+    })
+}
+
+/// Register another root's daemons with pitchfork, checking the ones `needed`
+/// here. Returns the pitchfork to use and the root's namespace.
+async fn register(
+    scoped: &Arc<Config>,
+    root: &Path,
+    needed: &[String],
+    start: &[String],
+    force: bool,
+) -> Result<(PathBuf, String)> {
+    // The root's whole set: its generated configuration is rewritten whole, so
+    // registering only what is needed would drop its other daemons.
+    let set = scoped.daemons()?.for_root(root);
+    let previous = runtime::read_state(root)?;
+    let (scoped, ts) = super::glue::toolset(scoped, None).await?;
+    let runtime = super::glue::runtime_from_toolset(&scoped, &ts, Some(&previous.bin)).await?;
+    let checked = set.with_dependencies(needed);
+    super::glue::validate_tools(&checked, &scoped, &ts).await?;
+    if checked.daemons.values().any(|d| d.task.is_some()) {
+        checked.validate_tasks(&scoped).await?;
+    }
+    super::ensure_not_blocked(&set, &checked, Some(root))?;
+    // Pitchfork starts dependencies too, so their ports are checked with the
+    // rest. Never pass nothing: that prepares every provider of the root.
+    let starting: Vec<String> = if start.is_empty() {
+        checked
+    } else {
+        set.with_dependencies(start)
+    }
+    .daemons
+    .values()
+    .map(|daemon| daemon.name.clone())
+    .collect();
+    let (state, _lock) = runtime.prepare(root, &set, force, false, &starting).await?;
+    Ok((runtime.bin, state.namespace))
+}
+
+fn start_command(bin: &Path, root: &Path, ids: &[String]) -> String {
+    let ids: Vec<String> = ids.iter().map(super::presets::quote).collect();
+    background(
+        &format!(
+            "cd {} && unset PITCHFORK_CONFIG; {} start {} >/dev/null 2>&1",
+            super::presets::quote(root.to_string_lossy()),
+            super::presets::quote(bin.to_string_lossy()),
+            ids.join(" "),
+        ),
+        "mise: starting the main checkout's daemons failed; inspect mise daemons logs",
+    )
+}
+
+// Background inside a non-interactive sh, not the interactive activation
+// shell, so it does not add a job or print job-control notifications.
+fn background(command: &str, failure: &str) -> String {
+    let command = format!(
+        "{command} || printf '%s\\n' {} >&2",
+        super::presets::quote(failure)
+    );
     format!(
         "command sh -c {}\n",
         super::presets::quote(format!("({command}) </dev/null >/dev/null &"))
+    )
+}
+
+fn session_command(bin: &std::path::Path, root: &std::path::Path, pid: u32, enter: bool) -> String {
+    let action = if enter { "enter" } else { "leave" };
+    let command = format!(
+        "unset PITCHFORK_CONFIG; {} project {action} --pid {pid} --directory {} >/dev/null 2>&1",
+        super::presets::quote(bin.to_string_lossy()),
+        super::presets::quote(root.to_string_lossy()),
+    );
+    background(
+        &command,
+        &format!(
+            "mise: daemon session {action} failed; change directories or re-evaluate mise hook-env --force to retry; inspect mise daemons logs"
+        ),
     )
 }

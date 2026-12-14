@@ -102,6 +102,59 @@ namespace_per_worktree = false
 
 Do this only when you mean to share daemon IDs. Starting the same daemons from
 several worktrees at once then makes them collide.
+To run one daemon for all of them, use
+[`main_checkout`](#share-one-daemon-across-worktrees) instead.
+
+## Share one daemon across worktrees
+
+Some daemons are too expensive to run once per worktree, such as a database
+with a large restored dataset. Set `main_checkout = true` to run one for the
+whole repository, in its main checkout:
+
+```toml
+[daemons.postgres]
+preset = "postgres"
+version = "18"
+port = "auto"
+main_checkout = true
+
+[daemons.api]
+run = "exec npm run dev -- --port $API_PORT"
+port = { auto = true, base = 3000 }
+depends = ["postgres"]
+```
+
+In the main checkout, `postgres` runs as declared. In a linked worktree, it is
+the main checkout's daemon: one ID, process, port and data directory. `api`
+still runs once per worktree.
+
+- `mise daemons start`, `stop`, `restart`, `status` and `logs` act on the main
+  checkout's daemon, so `mise daemons stop` in one worktree stops it for all of
+  them. `depends`, a task's `daemons` and [`[daemon_groups]`](/daemons.html#groups)
+  use its name as usual.
+- The worktree gets the same variables the main checkout does, such as `PGPORT`
+  and `DATABASE_URL`, and the preset's tool.
+- The declaration that runs is the main checkout's, including anything its
+  `mise.local.toml` overrides. It must declare a daemon of the same name, and
+  its config must be [trusted](/cli/trust.html).
+- `mise daemons prune` after `git worktree remove` leaves the daemon running.
+- A worktree of a bare repository has no main checkout, so mise warns and runs
+  the daemon for that worktree.
+
+To keep each worktree's data apart on the shared server, name it after the
+checkout in your own setup, such as a database or key prefix. The
+[`postgres`, `cockroachdb` and `nats` providers](/daemons/sharing.html#shared-server-providers)
+do that for you.
+
+With [`auto`](/daemons.html#automatic-start-and-stop), a shell in a linked
+worktree starts the daemon too. If every daemon the main checkout auto-starts is
+shared this way, the worktree's shell counts as a shell of the main checkout,
+for stopping as well. Otherwise it only starts the shared ones, so that the main
+checkout's other daemons stay stopped, and `auto = ["stop"]` does not count that
+shell: the daemon can stop when the last shell leaves the main checkout. A shell
+that came from the main checkout is the exception. It keeps counting until it
+leaves for somewhere that shares none of these daemons, so that moving into a
+worktree does not stop what the worktree needs.
 
 ## Ports
 
