@@ -369,7 +369,7 @@ where
             })
             .chain(files.iter().filter(|f| !now.contains(f)))
             .map(|f| f.display().to_string())
-            .chain(loaded.changed().map(|p| display_path(p)))
+            .chain(loaded.changed().map(display_path))
             .unique()
             .collect_vec();
         if !rewritten.is_empty() {
