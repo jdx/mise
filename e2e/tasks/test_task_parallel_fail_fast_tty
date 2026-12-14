@@ -35,9 +35,15 @@ cat <<'EOF' >check.sh
 "$@"
 echo "mise-exit=$?"
 # A zombie has stopped, even where nothing reaps it.
-case "$(ps -o state= -p "$(cat slow.pid)")" in
-"" | Z*) ;;
-*) echo STILL-RUNNING ;;
+pid="$(cat slow.pid)"
+case "$pid" in
+"" | *[!0-9]*) echo NO-PID ;;
+*)
+  case "$(ps -o state= -p "$pid")" in
+  "" | Z*) ;;
+  *) echo STILL-RUNNING ;;
+  esac
+  ;;
 esac
 EOF
 
@@ -46,6 +52,7 @@ for command in "mise run ci" "mise run --output interleave fail ::: slow"; do
   output="$(timeout 60 script -qec "bash check.sh $command" /dev/null </dev/null 2>&1)"
   assert_contains_text "$output" "mise-exit=1"
   assert_not_contains_text "$output" "STILL-RUNNING"
+  assert_not_contains_text "$output" "NO-PID"
 done
 
 # A task timeout escalates to SIGKILL, also for what ignores SIGTERM after the
@@ -66,4 +73,5 @@ for task in stubborn stubborn-raw; do
   output="$(timeout 60 script -qec "bash check.sh mise run $task" /dev/null </dev/null 2>&1)"
   assert_contains_text "$output" "mise-exit="
   assert_not_contains_text "$output" "STILL-RUNNING"
+  assert_not_contains_text "$output" "NO-PID"
 done

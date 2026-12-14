@@ -536,7 +536,17 @@ fn sigint_reached_own_pgrp() -> bool {
 /// The processes [`signal_descendants`] asked to stop, by the PID of the command
 /// they descend from. [`wait_for_descendants`] drops them once they have exited.
 #[cfg(unix)]
-static STOPPING_DESCENDANTS: Lazy<Mutex<HashMap<u32, HashSet<u32>>>> = Lazy::new(Default::default);
+static STOPPING_DESCENDANTS: Lazy<Mutex<HashMap<u32, Stopping>>> = Lazy::new(Default::default);
+
+/// What a command being stopped had started. PIDs are kept with their start
+/// times: a PID alone may name an unrelated process once its own has exited.
+#[cfg(unix)]
+struct Stopping {
+    /// When the command itself started.
+    command_started: String,
+    /// Start time by PID.
+    descendants: HashMap<u32, String>,
+}
 
 /// Signal what a command in mise's own process group has started.
 ///
@@ -548,11 +558,14 @@ static STOPPING_DESCENDANTS: Lazy<Mutex<HashMap<u32, HashSet<u32>>>> = Lazy::new
 ///
 /// Only SIGTERM and SIGKILL are passed down. A terminal's Ctrl-C already reaches
 /// the whole group, and a second SIGINT makes some programs force-quit.
+///
+/// Returns false when the command is known to have exited, so that `pid` must
+/// not be signalled: it may name another process by now.
 #[cfg(unix)]
-fn signal_descendants(pid: u32, signal: nix::sys::signal::Signal) {
+fn signal_descendants(pid: u32, signal: nix::sys::signal::Signal) -> bool {
     use nix::sys::signal::Signal::{SIGKILL, SIGTERM};
     if !matches!(signal, SIGTERM | SIGKILL) {
-        return;
+        return true;
     }
     // Held from before the processes are listed until they are recorded, so that
     // a command cannot exit and be waited for in between.
@@ -560,27 +573,49 @@ fn signal_descendants(pid: u32, signal: nix::sys::signal::Signal) {
     let own_pgrp = nix::unistd::getpgrp();
     let shares_group =
         nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(pid as i32))) == Ok(own_pgrp);
-    let escalating = signal == SIGKILL && stopping.contains_key(&pid);
-    if !shares_group && !escalating {
-        return;
+    let recorded = stopping.get(&pid);
+    if !shares_group && recorded.is_none() {
+        return true;
     }
     let own_pgrp = own_pgrp.as_raw() as u32;
     let table = process_table();
-    let mut targets = HashSet::new();
-    if shares_group {
-        targets.extend(descendants_in_group(&table, pid, own_pgrp));
+    let started = table.iter().find(|p| p.pid == pid).map(|p| &p.started);
+    let exited = recorded.is_some_and(|r| started != Some(&r.command_started));
+    let mut targets = HashMap::new();
+    if shares_group && !exited {
+        for descendant in descendants_in_group(&table, pid, own_pgrp) {
+            if let Some(process) = table.iter().find(|p| p.pid == descendant) {
+                targets.insert(descendant, process.started.clone());
+            }
+        }
     }
-    if escalating && let Some(recorded) = stopping.get(&pid) {
-        targets.extend(still_in_group(&table, recorded, own_pgrp));
+    if signal == SIGKILL
+        && let Some(recorded) = recorded
+    {
+        for descendant in still_running(&table, &recorded.descendants, own_pgrp) {
+            targets.insert(descendant, recorded.descendants[&descendant].clone());
+        }
     }
     if targets.is_empty() {
-        return;
+        return !exited;
     }
-    stopping.entry(pid).or_default().extend(&targets);
-    for target in targets {
+    // A command with no record has nothing to descend from once it is gone, so
+    // `started` is there whenever a record has to be made.
+    if let Some(command_started) = recorded.map(|r| &r.command_started).or(started).cloned() {
+        stopping
+            .entry(pid)
+            .or_insert_with(|| Stopping {
+                command_started,
+                descendants: HashMap::new(),
+            })
+            .descendants
+            .extend(targets.clone());
+    }
+    for target in targets.into_keys() {
         trace!("{signal}: {target}, started by {pid}");
         let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(target as i32), signal);
     }
+    !exited
 }
 
 /// Whether anything [`signal_descendants`] signalled under `pid` is still running.
@@ -590,16 +625,16 @@ fn has_stopping_descendants(pid: u32) -> bool {
     let stopping = STOPPING_DESCENDANTS.lock().unwrap();
     stopping.get(&pid).is_some_and(|recorded| {
         let own_pgrp = nix::unistd::getpgrp().as_raw() as u32;
-        !still_in_group(&process_table(), recorded, own_pgrp).is_empty()
+        !still_running(&process_table(), &recorded.descendants, own_pgrp).is_empty()
     })
 }
 
 /// Wait for what [`signal_descendants`] signalled under `pid` to exit, so that
 /// mise does not report a task as stopped while it is still writing to the
-/// terminal. Gives up after [`PIPE_DRAIN_TIMEOUT`], as for piped output.
+/// terminal. Gives up at `deadline`, which a command with piped output shares
+/// with the draining of its pipes.
 #[cfg(unix)]
-async fn wait_for_descendants(pid: u32) {
-    let deadline = Instant::now() + PIPE_DRAIN_TIMEOUT;
+async fn wait_for_descendants(pid: u32, deadline: Instant) {
     while has_stopping_descendants(pid) && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -616,13 +651,13 @@ fn wait_for_descendants_blocking(pid: u32) {
     STOPPING_DESCENDANTS.lock().unwrap().remove(&pid);
 }
 
-/// Those of `pids` still running in the process group `pgrp`. The group is
-/// checked so that a PID reused by an unrelated process is left alone.
+/// Those of `recorded` still running in the process group `pgrp`. A PID whose
+/// start time differs has been reused.
 #[cfg(unix)]
-fn still_in_group(table: &[ProcessEntry], pids: &HashSet<u32>, pgrp: u32) -> Vec<u32> {
+fn still_running(table: &[ProcessEntry], recorded: &HashMap<u32, String>, pgrp: u32) -> Vec<u32> {
     table
         .iter()
-        .filter(|p| p.pgrp == pgrp && pids.contains(&p.pid))
+        .filter(|p| p.pgrp == pgrp && recorded.get(&p.pid) == Some(&p.started))
         .map(|p| p.pid)
         .collect()
 }
@@ -632,6 +667,9 @@ struct ProcessEntry {
     pid: u32,
     ppid: u32,
     pgrp: u32,
+    /// Only ever compared for equality: clock ticks since boot on Linux, the
+    /// date `ps` prints elsewhere.
+    started: String,
 }
 
 /// The processes descended from `root` that are in the process group `pgrp`.
@@ -681,6 +719,8 @@ fn process_table() -> Vec<ProcessEntry> {
                 pid,
                 ppid: fields.next()?.parse().ok()?,
                 pgrp: fields.next()?.parse().ok()?,
+                // Field 22 of the line; 17 more are skipped to reach it.
+                started: fields.nth(16)?.to_string(),
             })
         })
         .collect()
@@ -690,7 +730,7 @@ fn process_table() -> Vec<ProcessEntry> {
 #[cfg(all(unix, not(target_os = "linux")))]
 fn process_table() -> Vec<ProcessEntry> {
     let Ok(output) = std::process::Command::new("/bin/ps")
-        .args(["-A", "-o", "pid=,ppid=,pgid=,state="])
+        .args(["-A", "-o", "pid=,ppid=,pgid=,state=,lstart="])
         .stderr(Stdio::null())
         .output()
     else {
@@ -700,19 +740,27 @@ fn process_table() -> Vec<ProcessEntry> {
         .lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
-            let entry = ProcessEntry {
-                pid: fields.next()?.parse().ok()?,
-                ppid: fields.next()?.parse().ok()?,
-                pgrp: fields.next()?.parse().ok()?,
-            };
-            (!fields.next()?.starts_with('Z')).then_some(entry)
+            let pid = fields.next()?.parse().ok()?;
+            let ppid = fields.next()?.parse().ok()?;
+            let pgrp = fields.next()?.parse().ok()?;
+            if fields.next()?.starts_with('Z') {
+                return None;
+            }
+            Some(ProcessEntry {
+                pid,
+                ppid,
+                pgrp,
+                started: fields.collect::<Vec<_>>().join(" "),
+            })
         })
         .collect()
 }
 
 #[cfg(unix)]
 fn signal_process_tree(pid: u32, signal: nix::sys::signal::Signal) {
-    signal_descendants(pid, signal);
+    if !signal_descendants(pid, signal) {
+        return;
+    }
     let pid = nix::unistd::Pid::from_raw(pid as i32);
     if !should_use_pgroup() || nix::sys::signal::killpg(pid, signal).is_err() {
         let _ = nix::sys::signal::kill(pid, signal);
@@ -1463,7 +1511,9 @@ impl<'a> CmdLineRunner<'a> {
                 trace!("{signal}: {pid} already signalled");
                 continue;
             }
-            signal_descendants(pid as u32, signal);
+            if !signal_descendants(pid as u32, signal) {
+                continue;
+            }
             if use_pgroup {
                 trace!("{signal}: pgid {pid}");
                 // Each tracked PID is also the leader of its own pgid (set
@@ -2280,7 +2330,7 @@ impl<'a> CmdLineRunner<'a> {
             }
         }
         #[cfg(unix)]
-        wait_for_descendants(id).await;
+        wait_for_descendants(id, drain_deadline).await;
         unregister_running_pid(id);
         if let Some(g) = &timeout_guard {
             g.cancel();
@@ -2711,7 +2761,7 @@ impl<'a> CmdLineRunner<'a> {
         forget_job(id);
         let timed_out_by_exit = timed_out_at_exit(timeout_guard.as_ref());
         #[cfg(unix)]
-        wait_for_descendants(id).await;
+        wait_for_descendants(id, Instant::now() + PIPE_DRAIN_TIMEOUT).await;
         if let Some(g) = &timeout_guard {
             g.cancel();
         }

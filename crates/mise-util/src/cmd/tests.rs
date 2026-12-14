@@ -1185,6 +1185,13 @@ fn finds_what_a_command_sharing_our_process_group_started() {
         found = super::descendants_in_group(&super::process_table(), shell.id(), pgrp);
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    // Read before the `sleep` is gone: a record of it names its start time.
+    let table = super::process_table();
+    let recorded: std::collections::HashMap<u32, String> = table
+        .iter()
+        .filter(|p| found.contains(&p.pid))
+        .map(|p| (p.pid, p.started.clone()))
+        .collect();
     for &pid in &found {
         let _ = nix::sys::signal::kill(
             nix::unistd::Pid::from_raw(pid as i32),
@@ -1194,6 +1201,12 @@ fn finds_what_a_command_sharing_our_process_group_started() {
     let _ = shell.kill();
     let _ = shell.wait();
     assert_eq!(found.len(), 1);
+    assert_eq!(super::still_running(&table, &recorded, pgrp), found);
+    let reused = found
+        .iter()
+        .map(|&pid| (pid, "another".to_string()))
+        .collect();
+    assert!(super::still_running(&table, &reused, pgrp).is_empty());
 }
 
 /// A raw command is tracked while it runs, so `kill_all` can reach it.
