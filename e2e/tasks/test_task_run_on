@@ -314,6 +314,8 @@ assert_fail_contains "mise run --on box --deny-net build 2>&1" "--on cannot be c
 assert_fail_contains "mise run --on 'bad host' build 2>&1" "neither an inventory host nor an SSH destination"
 assert_fail_contains "mise run --on in-project build 2>&1" "is a path in the project"
 assert_fail_contains "mise run --on box variant 2>&1" "sets environment variables for it"
+# --no-deps skips the [deps] providers, not the task's dependencies
+assert_fail_contains "mise run --on box --no-deps variant 2>&1" "sets environment variables for it"
 # also for a variable the dependency sets itself
 assert_fail_contains "mise run --on box overrides 2>&1" "task has-env cannot run with --on: task overrides sets environment variables for it"
 assert_fail_contains "mise run --on box cells 2>&1" "task cells cannot run with --on: it has a"

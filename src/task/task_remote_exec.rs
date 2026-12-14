@@ -193,6 +193,7 @@ impl RemoteExec {
         config: &Arc<Config>,
         host: RemoteHost,
         tasks: impl Iterator<Item = &'a Task>,
+        skip_deps: bool,
         no_deps: bool,
         tmp: PathBuf,
     ) -> Result<Self> {
@@ -201,8 +202,12 @@ impl RemoteExec {
             // The host loads a task by its name, as the config defines it. Checked on
             // the declaration, which is there for a dependency in another config of a
             // monorepo too, and for a task that only groups its dependencies.
+            // With `--skip-deps` no dependency runs, so none misses its variables.
             let edges = task.depends.iter().chain(&task.depends_post);
-            if let Some(edge) = edges.filter(|_| !no_deps).find(|edge| !edge.env.is_empty()) {
+            if let Some(edge) = edges
+                .filter(|_| !skip_deps)
+                .find(|edge| !edge.env.is_empty())
+            {
                 bail!(
                     "task {} cannot run with --on: task {} sets environment variables for it (`depends = [\"NAME=value {}\"]`), which the host would not see",
                     edge.task,

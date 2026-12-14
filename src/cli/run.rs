@@ -2032,6 +2032,7 @@ impl Run {
                     &config,
                     host,
                     tasks.all(),
+                    self.skip_deps,
                     self.no_deps,
                     self.tmpdir.clone(),
                 )
