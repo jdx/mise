@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+require_cmd python3
+
+# With a global lockfile, the graph generate mode records after an install is
+# part of the install directory's name, so `mise use -g` has to resolve it first.
+export MISE_LOCKFILE_MODE=generate
+export MISE_PYTHON_COMPILE=0
+export MISE_PYTHON_GITHUB_ATTESTATIONS=0
+export MISE_HIDE_PROGRESS=1
+
+mise use -g node@24 python@3.12 uv@latest
+mise lock --global
+
+mise use -g npm:cowsay@1.6.0
+assert_contains "cat '$MISE_CONFIG_DIR/mise.lock'" 'path = "locks/npm-cowsay/1.6.0"'
+assert_not_contains "mise ls npm:cowsay" "(missing)"
+assert_contains "mise -C '$HOME' exec -- cowsay --version" "1.6.0"
+assert_fail "test -e '$MISE_DATA_DIR/installs/npm-cowsay/1.6.0' -a ! -L '$MISE_DATA_DIR/installs/npm-cowsay/1.6.0'"
+
+mise use -g pipx:pycowsay@0.0.0.2
+assert_contains "cat '$MISE_CONFIG_DIR/mise.lock'" 'path = "locks/pipx-pycowsay/0.0.0.2"'
+assert_not_contains "mise ls pipx:pycowsay" "(missing)"
+assert_contains "mise -C '$HOME' exec -- pycowsay hi" "hi"
+assert_fail "test -e '$MISE_DATA_DIR/installs/pipx-pycowsay/0.0.0.2' -a ! -L '$MISE_DATA_DIR/installs/pipx-pycowsay/0.0.0.2'"
+
+# A version already installed without a graph is installed again with one
+# rather than locked to a directory that does not exist.
+MISE_LOCKFILE=0 mise -C "$HOME" exec npm:cowsay@1.5.0 -- cowsay --version
+mise use -g npm:cowsay@1.5.0
+assert_not_contains "mise ls npm:cowsay" "(missing)"
+assert_contains "mise -C '$HOME' exec -- cowsay --version" "1.5.0"
+
+MISE_LOCKFILE=0 mise -C "$HOME" exec pipx:pycowsay@0.0.0.1 -- pycowsay hi
+mise use -g pipx:pycowsay@0.0.0.1
+assert_not_contains "mise ls pipx:pycowsay" "(missing)"
+assert_contains "mise -C '$HOME' exec -- pycowsay hi" "hi"

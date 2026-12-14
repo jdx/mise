@@ -941,8 +941,12 @@ impl Backend for PIPXBackend {
             let locked = config.invocation_locked_for_request(&tv.request, Settings::get().locked)
                 || tv.request.tool_config_locked(config, true);
             if graph_required {
+                // A version-only install does not stand in for one that is about
+                // to be locked with a graph: the lockfile would then name an
+                // installation that does not exist.
                 if !selected_python
                     && !locked
+                    && !crate::lockfile::generation_will_lock_graph(config, tv)?
                     && self.is_version_installed(config, tv, check_symlink)
                 {
                     return Ok(true);
