@@ -229,6 +229,56 @@ fn env_settings_layer() -> Result<SettingsPartial> {
     Ok(layer)
 }
 
+/// The `minimum_release_age` in effect before any project config: the one from the global
+/// and system files in `paths`, highest precedence first, or else the built-in default.
+fn global_minimum_release_age(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .filter(|path| crate::config::is_global_config(path))
+        .filter_map(|path| parse_settings_file_once(path).ok())
+        .find_map(|layer| layer.minimum_release_age)
+        .unwrap_or_else(|| crate::install_before::DEFAULT_MINIMUM_RELEASE_AGE.to_string())
+}
+
+/// The `minimum_release_age` the user's own flags, environment and global config set, or
+/// else the built-in default: what safe mode lets a project lengthen but not shorten.
+pub(crate) fn operator_minimum_release_age() -> String {
+    let own = |layer: SettingsPartial| layer.minimum_release_age.or(layer.install_before);
+    own(Settings::cli_settings_layer())
+        .or_else(|| env_settings_layer().ok().and_then(own))
+        .unwrap_or_else(|| {
+            global_minimum_release_age(&load_config_paths(&TOML_CONFIG_FILENAMES, false))
+        })
+}
+
+/// What safe mode takes from a project config file's `[settings]`: a `minimum_release_age`
+/// that holds releases back at least as long as `floor` does. Nothing else in the file is
+/// read as a setting.
+fn safe_mode_project_layer(path: &Path, floor: &str) -> Option<SettingsPartial> {
+    // The environment wins over any file. Its deprecated `install_before` is renamed only
+    // after the layers merge, where a project's `minimum_release_age` would replace it.
+    if env_settings_layer().is_ok_and(|env| env.install_before.is_some()) {
+        return None;
+    }
+    // Config loading reports a file that cannot be read or parsed.
+    let raw = file::read_config_to_string(path).ok()?;
+    let raw: toml::Value = toml::from_str(&raw).ok()?;
+    let settings = raw.get("settings")?;
+    let age = ["minimum_release_age", "install_before"]
+        .iter()
+        .find_map(|key| settings.get(key)?.as_str())?;
+    if !crate::install_before::is_at_least_as_strict(age, floor) {
+        debug!(
+            "ignoring minimum_release_age in {}: safe mode does not let a project shorten {floor}",
+            path.display()
+        );
+        return None;
+    }
+    let mut layer = SettingsPartial::empty();
+    layer.minimum_release_age = Some(age.to_string());
+    Some(layer)
+}
+
 fn parse_settings_file_once(path: &Path) -> Result<SettingsPartial> {
     let cached = LOAD_PARSE_CACHE
         .with_borrow(|cache| cache.as_ref().and_then(|cache| cache.get(path).cloned()));
@@ -1103,6 +1153,10 @@ pub trait SettingsExt: Sized {
 
     fn parse_settings_file(path: &Path) -> Result<SettingsPartial>;
 
+    /// [`Self::parse_settings_file`] as `mise settings ls` lists it: in safe mode, a
+    /// project's `minimum_release_age` is left out unless it applies.
+    fn parse_settings_file_for_listing(path: &Path) -> Result<SettingsPartial>;
+
     fn reset(cli_settings: Option<SettingsPartial>);
 
     /// Rebuild settings from config files without discarding CLI overrides.
@@ -1369,6 +1423,17 @@ impl SettingsExt for Settings {
         }
         drop(current);
         Self::reset(Some(cli));
+    }
+
+    fn parse_settings_file_for_listing(path: &Path) -> Result<SettingsPartial> {
+        let mut settings = Settings::parse_settings_file(path)?;
+        if Settings::safe_mode() && !crate::config::is_global_config(path) {
+            let paths = load_config_paths(&TOML_CONFIG_FILENAMES, false);
+            let floor = global_minimum_release_age(&paths);
+            settings.minimum_release_age =
+                safe_mode_project_layer(path, &floor).and_then(|layer| layer.minimum_release_age);
+        }
+        Ok(settings)
     }
 
     fn parse_settings_file(path: &Path) -> Result<SettingsPartial> {
@@ -1886,19 +1951,25 @@ impl SettingsInternal for Settings {
         root: Option<&Path>,
         trust_policy: SettingsTrustPolicy,
     ) -> Vec<SettingsPartial> {
-        // In safe mode, ignore `[settings]` from project (non-global) config so
-        // an untrusted repo cannot change mise's behavior during resolution
-        // (e.g. disable verification, redirect a backend/registry). Global and
-        // system config is operator-owned and still applies.
+        // In safe mode, project (non-global) config contributes only what
+        // [`safe_mode_project_layer`] takes from it, so an untrusted repo cannot
+        // change mise's behavior during resolution (e.g. disable verification,
+        // redirect a backend/registry). Global and system config is
+        // operator-owned and applies in full.
         let safe_mode = Settings::safe_mode();
         let paths = match root {
             Some(root) => load_config_paths_from(root, &TOML_CONFIG_FILENAMES, false),
             None => load_config_paths(&TOML_CONFIG_FILENAMES, false),
         };
+        let release_age_floor = safe_mode.then(|| global_minimum_release_age(&paths));
         let mut layers = paths
             .into_iter()
-            .filter(|path| !safe_mode || crate::config::is_global_config(path))
+            // What safe mode takes from a project needs no trust: it can only narrow what
+            // mise would do without the file.
             .filter(|path| match trust_policy {
+                _ if safe_mode && !crate::config::is_global_config(path) => {
+                    trust_policy != SettingsTrustPolicy::GlobalOnly
+                }
                 SettingsTrustPolicy::AsDiscovered => true,
                 SettingsTrustPolicy::TrustedOnly => {
                     let usable = crate::config::is_global_config(path)
@@ -1918,17 +1989,24 @@ impl SettingsInternal for Settings {
                     Some(super::config_file::ConfigFileType::ToolVersions)
                 )
             })
-            .filter_map(|path| match parse_settings_file_once(&path) {
-                Ok(config) => Some(config),
-                Err(err) => {
-                    // Name the file. mise reads several settings files and two of them can fail
-                    // with byte-identical parser text, which leaves the reports
-                    // indistinguishable -- to the reader, and to the queue that collapses repeats.
-                    warn_while_loading_settings(format!(
-                        "Error loading settings file {}: {err}",
-                        file::display_path(&path)
-                    ));
-                    None
+            .filter_map(|path| {
+                if let Some(floor) = &release_age_floor
+                    && !crate::config::is_global_config(&path)
+                {
+                    return safe_mode_project_layer(&path, floor);
+                }
+                match parse_settings_file_once(&path) {
+                    Ok(config) => Some(config),
+                    Err(err) => {
+                        // Name the file. mise reads several settings files and two of them can fail
+                        // with byte-identical parser text, which leaves the reports
+                        // indistinguishable -- to the reader, and to the queue that collapses repeats.
+                        warn_while_loading_settings(format!(
+                            "Error loading settings file {}: {err}",
+                            file::display_path(&path)
+                        ));
+                        None
+                    }
                 }
             })
             .collect::<Vec<_>>();
