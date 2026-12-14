@@ -12,7 +12,9 @@ echo shared-input >~/.input
 mkdir -p ~/.app
 echo shared-settings >~/.app/settings.conf
 echo shared-cache >~/.app/cache.conf
-assert_succeed "mise dot track ~/.input ~/.app ~/.config/mise/config.toml --yes"
+mkdir -p ~/.config/mise/conf.d
+printf '[env]\nSHARED = "1"\n' >~/.config/mise/conf.d/base.toml
+assert_succeed "mise dot track ~/.input ~/.app ~/.config/mise/config.toml ~/.config/mise/conf.d --yes"
 assert_succeed "mise dot origin set file://$origin --sync manual --yes"
 # committed straight into the repository, as no mise would save it
 git clone -q "$origin" "$PWD/broken-client"
@@ -48,3 +50,21 @@ assert "cat $home/.input" "shared-input"
 # the kept configuration does not declare ~/.app, which arrives all the same
 assert "cat $home/.app/settings.conf" "shared-settings"
 assert "cat $home/.app/cache.conf" "shared-cache"
+
+# Configuration taken alongside the kept one still has its sources checked: a
+# template whose source the repository lacks holds the setup.
+mkdir -p "$PWD/broken-client/config/conf.d"
+cat >"$PWD/broken-client/config/conf.d/render.toml" <<'TOML'
+[dotfiles."~/.rendered"]
+mode = "template"
+source = "templates/required.tera"
+TOML
+git -C "$PWD/broken-client" add config/conf.d/render.toml
+git -C "$PWD/broken-client" -c user.name=test -c user.email=test@example.com commit -qm 'template without its source'
+git -C "$PWD/broken-client" push -q origin main
+home="$(dirname "$HOME")/f"
+mkdir -p "$home/.config/mise"
+cp "$(dirname "$HOME")/e/.config/mise/config.toml" "$home/.config/mise/config.toml"
+assert_fail "machine bootstrap --adopt file://$origin --take-remote-all --keep-local $home/.config/mise/config.toml --yes --only dotfiles"
+assert_contains "machine dot status" "missing required source"
+assert_fail "test -e $home/.config/mise/conf.d/render.toml"

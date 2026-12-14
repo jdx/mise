@@ -918,9 +918,13 @@ fn prepare(
             // prospective set holds: a new machine's configuration, which
             // usually declares no dotfiles, would select none of them. Plan
             // with the repository's enrollment instead; the incoming
-            // configuration bodies above are still validated.
+            // configuration bodies above are still validated, and the
+            // sources the configuration as written requires are still
+            // checked below.
             let prospective = if keeps_configuration(status) {
-                tracked.clone()
+                let mut selected = tracked.clone();
+                selected.required_sources = prospective.required_sources;
+                selected
             } else {
                 prospective
             };
