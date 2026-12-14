@@ -6815,17 +6815,21 @@ It runs in the worktree's copy of the directory mise was started from (not a tas
         arg <CMD>
     }
     flag --all help="Open the task picker with tasks from every project in the monorepo" conflicts=--affected
-    flag --global help="Open the task picker with only the global tasks" {
+    flag --global help="Use only the global tasks" {
         long_help #"""
-Open the task picker with only the global tasks
+Use only the global tasks
+
+A task you name is looked up among the global tasks, so it runs even when the project has a task of the same name. With no task name, opens the task picker.
 
 Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`.
 """#
         conflicts "--affected" "--tag" "--no-global"
     }
-    flag --no-global help="Open the task picker without the global tasks" {
+    flag --no-global help="Leave out the global tasks" {
         long_help #"""
-Open the task picker without the global tasks
+Leave out the global tasks
+
+A task you name is looked up without the global tasks. With no task name, opens the task picker.
 
 Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`. Combine with `--all` or `--multi` to filter those pickers too.
 """#
@@ -8248,17 +8252,21 @@ It runs in the worktree's copy of the directory mise was started from (not a tas
             arg <CMD>
         }
         flag --all help="Open the task picker with tasks from every project in the monorepo" conflicts=--affected
-        flag --global help="Open the task picker with only the global tasks" {
+        flag --global help="Use only the global tasks" {
             long_help #"""
-Open the task picker with only the global tasks
+Use only the global tasks
+
+A task you name is looked up among the global tasks, so it runs even when the project has a task of the same name. With no task name, opens the task picker.
 
 Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`.
 """#
             conflicts "--affected" "--tag" "--no-global"
         }
-        flag --no-global help="Open the task picker without the global tasks" {
+        flag --no-global help="Leave out the global tasks" {
             long_help #"""
-Open the task picker without the global tasks
+Leave out the global tasks
+
+A task you name is looked up without the global tasks. With no task name, opens the task picker.
 
 Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`. Combine with `--all` or `--multi` to filter those pickers too.
 """#

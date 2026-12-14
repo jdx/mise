@@ -1305,6 +1305,7 @@ mod tests {
             Vec::new(),
             vec![("TARGET".to_string(), value.to_string())],
             crate::task::TaskRunPhase::Normal,
+            false,
         )
     }
 
