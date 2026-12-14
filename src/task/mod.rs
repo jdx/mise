@@ -501,6 +501,10 @@ pub struct Task {
     pub raw_sources: Option<Vec<String>>,
     /// Effective environment for deferred source/output path templates.
     pub(crate) raw_path_env: Option<BTreeMap<String, String>>,
+    /// The template context the task's templates rendered with as it loaded. A caller that
+    /// runs no command renders the templates deferred until the arguments are known with it,
+    /// rather than evaluate the task's `vars` and `env` a second time.
+    pub(crate) loaded_tera_ctx: Option<Arc<tera::Context>>,
     pub watch: Option<TaskWatchOptions>,
     pub outputs: TaskOutputs,
     /// Experimental local artifact cache configuration.
@@ -3536,6 +3540,9 @@ impl Task {
         if self.raw_path_env.is_none() {
             self.raw_path_env = other.raw_path_env;
         }
+        if self.loaded_tera_ctx.is_none() {
+            self.loaded_tera_ctx = other.loaded_tera_ctx;
+        }
         if other.watch.is_some() {
             self.watch = other.watch;
         }
@@ -3676,6 +3683,9 @@ impl Task {
         self.raw_path_env = tera_ctx
             .get("env")
             .and_then(|value| serde::Deserialize::deserialize(value.clone()).ok());
+        if self.has_usage_runtime_templates() {
+            self.loaded_tera_ctx = Some(Arc::new(tera_ctx.clone()));
+        }
         for a in &mut self.aliases {
             if contains_template_syntax(a) {
                 *a = render_str(&mut tera, a, &tera_ctx)?;
@@ -3829,10 +3839,17 @@ impl Task {
         }
         let config_root = self.config_root.clone().unwrap_or_default();
         let mut tera = get_tera(Some(&config_root));
-        // The context loading the task rendered its other templates with, so it is built as it
-        // was there, also for a caller that runs no command of its own. Only a template that
-        // itself calls `exec()` is refused below.
-        let mut tera_ctx = Box::pin(crate::tera::with_exec(self.tera_ctx(config))).await?;
+        // A caller that runs no command gets the context the task loaded with, rather than
+        // have its `vars` and `env` evaluated again, which could run their `exec()` twice.
+        let mut tera_ctx = match (crate::tera::exec_refused(), &self.loaded_tera_ctx) {
+            (Some(_), Some(loaded)) => tera::Context::clone(loaded),
+            _ => match self.tera_ctx(config).await {
+                Ok(ctx) => ctx,
+                // No context to render with: the templates stay as they were written.
+                Err(err) if exec_was_refused(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            },
+        };
         if (has_usage_sources || has_usage_outputs)
             && let Some(env) = &self.raw_path_env
         {
@@ -4540,6 +4557,7 @@ impl Default for Task {
             sources: vec![],
             raw_sources: None,
             raw_path_env: None,
+            loaded_tera_ctx: None,
             watch: None,
             outputs: Default::default(),
             cache: Default::default(),
@@ -5032,7 +5050,12 @@ fn render_task_daemons(
         if !contains_template_syntax(name) || (skip_usage && tera_template_has_usage_ref(name)) {
             continue;
         }
-        *name = render_str(tera, name, ctx)?;
+        match render_str(tera, name, ctx) {
+            Ok(rendered) => *name = rendered,
+            // Kept as it was written when it calls `exec()` where no command runs.
+            Err(err) if exec_was_refused(&err) => {}
+            Err(err) => return Err(err.into()),
+        }
     }
     Ok(())
 }

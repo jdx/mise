@@ -177,7 +177,7 @@ run = "true"
 
 [tasks.deferred_vars_exec]
 usage = 'arg "<name>"'
-vars = { X = "{{ exec(command='echo x') }}" }
+vars = { X = "{{ exec(command='echo ran >>count-vars; echo x') }}" }
 sources = ["{{config_root}}/{{usage.name}}.in"]
 outputs = ["{{usage.name}}.out", "{{usage.name}}-{{vars.X}}.out"]
 depends = ["compile {{usage.name}}", "compile {{vars.X}}", "compile {{usage.name}}{{vars.X}}"]
@@ -262,6 +262,15 @@ assert "ls | grep -c '^ran-' || true" "0"
 mise tasks plan --json deferred_vars_exec app >plan.json
 assert "jq -c '[.tasks[] | [.name, .args]]' plan.json" '[["deferred_vars_exec",["app"]],["compile",["app"]],["compile",["x"]],["compile",["appx"]]]'
 assert "jq -c '.tasks[0] | [.sources.patterns, .outputs.patterns, .unresolved]' plan.json" "[[\"$PWD/app.in\"],[\"app.out\",\"app-x.out\"],[]]"
+
+# Planning does not evaluate those `vars` again: their command runs as often as for a
+# command that only loads the tasks.
+rm -f count-vars
+mise tasks ls >/dev/null
+loaded="$(wc -l <count-vars)"
+rm -f count-vars
+mise tasks plan deferred_vars_exec app >/dev/null
+assert "wc -l <count-vars" "$loaded"
 
 # The text form keeps argument boundaries.
 assert_contains "mise tasks plan compile 'a b'" "compile 'a b'"
