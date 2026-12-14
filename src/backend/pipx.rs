@@ -1121,6 +1121,9 @@ impl Backend for PIPXBackend {
             cmd = cmd.args(user_args);
             cmd.execute()?;
         } else {
+            #[cfg(unix)]
+            close_to_other_accounts(&tv)?;
+
             // pipx forwards install `--pip-args` into shared-library bootstrap
             // (`pip install --upgrade pip>=23.1`), not just the package install. When mise
             // passes `--uploaded-prior-to`, bootstrap pip from ensurepip may not understand
@@ -1178,6 +1181,8 @@ impl Backend for PIPXBackend {
                         self.ba()
                     );
                 }
+                #[cfg(unix)]
+                warn_about_shared_write_access(&tv.install_path());
                 return Err(err);
             }
         }
@@ -1814,6 +1819,10 @@ impl PIPXBackend {
         for arg in args {
             cmd = cmd.arg(arg);
         }
+        // pipx refuses to use what other accounts can write to, and under a umask
+        // like Ubuntu's 002 the directories it creates would be exactly that.
+        #[cfg(unix)]
+        let cmd = cmd.mask_umask(0o022);
         cmd.with_pr(pr)
             .envs(ts.env_with_path_without_tools(config).await?)
             .env_values(tv.install_env())
@@ -2227,6 +2236,74 @@ fn ensure_minor_version_symlink(installs_dir: &Path, full_version_path: &Path) -
     }
 
     Ok(())
+}
+
+/// Take group and other write access off the directories mise made for this tool
+/// alone, which pipx would otherwise reject. Directories other tools share, such
+/// as the installs directory, keep the permissions the user gave them.
+#[cfg(unix)]
+fn close_to_other_accounts(tv: &ToolVersion) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let install_path = tv.install_path();
+    // The legacy layout, `--shared` and `--system` have a directory for the tool
+    // above the version. The parent of an `install-into` destination is the
+    // user's, and the identity layout's is shared, whatever either is called.
+    let tool_dir = install_path.parent().filter(|parent| {
+        !tv.install_path_is_exact
+            && !crate::install_layout::resolver::is_primary_install(&install_path)
+            && parent.file_name() == Some(tv.ba().tool_dir_name().as_ref())
+    });
+    for dir in tool_dir.into_iter().chain([install_path.as_path()]) {
+        let mode = dir.metadata()?.permissions().mode();
+        if mode & 0o022 != 0
+            && let Err(err) =
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode & !0o022))
+        {
+            debug!(
+                "failed to remove write access from {}: {err}",
+                dir.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The directories on the way to `path` that group or others can write to. A
+/// sticky directory does not count: it protects what others own in it.
+#[cfg(unix)]
+fn shared_write_ancestors(path: &Path) -> Vec<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    path.ancestors()
+        .skip(1)
+        .filter(|dir| {
+            dir.metadata().is_ok_and(|metadata| {
+                let mode = metadata.permissions().mode();
+                mode & 0o022 != 0 && mode & 0o1000 == 0
+            })
+        })
+        .map(Path::to_path_buf)
+        .collect()
+}
+
+/// Explain a failed `pipx install` that pipx's permission check may be behind.
+/// mise leaves these directories alone, so the user has to change them.
+#[cfg(unix)]
+fn warn_about_shared_write_access(install_path: &Path) {
+    // Outermost first, the order they are read in a path.
+    let dirs = shared_write_ancestors(install_path)
+        .iter()
+        .rev()
+        .map(|dir| shell_words::quote(&dir.to_string_lossy()).into_owned())
+        .join(" ");
+    if !dirs.is_empty() {
+        warn!(
+            "pipx may refuse to install below a directory that group or others can write to. \
+             If that is why it failed, run:\n  chmod g-w,o-w {dirs}"
+        );
+    }
 }
 
 /// The directories under an install path that may hold a virtualenv. uv and pipx
