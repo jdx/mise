@@ -2909,26 +2909,41 @@ fn env_token(var_name: &'static str, host: &str) -> Option<(String, TokenSource)
     if oauth::host_matches_api_host(canonical_token_host(host), &api_host) {
         return Some((token, TokenSource::GithubOauth));
     }
-    replaced_env_value(var_name)
-        .map(|replaced| replaced.trim().to_string())
-        .filter(|replaced| !replaced.is_empty())
-        .filter(|replaced| oauth::exported_token_api_host(var_name, replaced).is_none())
-        .map(|replaced| (replaced, TokenSource::EnvVar(var_name)))
+    replaced_env_token(var_name).map(|replaced| (replaced, TokenSource::EnvVar(var_name)))
 }
 
-/// What `var_name` held before mise put its own value there: the user's
-/// `GITHUB_TOKEN` that the OAuth export replaced in an activated shell.
-fn replaced_env_value(var_name: &str) -> Option<String> {
+/// The token the user had in `var_name` before mise put its OAuth export
+/// there: a personal `GITHUB_TOKEN` in the shell that was activated.
+///
+/// The value under the export can be an older export instead of a token the
+/// user set. `eval "$(mise env)"` leaves a token and its marker in the shell
+/// with nothing recording that mise set them, so a later `mise exec`, whose
+/// token has been refreshed since, finds the older one as the value it replaced.
+/// That one is described by the marker that was replaced with it, not by the
+/// marker of the current export, and it is not a token for every host either.
+fn replaced_env_token(var_name: &str) -> Option<String> {
+    let replaced = pristine_env_var(var_name)?.trim().to_string();
+    if replaced.is_empty() {
+        return None;
+    }
+    let is_an_export = oauth::exported_token_api_host(var_name, &replaced).is_some()
+        || pristine_env_var(oauth::EXPORT_MARKER_ENV)
+            .is_some_and(|marker| oauth::marker_describes(&marker, var_name, &replaced));
+    (!is_an_export).then_some(replaced)
+}
+
+/// A variable of the environment as it was before mise changed it.
+fn pristine_env_var(name: &str) -> Option<String> {
     // The pristine environment is computed once per process, and tests change
     // the variables it is computed from.
     if crate::testing::in_tests() {
-        return test_support::REPLACED_ENV_OVERRIDE
+        return test_support::PRISTINE_ENV_OVERRIDE
             .read()
             .ok()?
-            .get(var_name)
+            .get(name)
             .cloned();
     }
-    env::PRISTINE_ENV.get(var_name).cloned()
+    env::PRISTINE_ENV.get(name).cloned()
 }
 
 /// Resolve the GitHub token from a full API base URL (e.g., "https://api.github.com").
@@ -3206,9 +3221,10 @@ pub mod test_support {
     pub static TOKENS_FILE_OVERRIDE: RwLock<Option<HashMap<String, String>>> = RwLock::new(None);
 
     /// Stands in for the pristine environment in [`super::resolve_token`]: what a
-    /// token variable held before mise replaced it with its OAuth export.
+    /// token variable, and the marker beside it, held before mise replaced them
+    /// with its OAuth export.
     /// Hold [`super::TEST_ENV_LOCK`] while mutating; always clear before returning.
-    pub static REPLACED_ENV_OVERRIDE: RwLock<BTreeMap<String, String>> =
+    pub static PRISTINE_ENV_OVERRIDE: RwLock<BTreeMap<String, String>> =
         RwLock::new(BTreeMap::new());
 
     pub fn lookup_tokens_file_override(lookup_hosts: &[&str]) -> Option<String> {

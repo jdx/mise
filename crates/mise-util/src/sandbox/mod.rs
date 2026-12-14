@@ -1211,6 +1211,27 @@ mod tests {
         let filtered = deny.filter_env(&env);
         assert!(!filtered.contains_key("GITHUB_TOKEN"));
         assert!(!filtered.contains_key(EXPORT_MARKER_ENV));
+
+        // Two exports under different names: each allowed one keeps its binding.
+        insert_export(
+            &mut env,
+            "MISE_GITHUB_TOKEN",
+            "github.mycompany.com",
+            "ghu-other",
+        );
+        let both = SandboxConfig {
+            deny_env: true,
+            allow_env: vec!["GITHUB_TOKEN".to_string(), "MISE_GITHUB_TOKEN".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            both.filter_env(&env).get(EXPORT_MARKER_ENV),
+            env.get(EXPORT_MARKER_ENV)
+        );
+        let one = allow.filter_env(&env);
+        let marker = one.get(EXPORT_MARKER_ENV).expect("the marker is kept");
+        assert!(marker.ends_with(":GITHUB_TOKEN:api.github.com"), "{marker}");
+        assert!(!marker.contains("MISE_GITHUB_TOKEN"), "{marker}");
     }
 
     #[test]

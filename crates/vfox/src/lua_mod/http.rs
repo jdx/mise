@@ -138,17 +138,24 @@ fn into_headers(table: &Table) -> Result<HeaderMap> {
     Ok(map)
 }
 
-fn github_token(lua: &Lua) -> Option<String> {
-    github_token_with_env(lua, &|key| std::env::var(key).ok())
+/// The GitHub token for a request to the API at `host`.
+fn github_token(lua: &Lua, host: &str) -> Option<String> {
+    github_token_with_env(lua, host, &|key| std::env::var(key).ok())
 }
 
-fn github_token_with_env(lua: &Lua, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+fn github_token_with_env(
+    lua: &Lua,
+    host: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
     let resolver = lua
         .named_registry_value::<mlua::Function>("github_token_fn")
         .ok();
+    // The resolver is asked about the host of this request: the token for
+    // github.com is not the token for `api.<tenant>.ghe.com`.
     let resolve = resolver
         .as_ref()
-        .map(|resolver| move || resolver.call::<String>(()).ok());
+        .map(|resolver| move || resolver.call::<String>(host).ok());
     let configured = lua.named_registry_value::<String>("github_token").ok();
     choose_github_token(
         resolve
@@ -183,7 +190,7 @@ fn add_default_headers(lua: &Lua, url: &str, mut headers: HeaderMap) -> HeaderMa
         && url.port().is_none()
         && (host == "api.github.com" || (host.starts_with("api.") && host.ends_with(".ghe.com")));
 
-    if is_api && let Some(token) = github_token(lua) {
+    if is_api && let Some(token) = github_token(lua, host) {
         if let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) {
             headers.insert(AUTHORIZATION, value);
         }

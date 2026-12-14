@@ -343,10 +343,15 @@ impl Vfox {
                 && let Some(repo) = &attestation.github_repo
             {
                 // Through the application's resolver when it set one, as for
-                // the Lua http module: see `choose_github_token`.
+                // the Lua http module: see `choose_github_token`. Attestations
+                // are read from github.com's API.
+                let resolve = self
+                    .github_token_resolver
+                    .as_deref()
+                    .map(|resolve| move || resolve("api.github.com"));
                 let token = crate::http::choose_github_token(
-                    self.github_token_resolver
-                        .as_deref()
+                    resolve
+                        .as_ref()
                         .map(|resolve| resolve as &dyn Fn() -> Option<String>),
                     self.github_token.as_deref(),
                     &|key| std::env::var(key).ok(),

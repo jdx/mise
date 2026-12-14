@@ -67,6 +67,17 @@ assert_contains "printenv $MARKER" ":GITHUB_TOKEN:127.0.0.1"
 assert_token_stays_with_its_host ""
 assert_token_stays_with_its_host "mise x --"
 
+# `mise exec` keeps what the shell exported. When it exports under another name
+# for one command, the shell's export keeps its binding beside the new one, in a
+# sandbox that lets both through too
+OTHER_NAME="MISE_GITHUB_OAUTH_EXPORT_ENV=MISE_GITHUB_TOKEN"
+assert "$OTHER_NAME mise x -- printenv GITHUB_TOKEN MISE_GITHUB_TOKEN" "ghu-native-oauth-token
+ghu-native-oauth-token"
+assert_contains "$OTHER_NAME mise x -- printenv $MARKER" ":GITHUB_TOKEN:127.0.0.1"
+assert_contains "$OTHER_NAME mise x -- printenv $MARKER" ":MISE_GITHUB_TOKEN:127.0.0.1"
+assert_token_stays_with_its_host "$OTHER_NAME mise x --"
+assert "$OTHER_NAME mise x --allow-env GITHUB_TOKEN --allow-env MISE_GITHUB_TOKEN -- mise token github github.com" "github.com: (none)"
+
 # A token the user sets there is theirs: it applies to every host and beats the
 # per-host sources, as documented
 assert "GITHUB_TOKEN=personal-token mise token github ghe.example.com --unmask" "ghe.example.com: personal-token (source: GITHUB_TOKEN)"
@@ -110,3 +121,30 @@ unset GITHUB_TOKEN
 # A sandbox that lets only GITHUB_TOKEN through keeps the token bound
 assert "mise x --deny-env --allow-env GITHUB_TOKEN -- printenv GITHUB_TOKEN" "ghu-native-oauth-token"
 assert "mise x --deny-env --allow-env GITHUB_TOKEN -- mise token github github.com" "github.com: (none)"
+
+# A shell that evals `mise env` keeps the token and its marker with no record
+# that mise set them. Once the token is refreshed, `mise exec` replaces both, and
+# the older token it replaced is not the user's token for every host.
+eval "$(mise env --shell bash)"
+assert "printenv GITHUB_TOKEN" "ghu-native-oauth-token"
+sed -i 's/^expires_at = .*/expires_at = "2000-01-01T00:00:00Z"/' "$MISE_STATE_DIR/github-oauth-tokens.toml"
+assert "mise x -- printenv GITHUB_TOKEN" "ghu-native-oauth-token-refreshed"
+assert "printenv GITHUB_TOKEN" "ghu-native-oauth-token"
+assert "mise x -- mise token github 127.0.0.1 --unmask" "127.0.0.1: ghu-native-oauth-token-refreshed (source: GitHub OAuth)"
+assert "mise x -- mise token github github.com" "github.com: (none)"
+assert "mise x -- mise token github ghe.example.com --unmask" "ghe.example.com: ghe-toml-token (source: github_tokens.toml)"
+
+# With the export moved to another variable, the token that shell still holds in
+# GITHUB_TOKEN keeps its binding beside the new one, in a sandbox too
+export MISE_GITHUB_OAUTH_EXPORT_ENV=MISE_GITHUB_TOKEN
+assert "mise x -- printenv GITHUB_TOKEN" "ghu-native-oauth-token"
+assert "mise x -- printenv MISE_GITHUB_TOKEN" "ghu-native-oauth-token-refreshed"
+assert_contains "mise x -- printenv $MARKER" ":GITHUB_TOKEN:127.0.0.1,"
+assert_contains "mise x -- printenv $MARKER" ":MISE_GITHUB_TOKEN:127.0.0.1"
+assert_token_stays_with_its_host_refreshed() {
+  assert "$1 mise token github 127.0.0.1 --unmask" "127.0.0.1: ghu-native-oauth-token-refreshed (source: GitHub OAuth)"
+  assert "$1 mise token github github.com" "github.com: (none)"
+  assert "$1 mise token github ghe.example.com --unmask" "ghe.example.com: ghe-toml-token (source: github_tokens.toml)"
+}
+assert_token_stays_with_its_host_refreshed "mise x --"
+assert "mise x --allow-env GITHUB_TOKEN --allow-env MISE_GITHUB_TOKEN -- mise token github github.com" "github.com: (none)"

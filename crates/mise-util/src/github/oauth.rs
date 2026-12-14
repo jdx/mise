@@ -136,6 +136,7 @@ pub fn cached_access_token_for_host(host: &str) -> Option<String> {
 
 /// Set next to the token [`inject_token_env`] exports, so a later mise in that
 /// environment can tell its own export from a token the user set. The value is
+/// one binding per exported token, separated by commas:
 /// `<sha256 of the token>:<variable name>:<API host the token was issued for>`.
 ///
 /// The variables mise reads a GitHub token from apply to every host, and the
@@ -143,25 +144,75 @@ pub fn cached_access_token_for_host(host: &str) -> Option<String> {
 /// activated shell, `mise exec` or a task would send the token it exported
 /// itself to every other GitHub host it talks to.
 ///
-/// The digest ties the marker to one value: once the variable holds anything
+/// The digest ties a binding to one value: once the variable holds anything
 /// else (the user set their own token, a refresh has not reached this shell
-/// yet), the marker no longer describes it and changes nothing.
+/// yet), the binding no longer describes it and changes nothing.
+///
+/// There is usually one binding. A second one appears when an export mise does
+/// not track is already in the environment under another name: `eval "$(mise
+/// env)"` leaves a token and its marker in the shell, and after
+/// `github.oauth_export_env` changes, the next export must not take the marker
+/// away from that token.
 pub const EXPORT_MARKER_ENV: &str = "__MISE_GITHUB_OAUTH_EXPORT";
 
-fn export_marker(var_name: &str, api_host: &str, token: &str) -> String {
-    format!("{}:{var_name}:{api_host}", token_digest(token))
+const BINDING_SEPARATOR: &str = ",";
+
+/// The marker for `token` exported under `var_name`, keeping the bindings of
+/// `earlier` (the markers already in the environment) for other variables.
+fn export_marker(earlier: Option<&str>, var_name: &str, api_host: &str, token: &str) -> String {
+    let mut marker: Vec<String> = vec![];
+    for (digest, name, api_host) in earlier.into_iter().flat_map(bindings) {
+        let binding = format!("{digest}:{name}:{api_host}");
+        if !env::env_key_eq(name, var_name) && !marker.contains(&binding) {
+            marker.push(binding);
+        }
+    }
+    marker.push(format!("{}:{var_name}:{api_host}", token_digest(token)));
+    marker.join(BINDING_SEPARATOR)
+}
+
+/// The markers a command started now finds beside the tokens it inherits: the
+/// one in mise's own environment, and the one that environment had before an
+/// activated shell's mise changed it. An export under another name can come
+/// from either (`mise exec` keeps what its shell exported, `eval "$(mise env)"`
+/// is in both), so the bindings of both are carried over.
+fn inherited_markers() -> Option<String> {
+    let markers: Vec<String> = [
+        super::pristine_env_var(EXPORT_MARKER_ENV),
+        env::var(EXPORT_MARKER_ENV).ok(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!markers.is_empty()).then(|| markers.join(BINDING_SEPARATOR))
 }
 
 fn token_digest(token: &str) -> String {
     crate::hash::hash_sha256_to_str(token.trim())
 }
 
+/// The well-formed bindings of `marker`: digest, variable name and API host.
+fn bindings(marker: &str) -> impl Iterator<Item = (&str, &str, &str)> {
+    marker.split(BINDING_SEPARATOR).filter_map(|binding| {
+        let mut parts = binding.splitn(3, ':');
+        let (digest, name, api_host) = (parts.next()?, parts.next()?, parts.next()?);
+        (!digest.is_empty() && !name.is_empty() && !api_host.is_empty())
+            .then_some((digest, name, api_host))
+    })
+}
+
 /// The API host named by `marker`, when it describes `value` held in `var_name`.
 fn marker_api_host<'a>(marker: &'a str, var_name: &str, value: &str) -> Option<&'a str> {
-    let mut parts = marker.splitn(3, ':');
-    let (digest, name, api_host) = (parts.next()?, parts.next()?, parts.next()?);
-    (env::env_key_eq(name, var_name) && !api_host.is_empty() && digest == token_digest(value))
-        .then_some(api_host)
+    let value_digest = token_digest(value);
+    bindings(marker)
+        .find(|(digest, name, _)| env::env_key_eq(name, var_name) && *digest == value_digest)
+        .map(|(_, _, api_host)| api_host)
+}
+
+/// Whether `marker` describes `value` held in `var_name`, that is, whether the
+/// value is an OAuth token mise exported together with that marker.
+pub fn marker_describes(marker: &str, var_name: &str, value: &str) -> bool {
+    marker_api_host(marker, var_name, value).is_some()
 }
 
 /// The API host an environment variable's token is bound to, when `value` is the
@@ -172,30 +223,35 @@ pub fn exported_token_api_host(var_name: &str, value: &str) -> Option<String> {
     marker_api_host(&marker, var_name, value).map(str::to_string)
 }
 
-/// Keeps the marker with the token in an environment that was filtered down to
-/// `kept` (a sandbox's `deny_env`): a child that is handed the exported token
-/// without it would take the token for one the user set. `env` is what was
-/// filtered; a token `kept` took from mise's own environment is described by the
-/// marker there.
+/// Keeps the marker with the tokens in an environment that was filtered down to
+/// `kept` (a sandbox's `deny_env`): a child that is handed an exported token
+/// without its binding would take the token for one the user set. `env` is what
+/// was filtered. A token `kept` took from mise's own environment is described by
+/// the marker there, so the bindings of both markers that describe a kept token
+/// are kept.
 pub fn keep_export_marker(
     env: &std::collections::BTreeMap<String, String>,
     kept: &mut std::collections::BTreeMap<String, String>,
 ) {
-    if kept.contains_key(EXPORT_MARKER_ENV) {
-        return;
+    let markers = [
+        env.get(EXPORT_MARKER_ENV).cloned(),
+        env::var(EXPORT_MARKER_ENV).ok(),
+    ];
+    let mut needed: Vec<String> = vec![];
+    for (digest, name, api_host) in markers.iter().flatten().flat_map(|marker| bindings(marker)) {
+        let binding = format!("{digest}:{name}:{api_host}");
+        let describes_a_kept_token = kept
+            .iter()
+            .any(|(kept_name, value)| marker_describes(&binding, kept_name, value));
+        if describes_a_kept_token && !needed.contains(&binding) {
+            needed.push(binding);
+        }
     }
-    let describes_a_kept_token = |marker: &String| {
-        kept.iter()
-            .any(|(name, value)| marker_api_host(marker, name, value).is_some())
-    };
-    let marker = env
-        .get(EXPORT_MARKER_ENV)
-        .cloned()
-        .into_iter()
-        .chain(env::var(EXPORT_MARKER_ENV).ok())
-        .find(describes_a_kept_token);
-    if let Some(marker) = marker {
-        kept.insert(EXPORT_MARKER_ENV.to_string(), marker);
+    if !needed.is_empty() {
+        kept.insert(
+            EXPORT_MARKER_ENV.to_string(),
+            needed.join(BINDING_SEPARATOR),
+        );
     }
 }
 
@@ -221,14 +277,22 @@ pub fn inject_token_env(env: &mut EnvMap) {
         warn_on_refresh_failure: false,
         ..Default::default()
     }) {
-        insert_export(env, var_name, &host, &token);
+        // This marker replaces the ones the environment already has.
+        let earlier = inherited_markers();
+        insert_export(env, earlier.as_deref(), var_name, &host, &token);
     }
 }
 
-fn insert_export(env: &mut EnvMap, var_name: &str, api_host: &str, token: &str) {
+fn insert_export(
+    env: &mut EnvMap,
+    earlier_marker: Option<&str>,
+    var_name: &str,
+    api_host: &str,
+    token: &str,
+) {
     env.insert(
         EXPORT_MARKER_ENV.to_string(),
-        export_marker(var_name, api_host, token),
+        export_marker(earlier_marker, var_name, api_host, token),
     );
     env.insert(var_name.to_string(), token.to_string());
 }
@@ -1194,9 +1258,11 @@ pub mod test_support {
     }
 
     /// What [`inject_token_env`] adds for `token`, issued for `api_host` and
-    /// exported under `var_name`.
+    /// exported under `var_name`, to an environment that holds `env`: an export
+    /// already there under another name keeps its binding.
     pub fn insert_export(env: &mut EnvMap, var_name: &str, api_host: &str, token: &str) {
-        super::insert_export(env, var_name, api_host, token);
+        let earlier = env.get(EXPORT_MARKER_ENV).cloned();
+        super::insert_export(env, earlier.as_deref(), var_name, api_host, token);
     }
 }
 
@@ -1623,8 +1689,58 @@ expires_at = "2099-01-01T00:00:00Z"
     }
 
     #[test]
+    fn export_marker_keeps_the_bindings_of_exports_under_other_names() {
+        let first = export_marker(None, "GITHUB_TOKEN", "api.github.com", "ghu-first");
+        let host = |marker: &str, var_name, value| {
+            marker_api_host(marker, var_name, value).map(str::to_string)
+        };
+
+        // `oauth_export_env` changed: the token still in GITHUB_TOKEN stays bound.
+        let both = export_marker(
+            Some(&first),
+            "MISE_GITHUB_TOKEN",
+            "github.mycompany.com",
+            "ghu-second",
+        );
+        assert_eq!(
+            host(&both, "GITHUB_TOKEN", "ghu-first").as_deref(),
+            Some("api.github.com")
+        );
+        assert_eq!(
+            host(&both, "MISE_GITHUB_TOKEN", "ghu-second").as_deref(),
+            Some("github.mycompany.com")
+        );
+        assert_eq!(host(&both, "GITHUB_TOKEN", "ghu-second"), None);
+        assert_eq!(host(&both, "MISE_GITHUB_TOKEN", "ghu-first"), None);
+        assert!(!both.contains("ghu-"), "{both}");
+
+        // A new export under the same name replaces its binding, so the marker
+        // does not grow with every refresh.
+        let refreshed = export_marker(Some(&both), "GITHUB_TOKEN", "api.github.com", "ghu-third");
+        assert_eq!(bindings(&refreshed).count(), 2);
+        assert_eq!(host(&refreshed, "GITHUB_TOKEN", "ghu-first"), None);
+        assert_eq!(
+            host(&refreshed, "GITHUB_TOKEN", "ghu-third").as_deref(),
+            Some("api.github.com")
+        );
+        assert_eq!(
+            host(&refreshed, "MISE_GITHUB_TOKEN", "ghu-second").as_deref(),
+            Some("github.mycompany.com")
+        );
+
+        // Whatever else an earlier marker holds is dropped, and a binding that
+        // two markers share is kept once.
+        let cleaned = export_marker(Some("junk,,a:b,::"), "GITHUB_TOKEN", "api.github.com", "t");
+        assert_eq!(bindings(&cleaned).count(), 1);
+        assert!(!cleaned.contains("junk"), "{cleaned}");
+        let twice = format!("{first},{first}");
+        let merged = export_marker(Some(&twice), "MISE_GITHUB_TOKEN", "api.github.com", "t");
+        assert_eq!(bindings(&merged).count(), 2);
+    }
+
+    #[test]
     fn export_marker_describes_one_value_of_one_variable() {
-        let marker = export_marker("GITHUB_TOKEN", "api.github.com", "ghu-token");
+        let marker = export_marker(None, "GITHUB_TOKEN", "api.github.com", "ghu-token");
         let host = |var_name, value| marker_api_host(&marker, var_name, value);
 
         assert_eq!(host("GITHUB_TOKEN", "ghu-token"), Some("api.github.com"));
@@ -1635,7 +1751,7 @@ expires_at = "2099-01-01T00:00:00Z"
         assert_eq!(host("MISE_GITHUB_TOKEN", "ghu-token"), None);
 
         // An IPv6 API host keeps its colons.
-        let marker = export_marker("GH_TOKEN", "[::1]", "ghu-token");
+        let marker = export_marker(None, "GH_TOKEN", "[::1]", "ghu-token");
         assert_eq!(
             marker_api_host(&marker, "GH_TOKEN", "ghu-token"),
             Some("[::1]")
@@ -1685,7 +1801,7 @@ expires_at = "2099-01-01T00:00:00Z"
         let _lock = crate::testing::lock_ignoring_poison(&crate::github::TEST_ENV_LOCK);
         let mut process_env = crate::testing::EnvVarGuard::new();
         process_env.remove(EXPORT_MARKER_ENV);
-        let marker = export_marker("GITHUB_TOKEN", "api.github.com", "ghu-token");
+        let marker = export_marker(None, "GITHUB_TOKEN", "api.github.com", "ghu-token");
         let env = BTreeMap::from([
             ("GITHUB_TOKEN".to_string(), "ghu-token".to_string()),
             (EXPORT_MARKER_ENV.to_string(), marker.clone()),
@@ -1704,6 +1820,53 @@ expires_at = "2099-01-01T00:00:00Z"
             keep_export_marker(&env, &mut kept);
             assert!(!kept.contains_key(EXPORT_MARKER_ENV), "{kept:?}");
         }
+    }
+
+    /// Two exports can pass a filter: the one in the environment mise built, and
+    /// one an allowed name pulled in from mise's own environment, which only the
+    /// marker there describes. Each keeps its binding.
+    #[test]
+    fn a_filtered_environment_keeps_the_binding_of_every_kept_token() {
+        use std::collections::BTreeMap;
+
+        let _lock = crate::testing::lock_ignoring_poison(&crate::github::TEST_ENV_LOCK);
+        let inherited = export_marker(
+            None,
+            "MISE_GITHUB_TOKEN",
+            "github.mycompany.com",
+            "ghu-inherited",
+        );
+        let mut process_env = crate::testing::EnvVarGuard::new();
+        process_env.set(EXPORT_MARKER_ENV, &inherited);
+        let built = export_marker(None, "GITHUB_TOKEN", "api.github.com", "ghu-built");
+        let env = BTreeMap::from([
+            ("GITHUB_TOKEN".to_string(), "ghu-built".to_string()),
+            (EXPORT_MARKER_ENV.to_string(), built.clone()),
+        ]);
+        let api_host = |kept: &BTreeMap<String, String>, var_name: &str| {
+            let marker = kept.get(EXPORT_MARKER_ENV)?;
+            marker_api_host(marker, var_name, kept.get(var_name)?).map(str::to_string)
+        };
+
+        let mut kept = BTreeMap::from([
+            ("GITHUB_TOKEN".to_string(), "ghu-built".to_string()),
+            ("MISE_GITHUB_TOKEN".to_string(), "ghu-inherited".to_string()),
+        ]);
+        keep_export_marker(&env, &mut kept);
+        assert_eq!(
+            api_host(&kept, "GITHUB_TOKEN").as_deref(),
+            Some("api.github.com")
+        );
+        assert_eq!(
+            api_host(&kept, "MISE_GITHUB_TOKEN").as_deref(),
+            Some("github.mycompany.com")
+        );
+
+        // Only the inherited one passed: its binding alone is kept.
+        let mut kept =
+            BTreeMap::from([("MISE_GITHUB_TOKEN".to_string(), "ghu-inherited".to_string())]);
+        keep_export_marker(&env, &mut kept);
+        assert_eq!(kept.get(EXPORT_MARKER_ENV), Some(&inherited));
     }
 
     #[test]

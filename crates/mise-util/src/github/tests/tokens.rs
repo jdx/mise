@@ -295,9 +295,14 @@ fn test_a_token_the_user_set_still_applies_to_every_host() {
         assert_eq!(token_for(host), user_token, "{host}");
     }
 
-    // The export went to another variable, which mise does not read.
-    export_oauth_token("GH_TOKEN", "api.github.com", "ghp_user");
-    env::remove_var("GH_TOKEN");
+    // The export went to another variable, which mise does not read. Only the
+    // marker is set: the guard does not put `GH_TOKEN` back.
+    let mut exported = crate::env_diff::EnvMap::new();
+    oauth::test_support::insert_export(&mut exported, "GH_TOKEN", "api.github.com", "ghp_user");
+    env::set_var(
+        oauth::EXPORT_MARKER_ENV,
+        &exported[oauth::EXPORT_MARKER_ENV],
+    );
     for host in hosts {
         assert_eq!(token_for(host), user_token, "{host}");
     }
@@ -317,25 +322,31 @@ fn test_a_token_the_user_set_still_applies_to_every_host() {
     }
 }
 
+/// The environment before mise changed it, as [`pristine_env_var`] sees it in
+/// tests. Cleared on drop.
+struct PristineEnv;
+
+impl PristineEnv {
+    fn set(vars: impl IntoIterator<Item = (String, String)>) -> Self {
+        *test_support::PRISTINE_ENV_OVERRIDE.write().unwrap() = vars.into_iter().collect();
+        Self
+    }
+}
+
+impl Drop for PristineEnv {
+    fn drop(&mut self) {
+        test_support::PRISTINE_ENV_OVERRIDE.write().unwrap().clear();
+    }
+}
+
 /// In an activated shell the export replaces a `GITHUB_TOKEN` the user already
 /// had. For the hosts the OAuth token is not for, that replaced value is still
 /// the user's general token, as it is in a shell without the export.
 #[test]
 fn test_a_token_the_export_replaced_still_applies_to_other_hosts() {
-    struct Replaced;
-    impl Drop for Replaced {
-        fn drop(&mut self) {
-            test_support::REPLACED_ENV_OVERRIDE.write().unwrap().clear();
-        }
-    }
-
     let _guard = GithubTokenGuard::new();
     export_oauth_token("GITHUB_TOKEN", "github.mycompany.com", "ghu_enterprise");
-    let _replaced = Replaced;
-    test_support::REPLACED_ENV_OVERRIDE
-        .write()
-        .unwrap()
-        .insert("GITHUB_TOKEN".to_string(), " ghp_personal\n".to_string());
+    let _pristine = PristineEnv::set([("GITHUB_TOKEN".to_string(), " ghp_personal\n".to_string())]);
 
     assert_eq!(
         token_for("github.mycompany.com"),
@@ -348,20 +359,86 @@ fn test_a_token_the_export_replaced_still_applies_to_other_hosts() {
             TokenSource::EnvVar("GITHUB_TOKEN")
         ))
     );
+}
 
-    // Without activation there is nothing to go back to: the "replaced" value
-    // is the export itself, and it stays bound. (Whatever github.com gets
-    // instead comes from the sources after the variables.)
-    test_support::REPLACED_ENV_OVERRIDE
-        .write()
-        .unwrap()
-        .insert("GITHUB_TOKEN".to_string(), "ghu_enterprise".to_string());
-    assert_ne!(
-        token_for("api.github.com")
-            .map(|(token, _)| token)
-            .as_deref(),
-        Some("ghu_enterprise")
+/// What the export replaced can be an older export instead of a token the user
+/// set, and that one is not a token for every host either.
+#[test]
+fn test_an_export_that_replaced_an_older_export_stays_bound() {
+    let _guard = GithubTokenGuard::new();
+    let mut older = crate::env_diff::EnvMap::new();
+    oauth::test_support::insert_export(
+        &mut older,
+        "GITHUB_TOKEN",
+        "github.mycompany.com",
+        "ghu_before_refresh",
     );
+    let tokens_for_other_hosts = || {
+        ["github.com", "api.github.com", "api.octocorp.ghe.com"]
+            .map(|host| token_for(host).map(|(token, _)| token))
+    };
+
+    // `eval "$(mise env)"` put a token and its marker in the shell, the token was
+    // refreshed, and `mise exec` replaced both: the older pair is what it
+    // replaced. The older token matches the marker it came with, not the new one.
+    export_oauth_token("GITHUB_TOKEN", "github.mycompany.com", "ghu_refreshed");
+    let _pristine = PristineEnv::set(older);
+    assert_eq!(
+        token_for("github.mycompany.com"),
+        Some(("ghu_refreshed".to_string(), TokenSource::GithubOauth))
+    );
+    for token in tokens_for_other_hosts() {
+        assert_ne!(token.as_deref(), Some("ghu_before_refresh"));
+        assert_ne!(token.as_deref(), Some("ghu_refreshed"));
+    }
+
+    // Without activation there is nothing older: the "replaced" value is the
+    // export itself, under the marker both environments share.
+    let mut current = crate::env_diff::EnvMap::new();
+    oauth::test_support::insert_export(
+        &mut current,
+        "GITHUB_TOKEN",
+        "github.mycompany.com",
+        "ghu_refreshed",
+    );
+    let _pristine = PristineEnv::set(current);
+    for token in tokens_for_other_hosts() {
+        assert_ne!(token.as_deref(), Some("ghu_refreshed"));
+    }
+}
+
+/// Two exports can be in one environment: `eval "$(mise env)"` left one in the
+/// shell, `github.oauth_export_env` changed, and `mise exec` added the other.
+/// The marker binds both, so neither becomes a token for every host.
+#[test]
+fn test_two_exports_under_different_names_both_stay_bound() {
+    let _guard = GithubTokenGuard::new();
+    let mut exported = crate::env_diff::EnvMap::new();
+    oauth::test_support::insert_export(
+        &mut exported,
+        "GITHUB_TOKEN",
+        "api.github.com",
+        "ghu_left_by_mise_env",
+    );
+    oauth::test_support::insert_export(
+        &mut exported,
+        "MISE_GITHUB_TOKEN",
+        "api.github.com",
+        "ghu_from_mise_exec",
+    );
+    for (key, value) in exported {
+        env::set_var(key, value);
+    }
+
+    assert_eq!(
+        token_for("github.com"),
+        Some(("ghu_from_mise_exec".to_string(), TokenSource::GithubOauth))
+    );
+    for host in ["github.mycompany.com", "api.octocorp.ghe.com"] {
+        let token = token_for(host).map(|(token, _)| token);
+        assert_ne!(token.as_deref(), Some("ghu_left_by_mise_env"), "{host}");
+        assert_ne!(token.as_deref(), Some("ghu_from_mise_exec"), "{host}");
+    }
 }
 
 /// A marker left behind without its token supplies nothing.
