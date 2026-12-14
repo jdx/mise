@@ -5339,7 +5339,9 @@ pub trait Backend: Debug + Send + Sync {
                 // it was published, may have been dated on demand while the
                 // cutoff was applied. Without that, the versions this message
                 // exists to name are exactly the ones it cannot see.
-                if let Some(created_at) = on_demand_release_date(&backend, &v.version) {
+                if let Some(created_at) = on_demand_release_date(&backend, &v.version)
+                    .or_else(|| release_date_floor(&backend, &v.version))
+                {
                     v.created_at = Some(created_at);
                 }
                 v
@@ -5596,7 +5598,11 @@ pub trait Backend: Debug + Send + Sync {
         let tool = self.ba().short.clone();
         // Reuse an answer this run already paid for; the error message
         // below asks for the same versions again.
-        let created_at = match on_demand_release_date(&backend, candidate) {
+        let known = on_demand_release_date(&backend, candidate).or_else(|| {
+            release_date_floor(&backend, candidate)
+                .filter(|at_least| released_after(at_least, before))
+        });
+        let created_at = match known {
             Some(created_at) => Some(created_at),
             None => match self.fetch_version_created_at(config, candidate).await {
                 Ok(created_at) => {
@@ -5613,16 +5619,14 @@ pub trait Backend: Debug + Send + Sync {
                 Err(err)
                     if err
                         .downcast_ref::<PartialReleaseDate>()
-                        .is_some_and(|partial| {
-                            VersionInfo {
-                                created_at: Some(partial.at_least.clone()),
-                                ..Default::default()
-                            }
-                            .hidden_by_date(before)
-                        }) =>
+                        .is_some_and(|partial| released_after(&partial.at_least, before)) =>
                 {
-                    err.downcast_ref::<PartialReleaseDate>()
-                        .map(|partial| partial.at_least.clone())
+                    let at_least = err
+                        .downcast_ref::<PartialReleaseDate>()
+                        .map(|partial| partial.at_least.clone());
+                    // A later lookup may read nothing at all
+                    remember_release_date_floor(&backend, candidate, at_least.as_deref());
+                    at_least
                 }
                 Err(err) => {
                     // Allow a version whose date could not be read, the same as
@@ -9099,6 +9103,22 @@ mod latest_version_tests {
         );
         // 2.0.0 may be newer than the part that was read, so install says so
         assert!(unchecked_release(&backend.ba().short, "2.0.0").is_some());
+
+        // A later lookup that reads nothing still holds 3.0.0 back, but not under a cutoff
+        // the part that was read is older than.
+        let failing = partially_dated_backend("test-partial-date").with_failing_lazy_dates();
+        for (before, expected) in [("2025-06-01", "2.0.0"), ("2026-06-01", "3.0.0")] {
+            let picked = failing
+                .latest_version(
+                    &config,
+                    Some("latest".to_string()),
+                    Some(parse_into_timestamp(before).unwrap()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(picked.as_deref(), Some(expected), "{before}");
+        }
+        assert!(unchecked_release(&failing.ba().short, "3.0.0").is_some());
     }
 
     #[tokio::test]
@@ -10866,11 +10886,37 @@ fn plausible_publish_time(
     published
 }
 
+/// Lower bounds from a [`PartialReleaseDate`] that held a version back. Kept apart from the
+/// exact dates: one holds the version back under a cutoff it is after, and says nothing under a
+/// later one.
+static RELEASE_DATE_FLOORS: LazyLock<Mutex<OnDemandReleaseDates>> = LazyLock::new(Default::default);
+
+fn released_after(created_at: &str, before: Timestamp) -> bool {
+    VersionInfo {
+        created_at: Some(created_at.to_string()),
+        ..Default::default()
+    }
+    .hidden_by_date(before)
+}
+
 fn remember_on_demand_release_date(backend: &str, version: &str, created_at: Option<&str>) {
+    remember_release_date(&ON_DEMAND_RELEASE_DATES, backend, version, created_at);
+}
+
+fn remember_release_date_floor(backend: &str, version: &str, at_least: Option<&str>) {
+    remember_release_date(&RELEASE_DATE_FLOORS, backend, version, at_least);
+}
+
+fn remember_release_date(
+    dates: &Mutex<OnDemandReleaseDates>,
+    backend: &str,
+    version: &str,
+    created_at: Option<&str>,
+) {
     let Some(created_at) = created_at else {
         return;
     };
-    if let Ok(mut dates) = ON_DEMAND_RELEASE_DATES.lock() {
+    if let Ok(mut dates) = dates.lock() {
         evict_oldest_release_dates(&mut dates, ON_DEMAND_RELEASE_DATE_LIMIT);
         dates.insert(
             (backend.to_string(), version.to_string()),
@@ -10972,7 +11018,19 @@ pub(crate) fn warn_if_release_date_unchecked(ba: &BackendArg, version: &str) {
 }
 
 fn on_demand_release_date(backend: &str, version: &str) -> Option<String> {
-    ON_DEMAND_RELEASE_DATES
+    cached_release_date(&ON_DEMAND_RELEASE_DATES, backend, version)
+}
+
+fn release_date_floor(backend: &str, version: &str) -> Option<String> {
+    cached_release_date(&RELEASE_DATE_FLOORS, backend, version)
+}
+
+fn cached_release_date(
+    dates: &Mutex<OnDemandReleaseDates>,
+    backend: &str,
+    version: &str,
+) -> Option<String> {
+    dates
         .lock()
         .ok()?
         .get(&(backend.to_string(), version.to_string()))
