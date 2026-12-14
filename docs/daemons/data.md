@@ -122,6 +122,12 @@ prompt shows how many state directories it removes, their total size, and how
 many provider databases it drops, and it defaults to no. Removal cannot be
 undone, so back up any data you want to keep.
 
+A daemon you remove from a project's configuration stays in `mise daemons ls`
+while pitchfork still knows about it, so you can check on it and stop it. To
+clear it, stop it, run `mise daemons register` to update the registered
+configuration, then run `pitchfork clean` to remove pitchfork's record of the
+stopped daemon. Its data is not deleted.
+
 State for projects that still exist is kept, even if they no longer declare any
 daemons. `mise daemons start` prints a reminder when it finds state that prune
 would remove; it does not delete anything itself.
