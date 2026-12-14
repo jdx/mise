@@ -2,3 +2,6 @@ backends = ["aqua:kubernetes-sigs/kind"]
 description = "Kubernetes IN Docker - local clusters for testing Kubernetes"
 test = { cmd = "kind --version", expected = "kind version {{version}}" }
 version_order = "semver"
+
+[completions]
+kind = "kind completion {shell}"

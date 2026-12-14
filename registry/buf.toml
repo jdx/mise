@@ -2,3 +2,6 @@ backends = ["aqua:bufbuild/buf"]
 description = "The best way of working with Protocol Buffers"
 test = { cmd = "buf --version", expected = "{{version}}" }
 version_order = "semver"
+
+[completions]
+buf = "buf completion {shell}"

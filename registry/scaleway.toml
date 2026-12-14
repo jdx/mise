@@ -2,3 +2,10 @@ aliases = ["scaleway-cli"]
 backends = ["aqua:scaleway/scaleway-cli"]
 description = "Command Line Interface for Scaleway"
 version_order = "source"
+
+[completions]
+scw = { run = "scw autocomplete script shell={shell}", shells = [
+  "bash",
+  "zsh",
+  "fish",
+] }

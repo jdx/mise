@@ -1562,8 +1562,13 @@ pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) ->
     }
     let install_path = tv.install_path();
     let Some(statement) = statement(&install_path)? else {
+        if let Some(script) =
+            crate::tool_completions::registry_script(config, &backend, &tv, command, shell).await?
+        {
+            return Ok(script);
+        }
         bail!(
-            "mise does not know the {shell} completion of {}: it was not installed from a packslip, and [completions] declares none for {command}",
+            "mise does not know the {shell} completion of {}: it was not installed from a packslip, and neither [completions] nor the registry says how {command} prints one",
             tv.style()
         );
     };
@@ -1580,6 +1585,13 @@ pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) ->
         Some(tool),
     );
     if sources.is_empty() {
+        // What the registry says about the command is the default for what the release
+        // does not describe.
+        if let Some(script) =
+            crate::tool_completions::registry_script(config, &backend, &tv, command, shell).await?
+        {
+            return Ok(script);
+        }
         if declares_completion(&statement, shell) {
             bail!(
                 "the packslip of {} declares a {shell} completion, but none of the files it names are in the install: the resource fetch failed or was skipped",

@@ -5,3 +5,6 @@ backends = [
 description = "Markdown Linter and Formatter written in Rust"
 test = { cmd = "rumdl --version", expected = "rumdl {{version}}" }
 version_order = "semver"
+
+[completions]
+rumdl = "rumdl completions {shell}"

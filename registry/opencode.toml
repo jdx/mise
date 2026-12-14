@@ -11,3 +11,6 @@ bins = ["opencode"]
 description = "AI coding agent, built for the terminal"
 test = { cmd = "opencode --version", expected = "{{version}}" }
 version_order = "semver"
+
+[completions]
+opencode = "opencode --completions {shell}"

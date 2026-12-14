@@ -8,3 +8,6 @@ idiomatic_files = [
 ]
 test = { cmd = "task --version", expected = "{{version}}" }
 version_order = "semver"
+
+[completions]
+task = "task --completion {shell}"

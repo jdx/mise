@@ -110,7 +110,7 @@ pub(crate) mod timeout;
 pub mod tokens;
 pub mod toml;
 pub mod tool_catalog;
-pub(crate) mod tool_completions;
+pub mod tool_completions;
 pub mod tool_purgatory;
 pub mod tool_stub;
 pub mod tool_update;

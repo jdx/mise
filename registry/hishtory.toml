@@ -2,3 +2,6 @@ backends = ["github:ddworken/hishtory"]
 bins = ["hishtory"]
 description = "Your shell history: synced, queryable, and in context"
 version_order = "source"
+
+[completions]
+hishtory = "hishtory completion {shell}"

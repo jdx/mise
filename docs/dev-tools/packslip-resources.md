@@ -167,6 +167,32 @@ kubectl = false
 A declared command takes the place of the completion a packslip release ships
 for the same command and shell.
 
+#### Completions from the registry {#registry-completions}
+
+For some of the tools in mise's [registry](/registry.html), the registry entry
+already says how the tool prints its completions. With `experimental` on, a tool
+you install by its registry shorthand completes with no `[completions]` entry:
+
+```toml
+[settings]
+experimental = true
+
+[tools]
+kubectl = "1.35"
+uv = "latest"
+```
+
+Here `kubectl`, `uv`, and `uvx` complete, because `registry/kubectl.toml` and
+`registry/uv.toml` each have a `completions` table. The
+[registry guide](/contributing/registry.html#completions) describes the key.
+
+The registry is the default, not the last word. For one command and shell, mise
+uses your `[completions]` entry if there is one (`false` turns the command
+off), then the completion a packslip release ships, then the registry. A tool
+you name by a backend, such as `aqua:kubernetes/kubernetes/kubectl`, does not
+use the registry entry of the shorthand, so declare its command in
+`[completions]`.
+
 mise runs the command when the shell completes `kubectl`, not at a prompt or
 while registering the loader, and caches the script it prints for that version
 of the tool. It does not pass the command to a shell. It splits the line into

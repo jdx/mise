@@ -3,3 +3,6 @@ description = "Workflow automation tool for DevOps. Keep configuration DRY with 
 idiomatic_files = [".atmos-version"]
 test = { cmd = "atmos version", expected = "Atmos {{version}}" }
 version_order = "semver"
+
+[completions]
+atmos = "atmos completion {shell}"

@@ -161,7 +161,7 @@ probe = { run = "probe completion {shell}", shells = ["zsh"] }
 EOF
 assert_not_contains "mise -C zsh-only hook-env -s bash --force" "__mise_complete_probe"
 assert_contains "mise -C zsh-only hook-env -s zsh --force" "compdef _probe 'probe'"
-assert_fail "mise -C zsh-only completion bash --tool probe" "[completions] declares none for probe"
+assert_fail "mise -C zsh-only completion bash --tool probe" "says how probe prints one"
 
 # ...or turns it off.
 mkdir off
@@ -236,3 +236,40 @@ assert "mise -C slip-shipped completion bash --tool slip" "complete -W 'shipped'
 assert "mise -C slip-declared completion bash --tool slip" "complete -W 'declared' slip"
 assert_contains "mise -C slip-shipped hook-env -s bash --force" "__mise_complete_slip"
 assert_not_contains "mise -C slip-off hook-env -s bash --force" "__mise_complete_slip"
+
+# The registry lists how its tools print their completions. A tool installed by
+# its shorthand gets that with no [completions] entry of its own.
+mkdir -p kubectl-1.0.0/bin registry-default registry-replaced registry-off
+cat >kubectl-1.0.0/bin/kubectl <<'EOF'
+#!/bin/sh
+echo "complete -W '$1-$2' kubectl"
+EOF
+chmod +x kubectl-1.0.0/bin/kubectl
+mise link kubectl@1.0.0 "$PWD/kubectl-1.0.0"
+cat >registry-default/mise.toml <<'EOF'
+[tools]
+kubectl = "1.0.0"
+EOF
+assert_contains "mise -C registry-default hook-env -s bash --force" "__mise_complete_kubectl"
+assert "mise -C registry-default completion bash --tool kubectl" "complete -W 'completion-bash' kubectl"
+# Like the table, the registry's completions are experimental.
+assert_not_contains "MISE_EXPERIMENTAL=0 mise -C registry-default hook-env -s bash --force 2>&1" "__mise_complete_kubectl"
+assert_fail "MISE_EXPERIMENTAL=0 mise -C registry-default completion bash --tool kubectl" "mise does not know the bash completion"
+# The config has the last word over the registry.
+cat >registry-replaced/mise.toml <<'EOF'
+[tools]
+kubectl = "1.0.0"
+
+[completions]
+kubectl = "kubectl replaced {shell}"
+EOF
+assert "mise -C registry-replaced completion bash --tool kubectl" "complete -W 'replaced-bash' kubectl"
+cat >registry-off/mise.toml <<'EOF'
+[tools]
+kubectl = "1.0.0"
+
+[completions]
+kubectl = false
+EOF
+assert_not_contains "mise -C registry-off hook-env -s bash --force" "__mise_complete_kubectl"
+assert_fail "mise -C registry-off completion bash --tool kubectl" "turns off completions for kubectl"

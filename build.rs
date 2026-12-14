@@ -223,6 +223,95 @@ fn load_registry_tools() -> toml::map::Map<String, toml::Value> {
     tools
 }
 
+/// The `completions` of a registry entry as `RegistryCompletion` literals: for each command,
+/// the command line that prints its completion script and the shells it prints one for.
+/// The rules are those `parse_registry_completions` in `src/registry.rs` applies to a floating
+/// registry.
+fn registry_completions(short: &str, value: Option<&toml::Value>) -> Vec<String> {
+    const SHELLS: [&str; 4] = ["bash", "zsh", "fish", "powershell"];
+    let Some(value) = value else {
+        return vec![];
+    };
+    let table = value
+        .as_table()
+        .unwrap_or_else(|| panic!("[{short}] 'completions' must be a table keyed by command"));
+    table
+        .iter()
+        .map(|(command, value)| {
+            let is_command_name = command
+                .bytes()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_')
+                && command
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_-.+".contains(&c));
+            assert!(
+                is_command_name,
+                "[{short}] completions.{command}: not the name of a command"
+            );
+            let (run, shells) = match value {
+                toml::Value::String(run) => (run.as_str(), vec![]),
+                toml::Value::Table(options) => {
+                    for key in options.keys() {
+                        assert!(
+                            key == "run" || key == "shells",
+                            "[{short}] completions.{command}: unknown key {key:?}"
+                        );
+                    }
+                    let run = options
+                        .get("run")
+                        .and_then(toml::Value::as_str)
+                        .unwrap_or_else(|| {
+                            panic!("[{short}] completions.{command}.run must be a string")
+                        });
+                    let shells = match options.get("shells") {
+                        None => vec![],
+                        Some(shells) => shells
+                            .as_array()
+                            .unwrap_or_else(|| {
+                                panic!("[{short}] completions.{command}.shells must be an array")
+                            })
+                            .iter()
+                            .map(|shell| {
+                                shell
+                                    .as_str()
+                                    .filter(|shell| SHELLS.contains(shell))
+                                    .unwrap_or_else(|| {
+                                        panic!(
+                                            "[{short}] completions.{command}.shells must list bash, zsh, fish or powershell"
+                                        )
+                                    })
+                            })
+                            .collect(),
+                    };
+                    assert!(
+                        options.get("shells").is_none() || !shells.is_empty(),
+                        "[{short}] completions.{command}.shells must not be empty"
+                    );
+                    (run, shells)
+                }
+                _ => panic!(
+                    "[{short}] completions.{command} must be a command or a table with 'run'"
+                ),
+            };
+            assert!(
+                !run.trim().is_empty(),
+                "[{short}] completions.{command}: the command must not be blank"
+            );
+            format!(
+                "RegistryCompletion{{ command: {}, run: {}, shells: &[{}] }}",
+                raw_string_literal(command),
+                raw_string_literal(run),
+                shells
+                    .iter()
+                    .map(|shell| format!("\"{shell}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
+        .collect()
+}
+
 fn codegen_registry(aqua_packages: &[RegistryPackageRow]) {
     let out_dir = env::var_os("OUT_DIR").unwrap();
     let dest_path = Path::new(&out_dir).join("registry.rs");
@@ -594,8 +683,10 @@ fn codegen_registry(aqua_packages: &[RegistryPackageRow]) {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let completions = registry_completions(short, info.get("completions"));
         let rt = format!(
-            r#"RegistryTool{{short: "{short}", description: {description}, url: {url}, deprecated: {deprecated}, version_order: {version_order}, version_aliases: &[{version_aliases}], backends: &[{backends}], bins: &[{bins}], aliases: &[{aliases}], test: &{test}, os: &[{os}], idiomatic_files: &[{idiomatic_files}], detect: &[{detect}], overrides: &[{overrides}]}}"#,
+            r#"RegistryTool{{short: "{short}", description: {description}, url: {url}, deprecated: {deprecated}, version_order: {version_order}, version_aliases: &[{version_aliases}], backends: &[{backends}], bins: &[{bins}], completions: &[{completions}], aliases: &[{aliases}], test: &{test}, os: &[{os}], idiomatic_files: &[{idiomatic_files}], detect: &[{detect}], overrides: &[{overrides}]}}"#,
+            completions = completions.join(", "),
             version_order = version_order,
             version_aliases = version_aliases.join(", "),
             description = description

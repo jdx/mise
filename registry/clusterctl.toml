@@ -2,3 +2,10 @@ backends = ["aqua:kubernetes-sigs/cluster-api"]
 description = "Home for Cluster API, a subproject of sig-cluster-lifecycle"
 test = { cmd = "clusterctl version", expected = "{{version}}" }
 version_order = "semver"
+
+[completions]
+clusterctl = { run = "clusterctl completion {shell}", shells = [
+  "bash",
+  "zsh",
+  "fish",
+] }

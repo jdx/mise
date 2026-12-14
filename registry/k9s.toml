@@ -1,3 +1,6 @@
 backends = ["aqua:derailed/k9s"]
 description = "Kubernetes CLI To Manage Your Clusters In Style"
 version_order = "semver"
+
+[completions]
+k9s = "k9s completion {shell}"

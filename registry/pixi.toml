@@ -7,3 +7,6 @@ idiomatic_files = [
 ]
 test = { cmd = "pixi -V", expected = "pixi {{version}}" }
 version_order = "semver"
+
+[completions]
+pixi = "pixi completion --shell {shell}"

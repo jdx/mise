@@ -1,3 +1,6 @@
 backends = ["aqua:getsops/sops", "asdf:mise-plugins/mise-sops"]
 description = "Simple and flexible tool for managing secrets"
 version_order = "semver"
+
+[completions]
+sops = { run = "sops completion {shell}", shells = ["bash", "zsh"] }

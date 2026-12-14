@@ -2,3 +2,6 @@ aliases = ["tekton-cli"]
 backends = ["aqua:tektoncd/cli"]
 description = "A CLI for interacting with Tekton"
 version_order = "semver"
+
+[completions]
+tkn = "tkn completion {shell}"

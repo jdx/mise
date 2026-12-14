@@ -1,3 +1,6 @@
 backends = ["aqua:eksctl-io/eksctl"]
 description = "The official CLI for Amazon EKS"
 version_order = "semver"
+
+[completions]
+eksctl = "eksctl completion {shell}"

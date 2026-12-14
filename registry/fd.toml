@@ -2,3 +2,6 @@ backends = ["aqua:sharkdp/fd", "cargo:fd-find"]
 description = "A simple, fast and user-friendly alternative to 'find'"
 test = { cmd = "fd --version", expected = "fd {{version}}" }
 version_order = "semver"
+
+[completions]
+fd = "fd --gen-completions {shell}"

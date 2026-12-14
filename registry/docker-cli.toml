@@ -3,3 +3,6 @@ bins = ["docker"]
 description = "Docker CE CLI"
 test = { cmd = "docker --version | awk '{print $3}' | tr -d ','", expected = "{{version}}" }
 version_order = "source"
+
+[completions]
+docker = "docker completion {shell}"

@@ -6,3 +6,6 @@ idiomatic_files = [
 ]
 test = { cmd = "ruff --version", expected = "ruff {{version}}" }
 version_order = "semver"
+
+[completions]
+ruff = "ruff generate-shell-completion {shell}"

@@ -5,3 +5,6 @@ idiomatic_files = ["package.json"]
 overrides = ["node"]
 test = { cmd = "pnpm --version", expected = "{{version}}" }
 version_order = "semver"
+
+[completions]
+pnpm = { run = "pnpm completion {shell}", shells = ["bash", "zsh", "fish"] }

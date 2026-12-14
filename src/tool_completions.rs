@@ -1,7 +1,11 @@
-//! Completions that `[completions]` declares for the commands of active tools, whatever
-//! backend installed them. Activation registers the lazy loader a packslip completion gets
-//! ([`crate::packslip::completions`]), and the declared command runs when the shell asks for
-//! the script, never at a prompt.
+//! Completions for the commands of active tools that no packslip release describes, whatever
+//! backend installed them: those `[completions]` declares, and the registry's defaults for
+//! the tools it lists. Activation registers the lazy loader a packslip completion gets
+//! ([`crate::packslip::completions`]), and the command runs when the shell asks for the
+//! script, never at a prompt.
+//!
+//! For one command and shell, `[completions]` wins, then what the tool's packslip release
+//! ships, then the registry.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -15,6 +19,7 @@ use mise_config::completions::CompletionDecl;
 use crate::backend::Backend;
 use crate::config::{Config, Settings};
 use crate::file::{self, display_path};
+use crate::registry::RegistryCompletion;
 use crate::toolset::{ToolVersion, Toolset};
 
 /// What a config file says about completing one command.
@@ -46,9 +51,34 @@ pub(crate) fn declared(config: &Config) -> IndexMap<String, Declared> {
     found
 }
 
-/// Applies `[completions]` to `commands`, the commands activation registers a completion
-/// loader for in `shell`: adds each declared command that an active, installed tool
-/// provides, and removes each one the config turns off. Nothing is run to find out.
+/// What the registry says about completing `command` in `shell`, for a tool installed by its
+/// registry shorthand. Part of the experimental `[completions]`, so nothing without it.
+fn registry_default(
+    tv: &ToolVersion,
+    command: &str,
+    shell: &str,
+) -> Option<&'static RegistryCompletion> {
+    registry_defaults(tv)
+        .iter()
+        .find(|completion| completion.command == command && completion.covers(shell))
+}
+
+/// The registry's completions for the tool of `tv`.
+fn registry_defaults(tv: &ToolVersion) -> &'static [RegistryCompletion] {
+    if !Settings::get().experimental_enabled(&mise_config::experimental::COMPLETIONS) {
+        return &[];
+    }
+    tv.ba()
+        .registry_tool()
+        .map(|tool| tool.completions)
+        .unwrap_or_default()
+}
+
+/// Applies `[completions]` and the registry to `commands`, the commands activation
+/// registers a completion loader for in `shell`, which arrives holding those a packslip
+/// release ships a completion for. Adds each command an active, installed tool provides
+/// that the config declares or, failing that and a packslip completion, the registry
+/// lists; removes each one the config turns off. Nothing is run to find out.
 pub(crate) async fn select_commands(
     config: &Arc<Config>,
     ts: &Toolset,
@@ -56,25 +86,44 @@ pub(crate) async fn select_commands(
     commands: &mut BTreeSet<String>,
 ) {
     // The directories active tools put on PATH. This runs at every prompt that changes
-    // the environment, so they are listed once, and only when a declared command has to
-    // be looked for in them.
+    // the environment, so they are listed once, and only when a command has to be looked
+    // for in them.
     let mut dirs: Option<Vec<PathBuf>> = None;
-    for (command, declared) in declared(config) {
+    let declared = declared(config);
+    for (command, declared) in &declared {
         if !declared.decl.covers(shell) {
             continue;
         }
         if declared.decl.run().is_none() {
-            commands.remove(&command);
+            commands.remove(command);
             continue;
         }
-        if commands.contains(&command) {
+        if commands.contains(command) {
             continue;
         }
         if dirs.is_none() {
             dirs = Some(ts.list_paths(config).await);
         }
-        if provides(dirs.as_deref().unwrap_or_default(), &command) {
-            commands.insert(command);
+        if provides(dirs.as_deref().unwrap_or_default(), command) {
+            commands.insert(command.clone());
+        }
+    }
+    for (_, tv) in ts.list_current_installed_versions(config) {
+        for completion in registry_defaults(&tv) {
+            let command = completion.command;
+            if !completion.covers(shell)
+                || commands.contains(command)
+                // the config has the last word, also where it turned the command off
+                || declared.get(command).is_some_and(|d| d.decl.covers(shell))
+            {
+                continue;
+            }
+            if dirs.is_none() {
+                dirs = Some(ts.list_paths(config).await);
+            }
+            if provides(dirs.as_deref().unwrap_or_default(), command) {
+                commands.insert(command.to_string());
+            }
         }
     }
 }
@@ -93,10 +142,6 @@ fn provides(dirs: &[PathBuf], command: &str) -> bool {
 
 /// The `shell` completion script `[completions]` declares for `command`, printed by the
 /// version of the tool that is active, or `None` where it declares nothing for that shell.
-///
-/// The declared command runs here, when a shell completes `command`, which is when the user
-/// was about to run the tool anyway. Its output is cached with the tool version, so the tool
-/// runs once per version, shell and command line rather than at every tab.
 pub(crate) async fn script(
     config: &Arc<Config>,
     backend: &Arc<dyn Backend>,
@@ -114,45 +159,167 @@ pub(crate) async fn script(
     let Some(run) = declared.decl.run() else {
         bail!("[completions] in {source} turns off completions for {command}");
     };
+    generate(config, backend, tv, command, shell, run, &source)
+        .await
+        .map(Some)
+}
+
+/// The `shell` completion script of `command` as the registry says the tool prints it, or
+/// `None` where the registry says nothing for that tool, command and shell.
+pub(crate) async fn registry_script(
+    config: &Arc<Config>,
+    backend: &Arc<dyn Backend>,
+    tv: &ToolVersion,
+    command: &str,
+    shell: &str,
+) -> Result<Option<String>> {
+    let Some(completion) = registry_default(tv, command, shell) else {
+        return Ok(None);
+    };
+    generate(
+        config,
+        backend,
+        tv,
+        command,
+        shell,
+        completion.run,
+        "mise's registry",
+    )
+    .await
+    .map(Some)
+}
+
+/// Runs `run`, which `source` gives as the completion of `command`, and returns the script
+/// it prints for `shell`.
+///
+/// This happens when a shell completes `command`, which is when the user was about to run
+/// the tool anyway. The output is cached with the tool version, so the tool runs once per
+/// version, shell and command line rather than at every tab.
+async fn generate(
+    config: &Arc<Config>,
+    backend: &Arc<dyn Backend>,
+    tv: &ToolVersion,
+    command: &str,
+    shell: &str,
+    run: &str,
+    source: &str,
+) -> Result<String> {
     let argv = argv(run, shell)
         .wrap_err_with(|| format!("the completion of {command} in {source} is not a command"))?;
-    let (program, args) = argv.split_first().expect("argv is not empty");
-    // Only an executable of the tool that provides the command, by name: a config says how
-    // a tool prints its completions, not what else to run when a shell completes it.
-    let Some(path) = backend.which(config, tv, program).await? else {
-        bail!(
-            "the completion of {command} in {source} runs {program}, which is not an executable of {}",
-            tv.style()
-        );
-    };
+    let path = executable(config, backend, tv, command, &argv, source).await?;
     let cache = cache_path(tv, command, shell, &argv, &path);
     let _generating = crate::packslip::lock_generation(&cache).await;
     // An empty entry is what an interrupted generation leaves behind, not a completion.
     if let Ok(cached) = file::read_to_string(&cache)
         && !cached.trim().is_empty()
     {
-        return Ok(Some(cached));
+        return Ok(cached);
     }
-    let script = crate::packslip::run_resource_command(
-        &path,
-        args,
-        &BTreeMap::new(),
-        &tv.install_path(),
-        Duration::from_secs(5),
-    )
-    .await
-    .wrap_err_with(|| {
-        format!(
-            "`{}`, the completion of {command} in {source}, printed no script",
-            argv.join(" ")
-        )
-    })?;
+    let script = print(tv, &path, &argv, &BTreeMap::new())
+        .await
+        .wrap_err_with(|| {
+            format!(
+                "`{}`, the completion of {command} in {source}, printed no script",
+                argv.join(" ")
+            )
+        })?;
     if let Some(dir) = cache.parent()
         && file::create_dir_all(dir).is_ok()
     {
         let _ = file::write_atomic(&cache, &script);
     }
-    Ok(Some(script))
+    Ok(script)
+}
+
+/// The executable `argv` starts with. Only one of the tool that provides the command, by
+/// name: a declaration says how a tool prints its completions, not what else to run when a
+/// shell completes it.
+async fn executable(
+    config: &Arc<Config>,
+    backend: &Arc<dyn Backend>,
+    tv: &ToolVersion,
+    command: &str,
+    argv: &[String],
+    source: &str,
+) -> Result<PathBuf> {
+    let program = &argv[0];
+    match backend.which(config, tv, program).await? {
+        Some(path) => Ok(path),
+        None => bail!(
+            "the completion of {command} in {source} runs {program}, which is not an executable of {}",
+            tv.style()
+        ),
+    }
+}
+
+/// Runs the executable at `path` with the arguments of `argv` and returns what it printed:
+/// in a temporary directory, without input, and under the limits of a packslip release's
+/// generator command.
+async fn print(
+    tv: &ToolVersion,
+    path: &Path,
+    argv: &[String],
+    env: &BTreeMap<String, String>,
+) -> Result<String> {
+    crate::packslip::run_resource_command(
+        path,
+        &argv[1..],
+        env,
+        &tv.install_path(),
+        Duration::from_secs(5),
+    )
+    .await
+}
+
+/// Runs every completion command the registry lists for the tool of `tv`, for each shell it
+/// covers, and returns the command lines it ran. Fails on one that does not print a
+/// completion script for its shell, so that `mise test-tool` keeps the registry's entries
+/// true. `env` is the environment the tool's test command runs in.
+pub async fn check_registry(
+    config: &Arc<Config>,
+    backend: &Arc<dyn Backend>,
+    tv: &ToolVersion,
+    env: &BTreeMap<String, String>,
+) -> Result<Vec<String>> {
+    let completions = tv
+        .ba()
+        .registry_tool()
+        .map(|tool| tool.completions)
+        .unwrap_or_default();
+    let mut ran = vec![];
+    for completion in completions {
+        let command = completion.command;
+        let shells = mise_config::completions::SHELLS
+            .iter()
+            .filter(|shell| completion.covers(shell));
+        for shell in shells {
+            let argv = argv(completion.run, shell)
+                .wrap_err_with(|| format!("completions.{command} is not a command"))?;
+            let path = executable(config, backend, tv, command, &argv, "the registry").await?;
+            let line = argv.join(" ");
+            let script = print(tv, &path, &argv, env)
+                .await
+                .wrap_err_with(|| format!("completions.{command}: `{line}` printed no script"))?;
+            if !looks_like_script(shell, &script) {
+                bail!(
+                    "completions.{command}: `{line}` did not print a {shell} completion script; list the shells the command supports in `shells`"
+                );
+            }
+            ran.push(line);
+        }
+    }
+    Ok(ran)
+}
+
+/// Whether `script` registers a completion the way `shell` has it done, which tells a
+/// completion script from the usage text a tool prints for a shell it does not know.
+fn looks_like_script(shell: &str, script: &str) -> bool {
+    match shell {
+        "bash" | "fish" => script.contains("complete -"),
+        "zsh" => script.contains("compdef"),
+        "powershell" => script.contains("Register-ArgumentCompleter"),
+        _ => false,
+    }
 }
 
 /// The words of `run`, split as a shell splits them but never given to one, with `{shell}`
@@ -210,5 +377,27 @@ mod tests {
         );
         assert!(argv("  ", "zsh").is_err());
         assert!(argv("tool 'unclosed", "zsh").is_err());
+    }
+
+    #[test]
+    fn usage_text_is_not_a_completion_script() {
+        for (shell, script) in [
+            ("bash", "complete -F __start_kubectl kubectl"),
+            ("zsh", "#compdef kubectl\ncompdef _kubectl kubectl"),
+            ("fish", "complete -c kubectl -f"),
+            (
+                "powershell",
+                "Register-ArgumentCompleter -CommandName 'kubectl' -ScriptBlock {}",
+            ),
+        ] {
+            assert!(looks_like_script(shell, script), "{shell}");
+            assert!(
+                !looks_like_script(
+                    shell,
+                    "Usage: tool completion [bash|zsh]\nGenerate the autocompletion script"
+                ),
+                "{shell}"
+            );
+        }
     }
 }
