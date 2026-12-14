@@ -84,6 +84,7 @@ pub const OTHERS: &[(&str, &str)] = &[
     ("identity install layout", "2027.12.0"),
     ("remote task sources", "2027.3.0"),
     ("task plan", "2027.12.0"),
+    ("upgrade pull requests", "2027.12.0"),
 ];
 
 /// Every experimental feature, by the name of its constant or its entry in [`OTHERS`], and
@@ -156,6 +157,11 @@ mod tests {
             "mise tasks plan",
             "the `mise tasks plan` command",
             "task plan",
+        ),
+        (
+            "mise upgrade --pr",
+            "the `--pr` flag of `mise upgrade`",
+            "upgrade pull requests",
         ),
     ];
 

@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+
+# `mise upgrade --pr` commits the upgrade to a branch, pushes it, and opens a
+# pull request through the GitHub API; a later run updates that pull request
+# instead of opening another. A stand-in for the GitHub API answers on loopback,
+# and the push goes to a local bare repository. The dummy backend offers 1.0.0,
+# 1.1.0, and 2.0.0.
+
+export MISE_LOCKFILE=1
+export GITHUB_TOKEN=test-token
+API_LOG="$PWD/api.log"
+touch "$API_LOG"
+
+start_http_server --handler - "$API_LOG" <<'PY'
+import http.server
+import json
+import sys
+
+LOG = sys.argv[1]
+PULLS = []
+API = "/api/v3/repos/acme/app/pulls"
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def send(self, status, body):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def record(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(length)) if length else None
+        with open(LOG, "a") as f:
+            entry = {
+                "method": self.command,
+                "path": self.path,
+                "auth": self.headers.get("Authorization"),
+                "body": body,
+            }
+            f.write(json.dumps(entry) + "\n")
+        return body
+
+    def do_GET(self):
+        self.record()
+        if self.path.startswith(API + "?") and "head=acme%3Amise%2Fupgrade" in self.path:
+            return self.send(200, [p for p in PULLS if p["state"] == "open"])
+        self.send(404, {"message": "Not Found"})
+
+    def do_POST(self):
+        body = self.record()
+        if self.path != API:
+            return self.send(404, {"message": "Not Found"})
+        number = len(PULLS) + 1
+        pull = dict(body, number=number, state="open")
+        pull["html_url"] = f"https://github.example/acme/app/pull/{number}"
+        PULLS.append(pull)
+        self.send(201, pull)
+
+    def do_PATCH(self):
+        body = self.record()
+        number = int(self.path.rsplit("/", 1)[1])
+        PULLS[number - 1].update(body)
+        self.send(200, PULLS[number - 1])
+PY
+
+git init -q --bare -b main remote.git
+REMOTE="$PWD/remote.git"
+mkdir project
+cd project || exit 1
+git init -q -b main
+git config user.email test@example.com
+git config user.name Test
+git remote add origin "http://127.0.0.1:$HTTP_PORT/acme/app.git"
+git remote set-url --push origin "$REMOTE"
+cat >mise.toml <<'EOF'
+[tools]
+dummy = "1.0.0"
+
+[tasks.fail]
+run = "exit 1"
+EOF
+mise install dummy@1.0.0
+mise lock
+assert_contains "cat mise.lock" 'version = "1.0.0"'
+git add -A
+git commit -qm init
+
+# It is experimental, and needs a clean checkout to commit from.
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise upgrade --bump --pr" "experimental"
+export MISE_EXPERIMENTAL=1
+echo "# edited" >>mise.toml
+assert_fail_contains "mise upgrade --bump --pr" "commit or stash"
+git checkout -q mise.toml
+assert_fail "mise upgrade --bump --pr --dry-run"
+
+# A failing verification task opens no pull request and leaves the upgrade in
+# the checkout.
+assert_fail_contains "mise upgrade --bump --pr --pr-verify fail" "no pull request was opened"
+assert_contains "cat mise.toml" 'dummy = "2.0.0"'
+assert_not_contains "cat $API_LOG" '"POST"'
+git checkout -q .
+
+# The upgrade is committed to mise/upgrade and pushed, a pull request is opened,
+# and the checkout is left as it was.
+assert_contains "mise upgrade --bump --pr" "https://github.example/acme/app/pull/1"
+assert_contains "git -C $REMOTE show mise/upgrade:mise.toml" 'dummy = "2.0.0"'
+assert_contains "git -C $REMOTE show mise/upgrade:mise.lock" 'version = "2.0.0"'
+assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "Upgrade dummy to 2.0.0"
+assert "git -C $REMOTE rev-parse mise/upgrade^" "$(git rev-parse HEAD)"
+assert "git status --porcelain" ""
+assert "git branch --show-current" "main"
+assert_contains "cat mise.toml" 'dummy = "1.0.0"'
+assert_contains "grep '\"POST\"' $API_LOG" '"auth": "Bearer test-token"'
+assert_contains "grep '\"POST\"' $API_LOG" '"head": "mise/upgrade"'
+assert_contains "grep '\"POST\"' $API_LOG" '"base": "main"'
+assert_contains "grep '\"POST\"' $API_LOG" '"title": "Upgrade dummy to 2.0.0"'
+assert_contains "grep '\"POST\"' $API_LOG" '| dummy | 1.0.0 | 2.0.0 |'
+assert_contains "grep '\"POST\"' $API_LOG" "- \`mise.lock\`"
+
+# A second run updates the open pull request.
+assert_contains "mise upgrade --bump --pr --pr-title 'chore(deps): upgrade tools'" "https://github.example/acme/app/pull/1"
+assert "grep -c '\"POST\"' $API_LOG" "1"
+assert_contains "grep '\"PATCH\"' $API_LOG" '/api/v3/repos/acme/app/pulls/1'
+assert_contains "grep '\"PATCH\"' $API_LOG" '"title": "chore(deps): upgrade tools"'
+assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "chore(deps): upgrade tools"
+
+# Nothing to upgrade: no pull request.
+git checkout -q -b up-to-date
+sed -i.bak 's/1.0.0/2.0.0/' mise.toml
+rm mise.toml.bak
+mise lock
+git commit -qam "already upgraded"
+lines_before=$(wc -l <"$API_LOG")
+assert_contains "mise upgrade --bump --pr 2>&1" "no config or lockfile"
+assert "wc -l <$API_LOG" "$lines_before"

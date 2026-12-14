@@ -267,6 +267,98 @@ version resolution over HTTP keeps working:
 MISE_SAFE=1 mise lock --bump --json
 ```
 
+### Upgrade pull requests <Badge type="warning" text="experimental" /> {#upgrade-pull-requests}
+
+`mise upgrade --pr` upgrades the project's tools and opens a GitHub pull request
+with the result, so a repository can keep `mise.toml` and `mise.lock` current
+without Renovate or Dependabot. Every backend mise can lock is relocked the way
+`mise lock` would, which tools that edit `mise.lock` from outside cannot do.
+
+```sh
+mise upgrade --bump --pr
+```
+
+The command runs the upgrade, commits what changed in the config files and
+lockfiles to the `mise/upgrade` branch, force-pushes it to the `origin`
+remote, and opens a pull request against the current branch. The description
+has a table of each tool's old and new version, with a link to the release notes
+when the backend knows where they are, and lists the advisories
+[`mise audit`](/cli/audit.html) reports for an old version but not for the new
+one. The checkout is left as it was: the upgrade lives on the branch.
+
+- **One pull request for everything.** Every tool goes into the same pull
+  request, because the tools share `mise.toml` and `mise.lock`: a pull request
+  per tool would conflict with the others as soon as one merged. To keep a tool
+  apart, name it and give it its own branch:
+  `mise upgrade --bump --pr --pr-branch mise/upgrade-node node`.
+- **Later runs update it.** A run that finds an open pull request from the same
+  branch to the same base force-pushes the branch and replaces the title and
+  description instead of opening another. Do not push your own commits to the
+  branch.
+- **Which versions.** Without `--bump`, tools move within their configured
+  range, which changes only `mise.lock`; with it, the requests in `mise.toml`
+  move too. [`minimum_release_age`](#minimum-release-age), `--exclude` and
+  `bump = false` apply as they do for any `mise upgrade`, and `--vulnerable`
+  limits the pull request to tools with a known vulnerability.
+- **Verification.** `--pr-verify <task>` runs the task after the upgrade and
+  opens no pull request if it fails, leaving the upgrade in the checkout to look
+  at.
+- **Authentication.** The API calls use the GitHub token mise finds the
+  [usual way](/dev-tools/github-tokens.html), such as `GITHUB_TOKEN`. git
+  pushes with its own credentials, and falls back to the same token. The `origin`
+  remote names the repository; a host other than github.com is taken for a
+  GitHub Enterprise Server.
+
+`--pr-base` sets the branch the pull request targets (the current branch by
+default) and `--pr-title` its title. The command needs a working tree with no
+uncommitted changes to tracked files.
+
+To run it every week, generate a workflow:
+
+```sh
+mise generate github-action --upgrade-pr --task test --write
+```
+
+This writes `.github/workflows/mise-upgrade.yml`:
+
+```yaml
+name: mise-upgrade
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  mise-upgrade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+      - run: mise upgrade --bump --pr --pr-verify test
+        env:
+          MISE_EXPERIMENTAL: 1
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+```
+
+The repository must allow GitHub Actions to create pull requests (Settings →
+Actions → General → Workflow permissions). GitHub does not start workflows for
+pushes and pull requests made with the workflow's own `GITHUB_TOKEN`, so CI
+does not run on the pull request until someone pushes to it or closes and
+reopens it. To have CI run on its own, check out and run the command with a
+GitHub App token or a fine-grained personal access token with contents and
+pull request write access, passed to both `actions/checkout` (`token:`) and
+the `GITHUB_TOKEN` environment variable.
+
 ### Pinning a locked version
 
 To lock a specific version while `mise.toml` keeps a prefix or `latest`:

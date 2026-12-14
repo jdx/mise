@@ -128,6 +128,7 @@ mod unset;
 mod untrust;
 mod unuse;
 mod upgrade;
+mod upgrade_pr;
 mod usage;
 mod r#use;
 mod vars;

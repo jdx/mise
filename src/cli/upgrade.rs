@@ -75,7 +75,8 @@ struct ExplicitConfigBump {
     example(r###"mise upgrade --exclude go"###, help = r###"Upgrade everything except go"###),
     example(r###"mise upgrade --interactive"###, help = r###"Choose tools from a menu"###),
     example(r###"mise upgrade --vulnerable"###, help = r###"Upgrade only tools with a known vulnerability (see `mise audit`)"###),
-    example(r###"mise upgrade --global claude"###, help = r###"Upgrade claude within the global config's request, leaving project config alone"###))]
+    example(r###"mise upgrade --global claude"###, help = r###"Upgrade claude within the global config's request, leaving project config alone"###),
+    example(r###"mise upgrade --bump --pr"###, help = r###"Open a GitHub pull request that upgrades every tool and relocks mise.lock"###))]
 pub(crate) struct Upgrade {
     /// Tools to upgrade, such as node@20 python@3.10
     ///
@@ -220,6 +221,43 @@ pub(crate) struct Upgrade {
     /// global config, and keep stdout, which belongs to the launched tool, clean.
     #[usage(skip)]
     for_auto_update: bool,
+
+    /// Commit the upgrade to a branch and open a GitHub pull request for it
+    ///
+    /// Upgrades as usual, then commits what changed in the project's config
+    /// files and lockfiles to the `mise/upgrade` branch (`--pr-branch`), pushes
+    /// it to the `origin` remote, and opens a pull request against the current
+    /// branch (`--pr-base`). The description lists each tool's old and new
+    /// version, a link to the release notes where the backend knows one, and
+    /// the advisories `mise audit` reports for the old version but not the new.
+    ///
+    /// All upgrades go into one pull request. A later run force-pushes the same
+    /// branch and rewrites the open pull request instead of opening another.
+    /// The checkout is left as it was: the upgrade lives on the branch.
+    ///
+    /// Needs a clean working tree and a GitHub token (see
+    /// https://mise.jdx.dev/dev-tools/github-tokens.html). Experimental.
+    #[usage(long, conflicts = ["dry_run", "dry_run_code", "global", "local", "inactive"])]
+    pr: bool,
+
+    /// Branch to push the upgrade to [default: mise/upgrade]
+    #[usage(long, requires = "pr", value_name = "BRANCH")]
+    pr_branch: Option<String>,
+
+    /// Branch the pull request targets [default: the current branch]
+    #[usage(long, requires = "pr", value_name = "BRANCH")]
+    pr_base: Option<String>,
+
+    /// Run this task after upgrading, and open no pull request if it fails
+    #[usage(long, requires = "pr", value_name = "TASK")]
+    pr_verify: Option<String>,
+
+    /// Title of the pull request and its commit
+    ///
+    /// Defaults to `Upgrade node to 22.3.0` for one tool, or
+    /// `Upgrade 3 tools (node, python, go)` for several.
+    #[usage(long, requires = "pr", value_name = "TITLE")]
+    pr_title: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -405,6 +443,17 @@ impl Upgrade {
     }
 
     pub(crate) async fn run(mut self) -> Result<()> {
+        if self.pr {
+            self.pr = false;
+            let opts = super::upgrade_pr::PrOptions {
+                branch: self.pr_branch.take(),
+                base: self.pr_base.take(),
+                verify: self.pr_verify.take(),
+                title: self.pr_title.take(),
+                scope: Some(self.scope()),
+            };
+            return super::upgrade_pr::run(opts, Box::pin(self.run())).await;
+        }
         if self.local {
             deprecated_at!(
                 "2027.1.0",
