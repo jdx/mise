@@ -175,7 +175,17 @@ struct Target {
 fn validate_path(path: &str) -> Result<()> {
     // Validate decoded segments, retaining the original spelling upstream. Reject
     // encoded separators and percent signs so a second decoder cannot change scope.
-    for segment in path.split('/') {
+    let segments: Vec<_> = path.split('/').collect();
+    // The one encoded separator let through is in a release tag. A release is
+    // asked for with its tag as one segment, so a `/` in the tag arrives
+    // encoded and GitHub reads it as part of the name. Were another decoder to
+    // split it, the request would still be a read under this repository's
+    // `releases/tags/`, since no part of the tag may be `.` or `..`.
+    let tag = match segments.as_slice() {
+        ["api", "repos", _, _, "releases", "tags", _] => Some(segments.len() - 1),
+        _ => None,
+    };
+    for (position, segment) in segments.iter().enumerate() {
         for (index, byte) in segment.bytes().enumerate() {
             if byte == b'%'
                 && !segment
@@ -187,11 +197,18 @@ fn validate_path(path: &str) -> Result<()> {
             }
         }
         let decoded = urlencoding::decode(segment)?;
-        if decoded.is_empty()
-            || matches!(decoded.as_ref(), "." | "..")
-            || decoded.contains(['/', '\\', '%'])
-            || decoded.chars().any(char::is_control)
-        {
+        let refused = |name: &str| {
+            name.is_empty()
+                || matches!(name, "." | "..")
+                || name.contains(['/', '\\', '%'])
+                || name.chars().any(char::is_control)
+        };
+        let refused = if tag == Some(position) {
+            decoded.split('/').any(refused)
+        } else {
+            refused(&decoded)
+        };
+        if refused {
             bail!("invalid relay path");
         }
     }
@@ -1418,6 +1435,50 @@ pub mod unix {
             .await;
             assert_eq!(response.status(), 403);
         }
+        /// mise asks for a release by tag with the tag as one path segment, so a
+        /// `/` in it arrives as `%2F`. The lookup has to reach GitHub in that
+        /// spelling: mise tries `owner/repo@version` as a tag for a platform
+        /// with no asset, and skips the platform on GitHub's 404 but fails the
+        /// install on a 403 from the relay.
+        #[tokio::test]
+        async fn broker_forwards_a_release_tag_holding_a_slash() {
+            let mut upstream = mockito::Server::new_async().await;
+            let found = upstream
+                .mock("GET", "/repos/jdx/mise/releases/tags/cli%2Fv1.2.3")
+                .with_body("release")
+                .create_async()
+                .await;
+            let missing = upstream
+                .mock("GET", "/repos/jdx/mise/releases/tags/jdx%2Fmise%401.2.3")
+                .with_status(404)
+                .create_async()
+                .await;
+            let broker = Broker {
+                audit: Arc::new(Audit::new("test", Options::default())),
+                scope: Scope::from_flags(true, &["jdx/mise".into()], false)
+                    .unwrap()
+                    .unwrap(),
+                client: Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .unwrap(),
+                permits: Arc::new(Semaphore::new(8)),
+                cancel: CancellationToken::new(),
+                token: Arc::new("fake-local-token".into()),
+                test_upstream: Some(upstream.url()),
+            };
+            for (path, expected) in [
+                ("/api/repos/jdx/mise/releases/tags/cli%2Fv1.2.3", 200),
+                ("/api/repos/jdx/mise/releases/tags/jdx%2Fmise%401.2.3", 404),
+            ] {
+                let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+                let response = handle(State(broker.clone()), request).await;
+                assert_eq!(response.status(), expected, "{path}");
+            }
+            found.assert_async().await;
+            missing.assert_async().await;
+        }
         /// GitHub reports an exhausted limit as 403, so a caller that cannot
         /// see the rate-limit headers cannot tell one from a refusal and
         /// retries nothing (`is_github_rate_limited`). Dropping any of these
@@ -1629,6 +1690,39 @@ mod tests {
             "api/repos/jdx/mise/contents/%00",
             "api/repos/jdx/mise/contents/%zz",
             "git/jdx/mise.git/git-receive-pack",
+        ] {
+            assert!(authorize(&scope(), "GET", path, None).is_err(), "{path}");
+        }
+    }
+    #[test]
+    fn a_release_tag_may_hold_an_encoded_slash() {
+        for tag in ["cli%2Fv1.2.3", "jdx%2Fmise%401.2.3", "a%2Fb%2fc"] {
+            let path = format!("api/repos/jdx/mise/releases/tags/{tag}");
+            let target = authorize(&scope(), "GET", &path, None).unwrap();
+            // GitHub reads the tag as one segment, so it is sent as it came.
+            assert_eq!(
+                target.url,
+                format!("https://api.github.com/repos/jdx/mise/releases/tags/{tag}")
+            );
+            assert!(authorize(&scope(), "POST", &path, None).is_err(), "{path}");
+        }
+        for path in [
+            // no part of the tag may climb, were GitHub to decode it
+            "api/repos/jdx/mise/releases/tags/..%2F..%2F..%2Fother%2Fprivate",
+            "api/repos/jdx/mise/releases/tags/v1%2F..",
+            "api/repos/jdx/mise/releases/tags/v1%2F.%2Fv2",
+            "api/repos/jdx/mise/releases/tags/%2Fv1",
+            "api/repos/jdx/mise/releases/tags/v1%2F",
+            "api/repos/jdx/mise/releases/tags/a%2F%2Fb",
+            "api/repos/jdx/mise/releases/tags/a%5Cb",
+            "api/repos/jdx/mise/releases/tags/a%252Fb",
+            // only the tag, and only as the last segment of that route
+            "api/repos/jdx/mise/releases/tags/a%2Fb/assets",
+            "api/repos/jdx/mise/releases/a%2Fb",
+            "api/repos/jdx/mise/tags/a%2Fb",
+            "api/repos/jdx/mise/git/refs/tags/a%2Fb",
+            "api/repos/jdx%2Fmise/releases/tags/v1",
+            "web/jdx/mise/releases/tags/a%2Fb",
         ] {
             assert!(authorize(&scope(), "GET", path, None).is_err(), "{path}");
         }
