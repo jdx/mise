@@ -2016,7 +2016,7 @@
           "enum": ["source", "semver", "published_at"]
         },
         "bump": {
-          "description": "false keeps the tool out of `mise upgrade --bump` and `mise outdated --bump`, which then treat it like a plain upgrade",
+          "description": "false keeps the tool out of `mise upgrade --bump` and `mise outdated --bump`, which then treat it like a plain upgrade, and out of the note about newer versions outside the configured ranges",
           "$ref": "#/$defs/tool_bool"
         },
         "skills": {
