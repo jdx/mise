@@ -191,7 +191,7 @@ impl SystemPrune {
                 self.manager
             );
         }
-        let mut plan = self.distro_plan(distro, &Config::get().await?).await?;
+        let plan = self.distro_plan(distro, &Config::get().await?).await?;
         if plan.is_empty() {
             info!("{}: nothing to prune", self.manager);
             return Ok(());
@@ -225,7 +225,7 @@ impl SystemPrune {
         // declarations may have changed while the prompt was open, so only
         // remove what was approved and is still undeclared
         let current = self.distro_plan(distro, &Config::reset().await?).await?;
-        plan.retain(|package| current.contains(package));
+        let plan = pacman_prune::still_approved(&plan, &current);
         if plan.is_empty() {
             info!("{}: nothing to prune", self.manager);
             return Ok(());
