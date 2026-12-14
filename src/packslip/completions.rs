@@ -126,6 +126,20 @@ pub async fn activate(config: &Arc<Config>, ts: &Toolset, shell: &str) -> String
 /// The shell variable activation saves a command's previous completion in before it
 /// registers the stub. The cleanup restores from it, and so does a stub that finds mise has
 /// no script for the active version.
+/// The zsh array of the functions the completion script of `command` defined when its
+/// loader last read it.
+pub(crate) fn zsh_helpers_name(command: &str) -> String {
+    format!("__mise_helpers_{}", super::completion_ident(command))
+}
+
+/// zsh that removes those functions: a script that defines a helper only where none of
+/// that name exists yet would otherwise keep the helpers of the version read first. One
+/// command with no variable of its own, so a function can hold it for several commands.
+pub(crate) fn zsh_forget_helpers(command: &str) -> String {
+    let helpers = zsh_helpers_name(command);
+    format!("unfunction -- ${{{helpers}[@]:-}} 2>/dev/null || :")
+}
+
 pub(crate) fn saved_name(command: &str) -> String {
     format!("__mise_completion_{}", crate::hash::hash_to_str(&command))
 }
@@ -199,7 +213,9 @@ if ($__mise_completion_table_ready) {
                     "typeset -g {saved}=\"${{_comps[{command}]-}}\"\ntypeset -g {saved}_function=\"${{functions[_{command}]-}}\"\n_{command}() {{\n{stub}\n}}\ncompdef _{command} '{command}'\n"
                 ));
                 cleanup.push_str(&format!(
-                    "if [[ -n ${{{saved}:-}} ]]; then compdef \"${{{saved}}}\" '{command}'; else compdef -d '{command}'; fi\nif [[ -n ${{{saved}_function:-}} ]]; then functions[_{command}]=\"${{{saved}_function}}\"; elif (( ${{+functions[_{command}]}} )); then unfunction _{command}; fi\nunset {saved} {saved}_function\n"
+                    "if [[ -n ${{{saved}:-}} ]]; then compdef \"${{{saved}}}\" '{command}'; else compdef -d '{command}'; fi\nif [[ -n ${{{saved}_function:-}} ]]; then functions[_{command}]=\"${{{saved}_function}}\"; elif (( ${{+functions[_{command}]}} )); then unfunction _{command}; fi\nunset {saved} {saved}_function\n{forget}\nunset {helpers}\n",
+                    forget = zsh_forget_helpers(command),
+                    helpers = zsh_helpers_name(command),
                 ));
             }
             Shell::Fish => {

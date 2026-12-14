@@ -1801,6 +1801,8 @@ pub fn stub(tool: &str, shell: usage_rs::complete::Shell) -> Result<String> {
     // nothing saved, and the name is unset.
     let saved = completions::saved_name(tool);
     let no_script = crate::tool_completions::NO_SCRIPT_STATUS;
+    let helpers = completions::zsh_helpers_name(tool);
+    let forget = completions::zsh_forget_helpers(tool);
     let stub = match shell {
         Shell::Zsh => format!(
             r#"#compdef {tool}
@@ -1816,7 +1818,19 @@ local __mise_status=0
 {loader}() {{
   local __mise_script
   __mise_script="$(command mise completion zsh --tool '{tool}' 2>/dev/null)" || __mise_status=$?
-  eval "$__mise_script"
+  # A vendor's script may define a helper function only where none of that
+  # name exists yet, as the ones clap generates do. The functions the script
+  # read last defined belong to the version it came from, so they go before
+  # this one is read, and the ones this one defines are noted for next time.
+  {forget}
+  local -a __mise_before
+  __mise_before=(${{(k)functions}})
+  {{
+    eval "$__mise_script"
+  }} always {{
+    typeset -ga {helpers}
+    {helpers}=(${{${{(k)functions}}:|__mise_before}})
+  }}
 }}
 {loader} "$@"
 local __mise_fn="${{_comps[{tool}]:-_{tool}}}"
@@ -1863,6 +1877,27 @@ return $__mise_ret
 # The vendor's script registers its own completer, which handles this
 # completion; the stub is put back at the next prompt, so the next asks mise
 # again.
+# Hands a completion to the registration now in place for {tool}.
+{func}_hand_over() {{
+  # Since 4.1 bash retries a completion whose function returns 124, with the
+  # registration then current, options and all.
+  if ((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 1))); then
+    return 124
+  fi
+  # An older bash, such as the 3.2 of macOS, does not retry and would offer
+  # nothing, so the registration is run from here: its function, or the
+  # words compgen makes of its other options.
+  local __mise_spec __mise_function=' -F ([^ ]+)'
+  __mise_spec=$(complete -p '{tool}' 2>/dev/null)
+  if [[ $__mise_spec =~ $__mise_function ]]; then
+    "${{BASH_REMATCH[1]}}" "$@"
+    return 0
+  fi
+  __mise_spec=${{__mise_spec#complete }}
+  local IFS=$'\n'
+  COMPREPLY=($(eval "compgen ${{__mise_spec% *}} -- \"\$2\"" 2>/dev/null))
+  return 0
+}}
 {func}() {{
   local __mise_script __mise_status=0
   __mise_script=$(command mise completion bash --tool '{tool}' 2>/dev/null) || __mise_status=$?
@@ -1870,10 +1905,10 @@ return $__mise_ret
   local __mise_spec
   __mise_spec=$(complete -p '{tool}' 2>/dev/null)
   if [[ -n $__mise_spec && $__mise_spec != *{func}* ]]; then
-    # The vendor's registration is in place now, options and all. Hand this
-    # completion to it: 124 makes bash retry with the current registration.
-    # The stub comes back at the next prompt, so later completions ask mise
-    # again and a version switch is followed.
+    # The vendor's registration is in place now, options and all, and this
+    # completion is handed to it below. The stub comes back at the next
+    # prompt, so later completions ask mise again and a version switch is
+    # followed.
     {func}_restub() {{
       # Runs first at the prompt, so this is the last command's status,
       # which a prompt that shows it must get back unchanged.
@@ -1894,7 +1929,8 @@ return $__mise_ret
     else
       PROMPT_COMMAND="{func}_restub;${{PROMPT_COMMAND:-}}"
     fi
-    return 124
+    {func}_hand_over "$@"
+    return $?
   fi
   # Nothing usable came back. That status says this version of {tool} prints
   # no completion script: where the stub took the place of a completion the
@@ -1905,7 +1941,8 @@ return $__mise_ret
   if [[ $__mise_status == {no_script} && -n ${{{saved}:-}} && ${{{saved}}} != *{func}* ]]; then
     complete -r '{tool}' 2>/dev/null || :
     eval "${{{saved}}}"
-    return 124
+    {func}_hand_over "$@"
+    return $?
   fi
   # Any other failure may pass: stay registered and offer nothing this time.
   complete -F {func} '{tool}'
@@ -1921,15 +1958,16 @@ complete -F {func} '{tool}'
 # The vendor's script is read in a child shell, once per completion, so its
 # registrations and helper functions never outlive the version they came
 # from and a version switch in another directory is followed at the next tab.
+# It is piped straight into `source`: held in a variable first, a script of
+# several hundred kilobytes takes seconds to read.
 function {loader}
     set -l __mise_fish (status fish-path)
     set -l __mise_line (commandline --current-process --cut-at-cursor | string collect --allow-empty)
     # An empty completion path keeps the child from autoloading this stub.
     $__mise_fish --no-config -c '
         set fish_complete_path
-        set -l __mise_script (command mise completion fish --tool $argv[1] 2>/dev/null)
-        test $status -eq {no_script}; and exit {no_script}
-        printf "%s\n" $__mise_script | source
+        command mise completion fish --tool $argv[1] 2>/dev/null | source
+        test $pipestatus[1] -eq {no_script}; and exit {no_script}
         complete --do-complete "$argv[2]"
     ' -- '{tool}' $__mise_line
     # That status says this version of {tool} prints no completion script.
@@ -3415,6 +3453,18 @@ mod tests {
         assert!(
             bash.contains("return 124"),
             "non-function registrations: {bash}"
+        );
+        assert!(
+            bash.contains("BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 1"),
+            "bash before 4.1 does not retry on 124: {bash}"
+        );
+        assert!(
+            fish.contains("--tool $argv[1] 2>/dev/null | source"),
+            "a large script is not held in a variable: {fish}"
+        );
+        assert!(
+            zsh.contains("unfunction -- ${__mise_helpers_rg[@]:-}"),
+            "the helpers of the version read last go first: {zsh}"
         );
         assert!(
             bash.contains("__mise_complete_cargo_2dnextest_restub"),

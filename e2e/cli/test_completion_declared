@@ -118,6 +118,61 @@ assert_contains 'cat zsh.out' 'version1.0.0'
 assert_contains 'cat zsh.out' 'version2.0.0'
 assert 'grep -c _original_probe zsh.out' '2'
 
+# A zsh script may define its helper functions only where they are not defined
+# yet, as the ones clap generates do. The helpers of the version loaded first
+# must not answer for the next one, or outlive the tool. A second command is
+# registered beside it, and none of this prints anything of its own.
+for version in 1.0.0 2.0.0; do
+  mkdir -p "guarded-$version/bin" "guarded-project-$version"
+  cat >"guarded-$version/bin/guarded" <<EOF
+#!/bin/sh
+cat <<'SCRIPT'
+#compdef guarded
+_guarded() { _guarded_commands; }
+(( \$+functions[_guarded_commands] )) ||
+_guarded_commands() { compadd 'helper$version'; }
+if [ "\$funcstack[1]" = "_guarded" ]; then _guarded "\$@"; else compdef _guarded guarded; fi
+SCRIPT
+EOF
+  chmod +x "guarded-$version/bin/guarded"
+  mise link "http:guarded@$version" "$PWD/guarded-$version"
+  cat >"guarded-project-$version/mise.toml" <<EOF
+[tools]
+"http:guarded" = "$version"
+"http:probe" = "$version"
+
+[completions]
+guarded = { run = "guarded completion {shell}", shells = ["zsh"] }
+EOF
+done
+zsh -f <<'ZSH' >zsh-helpers.out
+set -eu
+cd "$FIXTURE_ROOT/guarded-project-2.0.0"
+autoload -Uz compinit
+compinit -i
+typeset -A compstate
+compstate[nmatches]=0
+compadd() { print -r -- "$@"; }
+eval "$(mise activate zsh)"
+eval "$(mise hook-env -s zsh --force)"
+print -r -- "registered:${_comps[guarded]} ${_comps[probe]}"
+_guarded
+cd ../guarded-project-1.0.0
+eval "$(mise hook-env -s zsh --force)"
+_guarded
+cd ../guarded-project-2.0.0
+eval "$(mise hook-env -s zsh --force)"
+_guarded
+cd ../empty
+eval "$(mise hook-env -s zsh --force)"
+print -r -- "helper-after-leaving:${+functions[_guarded_commands]}"
+ZSH
+assert "cat zsh-helpers.out" "registered:_guarded _probe
+helper2.0.0
+helper1.0.0
+helper2.0.0
+helper-after-leaving:0"
+
 if command -v fish >/dev/null; then
   fish --no-config <<'FISH' >fish.out
 cd "$FIXTURE_ROOT/project-1.0.0"
