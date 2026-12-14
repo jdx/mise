@@ -7,7 +7,9 @@
 # 1.1.0, and 2.0.0.
 
 export MISE_LOCKFILE=1
-export GITHUB_TOKEN=test-token
+# CI sets MISE_GITHUB_TOKEN, which mise prefers, so every token variable is set.
+export MISE_GITHUB_TOKEN=test-token GITHUB_TOKEN=test-token
+unset GITHUB_API_TOKEN MISE_GITHUB_ENTERPRISE_TOKEN
 API_LOG="$PWD/api.log"
 touch "$API_LOG"
 
@@ -84,6 +86,12 @@ dummy = "1.0.0"
 
 [tasks.fail]
 run = "exit 1"
+
+[tasks.writes]
+run = "touch task-output"
+
+[tasks.edits]
+run = "echo \"# edited-by-$((1 + 1))\" >>mise.toml"
 EOF
 mise install dummy@1.0.0
 mise lock
@@ -99,12 +107,23 @@ assert_fail_contains "mise upgrade --bump --pr" "commit or stash"
 git checkout -q mise.toml
 assert_fail "mise upgrade --bump --pr --dry-run"
 
-# A failing verification task opens no pull request and leaves the upgrade in
-# the checkout.
+# An untracked lockfile would be committed whole, so it is refused.
+touch mise.staging.lock
+assert_fail_contains "mise upgrade --bump --pr" "mise.staging.lock"
+rm mise.staging.lock
+
+# A failing verification task opens no pull request, and the checkout is put
+# back as it was.
 assert_fail_contains "mise upgrade --bump --pr --pr-verify fail" "no pull request was opened"
-assert_contains "cat mise.toml" 'dummy = "2.0.0"'
+assert_contains "cat mise.toml" 'dummy = "1.0.0"'
+assert_empty "git status --porcelain"
 assert_not_contains "cat $API_LOG" '"POST"'
-git checkout -q .
+
+# So does a verification task that changes a config file: the pull request
+# has to be what passed.
+assert_fail_contains "mise upgrade --bump --pr --pr-verify edits" "changed mise.toml"
+assert_empty "git status --porcelain"
+assert_not_contains "cat $API_LOG" '"POST"'
 
 # The upgrade is committed to mise/upgrade and pushed, a pull request is opened,
 # and the checkout is left as it was.
@@ -113,7 +132,7 @@ assert_contains "git -C $REMOTE show mise/upgrade:mise.toml" 'dummy = "2.0.0"'
 assert_contains "git -C $REMOTE show mise/upgrade:mise.lock" 'version = "2.0.0"'
 assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "Upgrade dummy to 2.0.0"
 assert "git -C $REMOTE rev-parse mise/upgrade^" "$(git rev-parse HEAD)"
-assert "git status --porcelain" ""
+assert_empty "git status --porcelain"
 assert "git branch --show-current" "main"
 assert_contains "cat mise.toml" 'dummy = "1.0.0"'
 assert_contains "grep '\"POST\"' $API_LOG" '"auth": "Bearer test-token"'
@@ -124,8 +143,11 @@ assert_contains "grep '\"POST\"' $API_LOG" '| dummy | 1.0.0 | 2.0.0 |'
 assert_contains "grep '\"POST\"' $API_LOG" '### Files'
 assert_contains "grep '\"POST\"' $API_LOG" 'mise.lock'
 
-# A second run updates the open pull request.
-assert_contains "mise upgrade --bump --pr --pr-title 'chore(deps): upgrade tools'" "https://github.example/acme/app/pull/1"
+# A second run updates the open pull request. Other files the verification
+# task writes are neither committed nor left in the checkout.
+assert_contains "mise upgrade --bump --pr --pr-verify writes --pr-title 'chore(deps): upgrade tools'" "https://github.example/acme/app/pull/1"
+assert_not_contains "git -C $REMOTE show mise/upgrade:mise.toml" "edited-by-2"
+assert_empty "git status --porcelain"
 assert "grep -c '\"POST\"' $API_LOG" "1"
 assert_contains "grep '\"PATCH\"' $API_LOG" '/api/v3/repos/acme/app/pulls/1'
 assert_contains "grep '\"PATCH\"' $API_LOG" '"title": "chore(deps): upgrade tools"'

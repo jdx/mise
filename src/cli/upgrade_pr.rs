@@ -31,6 +31,12 @@ use crate::config::{Config, Settings};
 use crate::file::display_path;
 use crate::toolset::{ConfigScope, ToolVersion, ToolsetBuilder};
 
+impl PrOptions {
+    fn scope(&self) -> ConfigScope {
+        self.scope.unwrap_or(ConfigScope::LocalOnly)
+    }
+}
+
 /// The branch every upgrade goes to unless `--pr-branch` names another.
 pub(super) const DEFAULT_BRANCH: &str = "mise/upgrade";
 /// The git remote that is pushed to and whose URL names the GitHub repository.
@@ -46,6 +52,8 @@ pub(super) struct PrOptions {
     pub verify: Option<String>,
     pub title: Option<String>,
     pub scope: Option<ConfigScope>,
+    /// Leave a lazy tool with nothing installed unresolved, as a bare upgrade does.
+    pub defer_lazy: bool,
 }
 
 /// One tool whose resolved versions the upgrade changed.
@@ -74,13 +82,28 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    async fn take(config: &Arc<Config>, scope: ConfigScope) -> Result<Self> {
-        let ts = ToolsetBuilder::new()
-            .with_scope(scope)
-            .build(config)
-            .await?;
+    /// The versions of the tools whose request comes from a file in `root`:
+    /// only those files go into the pull request.
+    async fn take(config: &Arc<Config>, opts: &PrOptions, root: &Path) -> Result<Self> {
+        let builder = ToolsetBuilder::new().with_scope(opts.scope());
+        let builder = if opts.defer_lazy {
+            builder.with_deferred_lazy_resolution_online()
+        } else {
+            builder
+        };
+        let ts = builder.build(config).await?;
+        let root = canonical(root);
         Ok(Self {
-            items: ts.list_current_versions(),
+            items: ts
+                .list_current_versions()
+                .into_iter()
+                .filter(|(_, tv)| {
+                    tv.request
+                        .source()
+                        .path()
+                        .is_some_and(|path| canonical(path).starts_with(&root))
+                })
+                .collect(),
         })
     }
 
@@ -116,7 +139,61 @@ impl Snapshot {
 
 /// `path` with symlinks resolved, so a config path and git's root compare equal.
 fn canonical(path: &Path) -> PathBuf {
-    dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    if let Ok(path) = dunce::canonicalize(path) {
+        return path;
+    }
+    // A file that is gone, such as a deleted sidecar: resolve its directory.
+    match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) => canonical(dir).join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// The files the upgrade may commit: the config, version files and lockfiles
+/// the tools come from, and the lockfiles' dependency graph sidecars.
+struct Candidates {
+    files: HashSet<PathBuf>,
+    dirs: Vec<PathBuf>,
+}
+
+impl Candidates {
+    fn new(paths: &BTreeSet<PathBuf>) -> Self {
+        let dirs = paths
+            .iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "lock"))
+            .filter_map(|p| crate::lockfile::sidecar_dir_for(p).ok())
+            .map(|dir| canonical(&dir))
+            .collect();
+        Self {
+            files: paths.iter().map(|p| canonical(p)).collect(),
+            dirs,
+        }
+    }
+
+    /// Whether `path` is one of them. Any mise lockfile counts too, such as an
+    /// old one a monorepo migration removes.
+    fn contains(&self, path: &Path) -> bool {
+        let path = canonical(path);
+        if self.files.contains(&path) || self.dirs.iter().any(|dir| path.starts_with(dir)) {
+            return true;
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        name.starts_with("mise") && name.ends_with(".lock")
+    }
+}
+
+/// The config files of `config` and the lockfiles that go with them.
+fn config_paths(config: &Config) -> BTreeSet<PathBuf> {
+    let monorepo_root = config.monorepo_lockfile_root();
+    let mut paths = BTreeSet::new();
+    for path in config.config_files.keys() {
+        paths.insert(path.clone());
+        paths.insert(crate::lockfile::lockfile_path_for_config(path, monorepo_root.as_deref()).0);
+    }
+    paths
 }
 
 fn tool_name(tv: &ToolVersion) -> String {
@@ -145,16 +222,28 @@ where
     if branch == base {
         bail!("the pull request branch and its base are both {branch}; pass another --pr-branch");
     }
-    let remote_url = git.remote_url(REMOTE)?;
-    let repo = GithubRepo::from_remote_url(&remote_url)?;
+    let repo = GithubRepo::from_remote_url(&git.remote_url(REMOTE, false)?)?;
+    // `git push origin` goes to the push URL when one is set. A push URL that is
+    // not a GitHub repository (a local mirror, say) is left to git.
+    if let Ok(pushed) = GithubRepo::from_remote_url(&git.remote_url(REMOTE, true)?)
+        && !pushed.same_repository(&repo)
+    {
+        bail!(
+            "the {REMOTE} remote fetches from {}/{} but pushes to {}/{}; `mise upgrade --pr` needs both to be the same repository",
+            repo.owner,
+            repo.name,
+            pushed.owner,
+            pushed.name
+        );
+    }
     if crate::github::resolve_token_for_api_url(&repo.api_url).is_none() {
         bail!(
             "`mise upgrade --pr` needs a GitHub token for {}; set GITHUB_TOKEN or see https://mise.jdx.dev/dev-tools/github-tokens.html",
             repo.host
         );
     }
-    let untracked_before = git.changed_paths()?;
-    let dirty = untracked_before
+    let status_before = git.changed_paths()?;
+    let dirty = status_before
         .iter()
         .filter(|(_, untracked)| !**untracked)
         .map(|(path, _)| path)
@@ -169,30 +258,77 @@ where
         );
     }
 
-    let scope = opts.scope.unwrap_or(ConfigScope::All);
     let config = Config::get().await?;
-    let before = Snapshot::take(&config, scope).await?;
-    let mut sources = before.source_paths(&config);
+    let before = Snapshot::take(&config, &opts, &git.root).await?;
+    let mut known = before.source_paths(&config);
+    known.extend(config_paths(&config));
+    let candidates = Candidates::new(&known);
+    // An untracked config or lockfile would be committed whole, with whatever
+    // else it holds, so it has to be committed or ignored first.
+    let untracked = status_before
+        .iter()
+        .filter(|(path, untracked)| **untracked && candidates.contains(&git.root.join(path)))
+        .map(|(path, _)| path)
+        .collect_vec();
+    if !untracked.is_empty() {
+        bail!(
+            "commit, ignore or remove these files before `mise upgrade --pr`, which would otherwise commit them:\n{}",
+            untracked
+                .iter()
+                .map(|p| format!("  {}", p.display()))
+                .join("\n")
+        );
+    }
+    // Config and lockfiles outside the commit, such as a parent directory's or
+    // an ignored mise.local.toml, are put back from here.
+    let saved = SavedFiles::read(&known);
 
+    let target = Target { branch, base };
+    let result = publish(&opts, &git, &repo, &target, before, known.clone(), run).await;
+    // The checkout is left as it was whether or not a pull request was opened.
+    let restored = git.restore(&status_before).and_then(|()| saved.restore());
+    let pr = result?;
+    restored?;
+    if let Some(pr) = pr {
+        miseprintln!("{}", pr.html_url);
+    }
+    Ok(())
+}
+
+/// Runs the upgrade, commits what it changed, and opens or updates the pull
+/// request. Returns no pull request when the upgrade changed nothing.
+async fn publish<F>(
+    opts: &PrOptions,
+    git: &GitRepo,
+    repo: &GithubRepo,
+    target: &Target,
+    before: Snapshot,
+    mut known: BTreeSet<PathBuf>,
+    run: F,
+) -> Result<Option<PullRequest>>
+where
+    F: std::future::Future<Output = Result<()>>,
+{
     run.await?;
 
     let config = Config::reset().await?;
-    let after = Snapshot::take(&config, scope).await?;
-    sources.extend(after.source_paths(&config));
-    sources.extend(config.config_files.keys().cloned());
-    let sources = sources.iter().map(|p| canonical(p)).collect::<HashSet<_>>();
-
-    let changed = git.changed_paths()?;
-    debug!("upgrade --pr: changed {changed:?}, sources {sources:?}");
-    let files = changed
-        .into_keys()
-        .filter(|path| sources.contains(&canonical(&git.root.join(path))))
-        .collect::<Vec<_>>();
+    let after = Snapshot::take(&config, opts, &git.root).await?;
+    known.extend(after.source_paths(&config));
+    known.extend(config_paths(&config));
+    let candidates = Candidates::new(&known);
+    let changed_files = || -> Result<Vec<PathBuf>> {
+        Ok(git
+            .changed_paths()?
+            .into_keys()
+            .filter(|path| candidates.contains(&git.root.join(path)))
+            .collect())
+    };
+    let files = changed_files()?;
     if files.is_empty() {
         info!(
             "the upgrade changed no config or lockfile, so there is no pull request to open; without a lockfile, pass --bump to write new versions to the config"
         );
-        return Ok(());
+        return Ok(None);
     }
     let mut tools = tool_changes(&before, &after);
     for change in &mut tools {
@@ -200,28 +336,84 @@ where
     }
     let advisories = fixed_advisories(&before, &after, &tools).await;
 
+    let title = opts.title.clone().unwrap_or_else(|| default_title(&tools));
+    let body = pr_body(&tools, &advisories, &files);
+    let message = commit_message(&title, &tools);
+    // Committed before verification, so nothing the task writes can get in.
+    let commit = git.commit_paths(&files, &message)?;
+
     if let Some(task) = &opts.verify {
         info!("verifying the upgrade with `mise run {task}`");
+        let committed = files
+            .iter()
+            .map(|f| std::fs::read(git.root.join(f)).ok())
+            .collect_vec();
         let status = Command::new(&*crate::env::MISE_BIN)
             .args(["run", task])
+            .envs(crate::env::mise_env_for_child())
             .status()
             .wrap_err_with(|| format!("running `mise run {task}`"))?;
         if !status.success() {
+            bail!("`mise run {task}` failed, so no pull request was opened");
+        }
+        // The pull request has to be what passed verification.
+        let now = changed_files()?;
+        let rewritten = now
+            .iter()
+            .filter(|f| match files.iter().position(|c| c == *f) {
+                Some(i) => std::fs::read(git.root.join(f)).ok() != committed[i],
+                None => true,
+            })
+            .chain(files.iter().filter(|f| !now.contains(f)))
+            .collect_vec();
+        if !rewritten.is_empty() {
             bail!(
-                "`mise run {task}` failed, so no pull request was opened; the upgrade is left in the checkout"
+                "`mise run {task}` changed {}, so no pull request was opened",
+                rewritten.iter().map(|p| p.display()).join(", ")
             );
         }
     }
 
-    let title = opts.title.clone().unwrap_or_else(|| default_title(&tools));
-    let body = pr_body(&tools, &advisories, &files);
-    let message = commit_message(&title, &tools);
-    let commit = git.commit_paths(&files, &message)?;
-    git.push(&repo, &commit, &branch)?;
-    let pr = repo.open_or_update(&branch, &base, &title, &body).await?;
-    git.restore(&files, &untracked_before)?;
-    miseprintln!("{}", pr.html_url);
-    Ok(())
+    git.push(repo, &commit, &target.branch)?;
+    repo.open_or_update(&target.branch, &target.base, &title, &body)
+        .await
+        .map(Some)
+}
+
+/// The branch the upgrade is pushed to and the one the pull request targets.
+struct Target {
+    branch: String,
+    base: String,
+}
+
+/// The bytes of files as they were, to put back afterwards.
+struct SavedFiles(Vec<(PathBuf, Option<Vec<u8>>)>);
+
+impl SavedFiles {
+    fn read(paths: &BTreeSet<PathBuf>) -> Self {
+        Self(
+            paths
+                .iter()
+                .map(|path| (path.clone(), std::fs::read(path).ok()))
+                .collect(),
+        )
+    }
+
+    fn restore(&self) -> Result<()> {
+        for (path, saved) in &self.0 {
+            let now = std::fs::read(path).ok();
+            if &now == saved {
+                continue;
+            }
+            match saved {
+                Some(bytes) => std::fs::write(path, bytes)
+                    .wrap_err_with(|| format!("restoring {}", display_path(path)))?,
+                None => std::fs::remove_file(path)
+                    .wrap_err_with(|| format!("removing {}", display_path(path)))?,
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The tools whose versions differ between the two snapshots. A version in
@@ -285,23 +477,25 @@ async fn fixed_advisories(
     after: &Snapshot,
     tools: &[ToolChange],
 ) -> Vec<FixedAdvisory> {
-    let pick = |snapshot: &Snapshot, versions: &dyn Fn(&ToolChange) -> &Vec<String>| {
+    let pick = |snapshot: &Snapshot, keep: &dyn Fn(&ToolChange, &str) -> bool| {
         snapshot
             .items
             .iter()
             .filter(|(_, tv)| {
                 tools
                     .iter()
-                    .any(|c| c.name == tool_name(tv) && versions(c).contains(&tv.version))
+                    .any(|c| c.name == tool_name(tv) && keep(c, &tv.version))
             })
             .cloned()
             .collect_vec()
     };
-    let old = pick(before, &|c| &c.from);
+    let old = pick(before, &|c, v| c.from.iter().any(|f| f == v));
     if old.is_empty() {
         return vec![];
     }
-    let new = pick(after, &|c| &c.to);
+    // Every version the tool still has, not only the new ones: an advisory
+    // that affects a version left in place is not fixed.
+    let new = pick(after, &|_, _| true);
     let scan = async {
         let old = crate::audit::scan(old).await?;
         let new = crate::audit::scan(new).await?;
@@ -451,11 +645,17 @@ impl GithubRepo {
     /// host its `api.` subdomain, and any other host is taken for a GitHub
     /// Enterprise Server, whose API is under `/api/v3`.
     pub(super) fn from_remote_url(remote: &str) -> Result<Self> {
+        // The URL can carry a token, which must not reach a log.
+        let shown = mise_util::redactions::redact_url_userinfo_in_arg(remote);
         let invalid =
-            || eyre!("cannot read a GitHub repository from the {REMOTE} remote URL {remote}");
+            || eyre!("cannot read a GitHub repository from the {REMOTE} remote URL {shown}");
         let (scheme, authority, path) = if let Some((scheme, rest)) = remote.split_once("://") {
             let (authority, path) = rest.split_once('/').ok_or_else(invalid)?;
-            (scheme.to_string(), authority.to_string(), path.to_string())
+            (
+                scheme.to_ascii_lowercase(),
+                authority.to_string(),
+                path.to_string(),
+            )
         } else if let Some((authority, path)) = remote.split_once(':') {
             ("ssh".to_string(), authority.to_string(), path.to_string())
         } else {
@@ -467,32 +667,42 @@ impl GithubRepo {
             Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => (host, Some(port)),
             _ => (authority, None),
         };
+        let mut host = host.to_ascii_lowercase();
+        // GitHub's SSH endpoint over port 443.
+        if host == "ssh.github.com" {
+            host = "github.com".to_string();
+        }
         let path = path.trim_end_matches('/');
         let path = path.strip_suffix(".git").unwrap_or(path);
         let (owner, name) = path.split_once('/').ok_or_else(invalid)?;
         if host.is_empty() || owner.is_empty() || name.is_empty() || name.contains('/') {
             return Err(invalid());
         }
-        let api_url = if host.eq_ignore_ascii_case("github.com") {
+        let api_url = if host == "github.com" {
             crate::github::API_URL.to_string()
-        } else if host.to_ascii_lowercase().ends_with(".ghe.com") {
+        } else if host.ends_with(".ghe.com") {
             format!("https://api.{host}")
         } else {
-            // ssh and git remotes name no web scheme; the server is on https.
-            let scheme = if scheme == "http" { "http" } else { "https" };
-            let port = if scheme == "http" {
-                port.map(|p| format!(":{p}")).unwrap_or_default()
-            } else {
-                String::new()
+            // An ssh remote's port is the ssh server's; the API is on https.
+            let (scheme, port) = match scheme.as_str() {
+                "http" | "https" => (scheme.as_str(), port),
+                _ => ("https", None),
             };
+            let port = port.map(|p| format!(":{p}")).unwrap_or_default();
             format!("{scheme}://{host}{port}{}", crate::github::API_PATH)
         };
         Ok(Self {
-            host: host.to_string(),
+            host,
             owner: owner.to_string(),
             name: name.to_string(),
             api_url,
         })
+    }
+
+    fn same_repository(&self, other: &Self) -> bool {
+        self.host == other.host
+            && self.owner.eq_ignore_ascii_case(&other.owner)
+            && self.name.eq_ignore_ascii_case(&other.name)
     }
 
     fn url(&self, path: &str) -> Result<url::Url> {
@@ -622,8 +832,14 @@ impl GitRepo {
         Ok((!branch.is_empty()).then_some(branch))
     }
 
-    fn remote_url(&self, remote: &str) -> Result<String> {
-        self.git(&["remote", "get-url", remote])
+    /// The URL the remote fetches from, or pushes to with `push`.
+    fn remote_url(&self, remote: &str, push: bool) -> Result<String> {
+        let args = if push {
+            vec!["remote", "get-url", "--push", remote]
+        } else {
+            vec!["remote", "get-url", remote]
+        };
+        self.git(&args)
             .wrap_err_with(|| format!("`mise upgrade --pr` pushes to the {remote} remote"))
     }
 
@@ -663,7 +879,17 @@ impl GitRepo {
         self.read(add, None)?;
         let tree = self.read(with_index(&["write-tree"]), None)?;
         let mut commit = self.cmd();
-        commit.args(["commit-tree", &tree, "-p", "HEAD", "-F", "-"]);
+        // Unsigned: a signing prompt has no terminal here, and the commit is
+        // replaced by the next run anyway.
+        commit.args([
+            "commit-tree",
+            "--no-gpg-sign",
+            &tree,
+            "-p",
+            "HEAD",
+            "-F",
+            "-",
+        ]);
         if self.git(&["config", "user.email"]).is_err()
             && std::env::var_os("GITHUB_ACTIONS").is_some()
         {
@@ -692,8 +918,12 @@ impl GitRepo {
         crate::git::sanitize_git_command(&mut cmd);
         cmd.arg("-C").arg(&self.root);
         // Lets git authenticate with mise's GitHub token when nothing else does.
-        cmd.arg("-c")
-            .arg(crate::git::github_credential_config(&repo.host));
+        // The helper answers only for github.com; an Enterprise Server push
+        // uses git's own credentials.
+        if repo.host == "github.com" {
+            cmd.arg("-c")
+                .arg(crate::git::github_credential_config("github.com"));
+        }
         cmd.args([
             "push",
             "--force",
@@ -706,25 +936,37 @@ impl GitRepo {
         Ok(())
     }
 
-    /// Puts `files` back as HEAD has them, and removes those the upgrade
-    /// created, so the checkout is left as it was before the upgrade.
-    fn restore(&self, files: &[PathBuf], before: &BTreeMap<PathBuf, bool>) -> Result<()> {
-        let tracked = self.git(&["ls-files", "-z"])?;
-        let tracked = tracked
-            .split('\0')
-            .map(PathBuf::from)
-            .collect::<HashSet<_>>();
-        let (tracked, untracked): (Vec<_>, Vec<_>) =
-            files.iter().partition(|file| tracked.contains(*file));
+    /// Puts every tracked file back as HEAD has it and removes the untracked
+    /// files that were not there in `before`, so the checkout is left as it
+    /// was. The checkout had no tracked changes to begin with.
+    fn restore(&self, before: &BTreeMap<PathBuf, bool>) -> Result<()> {
+        let changed = self.changed_paths()?;
+        let tracked = changed
+            .iter()
+            .filter(|(_, untracked)| !**untracked)
+            .map(|(path, _)| path)
+            .collect_vec();
         if !tracked.is_empty() {
             let mut cmd = self.cmd();
             cmd.args(["checkout", "HEAD", "--"]).args(&tracked);
             self.read(cmd, None)?;
         }
-        for file in untracked.into_iter().filter(|f| !before.contains_key(*f)) {
-            let path = self.root.join(file);
+        let created = changed
+            .iter()
+            .filter(|(path, untracked)| **untracked && !before.contains_key(*path))
+            .map(|(path, _)| self.root.join(path));
+        for path in created {
             if let Err(err) = std::fs::remove_file(&path) {
                 warn!("could not remove {}: {err}", display_path(&path));
+                continue;
+            }
+            // Directories the upgrade created, such as `.mise/locks/`.
+            let mut dir = path.parent();
+            while let Some(d) = dir
+                && d != self.root
+                && std::fs::remove_dir(d).is_ok()
+            {
+                dir = d.parent();
             }
         }
         Ok(())
@@ -774,6 +1016,26 @@ mod tests {
             repo("http://127.0.0.1:8080/team/app.git").api_url,
             "http://127.0.0.1:8080/api/v3"
         );
+        assert_eq!(
+            repo("https://git.example.com:8443/team/app.git").api_url,
+            "https://git.example.com:8443/api/v3"
+        );
+        assert_eq!(
+            repo("ssh://git@git.example.com:2222/team/app.git").api_url,
+            "https://git.example.com/api/v3"
+        );
+        assert_eq!(
+            repo("ssh://git@ssh.github.com:443/jdx/mise.git").host,
+            "github.com"
+        );
+    }
+
+    #[test]
+    fn invalid_remote_errors_hide_credentials() {
+        let err = GithubRepo::from_remote_url("https://user:secret@github.com/jdx")
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("secret"), "{err}");
     }
 
     #[test]

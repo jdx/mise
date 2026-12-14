@@ -112,7 +112,8 @@ jobs:
 
     /// A workflow that runs `mise upgrade --bump --pr` once a week. Pull
     /// requests opened with the workflow's own `GITHUB_TOKEN` do not start other
-    /// workflows, which the docs explain how to change.
+    /// workflows, which the docs explain how to change. The command is a block
+    /// scalar, so a task name YAML would read otherwise (`test: unit`) stays text.
     fn generate_upgrade_pr(&self) -> String {
         let name = self.name();
         let verify = self
@@ -143,7 +144,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v5
-      - run: mise upgrade --bump --pr{verify}
+      - run: |
+          mise upgrade --bump --pr{verify}
         env:
           MISE_EXPERIMENTAL: 1
           GITHUB_TOKEN: ${{{{ secrets.GITHUB_TOKEN }}}}

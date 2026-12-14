@@ -15,8 +15,9 @@ assert_not_contains "cat .github/workflows/lint.yml" "env:"
 # --upgrade-pr writes a scheduled workflow that opens an upgrade pull request.
 assert_contains "mise generate github-action --upgrade-pr" 'cron: "0 6 * * 1"'
 assert_contains "mise generate github-action --upgrade-pr" "pull-requests: write"
-assert_contains "mise generate github-action --upgrade-pr" "run: mise upgrade --bump --pr"
+assert_contains "mise generate github-action --upgrade-pr" "mise upgrade --bump --pr"
 assert_not_contains "mise generate github-action --upgrade-pr" "--pr-verify"
-assert_contains "mise generate github-action --upgrade-pr --task test" "run: mise upgrade --bump --pr --pr-verify test"
+assert_contains "mise generate github-action --upgrade-pr --task test" "mise upgrade --bump --pr --pr-verify test"
+assert_contains "mise generate github-action --upgrade-pr --task 'test: unit'" "--pr-verify 'test: unit'"
 assert_contains "mise generate github-action --upgrade-pr --write" "mise-upgrade.yml"
 assert_contains "cat .github/workflows/mise-upgrade.yml" "  mise-upgrade:"

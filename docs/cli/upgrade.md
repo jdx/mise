@@ -81,12 +81,14 @@ because later commands never prompt for a password; pass `--prune` or run
 
   Upgrades as usual, then commits what changed in the project's config files and lockfiles to the `mise/upgrade` branch (`--pr-branch`), pushes it to the `origin` remote, and opens a pull request against the current branch (`--pr-base`). The description lists each tool's old and new version, a link to the release notes where the backend knows one, and the advisories `mise audit` reports for the old version but not the new.
 
-  All upgrades go into one pull request. A later run force-pushes the same branch and rewrites the open pull request instead of opening another. The checkout is left as it was: the upgrade lives on the branch.
+  All upgrades go into one pull request. A later run force-pushes the same branch and rewrites the open pull request instead of opening another. Only project config is upgraded, as with `--no-global`, and the versions upgraded from stay installed: the checkout is left as it was, and the upgrade lives on the branch.
 
   Needs a clean working tree and a GitHub token (see <https://mise.jdx.dev/dev-tools/github-tokens.html>). Experimental.
 - **`--pr-branch <BRANCH>`** — Branch to push the upgrade to [default: mise/upgrade]
 - **`--pr-base <BRANCH>`** — Branch the pull request targets [default: the current branch]
 - **`--pr-verify <TASK>`** — Run this task after upgrading, and open no pull request if it fails
+
+  What the task writes is not committed.
 - **`--pr-title <TITLE>`** — Title of the pull request and its commit
 
   Defaults to `Upgrade node to 22.3.0` for one tool, or `Upgrade 3 tools (node, python, go)` for several.

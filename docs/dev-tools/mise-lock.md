@@ -284,7 +284,8 @@ remote, and opens a pull request against the current branch. The description
 has a table of each tool's old and new version, with a link to the release notes
 when the backend knows where they are, and lists the advisories
 [`mise audit`](/cli/audit.html) reports for an old version but not for the new
-one. The checkout is left as it was: the upgrade lives on the branch.
+one. The checkout is left as it was, whether or not a pull request was opened:
+the upgrade lives on the branch, and the versions upgraded from stay installed.
 
 - **One pull request for everything.** Every tool goes into the same pull
   request, because the tools share `mise.toml` and `mise.lock`: a pull request
@@ -295,23 +296,27 @@ one. The checkout is left as it was: the upgrade lives on the branch.
   branch to the same base force-pushes the branch and replaces the title and
   description instead of opening another. Do not push your own commits to the
   branch.
-- **Which versions.** Without `--bump`, tools move within their configured
-  range, which changes only `mise.lock`; with it, the requests in `mise.toml`
-  move too. [`minimum_release_age`](#minimum-release-age), `--exclude` and
+- **Which versions.** Only tools from the project's config are upgraded, as with
+  `--no-global`. Without `--bump`, they move within their configured range,
+  which changes only `mise.lock`; with it, the requests in `mise.toml` move
+  too. [`minimum_release_age`](#minimum-release-age), `--exclude` and
   `bump = false` apply as they do for any `mise upgrade`, and `--vulnerable`
   limits the pull request to tools with a known vulnerability.
 - **Verification.** `--pr-verify <task>` runs the task after the upgrade and
-  opens no pull request if it fails, leaving the upgrade in the checkout to look
-  at.
+  opens no pull request if it fails, or if it changes a config file or
+  lockfile, so the pull request is what passed. Other files it writes are not
+  committed.
 - **Authentication.** The API calls use the GitHub token mise finds the
   [usual way](/dev-tools/github-tokens.html), such as `GITHUB_TOKEN`. git
-  pushes with its own credentials, and falls back to the same token. The `origin`
-  remote names the repository; a host other than github.com is taken for a
-  GitHub Enterprise Server.
+  pushes with its own credentials, and to github.com falls back to the same
+  token. The `origin` remote names the repository, and must push to the same
+  one; a host other than github.com is taken for a GitHub Enterprise Server,
+  whose push needs git credentials of its own.
 
 `--pr-base` sets the branch the pull request targets (the current branch by
 default) and `--pr-title` its title. The command needs a working tree with no
-uncommitted changes to tracked files.
+uncommitted changes to tracked files, and refuses untracked config files and
+lockfiles, which it would otherwise commit whole.
 
 To run it every week, generate a workflow:
 
@@ -344,7 +349,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v5
-      - run: mise upgrade --bump --pr --pr-verify test
+      - run: |
+          mise upgrade --bump --pr --pr-verify test
         env:
           MISE_EXPERIMENTAL: 1
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

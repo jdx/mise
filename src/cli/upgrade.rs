@@ -233,11 +233,13 @@ pub(crate) struct Upgrade {
     ///
     /// All upgrades go into one pull request. A later run force-pushes the same
     /// branch and rewrites the open pull request instead of opening another.
-    /// The checkout is left as it was: the upgrade lives on the branch.
+    /// Only project config is upgraded, as with `--no-global`, and the
+    /// versions upgraded from stay installed: the checkout is left as it was,
+    /// and the upgrade lives on the branch.
     ///
     /// Needs a clean working tree and a GitHub token (see
     /// https://mise.jdx.dev/dev-tools/github-tokens.html). Experimental.
-    #[usage(long, conflicts = ["dry_run", "dry_run_code", "global", "local", "inactive"])]
+    #[usage(long, conflicts = ["dry_run", "dry_run_code", "global", "local", "inactive", "prune"])]
     pr: bool,
 
     /// Branch to push the upgrade to [default: mise/upgrade]
@@ -249,6 +251,8 @@ pub(crate) struct Upgrade {
     pr_base: Option<String>,
 
     /// Run this task after upgrading, and open no pull request if it fails
+    ///
+    /// What the task writes is not committed.
     #[usage(long, requires = "pr", value_name = "TASK")]
     pr_verify: Option<String>,
 
@@ -445,12 +449,17 @@ impl Upgrade {
     pub(crate) async fn run(mut self) -> Result<()> {
         if self.pr {
             self.pr = false;
+            // Only project config goes into the pull request, and the checkout
+            // goes back to the versions it had, so those stay installed.
+            self.no_global = true;
+            self.no_prune = true;
             let opts = super::upgrade_pr::PrOptions {
                 branch: self.pr_branch.take(),
                 base: self.pr_base.take(),
                 verify: self.pr_verify.take(),
                 title: self.pr_title.take(),
                 scope: Some(self.scope()),
+                defer_lazy: self.defers_missing_lazy(),
             };
             return super::upgrade_pr::run(opts, Box::pin(self.run())).await;
         }
