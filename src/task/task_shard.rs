@@ -78,13 +78,21 @@ impl Shard {
 pub async fn shard_files(task: &Task, config: &Arc<Config>) -> Result<Vec<String>> {
     let mut patterns = task.clone();
     patterns.sources = task.shard.clone();
-    Ok(
+    let files: Vec<String> =
         crate::task::task_source_checker::task_declared_source_paths_complete(&patterns, config)
             .await?
             .into_iter()
             .map(|path| path.to_string_lossy().into_owned())
-            .collect(),
-    )
+            .collect();
+    // MISE_SHARD_FILES holds one file per line, so a name with a newline would reach the task
+    // as two wrong ones.
+    if let Some(file) = files.iter().find(|file| file.contains('\n')) {
+        eyre::bail!(
+            "task {}: the `shard` file {file:?} has a newline in its name, which MISE_SHARD_FILES cannot hold",
+            task.name
+        );
+    }
+    Ok(files)
 }
 
 #[cfg(test)]

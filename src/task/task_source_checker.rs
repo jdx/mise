@@ -304,6 +304,17 @@ impl SourceMatcher {
         self.decide(&self.inner, path, is_dir).unwrap_or(false)
     }
 
+    /// Whether a `!` entry excludes `path`, rather than no entry selecting it.
+    fn excluded(&self, path: &Path, is_dir: bool) -> bool {
+        let path = lexical_normalize(path);
+        let decision = if path.is_absolute() && !path.starts_with(self.path()) {
+            self.matched_outside(&path)
+        } else {
+            self.decide(&self.inner, &path, is_dir)
+        };
+        decision == Some(false)
+    }
+
     /// Whether `sources` select `path`, an absolute path outside the root.
     /// `None` when no entry decides it.
     fn matched_outside(&self, path: &Path) -> Option<bool> {
@@ -2494,7 +2505,20 @@ fn file_metadatas(
             for entry in files {
                 let entry = match walk_errors {
                     WalkErrors::Skip => entry.ok(),
-                    WalkErrors::Fail => prune_symlink_walk_error(entry)?,
+                    // A path a `!` entry excludes is never read, so an error on it does not
+                    // fail the walk.
+                    WalkErrors::Fail => match entry {
+                        Err(err)
+                            if err.path().is_some_and(|path| {
+                                let is_dir = fs::symlink_metadata(path)
+                                    .is_ok_and(|metadata| metadata.is_dir());
+                                matcher.excluded(path, is_dir)
+                            }) =>
+                        {
+                            None
+                        }
+                        entry => prune_symlink_walk_error(entry)?,
+                    },
                 };
                 let Some(file) = entry.map(|entry| entry.into_path()) else {
                     continue;

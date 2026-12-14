@@ -120,7 +120,39 @@ shard = ["locked/a.test", "locked/sub/x.test", "!locked/sub/**"]
 run = 'echo "got $MISE_SHARD_FILES"'
 EOF
   assert_contains "MISE_ENV=excluded mise run --shard 1/1 excluded 2>&1" "got locked/a.test"
+  # A symlink a `!` pattern excludes is not read either, even when its target cannot be.
+  ln -s sub/x.test locked/link.test
+  cat <<'EOF' >mise.excludedlink.toml
+[tasks.excludedlink]
+shard = ["locked/*.test", "!locked/link.test"]
+run = 'echo "got $MISE_SHARD_FILES"'
+EOF
+  assert_contains "MISE_ENV=excludedlink mise run --shard 1/1 excludedlink 2>&1" "got locked/a.test"
   chmod 755 locked/sub
+fi
+
+# A `shard` pattern is a template, as `sources` are.
+cat <<'EOF' >mise.templated.toml
+[env]
+SHARD_DIR = "integration"
+
+[tasks.templated]
+shard = ["tests/{{ env.SHARD_DIR }}/*.test"]
+run = 'echo "got $MISE_SHARD_FILES" | tr "\n" " "'
+EOF
+assert_contains "MISE_ENV=templated mise run --shard 1/1 templated 2>&1" "got tests/integration/d.test tests/integration/e.test"
+
+# A file name with a newline cannot go in MISE_SHARD_FILES, so the run fails.
+if [[ "$(uname -s)" != MINGW* && "$(uname -s)" != MSYS* && "$(uname -s)" != CYGWIN* ]]; then
+  mkdir -p nl
+  touch "nl/a
+b.test"
+  cat <<'EOF' >mise.newline.toml
+[tasks.newline]
+shard = ["nl/*.test"]
+run = "echo never"
+EOF
+  assert_fail_contains "MISE_ENV=newline mise run --shard 1/1 newline 2>&1" "has a newline in its name"
 fi
 
 # Patterns that match nothing fail every shard instead of passing it.

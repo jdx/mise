@@ -3871,6 +3871,7 @@ impl Task {
         self.aliases.iter().any(|s| contains_template_syntax(s))
             || contains_template_syntax(&self.description)
             || self.sources.iter().any(|s| contains_template_syntax(s))
+            || self.shard.iter().any(|s| contains_template_syntax(s))
             || self.outputs.has_tera_template()
             || daemons_have_template(self.daemons.as_ref())
             || deps_have_template(&self.depends)
@@ -3951,7 +3952,7 @@ impl Task {
         if contains_template_syntax(&self.description) {
             self.description = render_str(&mut tera, &self.description, &tera_ctx)?;
         }
-        for s in &mut self.sources {
+        for s in self.sources.iter_mut().chain(self.shard.iter_mut()) {
             if contains_template_syntax(s) && !tera_template_has_usage_ref(s) {
                 *s = render_str(&mut tera, s, &tera_ctx)?;
             }

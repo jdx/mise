@@ -1478,6 +1478,7 @@ impl Run {
         // Before any tool, dependency or daemon starts.
         if let Some(shard) = &self.shard {
             shard.parse::<crate::task::task_shard::Shard>()?;
+            Settings::get().ensure_experimental(mise_config::experimental::TASK_SHARD.what)?;
         }
 
         if let Some(rev) = &self.at {
