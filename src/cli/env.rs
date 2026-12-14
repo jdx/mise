@@ -7,7 +7,7 @@ use std::{
 use crate::args::ToolArg;
 use crate::config::Config;
 use crate::env_diff::EnvMap;
-use crate::github::oauth::EXPORT_MARKER_ENV;
+use crate::github::oauth::{EXPORT_MARKER_ENV, is_export_marker};
 use crate::shell::{ShellType, get_shell};
 use crate::toolset::{InstallOptions, Toolset, ToolsetBuilder};
 use crate::wildcard::wildcard_match;
@@ -233,7 +233,20 @@ impl Env {
             });
 
         // A config that supplies the OAuth export marker is its source, but the value mise
-        // exports is that marker with the bindings of the tokens already in the environment.
+        // exports is that marker with the bindings of the tokens already in the environment,
+        // under its one name. On Windows a config can spell the name in another case.
+        let other_spellings: Vec<String> = res
+            .keys()
+            .filter(|k| is_export_marker(k) && *k != EXPORT_MARKER_ENV)
+            .cloned()
+            .collect();
+        for key in other_spellings {
+            if let Some(entry) = res.remove(&key) {
+                res.entry(EXPORT_MARKER_ENV.to_string())
+                    .or_default()
+                    .extend(entry);
+            }
+        }
         if let (Some(entry), Some(marker)) =
             (res.get_mut(EXPORT_MARKER_ENV), env.get(EXPORT_MARKER_ENV))
         {
@@ -363,7 +376,7 @@ impl RedactedKeys {
         &self,
         vars: impl Iterator<Item = (&'a str, &'a str)> + Clone,
     ) -> Option<String> {
-        let (_, marker) = vars.clone().find(|(k, _)| *k == EXPORT_MARKER_ENV)?;
+        let (_, marker) = vars.clone().find(|(k, _)| is_export_marker(k))?;
         crate::github::oauth::marker_for_kept(marker, vars.filter(|(k, _)| self.matches(k)))
             .map(|_| marker.to_string())
     }

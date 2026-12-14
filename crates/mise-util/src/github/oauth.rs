@@ -171,12 +171,49 @@ fn export_marker(earlier: Option<&str>, var_name: &str, api_host: &str, token: &
     marker.join(BINDING_SEPARATOR)
 }
 
+/// Whether `name` names the marker variable, by the platform's rules: on
+/// Windows in any case.
+pub fn is_export_marker(name: &str) -> bool {
+    env::env_key_eq(name, EXPORT_MARKER_ENV)
+}
+
+type SameName = fn(&str, &str) -> bool;
+
+/// The marker `env` holds. The keys of a built environment keep the spelling a
+/// config gave them, and on Windows names that differ by case are one
+/// variable, so there the marker can be under another spelling, or under two;
+/// the bindings of all of them count.
+fn marker_in(env: &EnvMap) -> Option<String> {
+    marker_in_by(env, env::env_key_eq)
+}
+
+fn marker_in_by(env: &EnvMap, same_name: SameName) -> Option<String> {
+    let markers: Vec<&str> = env
+        .iter()
+        .filter(|(name, _)| same_name(name, EXPORT_MARKER_ENV))
+        .map(|(_, marker)| marker.as_str())
+        .collect();
+    (!markers.is_empty()).then(|| markers.join(BINDING_SEPARATOR))
+}
+
+/// Stores the marker of `env` under its one name. Another spelling left beside
+/// it would be a second assignment to the same variable on Windows, and
+/// whichever came last would be the marker.
+fn set_marker(env: &mut EnvMap, marker: String) {
+    set_marker_by(env, marker, env::env_key_eq);
+}
+
+fn set_marker_by(env: &mut EnvMap, marker: String, same_name: SameName) {
+    env.retain(|name, _| !same_name(name, EXPORT_MARKER_ENV));
+    env.insert(EXPORT_MARKER_ENV.to_string(), marker);
+}
+
 /// The bindings an export into `env` has to carry over: those of a marker
 /// already in `env`, and those of the environment `env` is built for.
 fn inherited_markers(env: &EnvMap) -> Option<String> {
-    let markers: Vec<String> = env
-        .get(EXPORT_MARKER_ENV)
-        .into_iter()
+    let own = marker_in(env);
+    let markers: Vec<String> = own
+        .iter()
         .flat_map(|marker| bindings(marker))
         .map(|(digest, name, api_host)| format!("{digest}:{name}:{api_host}"))
         .chain(inherited_bindings(env))
@@ -292,21 +329,18 @@ pub fn keep_export_marker(
     env: &std::collections::BTreeMap<String, String>,
     kept: &mut std::collections::BTreeMap<String, String>,
 ) {
-    let markers = [
-        env.get(EXPORT_MARKER_ENV).cloned(),
-        env::var(EXPORT_MARKER_ENV).ok(),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join(BINDING_SEPARATOR);
+    let markers = [marker_in(env), env::var(EXPORT_MARKER_ENV).ok()]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(BINDING_SEPARATOR);
     let marker = marker_for_kept(
         &markers,
         kept.iter()
             .map(|(name, value)| (name.as_str(), value.as_str())),
     );
     if let Some(marker) = marker {
-        kept.insert(EXPORT_MARKER_ENV.to_string(), marker);
+        set_marker(kept, marker);
     }
 }
 
@@ -350,7 +384,7 @@ pub fn inject_token_env(env: &mut EnvMap) {
 /// [`inject_token_env`] does this before it exports. Call it for an environment
 /// that does not go through there.
 pub fn carry_inherited_bindings(env: &mut EnvMap) {
-    if env.contains_key(EXPORT_MARKER_ENV)
+    if marker_in(env).is_some()
         && let Some(marker) = inherited_markers(env)
     {
         // A binding the loaded marker and the shell both have is kept once.
@@ -360,10 +394,7 @@ pub fn carry_inherited_bindings(env: &mut EnvMap) {
                 merged.push(binding);
             }
         }
-        env.insert(
-            EXPORT_MARKER_ENV.to_string(),
-            merged.join(BINDING_SEPARATOR),
-        );
+        set_marker(env, merged.join(BINDING_SEPARATOR));
     }
 }
 
@@ -374,8 +405,8 @@ fn insert_export(
     api_host: &str,
     token: &str,
 ) {
-    env.insert(
-        EXPORT_MARKER_ENV.to_string(),
+    set_marker(
+        env,
         export_marker(earlier_marker, var_name, api_host, token),
     );
     env.insert(var_name.to_string(), token.to_string());
@@ -1345,7 +1376,7 @@ pub mod test_support {
     /// exported under `var_name`, to an environment that holds `env`: an export
     /// already there under another name keeps its binding.
     pub fn insert_export(env: &mut EnvMap, var_name: &str, api_host: &str, token: &str) {
-        let earlier = env.get(EXPORT_MARKER_ENV).cloned();
+        let earlier = super::marker_in(env);
         super::insert_export(env, earlier.as_deref(), var_name, api_host, token);
     }
 }
@@ -2063,6 +2094,45 @@ expires_at = "2099-01-01T00:00:00Z"
         let mut env = EnvMap::from([("GITHUB_TOKEN".to_string(), "ghp-user".to_string())]);
         carry_inherited_bindings(&mut env);
         assert!(!env.contains_key(EXPORT_MARKER_ENV));
+    }
+
+    /// On Windows an env file can give the marker under another spelling of
+    /// its name, which is the same variable. Its bindings count, and the
+    /// environment ends up with the marker under one name. The Windows rule is
+    /// stood in for by an ASCII case-insensitive one, to run everywhere.
+    #[test]
+    fn a_marker_under_another_spelling_of_its_name_is_the_same_variable() {
+        let any_case: SameName = |a, b| a.eq_ignore_ascii_case(b);
+        let exact: SameName = |a, b| a == b;
+        let loaded = export_marker(None, "GITHUB_TOKEN", "api.github.com", "ghu-loaded");
+        let other = export_marker(None, "MISE_GITHUB_TOKEN", "api.github.com", "ghu-other");
+        let spelled = EXPORT_MARKER_ENV.to_lowercase();
+        let env = EnvMap::from([
+            (spelled.clone(), loaded.clone()),
+            (EXPORT_MARKER_ENV.to_string(), other.clone()),
+            ("GITHUB_TOKEN".to_string(), "ghu-loaded".to_string()),
+        ]);
+
+        let marker = marker_in_by(&env, any_case).expect("both spellings are the marker");
+        assert!(marker_describes(&marker, "GITHUB_TOKEN", "ghu-loaded"));
+        assert!(marker_describes(&marker, "MISE_GITHUB_TOKEN", "ghu-other"));
+        let mut stored = env.clone();
+        set_marker_by(&mut stored, marker.clone(), any_case);
+        assert_eq!(
+            stored,
+            EnvMap::from([
+                (EXPORT_MARKER_ENV.to_string(), marker),
+                ("GITHUB_TOKEN".to_string(), "ghu-loaded".to_string()),
+            ])
+        );
+
+        // Where names are exact, the other spelling is another variable.
+        assert_eq!(marker_in_by(&env, exact), Some(other.clone()));
+        let mut stored = env.clone();
+        set_marker_by(&mut stored, other, exact);
+        assert_eq!(stored, env);
+        assert!(is_export_marker(EXPORT_MARKER_ENV));
+        assert_eq!(is_export_marker(&spelled), cfg!(windows));
     }
 
     /// Each export replaces the marker of the shell it goes to. The marker
