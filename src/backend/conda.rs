@@ -21,7 +21,7 @@ use eyre::{Result, WrapErr};
 use http::header::{
     ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, HeaderValue, TRANSFER_ENCODING,
 };
-use http::{Extensions, StatusCode};
+use http::{Extensions, Method, StatusCode};
 use itertools::Itertools;
 use mise_util::untrusted_hosts::{current_tool_scope, in_tool_scope};
 use rattler::install::{InstallDriver, InstallOptions, PythonInfo, link_package};
@@ -130,18 +130,24 @@ const REPODATA_FILES: [&str; 3] = [
 ];
 
 /// What rattler's repodata gateway does with the body of `response`, the
-/// answer to its request for `requested`, so that [`bound_decoding`] can count
-/// what rattler will decompress. The gateway chooses by the URL it asked for,
-/// not by the one that answered.
+/// answer to its `method` request for `requested`, so that [`bound_decoding`]
+/// can count what rattler will decompress. The gateway chooses by the URL it
+/// asked for, not by the one that answered.
 ///
 /// - The index of a subdir (`repodata.json`, `.zst`, `.bz2`) is streamed to a
-///   file in the cache, through a gzip decoder when the response says it was
-///   sent as gzip and then through the decoder for the file's suffix.
+///   file in the cache when the status is a success, through a gzip decoder
+///   when the response says it was sent as gzip and then through the decoder
+///   for the file's suffix. With any other status, such as a redirect that
+///   was not followed, its body is read into memory as it is, for rattler's
+///   message.
 /// - A `.zst` under any other name is read into memory and decompressed
 ///   there: the shard index (`repodata_shards.msgpack.zst`), a shard
 ///   (`<sha256>.msgpack.zst`), `run_exports.json.zst`.
 /// - Anything else is read into memory as it is, as is the body of an error
 ///   status, which rattler quotes in its message.
+///
+/// The answer to a HEAD, and a 304, have no body. Their headers describe the
+/// one they stand for, so they are not read as saying anything of this one.
 ///
 /// The gateway can also download a package a spec names by URL. mise builds
 /// its specs from names and versions only, so there is no such request; one
@@ -153,6 +159,7 @@ const REPODATA_FILES: [&str; 3] = [
 /// the body. Any other value is left to rattler, as it always was: a server
 /// may send `x-bzip2` with a `.bz2`.
 fn repodata_decode_plan(
+    method: &Method,
     requested: &url::Url,
     response: &reqwest::Response,
 ) -> Result<DecodePlan, DecodeFailure> {
@@ -166,12 +173,19 @@ fn repodata_decode_plan(
         Some((stem, "bz2")) => (stem, Some(Compression::Bzip2)),
         _ => (name, None),
     };
-    let streamed = REPODATA_FILES.contains(&stem);
     let mut plan = DecodePlan {
         layers: vec![],
         in_memory: true,
+        bodiless: method == Method::HEAD || status == StatusCode::NOT_MODIFIED,
     };
     if status.is_client_error() || status.is_server_error() {
+        return Ok(plan);
+    }
+    // rattler streams the index of a subdir from a success only. It quotes
+    // the body of any other status in its message, and reads none of a 304.
+    let index = REPODATA_FILES.contains(&stem);
+    let streamed = index && status.is_success() && !plan.bodiless;
+    if index && !streamed {
         return Ok(plan);
     }
     plan.in_memory = !streamed;
@@ -183,10 +197,11 @@ fn repodata_decode_plan(
     if streamed && sent_as_gzip {
         plan.layers.push(Compression::Gzip);
     }
-    if let Some(encoding) = headers
-        .get_all(CONTENT_ENCODING)
-        .iter()
-        .find(|value| (*value == "gzip" && !streamed) || *value == "zstd")
+    if !plan.bodiless
+        && let Some(encoding) = headers
+            .get_all(CONTENT_ENCODING)
+            .iter()
+            .find(|value| (*value == "gzip" && !streamed) || *value == "zstd")
     {
         return Err(DecodeFailure::unrequested_encoding(
             response.url(),
@@ -274,6 +289,7 @@ impl Middleware for HttpPolicyMiddleware {
             return Err(reqwest_middleware::Error::middleware(failure.clone()));
         }
         let original = request.url().clone();
+        let method = request.method().clone();
         let refused = |err: eyre::Report| {
             reqwest_middleware::Error::middleware(UrlReplacementRefused(format!("{err:#}")))
         };
@@ -303,7 +319,7 @@ impl Middleware for HttpPolicyMiddleware {
             }
             _ => response,
         };
-        let plan = repodata_decode_plan(&original, &response)
+        let plan = repodata_decode_plan(&method, &original, &response)
             .map_err(|failure| reqwest_middleware::Error::middleware(self.budget.fail(failure)))?;
         bound_decoding(response, &plan, &self.budget).map_err(|err| {
             reqwest_middleware::Error::middleware(ResponseRefused(format!("{err:#}")))

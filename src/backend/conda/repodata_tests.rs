@@ -5,6 +5,7 @@
 
 use super::{RepodataGateway, repodata_decode_plan};
 use crate::http::decode_limit::{Compression, DecodeFailure, DecodeLimits, DecodePlan};
+use http::Method;
 use mockito::{Matcher, Mock, ServerGuard};
 use rattler_conda_types::{Channel, MatchSpec, PackageName, Subdir};
 use reqwest::ResponseBuilderExt;
@@ -14,15 +15,15 @@ use std::io::Write;
 use std::path::Path;
 use url::Url;
 
-const MIB: u64 = 1024 * 1024;
+const KIB: u64 = 1024;
 
-/// The limits of a release build, scaled down: 1 MiB for what rattler holds
-/// in memory instead of 128 MiB, and a floor of 2 MiB under the ratio
-/// instead of 256 MiB.
+/// The limits of a release build, scaled down so that a test has little to
+/// compress and parse: 256 KiB for what rattler holds in memory instead of
+/// 128 MiB, and a floor of 384 KiB under the ratio instead of 256 MiB.
 fn limits() -> DecodeLimits {
     DecodeLimits {
-        in_memory: MIB,
-        decoded: |received| received.saturating_mul(100).max(2 * MIB),
+        in_memory: 256 * KIB,
+        decoded: |received| received.saturating_mul(100).max(384 * KIB),
     }
 }
 
@@ -47,7 +48,7 @@ fn zstd(data: &[u8]) -> Vec<u8> {
 }
 
 fn gzip(data: &[u8]) -> Vec<u8> {
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     encoder.write_all(data).unwrap();
     encoder.finish().unwrap()
 }
@@ -198,15 +199,25 @@ fn response(status: u16, headers: &[(&str, &str)]) -> reqwest::Response {
     response.body("").unwrap().into()
 }
 
-fn plan(name: &str, status: u16, headers: &[(&str, &str)]) -> Result<DecodePlan, DecodeFailure> {
+fn plan_for(
+    method: Method,
+    name: &str,
+    status: u16,
+    headers: &[(&str, &str)],
+) -> Result<DecodePlan, DecodeFailure> {
     let requested = Url::parse(&format!("https://conda.example/channel/linux-64/{name}")).unwrap();
-    repodata_decode_plan(&requested, &response(status, headers))
+    repodata_decode_plan(&method, &requested, &response(status, headers))
+}
+
+fn plan(name: &str, status: u16, headers: &[(&str, &str)]) -> Result<DecodePlan, DecodeFailure> {
+    plan_for(Method::GET, name, status, headers)
 }
 
 fn in_memory(layers: &[Compression]) -> Result<DecodePlan, DecodeFailure> {
     Ok(DecodePlan {
         layers: layers.to_vec(),
         in_memory: true,
+        bodiless: false,
     })
 }
 
@@ -214,6 +225,17 @@ fn streamed(layers: &[Compression]) -> Result<DecodePlan, DecodeFailure> {
     Ok(DecodePlan {
         layers: layers.to_vec(),
         in_memory: false,
+        bodiless: false,
+    })
+}
+
+/// The plan for a response that has no body: any bytes it does send are held
+/// to the limit of a body read into memory.
+fn bodiless(layers: &[Compression]) -> Result<DecodePlan, DecodeFailure> {
+    Ok(DecodePlan {
+        layers: layers.to_vec(),
+        in_memory: true,
+        bodiless: true,
     })
 }
 
@@ -261,8 +283,35 @@ fn decode_plan_follows_what_rattler_does_with_each_response() {
         plan("repodata.json", 200, &[("content-encoding", "identity")]),
         streamed(&[])
     );
-    // A response with no body, to a conditional request or a HEAD.
-    assert_eq!(plan("repodata.json.zst", 304, &[]), streamed(&[Zstd]));
+    // A status that is neither a success nor an error, such as a redirect
+    // with nowhere to go: rattler quotes the body where it expected the index
+    // of a subdir or the shard index, and decompresses it as a shard.
+    for status in [300, 302, 307] {
+        for name in ["repodata.json", "repodata.json.zst", "repodata.json.bz2"] {
+            assert_eq!(plan(name, status, &gzip), in_memory(&[]), "{status} {name}");
+        }
+        assert_eq!(plan(&shard, status, &[]), in_memory(&[Zstd]), "{status}");
+    }
+
+    // A 304 and the answer to a HEAD have no body, and their headers are
+    // those of the body they stand for: neither the length nor the encoding
+    // they name is held against them.
+    let zstd = [("content-encoding", "zstd")];
+    for headers in [&[][..], &gzip, &zstd] {
+        for name in ["repodata.json", "repodata.json.zst", "repodata.json.bz2"] {
+            assert_eq!(plan(name, 304, headers), bodiless(&[]), "{name}");
+            let head = plan_for(Method::HEAD, name, 200, headers);
+            assert_eq!(head, bodiless(&[]), "{name}");
+        }
+        // What rattler would decompress of one that had a body is counted.
+        let index = "repodata_shards.msgpack.zst";
+        assert_eq!(plan(index, 304, headers), bodiless(&[Zstd]));
+        assert_eq!(plan(&shard, 304, headers), bodiless(&[Zstd]));
+    }
+    assert_eq!(
+        plan_for(Method::HEAD, "repodata.json.zst", 404, &zstd),
+        bodiless(&[])
+    );
 
     // The body of an error status is quoted in rattler's message, not decoded.
     for status in [401, 404, 500, 501] {
@@ -325,7 +374,7 @@ async fn shard_index_that_decompresses_to_too_much_fails() {
     assert_eq!(
         err,
         format!(
-            "response body from {}/channel/noarch/repodata_shards.msgpack.zst decompresses to more than 1.0 MiB",
+            "response body from {}/channel/noarch/repodata_shards.msgpack.zst decompresses to more than 256.0 KiB",
             server.url()
         )
     );
@@ -357,7 +406,7 @@ async fn shard_that_decompresses_to_too_much_fails() {
     assert_eq!(
         err,
         format!(
-            "response body from {}{} decompresses to more than 1.0 MiB",
+            "response body from {}{} decompresses to more than 256.0 KiB",
             server.url(),
             shard_path(&shard)
         )
@@ -374,7 +423,8 @@ async fn shard_that_decompresses_to_too_much_fails() {
 async fn shards_that_decompress_to_too_much_between_them_fail() {
     let (mut server, _mocks) = channel().await;
     // `foo` needs four packages. The shard of each is an empty shard and,
-    // after it, 768 KiB that rattler decompresses and does not read.
+    // after it, 128 KiB that rattler decompresses and does not read: half of
+    // what one response may hold, and between the four more than the floor.
     let mut record = foo_record();
     record["depends"] = serde_json::json!(["dep-a", "dep-b", "dep-c", "dep-d"]);
     let foo = serde_json::json!({
@@ -386,7 +436,7 @@ async fn shards_that_decompress_to_too_much_between_them_fail() {
     let empty = zstd(&rmp_serde::to_vec_named(&empty).unwrap());
     // Each shard has to differ, or the index names one shard four times.
     let deps: Vec<Vec<u8>> = (1..=4)
-        .map(|byte| [&empty[..], &zstd_bomb(byte, 6)].concat())
+        .map(|byte| [&empty[..], &zstd_bomb(byte, 1)].concat())
         .collect();
     assert!(deps.iter().all(|shard| shard.len() < 128));
     let mut shards = vec![("foo", &foo[..])];
@@ -422,67 +472,73 @@ async fn shards_that_decompress_to_too_much_between_them_fail() {
         .unwrap_err();
     assert!(
         err.ends_with(
-            ".msgpack.zst decompresses to more than the 2.0 MiB that the extract_max_ratio setting allows"
+            ".msgpack.zst decompresses to more than the 384.0 KiB that the extract_max_ratio setting allows"
         ),
         "{err}"
     );
 }
 
-/// The index of a subdir, in each form rattler asks for it: it is streamed
-/// to a file in the cache, and a download that fails is tried again.
-#[tokio::test]
-async fn subdir_index_that_decompresses_to_too_much_fails() {
-    let spaces = vec![b' '; 4 * MIB as usize];
-    // The name, the body, and whether the body is sent as gzip.
-    let cases = [
-        ("repodata.json.zst", zstd_bomb(b' ', 32), false),
-        (
-            "repodata.json.bz2",
-            BZIP2_OF_4_MIB_OF_SPACES.to_vec(),
-            false,
-        ),
-        ("repodata.json", gzip(&spaces), true),
-        // A file that is honest, sent in gzip that is not.
-        ("repodata.json.zst", gzip(&zstd_bomb(b' ', 32)), true),
-    ];
-    for (name, body, as_gzip) in cases {
-        assert!(body.len() < 8192, "{name}: {}", body.len());
-        let (mut server, _mocks) = channel().await;
-        let path = format!("/channel/noarch/{name}");
-        let _head = server.mock("HEAD", path.as_str()).create_async().await;
-        let mut get = server
-            .mock("GET", path.as_str())
-            .match_header("accept-encoding", "gzip")
-            .with_body(&body);
-        if as_gzip {
-            get = get.with_header("content-encoding", "gzip");
-        }
-        // Once: the retry rattler makes is not sent.
-        let get = get.expect(1).create_async().await;
-        let cache = tempfile::tempdir().unwrap();
-
-        let err = versions_of_foo(&server, cache.path()).await.unwrap_err();
-        assert_eq!(
-            err,
-            format!(
-                "response body from {}{path} decompresses to more than the 2.0 MiB that the extract_max_ratio setting allows",
-                server.url()
-            ),
-            "{name}, as gzip: {as_gzip}"
-        );
-        get.assert_async().await;
-        // No repodata, and no record that would have a later run trust one.
-        let left: Vec<String> = std::fs::read_dir(cache.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|file| file.ends_with(".json"))
-            .collect();
-        assert_eq!(left, Vec::<String>::new(), "{name}, as gzip: {as_gzip}");
-        assert!(
-            largest_file(cache.path()) < 4096,
-            "{name}, as gzip: {as_gzip}"
-        );
+/// The index of a subdir that decompresses to too much fails and leaves
+/// nothing in the cache. It is streamed to a file there, and rattler asks
+/// again for a download that failed, after a wait of up to a second.
+async fn subdir_index_that_decompresses_to_too_much_fails(name: &str, body: &[u8], as_gzip: bool) {
+    assert!(body.len() < 8192, "{}", body.len());
+    let (mut server, _mocks) = channel().await;
+    let path = format!("/channel/noarch/{name}");
+    let _head = server.mock("HEAD", path.as_str()).create_async().await;
+    let mut get = server
+        .mock("GET", path.as_str())
+        .match_header("accept-encoding", "gzip")
+        .with_body(body);
+    if as_gzip {
+        get = get.with_header("content-encoding", "gzip");
     }
+    // Once: the retry rattler makes is not sent.
+    let get = get.expect(1).create_async().await;
+    let cache = tempfile::tempdir().unwrap();
+
+    let err = versions_of_foo(&server, cache.path()).await.unwrap_err();
+    assert_eq!(
+        err,
+        format!(
+            "response body from {}{path} decompresses to more than the 384.0 KiB that the extract_max_ratio setting allows",
+            server.url()
+        )
+    );
+    get.assert_async().await;
+    // No repodata, and no record that would have a later run trust one.
+    let left: Vec<String> = std::fs::read_dir(cache.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|file| file.ends_with(".json"))
+        .collect();
+    assert_eq!(left, Vec::<String>::new());
+    assert!(largest_file(cache.path()) < 4096);
+}
+
+#[tokio::test]
+async fn subdir_index_that_decompresses_to_too_much_fails_as_zst() {
+    let bomb = zstd_bomb(b' ', 8);
+    subdir_index_that_decompresses_to_too_much_fails("repodata.json.zst", &bomb, false).await;
+}
+
+#[tokio::test]
+async fn subdir_index_that_decompresses_to_too_much_fails_as_bz2() {
+    let bomb = BZIP2_OF_4_MIB_OF_SPACES;
+    subdir_index_that_decompresses_to_too_much_fails("repodata.json.bz2", bomb, false).await;
+}
+
+#[tokio::test]
+async fn subdir_index_that_decompresses_to_too_much_fails_as_gzip() {
+    let bomb = gzip(&vec![b' '; 1024 * KIB as usize]);
+    subdir_index_that_decompresses_to_too_much_fails("repodata.json", &bomb, true).await;
+}
+
+/// A file that is honest, sent in gzip that is not.
+#[tokio::test]
+async fn subdir_index_that_decompresses_to_too_much_fails_as_zst_in_gzip() {
+    let bomb = gzip(&zstd_bomb(b' ', 8));
+    subdir_index_that_decompresses_to_too_much_fails("repodata.json.zst", &bomb, true).await;
 }
 
 /// A body rattler would hold in memory is refused by the size it says it has,
@@ -492,7 +548,7 @@ async fn shard_index_that_is_too_large_as_sent_fails() {
     let (mut server, _mocks) = channel().await;
     let _index = server
         .mock("GET", "/channel/noarch/repodata_shards.msgpack.zst")
-        .with_body(vec![0; 2 * MIB as usize])
+        .with_body(vec![0; 512 * KIB as usize])
         .create_async()
         .await;
     let cache = tempfile::tempdir().unwrap();
@@ -500,7 +556,32 @@ async fn shard_index_that_is_too_large_as_sent_fails() {
     assert_eq!(
         err,
         format!(
-            "response body from {}/channel/noarch/repodata_shards.msgpack.zst is larger than 1.0 MiB",
+            "response body from {}/channel/noarch/repodata_shards.msgpack.zst is larger than 256.0 KiB",
+            server.url()
+        )
+    );
+}
+
+/// rattler reads the body of a status it does not expect into memory, for its
+/// message: a redirect with nowhere to go, where the index of a subdir would
+/// have been streamed to a file.
+#[tokio::test]
+async fn body_of_an_unexpected_status_is_bounded() {
+    let (mut server, _mocks) = channel().await;
+    let path = "/channel/noarch/repodata.json.zst";
+    let _head = server.mock("HEAD", path).create_async().await;
+    let _get = server
+        .mock("GET", path)
+        .with_status(302)
+        .with_body(vec![b' '; 512 * KIB as usize])
+        .create_async()
+        .await;
+    let cache = tempfile::tempdir().unwrap();
+    let err = versions_of_foo(&server, cache.path()).await.unwrap_err();
+    assert_eq!(
+        err,
+        format!(
+            "response body from {}{path} is larger than 256.0 KiB",
             server.url()
         )
     );
@@ -547,6 +628,8 @@ async fn sharded_channel_is_read_and_cached() {
         .mock("GET", "/channel/noarch/repodata_shards.msgpack.zst")
         .match_header("if-none-match", "\"index-1\"")
         .with_status(304)
+        // As a server does that sends the headers of the file with its 304.
+        .with_header("content-encoding", "zstd")
         .with_header("etag", "\"index-1\"")
         .with_header("cache-control", "no-cache")
         .expect(1)
@@ -573,70 +656,86 @@ async fn sharded_channel_is_read_and_cached() {
     shard.assert_async().await;
 }
 
-/// The same for a channel with no shards, in each form of the index, with
-/// more in it than the floor of the limit: the ratio is what allows it.
-#[tokio::test]
-async fn subdir_index_is_read_and_cached() {
-    // 3 MiB, which is over the 2 MiB that any response may decompress to and
-    // far under 100 times what is sent.
-    let repodata = foo_repodata(0);
-    let mut padded = repodata.clone();
+/// The same for a channel with no shards: the index of the subdir is read,
+/// and what rattler cached of it is used again once the server says it has
+/// not changed.
+async fn subdir_index_is_read_and_cached(name: &str, body: &[u8], as_gzip: bool) {
+    let (mut server, _mocks) = channel().await;
+    let path = format!("/channel/noarch/{name}");
+    let _head = server.mock("HEAD", path.as_str()).create_async().await;
+    let mut get = server
+        .mock("GET", path.as_str())
+        .match_header("accept-encoding", "gzip")
+        .match_header("if-none-match", Matcher::Missing)
+        .with_header("etag", "\"repodata-1\"")
+        .with_body(body);
+    if as_gzip {
+        get = get.with_header("content-encoding", "gzip");
+    }
+    let get = get.expect(1).create_async().await;
+    let unchanged = server
+        .mock("GET", path.as_str())
+        .match_header("if-none-match", "\"repodata-1\"")
+        .with_status(304)
+        // As a server does that sends the headers of the file with its 304:
+        // they say nothing of a body, which a 304 does not have.
+        .with_header("content-encoding", "zstd")
+        .expect(1)
+        .create_async()
+        .await;
+    let cache = tempfile::tempdir().unwrap();
+
+    let found = versions_of_foo(&server, cache.path()).await;
+    assert_eq!(found, Ok(vec!["1.0".to_string()]));
+    get.assert_async().await;
+    let found = versions_of_foo(&server, cache.path()).await;
+    assert_eq!(found, Ok(vec!["1.0".to_string()]));
+    unchanged.assert_async().await;
+}
+
+/// An index of 512 KiB, which is over the 384 KiB that any response may
+/// decompress to and far under 100 times what is sent of it: the ratio is
+/// what allows it.
+fn padded_repodata() -> Vec<u8> {
+    let mut padded = foo_repodata(0);
     let mut state = 0x9E37_79B9_7F4A_7C15_u64;
-    padded.extend((0..3 * MIB as usize).map(|_| {
+    padded.extend((0..512 * KIB as usize).map(|_| {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
         b" \n\t\r"[(state >> 32) as usize % 4]
     }));
-    // The name, the body, and whether the body is sent as gzip.
-    let cases = [
-        ("repodata.json.zst", zstd(&padded), false),
-        ("repodata.json", gzip(&padded), true),
-        ("repodata.json", padded.clone(), false),
-        ("repodata.json.zst", gzip(&zstd(&padded)), true),
-        // A small one as well, which the floor allows whatever its ratio.
-        (
-            "repodata.json.zst",
-            zstd(&foo_repodata(MIB as usize)),
-            false,
-        ),
-    ];
-    for (name, body, as_gzip) in cases {
-        let (mut server, _mocks) = channel().await;
-        let path = format!("/channel/noarch/{name}");
-        let _head = server.mock("HEAD", path.as_str()).create_async().await;
-        let mut get = server
-            .mock("GET", path.as_str())
-            .match_header("accept-encoding", "gzip")
-            .match_header("if-none-match", Matcher::Missing)
-            .with_header("etag", "\"repodata-1\"")
-            .with_body(&body);
-        if as_gzip {
-            get = get.with_header("content-encoding", "gzip");
-        }
-        let get = get.expect(1).create_async().await;
-        let unchanged = server
-            .mock("GET", path.as_str())
-            .match_header("if-none-match", "\"repodata-1\"")
-            .with_status(304)
-            .expect(1)
-            .create_async()
-            .await;
-        let cache = tempfile::tempdir().unwrap();
+    padded
+}
 
-        let found = versions_of_foo(&server, cache.path()).await;
-        assert_eq!(
-            found,
-            Ok(vec!["1.0".to_string()]),
-            "{name}, as gzip: {as_gzip}"
-        );
-        get.assert_async().await;
-        let found = versions_of_foo(&server, cache.path()).await;
-        assert_eq!(
-            found,
-            Ok(vec!["1.0".to_string()]),
-            "{name}, as gzip: {as_gzip}"
-        );
-        unchanged.assert_async().await;
-    }
+#[tokio::test]
+async fn subdir_index_is_read_and_cached_as_zst() {
+    let body = zstd(&padded_repodata());
+    subdir_index_is_read_and_cached("repodata.json.zst", &body, false).await;
+}
+
+#[tokio::test]
+async fn subdir_index_is_read_and_cached_as_gzip() {
+    let body = gzip(&padded_repodata());
+    subdir_index_is_read_and_cached("repodata.json", &body, true).await;
+}
+
+#[tokio::test]
+async fn subdir_index_is_read_and_cached_as_it_is() {
+    subdir_index_is_read_and_cached("repodata.json", &padded_repodata(), false).await;
+}
+
+#[tokio::test]
+async fn subdir_index_is_read_and_cached_as_zst_in_gzip() {
+    let body = gzip(&zstd(&padded_repodata()));
+    subdir_index_is_read_and_cached("repodata.json.zst", &body, true).await;
+}
+
+/// A small index that is nearly all padding, which the floor allows whatever
+/// its ratio.
+#[tokio::test]
+async fn subdir_index_under_the_floor_is_read_whatever_its_ratio() {
+    let body = zstd(&foo_repodata(256 * KIB as usize));
+    assert!(body.len() < 1024, "{}", body.len());
+    subdir_index_is_read_and_cached("repodata.json.zst", &body, false).await;
 }

@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use eyre::Result;
-use futures_util::StreamExt;
+use futures_util::{StreamExt, future};
 use reqwest::{Body, Response, ResponseBuilderExt};
 
 use super::{MAX_BODY_BYTES, log_url};
@@ -49,6 +49,11 @@ pub struct DecodePlan {
     /// Whether the reader holds the body and what it decompresses to in
     /// memory, rather than streaming them to a file.
     pub in_memory: bool,
+    /// Whether the response has no body whatever its headers say: the answer
+    /// to a HEAD, or a 304. Its `Content-Length` is that of the body it
+    /// stands for, which over HTTP/2 is reported as the length of this one,
+    /// so it is not held to the limit. Bytes that arrive all the same are.
+    pub bodiless: bool,
 }
 
 /// The limits one [`DecodeBudget`] holds its responses to.
@@ -77,6 +82,10 @@ impl Default for DecodeLimits {
 /// one limit, as the archives of one install do, because the server chooses
 /// how many of them there are: a hundred responses that each stay under a
 /// limit of their own are a hundred times that limit.
+///
+/// A response whose download fails is taken out of the count again. Its
+/// reader is given the error and keeps nothing of it, and asking for it a
+/// second time must not count the same file twice.
 #[derive(Debug, Default)]
 pub struct DecodeBudget {
     limits: DecodeLimits,
@@ -154,6 +163,8 @@ struct Scope {
     url: Arc<str>,
     in_memory: bool,
     budget: Arc<DecodeBudget>,
+    /// What this response has added to the budget's `decoded`.
+    decoded: Arc<AtomicU64>,
 }
 
 impl Scope {
@@ -171,6 +182,7 @@ impl Scope {
         // What the reader ends up with counts against the budget. A layer in
         // between is never kept, so it only has to fit the budget on its own.
         let total = if last {
+            self.decoded.fetch_add(added, Ordering::Relaxed);
             self.budget
                 .decoded
                 .fetch_add(added, Ordering::Relaxed)
@@ -312,6 +324,8 @@ fn decoder(layers: &[Compression], scope: &Scope) -> io::Result<Option<Box<dyn W
 struct Meter {
     scope: Scope,
     received: u64,
+    /// What this response has added to the budget's `received`.
+    counted: u64,
     format: String,
     decoder: Option<Box<dyn Write + Send>>,
     failure: Option<DecodeFailure>,
@@ -323,6 +337,7 @@ impl Meter {
             url: log_url(url).into(),
             in_memory: plan.in_memory,
             budget: budget.clone(),
+            decoded: Arc::default(),
         };
         Ok(Self {
             decoder: decoder(&plan.layers, &scope)?,
@@ -334,6 +349,7 @@ impl Meter {
                 .join("+"),
             scope,
             received: 0,
+            counted: 0,
             failure: None,
         })
     }
@@ -353,6 +369,17 @@ impl Meter {
         measured
     }
 
+    /// Takes what this response added out of the budget: its download
+    /// failed, so its reader keeps none of it and may ask for it again.
+    fn release(&mut self) {
+        let budget = &self.scope.budget;
+        let counted = std::mem::take(&mut self.counted);
+        budget.received.fetch_sub(counted, Ordering::Relaxed);
+        let decoded = self.scope.decoded.swap(0, Ordering::Relaxed);
+        budget.decoded.fetch_sub(decoded, Ordering::Relaxed);
+        self.decoder = None;
+    }
+
     fn measure(&mut self, chunk: &[u8]) -> Result<(), DecodeFailure> {
         let budget = &self.scope.budget;
         let added = chunk.len() as u64;
@@ -367,6 +394,7 @@ impl Meter {
             return Ok(());
         };
         budget.received.fetch_add(added, Ordering::Relaxed);
+        self.counted = self.counted.saturating_add(added);
         // The flush makes each decoder hand over what it was keeping, so the
         // count is of everything `chunk` and the chunks before it hold.
         decoder
@@ -394,7 +422,8 @@ impl Meter {
 /// it to. The URL, status and headers are those of `response`.
 ///
 /// Fails without reading a body its reader would hold in memory that says it
-/// is larger than the limit, as [`buffer_body`](super::buffer_body) does.
+/// is larger than the limit, as [`buffer_body`](super::buffer_body) does,
+/// unless `plan` says the response has no body.
 ///
 /// The body also fails when it is not what `plan` says it is, since a reader
 /// that could decompress what this could not would do so unchecked.
@@ -408,6 +437,7 @@ pub fn bound_decoding(
     let url = response.url().clone();
     let limit = budget.limits.in_memory;
     if plan.in_memory
+        && !plan.bodiless
         && response
             .content_length()
             .is_some_and(|length| length > limit)
@@ -415,15 +445,29 @@ pub fn bound_decoding(
         let url = log_url(&url).into_owned();
         return Err(budget.fail(DecodeFailure::TooLarge { url, limit }).into());
     }
-    let mut meter = Meter::new(&url, plan, budget)?;
+    let meter = Meter::new(&url, plan, budget)?;
     let status = response.status();
     let version = response.version();
     let headers = std::mem::take(response.headers_mut());
-    let body = Body::wrap_stream(response.bytes_stream().map(move |chunk| {
-        let chunk = chunk.map_err(BoxError::from)?;
-        meter.admit(&chunk)?;
-        Ok::<_, BoxError>(chunk)
-    }));
+    // The body ends with its first error: the one the server's stream ended
+    // on, or the chunk that took it past a limit.
+    let chunks = response
+        .bytes_stream()
+        .scan((meter, false), |(meter, over), chunk| {
+            if *over {
+                return future::ready(None);
+            }
+            let chunk = match chunk {
+                Ok(chunk) => meter.admit(&chunk).map(|()| chunk).map_err(BoxError::from),
+                Err(err) => {
+                    meter.release();
+                    Err(BoxError::from(err))
+                }
+            };
+            *over = chunk.is_err();
+            future::ready(Some(chunk))
+        });
+    let body = Body::wrap_stream(chunks);
     let mut bounded = ::http::Response::builder()
         .status(status)
         .version(version)

@@ -23,6 +23,7 @@ fn meter(layers: &[Compression], in_memory: bool, budget: &Arc<DecodeBudget>) ->
     let plan = DecodePlan {
         layers: layers.to_vec(),
         in_memory,
+        bodiless: false,
     };
     Meter::new(&url, &plan, budget).unwrap()
 }
@@ -148,7 +149,7 @@ fn bomb_in_each_format_fails_the_memory_limit() {
     for layer in ALL {
         let budget = budget(MIB, unlimited);
         let mut meter = meter(&[layer], true, &budget);
-        let bomb = compress(layer, &vec![0; 8 * MIB as usize]);
+        let bomb = compress(layer, &vec![0; 2 * MIB as usize]);
         assert!(bomb.len() < 16 * KIB as usize, "{layer:?}: {}", bomb.len());
         let (_, result) = feed(&mut meter, &bomb, usize::MAX);
         assert!(
@@ -163,9 +164,9 @@ fn bomb_in_each_format_fails_the_ratio_limit() {
     for layer in ALL {
         let budget = budget(u64::MAX, hundredfold);
         let mut meter = meter(&[layer], false, &budget);
-        let bomb = compress(layer, &vec![b' '; 8 * MIB as usize]);
+        let bomb = compress(layer, &vec![b' '; 2 * MIB as usize]);
         let allowed = hundredfold(bomb.len() as u64);
-        assert!(allowed < 8 * MIB, "{layer:?}: {}", bomb.len());
+        assert!(allowed < 2 * MIB, "{layer:?}: {}", bomb.len());
         let (_, result) = feed(&mut meter, &bomb, usize::MAX);
         let failure = result.unwrap_err();
         assert_eq!(
@@ -190,7 +191,7 @@ fn bomb_in_each_format_fails_the_ratio_limit() {
 #[test]
 fn reader_is_not_given_more_than_decodes_to_the_limit() {
     for layer in ALL {
-        let bomb = compress(layer, &vec![0; 8 * MIB as usize]);
+        let bomb = compress(layer, &vec![0; 2 * MIB as usize]);
         for chunk in [1, 3, 64, 1000, usize::MAX] {
             let budget = budget(MIB, unlimited);
             let mut meter = meter(&[layer], true, &budget);
@@ -216,7 +217,7 @@ fn reader_is_not_given_more_than_decodes_to_the_limit() {
 
 #[test]
 fn honest_body_passes_and_is_counted_in_full() {
-    let data = sample(300_000);
+    let data = sample(100_000);
     for layer in ALL {
         let body = compress(layer, &data);
         for chunk in [1, 7, 4096, usize::MAX] {
@@ -456,6 +457,7 @@ async fn bounded_response_keeps_its_url_status_headers_and_body() {
     let plan = DecodePlan {
         layers: vec![Compression::Zstd],
         in_memory: true,
+        bodiless: false,
     };
     let bounded = bound_decoding(response, &plan, &budget).unwrap();
     assert_eq!(bounded.url().as_str(), url);
@@ -478,7 +480,7 @@ async fn bounded_response_fails_its_body_with_the_limit() {
     let _mock = server
         .mock("GET", "/noarch/repodata.json.bz2")
         .match_query(mockito::Matcher::Any)
-        .with_body(bzip2(&vec![b' '; 8 * MIB as usize]))
+        .with_body(bzip2(&vec![b' '; 2 * MIB as usize]))
         .create_async()
         .await;
     let url = format!("{}/noarch/repodata.json.bz2?token=secret", server.url());
@@ -488,6 +490,7 @@ async fn bounded_response_fails_its_body_with_the_limit() {
     let plan = DecodePlan {
         layers: vec![Compression::Bzip2],
         in_memory: false,
+        bodiless: false,
     };
     let bounded = bound_decoding(response, &plan, &budget).unwrap();
     let err = bounded.bytes().await.unwrap_err();
@@ -525,16 +528,101 @@ async fn bounded_response_that_declares_too_much_is_not_read() {
     let held = DecodePlan {
         layers: vec![],
         in_memory: true,
+        bodiless: false,
     };
     let response = client().get(&url).send().await.unwrap();
     assert_eq!(response.content_length(), Some(2 * MIB));
     let err = bound_decoding(response, &held, &budget).unwrap_err();
     let expected = format!("response body from {url} is larger than 1.0 MiB");
     assert_eq!(err.to_string(), expected);
-    assert_eq!(budget.failure().map(ToString::to_string), Some(expected));
+    let failure = budget.failure().map(ToString::to_string);
+    assert_eq!(failure, Some(expected.clone()));
 
     let streamed = DecodePlan::default();
     let response = client().get(&url).send().await.unwrap();
     let bounded = bound_decoding(response, &streamed, &budget).unwrap();
     assert_eq!(bounded.bytes().await.unwrap().len(), 2 * MIB as usize);
+
+    // The answer to a HEAD, or a 304, says how long the body it stands for
+    // is, and has none: what it says is not held against it. Bytes that
+    // arrive all the same are.
+    let budget = self::budget(MIB, hundredfold);
+    let bodiless = DecodePlan {
+        bodiless: true,
+        ..held
+    };
+    let response = client().get(&url).send().await.unwrap();
+    let bounded = bound_decoding(response, &bodiless, &budget).unwrap();
+    assert_eq!(budget.failure(), None);
+    bounded.bytes().await.unwrap_err();
+    let failure = budget.failure().map(ToString::to_string);
+    assert_eq!(failure, Some(expected));
+}
+
+/// A download that fails is not counted: its reader is given the error and
+/// asks again, and the second copy of the file is the only one there is.
+#[test]
+fn download_that_fails_is_taken_out_of_the_budget() {
+    // 200 KiB from a few bytes, which the floor of 256 KiB allows once.
+    let body = zstd(&vec![0; 200 * KIB as usize]);
+    let budget = budget(MIB, hundredfold);
+    fn counted(budget: &DecodeBudget) -> (u64, u64) {
+        (
+            budget.received.load(Ordering::Relaxed),
+            budget.decoded.load(Ordering::Relaxed),
+        )
+    }
+
+    let mut first = meter(&[Compression::Zstd], false, &budget);
+    assert_eq!(feed(&mut first, &body, usize::MAX).1, Ok(()));
+    assert_eq!(counted(&budget), (body.len() as u64, 200 * KIB));
+    first.release();
+    assert_eq!(counted(&budget), (0, 0));
+    // Releasing twice takes nothing more.
+    first.release();
+    assert_eq!(counted(&budget), (0, 0));
+
+    let mut again = meter(&[Compression::Zstd], false, &budget);
+    assert_eq!(feed(&mut again, &body, usize::MAX).1, Ok(()));
+    assert_eq!(counted(&budget), (body.len() as u64, 200 * KIB));
+
+    // A download that succeeded stays counted, so a third copy is too much.
+    let mut third = meter(&[Compression::Zstd], false, &budget);
+    let (_, result) = feed(&mut third, &body, usize::MAX);
+    assert!(
+        matches!(result, Err(DecodeFailure::OverRatio { .. })),
+        "{result:?}"
+    );
+}
+
+/// The same through a response whose body ends in an error, as one does
+/// when the connection drops: nothing of it stays counted, no failure is
+/// recorded for the budget, and the body ends there.
+#[tokio::test]
+async fn bounded_response_whose_download_fails_is_not_counted() {
+    let body = zstd(&vec![0; 200 * KIB as usize]);
+    let dropped = futures_util::stream::iter([
+        Ok(body.clone()),
+        Err(io::Error::new(io::ErrorKind::ConnectionReset, "dropped")),
+        Ok(body.clone()),
+    ]);
+    let response = ::http::Response::builder()
+        .url(url::Url::parse("https://conda.example/noarch/repodata.json.zst").unwrap())
+        .body(Body::wrap_stream(dropped))
+        .unwrap();
+
+    let budget = budget(MIB, hundredfold);
+    let plan = DecodePlan {
+        layers: vec![Compression::Zstd],
+        ..Default::default()
+    };
+    let bounded = bound_decoding(response.into(), &plan, &budget).unwrap();
+    let mut chunks = bounded.bytes_stream();
+    assert_eq!(chunks.next().await.unwrap().unwrap(), body);
+    assert_eq!(budget.decoded.load(Ordering::Relaxed), 200 * KIB);
+    chunks.next().await.unwrap().unwrap_err();
+    assert_eq!(budget.received.load(Ordering::Relaxed), 0);
+    assert_eq!(budget.decoded.load(Ordering::Relaxed), 0);
+    assert_eq!(budget.failure(), None);
+    assert!(chunks.next().await.is_none());
 }
