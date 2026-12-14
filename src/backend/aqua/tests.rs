@@ -2796,21 +2796,30 @@ fn test_other_spelling_finds_the_entry_the_filesystem_reached() {
 
 #[test]
 fn a_release_publish_date_replaces_the_tag_commit_date() {
-    let tag = |name: &str| {
-        (
-            name.to_string(),
-            Some("2020-01-01T00:00:00Z".to_string()),
-            None,
-        )
-    };
-    let mut tags = vec![tag("v2"), tag("v3")];
-    let releases = vec![github::ReleaseVersion {
-        tag_name: "v2".to_string(),
-        released_at: Some("2026-06-01T00:00:00Z".to_string()),
-        prerelease: false,
-        has_assets: true,
-    }];
-    date_by_release(&mut tags, &releases);
-    assert_eq!(tags[0].1.as_deref(), Some("2026-06-01T00:00:00Z"));
-    assert_eq!(tags[1].1, None);
+    let commit = "2020-01-01T00:00:00Z";
+    let mut tags: Vec<_> = ["released", "unreleased", "elsewhere", "from-source"]
+        .map(|name| (name.to_string(), Some(commit.to_string()), None))
+        .into();
+    let releases: Vec<_> = ["released", "elsewhere"]
+        .map(|tag| github::ReleaseVersion {
+            tag_name: tag.to_string(),
+            released_at: Some("2026-06-01T00:00:00Z".to_string()),
+            prerelease: false,
+            has_assets: true,
+        })
+        .into();
+    // `from-source` downloads no release
+    let release_repos = [
+        ("released", "owner/repo"),
+        ("unreleased", "owner/repo"),
+        ("elsewhere", "owner/binaries"),
+    ]
+    .map(|(tag, repo)| (tag.to_string(), repo.to_string()))
+    .into();
+    date_by_release(&mut tags, "owner/repo", &releases, &release_repos);
+    let dates: Vec<_> = tags.iter().map(|(_, date, _)| date.as_deref()).collect();
+    assert_eq!(
+        dates,
+        [Some("2026-06-01T00:00:00Z"), None, None, Some(commit)]
+    );
 }
