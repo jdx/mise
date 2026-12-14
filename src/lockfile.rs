@@ -18,6 +18,7 @@ use crate::file;
 use crate::file::display_path;
 use crate::path::PathExt;
 use crate::platform::Platform;
+use crate::toolset::tool_request::LockfileScope;
 use crate::toolset::{ToolRequest, ToolSource, ToolVersion, ToolVersionOptions, Toolset};
 use crate::ui::style::display_path_escaped;
 use eyre::{Report, Result, WrapErr, bail, eyre};
@@ -8586,6 +8587,20 @@ pub(crate) fn version_for_request(config: &Config, request: &ToolRequest) -> Res
     Ok(Some(
         lockfile.entry_lockfile_version(&request.ba().short, &entry),
     ))
+}
+
+/// Whether `tv` is a command-line request that no lockfile will record, such as
+/// `mise exec tool@version` or `mise install tool@version`. Only the commands
+/// that mark a request as recorded write an argument to a lockfile.
+///
+/// A dependency graph is part of the install directory's name, and later
+/// lookups only learn of it from the lockfile. So such a request must not take
+/// on a graph from the entry it overrides, or from `lockfile = true`: what it
+/// installs would be missing right away.
+pub(crate) fn is_one_off_request(tv: &ToolVersion) -> bool {
+    !tv.resolved_from_lockfile()
+        && matches!(tv.request.source(), ToolSource::Argument)
+        && !matches!(tv.request.lockfile_scope(), LockfileScope::Recorded(_))
 }
 
 /// Whether generate mode records a dependency graph for `tv` once it is
