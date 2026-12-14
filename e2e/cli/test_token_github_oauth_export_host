@@ -138,7 +138,26 @@ eval "$(mise env --redacted --shell bash)"
 mise token github github.com
 EOF
 assert "bash eval-redacted.sh" "github.com: (none)"
-rm mise.toml eval-redacted.sh
+
+# The marker it prints replaces the one in the shell that evals it, so it holds
+# every binding: a token that shell keeps under another name, from before
+# `github.oauth_export_env` changed, stays bound
+cat >eval-redacted-two-names.sh <<'EOF'
+eval "$(MISE_GITHUB_OAUTH_EXPORT_ENV=MISE_GITHUB_TOKEN mise env --shell bash)"
+eval "$(mise env --redacted --shell bash)"
+printenv GITHUB_TOKEN MISE_GITHUB_TOKEN __MISE_GITHUB_OAUTH_EXPORT
+mise token github github.com
+mise token github ghe.example.com --unmask
+mise env --redacted --json
+EOF
+assert_contains "bash eval-redacted-two-names.sh" "ghu-native-oauth-token
+ghu-native-oauth-token"
+assert_contains "bash eval-redacted-two-names.sh" ":GITHUB_TOKEN:127.0.0.1"
+assert_contains "bash eval-redacted-two-names.sh" ":MISE_GITHUB_TOKEN:127.0.0.1"
+assert_contains "bash eval-redacted-two-names.sh" "github.com: (none)"
+assert_contains "bash eval-redacted-two-names.sh" "ghe.example.com: ghe-toml-token (source: github_tokens.toml)"
+assert_contains "bash eval-redacted-two-names.sh | grep -c ':MISE_GITHUB_TOKEN:127.0.0.1'" "2"
+rm mise.toml eval-redacted.sh eval-redacted-two-names.sh
 
 # A script that loads saved `mise env` output puts a token and its marker into
 # the environment mise builds. An export under another name keeps that binding

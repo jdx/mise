@@ -284,6 +284,7 @@ pub fn keep_export_marker(
 /// triggers the device-code flow, so this is safe to call from shell hook
 /// paths like `mise hook-env`, `mise env`, and `mise exec`.
 pub fn inject_token_env(env: &mut EnvMap) {
+    carry_inherited_bindings(env);
     let settings = Settings::get();
     let var_name = settings.github.oauth_export_env.trim();
     if var_name.is_empty() || settings.github.oauth_client_id.trim().is_empty() {
@@ -303,6 +304,47 @@ pub fn inject_token_env(env: &mut EnvMap) {
         // This marker replaces the ones the environment already has.
         let earlier = inherited_markers(env);
         insert_export(env, earlier.as_deref(), var_name, &host, &token);
+    }
+}
+
+/// Completes a marker that `env`, an environment mise built, already holds (a
+/// `_.source` script or an env file loaded it) with the bindings of the
+/// environment it is built for.
+///
+/// Wherever `env` ends up (a shell that evaluates `mise env` or runs
+/// `mise hook-env`, a child of `mise exec`), its marker replaces the one
+/// already there, while the tokens that one binds under other names stay set.
+/// They keep their bindings this way. A variable the marker of `env` binds
+/// itself is replaced with it, so its older binding is not carried over.
+///
+/// [`inject_token_env`] does this before it exports. Call it for an environment
+/// that does not go through there.
+pub fn carry_inherited_bindings(env: &mut EnvMap) {
+    let Some(own) = env.get(EXPORT_MARKER_ENV) else {
+        return;
+    };
+    let own: Vec<(&str, &str, &str)> = bindings(own).collect();
+    let inherited = [
+        super::pristine_env_var(EXPORT_MARKER_ENV),
+        env::var(EXPORT_MARKER_ENV).ok(),
+    ];
+    let mut marker: Vec<String> = vec![];
+    let carried = inherited
+        .iter()
+        .flatten()
+        .flat_map(|marker| bindings(marker))
+        .filter(|(_, name, _)| !own.iter().any(|(_, bound, _)| env::env_key_eq(bound, name)));
+    for (digest, name, api_host) in own.iter().copied().chain(carried) {
+        let binding = format!("{digest}:{name}:{api_host}");
+        if !marker.contains(&binding) {
+            marker.push(binding);
+        }
+    }
+    if !marker.is_empty() {
+        env.insert(
+            EXPORT_MARKER_ENV.to_string(),
+            marker.join(BINDING_SEPARATOR),
+        );
     }
 }
 
@@ -1898,6 +1940,59 @@ expires_at = "2099-01-01T00:00:00Z"
         assert_eq!(marker_for_kept(&both, [("GITHUB_TOKEN", "ghp-user")]), None);
         assert_eq!(marker_for_kept(&both, [("OTHER", "ghu-first")]), None);
         assert_eq!(marker_for_kept(&both, []), None);
+    }
+
+    /// A marker that a script or env file loaded into the built environment
+    /// replaces the shell's when the environment is applied, so it takes the
+    /// shell's bindings for other variables along.
+    #[test]
+    fn a_loaded_marker_carries_the_bindings_of_the_environment_it_replaces() {
+        let _lock = crate::testing::lock_ignoring_poison(&crate::github::TEST_ENV_LOCK);
+        let in_the_shell = export_marker(
+            None,
+            "MISE_GITHUB_TOKEN",
+            "github.mycompany.com",
+            "ghu-in-the-shell",
+        );
+        let older = export_marker(
+            Some(&in_the_shell),
+            "GITHUB_TOKEN",
+            "api.github.com",
+            "ghu-old",
+        );
+        let mut process_env = crate::testing::EnvVarGuard::new();
+        process_env.set(EXPORT_MARKER_ENV, &older);
+
+        let mut env = EnvMap::new();
+        insert_export(
+            &mut env,
+            None,
+            "GITHUB_TOKEN",
+            "api.github.com",
+            "ghu-loaded",
+        );
+        carry_inherited_bindings(&mut env);
+        let marker = &env[EXPORT_MARKER_ENV];
+        assert_eq!(
+            marker_api_host(marker, "GITHUB_TOKEN", "ghu-loaded"),
+            Some("api.github.com")
+        );
+        assert_eq!(
+            marker_api_host(marker, "MISE_GITHUB_TOKEN", "ghu-in-the-shell"),
+            Some("github.mycompany.com")
+        );
+        // The loaded value replaces what the shell had in GITHUB_TOKEN.
+        assert_eq!(marker_api_host(marker, "GITHUB_TOKEN", "ghu-old"), None);
+        assert_eq!(bindings(marker).count(), 2);
+
+        // Applied twice, it stays the same; with no marker of its own, an
+        // environment gets none.
+        let once = marker.clone();
+        carry_inherited_bindings(&mut env);
+        assert_eq!(env[EXPORT_MARKER_ENV], once);
+        let mut env = EnvMap::new();
+        carry_inherited_bindings(&mut env);
+        assert!(env.is_empty());
     }
 
     /// Two exports can pass a filter: the one in the environment mise built, and

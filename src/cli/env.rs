@@ -181,7 +181,8 @@ impl Env {
     ) -> Result<()> {
         let mut res = BTreeMap::new();
 
-        ts.env_with_path(config).await?.iter().for_each(|(k, v)| {
+        let env = ts.env_with_path(config).await?;
+        env.iter().for_each(|(k, v)| {
             res.insert(k.to_string(), BTreeMap::from([("value", v.to_string())]));
         });
 
@@ -231,6 +232,14 @@ impl Env {
                 );
             });
 
+        // A config that supplies the OAuth export marker is its source, but the value mise
+        // exports is that marker with the bindings of the tokens already in the environment.
+        if let (Some(entry), Some(marker)) =
+            (res.get_mut(EXPORT_MARKER_ENV), env.get(EXPORT_MARKER_ENV))
+        {
+            entry.insert("value", marker.to_string());
+        }
+
         if let Some(keys) = redacted_keys {
             let marker = keys.export_marker(
                 res.iter()
@@ -238,8 +247,7 @@ impl Env {
             );
             let marker_entry = res.remove(EXPORT_MARKER_ENV);
             res.retain(|k, _| keys.matches(k));
-            if let (Some(marker), Some(mut entry)) = (marker, marker_entry) {
-                entry.insert("value", marker);
+            if let (Some(_), Some(entry)) = (marker, marker_entry) {
                 res.insert(EXPORT_MARKER_ENV.to_string(), entry);
             }
         }
@@ -275,6 +283,8 @@ impl Env {
     }
 
     fn output_dotenv(&self, mut env: EnvMap, redacted_keys: &Option<RedactedKeys>) -> Result<()> {
+        // This environment did not go through the OAuth export, which does this for the others.
+        crate::github::oauth::carry_inherited_bindings(&mut env);
         if let Some(keys) = redacted_keys {
             keys.retain(&mut env);
         }
@@ -342,13 +352,20 @@ impl RedactedKeys {
         }
     }
 
-    /// The part of the OAuth export marker among `vars` that binds a variable this selects.
+    /// The OAuth export marker among `vars`, when it binds a variable this selects.
+    ///
+    /// It is the whole marker, with the bindings of variables that are not selected too. A
+    /// shell that evaluates the output replaces its marker with this one, and a token it still
+    /// holds under another name (an export from before `github.oauth_export_env` changed) must
+    /// stay bound. The marker holds no secret: a binding is a SHA-256 hash of a token, a
+    /// variable name and a host, and the unfiltered output prints it as it is.
     fn export_marker<'a>(
         &self,
         vars: impl Iterator<Item = (&'a str, &'a str)> + Clone,
     ) -> Option<String> {
         let (_, marker) = vars.clone().find(|(k, _)| *k == EXPORT_MARKER_ENV)?;
         crate::github::oauth::marker_for_kept(marker, vars.filter(|(k, _)| self.matches(k)))
+            .map(|_| marker.to_string())
     }
 }
 
@@ -384,14 +401,12 @@ mod tests {
         }
     }
 
-    /// `--redacted` output that keeps an exported OAuth token keeps the binding beside it, and
-    /// nothing else of the marker.
+    /// `--redacted` output that keeps an exported OAuth token keeps the marker beside it, whole.
     #[test]
     fn redacted_output_keeps_the_marker_of_an_oauth_token_it_keeps() {
         let insert_export = crate::github::oauth::test_support::insert_export;
         let mut full = EnvMap::new();
         insert_export(&mut full, "GITHUB_TOKEN", "api.github.com", "ghu-exported");
-        let one_binding = full[EXPORT_MARKER_ENV].clone();
         insert_export(
             &mut full,
             "OTHER_TOKEN",
@@ -400,7 +415,10 @@ mod tests {
         );
         full.insert("DB_PASSWORD".to_string(), "hunter2".to_string());
         full.insert("EDITOR".to_string(), "vi".to_string());
+        let marker = full[EXPORT_MARKER_ENV].clone();
 
+        // The marker keeps the binding of OTHER_TOKEN, which is not printed: a shell that
+        // evaluates this output may still hold that token, and its marker is replaced.
         let mut env = full.clone();
         redacted_keys(&["GITHUB_TOKEN", "DB_*"]).retain(&mut env);
         assert_eq!(
@@ -408,9 +426,14 @@ mod tests {
             EnvMap::from([
                 ("DB_PASSWORD".to_string(), "hunter2".to_string()),
                 ("GITHUB_TOKEN".to_string(), "ghu-exported".to_string()),
-                (EXPORT_MARKER_ENV.to_string(), one_binding),
+                (EXPORT_MARKER_ENV.to_string(), marker.clone()),
             ])
         );
+        assert!(
+            marker.contains(":OTHER_TOKEN:github.mycompany.com"),
+            "{marker}"
+        );
+        assert!(!marker.contains("ghu-"), "{marker}");
 
         // No exported token is selected: no marker.
         let mut env = full.clone();
@@ -422,16 +445,6 @@ mod tests {
         env.insert("GITHUB_TOKEN".to_string(), "ghp-user".to_string());
         redacted_keys(&["GITHUB_TOKEN"]).retain(&mut env);
         assert_eq!(env.keys().collect::<Vec<_>>(), ["GITHUB_TOKEN"]);
-
-        // A pattern that selects the marker itself still leaves only the kept bindings.
-        let mut env = full.clone();
-        redacted_keys(&["OTHER_TOKEN", "__MISE_*"]).retain(&mut env);
-        let marker = &env[EXPORT_MARKER_ENV];
-        assert!(
-            marker.ends_with(":OTHER_TOKEN:github.mycompany.com"),
-            "{marker}"
-        );
-        assert!(!marker.contains(":GITHUB_TOKEN:"), "{marker}");
     }
 
     /// Asserted on the output rather than on the enum, which would only restate the `cfg!` above.
