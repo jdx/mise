@@ -127,7 +127,9 @@ mise skills sync --dir .agents/skills
 These are symlinks into the active tool version's install directory, not
 portable copies, so they should not be committed; have each developer run sync
 on their own machine. mise records the links it owns in `.mise-skills.json` in
-the same directory.
+the same directory. A link stays recorded while it points where mise pointed it,
+and sync leaves any other link or file alone. If sync reports that a link into
+mise's installs is not recorded, remove the link and sync again.
 
 Inside a git repository, sync lists those links and `.mise-skills.json` in the
 repository's `.git/info/exclude`, in a block marked `mise skills` that it keeps
