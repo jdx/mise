@@ -2846,7 +2846,7 @@ pub fn extract_limit_error(limit: u64) -> std::io::Error {
 /// chooses, such as the layers of an image or the packages of a conda
 /// environment, share the limit of a single archive of their combined size,
 /// like the archives of an [`ExtractBudget`].
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ExtractLimit {
     limit: u64,
     remaining: u64,
@@ -2879,6 +2879,16 @@ impl ExtractLimit {
             limit: self,
         }
     }
+
+    /// Counts `bytes` that are about to be written, and fails if that takes
+    /// what was counted so far over the limit.
+    pub fn take(&mut self, bytes: u64) -> std::io::Result<()> {
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes)
+            .ok_or_else(|| extract_limit_error(self.limit))?;
+        Ok(())
+    }
 }
 
 /// See [`ExtractLimit::reader`].
@@ -2891,11 +2901,7 @@ pub struct ExtractLimitReader<'a, R> {
 impl<R: Read> Read for ExtractLimitReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
-        self.limit.remaining = self
-            .limit
-            .remaining
-            .checked_sub(n as u64)
-            .ok_or_else(|| extract_limit_error(self.limit.limit))?;
+        self.limit.take(n as u64)?;
         Ok(n)
     }
 }

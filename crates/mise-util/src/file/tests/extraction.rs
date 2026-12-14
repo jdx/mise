@@ -925,6 +925,13 @@ fn test_extract_limit_is_shared_by_its_readers() {
         err.to_string(),
         "unpacked size exceeds 10 bytes, the limit set by the extract_max_ratio setting"
     );
+
+    // Bytes counted without a reader draw on the same limit.
+    let mut limit = ExtractLimit::of(10);
+    limit.take(4).unwrap();
+    assert_eq!(read(&mut limit, 6).unwrap(), 6);
+    let err = limit.take(1).unwrap_err();
+    assert!(err.to_string().contains("exceeds 10 bytes"), "{err}");
 }
 
 #[test]
