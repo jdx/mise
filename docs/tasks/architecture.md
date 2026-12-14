@@ -237,7 +237,7 @@ running the task there:
 | Field          | Contents                                                                           |
 | -------------- | ---------------------------------------------------------------------------------- |
 | `version`      | `1`. It goes up when a field changes meaning or is removed, not when one is added. |
-| `config_files` | Every config file mise loaded.                                                     |
+| `config_files` | Every config file mise loaded, and those that define the planned tasks.            |
 | `roots`        | The `id` of each task named on the command line.                                   |
 | `tasks`        | One entry per call: a task with different arguments or `env` is a separate entry.  |
 | `edges`        | `from` declares `to`. `kind` is `depends`, `depends_post`, `wait_for` or `run`.    |

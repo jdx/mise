@@ -5418,7 +5418,7 @@ fn render_task_deps(
 
 /// Whether `err` is the `exec()` that a caller which runs no command refused
 /// ([`crate::tera::without_exec`]).
-fn exec_was_refused(err: &(impl std::fmt::Debug + std::fmt::Display)) -> bool {
+pub(crate) fn exec_was_refused(err: &(impl std::fmt::Debug + std::fmt::Display)) -> bool {
     crate::tera::exec_refused()
         .is_some_and(|why| format!("{err:#}").contains(why) || format!("{err:?}").contains(why))
 }

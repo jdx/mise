@@ -185,6 +185,15 @@ impl TaskPlan {
             }
         }
         plan.note_other_env(&planned_tasks, other_env);
+        // The config files of a monorepo project load with its tasks, after the invocation's.
+        for task in &planned_tasks {
+            let script = task.file.as_deref();
+            for source in task.config_sources() {
+                if Some(source) != script && !plan.config_files.iter().any(|f| f == source) {
+                    plan.config_files.push(source.to_path_buf());
+                }
+            }
+        }
         Ok(plan)
     }
 
