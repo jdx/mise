@@ -445,6 +445,16 @@ impl TrackedSet {
                 });
                 continue;
             }
+            // Each declaration was checked alone; layers can still combine
+            // them. Encryption wins and the entry stays enrolled: leaving it
+            // out would read as untracking it.
+            if request.policy.encrypt && request.policy.union {
+                set.invalid.push(PathReason {
+                    path: display_path(&target),
+                    reason: "merge = \"union\" cannot be combined with encrypt; merge is ignored"
+                        .into(),
+                });
+            }
             set.manifest.enrollment.retain(|entry| entry.path != path);
             set.manifest.enrollment.push(super::manifest::Enrollment {
                 path,
@@ -463,9 +473,7 @@ impl TrackedSet {
                         .map(|pattern| pattern.as_str().to_owned())
                         .collect()
                 }),
-                merge: request
-                    .policy
-                    .union
+                merge: (request.policy.union && !request.policy.encrypt)
                     .then(|| crate::files::UNION.to_string()),
             });
             set.manifest.enrollment.sort_by(|a, b| a.path.cmp(&b.path));

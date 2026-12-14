@@ -1133,6 +1133,9 @@ pub(crate) fn validate_incoming_files(config_files: &ConfigMap) -> Result<()> {
                         .any(|key| table.contains_key(*key))
                         || is_edit_merge(table)
                 }) {
+                    if table.contains_key("merge") && !is_edit_merge(table) {
+                        bail!("dotfile {target}: merge = \"union\" takes no block or line keys");
+                    }
                     // a merge is checked against its own, narrower list below
                     if !is_edit_merge(table) {
                         for key in crate::edits::WHOLE_FILE_KEYS {

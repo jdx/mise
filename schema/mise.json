@@ -8484,7 +8484,7 @@
                           "type": "boolean"
                         },
                         {
-                          "enum": ["missing", "union"]
+                          "const": "missing"
                         }
                       ]
                     },
@@ -8945,27 +8945,6 @@
                           }
                         }
                       ]
-                    },
-                    {
-                      "if": {
-                        "properties": {
-                          "merge": {
-                            "const": "union"
-                          }
-                        },
-                        "required": ["merge"]
-                      },
-                      "then": {
-                        "properties": {
-                          "mode": {
-                            "const": "track"
-                          },
-                          "encrypt": {
-                            "const": false
-                          }
-                        },
-                        "required": ["mode"]
-                      }
                     }
                   ],
                   "anyOf": [

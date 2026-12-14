@@ -351,6 +351,14 @@ impl Manifest {
                 }),
                 _ => choose(&before, &ours, &theirs, path)?.cloned(),
             };
+            // one side turned on encryption and the other union, which
+            // cannot hold together: git would merge the ciphertext
+            let both = |entry: &Enrollment| entry.encrypt && entry.merge.is_some();
+            if entry.as_ref().is_some_and(both) && !ours.into_iter().chain(theirs).any(both) {
+                bail!(
+                    "enrollment conflict in {path}: merge = \"union\" cannot be combined with encrypt; reconcile repository metadata before syncing"
+                );
+            }
             if let Some(entry) = entry {
                 enrollment.push(entry);
             }
@@ -1312,6 +1320,26 @@ mod tests {
         assert!(!manifest.permissions.contains_key("home@linux/.config-file"));
         assert_eq!(manifest.permissions["home@macos/.config-file"], 0o640);
         manifest.validate().unwrap();
+    }
+
+    #[test]
+    fn encryption_and_union_merge_from_two_machines_conflict() {
+        let base = Manifest {
+            enrollment: vec![enrollment("home/notes")],
+            recipients: vec!["age1example".into()],
+            ..Default::default()
+        };
+        let mut encrypted = base.clone();
+        encrypted.enrollment[0].encrypt = true;
+        let mut union = base.clone();
+        union.enrollment[0].merge = Some("union".into());
+
+        assert!(Manifest::merge(&base, &encrypted, &union).is_err());
+        assert_eq!(Manifest::merge(&base, &base, &union).unwrap(), union);
+        assert_eq!(
+            Manifest::merge(&base, &encrypted, &base).unwrap(),
+            encrypted
+        );
     }
 
     fn enrollment(path: &str) -> Enrollment {

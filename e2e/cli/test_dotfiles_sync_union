@@ -71,6 +71,20 @@ assert_succeed 'b dot sync --fetch-only'
 assert_succeed 'b dot pull --yes'
 assert "cat $second/notes/index" "$(cat ~/notes/index)"
 
+# ---- the setting can be added to an entry that is already tracked, and removed
+manifest="git --git-dir=$origin show main:.mise-history/manifest.json"
+assert_not_contains "$manifest | jq -c '.enrollment[] | select(.path == \"home/.plain\")'" union
+sed -i 's|"~/.plain" = { mode = "track" }|"~/.plain" = { mode = "track", merge = "union" }|' "$MISE_CONFIG_DIR/config.toml"
+assert_succeed 'mise dot save'
+assert_succeed 'mise dot sync'
+assert_contains "$manifest | jq -c '.enrollment[] | select(.path == \"home/.plain\")'" union
+sed -i 's|"~/.plain" = { mode = "track", merge = "union" }|"~/.plain" = { mode = "track" }|' "$MISE_CONFIG_DIR/config.toml"
+assert_succeed 'mise dot save'
+assert_succeed 'mise dot sync'
+assert_not_contains "$manifest | jq -c '.enrollment[] | select(.path == \"home/.plain\")'" union
+assert_succeed 'b dot sync --fetch-only'
+assert_succeed 'b dot pull --yes'
+
 # ---- a file without merge = "union" still pauses on a conflict
 echo a-plain >~/.plain
 assert_succeed 'mise dot save'
@@ -80,3 +94,10 @@ assert_succeed 'b dot save'
 assert_succeed 'b dot sync --fetch-only'
 assert_fail 'b dot pull --yes' paused
 assert "cat $second/.plain" b-plain
+
+# ---- a later config layer cannot add encrypt to a union entry
+cat <<'EOF2' >"$MISE_CONFIG_DIR/config.local.toml"
+[dotfiles]
+"~/notes" = { mode = "track", encrypt = true }
+EOF2
+assert_contains 'mise dot paths 2>&1' 'cannot be combined with encrypt'

@@ -42,7 +42,7 @@ pub enum DotfileEntryDecl {
 // rules between keys are written by hand in `schema.rs`.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(transform = schema::entry_rules)]
+#[schemars(transform = schema::tracked_entry_rules)]
 pub struct DotfileTableDecl {
     /// encrypt tracked file contents before storing them in Git; the live file remains plaintext
     #[serde(default)]
@@ -264,7 +264,7 @@ pub struct DotfileGroupEntryTableDecl {
     pub comment: Option<String>,
     /// edit entry: true sets the keys of source (default: the file's path under the group root) on a JSON, JSONC, TOML, YAML, or INI target and leaves the target's other keys to the application that also writes it; "missing" sets only the keys the target has no value for; the format comes from the target's extension unless "format" names it
     #[serde(default)]
-    #[schemars(schema_with = "schema::merge")]
+    #[schemars(schema_with = "schema::group_merge")]
     pub merge: Option<MergeSetting>,
     /// merge only: the format of the target and source when the target's extension doesn't name it, such as "jsonc" for VS Code's settings.json or "ini" for an extensionless INI file
     #[schemars(extend("anyOf" = [{"enum": ["json", "jsonc", "toml", "yaml", "ini"]}, {"type": "string"}]))]
