@@ -835,6 +835,9 @@ pub struct MiseToml {
     doc: Mutex<OnceCell<DocumentMut>>,
     hooks: IndexMap<Hooks, HookDef>,
     tools: Mutex<IndexMap<BackendArg, MiseTomlToolList>>,
+    /// The names in `tools` as the file was parsed. Kept apart so that lockfile
+    /// lookups, which happen while `tools` is locked, can read them.
+    declared_tools: Vec<String>,
     plugins: HashMap<String, String>,
     redactions: Redactions,
     /// Raw on purpose: a malformed `[secrets]` must not fail the whole file.
@@ -1063,6 +1066,7 @@ impl MiseToml {
         }
         let mut tools = self.tools.lock().unwrap();
         fill(&mut tools, fragment.tools.into_inner().unwrap());
+        self.declared_tools = declared_tool_names(&tools);
     }
 
     /// Decode a proposed configuration without trusting, evaluating, or
@@ -2474,6 +2478,15 @@ fn tool_has_template(tool: &MiseTomlTool) -> bool {
         })
 }
 
+/// The tools with a version to request: an empty list declares nothing.
+fn declared_tool_names(tools: &IndexMap<BackendArg, MiseTomlToolList>) -> Vec<String> {
+    tools
+        .iter()
+        .filter(|(_, list)| !list.0.is_empty())
+        .map(|(ba, _)| ba.short.clone())
+        .collect()
+}
+
 impl ConfigFile for MiseToml {
     fn get_path(&self) -> &Path {
         self.path.as_path()
@@ -2826,6 +2839,10 @@ impl ConfigFile for MiseToml {
 
     fn to_tool_request_set(&self) -> eyre::Result<ToolRequestSet> {
         self.build_tool_request_set(false)
+    }
+
+    fn declared_tool_names(&self) -> Vec<String> {
+        self.declared_tools.clone()
     }
 
     fn to_tool_request_set_skipping_templated(&self) -> eyre::Result<ToolRequestSet> {
@@ -3615,6 +3632,7 @@ impl Clone for MiseToml {
             doc: Mutex::new(self.doc.lock().unwrap().clone()),
             hooks: self.hooks.clone(),
             tools: Mutex::new(self.tools.lock().unwrap().clone()),
+            declared_tools: self.declared_tools.clone(),
             redactions: self.redactions.clone(),
             secrets: self.secrets.clone(),
             plugins: self.plugins.clone(),
@@ -3765,7 +3783,7 @@ impl<'de> de::Deserialize<'de> for Tasks {
 impl MiseToml {
     /// A file's declarations, with the state loading adds (its path, hash and document) empty.
     fn from_decl(decl: MiseTomlDecl<MiseTomlTool, SettingsPartial>) -> Self {
-        let tools = decl
+        let tools: IndexMap<BackendArg, MiseTomlToolList> = decl
             .tools
             .into_iter()
             .map(|(key, list)| (BackendArg::from(key), MiseTomlToolList(list.0)))
@@ -3787,6 +3805,7 @@ impl MiseToml {
             daemon_groups: decl.daemon_groups,
             wrappers: decl.wrappers,
             hooks: decl.hooks,
+            declared_tools: declared_tool_names(&tools),
             tools: Mutex::new(tools),
             plugins: decl.plugins.into_iter().collect(),
             redactions: Redactions(decl.redactions.into_iter().collect()),

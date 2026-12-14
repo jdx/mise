@@ -54,6 +54,15 @@ class MacOSVersion
     @host ||= new(ENV.fetch("MISE_BREW_MACOS_VERSION"))
   end
 
+  # What `MacOS.version` reports. Like Homebrew, it drops the patch release:
+  # "15" for 15.3.1, "10.15" for 10.15.7.
+  def self.release
+    @release ||= begin
+      parts = host.to_s.split(".")
+      new(parts.first(parts.first.to_i >= 11 ? 1 : 2).join("."))
+    end
+  end
+
   def self.from_symbol(symbol) = new(SYMBOLS.fetch(symbol.to_sym))
   def initialize(version) = (@version = version.to_s)
 
@@ -63,7 +72,13 @@ class MacOSVersion
     version_parts <=> other.version_parts
   end
 
-  def version_parts = @version.split(".").map(&:to_i)
+  # Trailing zeros do not count, so 15 and 15.0 are equal, as they are in the
+  # source build shim.
+  def version_parts
+    parts = @version.split(".").map(&:to_i)
+    parts.pop while parts.size > 1 && parts.last.zero?
+    parts
+  end
 
   def same_release?(other)
     other = self.class.from_symbol(other) if other.is_a?(Symbol)
@@ -75,6 +90,15 @@ class MacOSVersion
 
   def to_s = @version
 end
+
+# A class body may ask for the macOS release, often inside `on_macos`:
+# `skip_clean "libexec" if MacOS.version >= "27"`.
+module OS
+  module Mac
+    def self.version = MacOSVersion.release
+  end
+end
+MacOS = OS::Mac
 
 module Hardware
   module CPU

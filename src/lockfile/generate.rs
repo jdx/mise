@@ -190,7 +190,8 @@ pub(crate) async fn prepare_install(config: &Arc<Config>, tv: &ToolVersion) -> R
         return Ok(());
     }
     let previous = read_previous(config, &path, false)?;
-    let mut platforms = determine_target_platforms_from_lockfile(&previous.all_platform_keys())?;
+    let mut platforms =
+        determine_target_platforms_from_lockfile(&path, &previous.all_platform_keys())?;
     // The installer owns the host artifact (and may fall back to a source build).
     // Start foreign artifacts first instead of contending with that download.
     platforms.retain(|platform| platform.to_key() != Platform::current().to_key());
