@@ -118,6 +118,9 @@ struct TaskExecContext<'a> {
     sandbox_tmp: Option<&'a Arc<tempfile::TempDir>>,
     /// Called as each of the task's commands is about to start, to count its attempt.
     on_spawn: Option<&'a (dyn Fn() + Sync)>,
+    /// The commands run for a retry, which a run stopping because another task failed does
+    /// not start.
+    retry: bool,
 }
 
 struct TaskRunEntriesContext<'a> {
@@ -1556,6 +1559,7 @@ impl TaskExecutor {
             covered,
             sandbox_tmp: sandbox_tmp.as_ref(),
             on_spawn: None,
+            retry: false,
         };
 
         let timer = std::time::Instant::now();
@@ -1583,6 +1587,7 @@ impl TaskExecutor {
             };
             let exec_ctx = TaskExecContext {
                 on_spawn: Some(&on_spawn),
+                retry: attempt > 1,
                 ..exec_ctx
             };
             let attempt_result: Result<()> = async {
@@ -2718,7 +2723,14 @@ impl TaskExecutor {
             covered: _,
             sandbox_tmp,
             on_spawn,
+            retry,
         } = ctx;
+        // A retry decided before another task failed: once the run is stopping for that
+        // failure, it starts no command, and one that registers after the stop is signalled.
+        // Checked here and again by the runner, before the spawn and after it registers.
+        let failed_tasks = self.failed_tasks.clone();
+        let stops_retry = retry && !allow_during_interruption && !self.continue_on_error;
+        let retry_stopped = move || stops_retry && !failed_tasks.lock().unwrap().is_empty();
         let sandbox_tmp = sandbox_tmp.map(|dir| dir.path());
         #[cfg(not(windows))]
         let _ = cmd_verbatim;
@@ -2854,6 +2866,9 @@ impl TaskExecutor {
         } else {
             (program, args.to_vec())
         };
+        if retry_stopped() {
+            return Err(crate::errors::ProcessError::TaskInterrupted.into());
+        }
         if let Some(on_spawn) = on_spawn {
             on_spawn();
         }
@@ -3236,7 +3251,7 @@ impl TaskExecutor {
             .spare_from_failure_kill(allow_during_interruption)
             .with_on_spawn(move || spawned_log.mark_spawned(logs_output))
             .execute_async_with_cancel_check(|| {
-                !allow_during_interruption && crate::ui::ctrlc::is_cancelled()
+                (!allow_during_interruption && crate::ui::ctrlc::is_cancelled()) || retry_stopped()
             })
             .await;
         if let Some(audit) = audit {
