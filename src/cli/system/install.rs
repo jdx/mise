@@ -66,10 +66,7 @@ pub(crate) fn apply_macos_host(
                 if dry_run {
                     warn!("{err}");
                 } else {
-                    report.check_error = Some(match report.check_error.take() {
-                        Some(power) => eyre::eyre!("{power:#}\n{err:#}"),
-                        None => err,
-                    });
+                    report.check_error = join_errors(report.check_error.take(), Some(err));
                 }
             }
         } else {
@@ -174,15 +171,16 @@ impl SystemInstall {
 }
 
 /// Apply `[bootstrap.macos.defaults]` entries that are unset or differ.
-/// Inert off-macOS.
+/// Inert off-macOS. Returns the sandboxed apps' preferences that could not be
+/// written, for the caller to report once it has done the rest.
 pub(crate) async fn apply_defaults(
     defaults: Vec<system::defaults::DefaultsRequest>,
     dry_run: bool,
     yes: bool,
-) -> Result<()> {
+) -> Result<Option<eyre::Report>> {
     apply_defaults_with_report(defaults, dry_run, yes, true)
         .await
-        .map(|_| ())
+        .map(|(_, write_error)| write_error)
 }
 
 pub(crate) async fn apply_defaults_with_report(
@@ -190,15 +188,15 @@ pub(crate) async fn apply_defaults_with_report(
     dry_run: bool,
     yes: bool,
     print_follow_up: bool,
-) -> Result<BootstrapApplyReport> {
+) -> Result<(BootstrapApplyReport, Option<eyre::Report>)> {
     use crate::system::defaults::{self, DefaultsState};
     if defaults.is_empty() {
-        return Ok(BootstrapApplyReport::default());
+        return Ok(Default::default());
     }
     if !defaults::is_available() {
         // cross-platform config: [bootstrap.macos.defaults] is simply inert off-macOS
         debug!("defaults: skipping, {}", defaults::unavailable_reason());
-        return Ok(BootstrapApplyReport::default());
+        return Ok(Default::default());
     }
     let statuses = defaults::status(&defaults).await?;
     let targets: Vec<_> = statuses
@@ -211,29 +209,54 @@ pub(crate) async fn apply_defaults_with_report(
         info!("defaults: {set} value(s) already set");
     }
     if targets.is_empty() {
-        return Ok(BootstrapApplyReport::default());
+        return Ok(Default::default());
     }
     let list = targets.iter().map(|r| r.to_string()).collect::<Vec<_>>();
     if !dry_run && !yes && console::user_attended_stderr() {
         let msg = format!("defaults: write {}?", list.join(", "));
         if !crate::ui::prompt::confirm(msg)?.is_yes() {
             info!("defaults: skipped");
-            return Ok(BootstrapApplyReport::default());
+            return Ok(Default::default());
         }
     }
-    defaults::apply(&targets, dry_run).await?;
-    let hint = defaults::relaunch_hint(&targets);
-    if !dry_run {
+    let unwritten = defaults::apply(&targets, dry_run).await?;
+    let written: Vec<_> = targets
+        .into_iter()
+        .filter(|r| !unwritten.iter().any(|u| u.covers(r)))
+        .collect();
+    let list = written.iter().map(|r| r.to_string()).collect::<Vec<_>>();
+    let hint = defaults::relaunch_hint(&written);
+    if !dry_run && !written.is_empty() {
         match hint.as_deref().filter(|_| print_follow_up) {
             Some(hint) => info!("defaults: wrote {}; {hint}", list.join(", ")),
             None => info!("defaults: wrote {}", list.join(", ")),
         }
     }
-    Ok(BootstrapApplyReport {
+    let report = BootstrapApplyReport {
         needs_follow_up: hint.is_some(),
         skipped_reason: None,
         follow_up: hint,
-    })
+    };
+    Ok((report, unwritten_error(&unwritten)))
+}
+
+fn unwritten_error(unwritten: &[system::defaults::UnwrittenDomain]) -> Option<eyre::Report> {
+    let lines: Vec<_> = unwritten
+        .iter()
+        .map(|u| format!("{:#} (not written: {})", u.error, u.keys.join(", ")))
+        .collect();
+    (!lines.is_empty()).then(|| eyre::eyre!("{}", lines.join("\n")))
+}
+
+/// Join two failures that are reported together after the rest of a run.
+pub(crate) fn join_errors(
+    first: Option<eyre::Report>,
+    second: Option<eyre::Report>,
+) -> Option<eyre::Report> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(eyre::eyre!("{first:#}\n{second:#}")),
+        (first, second) => first.or(second),
+    }
 }
 
 /// Apply `[bootstrap.settings.macos.spotlight]`. Inert off-macOS.

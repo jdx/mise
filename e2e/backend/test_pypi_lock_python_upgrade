@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Upgrading Python rebuilds a locked `pypi:` tool from the graph mise.lock
+# records, not from a new resolution the lockfile never sees.
+# https://github.com/jdx/mise/issues/16714
+set -euo pipefail
+
+export MISE_PYTHON_COMPILE=0
+export MISE_PYTHON_GITHUB_ATTESTATIONS=0
+export MISE_HIDE_PROGRESS=1
+
+mise install uv@0.12.10 python@3.12.11 python@3.12.12
+python3 "$ROOT/e2e/fixtures/pypi/server.py" "$PWD/index" &
+server_pid=$!
+trap 'kill "$server_pid"' EXIT
+for _ in {1..100}; do
+  [[ -s index/port ]] && break
+  sleep 0.1
+done
+port=$(cat index/port)
+
+write_config() {
+  cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[tools]
+uv = "0.12.10"
+python = "$1"
+"pypi:mise-lock-cli" = "latest"
+
+[settings]
+minimum_release_age = "0"
+pypi.registry_url = "http://127.0.0.1:$port/pypi/{}/json"
+EOF
+}
+
+write_config 3.12.11
+mise -C "$HOME" lock --global
+mise -C "$HOME" install
+assert_contains "mise -C '$HOME' exec -- lock-cli" 'dependency=1.0.0'
+
+cp "$MISE_CONFIG_DIR/locks/pypi-mise-lock-cli/1.0.0/uv.lock" before.graph
+
+# The lockfile still pins the old Python, and a new dependency has been published.
+write_config 3.12
+touch index/publish
+mise -C "$HOME" --yes upgrade python
+assert_contains "mise -C '$HOME' current python" '3.12.'
+assert_not_contains "mise -C '$HOME' current python" '3.12.11'
+assert_empty "mise -C '$HOME' ls --missing"
+assert_contains "mise -C '$HOME' exec -- lock-cli" 'dependency=1.0.0'
+assert_succeed "cmp before.graph '$MISE_CONFIG_DIR/locks/pypi-mise-lock-cli/1.0.0/uv.lock'"
+
+# An environment made without a graph is rebuilt where it is, even when a new
+# install would create one.
+export MISE_DATA_DIR="$HOME/graphless-data"
+rm -f "$MISE_CONFIG_DIR/mise.lock"
+rm -rf "$MISE_CONFIG_DIR/locks"
+mise install uv@0.12.10 python@3.12.11 python@3.12.12
+# An install without a graph derives uv's index from the registry URL, and the
+# fixture serves it at `/simple`. An exact version needs no version listing.
+write_graphless_config() {
+  write_config "$1"
+  sed -i.bak -e 's|/pypi/{}/json|/{}|' -e 's|"latest"|"1.0.0"|' "$MISE_CONFIG_DIR/config.toml"
+}
+write_graphless_config 3.12.11
+MISE_LOCKFILE=0 mise -C "$HOME" install
+env_dir="$MISE_DATA_DIR/installs/pypi-mise-lock-cli/1.0.0"
+assert_contains "cat '$env_dir'/*/pyvenv.cfg" '3.12.11'
+write_graphless_config 3.12
+echo 'lockfile = true' >>"$MISE_CONFIG_DIR/config.toml"
+mise -C "$HOME" --yes upgrade python
+assert_not_contains "cat '$env_dir'/*/pyvenv.cfg" '3.12.11'
+assert_empty "mise -C '$HOME' ls --missing"
+
+# The same holds for a tool with its own `python`, whose environment for the new
+# interpreter is a new directory.
+export MISE_DATA_DIR="$HOME/selected-data"
+rm -f "$MISE_CONFIG_DIR/mise.lock"
+mise install uv@0.12.10 python@3.12.11
+write_selected_config() {
+  write_graphless_config "$1"
+  sed -i.bak -e "s|^\"pypi:mise-lock-cli\" = .*|\"pypi:mise-lock-cli\" = { version = \"1.0.0\", python = \"$1\" }|" "$MISE_CONFIG_DIR/config.toml"
+}
+write_selected_config 3.12.11
+MISE_LOCKFILE=0 mise -C "$HOME" install
+assert_empty "mise -C '$HOME' ls --missing"
+write_selected_config 3.12
+echo 'lockfile = true' >>"$MISE_CONFIG_DIR/config.toml"
+assert_not_contains "mise -C '$HOME' --yes upgrade python 2>&1" 'dependency graph'
+assert_empty "mise -C '$HOME' ls --missing"

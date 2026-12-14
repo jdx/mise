@@ -27,7 +27,9 @@ impl DnfManager {
 /// bootc/Containerfile build, where `dnf` works normally.
 const OSTREE_BOOTED: &str = "/run/ostree-booted";
 
-fn ostree_booted() -> bool {
+/// Whether this host runs from an ostree image, whatever
+/// `system_packages.ostree` says.
+pub fn ostree_booted() -> bool {
     ostree_booted_at(Path::new(OSTREE_BOOTED))
 }
 
