@@ -611,9 +611,10 @@ fn signal_descendants(pid: u32, signal: nix::sys::signal::Signal) -> bool {
     }
     let own_pgrp = own_pgrp.as_raw() as u32;
     let Some(table) = process_table() else {
-        // Nothing can be identified. Still signal a command not known to have
-        // exited, as if it had started nothing.
-        return recorded.is_none_or(|r| r.command_started.is_some());
+        // Nothing can be identified. A command with a record may have exited
+        // and left its PID to another process; one without is signalled as if
+        // it had started nothing.
+        return recorded.is_none();
     };
     let started = table.iter().find(|p| p.pid == pid).map(|p| &p.started);
     let exited = recorded
@@ -699,10 +700,16 @@ fn has_stopping_descendants(command: CommandId) -> bool {
 
 /// Drop the record of what [`signal_descendants`] signalled for `command` once
 /// all of it has exited. What outlives the command's own wait stays recorded, for
-/// [`CmdLineRunner::terminate_all`] to escalate against.
+/// [`CmdLineRunner::terminate_all`] to escalate against. While that is running,
+/// every record stays: it holds PIDs across its grace period, and the record is
+/// how it knows one now names another process.
 #[cfg(unix)]
 fn forget_descendants(command: CommandId) {
+    // `TERMINATING` is set under this lock, so it cannot start during a removal.
     let mut stopping = STOPPING_DESCENDANTS.lock().unwrap();
+    if TERMINATING.load(Ordering::SeqCst) {
+        return;
+    }
     if stopping
         .get(&command)
         .is_some_and(|recorded| !may_be_running(process_table().as_deref(), recorded))
@@ -1710,7 +1717,12 @@ impl<'a> CmdLineRunner<'a> {
     /// has no graceful stop yet, so it force-kills the trees at once. Commands
     /// started from here on are killed as they start, for the rest of the process.
     pub async fn terminate_all() {
-        TERMINATING.store(true, Ordering::SeqCst);
+        {
+            // See `forget_descendants`.
+            #[cfg(unix)]
+            let _records = STOPPING_DESCENDANTS.lock().unwrap();
+            TERMINATING.store(true, Ordering::SeqCst);
+        }
         #[cfg(unix)]
         {
             // Kept past the leaders' exit: a shell that dies on SIGTERM leaves
@@ -2683,8 +2695,12 @@ impl<'a> CmdLineRunner<'a> {
 
         // Before the timeout is cancelled: one that redirected its output can
         // outlive both pipes, and only the timeout would kill it.
+        // The command's identity from when it started: it has been reaped, so
+        // its PID may be another's by now.
         #[cfg(unix)]
-        wait_for_descendants(current_command(id), drain_deadline).await;
+        if let Some(command) = _running_pid.0 {
+            wait_for_descendants(command, drain_deadline).await;
+        }
         if let Some(guard) = &timeout_guard {
             guard.cancel();
         }
