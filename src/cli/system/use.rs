@@ -138,7 +138,7 @@ impl SystemUse {
         let declared = system::declared_packages_in_file(&path)?;
         system::attach_snap_options(&declared, &mut mgrs)?;
         #[cfg(unix)]
-        system::attach_formula_options(&declared, &mut mgrs);
+        system::attach_formula_options(&declared, &entries, &mut mgrs);
         if self.dry_run {
             for (key, version) in &entries {
                 miseprintln!("{}: \"{key}\" = \"{version}\"", display_path(&path));

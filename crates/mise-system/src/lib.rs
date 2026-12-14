@@ -2996,13 +2996,27 @@ pub fn attach_snap_options(
 }
 
 /// Attach the formula options the written file declares to the brew requests of
-/// `use`, for the same reason as [`attach_snap_options`].
+/// `use`, for the same reason as [`attach_snap_options`]. `written` are the
+/// `(key, version)` entries `use` writes: options are read from the file as it
+/// will be, where those entries are present.
 #[cfg(unix)]
 pub fn attach_formula_options(
     declared: &IndexMap<String, PackageTomlConfig>,
+    written: &[(String, String)],
     mgrs: &mut [ManagerPackages],
 ) {
-    let formula_options = configured_formula_options(declared, true);
+    let mut declared = declared.clone();
+    for (key, version) in written {
+        match declared.get_mut(key) {
+            Some(PackageTomlConfig::Options(options)) => {
+                options.state = mise_config::packages::PackageDesiredStateTomlConfig::Present;
+            }
+            _ => {
+                declared.insert(key.clone(), PackageTomlConfig::Version(version.clone()));
+            }
+        }
+    }
+    let formula_options = configured_formula_options(&declared, true);
     for mp in mgrs.iter_mut().filter(|mp| mp.manager.name() == "brew") {
         match &mut mp.options {
             ManagerPackageOptions::Brew {
