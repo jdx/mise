@@ -23,6 +23,9 @@ case "$*" in
 	grep -q 'Package: stray' "$states" && ! grep -q 'Package: app' "$states" || exit 1
 	echo 'Remv stray [1.0]'
 	;;
+"-y "*" remove stray")
+	touch "$PWD/removed"
+	;;
 "-s "*" remove stray")
 	echo 'Remv stray [1.0]'
 	;;
@@ -62,6 +65,11 @@ case "$*" in
 	;;
 esac
 SH
+cat <<'SH' >fakebin/sudo
+#!/bin/sh
+while [ "${1#*=}" != "$1" ] || [ "${1#-}" != "$1" ]; do shift; done
+exec "$@"
+SH
 chmod +x fakebin/*
 export PATH="$PWD/fakebin:$PATH"
 
@@ -80,6 +88,10 @@ cat <<EOF >mise.toml
 EOF
 assert "mise bootstrap packages prune -m apt --dry-run" "remove apt:stray@1.0"
 assert "mise bootstrap packages prune -m dnf --dry-run" "remove dnf:stray.x86_64@1.0-1"
+
+# removing reads the declarations again, then takes what was previewed
+mise bootstrap packages prune -m apt --yes
+assert "test -e removed"
 
 # never removes anything unattended without --yes
 assert_fail "env -u CI MISE_YES=0 mise bootstrap packages prune -m apt </dev/null 2>&1" "without confirmation"

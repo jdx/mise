@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use eyre::{Result, bail};
 
 use crate::config::Config;
@@ -189,46 +191,7 @@ impl SystemPrune {
                 self.manager
             );
         }
-        let config = Config::get().await?;
-        let tracked = config.get_tracked_config_files_and_unread().await?;
-        if !tracked.unread.is_empty() {
-            bail!(
-                "{}: cannot tell what these configs declare: {}\n\
-                 trust or fix them, or add them to the ignored_config_paths setting",
-                self.manager,
-                tracked
-                    .unread
-                    .iter()
-                    .map(crate::file::display_path)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-        }
-        let current = BootstrapConfig::config_files(&*config);
-        let tracked = bootstrap_host::view_map(&tracked.files);
-        let managers: &[&str] = match distro {
-            Distro::Apt => &["apt"],
-            Distro::Dnf => &["dnf"],
-            // a package may be declared under either manager, whichever is pruned
-            Distro::Pacman(_) => &["pacman", "aur"],
-        };
-        let mut keep = system::declared_present_packages(current.iter().chain(&tracked), managers)?;
-        if matches!(distro, Distro::Pacman(_)) {
-            keep.extend(pacman_prune::read_keep_files(
-                &Settings::get().system_packages.pacman_keep_files,
-            )?);
-        }
-        if keep.is_empty() {
-            bail!(
-                "no config declares a `{}:` package, so prune would remove almost everything",
-                managers.join(":` or `")
-            );
-        }
-        let plan = match distro {
-            Distro::Apt => apt_prune::prune_plan(&keep).await?,
-            Distro::Dnf => dnf_prune::prune_plan(&keep).await?,
-            Distro::Pacman(scope) => pacman_prune::prune_plan(scope, &keep).await?,
-        };
+        let mut plan = self.distro_plan(distro, &Config::get().await?).await?;
         if plan.is_empty() {
             info!("{}: nothing to prune", self.manager);
             return Ok(());
@@ -259,9 +222,61 @@ impl SystemPrune {
                 return Ok(());
             }
         }
+        // declarations may have changed while the prompt was open, so only
+        // remove what was approved and is still undeclared
+        let current = self.distro_plan(distro, &Config::reset().await?).await?;
+        plan.retain(|package| current.contains(package));
+        if plan.is_empty() {
+            info!("{}: nothing to prune", self.manager);
+            return Ok(());
+        }
         distro.apply(&plan).await?;
         info!("{}: pruned {} packages", self.manager, plan.len());
         Ok(())
+    }
+
+    /// What prune would remove, given what `config` and the tracked configs
+    /// declare now.
+    async fn distro_plan(&self, distro: Distro, config: &Arc<Config>) -> Result<Vec<PrunePackage>> {
+        let tracked = config.get_tracked_config_files_and_unread().await?;
+        if !tracked.unread.is_empty() {
+            bail!(
+                "{}: cannot tell what these configs declare: {}\n\
+                 trust or fix them, or add them to the ignored_config_paths setting",
+                self.manager,
+                tracked
+                    .unread
+                    .iter()
+                    .map(crate::file::display_path)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        let current = BootstrapConfig::config_files(&**config);
+        let tracked = bootstrap_host::view_map(&tracked.files);
+        let managers: &[&str] = match distro {
+            Distro::Apt => &["apt"],
+            Distro::Dnf => &["dnf"],
+            // a package may be declared under either manager, whichever is pruned
+            Distro::Pacman(_) => &["pacman", "aur"],
+        };
+        let mut keep = system::declared_present_packages(current.iter().chain(&tracked), managers)?;
+        if matches!(distro, Distro::Pacman(_)) {
+            keep.extend(pacman_prune::read_keep_files(
+                &Settings::get().system_packages.pacman_keep_files,
+            )?);
+        }
+        if keep.is_empty() {
+            bail!(
+                "no config declares a `{}:` package, so prune would remove almost everything",
+                managers.join(":` or `")
+            );
+        }
+        Ok(match distro {
+            Distro::Apt => apt_prune::prune_plan(&keep).await?,
+            Distro::Dnf => dnf_prune::prune_plan(&keep).await?,
+            Distro::Pacman(scope) => pacman_prune::prune_plan(scope, &keep).await?,
+        })
     }
 
     async fn run_plugin(self) -> Result<()> {

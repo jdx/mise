@@ -388,6 +388,16 @@ fn plan(packages: &[LocalPackage], keep: &[String]) -> Vec<PrunePackage> {
         }
     }
 
+    // `dnf remove name.arch` takes every installed version, so they stay or go
+    // together
+    let mut versions: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    for (i, package) in packages.iter().enumerate() {
+        versions
+            .entry((&package.name, &package.arch))
+            .or_default()
+            .push(i);
+    }
+
     let mut queue = vec![];
     for name in keep {
         if let Some(named) = by_name.get(name.as_str()) {
@@ -408,6 +418,7 @@ fn plan(packages: &[LocalPackage], keep: &[String]) -> Vec<PrunePackage> {
                 continue;
             }
             let package = &packages[i];
+            queue.extend(&versions[&(package.name.as_str(), package.arch.as_str())]);
             kept_provides.insert(&package.name);
             kept_provides.extend(package.provides.iter().map(String::as_str));
             for dependency in &package.requires {
@@ -499,6 +510,14 @@ P\tgpg-pubkey\t(none)\t1-1
                 "{spec}"
             );
         }
+    }
+
+    #[test]
+    fn test_plan_keeps_every_version_of_a_kept_package() {
+        let packages = parse_packages(
+            "P\tfoo\tx86_64\t1.0-1\nP\tfoo\tx86_64\t2.0-1\nR\tbar\nP\tbar\tx86_64\t1.0-1\n",
+        );
+        assert!(plan(&packages, &["foo-1.0-1".to_string()]).is_empty());
     }
 
     #[test]
