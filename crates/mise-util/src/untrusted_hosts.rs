@@ -213,6 +213,15 @@ pub async fn with_tool_scope<T>(trusted: bool, future: impl Future<Output = T>) 
     crate::tera::with_templates_trusted(trusted, tool).await
 }
 
+/// Runs `future`, a request for a URL that config nobody trusted chose, such as
+/// the remote file of an untrusted project's task: no netrc login goes with it
+/// on any host, the hosts it redirects to included, except one an operator's
+/// URL replacement moves the request to. Unlike [`with_tool_scope`], templates
+/// keep the scope they are in.
+pub async fn with_untrusted_url_scope<T>(future: impl Future<Output = T>) -> T {
+    TRUSTED_TOOL.scope(false, future).await
+}
+
 /// Wraps `future`, about to be spawned as a task of its own (`tokio::spawn`, a
 /// `JoinSet`, [`crate::parallel::parallel`]), so that it runs in the scopes of
 /// the task spawning it: task-locals do not pass to a spawned task, so without
