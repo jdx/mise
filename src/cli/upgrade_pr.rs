@@ -234,6 +234,24 @@ fn config_paths(config: &Config, root: &Path) -> BTreeSet<PathBuf> {
     configs
 }
 
+/// The config files mise loads in the directories from the current one up to
+/// `root`, conf.d fragments included, by the loader's own patterns.
+fn config_fragments(root: &Path) -> BTreeSet<PathBuf> {
+    let Ok(cwd) = std::env::current_dir() else {
+        return BTreeSet::new();
+    };
+    let root = canonical(root);
+    cwd.ancestors()
+        .take_while(|dir| canonical(dir).starts_with(&root))
+        .flat_map(|dir| {
+            crate::config::config_paths_in_dir_with_filenames(
+                dir,
+                &crate::config::DEFAULT_CONFIG_FILENAMES,
+            )
+        })
+        .collect()
+}
+
 fn tool_name(tv: &ToolVersion) -> String {
     crate::toolset::install_state::state_short(&tv.ba().short).into_owned()
 }
@@ -438,6 +456,12 @@ impl UntrackedFiles {
                     std::fs::create_dir_all(parent)?;
                 }
                 match kept {
+                    // Only the permissions changed: nothing to write.
+                    Untracked::File(bytes, permissions)
+                        if in_place && std::fs::read(path).ok().as_ref() == Some(bytes) =>
+                    {
+                        std::fs::set_permissions(path, permissions.clone())?;
+                    }
                     Untracked::File(bytes, permissions) => {
                         // A file the run made read-only gets its old permissions
                         // back first, with the owner allowed to write on Unix.
@@ -581,6 +605,7 @@ where
             inside.iter().chain(outside_configs).cloned(),
             sidecar_dirs(&inside),
         )?;
+        let fragments = config_fragments(&git.root);
         // Forced, and without the artifact cache: outputs from before the
         // upgrade must not count as a pass.
         let status = Command::new(&*crate::env::MISE_BIN)
@@ -588,6 +613,19 @@ where
             .envs(crate::env::mise_env_for_child())
             .status()
             .wrap_err_with(|| format!("running `mise run {task}`"))?;
+        // A config fragment the task created, such as an ignored
+        // `.mise/conf.d/local.toml`, is mise config too. It is removed again.
+        // mise caches what its config patterns match; reset, it looks again.
+        Config::reset().await?;
+        let created = config_fragments(&git.root)
+            .difference(&fragments)
+            .cloned()
+            .collect_vec();
+        for path in &created {
+            if let Err(err) = std::fs::remove_file(path) {
+                warn!("could not remove {}: {err}", display_path(path));
+            }
+        }
         if !status.success() {
             bail!("`mise run {task}` failed, so no pull request was opened");
         }
@@ -605,6 +643,7 @@ where
             .chain(files.iter().filter(|f| !now.contains(f)))
             .map(|f| f.display().to_string())
             .chain(loaded.changed().iter().map(display_path))
+            .chain(created.iter().map(display_path))
             .unique()
             .collect_vec();
         if !rewritten.is_empty() {
@@ -630,9 +669,29 @@ struct Target {
 /// The files under a directory and their bytes.
 type DirFiles = BTreeMap<PathBuf, Vec<u8>>;
 
+/// A file as it was: its bytes, if it was there, and whether its path was a
+/// symlink, which is written through rather than replaced.
+struct SavedFile {
+    path: PathBuf,
+    bytes: Option<Vec<u8>>,
+    link: bool,
+}
+
+/// The files under `dir`, without reading them.
+fn list_dir_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = vec![];
+    for entry in walkdir::WalkDir::new(dir) {
+        let entry = entry?;
+        if !entry.file_type().is_dir() {
+            files.push(entry.into_path());
+        }
+    }
+    Ok(files)
+}
+
 /// Files and directories as they were, to compare with and put back afterwards.
 struct SavedFiles {
-    files: Vec<(PathBuf, Option<Vec<u8>>)>,
+    files: Vec<SavedFile>,
     /// Each directory's files, or none when the directory was not there.
     dirs: Vec<(PathBuf, Option<DirFiles>)>,
     /// Directories that were not there above those, deepest first.
@@ -681,11 +740,21 @@ impl SavedFiles {
         files: impl IntoIterator<Item = PathBuf>,
         dirs: impl IntoIterator<Item = PathBuf>,
     ) -> Result<Self> {
-        let files = files
-            .into_iter()
-            .map(|path| Ok((read_file(&path)?, path)))
-            .map_ok(|(bytes, path)| (path, bytes))
-            .collect::<Result<Vec<_>>>()?;
+        let mut saved = vec![];
+        for path in files {
+            // A directory where a config file could be, such as a `.mise.toml`
+            // directory, is not one; config discovery skips it too.
+            if path.is_dir() {
+                continue;
+            }
+            let link = path.is_symlink();
+            saved.push(SavedFile {
+                bytes: read_file(&path)?,
+                path,
+                link,
+            });
+        }
+        let files = saved;
         let mut saved_dirs = vec![];
         let mut absent = BTreeSet::new();
         for dir in dirs {
@@ -723,15 +792,19 @@ impl SavedFiles {
     /// saved sidecar directory.
     fn has_file(&self, path: &Path) -> bool {
         let path = canonical(path);
-        self.files.iter().any(|(saved, _)| canonical(saved) == path)
+        self.files
+            .iter()
+            .any(|saved| canonical(&saved.path) == path)
     }
 
     /// The files that are no longer as they were, added and removed ones too.
     fn changed(&self) -> Vec<PathBuf> {
         let mut changed = vec![];
-        for (path, saved) in &self.files {
-            if read_file(path).ok().as_ref() != Some(saved) {
-                changed.push(path.clone());
+        for saved in &self.files {
+            if read_file(&saved.path).ok().as_ref() != Some(&saved.bytes)
+                || (saved.path.is_symlink() && !saved.link)
+            {
+                changed.push(saved.path.clone());
             }
         }
         for (dir, saved) in &self.dirs {
@@ -754,31 +827,45 @@ impl SavedFiles {
     /// Puts every file back, and returns what could not be.
     fn restore(&self) -> Result<()> {
         let mut failures = vec![];
-        let put_back = |path: &Path, saved: Option<&Vec<u8>>, failures: &mut Vec<String>| {
-            let result = match (read_file(path), saved) {
-                (Ok(now), saved) if now.as_ref() == saved => Ok(()),
-                (_, Some(bytes)) => path
-                    .parent()
-                    .map_or(Ok(()), std::fs::create_dir_all)
+        // `link` says whether the path was a symlink. One that has become a
+        // symlink is removed rather than written through, so its target is
+        // left alone.
+        let put_back =
+            |path: &Path, saved: Option<&Vec<u8>>, link: bool, failures: &mut Vec<String>| {
+                let replaced = path.is_symlink() && !link;
+                let result = match (read_file(path), saved) {
+                    (Ok(now), saved) if now.as_ref() == saved && !replaced => Ok(()),
+                    (_, Some(bytes)) => (if replaced {
+                        std::fs::remove_file(path)
+                    } else {
+                        Ok(())
+                    })
+                    .and_then(|()| path.parent().map_or(Ok(()), std::fs::create_dir_all))
                     .and_then(|()| std::fs::write(path, bytes)),
-                (_, None) => std::fs::remove_file(path),
+                    (_, None) => std::fs::remove_file(path),
+                };
+                if let Err(err) = result {
+                    failures.push(format!("{}: {err}", display_path(path)));
+                }
             };
-            if let Err(err) = result {
-                failures.push(format!("{}: {err}", display_path(path)));
-            }
-        };
-        for (path, saved) in &self.files {
-            put_back(path, saved.as_ref(), &mut failures);
+        for saved in &self.files {
+            put_back(&saved.path, saved.bytes.as_ref(), saved.link, &mut failures);
         }
         for (dir, saved) in &self.dirs {
             match saved {
                 Some(saved) => {
-                    let now = read_dir_files(dir).ok().flatten().unwrap_or_default();
-                    for path in now.keys().filter(|p| !saved.contains_key(*p)) {
-                        put_back(path, None, &mut failures);
+                    // Listed without reading them, so a file that cannot be
+                    // read is still removed.
+                    match list_dir_files(dir) {
+                        Ok(now) => {
+                            for path in now.iter().filter(|p| !saved.contains_key(*p)) {
+                                put_back(path, None, false, &mut failures);
+                            }
+                        }
+                        Err(err) => failures.push(format!("{}: {err}", display_path(dir))),
                     }
                     for (path, bytes) in saved {
-                        put_back(path, Some(bytes), &mut failures);
+                        put_back(path, Some(bytes), false, &mut failures);
                     }
                 }
                 // Nothing in it was there before the run.
@@ -1522,6 +1609,28 @@ mod tests {
         saved.restore().unwrap();
         let mode = std::fs::metadata(&script).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o755);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_files_skip_directories_and_replace_new_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(".mise.toml");
+        let config = tmp.path().join("mise.local.toml");
+        let other = tmp.path().join("other.toml");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&config, "mine").unwrap();
+        std::fs::write(&other, "other").unwrap();
+        let saved = SavedFiles::read([dir, config.clone()], []).unwrap();
+        assert_eq!(saved.files.len(), 1);
+
+        std::fs::remove_file(&config).unwrap();
+        std::os::unix::fs::symlink(&other, &config).unwrap();
+        assert_eq!(saved.changed(), vec![config.clone()]);
+        saved.restore().unwrap();
+        assert!(!config.is_symlink());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "mine");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "other");
     }
 
     #[test]

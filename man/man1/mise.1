@@ -13156,7 +13156,7 @@ Branch the pull request targets [default: the current branch]
 \fB\-\-pr\-verify\fR \fI<TASK>\fR
 Run this task after upgrading, and open no pull request if it fails
 
-The task runs as with `mise run \-\-force`, so outputs from before the upgrade do not count. A task that changes a config file or lockfile stops the pull request too; other files it writes are not committed.
+The task runs as with `mise run \-\-force`, so outputs from before the upgrade do not count. A task that changes or creates a config file, or changes a lockfile in the repository, stops the pull request too; other files it writes are not committed.
 .TP
 \fB\-\-pr\-title\fR \fI<TITLE>\fR
 Title of the pull request and its commit

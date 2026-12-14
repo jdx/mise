@@ -145,6 +145,9 @@ run = "echo '# local edit' >>mise.local.toml"
 
 [tasks.creates-local]
 run = "echo '[env]' >.mise.local.toml"
+
+[tasks.creates-fragment]
+run = "mkdir -p .mise/conf.d && echo '[env]' >.mise/conf.d/verify.toml"
 EOF
 mise install dummy@1.0.0
 mise lock
@@ -185,7 +188,7 @@ assert_fail "git -C $REMOTE rev-parse --verify -q refs/heads/mise/upgrade"
 # not see; it is put back as it was.
 assert_fail_contains "mise upgrade --bump --pr --pr-verify edits" "changed mise.toml"
 assert "git status --porcelain" "?? notes.txt"
-echo '*mise.local.*' >.gitignore
+printf '*mise.local.*\n.mise/\n' >.gitignore
 printf '[env]\nLOCAL = "1"\n' >mise.local.toml
 git add .gitignore
 git commit -qm "ignore local config"
@@ -193,6 +196,8 @@ assert_fail_contains "mise upgrade --bump --pr --pr-verify edits-local" "mise.lo
 assert_not_contains "cat mise.local.toml" "local edit"
 assert_fail_contains "mise upgrade --bump --pr --pr-verify creates-local" ".mise.local.toml"
 assert_fail "test -e .mise.local.toml"
+assert_fail_contains "mise upgrade --bump --pr --pr-verify creates-fragment" "verify.toml"
+assert_fail "test -e .mise/conf.d/verify.toml"
 assert "git status --porcelain" "?? notes.txt"
 assert_not_contains "cat $API_LOG" '"POST"'
 assert_fail "git -C $REMOTE rev-parse --verify -q refs/heads/mise/upgrade"
@@ -224,7 +229,7 @@ assert_fail "git -C $REMOTE cat-file -e mise/upgrade:task-output"
 assert "git status --porcelain" "?? notes.txt"
 assert "cat notes.txt" "notes"
 assert_contains "cat mise.local.toml" 'LOCAL = "1"'
-assert "cat .gitignore" "*mise.local.*"
+assert_contains "cat .gitignore" "*mise.local.*"
 assert "grep -c '\"POST\"' $API_LOG" "1"
 assert_contains "grep '\"PATCH\"' $API_LOG" '/api/v3/repos/acme/app/pulls/1'
 assert_contains "grep '\"PATCH\"' $API_LOG" '"title": "chore(deps): upgrade tools"'
