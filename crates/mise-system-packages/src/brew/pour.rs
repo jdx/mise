@@ -81,13 +81,21 @@ fn has_set_aside_keg(name: &str) -> bool {
     std::fs::read_dir(set_aside_root().join(name)).is_ok_and(|mut dir| dir.next().is_some())
 }
 
-/// The record of one rebuild, kept until it commits or is fully undone: the
-/// old keg until it is back in the rack, and whether it was left unlinked.
+/// The record of one rebuild, kept until it commits or is fully undone, noting
+/// whether the old keg was left unlinked.
 fn set_aside_record(name: &str, pkg_version: &str) -> PathBuf {
     set_aside_root().join(name).join(pkg_version)
 }
 
-const SAVED_KEG: &str = "keg";
+/// Where the old keg waits during a rebuild. It stays in its rack because the
+/// Cellar may be on another filesystem than the records. Version listings skip
+/// `.mise-` entries.
+fn saved_keg_path(name: &str, pkg_version: &str) -> PathBuf {
+    prefix::cellar()
+        .join(name)
+        .join(format!(".mise-rebuild-{pkg_version}"))
+}
+
 const SAVED_UNLINKED: &str = "unlinked";
 
 /// Undo every rebuild that did not commit. The caller holds the commit lock.
@@ -115,14 +123,11 @@ pub(super) fn recover_set_aside_kegs() -> Result<()> {
 /// record goes last, so an interrupted or failed restore is retried.
 fn restore_keg(name: &str, pkg_version: &str) -> Result<()> {
     let record = set_aside_record(name, pkg_version);
-    let saved = record.join(SAVED_KEG);
+    let saved = saved_keg_path(name, pkg_version);
     let keg = keg_path(name, pkg_version);
     if saved.exists() {
         if keg.exists() {
             mise_util::file::remove_all(&keg)?;
-        }
-        if let Some(rack) = keg.parent() {
-            mise_util::file::create_dir_all(rack)?;
         }
         std::fs::rename(&saved, &keg)
             .wrap_err_with(|| format!("failed to restore {}", keg.display()))?;
@@ -179,7 +184,12 @@ impl SetAsideKeg {
         }
         std::fs::rename(&staged, &record)
             .wrap_err_with(|| format!("failed to create {}", record.display()))?;
-        std::fs::rename(&keg, record.join(SAVED_KEG))
+        let saved = saved_keg_path(name, pkg_version);
+        // with no record, anything here is left over from a committed rebuild
+        if saved.exists() {
+            mise_util::file::remove_all(&saved)?;
+        }
+        std::fs::rename(&keg, &saved)
             .wrap_err_with(|| format!("failed to set aside {}", keg.display()))?;
         Ok(Self {
             name: name.to_string(),
@@ -193,6 +203,10 @@ impl SetAsideKeg {
         // if this fails, dropping `self` undoes the rebuild
         remove_record(&set_aside_record(&self.name, &self.pkg_version))?;
         self.restore = false;
+        let saved = saved_keg_path(&self.name, &self.pkg_version);
+        if let Err(err) = mise_util::file::remove_all(&saved) {
+            warn!("failed to delete {}: {err}", saved.display());
+        }
         Ok(())
     }
 }
@@ -1478,6 +1492,9 @@ mod tests {
         let command = tmp.path().join("bin/widget");
 
         let aside = SetAsideKeg::new("widget", "1.0")?;
+        // beside the keg, so a Cellar on another disk is renamed within
+        assert!(saved_keg_path("widget", "1.0").join("old").exists());
+        assert!(installed_versions("widget").is_empty());
         assert!(!keg.exists());
         // a partial build
         mise_util::file::create_dir_all(&keg)?;
@@ -1540,6 +1557,7 @@ mod tests {
 
         SetAsideKeg::new("widget", "1.0")?.discard()?;
         assert!(!keg.exists());
+        assert!(!saved_keg_path("widget", "1.0").exists());
         Ok(())
     }
 
