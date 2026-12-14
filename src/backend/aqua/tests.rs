@@ -2793,3 +2793,93 @@ fn test_other_spelling_finds_the_entry_the_filesystem_reached() {
         Some(&OsString::from("tool.exe"))
     );
 }
+
+#[test]
+fn a_release_publish_date_replaces_the_tag_commit_date() {
+    let commit = "2020-01-01T00:00:00Z";
+    let mut tags: Vec<_> = ["released", "unreleased", "elsewhere", "from-source"]
+        .map(|name| (name.to_string(), Some(commit.to_string()), None))
+        .into();
+    let release = |tag: &str, published: &str| github::ReleaseVersion {
+        tag_name: tag.to_string(),
+        released_at: Some(published.to_string()),
+        prerelease: false,
+        has_assets: true,
+    };
+    let releases = [
+        (
+            "owner/repo",
+            vec![
+                release("released", "2026-06-01T00:00:00Z"),
+                release("elsewhere", "2026-01-01T00:00:00Z"),
+            ],
+        ),
+        (
+            "owner/binaries",
+            vec![release("elsewhere", "2026-07-01T00:00:00Z")],
+        ),
+    ]
+    .map(|(repo, releases)| (repo.to_string(), releases))
+    .into();
+    // `from-source` downloads no release
+    let release_repos = [
+        ("released", "owner/repo"),
+        ("unreleased", "owner/repo"),
+        ("elsewhere", "owner/binaries"),
+    ]
+    .map(|(tag, repo)| (tag.to_string(), repo.to_string()))
+    .into();
+    date_by_release(&mut tags, &releases, &release_repos);
+    let dates: Vec<_> = tags.iter().map(|(_, date, _)| date.as_deref()).collect();
+    assert_eq!(
+        dates,
+        [
+            Some("2026-06-01T00:00:00Z"),
+            None,
+            Some("2026-07-01T00:00:00Z"),
+            Some(commit)
+        ]
+    );
+}
+
+#[test]
+fn an_undatable_tag_hides_every_tag_of_its_version() {
+    let tag = |name: &str| (name.to_string(), None, None);
+    let mut tags = vec![tag("1.0.0"), tag("v1.0.0"), tag("v2.0.0")];
+    hide_versions_of(&mut tags, &HashSet::from(["v1.0.0"]), |tag| {
+        Some(tag.trim_start_matches('v').to_string())
+    });
+    assert_eq!(tags, vec![tag("v2.0.0")]);
+}
+
+#[test]
+fn every_tag_of_a_version_takes_its_newest_date() {
+    let tag = |name: &str, date: Option<&str>| (name.to_string(), date.map(String::from), None);
+    let old = Some("2020-01-01T00:00:00Z");
+    let new = Some("2026-01-01T00:00:00Z");
+    let mut tags = vec![
+        tag("1.0.0", old),
+        tag("v1.0.0", new),
+        tag("2.0.0", old),
+        tag("v2.0.0", None),
+        tag("3.0.0", old),
+    ];
+    let floors = date_versions_by_newest_tag(&mut tags, |tag| {
+        Some(tag.trim_start_matches('v').to_string())
+    });
+    // the version left undated is still known to be no older than its dated tag
+    assert_eq!(
+        floors,
+        HashMap::from([("2.0.0".to_string(), "2020-01-01T00:00:00Z".to_string())])
+    );
+    assert_eq!(
+        tags,
+        vec![
+            tag("1.0.0", new),
+            tag("v1.0.0", new),
+            tag("2.0.0", None),
+            tag("v2.0.0", None),
+            tag("3.0.0", old),
+        ]
+    );
+}
