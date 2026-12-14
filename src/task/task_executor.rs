@@ -954,10 +954,13 @@ impl TaskExecutor {
             .into());
         }
         // Checked here, where every task runs and before it can be skipped or restored from
-        // the cache, so a task a `run` entry starts needs `experimental` for its `retry` as
-        // one named on the command line does.
+        // the cache, so a task a `run` entry starts needs `experimental` for its `retry` and
+        // `shard` as one named on the command line does.
         if self.retry.is_some() || task.retry.is_some_and(|retry| retry > 0) {
             Settings::get().ensure_experimental(mise_config::experimental::TASK_RETRY.what)?;
+        }
+        if self.shard.is_some() || !task.shard.is_empty() {
+            Settings::get().ensure_experimental(mise_config::experimental::TASK_SHARD.what)?;
         }
         let prefix = task.estyled_prefix();
         let total_start = std::time::Instant::now();

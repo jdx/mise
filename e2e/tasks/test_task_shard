@@ -123,3 +123,9 @@ assert_fail_contains "mise run --shard 4/3 test 2>&1" "invalid --shard"
 assert_fail_contains "mise run --shard 0/3 test 2>&1" "invalid --shard"
 assert_contains "mise run --shard 1/2 lint 2>&1" "files, so every task runs in full"
 assert_fail_contains "MISE_EXPERIMENTAL=0 mise run --shard 1/2 test 2>&1" "task sharding is experimental"
+# A task a `run` entry starts needs experimental for its `shard` too.
+cat <<'EOF' >mise.nested.toml
+[tasks.nested]
+run = [{ task = "test" }]
+EOF
+assert_fail_contains "MISE_EXPERIMENTAL=0 MISE_ENV=nested mise run nested 2>&1" "task sharding is experimental"
