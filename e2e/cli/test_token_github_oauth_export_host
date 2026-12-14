@@ -127,7 +127,7 @@ assert "mise x --deny-env --allow-env GITHUB_TOKEN -- mise token github github.c
 # the older token it replaced is not the user's token for every host.
 eval "$(mise env --shell bash)"
 assert "printenv GITHUB_TOKEN" "ghu-native-oauth-token"
-sed -i 's/^expires_at = .*/expires_at = "2000-01-01T00:00:00Z"/' "$MISE_STATE_DIR/github-oauth-tokens.toml"
+sed -i.bak 's/^expires_at = .*/expires_at = "2000-01-01T00:00:00Z"/' "$MISE_STATE_DIR/github-oauth-tokens.toml"
 assert "mise x -- printenv GITHUB_TOKEN" "ghu-native-oauth-token-refreshed"
 assert "printenv GITHUB_TOKEN" "ghu-native-oauth-token"
 assert "mise x -- mise token github 127.0.0.1 --unmask" "127.0.0.1: ghu-native-oauth-token-refreshed (source: GitHub OAuth)"
