@@ -1245,3 +1245,30 @@ fn a_raw_command_is_tracked_while_it_runs() {
     assert!(tracked);
     assert!(!super::RUNNING_PIDS.lock().unwrap().contains_key(&pid));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_new_command_takes_over_the_record_left_under_its_pid() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    super::STOPPING_DESCENDANTS.lock().unwrap().insert(
+        pid,
+        super::Stopping {
+            command_started: Some("another".to_string()),
+            descendants: Default::default(),
+        },
+    );
+    let started = super::process_table()
+        .into_iter()
+        .find(|p| p.pid == pid)
+        .map(|p| p.started);
+    super::adopt_stopping_record(pid);
+    let record = super::STOPPING_DESCENDANTS.lock().unwrap().remove(&pid);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(started.is_some());
+    assert_eq!(record.and_then(|r| r.command_started), started);
+}

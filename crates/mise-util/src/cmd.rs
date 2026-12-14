@@ -646,6 +646,21 @@ fn forget_descendants(pid: u32) {
     }
 }
 
+/// Point a record kept for `pid` at the command that has just started under it.
+/// One kept through [`CmdLineRunner::terminate_all`] can outlast its command,
+/// and would otherwise have the new one taken for exited and left running. What
+/// the old command left behind stays recorded.
+#[cfg(unix)]
+fn adopt_stopping_record(pid: u32) {
+    let mut stopping = STOPPING_DESCENDANTS.lock().unwrap();
+    if let Some(record) = stopping.get_mut(&pid) {
+        record.command_started = process_table()
+            .into_iter()
+            .find(|p| p.pid == pid)
+            .map(|p| p.started);
+    }
+}
+
 /// Wait for what [`signal_descendants`] signalled under `pid` to exit, so that
 /// mise does not report a task as stopped while it is still writing to the
 /// terminal. Gives up at `deadline`, which a command with piped output shares
@@ -1101,6 +1116,8 @@ static TERMINATING: AtomicBool = AtomicBool::new(false);
 /// `terminate_all` began missed its signals, so it is killed here instead.
 fn register_running_pid(pid: u32, spared: bool) {
     RUNNING_PIDS.lock().unwrap().insert(pid, spared);
+    #[cfg(unix)]
+    adopt_stopping_record(pid);
     if TERMINATING.load(Ordering::SeqCst) {
         #[cfg(unix)]
         signal_process_tree(pid, nix::sys::signal::SIGKILL);
