@@ -223,12 +223,11 @@ fn checked_path(b: &Bulk) -> PathBuf {
 
 /// An HTTP date, for ordering one generation of the document against another.
 ///
-/// RFC 2822 parsing is what mise-util's `http.rs` already uses on
-/// `Last-Modified`: the IMF-fixdate HTTP sends parses as RFC 2822.
+/// The same parsing mise-util's `http.rs` uses on `Last-Modified`. A leap
+/// second gives `None`, so the comparison falls through to publishing instead
+/// of taking `23:59:60` for the same generation as `23:59:59`.
 fn parse_http_date(raw: &str) -> Option<jiff::Timestamp> {
-    jiff::fmt::rfc2822::DateTimeParser::new()
-        .parse_timestamp(raw.trim())
-        .ok()
+    mise_util::http::parse_http_date(raw)
 }
 
 /// The `Last-Modified` belonging to the document currently on disk.

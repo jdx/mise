@@ -1154,12 +1154,30 @@ fn has_unusable_entity_tag(headers: &HeaderMap) -> bool {
         .is_some_and(|value| !value.starts_with("W/") && !is_entity_tag(value))
 }
 
+/// An HTTP date (`Last-Modified`, `Date`), parsed as RFC 2822, which the
+/// IMF-fixdate HTTP sends is.
+///
+/// `None` for a leap second (`23:59:60`): jiff reads it as `23:59:59`, which
+/// would make it equal to the second before it, so it is treated as a date that
+/// cannot be ordered rather than as one that can be ordered wrongly.
+pub fn parse_http_date(raw: &str) -> Option<jiff::Timestamp> {
+    let raw = raw.trim();
+    let leap_second = raw
+        .split_ascii_whitespace()
+        .any(|token| token.matches(':').count() == 2 && token.ends_with(":60"));
+    if leap_second {
+        return None;
+    }
+    jiff::fmt::rfc2822::DateTimeParser::new()
+        .parse_timestamp(raw)
+        .ok()
+}
+
 fn is_strong_last_modified(value: &str, response_date: &str) -> bool {
-    let parser = jiff::fmt::rfc2822::DateTimeParser::new();
-    let Ok(last_modified) = parser.parse_timestamp(value) else {
+    let Some(last_modified) = parse_http_date(value) else {
         return false;
     };
-    let Ok(response_date) = parser.parse_timestamp(response_date) else {
+    let Some(response_date) = parse_http_date(response_date) else {
         return false;
     };
     // A date still ahead of this clock, sent in `If-Modified-Since`, gets a 304
