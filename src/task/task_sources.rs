@@ -114,12 +114,17 @@ impl TaskOutputsExt for TaskOutputs {
                 *files = raw_templates
                     .iter()
                     .map(|tmpl| {
-                        if contains_template_syntax(tmpl)
-                            && !super::tera_template_has_usage_ref(tmpl)
+                        if !contains_template_syntax(tmpl)
+                            || super::tera_template_has_usage_ref(tmpl)
                         {
-                            render_str(&mut tera, tmpl, &ctx)
-                        } else {
-                            Ok(tmpl.clone())
+                            return Ok(tmpl.clone());
+                        }
+                        match render_str(&mut tera, tmpl, &ctx) {
+                            Ok(file) => Ok(file),
+                            // It calls `exec()` where no command runs. The value it loaded
+                            // with was rendered with another env, so it stays a template.
+                            Err(err) if super::exec_was_refused(&err) => Ok(tmpl.clone()),
+                            Err(err) => Err(err),
                         }
                     })
                     .collect::<Result<Vec<_>, _>>()?;

@@ -13,3 +13,20 @@ assert_contains "mise ls-remote flutter" "3.22.1"
 # Quick verification that flutter@3.22.1 resolves without error
 # Using --dry-run to avoid actual download
 assert_succeed "mise install flutter@3.22.1 --dry-run"
+
+# The stable channel name stands for the newest stable release
+assert "mise latest flutter@stable" "$(mise latest flutter)"
+assert_contains "mise install flutter@stable --dry-run 2>&1" "flutter@$(mise latest flutter)"
+
+# `use` looks past an older install, as it does for `latest`
+mkdir -p "$MISE_DATA_DIR/installs/flutter/3.22.1/bin"
+assert_contains "mise use flutter@stable --dry-run 2>&1" "flutter@$(mise latest flutter)"
+
+# so does a user's own alias for `latest`
+mise tool-alias set flutter newest latest
+assert_contains "mise use flutter@newest --dry-run 2>&1" "flutter@$(mise latest flutter)"
+
+# a release-age cutoff keeps a newer installed release, as it does for `latest`
+unset MISE_LOCKFILE_MODE # the harness sets merge, where neither name keeps it
+mkdir -p "$MISE_DATA_DIR/installs/flutter/$(mise latest flutter)/bin"
+assert_contains "mise use flutter@stable --pin --dry-run --minimum-release-age 2025-06-01 2>&1" "flutter@$(mise latest flutter)"

@@ -1036,6 +1036,9 @@ export const commands: { [key: string]: Command } = {
       ls: {
         hide: false,
       },
+      plan: {
+        hide: false,
+      },
       rm: {
         hide: false,
       },
