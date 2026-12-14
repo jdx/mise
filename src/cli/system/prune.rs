@@ -2,13 +2,17 @@ use eyre::{Result, bail};
 
 use crate::config::Config;
 use crate::config::Settings;
+use crate::config::SettingsExt;
 use crate::system;
+use crate::system::bootstrap_host;
 use crate::system::history::OperationScope;
+use crate::system::host::BootstrapConfig;
 use crate::system::package_plugin::PackagePluginManager;
 #[cfg(unix)]
 use crate::system::packages::SystemPackageManager;
 #[cfg(unix)]
 use crate::system::packages::brew;
+use crate::system::packages::pacman_prune::{self, PruneScope};
 use crate::ui::prompt;
 
 /// Uninstall packages that no config declares
@@ -17,6 +21,12 @@ use crate::ui::prompt;
 /// declared nor needed by a declared formula or cask, including formulae you
 /// installed with Homebrew itself. Run with `--dry-run` first, or record
 /// existing formulae with `mise bootstrap packages import`.
+///
+/// For `pacman` and `aur`, removes every repository (`pacman`) or foreign
+/// (`aur`) package that is neither declared, listed in
+/// `system_packages.pacman_keep_files`, nor needed by a package that stays,
+/// including packages you installed yourself. `base`, pacman, sudo, mise, the
+/// AUR helper and installed kernels always stay.
 ///
 /// For `brew-cask`, removes only casks mise installed and can prove are
 /// unchanged. For a package plugin that supports uninstalling, removes only
@@ -38,6 +48,14 @@ use crate::ui::prompt;
         help = "Preview which casks would be removed"
     ),
     example(
+        "mise bootstrap packages prune --manager pacman --dry-run",
+        help = "Preview which Arch repository packages would be removed"
+    ),
+    example(
+        "mise bootstrap packages prune --manager aur --dry-run",
+        help = "Preview which AUR packages would be removed"
+    ),
+    example(
         "mise bootstrap packages prune --manager brew-cask --zap --dry-run",
         help = "Preview which casks and `zap` files would be removed"
     ),
@@ -47,7 +65,8 @@ use crate::ui::prompt;
     )
 )]
 pub(crate) struct SystemPrune {
-    /// Package manager to prune: `brew`, `brew-cask`, or a package plugin
+    /// Package manager to prune: `brew`, `brew-cask`, `pacman`, `aur`, or a
+    /// package plugin
     #[usage(long, short, default = "brew")]
     manager: String,
 
@@ -107,8 +126,90 @@ impl SystemPrune {
         match self.manager.as_str() {
             "brew" => self.run_brew().await,
             "brew-cask" => self.run_brew_cask().await,
+            "pacman" => self.run_pacman(PruneScope::Pacman).await,
+            "aur" => self.run_pacman(PruneScope::Aur).await,
             _ => self.run_plugin().await,
         }
+    }
+
+    async fn run_pacman(self, scope: PruneScope) -> Result<()> {
+        // removing only needs pacman, so `aur` doesn't require an AUR helper
+        let pacman = system::packages::all_managers()
+            .into_iter()
+            .find(|manager| manager.name() == "pacman")
+            .ok_or_else(|| eyre::eyre!("unknown bootstrap package manager 'pacman'"))?;
+        if let Some(reason) = pacman.unavailable_reason_async().await {
+            bail!("{} is not available: {reason}", self.manager);
+        }
+        if Settings::safe_mode() {
+            bail!(
+                "{}: cannot prune in safe mode, which ignores what project configs declare",
+                self.manager
+            );
+        }
+        let config = Config::get().await?;
+        let tracked = config.get_tracked_config_files_and_unread().await?;
+        if !tracked.unread.is_empty() {
+            bail!(
+                "{}: cannot tell what these configs declare: {}\n\
+                 trust or fix them, or add them to the ignored_config_paths setting",
+                self.manager,
+                tracked
+                    .unread
+                    .iter()
+                    .map(crate::file::display_path)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        let current = BootstrapConfig::config_files(&*config);
+        let tracked = bootstrap_host::view_map(&tracked.files);
+        // a package may be declared under either manager, whichever is pruned
+        let mut keep =
+            system::declared_present_packages(current.iter().chain(&tracked), &["pacman", "aur"])?;
+        keep.extend(pacman_prune::read_keep_files(
+            &Settings::get().system_packages.pacman_keep_files,
+        )?);
+        if keep.is_empty() {
+            bail!(
+                "no config declares a `pacman:` or `aur:` package, so prune would remove almost \
+                 everything"
+            );
+        }
+        let plan = pacman_prune::prune_plan(scope, &keep).await?;
+        if plan.is_empty() {
+            info!("{}: nothing to prune", self.manager);
+            return Ok(());
+        }
+        let remove = plan
+            .iter()
+            .map(|package| format!("{}@{}", package.name, package.version))
+            .collect::<Vec<_>>();
+        if self.dry_run {
+            for package in &remove {
+                miseprintln!("remove {}:{package}", self.manager);
+            }
+            return Ok(());
+        }
+        if !self.yes && !Settings::get().yes {
+            // the list can include most of the system, so never assume consent
+            if !console::user_attended_stderr() {
+                bail!(
+                    "{}: refusing to prune {} packages without confirmation; preview them with \
+                     --dry-run, then pass --yes",
+                    self.manager,
+                    remove.len()
+                );
+            }
+            let msg = format!("{}: prune {}?", self.manager, remove.join(", "));
+            if !prompt::confirm(msg)?.is_yes() {
+                info!("{}: skipped", self.manager);
+                return Ok(());
+            }
+        }
+        pacman_prune::apply_prune_plan(&plan)?;
+        info!("{}: pruned {} packages", self.manager, plan.len());
+        Ok(())
     }
 
     async fn run_plugin(self) -> Result<()> {

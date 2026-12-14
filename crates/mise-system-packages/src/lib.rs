@@ -29,6 +29,7 @@ pub mod mas;
 pub mod nix;
 pub mod options;
 pub(crate) mod pacman;
+pub mod pacman_prune;
 pub(crate) mod scoop;
 pub mod snap;
 pub(crate) mod winget;

@@ -67,7 +67,7 @@ prerequisites, package names, and the commands mise runs.
 | ----------------------------------------------------------- | ------------------------------------------------- | --------------------------------------------------- | ------------------ | ----------------------------------------- |
 | [`apk`](/bootstrap/packages/apk.html)                       | Alpine Linux                                      | Yes                                                 | No                 | No                                        |
 | [`apt`](/bootstrap/packages/apt.html)                       | Debian, Ubuntu, and derivatives                   | Yes                                                 | No                 | No                                        |
-| [`aur`](/bootstrap/packages/aur.html)                       | Arch-based Linux with `yay` or `paru`             | No                                                  | No                 | No                                        |
+| [`aur`](/bootstrap/packages/aur.html)                       | Arch-based Linux with `yay` or `paru`             | No                                                  | No                 | Prune                                     |
 | [`brew`](/bootstrap/packages/brew.html)                     | macOS on Apple Silicon, Linux x86_64 and arm64    | No; use a versioned formula such as `postgresql@17` | No                 | Import and prune                          |
 | [`brew-cask`](/bootstrap/packages/brew-cask.html)           | macOS; font casks on Linux                        | No                                                  | No                 | Prune casks mise installed                |
 | [`choco`](/bootstrap/packages/choco.html)                   | Windows with Chocolatey; run elevated             | Yes                                                 | No                 | No                                        |
@@ -78,7 +78,7 @@ prerequisites, package names, and the commands mise runs.
 | [`macports`](/bootstrap/packages/macports.html)             | macOS with MacPorts                               | No                                                  | Yes                | No                                        |
 | [`mas`](/bootstrap/packages/mas.html)                       | macOS with `mas` from mise `[tools]` or on `PATH` | No                                                  | No                 | No                                        |
 | [`nix`](/bootstrap/packages/nix.html)                       | Linux and macOS with `nix` on `PATH`              | No; pin the flake source instead                    | No                 | No; can export to NixOS                   |
-| [`pacman`](/bootstrap/packages/pacman.html)                 | Arch-based Linux                                  | No                                                  | Yes                | No                                        |
+| [`pacman`](/bootstrap/packages/pacman.html)                 | Arch-based Linux                                  | No                                                  | Yes                | Prune                                     |
 | [`scoop`](/bootstrap/packages/scoop.html)                   | Windows with Scoop                                | Yes; `upgrade` skips pinned entries                 | Yes                | No                                        |
 | [`snap`](/bootstrap/packages/snap.html)                     | Linux with `snap`                                 | No; set a `channel` instead                         | Yes                | No                                        |
 | [`winget`](/bootstrap/packages/winget.html)                 | Windows with WinGet                               | Yes                                                 | No                 | No                                        |
@@ -410,6 +410,7 @@ manager:
 | Manager         | What prune removes                                                                                                                                                                     |
 | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | brew            | Linked formulae that are neither declared nor needed by a declared formula or cask, including ones Homebrew installed; see [brew](/bootstrap/packages/brew.html#importing-and-pruning) |
+| pacman, aur     | Repository or foreign packages that are neither declared, listed to keep, nor needed by one that stays; see [pacman](/bootstrap/packages/pacman.html#prune)                            |
 | brew-cask       | Only casks mise installed that are unchanged since; see [brew-cask](/bootstrap/packages/brew-cask.html#prune)                                                                          |
 | Package plugins | Only packages mise installed, when the plugin supports uninstall; see [plugins](/bootstrap/packages/plugins.html#prune)                                                                |
 
