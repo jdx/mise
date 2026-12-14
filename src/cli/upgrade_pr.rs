@@ -704,7 +704,22 @@ fn list_dir_files(dir: &Path) -> Result<Vec<PathBuf>> {
 /// that was in it, links included, so cleanup removes only new ones.
 struct SavedDir {
     files: DirFiles,
+    /// The links in it and what each pointed to.
+    links: BTreeMap<PathBuf, PathBuf>,
     entries: BTreeSet<PathBuf>,
+}
+
+/// The links among `entries` and their targets.
+fn read_dir_links(entries: &BTreeSet<PathBuf>) -> Result<BTreeMap<PathBuf, PathBuf>> {
+    entries
+        .iter()
+        .filter(|path| path.is_symlink())
+        .map(|path| {
+            let target = std::fs::read_link(path)
+                .wrap_err_with(|| format!("reading {}", display_path(path)))?;
+            Ok((path.clone(), target))
+        })
+        .collect()
 }
 
 /// Files and directories as they were, to compare with and put back afterwards.
@@ -777,10 +792,14 @@ impl SavedFiles {
         let mut absent = BTreeSet::new();
         for dir in dirs {
             let contents = match read_dir_files(&dir)? {
-                Some(files) => Some(SavedDir {
-                    files,
-                    entries: list_dir_files(&dir)?.into_iter().collect(),
-                }),
+                Some(files) => {
+                    let entries = list_dir_files(&dir)?.into_iter().collect();
+                    Some(SavedDir {
+                        files,
+                        links: read_dir_links(&entries)?,
+                        entries,
+                    })
+                }
                 None => None,
             };
             if contents.is_none() {
@@ -836,6 +855,17 @@ impl SavedFiles {
                 changed.push(dir.clone());
                 continue;
             };
+            if let Some(saved) = saved {
+                changed.extend(
+                    saved
+                        .links
+                        .iter()
+                        .filter(|(path, target)| {
+                            std::fs::read_link(path).ok().as_ref() != Some(*target)
+                        })
+                        .map(|(path, _)| path.clone()),
+                );
+            }
             let saved = saved
                 .as_ref()
                 .map(|saved| saved.files.clone())
@@ -895,6 +925,23 @@ impl SavedFiles {
                     }
                     for (path, bytes) in &saved.files {
                         put_back(path, Some(bytes), false, &mut failures);
+                    }
+                    // A link that was removed, retargeted or replaced is made
+                    // again as it was.
+                    for (path, target) in &saved.links {
+                        if std::fs::read_link(path).ok().as_ref() == Some(target) {
+                            continue;
+                        }
+                        let result = match std::fs::symlink_metadata(path) {
+                            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+                            Ok(_) => std::fs::remove_file(path),
+                            Err(_) => Ok(()),
+                        }
+                        .and_then(|()| path.parent().map_or(Ok(()), std::fs::create_dir_all))
+                        .and_then(|()| file_symlink(target, path));
+                        if let Err(err) = result {
+                            failures.push(format!("{}: {err}", display_path(path)));
+                        }
                     }
                 }
                 // Nothing in it was there before the run.
@@ -1674,7 +1721,14 @@ mod tests {
 
         std::fs::write(dir.join("graph.json"), "new").unwrap();
         std::fs::write(dir.join("added.json"), "added").unwrap();
+        std::fs::remove_file(dir.join("link")).unwrap();
+        std::os::unix::fs::symlink("elsewhere", dir.join("link")).unwrap();
+        assert!(saved.changed().contains(&dir.join("link")));
         saved.restore().unwrap();
+        assert_eq!(
+            std::fs::read_link(dir.join("link")).unwrap(),
+            Path::new("missing")
+        );
         assert_eq!(
             std::fs::read_to_string(dir.join("graph.json")).unwrap(),
             "old"
