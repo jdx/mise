@@ -1142,16 +1142,27 @@ impl CondaBackend {
                 .prefix_placeholder
                 .as_ref()
                 .map(|placeholder| placeholder.placeholder.as_str());
-            let shebang_len = match placeholder {
-                Some(_) => Self::shebang_line_len(&package_dir.join(&entry.relative_path))?,
-                None => 0,
-            };
-            limit.take(Self::linked_size(
-                metadata.len(),
-                placeholder,
-                prefix_len,
-                shebang_len,
-            ))?;
+            let path = package_dir.join(&entry.relative_path);
+            Self::count_linked_file(&path, metadata.len(), placeholder, prefix_len, limit)?;
+        }
+        Ok(())
+    }
+
+    /// Counts what linking the file of `len` bytes at `path` can write against `limit`.
+    fn count_linked_file(
+        path: &Path,
+        len: u64,
+        placeholder: Option<&str>,
+        prefix_len: u64,
+        limit: &mut ExtractLimit,
+    ) -> std::io::Result<()> {
+        // the size alone is counted first, so a file that cannot fit is never read
+        let unread = Self::linked_size(len, placeholder, prefix_len, 0);
+        limit.take(unread)?;
+        if placeholder.is_some() {
+            let shebang_len = Self::shebang_line_len(path)?;
+            let linked = Self::linked_size(len, placeholder, prefix_len, shebang_len);
+            limit.take(linked.saturating_sub(unread))?;
         }
         Ok(())
     }
@@ -4260,6 +4271,17 @@ mod tests {
         // no shebang: only the placeholder grows the file
         assert_eq!(charged(b"prefix=/opt/old\n"), 2 * 16);
         assert_eq!(CondaBackend::linked_size(100, None, prefix_len, 0), 100);
+    }
+
+    /// A file too large to link is refused from its size, before it is read for a shebang.
+    #[test]
+    fn a_placeholder_file_over_the_limit_is_not_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing");
+        let mut limit = ExtractLimit::of(1024);
+        let err =
+            CondaBackend::count_linked_file(&missing, 2048, Some("a"), 10, &mut limit).unwrap_err();
+        assert!(err.to_string().contains("unpacked size exceeds"), "{err}");
     }
 
     /// rattler writes a script for each entry point of a noarch python package, which
