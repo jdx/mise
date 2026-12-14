@@ -198,7 +198,11 @@ impl Bom {
         tv: &ToolVersion,
         root: &Path,
     ) {
-        let queries = audit::advisory_queries(backend, tv).await;
+        let mut asked = tv.clone();
+        if backend.get_type() == BackendType::Core {
+            asked.version = plain_core_version(&backend.tool_name(), &tv.version).to_string();
+        }
+        let queries = audit::advisory_queries(backend, &asked).await;
         let mut release = tv.clone();
         release.strip_install_path_identity();
         let release_tag = match repository(&queries) {
@@ -468,6 +472,23 @@ fn repository_identity(url: &str, version: &str, release_tag: Option<&str>) -> I
     }
 }
 
+/// A core tool's version as a plain number. Offline, it stays as the config
+/// writes it, which can be the release tag or have a `v`, and the lookup of a
+/// core tool only takes numbers.
+fn plain_core_version<'a>(tool: &str, version: &'a str) -> &'a str {
+    let prefix = match tool {
+        "go" | "node" | "python" | "deno" => "v",
+        "bun" => "bun-v",
+        "erlang" => "OTP-",
+        _ => return version,
+    };
+    version
+        .strip_prefix(prefix)
+        .or_else(|| version.strip_prefix('v'))
+        .filter(|plain| plain.starts_with(|c: char| c.is_ascii_digit()))
+        .unwrap_or(version)
+}
+
 /// The release tag of `version` that needs no lookup: the one mise.lock
 /// downloads a release asset or source archive from, else the naming of a core tool's repository, whose downloads
 /// are not GitHub releases.
@@ -489,13 +510,7 @@ fn known_tag<'a>(
         "erlang/otp" => "OTP-",
         _ => return None,
     };
-    // Offline, a version stays as the config writes it, which can be the tag or
-    // have its `v`.
-    let bare = version
-        .strip_prefix(prefix)
-        .or_else(|| version.strip_prefix('v'))
-        .unwrap_or(version);
-    Some(format!("{prefix}{bare}"))
+    Some(format!("{prefix}{version}"))
 }
 
 /// The tag in a source archive URL,

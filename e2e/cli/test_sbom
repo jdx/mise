@@ -89,6 +89,15 @@ assert_fail_contains "mise sbom 2>&1" "listed without a version, it did not reso
 mise sbom >sbom.json 2>/dev/null || true
 assert "jq -r '.components[] | [.name, .version // \"none\"] | join(\" \")' sbom.json | sort | paste -sd, -" "asdf:https://github.com/jdx/mise-tiny none,rust none,zig 0.13.0"
 
+# Offline, a core version stays as the config writes it, which can be its tag.
+cat <<EOF >mise.toml
+[tools]
+bun = "bun-v1.2.0"
+erlang = "OTP-27.0"
+node = "v24.1.0"
+EOF
+assert "set -o pipefail; mise sbom 2>/dev/null | jq -r '.components[].purl' | sort | paste -sd, -" "pkg:github/erlang/otp@OTP-27.0,pkg:github/nodejs/node@v24.1.0,pkg:github/oven-sh/bun@bun-v1.2.0"
+
 # --monorepo lists the tools of every config root, each version once.
 mkdir -p a b
 cat <<EOF >mise.toml
