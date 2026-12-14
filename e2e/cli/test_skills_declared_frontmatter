@@ -228,3 +228,22 @@ assert_succeed "mise install"
 
 skill pdf '# no frontmatter\n'
 assert_fail "mise skills upgrade projectset" "could not change the frontmatter of skill pdf"
+
+# An unlisted entry also overrides a lower one whose skills are already known.
+unset MISE_GLOBAL_CONFIG_FILE
+skill pdf '---\nname: pdf\n---\n'
+mkdir -p ../overridden/packages/a ../overridden/packages/b/.config
+cp ../monorepo/mise.toml ../overridden/
+cd ../overridden || exit 1
+printf '[skills.pdf]\nsource = "git::file://%s"\nref = "main"\n' "$repo" >packages/a/mise.toml
+assert_succeed "mise lock"
+cp mise.lock mise.lock.before
+printf '[skills.all]\nsource = "git::file://%s"\npath = "skills/*"\nref = "main"\nfrontmatter = { disable-model-invocation = true }\n' "$repo" >packages/b/.config/mise.toml
+# listed, and then not in the lockfile
+assert_succeed "cd packages/b && mise install"
+cp mise.lock.before mise.lock
+printf '[skills.other]\nsource = "git::file://%s"\npath = "skills/*"\nref = "main"\n' "$other" >packages/b/mise.toml
+
+skill pdf '# no frontmatter\n'
+assert_succeed "cd packages/a && mise skills upgrade"
+assert_contains "cat mise.lock" "commit = \"$(git -C "$repo" rev-parse HEAD)\""

@@ -1656,11 +1656,14 @@ async fn settle_unlisted(
             && d.member(config, &declaration.name, pin)
                 .is_some_and(|m| m.lock_key() == declaration.lock_key())
     };
-    // where the lowest ranked one with changes stands in each project
+    // Where the lowest ranked one with changes stands in each project: an
+    // entry nothing has listed, or the skill of one already listed, which
+    // follows its entry.
     let mut lowest: IndexMap<PathBuf, usize> = IndexMap::new();
-    for (i, group) in writers.iter().enumerate() {
-        if takes_it(group) && group.decl.changes_files() {
-            lowest.insert(config_root(&group.config), i);
+    for (i, d) in writers.iter().enumerate() {
+        let listed = d.member.is_some() && d.lock_key() == declaration.lock_key();
+        if d.decl.changes_files() && (listed || takes_it(d)) {
+            lowest.insert(config_root(&d.config), i);
         }
     }
     for (i, group) in writers.iter_mut().enumerate() {
