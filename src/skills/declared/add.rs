@@ -358,7 +358,8 @@ fn searches(request: &AddRequest) -> Result<(String, Vec<Search>)> {
                 [] if !location.names_dir => vec![DEFAULT_DIR.to_string()],
                 _ => paths,
             },
-            anywhere: request.paths.is_empty(),
+            // a directory the source names is the only place to look
+            anywhere: request.paths.is_empty() && !location.names_dir,
         }],
         Skills::Tree(tail) => splits(&tail, git_ref.as_deref())?
             .map(|at| {
@@ -428,15 +429,17 @@ fn skill_dirs(files: &[String]) -> (Vec<String>, bool) {
     };
     let dirs = found
         .iter()
-        .filter(|dir| {
-            dir.split('/')
-                .all(|part| !part.starts_with('.') && file::is_plain_file_name(part))
-        })
+        .filter(|dir| dir.split('/').all(|part| !part.starts_with('.')))
         .filter(|dir| !inside_a_skill(dir))
         .map(|dir| dir.to_string())
         .sorted()
         .collect();
     (dirs, files.iter().any(|file| file == "SKILL.md"))
+}
+
+/// Whether `[skills]` can hold the skill in `dir`, under its directory's name.
+fn addable(source: &str, dir: &str, git_ref: Option<&str>) -> bool {
+    dir.split('/').all(file::is_plain_file_name) && entry(source, dir, git_ref, None).is_ok()
 }
 
 /// Every skill of the repository, wherever it is, or why there is none to add.
@@ -495,7 +498,9 @@ async fn skills_elsewhere(
         .list_files(&pin.commit)
         .await
         .ok()?;
-    let (dirs, root) = skill_dirs(&files);
+    let (mut dirs, root) = skill_dirs(&files);
+    // only what naming it would add
+    dirs.retain(|dir| addable(&decl.source, dir, decl.git_ref.as_deref()));
     (!root && !dirs.is_empty()).then_some(dirs)
 }
 
@@ -534,7 +539,7 @@ async fn discover(
             && search.anywhere
         {
             debug!("{why}, so searching all of {source}");
-            let writable = |dir: &str| entry(&source, dir, git_ref, None).is_ok();
+            let writable = |dir: &str| addable(&source, dir, git_ref);
             found = skills_anywhere(&origin, &pin.commit, writable).await?;
         }
         let found = match found {
@@ -1199,6 +1204,14 @@ mod tests {
         }
         assert_eq!(search("github:o/r", &["."]), vec![(None, ".".to_string())]);
         assert_eq!(
+            search("git::git@host:r//custom", &[]),
+            vec![(None, "custom".to_string())]
+        );
+        assert_eq!(
+            search("git::git@host:r", &[]),
+            vec![(None, "skills, then anywhere".to_string())]
+        );
+        assert_eq!(
             search("github:o/r", &["a/", "b"]),
             vec![(None, "a b".to_string())]
         );
@@ -1248,6 +1261,10 @@ mod tests {
         let (found, root) = dirs(&["SKILL.md", "more/other/SKILL.md"]);
         assert_eq!(found, vec!["more/other"]);
         assert!(root);
+        // what `[skills]` cannot hold is found, and left out with a warning
+        assert!(addable("github:o/r", "pkg/deep", None));
+        assert!(!addable("github:o/r", "pkg/a:b", None));
+        assert!(!addable("github:o/r", "pkg/a\\b", None));
     }
 
     #[test]

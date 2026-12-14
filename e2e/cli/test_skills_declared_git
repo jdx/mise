@@ -109,5 +109,7 @@ git clone -q --bare "$HOME/other" "$other"
 other_url="ssh://git@git.example.com$other"
 assert_contains "mise skills add --all --dry-run git::$other_url 2>&1" 'path = "pkg/tools/skills/deep"'
 assert_not_contains "mise skills add --all --dry-run git::$other_url 2>&1" "Would add skill dev"
+# a directory the source names is the only place searched
+assert_fail "mise skills add --all --dry-run git::$other_url//pkg" "no skill found"
 assert_fail "mise skills add git::$other_url" "Its skills are in pkg/tools/skills/deep"
 assert_fail "mise skills add --dry-run git::$other_url" "Its skills are in pkg/tools/skills/deep"
