@@ -285,6 +285,7 @@ fn input<'a>(store: &Store, entry: &'a Entry) -> Result<Input<'a>> {
                         stream: false,
                         color: false,
                         paths: Some((from_path, to_path)),
+                        sides: None,
                     },
                 )?;
                 text.push_str(&String::from_utf8_lossy(&result.output));

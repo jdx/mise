@@ -66,3 +66,52 @@ An entry with `state = "absent"` is removed with `pacman -R --noconfirm`. This
 works for packages from any configured repository. mise does not cascade the
 removal or remove orphaned dependencies, so pacman refuses to remove a package
 that another installed package still needs.
+
+## Prune undeclared packages {#prune}
+
+Deleting a `pacman:` entry leaves the package installed.
+[`mise bootstrap packages prune --manager pacman`](/cli/bootstrap/packages/prune.html)
+removes every package from a pacman repository that nothing keeps, including
+packages you installed yourself. Always preview it first:
+
+```sh
+mise bootstrap packages prune --manager pacman --dry-run
+mise bootstrap packages prune --manager pacman
+```
+
+A package stays if any of these holds:
+
+- the current config or a trusted config mise tracks declares it under `pacman:`
+  or `aur:`, by package name, a name it provides, or group
+- it is listed in a
+  [`system_packages.pacman_keep_files`](/configuration/settings.html#system_packages.pacman_keep_files)
+  file
+- it is `base`, `pacman`, `sudo`, `mise`, `yay`, `paru`, or an installed kernel
+- it is a foreign (AUR or locally built) package; prune those with
+  [`--manager aur`](/bootstrap/packages/aur.html#prune)
+- a package that stays depends on it, or lists it as an optional dependency
+
+Prune `aur` first: repository packages that only a foreign package needed become
+removable once it is gone.
+
+mise does not know what else your system needs to boot or log in, such as a boot
+loader, firmware, microcode or network tools. Declare those, or list them in a
+keep file, before you confirm. `pacman -Qqen` prints the repository packages you
+installed explicitly, which is a starting list.
+
+Each config is read on its own, so a `state = "absent"` entry in one project does
+not remove a package that another declares. Prune fails if a tracked config cannot
+be read, for example because it is untrusted or does not parse. It also fails in
+safe mode, which ignores what project configs declare.
+
+Unlike `brew`, prune does not go ahead just because there is no terminal to ask
+on: it then fails unless you pass `--yes` or the
+[`yes`](/configuration/settings.html#yes) setting is on, as it is in CI. It removes everything in one `pacman -R`, which saves modified
+configuration files as `.pacsave`.
+
+On a distribution with its own package list, keep that list:
+
+```toml
+[settings]
+system_packages.pacman_keep_files = ["/usr/share/omarchy/install/omarchy-base.packages"]
+```

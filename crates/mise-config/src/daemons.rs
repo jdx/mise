@@ -236,6 +236,8 @@ pub struct DaemonCommandDecl {
     pub proxy_idle_timeout: Option<DaemonProxyIdleTimeout>,
     /// URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as <NAME>_URL and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later.
     pub url: Option<String>,
+    /// In a linked Git worktree, use the daemon this project declares in the repository's main checkout instead of running one per worktree: the same process, port and data. A worktree of a bare repository has no main checkout and runs its own.
+    pub main_checkout: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -278,6 +280,8 @@ pub struct DaemonTaskDecl {
     pub proxy_idle_timeout: Option<DaemonProxyIdleTimeout>,
     /// URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as <NAME>_URL and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later.
     pub url: Option<String>,
+    /// In a linked Git worktree, use the daemon this project declares in the repository's main checkout instead of running one per worktree: the same process, port and data. A worktree of a bare repository has no main checkout and runs its own.
+    pub main_checkout: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -326,6 +330,8 @@ pub struct DaemonPresetDecl {
     #[serde(default)]
     #[schemars(schema_with = "refs::daemon_proxy_idle_timeout")]
     pub proxy_idle_timeout: Option<DaemonProxyIdleTimeout>,
+    /// In a linked Git worktree, use the daemon this project declares in the repository's main checkout instead of running one per worktree: the same process, port and data. A worktree of a bare repository has no main checkout and runs its own.
+    pub main_checkout: Option<bool>,
 }
 
 /// The container runtime that runs a daemon's image.
@@ -433,6 +439,8 @@ pub struct DaemonContainerDecl {
     pub proxy_idle_timeout: Option<DaemonProxyIdleTimeout>,
     /// URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as <NAME>_URL and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later.
     pub url: Option<String>,
+    /// In a linked Git worktree, use the daemon this project declares in the repository's main checkout instead of running one per worktree: the same process, port and data. A worktree of a bare repository has no main checkout and runs its own.
+    pub main_checkout: Option<bool>,
 }
 
 /// Port for this named port of the preset: a fixed port, or an allocation that gives each linked git worktree its own.

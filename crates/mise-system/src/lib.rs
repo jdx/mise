@@ -43,7 +43,7 @@ use std::sync::Arc;
 
 use eyre::Result;
 use eyre::bail;
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use serde::Deserialize;
 
 use crate::defaults::{DefaultsRequest, DefaultsScope, DefaultsValue, HostScope, canonical_domain};
@@ -746,6 +746,37 @@ fn config_files_declaring_package_in<'a>(
     paths
 }
 
+/// Names of the packages that any of `config_files` declares present for one of
+/// `managers`, for a prune that removes everything else.
+///
+/// Each file is read on its own. Merging files of unrelated projects would let
+/// one project's `state = "absent"` or override hide what another needs. Fails
+/// when a file's `[bootstrap]` cannot be read whole.
+pub fn declared_present_packages<'a>(
+    config_files: impl IntoIterator<Item = (&'a PathBuf, &'a Arc<dyn crate::host::ConfigFileView>)>,
+    managers: &[&str],
+) -> Result<Vec<String>> {
+    let mut names = IndexSet::new();
+    for (path, cf) in config_files {
+        cf.check_bootstrap_config()?;
+        let file = ConfigMap::from_iter([(path.clone(), cf.clone())]);
+        let mut by_mgr = package_requests_from_config_files(&file, &IndexMap::new(), false).0;
+        for manager in managers {
+            names.extend(
+                by_mgr
+                    .shift_remove(*manager)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|request| {
+                        request.desired == mise_system_packages::PackageDesiredState::Present
+                    })
+                    .map(|request| request.name),
+            );
+        }
+    }
+    Ok(names.into_iter().collect())
+}
+
 /// Return requests for one manager from the current config and every trusted,
 /// loadable tracked config. This does not resolve unrelated managers, which
 /// keeps plugin pruning portable when shared configs contain host-specific
@@ -1262,17 +1293,19 @@ fn merge_package_configs<'a>(
 /// Aggregate macOS defaults across all loaded config files.
 ///
 /// Within each host scope, (domain, key, path) entries union global -> local;
-/// a more local config overrides the value a global config declared. Unsupported
-/// value shapes warn (forward compatibility) and are skipped.
+/// a more local config overrides the value a global config declared. String
+/// values of raw defaults and explicit entries are templates. Unsupported value
+/// shapes warn (forward compatibility) and are skipped, as are values that fail
+/// to render.
 pub fn defaults_from_config(config: &Config) -> Vec<DefaultsRequest> {
-    defaults_from_config_files(&config.config_files())
+    defaults_from_config_files(config, &config.config_files())
 }
 
 /// [`defaults_from_config`] against a specific set of config files.
-pub fn defaults_from_config_files(config_files: &ConfigMap) -> Vec<DefaultsRequest> {
+fn defaults_from_config_files(config: &Config, config_files: &ConfigMap) -> Vec<DefaultsRequest> {
     let mut merged = IndexMap::new();
     // config_files is ordered local -> global; reverse for global -> local
-    for cf in config_files.values().rev() {
+    for (config_path, cf) in config_files.iter().rev() {
         if let Some(sys) = cf.bootstrap_config() {
             let mut friendly: IndexMap<(String, String), toml::Value> = IndexMap::new();
             let mut raw: IndexMap<(String, String), toml::Value> = IndexMap::new();
@@ -1291,7 +1324,10 @@ pub fn defaults_from_config_files(config_files: &ConfigMap) -> Vec<DefaultsReque
             }
             let dock_apps = sys.macos.dock.contains_key("apps")
                 && !raw.contains_key(&("com.apple.dock".into(), "persistent-apps".into()));
+            let raw_keys: std::collections::HashSet<_> = raw.keys().cloned().collect();
             for (key, value) in merge_raw_over_friendly_macos_defaults(friendly, raw) {
+                // named settings are not templates, raw defaults are
+                let template_path = raw_keys.contains(&key).then(|| config_path.clone());
                 let is_dock_apps =
                     dock_apps && key.0 == "com.apple.dock" && key.1 == "persistent-apps";
                 merged.insert(
@@ -1302,7 +1338,7 @@ pub fn defaults_from_config_files(config_files: &ConfigMap) -> Vec<DefaultsReque
                         DefaultsScope::User,
                         None,
                     ),
-                    (value, is_dock_apps),
+                    (value, is_dock_apps, template_path),
                 );
             }
             for entry in sys.macos.defaults_entries {
@@ -1314,13 +1350,20 @@ pub fn defaults_from_config_files(config_files: &ConfigMap) -> Vec<DefaultsReque
                         entry.scope,
                         entry.path,
                     ),
-                    (entry.value, false),
+                    (entry.value, false, Some(config_path.clone())),
                 );
             }
         }
     }
     let mut out = vec![];
-    for ((domain, key, host, scope, path), (value, dock_apps)) in merged {
+    for ((domain, key, host, scope, path), (mut value, dock_apps, template_path)) in merged {
+        // rendered after merging, so an overridden value is never rendered
+        if let Some(template_path) = template_path
+            && let Err(err) = templating::render_preference(&mut value, config, &template_path)
+        {
+            warn!("[bootstrap.settings.macos.defaults]: {domain} {key}: {err}");
+            continue;
+        }
         match DefaultsValue::from_toml(&value) {
             Some(value) => out.push(DefaultsRequest {
                 dock_apps,
@@ -2456,7 +2499,7 @@ fn unprefixed_app_declaration<'a>(
         .filter(|(key, package)| {
             !key.contains(':')
                 && package.name_for("macos-app").unwrap_or(key) == name
-                && (package.app_cask().is_some() || package.has_app_download_fields())
+                && (package.app_cask().is_some() || package.app_fields().is_some())
         })
         .map(|(_, package)| package)
         .min_by_key(|package| {
@@ -3823,6 +3866,7 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
             r#"
                 [bootstrap.packages]
                 figma = "latest"
+                blank = { url = "   ", names = { macos-app = "figma" } }
                 inactive = { cask = "old", names = { macos-app = "figma" }, env = "no-such-env" }
                 active = { cask = "figma", names = { macos-app = "figma" }, adopt = true }
             "#,
@@ -4998,7 +5042,7 @@ persistent-apps = []"#;
 domain = "com.apple.dock"
 key = "persistent-apps"
 value = []"#;
-        let _config = crate::host::config().await?;
+        let config = crate::host::config().await?;
         for (local, global, expected_friendly) in [
             (friendly.to_string(), raw, true),
             (raw.to_string(), friendly, false),
@@ -5007,11 +5051,44 @@ value = []"#;
         ] {
             let (_tmp, files) =
                 config_map_from_toml(&[("local.toml", &local), ("global.toml", global)])?;
-            let requests = defaults_from_config_files(&files);
+            let requests = defaults_from_config_files(&config, &files);
             assert_eq!(requests.len(), 1);
             assert_eq!(requests[0].dock_apps, expected_friendly);
             assert_eq!(requests[0].key, "persistent-apps");
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_macos_defaults_render_templates() -> Result<()> {
+        let local = r#"[bootstrap.macos.defaults."com.example"]
+folders = [{ url = "file://{{ config_root }}/Downloads/" }]
+frame = "{{0, 0}, {800, 600}}"
+broken = "{{ unterminated"
+[[bootstrap.macos.defaults_entries]]
+domain = "com.example"
+key = "location"
+host = "current"
+value = "{{ config_root }}/shots""#;
+        let global = r#"[bootstrap.macos.defaults."com.example"]
+broken = "shadowed""#;
+        let config = crate::host::config().await?;
+        let (tmp, files) = config_map_from_toml(&[("local.toml", local), ("global.toml", global)])?;
+        let root = crate::host::config_root(&tmp.path().join("local.toml"));
+        let root = root.to_string_lossy();
+        let values: IndexMap<_, _> = defaults_from_config_files(&config, &files)
+            .into_iter()
+            .map(|r| (r.key, r.value.to_json()))
+            .collect();
+        assert_eq!(
+            values["folders"][0]["url"],
+            format!("file://{root}/Downloads/")
+        );
+        assert_eq!(values["frame"], "{{0, 0}, {800, 600}}");
+        assert_eq!(values["location"], format!("{root}/shots"));
+        // a value that fails to render is skipped, not replaced by a lower one
+        assert!(!values.contains_key("broken"));
         Ok(())
     }
 

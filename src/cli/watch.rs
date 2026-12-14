@@ -161,8 +161,15 @@ impl Watch {
         if args.is_empty() {
             args.push("default".to_string());
         }
-        let tasks =
-            crate::task::task_list::get_task_lists(&config, &args, false, false, None).await?;
+        let tasks = crate::task::task_list::get_task_lists(
+            &config,
+            &args,
+            false,
+            false,
+            None,
+            Default::default(),
+        )
+        .await?;
         let watched_tasks = if self.skip_deps {
             tasks.to_vec()
         } else {

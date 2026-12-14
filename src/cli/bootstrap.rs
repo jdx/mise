@@ -3786,6 +3786,7 @@ impl Bootstrap {
                     false,
                     skip_deps,
                     None,
+                    Default::default(),
                 )
                 .await?;
                 // Tasks-only config and template-free task files load without trust because

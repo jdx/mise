@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# `--global` and `--no-global` look a named task up in one scope, and completion follows them.
+
+mkdir -p "$HOME/.config/mise/tasks"
+cat <<'TOML' >"$HOME/.config/mise/config.toml"
+[tasks.sync]
+usage = 'flag "--global-flag"'
+run = 'echo global sync'
+
+[tasks.dotfiles]
+run = 'echo global dotfiles'
+TOML
+
+cat <<'TOML' >mise.toml
+[tasks.sync]
+usage = 'flag "--project-flag"'
+run = 'echo project sync'
+
+[tasks.build]
+run = 'echo project build'
+TOML
+
+assert "mise -q run sync" "project sync"
+assert "mise -q run --global sync" "global sync"
+assert "mise -q run --no-global sync" "project sync"
+assert "mise -q run --global dotfiles" "global dotfiles"
+assert "mise -q run --no-global build" "project build"
+assert "mise -q tasks run --global sync" "global sync"
+assert_contains "mise -q run --global sync ::: dotfiles 2>&1" "global dotfiles"
+
+assert_fail_contains "mise run --global build" "no global task build found"
+assert_fail_contains "mise run --no-global dotfiles" "no non-global task dotfiles found"
+assert_fail_contains "mise run --global sync ::: build" "no global task build found"
+# After the task name a flag belongs to the task, not to `mise run`.
+assert_fail_contains "mise run sync --global" "--global"
+
+# A scope flag never changes a file's mode; `--no-global` names the file instead.
+mkdir -p mise-tasks
+printf '#!/usr/bin/env bash\necho project script\n' >mise-tasks/script
+assert_fail_contains "mise run --yes --no-global script" "A non-executable file exists at"
+assert_fail "test -x mise-tasks/script"
+rm -r mise-tasks
+
+complete_line() {
+  mise __complete_word__ --shell fish --line "$1"
+}
+
+names="$(complete_line 'mise run ')"
+assert_contains_text "$names" "dotfiles"
+assert_contains_text "$names" "build"
+
+names="$(complete_line 'mise run --global ')"
+assert_contains_text "$names" "sync"
+assert_contains_text "$names" "dotfiles"
+assert_not_contains_text "$names" "build"
+
+names="$(complete_line 'mise run --no-global ')"
+assert_contains_text "$names" "sync"
+assert_contains_text "$names" "build"
+assert_not_contains_text "$names" "dotfiles"
+
+names="$(complete_line 'mise run -j 2 --global ')"
+assert_not_contains_text "$names" "build"
+
+names="$(complete_line 'mise tasks run --global ')"
+assert_not_contains_text "$names" "build"
+
+names="$(complete_line 'mise run --global sync ::: ')"
+assert_contains_text "$names" "dotfiles"
+assert_not_contains_text "$names" "build"
+
+flags="$(complete_line 'mise run --global sync --')"
+assert_contains_text "$flags" "--global-flag"
+assert_not_contains_text "$flags" "--project-flag"
+
+# A global task and the project task of the same name are two tasks in one graph.
+cat <<'TOML' >"$HOME/.config/mise/config.toml"
+[tasks.deploy]
+depends = ["prepare"]
+run = 'echo global deploy'
+TOML
+cat <<'TOML' >mise.toml
+[tasks.deploy]
+run = 'echo project deploy'
+
+[tasks.prepare]
+depends = ["deploy"]
+run = 'echo prepare'
+TOML
+assert "mise -q run --global deploy" "project deploy
+prepare
+global deploy"
+
+# Under `--global`, a dependency of the same name is the project's task, and is kept.
+cat <<'TOML' >"$HOME/.config/mise/config.toml"
+[tasks.sync]
+depends = ["sync"]
+run = 'echo global sync'
+TOML
+cat <<'TOML' >mise.toml
+[tasks.sync]
+run = 'echo project sync'
+TOML
+assert "mise -q run --global sync" "project sync
+global sync"

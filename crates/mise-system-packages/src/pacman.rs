@@ -227,7 +227,7 @@ fn deptest_requirement(req: &PackageRequest) -> String {
     }
 }
 
-fn remove_args(names: &[String]) -> Vec<String> {
+pub(super) fn remove_args(names: &[String]) -> Vec<String> {
     let mut args = vec![
         "-R".to_string(),
         "--noconfirm".to_string(),
@@ -284,7 +284,7 @@ fn apply_provider_query<'a>(
     Ok(provider)
 }
 
-async fn pacman_info() -> Result<String> {
+pub(super) async fn pacman_info() -> Result<String> {
     let args = ["-Qi"];
     debug!("$ pacman {}", args.join(" "));
     let output = tokio::process::Command::new("pacman")

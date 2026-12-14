@@ -158,6 +158,47 @@ or not `dnf` is installed:
 | `apply --update`    | `rpm-ostree refresh-md`, then the install command             |
 | Remove              | `rpm-ostree uninstall <packages>`                             |
 
+## Prune undeclared packages {#prune}
+
+[`mise bootstrap packages prune --manager dnf`](/cli/bootstrap/packages/prune.html)
+removes every package that is neither declared nor needed by a package that
+stays, including packages you installed yourself. Always preview it first; on a
+Workstation install turned into a server, the list can run to more than a
+thousand packages:
+
+```sh
+mise bootstrap packages prune --manager dnf --dry-run
+mise bootstrap packages prune --manager dnf
+```
+
+A package stays if any of these holds:
+
+- the current config or a trusted config mise tracks declares it under `dnf:`, by
+  package name, `name.arch`, or a name it provides
+- it is a mandatory, default or conditional member of a declared group
+  (`"dnf:@core"`). Environment groups (`@^name`) are not supported, so list the
+  environment's groups; `dnf environment info` or, on dnf4, `dnf group info`
+  prints them
+- a package that stays requires or recommends it, or it supplements one
+- it is `dnf`, `rpm`, `sudo`, `mise`, the distribution's release package, a
+  `kernel*` package, or listed in `/etc/dnf/protected.d`
+
+mise computes the list from the rpm database, so a preview changes nothing. It
+ignores versions, so where several installed packages could satisfy a dependency,
+all of them stay. Removal is one `dnf remove` of the listed packages; mise does
+not change their install reasons. Hosts booted from an ostree image, such as
+Fedora Atomic ones, cannot be pruned.
+
+mise does not know what else your system needs to boot or log in, such as
+firmware or network tools. Declare those, or their groups, before you confirm.
+`dnf repoquery --userinstalled` prints a starting list.
+
+Each config is read on its own, so a `state = "absent"` entry in one project does
+not remove a package that another declares. Prune fails if a tracked config cannot
+be read, for example because it is untrusted or does not parse, and in safe mode.
+With no terminal to ask on, it fails unless you pass `--yes` or the
+[`yes`](/configuration/settings.html#yes) setting is on, as it is in CI.
+
 ## Remove packages
 
 Outside [Fedora Atomic hosts](#fedora-atomic-hosts) that layer packages, mise

@@ -111,7 +111,7 @@ pub struct ToolOptions {
     #[serde(default)]
     #[schemars(schema_with = "tool_options_version_order")]
     pub version_order: Option<toml::Value>,
-    /// false keeps the tool out of `mise upgrade --bump` and `mise outdated --bump`, which then treat it like a plain upgrade
+    /// false keeps the tool out of `mise upgrade --bump` and `mise outdated --bump`, which then treat it like a plain upgrade, and out of the note about newer versions outside the configured ranges
     #[serde(default)]
     #[schemars(schema_with = "refs::tool_bool")]
     pub bump: Option<bool>,

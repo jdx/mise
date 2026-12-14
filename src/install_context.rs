@@ -189,7 +189,7 @@ impl InstallDependencyContext {
                         expected.full_without_opts()
                     );
                 }
-                let locked = config.invocation_locked_for(request.source(), Settings::get().locked)
+                let locked = config.invocation_locked_for_request(request, Settings::get().locked)
                     || request.tool_config_locked(config, true);
                 // `mise lock` records the Python a pipx tool selects; the Node an npm tool
                 // selects is not locked yet, so it resolves like any other request.

@@ -661,6 +661,42 @@ fn points_at(link: &Path, target: &str) -> bool {
     })
 }
 
+/// Whether the target of `link` is inside one of `roots`, as written or once
+/// the symlinks on the way to either are followed: the same install directory
+/// can be spelled more than one way, such as `/tmp` for `/private/tmp`.
+fn leads_into(link: &Path, roots: &[PathBuf]) -> bool {
+    if roots
+        .iter()
+        .any(|root| file::is_symlink_target_within(link, root).unwrap_or(false))
+    {
+        return true;
+    }
+    let Ok(target) = std::fs::read_link(link) else {
+        return false;
+    };
+    if !target.is_absolute() {
+        return false;
+    }
+    // Each directory above the target is compared, rather than where the
+    // target ends up: a skill's directory may itself be a symlink to somewhere
+    // outside the installs, and the link to it is still one into them.
+    let roots: Vec<PathBuf> = roots.iter().map(|root| resolve_existing(root)).collect();
+    target
+        .ancestors()
+        .any(|at| roots.contains(&resolve_existing(at)))
+}
+
+/// `path` with the symlinks in as much of it as exists followed. What is left,
+/// such as an install directory not made yet, is kept as written.
+fn resolve_existing(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|at| {
+            let real = dunce::canonicalize(at).ok()?;
+            Some(real.join(path.strip_prefix(at).ok()?))
+        })
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
 /// Whether two absolute paths are the same once any verbatim prefix is dropped
 /// and their `.` and `..` are applied. A relative one, which would be read
 /// from the working directory, matches nothing: mise writes no such link.
@@ -726,10 +762,7 @@ pub fn sync_skills(
         before.get(name).is_some_and(|target| {
             file::is_symlink_or_junction(link)
                 && points_at(link, target)
-                && (before_local.contains(name)
-                    || roots
-                        .iter()
-                        .any(|dir| file::is_symlink_target_within(link, dir).unwrap_or(false)))
+                && (before_local.contains(name) || leads_into(link, roots))
         })
     };
     // The record is written before a link is made and after one is
@@ -777,10 +810,17 @@ pub fn sync_skills(
         }
         if link.exists() || file::is_symlink_or_junction(&link) {
             if !ours(name, &link) {
-                report.skipped.push((
-                    name.to_string(),
-                    format!("{} exists and is not a link mise made", link.display()),
-                ));
+                // A link into mise's installs may well be one mise made and
+                // has no record of, so say how to hand it back.
+                let why = if file::is_symlink_or_junction(&link) && leads_into(&link, roots) {
+                    format!(
+                        "{} links into mise's installs, but {SYNC_STATE} does not record it as a link mise made; remove it to let mise link it again",
+                        link.display()
+                    )
+                } else {
+                    format!("{} exists and is not a link mise made", link.display())
+                };
+                report.skipped.push((name.to_string(), why));
                 continue;
             }
             file::remove_all(&link)?;
@@ -795,16 +835,6 @@ pub fn sync_skills(
         file::make_symlink(&skill.path, &link)?;
         report.linked.push(name.to_string());
     }
-    let mut made: BTreeMap<String, String> = report
-        .linked
-        .iter()
-        .chain(&report.unchanged)
-        .filter_map(|name| {
-            wanted
-                .get(name.as_str())
-                .map(|skill| (name.clone(), skill.path.display().to_string()))
-        })
-        .collect();
     if prune && dir.is_dir() {
         for entry in file::ls(dir)? {
             let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
@@ -817,19 +847,20 @@ pub fn sync_skills(
                 report.pruned.push(name.to_string());
             }
         }
-    } else {
-        // Without pruning, links made earlier stay mise's as long as they
-        // still are what mise made.
-        made.extend(
-            before
-                .iter()
-                .filter(|(name, target)| {
-                    let link = dir.join(name);
-                    file::is_symlink_or_junction(&link) && points_at(&link, target)
-                })
-                .map(|(name, target)| (name.clone(), target.clone())),
-        );
     }
+    // A link stays recorded as long as it reads as mise made it, whether or
+    // not this run recognised it: one run that sees the installs somewhere
+    // else must not make mise forget its links. An unchanged one keeps the
+    // target it was made with, however the source is spelled now.
+    let made: BTreeMap<String, String> = current
+        .iter()
+        .filter(|(name, target)| {
+            let link = dir.join(name);
+            report.linked.contains(*name)
+                || file::is_symlink_or_junction(&link) && points_at(&link, target)
+        })
+        .map(|(name, target)| (name.clone(), target.clone()))
+        .collect();
     if made != current {
         persist(&made, &local)?;
     }
@@ -1362,5 +1393,137 @@ mod tests {
         let report = sync_skills(&claude, &[], &roots, true).unwrap();
         assert_eq!(report.pruned, ["kept"]);
         assert!(!claude.join(SYNC_STATE).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_stays_mise_s_however_the_installs_are_spelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let installs = dir.path().join("installs");
+        let v1 = installs.join("tool/1/skills/t");
+        let v2 = installs.join("tool/2/skills/t");
+        for p in [&v1, &v2] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let alias = dir.path().join("alias");
+        file::make_symlink(&installs, &alias).unwrap();
+        let skill = |path: PathBuf| Skill {
+            name: "t".into(),
+            tool: "tool".into(),
+            version: "1".into(),
+            path,
+            local: false,
+            dirs: vec![],
+        };
+        let target = dir.path().join("skills");
+        let roots = [installs];
+        let aliased = [alias.clone()];
+        sync_skills(&target, &[skill(v1.clone())], &roots, true).unwrap();
+
+        // The same directory by another name: still mise's, and the record
+        // still says what the link does.
+        let report = sync_skills(
+            &target,
+            &[skill(alias.join("tool/1/skills/t"))],
+            &aliased,
+            true,
+        )
+        .unwrap();
+        assert_eq!(report.unchanged, ["t"]);
+        assert_eq!(report.skipped, vec![]);
+        let state = read_sync_state(&target).unwrap();
+        assert_eq!(state.links["t"], v1.display().to_string());
+
+        // A run that looks for the installs somewhere else skips the link
+        // without forgetting it.
+        let elsewhere = [dir.path().join("elsewhere")];
+        let report = sync_skills(&target, &[skill(v2.clone())], &elsewhere, true).unwrap();
+        assert_eq!(report.skipped.len(), 1);
+        let report = sync_skills(&target, &[skill(v2.clone())], &aliased, true).unwrap();
+        assert_eq!(report.linked, ["t"]);
+        assert!(file::is_symlink_to(&target.join("t"), &v2));
+
+        // A version since uninstalled can still be pruned by another name.
+        file::remove_all(&v2).unwrap();
+        let report = sync_skills(&target, &[], &aliased, true).unwrap();
+        assert_eq!(report.pruned, ["t"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_skill_directory_that_is_a_symlink_is_still_in_the_installs() {
+        let dir = tempfile::tempdir().unwrap();
+        let installs = dir.path().join("installs");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(installs.join("tool/1/skills")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        file::make_symlink(&outside, &installs.join("tool/1/skills/t")).unwrap();
+        let alias = dir.path().join("alias");
+        file::make_symlink(&installs, &alias).unwrap();
+        let skill = Skill {
+            name: "t".into(),
+            tool: "tool".into(),
+            version: "1".into(),
+            path: installs.join("tool/1/skills/t"),
+            local: false,
+            dirs: vec![],
+        };
+        let target = dir.path().join("skills");
+        sync_skills(&target, &[skill], std::slice::from_ref(&installs), true).unwrap();
+
+        let report = sync_skills(&target, &[], &[alias], true).unwrap();
+        assert_eq!(report.pruned, ["t"]);
+        assert!(outside.is_dir(), "only the link goes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_into_removed_installs_are_pruned_by_another_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let installs = dir.path().join("data/installs");
+        let source = installs.join("tool/1/skills/t");
+        std::fs::create_dir_all(&source).unwrap();
+        let alias = dir.path().join("alias");
+        file::make_symlink(&dir.path().join("data"), &alias).unwrap();
+        let skill = Skill {
+            name: "t".into(),
+            tool: "tool".into(),
+            version: "1".into(),
+            path: source,
+            local: false,
+            dirs: vec![],
+        };
+        let target = dir.path().join("skills");
+        sync_skills(&target, &[skill], std::slice::from_ref(&installs), true).unwrap();
+        file::remove_all(&installs).unwrap();
+
+        let report = sync_skills(&target, &[], &[alias.join("installs")], true).unwrap();
+        assert_eq!(report.pruned, ["t"]);
+    }
+
+    #[test]
+    fn an_unrecorded_link_into_installs_says_how_to_hand_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let installs = dir.path().join("installs");
+        let source = installs.join("tool/1/skills/t");
+        std::fs::create_dir_all(&source).unwrap();
+        let skill = Skill {
+            name: "t".into(),
+            tool: "tool".into(),
+            version: "1".into(),
+            path: source,
+            local: false,
+            dirs: vec![],
+        };
+        let target = dir.path().join("skills");
+        let roots = [installs];
+        sync_skills(&target, std::slice::from_ref(&skill), &roots, true).unwrap();
+        file::remove_file(target.join(SYNC_STATE)).unwrap();
+        let report = sync_skills(&target, &[skill], &roots, true).unwrap();
+        assert!(
+            report.skipped[0].1.contains("remove it to let mise link"),
+            "{:?}",
+            report.skipped
+        );
     }
 }
