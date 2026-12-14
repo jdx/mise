@@ -289,9 +289,9 @@ commands run even when you remove the version from outside that project.
 
 A command runs only while the config file that declared it is
 [trusted](/cli/trust.html). After `mise trust --untrust`, once the project is
-deleted, or when another `.toml` config that applies to that project is not
-trusted, mise warns and removes the version without running it. Nothing is
-recorded in safe mode.
+deleted, or when another `.toml` config that applies to that project needs trust
+and does not have it, mise warns and removes the version without running it.
+Nothing is recorded in safe mode.
 
 Each command is a string. There is no `when`: they run only when a version is
 removed. They start in the config root of the file that declared them, when that

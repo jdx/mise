@@ -6704,7 +6704,6 @@ pub trait Backend: Debug + Send + Sync {
         }
 
         self.cleanup_install_dirs(&tv);
-        crate::tool_uninstall_hooks::record_installed(&ctx.config, &tv).await;
         let finished = match self.finish_install_changes(&ctx, &tv).await {
             Ok(()) => {
                 // Keep the incomplete marker through the postinstall hook, so a
@@ -6729,6 +6728,8 @@ pub trait Backend: Debug + Send + Sync {
             }
             return Err(err);
         }
+        // Only now: a failed install must not leave commands behind to run later.
+        crate::tool_uninstall_hooks::record_installed(&ctx.config, &tv).await;
         // A refresh of an unlocked request changes what every project that makes the
         // same request selects; say so rather than leave it implied.
         let selection_note = (ctx.force && allocated.as_ref().is_some_and(|a| a.selects.is_some()))

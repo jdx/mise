@@ -15,8 +15,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::Backend;
 use crate::cmd::CmdLineRunner;
-use crate::config::config_file::{config_root, is_path_trusted};
-use crate::config::{Config, Settings, SettingsExt, global_config_path, is_global_config};
+use crate::config::config_file::{config_requires_trust, config_root, is_path_trusted};
+use crate::config::{
+    Config, Settings, SettingsExt, global_config_path, insert_config_file_template_vars,
+    is_global_config,
+};
 use crate::file::display_path;
 use crate::lock_file::LockFile;
 use crate::path_env::PathEnv;
@@ -112,15 +115,24 @@ fn write_record(path: &Path, commands: Option<&Commands>) -> Result<()> {
     match commands {
         Some(commands) if !commands.is_empty() => {
             let _lock = lock_records()?;
-            // Atomically: a partly written record would read as no commands at all.
-            file::write_atomic(path, toml::to_string(commands)?)?;
+            write_locked(path, Some(commands))
         }
         _ if path.exists() => {
             let _lock = lock_records()?;
-            if path.exists() {
-                file::remove_file(path)?;
-            }
+            write_locked(path, None)
         }
+        _ => Ok(()),
+    }
+}
+
+/// [`write_record`] for a caller already holding [`lock_records`].
+fn write_locked(path: &Path, commands: Option<&Commands>) -> Result<()> {
+    match commands {
+        // Atomically: a partly written record would read as no commands at all.
+        Some(commands) if !commands.is_empty() => {
+            file::write_atomic(path, toml::to_string(commands)?)?;
+        }
+        _ if path.exists() => file::remove_file(path)?,
         _ => {}
     }
     Ok(())
@@ -224,11 +236,17 @@ pub fn refresh(config: &Arc<Config>, ts: &Toolset) {
             continue;
         }
         let path = record_path(&identity);
-        let recorded = read_record(&path);
-        let merged = Commands::merge(declared(&requested, recorded.as_ref()), recorded.clone());
-        if merged != recorded
-            && let Err(err) = write_record(&path, merged.as_ref())
-        {
+        // Held from the read, so that the decision is about the record it replaces.
+        let update = || -> Result<()> {
+            let _lock = lock_records()?;
+            let recorded = read_record(&path);
+            let merged = Commands::merge(declared(&requested, recorded.as_ref()), recorded.clone());
+            if merged != recorded {
+                write_locked(&path, merged.as_ref())?;
+            }
+            Ok(())
+        };
+        if let Err(err) = update() {
             warn!(
                 "failed to record the uninstall hooks of {}: {err:#}",
                 requested[0]
@@ -245,7 +263,8 @@ pub async fn refresh_from_config(config: &Arc<Config>) {
 
 /// What to run around one removal, gathered while the installation is still there.
 struct Prepared {
-    record: PathBuf,
+    /// The declaring config's directory, where the commands start
+    root: Option<PathBuf>,
     preuninstall: Option<String>,
     postuninstall: Option<String>,
     env: Vec<(String, std::ffi::OsString)>,
@@ -265,6 +284,9 @@ pub async fn uninstall_version(
         preview(config, tv).await;
         return backend.uninstall_version(config, tv, pr, true).await;
     }
+    let install_path = tv.install_path();
+    // Named while the installation is there, and forgotten even if nothing runs.
+    let record = record_path(&identity(&install_path));
     let prepared = prepare(backend, config, tv).await;
     let run = |name: &'static str, script: &Option<String>| {
         let Some((prepared, script)) = prepared.as_ref().zip(script.as_ref()) else {
@@ -277,15 +299,11 @@ pub async fn uninstall_version(
     };
     let preuninstall = prepared.as_ref().and_then(|p| p.preuninstall.clone());
     run("preuninstall", &preuninstall);
-    let install_path = tv.install_path();
     let result = backend.uninstall_version(config, tv, pr, false).await;
     let gone = is_gone(&install_path);
     // Before `postuninstall`, which may run for long enough for the version to be
     // installed again, with a record of its own.
-    if gone
-        && let Some(prepared) = &prepared
-        && let Err(err) = forget_record(&prepared.record, &install_path)
-    {
+    if gone && let Err(err) = forget_record(&record, &install_path) {
         warn!("failed to forget the uninstall hooks of {tv}: {err:#}");
     }
     // An uninstall can fail after removing the installation, while cleaning up the
@@ -300,12 +318,12 @@ pub async fn uninstall_version(
 /// Say which commands removing `tv` would run, as written: rendering a template can
 /// run a command, which a dry run must not.
 pub async fn preview(config: &Arc<Config>, tv: &ToolVersion) {
-    let Some(found) = find(config, tv).await else {
+    let Some(Applicable { commands, .. }) = applicable(config, tv).await else {
         return;
     };
     for (name, script) in [
-        ("preuninstall", found.commands.preuninstall),
-        ("postuninstall", found.commands.postuninstall),
+        ("preuninstall", commands.preuninstall),
+        ("postuninstall", commands.postuninstall),
     ] {
         if let Some(script) = script {
             info!("Would run {name} hook of {tv}: {script}");
@@ -313,13 +331,8 @@ pub async fn preview(config: &Arc<Config>, tv: &ToolVersion) {
     }
 }
 
-/// The commands that apply to the removal of one installation.
-struct Found {
-    record: PathBuf,
-    commands: Commands,
-}
-
-async fn find(config: &Arc<Config>, tv: &ToolVersion) -> Option<Found> {
+/// The commands the current config and the record give for one installation.
+async fn find(config: &Arc<Config>, tv: &ToolVersion) -> Option<Commands> {
     let identity = identity(&tv.install_path());
     let record = record_path(&identity);
     let recorded = read_record(&record);
@@ -359,7 +372,49 @@ async fn find(config: &Arc<Config>, tv: &ToolVersion) -> Option<Found> {
         return None;
     }
 
-    Some(Found { record, commands })
+    Some(commands)
+}
+
+/// The commands that apply to the removal of one installation, with the config that
+/// declared them.
+struct Applicable {
+    commands: Commands,
+    config: Arc<Config>,
+    ts: Toolset,
+    root: PathBuf,
+}
+
+async fn applicable(config: &Arc<Config>, tv: &ToolVersion) -> Option<Applicable> {
+    let commands = find(config, tv).await?;
+    let source = commands.source.clone();
+    // Never the env of the project the removal happens to run in: a command such as
+    // `rm -rf "$CACHE_DIR"` must get the value of the project that declared it.
+    let root = source
+        .as_deref()
+        .map(config_root::config_root)
+        .unwrap_or_else(|| crate::dirs::HOME.to_path_buf());
+    let config = match declaring_view(config, &root, source.as_deref()).await {
+        Ok(view) => view,
+        Err(err) => {
+            warn!("not running the uninstall hooks of {tv}: {err:#}");
+            return None;
+        }
+    };
+    let ts = crate::hooks::config_toolset(&config, "uninstall").await;
+    // While that config asks for the version, what it says now replaces the record.
+    let asking = configured_installs(&config, &ts)
+        .remove(&identity(&tv.install_path()))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|tv| tv.request.source().path() == source.as_deref())
+        .collect::<Vec<_>>();
+    let commands = declared(&asking, Some(&commands)).unwrap_or(commands);
+    (!commands.is_empty()).then_some(Applicable {
+        commands,
+        config,
+        ts,
+        root,
+    })
 }
 
 async fn prepare(
@@ -367,22 +422,14 @@ async fn prepare(
     config: &Arc<Config>,
     tv: &ToolVersion,
 ) -> Option<Prepared> {
-    let Found { record, commands } = find(config, tv).await?;
-    let source = commands.source.as_deref();
-    // Never the env of the project the removal happens to run in: a command such as
-    // `rm -rf "$CACHE_DIR"` must get the value of the project that declared it.
-    let root = source
-        .map(config_root::config_root)
-        .unwrap_or_else(|| crate::dirs::HOME.to_path_buf());
-    let config = match declaring_view(config, &root, source).await {
-        Ok(view) => view,
-        Err(err) => {
-            warn!("not running the uninstall hooks of {tv}: {err:#}");
-            return None;
-        }
-    };
+    let Applicable {
+        commands,
+        config,
+        ts,
+        root,
+    } = applicable(config, tv).await?;
     let config = &config;
-    let ts = crate::hooks::config_toolset(config, "uninstall").await;
+    let source = commands.source.as_deref();
     let (env, env_remove) = match hook_env(
         backend,
         config,
@@ -405,9 +452,12 @@ async fn prepare(
             return Some(script);
         }
         let rendered: Result<String> = async {
-            let tera_ctx = ts.tera_ctx(config).await?;
-            let dir = commands.source.as_deref().and_then(Path::parent);
-            Ok(render_str(&mut get_tera(dir), &script, tera_ctx)?)
+            let mut tera_ctx = ts.tera_ctx(config).await?.clone();
+            if let Some(source) = source {
+                insert_config_file_template_vars(&mut tera_ctx, source);
+            }
+            let dir = source.and_then(Path::parent);
+            Ok(render_str(&mut get_tera(dir), &script, &tera_ctx)?)
         }
         .await;
         rendered
@@ -415,7 +465,7 @@ async fn prepare(
             .ok()
     };
     Some(Prepared {
-        record,
+        root: source.is_some().then(|| root.clone()),
         preuninstall: render(commands.preuninstall.clone()).await,
         postuninstall: render(commands.postuninstall.clone()).await,
         env,
@@ -441,7 +491,8 @@ async fn declaring_view(
     // Loading another project's files must not trust them on this command's behalf.
     let mut trusted = vec![];
     for path in paths {
-        if is_global_config(&path) || is_path_trusted(&path) {
+        // Some configs, such as one that only lists tools, load without trust.
+        if is_global_config(&path) || is_path_trusted(&path) || !config_requires_trust(&path) {
             trusted.push(path);
         } else if path.extension().is_some_and(|ext| ext == "toml") {
             bail!("{} is not trusted", display_path(&path));
@@ -449,7 +500,8 @@ async fn declaring_view(
         // Other untrusted files only pick versions, so the hooks can do without them.
     }
     let files = crate::config::load_config_files_from_paths(&trusted, &idiomatic_filenames).await?;
-    config.seen_from(root, files).await
+    // Cleanup matters more than a complete env: what does not resolve is left out.
+    config.seen_from(root, files, true).await
 }
 
 async fn hook_env(
@@ -468,13 +520,19 @@ async fn hook_env(
             debug!("uninstall hook: skipping the tool's env: {err:#}");
             Default::default()
         });
-    match config.env_uncached().await {
-        Ok(config_env) => {
-            for (key, value) in config_env {
+    let mut env_remove = BTreeSet::new();
+    match config.env_results_uncached().await {
+        Ok(results) => {
+            for (key, (value, _)) in results.env {
                 vars.entry(key).or_insert(value);
             }
+            // What the config unsets must not come back from the caller's environment.
+            for key in results.env_remove {
+                vars.remove(&key);
+                env_remove.insert(key);
+            }
         }
-        Err(err) => debug!("uninstall hook: skipping config env: {err:#}"),
+        Err(err) => warn!("uninstall hook: skipping config env: {err:#}"),
     }
 
     let mut bin_paths = backend
@@ -495,7 +553,6 @@ async fn hook_env(
     }
 
     // A removal started from a task must not hand that task's secrets to the command.
-    let mut env_remove = BTreeSet::new();
     mise_util::env::strip_inherited_secrets_for_child(&mut vars, &mut env_remove);
     let mut env: Vec<(String, std::ffi::OsString)> = vars
         .into_iter()
@@ -536,13 +593,7 @@ fn execute(script: &str, prepared: &Prepared, pr: &dyn SingleReport) -> Result<(
     }
     // A relative path in the command names the project's own file, wherever the
     // removal was started from.
-    let root = prepared
-        .env
-        .iter()
-        .find(|(key, _)| key == "MISE_CONFIG_ROOT")
-        .map(|(_, root)| PathBuf::from(root))
-        .filter(|root| root.is_dir());
-    if let Some(root) = root {
+    if let Some(root) = prepared.root.as_deref().filter(|root| root.is_dir()) {
         runner = runner.current_dir(root);
     }
     runner

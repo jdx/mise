@@ -768,6 +768,11 @@ impl Config {
             .collect())
     }
 
+    /// [`Self::env_uncached`] with everything resolution found, such as unset keys.
+    pub(crate) async fn env_results_uncached(self: &Arc<Self>) -> Result<EnvResults> {
+        self.load_env(false).await
+    }
+
     pub async fn env_with_sources(self: &Arc<Self>) -> eyre::Result<&EnvWithSources> {
         self.env_with_sources
             .get_or_try_init(async || Ok(self.env_results().await?.env.clone()))
@@ -1323,23 +1328,37 @@ impl Config {
         let mut hierarchies = vec![];
         for dir in self.monorepo_root().into_iter().chain(roots).unique() {
             let config_files = load_config_hierarchy(&dir, &idiomatic_filenames).await?;
-            hierarchies.push(self.seen_from(&dir, config_files).await?);
+            hierarchies.push(self.seen_from(&dir, config_files, false).await?);
         }
         Ok(hierarchies)
     }
 
     /// The config of `config_files`, the hierarchy of `dir`, seen from there rather than
     /// from the current directory: its vars, env, dotenv files and aliases.
-    pub(crate) async fn seen_from(&self, dir: &Path, config_files: ConfigMap) -> Result<Arc<Self>> {
+    /// With `best_effort`, vars or env that do not resolve are left out with a warning.
+    pub(crate) async fn seen_from(
+        &self,
+        dir: &Path,
+        config_files: ConfigMap,
+        best_effort: bool,
+    ) -> Result<Arc<Self>> {
         // The directory's vars, resolved without those of the current one.
         let mut vars_config = self.with_config_files(config_files.clone());
         let own = Arc::get_mut(&mut vars_config).expect("a new config is not shared");
         own.tera_ctx.remove("vars");
         own.vars.clear();
-        let view = settings::DirView::resolve_from(dir)?;
+        let mut view = settings::DirView::resolve_from(dir)?;
+        view.tolerate_missing_required = best_effort;
         own.dir_view = Some(view.clone());
-        let vars: IndexMap<String, String> = load_vars(&vars_config)
-            .await?
+        let vars_results = match load_vars(&vars_config).await {
+            Ok(results) => results,
+            Err(err) if best_effort => {
+                warn!("failed to resolve vars of {}: {err:#}", display_path(dir));
+                EnvResults::default()
+            }
+            Err(err) => return Err(err),
+        };
+        let vars: IndexMap<String, String> = vars_results
             .vars
             .into_iter()
             .map(|(key, (value, _))| (key, value))
@@ -1355,9 +1374,16 @@ impl Config {
         own.all_aliases = own.load_all_aliases();
         own.dir_view = Some(view);
         // Not from the env cache, whose key does not tell directories apart.
-        let env = config.load_env(false).await?;
-        for cf in config.config_files.values() {
-            cf.set_template_env(&env);
+        match config.load_env(false).await {
+            Ok(env) => {
+                for cf in config.config_files.values() {
+                    cf.set_template_env(&env);
+                }
+            }
+            Err(err) if best_effort => {
+                warn!("failed to resolve env of {}: {err:#}", display_path(dir));
+            }
+            Err(err) => return Err(err),
         }
         Ok(config)
     }
@@ -2153,7 +2179,8 @@ impl Config {
             EnvResolveOptions {
                 vars: false,
                 tools: ToolsFilter::NonToolsOnly,
-                warn_on_missing_required: *env::WARN_ON_MISSING_REQUIRED_ENV,
+                warn_on_missing_required: *env::WARN_ON_MISSING_REQUIRED_ENV
+                    || dotenv.tolerate_missing_required,
             },
         )
         .await?;

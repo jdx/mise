@@ -110,8 +110,14 @@ EOF2
 mise trust
 mise install
 assert_contains "mise uninstall --dry-run dummy@1.0.0 2>&1" "exec(command="
-mise install dummy@2.0.0
-assert_succeed "mise prune --dry-run dummy"
+rm -rf project # its config still asks for 1.0.0, which would keep it from being pruned
+cat <<'EOF2' >mise.toml
+[tools]
+dummy = "2.0.0"
+EOF2
+mise trust
+mise install
+assert_contains "mise prune --dry-run dummy 2>&1" "exec(command="
 assert_fail "test -e rendered"
 mise uninstall --all dummy
 assert "test -e rendered"
@@ -166,3 +172,35 @@ rm mise.toml
 (cd a && mise trust && mise install)
 (cd b && mise trust)
 assert_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "CACHE=cache-of-a ROOT=a"
+
+# a parent config that loads without trust, and a required variable that is not set
+# where the removal happens, do not stop the command
+mkdir -p outer/inner
+printf '[tools]\n' >outer/mise.toml
+cat <<'EOF2' >outer/inner/mise.toml
+[env]
+NEEDED = { required = true }
+CACHE_DIR = "cache-of-inner"
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "INNER=$CACHE_DIR"' }
+EOF2
+(cd outer/inner && mise trust && NEEDED=1 mise install)
+assert_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "INNER=cache-of-inner"
+
+# the declaring project's current word counts while it still asks for the version,
+# and its unset variables and config root apply
+cat <<'EOF2' >a/mise.toml
+[env]
+CALLER = false
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "OLD"' }
+EOF2
+(cd a && mise trust && mise install)
+cat <<'EOF2' >a/mise.toml
+[env]
+CALLER = false
+[tools]
+dummy = { version = "1.0.0", postuninstall = '{% raw %}echo "NEW=${CALLER:-unset} IN={{ config_root | basename }}"{% endraw %}' }
+EOF2
+(cd a && mise trust)
+assert_contains "cd b && CALLER=leaked mise uninstall dummy@1.0.0 2>&1" "NEW=unset IN=a"
