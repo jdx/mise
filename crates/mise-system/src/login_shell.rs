@@ -92,6 +92,26 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+/// Whether the account mise runs as may execute the regular file `path`.
+/// The kernel answers (access(2)), so the owner, group and other bits, ACLs,
+/// the directories on the way and a `noexec` mount all count. An execute bit
+/// that belongs to somebody else is not enough, which is where this differs
+/// from [`is_executable_file`].
+///
+/// Root's answer says nothing about another account: root passes with any
+/// execute bit set.
+fn account_can_execute(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use nix::unistd::{AccessFlags, access};
+        path.is_file() && access(path, AccessFlags::X_OK).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoginShellState {
     /// A bare shell name that no installed executable matches yet
@@ -202,17 +222,21 @@ pub fn apply(request: &LoginShellRequest, dry_run: bool) -> Result<()> {
         }
         return Ok(());
     }
-    let shell_is_executable = is_executable_file(Path::new(&shell));
+    // `sudo` is only there when mise is not root, so mise runs as the account
+    // whose shell is being set and the kernel's answer is that account's
+    let account_can_run_shell = account_can_execute(Path::new(&shell));
     let runner = chsh_runner(is_root, root_acts_for_sudo_user(), || {
-        tries_sudo(sudo.is_some(), shell_is_executable, sudo_expected)
+        tries_sudo(sudo.is_some(), account_can_run_shell, sudo_expected)
     });
     match &sudo {
         Some(sudo) if runner == ChshRunner::Sudo => {
-            // the user's own chsh refuses a shell that is not there; root's sets
-            // it with a warning, and the account can then no longer log in
-            if !shell_is_executable {
+            // the user's own chsh refuses a shell the account cannot run;
+            // root's sets it with a warning, and the account can then no
+            // longer log in
+            if !account_can_run_shell {
                 eyre::bail!(
-                    "login_shell: {shell} is not an executable file, leaving the login shell unchanged"
+                    "login_shell: {shell} is not a file that {} can execute, leaving the login shell unchanged",
+                    user.name
                 );
             }
             chsh_through_sudo(
@@ -237,16 +261,16 @@ pub fn apply(request: &LoginShellRequest, dry_run: bool) -> Result<()> {
 /// a wrong no (see [`crate::sudo::UnpromptedCommand::expected_to_run`]) and
 /// [`chsh_through_sudo`] falls back when sudo refuses.
 ///
-/// A shell that is not an executable file is the exception. Root's `chsh`
-/// must not get it, so mise stops with an error if sudo says it would run
-/// `chsh`, and otherwise leaves the path to the user's own `chsh`, which
-/// refuses it.
+/// A shell the account cannot execute (see [`account_can_execute`]) is the
+/// exception. Root's `chsh` must not get it, so mise stops with an error if
+/// sudo says it would run `chsh`, and otherwise leaves the path to the user's
+/// own `chsh`, which refuses it.
 fn tries_sudo(
     sudo_available: bool,
-    shell_is_executable: bool,
+    account_can_run_shell: bool,
     sudo_expected: impl FnOnce() -> bool,
 ) -> bool {
-    sudo_available && (shell_is_executable || sudo_expected())
+    sudo_available && (account_can_run_shell || sudo_expected())
 }
 
 /// Run `chsh` as the account mise runs as, with the terminal, so it can ask
@@ -613,6 +637,29 @@ mod tests {
             args(ChshRunner::RootForSudoUser),
             vec!["-s", "/usr/bin/zsh", "alice"]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_account_can_execute_asks_about_this_account() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let shell = dir.path().join("shell");
+        assert!(!account_can_execute(&shell), "a missing file");
+        assert!(!account_can_execute(dir.path()), "a directory");
+        std::fs::write(&shell, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(account_can_execute(&shell));
+        // execute for others only: the owner, this account, may not run it
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o641)).unwrap();
+        assert!(is_executable_file(&shell), "an execute bit is set");
+        // root may run a file with any execute bit, so only another account
+        // can show the difference
+        if !crate::sudo::is_root() {
+            assert!(!account_can_execute(&shell));
+        }
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!account_can_execute(&shell), "no execute bit at all");
     }
 
     #[test]

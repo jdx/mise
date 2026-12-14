@@ -271,11 +271,14 @@ it tries root's `chsh` first:
 
 An error from `chsh` itself, such as a locked `/etc/passwd`, ends the step.
 
-Root's `chsh` sets a shell that does not exist, with only a warning, and the
-account can then no longer log in. So mise gives root's `chsh` only a path that
-is an executable file. For any other path it asks sudo whether sudo would run
-`chsh`: if so, the step fails and the login shell stays as it is; if not, the
-path goes to your own `chsh`, which refuses it.
+Root's `chsh` sets a shell that does not exist, or that the account may not
+execute, with only a warning, and the account can then no longer log in. So
+mise gives sudo's `chsh` only a file that your account can execute; an execute
+bit for somebody else, as in mode `0641` on your own file, does not count. For
+any other path it asks sudo whether sudo would run `chsh`: if so, the step
+fails and the login shell stays as it is; if not, the path goes to your own
+`chsh`, which refuses it. When mise itself runs as root (`sudo mise ...`), it
+does not make this check.
 
 `apply --dry-run` runs nothing, so it cannot try sudo. It asks sudo whether it
 would run the command without a password

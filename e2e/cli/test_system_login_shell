@@ -203,13 +203,29 @@ EOF
 login_shell = "/tmp/mise-test-missing-shell"
 EOF
   assert_contains "FAKE_SUDO=nopasswd mise bootstrap user apply --dry-run --yes" "sudo -n chsh -s /tmp/mise-test-missing-shell $user"
-  assert_fail "FAKE_SUDO=nopasswd mise bootstrap user apply --yes" "/tmp/mise-test-missing-shell is not an executable file"
+  assert_fail "FAKE_SUDO=nopasswd mise bootstrap user apply --yes" "/tmp/mise-test-missing-shell is not a file that $user can execute"
   assert_fail "test -f '$SUDO_LOG'"
   assert_fail "test -f '$CHSH_LOG'"
   # and when sudo's check says no, the path is left to the user's own chsh
   assert_succeed "FAKE_SUDO=unlisted mise bootstrap user apply --yes"
   assert_fail "test -f '$SUDO_LOG'"
   assert "cat '$CHSH_LOG'" "-s /tmp/mise-test-missing-shell"
+
+  # the same for a file with an execute bit that is not this account's
+  rm -f "$SUDO_LOG" "$CHSH_LOG"
+  foreign_shell="$HOME/foreign-shell"
+  printf '#!/bin/sh\n' >"$foreign_shell"
+  chmod 0641 "$foreign_shell"
+  cat <<EOF >mise.toml
+[bootstrap.user]
+login_shell = "$foreign_shell"
+EOF
+  assert_fail "FAKE_SUDO=nopasswd mise bootstrap user apply --yes" "$foreign_shell is not a file that $user can execute"
+  assert_fail "test -f '$SUDO_LOG'"
+  assert_fail "test -f '$CHSH_LOG'"
+  assert_succeed "FAKE_SUDO=unlisted mise bootstrap user apply --yes"
+  assert_fail "test -f '$SUDO_LOG'"
+  assert "cat '$CHSH_LOG'" "-s $foreign_shell"
 fi
 
 # Invalid values warn and are skipped like other malformed [bootstrap.user] entries.
