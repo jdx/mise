@@ -732,7 +732,8 @@ with no artifacts and `mise:locked` set to `false`.
 **Versions that do not resolve.** When mise cannot tell which version a request
 means, the tool is listed without one and the command exits with status 1. That
 is so for a rolling channel that cannot be looked up, and for an asdf or vfox
-plugin that is not installed, unless `mise.lock` records the version.
+plugin that is not installed, unless `mise.lock` records the version or that
+version is installed.
 
 **Package URLs.** npm, pipx, cargo, gem and dotnet tools get the URL of their
 registry package; `go:` tools of their module, taken to end before `/cmd/`; tools

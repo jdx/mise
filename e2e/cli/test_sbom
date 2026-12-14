@@ -89,6 +89,15 @@ assert_fail_contains "mise sbom 2>&1" "listed without a version, it did not reso
 mise sbom >sbom.json 2>/dev/null || true
 assert "jq -r '.components[] | [.name, .version // \"none\"] | join(\" \")' sbom.json | sort | paste -sd, -" "asdf:https://github.com/jdx/mise-tiny none,rust none,zig 0.13.0"
 
+# A version installed before its plugin was removed is still known.
+mkdir -p "$MISE_DATA_DIR/installs/asdf-tiny/1.0.0"
+cat <<EOF >mise.toml
+[tools]
+"asdf:tiny" = ["1.0.0", "2"]
+EOF
+mise sbom >sbom.json 2>/dev/null || true
+assert "jq -r '.components[] | [.name, .version // \"none\"] | join(\" \")' sbom.json | sort | paste -sd, -" "asdf:tiny 1.0.0,asdf:tiny none"
+
 # Offline, a core version stays as the config writes it, which can be its tag.
 cat <<EOF >mise.toml
 [tools]

@@ -161,7 +161,7 @@ async fn resolve(config: &Arc<Config>, request: &ToolRequest) -> Option<(ABacken
     };
     match resolved.await {
         // `latest` left as it is names no version.
-        Ok((backend, tv)) if tv.version == "latest" || unexpanded(&backend, &tv) => None,
+        Ok((backend, tv)) if tv.version == "latest" || unexpanded(config, &backend, &tv) => None,
         Ok(item) => Some(item),
         Err(err) => {
             warn!(
@@ -175,9 +175,9 @@ async fn resolve(config: &Arc<Config>, request: &ToolRequest) -> Option<(ABacken
 }
 
 /// Whether `tv` only repeats what was asked: without its plugin, mise cannot
-/// tell whether `1` or `lts` is a version or names one, so only mise.lock can
-/// say which version a request means.
-fn unexpanded(backend: &ABackend, tv: &ToolVersion) -> bool {
+/// tell whether `1` or `lts` is a version or names one, unless mise.lock records
+/// the version or that very version is installed.
+fn unexpanded(config: &Arc<Config>, backend: &ABackend, tv: &ToolVersion) -> bool {
     !tv.resolved_from_lockfile()
         && matches!(
             tv.request,
@@ -186,4 +186,6 @@ fn unexpanded(backend: &ABackend, tv: &ToolVersion) -> bool {
         && backend
             .plugin()
             .is_some_and(|plugin| !plugin.is_installed())
+        // A runtime symlink such as `1` is not a version of its own.
+        && !backend.is_version_installed(config, tv, true)
 }
