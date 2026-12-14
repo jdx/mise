@@ -610,7 +610,11 @@ fn signal_descendants(pid: u32, signal: nix::sys::signal::Signal) -> bool {
         return true;
     }
     let own_pgrp = own_pgrp.as_raw() as u32;
-    let table = process_table();
+    let Some(table) = process_table() else {
+        // Nothing can be identified. Still signal a command not known to have
+        // exited, as if it had started nothing.
+        return recorded.is_none_or(|r| r.command_started.is_some());
+    };
     let started = table.iter().find(|p| p.pid == pid).map(|p| &p.started);
     let exited = recorded
         .is_some_and(|r| r.command_started.is_none() || started != r.command_started.as_ref());
@@ -665,10 +669,21 @@ fn kill_recorded_descendants(command: CommandId) {
         return;
     };
     let own_pgrp = nix::unistd::getpgrp().as_raw() as u32;
-    for target in still_running(&process_table(), &recorded.descendants, own_pgrp) {
+    let Some(table) = process_table() else {
+        return;
+    };
+    for target in still_running(&table, &recorded.descendants, own_pgrp) {
         let target = nix::unistd::Pid::from_raw(target as i32);
         let _ = nix::sys::signal::kill(target, nix::sys::signal::Signal::SIGKILL);
     }
+}
+
+/// Whether any of `recorded` may still be running: a scan that failed
+/// (`table` is `None`) has not shown that they exited.
+#[cfg(unix)]
+fn may_be_running(table: Option<&[ProcessEntry]>, recorded: &Stopping) -> bool {
+    let own_pgrp = nix::unistd::getpgrp().as_raw() as u32;
+    table.is_none_or(|table| !still_running(table, &recorded.descendants, own_pgrp).is_empty())
 }
 
 /// Whether anything [`signal_descendants`] signalled for `command` is still
@@ -677,21 +692,21 @@ fn kill_recorded_descendants(command: CommandId) {
 fn has_stopping_descendants(command: CommandId) -> bool {
     // Waits out a `signal_descendants` that is still recording.
     let stopping = STOPPING_DESCENDANTS.lock().unwrap();
-    stopping.get(&command).is_some_and(|recorded| {
-        let own_pgrp = nix::unistd::getpgrp().as_raw() as u32;
-        !still_running(&process_table(), &recorded.descendants, own_pgrp).is_empty()
-    })
+    stopping
+        .get(&command)
+        .is_some_and(|recorded| may_be_running(process_table().as_deref(), recorded))
 }
 
-/// Drop the record of what [`signal_descendants`] signalled for `command`,
-/// unless [`CmdLineRunner::terminate_all`] is running: it escalates from that
-/// record, possibly after the command's own wait has given up.
+/// Drop the record of what [`signal_descendants`] signalled for `command` once
+/// all of it has exited. What outlives the command's own wait stays recorded, for
+/// [`CmdLineRunner::terminate_all`] to escalate against.
 #[cfg(unix)]
 fn forget_descendants(command: CommandId) {
-    // Checked under the lock `terminate_all` takes to set it, so it cannot start
-    // between the check and the removal.
     let mut stopping = STOPPING_DESCENDANTS.lock().unwrap();
-    if !TERMINATING.load(Ordering::SeqCst) {
+    if stopping
+        .get(&command)
+        .is_some_and(|recorded| !may_be_running(process_table().as_deref(), recorded))
+    {
         stopping.remove(&command);
     }
 }
@@ -761,41 +776,56 @@ fn descendants_in_group(table: &[ProcessEntry], root: u32, pgrp: u32) -> Vec<u32
     found
 }
 
-/// Every running process. Zombies are left out: they have stopped.
+/// Every running process. Zombies are left out: they have stopped. `None` when
+/// the list could not be read in full.
 #[cfg(target_os = "linux")]
-fn process_table() -> Vec<ProcessEntry> {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let pid = entry.file_name().to_str()?.parse().ok()?;
-            let stat = std::fs::read(entry.path().join("stat")).ok()?;
-            // "pid (comm) state ppid pgrp ..."; comm may itself contain ") ",
-            // and need not be UTF-8: the kernel cuts it off mid-character.
-            let after_comm = stat.iter().rposition(|&b| b == b')')? + 1;
-            let mut fields = std::str::from_utf8(&stat[after_comm..])
-                .ok()?
-                .split_whitespace();
-            if fields.next()? == "Z" {
-                return None;
-            }
-            Some(ProcessEntry {
-                pid,
-                ppid: fields.next()?.parse().ok()?,
-                pgrp: fields.next()?.parse().ok()?,
-                // Field 22 of the line; 17 more are skipped to reach it.
-                started: fields.nth(16)?.to_string(),
-            })
-        })
-        .collect()
+fn process_table() -> Option<Vec<ProcessEntry>> {
+    let mut table = Vec::new();
+    for entry in std::fs::read_dir("/proc").ok()? {
+        let entry = entry.ok()?;
+        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
+            continue;
+        };
+        match std::fs::read(entry.path().join("stat")) {
+            Ok(stat) => table.extend(parse_stat(pid, &stat)),
+            // The process is gone, or is hidden from us and so is not ours.
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) || err.raw_os_error() == Some(nix::errno::Errno::ESRCH as i32) => {}
+            // Out of file descriptors or memory: the process may well be there.
+            Err(_) => return None,
+        }
+    }
+    Some(table)
 }
 
-/// Every running process. Zombies are left out: they have stopped.
+#[cfg(target_os = "linux")]
+fn parse_stat(pid: u32, stat: &[u8]) -> Option<ProcessEntry> {
+    // "pid (comm) state ppid pgrp ..."; comm may itself contain ") ", and need
+    // not be UTF-8: the kernel cuts it off mid-character.
+    let after_comm = stat.iter().rposition(|&b| b == b')')? + 1;
+    let mut fields = std::str::from_utf8(&stat[after_comm..])
+        .ok()?
+        .split_whitespace();
+    if fields.next()? == "Z" {
+        return None;
+    }
+    Some(ProcessEntry {
+        pid,
+        ppid: fields.next()?.parse().ok()?,
+        pgrp: fields.next()?.parse().ok()?,
+        // Field 22 of the line; 17 more are skipped to reach it.
+        started: fields.nth(16)?.to_string(),
+    })
+}
+
+/// Every running process. Zombies are left out: they have stopped. `None` when
+/// `ps` could not list them.
 #[cfg(all(unix, not(target_os = "linux")))]
-fn process_table() -> Vec<ProcessEntry> {
-    let Ok(output) = std::process::Command::new("/bin/ps")
+fn process_table() -> Option<Vec<ProcessEntry>> {
+    let output = std::process::Command::new("/bin/ps")
         // One `-o` each: the BSDs read all that follows the first `=` as that
         // column's header.
         .arg("-A")
@@ -803,10 +833,9 @@ fn process_table() -> Vec<ProcessEntry> {
         .args(["-o", "state=", "-o", "lstart="])
         .stderr(Stdio::null())
         .output()
-    else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&output.stdout)
+        .ok()
+        .filter(|output| output.status.success())?;
+    let table = String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
@@ -823,7 +852,8 @@ fn process_table() -> Vec<ProcessEntry> {
                 started: fields.collect::<Vec<_>>().join(" "),
             })
         })
-        .collect()
+        .collect();
+    Some(table)
 }
 
 #[cfg(unix)]
@@ -844,18 +874,19 @@ fn alive_process_trees(pids: &HashSet<u32>) -> HashSet<u32> {
     let mut alive = alive_process_leaders_and_groups(pids);
     // A command that shared mise's group is gone once it exits, though what it
     // started may not be.
-    let recorded: Vec<CommandId> = STOPPING_DESCENDANTS
-        .lock()
-        .unwrap()
-        .keys()
-        .copied()
-        .collect();
-    alive.extend(
-        recorded
-            .into_iter()
-            .filter(|&command| pids.contains(&command.0) && has_stopping_descendants(command))
-            .map(|(pid, _)| pid),
-    );
+    let stopping = STOPPING_DESCENDANTS.lock().unwrap();
+    if stopping.keys().any(|(pid, _)| pids.contains(pid)) {
+        // One scan for all of them.
+        let table = process_table();
+        alive.extend(
+            stopping
+                .iter()
+                .filter(|((pid, _), recorded)| {
+                    pids.contains(pid) && may_be_running(table.as_deref(), recorded)
+                })
+                .map(|((pid, _), _)| *pid),
+        );
+    }
     alive
 }
 
@@ -1679,12 +1710,7 @@ impl<'a> CmdLineRunner<'a> {
     /// has no graceful stop yet, so it force-kills the trees at once. Commands
     /// started from here on are killed as they start, for the rest of the process.
     pub async fn terminate_all() {
-        {
-            // See `forget_descendants`.
-            #[cfg(unix)]
-            let _records = STOPPING_DESCENDANTS.lock().unwrap();
-            TERMINATING.store(true, Ordering::SeqCst);
-        }
+        TERMINATING.store(true, Ordering::SeqCst);
         #[cfg(unix)]
         {
             // Kept past the leaders' exit: a shell that dies on SIGTERM leaves
@@ -2655,6 +2681,10 @@ impl<'a> CmdLineRunner<'a> {
             }
         }
 
+        // Before the timeout is cancelled: one that redirected its output can
+        // outlive both pipes, and only the timeout would kill it.
+        #[cfg(unix)]
+        wait_for_descendants(current_command(id), drain_deadline).await;
         if let Some(guard) = &timeout_guard {
             guard.cancel();
         }
