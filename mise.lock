@@ -818,10 +818,10 @@ backend = "npm:markdownlint-cli"
 specifiers = ["latest"]
 
 [[tools.oxfmt]]
-version = "0.74.0"
-aube = { path = ".mise/locks/oxfmt/0.74.0", digest = "sha256:b7977a181c0e11736ab44f83b24a4b862754204c253477e29d1758b0f898aad7" }
+version = "0.82.0"
+aube = { path = ".mise/locks/oxfmt/0.82.0", digest = "sha256:e6bc909c647bae25cc737d11c27fdde46a28f36a1d1cfa1739a65a851677efcf" }
 backend = "npm:oxfmt"
-specifiers = ["0.74.0"]
+specifiers = ["latest"]
 
 [[tools.shellcheck]]
 version = "0.12.0"
