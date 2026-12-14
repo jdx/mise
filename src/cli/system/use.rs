@@ -137,8 +137,6 @@ impl SystemUse {
         // its own entry is what keeps snap options.
         let declared = system::declared_packages_in_file(&path)?;
         system::attach_snap_options(&declared, &mut mgrs)?;
-        #[cfg(unix)]
-        system::attach_formula_options(&config, &path, self.global, &declared, &entries, &mut mgrs);
         if self.dry_run {
             for (key, version) in &entries {
                 miseprintln!("{}: \"{key}\" = \"{version}\"", display_path(&path));
@@ -166,6 +164,22 @@ impl SystemUse {
 
         if self.no_install {
             return Ok(());
+        }
+
+        // the options a later apply would read, from the config as now written
+        #[cfg(unix)]
+        {
+            let (config, unwritten) = if self.dry_run {
+                let change = system::UnwrittenPackages {
+                    path: &path,
+                    declared: &declared,
+                    written: &entries,
+                };
+                (config, Some(change))
+            } else {
+                (crate::config::Config::reset().await?, None)
+            };
+            system::attach_formula_options(&config, unwritten, &mut mgrs);
         }
 
         // unlike `mise bootstrap packages apply apt:x`, an unavailable manager is not

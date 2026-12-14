@@ -107,6 +107,11 @@ assert_contains "mise bootstrap packages use --dry-run brew:example/tools/widget
 config '{ options = ["with-broken"] }'
 assert_contains "mise bootstrap packages use -g --dry-run brew:example/tools/widget 2>&1" "options: with-broken"
 
+# a real `use` reads them from the config it has just written
+config '{ options = ["with-broken"] }'
+assert_fail "mise bootstrap packages use --yes brew:example/tools/widget" "failed to build widget"
+assert "$widget" "extras"
+
 # an explicit entry without options outranks an unprefixed one with them
 printf '[bootstrap.packages]\n"brew:example/tools/widget" = "latest"\nwidget = { names = { brew = "example/tools/widget" }, options = ["with-broken"] }\n' >mise.toml
 MISE_SYSTEM_PACKAGES_PREFER=brew \
