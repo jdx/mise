@@ -176,6 +176,13 @@ impl Exclude {
     }
 }
 
+// A config can be any size. globset recurses once per nested `{…}`, so deep
+// nesting overflows the stack, and the regex it generates takes memory in
+// proportion to the pattern before its size limit applies. Every `{` is
+// counted, as an escaped `}` closes nothing.
+const EXCLUDE_MAX_LEN: usize = 4096;
+const EXCLUDE_MAX_BRACES: usize = 64;
+
 // `*` stops at a `/`, so `*.md` is the skill's own Markdown files and `**/*.md`
 // all of them.
 fn exclude_glob(glob: &str) -> Result<globset::Glob, globset::Error> {
@@ -377,10 +384,16 @@ fn deserialize_exclude<'de, D: Deserializer<'de>>(
                 "expected a glob relative to the skill's directory, with `/` between its parts",
             ));
         }
-        let matcher = exclude_glob(glob)
-            .map_err(|err| invalid(&err.to_string()))?
-            .compile_matcher();
-        if matcher.is_match("SKILL.md") {
+        if glob.len() > EXCLUDE_MAX_LEN || glob.matches('{').count() > EXCLUDE_MAX_BRACES {
+            return Err(invalid(&format!(
+                "expected at most {EXCLUDE_MAX_LEN} bytes and {EXCLUDE_MAX_BRACES} `{{`"
+            )));
+        }
+        // `Glob::compile_matcher` panics on a regex too large to build, which
+        // building a set returns as an error
+        let exclude =
+            Exclude::new(std::slice::from_ref(glob)).map_err(|err| invalid(&err.to_string()))?;
+        if exclude.is_excluded("SKILL.md") {
             return Err(invalid(
                 "it matches SKILL.md, which a skill cannot be without",
             ));
@@ -571,6 +584,17 @@ mod tests {
         }
         let local = "[skills.web]\nsource = \"path:x\"\nexclude = [\"a\"]\n";
         assert!(parse(local).is_err());
+    }
+
+    #[test]
+    fn an_exclude_glob_too_large_to_compile_is_an_error() {
+        let nested = format!("{}a{}", "{".repeat(10_000), "}".repeat(10_000));
+        for glob in [nested, "a".repeat(10_000), "?".repeat(4096)] {
+            let body = format!("[skills.web]\nsource = \"github:o/r\"\nexclude = ['{glob}']\n");
+            // the last one may compile, but none may crash
+            let parsed = parse(&body);
+            assert!(parsed.is_err() || glob.starts_with('?'));
+        }
     }
 
     #[test]
