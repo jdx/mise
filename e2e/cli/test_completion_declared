@@ -200,6 +200,36 @@ assert_fail "mise -C path-program completion bash --tool probe" "not a path"
 # A completion asked for by the tool's name finds the command declared for it.
 assert "mise -C declared completion bash --tool http:probe" "complete -W 'version1.0.0' probe"
 
+# Asked for by the name of a tool with several commands, mise wants the command,
+# unless all but one are turned off.
+mkdir -p pair-1.0.0/bin pair-both pair-one
+for bin in one two; do
+  cat >"pair-1.0.0/bin/$bin" <<'EOF'
+#!/bin/sh
+echo "complete -W '$(basename "$0")-$2' $(basename "$0")"
+EOF
+  chmod +x "pair-1.0.0/bin/$bin"
+done
+mise link "http:pair@1.0.0" "$PWD/pair-1.0.0"
+cat >pair-both/mise.toml <<'EOF'
+[tools]
+"http:pair" = "1.0.0"
+
+[completions]
+one = "one completion {shell}"
+two = "two completion {shell}"
+EOF
+assert_fail "mise -C pair-both completion bash --tool http:pair" "has completions for several commands (one, two)"
+cat >pair-one/mise.toml <<'EOF'
+[tools]
+"http:pair" = "1.0.0"
+
+[completions]
+one = "one completion {shell}"
+two = false
+EOF
+assert "mise -C pair-one completion bash --tool http:pair" "complete -W 'one-bash' one"
+
 # A declared command replaces the completion a packslip release ships for the
 # same command, and false turns that one off too.
 python3 <<'PY'

@@ -307,13 +307,20 @@ pub(crate) async fn command_of(
     tv: &ToolVersion,
     shell: &str,
 ) -> Result<Option<String>> {
-    let mut names: Vec<String> = declared(config)
-        .into_iter()
-        .filter(|(_, declared)| declared.decl.covers(shell))
-        .map(|(command, _)| command)
+    let declared = declared(config);
+    // A command the config turns off has no completion to ask for, and none from the
+    // registry either.
+    let mut names: Vec<String> = declared
+        .iter()
+        .filter(|(_, declared)| declared.decl.covers(shell) && declared.decl.run().is_some())
+        .map(|(command, _)| command.clone())
         .collect();
     for completion in registry_defaults(tv) {
-        if completion.covers(shell) && !names.iter().any(|name| name == completion.command) {
+        if completion.covers(shell)
+            && !declared
+                .get(completion.command)
+                .is_some_and(|declared| declared.decl.covers(shell))
+        {
             names.push(completion.command.to_string());
         }
     }

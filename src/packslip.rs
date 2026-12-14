@@ -1590,7 +1590,7 @@ pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) ->
         &install_path,
         shell,
         artifact.as_ref(),
-        Some(tool),
+        Some(command),
     );
     if sources.is_empty() {
         // What the registry says about the command is the default for what the release
@@ -1617,7 +1617,7 @@ pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) ->
     // an exec entry says so. Because it runs the tool, its result is
     // cached beside the install so the command runs once per version and
     // shell rather than at every tab.
-    let bin = completion_bin(&statement, Some(tool)).ok_or_else(|| {
+    let bin = completion_bin(&statement, Some(command)).ok_or_else(|| {
         eyre!(
             "{} provides several executables; name the command to complete",
             tv.style()
