@@ -2800,14 +2800,27 @@ fn a_release_publish_date_replaces_the_tag_commit_date() {
     let mut tags: Vec<_> = ["released", "unreleased", "elsewhere", "from-source"]
         .map(|name| (name.to_string(), Some(commit.to_string()), None))
         .into();
-    let releases: Vec<_> = ["released", "elsewhere"]
-        .map(|tag| github::ReleaseVersion {
-            tag_name: tag.to_string(),
-            released_at: Some("2026-06-01T00:00:00Z".to_string()),
-            prerelease: false,
-            has_assets: true,
-        })
-        .into();
+    let release = |tag: &str, published: &str| github::ReleaseVersion {
+        tag_name: tag.to_string(),
+        released_at: Some(published.to_string()),
+        prerelease: false,
+        has_assets: true,
+    };
+    let releases = [
+        (
+            "owner/repo",
+            vec![
+                release("released", "2026-06-01T00:00:00Z"),
+                release("elsewhere", "2026-01-01T00:00:00Z"),
+            ],
+        ),
+        (
+            "owner/binaries",
+            vec![release("elsewhere", "2026-07-01T00:00:00Z")],
+        ),
+    ]
+    .map(|(repo, releases)| (repo.to_string(), releases))
+    .into();
     // `from-source` downloads no release
     let release_repos = [
         ("released", "owner/repo"),
@@ -2816,10 +2829,15 @@ fn a_release_publish_date_replaces_the_tag_commit_date() {
     ]
     .map(|(tag, repo)| (tag.to_string(), repo.to_string()))
     .into();
-    date_by_release(&mut tags, "owner/repo", &releases, &release_repos);
+    date_by_release(&mut tags, &releases, &release_repos);
     let dates: Vec<_> = tags.iter().map(|(_, date, _)| date.as_deref()).collect();
     assert_eq!(
         dates,
-        [Some("2026-06-01T00:00:00Z"), None, None, Some(commit)]
+        [
+            Some("2026-06-01T00:00:00Z"),
+            None,
+            Some("2026-07-01T00:00:00Z"),
+            Some(commit)
+        ]
     );
 }

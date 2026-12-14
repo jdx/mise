@@ -5756,10 +5756,15 @@ async fn get_tags_with_release_dates(
                 Some((tag.clone(), release_repo(&versioned_pkg)?))
             })
             .collect();
-        if !release_repos.is_empty() {
-            let releases = github::list_release_versions(github::API_URL, &repo, false).await?;
-            date_by_release(&mut tags, &repo, &releases, &release_repos);
+        let mut releases = HashMap::new();
+        for release_repo in release_repos.values() {
+            if !releases.contains_key(release_repo) {
+                let listed =
+                    github::list_release_versions(github::API_URL, release_repo, false).await?;
+                releases.insert(release_repo.clone(), listed);
+            }
         }
+        date_by_release(&mut tags, &releases, &release_repos);
         return Ok(tags);
     }
     let repo = format!("{}/{}", pkg.repo_owner, pkg.repo_name);
@@ -5778,26 +5783,31 @@ fn release_repo(pkg: &AquaPackage) -> Option<String> {
 
 /// Dates each tag whose files come from a release by when GitHub published that release, for a
 /// package whose versions are tags. A tag's own date is the commit's, which whoever tags writes,
-/// so a backdated commit would pass the release-age cutoff at once. `releases` are those of
-/// `listed_repo`. A tag with no release listed there, or whose release is in another repository,
-/// is left undated, and `fetch_version_created_at` asks for its release.
+/// so a backdated commit would pass the release-age cutoff at once. `releases` holds each
+/// repository's own. A tag with no release listed in its repository is left undated, and
+/// `fetch_version_created_at` asks for its release.
 fn date_by_release(
     tags: &mut [(String, Option<String>, Option<bool>)],
-    listed_repo: &str,
-    releases: &[github::ReleaseVersion],
+    releases: &HashMap<String, Vec<github::ReleaseVersion>>,
     release_repos: &HashMap<String, String>,
 ) {
-    let published: HashMap<&str, Option<&String>> = releases
+    let published: HashMap<(&str, &str), Option<&String>> = releases
         .iter()
-        .map(|r| (r.tag_name.as_str(), r.released_at.as_ref()))
+        .flat_map(|(repo, releases)| {
+            releases
+                .iter()
+                .map(|r| ((repo.as_str(), r.tag_name.as_str()), r.released_at.as_ref()))
+        })
         .collect();
     for (name, date, _) in tags {
         let Some(repo) = release_repos.get(name.as_str()) else {
             continue;
         };
-        *date = (repo == listed_repo)
-            .then(|| published.get(name.as_str()).copied().flatten().cloned())
-            .flatten();
+        *date = published
+            .get(&(repo.as_str(), name.as_str()))
+            .copied()
+            .flatten()
+            .cloned();
     }
 }
 
