@@ -511,6 +511,7 @@ impl Commands {
                 | Self::HookNotFound(_)
                 | Self::Lsp(_)
                 | Self::PublishSystemInstall(_)
+                | Self::Sbom(_)
                 | Self::Ssh(_)
                 | Self::ToolUpdate(_)
                 | Self::Trust(_)

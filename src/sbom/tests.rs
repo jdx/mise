@@ -64,12 +64,18 @@ fn add(
         .map(|(k, v)| (k.to_string(), v.clone()))
         .collect::<std::collections::BTreeMap<_, _>>();
     let unsupported = ["windows-arm64".to_string()];
+    let release_tag = repository(&queries).and_then(|(repo, version)| {
+        let urls = platforms.values().filter_map(|i| i.url.as_deref());
+        known_tag(repo, version, urls)
+    });
     bom.insert(Entry {
         ba: &ba,
         version: version.map(String::from),
         request: &request,
         locked: !platforms.is_empty(),
         queries,
+        release_tag,
+        options: Default::default(),
         platforms: platforms.iter(),
         unsupported_platforms: unsupported.iter(),
         root: &root,
@@ -104,7 +110,7 @@ fn sample() -> Bom {
         ..serde_json::from_value(json!({"url": ""})).unwrap()
     }];
     let macos = download(
-        "https://user:secret@example.com/hk-macos.tar.gz",
+        "https://user:secret@example.com/hk-macos.tar.gz?id=2&token=secret",
         "crc32:deadbeef",
     );
     let unlinked = PlatformInfo {
@@ -169,7 +175,7 @@ fn downloads_of_every_platform_are_listed() {
                 "https://github.com/jdx/hk/releases/download/hk-v2.5.0/hk-linux.tar.gz"
             ),
             ("linux-x64", "https://example.com/extra.tar.gz"),
-            ("macos-arm64", "https://example.com/hk-macos.tar.gz"),
+            ("macos-arm64", "https://example.com/hk-macos.tar.gz?id=2"),
         ]
     );
     let properties = hk["properties"].to_string();
@@ -210,8 +216,12 @@ fn the_same_tool_twice_is_one_component() {
 
 #[test]
 fn package_urls() {
+    // With nothing locked, only a core tool's release tag is known.
     let purl = |backend, name, version| {
-        identity(&queries(backend, name, version), std::iter::empty()).map(|i| i.purl)
+        let queries = queries(backend, name, version);
+        let tag = repository(&queries)
+            .and_then(|(repo, version)| known_tag(repo, version, std::iter::empty()));
+        identity(&queries, tag.as_deref()).map(|i| i.purl)
     };
     for (backend, name, version, expected) in [
         (
@@ -273,7 +283,7 @@ fn package_urls() {
             BackendType::Aqua,
             "BurntSushi/ripgrep",
             "14.1.0",
-            "pkg:github/burntsushi/ripgrep@14.1.0",
+            "pkg:github/burntsushi/ripgrep",
         ),
         (
             BackendType::Gitlab,
@@ -304,4 +314,72 @@ fn paths_do_not_name_the_home_directory() {
         ),
         "~/.config/mise/config.toml"
     );
+}
+
+#[test]
+fn the_release_tag_comes_from_the_locked_download() {
+    let repo = "https://github.com/jqlang/jq";
+    let tag = |url| known_tag(repo, "1.7", std::iter::once(url));
+    assert_eq!(
+        tag("https://github.com/JQLang/jq/releases/download/jq-1.7/jq-linux-amd64").as_deref(),
+        Some("jq-1.7")
+    );
+    assert_eq!(
+        tag("https://github.com/jqlang/jq/archive/refs/tags/jq-1.7.tar.gz").as_deref(),
+        Some("jq-1.7")
+    );
+    assert_eq!(tag("https://example.com/jq-1.7.tar.gz"), None);
+}
+
+#[test]
+fn a_component_does_not_take_the_reference_of_the_project() {
+    let mut bom = Bom::new("demo");
+    add(&mut bom, "project", None, vec![], &[]);
+    let document = bom.document();
+    assert_eq!(document["metadata"]["component"]["bom-ref"], "project");
+    assert_eq!(document["components"][0]["bom-ref"], "project#2");
+    assert_valid_cyclonedx(&document);
+}
+
+#[test]
+fn the_same_version_from_two_sources_is_two_components() {
+    let mut bom = Bom::new("demo");
+    let ba: Arc<BackendArg> = Arc::new("npm:private".into());
+    let root = PathBuf::from("/project");
+    let request = ToolRequest::new(ba.clone(), "1.0.0", ToolSource::Argument).unwrap();
+    for registry in ["https://a.example.com", "https://user:secret@b.example.com"] {
+        bom.insert(Entry {
+            ba: &ba,
+            version: Some("1.0.0".into()),
+            request: &request,
+            locked: false,
+            queries: vec![],
+            release_tag: None,
+            options: [
+                ("registry_url".to_string(), registry.to_string()),
+                ("headers".to_string(), "Authorization: hidden".to_string()),
+            ]
+            .into(),
+            platforms: std::iter::empty(),
+            unsupported_platforms: std::iter::empty(),
+            root: &root,
+        });
+    }
+    let document = bom.document();
+    assert_eq!(document["components"].as_array().unwrap().len(), 2);
+    let text = document.to_string();
+    assert!(text.contains("https://b.example.com"), "{text}");
+    assert!(!text.contains("secret"), "{text}");
+    assert!(!text.contains("hidden"), "{text}");
+    assert_valid_cyclonedx(&document);
+}
+
+#[test]
+fn an_artifact_of_a_custom_forge_is_downloaded_from_its_api() {
+    let api = "https://github.example.com/api/v3/repos/o/r/releases/assets/1";
+    let browser = "https://github.example.com/o/r/releases/download/v1/r.tar.gz";
+    assert_eq!(download_url(Some(browser), Some(api)), Some(api));
+    let public = "https://api.github.com/repos/o/r/releases/assets/1";
+    assert_eq!(download_url(Some(browser), Some(public)), Some(browser));
+    assert_eq!(download_url(Some(browser), None), Some(browser));
 }

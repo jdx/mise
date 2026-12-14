@@ -9,7 +9,20 @@ use indexmap::IndexSet;
 use crate::args::{BackendArg, ToolArg};
 use crate::backend::ABackend;
 use crate::config::Config;
+use crate::parallel;
 use crate::toolset::{ConfigScope, ToolRequest, ToolVersion, ToolsetBuilder};
+
+/// How [`ProjectTools::collect`] turns requests into versions.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Resolution {
+    /// As commands that install do: a tool stops at its first failure, and a
+    /// channel that does not resolve fails the command.
+    Toolset,
+    /// Each request on its own, so that one failure leaves the others
+    /// resolved, for a command that reports what did not resolve. Requests
+    /// whose `os` excludes this machine are not resolved at all.
+    EachRequest,
+}
 
 pub(crate) struct ProjectTools {
     /// The config of the current directory.
@@ -35,6 +48,7 @@ impl ProjectTools {
         monorepo: bool,
         no_global: bool,
         command: &str,
+        resolution: Resolution,
     ) -> Result<Self> {
         let config = Config::get().await?;
         let configs = if monorepo {
@@ -54,11 +68,11 @@ impl ProjectTools {
         let mut unresolved = vec![];
         let mut other_os = IndexSet::new();
         for dir_config in &configs {
-            let ts = ToolsetBuilder::new()
-                .with_args(args)
-                .with_scope(scope)
-                .build(dir_config)
-                .await?;
+            let builder = ToolsetBuilder::new().with_args(args).with_scope(scope);
+            let ts = match resolution {
+                Resolution::Toolset => builder.build(dir_config).await?,
+                Resolution::EachRequest => builder.build_unresolved(dir_config)?,
+            };
             // Which backend a tool name stands for is read from the config of
             // the current directory, so a directory that disagrees would be
             // taken for the wrong tool.
@@ -77,6 +91,30 @@ impl ProjectTools {
                     .filter(|(_, tvl)| !tvl.requests.is_empty())
                     .map(|(ba, _)| ba.clone()),
             );
+            if resolution == Resolution::EachRequest {
+                let mut requests = vec![];
+                for (ba, tvl) in ts.versions.iter().filter(|(ba, _)| wanted(ba)) {
+                    for request in &tvl.requests {
+                        if request.is_os_supported() {
+                            requests.push((dir_config.clone(), ba.clone(), request.clone()));
+                        } else {
+                            other_os.insert(format!("{ba}@{}", request.version()));
+                        }
+                    }
+                }
+                let resolved = parallel::parallel(requests, |(config, ba, request)| async move {
+                    let item = resolve(&config, &request).await;
+                    Ok((ba, request, item))
+                })
+                .await?;
+                for (ba, request, item) in resolved {
+                    match item {
+                        Some(item) => items.push(item),
+                        None => unresolved.push((ba, request)),
+                    }
+                }
+                continue;
+            }
             items.extend(
                 ts.list_current_versions()
                     .into_iter()
@@ -112,5 +150,26 @@ impl ProjectTools {
             configured,
             other_os,
         })
+    }
+}
+
+async fn resolve(config: &Arc<Config>, request: &ToolRequest) -> Option<(ABackend, ToolVersion)> {
+    let resolved = async {
+        let tv = request.resolve(config, &Default::default()).await?;
+        Ok::<_, eyre::Report>((tv.backend()?, tv))
+    };
+    match resolved.await {
+        // A plugin that is not installed leaves `latest` as it is, which names
+        // no version.
+        Ok((_, tv)) if tv.version == "latest" => None,
+        Ok(item) => Some(item),
+        Err(err) => {
+            warn!(
+                "failed to resolve {}@{}: {err:#}",
+                request.ba(),
+                request.version()
+            );
+            None
+        }
     }
 }

@@ -75,6 +75,7 @@ Choose a command family below. Its page lists the available subcommands.
 - [`mise upgrade`](/cli/upgrade.html) — Upgrade outdated tools
 - [`mise outdated`](/cli/outdated.html) — Show outdated tool versions
 - [`mise lock`](/cli/lock.html) — Create or refresh lockfile versions, checksums, and download URLs
+- [`mise sbom`](/cli/sbom.html) — Print a software bill of materials (SBOM) for the project's tools
 - [`mise latest`](/cli/latest.html) — Print the latest version that matches a version request
 - [`mise ls`](/cli/ls.html) — List installed and active tool versions
 - [`mise ls-remote`](/cli/ls-remote.html) — List tool versions available to install
@@ -155,7 +156,6 @@ Choose a command family below. Its page lists the available subcommands.
 
 - [`mise audit`](/cli/audit.html) — Check tool versions for known vulnerabilities
 - [`mise lsp`](/cli/lsp.html) — Run the language server for mise config files over stdin/stdout
-- [`mise sbom`](/cli/sbom.html) — Print a software bill of materials (SBOM) for the project's tools
 
 ## Configuration
 

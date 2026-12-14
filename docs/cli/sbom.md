@@ -64,6 +64,6 @@ mise sbom --monorepo --no-global > mise.cdx.json
 
 ## Related documentation
 
-- [Getting started](/getting-started.html).
+- [Software bill of materials](/security.html#software-bill-of-materials).
 - [All commands](/cli/).
 - [Global flags and argument syntax](/cli/#global-flags).

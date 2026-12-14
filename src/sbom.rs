@@ -5,23 +5,47 @@
 //! downloads for it, on every locked platform, comes from its `mise.lock`
 //! entry.
 
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use indexmap::{IndexMap, IndexSet};
+use mise_util::redactions::strip_credentials_in_value;
 use serde_json::{Map, Value, json};
 
 use crate::args::BackendArg;
 use crate::audit::{self, AdvisoryQuery, OsvPackage};
-use crate::backend::ABackend;
-use crate::backend::aqua::github_release_tag_from_url;
+use crate::backend::backend_type::BackendType;
+use crate::backend::github::custom_api_download_url;
+use crate::backend::{ABackend, release_tag_from_download_url, release_tag_from_url};
+use crate::config::Config;
 use crate::file::display_path;
-use crate::install_layout::resolver::redact_credentials;
-use crate::lockfile::{PlatformInfo, ProvenanceType};
+use crate::lockfile::{PlatformInfo, ProvenanceType, strip_lock_option_credentials};
+use crate::path::strip_tilde_home;
 use crate::toolset::{ToolRequest, ToolSource, ToolVersion};
 
 const SPEC_VERSION: &str = "1.6";
 /// The `bom-ref` of the project the tools belong to.
 const PROJECT_REF: &str = "project";
+/// The tool options that say where a tool comes from, which are written into
+/// the document. Others can hold headers and other secrets.
+const SOURCE_OPTIONS: [&str; 7] = [
+    "api_url",
+    "channel",
+    "index",
+    "registry",
+    "registry_url",
+    "source",
+    "url",
+];
+
+/// What tells one component from another: backend, version, package URL and
+/// the options that change what is installed.
+type Key = (
+    String,
+    Option<String>,
+    Option<String>,
+    BTreeMap<String, String>,
+);
 
 /// A link from a component to something outside the document.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -49,13 +73,15 @@ impl Component {
 
     /// What `mise.lock` records for `platform`.
     fn platform(&mut self, platform: &str, info: &PlatformInfo) {
-        if let Some(url) = &info.url {
+        if let Some(url) = download_url(info.url.as_deref(), info.url_api.as_deref()) {
             self.artifact(platform, url, info.checksum.as_deref());
         } else if let Some(checksum) = &info.checksum {
             self.property(format!("mise:checksum:{platform}"), checksum);
         }
         for artifact in &info.additional_artifacts {
-            self.artifact(platform, &artifact.url, artifact.checksum.as_deref());
+            if let Some(url) = download_url(Some(&artifact.url), artifact.url_api.as_deref()) {
+                self.artifact(platform, url, artifact.checksum.as_deref());
+            }
         }
         if let Some(provenance) = &info.provenance {
             self.property(
@@ -65,7 +91,7 @@ impl Component {
             if let ProvenanceType::Slsa { url: Some(url) } = provenance {
                 self.references.insert(Reference {
                     kind: "attestation",
-                    url: redact_credentials(url),
+                    url: without_credentials(url),
                     platform: Some(platform.to_string()),
                     hashes: vec![],
                 });
@@ -95,7 +121,7 @@ impl Component {
         }
         self.references.insert(Reference {
             kind: "distribution",
-            url: redact_credentials(url),
+            url: without_credentials(url),
             platform: Some(platform.to_string()),
             hashes: hash.into_iter().collect(),
         });
@@ -149,9 +175,9 @@ impl Component {
 #[derive(Debug)]
 pub struct Bom {
     project: String,
-    /// Keyed by backend, version and package URL: the same tool asked for by
-    /// several configs, such as the projects of a monorepo, is one component.
-    components: IndexMap<(String, Option<String>, Option<String>), Component>,
+    /// The same tool asked for by several configs, such as the projects of a
+    /// monorepo, is one component.
+    components: IndexMap<Key, Component>,
 }
 
 impl Bom {
@@ -168,12 +194,24 @@ impl Bom {
         let queries = audit::advisory_queries(backend, tv).await;
         let mut release = tv.clone();
         release.strip_install_path_identity();
+        let release_tag = match repository(&queries) {
+            Some((repo, version)) => {
+                let urls = tv.lock_platforms.values().filter_map(|i| i.url.as_deref());
+                match known_tag(repo, version, urls) {
+                    Some(tag) => Some(tag),
+                    None => listed_tag(backend, repo, version).await,
+                }
+            }
+            None => None,
+        };
         self.insert(Entry {
             ba: tv.ba(),
             version: Some(portable_version(&release.version)),
             request: &tv.request,
             locked: tv.resolved_from_lockfile(),
             queries,
+            release_tag,
+            options: backend.install_identity_options(tv),
             platforms: tv.lock_platforms.iter(),
             unsupported_platforms: tv.lock_unsupported_platforms.iter(),
             root,
@@ -188,6 +226,8 @@ impl Bom {
             request,
             locked: false,
             queries: vec![],
+            release_tag: None,
+            options: BTreeMap::new(),
             platforms: std::iter::empty(),
             unsupported_platforms: std::iter::empty(),
             root,
@@ -198,22 +238,23 @@ impl Bom {
         &mut self,
         entry: Entry<
             'a,
-            impl Iterator<Item = (&'a String, &'a PlatformInfo)> + Clone,
+            impl Iterator<Item = (&'a String, &'a PlatformInfo)>,
             impl Iterator<Item = &'a String>,
         >,
     ) {
-        let backend = redact_credentials(&entry.ba.full_without_opts());
-        let urls = entry
-            .platforms
-            .clone()
-            .filter_map(|(_, info)| info.url.as_deref());
-        let identity = identity(&entry.queries, urls);
+        let backend = without_credentials(&entry.ba.full_without_opts());
+        let identity = identity(&entry.queries, entry.release_tag.as_deref());
         let purl = identity.as_ref().map(|i| i.purl.clone());
         let component = self
             .components
-            .entry((backend.clone(), entry.version.clone(), purl.clone()))
+            .entry((
+                backend.clone(),
+                entry.version.clone(),
+                purl.clone(),
+                entry.options.clone(),
+            ))
             .or_insert_with(|| Component {
-                name: redact_credentials(&entry.ba.short),
+                name: without_credentials(&entry.ba.short),
                 version: entry.version.clone(),
                 purl,
                 ..Default::default()
@@ -228,6 +269,12 @@ impl Bom {
             component.property("mise:locked", entry.locked.to_string());
         } else {
             component.property("mise:resolved", "false");
+        }
+        for (name, value) in &entry.options {
+            if SOURCE_OPTIONS.contains(&name.as_str()) {
+                let value = without_credentials(&strip_lock_option_credentials(value));
+                component.property(format!("mise:option:{name}"), value);
+            }
         }
         if let Some(url) = identity.and_then(|i| i.vcs) {
             component.references.insert(Reference {
@@ -257,24 +304,25 @@ impl Bom {
     /// The CycloneDX document. Each one gets its own serial number and the
     /// time it was made at.
     pub fn document(&self) -> Value {
-        let mut refs = IndexSet::new();
+        let mut taken = HashSet::from([PROJECT_REF.to_string()]);
+        let mut refs = vec![];
         let components = self
             .components
             .iter()
-            .map(|((backend, version, _), component)| {
+            .map(|((backend, version, ..), component)| {
                 let base = component.purl.clone().unwrap_or_else(|| match version {
                     Some(version) => format!("{backend}@{version}"),
                     None => backend.clone(),
                 });
                 let mut bom_ref = base.clone();
                 for n in 2.. {
-                    if !refs.contains(&bom_ref) {
+                    if taken.insert(bom_ref.clone()) {
                         break;
                     }
                     bom_ref = format!("{base}#{n}");
                 }
                 let json = component.to_json(&bom_ref);
-                refs.insert(bom_ref);
+                refs.push(bom_ref);
                 json
             })
             .collect::<Vec<_>>();
@@ -296,14 +344,14 @@ impl Bom {
                 "component": {"type": "application", "bom-ref": PROJECT_REF, "name": self.project},
             },
             "components": components,
-            "dependencies": [{"ref": PROJECT_REF, "dependsOn": refs.iter().collect::<Vec<_>>()}],
+            "dependencies": [{"ref": PROJECT_REF, "dependsOn": &refs}],
         });
         if !refs.is_empty() {
             // What each tool is built from is not listed, so its dependencies
             // are not to be read as none.
             bom["compositions"] = json!([{
                 "aggregate": "unknown",
-                "dependencies": refs.iter().collect::<Vec<_>>(),
+                "dependencies": refs,
             }]);
         }
         bom
@@ -316,6 +364,9 @@ struct Entry<'a, P, U> {
     request: &'a ToolRequest,
     locked: bool,
     queries: Vec<AdvisoryQuery>,
+    /// The release tag, for a tool identified by a GitHub repository.
+    release_tag: Option<String>,
+    options: BTreeMap<String, String>,
     platforms: P,
     unsupported_platforms: U,
     root: &'a Path,
@@ -330,22 +381,28 @@ struct Identity {
     vcs: Option<String>,
 }
 
+/// The first of the lookups' packages whose ecosystem `matches`, with the
+/// version looked up.
+fn package(queries: &[AdvisoryQuery], matches: fn(&str) -> bool) -> Option<(&OsvPackage, &str)> {
+    queries.iter().find_map(|q| {
+        let package = q.packages.iter().find(|p| matches(&p.ecosystem))?;
+        Some((package, q.version.as_str()))
+    })
+}
+
+/// The repository URL of a tool looked up by one, with the version.
+fn repository(queries: &[AdvisoryQuery]) -> Option<(&str, &str)> {
+    package(queries, |e| e == "GIT").map(|(p, version)| (p.name.as_str(), version))
+}
+
 /// The identity behind a tool's advisory lookups: its repository when there is
-/// one, else its registry package, else its Go module.
-fn identity<'a>(
-    queries: &[AdvisoryQuery],
-    locked_urls: impl Iterator<Item = &'a str>,
-) -> Option<Identity> {
-    let find = |matches: fn(&str) -> bool| {
-        queries.iter().find_map(|q| {
-            let package = q.packages.iter().find(|p| matches(&p.ecosystem))?;
-            Some((package, q.version.as_str()))
-        })
-    };
-    if let Some((package, version)) = find(|e| e == "GIT") {
-        return Some(repository_identity(&package.name, version, locked_urls));
+/// one, else its registry package, else its Go module. `release_tag` is that of
+/// a GitHub repository's release.
+fn identity(queries: &[AdvisoryQuery], release_tag: Option<&str>) -> Option<Identity> {
+    if let Some((url, version)) = repository(queries) {
+        return Some(repository_identity(url, version, release_tag));
     }
-    if let Some((package, version)) = find(|e| e != "Go") {
+    if let Some((package, version)) = package(queries, |e| e != "Go") {
         let kind = match package.ecosystem.as_str() {
             "npm" => "npm",
             "PyPI" => "pypi",
@@ -355,7 +412,7 @@ fn identity<'a>(
             _ => return None,
         };
         return Some(Identity {
-            purl: purl(kind, &package.name, version),
+            purl: purl(kind, &package.name, Some(version)),
             vcs: None,
         });
     }
@@ -369,7 +426,7 @@ fn identity<'a>(
         version.clone()
     };
     Some(Identity {
-        purl: purl("golang", module, &version),
+        purl: purl("golang", module, Some(&version)),
         vcs: None,
     })
 }
@@ -384,21 +441,11 @@ fn go_module(packages: &[OsvPackage]) -> Option<&str> {
         .find(|name| !name.split('/').any(|part| part == "cmd"))
 }
 
-fn repository_identity<'a>(
-    url: &str,
-    version: &str,
-    mut locked_urls: impl Iterator<Item = &'a str>,
-) -> Identity {
+fn repository_identity(url: &str, version: &str, release_tag: Option<&str>) -> Identity {
     let vcs = Some(url.to_string());
     if let Some(repo) = url.strip_prefix("https://github.com/") {
-        // The release tag mise.lock downloads from is the one that counts.
-        let releases = format!("{url}/releases/download/").to_ascii_lowercase();
-        let tag = locked_urls
-            .find(|locked| locked.to_ascii_lowercase().starts_with(&releases))
-            .and_then(github_release_tag_from_url)
-            .unwrap_or_else(|| conventional_tag(repo, version));
         return Identity {
-            purl: purl("github", repo, &tag),
+            purl: purl("github", repo, release_tag),
             vcs,
         };
     }
@@ -407,37 +454,87 @@ fn repository_identity<'a>(
     Identity {
         purl: format!(
             "{}?vcs_url={}",
-            purl("generic", name, version),
+            purl("generic", name, Some(version)),
             encode_purl(&format!("git+{url}")).replace("%2F", "/")
         ),
         vcs,
     }
 }
 
-/// The release tag of a core tool, whose downloads are not GitHub releases.
-fn conventional_tag(repo: &str, version: &str) -> String {
-    let prefix = match repo {
+/// The release tag of `version` that needs no lookup: the one mise.lock
+/// downloads a release asset or source archive from, else the naming of a core tool's repository, whose downloads
+/// are not GitHub releases.
+fn known_tag<'a>(
+    repo_url: &str,
+    version: &str,
+    mut locked_urls: impl Iterator<Item = &'a str>,
+) -> Option<String> {
+    let locked = locked_urls.find_map(|url| {
+        release_tag_from_download_url(url, repo_url)
+            .or_else(|| release_tag_from_archive_url(url, repo_url))
+    });
+    if locked.is_some() {
+        return locked;
+    }
+    let prefix = match repo_url.strip_prefix("https://github.com/")? {
         "nodejs/node" | "python/cpython" | "denoland/deno" => "v",
         "oven-sh/bun" => "bun-v",
         "erlang/otp" => "OTP-",
-        _ => "",
+        _ => return None,
     };
-    if version.starts_with(|c: char| c.is_ascii_digit()) {
-        format!("{prefix}{version}")
-    } else {
-        version.to_string()
+    Some(format!("{prefix}{version}"))
+}
+
+/// The tag in a source archive URL,
+/// `<repo_web_url>/archive/refs/tags/<tag>.tar.gz`.
+fn release_tag_from_archive_url(url: &str, repo_web_url: &str) -> Option<String> {
+    let prefix = format!("{}/archive/refs/tags/", repo_web_url.trim_end_matches('/'));
+    let head = url.get(..prefix.len())?;
+    if !head.eq_ignore_ascii_case(&prefix) {
+        return None;
     }
+    let file = &url[prefix.len()..];
+    let tag = file
+        .strip_suffix(".tar.gz")
+        .or_else(|| file.strip_suffix(".zip"))
+        .filter(|tag| !tag.is_empty())?;
+    urlencoding::decode(tag).ok().map(|tag| tag.into_owned())
+}
+
+/// The release tag the tool's version list records for `version`. `None` when
+/// mise cannot tell: a package URL does not name a guessed tag.
+async fn listed_tag(backend: &ABackend, repo_url: &str, version: &str) -> Option<String> {
+    // A git install names the tag itself.
+    if matches!(backend.get_type(), BackendType::Cargo | BackendType::Pipx) {
+        return Some(version.to_string());
+    }
+    let config = Config::get().await.ok()?;
+    let versions = match backend.list_remote_versions_with_info(&config).await {
+        Ok(versions) => versions,
+        Err(err) => {
+            debug!("no release tag for {}@{version}: {err:#}", backend.id());
+            return None;
+        }
+    };
+    let url = versions
+        .into_iter()
+        .find(|v| v.version == version)?
+        .release_url?;
+    release_tag_from_url(&url, repo_url)
 }
 
 /// `pkg:<kind>/<namespace>/<name>@<version>`, where `path` is the namespace and
 /// name.
-fn purl(kind: &str, path: &str, version: &str) -> String {
+fn purl(kind: &str, path: &str, version: Option<&str>) -> String {
     let path = path
         .split('/')
         .map(encode_purl)
         .collect::<Vec<_>>()
         .join("/");
-    format!("pkg:{kind}/{path}@{}", encode_purl(version))
+    match version {
+        Some(version) => format!("pkg:{kind}/{path}@{}", encode_purl(version)),
+        None => format!("pkg:{kind}/{path}"),
+    }
 }
 
 fn encode_purl(part: &str) -> String {
@@ -464,9 +561,33 @@ fn cyclonedx_hash(checksum: &str) -> Option<(&'static str, String)> {
 /// directory in a `path:` version, and any login in a URL.
 fn portable_version(version: &str) -> String {
     match version.strip_prefix("path:") {
-        Some(path) => format!("path:{}", display_path(path)),
-        None => redact_credentials(version),
+        Some(path) => format!("path:{}", portable_path(Path::new(path))),
+        None => without_credentials(version),
     }
+}
+
+/// `value` without the login or credential parameters of any URL in it. The
+/// other query parameters can choose what is downloaded, so they stay.
+fn without_credentials(value: &str) -> String {
+    strip_credentials_in_value(value).into_owned()
+}
+
+/// `path` with the home directory, which names the user, written as `~/…` on
+/// every platform: the document is handed to others.
+fn portable_path(path: &Path) -> String {
+    match strip_tilde_home(path) {
+        Some(rest) => std::iter::once("~".into())
+            .chain(rest.components().map(|c| c.as_os_str().to_string_lossy()))
+            .collect::<Vec<_>>()
+            .join("/"),
+        None => display_path(path),
+    }
+}
+
+/// Where a locked install downloads an artifact from: the API URL for a forge
+/// on a custom API, else the recorded URL.
+fn download_url<'a>(url: Option<&'a str>, url_api: Option<&'a str>) -> Option<&'a str> {
+    url_api.and_then(custom_api_download_url).or(url)
 }
 
 /// What asked for a tool, without the user's home directory: the document is
@@ -479,7 +600,7 @@ fn source_label(source: &ToolSource, root: &Path) -> String {
         | ToolSource::IdiomaticVersionFile(path)
         | ToolSource::ToolStub(path) => match path.strip_prefix(root) {
             Ok(relative) => relative.to_string_lossy().replace('\\', "/"),
-            Err(_) => display_path(path),
+            Err(_) => portable_path(path),
         },
         ToolSource::Environment(name, _) => name.clone(),
         ToolSource::Argument => "argument".to_string(),

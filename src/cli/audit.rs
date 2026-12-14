@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::args::ToolArg;
 use crate::audit::{self, Finding, Severity, Unchecked, sarif};
-use crate::cli::project_tools::ProjectTools;
+use crate::cli::project_tools::{ProjectTools, Resolution};
 use crate::ui::table::MiseTable;
 use crate::{dirs, exit};
 
@@ -130,7 +130,14 @@ impl Audit {
             unresolved,
             configured,
             ..
-        } = ProjectTools::collect(&self.tool, self.monorepo, self.no_global, "mise audit").await?;
+        } = ProjectTools::collect(
+            &self.tool,
+            self.monorepo,
+            self.no_global,
+            "mise audit",
+            Resolution::Toolset,
+        )
+        .await?;
         // The files each config includes, for SARIF to find a tool in.
         let mut includes = HashMap::new();
         for (path, cf) in configs.iter().flat_map(|c| &c.config_files) {

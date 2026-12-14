@@ -689,7 +689,9 @@ flags. Without `--no-global` it also lists the tools of your global config. A
 tool whose [`os`](/dev-tools/#tool-options) excludes the machine you run
 it on is left out, with a warning.
 
-Each tool version is one component:
+Each tool version is one component. The same version from two sources, such as
+two registries set with tool options, is two, and `mise:option:*` properties say
+which:
 
 | Field                | Content                                                                                  |
 | -------------------- | ---------------------------------------------------------------------------------------- |
@@ -731,15 +733,18 @@ with no artifacts and `mise:locked` set to `false`.
 registry package; `go:` tools of their module, taken to end before `/cmd/`; tools
 released from GitHub (github, aqua, packslip) and the core node, python, deno,
 bun and erlang of their repository and release tag; core go is
-`pkg:golang/stdlib`. GitLab releases use `pkg:generic` with a `vcs_url`. Other
-tools, and packages from a private registry, have none and are listed all the
-same.
+`pkg:golang/stdlib`. The release tag is the one `mise.lock` downloads from, or
+else the one the tool's version list records; when mise cannot tell it, such as
+offline with nothing locked, the URL has no version. GitLab releases use
+`pkg:generic` with a `vcs_url`. Other tools, and packages from a private
+registry, have none and are listed all the same.
 
 **Limits.** The document lists what mise installs, not what is inside it: the
 dependencies of an npm or Python package or of a conda environment are not
 listed, and neither are licenses. Its dependency completeness is marked
-`unknown`. Download URLs have any login removed, and config paths are given
-relative to the repository, or to `~`.
+`unknown`. Download URLs have logins and credential parameters removed (for a
+forge on a custom API, the URL is the API one mise downloads from), and
+config paths are given relative to the repository, or to `~`.
 
 ## Minimum release age
 

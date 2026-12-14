@@ -2,7 +2,7 @@ use eyre::{Result, ensure};
 use itertools::Itertools;
 
 use crate::audit::sarif;
-use crate::cli::project_tools::ProjectTools;
+use crate::cli::project_tools::{ProjectTools, Resolution};
 use crate::sbom::Bom;
 
 /// Print a software bill of materials (SBOM) for the project's tools
@@ -57,7 +57,14 @@ pub(crate) struct Sbom {
 
 impl Sbom {
     pub(crate) async fn run(self) -> Result<()> {
-        let tools = ProjectTools::collect(&[], self.monorepo, self.no_global, "mise sbom").await?;
+        let tools = ProjectTools::collect(
+            &[],
+            self.monorepo,
+            self.no_global,
+            "mise sbom",
+            Resolution::EachRequest,
+        )
+        .await?;
         // Config paths are given relative to the repository.
         let root = sarif::source_root()?;
         let project = if self.monorepo {
