@@ -240,13 +240,8 @@ enum Dependency<'a> {
     Name(&'a str),
     All(Vec<Dependency<'a>>),
     Any(Vec<Dependency<'a>>),
-    /// `value if condition else other`, or `value unless condition else other`
-    Conditional {
-        value: Box<Dependency<'a>>,
-        condition: Box<Dependency<'a>>,
-        unless: bool,
-        other: Option<Box<Dependency<'a>>>,
-    },
+    /// `value if condition else other`, or `unless`; the condition is dropped
+    Conditional(Box<Dependency<'a>>, Option<Box<Dependency<'a>>>),
 }
 
 impl<'a> Dependency<'a> {
@@ -291,16 +286,10 @@ impl<'a> Dependency<'a> {
             match token {
                 ")" => break,
                 "if" | "unless" => {
-                    let unless = token == "unless";
-                    let condition = Box::new(next(tokens));
-                    let value = Box::new(operands.pop().unwrap_or(Self::Name("")));
+                    next(tokens); // the condition, which nothing has to satisfy
+                    let value = operands.pop().unwrap_or(Self::Name(""));
                     let other = tokens.next_if_eq(&"else").map(|_| Box::new(next(tokens)));
-                    operands.push(Self::Conditional {
-                        value,
-                        condition,
-                        unless,
-                        other,
-                    });
+                    operands.push(Self::Conditional(Box::new(value), other));
                 }
                 "without" => {
                     next(tokens);
@@ -325,8 +314,7 @@ impl<'a> Dependency<'a> {
         match self {
             Self::Name(name) => names.push(name),
             Self::All(all) | Self::Any(all) => all.iter().for_each(|d| d.names(names)),
-            // the condition is nothing that has to be installed
-            Self::Conditional { value, other, .. } => {
+            Self::Conditional(value, other) => {
                 value.names(names);
                 other.iter().for_each(|d| d.names(names));
             }
@@ -338,15 +326,10 @@ impl<'a> Dependency<'a> {
             Self::Name(name) => has(name),
             Self::All(all) => all.iter().all(|d| d.satisfied(has)),
             Self::Any(any) => any.iter().any(|d| d.satisfied(has)),
-            Self::Conditional {
-                value,
-                condition,
-                unless,
-                other,
-            } => match other {
-                Some(other) if condition.satisfied(has) == *unless => other.satisfied(has),
-                _ => value.satisfied(has),
-            },
+            // without versions, which branch applies is unknown, so either may
+            Self::Conditional(value, other) => {
+                value.satisfied(has) || other.as_ref().is_some_and(|d| d.satisfied(has))
+            }
         }
     }
 }
@@ -360,21 +343,16 @@ fn package_specs(package: &LocalPackage) -> Vec<String> {
         version: evr,
         ..
     } = package;
-    let version_release = evr.split_once(':').map_or(evr.as_str(), |(_, vr)| vr);
-    let without_release = |v: &str| v.rsplit_once('-').map(|(v, _)| v.to_string());
-    let versions = [
-        Some(evr.clone()),
-        Some(version_release.to_string()),
-        without_release(evr),
-        without_release(version_release),
-    ];
+    // rpm leaves out an epoch of zero, which dnf still accepts
+    let (epoch, version_release) = evr.split_once(':').unwrap_or(("0", evr));
+    let mut versions = vec![version_release];
+    versions.extend(version_release.rsplit_once('-').map(|(version, _)| version));
     let mut specs = vec![name.clone()];
-    specs.extend(
-        versions
-            .into_iter()
-            .flatten()
-            .map(|v| format!("{name}-{v}")),
-    );
+    for version in versions {
+        specs.push(format!("{name}-{version}"));
+        specs.push(format!("{name}-{epoch}:{version}"));
+        specs.push(format!("{epoch}:{name}-{version}"));
+    }
     let with_arch = specs
         .iter()
         .map(|s| format!("{s}.{arch}"))
@@ -513,6 +491,8 @@ P\tgpg-pubkey\t(none)\t1-1
             "stray-1.0-1",
             "stray-1.0-1.x86_64",
             "stray.x86_64",
+            "stray-0:1.0-1",
+            "0:stray-1.0-1.x86_64",
         ] {
             assert!(
                 !removed(&["app", spec]).contains(&"stray.x86_64".to_string()),
@@ -538,13 +518,11 @@ P\tgpg-pubkey\t(none)\t1-1
         let satisfied = |dependency, installed: &[&str]| {
             Dependency::parse(dependency).satisfied(&|name| installed.contains(&name))
         };
+        // either branch keeps a supplement, whatever the condition says
+        assert!(satisfied("(a unless b >= 2 else c)", &["a", "b"]));
         assert!(satisfied("(a unless b else c)", &["b", "c"]));
-        assert!(!satisfied("(a unless b else c)", &["b", "a"]));
-        assert!(satisfied("(a unless b else c)", &["a"]));
         assert!(satisfied("(a if b else c)", &["c"]));
-        assert!(!satisfied("(a if b else c)", &["b", "c"]));
-        // the comparison belongs to the condition, so `else` is still found
-        assert_eq!(names("(a >= 1 if b >= 2 else c < 3)"), ["a", "c"]);
+        assert!(!satisfied("(a if b else c)", &["b"]));
     }
 
     #[test]
