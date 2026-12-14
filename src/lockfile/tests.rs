@@ -5867,7 +5867,7 @@ fn test_determine_target_platforms_respects_pre_install_keys() {
         .map(|s| s.to_string())
         .collect();
 
-    let platforms = determine_target_platforms_from_lockfile(&pre).unwrap();
+    let platforms = determine_target_platforms_from_lockfile(Path::new("mise.lock"), &pre).unwrap();
     let keys: BTreeSet<String> = platforms.iter().map(|p| p.to_key()).collect();
 
     assert!(keys.contains("linux-arm64"));
@@ -5892,7 +5892,7 @@ fn test_determine_target_platforms_one_platform_lockfile_is_authoritative() {
     let current = Platform::current().to_key();
     let pre: BTreeSet<String> = std::iter::once(current.clone()).collect();
 
-    let platforms = determine_target_platforms_from_lockfile(&pre).unwrap();
+    let platforms = determine_target_platforms_from_lockfile(Path::new("mise.lock"), &pre).unwrap();
     let keys: BTreeSet<String> = platforms.iter().map(|p| p.to_key()).collect();
 
     assert_eq!(keys.len(), 1, "expected only {current}, got {keys:?}");
@@ -5905,7 +5905,7 @@ fn test_determine_target_platforms_expands_for_fresh_lockfile() {
     // platform set so first-install gets cross-platform-locked.
     let pre: BTreeSet<String> = BTreeSet::new();
 
-    let platforms = determine_target_platforms_from_lockfile(&pre).unwrap();
+    let platforms = determine_target_platforms_from_lockfile(Path::new("mise.lock"), &pre).unwrap();
     let keys: BTreeSet<String> = platforms.iter().map(|p| p.to_key()).collect();
 
     for common in Platform::common_platforms() {

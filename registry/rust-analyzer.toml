@@ -1,3 +1,6 @@
+# rustup's proxy directory has a `rust-analyzer` even when the toolchain has no
+# such component, so `overrides` places this one ahead of rust on PATH.
 backends = ["aqua:rust-lang/rust-analyzer"]
 description = "A Rust compiler front-end for IDEs"
+overrides = ["rust"]
 version_order = "source"

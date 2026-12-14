@@ -131,8 +131,8 @@
         },
         "merge": {
           "type": "string",
-          "enum": ["append_unique"],
-          "description": "Merge strategy applied across config-file layers; only \"append_unique\" on ListString settings is supported"
+          "enum": ["append_unique", "prepend_unique", "merge_keys"],
+          "description": "Merge strategy applied across config-file layers: \"append_unique\" or \"prepend_unique\" on ListString settings, \"merge_keys\" on IndexMap<String, String> settings"
         },
         "optional": {
           "type": "boolean",
@@ -185,9 +185,25 @@
             "required": ["merge"]
           },
           "then": {
-            "properties": {
-              "type": {
-                "const": "ListString"
+            "if": {
+              "properties": {
+                "merge": {
+                  "const": "merge_keys"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "type": {
+                  "const": "IndexMap<String, String>"
+                }
+              }
+            },
+            "else": {
+              "properties": {
+                "type": {
+                  "const": "ListString"
+                }
               }
             }
           }

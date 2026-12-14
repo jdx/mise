@@ -337,45 +337,68 @@ pub fn setting_choices(key: &str) -> &'static [&'static str] {
     lines.push("    }".to_string());
     lines.push("}".to_string());
 
+    /// Emit the file-layer merge for every setting that declares a `merge` strategy.
+    /// Layers are ordered from highest to lowest precedence.
+    fn emit_merge_strategies(lines: &mut Vec<String>, table: &toml::Table, path: &[&str]) {
+        for (key, value) in table {
+            let props = value.as_table().unwrap();
+            let mut field_path = path.to_vec();
+            field_path.push(key);
+            let Some(type_) = props.get("type").and_then(toml::Value::as_str) else {
+                emit_merge_strategies(lines, props, &field_path);
+                continue;
+            };
+            let Some(strategy) = props.get("merge") else {
+                continue;
+            };
+            let strategy = strategy
+                .as_str()
+                .expect("setting merge strategy must be a string");
+            let field = field_path.join(".");
+            // `values` is each layer's value, taken in the order the result lists them.
+            let (values, combine) = match (strategy, type_) {
+                // Lowest precedence first.
+                ("append_unique", "ListString") => (
+                    "layers.iter_mut().rev()",
+                    "values.flatten().unique().collect()",
+                ),
+                // Highest precedence first, for lists that are searched in order.
+                ("prepend_unique", "ListString") => {
+                    ("layers.iter_mut()", "values.flatten().unique().collect()")
+                }
+                // Highest precedence first: its entries come first and win on a shared key.
+                ("merge_keys", "IndexMap<String, String>") => (
+                    "layers.iter_mut()",
+                    "values.flatten().unique_by(|(key, _)| key.clone()).collect()",
+                ),
+                _ => {
+                    panic!("unsupported merge strategy {strategy:?} for {type_} setting {field:?}")
+                }
+            };
+            lines.push(format!(
+                r#"    {{
+        let mut found = false;
+        let values = {values}.filter_map(|layer| {{
+            let values = layer.{field}.take();
+            found |= values.is_some();
+            values
+        }});
+        let merged = {combine};
+        if found {{
+            layers[0].{field} = Some(merged);
+        }}
+    }}"#
+            ));
+        }
+    }
+
     lines.push(
         r#"
 /// Apply the merge strategies declared in settings.toml to config-file layers.
 pub fn merge_settings_file_layers(layers: &mut [SettingsPartial]) {"#
             .to_string(),
     );
-    for (key, props) in &settings {
-        let props = props.as_table().unwrap();
-        let Some(strategy) = props.get("merge") else {
-            continue;
-        };
-        let strategy = strategy
-            .as_str()
-            .expect("setting merge strategy must be a string");
-        match (strategy, props.get("type").and_then(toml::Value::as_str)) {
-            ("append_unique", Some("ListString")) => lines.push(format!(
-                r#"    {{
-        let mut found = false;
-        let values = layers
-            .iter_mut()
-            .rev()
-            .filter_map(|layer| {{
-                let values = layer.{key}.take();
-                found |= values.is_some();
-                values
-            }})
-            .flatten()
-            .unique()
-            .collect();
-        if found {{
-            layers[0].{key} = Some(values);
-        }}
-    }}"#
-            )),
-            _ => panic!(
-                "unsupported merge strategy {strategy:?} for setting {key:?}; append_unique requires ListString"
-            ),
-        }
-    }
+    emit_merge_strategies(&mut lines, &settings, &[]);
     lines.push("}".to_string());
 
     lines.push(

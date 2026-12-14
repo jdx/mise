@@ -312,6 +312,11 @@ pub trait ConfigFile: Debug + Send + Sync {
         Ok(self.to_tool_request_set()?.into())
     }
     fn to_tool_request_set(&self) -> eyre::Result<ToolRequestSet>;
+    /// The tools this file declares, read without rendering or resolving any,
+    /// so that lockfile lookups can ask. Empty by default.
+    fn declared_tool_names(&self) -> Vec<String> {
+        vec![]
+    }
     /// The tools with a template in their version (`node = "{{ vars.node }}"`) or
     /// options that this platform resolves, each once.
     fn templated_tool_backends(&self) -> Vec<String> {
