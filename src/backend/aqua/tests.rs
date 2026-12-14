@@ -2864,9 +2864,14 @@ fn every_tag_of_a_version_takes_its_newest_date() {
         tag("v2.0.0", None),
         tag("3.0.0", old),
     ];
-    date_versions_by_newest_tag(&mut tags, |tag| {
+    let floors = date_versions_by_newest_tag(&mut tags, |tag| {
         Some(tag.trim_start_matches('v').to_string())
     });
+    // the version left undated is still known to be no older than its dated tag
+    assert_eq!(
+        floors,
+        HashMap::from([("2.0.0".to_string(), "2020-01-01T00:00:00Z".to_string())])
+    );
     assert_eq!(
         tags,
         vec![
