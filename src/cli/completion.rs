@@ -72,7 +72,10 @@ fn apply_typed_config_context(request: &usage_rs::complete::CompletionRequest) {
     if let Some(dir) = cli.cd {
         // The words are as typed, so the shell has not expanded a `~` yet. A directory that
         // does not exist leaves the completer where it is.
-        let _ = std::env::set_current_dir(crate::file::replace_path(dir));
+        if std::env::set_current_dir(crate::file::replace_path(dir)).is_ok() {
+            // inherited, it would move the child again, away from the typed directory
+            crate::env::remove_var("MISE_CD");
+        }
     }
 }
 

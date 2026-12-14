@@ -74,3 +74,7 @@ done
 for line in 'mise -C other bootstrap packages upgrade ' 'mise --cd=other bootstrap packages apply '; do
   assert_contains_text "$(mise __complete_word__ --shell fish --line "$line")" "fake:elsewhere"
 done
+
+# a typed -C wins over MISE_CD, which still applies without one
+assert_contains_text "$(MISE_CD="$PWD/other" mise __complete_word__ --shell fish --line 'mise bootstrap packages upgrade ')" "fake:elsewhere"
+assert_not_contains_text "$(MISE_CD="$PWD/other" mise __complete_word__ --shell fish --line "mise -C $PWD bootstrap packages upgrade ")" "fake:elsewhere"
