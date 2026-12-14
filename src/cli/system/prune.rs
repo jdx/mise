@@ -24,10 +24,10 @@ enum Distro {
 }
 
 impl Distro {
-    fn apply(self, plan: &[PrunePackage]) -> Result<()> {
+    async fn apply(self, plan: &[PrunePackage]) -> Result<()> {
         match self {
-            Self::Apt => apt_prune::apply_prune_plan(plan),
-            Self::Dnf => dnf_prune::apply_prune_plan(plan),
+            Self::Apt => apt_prune::apply_prune_plan(plan).await,
+            Self::Dnf => dnf_prune::apply_prune_plan(plan).await,
             Self::Pacman(_) => pacman_prune::apply_prune_plan(plan),
         }
     }
@@ -259,7 +259,7 @@ impl SystemPrune {
                 return Ok(());
             }
         }
-        distro.apply(&plan)?;
+        distro.apply(&plan).await?;
         info!("{}: pruned {} packages", self.manager, plan.len());
         Ok(())
     }

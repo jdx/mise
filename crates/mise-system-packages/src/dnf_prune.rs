@@ -42,13 +42,12 @@ struct LocalPackage {
 }
 
 /// The installed packages that neither `keep` nor anything kept needs, sorted
-/// by name. `keep` holds package and capability names, and `@group` or
-/// `@^environment` names.
+/// by name. `keep` holds package specs, capability names and `@group` names.
 pub async fn prune_plan(keep: &[String]) -> Result<Vec<PrunePackage>> {
     let mut names = vec![];
     for name in keep {
         match name.strip_prefix('@') {
-            Some(group) => names.extend(group_members(group.trim_start_matches('^')).await?),
+            Some(group) => names.extend(group_members(group).await?),
             None => names.push(name.clone()),
         }
     }
@@ -60,23 +59,33 @@ pub async fn prune_plan(keep: &[String]) -> Result<Vec<PrunePackage>> {
             .wrap_err("failed to read the rpm database")?,
     );
     let plan = plan(&packages, &names);
-    if !plan.is_empty() {
-        let mut args = vec!["-e", "--test", "--allmatches"];
-        let specs = specs(&plan);
-        args.extend(specs.iter().map(String::as_str));
-        output("rpm", &args)
-            .await
-            .wrap_err("removing the undeclared packages would break a dependency")?;
-    }
+    check_removal(&plan).await?;
     Ok(plan)
+}
+
+/// Fails when anything outside the plan needs a planned package, since
+/// `dnf remove` would take it too.
+async fn check_removal(plan: &[PrunePackage]) -> Result<()> {
+    if plan.is_empty() {
+        return Ok(());
+    }
+    let mut args = vec!["-e", "--test", "--allmatches"];
+    let specs = specs(plan);
+    args.extend(specs.iter().map(String::as_str));
+    output("rpm", &args)
+        .await
+        .wrap_err("removing the undeclared packages would break a dependency")?;
+    Ok(())
 }
 
 /// Remove the planned packages in one transaction. Without
 /// `clean_requirements_on_remove`, dnf takes nothing beyond the plan.
-pub fn apply_prune_plan(plan: &[PrunePackage]) -> Result<()> {
+pub async fn apply_prune_plan(plan: &[PrunePackage]) -> Result<()> {
     if plan.is_empty() {
         return Ok(());
     }
+    // another transaction may have run while the plan waited to be confirmed
+    check_removal(plan).await?;
     let mut args = [
         "remove",
         "-y",
@@ -120,80 +129,49 @@ struct Group {
     /// has nothing to keep
     found: bool,
     packages: Vec<String>,
-    /// the groups an environment requires
-    groups: Vec<String>,
 }
 
-/// The packages `dnf group install` takes from a group, or from the groups of
-/// an environment: mandatory, default and conditional ones.
+/// The packages `dnf group install` takes from a group: mandatory, default and
+/// conditional ones.
 async fn group_members(group: &str) -> Result<Vec<String>> {
-    let mut queue = vec![group.to_string()];
-    let mut seen = HashSet::new();
-    let mut packages = vec![];
-    while let Some(name) = queue.pop() {
-        if !seen.insert(name.clone()) {
-            continue;
-        }
-        let group = output("dnf", &["-q", "group", "info", &name])
-            .await
-            .map(|out| parse_group_info(&out));
-        let info = match group {
-            Ok(info) if info.found => info,
-            // dnf5 describes environments separately, dnf4 has no such command
-            group => match output("dnf", &["-q", "environment", "info", &name]).await {
-                Ok(out) => parse_group_info(&out),
-                Err(_) => group?,
-            },
-        };
-        if !info.found {
-            bail!("dnf does not know the group {name:?}, so what it keeps is unknown");
-        }
-        packages.extend(info.packages);
-        queue.extend(info.groups);
+    // the same groups mise can install
+    if group.starts_with('^') {
+        bail!("dnf environment groups (@^name) are not supported; use the group ids instead");
     }
-    Ok(packages)
+    let info = parse_group_info(&output("dnf", &["-q", "group", "info", group]).await?);
+    if !info.found {
+        bail!("dnf does not know the group {group:?}, so what it keeps is unknown");
+    }
+    Ok(info.packages)
 }
 
 /// Parse dnf4 (`Mandatory Packages:` followed by indented names) and dnf5
 /// (`Mandatory packages   : name`, continued on `   : name` lines) output.
 fn parse_group_info(output: &str) -> Group {
-    #[derive(Clone, Copy)]
-    enum Section {
-        Packages,
-        Groups,
-        Other,
-    }
     let mut group = Group::default();
-    let mut section = Section::Other;
+    let mut in_packages = false;
     for line in output.lines() {
         let (key, value) = match line.split_once(':') {
             Some((key, value)) => (key.trim(), Some(value.trim())),
             None => (line.trim(), None),
         };
-        if matches!(key, "Id" | "Group" | "Environment Group") {
+        // dnf4 titles an environment `Environment Group:`, which is not one
+        if matches!(key, "Id" | "Group") {
             group.found = true;
         }
         let item = if key.is_empty() {
             value
         } else if let Some(value) = value {
-            section = match key.to_ascii_lowercase().as_str() {
-                "mandatory packages" | "default packages" | "conditional packages" => {
-                    Section::Packages
-                }
-                "mandatory groups" | "required groups" => Section::Groups,
-                _ => Section::Other,
-            };
+            in_packages = matches!(
+                key.to_ascii_lowercase().as_str(),
+                "mandatory packages" | "default packages" | "conditional packages"
+            );
             Some(value)
         } else {
             Some(key)
         };
-        let Some(item) = item.filter(|item| !item.is_empty()) else {
-            continue;
-        };
-        match section {
-            Section::Packages => group.packages.push(item.to_string()),
-            Section::Groups => group.groups.push(item.to_string()),
-            Section::Other => {}
+        if let Some(item) = item.filter(|item| in_packages && !item.is_empty()) {
+            group.packages.push(item.to_string());
         }
     }
     group
@@ -262,8 +240,13 @@ enum Dependency<'a> {
     Name(&'a str),
     All(Vec<Dependency<'a>>),
     Any(Vec<Dependency<'a>>),
-    /// `value if condition else other`, or `unless` with the branches swapped
-    Conditional(Box<Dependency<'a>>, Option<Box<Dependency<'a>>>),
+    /// `value if condition else other`, or `value unless condition else other`
+    Conditional {
+        value: Box<Dependency<'a>>,
+        condition: Box<Dependency<'a>>,
+        unless: bool,
+        other: Option<Box<Dependency<'a>>>,
+    },
 }
 
 impl<'a> Dependency<'a> {
@@ -308,10 +291,16 @@ impl<'a> Dependency<'a> {
             match token {
                 ")" => break,
                 "if" | "unless" => {
-                    next(tokens); // the condition, which nothing has to satisfy
-                    let value = operands.pop().unwrap_or(Self::Name(""));
+                    let unless = token == "unless";
+                    let condition = Box::new(next(tokens));
+                    let value = Box::new(operands.pop().unwrap_or(Self::Name("")));
                     let other = tokens.next_if_eq(&"else").map(|_| Box::new(next(tokens)));
-                    operands.push(Self::Conditional(Box::new(value), other));
+                    operands.push(Self::Conditional {
+                        value,
+                        condition,
+                        unless,
+                        other,
+                    });
                 }
                 "without" => {
                     next(tokens);
@@ -336,7 +325,8 @@ impl<'a> Dependency<'a> {
         match self {
             Self::Name(name) => names.push(name),
             Self::All(all) | Self::Any(all) => all.iter().for_each(|d| d.names(names)),
-            Self::Conditional(value, other) => {
+            // the condition is nothing that has to be installed
+            Self::Conditional { value, other, .. } => {
                 value.names(names);
                 other.iter().for_each(|d| d.names(names));
             }
@@ -348,9 +338,49 @@ impl<'a> Dependency<'a> {
             Self::Name(name) => has(name),
             Self::All(all) => all.iter().all(|d| d.satisfied(has)),
             Self::Any(any) => any.iter().any(|d| d.satisfied(has)),
-            Self::Conditional(value, _) => value.satisfied(has),
+            Self::Conditional {
+                value,
+                condition,
+                unless,
+                other,
+            } => match other {
+                Some(other) if condition.satisfied(has) == *unless => other.satisfied(has),
+                _ => value.satisfied(has),
+            },
         }
     }
+}
+
+/// The other ways dnf lets a package be named: `name.arch`, and `name` with a
+/// version, release, epoch or architecture.
+fn package_specs(package: &LocalPackage) -> Vec<String> {
+    let LocalPackage {
+        name,
+        arch,
+        version: evr,
+        ..
+    } = package;
+    let version_release = evr.split_once(':').map_or(evr.as_str(), |(_, vr)| vr);
+    let without_release = |v: &str| v.rsplit_once('-').map(|(v, _)| v.to_string());
+    let versions = [
+        Some(evr.clone()),
+        Some(version_release.to_string()),
+        without_release(evr),
+        without_release(version_release),
+    ];
+    let mut specs = vec![name.clone()];
+    specs.extend(
+        versions
+            .into_iter()
+            .flatten()
+            .map(|v| format!("{name}-{v}")),
+    );
+    let with_arch = specs
+        .iter()
+        .map(|s| format!("{s}.{arch}"))
+        .collect::<Vec<_>>();
+    specs.extend(with_arch);
+    specs
 }
 
 fn plan(packages: &[LocalPackage], keep: &[String]) -> Vec<PrunePackage> {
@@ -373,14 +403,21 @@ fn plan(packages: &[LocalPackage], keep: &[String]) -> Vec<PrunePackage> {
             .copied()
     };
 
+    let mut by_spec: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, package) in packages.iter().enumerate() {
+        for spec in package_specs(package) {
+            by_spec.entry(spec).or_default().push(i);
+        }
+    }
+
     let mut queue = vec![];
     for name in keep {
         if let Some(named) = by_name.get(name.as_str()) {
             queue.extend(named);
         } else if let Some(provided) = by_provide.get(name.as_str()) {
             queue.extend(provided);
-        } else if let Some((name, arch)) = name.rsplit_once('.') {
-            queue.extend(providers(name).filter(|i| packages[*i].arch == arch));
+        } else if let Some(specified) = by_spec.get(name) {
+            queue.extend(specified);
         }
     }
     queue.extend((0..packages.len()).filter(|i| packages[*i].name.starts_with("kernel")));
@@ -470,6 +507,21 @@ P\tgpg-pubkey\t(none)\t1-1
     }
 
     #[test]
+    fn test_plan_keeps_packages_named_by_full_spec() {
+        for spec in [
+            "stray-1.0",
+            "stray-1.0-1",
+            "stray-1.0-1.x86_64",
+            "stray.x86_64",
+        ] {
+            assert!(
+                !removed(&["app", spec]).contains(&"stray.x86_64".to_string()),
+                "{spec}"
+            );
+        }
+    }
+
+    #[test]
     fn test_parse_dependency() {
         let names = |dependency| {
             let mut names = vec![];
@@ -483,15 +535,26 @@ P\tgpg-pubkey\t(none)\t1-1
             ["a", "b.so()(64bit)", "c", "e"]
         );
         assert_eq!(names("(a unless b)"), ["a"]);
+        let satisfied = |dependency, installed: &[&str]| {
+            Dependency::parse(dependency).satisfied(&|name| installed.contains(&name))
+        };
+        assert!(satisfied("(a unless b else c)", &["b", "c"]));
+        assert!(!satisfied("(a unless b else c)", &["b", "a"]));
+        assert!(satisfied("(a unless b else c)", &["a"]));
+        assert!(satisfied("(a if b else c)", &["c"]));
+        assert!(!satisfied("(a if b else c)", &["b", "c"]));
         // the comparison belongs to the condition, so `else` is still found
         assert_eq!(names("(a >= 1 if b >= 2 else c < 3)"), ["a", "c"]);
     }
 
     #[test]
     fn test_parse_group_info() {
-        let dnf4 = "Environment Group: Server\n Description: An easy server.\n \
-                    Mandatory Groups:\n   Core\n   Standard\n Optional Groups:\n   GNOME\n";
-        assert_eq!(parse_group_info(dnf4).groups, ["Core", "Standard"]);
+        let dnf4 = "Group: Core\n Description: Minimal.\n Mandatory Packages:\n   audit\n   \
+                    bash\n Optional Packages:\n   cvs\n";
+        assert_eq!(parse_group_info(dnf4).packages, ["audit", "bash"]);
+        assert!(
+            !parse_group_info("Environment Group: Server\n Mandatory Groups:\n   Core\n").found
+        );
         let dnf5 = "Id                   : core\nInstalled            : no\n\
                     Mandatory packages   : audit\n                     : bash\n\
                     Default packages     : NetworkManager\n\

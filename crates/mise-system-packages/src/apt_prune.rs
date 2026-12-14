@@ -54,30 +54,37 @@ pub async fn prune_plan(keep: &[String]) -> Result<Vec<PrunePackage>> {
     if plan.is_empty() {
         return Ok(plan);
     }
-    // removing by name must take exactly what was previewed
-    let removal = simulate(&remove_args(&plan)).await?;
+    check_removal(&plan).await?;
+    Ok(plan)
+}
+
+/// Removing by name must take exactly the planned packages.
+async fn check_removal(plan: &[PrunePackage]) -> Result<()> {
+    let removal = simulate(&remove_args(plan)).await?;
     let names = |plan: &[PrunePackage]| plan.iter().map(|p| p.name.clone()).collect::<HashSet<_>>();
-    if names(&removal) != names(&plan) {
+    if names(&removal) != names(plan) {
         let mut differ = names(&removal)
-            .symmetric_difference(&names(&plan))
+            .symmetric_difference(&names(plan))
             .cloned()
             .collect::<Vec<_>>();
         differ.sort();
         bail!(
-            "apt-get remove would not remove the same packages as autoremove, so nothing was \
+            "apt-get remove would not remove exactly the previewed packages, so nothing was \
              removed: {}",
             differ.join(", ")
         );
     }
-    Ok(plan)
+    Ok(())
 }
 
 /// Remove the planned packages in one transaction. Configuration files stay,
 /// as they do for `apt-get remove`.
-pub fn apply_prune_plan(plan: &[PrunePackage]) -> Result<()> {
+pub async fn apply_prune_plan(plan: &[PrunePackage]) -> Result<()> {
     if plan.is_empty() {
         return Ok(());
     }
+    // another transaction may have run while the plan waited to be confirmed
+    check_removal(plan).await?;
     let mut args = vec!["-y".to_string()];
     args.extend(remove_args(plan));
     sudo::run(

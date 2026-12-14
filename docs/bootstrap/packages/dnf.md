@@ -176,7 +176,9 @@ A package stays if any of these holds:
 - the current config or a trusted config mise tracks declares it under `dnf:`, by
   package name, `name.arch`, or a name it provides
 - it is a mandatory, default or conditional member of a declared group
-  (`"dnf:@core"`) or environment (`"dnf:@^server-product-environment"`)
+  (`"dnf:@core"`). Environment groups (`@^name`) are not supported, so list the
+  environment's groups; `dnf environment info` or, on dnf4, `dnf group info`
+  prints them
 - a package that stays requires or recommends it, or it supplements one
 - it is `dnf`, `rpm`, `sudo`, `mise`, the distribution's release package, a
   `kernel*` package, or listed in `/etc/dnf/protected.d`
