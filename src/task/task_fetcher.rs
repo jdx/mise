@@ -4,7 +4,7 @@ use crate::task::task_file_providers::{
     TaskFileArtifact, TaskFileProvider, TaskFileProviders, TaskFileProvidersBuilder,
 };
 use dashmap::DashMap;
-use eyre::Result;
+use eyre::{Result, WrapErr};
 use std::{
     path::PathBuf,
     sync::{
@@ -81,11 +81,13 @@ async fn fetch_artifact(
     trusted: bool,
 ) -> Result<TaskFileArtifact> {
     if trusted {
-        provider.get_local_artifact(source).await
-    } else {
-        mise_util::untrusted_hosts::with_untrusted_url_scope(provider.get_local_artifact(source))
-            .await
+        return provider.get_local_artifact(source).await;
     }
+    mise_util::untrusted_hosts::with_untrusted_url_scope(provider.get_local_artifact(source))
+        .await
+        .wrap_err(
+            "the config that names this file is not trusted, so it was fetched without a netrc login: run `mise trust` if the server needs one",
+        )
 }
 
 /// Set once a command has warned that it left a gated `git::` task file unfetched.

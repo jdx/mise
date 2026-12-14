@@ -69,10 +69,21 @@ assert_contains "MISE_YES=0 mise tasks ls" "a remote docs task"
 assert_no_login "/docs.sh"
 rm -rf mise-tasks
 
-# A trusted config's remote file is fetched with the login, as before.
+# A trusted config's remote file is fetched with the login, as before, and not
+# read from what an untrusted listing cached without it.
+unset MISE_TASK_REMOTE_NO_CACHE
 cat <<EOF >mise.toml
 [tasks.build]
 file = "http://127.0.0.1:${HTTP_PORT}/build.sh"
 EOF
+assert_contains "MISE_YES=0 mise tasks ls" "a remote build task"
+assert_no_login "/build.sh"
 assert_contains "MISE_TRUSTED_CONFIG_PATHS=$PWD MISE_YES=0 mise tasks ls" "a remote build task"
 assert_contains "cat headers/*.json" "$machine_login"
+
+# A file that cannot be fetched without the login says what to do about it.
+cat <<EOF >mise.toml
+[tasks.private]
+file = "http://127.0.0.1:${HTTP_PORT}/missing.sh"
+EOF
+assert_fail_contains "MISE_YES=0 mise tasks ls 2>&1" "it was fetched without a netrc login"
