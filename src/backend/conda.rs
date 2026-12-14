@@ -6,6 +6,7 @@ use crate::backend::static_helpers::{lock_url, with_login_of};
 use crate::backend::{MISE_BINS_DIR, VersionInfo, runtime_path_for_install_path};
 use crate::config::Config;
 use crate::config::Settings;
+use crate::file::ExtractLimit;
 use crate::http::{HTTP, apply_url_replacements};
 use crate::install_context::InstallContext;
 use crate::lockfile::{Lockfile, PlatformInfo};
@@ -864,10 +865,55 @@ impl CondaBackend {
     }
 
     /// Extract a downloaded conda package archive into dest using rattler.
-    async fn extract_package(archive: &std::path::Path, dest: &std::path::Path) -> Result<()> {
+    ///
+    /// rattler writes whatever a package decodes to, so the package is first decoded
+    /// without being written, and refused if that is more than `limit` has left.
+    async fn extract_package(
+        archive: &std::path::Path,
+        dest: &std::path::Path,
+        limit: &mut ExtractLimit,
+    ) -> Result<()> {
+        file::run_blocking(|| Self::count_unpacked(archive, limit))
+            .wrap_err_with(|| format!("failed to extract {}", archive.display()))?;
         rattler_package_streaming::tokio::fs::extract(archive, dest)
             .await
             .map_err(|e| eyre::eyre!("failed to extract {}: {}", archive.display(), e))?;
+        Ok(())
+    }
+
+    /// Reads the package `archive` through the decoders rattler extracts it with, so
+    /// that the tar streams it writes the package's files from count against `limit`.
+    /// Those streams hold every byte rattler writes: it leaves the holes of a sparse
+    /// member as holes and makes a hard link a link.
+    fn count_unpacked(archive: &Path, limit: &mut ExtractLimit) -> Result<()> {
+        use rattler_conda_types::package::CondaArchiveType;
+
+        let mut package = std::fs::File::open(archive)?;
+        let mut sink = std::io::sink();
+        match CondaArchiveType::try_from(archive) {
+            Some(CondaArchiveType::TarBz2) => {
+                let tar = rattler_package_streaming::read::stream_tar_bz2(package).into_inner();
+                std::io::copy(&mut limit.reader(tar), &mut sink)?;
+            }
+            // A zip that rattler reads from front to back. Its `.tar.zst` members
+            // hold the package's files, and rattler reads the others and drops them.
+            Some(CondaArchiveType::Conda) => {
+                while let Some(mut member) = zip::read::read_zipfile_from_stream(&mut package)? {
+                    let is_tar_zst = member
+                        .mangled_name()?
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().ends_with(".tar.zst"));
+                    if is_tar_zst {
+                        let tar = zstd::stream::read::Decoder::new(&mut member)?;
+                        std::io::copy(&mut limit.reader(tar), &mut sink)?;
+                    } else {
+                        std::io::copy(&mut limit.reader(&mut member), &mut sink)?;
+                    }
+                }
+            }
+            // Not a package: rattler refuses it.
+            None => {}
+        }
         Ok(())
     }
 
@@ -938,15 +984,19 @@ impl CondaBackend {
     /// through the links of the packages before it. The symlinks of a package are
     /// therefore linked first and the whole prefix is checked before any of its files
     /// are written, and no package is linked after a check fails.
+    ///
+    /// `limit` is the `extract_max_ratio` limit of the whole install. The solve chooses
+    /// how many packages an environment has, so they share one.
     async fn install_package(
         archive: &Path,
         prefix: &Prefix,
         driver: &InstallDriver,
         python_info: Option<PythonInfo>,
+        limit: &mut ExtractLimit,
     ) -> Result<InstalledPackage> {
         let temp_dir = tempfile::tempdir()?;
         let package_dir = temp_dir.path();
-        Self::extract_package(archive, package_dir).await?;
+        Self::extract_package(archive, package_dir, limit).await?;
         file::ensure_symlinks_stay_within(package_dir).wrap_err_with(|| {
             format!(
                 "refusing to install conda package {}: it has a symlink that leads outside the package",
@@ -1162,11 +1212,14 @@ impl CondaBackend {
         let driver = InstallDriver::default();
 
         let mut packages = Vec::new();
+        let mut limit = ExtractLimit::for_inputs(&downloaded)?;
         for (record, archive) in all_records.iter().zip(downloaded.iter()) {
             let name = record.package_record.name.as_normalized();
             ctx.pr.set_message(format!("installing {name}"));
-            packages
-                .push(Self::install_package(archive, &prefix, &driver, python_info.clone()).await?);
+            let python_info = python_info.clone();
+            let package =
+                Self::install_package(archive, &prefix, &driver, python_info, &mut limit).await?;
+            packages.push(package);
         }
 
         Self::make_bins_executable(&install_path)?;
@@ -1352,11 +1405,14 @@ impl CondaBackend {
         let driver = InstallDriver::default();
 
         let mut packages = Vec::new();
+        let mut limit = ExtractLimit::for_inputs(&downloaded)?;
         for archive in &downloaded {
             let filename = archive.file_name().and_then(|n| n.to_str()).unwrap_or("?");
             ctx.pr.set_message(format!("installing {filename}"));
-            packages
-                .push(Self::install_package(archive, &prefix, &driver, python_info.clone()).await?);
+            let python_info = python_info.clone();
+            let package =
+                Self::install_package(archive, &prefix, &driver, python_info, &mut limit).await?;
+            packages.push(package);
         }
 
         Self::make_bins_executable(&install_path)?;
@@ -2376,6 +2432,7 @@ mod tests {
     use super::{CondaBackend, CondaOptions, CondaPackageInfo, MISE_BINS_DIR, rewrite_request_url};
     #[cfg(unix)]
     use crate::file;
+    use crate::file::ExtractLimit;
     use crate::toolset::ToolVersionOptions;
     use itertools::Itertools;
     use rattler_conda_types::package::{
@@ -3584,10 +3641,104 @@ mod tests {
         file::remove_all(&prefix)?;
         let prefix = Prefix::create(prefix)?;
         let driver = InstallDriver::default();
+        let mut limit = ExtractLimit::of(u64::MAX);
         for archive in archives {
-            CondaBackend::install_package(archive, &prefix, &driver, None).await?;
+            CondaBackend::install_package(archive, &prefix, &driver, None, &mut limit).await?;
         }
         Ok(())
+    }
+
+    /// Writes a conda package of the format `file_name` ends in, holding one file of
+    /// `len` zeroes.
+    fn write_package_of_zeroes(dir: &Path, file_name: &str, len: u64) -> PathBuf {
+        use rattler_conda_types::compression_level::CompressionLevel;
+        use rattler_package_streaming::write::{write_conda_package, write_tar_bz2_package};
+
+        let root = dir.join(format!("{file_name}.d"));
+        let member = root.join("share/zeroes");
+        std::fs::create_dir_all(member.parent().unwrap()).unwrap();
+        std::fs::File::create(&member)
+            .unwrap()
+            .set_len(len)
+            .unwrap();
+        let archive = dir.join(file_name);
+        let out = std::fs::File::create(&archive).unwrap();
+        let level = CompressionLevel::Lowest;
+        if file_name.ends_with(".conda") {
+            let name = file_name.trim_end_matches(".conda");
+            write_conda_package(out, &root, &[member], level, None, name, None, None).unwrap();
+        } else {
+            write_tar_bz2_package(out, &root, &[member], level, None, None).unwrap();
+        }
+        archive
+    }
+
+    /// rattler unpacks a package to whatever size it decodes to, so one that decodes
+    /// to more than `extract_max_ratio` allows is refused before rattler is given it.
+    #[tokio::test]
+    async fn extract_package_refuses_a_package_over_the_extract_limit() {
+        const MIB: u64 = 1024 * 1024;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        for file_name in ["zeroes-1.0-0.tar.bz2", "zeroes-1.0-0.conda"] {
+            let archive = write_package_of_zeroes(dir, file_name, 4 * MIB);
+            assert!(archive.metadata().unwrap().len() < MIB / 4, "{file_name}");
+
+            let dest = dir.join(format!("{file_name}.over"));
+            let mut limit = ExtractLimit::of(MIB);
+            let err = CondaBackend::extract_package(&archive, &dest, &mut limit)
+                .await
+                .unwrap_err();
+            let err = format!("{err:#}");
+            assert!(
+                err.contains(
+                    "unpacked size exceeds 1048576 bytes, the limit set by the extract_max_ratio setting"
+                ),
+                "{file_name}: {err}"
+            );
+            assert!(!dest.exists(), "{file_name}");
+
+            // Within the limit, rattler extracts it as before.
+            let dest = dir.join(format!("{file_name}.within"));
+            let mut limit = ExtractLimit::of(8 * MIB);
+            CondaBackend::extract_package(&archive, &dest, &mut limit)
+                .await
+                .unwrap();
+            let unpacked = dest.join("share/zeroes").metadata().unwrap().len();
+            assert_eq!(unpacked, 4 * MIB, "{file_name}");
+        }
+    }
+
+    /// The solve chooses how many packages are installed, so the limit is that of
+    /// the install: packages that each fit can be over it together.
+    #[tokio::test]
+    async fn extract_package_counts_the_packages_of_an_install_together() {
+        const MIB: u64 = 1024 * 1024;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let first = write_package_of_zeroes(dir, "first-1.0-0.conda", MIB);
+        let second = write_package_of_zeroes(dir, "second-1.0-0.tar.bz2", MIB);
+
+        let mut limit = ExtractLimit::of(MIB + MIB / 2);
+        CondaBackend::extract_package(&first, &dir.join("first"), &mut limit)
+            .await
+            .unwrap();
+        let err = CondaBackend::extract_package(&second, &dir.join("second"), &mut limit)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unpacked size exceeds 1572864 bytes"),
+            "{err:#}"
+        );
+        assert!(!dir.join("second").exists());
+
+        // The limit `install_fresh` and `install_locked` make allows both.
+        let mut limit = ExtractLimit::for_inputs([&first, &second]).unwrap();
+        for (archive, dest) in [(&first, "first-default"), (&second, "second-default")] {
+            CondaBackend::extract_package(archive, &dir.join(dest), &mut limit)
+                .await
+                .unwrap();
+        }
     }
 
     /// Tools from different channels share the lockfile's `conda-packages` section, so a

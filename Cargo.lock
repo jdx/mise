@@ -13185,7 +13185,9 @@ dependencies = [
 name = "vfox"
 version = "2026.7.2"
 dependencies = [
+ "bzip2",
  "env_logger",
+ "flate2",
  "glob",
  "homedir",
  "http",
@@ -13200,6 +13202,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -13208,6 +13211,7 @@ dependencies = [
  "usage-rs",
  "wiremock",
  "xx",
+ "xz2",
  "zip",
 ]
 

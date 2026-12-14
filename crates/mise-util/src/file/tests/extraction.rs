@@ -907,6 +907,57 @@ fn test_extract_limit_follows_the_input_size_and_the_setting() {
     assert_eq!(limit.unwrap(), u64::MAX);
 }
 
+#[test]
+fn test_extract_limit_is_shared_by_its_readers() {
+    let read = |limit: &mut ExtractLimit, len| {
+        std::io::copy(
+            &mut limit.reader(std::io::repeat(0).take(len)),
+            &mut std::io::sink(),
+        )
+    };
+
+    let mut limit = ExtractLimit::of(10);
+    assert_eq!(read(&mut limit, 6).unwrap(), 6);
+    assert_eq!(read(&mut limit, 4).unwrap(), 4);
+    // Neither reader is over the limit alone.
+    let err = read(&mut limit, 1).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "unpacked size exceeds 10 bytes, the limit set by the extract_max_ratio setting"
+    );
+}
+
+#[test]
+fn test_extract_limit_for_inputs_is_that_of_their_combined_size() {
+    let _lock = crate::testing::lock_ignoring_poison(&crate::testing::SETTINGS_LOCK);
+    let dir = tempfile::tempdir().unwrap();
+    let paths = ["a.tar.gz", "b.tar.gz"].map(|name| dir.path().join(name));
+    for path in &paths {
+        File::create(path)
+            .unwrap()
+            .set_len(EXTRACT_MIN_LIMIT)
+            .unwrap();
+    }
+    let read = |limit: &mut ExtractLimit, len| {
+        std::io::copy(
+            &mut limit.reader(std::io::repeat(0).take(len)),
+            &mut std::io::sink(),
+        )
+    };
+
+    let mut limit = ExtractLimit::for_inputs(&paths).unwrap();
+    read(&mut limit, 200 * EXTRACT_MIN_LIMIT).unwrap();
+    assert!(read(&mut limit, 1).is_err());
+
+    // Small archives share one minimum, however many there are.
+    for path in &paths {
+        File::create(path).unwrap();
+    }
+    let mut limit = ExtractLimit::for_inputs(&paths).unwrap();
+    read(&mut limit, EXTRACT_MIN_LIMIT).unwrap();
+    assert!(read(&mut limit, 1).is_err());
+}
+
 /// One byte more of zeroes than a small download may unpack to.
 fn bomb_payload() -> impl Read {
     std::io::repeat(0).take(EXTRACT_MIN_LIMIT + 1)

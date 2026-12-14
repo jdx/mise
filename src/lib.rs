@@ -156,6 +156,10 @@ pub fn register_util_hooks() {
     );
     mise_ui::set_interrupt_hook(vfox::cancel_http_requests);
     vfox::set_http_timeout(|| config::Settings::get().http_timeout());
+    // Zero or less is no limit, as for the archives mise unpacks itself.
+    vfox::set_extract_max_ratio(|| {
+        u64::try_from(config::Settings::get().extract_max_ratio).unwrap_or(0)
+    });
     mise_ui::progress_report::set_longest_plugin_name(|| {
         backend::list()
             .into_iter()
