@@ -337,3 +337,20 @@ EOF2
 assert_contains "cd b && CALLER_SECRET=caller-private-value mise uninstall dummy@1.0.0 2>&1" "CALLER="
 (cd a && CALLER_SECRET=caller-private-value mise install)
 assert_not_contains "cd b && CALLER_SECRET=caller-private-value mise uninstall dummy@1.0.0 2>&1" "caller-private-value"
+
+# a later `tools = true` entry is redacted by its own rules, whatever an earlier entry
+# excluded or unset
+cat <<'EOF2' >a/mise.toml
+[[env]]
+REPLACED = { value = "public", redact = false }
+UNSET_FIRST = false
+[[env]]
+REPLACED = { value = "replaced-private-value", tools = true, redact = true }
+UNSET_FIRST = { value = "reassigned-private-value", tools = true, redact = true }
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "GOT=$REPLACED $UNSET_FIRST"' }
+EOF2
+(cd a && mise trust && mise install)
+assert_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "GOT="
+(cd a && mise install)
+assert_not_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "private-value"
