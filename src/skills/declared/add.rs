@@ -961,12 +961,14 @@ async fn not_at_root(
 }
 
 /// The skill directory `dir` as a path to give on the command line, where one
-/// that ends in `SKILL.md` is read as the file of the directory above it.
+/// that ends in `SKILL.md` is read as the file of the directory above it, and
+/// one with a space needs quotes.
 fn as_argument(dir: &str) -> String {
-    match skill_path(dir) == dir {
+    let path = match skill_path(dir) == dir {
         true => dir.to_string(),
         false => format!("{dir}/SKILL.md"),
-    }
+    };
+    shell_words::quote(&path).into_owned()
 }
 
 /// Put the config file back as it was before the save, which wrote to
@@ -1277,6 +1279,7 @@ mod tests {
         assert_eq!(as_argument("pkg/deep"), "pkg/deep");
         assert_eq!(as_argument("pkg/SKILL.md"), "pkg/SKILL.md/SKILL.md");
         assert_eq!(skill_path(&as_argument("pkg/SKILL.md")), "pkg/SKILL.md");
+        assert_eq!(as_argument("pkg/my skill"), "'pkg/my skill'");
         assert!(!addable("github:o/r", "pkg/a\\b", None));
     }
 
