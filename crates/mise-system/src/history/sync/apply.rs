@@ -1574,8 +1574,10 @@ fn hold_reason(
             "local file changed since planning; save or resolve it first".into(),
         ));
     }
-    // an incoming configuration file must at least parse
+    // an incoming configuration file must at least parse, unless it is
+    // kept as it is here and never written
     if step.pending.configuration
+        && !step.keep
         && step.path.extension().is_some_and(|ext| ext == "toml")
         && let Some((_, oid)) = &step.pending.object
     {

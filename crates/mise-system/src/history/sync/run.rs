@@ -906,11 +906,16 @@ fn prepare(
     // configuration itself is unchanged or deliberately not tracked.
     if plans.iter().any(|plan| plan.apply.is_some()) {
         let validation = (|| -> Result<()> {
-            let prospective = super::preflight::prospective(repo, state_dir, tracked, &plans)?;
+            let prospective = super::preflight::prospective(
+                repo,
+                state_dir,
+                tracked,
+                &as_written(status, &plans),
+            )?;
             plans = reconcile_set(&prospective)?;
             apply_resolutions(repo, status, shared, upstream, &mut plans)?;
             reconcile::skip_pointer_applications(&mut plans, shared);
-            super::preflight::sources(repo, &prospective, &plans)
+            super::preflight::sources(repo, &prospective, &as_written(status, &plans))
         })();
         if let Err(error) = validation {
             status.validation_error = Some(format!("{error:#}"));
@@ -955,6 +960,26 @@ fn repository_conflict(status: &mut SyncStatus, error: &eyre::Report) {
         remote: None,
         base: None,
     }];
+}
+
+/// The plans as they change this machine's files: a file kept over an
+/// adoption stays as it is, so the repository's version it records is
+/// never written here and is not validated as incoming.
+fn as_written(status: &SyncStatus, plans: &[PathPlan]) -> Vec<PathPlan> {
+    plans
+        .iter()
+        .cloned()
+        .map(|mut plan| {
+            if status
+                .resolutions
+                .get(&plan.branch_path)
+                .is_some_and(|choice| choice.keep_live)
+            {
+                plan.apply = None;
+            }
+            plan
+        })
+        .collect()
 }
 
 fn apply_resolutions(
@@ -1056,7 +1081,13 @@ fn apply_resolutions(
             continue;
         };
         let mut kind = None;
+        let kept = status
+            .resolutions
+            .get(&plan.branch_path)
+            .is_some_and(|choice| choice.keep_live);
+        // a kept file is never written, so its incoming version need not parse
         if let Some((_, oid)) = incoming
+            && !kept
             && is_configuration(&plan.branch_path)
             && path.extension().is_some_and(|ext| ext == "toml")
             && toml::from_str::<toml::Value>(&String::from_utf8_lossy(&repo.cat_object(oid)?))

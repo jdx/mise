@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# A configuration file kept with `--keep-local` while adopting is never
+# written, so a version in the repository that does not parse does not stop
+# the adoption.
+require_cmd git
+require_cmd jq
+export MISE_HISTORY_NOTIFY=false
+origin="$PWD/config-origin.git"
+git init -q --bare -b main "$origin"
+echo shared-input >~/.input
+assert_succeed "mise dot track ~/.input ~/.config/mise/config.toml --yes"
+assert_succeed "mise dot origin set file://$origin --sync manual --yes"
+# committed straight into the repository, as no mise would save it
+git clone -q "$origin" "$PWD/broken-client"
+echo 'not = = toml' >>"$PWD/broken-client/config/config.toml"
+git -C "$PWD/broken-client" -c user.name=test -c user.email=test@example.com commit -qam 'invalid config'
+git -C "$PWD/broken-client" push -q origin main
+
+home="$(dirname "$HOME")/e"
+mkdir -p "$home/.config/mise"
+cat >"$home/.config/mise/config.toml" <<'TOML'
+[dotfiles]
+"~/.input" = { mode = "track" }
+"~/.config/mise/config.toml" = { mode = "track" }
+TOML
+kept="$(cat "$home/.config/mise/config.toml")"
+machine() {
+  (
+    cd "$home" || exit
+    env HOME="$home" XDG_CONFIG_HOME="$home/.config" MISE_CONFIG_DIR="$home/.config/mise" \
+      MISE_STATE_DIR="$home/.local/state/mise" MISE_DATA_DIR="$home/.local/share/mise" \
+      MISE_CACHE_DIR="$home/.cache/mise" MISE_TRUSTED_CONFIG_PATHS="$home" mise "$@"
+  )
+}
+export home
+export -f machine
+
+plan="$(machine bootstrap --adopt "file://$origin" --take-remote-all --keep-local "$home/.config/mise/config.toml" --dry-run --json --only dotfiles 2>/dev/null)"
+assert "jq -r '.paths[] | select(.path == \"$home/.config/mise/config.toml\") | .action' <<<'$plan'" "keep"
+assert "jq -r '.paths[] | select(.path == \"$home/.input\") | .action' <<<'$plan'" "create"
+assert_succeed "machine bootstrap --adopt file://$origin --take-remote-all --keep-local $home/.config/mise/config.toml --yes --only dotfiles"
+assert "cat $home/.config/mise/config.toml" "$kept"
+assert "cat $home/.input" "shared-input"
