@@ -1,5 +1,7 @@
-//! Register lazy completion loaders in activated shells. Reading a manifest here
-//! never executes a publisher's generator; that remains a tab-completion action.
+//! Register lazy completion loaders in activated shells, for the commands a packslip
+//! release ships a completion for and those `[completions]` declares one for. Nothing
+//! here executes a publisher's generator or a declared command; that remains a
+//! tab-completion action.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -73,7 +75,7 @@ pub(crate) fn clear(shell: &str) -> &'static str {
     }
 }
 
-pub fn activate(config: &Arc<Config>, ts: &Toolset, shell: &str) -> String {
+pub async fn activate(config: &Arc<Config>, ts: &Toolset, shell: &str) -> String {
     let Some(completion_shell) = Shell::from_name(shell) else {
         return String::new();
     };
@@ -105,27 +107,20 @@ pub fn activate(config: &Arc<Config>, ts: &Toolset, shell: &str) -> String {
             completion_shell.as_str(),
             artifact.as_ref(),
         ) {
-            if safe_command(name) {
+            if mise_config::completions::is_command_name(name) {
                 commands.insert(name.to_string());
             }
         }
     }
+    // What `[completions]` declares for a command replaces what the release ships for it.
+    crate::tool_completions::select_commands(config, ts, completion_shell.as_str(), &mut commands)
+        .await;
     registration(
         shell,
         completion_shell,
         &commands,
         Settings::get().packslip.compinit,
     )
-}
-
-fn safe_command(command: &str) -> bool {
-    command
-        .bytes()
-        .next()
-        .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_')
-        && command
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"_-.+".contains(&c))
 }
 
 /// `compinit` is whether zsh may run `compinit -i` itself when `compdef` is
@@ -299,7 +294,7 @@ mod tests {
     #[test]
     fn manifest_command_names_cannot_inject_shell_code() {
         for command in ["hk", "my-tool", "g++", "tool.exe"] {
-            assert!(safe_command(command));
+            assert!(mise_config::completions::is_command_name(command));
         }
         for command in [
             "",
@@ -310,7 +305,7 @@ mod tests {
             "tool\n",
             "-tool",
         ] {
-            assert!(!safe_command(command));
+            assert!(!mise_config::completions::is_command_name(command));
         }
     }
 }

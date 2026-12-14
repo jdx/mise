@@ -9,7 +9,8 @@ Tools installed with the [packslip backend](/dev-tools/backends/packslip.html)
 can ship man pages, shell completions, and agent skills that follow the tool
 version active in each project. The publisher declares them in the release
 manifest. Install the tool with a `packslip:` identifier to get them; an
-installation from another backend does not have them.
+installation from another backend does not have them, apart from the
+completions you [declare for it](#declared-completions).
 
 ## Man pages
 
@@ -106,6 +107,74 @@ but not at shell startup. Static completion files are read in place, without
 writing a cache, so they also work from read-only or shared installs.
 [`packslip.exec`](/configuration/settings.html#packslip.exec) applies only
 during installation; it does not stop on-demand completion generation.
+
+### Completions for tools from other backends {#declared-completions}
+
+A tool installed with another backend, such as `aqua:` or `github:`, has no
+manifest to declare its completions. `[completions]` declares them instead: for
+each command, the command line that prints its completion script. It is
+experimental, so turn on
+[`experimental`](/configuration/settings.html#experimental) first.
+
+```toml
+[settings]
+experimental = true
+
+[tools]
+kubectl = "1.35"
+
+[completions]
+kubectl = "kubectl completion {shell}"
+```
+
+With [mise activated](/shell-setup.html), `kubectl` then completes as a packslip
+tool does: mise registers a loader while a tool that provides `kubectl` is
+active, completes with the version active in the current directory, and removes
+the registration when you leave the project. Without activation,
+`mise completion zsh --tool kubectl --install` installs a completion file as in
+[manual setup](#manual-setup-without-shell-activation).
+
+Each key is a command, not a tool, and an entry does nothing until an active
+tool provides that command. So you can declare the commands you use once, in
+your global config, and each completes in the projects that have its tool.
+Files combine per command and the nearest file wins, so a project can replace
+an entry of your global config.
+
+`{shell}` stands for `bash`, `zsh`, `fish`, or `powershell`. When the command
+does not print a script for all four, list the shells it supports. In the other
+shells mise registers nothing for the command, so they keep the completion they
+already had:
+
+```toml
+[settings]
+experimental = true
+
+[completions]
+scw = { run = "scw autocomplete script shell={shell}", shells = ["bash", "zsh", "fish"] }
+```
+
+`false` turns a command's completions off, whether a parent config declares
+them or a packslip release ships them:
+
+```toml
+[settings]
+experimental = true
+
+[completions]
+kubectl = false
+```
+
+A declared command takes the place of the completion a packslip release ships
+for the same command and shell.
+
+mise runs the command when the shell completes `kubectl`, not at a prompt or
+while registering the loader, and caches the script it prints for that version
+of the tool. It does not pass the command to a shell. It splits the line into
+words and runs the first word, which must be an executable of the tool that
+provides the completed command, in a temporary directory with no stdin and
+under the [limits of a publisher's command](#resource-selection-and-command-execution).
+[Safe mode](/security.html#safe-mode) ignores `[completions]` in project
+config.
 
 ## Skills
 
@@ -748,7 +817,7 @@ full selection rules for publishers.
 
 | Symptom                                        | Next step                                                                                                                                                                              |
 | ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Tool was installed through another backend     | Check `mise ls`, then install with an explicit `packslip:` identifier from a release that declares the resource.                                                                       |
+| Tool was installed through another backend     | Check `mise ls`, then install with an explicit `packslip:` identifier from a release that declares the resource, or [declare its completion](#declared-completions).                   |
 | No completion declared                         | Confirm the release supports your shell and executable. If it does not, the publisher must add a completion or CLI spec.                                                               |
 | `--install` rejects a tool identifier          | Pass the executable name, such as `hk`, instead of `packslip:github.com/jdx/hk`.                                                                                                       |
 | A completion file already exists               | Inspect the existing file before replacing it with `--force`.                                                                                                                          |

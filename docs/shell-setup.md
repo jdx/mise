@@ -281,8 +281,8 @@ fpath=(~/.zfunc $fpath)
 autoload -Uz compinit && compinit
 ```
 
-These scripts complete mise itself. For commands installed through the packslip
-backend, see [tool completions and skills](/dev-tools/packslip-resources.html).
+These scripts complete mise itself. For the commands of the tools mise
+installs, see [tool completions and skills](/dev-tools/packslip-resources.html#completions).
 
 ## Verify the setup {#verify}
 

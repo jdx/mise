@@ -7230,6 +7230,52 @@
         ]
       }
     },
+    "completions": {
+      "type": "object",
+      "description": "[experimental] shell completions for commands that active tools provide, keyed by the command; registered while the tool is active, in shells mise is activated in",
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "type": "string",
+            "description": "command that prints the completion script, starting with one of the tool's own executables; mise runs it without a shell when the command is completed, and {shell} stands for bash, zsh, fish or powershell",
+            "minLength": 1,
+            "pattern": ".*\\S.*"
+          },
+          {
+            "type": "boolean",
+            "description": "false registers no completion for the command, not the one a parent config declares nor the one a packslip release ships",
+            "const": false
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "run": {
+                "type": "string",
+                "description": "command that prints the completion script, starting with one of the tool's own executables; mise runs it without a shell when the command is completed, and {shell} stands for bash, zsh, fish or powershell",
+                "minLength": 1,
+                "pattern": ".*\\S.*"
+              },
+              "shells": {
+                "type": "array",
+                "description": "the shells the command prints a script for; every shell mise completes in when omitted",
+                "items": {
+                  "type": "string",
+                  "description": "a shell mise registers completions in",
+                  "enum": ["bash", "zsh", "fish", "powershell"]
+                },
+                "minItems": 1,
+                "uniqueItems": true
+              }
+            },
+            "required": ["run"]
+          }
+        ]
+      },
+      "propertyNames": {
+        "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.+-]*$"
+      }
+    },
     "env": {
       "description": "environment variables to set",
       "oneOf": [
