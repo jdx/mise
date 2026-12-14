@@ -710,8 +710,7 @@ async fn wait_for_descendants(command: CommandId, deadline: Instant) {
 
 /// [`wait_for_descendants`], for a command run without a runtime.
 #[cfg(unix)]
-fn wait_for_descendants_blocking(command: CommandId) {
-    let deadline = Instant::now() + PIPE_DRAIN_TIMEOUT;
+fn wait_for_descendants_blocking(command: CommandId, deadline: Instant) {
     while has_stopping_descendants(command) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(50));
     }
@@ -797,7 +796,11 @@ fn process_table() -> Vec<ProcessEntry> {
 #[cfg(all(unix, not(target_os = "linux")))]
 fn process_table() -> Vec<ProcessEntry> {
     let Ok(output) = std::process::Command::new("/bin/ps")
-        .args(["-A", "-o", "pid=,ppid=,pgid=,state=,lstart="])
+        // One `-o` each: the BSDs read all that follows the first `=` as that
+        // column's header.
+        .arg("-A")
+        .args(["-o", "pid=", "-o", "ppid=", "-o", "pgid="])
+        .args(["-o", "state=", "-o", "lstart="])
         .stderr(Stdio::null())
         .output()
     else {
@@ -2185,6 +2188,11 @@ impl<'a> CmdLineRunner<'a> {
         }
         // Removed after rx loop drains (not inside ExitStatus arm) so kill_all
         // can still reach this PID while output is being processed.
+        #[cfg(unix)]
+        wait_for_descendants_blocking(
+            command,
+            drain_deadline.unwrap_or_else(|| Instant::now() + PIPE_DRAIN_TIMEOUT),
+        );
         unregister_running_pid(command);
         if let Some(g) = &timeout_guard {
             g.cancel();
@@ -2819,7 +2827,7 @@ impl<'a> CmdLineRunner<'a> {
         let timed_out_by_exit = timed_out_at_exit(timeout_guard.as_ref());
         // Before it is unregistered, which forgets what it left running.
         #[cfg(unix)]
-        wait_for_descendants_blocking(command);
+        wait_for_descendants_blocking(command, Instant::now() + PIPE_DRAIN_TIMEOUT);
         // Also forgets its Windows job.
         drop(running);
         if let Some(g) = &timeout_guard {

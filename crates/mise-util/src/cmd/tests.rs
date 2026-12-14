@@ -1305,7 +1305,13 @@ fn only_the_recorded_processes_are_killed_once_a_pid_is_taken_over() {
     super::kill_recorded_descendants(command);
     super::STOPPING_DESCENDANTS.lock().unwrap().remove(&command);
     let status = recorded.wait().unwrap();
-    let spared = reused.try_wait().unwrap().is_none();
+    // A signal takes a moment to end a process, so watch it for a while.
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut spared = true;
+    while spared && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        spared = reused.try_wait().unwrap().is_none();
+    }
     let _ = reused.kill();
     let _ = reused.wait();
     assert_eq!(
