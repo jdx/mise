@@ -1377,11 +1377,11 @@ impl Upgrade {
             });
         let user_requests = user_outdated
             .into_iter()
-            .map(|outdated| outdated.tool_request.clone())
+            .map(recorded_request)
             .collect::<Vec<_>>();
         let system_requests = system_outdated
             .into_iter()
-            .map(|outdated| outdated.tool_request.clone())
+            .map(recorded_request)
             .collect::<Vec<_>>();
 
         let mut successful_versions = vec![];
@@ -2030,6 +2030,14 @@ impl Upgrade {
         };
         backend.latest_version_unfiltered(config, query).await
     }
+}
+
+/// The request to install for an outdated tool. The upgrade writes it to the
+/// lockfile even when it came from a `tool@version` argument.
+fn recorded_request(outdated: &OutdatedInfo) -> ToolRequest {
+    let mut request = outdated.tool_request.clone();
+    request.record_in_lockfile();
+    request
 }
 
 /// Upgrade one tool within its global config request, for `auto_update`. Only

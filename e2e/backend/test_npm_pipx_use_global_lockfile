@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+require_cmd python3
+
+# With a global lockfile, the graph generate mode records after an install is
+# part of the install directory's name, so `mise use -g` has to resolve it first.
+export MISE_LOCKFILE_MODE=generate
+export MISE_PYTHON_COMPILE=0
+export MISE_PYTHON_GITHUB_ATTESTATIONS=0
+export MISE_HIDE_PROGRESS=1
+
+mise use -g node@24 python@3.12 uv@latest
+mise lock --global
+
+mise use -g npm:cowsay@1.6.0
+assert_contains "cat '$MISE_CONFIG_DIR/mise.lock'" 'path = "locks/npm-cowsay/1.6.0"'
+assert_not_contains "mise ls npm:cowsay" "(missing)"
+assert_contains "mise -C '$HOME' exec -- cowsay --version" "1.6.0"
+assert_fail "test -e '$MISE_DATA_DIR/installs/npm-cowsay/1.6.0' -a ! -L '$MISE_DATA_DIR/installs/npm-cowsay/1.6.0'"
+
+mise use -g pipx:pycowsay@0.0.0.2
+assert_contains "cat '$MISE_CONFIG_DIR/mise.lock'" 'path = "locks/pipx-pycowsay/0.0.0.2"'
+assert_not_contains "mise ls pipx:pycowsay" "(missing)"
+assert_contains "mise -C '$HOME' exec -- pycowsay hi" "hi"
+assert_fail "test -e '$MISE_DATA_DIR/installs/pipx-pycowsay/0.0.0.2' -a ! -L '$MISE_DATA_DIR/installs/pipx-pycowsay/0.0.0.2'"
+
+# A version already installed without a graph is installed again with one
+# rather than locked to a directory that does not exist.
+MISE_LOCKFILE=0 mise -C "$HOME" exec npm:cowsay@1.5.0 -- cowsay --version
+mise use -g npm:cowsay@1.5.0
+assert_not_contains "mise ls npm:cowsay" "(missing)"
+assert_contains "mise -C '$HOME' exec -- cowsay --version" "1.5.0"
+
+MISE_LOCKFILE=0 mise -C "$HOME" exec pipx:pycowsay@0.0.0.1 -- pycowsay hi
+mise use -g pipx:pycowsay@0.0.0.1
+assert_not_contains "mise ls pipx:pycowsay" "(missing)"
+assert_contains "mise -C '$HOME' exec -- pycowsay hi" "hi"
+
+# With a uv too old to resolve a graph, the install falls back to the version
+# alone, so a working one is kept rather than rebuilt.
+mise use -g uv@0.8.5
+MISE_LOCKFILE=0 mise -C "$HOME" exec pipx:pycowsay@0.0.0.2 -- pycowsay hi
+touch "$MISE_DATA_DIR/installs/pipx-pycowsay/0.0.0.2/kept"
+mise use -g pipx:pycowsay@0.0.0.2
+assert_succeed "test -e '$MISE_DATA_DIR/installs/pipx-pycowsay/0.0.0.2/kept'"
+assert_contains "mise -C '$HOME' exec -- pycowsay hi" "hi"
+
+# `indexes` only reaches uv through a graph, so that fallback cannot keep an
+# install made without it.
+sed 's|^"pipx:pycowsay" = .*|"pipx:pycowsay" = { version = "0.0.0.2", indexes = [{ name = "other", url = "https://pypi.org/simple/" }] }|' \
+  "$MISE_CONFIG_DIR/config.toml" >config.indexes
+cp "$MISE_CONFIG_DIR/config.toml" config.plain
+cp config.indexes "$MISE_CONFIG_DIR/config.toml"
+assert_fail "mise -C '$HOME' install pipx:pycowsay"
+cp config.plain "$MISE_CONFIG_DIR/config.toml"
+
+# A config file `mise use` has yet to create is already under its root's
+# `tool_config.locked`, so the lockfile will not record a graph: install none.
+mkdir locked-root
+printf '[tool_config]\nlocked = true\n' >locked-root/mise.toml
+echo 'lockfile_version = 5' >locked-root/mise.local.lock
+mise -C locked-root use -p mise.local.toml npm:cowsay@1.4.0
+assert_not_contains "cat locked-root/mise.local.lock" "cowsay"
+assert_fail "compgen -G '$MISE_DATA_DIR/installs/npm-cowsay/1.4.0~aube~*'"
+
+# The same for the global config.toml a first `mise use -g` creates, which
+# discovery does not list until it exists.
+export MISE_CONFIG_DIR="$HOME/locked-global"
+mkdir -p "$MISE_CONFIG_DIR/conf.d" node-project
+printf '[tool_config]\nlocked = true\n' >"$MISE_CONFIG_DIR/conf.d/locked.toml"
+echo 'lockfile_version = 5' >"$MISE_CONFIG_DIR/mise.lock"
+printf '[tools]\nnode = "24"\n' >node-project/mise.toml
+mise -C node-project install node
+mise -C node-project use -g npm:cowsay@1.3.0
+assert_not_contains "cat '$MISE_CONFIG_DIR/mise.lock'" "cowsay"
+assert_fail "compgen -G '$MISE_DATA_DIR/installs/npm-cowsay/1.3.0~aube~*'"
+
+# A folder linked into `conf.d` is its own root, also when a new file in it is
+# written through the path outside `conf.d`.
+export MISE_CONFIG_DIR="$HOME/fragment-global"
+mkdir -p "$MISE_CONFIG_DIR/conf.d" "$HOME/fragment"
+ln -s "$HOME/fragment" "$MISE_CONFIG_DIR/conf.d/tools"
+printf '[tool_config]\nlocked = true\n' >"$HOME/fragment/mise.toml"
+echo 'lockfile_version = 5' >"$HOME/fragment/mise.local.lock"
+echo 'lockfile_version = 5' >"$MISE_CONFIG_DIR/mise.local.lock"
+echo 'lockfile_version = 5' >"$HOME/fragment/mise.lock"
+echo 'lockfile_version = 5' >"$MISE_CONFIG_DIR/mise.lock"
+mise -C node-project use -p "$HOME/fragment/mise.local.toml" npm:cowsay@1.2.0
+assert_fail "compgen -G '$MISE_DATA_DIR/installs/npm-cowsay/1.2.0~aube~*'"

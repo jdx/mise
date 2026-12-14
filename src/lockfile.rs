@@ -18,6 +18,7 @@ use crate::file;
 use crate::file::display_path;
 use crate::path::PathExt;
 use crate::platform::Platform;
+use crate::toolset::tool_request::LockfileScope;
 use crate::toolset::{ToolRequest, ToolSource, ToolVersion, ToolVersionOptions, Toolset};
 use crate::ui::style::display_path_escaped;
 use eyre::{Report, Result, WrapErr, bail, eyre};
@@ -8586,6 +8587,60 @@ pub(crate) fn version_for_request(config: &Config, request: &ToolRequest) -> Res
     Ok(Some(
         lockfile.entry_lockfile_version(&request.ba().short, &entry),
     ))
+}
+
+/// Whether `tv` is a command-line request that no lockfile will record, such as
+/// `mise exec tool@version` or `mise install tool@version`. Only the commands
+/// that mark a request as recorded write an argument to a lockfile.
+///
+/// A dependency graph is part of the install directory's name, and later
+/// lookups only learn of it from the lockfile. So such a request must not take
+/// on a graph from the entry it overrides, or from `lockfile = true`: what it
+/// installs would be missing right away.
+pub(crate) fn is_one_off_request(tv: &ToolVersion) -> bool {
+    !tv.resolved_from_lockfile()
+        && matches!(tv.request.source(), ToolSource::Argument)
+        && !matches!(tv.request.lockfile_scope(), LockfileScope::Recorded(_))
+}
+
+/// Whether generate mode records a dependency graph for `tv` once it is
+/// installed, in a lockfile that already exists.
+///
+/// That pass adds a graph to every `npm:` and `pypi:` entry it writes, and a
+/// graph is part of the install directory's name. The installer has to resolve
+/// it first, or what it installs is missing as soon as the lockfile is written.
+/// Creating a project lockfile is the callers' `lockfile = true` rule.
+pub(crate) fn generation_will_lock_graph(config: &Config, tv: &ToolVersion) -> Result<bool> {
+    let settings = Settings::get();
+    if tv.resolved_from_lockfile()
+        || !settings.lockfile_enabled()
+        || !settings.generate_lockfiles()
+        || settings.locked
+    {
+        return Ok(false);
+    }
+    // Only tools a config file declares are locked: not arguments, and tool
+    // stubs keep their own entries.
+    // The request's own source, not `lockfile_source`: an argument that
+    // overrides a configured tool borrows that tool's lockfile to read from.
+    let source @ (ToolSource::MiseToml(_)
+    | ToolSource::MiseTomlDaemon(_)
+    | ToolSource::IdiomaticVersionFile(_)) = tv.request.source()
+    else {
+        return Ok(false);
+    };
+    // `mise use` installs before it saves a new config file, and the lock pass
+    // that follows applies the policy of that file's root.
+    if source.path().is_some_and(|path| {
+        crate::config::tool_config_locked_once_saved(&config.config_files, path)
+    }) {
+        return Ok(false);
+    }
+    let Some((path, _)) = lockfile_path_for_tool_source(config, source) else {
+        return Ok(false);
+    };
+    Ok(generate::has_previous_file(config, &path)
+        && read_lockfile_for_tool_source(config, source)?.lockfile_version() >= 2)
 }
 
 fn matching_request_bindings<'a>(

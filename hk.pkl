@@ -14,7 +14,7 @@ local linters = new Mapping<String, Step> {
         check_first = false
     }
     // uses builtin oxfmt linter config; run via `mise x` so hk picks up
-    // the mise-pinned oxfmt rather than whatever happens to be on
+    // the mise-locked oxfmt rather than whatever happens to be on
     // PATH (e.g. a Homebrew oxfmt), keeping local and CI in sync.
     ["oxfmt"] = (Builtins.oxfmt) {
       batch = false

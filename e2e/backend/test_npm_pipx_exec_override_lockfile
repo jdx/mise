@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+require_cmd python3
+
+# `mise exec tool@version` overrides a locked version without writing the
+# lockfile, so it must not install under a dependency graph nothing records.
+export MISE_LOCKFILE_MODE=generate
+export MISE_PYTHON_COMPILE=0
+export MISE_PYTHON_GITHUB_ATTESTATIONS=0
+export MISE_HIDE_PROGRESS=1
+
+mise use -g node@24 python@3.12 uv@latest
+mise lock --global
+mise use -g npm:cowsay@1.6.0 pipx:pycowsay@0.0.0.2
+cp "$MISE_CONFIG_DIR/mise.lock" global.lock
+
+assert_contains "mise -C '$HOME' exec npm:cowsay@1.5.0 -- cowsay --version" "1.5.0"
+assert_contains "mise -C '$HOME' exec pipx:pycowsay@0.0.0.1 -- pycowsay hi" "hi"
+assert_succeed "cmp global.lock '$MISE_CONFIG_DIR/mise.lock'"
+
+# The same with a project that creates its own lockfile.
+rm -rf "$MISE_DATA_DIR/installs/npm-cowsay" "$MISE_DATA_DIR/installs/pipx-pycowsay"
+mkdir project
+cd project || exit
+cat >mise.toml <<'TOML'
+[settings]
+lockfile = true
+
+[tools]
+"npm:cowsay" = "1.6.0"
+"pipx:pycowsay" = "0.0.0.2"
+TOML
+mise install
+assert_contains "mise exec npm:cowsay@1.5.0 -- cowsay --version" "1.5.0"
+assert_contains "mise exec pipx:pycowsay@0.0.0.1 -- pycowsay hi" "hi"
+
+# And a tool no config file declares.
+cat >mise.toml <<'TOML'
+[settings]
+lockfile = true
+TOML
+rm -f mise.lock "$MISE_CONFIG_DIR/mise.lock"
+rm -rf "$MISE_DATA_DIR/installs/npm-cowsay" "$MISE_DATA_DIR/installs/pipx-pycowsay"
+cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[tools]
+node = "24"
+python = "3.12"
+uv = "latest"
+TOML
+assert_contains "mise exec npm:cowsay@1.5.0 -- cowsay --version" "1.5.0"
+assert_contains "mise exec pipx:pycowsay@0.0.0.1 -- pycowsay hi" "hi"
+
+# Nor before the project has a lockfile, when nothing pins the declaration.
+for declared in 1.6.0 1; do
+  rm -rf mise.lock "$MISE_DATA_DIR/installs/npm-cowsay"
+  printf '[settings]\nlockfile = true\n\n[tools]\n"npm:cowsay" = "%s"\n' "$declared" >mise.toml
+  assert_contains "mise exec npm:cowsay@1.5.0 -- cowsay --version" "1.5.0"
+  mise install npm:cowsay@1.6.0
+  assert_contains "mise exec npm:cowsay@1.6.0 -- cowsay --version" "1.6.0"
+done
