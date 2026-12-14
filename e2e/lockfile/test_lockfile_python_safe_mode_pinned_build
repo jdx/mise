@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# python-build-standalone rebuilds a version in later releases. Safe mode keeps
+# only the checksum of a project lockfile entry, which must still select the
+# build it pins rather than the newest one.
+
+# Not the newest release holding 3.12.16.
+release=20261201
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64)
+    platform=linux-x64
+    triple=x86_64-unknown-linux-gnu
+    ;;
+  Darwin-arm64)
+    platform=macos-arm64
+    triple=aarch64-apple-darwin
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+
+export MISE_PYTHON_COMPILE=0
+export MISE_PYTHON_PRECOMPILED_FLAVOR=install_only_stripped
+
+base="https://github.com/astral-sh/python-build-standalone/releases/download/$release"
+file="cpython-3.12.16+$release-$triple-install_only_stripped.tar.gz"
+checksum="sha256:$(curl -fsSL "$base/SHA256SUMS" | awk -v f="$file" '$2 == f { print $1 }')"
+
+cat <<TOML >mise.toml
+[tools]
+python = "3.12.16"
+TOML
+cat <<TOML >mise.lock
+[[tools.python]]
+version = "3.12.16"
+backend = "core:python"
+options = { precompiled_flavor = "install_only_stripped" }
+
+[tools.python."platforms.$platform"]
+checksum = "$checksum"
+url = "$base/$file"
+TOML
+
+assert_succeed "MISE_SAFE=1 mise lock --platform $platform"
+assert_contains "cat mise.lock" "$file"
+assert_contains "cat mise.lock" "$checksum"
+
+assert_contains "MISE_SAFE=1 MISE_LOCKED=1 mise install --locked --verbose 2>&1" "$file"
+assert_contains "MISE_SAFE=1 mise x -- python --version" "Python 3.12.16"

@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# aqua.registries and url_replacements combine across config files.
+
+# The harness forwards this from the caller, and it would override the files.
+unset MISE_URL_REPLACEMENTS
+
+mkdir -p "$MISE_SYSTEM_DIR/conf.d"
+cat >"$MISE_SYSTEM_DIR/conf.d/00-org.toml" <<'EOF'
+[settings]
+aqua.registries = ["https://org.example.com/registry.yaml"]
+
+[settings.url_replacements]
+"https://github.com/" = "https://org.example.com/github/"
+"https://nodejs.org/dist/" = "https://org.example.com/node/"
+EOF
+cat >"$MISE_CONFIG_DIR/config.toml" <<'EOF'
+[settings]
+aqua.registries = ["https://user.example.com/registry.yaml", "https://org.example.com/registry.yaml"]
+
+[settings.url_replacements]
+"https://example.org/" = "https://user.example.com/"
+"https://github.com/" = "https://user.example.com/github/"
+EOF
+
+# Higher-precedence entries are searched and applied first.
+assert "mise settings get aqua.registries" '["https://user.example.com/registry.yaml", "https://org.example.com/registry.yaml"]'
+assert "mise settings get url_replacements" '{ "https://example.org/" = "https://user.example.com/", "https://github.com/" = "https://user.example.com/github/", "https://nodejs.org/dist/" = "https://org.example.com/node/" }'
+
+# A project adds to both, and its relative registry resolves against its own root.
+cat >mise.toml <<'EOF'
+[settings]
+aqua.registries = ["registry.yaml"]
+
+[settings.url_replacements]
+"https://project.example.com/" = "https://mirror.example.com/"
+EOF
+assert_contains "mise settings get aqua.registries" '/workdir/registry.yaml", "https://user.example.com/registry.yaml", "https://org.example.com/registry.yaml"]'
+assert_contains "mise settings get url_replacements" '{ "https://project.example.com/" = "https://mirror.example.com/", "https://example.org/" ='
+assert_contains "mise settings get url_replacements" "https://org.example.com/node/"
+
+# The environment variables still replace the combined values.
+assert "MISE_AQUA_REGISTRIES=https://env.example.com/registry.yaml mise settings get aqua.registries" '["https://env.example.com/registry.yaml"]'
+assert "MISE_URL_REPLACEMENTS='{\"a\":\"b\"}' mise settings get url_replacements" '{ a = "b" }'

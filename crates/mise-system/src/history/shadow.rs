@@ -81,6 +81,9 @@ pub struct DiffOpts {
     pub color: bool,
     /// Restrict the comparison to a path inside each tree.
     pub paths: Option<(String, String)>,
+    /// What the two trees are, such as `checkpoint 2`, to say which one could
+    /// not be decrypted.
+    pub sides: Option<(String, String)>,
 }
 
 #[derive(Debug)]
@@ -1638,8 +1641,15 @@ impl HistoryRepo {
                 || (relative.clone(), relative.clone()),
                 |(left, right)| (path(left), path(right)),
             );
-            let left = self.restored_object_at(a, &left_path)?;
-            let right = self.restored_object_at(b, &right_path)?;
+            let side = |tree: &str, path: &str, name: Option<&String>| {
+                self.restored_object_at(tree, path)
+                    .wrap_err_with(|| match name {
+                        Some(name) => format!("comparing needs the version in {name}"),
+                        None => format!("comparing needs both versions of {path}"),
+                    })
+            };
+            let left = side(a, &left_path, opts.sides.as_ref().map(|s| &s.0))?;
+            let right = side(b, &right_path, opts.sides.as_ref().map(|s| &s.1))?;
             if left == right {
                 continue;
             }

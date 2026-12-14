@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+
+# A wrapper may name its own command to add only `args` or `env` to it (discussion #8964).
+fake_bin="$HOME/wrapper-bin"
+mkdir -p "$fake_bin"
+cat >"$fake_bin/faketool" <<'EOF'
+#!/usr/bin/env bash
+echo "system:${FAKETOOL_HOME:-unset}:$*"
+EOF
+chmod +x "$fake_bin/faketool"
+export PATH="$fake_bin:$PATH"
+
+cat >mise.toml <<'EOF'
+[wrappers.faketool]
+command = "faketool"
+env = { FAKETOOL_HOME = "from-wrapper" }
+EOF
+
+mise reshim
+assert "mise x -- faketool a" "system:from-wrapper:a"
+eval "$(mise activate bash --shims)"
+assert "faketool b" "system:from-wrapper:b"
+assert "printenv FAKETOOL_HOME || echo unset" "unset"
+
+# The activated shell remembers the first call; the second must behave the same.
+eval "$(mise activate bash --no-hook-env)"
+eval "$(mise hook-env -s bash --force)"
+assert "faketool c" "system:from-wrapper:c"
+assert "faketool c" "system:from-wrapper:c"
+
+cat >mise.toml <<'EOF'
+[wrappers.faketool]
+command = "faketool"
+args = ["--extra"]
+EOF
+assert "faketool d" "system:unset:--extra d"
+
+# A tool mise manages is found the same way, ahead of the one on PATH.
+mise install dummy@1.0.0
+cat >"$MISE_DATA_DIR/installs/dummy/1.0.0/bin/faketool" <<'EOF'
+#!/usr/bin/env bash
+echo "managed:${FAKETOOL_HOME:-unset}:$*"
+EOF
+chmod +x "$MISE_DATA_DIR/installs/dummy/1.0.0/bin/faketool"
+cat >mise.toml <<'EOF'
+[tools]
+dummy = "1.0.0"
+
+[wrappers.faketool]
+command = "faketool"
+env = { FAKETOOL_HOME = "{{ 'from-template' }}" }
+EOF
+mise reshim
+assert "mise x -- faketool e" "managed:from-template:e"
+assert "faketool e" "managed:from-template:e"
+
+# With neither `args` nor `env` the entry does nothing, so it is still refused.
+cat >mise.toml <<'EOF'
+[wrappers]
+faketool = "faketool"
+EOF
+assert_fail "mise x -- faketool" "cannot delegate to itself"
+
+# With no such program anywhere, the error says the wrapper found nothing to run.
+cat >mise.toml <<'EOF2'
+[wrappers.missingtool]
+command = "missingtool"
+env = { FAKETOOL_HOME = "x" }
+EOF2
+mise reshim
+assert_fail "mise x -- missingtool" "there is no other missingtool on PATH"
+
+# A program only `_.path` supplies is found too, ahead of one of the same name on PATH.
+mkdir -p project-bin
+cat >project-bin/faketool <<'EOF2'
+#!/usr/bin/env bash
+echo "project:${FAKETOOL_HOME:-unset}:$*"
+EOF2
+chmod +x project-bin/faketool
+cat >mise.toml <<'EOF2'
+[env]
+_.path = "project-bin"
+
+[wrappers.faketool]
+command = "faketool"
+env = { FAKETOOL_HOME = "x" }
+EOF2
+mise reshim
+assert "mise x -- faketool f" "project:x:f"
+assert "faketool f" "project:x:f"
+eval "$(mise hook-env -s bash --force)"
+assert "faketool g" "project:x:g"
+assert "faketool g" "project:x:g"
+
+# The wrapper's `env` wins over the config's own value for the same variable.
+cat >mise.toml <<'EOF2'
+[tools]
+dummy = "1.0.0"
+
+[env]
+FAKETOOL_HOME = "from-env"
+
+[wrappers.faketool]
+command = "faketool"
+env = { FAKETOOL_HOME = "from-wrapper" }
+EOF2
+mise reshim
+assert "mise x -- faketool h" "managed:from-wrapper:h"
+assert "faketool h" "managed:from-wrapper:h"
+eval "$(mise hook-env -s bash --force)"
+assert "faketool i" "managed:from-wrapper:i"
+assert "faketool i" "managed:from-wrapper:i"
+
+# A wrapped program that starts itself by name gets the same program again.
+cat >project-bin/faketool <<'EOF2'
+#!/usr/bin/env bash
+if [ "$1" = again ]; then exec faketool child; fi
+echo "project:${FAKETOOL_HOME:-unset}:$*"
+EOF2
+cat >mise.toml <<'EOF2'
+[env]
+_.path = "project-bin"
+
+[wrappers.faketool]
+command = "faketool"
+env = { FAKETOOL_HOME = "x" }
+EOF2
+mise reshim
+assert "mise x -- faketool again" "project:x:child"
+assert "faketool again" "project:x:child"
+eval "$(mise hook-env -s bash --force)"
+assert "faketool again" "project:x:child"
+assert "faketool again" "project:x:child"
+
+# A managed tool that starts itself keeps the wrapper's `env` over the config's value.
+cat >"$MISE_DATA_DIR/installs/dummy/1.0.0/bin/faketool" <<'EOF2'
+#!/usr/bin/env bash
+if [ "$1" = again ]; then exec faketool child; fi
+echo "managed:${FAKETOOL_HOME:-unset}:$*"
+EOF2
+cat >mise.toml <<'EOF2'
+[tools]
+dummy = "1.0.0"
+
+[env]
+FAKETOOL_HOME = "from-env"
+
+[wrappers.faketool]
+command = "faketool"
+env = { FAKETOOL_HOME = "from-wrapper" }
+EOF2
+mise reshim
+assert "mise x -- faketool again" "managed:from-wrapper:child"
+assert "faketool again" "managed:from-wrapper:child"
+eval "$(mise hook-env -s bash --force)"
+assert "faketool again" "managed:from-wrapper:child"
+assert "faketool again" "managed:from-wrapper:child"
+mise deactivate
+eval "$(mise activate bash --shims)"
+assert "faketool again" "managed:from-wrapper:child"
+
+# So does one reached with another copy ahead of the shims on PATH.
+assert "PATH=\"$fake_bin:\$PATH\" mise x -- faketool again" "managed:from-wrapper:child"
+assert "PATH=\"$MISE_DATA_DIR/command-wrappers/bin:$fake_bin:\$PATH\" faketool again" "managed:from-wrapper:child"
+
+# A templated `command` naming itself, and a user directory ahead of the project's on PATH, still
+# give the child the same program.
+mise deactivate
+cat >project-bin/faketool <<'EOF2'
+#!/usr/bin/env bash
+if [ "$1" = again ]; then exec faketool child; fi
+echo "project:${FAKETOOL_HOME:-unset}:$*"
+EOF2
+cat >mise.toml <<'EOF2'
+[env]
+_.path = "project-bin"
+
+[wrappers.faketool]
+command = "{{ 'faketool' }}"
+env = { FAKETOOL_HOME = "x" }
+EOF2
+mise reshim
+assert "mise x -- faketool again" "project:x:child"
+# `fake_bin` holds another faketool and is listed ahead of the shims.
+assert "PATH=\"$MISE_DATA_DIR/command-wrappers/bin:$fake_bin:$PWD/project-bin:\$PATH\" faketool again" "project:x:child"
+
+# Whether a wrapper names itself is settled when it starts: its `env` does not change the answer
+# for what it starts.
+cat >project-bin/faketool <<'EOF2'
+#!/usr/bin/env bash
+if [ "$1" = again ]; then exec faketool child; fi
+echo "project:${FAKETOOL_HOME:-unset}:$*"
+EOF2
+cat >mise.toml <<'EOF2'
+[env]
+_.path = "project-bin"
+
+[wrappers.faketool]
+command = "{{ get_env(name='FAKETOOL_HOME', default='faketool') }}"
+env = { FAKETOOL_HOME = "elsewhere" }
+EOF2
+mise reshim
+assert "faketool again" "project:elsewhere:child"
+
+# A link to mise that sits ahead of the project's program does not hide it.
+cat >mise.toml <<'EOF2'
+[env]
+_.path = "project-bin"
+
+[wrappers.faketool]
+command = "faketool"
+env = { FAKETOOL_HOME = "x" }
+EOF2
+mise reshim
+mkdir -p linked-bin
+ln -s "$(command -v mise)" linked-bin/faketool
+assert "PATH=\"$MISE_DATA_DIR/command-wrappers/bin:$PWD/linked-bin:\$PATH\" faketool again" "project:x:child"
+
+# What is recorded about `faketool` naming itself leaves every other wrapper to run.
+cat >project-bin/faketool <<'EOF2'
+#!/usr/bin/env bash
+if [ "$1" = other ]; then exec =faketool; fi
+echo "project:$*"
+EOF2
+cat >mise.toml <<'EOF2'
+[env]
+_.path = "project-bin"
+
+[wrappers.faketool]
+command = "faketool"
+env = { FAKETOOL_HOME = "x" }
+
+[wrappers."=faketool"]
+command = "echo"
+args = ["the other wrapper"]
+EOF2
+mise reshim
+assert "mise x -- faketool other" "the other wrapper"

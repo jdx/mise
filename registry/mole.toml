@@ -1,12 +1,17 @@
 bins = ["mo", "mole"]
-description = "Deep clean and optimize your Mac"
-os = ["macos"]
-test = { cmd = "mo --version", expected = "Mole version {{version}}" }
+description = "Deep clean and optimize your computer"
+os = ["linux", "macos", "windows"]
+# Mole refuses to run as root on Linux, which is how registry CI runs, so there
+# the test reads the VERSION file that `mo --version` prints.
+test = { cmd = '''mo --version 2>&1 | grep -q 'without sudo' && cat "$(dirname "$(readlink -f "$(command -v mo)")")/VERSION" || mo --version''', expected = "{{ version | split(pat='-') | first }}" }
 version_order = "semver"
 
+# Mole releases each OS under its own tags and version numbers:
+# V1.77.0 (macOS), V0.10.0-linux and V1.48.0-windows.
 [[backends]]
 full = "github:tw93/Mole"
 min_version = "1.16.1"
+platforms = ["macos"]
 
 [backends.options]
 additional_asset_patterns = ['binaries-darwin-{{ arch(x64="amd64") }}.tar.gz']
@@ -21,7 +26,42 @@ ln -s ../lib ../bin .mise-bins/
 '''
 strip_components = 1
 version_prefix = "V"
+version_regex = '^V\d+\.\d+\.\d+$'
 
 [backends.options.platforms]
 macos-arm64 = { url = "https://github.com/tw93/Mole/archive/refs/tags/V{{ version }}.tar.gz" }
 macos-x64 = { url = "https://github.com/tw93/Mole/archive/refs/tags/V{{ version }}.tar.gz" }
+
+[[backends]]
+full = "github:tw93/Mole"
+platforms = ["linux"]
+
+[backends.options]
+bin_path = "."
+filter_bins = ["mo", "mole"]
+strip_components = 1
+version_prefix = "V"
+version_regex = '^V\d+\.\d+\.\d+-linux$'
+
+[backends.options.platforms]
+linux-arm64 = { asset_pattern = "mole-*-linux-aarch64.tar.gz" }
+linux-x64 = { asset_pattern = "mole-*-linux-x86_64.tar.gz" }
+
+[[backends]]
+full = "github:tw93/Mole"
+platforms = ["windows"]
+
+# No filter_bins: mo.exe runs the mole.ps1 next to it, so it can't be copied
+# into a separate bin directory.
+# The zip has no `mole` launcher (upstream's install.ps1 writes one), and
+# PATHEXT does not find mole.ps1, so forward `mole` to mo.exe.
+[backends.options]
+bin_path = "."
+postinstall = '''echo @"%~dp0mo.exe" %*>"%MISE_TOOL_INSTALL_PATH%\mole.cmd"'''
+version_prefix = "V"
+version_regex = '^V\d+\.\d+\.\d+-windows$'
+
+[backends.options.platforms]
+# upstream ships no arm64 build, and its helper .exe assets would win autodetection
+windows-arm64 = { asset_pattern = "mole-*-x64.zip" }
+windows-x64 = { asset_pattern = "mole-*-x64.zip" }

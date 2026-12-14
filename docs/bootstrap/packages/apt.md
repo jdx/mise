@@ -166,6 +166,44 @@ mise bootstrap packages apply --update
 `upgrade` acts only on configured packages that are installed. apt still
 installs any new dependencies the upgrades need.
 
+## Prune undeclared packages {#prune}
+
+[`mise bootstrap packages prune --manager apt`](/cli/bootstrap/packages/prune.html)
+removes every package that is neither declared nor needed by a package that
+stays, including packages you installed yourself. Always preview it first; on a
+desktop install turned into a server, the list can run to hundreds of packages:
+
+```sh
+mise bootstrap packages prune --manager apt --dry-run
+mise bootstrap packages prune --manager apt
+```
+
+apt decides what is needed, as in `apt autoremove` with only your declared
+packages marked as manually installed. A package stays if any of these holds:
+
+- the current config or a trusted config mise tracks declares it under `apt:`, by
+  package name or a name it provides
+- a package that stays depends on, recommends or suggests it, as far as apt's
+  `autoremove` settings count those
+- apt protects it: essential and `required` priority packages, and
+  `APT::NeverAutoRemove` matches
+- it is `apt`, `sudo`, `mise`, or a `linux-image-*` or `linux-headers-*` package
+
+mise simulates this against a temporary copy of apt's state, so a preview changes
+nothing and needs no root. Removal is one `apt-get remove` of the listed
+packages, which keeps their configuration files. mise does not change which
+packages apt considers manually installed.
+
+mise does not know what else your system needs to boot or log in, such as a boot
+loader, firmware or network tools. Declare those before you confirm.
+`apt-mark showmanual` prints a starting list.
+
+Each config is read on its own, so a `state = "absent"` entry in one project does
+not remove a package that another declares. Prune fails if a tracked config cannot
+be read, for example because it is untrusted or does not parse, and in safe mode.
+With no terminal to ask on, it fails unless you pass `--yes` or the
+[`yes`](/configuration/settings.html#yes) setting is on, as it is in CI.
+
 ## Remove packages
 
 mise does not remove apt packages. Deleting an entry leaves the package

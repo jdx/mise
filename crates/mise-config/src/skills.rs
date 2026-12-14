@@ -10,23 +10,27 @@ use serde::{Deserialize, Deserializer};
 // The doc comments on these types are their descriptions in schema/mise.json, which editors show
 // to users. Notes for Rust readers go in plain comments.
 
-/// A skill directory, in a GitHub or GitHub Enterprise repository or on this machine.
+/// A skill directory, in a GitHub, GitHub Enterprise or other git repository, or on this machine.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend(
     "not" = {"required": ["ref", "version"]},
     "if" = {"properties": {"source": {"type": "string", "pattern": "^path:"}}, "required": ["source"]},
     "then" = {"properties": {"path": false, "ref": false, "version": false, "patches": {"type": "array", "maxItems": 0}}},
-    "dependentSchemas" = {"patches": {"anyOf": [
-        {"properties": {"patches": {"type": "array", "maxItems": 0}}},
-        {"properties": {"path": {"type": "string", "pattern": r"^(?!(.*/)?\*$)"}}}
-    ]}}
+    "dependentSchemas" = {
+        "patches": {"anyOf": [
+            {"properties": {"patches": {"type": "array", "maxItems": 0}}},
+            {"properties": {"path": {"type": "string", "pattern": r"^(?!(.*/)?\*$)"}}}
+        ]},
+        // releases are GitHub's, so a `git::` source takes no `version`
+        "version": {"properties": {"source": {"not": {"type": "string", "pattern": "^git::"}}}}
+    }
 ))]
 pub struct SkillDecl {
-    /// the repository that holds the skill, as `github:owner/repo` (`github:host/owner/repo` for a host in `github.enterprise_hosts`), or the skill's directory as `path:dir`, relative to the config root
+    /// the repository that holds the skill, as `github:owner/repo` (`github:host/owner/repo` for a host in `github.enterprise_hosts`), or `git::<url>` for any repository git can clone, such as `git::ssh://git@host/org/repo.git`; or the skill's directory as `path:dir`, relative to the config root
     #[serde(deserialize_with = "deserialize_source")]
     #[schemars(regex(
-        pattern = r"^(github:(?![Gg][Ii][Tt][Hh][Uu][Bb]\.[Cc][Oo][Mm]/)([A-Za-z0-9][A-Za-z0-9-]*(\.[A-Za-z0-9-]+)+/)?(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?$)[A-Za-z0-9_.-]+|path:[^\x00-\x1f\x7f-\x9f]+)$"
+        pattern = r"^(github:(?![Gg][Ii][Tt][Hh][Uu][Bb]\.[Cc][Oo][Mm]/)([A-Za-z0-9][A-Za-z0-9-]*(\.[A-Za-z0-9-]+)+/)?(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?$)[A-Za-z0-9_.-]+|git::(ssh://([^/@:?#\s\x00-\x1f\x7f-\x9f-][^/@:?#\s\x00-\x1f\x7f-\x9f]*@)?[^/@?#\s\x00-\x1f\x7f-\x9f-][^/@?#\s\x00-\x1f\x7f-\x9f]*/|https?://[^/@?#\s\x00-\x1f\x7f-\x9f-][^/@?#\s\x00-\x1f\x7f-\x9f]*/|file:///|([^/@:?#\s\x00-\x1f\x7f-\x9f-][^/@:?#\s\x00-\x1f\x7f-\x9f]*@)?[^/@:?#\s\x00-\x1f\x7f-\x9f-][^/@:?#\s\x00-\x1f\x7f-\x9f]+:(?!:|//))(?!.*//)[^?#\s\x00-\x1f\x7f-\x9f]+|path:[^\x00-\x1f\x7f-\x9f]+)$"
     ))]
     pub source: String,
     /// the skill's directory in the repository, the one that holds SKILL.md, or `.` for the repository's root; `skills/<name>` when omitted. A directory followed by `/*`, such as `skills/*`, declares every skill in it, each linked under its directory's name
@@ -65,12 +69,12 @@ impl SkillDecl {
     /// A `path` that is the default for `name` is left out.
     pub fn new(
         name: &str,
-        repo: &str,
+        source: &str,
         path: &str,
         git_ref: Option<&str>,
     ) -> Result<Self, toml::de::Error> {
         let mut entry = toml::Table::new();
-        entry.insert("source".into(), format!("{GITHUB_PREFIX}{repo}").into());
+        entry.insert("source".into(), source.into());
         entry.insert("path".into(), path.into());
         if let Some(git_ref) = git_ref {
             entry.insert("ref".into(), git_ref.into());
@@ -85,21 +89,23 @@ impl SkillDecl {
         Ok(decl)
     }
 
-    /// What follows `github:` in `source`.
-    pub fn repo_spec(&self) -> &str {
-        self.source
-            .strip_prefix(GITHUB_PREFIX)
-            .unwrap_or(&self.source)
+    /// The URL of a `git::` source.
+    pub fn git_url(&self) -> Option<&str> {
+        self.source.strip_prefix(GIT_PREFIX)
     }
 
     /// The GitHub Enterprise host `source` names, `None` for github.com.
     pub fn host(&self) -> Option<&str> {
-        split_host(self.repo_spec()).0
+        split_host(self.source.strip_prefix(GITHUB_PREFIX)?).0
     }
 
-    /// `owner/repo` of the repository `source` names.
+    /// The repository `source` names: `owner/repo` on GitHub, or the URL of
+    /// a `git::` source.
     pub fn repo(&self) -> &str {
-        split_host(self.repo_spec()).1
+        match self.source.strip_prefix(GITHUB_PREFIX) {
+            Some(spec) => split_host(spec).1,
+            None => self.git_url().unwrap_or(&self.source),
+        }
     }
 
     /// The skill's directory in the repository, for the skill called `name`.
@@ -131,6 +137,46 @@ pub fn dir_in_repo(path: &str) -> &str {
 
 const GITHUB_PREFIX: &str = "github:";
 const PATH_PREFIX: &str = "path:";
+const GIT_PREFIX: &str = "git::";
+
+/// A URL git clones over SSH, HTTP or from this machine. Its directory and ref
+/// are the entry's `path` and `ref`, and it holds no password, as it is written
+/// to config files and lockfiles.
+fn is_git_url(url: &str) -> bool {
+    if url.contains(['?', '#'])
+        || url.contains(|c: char| c.is_whitespace() || c.is_control())
+        || url.starts_with('-')
+    {
+        return false;
+    }
+    let plain_host = |host: &str| !host.is_empty() && !host.starts_with('-');
+    if let Some((scheme, rest)) = url.split_once("://") {
+        let Some((authority, path)) = rest.split_once('/') else {
+            return false;
+        };
+        let authority_ok = match scheme {
+            "file" => authority.is_empty(),
+            "http" | "https" => !authority.contains('@') && plain_host(authority),
+            "ssh" => match authority.rsplit_once('@') {
+                Some((user, host)) => plain_host(user) && !user.contains(':') && plain_host(host),
+                None => plain_host(authority),
+            },
+            _ => false,
+        };
+        return authority_ok && !path.is_empty() && !path.contains("//");
+    }
+    // `[user@]host:path`, where one letter is a Windows drive and `::` names a
+    // helper program
+    url.split_once(':').is_some_and(|(authority, path)| {
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        plain_host(host)
+            && host.len() > 1
+            && !authority.contains('/')
+            && !path.is_empty()
+            && !path.starts_with(':')
+            && !path.contains("//")
+    })
+}
 
 /// The names of [`is_skill_name`], for the schema.
 pub(crate) const SKILL_NAME_PATTERN: &str = r#"^(?!\.)(?!.*[. ]$)(?!([Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|([Cc][Oo][Mm]|[Ll][Pp][Tt])[1-9¹²³]) *(\.|$))[^/\\:<>"|?*\x00-\x1f\x7f-\x9f]+$"#;
@@ -204,6 +250,7 @@ fn deserialize_source<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Stri
     let source = String::deserialize(deserializer)?;
     let valid = match source.strip_prefix(PATH_PREFIX) {
         Some(dir) => !dir.is_empty() && !dir.chars().any(char::is_control),
+        None if source.starts_with(GIT_PREFIX) => is_git_url(&source[GIT_PREFIX.len()..]),
         None => source.strip_prefix(GITHUB_PREFIX).is_some_and(|spec| {
             let (host, repo) = split_host(spec);
             host.is_none_or(is_enterprise_host)
@@ -214,7 +261,7 @@ fn deserialize_source<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Stri
     };
     if !valid {
         return Err(D::Error::custom(format!(
-            "invalid skill source {source:?}: expected github:owner/repo, github:host/owner/repo or path:dir"
+            "invalid skill source {source:?}: expected github:owner/repo, github:host/owner/repo, git::<url> (with the directory and ref as `path` and `ref`) or path:dir"
         )));
     }
     Ok(source)
@@ -332,6 +379,14 @@ pub fn deserialize_skills<'de, D: Deserializer<'de>>(
     }
     if let Some((name, _)) = skills
         .iter()
+        .find(|(_, decl)| decl.git_url().is_some() && decl.version.is_some())
+    {
+        return Err(D::Error::custom(format!(
+            "invalid skill {name:?}: `version` follows GitHub releases, so a `git::` source takes a `ref` instead"
+        )));
+    }
+    if let Some((name, _)) = skills
+        .iter()
         .find(|(_, decl)| decl.git_ref.is_some() && decl.version.is_some())
     {
         return Err(D::Error::custom(format!(
@@ -378,7 +433,7 @@ mod tests {
         assert_eq!(skills["web"].path_for("web"), ROOT_PATH);
         assert_eq!(dir_in_repo(&skills["web"].path_for("web")), "");
         assert_eq!(dir_in_repo("a/b"), "a/b");
-        let decl = SkillDecl::new("web", "o/r", ".", None).unwrap();
+        let decl = SkillDecl::new("web", "github:o/r", ".", None).unwrap();
         assert_eq!(decl.path.as_deref(), Some("."));
     }
 
@@ -437,16 +492,52 @@ mod tests {
     }
 
     #[test]
+    fn a_skill_can_come_from_any_git_repository() {
+        for url in [
+            "ssh://git@git.example.com/org/repo.git",
+            "ssh://git.example.com:2222/org/repo",
+            "git@git.example.com:org/repo.git",
+            "https://git.example.com/org/repo.git",
+            "file:///tmp/repo",
+        ] {
+            let body = format!("[skills.web]\nsource = \"git::{url}\"\n");
+            let skills = parse(&body).unwrap();
+            assert_eq!(skills["web"].git_url(), Some(url));
+            assert_eq!(skills["web"].repo(), url);
+            assert_eq!(skills["web"].host(), None);
+        }
+        for source in [
+            "git::",
+            "git::ext::sh -c id",
+            "git::ext::id",
+            "git::ssh://git@host/org/repo.git//skills/web",
+            "git::ssh://git@host/org/repo.git?ref=main",
+            "git::ssh://git:secret@host/org/repo.git",
+            "git::https://token@host/org/repo.git",
+            "git::ssh://-oProxyCommand=id/repo",
+            "git::-oProxyCommand=id:repo",
+            "git::git://host/repo",
+            "git::C:/repo",
+            "git::/srv/repo",
+        ] {
+            let body = format!("[skills.web]\nsource = \"{source}\"\n");
+            assert!(parse(&body).is_err(), "{source}");
+        }
+        let body = "[skills.web]\nsource = \"git::git@host:o/r\"\nversion = \"1\"\n";
+        assert!(parse(body).is_err());
+    }
+
+    #[test]
     fn a_new_entry_is_checked_and_omits_the_default_path() {
-        let decl = SkillDecl::new("web", "o/r", "skills/web", Some("main")).unwrap();
+        let decl = SkillDecl::new("web", "github:o/r", "skills/web", Some("main")).unwrap();
         assert_eq!(decl.source, "github:o/r");
         assert_eq!(decl.path, None);
         assert_eq!(decl.git_ref.as_deref(), Some("main"));
-        let decl = SkillDecl::new("web", "o/r", "a/web", None).unwrap();
+        let decl = SkillDecl::new("web", "github:o/r", "a/web", None).unwrap();
         assert_eq!(decl.path.as_deref(), Some("a/web"));
-        assert!(SkillDecl::new("web", "o", "a/web", None).is_err());
-        assert!(SkillDecl::new("web", "o/r", "../web", None).is_err());
-        assert!(SkillDecl::new(".web", "o/r", "a/.web", None).is_err());
+        assert!(SkillDecl::new("web", "github:o", "a/web", None).is_err());
+        assert!(SkillDecl::new("web", "github:o/r", "../web", None).is_err());
+        assert!(SkillDecl::new(".web", "github:o/r", "a/.web", None).is_err());
     }
 
     #[test]

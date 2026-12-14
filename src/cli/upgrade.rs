@@ -328,7 +328,6 @@ impl Upgrade {
                     filter_tools,
                     exclude_tools,
                     named_tools: (!self.tool.is_empty()).then_some(self.tool.as_slice()),
-                    honor_bump_option: true,
                     show_progress: self.show_resolution_progress(),
                     select: &|tv| !unrun.contains(&tv.request),
                 },
@@ -358,7 +357,6 @@ impl Upgrade {
                         filter_tools,
                         exclude_tools,
                         named_tools: (!self.tool.is_empty()).then_some(self.tool.as_slice()),
-                        honor_bump_option: true,
                         show_progress: false,
                         select: &|tv| needed.contains(&tv.request),
                     },
@@ -835,7 +833,6 @@ impl Upgrade {
                             filter_tools,
                             exclude_tools,
                             named_tools: (!self.tool.is_empty()).then_some(self.tool.as_slice()),
-                            honor_bump_option: false,
                             show_progress: false,
                             select: &|tv| !(self.tool.is_empty() && tv.is_unrun_lazy()),
                         },
@@ -891,7 +888,10 @@ impl Upgrade {
                     .any(|o| !o.tool_request.options().bump_enabled())
                 {
                     // A tool that sets `bump = false` is bumped only when named.
-                    let names = bump_outdated.iter().map(|o| o.name.as_str()).join(" ");
+                    let names = bump_outdated
+                        .iter()
+                        .map(|o| super::outdated::quote_tool_name(&o.name))
+                        .join(" ");
                     format!(
                         "Run `mise outdated --bump {names}` to view all, or `mise upgrade --bump {names}` to update the configuration and upgrade."
                     )

@@ -809,6 +809,20 @@ Entries can also reference a named group with `@group:<name>`; see
 [`task_config.global_inputs`](#task_config.global_inputs) adds sources to every
 task under a config root.
 
+#### Sources of upstream projects {#upstream-sources}
+
+In a [workspace graph](/tasks/workspace-graph.html), prefix a glob with `^` to
+apply it to every project the task's project depends on, directly or through
+other projects:
+
+```toml
+[tasks.test]
+run = "uv run --frozen pytest"
+sources = ["src/**", "tests/**", "pyproject.toml", "../../uv.lock", "^src/**"]
+```
+
+See [upstream sources](/tasks/workspace-graph.html#upstream-sources).
+
 #### Excluding sources
 
 Entries in `sources` that start with `!` are excluded, following the convention
