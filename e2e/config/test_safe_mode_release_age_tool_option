@@ -71,7 +71,7 @@ assert_not_contains "MISE_SAFE=1 mise outdated --bump 2>&1" "2.0.0"
 
 echo "=== a stricter project option applies ==="
 write_tool mise.toml "1990-01-01"
-assert "MISE_SAFE=1 mise latest $TOOL" ""
+assert_empty "MISE_SAFE=1 mise latest $TOOL"
 
 echo "=== the floor is the environment's when it sets one ==="
 write_tool mise.toml "2030-01-01"
