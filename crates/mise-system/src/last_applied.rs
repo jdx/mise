@@ -15,9 +15,9 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
 use eyre::{Result, WrapErr};
 use indexmap::IndexMap;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::resources::ResourceAction;
@@ -95,14 +95,14 @@ pub struct StepCounts {
 impl LastApplied {
     pub fn new(
         mise_version: &str,
-        applied_at: DateTime<Utc>,
+        applied_at: Timestamp,
         mise_env: Vec<String>,
         config_hash: String,
     ) -> Self {
         Self {
             schema: SCHEMA,
             mise_version: mise_version.to_string(),
-            applied_at: applied_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            applied_at: format!("{applied_at:.3}"),
             user: current_user(),
             mise_env,
             config_hash,
@@ -110,10 +110,8 @@ impl LastApplied {
         }
     }
 
-    pub fn applied_at(&self) -> Option<DateTime<Utc>> {
-        DateTime::parse_from_rfc3339(&self.applied_at)
-            .ok()
-            .map(|time| time.with_timezone(&Utc))
+    pub fn applied_at(&self) -> Option<Timestamp> {
+        self.applied_at.parse().ok()
     }
 
     /// Who applied it: the controlling machine's user for a remote run, else
@@ -148,13 +146,9 @@ impl LastApplied {
     }
 
     /// One line for `mise bootstrap status`.
-    pub fn describe(&self, now: DateTime<Utc>) -> String {
+    pub fn describe(&self, now: Timestamp) -> String {
         let mut line = match self.applied_at() {
-            Some(time) => format!(
-                "{} ago ({})",
-                age(time, now),
-                time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-            ),
+            Some(time) => format!("{} ago ({})", age(time, now), format_args!("{time:.0}")),
             None => self.applied_at.clone(),
         };
         line.push_str(&format!(
@@ -436,8 +430,8 @@ pub fn write(record: &LastApplied) -> Result<PathBuf> {
 }
 
 /// A short age such as `45s`, `12m`, `3h`, or `2d`.
-pub fn age(then: DateTime<Utc>, now: DateTime<Utc>) -> String {
-    let seconds = (now - then).num_seconds().max(0);
+pub fn age(then: Timestamp, now: Timestamp) -> String {
+    let seconds = now.duration_since(then).as_secs().max(0);
     match seconds {
         0..60 => format!("{seconds}s"),
         60..3600 => format!("{}m", seconds / 60),
@@ -484,8 +478,8 @@ pub fn controller() -> String {
 mod tests {
     use super::*;
 
-    fn at(time: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(time).unwrap().to_utc()
+    fn at(time: &str) -> Timestamp {
+        time.parse().unwrap()
     }
 
     fn record() -> LastApplied {
@@ -676,8 +670,8 @@ mod tests {
         assert_eq!(latest([second.clone(), first]), Some(second));
     }
 
-    fn at_millis(millis: u32) -> DateTime<Utc> {
-        at("2026-11-28T10:00:00Z") + chrono::Duration::milliseconds(millis.into())
+    fn at_millis(millis: u32) -> Timestamp {
+        at("2026-11-28T10:00:00Z") + jiff::SignedDuration::from_millis(millis.into())
     }
 
     #[test]

@@ -1459,3 +1459,78 @@ async fn test_linked_download_waits_while_its_staged_file_is_in_use() {
 
     *cas::TEST_ROOT.lock().unwrap() = None;
 }
+
+#[test]
+fn last_modified_is_strong_only_a_minute_before_the_response() {
+    let date = "Mon, 14 Dec 2026 12:00:00 GMT";
+    assert!(is_strong_last_modified(
+        "Mon, 14 Dec 2026 11:59:00 GMT",
+        date
+    ));
+    assert!(is_strong_last_modified(
+        "Mon, 14 Dec 2026 06:59:00 -0500",
+        date
+    ));
+    assert!(!is_strong_last_modified(
+        "Mon, 14 Dec 2026 11:59:01 GMT",
+        date
+    ));
+    assert!(!is_strong_last_modified(
+        "Mon, 14 Dec 2026 12:00:00 GMT",
+        date
+    ));
+    // A date still ahead of this clock is never a validator.
+    assert!(!is_strong_last_modified(
+        "Thu, 01 Jan 2099 00:00:00 GMT",
+        "Fri, 02 Jan 2099 00:00:00 GMT"
+    ));
+    assert!(!is_strong_last_modified("not a date", date));
+    assert!(!is_strong_last_modified(
+        "Mon, 14 Dec 2026 11:00:00 GMT",
+        "soon"
+    ));
+    // The day of the week has to match the date.
+    assert!(!is_strong_last_modified(
+        "Tue, 14 Dec 2026 11:00:00 GMT",
+        date
+    ));
+}
+
+#[test]
+fn http_dates_with_a_leap_second_are_not_ordered() {
+    // jiff reads second 60 as 59, which would make these two dates equal.
+    assert_eq!(parse_http_date("Sat, 31 Dec 2016 23:59:60 GMT"), None);
+    assert!(parse_http_date("Sat, 31 Dec 2016 23:59:59 GMT").is_some());
+    assert!(parse_http_date("  Sat, 31 Dec 2016 23:59:59 GMT ").is_some());
+    // jiff accepts whitespace around the colons, and still reads 60 as 59.
+    assert_eq!(parse_http_date("Sat, 31 Dec 2016 23:59 :60 GMT"), None);
+    assert_eq!(parse_http_date("Sat, 31 Dec 2016 23 : 59 : 60 GMT"), None);
+    assert_eq!(parse_http_date("Sat, 31 Dec 2016 23:59:60 +0000"), None);
+    assert!(parse_http_date("Sat, 31 Dec 2016 23 : 59 : 59 GMT").is_some());
+    // A comment is not the time, so `:60` inside one is not a leap second.
+    assert!(parse_http_date("Sat, 31 Dec 2016 23:59:59 GMT (note:60)").is_some());
+    assert!(parse_http_date(r"Sat, 31 Dec 2016 23:59:59 GMT (escaped \) note:60)").is_some());
+    assert!(parse_http_date(r"Sat, 31 Dec 2016 23:59:59 GMT (\( note:60)").is_some());
+    assert!(parse_http_date("Sat, 31 Dec 2016 23:59:59 GMT (a (b:60))").is_some());
+    assert_eq!(
+        parse_http_date("Sat, 31 Dec 2016 23:59:60 GMT (note)"),
+        None
+    );
+    assert!(is_strong_last_modified(
+        "Sat, 31 Dec 2016 23:59:59 GMT (note:60)",
+        "Sun, 01 Jan 2017 00:00:59 GMT"
+    ));
+    assert!(!is_strong_last_modified(
+        "Sat, 31 Dec 2016 23:59 :60 GMT",
+        "Sun, 01 Jan 2017 00:00:59 GMT"
+    ));
+    // A leap second is never a strong validator, on either side.
+    assert!(!is_strong_last_modified(
+        "Sat, 31 Dec 2016 23:59:60 GMT",
+        "Sun, 01 Jan 2017 12:00:00 GMT"
+    ));
+    assert!(!is_strong_last_modified(
+        "Sat, 31 Dec 2016 12:00:00 GMT",
+        "Sat, 31 Dec 2016 23:59:60 GMT"
+    ));
+}

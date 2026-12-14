@@ -18,11 +18,6 @@ base64 = "0.23"
 blake3 = "1"
 bytesize = "2"
 bzip2 = "0.6"
-chrono = { version = "0.4", default-features = false, features = [
-  "std",
-  "clock",
-  "serde",
-] }
 ci_info = "0.14"
 console = "0.16"
 demand = "2"
@@ -51,7 +46,7 @@ indexmap = { version = "2", features = ["serde"] }
 indoc = "2"
 itertools = "0.15"
 jdx-tar = "1"
-jiff = "1"
+jiff = { version = "1", features = ["serde"] }
 jsonc-parser = { version = "0.34", features = ["cst", "serde", "serde_json"] }
 log = "0.4"
 lzxd = "0.2"

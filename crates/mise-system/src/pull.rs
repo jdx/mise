@@ -399,10 +399,10 @@ pub struct ApplyRecord {
 impl ApplyRecord {
     /// Seconds from start to finish, when both times parse.
     pub fn duration_secs(&self) -> Option<u64> {
-        let parse = |time: &str| chrono::DateTime::parse_from_rfc3339(time).ok();
+        let parse = |time: &str| time.parse::<jiff::Timestamp>().ok();
         let started = parse(&self.started_at)?;
         let finished = parse(&self.finished_at)?;
-        u64::try_from((finished - started).num_seconds()).ok()
+        u64::try_from(finished.duration_since(started).as_secs()).ok()
     }
 
     /// One line for `status`: the outcome, commit, time, duration and mise.
@@ -825,9 +825,8 @@ pub fn now_secs() -> u64 {
 
 /// RFC 3339 UTC time for a Unix second.
 pub fn rfc3339(secs: u64) -> String {
-    chrono::DateTime::from_timestamp(secs as i64, 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    let time = jiff::Timestamp::from_second(secs as i64).unwrap_or_default();
+    format!("{time:.0}")
 }
 
 // --- the directory and its files ---------------------------------------
@@ -1721,6 +1720,32 @@ pub fn installed_service_files() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rfc3339_prints_whole_seconds_in_utc() {
+        assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339(1_765_713_600), "2025-12-14T12:00:00Z");
+    }
+
+    #[test]
+    fn duration_secs_reads_rfc3339_times() {
+        let record = |started: &str, finished: &str| ApplyRecord {
+            started_at: started.into(),
+            finished_at: finished.into(),
+            ..apply_record()
+        };
+        let secs = |started, finished| record(started, finished).duration_secs();
+        assert_eq!(
+            secs("2026-11-28T10:00:00Z", "2026-11-28T10:01:05.500Z"),
+            Some(65)
+        );
+        assert_eq!(
+            secs("2026-11-28T10:00:00+00:00", "2026-11-28T04:01:00-06:00"),
+            Some(60)
+        );
+        assert_eq!(secs("2026-11-28T10:01:00Z", "2026-11-28T10:00:00Z"), None);
+        assert_eq!(secs("yesterday", "2026-11-28T10:00:00Z"), None);
+    }
 
     /// Unix paths: on Windows, `/srv/fleet` is not absolute.
     #[cfg(unix)]

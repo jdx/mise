@@ -746,7 +746,7 @@ mod last_applied_record {
         };
         let mut record = LastApplied::new(
             env!("CARGO_PKG_VERSION"),
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
             crate::env::MISE_ENV.clone(),
             config_hash,
         );
@@ -6445,7 +6445,7 @@ impl BootstrapRemoteStatus {
         if self.json {
             miseprintln!("{}", serde_json::to_string_pretty(&statuses)?);
         } else {
-            let now = chrono::Utc::now();
+            let now = jiff::Timestamp::now();
             let mut table =
                 MiseTable::new(false, &["Host", "SSH", "mise", "Last applied", "Drift"]);
             for status in &statuses {
@@ -6602,7 +6602,7 @@ impl BootstrapStatus {
             if self.json {
                 miseprintln!("{}", serde_json::to_string_pretty(&last_applied)?);
             } else if let Some(record) = &last_applied {
-                miseprintln!("{}", record.describe(chrono::Utc::now()));
+                miseprintln!("{}", record.describe(jiff::Timestamp::now()));
             } else {
                 info!("bootstrap has not been applied on this machine");
             }
@@ -6630,7 +6630,7 @@ impl BootstrapStatus {
             }
             match &last_applied {
                 Some(record) => {
-                    miseprintln!("Last applied {}", record.describe(chrono::Utc::now()))
+                    miseprintln!("Last applied {}", record.describe(jiff::Timestamp::now()))
                 }
                 None => miseprintln!("Last applied: never"),
             }

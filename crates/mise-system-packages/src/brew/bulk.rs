@@ -223,10 +223,11 @@ fn checked_path(b: &Bulk) -> PathBuf {
 
 /// An HTTP date, for ordering one generation of the document against another.
 ///
-/// `parse_from_rfc2822` is what `src/http.rs` already uses on `Last-Modified`:
-/// the IMF-fixdate HTTP sends parses as RFC 2822.
-fn parse_http_date(raw: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
-    chrono::DateTime::parse_from_rfc2822(raw.trim()).ok()
+/// The same parsing mise-util's `http.rs` uses on `Last-Modified`. A leap
+/// second gives `None`, so the comparison falls through to publishing instead
+/// of taking `23:59:60` for the same generation as `23:59:59`.
+fn parse_http_date(raw: &str) -> Option<jiff::Timestamp> {
+    mise_util::http::parse_http_date(raw)
 }
 
 /// The `Last-Modified` belonging to the document currently on disk.
@@ -234,7 +235,7 @@ fn parse_http_date(raw: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
 /// Gated on the document actually being there: a validator with no document
 /// describes nothing, and treating it as a generation to compare against would
 /// let a leftover file suppress a real publication.
-fn stored_last_modified(b: &Bulk) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+fn stored_last_modified(b: &Bulk) -> Option<jiff::Timestamp> {
     if !usable_document(b) {
         return None;
     }
@@ -954,7 +955,7 @@ mod tests {
     /// order correctly.
     #[test]
     fn http_dates_order_one_generation_against_another() {
-        // Real weekday names: chrono rejects a date whose day-of-week does not
+        // Real weekday names: the parser rejects a date whose day-of-week does not
         // match, and so would silently make this comparison unreachable.
         let older = parse_http_date("Thu, 17 Sep 2026 10:00:00 GMT").unwrap();
         let newer = parse_http_date("Fri, 18 Sep 2026 09:00:00 GMT").unwrap();
