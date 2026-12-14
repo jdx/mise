@@ -605,12 +605,14 @@ fn spelled_config_root(path: &Path) -> PathBuf {
     let is_mise_toml =
         filename == "mise.toml" || (filename.starts_with("mise.") && filename.ends_with(".toml"));
     let is_visible_toml = !filename.starts_with('.') && filename.ends_with(".toml");
+    // A name chosen with `override_config_filenames` is read from here whatever it looks like
+    let is_selected = env::MISE_OVERRIDE_CONFIG_FILENAMES.contains(filename);
     let own_dir_config = if is_task_dir {
-        is_mise_toml || (is_project_config && !is_visible_toml)
+        is_selected || is_mise_toml || (is_project_config && !is_visible_toml)
     } else if parent == "conf.d" && is_mise_dir(grandparent) {
-        is_project_config && !is_visible_toml
+        is_selected || (is_project_config && !is_visible_toml)
     } else if parent == ".config" {
-        is_project_config && !(is_visible_toml && filename.starts_with("mise"))
+        is_selected || (is_project_config && !(is_visible_toml && filename.starts_with("mise")))
     } else {
         // `.config/.mise` is not one of the config directories of the project above `.config`
         parent == ".mise" && grandparent == ".config"

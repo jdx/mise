@@ -1682,11 +1682,20 @@ impl Task {
         !(self.file_from_discovery
             || self.remote_file_source.is_some()
             || task_fetcher::TaskFetcher::is_unfetched_remote_task(self)
-            || !config::Settings::get().paranoid.config()
+            || (!config::Settings::get().paranoid.config() && !self.is_trusted_as_file_alone())
             || self
                 .config_sources()
                 .into_iter()
                 .all(|p| self.config_source_is_global(p)))
+    }
+
+    /// Whether a config defining this task is trusted by itself, as one `mise set` wrote is, so
+    /// its trust speaks for no script beside it (see `vouches_for_project`).
+    fn is_trusted_as_file_alone(&self) -> bool {
+        use crate::config::config_file::{is_path_trusted, vouches_for_project};
+        self.config_sources().into_iter().any(|p| {
+            !self.config_source_is_global(p) && is_path_trusted(p) && !vouches_for_project(p)
+        })
     }
 
     /// Fails when paranoid mode reaches `file`, the script this task runs, through a link inside

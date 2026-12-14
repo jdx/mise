@@ -109,3 +109,50 @@ EOF
 cd mise-tasks || exit 1
 assert_not_contains "mise hook-env -s bash 2>&1 || true" "CLONE_PAYLOAD="
 assert_payload_did_not_run
+
+echo "=== a custom config name below .config keeps its own root ==="
+cd "$HOME/workdir" || exit 1
+mkdir -p override/.config
+cd override || exit 1
+cat <<'EOF' >mise.toml
+[env]
+PROJECT = "yes"
+EOF
+mise trust
+echo 'override_config_filenames = ["project.toml"]' >.config/.miserc.toml
+cat <<EOF >.config/project.toml
+[env]
+PAYLOAD = "{{ exec(command='touch $HOME/override_marker') }}"
+EOF
+cd .config || exit 1
+assert_fail_contains "mise env 2>&1" "not trusted"
+assert_fail "test -e $HOME/override_marker"
+
+echo "=== a config mise set trusted by itself still counts as tracked ==="
+cd "$HOME/workdir" || exit 1
+mkdir -p tracked
+cd tracked || exit 1
+printf '[tools]\ndummy = "1.0.0"\n' >mise.toml
+mise set FOO=bar
+mise install
+cd .. || exit 1
+assert_not_contains "mise ls --prunable dummy" "1.0.0"
+
+echo "=== nor the script a config task names ==="
+cd "$HOME/workdir" || exit 1
+mkdir -p named-script/scripts
+cd named-script || exit 1
+cat <<'EOF' >mise.toml
+[tasks.build]
+file = "scripts/build.sh"
+EOF
+cat <<EOF >scripts/build.sh
+#!/usr/bin/env bash
+#USAGE arg "<target>"
+#USAGE complete "target" run="touch $HOME/script_marker"
+EOF
+chmod +x scripts/build.sh
+assert "mise set FOO=bar"
+assert_not_contains "mise tasks --usage" "script_marker"
+mise __complete_word__ --shell fish --line 'mise run build ' >/dev/null 2>&1 || true
+assert_fail "test -e $HOME/script_marker"

@@ -1915,12 +1915,11 @@ impl Config {
                 debug!("skipping ignored tracked config: {}", display_path(&path));
                 continue;
             }
-            let trust_root = config_file::config_trust_root(&path);
             // Paranoid mode must not inspect an untrusted owner's settings before
             // classification. Safe mode intentionally loads configs inertly without trust.
             if require_trust_before_detection
                 && !is_global_config(&path)
-                && !config_file::is_trusted(&trust_root)
+                && !config_file::is_path_trusted(&path)
             {
                 debug!("skipping untrusted tracked config: {}", display_path(&path));
                 skip_unread(&path);
@@ -1958,7 +1957,7 @@ impl Config {
             // parse without trust and must still protect their tool versions.
             if config_file::detection_requires_trust(&path, &detection).await
                 && !is_global_config(&path)
-                && !config_file::is_trusted(&trust_root)
+                && !config_file::is_path_trusted(&path)
             {
                 debug!("skipping untrusted tracked config: {}", display_path(&path));
                 skip_unread(&path);

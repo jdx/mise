@@ -455,6 +455,15 @@ fn refused_roots(
     roots.into_iter().unique().collect()
 }
 
+/// Whether a record is of a config file going by its name: the path can hold something else by
+/// the time the record is revoked.
+fn names_a_config(recorded: &Path) -> bool {
+    recorded.extension().is_some_and(|ext| ext == "toml")
+        || recorded
+            .file_name()
+            .is_some_and(|name| name == ".tool-versions")
+}
+
 /// The project whose configs a paranoid untrust or ignore of a directory, or with no path, acts
 /// on, from the file picked there. When that file is a project's link to global config, it is the
 /// project that holds the link. When it is global config itself, such as the config in a dotfiles
@@ -626,7 +635,7 @@ pub(super) fn untrust_config_file(
             recorded.extend(
                 config_file::trusted_configs_of_project(project)
                     .into_iter()
-                    .filter(|recorded| !recorded.is_dir()),
+                    .filter(|recorded| !recorded.is_dir() || names_a_config(recorded)),
             );
         }
         recorded
