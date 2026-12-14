@@ -233,10 +233,11 @@ async fn planned_task(config: &Arc<Config>, id: usize, task: &Task) -> Result<Pl
         ("wait_for", &task.wait_for),
     ] {
         for dep in deps.iter().filter(|dep| dep_has_usage_ref(dep)) {
+            let value = dep.to_string();
             unresolved.push(Unresolved {
                 field,
-                value: dep.to_string(),
-                reason: "it uses an argument this call does not set".to_string(),
+                reason: unrendered_reason(&value),
+                value,
             });
         }
     }
@@ -283,10 +284,22 @@ fn unrendered(field: &'static str, patterns: &[String]) -> Vec<Unresolved> {
         .map(|pattern| Unresolved {
             field,
             value: pattern.clone(),
-            reason: "it uses an argument this call does not set".to_string(),
+            reason: unrendered_reason(pattern),
         })
         .collect()
 }
+
+/// Why a declaration deferred until the arguments are known is still a template: it needs an
+/// argument the call does not set, or it calls `exec()`, which is refused while planning.
+fn unrendered_reason(template: &str) -> String {
+    match template.contains("exec(") {
+        true => EXEC_REASON,
+        false => "it uses an argument this call does not set",
+    }
+    .to_string()
+}
+
+const EXEC_REASON: &str = "it calls `exec()`, which runs a command; planning runs none";
 
 /// Records that `task`, already planned as `planned`, is also started with another env.
 fn note_other_env(planned: &mut PlannedTask, task: &Task) {
@@ -431,8 +444,7 @@ async fn run_entry_tasks(
                             if reason.contains("exec() is not available")
                                 || reason.contains(NO_COMMANDS) =>
                         {
-                            "it calls `exec()`, which runs a command; planning runs none"
-                                .to_string()
+                            EXEC_REASON.to_string()
                         }
                         reason => reason,
                     };

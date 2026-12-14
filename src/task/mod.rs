@@ -3829,7 +3829,13 @@ impl Task {
         }
         let config_root = self.config_root.clone().unwrap_or_default();
         let mut tera = get_tera(Some(&config_root));
-        let mut tera_ctx = self.tera_ctx(config).await?;
+        let mut tera_ctx = match self.tera_ctx(config).await {
+            Ok(ctx) => ctx,
+            // The task's `vars` or `env` call `exec()` where no command runs: every template
+            // deferred to here stays as it was written.
+            Err(err) if exec_was_refused(&err) => return Ok(()),
+            Err(err) => return Err(err),
+        };
         if (has_usage_sources || has_usage_outputs)
             && let Some(env) = &self.raw_path_env
         {
@@ -3838,22 +3844,24 @@ impl Task {
         // Insert usage values into the tera context so templates like
         // {{usage.app}} resolve to the actual CLI arg value.
         tera_ctx.insert("usage", usage_values);
+        // A template that calls `exec()` where no command runs stays as it was written.
+        let mut render = |template: &String| -> Result<String> {
+            if !contains_template_syntax(template) {
+                return Ok(template.clone());
+            }
+            match render_str(&mut tera, template, &tera_ctx) {
+                Ok(rendered) => Ok(rendered),
+                Err(err) if exec_was_refused(&err) => Ok(template.clone()),
+                Err(err) => Err(err.into()),
+            }
+        };
 
         if has_usage_sources && let Some(raw) = &self.raw_sources {
-            self.sources = raw
-                .iter()
-                .map(|source| {
-                    if contains_template_syntax(source) {
-                        render_str(&mut tera, source, &tera_ctx)
-                    } else {
-                        Ok(source.clone())
-                    }
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()?;
+            self.sources = raw.iter().map(&mut render).collect::<Result<Vec<_>>>()?;
         }
         if has_usage_outputs && let Some(raw) = &self.raw_outputs.templates {
-            self.outputs = TaskOutputs::Files(raw.clone());
-            self.raw_outputs = self.outputs.render(&mut tera, &tera_ctx, false)?;
+            let files = raw.iter().map(&mut render).collect::<Result<Vec<_>>>()?;
+            self.outputs = TaskOutputs::Files(files);
         }
 
         // Re-render from raw templates (not from already-rendered values).
@@ -5040,12 +5048,28 @@ fn render_task_deps(
 ) -> Result<()> {
     let mut rendered = Vec::with_capacity(deps.len());
     for mut dep in std::mem::take(deps) {
-        if (defer_usage && dep_has_usage_ref(&dep)) || dep.render(tera, tera_ctx)? {
+        if defer_usage && dep_has_usage_ref(&dep) {
             rendered.push(dep);
+            continue;
+        }
+        // Kept as it was written when it calls `exec()` where no command runs.
+        let raw = crate::tera::exec_refused().map(|_| dep.clone());
+        match (dep.render(tera, tera_ctx), raw) {
+            (Ok(true), _) => rendered.push(dep),
+            (Ok(false), _) => {}
+            (Err(err), Some(raw)) if exec_was_refused(&err) => rendered.push(raw),
+            (Err(err), _) => return Err(err),
         }
     }
     *deps = rendered;
     Ok(())
+}
+
+/// Whether `err` is the `exec()` that a caller which runs no command refused
+/// ([`crate::tera::without_exec`]).
+fn exec_was_refused(err: &(impl std::fmt::Debug + std::fmt::Display)) -> bool {
+    crate::tera::exec_refused()
+        .is_some_and(|why| format!("{err:#}").contains(why) || format!("{err:?}").contains(why))
 }
 
 pub(crate) fn tera_template_has_usage_ref(s: &str) -> bool {

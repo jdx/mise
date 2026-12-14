@@ -168,6 +168,13 @@ run = ["{{ exec(command='touch ran-script') }}", { task = "{{ 'lint' }}" }]
 usage = 'arg "<target>" { choices run="touch ran-choices; echo lint"; }'
 run = [{ task = "{{usage.target}}" }]
 
+[tasks.deferred_exec]
+usage = 'arg "<name>"'
+sources = ["{{usage.name}}.in", "{{usage.name}}-{{ exec(command='touch ran-src; echo x') }}.in"]
+outputs = ["{{usage.name}}.out", "{{usage.name}}-{{ exec(command='touch ran-out; echo x') }}.out"]
+depends = ["compile {{usage.name}}", "compile {{usage.name}}{{ exec(command='touch ran-dep') }}"]
+run = "true"
+
 [tasks.execs]
 run = [{ task = "{{ exec(command='touch ran-exec; echo lint') }}" }]
 
@@ -232,6 +239,14 @@ mise tasks plan --json script_exec >plan.json
 assert "jq -c '[.tasks[].name]' plan.json" '["script_exec","lint"]'
 mise tasks plan --json choices_run lint >plan.json
 assert "jq -c '[.tasks[].name]' plan.json" '["choices_run","lint"]'
+assert "ls | grep -c '^ran-' || true" "0"
+
+# A declaration that waits for the arguments and calls `exec()` is unresolved; the others
+# of the task resolve.
+mise tasks plan --json deferred_exec app >plan.json
+assert "jq -c '[.tasks[] | [.name, .args]]' plan.json" '[["deferred_exec",["app"]],["compile",["app"]]]'
+assert "jq -c '.tasks[0] | [.outputs.patterns[0], [.unresolved[].field]]' plan.json" '["app.out",["depends","sources","outputs"]]'
+assert "jq -c '[.tasks[0].unresolved[].reason | test(\"planning runs none\")]' plan.json" '[true,true,true]'
 assert "ls | grep -c '^ran-' || true" "0"
 
 # The text form keeps argument boundaries.
