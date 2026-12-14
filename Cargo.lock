@@ -7124,6 +7124,7 @@ dependencies = [
  "nodejs-semver",
  "notify",
  "num_cpus",
+ "object 0.40.0",
  "once_cell",
  "opentelemetry",
  "opentelemetry-otlp",

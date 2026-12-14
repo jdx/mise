@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+
+# The registry names bat's musl build, and mise prefers the gnu build the release also
+# ships. On a host whose glibc is too old to run that build, the install goes back to the
+# registry's asset. https://github.com/jdx/mise/discussions/16643
+[[ "$(uname -s)" == "Linux" ]] || exit 0
+
+export MISE_LOCKFILE=1
+export MISE_AQUA_BAKED_REGISTRY=0
+
+REGISTRY_DIR="$PWD/aqua-registry-local"
+mkdir -p "$REGISTRY_DIR" "$PWD/old-glibc"
+
+cat <<'EOF_REGISTRY' >"$REGISTRY_DIR/registry.yml"
+packages:
+  - type: github_release
+    repo_owner: sharkdp
+    repo_name: bat
+    files:
+      - name: bat
+        src: "{{.AssetWithoutExt}}/bat"
+    asset: bat-{{.Version}}-{{.Arch}}-{{.OS}}.{{.Format}}
+    format: tar.gz
+    replacements:
+      amd64: x86_64
+      arm64: aarch64
+      linux: unknown-linux-musl
+EOF_REGISTRY
+export MISE_AQUA_REGISTRY_URL="file://$REGISTRY_DIR"
+
+# mise asks getconf for the host's glibc version.
+cat <<'EOF_GETCONF' >"$PWD/old-glibc/getconf"
+#!/bin/sh
+echo "glibc 2.31"
+EOF_GETCONF
+chmod +x "$PWD/old-glibc/getconf"
+export PATH="$PWD/old-glibc:$PATH"
+
+cat <<'EOF_MISE' >mise.toml
+[tools]
+"aqua:sharkdp/bat" = "0.27.0"
+EOF_MISE
+touch mise.lock
+
+assert_contains "mise install 2>&1" "this host has 2.31; using the asset the registry names"
+assert_contains "mise which bat" "unknown-linux-musl/bat"
+assert_contains "mise x -- bat --version" "bat 0.27.0"
+assert_contains "cat mise.lock" "unknown-linux-musl.tar.gz"
+# Only the host's entry: other platforms are locked without a binary to read.
+assert_not_contains "cat mise.lock" "$(uname -m)-unknown-linux-gnu"
+
+# A locked URL that no longer matches the registry is refreshed, so it pins nothing.
+sed -i -e 's|/bat-v0.27.0-|/bat-old-v0.27.0-|' -e '/^checksum/d' mise.lock
+assert_contains "mise install --force 2>&1" "using the asset the registry names"
+assert_contains "mise which bat" "unknown-linux-musl/bat"
+
+# Asking for glibc keeps the gnu build, with a warning.
+cat <<'EOF_MISE' >mise.toml
+[tools]
+"aqua:sharkdp/bat" = { version = "0.27.0", libc = "glibc" }
+EOF_MISE
+rm -f mise.lock
+touch mise.lock
+assert_contains "mise install --force 2>&1" 'If the release has a musl build'
+assert_contains "mise which bat" "unknown-linux-gnu/bat"
