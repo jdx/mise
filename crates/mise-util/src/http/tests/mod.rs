@@ -1502,6 +1502,15 @@ fn http_dates_with_a_leap_second_are_not_ordered() {
     assert_eq!(parse_http_date("Sat, 31 Dec 2016 23:59:60 GMT"), None);
     assert!(parse_http_date("Sat, 31 Dec 2016 23:59:59 GMT").is_some());
     assert!(parse_http_date("  Sat, 31 Dec 2016 23:59:59 GMT ").is_some());
+    // jiff accepts whitespace around the colons, and still reads 60 as 59.
+    assert_eq!(parse_http_date("Sat, 31 Dec 2016 23:59 :60 GMT"), None);
+    assert_eq!(parse_http_date("Sat, 31 Dec 2016 23 : 59 : 60 GMT"), None);
+    assert_eq!(parse_http_date("Sat, 31 Dec 2016 23:59:60 +0000"), None);
+    assert!(parse_http_date("Sat, 31 Dec 2016 23 : 59 : 59 GMT").is_some());
+    assert!(!is_strong_last_modified(
+        "Sat, 31 Dec 2016 23:59 :60 GMT",
+        "Sun, 01 Jan 2017 00:00:59 GMT"
+    ));
     // A leap second is never a strong validator, on either side.
     assert!(!is_strong_last_modified(
         "Sat, 31 Dec 2016 23:59:60 GMT",

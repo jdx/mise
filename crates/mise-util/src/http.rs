@@ -1162,9 +1162,15 @@ fn has_unusable_entity_tag(headers: &HeaderMap) -> bool {
 /// cannot be ordered rather than as one that can be ordered wrongly.
 pub fn parse_http_date(raw: &str) -> Option<jiff::Timestamp> {
     let raw = raw.trim();
-    let leap_second = raw
-        .split_ascii_whitespace()
-        .any(|token| token.matches(':').count() == 2 && token.ends_with(":60"));
+    // jiff also takes whitespace around the colons (`23:59 :60`), so look at
+    // the date with it removed. A minute of 60 is rejected by jiff anyway.
+    let compact: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let leap_second = compact.match_indices(":60").any(|(i, _)| {
+        !compact[i + 3..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
+    });
     if leap_second {
         return None;
     }
