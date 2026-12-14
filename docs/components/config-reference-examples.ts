@@ -831,6 +831,18 @@ command = "cargo"
 args = ["--locked"]
 env = { CARGO_TERM_COLOR = "always" }
 `,
+  completions: toml`
+# each key is a command, and the value prints its completion script
+[completions]
+kubectl = "kubectl completion {shell}"
+scw = { run = "scw autocomplete script shell={shell}", shells = ["bash", "zsh", "fish"] }
+# turn off the completions a parent config or a packslip release provides
+hk = false
+`,
+  "completions.<key>": toml`
+[completions]
+kubectl = "kubectl completion {shell}"
+`,
 
   // ---------------------------------------------------------------- hooks, watch_files
   hooks: toml`

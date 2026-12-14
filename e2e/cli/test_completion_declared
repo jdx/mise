@@ -186,6 +186,19 @@ cat >other-program/mise.toml <<'EOF'
 probe = "sh -c 'echo ran-a-shell'"
 EOF
 assert_fail "mise -C other-program completion bash --tool probe" "runs sh, which is not an executable of"
+# Not by a path either, which would leave the tool's directories.
+mkdir path-program
+cat >path-program/mise.toml <<'EOF'
+[tools]
+"http:probe" = "1.0.0"
+
+[completions]
+probe = "/bin/sh -c 'echo ran-a-shell'"
+EOF
+assert_fail "mise -C path-program completion bash --tool probe" "not a path"
+
+# A completion asked for by the tool's name finds the command declared for it.
+assert "mise -C declared completion bash --tool http:probe" "complete -W 'version1.0.0' probe"
 
 # A declared command replaces the completion a packslip release ships for the
 # same command, and false turns that one off too.

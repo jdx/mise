@@ -848,6 +848,13 @@ fn parse_registry_completions(value: Option<&toml::Value>) -> Result<Vec<Registr
                             .all(|shell| mise_config::completions::SHELLS.contains(shell)),
                         "completions.{command}.shells must list bash, zsh, fish or powershell"
                     );
+                    ensure!(
+                        shells
+                            .iter()
+                            .enumerate()
+                            .all(|(i, shell)| !shells[..i].contains(shell)),
+                        "completions.{command}.shells must not list a shell twice"
+                    );
                     (run, shells)
                 }
                 _ => bail!("completions.{command} must be a command or a table with `run`"),
@@ -2300,6 +2307,10 @@ examplectl = { run = "examplectl gen {shell}", shells = ["bash", "zsh"] }
             (
                 r#"completions = { example = { run = "example completion", shells = ["nu"] } }"#,
                 "shells must list",
+            ),
+            (
+                r#"completions = { example = { run = "example completion", shells = ["zsh", "zsh"] } }"#,
+                "must not list a shell twice",
             ),
             (
                 r#"completions = { example = { run = "example completion", shell = ["bash"] } }"#,

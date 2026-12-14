@@ -8,6 +8,7 @@
 //! ships, then the registry.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -215,7 +216,7 @@ async fn generate(
     {
         return Ok(cached);
     }
-    let script = print(tv, &path, &argv, &BTreeMap::new())
+    let script = print(tv, &path, &argv, &tools_on_path(config).await)
         .await
         .wrap_err_with(|| {
             format!(
@@ -243,13 +244,82 @@ async fn executable(
     source: &str,
 ) -> Result<PathBuf> {
     let program = &argv[0];
-    match backend.which(config, tv, program).await? {
+    // By name only: a path would be joined onto the tool's directories and could leave
+    // them, and an absolute one replaces them.
+    if Path::new(program).file_name() != Some(OsStr::new(program)) || program.contains(['/', '\\'])
+    {
+        bail!(
+            "the completion of {command} in {source} runs {program}: name one of the executables of {}, not a path",
+            tv.style()
+        );
+    }
+    // The spawnable lookup, so that on Windows a launcher (`tool.cmd`) is found past the
+    // interpreter script of the same name.
+    match backend.which_spawnable(config, tv, program).await? {
         Some(path) => Ok(path),
         None => bail!(
             "the completion of {command} in {source} runs {program}, which is not an executable of {}",
             tv.style()
         ),
     }
+}
+
+/// The command to complete when a completion is asked for by the tool (`ripgrep`,
+/// `aqua:BurntSushi/ripgrep`) rather than by a command (`rg`): the one command of the
+/// tool that `[completions]` or the registry has an entry for in `shell`. `None` when
+/// neither has one, and an error when they have several, since only the caller knows which
+/// is meant.
+pub(crate) async fn command_of(
+    config: &Arc<Config>,
+    backend: &Arc<dyn Backend>,
+    tv: &ToolVersion,
+    shell: &str,
+) -> Result<Option<String>> {
+    let mut names: Vec<String> = declared(config)
+        .into_iter()
+        .filter(|(_, declared)| declared.decl.covers(shell))
+        .map(|(command, _)| command)
+        .collect();
+    for completion in registry_defaults(tv) {
+        if completion.covers(shell) && !names.iter().any(|name| name == completion.command) {
+            names.push(completion.command.to_string());
+        }
+    }
+    let mut commands = vec![];
+    for name in names {
+        if backend.which_spawnable(config, tv, &name).await?.is_some() {
+            commands.push(name);
+        }
+    }
+    if commands.len() > 1 {
+        bail!(
+            "{} has completions for several commands ({}); name the command to complete",
+            tv.style(),
+            commands.join(", ")
+        );
+    }
+    Ok(commands.pop())
+}
+
+/// What a generator's environment adds to mise's own: the directories active tools put on
+/// PATH come first. In an activated shell they are there already; where the shell is not
+/// activated, this is how a tool that needs another one (a script and its interpreter)
+/// finds it.
+async fn tools_on_path(config: &Arc<Config>) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    let Ok(ts) = config.get_toolset().await else {
+        return env;
+    };
+    let mut dirs = ts.list_paths(config).await;
+    if let Some(path) = std::env::var_os(&*crate::env::PATH_KEY) {
+        dirs.extend(std::env::split_paths(&path));
+    }
+    if let Ok(path) = std::env::join_paths(dirs)
+        && let Some(path) = path.to_str()
+    {
+        env.insert(crate::env::PATH_KEY.to_string(), path.to_string());
+    }
+    env
 }
 
 /// Runs the executable at `path` with the arguments of `argv` and returns what it printed:

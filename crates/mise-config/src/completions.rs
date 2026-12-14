@@ -159,6 +159,18 @@ pub fn deserialize_completions<'de, D: Deserializer<'de>>(
                 "the completion of {name:?} lists no shells: leave `shells` out for every shell, or set {name} = false to turn its completions off"
             )));
         }
+        if let CompletionDecl::Detailed(options) = decl
+            && let Some(shells) = &options.shells
+            && let Some((i, repeated)) = shells
+                .iter()
+                .enumerate()
+                .find(|(i, shell)| shells[..*i].contains(shell))
+        {
+            return Err(D::Error::custom(format!(
+                "the completion of {name:?} lists {} twice (shells[{i}])",
+                repeated.as_str()
+            )));
+        }
     }
     Ok(completions)
 }
@@ -238,6 +250,10 @@ mod tests {
             (
                 "[completions]\nhk = { run = \"hk completion\", shells = [] }",
                 "lists no shells",
+            ),
+            (
+                "[completions]\nhk = { run = \"hk completion\", shells = [\"bash\", \"bash\"] }",
+                "lists bash twice",
             ),
             (
                 "[completions]\nhk = { shells = [\"bash\"] }",

@@ -30,6 +30,7 @@ const examples: Record<string, string> = {
   plugins: "my-plugin",
   shell_alias: "ll",
   wrappers: "cargo",
+  completions: "kubectl",
   daemons: "postgres",
   daemon_groups: "backend",
   daemon_providers: "postgres",

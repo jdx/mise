@@ -288,6 +288,13 @@ fn registry_completions(short: &str, value: Option<&toml::Value>) -> Vec<String>
                         options.get("shells").is_none() || !shells.is_empty(),
                         "[{short}] completions.{command}.shells must not be empty"
                     );
+                    assert!(
+                        shells
+                            .iter()
+                            .enumerate()
+                            .all(|(i, shell)| !shells[..i].contains(shell)),
+                        "[{short}] completions.{command}.shells must not list a shell twice"
+                    );
                     (run, shells)
                 }
                 _ => panic!(

@@ -1553,8 +1553,16 @@ fn completion_cache_path(install_path: &Path, tool: &str, shell: &str) -> Result
 pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) -> Result<String> {
     let ts = config.get_toolset().await?;
     let (backend, tv) = find_tool(config, ts, tool).await?;
+    // `tool` is a command (`rg`) or names the tool (`ripgrep`, its backend id). The
+    // declarations are keyed by command, so the second is resolved to the command they
+    // have for that tool.
+    let named = packslip::command_name(tool);
+    let resolved = match backend.which_spawnable(config, &tv, named).await? {
+        Some(_) => None,
+        None => crate::tool_completions::command_of(config, &backend, &tv, shell).await?,
+    };
+    let command = resolved.as_deref().unwrap_or(named);
     // What `[completions]` declares for the command replaces what the release ships.
-    let command = packslip::command_name(tool);
     if let Some(script) =
         crate::tool_completions::script(config, &backend, &tv, command, shell).await?
     {
