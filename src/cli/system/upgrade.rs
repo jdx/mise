@@ -55,10 +55,10 @@ pub(crate) struct SystemUpgrade {
 }
 
 fn complete_packages(
-    _: &<SystemUpgrade as usage_rs::spec::CommandArgs>::Partial,
+    partial: &<SystemUpgrade as usage_rs::spec::CommandArgs>::Partial,
     ctx: &usage_rs::complete::CompleteCtx<'_>,
 ) -> Vec<usage_rs::complete::Candidate<'static>> {
-    super::complete_configured_packages(ctx)
+    super::complete_configured_packages(ctx, partial.manager.as_deref())
 }
 
 impl SystemUpgrade {

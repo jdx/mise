@@ -145,10 +145,10 @@ pub(crate) struct SystemInstall {
 }
 
 fn complete_packages(
-    _: &<SystemInstall as usage_rs::spec::CommandArgs>::Partial,
+    partial: &<SystemInstall as usage_rs::spec::CommandArgs>::Partial,
     ctx: &usage_rs::complete::CompleteCtx<'_>,
 ) -> Vec<usage_rs::complete::Candidate<'static>> {
-    super::complete_configured_packages(ctx)
+    super::complete_configured_packages(ctx, partial.manager.as_deref())
 }
 
 impl SystemInstall {

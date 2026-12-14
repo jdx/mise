@@ -86,5 +86,13 @@ echo 'env = ["work"]' >.miserc.toml
 echo 'env = ["personal"]' >other/.miserc.toml
 assert_contains_text "$(mise __complete_word__ --shell fish --line 'mise -C other bootstrap packages upgrade ')" "fake:work-only"
 
+# --manager on the line narrows the candidates to that manager's packages
+for flags in '--manager fake' '-m fake' '--manager=fake'; do
+  assert_contains_text "$(mise __complete_word__ --shell fish --line "mise bootstrap packages upgrade $flags ")" "fake:spotify-bin"
+done
+for command in upgrade apply; do
+  assert_not_contains_text "$(mise __complete_word__ --shell fish --line "mise bootstrap packages $command --manager apt ")" "fake:"
+done
+
 # the completer a `usage`-generated script runs
 assert_contains_text "$(mise __complete_word__ --candidates package '--line=mise bootstrap packages upgrade ')" "fake:spotify-bin"

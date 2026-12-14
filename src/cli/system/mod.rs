@@ -16,6 +16,7 @@ pub(super) mod r#where;
 /// line's `-C`, `-E` and `-P` as arguments, and so selects config as the command itself would.
 fn complete_configured_packages(
     ctx: &usage_rs::complete::CompleteCtx<'_>,
+    manager: Option<&[u8]>,
 ) -> Vec<usage_rs::complete::Candidate<'static>> {
     let typed = ctx
         .words
@@ -45,6 +46,14 @@ fn complete_configured_packages(
     match output {
         Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
             .lines()
+            // `--manager` on the line leaves the other managers' packages out of the run
+            .filter(|package| {
+                manager.is_none_or(|only| {
+                    package
+                        .split_once(':')
+                        .is_some_and(|(name, _)| name.as_bytes() == only)
+                })
+            })
             .map(|package| usage_rs::complete::Candidate::new(package.to_string()))
             .collect(),
         _ => vec![],
