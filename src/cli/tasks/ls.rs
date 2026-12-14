@@ -560,6 +560,7 @@ impl TasksLs {
                 "shell": task.shell,
                 "skip_if": task.skip_if,
                 "lock": task.lock,
+                "retry": task.retry,
                 "quiet": task.quiet,
                 "silent": task.silent,
                 "tools": task.tools,

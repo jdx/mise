@@ -62,6 +62,9 @@ env.PASS_ON = "2"
 run = "./attempt.sh cleanup"
 EOF
 
+assert "mise tasks info flaky --json | jq .retry" "2"
+assert "mise tasks info plain --json | jq .retry" "null"
+
 # A task that fails and then passes is flaky: the run passes, the task that
 # depends on it runs, and the end of the run lists it.
 assert_contains "mise run --report-file report.json after 2>&1" "WARN attempt 1 of 3 exited with status 1, retrying"

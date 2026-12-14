@@ -295,8 +295,8 @@ pub(crate) struct Run {
     /// the run ends
     ///
     /// Written on success, failure, Ctrl-C and `--timeout`. Each task gets a
-    /// status (`passed`, `failed`, `cancelled`, `skipped`, `cached` or
-    /// `not_run`), its exit code, duration and timestamps. Tasks the run starts
+    /// status (`passed`, `flaky`, `failed`, `cancelled`, `skipped`, `cached`
+    /// or `not_run`), its exit code, duration and timestamps. Tasks the run starts
     /// do not inherit `MISE_TASK_REPORT_FILE`.
     #[usage(
         long,
