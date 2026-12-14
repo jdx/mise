@@ -2673,10 +2673,11 @@ fn check_config_root_readable(root: &Path, pattern: &str) -> Result<()> {
     }
     let canonical_root = root.canonicalize()?;
     let readable = |dir: &Path| {
-        if dir
-            .canonicalize()
-            .is_ok_and(|dir| !dir.starts_with(&canonical_root))
-        {
+        let outside = match dir.canonicalize() {
+            Ok(dir) => !dir.starts_with(&canonical_root),
+            Err(_) => links_out_of(dir, root, &canonical_root),
+        };
+        if outside {
             return Ok(());
         }
         match std::fs::read_dir(dir) {
@@ -2709,6 +2710,27 @@ fn check_config_root_readable(root: &Path, pattern: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether a link on the way from `root` to `dir` names a target outside it, as
+/// written: for a `dir` that cannot be resolved to say where it is.
+fn links_out_of(dir: &Path, root: &Path, canonical_root: &Path) -> bool {
+    dir.ancestors()
+        .take_while(|part| *part != root)
+        .filter_map(|link| Some((link.parent()?, std::fs::read_link(link).ok()?)))
+        .any(|(parent, target)| {
+            let mut named = PathBuf::new();
+            for part in parent.join(target).components() {
+                match part {
+                    Component::ParentDir => {
+                        named.pop();
+                    }
+                    Component::CurDir => {}
+                    part => named.push(part),
+                }
+            }
+            !named.starts_with(root) && !named.starts_with(canonical_root)
+        })
 }
 
 static MONOREPO_LOCKFILE_ROOT_FROM_DIR: Lazy<Mutex<HashMap<PathBuf, Option<PathBuf>>>> =

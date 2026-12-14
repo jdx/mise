@@ -158,6 +158,13 @@ ln -s ../../outside packages/z
 sed 's|\["packages/\*"\]|["packages/*", "../outside", "packages/**"]|' root.toml >mise.toml
 assert_succeed "cd packages/a && mise skills upgrade pdf"
 each_has more
+# nor one that cannot be resolved because of what is out there
+rm packages/z
+ln -s ../../outside/inner packages/z
+echo again >>"$work/skills/pdf/SKILL.md"
+g commit -qam again
+assert_succeed "cd packages/a && mise skills upgrade pdf"
+each_has again
 chmod 755 ../outside
 rm packages/z
 mv root.toml mise.toml
