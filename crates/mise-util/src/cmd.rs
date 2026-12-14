@@ -542,8 +542,9 @@ static STOPPING_DESCENDANTS: Lazy<Mutex<HashMap<u32, Stopping>>> = Lazy::new(Def
 /// times: a PID alone may name an unrelated process once its own has exited.
 #[cfg(unix)]
 struct Stopping {
-    /// When the command itself started.
-    command_started: String,
+    /// When the command itself started, or `None` if it had exited by the time
+    /// the processes were listed.
+    command_started: Option<String>,
     /// Start time by PID.
     descendants: HashMap<u32, String>,
 }
@@ -580,7 +581,8 @@ fn signal_descendants(pid: u32, signal: nix::sys::signal::Signal) -> bool {
     let own_pgrp = own_pgrp.as_raw() as u32;
     let table = process_table();
     let started = table.iter().find(|p| p.pid == pid).map(|p| &p.started);
-    let exited = recorded.is_some_and(|r| started != Some(&r.command_started));
+    let exited = recorded
+        .is_some_and(|r| r.command_started.is_none() || started != r.command_started.as_ref());
     let mut targets = HashMap::new();
     if shares_group && !exited {
         for descendant in descendants_in_group(&table, pid, own_pgrp) {
@@ -599,18 +601,20 @@ fn signal_descendants(pid: u32, signal: nix::sys::signal::Signal) -> bool {
     if targets.is_empty() {
         return !exited;
     }
-    // A command with no record has nothing to descend from once it is gone, so
-    // `started` is there whenever a record has to be made.
-    if let Some(command_started) = recorded.map(|r| &r.command_started).or(started).cloned() {
-        stopping
-            .entry(pid)
-            .or_insert_with(|| Stopping {
-                command_started,
-                descendants: HashMap::new(),
-            })
-            .descendants
-            .extend(targets.clone());
-    }
+    // Recorded even without the command's start time: it can exit while the
+    // processes are being listed, after its children were read.
+    let command_started = match recorded {
+        Some(recorded) => recorded.command_started.clone(),
+        None => started.cloned(),
+    };
+    stopping
+        .entry(pid)
+        .or_insert_with(|| Stopping {
+            command_started,
+            descendants: HashMap::new(),
+        })
+        .descendants
+        .extend(targets.clone());
     for target in targets.into_keys() {
         trace!("{signal}: {target}, started by {pid}");
         let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(target as i32), signal);
