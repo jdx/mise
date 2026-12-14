@@ -323,7 +323,8 @@ impl PackagePluginManager {
             | PackageState::NeedsRepair { installed: version }
             | PackageState::VersionMismatch { installed: version } => Some(version.clone()),
             #[cfg(unix)]
-            PackageState::InstalledAutoUpdates { version } => Some(version.clone()),
+            PackageState::InstalledAutoUpdates { version }
+            | PackageState::OptionsMismatch { installed: version } => Some(version.clone()),
             PackageState::Missing => None,
             #[cfg(unix)]
             PackageState::Unavailable { .. } => None,

@@ -414,6 +414,15 @@ fn missing_paths<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> Vec<PathBu
     missing.into_iter().collect()
 }
 
+/// Whether mise may write to the prefix as it is now, without setting it up.
+pub(super) fn can_commit() -> bool {
+    let state = prefix().join("var/homebrew");
+    refuse_foreign_as_root().is_ok()
+        && foreign_owner(&prefix()).is_none()
+        && state.is_dir()
+        && writable(&state)
+}
+
 pub(super) fn bootstrap(dry_run: bool) -> Result<()> {
     let prefix = prefix();
     refuse_foreign_as_root()?;

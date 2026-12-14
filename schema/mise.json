@@ -10029,6 +10029,14 @@
                     "type": "boolean",
                     "description": "snap only: install with classic confinement"
                   },
+                  "options": {
+                    "type": "array",
+                    "description": "brew only: formula build options, as `brew install --with-*` takes them without the leading dashes, e.g. [\"with-custom-kernel\"]; an entry with options is built from source",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[^-\\s]\\S*$"
+                    }
+                  },
                   "state": {
                     "type": "string",
                     "description": "desired package state; macports, pacman, scoop, snap, zypper, and dnf layering packages with rpm-ostree support absent",

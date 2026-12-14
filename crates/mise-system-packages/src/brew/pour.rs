@@ -38,6 +38,197 @@ pub(super) fn keg_installed(name: &str, pkg_version: &str) -> bool {
     keg_path(name, pkg_version).exists() && linked_version(name).as_deref() == Some(pkg_version)
 }
 
+/// Whether the linked keg was built with exactly `options`. A formula with no
+/// options declared accepts whatever is installed.
+pub(super) fn built_with(name: &str, options: &[String]) -> bool {
+    // a rebuild that has not committed, whether running or interrupted
+    if has_set_aside_keg(name) {
+        return false;
+    }
+    if options.is_empty() {
+        return true;
+    }
+    let receipt = prefix::prefix()
+        .join("opt")
+        .join(name)
+        .join("INSTALL_RECEIPT.json");
+    let used = std::fs::read(receipt)
+        .ok()
+        .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
+        .and_then(|receipt| receipt.get("used_options")?.as_array().cloned())
+        .unwrap_or_default();
+    let used: std::collections::BTreeSet<&str> = used
+        .iter()
+        .filter_map(|o| o.as_str())
+        .map(|o| o.trim_start_matches('-'))
+        .collect();
+    used == options.iter().map(String::as_str).collect()
+}
+
+/// A keg moved out of its rack while it is rebuilt. Dropping it puts it back.
+/// The prefix's links keep naming the rack path, so they work again with it.
+pub(super) struct SetAsideKeg {
+    name: String,
+    pkg_version: String,
+    restore: bool,
+}
+
+fn set_aside_root() -> PathBuf {
+    prefix::prefix().join("var/homebrew/mise-rebuild")
+}
+
+fn has_set_aside_keg(name: &str) -> bool {
+    std::fs::read_dir(set_aside_root().join(name)).is_ok_and(|mut dir| dir.next().is_some())
+}
+
+/// The record of one rebuild, kept until it commits or is fully undone, noting
+/// whether the old keg was left unlinked.
+fn set_aside_record(name: &str, pkg_version: &str) -> PathBuf {
+    set_aside_root().join(name).join(pkg_version)
+}
+
+/// Where the old keg waits during a rebuild. It stays in its rack because the
+/// Cellar may be on another filesystem than the records. Version listings skip
+/// `.mise-` entries.
+fn saved_keg_path(name: &str, pkg_version: &str) -> PathBuf {
+    prefix::cellar()
+        .join(name)
+        .join(format!(".mise-rebuild-{pkg_version}"))
+}
+
+const SAVED_UNLINKED: &str = "unlinked";
+
+/// Undo every rebuild that did not commit. The caller holds the commit lock.
+pub(super) fn recover_set_aside_kegs() -> Result<()> {
+    let root = set_aside_root();
+    if !root.is_dir() {
+        return Ok(());
+    }
+    for rack in mise_util::file::ls(&root)? {
+        for record in mise_util::file::ls(&rack)? {
+            let (Some(name), Some(version)) = (
+                rack.file_name().and_then(|n| n.to_str()),
+                record.file_name().and_then(|v| v.to_str()),
+            ) else {
+                continue;
+            };
+            restore_keg(name, version)?;
+        }
+    }
+    Ok(())
+}
+
+/// Replace whatever a rebuild left in the rack with the set-aside keg, and
+/// link it again: a failed link step removes links it had taken over. The
+/// record goes last, so an interrupted or failed restore is retried.
+fn restore_keg(name: &str, pkg_version: &str) -> Result<()> {
+    let record = set_aside_record(name, pkg_version);
+    let saved = saved_keg_path(name, pkg_version);
+    let keg = keg_path(name, pkg_version);
+    if saved.exists() {
+        if keg.exists() {
+            mise_util::file::remove_all(&keg)?;
+        }
+        std::fs::rename(&saved, &keg)
+            .wrap_err_with(|| format!("failed to restore {}", keg.display()))?;
+    }
+    if keg.exists() {
+        // the record decides, not the keg's marker, and restoring an unlinked
+        // keg must not mark it keg-only
+        let unlinked = record.join(SAVED_UNLINKED).exists();
+        link_into_prefix(name, pkg_version, unlinked)?;
+        if unlinked {
+            // the replacement may have linked itself before it was undone
+            super::maintenance::remove_public_links(name, &keg)?;
+        } else {
+            super::maintenance::remove_dangling_links(name, &keg)?;
+        }
+    }
+    remove_record(&record)
+}
+
+/// Retire a rebuild record in one rename, so recovery never acts on a partly
+/// deleted one: neither a partial keg nor a missing `unlinked` marker.
+fn remove_record(record: &Path) -> Result<()> {
+    let trash_root = prefix::prefix().join("var/homebrew/mise-rebuild-discard");
+    mise_util::file::create_dir_all(&trash_root)?;
+    let trash = tempfile::tempdir_in(&trash_root)?;
+    std::fs::rename(record, trash.path().join("record"))
+        .wrap_err_with(|| format!("failed to discard {}", record.display()))?;
+    if let Err(err) = trash.close() {
+        warn!("failed to delete a rebuild record: {err}");
+    }
+    Ok(())
+}
+
+impl SetAsideKeg {
+    pub(super) fn new(name: &str, pkg_version: &str) -> Result<Self> {
+        // never overwrite a keg an earlier run left behind
+        recover_set_aside_kegs()?;
+        let keg = keg_path(name, pkg_version);
+        let record = set_aside_record(name, pkg_version);
+        // With no record, a saved keg here is left over from a committed
+        // rebuild. It has to go before a record exists, or recovery would
+        // take it for this rebuild's.
+        let saved = saved_keg_path(name, pkg_version);
+        if saved.exists() {
+            mise_util::file::remove_all(&saved)?;
+        }
+        mise_util::file::create_dir_all(set_aside_root().join(name))?;
+        // Written outside the recovery scan and renamed into it, so recovery
+        // never sees a record that lacks its marker.
+        let staging_root = prefix::prefix().join("var/homebrew/mise-rebuild-discard");
+        mise_util::file::create_dir_all(&staging_root)?;
+        let staging = tempfile::tempdir_in(&staging_root)?;
+        let staged = staging.path().join("record");
+        mise_util::file::create_dir_all(&staged)?;
+        // A keg Homebrew left unlinked, such as a keg-only one, carries no
+        // marker; restoring it must not link it.
+        if record_keg(name, &prefix::linked_keg_record(name)).is_none()
+            && !has_public_link_into(&keg)
+        {
+            mise_util::file::write(staged.join(SAVED_UNLINKED), "")?;
+        }
+        std::fs::rename(&staged, &record)
+            .wrap_err_with(|| format!("failed to create {}", record.display()))?;
+        std::fs::rename(&keg, &saved)
+            .wrap_err_with(|| format!("failed to set aside {}", keg.display()))?;
+        Ok(Self {
+            name: name.to_string(),
+            pkg_version: pkg_version.to_string(),
+            restore: true,
+        })
+    }
+
+    /// The rebuild succeeded: delete the old keg.
+    pub(super) fn discard(mut self) -> Result<()> {
+        // if this fails, dropping `self` undoes the rebuild
+        remove_record(&set_aside_record(&self.name, &self.pkg_version))?;
+        self.restore = false;
+        let saved = saved_keg_path(&self.name, &self.pkg_version);
+        if let Err(err) = mise_util::file::remove_all(&saved) {
+            warn!("failed to delete {}: {err}", saved.display());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SetAsideKeg {
+    fn drop(&mut self) {
+        if !self.restore {
+            return;
+        }
+        if let Err(err) = restore_keg(&self.name, &self.pkg_version) {
+            warn!(
+                "failed to restore {} {} from {}: {err:#}",
+                self.name,
+                self.pkg_version,
+                set_aside_record(&self.name, &self.pkg_version).display()
+            );
+        }
+    }
+}
+
 /// the version `opt/<name>` points at, if the symlink resolves to an
 /// existing keg
 pub(super) fn linked_version(name: &str) -> Option<String> {
@@ -739,6 +930,8 @@ pub(super) fn resolve_symlinks(path: &Path, keg: Option<(&Path, &Path)>) -> Opti
 pub(super) fn install_prepared(prepared: PreparedBottle, pr: &dyn SingleReport) -> Result<()> {
     pr.set_message("link".to_string());
     let _commit_lock = commit_lock(pr)?;
+    // or a later recovery would undo this install
+    recover_set_aside_kegs()?;
     // Another mise process may have completed the same formula while this
     // process prepared its bottle outside the commit lock.
     if keg_installed(&prepared.name, &prepared.pkg_version) {
@@ -846,6 +1039,15 @@ fn bottle_changed_files(keg: &Path) -> Result<Option<Vec<PathBuf>>> {
     Ok(parsed.changed_files)
 }
 
+/// The declared options that were (`used`) or were not selected, as flags.
+fn option_flags(formula: &super::api::Formula, used: bool) -> Vec<String> {
+    formula
+        .declared_options()
+        .filter(|d| formula.selected_options.iter().any(|s| s == d) == used)
+        .map(|d| format!("--{d}"))
+        .collect()
+}
+
 /// brew-compatible INSTALL_RECEIPT.json so a later-installed real Homebrew
 /// adopts these kegs (brew list/upgrade/uninstall all work). Written for
 /// both poured bottles and source-built kegs; `poured_from_bottle`
@@ -897,8 +1099,8 @@ pub(super) fn write_receipt(
         // relocation on the receipt's homebrew_version, and a poured keg's
         // linkage is already final
         "homebrew_version": "5.1.15 (mise)",
-        "used_options": [],
-        "unused_options": [],
+        "used_options": option_flags(&rf.formula, true),
+        "unused_options": option_flags(&rf.formula, false),
         "built_as_bottle": poured_from_bottle,
         "poured_from_bottle": poured_from_bottle,
         "loaded_from_api": true,
@@ -1114,11 +1316,16 @@ fn materialize_brew_dirs(dest: &Path) -> Result<()> {
 /// failure partway through removes the links already created — the caller
 /// rolls the keg back on error, and nothing may be left dangling into it.
 pub(super) fn link_keg(name: &str, pkg_version: &str, keg_only: bool) -> Result<()> {
+    if keg_only {
+        write_keg_file(&keg_path(name, pkg_version).join(KEG_ONLY_MARKER), "")?;
+    }
+    link_into_prefix(name, pkg_version, keg_only)
+}
+
+/// [`link_keg`] without recording that the formula is keg-only.
+fn link_into_prefix(name: &str, pkg_version: &str, keg_only: bool) -> Result<()> {
     let prefix_path = prefix::prefix();
     let keg = keg_path(name, pkg_version);
-    if keg_only {
-        write_keg_file(&keg.join(KEG_ONLY_MARKER), "")?;
-    }
     // <prefix>/opt/<name> -> ../Cellar/<name>/<version> (always, even keg-only)
     let opt_link = prefix_path.join("opt").join(name);
 
@@ -1247,6 +1454,131 @@ mod tests {
     }
 
     /// every consumer of a relative prefix sees it from the working directory
+    #[test]
+    fn failed_rebuild_keeps_files_behind_a_directory_link() -> Result<()> {
+        let _lock = ENV_LOCK.blocking_lock();
+        let tmp = tempfile::tempdir()?;
+        let _guard = BrewPrefixGuard::set(tmp.path());
+        let keg = keg_path("widget", "1.0");
+        let headers = keg.join("include/widget");
+        mise_util::file::create_dir_all(&headers)?;
+        mise_util::file::write(headers.join("common.h"), "")?;
+        mise_util::file::write(headers.join("old.h"), "")?;
+        // linked wholesale, as brew does
+        link_keg("widget", "1.0", true)?;
+        mise_util::file::create_dir_all(tmp.path().join("include"))?;
+        symlink(&headers, tmp.path().join("include/widget"))?;
+
+        let aside = SetAsideKeg::new("widget", "1.0")?;
+        mise_util::file::create_dir_all(&headers)?;
+        mise_util::file::write(headers.join("common.h"), "")?;
+        mise_util::file::create_dir_all(keg.join("share/late"))?;
+        mise_util::file::write(keg.join("share/late/file"), "")?;
+        // linking fails after the directory link has been replaced
+        mise_util::file::create_dir_all(tmp.path().join("share"))?;
+        mise_util::file::write(tmp.path().join("share/late"), "")?;
+        assert!(link_keg("widget", "1.0", false).is_err());
+        assert!(!tmp.path().join("include/widget/old.h").exists());
+        drop(aside);
+
+        assert!(tmp.path().join("include/widget/common.h").exists());
+        assert!(tmp.path().join("include/widget/old.h").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn set_aside_keg_returns_unless_discarded() -> Result<()> {
+        let _lock = ENV_LOCK.blocking_lock();
+        let tmp = tempfile::tempdir()?;
+        let _guard = BrewPrefixGuard::set(tmp.path());
+        let keg = keg_path("widget", "1.0");
+        mise_util::file::create_dir_all(keg.join("bin"))?;
+        mise_util::file::write(keg.join("old"), "")?;
+        mise_util::file::write(keg.join("bin/widget"), "")?;
+        link_keg("widget", "1.0", false)?;
+        let command = tmp.path().join("bin/widget");
+
+        let aside = SetAsideKeg::new("widget", "1.0")?;
+        // beside the keg, so a Cellar on another disk is renamed within
+        assert!(saved_keg_path("widget", "1.0").join("old").exists());
+        assert!(installed_versions("widget").is_empty());
+        assert!(!keg.exists());
+        // a partial build
+        mise_util::file::create_dir_all(&keg)?;
+        mise_util::file::write(keg.join("new"), "")?;
+        std::fs::remove_file(&command)?;
+        drop(aside);
+        assert!(command.exists(), "the restored keg is linked again");
+        assert!(keg.join("old").exists());
+        assert!(!keg.join("new").exists());
+
+        // interrupted mid-build: the partial keg gives way to the saved one
+        std::mem::forget(SetAsideKeg::new("widget", "1.0")?);
+        mise_util::file::create_dir_all(&keg)?;
+        mise_util::file::write(keg.join("new"), "")?;
+        recover_set_aside_kegs()?;
+        assert!(keg.join("old").exists());
+        assert!(!keg.join("new").exists());
+
+        // a receipt does not commit a rebuild: linking may not have happened
+        let options = ["with-extras".to_string()];
+        std::mem::forget(SetAsideKeg::new("widget", "1.0")?);
+        mise_util::file::create_dir_all(&keg)?;
+        mise_util::file::write(
+            keg.join("INSTALL_RECEIPT.json"),
+            r#"{"used_options":["--with-extras"]}"#,
+        )?;
+        assert!(!built_with("widget", &options));
+        recover_set_aside_kegs()?;
+        assert!(keg.join("old").exists());
+        assert!(!keg.join("INSTALL_RECEIPT.json").exists());
+
+        // a keg that was never linked publicly stays that way
+        std::fs::remove_file(&command)?;
+        std::fs::remove_file(tmp.path().join("var/homebrew/linked/widget"))?;
+        std::fs::remove_file(keg.join(KEG_ONLY_MARKER)).ok();
+        drop(SetAsideKeg::new("widget", "1.0")?);
+        assert!(!command.exists());
+        assert!(
+            !keg.join(KEG_ONLY_MARKER).exists(),
+            "unlinked is not keg-only"
+        );
+
+        // a leftover from a committed rebuild is never restored
+        let saved = saved_keg_path("widget", "1.0");
+        mise_util::file::create_dir_all(&saved)?;
+        mise_util::file::write(saved.join("stale"), "")?;
+        drop(SetAsideKeg::new("widget", "1.0")?);
+        assert!(keg.join("old").exists() && !keg.join("stale").exists());
+
+        // also when the replacement linked itself before it was undone
+        let aside = SetAsideKeg::new("widget", "1.0")?;
+        mise_util::file::create_dir_all(keg.join("bin"))?;
+        mise_util::file::write(keg.join("bin/widget"), "")?;
+        link_keg("widget", "1.0", false)?;
+        drop(aside);
+        assert!(!command.is_symlink());
+        assert!(!prefix::linked_keg_record("widget").is_symlink());
+        assert_eq!(linked_version("widget").as_deref(), Some("1.0"));
+
+        // a failed relink keeps the record, and the next recovery finishes it
+        link_keg("widget", "1.0", false)?;
+        let aside = SetAsideKeg::new("widget", "1.0")?;
+        std::fs::remove_file(&command)?;
+        mise_util::file::write(&command, "someone else's")?;
+        drop(aside);
+        assert!(keg.join("old").exists());
+        assert!(!built_with("widget", &[]));
+        std::fs::remove_file(&command)?;
+        recover_set_aside_kegs()?;
+        assert!(command.is_symlink());
+
+        SetAsideKeg::new("widget", "1.0")?.discard()?;
+        assert!(!keg.exists());
+        assert!(!saved_keg_path("widget", "1.0").exists());
+        Ok(())
+    }
+
     #[test]
     fn a_relative_prefix_is_made_absolute() {
         let _lock = ENV_LOCK.blocking_lock();

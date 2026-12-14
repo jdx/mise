@@ -7001,7 +7001,8 @@ impl BootstrapStatus {
                         (version.clone(), "unexpectedly installed", None, true)
                     }
                     #[cfg(unix)]
-                    (PackageState::InstalledAutoUpdates { version }, true) => {
+                    (PackageState::InstalledAutoUpdates { version }, true)
+                    | (PackageState::OptionsMismatch { installed: version }, true) => {
                         (version.clone(), "unexpectedly installed", None, true)
                     }
                     (PackageState::Installed { version }, false) => {
@@ -7012,6 +7013,10 @@ impl BootstrapStatus {
                         (version.clone(), "installed", None::<&str>, false)
                     }
                     (PackageState::Missing, false) => ("".to_string(), "missing", None, true),
+                    #[cfg(unix)]
+                    (PackageState::OptionsMismatch { installed }, false) => {
+                        (installed.clone(), "options mismatch", None, true)
+                    }
                     (PackageState::NeedsRepair { installed }, false) => {
                         (installed.clone(), "needs repair", None, true)
                     }

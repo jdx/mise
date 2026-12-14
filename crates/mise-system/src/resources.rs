@@ -692,7 +692,8 @@ fn package_resource_state(
                 },
             ),
             #[cfg(unix)]
-            PackageState::InstalledAutoUpdates { version } => (
+            PackageState::InstalledAutoUpdates { version }
+            | PackageState::OptionsMismatch { installed: version } => (
                 format!("installed ({version})"),
                 if supports_remove {
                     ResourceAction::Remove
@@ -725,6 +726,11 @@ fn package_resource_state(
             ResourceAction::Unknown,
         ),
         PackageState::VersionMismatch { installed } => (installed, ResourceAction::Update),
+        #[cfg(unix)]
+        PackageState::OptionsMismatch { installed } => (
+            format!("{installed} (built with other options)"),
+            ResourceAction::Update,
+        ),
         #[cfg(unix)]
         PackageState::Unavailable { reason } => {
             (format!("skipped ({reason})"), ResourceAction::Unknown)

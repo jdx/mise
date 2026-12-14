@@ -100,7 +100,8 @@ pub use mise_system_packages as packages;
 #[cfg(unix)]
 pub use packages::options::{AppDeclaration, AppSpec};
 pub use packages::options::{
-    ManagerPackageOptions, brew_tap_name, validate_app_cask, validate_app_declaration,
+    ManagerPackageOptions, brew_formula_key, brew_tap_name, validate_app_cask,
+    validate_app_declaration,
 };
 pub mod power;
 // Deleted with the cleanup it guards, which lives in `packages::apt_sources`.
@@ -850,6 +851,8 @@ fn package_requests_collecting(
     IndexMap<String, ManagerPackageOptions>,
 ) {
     let merged = package_configs_from_config_files(config_files);
+    #[cfg(unix)]
+    let formula_options = configured_formula_options(&merged, filter_env);
     let mut by_mgr: IndexMap<String, Vec<PackageRequest>> = IndexMap::new();
     #[cfg(unix)]
     let brew_adopt = brew_adopt_from_config_files(config_files);
@@ -956,6 +959,11 @@ fn package_requests_collecting(
                 if appdir_requested.is_some() && mgr != "brew-cask" {
                     warn!(
                         "[bootstrap.packages]: appdir is only supported for brew-cask entries; ignoring it for '{spec}'"
+                    );
+                }
+                if !package.formula_options().is_empty() && mgr != "brew" {
+                    warn!(
+                        "[bootstrap.packages]: options is only supported for brew entries; ignoring it for '{spec}'"
                     );
                 }
                 #[cfg(unix)]
@@ -1100,6 +1108,7 @@ fn package_requests_collecting(
                 },
             );
         }
+        insert_formula_options(formula_options, &mut options);
         options
     };
     #[cfg(not(unix))]
@@ -1107,6 +1116,74 @@ fn package_requests_collecting(
     insert_package_sources(config_files, &mut options);
     insert_snap_options(snap_options, &mut options);
     (by_mgr, options)
+}
+
+/// The formula build options of the enabled brew entries, keyed by formula.
+/// One entry decides for each formula, chosen as the request loop chooses:
+/// entries with a prefix first, the later (more local) spelling winning, then
+/// unprefixed ones, those that install before those that remove. The winner
+/// decides even when it has no options.
+#[cfg(unix)]
+fn configured_formula_options(
+    package_configs: &IndexMap<String, PackageTomlConfig>,
+    filter_env: bool,
+) -> BTreeMap<String, Vec<String>> {
+    let available_managers = std::cell::LazyCell::new(available_manager_names);
+    let manager_names = std::cell::LazyCell::new(all_manager_names);
+    let absent = |package: &PackageTomlConfig| {
+        package.desired() == mise_system_packages::PackageDesiredState::Absent
+    };
+    let (explicit, mut unprefixed): (Vec<_>, Vec<_>) = package_configs
+        .iter()
+        .filter(|(_, package)| package.is_os_supported())
+        .filter(|(_, package)| {
+            !filter_env || package.is_env_supported(crate::host::mise_env_with_auto())
+        })
+        .partition(|(spec, _)| spec.contains(':'));
+    unprefixed.sort_by_key(|(_, package)| absent(package));
+    let brew_formula = |spec: &str, package: &PackageTomlConfig| {
+        let parsed = if spec.contains(':') {
+            parse_spec(spec)
+        } else {
+            resolve_unprefixed(spec, package, &available_managers)
+        };
+        // an entry that does not resolve is reported where it is requested
+        let (mgr, name) = parsed.ok()?;
+        (canonical_manager_name(mgr, &manager_names) == "brew")
+            .then(|| brew_formula_key(&name).to_string())
+    };
+    let mut winners: BTreeMap<String, &PackageTomlConfig> = BTreeMap::new();
+    for (spec, package) in explicit {
+        if let Some(formula) = brew_formula(spec, package) {
+            winners.insert(formula, package);
+        }
+    }
+    for (spec, package) in unprefixed {
+        if let Some(formula) = brew_formula(spec, package) {
+            winners.entry(formula).or_insert(package);
+        }
+    }
+    winners
+        .into_iter()
+        .filter(|(_, package)| !absent(package) && !package.formula_options().is_empty())
+        .map(|(formula, package)| (formula, package.formula_options().to_vec()))
+        .collect()
+}
+
+#[cfg(unix)]
+fn insert_formula_options(
+    formula_options: BTreeMap<String, Vec<String>>,
+    options: &mut IndexMap<String, ManagerPackageOptions>,
+) {
+    if !formula_options.is_empty() {
+        options.insert(
+            "brew".to_string(),
+            ManagerPackageOptions::Brew {
+                taps: BTreeMap::new(),
+                formula_options,
+            },
+        );
+    }
 }
 
 fn insert_snap_options(
@@ -2437,6 +2514,10 @@ fn packages_from_specs_with_config_files(
     let mut app_specs: BTreeMap<String, AppDeclaration> = BTreeMap::new();
     #[cfg(unix)]
     let mut app_adopt = BTreeSet::new();
+    // every configured formula, not only those named on the command line: one
+    // of them may be installed as a dependency
+    #[cfg(unix)]
+    let formula_options = configured_formula_options(&package_configs, true);
     let mut by_mgr: IndexMap<String, Vec<PackageRequest>> = IndexMap::new();
     let manager_names = std::cell::LazyCell::new(all_manager_names);
     for spec in specs {
@@ -2571,6 +2652,7 @@ fn packages_from_specs_with_config_files(
                 },
             );
         }
+        insert_formula_options(formula_options, &mut options);
         options
     };
     #[cfg(not(unix))]
@@ -2830,6 +2912,86 @@ pub fn attach_snap_options(
     Ok(())
 }
 
+/// What a dry run of `use` would write: the file, its entries now, and the
+/// `(key, version)` entries to be written.
+#[cfg(unix)]
+pub struct UnwrittenPackages<'a> {
+    pub path: &'a Path,
+    pub declared: &'a IndexMap<String, PackageTomlConfig>,
+    pub written: &'a [(String, String)],
+}
+
+/// Attach the configured formula options to the brew requests of `use`, as a
+/// later apply would read them from every loaded config. Unlike snap options
+/// these are inherited, since they also decide how a dependency that another
+/// config declares is built. `config` is the one loaded after writing; a dry
+/// run passes `unwritten` to preview the change.
+#[cfg(unix)]
+pub fn attach_formula_options(
+    config: &Config,
+    unwritten: Option<UnwrittenPackages>,
+    mgrs: &mut [ManagerPackages],
+) {
+    let config_files = config.config_files();
+    let merged = match unwritten {
+        None => package_configs_from_config_files(&config_files),
+        Some(change) => preview_package_configs(&config_files, change),
+    };
+    let formula_options = configured_formula_options(&merged, true);
+    for mp in mgrs.iter_mut().filter(|mp| mp.manager.name() == "brew") {
+        match &mut mp.options {
+            ManagerPackageOptions::Brew {
+                formula_options: current,
+                ..
+            } => *current = formula_options.clone(),
+            _ if !formula_options.is_empty() => {
+                mp.options = ManagerPackageOptions::Brew {
+                    taps: BTreeMap::new(),
+                    formula_options: formula_options.clone(),
+                };
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The loaded package entries with a dry run's change applied. A file that is
+/// loaded is changed where it ranks; one that is not yet loaded is previewed
+/// as overriding the others for the entries it writes.
+#[cfg(unix)]
+fn preview_package_configs(
+    config_files: &ConfigMap,
+    change: UnwrittenPackages,
+) -> IndexMap<String, PackageTomlConfig> {
+    let mut target = change.declared.clone();
+    for (key, version) in change.written {
+        match target.get_mut(key) {
+            Some(PackageTomlConfig::Options(options)) => {
+                options.state = mise_config::packages::PackageDesiredStateTomlConfig::Present;
+            }
+            _ => {
+                target.insert(key.clone(), PackageTomlConfig::Version(version.clone()));
+            }
+        }
+    }
+    let path = mise_util::file::desymlink_path(change.path);
+    let mut merged = IndexMap::new();
+    let mut loaded = false;
+    // config_files is ordered local -> global; reverse for global -> local
+    for (file, cf) in config_files.iter().rev() {
+        if mise_util::file::desymlink_path(file) == path {
+            loaded = true;
+            merged.extend(target.clone());
+        } else if let Some(sys) = cf.bootstrap_config() {
+            merged.extend(sys.packages);
+        }
+    }
+    if !loaded {
+        merged.extend(target);
+    }
+    merged
+}
+
 /// Give the apt and dnf entries of `mgrs` the `[bootstrap.apt.sources]` and
 /// `[bootstrap.dnf.repos]` they install from, for callers that build requests
 /// without the config.
@@ -2921,15 +3083,20 @@ fn resolve_managers(
 ) -> eyre::Result<Vec<ManagerPackages>> {
     #[cfg(unix)]
     if by_mgr.contains_key("brew") && !_brew_taps.is_empty() {
-        manager_options.insert(
-            "brew".into(),
-            ManagerPackageOptions::Brew {
-                taps: _brew_taps
+        let entry =
+            manager_options
+                .entry("brew".into())
+                .or_insert_with(|| ManagerPackageOptions::Brew {
+                    taps: BTreeMap::new(),
+                    formula_options: BTreeMap::new(),
+                });
+        if let ManagerPackageOptions::Brew { taps, .. } = entry {
+            taps.extend(
+                _brew_taps
                     .iter()
-                    .map(|(tap, url)| (tap.clone(), url.clone()))
-                    .collect(),
-            },
-        );
+                    .map(|(tap, url)| (tap.clone(), url.clone())),
+            );
+        }
     }
     let ResolveOpts { strict } = opts;
     let enabled = mise_settings::Settings::get()
@@ -4241,6 +4408,7 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
     #[test]
     fn package_env_selector_matches_active_environments() {
         let package = PackageTomlConfig::Options(Box::new(PackageOptionsTomlConfig {
+            options: vec![],
             version: "latest".to_string(),
             os: vec![],
             env: vec!["desktop".to_string(), "work".to_string()],

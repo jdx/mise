@@ -105,7 +105,8 @@ impl SystemStatus {
                         (version.clone(), "unexpectedly installed", None)
                     }
                     #[cfg(unix)]
-                    (PackageState::InstalledAutoUpdates { version }, true) => {
+                    (PackageState::InstalledAutoUpdates { version }, true)
+                    | (PackageState::OptionsMismatch { installed: version }, true) => {
                         any_missing = true;
                         (version.clone(), "unexpectedly installed", None)
                     }
@@ -119,6 +120,11 @@ impl SystemStatus {
                     (PackageState::Missing, false) => {
                         any_missing = true;
                         ("".to_string(), "missing", None)
+                    }
+                    #[cfg(unix)]
+                    (PackageState::OptionsMismatch { installed }, false) => {
+                        any_missing = true;
+                        (installed.clone(), "options mismatch", None)
                     }
                     (PackageState::NeedsRepair { installed }, false) => {
                         any_missing = true;
