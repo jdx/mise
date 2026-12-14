@@ -1803,6 +1803,7 @@ pub fn stub(tool: &str, shell: usage_rs::complete::Shell) -> Result<String> {
     let no_script = crate::tool_completions::NO_SCRIPT_STATUS;
     let helpers = completions::zsh_helpers_name(tool);
     let forget = completions::zsh_forget_helpers(tool);
+    let shadowed = completions::zsh_shadowed_name(tool);
     let stub = match shell {
         Shell::Zsh => format!(
             r#"#compdef {tool}
@@ -1819,11 +1820,39 @@ local __mise_status=0
   local __mise_script
   __mise_script="$(command mise completion zsh --tool '{tool}' 2>/dev/null)" || __mise_status=$?
   # A vendor's script may define a helper function only where none of that
-  # name exists yet, as the ones clap generates do. The functions the script
-  # read last defined belong to the version it came from, so they go before
-  # this one is read, and the ones this one defines are noted for next time.
+  # name exists yet, as the ones clap generates do, and would then complete
+  # with the helpers of another version, or of the completion the command
+  # had before. So the shell's functions are first put back as they were
+  # before the script read last.
   {forget}
-  local -a __mise_before
+  local -a __mise_before __mise_names
+  local __mise_name
+  if [[ -n $__mise_script ]]; then
+    # The names this script defines are found in a subshell that keeps only
+    # the functions zsh has not loaded yet. Functions of those names in this
+    # shell are set aside, to be put back when this script is forgotten.
+    # The script's own commands may fail there, where compdef is gone too.
+    __mise_names=(${{(f)"$({{
+      for __mise_name in ${{(k)functions}}; do
+        [[ ${{functions[$__mise_name]}} == 'builtin autoload -X'* ]] || unfunction -- $__mise_name
+      done
+      {{
+        eval "$__mise_script"
+      }} always {{
+        for __mise_name in ${{(k)functions}}; do
+          [[ ${{functions[$__mise_name]}} == 'builtin autoload -X'* ]] || print -r -- $__mise_name
+        done
+      }}
+    }} 2>/dev/null)"}}) || :
+    typeset -gA {shadowed}
+    for __mise_name in $__mise_names; do
+      if [[ $__mise_name != '_{tool}' && $__mise_name != '{loader}' ]] && (( ${{+functions[$__mise_name]}} )); then
+        {shadowed}[$__mise_name]=${{functions[$__mise_name]}}
+        unfunction -- $__mise_name
+      fi
+    done
+  fi
+  # The functions the script defines are noted, to be removed with it.
   __mise_before=(${{(k)functions}})
   {{
     eval "$__mise_script"
@@ -1887,8 +1916,17 @@ return $__mise_ret
   # An older bash, such as the 3.2 of macOS, does not retry and would offer
   # nothing, so the registration is run from here: its function, or the
   # words compgen makes of its other options.
-  local __mise_spec __mise_function=' -F ([^ ]+)'
+  local __mise_spec __mise_function=' -F ([^ ]+)' __mise_options='^complete(( -o [a-z]+)*)'
   __mise_spec=$(complete -p '{tool}' 2>/dev/null)
+  # bash 4.0 has compopt, which gives the completion in progress the
+  # registration's options. Before it nothing does, and they apply from the
+  # next completion at this prompt on.
+  if [[ $__mise_spec =~ $__mise_options ]] && type compopt >/dev/null 2>&1; then
+    local __mise_option
+    for __mise_option in ${{BASH_REMATCH[1]}}; do
+      [[ $__mise_option == -o ]] || compopt -o "$__mise_option" 2>/dev/null
+    done
+  fi
   if [[ $__mise_spec =~ $__mise_function ]]; then
     "${{BASH_REMATCH[1]}}" "$@"
     return 0

@@ -132,12 +132,22 @@ pub(crate) fn zsh_helpers_name(command: &str) -> String {
     format!("__mise_helpers_{}", super::completion_ident(command))
 }
 
-/// zsh that removes those functions: a script that defines a helper only where none of
-/// that name exists yet would otherwise keep the helpers of the version read first. One
-/// command with no variable of its own, so a function can hold it for several commands.
+/// The zsh associative array of the functions that were in the way of that script: ones of
+/// the same names that existed before the loader read it, by name, with their bodies.
+pub(crate) fn zsh_shadowed_name(command: &str) -> String {
+    format!("__mise_shadowed_{}", super::completion_ident(command))
+}
+
+/// zsh that removes the functions the script of `command` defined and puts back the ones
+/// that were set aside for them, leaving the shell's functions as they were before the
+/// loader read the script. One line with no variable of its own outside an anonymous
+/// function, so a function can hold it for several commands.
 pub(crate) fn zsh_forget_helpers(command: &str) -> String {
     let helpers = zsh_helpers_name(command);
-    format!("unfunction -- ${{{helpers}[@]:-}} 2>/dev/null || :")
+    let shadowed = zsh_shadowed_name(command);
+    format!(
+        "unfunction -- ${{{helpers}[@]:-}} 2>/dev/null || :; if (( ${{+{shadowed}}} )); then () {{ local name body; for name body in \"${{(@kv){shadowed}}}\"; do functions[$name]=$body; done }}; unset {shadowed}; fi"
+    )
 }
 
 pub(crate) fn saved_name(command: &str) -> String {

@@ -173,6 +173,39 @@ helper1.0.0
 helper2.0.0
 helper-after-leaving:0"
 
+# The shell may already have helpers of those names, from a completion of its
+# own for the command. They do not answer for the tool's version either, and
+# they are back when the tool has gone.
+zsh -f <<'ZSH' >zsh-foreign.out
+set -eu
+cd "$FIXTURE_ROOT/empty"
+autoload -Uz compinit
+compinit -i
+typeset -A compstate
+compstate[nmatches]=0
+compadd() { print -r -- "$@"; }
+_guarded() { _guarded_commands; }
+_guarded_commands() { compadd 'foreign-helper'; }
+compdef _guarded guarded
+eval "$(mise activate zsh)"
+_guarded
+cd ../guarded-project-1.0.0
+eval "$(mise hook-env -s zsh --force)"
+_guarded
+_guarded
+cd ../guarded-project-2.0.0
+eval "$(mise hook-env -s zsh --force)"
+_guarded
+cd ../empty
+eval "$(mise hook-env -s zsh --force)"
+_guarded
+ZSH
+assert "cat zsh-foreign.out" "foreign-helper
+helper1.0.0
+helper1.0.0
+helper2.0.0
+foreign-helper"
+
 if command -v fish >/dev/null; then
   fish --no-config <<'FISH' >fish.out
 cd "$FIXTURE_ROOT/project-1.0.0"
@@ -486,8 +519,9 @@ complete -W original kubectl
 eval "$(mise activate bash)"
 eval "$(mise hook-env -s bash --force)"
 complete -p kubectl
-# Readline calls the loader and retries after status 124.
-__mise_complete_kubectl && exit 1 || test "$?" = 124
+# Readline calls the loader and retries after status 124. Before 4.1 bash
+# does not retry, and the loader runs the registration itself.
+__mise_complete_kubectl || test "$?" = 124
 complete -p kubectl
 cd ../empty
 eval "$(mise hook-env -s bash --force)"
