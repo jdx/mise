@@ -104,6 +104,7 @@ fn sample(form: &str, key: &str) -> toml::Value {
         (_, "data_mount") => "v = '/data'",
         (_, "image") => "v = 'redis:8'",
         (_, "init") => "v = ['mise run migrate']",
+        (_, "main_checkout") => "v = true",
         (_, "mise") => "v = false",
         (_, "name") => "v = 'db'",
         (_, "options") => "v = { database = 'app' }",

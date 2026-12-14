@@ -1,0 +1,323 @@
+#!/usr/bin/env bash
+# `main_checkout = true`: every linked worktree uses the daemon the repository's
+# main checkout runs, while the rest of its daemons stay its own.
+
+export MISE_OFFLINE=1
+export DAEMON_LOG="$PWD/pitchfork.log"
+: >"$DAEMON_LOG"
+cat >~/bin/pitchfork <<'SH'
+#!/usr/bin/env bash
+printf 'cwd=%s args=%s\n' "$PWD" "$*" >>"$DAEMON_LOG"
+case "$1" in
+  usage) echo 'cmd config help="External files" {' ;;
+  schema) echo '{"$defs":{"PitchforkTomlDaemon":{"properties":{"run":{"$ref":"#/$defs/RunCommand"}}},"RunCommand":{"anyOf":[{"type":"string"},{"type":"array"}]}}}' ;;
+  status) printf '{"status":"stopped"}\n' ;;
+  supervisor) printf '{"status":"down"}\n' ;;
+  project) echo '[]' ;;
+esac
+SH
+chmod u+x ~/bin/pitchfork
+export PATH="$HOME/bin:$PATH"
+
+export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
+export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
+
+mkdir -p "$HOME/shop"
+cd "$HOME/shop" || exit 1
+cat >mise.toml <<'TOML'
+[tools]
+pitchfork = "system"
+[daemons_settings]
+namespace = "shop"
+[daemons.db]
+preset = "postgres"
+version = "18"
+port = "auto"
+main_checkout = true
+[daemons.cache]
+run = "sleep 30"
+port = { auto = true, base = 4000 }
+main_checkout = true
+auto = ["start", "stop"]
+[daemons.api]
+run = "sleep 30"
+port = { auto = true, base = 3000 }
+depends = ["cache"]
+[daemon_groups]
+default = ["cache", "api"]
+TOML
+git init -q -b main
+git add mise.toml
+git commit -qm init
+git worktree add -qb feature "$HOME/shop-wt"
+main_root=$(pwd -P)
+
+# The main checkout runs what it declares.
+assert_contains "mise env -s bash" "CACHE_PORT=4000"
+assert_contains "mise env -s bash" "API_PORT=3000"
+
+cd "$HOME/shop-wt" || exit 1
+# The shared daemons keep the main checkout's ports, with all a preset exports;
+# the worktree's own daemon gets its own.
+assert_contains "mise env -s bash" "CACHE_PORT=4000"
+assert_contains "mise env -s bash" "PGPORT=5432"
+assert_contains "mise env -s bash" "DATABASE_URL="
+assert_not_contains "mise env -s bash" "API_PORT=3000"
+assert_contains "mise ls --json" "postgres"
+assert_contains "mise daemons ls --json | jq -r '.[] | select(.name == \"cache\") | .port'" "4000"
+assert_contains "mise daemons ls --json | jq -r '.[] | select(.name == \"cache\") | .id'" "shop/cache"
+assert_contains "mise daemons ls --json | jq -r '.[] | select(.name == \"api\") | .id'" "shop-"
+
+# A bare start covers the shared members of the `default` group and no others.
+: >"$DAEMON_LOG"
+mise daemons start
+assert_contains "grep 'args=start ' '$DAEMON_LOG'" "shop/cache"
+assert_contains "grep 'args=start ' '$DAEMON_LOG'" "/api"
+assert_not_contains "grep 'args=start ' '$DAEMON_LOG'" "shop/db"
+
+: >"$DAEMON_LOG"
+mise daemons stop cache
+assert_contains "grep 'args=stop ' '$DAEMON_LOG'" "shop/cache"
+
+# A task's daemons reach the main checkout's daemon.
+cat >>mise.toml <<'TOML'
+[tasks.check]
+daemons = ["cache"]
+run = "true"
+TOML
+: >"$DAEMON_LOG"
+MISE_TASK_RUN_AUTO_INSTALL=false mise run check
+assert_contains "grep 'args=start ' '$DAEMON_LOG'" "shop/cache"
+git checkout -q mise.toml
+
+# A shell in the worktree joins the main checkout's session when that starts
+# only daemons the worktree shares.
+mise hook-env -s bash --shell-pid $$ >"$TMPDIR/hook"
+assert_contains "cat '$TMPDIR/hook'" "project enter"
+assert_contains "cat '$TMPDIR/hook'" "$main_root"
+assert_not_contains "cat '$TMPDIR/hook'" "shop/cache"
+
+# When the main checkout also auto-starts a daemon of its own, only the shared
+# one is started.
+cat >>"$main_root/mise.toml" <<'TOML'
+[daemons.web]
+run = "sleep 30"
+auto = ["start"]
+TOML
+mise hook-env -s bash --shell-pid $$ --force >"$TMPDIR/hook"
+assert_contains "cat '$TMPDIR/hook'" "shop/cache"
+assert_not_contains "cat '$TMPDIR/hook'" "shop/web"
+assert_not_contains "cat '$TMPDIR/hook'" "project enter"
+
+# A `project` reference to one of the main checkout's daemons is not started by
+# the worktree's shell.
+cat >>mise.toml <<'TOML'
+[daemons.webref]
+project = "../shop"
+name = "web"
+TOML
+mise hook-env -s bash --shell-pid $$ --force >"$TMPDIR/hook"
+assert_contains "cat '$TMPDIR/hook'" "shop/cache"
+assert_not_contains "cat '$TMPDIR/hook'" "shop/web"
+assert_not_contains "cat '$TMPDIR/hook'" "project enter"
+git checkout -q mise.toml
+
+# A shell that walks from the main checkout into the worktree keeps the main
+# checkout's session, so leaving does not autostop what was just started.
+cd "$main_root" || exit 1
+eval "$(mise hook-env -s bash --shell-pid $$ --force)"
+cd "$HOME/shop-wt" || exit 1
+mise hook-env -s bash --shell-pid $$ --force >"$TMPDIR/hook"
+assert_contains "cat '$TMPDIR/hook'" "shop/cache"
+assert_not_contains "cat '$TMPDIR/hook'" "project leave"
+unset __MISE_DAEMON_SESSIONS __MISE_DIFF __MISE_SESSION
+
+# A worktree nested inside its main checkout, where the main checkout's config
+# is also an ancestor, shares the same daemon.
+git -C "$main_root" worktree add -qb nested "$main_root/.worktrees/nested"
+cd "$main_root/.worktrees/nested" || exit 1
+assert_contains "mise env -s bash" "CACHE_PORT=4000"
+assert_not_contains "mise env -s bash" "API_PORT=3000"
+assert_contains "mise daemons ls --json | jq -r '.[] | select(.name == \"cache\") | .id'" "shop/cache"
+
+# A nested worktree's own `default` group wins over its main checkout's, and
+# registering from there keeps every daemon of the main checkout.
+cat >mise.toml <<'TOML'
+[tools]
+pitchfork = "system"
+[daemons_settings]
+namespace = "shop"
+[daemons.cache]
+run = "sleep 30"
+main_checkout = true
+[daemons.api]
+run = "sleep 30"
+[daemon_groups]
+default = ["api"]
+TOML
+: >"$DAEMON_LOG"
+mise daemons start
+assert_contains "grep 'args=start ' '$DAEMON_LOG'" "/api"
+assert_not_contains "grep 'args=start ' '$DAEMON_LOG'" "shop/cache"
+mise daemons start cache
+main_conf="$(jq -r --arg root "$main_root" 'select(.root == $root) | input_filename' "$MISE_STATE_DIR"/daemons/*/state.json)"
+main_conf="${main_conf%/state.json}/pitchfork.toml"
+assert_contains "cat '$main_conf'" "daemons.api"
+assert_contains "cat '$main_conf'" "daemons.web"
+git checkout -q mise.toml
+
+# A shared daemon that depends on a `project` reference of the main checkout
+# gets that project registered by the worktree's shell.
+mkdir -p "$HOME/search" "$HOME/storage"
+printf '[tools]\npitchfork = "system"\n[daemons_settings]\nnamespace = "storage"\n[daemons.disk]\nrun = "sleep 30"\n' >"$HOME/storage/mise.toml"
+cat >"$HOME/search/mise.toml" <<'TOML'
+[tools]
+pitchfork = "system"
+[daemons_settings]
+namespace = "search"
+[daemons.disk]
+project = "../storage"
+[daemons.index]
+run = "sleep 30"
+depends = ["disk"]
+TOML
+cat >>"$main_root/mise.toml" <<'TOML'
+[daemons.index]
+project = "../search"
+[daemons.queue]
+run = "sleep 30"
+auto = ["start"]
+depends = ["index"]
+main_checkout = true
+TOML
+cp "$main_root/mise.toml" "$HOME/shop-wt/mise.toml"
+cd "$HOME/shop-wt" || exit 1
+# A task's daemons register every project they reach, however far.
+cat >>mise.toml <<'TOML'
+[tasks.queued]
+daemons = ["queue"]
+run = "true"
+TOML
+rm -rf "$MISE_STATE_DIR/daemons"
+: >"$DAEMON_LOG"
+MISE_TASK_RUN_AUTO_INSTALL=false mise run queued
+assert_contains "grep 'config add' '$DAEMON_LOG'" "$(cd "$HOME/search" && pwd -P)"
+assert_contains "grep 'config add' '$DAEMON_LOG'" "$(cd "$HOME/storage" && pwd -P)"
+cp "$main_root/mise.toml" mise.toml
+# So does the worktree's shell.
+rm -rf "$MISE_STATE_DIR/daemons"
+: >"$DAEMON_LOG"
+unset __MISE_DAEMON_SESSIONS __MISE_DIFF __MISE_SESSION
+mise hook-env -s bash --shell-pid $$ --force >"$TMPDIR/hook"
+assert_contains "cat '$TMPDIR/hook'" "shop/queue"
+assert_contains "grep 'config add' '$DAEMON_LOG'" "$(cd "$HOME/search" && pwd -P)"
+assert_contains "grep 'config add' '$DAEMON_LOG'" "$(cd "$HOME/storage" && pwd -P)"
+
+# A dependency chain that leads back to the main checkout has its daemon there
+# checked too.
+cp "$HOME/search/mise.toml" "$TMPDIR/search.toml"
+cp "$main_root/mise.toml" "$TMPDIR/main.toml"
+cat >"$HOME/search/mise.toml" <<'TOML'
+[tools]
+pitchfork = "system"
+[daemons_settings]
+namespace = "search"
+[daemons.disk]
+project = "../storage"
+[daemons.helper]
+project = "../shop"
+[daemons.index]
+run = "sleep 30"
+depends = ["disk", "helper"]
+TOML
+cat >>"$main_root/mise.toml" <<'TOML'
+[daemons.helper]
+task = "missing"
+TOML
+unset __MISE_DAEMON_SESSIONS __MISE_DIFF __MISE_SESSION
+mise hook-env -s bash --shell-pid $$ --force >"$TMPDIR/hook" 2>&1
+assert_not_contains "cat '$TMPDIR/hook'" "shop/queue"
+cp "$TMPDIR/search.toml" "$HOME/search/mise.toml"
+cp "$TMPDIR/main.toml" "$main_root/mise.toml"
+
+# A `project` alias of a shared daemon does not take its exports away.
+cat >>mise.toml <<'TOML'
+[daemons.alias]
+project = "../shop"
+name = "cache"
+TOML
+assert_contains "mise env -s bash" "CACHE_PORT=4000"
+assert_contains "mise env -s bash" "ALIAS_PORT=4000"
+git checkout -q mise.toml
+
+# A task that requires every daemon fails when a shared one cannot be read.
+cat >mise.toml <<'TOML'
+[tools]
+pitchfork = "system"
+[daemons.missing]
+run = "sleep 30"
+main_checkout = true
+[tasks.all]
+daemons = true
+run = "true"
+TOML
+assert_fail_contains "mise run all 2>&1" '"missing" is unavailable'
+git checkout -q mise.toml
+
+# A shared daemon's dependency that the worktree runs for itself does not keep
+# its shell out of the main checkout's session.
+mkdir -p "$HOME/deps"
+cd "$HOME/deps" || exit 1
+cat >mise.toml <<'TOML'
+[tools]
+pitchfork = "system"
+[daemons.base]
+run = "sleep 30"
+[daemons.front]
+run = "sleep 30"
+auto = ["start", "stop"]
+depends = ["base"]
+main_checkout = true
+TOML
+git init -q -b main
+git add mise.toml
+git commit -qm init
+git worktree add -qb feature "$HOME/deps-wt"
+deps_root=$(pwd -P)
+cd "$HOME/deps-wt" || exit 1
+unset __MISE_DAEMON_SESSIONS __MISE_DIFF __MISE_SESSION
+mise hook-env -s bash --shell-pid $$ --force >"$TMPDIR/hook"
+assert_contains "cat '$TMPDIR/hook'" "project enter"
+assert_contains "cat '$TMPDIR/hook'" "$deps_root"
+
+# A shared daemon that only an unshared one depends on is not started by the
+# worktree's shell.
+cd "$HOME/deps" || exit 1
+cat >mise.toml <<'TOML'
+[tools]
+pitchfork = "system"
+[daemons.store]
+run = "sleep 30"
+auto = ["stop"]
+main_checkout = true
+[daemons.web]
+run = "sleep 30"
+auto = ["start"]
+depends = ["store"]
+TOML
+git commit -qam store
+cp mise.toml "$HOME/deps-wt/mise.toml"
+cd "$HOME/deps-wt" || exit 1
+mise hook-env -s bash --shell-pid $$ --force >"$TMPDIR/hook"
+assert_not_contains "cat '$TMPDIR/hook'" "/store"
+
+# A worktree of a bare repository has no main checkout, so it runs its own.
+git clone -q --bare "$main_root" "$HOME/bare.git"
+git -C "$HOME/bare.git" worktree add -q "$HOME/bare-wt" main
+cd "$HOME/bare-wt" || exit 1
+assert_contains "mise env -s bash 2>&1" "no main checkout"
+assert_not_contains "mise env -s bash 2>/dev/null" "CACHE_PORT=4000"
+
+# The setting is a boolean.
+sed -i.bak 's/^main_checkout = true/main_checkout = "yes"/' mise.toml
+assert_fail_contains "mise daemons ls 2>&1" "main_checkout must be a boolean"

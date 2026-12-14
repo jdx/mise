@@ -549,6 +549,23 @@ command = "uv"
 args = ["run", "python"]
 ```
 
+A wrapper can also name its own command, to set environment variables or add
+arguments only when that command runs. The command keeps its name, so your
+shell's completion for it keeps working, and the variables are not exported
+into your shell:
+
+```toml [mise.toml]
+[tools]
+rclone = "latest"
+
+[wrappers.rclone]
+command = "rclone"
+env = { RCLONE_CONFIG = "{{ config_root }}/rclone.conf" }
+```
+
+The programs that `rclone` starts inherit the variables. A wrapper that names
+itself needs `args` or `env`.
+
 When Rust comes from rustup or the system rather than mise, this routes every
 `cargo` call through [Mr Boxington](https://mr-boxington.jdx.dev/):
 

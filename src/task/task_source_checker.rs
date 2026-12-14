@@ -49,6 +49,12 @@ pub(crate) fn is_glob_pattern(path: &str) -> bool {
     path.chars().any(|c| glob_chars.contains(&c))
 }
 
+fn has_escaped_bracket(path: &str) -> bool {
+    ["[[]", "[]]", "[?]"]
+        .iter()
+        .any(|escaped| path.contains(escaped))
+}
+
 const MAX_BRACE_EXPANSIONS: usize = 1024;
 
 /// Where a scan of a glob stands with respect to a `[...]` character class, read as globset
@@ -618,7 +624,7 @@ fn normalize_parts(match_root: &Path, task_cwd: &Path, prefix: &str, body: &str)
     if rel_str.is_empty() {
         return raw();
     }
-    let rel_str = if rel_str.starts_with('!') {
+    let rel_str = if rel_str.starts_with(['!', '#']) {
         format!("\\{rel_str}")
     } else {
         rel_str.to_string()
@@ -1576,6 +1582,16 @@ pub(crate) async fn sources_are_fresh(
             file::create_dir_all(dir)?;
         }
         let existing_hash = source_existing_hash(task, &root, use_content_hash);
+        // A change of upstream projects can add files that are older than the outputs, and
+        // going back to an earlier set finds that set's baseline again. So compare the set
+        // with the one of the last successful run.
+        if task.tracks_upstream_sources() {
+            let path = upstream_set_path(task, &root);
+            if file::read_to_string(&path).ok() != Some(upstream_set(task)) {
+                debug!("upstream sources differ from {}", path.display());
+                return Ok(false);
+            }
+        }
         if existing_hash.as_deref().is_some_and(|h| h != source_hash) {
             debug!(
                 "source {} hash mismatch in {}",
@@ -1655,6 +1671,14 @@ pub(crate) async fn save_checksum(
     config: &Arc<Config>,
     dependency_snapshot: Option<&str>,
 ) -> Result<()> {
+    // Recorded even when a run has no sources left, so that the next set is compared with it.
+    if task.tracks_upstream_sources() {
+        let path = upstream_set_path(task, &task_cwd(task, config).await?);
+        if let Some(dir) = path.parent() {
+            file::create_dir_all(dir)?;
+        }
+        file::write(&path, upstream_set(task))?;
+    }
     if task.sources.is_empty() {
         return Ok(());
     }
@@ -1775,6 +1799,25 @@ fn task_state_key(task: &Task, root: &Path) -> String {
     task.sources.hash(&mut hasher);
     task.outputs.patterns().hash(&mut hasher);
     format!("{:x}", hasher.finish())
+}
+
+/// The expanded `sources` of a task with `^glob` entries, as stored after a run.
+fn upstream_set(task: &Task) -> String {
+    task.sources.join("\n")
+}
+
+/// Where [`upstream_set`] is stored. Unlike [`task_state_key`], the key leaves out
+/// `sources`, so one record follows the task across changes of the set.
+fn upstream_set_path(task: &Task, root: &Path) -> PathBuf {
+    let mut hasher = DefaultHasher::new();
+    task.hash(&mut hasher);
+    task.config_sources().hash(&mut hasher);
+    root.hash(&mut hasher);
+    task.run.hash(&mut hasher);
+    task.outputs.patterns().hash(&mut hasher);
+    dirs::STATE
+        .join("task-sources")
+        .join(format!("{:x}-upstream", hasher.finish()))
 }
 
 /// Get the path to store source hashes for a task
@@ -2345,8 +2388,10 @@ fn get_file_metadatas(
     if patterns_or_paths.is_empty() {
         return Ok(vec![]);
     }
-    let (patterns, paths): (Vec<&String>, Vec<&String>) =
-        patterns_or_paths.iter().partition(|p| is_glob_pattern(p));
+    // A directory name that `^` expansion escaped, such as `lib[[]1[]]`, is no literal path.
+    let (patterns, paths): (Vec<&String>, Vec<&String>) = patterns_or_paths
+        .iter()
+        .partition(|p| is_glob_pattern(p) || has_escaped_bracket(p));
 
     let mut metadatas = BTreeMap::new();
     for pattern in patterns {

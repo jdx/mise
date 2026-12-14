@@ -6272,7 +6272,7 @@
           "enum": ["source", "semver", "published_at"]
         },
         "bump": {
-          "description": "false keeps the tool out of `mise upgrade --bump` and `mise outdated --bump`, which then treat it like a plain upgrade",
+          "description": "false keeps the tool out of `mise upgrade --bump` and `mise outdated --bump`, which then treat it like a plain upgrade, and out of the note about newer versions outside the configured ranges",
           "$ref": "#/$defs/tool_bool"
         },
         "skills": {
@@ -12666,6 +12666,10 @@
               "url": {
                 "type": "string",
                 "description": "URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as <NAME>_URL and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later."
+              },
+              "main_checkout": {
+                "type": "boolean",
+                "description": "In a linked Git worktree, use the daemon this project declares in the repository's main checkout instead of running one per worktree: the same process, port and data. A worktree of a bare repository has no main checkout and runs its own."
               }
             },
             "required": ["run"],
@@ -12796,6 +12800,10 @@
               "url": {
                 "type": "string",
                 "description": "URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as <NAME>_URL and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later."
+              },
+              "main_checkout": {
+                "type": "boolean",
+                "description": "In a linked Git worktree, use the daemon this project declares in the repository's main checkout instead of running one per worktree: the same process, port and data. A worktree of a bare repository has no main checkout and runs its own."
               }
             },
             "required": ["task"],
@@ -12904,6 +12912,10 @@
               },
               "proxy_idle_timeout": {
                 "$ref": "#/$defs/daemon_proxy_idle_timeout"
+              },
+              "main_checkout": {
+                "type": "boolean",
+                "description": "In a linked Git worktree, use the daemon this project declares in the repository's main checkout instead of running one per worktree: the same process, port and data. A worktree of a bare repository has no main checkout and runs its own."
               }
             },
             "required": ["preset", "version"],
@@ -13059,6 +13071,10 @@
               "url": {
                 "type": "string",
                 "description": "URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as <NAME>_URL and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later."
+              },
+              "main_checkout": {
+                "type": "boolean",
+                "description": "In a linked Git worktree, use the daemon this project declares in the repository's main checkout instead of running one per worktree: the same process, port and data. A worktree of a bare repository has no main checkout and runs its own."
               }
             },
             "required": ["image"],

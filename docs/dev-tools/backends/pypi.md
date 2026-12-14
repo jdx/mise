@@ -302,6 +302,22 @@ does not carry the registry's options, so this applies only to the short name:
 ansible = { version = "latest", uvx = false, expose = [], pipx_args = "--include-deps" }
 ```
 
+### Permissions pipx requires
+
+On Linux and macOS, pipx can refuse to use a directory that group or other users
+can write to, including any parent of the install directory. Ubuntu's default
+umask of `002` creates such directories. mise runs pipx with group and other
+write access added to your umask, and removes that access from the tool's own
+install directory. It does not change directories that other tools share, so if
+pipx rejects one of them, remove the access yourself, for example:
+
+```bash
+chmod g-w,o-w ~/.local/share/mise ~/.local/share/mise/installs
+```
+
+When an install fails, mise lists the parent directories that group or others can
+write to.
+
 ### Compatibility with `pipx:`
 
 The `pipx:` prefix still works, and existing configurations do not need to
@@ -556,6 +572,7 @@ import Settings from '/components/settings.vue';
 | `<tool> has no uv dependency graph; run mise lock`                                         | The lockfile has no graph for the tool. Run `mise lock`, then install again.              |
 | `semantic options (with, expose, dependency_prereleases, indexes, and sources) require uv` | Add `uv` to `[tools]`, and make sure neither `uvx = false` nor `pypi.uvx = false` is set. |
 | `pipx is required to install <tool> but was not found`                                     | Add `pipx` to `[tools]`, or `uv` unless the tool sets `uvx = false`.                      |
+| `Another account can change <path>`                                                        | Remove the write access; see [permissions pipx requires](#permissions-pipx-requires).     |
 | A tool stops working after a Python change                                                 | Reinstall it; see [Python upgrades](#python-upgrades).                                    |
 
 Implementation: [`src/backend/pipx.rs`](https://github.com/jdx/mise/blob/main/src/backend/pipx.rs).

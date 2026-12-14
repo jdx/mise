@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use crate::args::ToolArg;
@@ -190,7 +191,6 @@ impl Outdated {
                         filter_tools: named,
                         exclude_tools: None,
                         named_tools: named,
-                        honor_bump_option: false,
                         show_progress: false,
                         select: &|_| true,
                     },
@@ -202,7 +202,7 @@ impl Outdated {
             // A tool that sets `bump = false` shows up in `--bump` only when named.
             let names = available
                 .clone()
-                .map(|o| o.name.as_str())
+                .map(|o| quote_tool_name(&o.name))
                 .collect::<Vec<_>>();
             available.clone().next().is_some().then(|| {
                 if available
@@ -327,6 +327,24 @@ impl From<OutdatedSkill> for SkillRow {
     }
 }
 
+/// Quotes a tool name for a suggested command, which may be pasted into cmd.exe,
+/// PowerShell, or a POSIX shell. cmd.exe passes single quotes through, so prefer
+/// none, then double quotes.
+pub(super) fn quote_tool_name(name: &str) -> Cow<'_, str> {
+    // A leading `#` starts a comment, and a leading `@` splats in PowerShell.
+    if !name.starts_with(['#', '@'])
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.:/@+=,%#".contains(c))
+    {
+        name.into()
+    } else if !name.contains(['"', '$', '`', '\\', '!']) {
+        format!("\"{name}\"").into()
+    } else {
+        shell_words::quote(name)
+    }
+}
+
 static AFTER_LONG_HELP: &str = color_print::cstr!(
     r###"<bold><underline>Deprecation:</underline></bold>
 
@@ -336,3 +354,21 @@ Use `-b` or `--bump` instead.
 The `--local` flag is deprecated in favor of `--no-global`. mise warns about it from
 2027.1.0 and removes it in 2027.7.0."###
 );
+
+#[cfg(test)]
+mod tests {
+    use super::quote_tool_name;
+
+    #[test]
+    fn test_quote_tool_name() {
+        assert_eq!(quote_tool_name("gem:cocoapods"), "gem:cocoapods");
+        assert_eq!(
+            quote_tool_name("npm:git+https://h/r#v1"),
+            "npm:git+https://h/r#v1"
+        );
+        assert_eq!(quote_tool_name("http:a?x&y"), "\"http:a?x&y\"");
+        assert_eq!(quote_tool_name("a$b"), "'a$b'");
+        assert_eq!(quote_tool_name("#node"), "\"#node\"");
+        assert_eq!(quote_tool_name("@node"), "\"@node\"");
+    }
+}
