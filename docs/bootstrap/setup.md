@@ -324,9 +324,11 @@ and adopts the repository's. Files that differ still need a decision, so
 combine it with `--take-remote-all`, and `--keep-local` for the ones to keep:
 
 ```sh
-mise bootstrap --adopt you/setup --replace-history --take-remote-all
 mise bootstrap --adopt you/setup --replace-history --take-remote-all --keep-local ~/.zshrc
 ```
+
+Leave out `--keep-local` to take the repository's version of every file that
+differs.
 
 mise saves the versions it replaces first, on top of the adopted history, so
 `mise dot undo` restores them. A kept file is saved there too, and the next

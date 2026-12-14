@@ -84,8 +84,10 @@ assert_succeed "mise dot pull --yes"
 assert "cat ~/.theme" "local-theme"
 assert "cat ~/.bindings" "shared-bindings"
 
-# A new machine without history of its own keeps a file the same way.
+# A new machine without history of its own keeps a file the same way, even
+# before it declares the tracked files itself: they arrive with the setup.
 c="$(new_machine c)"
+rm "$c/.config/mise/config.toml"
 assert_succeed "machine $c bootstrap --adopt file://$origin --take-remote-all --keep-local $c/.bindings --yes --only dotfiles"
 assert "cat $c/.bindings" "local-bindings"
 assert "cat $c/.theme" "local-theme"

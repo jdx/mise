@@ -533,6 +533,10 @@ impl Pull<'_> {
                     );
                 }
             }
+            // paths sync leaves alone are listed with every plan
+            for (path, reason) in self.skipped_paths(status) {
+                plan.push(PlanEntry::new(&path, PlanAction::Skipped, "setup").because(reason));
+            }
             if !req.json {
                 plan_table(&plan).print()?;
             }
