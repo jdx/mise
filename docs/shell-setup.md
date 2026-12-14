@@ -161,7 +161,9 @@ PowerShell, then open a new window:
 ```powershell
 $shims = (mise doctor --json | ConvertFrom-Json).dirs.shims
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-if (($userPath -split ';') -notcontains $shims) {
+if (-not $shims -or $shims.Contains('[redacted]')) {
+  Write-Error 'mise did not report a usable shims directory; Path was not changed.'
+} elseif (($userPath -split ';') -notcontains $shims) {
   [Environment]::SetEnvironmentVariable('Path', "$shims;$userPath", 'User')
 }
 ```
@@ -181,8 +183,10 @@ $env:MISE_DATA_DIR = 'D:\mise'
 ```
 
 Open a new window so other programs see it. This does not move tools that are
-already installed: run `mise install` again, and remove the old shims directory
-from your user `Path` if you added it.
+already installed. Run `mise install` in each project whose tools you need,
+since it installs only what the current directory's config requests. If you
+added the old shims directory to your user `Path`, remove it and run the
+commands above again to add the new one.
 
 ## Other shells {#other-shells}
 
