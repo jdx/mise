@@ -35,6 +35,10 @@ pub struct Enrollment {
     /// selects nothing, is not mistaken for no list at all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include: Option<Vec<String>>,
+    /// `"union"`: keep both sides' lines where this entry's files conflict.
+    /// Written only when set, like `exclude`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -105,6 +109,15 @@ impl Manifest {
         };
         Some(self.permissions.get(path).copied().unwrap_or(default))
     }
+    /// Whether the file at a branch path is merged by keeping both sides'
+    /// lines: the innermost enrolled entry exposing its stream says
+    /// `merge = "union"`.
+    pub(crate) fn union_merges(&self, path: &str) -> bool {
+        self.stream_entries(path)
+            .max_by_key(|entry| entry.path.len())
+            .is_some_and(|entry| entry.merge.is_some() && !entry.encrypt)
+    }
+
     /// Whether a permission path belongs to an enrolled stream: the enrolled
     /// path or one below it, or (without a variant) a directory strictly
     /// between the root and an enrolled path of any stream. A containing
@@ -151,6 +164,7 @@ impl Manifest {
             policy.autosave = enrollment.autosave;
             policy.encrypt = enrollment.encrypt;
             policy.allow_plaintext = enrollment.allow_plaintext.unwrap_or(false);
+            policy.union = enrollment.merge.is_some();
             let mut entry = super::tracked::TrackedEntry::new(local, "track", policy);
             entry.variant = variant;
             entries.push(entry);
@@ -164,15 +178,18 @@ impl Manifest {
     /// stream the path belongs to on machines where the nested one is not
     /// selected; this is decided without knowing which machine reads it.
     fn enrolls_stream(&self, path: &str) -> bool {
+        self.stream_entries(path).next().is_some()
+    }
+
+    /// The enrolled entries at or above a branch path that expose its stream.
+    fn stream_entries<'a>(&'a self, path: &'a str) -> impl Iterator<Item = &'a Enrollment> {
         let (stem, _) = path.split_once('/').unwrap_or((path, ""));
-        let (_, variant) = stem
-            .split_once('@')
-            .map_or((stem, None), |(root, variant)| (root, Some(variant)));
+        let variant = stem.split_once('@').map(|(_, variant)| variant);
         let portable = plain(path);
         self.enrollment
             .iter()
-            .filter(|entry| portable == entry.path || strictly_below(&portable, &entry.path))
-            .any(|entry| match variant {
+            .filter(move |entry| portable == entry.path || strictly_below(&portable, &entry.path))
+            .filter(move |entry| match variant {
                 Some(name) => entry
                     .variants
                     .iter()
@@ -325,6 +342,12 @@ impl Manifest {
                         &theirs.include,
                         &format!("{path}: include"),
                     )?,
+                    merge: choose(
+                        &before.merge,
+                        &ours.merge,
+                        &theirs.merge,
+                        &format!("{path}: merge"),
+                    )?,
                 }),
                 _ => choose(&before, &ours, &theirs, path)?.cloned(),
             };
@@ -431,6 +454,7 @@ impl Manifest {
             policy.autosave = enrollment.autosave;
             policy.encrypt = enrollment.encrypt;
             policy.allow_plaintext = enrollment.allow_plaintext.unwrap_or(false);
+            policy.union = enrollment.merge.is_some();
             let mut entry = super::tracked::TrackedEntry::new(local, "track", policy);
             entry.variant = variant;
             entry.exclude = enrollment.exclude.clone();
@@ -561,6 +585,11 @@ impl Manifest {
                 || !paths.insert(&entry.path)
             {
                 bail!("invalid or repeated enrollment path {}", entry.path);
+            }
+            if let Some(merge) = &entry.merge
+                && merge != crate::files::UNION
+            {
+                bail!("unknown merge {merge:?} for {}; update mise", entry.path);
             }
             let mut variants = std::collections::BTreeSet::new();
             super::select::validate(&entry.variants)?;
@@ -824,6 +853,7 @@ mod tests {
             variants: vec![],
             exclude: None,
             include: None,
+            merge: None,
         };
         let json = serde_json::to_string(&plain).unwrap();
         let read: ReleasedEnrollment = serde_json::from_str(&json).unwrap();
@@ -1284,6 +1314,27 @@ mod tests {
         manifest.validate().unwrap();
     }
 
+    /// Two machines, or two config layers, can leave an entry with both
+    /// settings. It stays readable, and git never merges the ciphertext.
+    #[test]
+    fn union_merge_is_inactive_while_an_entry_is_encrypted() {
+        let base = Manifest {
+            enrollment: vec![enrollment("home/notes")],
+            recipients: vec!["age1example".into()],
+            ..Default::default()
+        };
+        let mut encrypted = base.clone();
+        encrypted.enrollment[0].encrypt = true;
+        let mut union = base.clone();
+        union.enrollment[0].merge = Some("union".into());
+
+        assert!(union.union_merges("home/notes/index"));
+        let both = Manifest::merge(&base, &encrypted, &union).unwrap();
+        both.validate().unwrap();
+        assert_eq!(both.enrollment[0].merge.as_deref(), Some("union"));
+        assert!(!both.union_merges("home/notes/index"));
+    }
+
     fn enrollment(path: &str) -> Enrollment {
         Enrollment {
             path: path.into(),
@@ -1293,6 +1344,7 @@ mod tests {
             variants: vec![],
             exclude: None,
             include: None,
+            merge: None,
         }
     }
 
@@ -1418,6 +1470,7 @@ mod tests {
                 variants: vec![],
                 exclude: None,
                 include: None,
+                merge: None,
             }],
             ..Default::default()
         };
@@ -1473,6 +1526,7 @@ mod tests {
                 variants: vec![],
                 exclude: None,
                 include: None,
+                merge: None,
             }],
             ..Default::default()
         };
@@ -1536,6 +1590,7 @@ mod tests {
                 variants: vec![declared],
                 exclude: None,
                 include: None,
+                merge: None,
             }],
             ..Default::default()
         };
@@ -1597,6 +1652,7 @@ mod tests {
                 variants: vec![active, inactive],
                 exclude: None,
                 include: None,
+                merge: None,
             }],
             ..Default::default()
         };
@@ -1685,6 +1741,7 @@ mod tests {
                 variants: vec![machine.clone()],
                 exclude: None,
                 include: None,
+                merge: None,
             }],
             permissions: [(other_path.to_string(), 0o600)].into(),
             ..Default::default()
@@ -1748,6 +1805,7 @@ mod tests {
             variants: vec![],
             exclude: None,
             include: None,
+            merge: None,
         };
         let mut manifest = Manifest {
             enrollment: vec![enrollment.clone()],
@@ -1778,6 +1836,7 @@ mod tests {
                 variants: vec![],
                 exclude: Some(vec!["sessions".into()]),
                 include: None,
+                merge: None,
             }],
             ..Default::default()
         };
