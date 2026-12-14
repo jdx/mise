@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# The rustup proxy dir has a `rust-analyzer` even when the toolchain has no such
+# component, so a rust-analyzer declared after rust must still win.
+
+export CARGO_HOME="$PWD/cargo" RUSTUP_HOME="$PWD/rustup"
+# the fake toolchain cannot be installed
+export MISE_AUTO_INSTALL=0
+mkdir -p "$CARGO_HOME/bin" "$RUSTUP_HOME" standalone/bin
+touch "$RUSTUP_HOME/settings.toml"
+
+cat >"$CARGO_HOME/bin/rustup" <<'PROXY'
+#!/usr/bin/env bash
+exit 0
+PROXY
+cat >"$CARGO_HOME/bin/rust-analyzer" <<'PROXY'
+#!/usr/bin/env bash
+echo "error: Unknown binary 'rust-analyzer' in official toolchain" >&2
+exit 1
+PROXY
+cat >standalone/bin/rust-analyzer <<'BIN'
+#!/usr/bin/env bash
+echo "rust-analyzer standalone"
+BIN
+chmod +x "$CARGO_HOME/bin/rustup" "$CARGO_HOME/bin/rust-analyzer" standalone/bin/rust-analyzer
+
+mise link rust@1.80.0 "$CARGO_HOME/bin"
+mise link rust-analyzer@1.0.0 "$PWD/standalone"
+cat >mise.toml <<'EOF_TOML'
+[tools]
+rust = "1.80.0"
+rust-analyzer = "1.0.0"
+EOF_TOML
+
+assert "mise which rust-analyzer" "$MISE_DATA_DIR/installs/rust-analyzer/1.0.0/bin/rust-analyzer"
+assert "mise exec -- rust-analyzer" "rust-analyzer standalone"
+mise reshim
+assert "$MISE_DATA_DIR/shims/rust-analyzer" "rust-analyzer standalone"

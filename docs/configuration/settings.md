@@ -67,10 +67,18 @@ sets it:
 6. `[settings]` in the system config, `/etc/mise/config.toml`
 7. The default
 
-[`minimum_release_age_excludes`](/configuration/settings.html#minimum_release_age_excludes) is the
-exception: it combines the lists from every config file, and its environment
-variable replaces the combined list. In
-[safe mode](/security.html#safe-mode), mise ignores `[settings]` in project
+A few settings are combined across config files instead. For each, the
+environment variable still replaces the combined value:
+
+- [`minimum_release_age_excludes`](/configuration/settings.html#minimum_release_age_excludes)
+  combines the lists from every file.
+- [`aqua.registries`](/dev-tools/backends/aqua.html#aqua.registries) combines the
+  lists, and searches the registries of the higher-precedence file first.
+- [`url_replacements`](/configuration/settings.html#url_replacements) combines
+  the rules. A higher-precedence file's rules apply first, and win for a key
+  that both set.
+
+In [safe mode](/security.html#safe-mode), mise ignores `[settings]` in project
 config.
 
 ## Settings with restricted locations

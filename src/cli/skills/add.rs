@@ -56,7 +56,8 @@ pub(super) struct SkillsAdd {
     /// A GitHub URL, or a repository as `github:owner/repo`
     ///
     /// For a host in the `github.enterprise_hosts` setting, its URL or
-    /// `github:host/owner/repo`
+    /// `github:host/owner/repo`. For any other git repository,
+    /// `git::<url>`, optionally followed by `//directory` and `?ref=name`
     #[usage(value_name = "SOURCE")]
     source: String,
 

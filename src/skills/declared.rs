@@ -14,6 +14,7 @@ use jiff::Timestamp;
 use mise_config::skills::{self, SkillDecl, group_dir};
 
 mod add;
+mod git;
 mod group;
 mod patch;
 
@@ -34,6 +35,42 @@ use crate::toolset::ToolSource;
 use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::ui::progress_report::{ProgressIcon, SingleReport};
 use crate::{dirs, github, hash, packslip};
+
+/// The repository a remote skill comes from.
+enum Origin {
+    GitHub { api_url: String, repo: String },
+    Git(git::GitRepo),
+}
+
+impl Origin {
+    /// What a message calls it.
+    fn repo(&self) -> &str {
+        match self {
+            Self::GitHub { repo, .. } => repo,
+            Self::Git(repo) => &repo.url,
+        }
+    }
+
+    /// The directory `path` of a skill, at `commit`.
+    async fn list_dir(&self, commit: &str, path: &str) -> Result<github::RepoDir> {
+        let dir = skills::dir_in_repo(path);
+        match self {
+            Self::GitHub { api_url, repo } => {
+                github::list_repo_dir(api_url, repo, commit, dir).await
+            }
+            Self::Git(repo) => repo.list_dir(commit, dir).await,
+        }
+    }
+
+    /// The path of every file at `commit`. A repository too large to list
+    /// whole is an error.
+    async fn list_files(&self, commit: &str) -> Result<Vec<String>> {
+        match self {
+            Self::GitHub { api_url, repo } => github::list_repo_files(api_url, repo, commit).await,
+            Self::Git(repo) => repo.list_files(commit).await,
+        }
+    }
+}
 
 /// Where fetched skills are kept, as
 /// `github.com/<owner>/<repo>/<commit>/<path>/<name>`, with the repository path
@@ -243,6 +280,20 @@ impl Declaration {
         )
     }
 
+    /// Where the skill is fetched from.
+    fn origin(&self) -> Result<Origin> {
+        Ok(match self.decl.git_url() {
+            Some(url) => Origin::Git(git::GitRepo {
+                url: url.to_string(),
+                dir: self.repo_dir().join("repo.git"),
+            }),
+            None => Origin::GitHub {
+                api_url: self.api_url()?,
+                repo: self.decl.repo().to_string(),
+            },
+        })
+    }
+
     /// The REST API of the host the skill comes from. An Enterprise host has
     /// to be one the user listed, as a project's config names it and the
     /// user's token goes to it.
@@ -260,6 +311,10 @@ impl Declaration {
     }
 
     fn repo_dir(&self) -> PathBuf {
+        if let Some(url) = self.decl.git_url() {
+            // a URL is not a path on every platform
+            return store_dir().join("git").join(hash::hash_sha256_to_str(url));
+        }
         let host = self.decl.host().unwrap_or("github.com");
         store_dir()
             .join(host.to_ascii_lowercase())
@@ -535,6 +590,17 @@ impl Declaration {
         }
         let source = BackendArg::from(self.decl.source.as_str());
         let cutoff = resolve_before_date_for_tool(&source, cutoff, None)?;
+        if let Some(url) = self.decl.git_url() {
+            let repo = git::GitRepo {
+                url: url.to_string(),
+                dir: self.repo_dir().join("repo.git"),
+            };
+            let keep = keep.map(|pin| pin.commit.as_str());
+            return Ok(Pin::of(match cutoff {
+                Some(cutoff) => repo.resolve_before(self.requested(), cutoff, keep).await?,
+                None => repo.resolve(self.requested()).await?,
+            }));
+        }
         let repo = self.decl.repo();
         let api_url = self.api_url()?;
         if let Some(version) = &self.decl.version {
@@ -2275,13 +2341,17 @@ async fn fetch(
                 let staging = packslip::staging_dir(&dest)?;
                 let built = async {
                     let dir = skills::dir_in_repo(&path);
-                    let api_url = declaration.api_url()?;
-                    let source = packslip::RepoCommit {
-                        api_url: &api_url,
-                        repo,
-                        commit: &commit,
-                    };
-                    packslip::fetch_repo_dir(source, dir, &staging, pr).await?;
+                    match declaration.origin()? {
+                        Origin::GitHub { api_url, .. } => {
+                            let source = packslip::RepoCommit {
+                                api_url: &api_url,
+                                repo,
+                                commit: &commit,
+                            };
+                            packslip::fetch_repo_dir(source, dir, &staging, pr).await?;
+                        }
+                        Origin::Git(git) => git.fetch_dir(&commit, dir, &staging, pr).await?,
+                    }
                     ensure!(
                         staging.join("SKILL.md").is_file(),
                         "{} at {commit} holds no SKILL.md",

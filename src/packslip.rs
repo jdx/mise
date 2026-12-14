@@ -728,6 +728,16 @@ pub(crate) struct NoSkillMd {
     commit: String,
 }
 
+impl NoSkillMd {
+    /// For the directory `rel` of `repo`; an empty `rel` is its root.
+    pub(crate) fn new(repo: &str, rel: &str, commit: &str) -> Self {
+        Self {
+            dir: shown_dir(repo, rel),
+            commit: commit.to_string(),
+        }
+    }
+}
+
 /// Fetch the skill directory `rel` of the source repository at `commit` into
 /// `dest`; an empty `rel` is the repository's root. Entries that are not
 /// plain files or directories (symlinks, submodules) are left out. A
@@ -766,11 +776,7 @@ pub(crate) async fn fetch_repo_dir(
                 .iter()
                 .any(|entry| entry.name == "SKILL.md" && entry.kind == "file")
             {
-                return Err(NoSkillMd {
-                    dir: shown_dir(repo, &rel),
-                    commit: commit.to_string(),
-                }
-                .into());
+                return Err(NoSkillMd::new(repo, &rel, commit).into());
             }
             skill_dir = false;
         }

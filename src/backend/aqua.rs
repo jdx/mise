@@ -1,4 +1,5 @@
 use crate::backend::backend_type::BackendType;
+use crate::backend::elf_glibc;
 use crate::backend::options::{BackendOptions, VersionOrder};
 use crate::backend::{SecurityFeature, VersionInfo};
 
@@ -57,6 +58,9 @@ pub(crate) struct AquaBackend {
     /// The tool's `libc` option, set on the copy that installs or locks it. See
     /// [`AquaBackend::with_tool_libc`].
     tool_libc: Option<&'static str>,
+    /// Set for the second attempt of an install whose glibc build the host
+    /// cannot run. See [`AquaBackend::keeping_registry_asset`].
+    keep_registry_asset: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -588,6 +592,8 @@ impl Backend for AquaBackend {
         if let Some(backend) = self.with_tool_libc(&tv)? {
             return backend.install_version_(ctx, tv).await;
         }
+        // As requested, for a second attempt that starts over with another asset.
+        let requested = tv.clone();
         if let Some(http) = self
             .url_fallback(&tv, &PlatformTarget::from_current())
             .await?
@@ -660,9 +666,18 @@ impl Backend for AquaBackend {
         {
             let url = validated_url;
             let filename = get_filename_from_url(&url);
-            // Determine which version variant was used based on the URL or filename
-            // Check for version_prefix (e.g., "jq-" for jq), "v" prefix, or raw version
-            let v = if let Some(prefix) = &pkg.version_prefix {
+            // Determine which version variant was used. A GitHub release URL names it as the
+            // tag, while the asset name can add a `v` of its own (Godot releases
+            // `Godot_v4.8-stable_linux.x86_64.zip` under `4.8-stable`). Otherwise guess from
+            // the URL or filename: version_prefix (e.g., "jq-" for jq), "v" prefix, or raw
+            // version
+            let tag = (pkg.package_type() == AquaPackageType::GithubRelease)
+                .then(|| github_release_tag_from_url(&url))
+                .flatten()
+                .filter(|tag| *tag == v || v_prefixed.as_ref() == Some(tag));
+            let v = if let Some(tag) = tag {
+                tag
+            } else if let Some(prefix) = &pkg.version_prefix {
                 let prefixed_version = format!("{prefix}{}", tv.version);
                 if url.contains(&prefixed_version) || filename.contains(&prefixed_version) {
                     prefixed_version
@@ -742,6 +757,7 @@ impl Backend for AquaBackend {
         let release_tag =
             install_release_tag(&pkg, &v, release_tag.as_deref(), validated_url.is_some());
 
+        let original_pkg = pkg.clone();
         let original_linux_replacement = pkg.replacements.get("linux").cloned();
         pkg = Self::apply_selected_asset_libc_replacement(pkg, os(), &filename);
         let selected_libc_sibling =
@@ -803,7 +819,36 @@ impl Backend for AquaBackend {
         if needs_extraction(format, &pkg.package_type()) {
             ctx.pr.next_operation();
         }
-        self.install(ctx, &tv, &pkg, &v, &filename, selected_libc_sibling)?;
+        let srcs = self.install(ctx, &tv, &pkg, &v, &filename, selected_libc_sibling)?;
+
+        if let Some((needed, host)) = unmet_glibc(&srcs).await {
+            let problem = format!("{filename} needs glibc {needed}, but this host has {host}");
+            // A lockfile pin is the user's choice of archive, so it is not swapped. A
+            // URL rejected above as stale pins nothing, but a checksum beside it
+            // still does: the archive just passed it, and another one would not.
+            let pinned = validated_url.is_some()
+                || requested
+                    .lock_platforms
+                    .get(&self.get_platform_key())
+                    .is_some_and(|p| p.checksum.is_some());
+            if !pinned && self.replaced_registry_asset(&original_pkg, &v, &filename)? {
+                info!(
+                    "{}: {problem}; using the asset the registry names",
+                    tv.style()
+                );
+                // Files are reused by name, and a checksum file can have one name
+                // for both builds while listing only the archive it came with.
+                file::remove_all(requested.download_path())?;
+                return self
+                    .keeping_registry_asset()
+                    .install_version_(ctx, requested)
+                    .await;
+            }
+            warn!(
+                "{}: {problem}. If the release has a musl build, set `libc = \"musl\"` for this tool and reinstall it",
+                tv.style()
+            );
+        }
 
         Ok(tv)
     }
@@ -1653,10 +1698,45 @@ impl AquaBackend {
         if tool_libc == self.tool_libc {
             return Ok(None);
         }
-        let mut backend = Self::from_arg(self.ba.as_ref().clone());
-        backend.verification_target = self.verification_target.clone();
+        let mut backend = self.duplicate();
         backend.tool_libc = tool_libc;
         Ok(Some(backend))
+    }
+
+    fn duplicate(&self) -> Self {
+        let mut backend = Self::from_arg(self.ba.as_ref().clone());
+        backend.verification_target = self.verification_target.clone();
+        backend.tool_libc = self.tool_libc;
+        backend.keep_registry_asset = self.keep_registry_asset;
+        backend
+    }
+
+    /// A copy of `self` that downloads the asset the registry names rather than
+    /// its sibling for another libc.
+    fn keeping_registry_asset(&self) -> Self {
+        let mut backend = self.duplicate();
+        backend.keep_registry_asset = true;
+        backend
+    }
+
+    /// Whether `filename` is a gnu build that mise chose over the asset the
+    /// registry names, because nothing asked for a libc.
+    fn replaced_registry_asset(&self, pkg: &AquaPackage, v: &str, filename: &str) -> Result<bool> {
+        let preference = libc_asset_preference(&PlatformTarget::from_current(), self.tool_libc);
+        if self.keep_registry_asset
+            || preference != LibcAssetPreference::GlibcWithFallback
+            || pkg.package_type() != AquaPackageType::GithubRelease
+        {
+            return Ok(false);
+        }
+        let is_gnu = asset_name_tokens(filename)
+            .iter()
+            .any(|token| matches!(token.as_str(), "gnu" | "glibc"));
+        Ok(is_gnu
+            && !pkg
+                .asset_strs(v, os(), arch())?
+                .iter()
+                .any(|expected| expected.eq_ignore_ascii_case(filename)))
     }
 
     fn apply_aqua_libc_replacement(
@@ -2883,6 +2963,7 @@ impl AquaBackend {
             ba: Arc::new(ba),
             verification_target: None,
             tool_libc: None,
+            keep_registry_asset: false,
             // Bumped from `version_tags.msgpack.z`: this cache used to be filtered
             // by the inline `prerelease` opt, so previously cached lists could be
             // missing pre-release tags needed at install/lock time. The new cache
@@ -3271,13 +3352,13 @@ impl AquaBackend {
         // Aqua metadata sometimes names only one libc variant even when the release
         // publishes both. Prefer the target libc sibling while retaining the exact
         // metadata asset as a fallback for unqualified Linux targets.
-        self.github_release_asset_matching(
-            pkg,
-            v,
-            asset_strs,
-            libc_asset_preference(target, self.tool_libc),
-        )
-        .await
+        let preference = if self.keep_registry_asset {
+            LibcAssetPreference::Exact
+        } else {
+            libc_asset_preference(target, self.tool_libc)
+        };
+        self.github_release_asset_matching(pkg, v, asset_strs, preference)
+            .await
     }
 
     /// Returns `(browser_download_url, api_asset_url, digest)`.
@@ -4144,7 +4225,7 @@ impl AquaBackend {
         v: &str,
         filename: &str,
         selected_libc_sibling: bool,
-    ) -> Result<()> {
+    ) -> Result<Vec<AquaFileLink>> {
         let tarball_path = tv.download_path().join(filename);
         ctx.pr.set_message(format!("extract {filename}"));
         let install_path = tv.install_path();
@@ -4267,7 +4348,7 @@ impl AquaBackend {
             self.create_symlink_bin_dir(tv, &srcs)?;
         }
 
-        Ok(())
+        Ok(srcs)
     }
 
     /// Make a `.jar` package runnable, as aqua does by running it through
@@ -6079,6 +6160,26 @@ fn elf_interpreter(path: &Path) -> Option<String> {
         return Some(String::from_utf8_lossy(&buf[..end]).into_owned());
     }
     None
+}
+
+/// The glibc version the installed binaries need and the older one the host has,
+/// or `None` when they can run or there is no host glibc to compare with.
+async fn unmet_glibc(srcs: &[AquaFileLink]) -> Option<(String, String)> {
+    if Settings::get().os() != "linux" {
+        return None;
+    }
+    let needed = srcs
+        .iter()
+        .filter_map(|link| elf_glibc::required_glibc(&link.src))
+        .collect_vec();
+    if needed.is_empty() {
+        return None;
+    }
+    let host = crate::packslip_requirements::glibc_version().await?;
+    let needed = needed
+        .into_iter()
+        .find(|needed| elf_glibc::is_older(&host, needed))?;
+    Some((needed, host))
 }
 
 /// Whether a `PT_INTERP` path is one of bionic's own loaders.

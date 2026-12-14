@@ -2493,7 +2493,7 @@ fn remember_confirmed_asset(path: &Path, browser_url: &str, api_url: &str) -> Re
 /// recorded, so an ID it confirmed is not asked about again, and an offline
 /// install still finds the download kept under the API URL.
 pub async fn checked_api_asset_url(browser_url: &str, api_url: &str) -> String {
-    if !crate::versions_host::is_mirrored_asset_api_url(api_url) {
+    if !crate::versions_host::asset_api_url_needs_confirmation(api_url) {
         return api_url.to_string();
     }
     let confirmed = confirmed_asset_path(browser_url, api_url);

@@ -553,6 +553,7 @@ export const values: Record<string, string> = {
     "macos.launchd.agents.<key>.start_calendar_interval.day": "1",
     "macos.launchd.agents.<key>.start_calendar_interval.weekday": "1",
     "macos.launchd.agents.<key>.start_calendar_interval.month": "6",
+    "macos.launchd.agents.<key>.start_on_mount": "true",
     "macos.launchd.agents.<key>.queue_directories": '["~/Queue"]',
     "macos.launchd.agents.<key>.environment":
       '{ PATH = "/usr/local/bin:/usr/bin" }',

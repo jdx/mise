@@ -7,10 +7,10 @@ use jiff::{Span, Timestamp};
 
 use crate::args::{BackendArg, split_bracketed_opts};
 use crate::backend::Backend;
-use crate::config::{Config, Settings};
+use crate::config::{Config, Settings, SettingsExt};
 use crate::duration::{parse_duration, parse_into_timestamp};
 
-const DEFAULT_MINIMUM_RELEASE_AGE: &str = "24h";
+pub(crate) const DEFAULT_MINIMUM_RELEASE_AGE: &str = "24h";
 const DISABLED_MINIMUM_RELEASE_AGE_CUTOFF: &str = "2099-01-01";
 
 /// The shortest and longest a release-age window keeps a cached version list.
@@ -85,6 +85,24 @@ pub(crate) enum BeforeDateSource {
     /// not disable installed-version fast paths, otherwise every resolution
     /// becomes a remote fetch (https://github.com/jdx/mise/discussions/10308).
     Default,
+}
+
+/// Whether the `minimum_release_age` value `age` holds releases back at least as long as
+/// `floor` does. A value that does not parse counts as strict, so that using it fails
+/// rather than a shorter wait taking its place.
+pub(crate) fn is_at_least_as_strict(age: &str, floor: &str) -> bool {
+    // `None` is no cutoff at all.
+    let cutoff = |value: &str| {
+        if parse_duration(value).is_ok_and(|duration| duration.is_zero()) {
+            return Ok(None);
+        }
+        parse_into_timestamp(value).map(Some)
+    };
+    match (cutoff(age), cutoff(floor)) {
+        (Err(_), _) | (_, Ok(None)) => true,
+        (Ok(Some(age)), Ok(Some(floor))) => age <= floor,
+        (Ok(None), _) | (_, Err(_)) => false,
+    }
 }
 
 /// Resolve the effective `minimum_release_age` cutoff.
@@ -204,6 +222,10 @@ fn resolve_before_date_with_excludes(
     if let Some(before_date) = before_date {
         return Ok(Some((before_date, BeforeDateSource::Provided, None)));
     }
+    let minimum_release_age = minimum_release_age.filter(|age| {
+        // An excluded tool has no wait of the user's own for an option to shorten.
+        excluded || backend_arg.is_none_or(|ba| tool_option_applies(ba, age))
+    });
     if let Some(before) = minimum_release_age {
         if parse_duration(before).is_ok_and(|duration| duration.is_zero()) {
             return Ok(None);
@@ -232,6 +254,27 @@ fn resolve_before_date_with_excludes(
         )));
     }
     Ok(None)
+}
+
+/// Whether `ba`'s `minimum_release_age` tool option applies. In safe mode, the option of a
+/// tool that project config may have declared applies only when it does not shorten the
+/// user's own wait. Only a tool that global or system config declares, and no project
+/// requests, is known to have the user's own options.
+fn tool_option_applies(ba: &BackendArg, age: &str) -> bool {
+    if !Settings::safe_mode()
+        || (crate::config::is_safe_mode_global_tool(ba)
+            && !crate::config::is_safe_mode_project_tool(ba))
+    {
+        return true;
+    }
+    let floor = crate::config::settings::operator_minimum_release_age();
+    let applies = is_at_least_as_strict(age, &floor);
+    if !applies {
+        debug!(
+            "ignoring the minimum_release_age option of {ba}: safe mode does not let a project shorten {floor}"
+        );
+    }
+    applies
 }
 
 fn is_minimum_release_age_excluded(backend_arg: &BackendArg) -> bool {

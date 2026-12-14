@@ -2689,6 +2689,17 @@ declared nor needed by a declared formula or cask, including formulae you
 installed with Homebrew itself. Run with `\-\-dry\-run` first, or record
 existing formulae with `mise bootstrap packages import`.
 
+For `pacman` and `aur`, removes every repository (`pacman`) or foreign
+(`aur`) package that is neither declared, listed in
+`system_packages.pacman_keep_files`, nor needed by a package that stays,
+including packages you installed yourself. `base`, pacman, sudo, mise, the
+AUR helper and installed kernels always stay.
+
+For `apt` and `dnf`, removes every package that is neither declared nor
+needed by a package that stays, including packages you installed yourself.
+The package manager, sudo, mise, installed kernels and the packages the
+distribution protects always stay.
+
 For `brew\-cask`, removes only casks mise installed and can prove are
 unchanged. For a package plugin that supports uninstalling, removes only
 packages mise installed. A package is kept while the current config, or any
@@ -2700,7 +2711,7 @@ trusted config mise has tracked, still declares it.
 .PP
 .TP
 \fB\-m, \-\-manager\fR \fI<MANAGER>\fR
-Package manager to prune: `brew`, `brew\-cask`, or a package plugin
+Package manager to prune: `brew`, `brew\-cask`, `apt`, `dnf`, `pacman`, `aur`, or a package plugin
 .RS
 \fIDefault: \fRbrew
 .RE
@@ -2741,6 +2752,30 @@ Preview which casks would be removed
 .PP
 .RS 4
 mise bootstrap packages prune \-\-manager brew\-cask \-\-dry\-run
+.RE
+.PP
+Preview which apt packages would be removed
+.PP
+.RS 4
+mise bootstrap packages prune \-\-manager apt \-\-dry\-run
+.RE
+.PP
+Preview which dnf packages would be removed
+.PP
+.RS 4
+mise bootstrap packages prune \-\-manager dnf \-\-dry\-run
+.RE
+.PP
+Preview which Arch repository packages would be removed
+.PP
+.RS 4
+mise bootstrap packages prune \-\-manager pacman \-\-dry\-run
+.RE
+.PP
+Preview which AUR packages would be removed
+.PP
+.RS 4
+mise bootstrap packages prune \-\-manager aur \-\-dry\-run
 .RE
 .PP
 Preview which casks and `zap` files would be removed
@@ -9971,12 +10006,16 @@ It runs in the worktree's copy of the directory mise was started from (not a tas
 Open the task picker with tasks from every project in the monorepo
 .TP
 \fB\-\-global\fR
-Open the task picker with only the global tasks
+Use only the global tasks
+
+A task you name is looked up among the global tasks, so it runs even when the project has a task of the same name. With no task name, opens the task picker.
 
 Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`.
 .TP
 \fB\-\-no\-global\fR
-Open the task picker without the global tasks
+Leave out the global tasks
+
+A task you name is looked up without the global tasks. With no task name, opens the task picker.
 
 Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`. Combine with `\-\-all` or `\-\-multi` to filter those pickers too.
 .TP
@@ -11218,7 +11257,7 @@ Print help
 \fB<SOURCE>\fR
 A GitHub URL, or a repository as `github:owner/repo`
 
-For a host in the `github.enterprise_hosts` setting, its URL or `github:host/owner/repo`
+For a host in the `github.enterprise_hosts` setting, its URL or `github:host/owner/repo`. For any other git repository, `git::<url>`, optionally followed by `//directory` and `?ref=name`
 .TP
 \fB<PATH>\fR
 Directories of the repository that each hold a SKILL.md; `.` for the root

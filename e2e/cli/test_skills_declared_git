@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+
+# `[skills]` and `mise skills add` take a `git::` source, which git itself
+# fetches. A stand-in `ssh` runs the server side on this machine, so SSH URLs
+# go through git as they would to a real server.
+export MISE_SKILLS_AUTO_SYNC=1
+cat >"$HOME/fake-ssh" <<'SH'
+#!/usr/bin/env bash
+# the last argument is the command for the server
+eval "${!#}"
+SH
+chmod +x "$HOME/fake-ssh"
+export GIT_SSH_COMMAND="$HOME/fake-ssh" GIT_SSH_VARIANT=simple
+
+repo="$HOME/remote/org/repo.git"
+work="$HOME/work"
+git init -q -b main "$work"
+# commits are old unless a test says otherwise, so that the default
+# minimum_release_age takes them
+g() {
+  GIT_COMMITTER_DATE="${date:-2020-01-01T00:00:00Z}" \
+    git -C "$work" -c user.name=t -c user.email=t@example.com "$@"
+}
+skill() {
+  mkdir -p "$work/skills/$1"
+  printf -- '---\nname: %s\n---\n%s\n' "$1" "$2" >"$work/skills/$1/SKILL.md"
+  g add -A
+  g commit -qm "$2"
+}
+skill pdf one
+g tag -a v1 -m v1
+git clone -q --bare "$work" "$repo"
+push() { g push -q "$repo" main; }
+
+url="ssh://git@git.example.com$repo"
+
+mkdir project
+cd project || exit 1
+git init -q .
+printf '%s\n' '[settings]' 'experimental = true' 'lockfile = true' \
+  '[skills.pdf]' "source = \"git::$url\"" 'ref = "main"' >mise.toml
+
+assert_succeed "mise install"
+assert_contains "cat .agents/skills/pdf/SKILL.md" "one"
+first="$(g rev-parse HEAD)"
+assert_contains "cat mise.lock" "source = \"git::$url\""
+assert_contains "cat mise.lock" "commit = \"$first\""
+assert_succeed "mise lock --check"
+
+# the lockfile holds the commit until an upgrade, from an empty store too
+skill pdf two
+push
+rm -rf "$MISE_DATA_DIR/skills"
+assert_succeed "mise install"
+assert_contains "cat .agents/skills/pdf/SKILL.md" "one"
+assert_succeed "mise skills upgrade"
+assert_contains "cat .agents/skills/pdf/SKILL.md" "two"
+assert_contains "cat mise.lock" "commit = \"$(g rev-parse HEAD)\""
+
+# a commit newer than minimum_release_age is left for later
+second="$(g rev-parse HEAD)"
+date="$(date -u +%Y-%m-%dT%H:%M:%SZ)" skill pdf newest
+push
+assert_succeed "mise skills upgrade"
+assert_contains "cat mise.lock" "commit = \"$second\""
+assert_succeed "mise skills upgrade --minimum-release-age 0s"
+assert_contains "cat .agents/skills/pdf/SKILL.md" "newest"
+
+# an annotated tag stands for its commit
+sed -i.bak 's/ref = "main"/ref = "v1"/' mise.toml
+assert_succeed "mise install"
+assert_contains "cat .agents/skills/pdf/SKILL.md" "one"
+assert_contains "cat mise.lock" "commit = \"$first\""
+
+# `add` takes the form plugins do, with the directory and ref in the source
+skill docx three
+skill xlsx four
+push
+assert_succeed "mise skills add 'git::$url//skills/docx?ref=main'"
+assert_contains "cat mise.toml" "[skills.docx]"
+assert_contains "cat mise.toml" "source = \"git::$url\""
+assert_contains "cat .agents/skills/docx/SKILL.md" "three"
+assert_succeed "mise skills add --all git::$url"
+assert_contains "cat .agents/skills/xlsx/SKILL.md" "four"
+
+# a directory of skills, from an scp-style address
+printf '%s\n' '[settings]' 'experimental = true' \
+  '[skills.all]' "source = \"git::git@git.example.com:$repo\"" 'path = "skills/*"' >mise.toml
+rm -rf mise.lock .agents
+assert_succeed "mise install"
+assert_contains "cat .agents/skills/xlsx/SKILL.md" "four"
+
+# what is not there
+assert_fail "mise skills add git::$url//skills/nope" "nope"
+assert_fail "mise skills add 'git::$url//skills/pdf?ref=nope'" "has no branch or tag nope"
+assert_fail "mise skills add 'git::ext::sh -c id'" "invalid skill source"
+
+# A repository that keeps its skills somewhere else is searched whole by
+# `--all`, and adding its root says where they are.
+other="$HOME/remote/org/other.git"
+git init -q -b main "$HOME/other"
+mkdir -p "$HOME/other/pkg/tools/skills/deep" "$HOME/other/.agents/skills/dev"
+printf -- '---\nname: deep\n---\n' >"$HOME/other/pkg/tools/skills/deep/SKILL.md"
+printf -- '---\nname: dev\n---\n' >"$HOME/other/.agents/skills/dev/SKILL.md"
+git -C "$HOME/other" add -A
+GIT_COMMITTER_DATE=2020-01-01T00:00:00Z \
+  git -C "$HOME/other" -c user.name=t -c user.email=t@example.com commit -qm skills
+git clone -q --bare "$HOME/other" "$other"
+other_url="ssh://git@git.example.com$other"
+assert_contains "mise skills add --all --dry-run git::$other_url 2>&1" 'path = "pkg/tools/skills/deep"'
+assert_not_contains "mise skills add --all --dry-run git::$other_url 2>&1" "Would add skill dev"
+assert_fail "mise skills add git::$other_url" "Its skills are in pkg/tools/skills/deep"
+assert_fail "mise skills add --dry-run git::$other_url" "Its skills are in pkg/tools/skills/deep"

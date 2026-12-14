@@ -85,6 +85,10 @@ Paths given through `MISE_AQUA_REGISTRIES` must be absolute `file://` URLs. For
 a repository or directory, mise reads `registry.yaml` at its root, or
 `registry.yml` if that is missing.
 
+Lists from several config files are combined. The registries of a
+higher-precedence file are searched first, so a project can add its own registry
+while keeping the ones your global or system config lists.
+
 Remote sources are cached for
 [`aqua.registry_cache_ttl`](/dev-tools/backends/aqua.html#aqua.registry_cache_ttl). Local sources are read
 again each time mise loads the registry, so edits take effect immediately.
@@ -277,6 +281,13 @@ is the [`libc`](#libc) option.
 
 On glibc Linux, mise installs a release's glibc build even when the recipe names
 the musl build, and uses the musl build only when no glibc build is published.
+
+A glibc build can need a newer glibc than the host has. After unpacking it, mise
+reads the glibc version the tool's binaries require, and if the host's is older,
+installs the asset the recipe names instead. This happens during installation
+only: `mise lock` records the glibc build, and an asset already pinned in
+`mise.lock` is kept, with a warning.
+
 Set `libc` to choose for one tool:
 
 ```toml

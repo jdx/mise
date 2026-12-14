@@ -9,10 +9,11 @@ use eyre::{Report, Result, bail, ensure, eyre};
 use indexmap::IndexMap;
 use itertools::Itertools;
 use jiff::Timestamp;
-use mise_config::skills::{self, ROOT_PATH, SkillDecl, group_dir};
+use mise_config::skills::{ROOT_PATH, SkillDecl, group_dir};
+use mise_util::remote_source::RemoteSource;
 
 use super::group::{holds_skill_md, skills_in};
-use super::{Declaration, Fetched, Pin, fetch, is_shared, write_entries, writes};
+use super::{Declaration, Fetched, Origin, Pin, fetch, is_shared, write_entries, writes};
 use crate::config::config_file::mise_toml::MiseToml;
 use crate::config::config_file::{self, ConfigFile};
 use crate::config::{
@@ -58,8 +59,12 @@ impl AddRequest<'_> {
 /// Where to look for the skills.
 #[derive(Debug, PartialEq, Eq)]
 struct Location {
-    /// `owner/repo`
-    repo: String,
+    /// The `source` the entries take.
+    source: String,
+    /// The `ref` a `git::` source carries.
+    git_ref: Option<String>,
+    /// Whether a `git::` source names a directory after `//`.
+    names_dir: bool,
     skills: Skills,
 }
 
@@ -83,6 +88,9 @@ fn parse_location(source: &str, paths: &[String]) -> Result<Location> {
              GitHub Enterprise host has to be listed in `github.enterprise_hosts`"
         )
     };
+    if source.starts_with("git::") {
+        return parse_git_location(source, paths);
+    }
     let (host, rest, is_url) = if let Some(rest) = source.strip_prefix("github:") {
         // no GitHub owner has a `.`, so a first part with one is a host
         match rest.split_once('/') {
@@ -148,7 +156,58 @@ fn parse_location(source: &str, paths: &[String]) -> Result<Location> {
         }
         Some(_) => return Err(expected()),
     };
-    Ok(Location { repo, skills })
+    Ok(Location {
+        source: format!("github:{repo}"),
+        git_ref: None,
+        names_dir: false,
+        skills,
+    })
+}
+
+/// `git::<url>[//directory][?ref=name]`, as a plugin source is written.
+fn parse_git_location(source: &str, paths: &[String]) -> Result<Location> {
+    let (url, git_ref) = RemoteSource::parse_git_repo(source)?;
+    // the `//` of a scheme is not the one before a directory
+    let start = url.find("://").map_or(0, |at| at + 3);
+    let (url, dir) = match url[start..].find("//") {
+        Some(at) => (&url[..start + at], Some(&url[start + at + 2..])),
+        None => (url.as_str(), None),
+    };
+    let names_dir = dir.is_some();
+    let skills = match dir {
+        Some(dir) => {
+            ensure!(
+                paths.is_empty(),
+                "the source already names a skill directory, so give no paths beside it"
+            );
+            Skills::Paths(vec![skill_path(dir).to_string()])
+        }
+        None if paths.is_empty() => Skills::Paths(vec![ROOT_PATH.to_string()]),
+        None => {
+            // an unset variable is not a request for the root, which `.` names
+            ensure!(
+                paths.iter().all(|p| !p.trim_end_matches('/').is_empty()),
+                "an empty path names no skill directory; give `.` for the root of {url}"
+            );
+            Skills::Paths(paths.iter().map(|p| skill_path(p).to_string()).collect())
+        }
+    };
+    Ok(Location {
+        source: format!("git::{url}"),
+        git_ref,
+        names_dir,
+        skills,
+    })
+}
+
+/// The `ref` to write: the one given beside the source, or in it.
+fn requested_ref(request: &AddRequest, location: &Location) -> Result<Option<String>> {
+    let carried = location.git_ref.as_deref();
+    ensure!(
+        request.git_ref.is_none() || carried.is_none_or(|r| request.git_ref == Some(r)),
+        "--ref is not the ref the source names"
+    );
+    Ok(request.git_ref.or(carried).map(str::to_string))
 }
 
 /// A skill's directory, however it was typed.
@@ -162,24 +221,27 @@ fn skill_path(path: &str) -> &str {
 }
 
 fn entry(
-    repo: &str,
+    source: &str,
     path: &str,
     git_ref: Option<&str>,
     name: Option<&str>,
 ) -> Result<(String, SkillDecl)> {
     // the skill at the root takes the repository's name
     let dir = match path {
-        ROOT_PATH => repo,
+        ROOT_PATH => {
+            let repo = source.trim_end_matches('/');
+            repo.strip_suffix(".git").unwrap_or(repo)
+        }
         _ => path,
     };
-    let name = name.unwrap_or_else(|| dir.rsplit('/').next().unwrap_or(dir));
+    let name = name.unwrap_or_else(|| dir.rsplit(['/', ':']).next().unwrap_or(dir));
     ensure!(
         group_dir(path).is_none(),
         "{path:?} stands for several skills: add them with --all, or write the `path` in mise.toml to follow the directory"
     );
     // the default branch is what no `ref` means
     let git_ref = git_ref.filter(|r| *r != "HEAD");
-    let decl = SkillDecl::new(name, repo, path, git_ref)
+    let decl = SkillDecl::new(name, source, path, git_ref)
         .map_err(|err| eyre!("cannot add skill {name:?}: {}", err.message()))?;
     Ok((name.to_string(), decl))
 }
@@ -188,7 +250,9 @@ fn entry(
 /// one, as many as the places its ref could end.
 fn candidates(request: &AddRequest) -> Result<(String, Vec<Candidate>)> {
     let location = parse_location(request.source, request.paths)?;
-    let repo = &location.repo;
+    let source = &location.source;
+    let git_ref = requested_ref(request, &location)?;
+    let git_ref = git_ref.as_deref();
     let one_name = |count: usize| {
         ensure!(
             request.name.is_none() || count == 1,
@@ -201,7 +265,7 @@ fn candidates(request: &AddRequest) -> Result<(String, Vec<Candidate>)> {
             one_name(paths.len())?;
             let entries = paths
                 .iter()
-                .map(|path| entry(repo, path, request.git_ref, request.name))
+                .map(|path| entry(source, path, git_ref, request.name))
                 .collect::<Result<Candidate>>()?;
             if let Some(name) = entries.iter().map(|(name, _)| name).duplicates().next() {
                 bail!("two skills would be named {name}; add them one at a time with --name");
@@ -209,12 +273,12 @@ fn candidates(request: &AddRequest) -> Result<(String, Vec<Candidate>)> {
             vec![entries]
         }
         Skills::Tree(tail) => {
-            let splits = splits(tail, request.git_ref)?;
+            let splits = splits(tail, git_ref)?;
             let candidates = splits
                 .map(|at| {
                     let (git_ref, path) = split_at(tail, at);
                     let path = path.unwrap_or_else(|| ROOT_PATH.to_string());
-                    entry(repo, &path, Some(&git_ref), request.name).map(|e| vec![e])
+                    entry(source, &path, Some(&git_ref), request.name).map(|e| vec![e])
                 })
                 .collect::<Vec<_>>();
             // a split that cannot be written is only an error if no other can
@@ -230,7 +294,7 @@ fn candidates(request: &AddRequest) -> Result<(String, Vec<Candidate>)> {
         "{} names no skill directory; give the URL of the directory that holds SKILL.md",
         request.source
     );
-    Ok((location.repo, candidates))
+    Ok((location.source, candidates))
 }
 
 /// Where the ref of a URL's `tail` could end, the likeliest first.
@@ -284,18 +348,19 @@ fn searches(request: &AddRequest) -> Result<(String, Vec<Search>)> {
         "--name names one skill, and --all adds each under its directory's name"
     );
     let location = parse_location(request.source, request.paths)?;
+    let git_ref = requested_ref(request, &location)?;
     let searches = match location.skills {
         // `parse_location` reads no paths as the root, which is not a request
         // to search it
         Skills::Paths(paths) => vec![Search {
-            git_ref: request.git_ref.map(str::to_string),
+            git_ref: git_ref.clone(),
             dirs: match request.paths {
-                [] => vec![DEFAULT_DIR.to_string()],
+                [] if !location.names_dir => vec![DEFAULT_DIR.to_string()],
                 _ => paths,
             },
             anywhere: request.paths.is_empty(),
         }],
-        Skills::Tree(tail) => splits(&tail, request.git_ref)?
+        Skills::Tree(tail) => splits(&tail, git_ref.as_deref())?
             .map(|at| {
                 let (git_ref, dir) = split_at(&tail, at);
                 Search {
@@ -311,17 +376,16 @@ fn searches(request: &AddRequest) -> Result<(String, Vec<Search>)> {
         "{} names no ref to search",
         request.source
     );
-    Ok((location.repo, searches))
+    Ok((location.source, searches))
 }
 
 /// The skills `--all` finds in `dir`, or why there are none to add.
 async fn search_dir(
-    api_url: &str,
-    repo: &str,
+    origin: &Origin,
     commit: &str,
     dir: &str,
 ) -> Result<Result<Vec<String>, String>> {
-    let found = match skills_in(api_url, repo, commit, dir).await {
+    let found = match skills_in(origin, commit, dir).await {
         Ok(found) => found,
         Err(err) if is_not_found(&err) => return Ok(Err(format!("{dir}: {err:#}"))),
         Err(err) => return Err(err),
@@ -335,14 +399,13 @@ async fn search_dir(
 
 /// The skills of each of `dirs`, or why one of them holds none.
 async fn skills_in_each(
-    api_url: &str,
-    repo: &str,
+    origin: &Origin,
     commit: &str,
     dirs: &[String],
 ) -> Result<Result<Vec<String>, String>> {
     let mut found = vec![];
     for dir in dirs {
-        match search_dir(api_url, repo, commit, dir).await? {
+        match search_dir(origin, commit, dir).await? {
             Ok(skills) => found.extend(skills),
             Err(why) => return Ok(Err(why)),
         }
@@ -378,12 +441,12 @@ fn skill_dirs(files: &[String]) -> (Vec<String>, bool) {
 
 /// Every skill of the repository, wherever it is, or why there is none to add.
 async fn skills_anywhere(
-    api_url: &str,
-    repo: &str,
+    origin: &Origin,
     commit: &str,
     writable: impl Fn(&str) -> bool,
 ) -> Result<Result<Vec<String>, String>> {
-    let (mut dirs, root) = skill_dirs(&github::list_repo_files(api_url, repo, commit).await?);
+    let repo = origin.repo();
+    let (mut dirs, root) = skill_dirs(&origin.list_files(commit).await?);
     // one that `[skills]` cannot hold does not keep the rest from being added
     dirs.retain(|dir| {
         let writable = writable(dir);
@@ -426,8 +489,10 @@ async fn skills_elsewhere(
         Some(pin) => pin,
         None => declaration.resolve(cutoff, None, None).await.ok()?,
     };
-    let api_url = declaration.api_url().ok()?;
-    let files = github::list_repo_files(&api_url, declaration.decl.repo(), &pin.commit)
+    let files = declaration
+        .origin()
+        .ok()?
+        .list_files(&pin.commit)
         .await
         .ok()?;
     let (dirs, root) = skill_dirs(&files);
@@ -436,7 +501,7 @@ async fn skills_elsewhere(
 
 /// The skills `--all` found, and the one commit they were listed at.
 struct Discovered {
-    repo: String,
+    source: String,
     entries: Candidate,
     pin: Pin,
 }
@@ -447,13 +512,13 @@ async fn discover(
     request: &AddRequest<'_>,
     cutoff: Option<Timestamp>,
 ) -> Result<Discovered> {
-    let (repo, searches) = searches(request)?;
+    let (source, searches) = searches(request)?;
     let mut missing = vec![];
     for search in searches {
         let git_ref = search.git_ref.as_deref().filter(|r| *r != "HEAD");
         // an entry for the root stands for the repository while its ref is
         // resolved, which checks the ref as writing it would
-        let (name, decl) = entry(&repo, ROOT_PATH, git_ref, Some("all"))?;
+        let (name, decl) = entry(&source, ROOT_PATH, git_ref, Some("all"))?;
         let declaration = Declaration::new(config, path, name, decl);
         let pin = match declaration.resolve(cutoff, None, None).await {
             Ok(pin) => pin,
@@ -463,15 +528,14 @@ async fn discover(
             }
             Err(err) => return Err(err),
         };
-        let api_url = declaration.api_url()?;
-        let source = declaration.decl.repo();
-        let mut found = skills_in_each(&api_url, source, &pin.commit, &search.dirs).await?;
+        let origin = declaration.origin()?;
+        let mut found = skills_in_each(&origin, &pin.commit, &search.dirs).await?;
         if let Err(why) = &found
             && search.anywhere
         {
-            debug!("{why}, so searching all of {repo}");
-            let writable = |dir: &str| entry(&repo, dir, git_ref, None).is_ok();
-            found = skills_anywhere(&api_url, source, &pin.commit, writable).await?;
+            debug!("{why}, so searching all of {source}");
+            let writable = |dir: &str| entry(&source, dir, git_ref, None).is_ok();
+            found = skills_anywhere(&origin, &pin.commit, writable).await?;
         }
         let found = match found {
             Ok(found) => found,
@@ -482,11 +546,15 @@ async fn discover(
         };
         let entries = found
             .iter()
-            .map(|skill| entry(&repo, skill, git_ref, None))
+            .map(|skill| entry(&source, skill, git_ref, None))
             .collect::<Result<Candidate>>()?;
-        return Ok(Discovered { repo, entries, pin });
+        return Ok(Discovered {
+            source,
+            entries,
+            pin,
+        });
     }
-    bail!("no skill found in {repo}:\n{}", missing.join("\n"))
+    bail!("no skill found in {source}:\n{}", missing.join("\n"))
 }
 
 /// The names `[skills]` already declares for the config file at `path`: its own
@@ -588,6 +656,7 @@ pub(super) fn is_not_found(err: &Report) -> bool {
         return false;
     }
     versions_host::is_not_found(err)
+        || err.downcast_ref::<super::git::NotFound>().is_some()
         // GitHub answers 422 for a ref that names no commit
         || matches!(http::error_code(err), Some(404 | 422))
         // mise-versions answers 404 for a file, GitHub with the file
@@ -606,8 +675,7 @@ async fn missing_from(
     for (name, decl) in candidate {
         let declaration = Declaration::new(config, path, name.clone(), decl.clone());
         check_policy(config, &declaration)?;
-        let repo = declaration.decl.repo();
-        let api_url = declaration.api_url()?;
+        let origin = declaration.origin()?;
         let dir = declaration.path();
         let shown = match dir.as_str() {
             ROOT_PATH => "the root",
@@ -620,7 +688,7 @@ async fn missing_from(
                 None => declaration.resolve(cutoff, None, None).await?,
             };
             let commit = pin.commit;
-            github::list_repo_dir(&api_url, repo, &commit, skills::dir_in_repo(&dir)).await
+            origin.list_dir(&commit, &dir).await
         }
         .await;
         match found {
@@ -719,7 +787,7 @@ pub async fn add_declared(
     let mut root = None;
     let (repo, entries, listed) = if request.all {
         let Discovered {
-            repo,
+            source: repo,
             mut entries,
             pin,
         } = discover(config, path, &request, cutoff).await?;
@@ -869,6 +937,10 @@ async fn not_at_root(
     // could not be fetched, is not helped by another path
     let not_a_skill = err.downcast_ref::<crate::packslip::NoSkillMd>().is_some()
         || err.downcast_ref::<NoSkillFound>().is_some();
+    let repo = repo
+        .strip_prefix("github:")
+        .or_else(|| repo.strip_prefix("git::"))
+        .unwrap_or(repo);
     let elsewhere = match &root {
         Some(root) if not_a_skill => skills_elsewhere(config, path, root, cutoff).await,
         _ => None,
@@ -1176,6 +1248,46 @@ mod tests {
         let (found, root) = dirs(&["SKILL.md", "more/other/SKILL.md"]);
         assert_eq!(found, vec!["more/other"]);
         assert!(root);
+    }
+
+    #[test]
+    fn a_git_source_may_carry_its_directory_and_ref() {
+        let found = read(
+            "git::ssh://git@host/org/repo.git//skills/pdf?ref=v1",
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(found[0][0].1.source, "git::ssh://git@host/org/repo.git");
+        assert_eq!(
+            written(&found[0]),
+            vec![("pdf", "skills/pdf".to_string(), Some("v1"))]
+        );
+        // the skill at the root takes the repository's name
+        let found = read("git::git@host:repo.git", &[], None).unwrap();
+        assert_eq!(written(&found[0]), vec![("repo", ".".to_string(), None)]);
+        let found = read("git::file:///srv/repo", &["a", "b"], Some("main")).unwrap();
+        assert_eq!(
+            written(&found[0]),
+            vec![
+                ("a", "a".to_string(), Some("main")),
+                ("b", "b".to_string(), Some("main"))
+            ]
+        );
+        assert!(read("git::git@host:r//a", &["b"], None).is_err());
+        let dirs = |source| {
+            let request = AddRequest {
+                source,
+                paths: &[],
+                git_ref: None,
+                name: None,
+                all: true,
+            };
+            searches(&request).unwrap().1.remove(0).dirs
+        };
+        assert_eq!(dirs("git::git@host:r//custom"), ["custom"]);
+        assert_eq!(dirs("git::git@host:r"), ["skills"]);
+        assert!(read("git::git@host:r?ref=v1", &[], Some("v2")).is_err());
     }
 
     #[test]
