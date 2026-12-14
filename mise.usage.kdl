@@ -6922,6 +6922,22 @@ Defaults to `sh -o errexit -c` on Unix and `cmd /c` on Windows, from the `unix_d
     flag "-t --tool" help="Extra tools to use with the tasks, e.g. node@24 python@3.13" var=#true {
         arg <TOOL@VERSION>
     }
+    flag --matrix help="[experimental] Run the named tasks once per version of a tool, e.g. `node=20,22`" var=#true {
+        long_help #"""
+[experimental] Run the named tasks once per version of a tool, e.g. `node=20,22`
+
+Repeat the flag for more tools: the tasks run once per combination. These versions replace those the task's `matrix` lists for the same tool, so one version per tool runs a single cell. Put this flag before the task name.
+"""#
+        arg "<TOOL=VERSIONS>"
+    }
+    flag --matrix-json help="[experimental] Print the matrix cells of the named task as JSON without running it" {
+        long_help #"""
+[experimental] Print the matrix cells of the named task as JSON without running it
+
+The JSON is what GitHub Actions' `strategy.matrix` takes: `{"include":[{"node":"20"},{"node":"22"}]}`.
+"""#
+        conflicts "--dry-run" "--affected-json"
+    }
     flag --allow-env help="Allow a specific env var through (implies `--deny-env` for everything else)" var=#true {
         long_help #"""
 Allow a specific env var through (implies `--deny-env` for everything else)
@@ -8381,6 +8397,22 @@ Defaults to `sh -o errexit -c` on Unix and `cmd /c` on Windows, from the `unix_d
         flag "-S --silent" help="Do not show any output except for errors" env=MISE_SILENT
         flag "-t --tool" help="Extra tools to use with the tasks, e.g. node@24 python@3.13" var=#true {
             arg <TOOL@VERSION>
+        }
+        flag --matrix help="[experimental] Run the named tasks once per version of a tool, e.g. `node=20,22`" var=#true {
+            long_help #"""
+[experimental] Run the named tasks once per version of a tool, e.g. `node=20,22`
+
+Repeat the flag for more tools: the tasks run once per combination. These versions replace those the task's `matrix` lists for the same tool, so one version per tool runs a single cell. Put this flag before the task name.
+"""#
+            arg "<TOOL=VERSIONS>"
+        }
+        flag --matrix-json help="[experimental] Print the matrix cells of the named task as JSON without running it" {
+            long_help #"""
+[experimental] Print the matrix cells of the named task as JSON without running it
+
+The JSON is what GitHub Actions' `strategy.matrix` takes: `{"include":[{"node":"20"},{"node":"22"}]}`.
+"""#
+            conflicts "--dry-run" "--affected-json"
         }
         flag --allow-env help="Allow a specific env var through (implies `--deny-env` for everything else)" var=#true {
             long_help #"""

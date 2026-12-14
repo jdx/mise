@@ -60,6 +60,7 @@ pub mod task_history;
 pub mod task_list;
 mod task_load_context;
 pub mod task_lock;
+pub mod task_matrix;
 pub mod task_output;
 pub mod task_output_handler;
 pub mod task_plan;
@@ -522,6 +523,11 @@ pub struct Task {
     /// Orthogonal to `quiet`/`silent` verbosity; see [`TaskOutput`].
     pub output: Option<TaskOutput>,
     pub tools: IndexMap<String, TaskToolValue>,
+    /// [experimental] Tool versions to run the task with, one run per combination.
+    pub matrix: IndexMap<String, Vec<String>>,
+    /// The combination of `matrix` versions this copy of the task runs with, set on the
+    /// copies [`Task::expand_matrix`] makes.
+    pub(crate) matrix_cell: Option<task_matrix::MatrixCell>,
     pub usage: String,
     pub timeout: Option<String>,
     /// The resources this task holds while its commands run; see `task_lock`.
@@ -2134,12 +2140,15 @@ impl Task {
 
     pub(crate) fn prefix(&self) -> String {
         let max_width = 40;
-        let inner = if self.show_args_in_prefix && !self.args.is_empty() {
+        let mut inner = if self.show_args_in_prefix && !self.args.is_empty() {
             let s = format!("{} {}", self.display_name, self.args.join(" "));
             s.trim().to_string()
         } else {
             self.display_name.clone()
         };
+        if let Some(label) = self.matrix_label() {
+            inner = format!("{inner} {label}");
+        }
         if env::should_truncate() {
             format!("[{}]", console::truncate_str(&inner, max_width, "…"))
         } else {
@@ -2253,11 +2262,14 @@ impl Task {
         let tasks = build_task_ref_map(all_tasks.iter());
         // Skip deps with unresolved {{usage.*}} references — they'll be resolved
         // later when render_runtime_templates_with_usage() is called with actual arg values.
+        // A dependency with a `matrix` runs as each of its cells.
         let depends = self
             .depends
             .iter()
             .filter(|td| !self.dep_is_unrendered(td))
-            .map(|td| match_tasks_with_context(&tasks, td, Some(self)))
+            .map(|td| {
+                match_tasks_with_context(&tasks, td, Some(self)).and_then(task_matrix::expand_all)
+            })
             .flatten_ok()
             .collect_vec();
         let wait_for = self
@@ -2269,27 +2281,39 @@ impl Task {
                     .map(|tasks| tasks.into_iter().map(|t| (t, td)).collect_vec())
             })
             .flatten_ok()
-            .filter_map_ok(|(t, td)| {
+            .map_ok(|(t, td)| {
                 if td.env.is_empty() && td.args.is_empty() {
                     // Name-based matching: wait for any running instance of this task
                     // regardless of env/args variant (e.g., "VERBOSE=1 setup" matches "setup").
                     // Return the actual task from tasks_to_run so the dependency graph
                     // gets the correct env/args-variant node.
-                    tasks_to_run
-                        .iter()
-                        .find(|tr| tr.is_same_definition(&t))
-                        .map(|tr| (*tr).clone())
+                    let mut running = tasks_to_run.iter().filter(|tr| tr.is_same_definition(&t));
+                    match running.next() {
+                        // Every cell of a matrix task, which runs as all of them.
+                        Some(first) if first.matrix_cell.is_some() => once(*first)
+                            .chain(running.filter(|tr| tr.matrix_cell.is_some()).copied())
+                            .cloned()
+                            .collect_vec(),
+                        first => first.map(|tr| (*tr).clone()).into_iter().collect_vec(),
+                    }
                 } else {
                     // Full identity matching: user explicitly wants a specific env/args variant
-                    tasks_to_run.contains(&t).then_some(t)
+                    tasks_to_run
+                        .contains(&t)
+                        .then_some(t)
+                        .into_iter()
+                        .collect_vec()
                 }
             })
+            .flatten_ok()
             .collect_vec();
         let depends_post = self
             .depends_post
             .iter()
             .filter(|td| !self.dep_is_unrendered(td))
-            .map(|td| match_tasks_with_context(&tasks, td, Some(self)))
+            .map(|td| {
+                match_tasks_with_context(&tasks, td, Some(self)).and_then(task_matrix::expand_all)
+            })
             .flatten_ok()
             .filter_ok(|t| !t.is_same_definition(self))
             .collect::<Result<Vec<_>>>()?;
@@ -3750,6 +3774,9 @@ impl Task {
         for (k, v) in other.tools {
             self.tools.insert(k, v);
         }
+        if !other.matrix.is_empty() {
+            self.matrix = other.matrix;
+        }
         if !other.usage.is_empty() {
             self.usage = other.usage;
         }
@@ -4693,6 +4720,7 @@ impl Task {
             silent: decl.silent.unwrap_or_default(),
             output: decl.output,
             tools: decl.tools,
+            matrix: decl.matrix,
             usage: decl.usage,
             timeout: decl.timeout,
             lock: decl.lock,
@@ -4782,6 +4810,8 @@ impl Default for Task {
             config_precedence: usize::MAX,
             quiet: false,
             tools: Default::default(),
+            matrix: Default::default(),
+            matrix_cell: None,
             usage: "".to_string(),
             timeout: None,
             lock: None,
@@ -8281,6 +8311,7 @@ echo "hello world"
 #MISE silent=true
 #MISE output="prefix"
 #MISE tools={node={prefix="20"}, python="3.11"}
+#MISE matrix={node=["20", "22"]}
 #MISE confirm="Are you sure?"
 #MISE skip_if="test -f done.txt"
 #MISE vars={GREETING="hi"}
@@ -8349,6 +8380,7 @@ echo "test"
         assert_eq!(task.shell, Some("bash -c".to_string()));
         assert_eq!(task.quiet, true);
         assert_eq!(task.output, Some(TaskOutput::Prefix));
+        assert_eq!(task.matrix["node"], ["20", "22"]);
         assert!(!task.tools.is_empty());
         assert_eq!(
             task.tools.get("node"),

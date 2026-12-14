@@ -715,6 +715,22 @@ Run `mise install --include-task-tools` to install the tools of every task in
 the current scope without running any task. Use it to prepare CI caches or
 container images; add `--monorepo` to include every configured monorepo root.
 
+### `matrix` <Badge type="warning" text="experimental" />
+
+- **Type**: `{ [tool]: string[] }`
+
+Run the task once per combination of these tool versions. Each run uses the
+task's `tools` with that combination's versions in place.
+
+```mise-toml
+[tasks.test]
+run = "npm test"
+matrix = { node = ["20", "22", "24"] }
+```
+
+See [Matrix runs](/tasks/matrix.html) for how each combination runs, caching,
+and starting one CI job per combination.
+
 ## Skipping work
 
 ### `skip_if`

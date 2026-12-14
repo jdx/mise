@@ -1481,6 +1481,8 @@ impl Cli {
                         timings: self.timings,
                         tmpdir: Default::default(),
                         tool: Default::default(),
+                        matrix: vec![],
+                        matrix_json: false,
                         output_handler: None,
                         context_builder: Default::default(),
                         executor: None,

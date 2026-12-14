@@ -118,6 +118,12 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
 
   **Environment Variable:** `MISE_SILENT`
 - **`-t --tool <TOOL@VERSION>`** — Extra tools to use with the tasks, e.g. node@24 python@3.13
+- **`--matrix <TOOL=VERSIONS>`** — [experimental] Run the named tasks once per version of a tool, e.g. `node=20,22`
+
+  Repeat the flag for more tools: the tasks run once per combination. These versions replace those the task's `matrix` lists for the same tool, so one version per tool runs a single cell. Put this flag before the task name.
+- **`--matrix-json`** — [experimental] Print the matrix cells of the named task as JSON without running it
+
+  The JSON is what GitHub Actions' `strategy.matrix` takes: `{"include":[{"node":"20"},{"node":"22"}]}`.
 - **`--allow-env <VAR>`** — Allow a specific env var through (implies `--deny-env` for everything else)
 
   Supports wildcards, such as `--allow-env='MYAPP_*'`.

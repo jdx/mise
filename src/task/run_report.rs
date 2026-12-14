@@ -56,6 +56,8 @@ struct Entry {
     key: TaskKey,
     name: String,
     args: Vec<String>,
+    /// The versions of a matrix cell, for a task that runs as one.
+    matrix: Option<crate::task::task_matrix::MatrixCell>,
     status: TaskReportStatus,
     exit_code: Option<i32>,
     started: Option<(SystemTime, Instant)>,
@@ -92,6 +94,8 @@ pub struct RunReport {
 struct TaskJson<'a> {
     name: &'a str,
     args: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    matrix: Option<&'a crate::task::task_matrix::MatrixCell>,
     status: TaskReportStatus,
     exit_code: Option<i32>,
     duration_ms: Option<u128>,
@@ -155,6 +159,7 @@ impl RunReport {
             key,
             name: task.name.clone(),
             args: task.args.clone(),
+            matrix: task.matrix_cell.clone(),
             status: TaskReportStatus::NotRun,
             exit_code: None,
             started: None,
@@ -254,6 +259,7 @@ impl RunReport {
             .map(|e| TaskJson {
                 name: &e.name,
                 args: e.args.iter().map(|arg| redact_arg(arg)).collect(),
+                matrix: e.matrix.as_ref(),
                 status: e.status,
                 exit_code: e.exit_code,
                 duration_ms: match (e.started, e.ended) {

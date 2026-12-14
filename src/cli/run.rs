@@ -339,6 +339,21 @@ pub(crate) struct Run {
     #[usage(short, long, value_name = "TOOL@VERSION")]
     pub tool: Vec<ToolArg>,
 
+    /// [experimental] Run the named tasks once per version of a tool, e.g. `node=20,22`
+    ///
+    /// Repeat the flag for more tools: the tasks run once per combination. These versions
+    /// replace those the task's `matrix` lists for the same tool, so one version per tool
+    /// runs a single cell. Put this flag before the task name.
+    #[usage(long, value_name = "TOOL=VERSIONS")]
+    pub matrix: Vec<String>,
+
+    /// [experimental] Print the matrix cells of the named task as JSON without running it
+    ///
+    /// The JSON is what GitHub Actions' `strategy.matrix` takes:
+    /// `{"include":[{"node":"20"},{"node":"22"}]}`.
+    #[usage(long, conflicts = ["dry_run", "affected_json"])]
+    pub matrix_json: bool,
+
     #[usage(skip)]
     pub is_linear: bool,
 
@@ -1133,6 +1148,36 @@ struct SelectedTasks<'a> {
     causes: &'a [BTreeSet<crate::task::task_affected::AffectedTaskCause>],
 }
 
+/// Prints the cells `--matrix-json` asks for. The named tasks must share one matrix, which is
+/// what one GitHub Actions job list can hold.
+fn print_matrix_json(
+    tasks: &[Task],
+    overrides: &crate::task::task_matrix::MatrixAxes,
+) -> Result<()> {
+    let mut matrices: Vec<(Vec<String>, Vec<crate::task::task_matrix::MatrixCell>)> = vec![];
+    for task in tasks {
+        let cells = task.matrix_cells(overrides)?;
+        if cells.is_empty() {
+            continue;
+        }
+        match matrices.iter_mut().find(|(_, c)| *c == cells) {
+            Some((names, _)) => names.push(task.name.clone()),
+            None => matrices.push((vec![task.name.clone()], cells)),
+        }
+    }
+    match matrices.as_slice() {
+        [] => bail!("no task to run has a matrix; give it one with `matrix` or --matrix"),
+        [(_, cells)] => {
+            miseprintln!("{}", crate::task::task_matrix::github_matrix_json(cells)?);
+            Ok(())
+        }
+        _ => bail!(
+            "--matrix-json prints one matrix, but these tasks have different ones: {}",
+            matrices.iter().flat_map(|(names, _)| names).join(", ")
+        ),
+    }
+}
+
 async fn display_affected_json(
     config: &Arc<Config>,
     revisions: &crate::task::workspace::git::WorkspaceGitRevisions,
@@ -1539,6 +1584,10 @@ impl Run {
         if self.affected_json || (self.affected && task_list.is_empty()) {
             return Ok(());
         }
+        let matrix_overrides = crate::task::task_matrix::parse_matrix_args(&self.matrix)?;
+        if self.matrix_json {
+            return print_matrix_json(&task_list, &matrix_overrides);
+        }
         warn_secrets_flag_in_task_args(&task_list);
 
         // Args after -- go directly to tasks (no prefix). They are also
@@ -1599,6 +1648,12 @@ impl Run {
                 }
             }
         }
+        // A task with a matrix, or one `--matrix` applies to, runs as each of its cells.
+        let task_list = task_list
+            .into_iter()
+            .map(|task| task.expand_matrix(&matrix_overrides))
+            .flatten_ok()
+            .collect::<Result<Vec<_>>>()?;
         // A process that requires explicit trust (a task hook, an MCP request) has no typed
         // `mise run` behind it. Task files already need trust there, but the inline tasks of a
         // tasks-only `mise.toml` load without it, so check every task this run would reach. The
