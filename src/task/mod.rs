@@ -505,6 +505,9 @@ pub struct Task {
     /// runs no command renders the templates deferred until the arguments are known with it,
     /// rather than evaluate the task's `vars` and `env` a second time.
     pub(crate) loaded_tera_ctx: Option<Arc<tera::Context>>,
+    /// The dependencies left as they were written because they call `exec()` where no command
+    /// runs ([`crate::tera::without_exec`]). They name no task to look up.
+    pub(crate) exec_refused_deps: Vec<TaskDep>,
     pub watch: Option<TaskWatchOptions>,
     pub outputs: TaskOutputs,
     /// Experimental local artifact cache configuration.
@@ -2178,7 +2181,7 @@ impl Task {
             .depends
             .iter()
             .chain(self.depends_post.iter())
-            .filter(|td| !dep_is_unrendered(td))
+            .filter(|td| !self.dep_is_unrendered(td))
             .map(|td| match_tasks_with_context(tasks, td, Some(self)))
             .flatten_ok()
             .filter_ok(|t| t.name != self.name)
@@ -2243,14 +2246,14 @@ impl Task {
         let depends = self
             .depends
             .iter()
-            .filter(|td| !dep_is_unrendered(td))
+            .filter(|td| !self.dep_is_unrendered(td))
             .map(|td| match_tasks_with_context(&tasks, td, Some(self)))
             .flatten_ok()
             .collect_vec();
         let wait_for = self
             .wait_for
             .iter()
-            .filter(|td| !dep_is_unrendered(td))
+            .filter(|td| !self.dep_is_unrendered(td))
             .map(|td| {
                 match_tasks_with_context(&tasks, td, Some(self))
                     .map(|tasks| tasks.into_iter().map(|t| (t, td)).collect_vec())
@@ -2275,7 +2278,7 @@ impl Task {
         let depends_post = self
             .depends_post
             .iter()
-            .filter(|td| !dep_is_unrendered(td))
+            .filter(|td| !self.dep_is_unrendered(td))
             .map(|td| match_tasks_with_context(&tasks, td, Some(self)))
             .flatten_ok()
             .filter_ok(|t| t.name != self.name)
@@ -3417,6 +3420,12 @@ impl Task {
     /// [`overlay_vars`] alongside the overlay's own config path, so path-based
     /// directives (e.g. `_.file = ".env"`) keep resolving relative to the
     /// TOML file they were written in rather than the file task's script path.
+    /// Whether `dep` is still a template, which names no task to look up: it waits for the
+    /// arguments, or it calls an `exec()` that was refused.
+    pub(crate) fn dep_is_unrendered(&self, dep: &TaskDep) -> bool {
+        dep_has_usage_ref(dep) || self.exec_refused_deps.contains(dep)
+    }
+
     pub(crate) fn merge_toml_overlay(&mut self, other: Task) {
         for source in other.config_sources() {
             self.add_config_source(source);
@@ -3703,9 +3712,17 @@ impl Task {
         // Render deps that don't contain {{usage.*}} references. Deps with usage
         // references are deferred until render_runtime_templates_with_usage() is called with
         // the actual arg values from CLI or parent dependency.
-        render_task_deps(&mut self.depends, &mut tera, &tera_ctx, true)?;
-        render_task_deps(&mut self.depends_post, &mut tera, &tera_ctx, true)?;
-        render_task_deps(&mut self.wait_for, &mut tera, &tera_ctx, true)?;
+        let mut refused = vec![];
+        render_task_deps(&mut self.depends, &mut tera, &tera_ctx, true, &mut refused)?;
+        render_task_deps(
+            &mut self.depends_post,
+            &mut tera,
+            &tera_ctx,
+            true,
+            &mut refused,
+        )?;
+        render_task_deps(&mut self.wait_for, &mut tera, &tera_ctx, true, &mut refused)?;
+        self.exec_refused_deps = refused;
         render_task_daemons(self.daemons.as_mut(), &mut tera, &tera_ctx, true)?;
         // A broken `dir` template only affects this task. Leave it unrendered so it is
         // reported where the task is used (`Task::dir`) or by `mise tasks validate`,
@@ -3877,6 +3894,7 @@ impl Task {
             self.outputs = TaskOutputs::Files(files);
         }
 
+        let mut refused = vec![];
         // Re-render from raw templates (not from already-rendered values).
         // Only restore from raw if the field is non-empty — skip_deps clears
         // depends/depends_post/wait_for and we must not undo that.
@@ -3884,20 +3902,33 @@ impl Task {
             && let Some(raw) = &self.depends_raw
         {
             self.depends = raw.clone();
-            render_task_deps(&mut self.depends, &mut tera, &tera_ctx, false)?;
+            render_task_deps(&mut self.depends, &mut tera, &tera_ctx, false, &mut refused)?;
         }
         if !self.depends_post.is_empty()
             && let Some(raw) = &self.depends_post_raw
         {
             self.depends_post = raw.clone();
-            render_task_deps(&mut self.depends_post, &mut tera, &tera_ctx, false)?;
+            render_task_deps(
+                &mut self.depends_post,
+                &mut tera,
+                &tera_ctx,
+                false,
+                &mut refused,
+            )?;
         }
         if !self.wait_for.is_empty()
             && let Some(raw) = &self.wait_for_raw
         {
             self.wait_for = raw.clone();
-            render_task_deps(&mut self.wait_for, &mut tera, &tera_ctx, false)?;
+            render_task_deps(
+                &mut self.wait_for,
+                &mut tera,
+                &tera_ctx,
+                false,
+                &mut refused,
+            )?;
         }
+        self.exec_refused_deps = refused;
         // Daemon names are plain strings, so the first pass left a name holding
         // a usage reference literal and this one renders it in place; there is
         // no parsed form to restore from.
@@ -4557,6 +4588,7 @@ impl Default for Task {
             raw_sources: None,
             raw_path_env: None,
             loaded_tera_ctx: None,
+            exec_refused_deps: vec![],
             watch: None,
             outputs: Default::default(),
             cache: Default::default(),
@@ -5030,19 +5062,6 @@ pub(crate) fn dep_has_usage_ref(dep: &TaskDep) -> bool {
         || dep.env.values().any(|v| tera_template_has_usage_ref(v))
 }
 
-/// Whether `dep` is still a template, which names no task to look up: it waits for the
-/// arguments, or, for a caller that runs no command ([`crate::tera::without_exec`]), it calls
-/// the `exec()` that was refused.
-pub(crate) fn dep_is_unrendered(dep: &TaskDep) -> bool {
-    let refused = || {
-        crate::tera::exec_refused().is_some()
-            && (contains_template_syntax(&dep.task)
-                || dep.args.iter().any(|a| contains_template_syntax(a))
-                || dep.env.values().any(|v| contains_template_syntax(v)))
-    };
-    dep_has_usage_ref(dep) || refused()
-}
-
 fn daemons_have_template(daemons: Option<&TaskDaemons>) -> bool {
     daemons.is_some_and(|d| d.names().iter().any(|n| contains_template_syntax(n)))
 }
@@ -5077,6 +5096,7 @@ fn render_task_deps(
     tera: &mut TeraEngine,
     tera_ctx: &tera::Context,
     defer_usage: bool,
+    refused: &mut Vec<TaskDep>,
 ) -> Result<()> {
     let mut rendered = Vec::with_capacity(deps.len());
     for mut dep in std::mem::take(deps) {
@@ -5089,7 +5109,10 @@ fn render_task_deps(
         match (dep.render(tera, tera_ctx), raw) {
             (Ok(true), _) => rendered.push(dep),
             (Ok(false), _) => {}
-            (Err(err), Some(raw)) if exec_was_refused(&err) => rendered.push(raw),
+            (Err(err), Some(raw)) if exec_was_refused(&err) => {
+                refused.push(raw.clone());
+                rendered.push(raw);
+            }
             (Err(err), _) => return Err(err),
         }
     }

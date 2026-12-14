@@ -17,7 +17,7 @@ use crate::task::task_executor::{apply_run_entry_env, resolve_injected_tasks};
 use crate::task::task_source_checker::{task_cwd, task_declared_source_paths};
 use crate::task::{
     Deps, RunEntry, RunEntryExt, Task, TaskEdgeKind, TaskKey, TaskOutputs, TaskRunPhase,
-    dep_is_unrendered, parse_usage_values_for_inspection, resolve_task_pattern, task_key,
+    parse_usage_values_for_inspection, resolve_task_pattern, task_key,
 };
 use crate::tera::{contains_template_syntax, get_tera_without_exec};
 
@@ -232,7 +232,7 @@ async fn planned_task(config: &Arc<Config>, id: usize, task: &Task) -> Result<Pl
         ("depends_post", &task.depends_post),
         ("wait_for", &task.wait_for),
     ] {
-        for dep in deps.iter().filter(|dep| dep_is_unrendered(dep)) {
+        for dep in deps.iter().filter(|dep| task.dep_is_unrendered(dep)) {
             let value = dep.to_string();
             unresolved.push(Unresolved {
                 field,

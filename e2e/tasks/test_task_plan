@@ -186,7 +186,11 @@ run = "true"
 [tasks.loaded_exec_dep]
 usage = 'arg "<name>"'
 sources = ["{{usage.name}}.in"]
-depends = [{ task = "{{ exec(command='echo lint') }}" }, "compile {{usage.name}}"]
+depends = [
+  { task = "{{ exec(command='echo lint') }}" },
+  "compile {{usage.name}}",
+  { task = "compile", args = ["{% raw %}{{name}}{% endraw %}"] },
+]
 run = "true"
 
 [tasks.overlaid]
@@ -283,9 +287,10 @@ mise tasks plan deferred_vars_exec app >/dev/null
 assert "wc -l <count-vars" "$loaded"
 
 # Nor does a dependency that calls `exec()` and waits for no argument, in a task whose other
-# declarations do: it is unresolved, not a task name to look up.
+# declarations do: it is unresolved, not a task name to look up. An argument that renders to
+# braces is an argument like any other.
 mise tasks plan --json loaded_exec_dep app >plan.json
-assert "jq -c '[.tasks[] | [.name, .args]]' plan.json" '[["loaded_exec_dep",["app"]],["compile",["app"]]]'
+assert "jq -c '[.tasks[] | [.name, .args]]' plan.json" '[["loaded_exec_dep",["app"]],["compile",["app"]],["compile",["{{name}}"]]]'
 assert "jq -c '.tasks[0] | [.sources.patterns, [.unresolved[] | [.field, (.reason | test(\"planning runs none\"))]]]' plan.json" '[["app.in"],[["depends",true]]]'
 
 # A file task whose config table adds `vars` renders with them.
