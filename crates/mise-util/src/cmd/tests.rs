@@ -1396,3 +1396,39 @@ fn a_child_is_unreaped_until_it_has_been_waited_for() {
         std::os::unix::process::parent_id()
     ));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_leftover_record_signals_what_it_lists_and_not_its_pid() {
+    let sleep = || {
+        std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap()
+    };
+    // `holder` stands for an unrelated process now using the command's PID.
+    let (mut listed, mut holder) = (sleep(), sleep());
+    let table = super::process_table().unwrap();
+    let process = table.iter().find(|p| p.pid == listed.id()).unwrap();
+    let pid = holder.id();
+    let command = (pid, u32::MAX);
+    super::STOPPING_DESCENDANTS.lock().unwrap().insert(
+        command,
+        super::Stopping {
+            command_started: None,
+            descendants: [(listed.id(), process.started.clone())].into(),
+        },
+    );
+    super::signal_recorded(|of| of.0 == pid, nix::sys::signal::Signal::SIGKILL);
+    super::STOPPING_DESCENDANTS.lock().unwrap().remove(&command);
+    let status = listed.wait().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let spared = holder.try_wait().unwrap().is_none();
+    let _ = holder.kill();
+    let _ = holder.wait();
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(nix::sys::signal::Signal::SIGKILL as i32)
+    );
+    assert!(spared);
+}

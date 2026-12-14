@@ -694,21 +694,26 @@ fn is_unreaped_child(_pid: u32) -> bool {
 }
 
 /// SIGKILL what is recorded for `command` without touching its PID, which a
-/// later command has taken over. Start times are compared, so only the
-/// processes that were recorded are hit.
+/// later command has taken over.
 #[cfg(unix)]
 fn kill_recorded_descendants(command: CommandId) {
+    signal_recorded(|of| of == command, nix::sys::signal::Signal::SIGKILL);
+}
+
+/// Signal what the records of `wanted` commands list, and not the commands
+/// themselves. Start times are compared, so only the processes that were
+/// recorded are hit.
+#[cfg(unix)]
+fn signal_recorded(wanted: impl Fn(CommandId) -> bool, signal: nix::sys::signal::Signal) {
     let stopping = STOPPING_DESCENDANTS.lock().unwrap();
-    let Some(recorded) = stopping.get(&command) else {
-        return;
-    };
-    let own_pgrp = nix::unistd::getpgrp().as_raw() as u32;
     let Some(table) = process_table() else {
         return;
     };
-    for target in still_running(&table, &recorded.descendants, own_pgrp) {
-        let target = nix::unistd::Pid::from_raw(target as i32);
-        let _ = nix::sys::signal::kill(target, nix::sys::signal::Signal::SIGKILL);
+    let own_pgrp = nix::unistd::getpgrp().as_raw() as u32;
+    for (_, record) in stopping.iter().filter(|(of, _)| wanted(**of)) {
+        for target in still_running(&table, &record.descendants, own_pgrp) {
+            let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(target as i32), signal);
+        }
     }
 }
 
@@ -1762,10 +1767,25 @@ impl<'a> CmdLineRunner<'a> {
             // RUNNING_PIDS while a child ignoring it keeps the group alive.
             let mut pids: HashSet<u32> = RUNNING_PIDS.lock().unwrap().keys().copied().collect();
             // A command that has finished waiting is no longer running, but
-            // what it left behind is still recorded.
-            pids.extend(STOPPING_DESCENDANTS.lock().unwrap().keys().map(|c| c.0));
+            // what it left behind is still recorded. Its PID may be another
+            // process's by now, so only what is recorded is signalled.
+            let retained: HashSet<u32> = STOPPING_DESCENDANTS
+                .lock()
+                .unwrap()
+                .keys()
+                .map(|command| command.0)
+                .filter(|pid| !pids.contains(pid))
+                .collect();
+            pids.extend(&retained);
+            let stop = |pid, signal| {
+                if retained.contains(&pid) {
+                    signal_recorded(|command| command.0 == pid, signal);
+                } else {
+                    signal_process_tree(pid, signal);
+                }
+            };
             for &pid in &pids {
-                signal_process_tree(pid, nix::sys::signal::SIGTERM);
+                stop(pid, nix::sys::signal::SIGTERM);
             }
             let deadline = Instant::now() + TIMEOUT_GRACE;
             loop {
@@ -1778,7 +1798,7 @@ impl<'a> CmdLineRunner<'a> {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             for &pid in &pids {
-                signal_process_tree(pid, nix::sys::signal::SIGKILL);
+                stop(pid, nix::sys::signal::SIGKILL);
             }
         }
         #[cfg(windows)]
