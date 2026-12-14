@@ -1618,20 +1618,7 @@ async fn upload_source(session: &SshSession<'_>, tar: &Path, project: &str) -> R
         }
         source
     };
-    let mut command = tokio::process::Command::new(tar);
-    command.kill_on_drop(true);
-    command.args(["-czf"]);
-    command.arg(&archive);
-    if session.host.copy_links {
-        command.arg("-h");
-    }
-    for exclude in &session.host.exclude {
-        command.arg(format!("--exclude={exclude}"));
-    }
-    let status = command
-        .args(["-C"])
-        .arg(archive_source)
-        .arg(".")
+    let status = archive_command(tar, session.host, &archive_source, &archive)
         .status()
         .await?;
     if !status.success() {
@@ -1640,6 +1627,42 @@ async fn upload_source(session: &SshSession<'_>, tar: &Path, project: &str) -> R
     session
         .status_with_stdin_async(&["tar", "-xzf", "-", "-C", project], File::open(archive)?)
         .await
+}
+
+/// The local `tar` command that packs the contents of `source` into `archive`
+/// for a host, leaving out its `exclude` patterns and, with `copy_links`,
+/// following links.
+fn archive_command(
+    tar: &Path,
+    host: &RemoteHost,
+    source: &Path,
+    archive: &Path,
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(tar);
+    command.kill_on_drop(true);
+    command.args(["-czf"]);
+    command.arg(archive);
+    if cfg!(target_os = "macos") {
+        // macOS tar records each file's extended attributes twice: as pax
+        // headers, which GNU tar on the host warns about once per file, and
+        // as an AppleDouble `._<name>` member, which a Linux host unpacks as
+        // a file and a Mac host turns back into attributes, quarantine
+        // included. `--no-xattrs` drops the headers and COPYFILE_DISABLE the
+        // members. `--no-mac-metadata` would also drop the members, but GNU
+        // tar rejects it and may be the `tar` on PATH. Other platforms get
+        // neither: GNU and BusyBox tar store no attributes unless asked, and
+        // BusyBox tar rejects the flag.
+        command.env("COPYFILE_DISABLE", "1");
+        command.arg("--no-xattrs");
+    }
+    if host.copy_links {
+        command.arg("-h");
+    }
+    for exclude in &host.exclude {
+        command.arg(format!("--exclude={exclude}"));
+    }
+    command.args(["-C"]).arg(source).arg(".");
+    command
 }
 
 fn validate_copy_link(source: &Path, link: &Path) -> Result<()> {
@@ -3838,6 +3861,76 @@ mod tests {
         // `./cache` is anchored at the source, so the nested copy still counts
         let host = source_host(&source, &["./cache"])?;
         assert!(check_source(&host, &home, 1024, 100).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn archive_command_asks_only_macos_tar_to_leave_out_attributes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let archive = temp.path().join("source.tar.gz");
+        let mut host = source_host(temp.path(), &["*.log"])?;
+        host.copy_links = true;
+        let command = archive_command(Path::new("tar"), &host, temp.path(), &archive);
+        let command = command.as_std();
+
+        let mut expected = vec!["-czf".into(), archive.into_os_string()];
+        if cfg!(target_os = "macos") {
+            expected.push("--no-xattrs".into());
+        }
+        expected.push("-h".into());
+        assert!(host.exclude.contains(&"*.log".to_string()));
+        for exclude in &host.exclude {
+            expected.push(format!("--exclude={exclude}").into());
+        }
+        expected.extend(["-C".into(), temp.path().into(), ".".into()]);
+        assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
+
+        let copyfile_disabled = command
+            .get_envs()
+            .any(|(name, value)| name == "COPYFILE_DISABLE" && value.is_some());
+        assert_eq!(copyfile_disabled, cfg!(target_os = "macos"));
+        Ok(())
+    }
+
+    /// macOS tar stores a file's extended attributes as pax headers and again
+    /// as an AppleDouble `._<name>` member unless it is told not to.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_source_archive_holds_no_extended_attributes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        fs::create_dir_all(&source)?;
+        fs::write(source.join("mise.toml"), "[tools]\n")?;
+        let attribute = "dev.jdx.mise.upload-test";
+        let status = std::process::Command::new("/usr/bin/xattr")
+            .args(["-w", attribute, "1"])
+            .arg(source.join("mise.toml"))
+            .status()?;
+        assert!(status.success(), "xattr failed with {status}");
+
+        // the system tar is the one that stores them, whichever is on PATH
+        let archive = temp.path().join("source.tar.gz");
+        let host = source_host(&source, &[])?;
+        let status = archive_command(Path::new("/usr/bin/tar"), &host, &source, &archive)
+            .status()
+            .await?;
+        assert!(status.success(), "tar failed with {status}");
+
+        let unpacked = std::process::Command::new("/usr/bin/gzip")
+            .arg("-dc")
+            .arg(&archive)
+            .output()?;
+        assert!(unpacked.status.success());
+        let holds = |text: &str| {
+            unpacked
+                .stdout
+                .windows(text.len())
+                .any(|window| window == text.as_bytes())
+        };
+        assert!(holds("./mise.toml"));
+        assert!(!holds("LIBARCHIVE.xattr"), "a pax header was archived");
+        assert!(!holds("._mise.toml"), "an AppleDouble member was archived");
+        assert!(!holds(attribute));
         Ok(())
     }
 
