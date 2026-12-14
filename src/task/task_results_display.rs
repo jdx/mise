@@ -1,6 +1,6 @@
 use crate::task::task_executor::FlakyTasks;
 use crate::task::task_output_handler::OutputHandler;
-use crate::task::{FailedTasks, Task};
+use crate::task::{FailedTasks, Task, TaskOutput};
 use crate::ui::{style, time};
 use crate::{Result, request_exit};
 
@@ -78,7 +78,7 @@ impl TaskResultsDisplay {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(task, _)| !self.output_handler.silent(Some(task)))
+            .filter(|(task, _)| self.output_handler.output(Some(task)) != TaskOutput::Silent)
             .cloned()
             .collect();
         if flaky.is_empty() {

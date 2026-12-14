@@ -116,6 +116,8 @@ struct TaskExecContext<'a> {
     /// The private temp directory of a task that runs under `cache.sandbox`,
     /// shared by all of its run entries.
     sandbox_tmp: Option<&'a Arc<tempfile::TempDir>>,
+    /// Called as each of the task's commands is about to start, to count its attempt.
+    on_spawn: Option<&'a (dyn Fn() + Sync)>,
 }
 
 struct TaskRunEntriesContext<'a> {
@@ -652,13 +654,7 @@ impl TaskExecutor {
     /// entries) is not retried: those tasks retry on their own, and a failure of theirs has
     /// already failed the run. An interactive task is not retried either, as the person at
     /// the terminal is there to see it fail; nor is a dry run, which runs nothing.
-    ///
-    /// Checked here, where every task runs, so a task a `run` entry starts needs
-    /// `experimental` for its `retry` as one named on the command line does.
-    fn retries(&self, task: &Task, is_file: bool) -> Result<u32> {
-        if self.retry.is_some() || task.retry.is_some_and(|retry| retry > 0) {
-            Settings::get().ensure_experimental(mise_config::experimental::TASK_RETRY.what)?;
-        }
+    fn retries(&self, task: &Task, is_file: bool) -> u32 {
         let retries = self.retry.or(task.retry).unwrap_or(0);
         if retries == 0
             || self.dry_run
@@ -669,9 +665,9 @@ impl TaskExecutor {
                     .iter()
                     .all(|entry| matches!(entry, crate::task::RunEntry::Script(_))))
         {
-            return Ok(0);
+            return 0;
         }
-        Ok(retries)
+        retries
     }
 
     /// Whether a failed attempt may run again. Not once the run is stopping: after Ctrl-C,
@@ -949,6 +945,12 @@ impl TaskExecutor {
                 crate::errors::Untrusted::NotTrusted,
             )
             .into());
+        }
+        // Checked here, where every task runs and before it can be skipped or restored from
+        // the cache, so a task a `run` entry starts needs `experimental` for its `retry` as
+        // one named on the command line does.
+        if self.retry.is_some() || task.retry.is_some_and(|retry| retry > 0) {
+            Settings::get().ensure_experimental(mise_config::experimental::TASK_RETRY.what)?;
         }
         let prefix = task.estyled_prefix();
         let total_start = std::time::Instant::now();
@@ -1553,23 +1555,36 @@ impl TaskExecutor {
             secrets: spawn_secrets.as_ref(),
             covered,
             sandbox_tmp: sandbox_tmp.as_ref(),
+            on_spawn: None,
         };
 
         let timer = std::time::Instant::now();
-        let retries = self.retries(task, task_file.is_some())?;
+        let retries = self.retries(task, task_file.is_some());
         let mut attempt: u32 = 1;
-        // A task with only dependencies runs no commands, so it makes no attempt.
-        let has_commands = task_file.is_some() || !task.run().is_empty();
+        // Whether a command of this task started, in any attempt. A task with only
+        // dependencies runs none, so it makes no attempt.
+        let started = AtomicBool::new(false);
 
         // Every run entry's output goes to the task's log, which is written whether the
         // entries pass or fail, so the body runs in a block that the error leaves. The log
         // keeps every attempt's output.
         let exec_result: Result<()> = loop {
-            // Recorded as each attempt starts, so a run that ends while it runs (`--timeout`)
-            // still reports the attempts that began.
-            if has_commands && let (Some(report), Some(id)) = (&self.run_report, report_id) {
-                report.record_attempts(id, attempt);
-            }
+            // Recorded as the attempt's first command starts, so a run that ends while it
+            // runs (`--timeout`) still reports the attempts that began, and one that ends
+            // while the task waits for the terminal reports none.
+            let this_attempt = attempt;
+            let run_report = &self.run_report;
+            let started = &started;
+            let on_spawn = move || {
+                started.store(true, Ordering::Relaxed);
+                if let (Some(report), Some(id)) = (run_report, report_id) {
+                    report.record_attempts(id, this_attempt);
+                }
+            };
+            let exec_ctx = TaskExecContext {
+                on_spawn: Some(&on_spawn),
+                ..exec_ctx
+            };
             let attempt_result: Result<()> = async {
                 if let Some(file) = &task_file {
                     let exec_start = std::time::Instant::now();
@@ -1771,7 +1786,11 @@ impl TaskExecutor {
             did_work: true,
             cache_key,
             restored: false,
-            attempts: if has_commands { attempt } else { 0 },
+            attempts: if started.load(Ordering::Relaxed) {
+                attempt
+            } else {
+                0
+            },
         })
     }
 
@@ -2698,6 +2717,7 @@ impl TaskExecutor {
             secrets,
             covered: _,
             sandbox_tmp,
+            on_spawn,
         } = ctx;
         let sandbox_tmp = sandbox_tmp.map(|dir| dir.path());
         #[cfg(not(windows))]
@@ -2834,6 +2854,9 @@ impl TaskExecutor {
         } else {
             (program, args.to_vec())
         };
+        if let Some(on_spawn) = on_spawn {
+            on_spawn();
+        }
         let runner = CmdLineRunner::new(program.clone());
         // On Windows, `cmd_verbatim` means `args` are already wrapped for cmd.exe
         // and must be appended to the command line without std's MSVCRT-style
