@@ -881,7 +881,10 @@ impl Backend for PIPXBackend {
                         "{} dependency graph unavailable; installing with version-only resolution: {error}",
                         self.ba.short
                     );
-                    tv.uv_graph_unavailable = true;
+                    // Not with `indexes` or `sources`, which have no version-only
+                    // install.
+                    tv.uv_graph_unavailable =
+                        !PipxOptions::new(&request_options).has_index_options();
                     return Ok(tv);
                 }
             }
