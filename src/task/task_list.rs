@@ -306,7 +306,7 @@ fn err_no_scoped_task(
     let mut err_msg = format!("no {}task {} found", globals.qualifier(), style::ered(name));
     if let Some(path) = non_executable {
         err_msg.push_str(&format!(
-            "\n\nA non-executable file exists at {}. {}",
+            "\n\nA non-executable file exists at {}. If it is a project task rather than a global one, it has to be executable. {}",
             display_path(&path),
             file::make_executable_hint(&path)
         ));
