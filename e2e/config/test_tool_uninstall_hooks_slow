@@ -313,3 +313,15 @@ EOF2
 assert_contains "cd b && CACHE_DIR=/caller mise uninstall dummy@1.0.0 2>&1" "DERIVED=unset FOUND="
 (cd a && mise install)
 assert_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "installs/dummy/1.0.0/bin/dummy"
+
+# a `redact = true` value from a `tools = true` entry stays out of the command's output
+cat <<'EOF2' >a/mise.toml
+[env]
+TOOLS_SECRET = { value = "disposable-private-value", tools = true, redact = true }
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "SECRET=$TOOLS_SECRET"' }
+EOF2
+(cd a && mise trust && mise install)
+assert_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "SECRET="
+(cd a && mise install)
+assert_not_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "disposable-private-value"

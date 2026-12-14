@@ -719,6 +719,12 @@ async fn hook_env(
             }
             // Ahead of the others, as in `final_env`.
             env_paths.splice(0..0, results.env_paths);
+            // `redact = true` values must not show in the command's output.
+            config.add_redactions_excluding(
+                results.redactions,
+                &vars,
+                &results.redaction_exclusions,
+            );
             env_paths_append.extend(results.env_paths_append);
         }
         Err(err) => warn!("uninstall hook: skipping env that needs tools: {err:#}"),
