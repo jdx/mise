@@ -41,6 +41,25 @@ assert "test -e $marker"
 rm "$marker"
 cd .. || exit 1
 
+echo "=== untrusting a project keeps a project below it that is named like a config ==="
+mkdir -p parent/tools.toml
+cd parent || exit 1
+echo '[env]' >mise.toml
+echo '[env]
+CHILD = "{{ 1 }}"' >tools.toml/mise.toml
+assert "mise trust mise.toml"
+assert "mise trust tools.toml/mise.toml"
+assert "mise trust --untrust"
+assert_contains "cd tools.toml && mise trust --show" "tools.toml: trusted"
+cd .. || exit 1
+
+echo "=== untrusting a project keeps the file trust of another one its config links to ==="
+mkdir link-target link-holder
+assert "mise -C link-target set FOO=bar"
+ln -s ../link-target/mise.toml link-holder/mise.toml
+mise -C link-holder trust --untrust >/dev/null 2>&1 || true
+assert_contains "cd link-target && mise trust --show" "mise.toml: trusted"
+
 echo "=== untrusting the project removes the record of the written file ==="
 mkdir untrust
 cd untrust || exit 1

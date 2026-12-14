@@ -459,9 +459,9 @@ fn refused_roots(
 /// the time the record is revoked.
 fn names_a_config(recorded: &Path) -> bool {
     recorded.extension().is_some_and(|ext| ext == "toml")
-        || recorded
-            .file_name()
-            .is_some_and(|name| name == ".tool-versions")
+        || recorded.file_name().is_some_and(|name| {
+            name == ".tool-versions" || name == crate::env::MISE_DEFAULT_CONFIG_FILENAME.as_str()
+        })
 }
 
 /// The project whose configs a paranoid untrust or ignore of a directory, or with no path, acts
@@ -635,7 +635,11 @@ pub(super) fn untrust_config_file(
             recorded.extend(
                 config_file::trusted_configs_of_project(project)
                     .into_iter()
-                    .filter(|recorded| !recorded.is_dir() || names_a_config(recorded)),
+                    .filter(|recorded| {
+                        !recorded.is_dir()
+                            || (names_a_config(recorded)
+                                && config::config_files_in_dir_for_any_env(recorded).is_empty())
+                    }),
             );
         }
         recorded
@@ -663,8 +667,14 @@ pub(super) fn untrust_config_file(
         config_file::untrust_recorded(identity)?;
     }
     // The file named may have a record of its own, from a config write or because `mise trust`
-    // approved it as well as its root when only `env_files` is on.
-    if path.is_file() && path != cfr && !Settings::get().paranoid.config() {
+    // approved it as well as its root when only `env_files` is on. A config write's record is
+    // left alone behind a link out of the project: it belongs to what the link leads to.
+    if path.is_file()
+        && path != cfr
+        && !Settings::get().paranoid.config()
+        && (Settings::get().paranoid.env_files()
+            || config_file::config_root::linked_project(&path).is_none())
+    {
         config_file::untrust(&path)?;
     }
     let untrusted: Vec<PathBuf> = roots

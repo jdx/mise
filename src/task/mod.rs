@@ -1617,7 +1617,28 @@ impl Task {
     /// a `file` task names: what the definition alone declares, such as its `vars`, `env` and
     /// the input groups its config cascades, needs no more.
     pub(crate) fn definition_is_trusted(&self, config: &Config) -> bool {
+        self.trust_typed_project_for_script();
         self.sources_are_trusted(config) || self.trust_typed_sources(config)
+    }
+
+    /// A config `mise set` wrote in an untrusted project is trusted as a file alone, which speaks
+    /// for no script it names (see `vouches_for_project`). A command typed on a terminal trusts
+    /// the project for that script all the same, as it would have before the write.
+    fn trust_typed_project_for_script(&self) {
+        use crate::config::config_file::{is_path_trusted, vouches_for_project};
+        if self.file.is_none() || !self.file_needs_own_trust() {
+            return;
+        }
+        let files_alone = self.config_sources().into_iter().filter(|path| {
+            !self.config_source_is_global(path)
+                && is_path_trusted(path)
+                && !vouches_for_project(path)
+        });
+        for path in files_alone {
+            if let Err(err) = config::config_file::trust_typed_task_source(path) {
+                warn!("could not trust {}: {err:#}", display_path(path));
+            }
+        }
     }
 
     fn trust_typed_sources(&self, config: &Config) -> bool {

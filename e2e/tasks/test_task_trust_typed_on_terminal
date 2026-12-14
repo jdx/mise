@@ -48,3 +48,25 @@ assert_contains_text "$output" "$notice"
 assert_contains_text "$output" "from-include"
 assert_contains "mise trust --show" "$(basename "$PWD"): trusted"
 ok "[trust] a task command typed on a terminal trusts the project"
+
+# A config written by `mise set` is trusted as a file alone, which covers no
+# script it names. A command typed on a terminal still trusts the project.
+mkdir written
+cd written || exit 1
+echo 'flag "--from-script"' >script.usage.kdl
+cat <<EOF >script.sh
+#!/usr/bin/env bash
+#USAGE include file="$PWD/script.usage.kdl"
+EOF
+chmod +x script.sh
+cat <<EOF >mise.toml
+[tasks.script]
+file = "script.sh"
+EOF
+MISE_YES=0 mise set FOO=bar </dev/null
+assert_contains "mise trust --show" "mise.toml: trusted"
+assert_not_contains "MISE_YES=0 mise tasks info script </dev/null 2>&1" "from-script"
+output="$(on_pty 'mise tasks info script')"
+assert_contains_text "$output" "from-script"
+assert_contains "mise trust --show" "written: trusted"
+ok "[trust] a typed command covers the script of a config a write trusted"
