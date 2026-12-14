@@ -7324,6 +7324,12 @@ dispatch, and pushes to the current branch. It prints YAML unless you pass
 \-\-write, which saves `.github/workflows/<NAME>.yml` in the repository root and
 replaces an existing file. Define the task and review the triggers before
 committing the workflow.
+
+With \-\-upgrade\-pr, the workflow instead runs `mise upgrade \-\-bump \-\-pr` every
+Monday and on manual dispatch, which keeps one pull request open with the
+newest versions of the project's tools; \-\-task then names a task that must
+pass before the pull request is opened or updated. See
+https://mise.jdx.dev/dev\-tools/mise\-lock.html#upgrade\-pull\-requests
 .PP
 \fBUsage:\fR mise generate github\-action [OPTIONS]
 .PP
@@ -7331,19 +7337,18 @@ committing the workflow.
 .PP
 .TP
 \fB\-t, \-\-task\fR \fI<TASK>\fR
-The task to run when the workflow is triggered
-.RS
-\fIDefault: \fRci
-.RE
+The task to run when the workflow is triggered [default: ci]
+
+With \-\-upgrade\-pr, the task that verifies the upgrade, and no task by default.
 .TP
 \fB\-w, \-\-write\fR
 Write the workflow to `.github/workflows/<NAME>.yml` instead of printing it
 .TP
 \fB\-\-name\fR \fI<NAME>\fR
-Name of the workflow and its file
-.RS
-\fIDefault: \fRci
-.RE
+Name of the workflow and its file [default: ci, or mise\-upgrade with \-\-upgrade\-pr]
+.TP
+\fB\-\-upgrade\-pr\fR
+Generate a scheduled workflow that opens a pull request upgrading the project's tools
 .TP
 \fB\-h, \-\-help\fR
 Print help
@@ -7365,6 +7370,12 @@ Save a workflow that runs the lint task as .github/workflows/lint.yml
 .PP
 .RS 4
 mise generate github\-action \-\-task lint \-\-name lint \-\-write
+.RE
+.PP
+Save a weekly workflow that opens a tool upgrade pull request as .github/workflows/mise\-upgrade.yml
+.PP
+.RS 4
+mise generate github\-action \-\-upgrade\-pr \-\-write
 .RE
 .SH "MISE GENERATE INSTALL-SCRIPT"
 Generate a script that downloads and runs a pinned mise
@@ -13205,6 +13216,31 @@ Connect the install commands' stdin, stdout, and stderr to the terminal
 
 Implies `\-\-jobs=1`.
 .TP
+\fB\-\-pr\fR
+Commit the upgrade to a branch and open a GitHub pull request for it
+
+Upgrades as usual, then commits what changed in the project's config files and lockfiles to the `mise/upgrade` branch (`\-\-pr\-branch`), pushes it to the `origin` remote, and opens a pull request against the current branch (`\-\-pr\-base`). The description lists each tool's old and new version, a link to the release notes where the backend knows one, and the advisories `mise audit` reports for the old version but not the new.
+
+All upgrades go into one pull request. A later run force\-pushes the same branch and rewrites the open pull request instead of opening another. Only project config is upgraded, as with `\-\-no\-global`, and the versions upgraded from stay installed: the checkout is left as it was, and the upgrade lives on the branch.
+
+Needs a clean working tree and a GitHub token (see https://mise.jdx.dev/dev\-tools/github\-tokens.html). Experimental.
+.TP
+\fB\-\-pr\-branch\fR \fI<BRANCH>\fR
+Branch to push the upgrade to [default: mise/upgrade]
+.TP
+\fB\-\-pr\-base\fR \fI<BRANCH>\fR
+Branch the pull request targets [default: the current branch]
+.TP
+\fB\-\-pr\-verify\fR \fI<TASK>\fR
+Run this task after upgrading, and open no pull request if it fails
+
+The task runs as with `mise run \-\-force`, so outputs from before the upgrade do not count. A task that changes a config file mise loaded, creates one in the repository, or changes a lockfile in the repository stops the pull request too; other files it writes are not committed.
+.TP
+\fB\-\-pr\-title\fR \fI<TITLE>\fR
+Title of the pull request and its commit
+
+Defaults to `Upgrade node to 22.3.0` for one tool, or `Upgrade 3 tools (node, python, go)` for several.
+.TP
 \fB\-h, \-\-help\fR
 Print help
 \fBArguments:\fR
@@ -13262,6 +13298,12 @@ Upgrade claude within the global config's request, leaving project config alone
 .PP
 .RS 4
 mise upgrade \-\-global claude
+.RE
+.PP
+Open a GitHub pull request that upgrades every tool and relocks mise.lock
+.PP
+.RS 4
+mise upgrade \-\-bump \-\-pr
 .RE
 .SH "MISE USE"
 Install a tool and add it to configuration
