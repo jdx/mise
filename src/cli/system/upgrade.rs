@@ -38,7 +38,7 @@ use crate::system::history::OperationScope;
 )]
 pub(crate) struct SystemUpgrade {
     /// Packages as `manager:package`; defaults to every package in `[bootstrap.packages]`
-    #[usage(value_name = "PACKAGE")]
+    #[usage(value_name = "PACKAGE", complete = complete_packages)]
     packages: Vec<String>,
 
     /// Only upgrade packages for this built-in or plugin manager
@@ -52,6 +52,13 @@ pub(crate) struct SystemUpgrade {
     /// Skip the confirmation prompt
     #[usage(long, short)]
     yes: bool,
+}
+
+fn complete_packages(
+    partial: &<SystemUpgrade as usage_rs::spec::CommandArgs>::Partial,
+    ctx: &usage_rs::complete::CompleteCtx<'_>,
+) -> Vec<usage_rs::complete::Candidate<'static>> {
+    super::complete_configured_packages(ctx, partial.manager.as_deref())
 }
 
 impl SystemUpgrade {

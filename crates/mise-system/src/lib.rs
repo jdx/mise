@@ -2341,6 +2341,48 @@ pub fn packages_from_specs_with_config(
     packages_from_specs_with_config_files(specs, &config_files)
 }
 
+#[cfg(unix)]
+/// The unprefixed entry that declares the app `macos-app:<name>`, under its own spelling or the
+/// one it gives that manager.
+///
+/// Only an entry with a cask or a download can declare an app. One that is valid wins over one
+/// the whole config would skip, then one enabled here over one for another OS or environment,
+/// and one that installs over one that removes.
+fn unprefixed_app_declaration<'a>(
+    package_configs: &'a IndexMap<String, PackageTomlConfig>,
+    name: &str,
+) -> Option<&'a PackageTomlConfig> {
+    package_configs
+        .iter()
+        .filter(|(key, package)| {
+            !key.contains(':')
+                && package.name_for("macos-app").unwrap_or(key) == name
+                && (package.app_cask().is_some() || package.app_fields().is_some())
+        })
+        .map(|(_, package)| package)
+        .min_by_key(|package| {
+            // the checks a named package goes through, so that a bad entry hides no good one
+            let valid = match package.app_cask() {
+                Some((cask, version)) => {
+                    !package.has_app_download_fields()
+                        && validate_app_cask(name, cask, version).is_ok()
+                }
+                None => package
+                    .app_fields()
+                    .is_some_and(|(url, sha256, artifact, version)| {
+                        AppSpec::parse(name, url, sha256, artifact, version).is_ok()
+                    }),
+            };
+            let active = package.is_os_supported()
+                && package.is_env_supported(crate::host::mise_env_with_auto());
+            (
+                !valid,
+                !active,
+                package.desired() == mise_system_packages::PackageDesiredState::Absent,
+            )
+        })
+}
+
 /// `packages_from_specs_with_config` against a specific set of config files.
 ///
 /// An explicit spec is not filtered by `os`/`env` — naming a package on the
@@ -2415,8 +2457,10 @@ fn packages_from_specs_with_config_files(
         let mut app_version = None;
         #[cfg(unix)]
         if mgr == "macos-app" {
+            // The prefixed key wins. Failing that, an unprefixed key may declare it.
             let configured = package_configs
                 .get(&format!("{mgr}:{name}"))
+                .or_else(|| unprefixed_app_declaration(&package_configs, &name))
                 .ok_or_else(|| {
                     eyre::eyre!(
                         "macos-app:{name} is not declared in [bootstrap.packages]; it needs a cask, or url, sha256, artifact, and an explicit version"
@@ -3565,6 +3609,46 @@ tools.deploy = { tools = { jq = "1.7.1" } }"#,
         // The pinned version must reach the request, or status compares
         // against nothing.
         assert_eq!(apps.requests[0].version.as_deref(), Some("1.1.20"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_app_explicit_cli_spec_finds_an_unprefixed_declaration() -> Result<()> {
+        let (_dir, config_files) = config_map_from_toml(&[(
+            "mise.toml",
+            r#"
+                [bootstrap.packages]
+                figma = { cask = "figma" }
+                editor = { cask = "zed", names = { macos-app = "zed" } }
+            "#,
+        )])?;
+        let packages = packages_from_specs_with_config_files(
+            &["macos-app:figma".to_string(), "macos-app:zed".to_string()],
+            &config_files,
+        )?;
+        assert_eq!(packages[0].requests.len(), 2);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_app_explicit_cli_spec_skips_entries_that_cannot_declare_it() -> Result<()> {
+        let (_dir, config_files) = config_map_from_toml(&[(
+            "mise.toml",
+            r#"
+                [bootstrap.packages]
+                figma = "latest"
+                blank = { url = "   ", names = { macos-app = "figma" } }
+                pinned = { cask = "old", version = "1", names = { macos-app = "figma" } }
+                unverified = { url = "https://example.com/F.zip", names = { macos-app = "figma" } }
+                inactive = { cask = "old", names = { macos-app = "figma" }, env = "no-such-env" }
+                active = { cask = "figma", names = { macos-app = "figma" }, adopt = true }
+            "#,
+        )])?;
+        let packages =
+            packages_from_specs_with_config_files(&["macos-app:figma".to_string()], &config_files)?;
+        assert!(packages[0].options.brew_cask_adopt("figma"));
         Ok(())
     }
 
