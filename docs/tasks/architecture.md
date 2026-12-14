@@ -273,7 +273,10 @@ mise command, so `[env]` and the templates in them are evaluated. The plan does
 not check which tasks are up to date: a task the run would skip is listed, with
 the tasks its `run` starts, like any other. Reading a task's arguments runs
 nothing either: an `exec()` in one of its scripts fails, and a `choices run=`
-command is not asked whether a value is allowed.
+command is not asked whether a value is allowed. Loading a task is the
+exception, as for any mise command: when its `depends`, `sources` or `outputs`
+are templates, mise evaluates the task's `vars` and `env` to render them, and
+an `exec()` there runs.
 
 ### Why a task ran or was skipped
 

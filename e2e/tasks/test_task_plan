@@ -178,9 +178,9 @@ run = "true"
 [tasks.deferred_vars_exec]
 usage = 'arg "<name>"'
 vars = { X = "{{ exec(command='echo x') }}" }
-sources = ["{{usage.name}}.in"]
+sources = ["{{config_root}}/{{usage.name}}.in"]
 outputs = ["{{usage.name}}.out", "{{usage.name}}-{{vars.X}}.out"]
-depends = ["compile {{usage.name}}", "compile {{usage.name}}{{vars.X}}"]
+depends = ["compile {{usage.name}}", "compile {{vars.X}}", "compile {{usage.name}}{{vars.X}}"]
 run = "true"
 
 [tasks.execs]
@@ -257,12 +257,11 @@ assert "jq -c '.tasks[0] | [.outputs.patterns[0], [.unresolved[].field]]' plan.j
 assert "jq -c '[.tasks[0].unresolved[].reason | test(\"planning runs none\")]' plan.json" '[true,true,true]'
 assert "ls | grep -c '^ran-' || true" "0"
 
-# When it is the task's `vars` that call `exec()`, the declarations that use only the
-# arguments still resolve.
+# A task's `vars` are evaluated when it loads, as for any mise command, so a declaration that
+# uses them with an argument resolves, next to those the task loaded with.
 mise tasks plan --json deferred_vars_exec app >plan.json
-assert "jq -c '[.tasks[] | [.name, .args]]' plan.json" '[["deferred_vars_exec",["app"]],["compile",["app"]]]'
-assert "jq -c '.tasks[0] | [.sources.patterns, .outputs.patterns[0], [.unresolved[].field]]' plan.json" '[["app.in"],"app.out",["depends","outputs"]]'
-assert "jq -c '[.tasks[0].unresolved[].reason | test(\"resolved when the task runs\")]' plan.json" '[true,true]'
+assert "jq -c '[.tasks[] | [.name, .args]]' plan.json" '[["deferred_vars_exec",["app"]],["compile",["app"]],["compile",["x"]],["compile",["appx"]]]'
+assert "jq -c '.tasks[0] | [.sources.patterns, .outputs.patterns, .unresolved]' plan.json" "[[\"$PWD/app.in\"],[\"app.out\",\"app-x.out\"],[]]"
 
 # The text form keeps argument boundaries.
 assert_contains "mise tasks plan compile 'a b'" "compile 'a b'"
