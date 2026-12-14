@@ -111,3 +111,25 @@ for package in a b; do
   assert_not_contains "cd packages/$package && mise skills ls 2>&1" "are not left out yet"
   assert_contains "cd packages/$package && cat \"\$(mise skills ls --json | jq -r '.[0].path')/SKILL.md\"" "two"
 done
+
+# `mise skills upgrade` in one project makes the other's copy too.
+each_has() {
+  for package in a b; do
+    assert_contains "cd packages/$package && cat \"\$(mise skills ls --json | jq -r '.[] | select(.name == \"pdf\") | .path')/SKILL.md\"" "$1"
+  done
+}
+echo three >>"$work/skills/pdf/SKILL.md"
+g commit -qam three
+assert_succeed "cd packages/a && mise skills upgrade pdf"
+each_has three
+
+# The same for a directory entry that both projects take.
+for package in a:scripts b:refs; do
+  printf '%s\n' '[skills.all]' "source = \"git::$url\"" 'ref = "main"' 'path = "skills/*"' \
+    "exclude = [\"${package#*:}\"]" >"packages/${package%:*}/mise.toml"
+done
+assert_succeed "mise lock"
+echo four >>"$work/skills/pdf/SKILL.md"
+g commit -qam four
+assert_succeed "cd packages/a && mise skills upgrade all"
+each_has four

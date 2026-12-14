@@ -1624,7 +1624,7 @@ pub async fn upgrade_declared(
 /// Move one skill, returning whether it moved, or would. `moved` are the
 /// groups this run has already moved, or would.
 async fn upgrade(
-    config: &Config,
+    config: &Arc<Config>,
     declaration: &Declaration,
     moved: &[&str],
     cutoff: Option<Timestamp>,
@@ -1667,6 +1667,17 @@ async fn upgrade(
     let fetched = fetch(declaration, Some(pin), None, None, pr.as_ref())
         .await
         .inspect_err(|_| pr.finish_with_icon("not upgraded".into(), ProgressIcon::Error))?;
+    // Every project that shares the entry needs its own copy at the new
+    // commit, and its patches must apply before the entry moves.
+    if let Some(path) = lockfile.filter(|_| shared) {
+        for other in altered_sharing(config, path, declaration).await? {
+            other
+                .stored(&fetched.pin)
+                .ok_or_else(|| eyre!("skill {} is not in the store", other.name))
+                .and_then(|files| other.alter(files, pr.as_ref()))
+                .inspect_err(|_| pr.finish_with_icon("not upgraded".into(), ProgressIcon::Error))?;
+        }
+    }
     // written even where `tool_config.locked` keeps installs from doing so
     if let Some(path) = lockfile {
         let entry = declaration.lock_entry(&fetched);
@@ -1689,6 +1700,34 @@ async fn upgrade(
     declaration.remember(&fetched.pin, true)?;
     pr.finish_with_message(format!("upgraded {change}"));
     Ok(true)
+}
+
+/// The declarations of other projects that `declaration`'s entry in the shared
+/// lockfile at `path` answers too and that link a copy of their own. None are
+/// found where `[monorepo].config_roots` does not name the projects.
+async fn altered_sharing(
+    config: &Arc<Config>,
+    path: &Path,
+    declaration: &Declaration,
+) -> Result<Vec<Declaration>> {
+    let files = match config.monorepo_lockfile_union().await {
+        Ok(union) => union.config_files,
+        Err(err) => {
+            debug!("could not read the other projects of the lockfile: {err:#}");
+            return Ok(vec![]);
+        }
+    };
+    Ok(
+        entries(config, &files, true, false, |p| writes(config, p, path))?
+            .into_iter()
+            .filter(|d| {
+                d.config != declaration.config
+                    && !d.is_group()
+                    && d.is_altered()
+                    && d.lock_key() == declaration.lock_key()
+            })
+            .collect(),
+    )
 }
 
 fn change(current: Option<&Pin>, pin: &Pin) -> String {
@@ -1879,12 +1918,13 @@ async fn upgrade_group(
         let fetched = fetch(member, member.known(), None, expected, pr.as_ref())
             .await
             .inspect_err(|_| pr.finish_with_icon("not upgraded".into(), ProgressIcon::Error))?;
-        // Those declared on their own share the entry, in whichever project,
-        // so their patches must apply at the new commit before anything moves.
+        // Every project that shares the entry needs its own copy at the new
+        // commit, whether it takes the skill on its own or from this
+        // directory, and its patches must apply before anything moves.
         let alike = proposed
             .iter()
             .chain(&writers)
-            .filter(|d| d.member.is_none() && !d.is_group() && d.lock_key() == member.lock_key());
+            .filter(|d| !d.is_group() && d.lock_key() == member.lock_key());
         for own in alike.unique_by(|d| &d.config) {
             let built = own
                 .stored(&fetched.pin)
