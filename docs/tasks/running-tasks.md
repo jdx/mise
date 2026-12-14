@@ -343,7 +343,7 @@ dependencies, before any `run` step starts. Tasks started by
 `{ tasks = [...] }`, `{ task = ... }` and `{ parallel = [...] }` steps are not
 part of that choice. So `mise run ci` uses `interleave` here, although `lint` and
 `test` run at the same time: their lines are unlabelled and can mix, and both
-have stdin connected.
+have stdin connected unless their [output must be redacted](#interactive-input).
 
 ```toml
 [tasks.ci]
@@ -353,7 +353,8 @@ run = [{ task = "fmt" }, { tasks = ["lint", "test"] }]
 To label their lines, run `mise run --output prefix ci`, set
 [`task.output`](/configuration/settings.html#task.output) for the project, or set
 `output = "prefix"` on `lint` and `test`. `output` on `ci` does not apply to the
-tasks it starts.
+named tasks it starts, but `{ parallel = [...] }` scripts are part of `ci` and do
+use it.
 
 ```toml
 [settings]
