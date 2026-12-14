@@ -66,7 +66,7 @@ fn add(
     let unsupported = ["windows-arm64".to_string()];
     let release_tag = repository(&queries).and_then(|(repo, version)| {
         let urls = platforms.values().filter_map(|i| i.url.as_deref());
-        known_tag(repo, version, urls)
+        known_tag(ba.backend_type(), repo, version, urls)
     });
     bom.insert(Entry {
         ba: &ba,
@@ -217,10 +217,10 @@ fn the_same_tool_twice_is_one_component() {
 #[test]
 fn package_urls() {
     // With nothing locked, only a core tool's release tag is known.
-    let purl = |backend, name, version| {
-        let queries = queries(backend, name, version);
+    let purl = |backend: BackendType, name, version| {
+        let queries = queries(backend.clone(), name, version);
         let tag = repository(&queries)
-            .and_then(|(repo, version)| known_tag(repo, version, std::iter::empty()));
+            .and_then(|(repo, version)| known_tag(backend, repo, version, std::iter::empty()));
         identity(&queries, tag.as_deref()).map(|i| i.purl)
     };
     for (backend, name, version, expected) in [
@@ -319,7 +319,7 @@ fn paths_do_not_name_the_home_directory() {
 #[test]
 fn the_release_tag_comes_from_the_locked_download() {
     let repo = "https://github.com/jqlang/jq";
-    let tag = |url| known_tag(repo, "1.7", std::iter::once(url));
+    let tag = |url| known_tag(BackendType::Aqua, repo, "1.7", std::iter::once(url));
     assert_eq!(
         tag("https://github.com/JQLang/jq/releases/download/jq-1.7/jq-linux-amd64").as_deref(),
         Some("jq-1.7")
@@ -329,6 +329,21 @@ fn the_release_tag_comes_from_the_locked_download() {
         Some("jq-1.7")
     );
     assert_eq!(tag("https://example.com/jq-1.7.tar.gz"), None);
+    // Only a core tool's version is given the prefix its tags have: another
+    // backend's version can be the tag already.
+    let bun = |backend, version| {
+        known_tag(
+            backend,
+            "https://github.com/oven-sh/bun",
+            version,
+            std::iter::empty(),
+        )
+    };
+    assert_eq!(
+        bun(BackendType::Core, "1.2.0").as_deref(),
+        Some("bun-v1.2.0")
+    );
+    assert_eq!(bun(BackendType::Github, "bun-v1.2.0"), None);
 }
 
 #[test]

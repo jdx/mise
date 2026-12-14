@@ -208,7 +208,7 @@ impl Bom {
         let release_tag = match repository(&queries) {
             Some((repo, version)) => {
                 let urls = tv.lock_platforms.values().filter_map(|i| i.url.as_deref());
-                match known_tag(repo, version, urls) {
+                match known_tag(backend.get_type(), repo, version, urls) {
                     Some(tag) => Some(tag),
                     None => listed_tag(config, backend, repo, version).await,
                 }
@@ -490,9 +490,11 @@ fn plain_core_version<'a>(tool: &str, version: &'a str) -> &'a str {
 }
 
 /// The release tag of `version` that needs no lookup: the one mise.lock
-/// downloads a release asset or source archive from, else the naming of a core tool's repository, whose downloads
-/// are not GitHub releases.
+/// downloads a release asset or source archive from, else, for a core tool,
+/// how its repository names tags, as its downloads are not GitHub releases.
+/// Another backend's version can be the tag already, so nothing is added to it.
 fn known_tag<'a>(
+    backend: BackendType,
     repo_url: &str,
     version: &str,
     mut locked_urls: impl Iterator<Item = &'a str>,
@@ -501,7 +503,7 @@ fn known_tag<'a>(
         release_tag_from_download_url(url, repo_url)
             .or_else(|| release_tag_from_archive_url(url, repo_url))
     });
-    if locked.is_some() {
+    if locked.is_some() || backend != BackendType::Core {
         return locked;
     }
     let prefix = match repo_url.strip_prefix("https://github.com/")? {

@@ -98,6 +98,13 @@ node = "v24.1.0"
 EOF
 assert "set -o pipefail; mise sbom 2>/dev/null | jq -r '.components[].purl' | sort | paste -sd, -" "pkg:github/erlang/otp@OTP-27.0,pkg:github/nodejs/node@v24.1.0,pkg:github/oven-sh/bun@bun-v1.2.0"
 
+# Another backend's version is not given the prefix a second time.
+cat <<EOF >mise.toml
+[tools]
+"github:oven-sh/bun" = "bun-v1.2.0"
+EOF
+assert "set -o pipefail; mise sbom 2>/dev/null | jq -r '.components[].purl'" "pkg:github/oven-sh/bun"
+
 # --monorepo lists the tools of every config root, each version once.
 mkdir -p a b
 cat <<EOF >mise.toml
