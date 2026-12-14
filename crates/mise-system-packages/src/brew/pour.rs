@@ -133,7 +133,21 @@ fn restore_keg(name: &str, pkg_version: &str) -> Result<()> {
         link_keg(name, pkg_version, record.join(SAVED_UNLINKED).exists())?;
         super::maintenance::remove_dangling_links(name, &keg)?;
     }
-    mise_util::file::remove_all(&record)
+    remove_record(&record)
+}
+
+/// Retire a rebuild record in one rename, so recovery never acts on a partly
+/// deleted one: neither a partial keg nor a missing `unlinked` marker.
+fn remove_record(record: &Path) -> Result<()> {
+    let trash_root = prefix::prefix().join("var/homebrew/mise-rebuild-discard");
+    mise_util::file::create_dir_all(&trash_root)?;
+    let trash = tempfile::tempdir_in(&trash_root)?;
+    std::fs::rename(record, trash.path().join("record"))
+        .wrap_err_with(|| format!("failed to discard {}", record.display()))?;
+    if let Err(err) = trash.close() {
+        warn!("failed to delete a rebuild record: {err}");
+    }
+    Ok(())
 }
 
 impl SetAsideKeg {
@@ -161,18 +175,9 @@ impl SetAsideKeg {
 
     /// The rebuild succeeded: delete the old keg.
     pub(super) fn discard(mut self) -> Result<()> {
-        let trash_root = prefix::prefix().join("var/homebrew/mise-rebuild-discard");
-        mise_util::file::create_dir_all(&trash_root)?;
-        let trash = tempfile::tempdir_in(&trash_root)?;
-        // One rename commits, so recovery never restores a partly deleted
-        // keg. If it fails, dropping `self` undoes the rebuild.
-        let record = set_aside_record(&self.name, &self.pkg_version);
-        std::fs::rename(&record, trash.path().join("record"))
-            .wrap_err_with(|| format!("failed to discard {}", record.display()))?;
+        // if this fails, dropping `self` undoes the rebuild
+        remove_record(&set_aside_record(&self.name, &self.pkg_version))?;
         self.restore = false;
-        if let Err(err) = trash.close() {
-            warn!("failed to delete a replaced keg: {err}");
-        }
         Ok(())
     }
 }
