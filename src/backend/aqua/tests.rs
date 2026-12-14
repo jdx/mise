@@ -2841,3 +2841,13 @@ fn a_release_publish_date_replaces_the_tag_commit_date() {
         ]
     );
 }
+
+#[test]
+fn an_undatable_tag_hides_every_tag_of_its_version() {
+    let tag = |name: &str| (name.to_string(), None, None);
+    let mut tags = vec![tag("1.0.0"), tag("v1.0.0"), tag("v2.0.0")];
+    hide_versions_of(&mut tags, &HashSet::from(["v1.0.0"]), |tag| {
+        Some(tag.trim_start_matches('v').to_string())
+    });
+    assert_eq!(tags, vec![tag("v2.0.0")]);
+}

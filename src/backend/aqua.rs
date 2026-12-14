@@ -5780,10 +5780,16 @@ async fn get_tags_with_release_dates(
         }
         // An override's repository that cannot be read takes only its own versions out of the
         // list: undated, they would pass the release-age cutoff.
-        tags.retain(|(tag, _, _)| {
-            release_repos
-                .get(tag)
-                .is_none_or(|release_repo| !unreadable.contains(release_repo))
+        let undatable: HashSet<&str> = release_repos
+            .iter()
+            .filter(|(_, release_repo)| unreadable.contains(*release_repo))
+            .map(|(tag, _)| tag.as_str())
+            .collect();
+        hide_versions_of(&mut tags, &undatable, |tag| {
+            versioned_package_from_tag(pkg, tag, target_os, target_arch, target_libc.as_deref())
+                .ok()
+                .flatten()
+                .map(|(version, _)| version)
         });
         date_by_release(&mut tags, &releases, &release_repos);
         return Ok(tags);
@@ -5794,6 +5800,23 @@ async fn get_tags_with_release_dates(
         .into_iter()
         .map(|r| (r.tag_name, r.released_at, Some(r.prerelease)))
         .collect())
+}
+
+/// Drops every tag naming the same version as one of the `undatable` tags. Installing picks a tag
+/// by version, so it could take the undatable one while the cutoff saw another tag's date.
+fn hide_versions_of(
+    tags: &mut Vec<(String, Option<String>, Option<bool>)>,
+    undatable: &HashSet<&str>,
+    version_of: impl Fn(&str) -> Option<String>,
+) {
+    if undatable.is_empty() {
+        return;
+    }
+    let hidden: HashSet<String> = undatable.iter().filter_map(|tag| version_of(tag)).collect();
+    tags.retain(|(tag, _, _)| {
+        !undatable.contains(tag.as_str())
+            && version_of(tag).is_none_or(|version| !hidden.contains(&version))
+    });
 }
 
 /// The repository whose release holds `pkg`'s files, for a package that downloads from one.
