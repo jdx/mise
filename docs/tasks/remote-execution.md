@@ -75,8 +75,11 @@ mise also refuses, before it connects:
   tasks [dependencies](#dependencies) instead;
 - a task with a [`matrix`](/tasks/task-configuration.html#matrix): the host
   would run every combination where your machine runs one;
+- a task that requires [`daemons`](/tasks/task-configuration.html#daemons):
+  mise would start them on your machine, not on the host;
 - a global task, a task whose directory or sources lie outside the project,
-  and tasks from two unrelated projects in one run;
+  also when a linked directory of the project leads there, and tasks from two
+  unrelated projects in one run;
 - a dependency that the task depending on it gives environment variables
   (`depends = ["MODE=release build"]`): the host loads `build` by its name and
   would not see them;

@@ -30,7 +30,7 @@ use crate::task::task_cache::{install_output_archive, output_entries, validate_o
 use crate::task::task_source_checker::{
     lexical_normalize, task_cwd, task_source_match_root, task_source_paths,
 };
-use crate::task::{RunEntry, Task};
+use crate::task::{RunEntry, Task, TaskDaemons};
 
 /// The host of a run with `--on`, and what has been sent to it so far.
 pub struct RemoteExec {
@@ -143,6 +143,15 @@ fn unsupported(task: &Task) -> Option<&'static str> {
     }
     if task.args.iter().any(|arg| arg == ":::") {
         return Some("one of its arguments is `:::`");
+    }
+    let needs_daemons = task.daemons.as_ref().is_some_and(|daemons| match daemons {
+        TaskDaemons::All(all) => *all,
+        named => !named.names().is_empty(),
+    });
+    if needs_daemons {
+        return Some(
+            "it requires `daemons`, which mise would start on this machine and not on the host",
+        );
     }
     if task.matrix_cell.is_some() || !task.matrix.is_empty() {
         return Some(
@@ -530,6 +539,17 @@ impl RemoteExec {
                 }
             }
         }
+        // Sources were checked as they were listed; the config files and the outputs
+        // are held to the same: nothing is read through a link that leaves the project.
+        let real_root = fs::canonicalize(&self.root)?;
+        if let Some(file) = files.values().find(|file| !really_inside(&real_root, file)) {
+            bail!(
+                "task {} cannot run with --on: {} is reached through a link that leaves {}, which is all that is sent to the host",
+                task.name,
+                display_path(file),
+                display_path(&self.root)
+            );
+        }
         // A link is sent as a link, so the file it leads to goes with it.
         let targets = files
             .values()
@@ -622,6 +642,7 @@ async fn sources(
     task: &Task,
 ) -> Result<BTreeMap<String, PathBuf>> {
     let dir = task_cwd(task, config).await?;
+    let real_root = fs::canonicalize(root)?;
     let mut files = BTreeMap::new();
     for source in task_source_paths(task, config).await? {
         let source = lexical_normalize(&dir.join(source));
@@ -633,9 +654,24 @@ async fn sources(
                 display_path(root)
             );
         };
+        if !really_inside(&real_root, &source) {
+            bail!(
+                "task {} cannot run with --on: its source {} is reached through a link that leaves {}, which is all that is sent to the host",
+                task.name,
+                display_path(&source),
+                display_path(root)
+            );
+        }
         files.insert(path, source);
     }
     Ok(files)
+}
+
+/// Whether `file` is in the project and not only spelled so: the directory it is in,
+/// with every link on the way followed, is beneath `real_root`. A file is read through
+/// those links, so one beneath a directory linked to somewhere else is a file from there.
+fn really_inside(real_root: &Path, file: &Path) -> bool {
+    real_directory(file).is_none_or(|directory| directory.starts_with(real_root))
 }
 
 /// The files in the project that the symbolic link `file` leads to, through other links
@@ -820,6 +856,12 @@ mod tests {
         separator.args = vec![":::".to_string()];
         assert!(unsupported(&separator).unwrap().contains(":::"));
 
+        let mut daemons = task("h");
+        daemons.daemons = Some(TaskDaemons::One("db".to_string()));
+        assert!(unsupported(&daemons).unwrap().contains("`daemons`"));
+        daemons.daemons = Some(TaskDaemons::All(false));
+        assert_eq!(unsupported(&daemons), None);
+
         let mut matrix = task("g");
         matrix
             .matrix
@@ -971,6 +1013,27 @@ mod tests {
         );
         let outside = dir.path().parent().unwrap().join("python3");
         assert_eq!(target("python", outside.clone()), outside.to_string_lossy());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_beneath_a_directory_linked_out_of_the_project_is_not_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(dir.path().join("private")).unwrap();
+        fs::write(dir.path().join("private/key.txt"), "secret").unwrap();
+        fs::write(root.join("src/a.txt"), "a").unwrap();
+        std::os::unix::fs::symlink("../private", root.join("data")).unwrap();
+        std::os::unix::fs::symlink("src", root.join("alias")).unwrap();
+        let real_root = fs::canonicalize(&root).unwrap();
+
+        assert!(really_inside(&real_root, &root.join("src/a.txt")));
+        // a linked directory that stays in the project
+        assert!(really_inside(&real_root, &root.join("alias/a.txt")));
+        // the link itself is in the project, what is beneath it is not
+        assert!(really_inside(&real_root, &root.join("data")));
+        assert!(!really_inside(&real_root, &root.join("data/key.txt")));
     }
 
     #[cfg(unix)]

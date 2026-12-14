@@ -166,6 +166,10 @@ outputs = []
 run = "echo never"
 sources = ["../outside.txt"]
 
+[tasks.through-link]
+run = "echo never"
+sources = ["linked/**"]
+
 [tasks.no-sources]
 run = "echo never"
 
@@ -294,6 +298,11 @@ assert_fail_contains "mise run --on box overrides 2>&1" "task has-env cannot run
 assert_fail_contains "mise run --on box cells 2>&1" "task cells cannot run with --on: it has a"
 printf 'outside\n' >../outside.txt
 assert_fail_contains "mise run --on box outside 2>&1" "is outside"
+# also beneath a directory of the project that is a link to somewhere else
+mkdir -p ../private
+printf 'secret\n' >../private/key.txt
+ln -s ../private linked
+assert_fail_contains "mise run --on box through-link 2>&1" "is reached through a link that leaves"
 assert_empty "cat $ssh_log"
 
 # The feature is experimental.
