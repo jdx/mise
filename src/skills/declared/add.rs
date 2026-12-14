@@ -963,39 +963,14 @@ async fn not_at_root(
         Some(root) if not_a_skill => skills_elsewhere(config, path, root, cutoff).await,
         _ => None,
     };
-    match (elsewhere, &root) {
-        (Some(dirs), Some((_, decl))) => err.wrap_err(format!(
-            "{repo} has no skill at its root. Its skills are in {}. Add them with: {}",
-            dirs.join(", "),
-            add_command(decl, &dirs)
+    // Only where they are: how to add them depends on what was asked, such as
+    // the config file to write and the names to give two of the same name.
+    match elsewhere {
+        Some(dirs) => err.wrap_err(format!(
+            "{repo} has no skill at its root. Its skills are in {}",
+            dirs.join(", ")
         )),
-        _ => err.wrap_err(format!("could not add a skill from {repo}")),
-    }
-}
-
-/// The command that adds the skills in `dirs` of the repository `root` names.
-/// The repository is written as `[skills]` holds it, which takes paths beside
-/// it where a URL of the repository's page does not.
-fn add_command(root: &SkillDecl, dirs: &[String]) -> String {
-    let mut args = vec!["mise".to_string(), "skills".into(), "add".into()];
-    if let Some(git_ref) = &root.git_ref {
-        args.extend(["--ref".to_string(), git_ref.clone()]);
-    }
-    args.push(root.source.clone());
-    // a path that starts with a `-` is not an option
-    if dirs.iter().any(|dir| dir.starts_with('-')) {
-        args.push("--".into());
-    }
-    args.extend(dirs.iter().map(|dir| as_argument(dir)));
-    shell_words::join(args)
-}
-
-/// The skill directory `dir` as a path to give on the command line, where one
-/// that ends in `SKILL.md` is read as the file of the directory above it.
-fn as_argument(dir: &str) -> String {
-    match skill_path(dir) == dir {
-        true => dir.to_string(),
-        false => format!("{dir}/SKILL.md"),
+        None => err.wrap_err(format!("could not add a skill from {repo}")),
     }
 }
 
@@ -1303,24 +1278,6 @@ mod tests {
         // what `[skills]` cannot hold is found, and left out with a warning
         assert!(addable("github:o/r", "pkg/deep", None));
         assert!(!addable("github:o/r", "pkg/a:b", None));
-        // a directory called SKILL.md is named by the file in it
-        assert_eq!(as_argument("pkg/deep"), "pkg/deep");
-        assert_eq!(as_argument("pkg/SKILL.md"), "pkg/SKILL.md/SKILL.md");
-        assert_eq!(skill_path(&as_argument("pkg/SKILL.md")), "pkg/SKILL.md");
-        let command = |source: &str, git_ref, dirs: &[&str]| {
-            let (_, root) = entry(source, ROOT_PATH, git_ref, None).unwrap();
-            let dirs = dirs.iter().map(|d| d.to_string()).collect::<Vec<_>>();
-            add_command(&root, &dirs)
-        };
-        assert_eq!(
-            command("github:o/r", Some("v1"), &["pkg/my skill", "pkg/SKILL.md"]),
-            "mise skills add --ref v1 github:o/r 'pkg/my skill' pkg/SKILL.md/SKILL.md"
-        );
-        assert_eq!(
-            command("git::ssh://git@host/o/r.git", None, &["-pkg/deep"]),
-            "mise skills add git::ssh://git@host/o/r.git -- -pkg/deep"
-        );
-        assert!(!addable("github:o/r", "pkg/a\\b", None));
     }
 
     #[test]
