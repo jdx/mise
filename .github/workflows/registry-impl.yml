@@ -48,9 +48,10 @@ jobs:
             exit 0
           fi
           diff_base_sha="$(git merge-base "$PR_BASE_SHA" "$PR_HEAD_SHA")"
+          changed_files="$(git diff --name-only "$diff_base_sha" "$PR_HEAD_SHA" --)"
           echo "diff-base-sha=$diff_base_sha" >> "$GITHUB_OUTPUT"
           # Check if relevant files changed
-          if grep -qE '^(registry/.*\.toml|\.github/workflows/registry(-impl)?\.yml|src/cli/test_tool\.rs)$' < <(git diff --name-only "$diff_base_sha" "$PR_HEAD_SHA"); then
+          if grep -qE '^(registry/.*\.toml|\.github/workflows/registry(-impl)?\.yml|src/cli/test_tool\.rs)$' <<< "$changed_files"; then
             echo "registry-changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "registry-changed=false" >> "$GITHUB_OUTPUT"
@@ -107,7 +108,8 @@ jobs:
           DIFF_BASE_SHA: ${{ needs.check-changes.outputs.diff-base-sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          if grep -qE '^\.github/workflows/registry(-impl)?\.yml$' < <(git diff --name-only "$DIFF_BASE_SHA" "$PR_HEAD_SHA"); then
+          changed_files="$(git diff --name-only "$DIFF_BASE_SHA" "$PR_HEAD_SHA" --)"
+          if grep -qE '^\.github/workflows/registry(-impl)?\.yml$' <<< "$changed_files"; then
             echo "modified=true" >> "$GITHUB_OUTPUT"
           fi
       - uses: $/.github/actions/registry-diff
@@ -271,6 +273,9 @@ jobs:
             ghcr.io/jdx/mise:e2e \
             sh -lc '
               set -e
+              # pipx refuses to install under a directory owned by another user
+              chown root:root /tmp
+              chmod 1777 /tmp
               export HOME=/root
               export MISE_CACHE_DIR=/tmp/mise-cache
               export MISE_CONFIG_DIR=/tmp/mise-config
@@ -334,6 +339,9 @@ jobs:
             ghcr.io/jdx/mise:e2e \
             sh -lc '
               set -e
+              # pipx refuses to install under a directory owned by another user
+              chown root:root /tmp
+              chmod 1777 /tmp
               export HOME=/root
               export MISE_CACHE_DIR=/tmp/mise-cache
               export MISE_CONFIG_DIR=/tmp/mise-config

@@ -59,7 +59,7 @@ A proposal needs steps 1 to 3. The rest is the maintainer's pull request.
 <span id="guidelines-and-requirements"></span>
 
 The registry is curated for tools that are already widely used. The bar is
-normally thousands of GitHub stars, active maintenance, and real use outside
+normally at least 5,000 GitHub stars, active maintenance, and real use outside
 the author's own projects. Personal, internal, niche and low-popularity tools,
 and forks, do not meet it. A working installer or a passing test is not
 enough. @jdx won't explain why a given tool wasn't accepted.

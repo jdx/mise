@@ -91,6 +91,10 @@ Each config file writes to the lockfile beside it:
 | An idiomatic version file such as `.nvmrc`                            | The lockfile of the nearest `mise.toml` whose directory contains it | Yes                                          |
 | `.tool-versions`                                                      | None                                                                |                                              |
 
+To keep an idiomatic version file as the only pin, set
+[`lockfile_idiomatic_version_files`](/configuration/settings.html#lockfile_idiomatic_version_files)
+to `false`.
+
 The rule follows the config file's location: `.config/mise.toml` uses
 `.config/mise.lock`, and the files in a `conf.d/` directory share one lockfile
 in its parent directory.
