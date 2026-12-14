@@ -1432,3 +1432,32 @@ fn a_leftover_record_signals_what_it_lists_and_not_its_pid() {
     );
     assert!(spared);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_reaped_command_is_not_signalled_by_its_pid() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let table = super::process_table().unwrap();
+    let process = table.iter().find(|p| p.pid == pid).unwrap();
+    let command = super::claim_pid(pid);
+    super::STOPPING_DESCENDANTS.lock().unwrap().insert(
+        command,
+        super::Stopping {
+            command_started: Some(process.started.clone()),
+            descendants: Default::default(),
+        },
+    );
+    let signal = nix::sys::signal::Signal::SIGTERM;
+    let before = super::signal_descendants(pid, signal);
+    super::mark_reaped(command);
+    let after = super::signal_descendants(pid, signal);
+    super::STOPPING_DESCENDANTS.lock().unwrap().remove(&command);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(before);
+    assert!(!after);
+}

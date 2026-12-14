@@ -572,8 +572,8 @@ fn current_command(pid: u32) -> CommandId {
 /// times: a PID alone may name an unrelated process once its own has exited.
 #[cfg(unix)]
 struct Stopping {
-    /// When the command itself started, or `None` if it had exited by the time
-    /// the processes were listed.
+    /// When the command itself started, or `None` once it is known to have
+    /// exited: it was not there to be listed, or it has been reaped.
     command_started: Option<String>,
     /// Start time by PID.
     descendants: HashMap<u32, String>,
@@ -614,7 +614,7 @@ fn signal_descendants(pid: u32, signal: nix::sys::signal::Signal) -> bool {
         // Nothing can be identified. A command with a record may have exited
         // and left its PID to another process, unless it has yet to be reaped;
         // one without is signalled as if it had started nothing.
-        return recorded.is_none() || is_unreaped_child(pid);
+        return recorded.is_none_or(|r| r.command_started.is_some() && is_unreaped_child(pid));
     };
     let started = table.iter().find(|p| p.pid == pid).map(|p| &p.started);
     let exited = recorded
@@ -756,12 +756,22 @@ fn forget_descendants(command: CommandId) {
     }
 }
 
+/// Note in the record of `command` that it has been reaped, so that its PID is
+/// not signalled again.
+#[cfg(unix)]
+fn mark_reaped(command: CommandId) {
+    if let Some(recorded) = STOPPING_DESCENDANTS.lock().unwrap().get_mut(&command) {
+        recorded.command_started = None;
+    }
+}
+
 /// Wait for what [`signal_descendants`] signalled for `command` to exit, so that
 /// mise does not report a task as stopped while it is still writing to the
 /// terminal. Gives up at `deadline`, which a command with piped output shares
 /// with the draining of its pipes.
 #[cfg(unix)]
 async fn wait_for_descendants(command: CommandId, deadline: Instant) {
+    mark_reaped(command);
     while has_stopping_descendants(command) && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -771,6 +781,7 @@ async fn wait_for_descendants(command: CommandId, deadline: Instant) {
 /// [`wait_for_descendants`], for a command run without a runtime.
 #[cfg(unix)]
 fn wait_for_descendants_blocking(command: CommandId, deadline: Instant) {
+    mark_reaped(command);
     while has_stopping_descendants(command) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(50));
     }
@@ -1766,17 +1777,24 @@ impl<'a> CmdLineRunner<'a> {
             // Kept past the leaders' exit: a shell that dies on SIGTERM leaves
             // RUNNING_PIDS while a child ignoring it keeps the group alive.
             let mut pids: HashSet<u32> = RUNNING_PIDS.lock().unwrap().keys().copied().collect();
-            // A command that has finished waiting is no longer running, but
-            // what it left behind is still recorded. Its PID may be another
-            // process's by now, so only what is recorded is signalled.
-            let retained: HashSet<u32> = STOPPING_DESCENDANTS
-                .lock()
-                .unwrap()
-                .keys()
-                .map(|command| command.0)
-                .filter(|pid| !pids.contains(pid))
-                .collect();
-            pids.extend(&retained);
+            // A command that has been reaped is no longer running, but what it
+            // left behind is still recorded. Its PID may be another process's
+            // by now, so only what is recorded is signalled. One not listed and
+            // not yet reaped is a raw command, signalled like the listed ones.
+            let retained: HashSet<u32> = {
+                let stopping = STOPPING_DESCENDANTS.lock().unwrap();
+                let unreaped = |pid| {
+                    stopping
+                        .get(&current_command(pid))
+                        .is_some_and(|recorded| recorded.command_started.is_some())
+                };
+                stopping
+                    .keys()
+                    .map(|command| command.0)
+                    .filter(|&pid| !pids.contains(&pid) && !unreaped(pid))
+                    .collect()
+            };
+            pids.extend(STOPPING_DESCENDANTS.lock().unwrap().keys().map(|c| c.0));
             let stop = |pid, signal| {
                 if retained.contains(&pid) {
                     signal_recorded(|command| command.0 == pid, signal);
