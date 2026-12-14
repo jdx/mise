@@ -542,7 +542,11 @@ impl RustPlugin {
             .arg("--default-toolchain")
             .arg("none")
             .arg("-y");
+        // rustup-init reports any `rustc` or `cargo` on PATH as an existing installation,
+        // including mise's own shims and proxies. mise keeps its rustup apart from any
+        // other one and leaves PATH alone, so there is nothing for that check to protect.
         cmd = apply_rustup_mirror_env(cmd, &config_env)
+            .env("RUSTUP_INIT_SKIP_PATH_CHECK", "yes")
             .env_values(tv.install_env())
             .envs(rustup_env(homes, &tv.version));
         if let Some(host) = settings.rust.default_host.as_ref() {
