@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# `merge = "union"` on a tracked entry: two machines that append to the same
+# file both keep their lines instead of pausing sync, on a machine that only
+# learned the setting from the repository too, while other files still conflict.
+require_cmd git
+export MISE_HISTORY_NOTIFY=false
+origin="$PWD/origin.git"
+git init -q --bare -b main "$origin"
+
+mkdir -p ~/notes "$MISE_CONFIG_DIR"
+echo start >~/notes/index
+echo start >~/.plain
+cat <<'EOF' >"$MISE_CONFIG_DIR/config.toml"
+[dotfiles]
+"~/notes" = { mode = "track", merge = "union" }
+"~/.plain" = { mode = "track" }
+EOF
+assert_succeed 'mise dot save'
+assert_succeed "mise dot origin set file://$origin --sync manual --yes"
+
+second="$(dirname "$HOME")/union-b"
+mkdir -p "$second"
+b() {
+  (
+    cd "$second" || exit
+    env HOME="$second" XDG_CONFIG_HOME="$second/.config" MISE_CONFIG_DIR="$second/.config/mise" \
+      MISE_STATE_DIR="$second/.local/state/mise" MISE_DATA_DIR="$second/.local/share/mise" \
+      MISE_CACHE_DIR="$second/.cache/mise" MISE_TRUSTED_CONFIG_PATHS="$second" mise "$@"
+  )
+}
+export second
+export -f b
+assert_succeed "b bootstrap --adopt file://$origin --yes"
+
+# ---- both machines append to the same file
+echo from-a >>~/notes/index
+assert_succeed 'mise dot save'
+assert_succeed 'mise dot sync'
+echo from-b >>"$second/notes/index"
+assert_succeed 'b dot save'
+assert_succeed 'b dot sync'
+assert_succeed 'b dot pull --yes'
+assert "cat $second/notes/index" "start
+from-b
+from-a"
+assert_succeed 'b dot sync'
+assert_succeed 'mise dot sync'
+assert_succeed 'mise dot pull --yes'
+assert "cat ~/notes/index" "start
+from-b
+from-a"
+assert "git --git-dir=$origin show main:home/notes/index" "start
+from-b
+from-a"
+
+# ---- A already holds B's line, so only another file has to be written there:
+# the merged repository tree must hold the union, not conflict markers
+printf 'one\ntwo\n' >>~/notes/index
+assert_succeed 'mise dot save'
+echo two >>"$second/notes/index"
+echo from-b-plain >"$second/.plain"
+assert_succeed 'b dot save'
+assert_succeed 'b dot sync'
+assert_succeed 'mise dot sync'
+assert_succeed 'mise dot pull --yes'
+assert "cat ~/.plain" from-b-plain
+assert_succeed 'mise dot sync'
+assert_not_contains "git --git-dir=$origin show main:home/notes/index" '<<<<<<<'
+assert_contains "git --git-dir=$origin show main:home/notes/index" one
+assert_succeed 'b dot sync --fetch-only'
+assert_succeed 'b dot pull --yes'
+assert "cat $second/notes/index" "$(cat ~/notes/index)"
+
+# ---- the setting can be added to an entry that is already tracked, and removed
+manifest="git --git-dir=$origin show main:.mise-history/manifest.json"
+assert_not_contains "$manifest | jq -c '.enrollment[] | select(.path == \"home/.plain\")'" union
+sed -i.bak 's|"~/.plain" = { mode = "track" }|"~/.plain" = { mode = "track", merge = "union" }|' "$MISE_CONFIG_DIR/config.toml"
+assert_succeed 'mise dot save'
+assert_succeed 'mise dot sync'
+assert_contains "$manifest | jq -c '.enrollment[] | select(.path == \"home/.plain\")'" union
+sed -i.bak 's|"~/.plain" = { mode = "track", merge = "union" }|"~/.plain" = { mode = "track" }|' "$MISE_CONFIG_DIR/config.toml"
+assert_succeed 'mise dot save'
+assert_succeed 'mise dot sync'
+assert_not_contains "$manifest | jq -c '.enrollment[] | select(.path == \"home/.plain\")'" union
+assert_succeed 'b dot sync --fetch-only'
+assert_succeed 'b dot pull --yes'
+
+# ---- a file without merge = "union" still pauses on a conflict
+echo a-plain >~/.plain
+assert_succeed 'mise dot save'
+assert_succeed 'mise dot sync'
+echo b-plain >"$second/.plain"
+assert_succeed 'b dot save'
+assert_succeed 'b dot sync --fetch-only'
+assert_fail 'b dot pull --yes' paused
+assert "cat $second/.plain" b-plain
+
+# ---- a later config layer cannot add encrypt to a union entry
+cat <<'EOF2' >"$MISE_CONFIG_DIR/config.local.toml"
+[dotfiles]
+"~/notes" = { mode = "track", encrypt = true }
+EOF2
+assert_contains 'mise dot paths 2>&1' 'cannot be combined with encrypt'

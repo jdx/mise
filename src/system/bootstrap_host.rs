@@ -161,6 +161,11 @@ impl BootstrapConfig for Config {
         Ok(view_map(&Config::get_tracked_config_files(self).await?))
     }
 
+    async fn get_tracked_config_files_and_unread(&self) -> Result<(host::ConfigMap, Vec<PathBuf>)> {
+        let tracked = Config::get_tracked_config_files_and_unread(self).await?;
+        Ok((view_map(&tracked.files), tracked.unread))
+    }
+
     fn without_environments(&self, environments: &[String]) -> Arc<dyn BootstrapConfig> {
         Config::without_environments(self, environments)
     }
@@ -170,7 +175,10 @@ pub fn register() {
     host::register(Host {
         config: || Box::pin(async { Ok(Config::get().await? as Arc<dyn BootstrapConfig>) }),
         reload_config: || {
-            Box::pin(async { Ok(Config::reset().await? as Arc<dyn BootstrapConfig>) })
+            Box::pin(async {
+                config::forget_tracked_parses();
+                Ok(Config::reset().await? as Arc<dyn BootstrapConfig>)
+            })
         },
         loaded_config: || config::is_loaded().then(|| Config::get_() as Arc<dyn BootstrapConfig>),
         environments_for_config_path: config::environments_for_config_path,

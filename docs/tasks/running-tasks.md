@@ -326,7 +326,8 @@ field changed meaning; new fields can appear without one.
 
 When tasks run in parallel, mise labels each output line with the task name
 (`prefix`). When only one task can run at a time (a single task, a chain of
-dependencies, or `--jobs 1`), it prints output directly (`interleave`). Choose a
+dependencies, or `--jobs 1`), it prints output directly (`interleave`).
+[`run` groups](#output-in-run-groups) don't count toward this. Choose a
 style with `--output`, `MISE_TASK_OUTPUT`, the
 [`task.output`](/configuration/settings.html#task.output) setting, or a task's
 [`output`](/tasks/task-configuration.html#output) property:
@@ -348,6 +349,31 @@ mise's messages. To make every task quiet without changing other mise commands,
 set [`task.quiet`](/configuration/settings.html#task.quiet) under `[settings]`.
 A task can also set its own `quiet` or `silent` property. The `quiet` output
 style is deprecated; use `--output interleave --quiet` instead.
+
+### Parallel `run` groups {#output-in-run-groups}
+
+mise picks the default style once per run, from the tasks you name and their
+dependencies, before any `run` step starts. Tasks started by
+`{ tasks = [...] }`, `{ task = ... }` and `{ parallel = [...] }` steps are not
+part of that choice. So `mise run ci` uses `interleave` here, although `lint` and
+`test` run at the same time: their lines are unlabelled and can mix, and both
+have stdin connected unless their [output must be redacted](#interactive-input).
+
+```toml
+[tasks.ci]
+run = [{ task = "fmt" }, { tasks = ["lint", "test"] }]
+```
+
+To label their lines, run `mise run --output prefix ci`, set
+[`task.output`](/configuration/settings.html#task.output) for the project, or set
+`output = "prefix"` on `lint` and `test`. `output` on `ci` does not apply to the
+named tasks it starts, but `{ parallel = [...] }` scripts are part of `ci` and do
+use it.
+
+```toml
+[settings]
+task.output = "prefix"
+```
 
 ### Only what failed {#summary-output}
 
@@ -418,7 +444,8 @@ their runs leave no log (and remove the one an earlier run left).
 
 Unless a task is `interactive` or `raw`, stdin is connected only with
 `interleave` output: the default for a single task, a sequential chain, or
-`--jobs 1`, or when you pass `--output interleave`. With other output styles,
+`--jobs 1` (including the tasks their [`run` groups](#output-in-run-groups)
+start), or when you pass `--output interleave`. With other output styles,
 including `prefix`, the default when tasks run in parallel, stdin is not
 connected. It is also not connected when output must be redacted: when the task
 receives [secrets](/tasks/task-configuration.html#secrets), or when the config

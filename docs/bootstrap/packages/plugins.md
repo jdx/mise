@@ -88,8 +88,9 @@ mise bootstrap packages prune --manager vscode --dry-run
 mise removes only packages it saw change from missing to installed when it
 installed them through the plugin. Packages that were already present, or that
 you installed yourself, are never removed. Prune also keeps packages declared
-by the current configuration or any trusted config file mise tracks. Deleting
-an entry alone does not uninstall anything.
+by the current configuration or any trusted config file mise tracks, and fails
+while a tracked config [cannot be read](/bootstrap/packages/#import-and-prune).
+Deleting an entry alone does not uninstall anything.
 
 To write a plugin, including uninstall support for prune, see the
 [package manager plugin guide](/package-plugin-development.html).

@@ -327,6 +327,34 @@ the last successful application. A few conflicts cannot be resolved with
 variants, or histories with several Git merge bases. For those, `status`
 prints Git commands to run in a separate clone.
 
+### Keep both sides of append-only files {#union-merge}
+
+Sync already merges changes to different lines of a file. Two machines that
+each add a line at the end of the same file changed the same place, so that is a
+conflict. For files where the right answer is always to keep both lines, such as
+an index, a list, or a log, set `merge = "union"` on the tracked entry:
+
+```toml
+[dotfiles]
+"~/.config/app/notes" = { mode = "track", merge = "union" }
+```
+
+When both sides changed the same lines, sync keeps this side's lines followed by
+the other's and does not pause. On a directory, it applies to every file in it.
+
+Use it only where that result is valid. An edited line comes out as both
+versions, and a line one side edited while the other removed it stays. In
+structured files such as JSON or TOML, the result can be invalid or repeat a
+key.
+
+These still pause sync: binary files, symlinks, a file deleted on one side and
+changed on the other, and a file both machines created independently, which has
+no common version to merge from. `merge = "union"` cannot be combined with
+`encrypt`.
+
+The setting travels with the entry to your other machines. Upgrade mise on all of
+them before you set it: an older mise cannot read the shared entry.
+
 ### Conflict notifications {#conflict-notifications}
 
 mise shows a desktop notification when a sync conflict pauses sharing, and

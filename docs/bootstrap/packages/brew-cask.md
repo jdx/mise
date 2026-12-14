@@ -277,7 +277,8 @@ Homebrew's. Casks whose Homebrew version is `latest` are skipped, and
 [`mise bootstrap packages prune --manager brew-cask`](/cli/bootstrap/packages/prune.html)
 removes only casks that mise installed and that are unchanged since. It keeps
 every cask declared in the current configuration or any trusted config file
-mise tracks:
+mise tracks, and fails while a tracked config
+[cannot be read](/bootstrap/packages/#import-and-prune):
 
 ```sh
 mise bootstrap packages prune --manager brew-cask --dry-run

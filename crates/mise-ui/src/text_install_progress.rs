@@ -684,10 +684,13 @@ impl State {
     }
 
     pub(super) fn summary(&self, now: Instant) -> String {
-        format!("{} · {}", self.bar(), self.summary_text(now))
+        format!("{} · {}", self.bar(), self.summary_text(now, &[]))
     }
 
-    pub(super) fn summary_text(&self, now: Instant) -> String {
+    /// `changed` names the tools behind the first count. When other counts
+    /// follow it the names go right after that count: at the end of the line
+    /// they read as the tools that failed or were already installed.
+    pub(super) fn summary_text(&self, now: Instant, changed: &[&str]) -> String {
         let installed = self.count(Outcome::Installed);
         let skipped = self.count(Outcome::Skipped);
         let failed = self.count(Outcome::Failed);
@@ -696,6 +699,15 @@ impl State {
             self.action.past(),
             tool_noun(installed)
         );
+        let names = if changed.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", changed.join(", "))
+        };
+        let names_last = skipped == 0 && failed == 0;
+        if !names_last {
+            result.push_str(&names);
+        }
         if skipped > 0 {
             result.push_str(&format!(" · {skipped} already installed"));
         }
@@ -703,6 +715,9 @@ impl State {
             result.push_str(&format!(" · {failed} failed"));
         }
         result.push_str(&format!(" in {}", elapsed(self.started, now)));
+        if names_last {
+            result.push_str(&names);
+        }
         result
     }
 }

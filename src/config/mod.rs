@@ -1806,16 +1806,10 @@ impl Config {
             BTreeMap::<PathBuf, settings::IdiomaticVersionFileSettings>::new();
         let require_trust_before_detection =
             Settings::get().paranoid.config() && !Settings::safe_mode();
-        // Only the setting applies here: the persisted ignore list counts a path it cannot
-        // resolve as ignored, which every unreadable one is.
-        unread.extend(
-            Tracker::list_unreadable()?
-                .into_iter()
-                .filter(|path| !config_file::is_config_ignored_via_setting(path)),
-        );
-        // A file that is gone needs nothing kept for it.
+        // A file that is gone needs nothing kept for it. One that cannot be looked up is
+        // not known to be gone.
         let mut skip_unread = |path: &PathBuf| {
-            if path.exists() {
+            if path.exists() || tracking::is_unreadable(path) {
                 unread.push(path.clone());
             }
         };
@@ -1970,6 +1964,15 @@ impl Config {
             }
             if let Some(stamp) = stamp.filter(|_| !uncacheable) {
                 TRACKED_PARSES.lock().unwrap().insert(path, (stamp, parsed));
+            }
+        }
+        // Listed after the configs are read, so one that stops being searchable meanwhile
+        // is not missed by both scans. Only the setting applies here. The persisted ignore list
+        // counts a path it cannot resolve as ignored, and whether `trusted_config_paths`
+        // overrides a recorded ignore cannot be checked for one either.
+        for path in Tracker::list_unreadable()? {
+            if !config_file::is_config_ignored_via_setting(&path) && !unread.contains(&path) {
+                unread.push(path);
             }
         }
         Ok(TrackedConfigFiles {
@@ -12007,6 +12010,12 @@ struct TrackedFailure {
 /// Tracked configs whose failed `include` this process has already reported.
 static REPORTED_INCLUDE_FAILURES: Lazy<std::sync::Mutex<HashSet<PathBuf>>> =
     Lazy::new(Default::default);
+/// Read every tracked config again, for a caller that must see it as it is now: a file can
+/// stop being readable, or change, without its size or modification time changing.
+pub(crate) fn forget_tracked_parses() {
+    TRACKED_PARSES.lock().unwrap().clear();
+}
+
 static TRACKED_PARSES: Lazy<std::sync::Mutex<HashMap<PathBuf, TrackedParse>>> =
     Lazy::new(Default::default);
 

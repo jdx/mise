@@ -521,6 +521,7 @@ fn expand_group(
             autosave: None,
             encrypt: None,
             allow_plaintext: None,
+            merge: None,
             variants: None,
             enabled: None,
             remove_empty: None,
