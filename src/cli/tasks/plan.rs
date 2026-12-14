@@ -46,7 +46,7 @@ pub(super) struct TasksPlan {
     #[usage()]
     pub args: Vec<String>,
 
-    /// Arguments for the task; `:::` starts the next task
+    /// Arguments after `--`, passed to every task named
     #[usage(hide = true, double_dash = "required")]
     pub args_last: Vec<String>,
 
@@ -82,13 +82,16 @@ impl TasksPlan {
     }
 }
 
+/// The call as it could be typed, quoted so that an argument with a space or an empty one
+/// stays one argument.
 fn call(task: &PlannedTask) -> String {
-    task.env
+    let words = task
+        .env
         .iter()
         .map(|(k, v)| format!("{k}={v}"))
         .chain([task.name.clone()])
-        .chain(task.args.iter().cloned())
-        .join(" ")
+        .chain(task.args.iter().cloned());
+    shell_words::join(words)
 }
 
 fn display(plan: &TaskPlan) -> Result<()> {

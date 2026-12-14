@@ -263,7 +263,8 @@ that the list is empty before relying on the plan being complete. A declaration
 is unresolved when it uses a <span v-pre>`{{usage.*}}`</span> value the call does not set, or when
 it is a templated `run` entry in a task whose `env` mise has to evaluate when
 the task runs: a template, a `$VAR`, a file or a script. Plain `KEY = "text"`
-values are applied, as are those of the task whose `run` started it.
+values are applied, as are those of the task whose `run` started it. A `run`
+entry whose template calls `exec()` is unresolved too.
 
 No task runs and no tool is installed. Config files load as they do for every
 mise command, so `[env]` and the templates in them are evaluated. The plan does

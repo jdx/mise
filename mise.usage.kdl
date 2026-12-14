@@ -8169,7 +8169,7 @@ See https://mise.jdx.dev/tasks/architecture.html#plan-a-run
         flag "-h --help" help="Print help" action=help builtin=#true
         arg <TASK> help="Task to plan; separate several tasks with `:::`" double_dash=automatic
         arg "[ARGS]…" help="Arguments for the task; `:::` starts the next task" required=#false var=#true
-        arg "[-- ARGS_LAST]…" help="Arguments for the task; `:::` starts the next task" required=#false var=#true hide=#true
+        arg "[-- ARGS_LAST]…" help="Arguments after `--`, passed to every task named" required=#false var=#true hide=#true
         example "mise tasks plan build" help="Show the tasks \"build\" would run, with their sources and outputs"
         example "mise tasks plan --json deploy staging" help="Print the plan of \"deploy staging\" as JSON"
         example "mise tasks plan lint ::: test" help="Plan a run of two tasks"

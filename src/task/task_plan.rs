@@ -19,7 +19,7 @@ use crate::task::{
     Deps, RunEntry, RunEntryExt, Task, TaskEdgeKind, TaskKey, TaskOutputs, TaskRunPhase,
     dep_has_usage_ref, parse_usage_values_for_inspection, resolve_task_pattern, task_key,
 };
-use crate::tera::{contains_template_syntax, get_tera};
+use crate::tera::{contains_template_syntax, get_tera_without_exec};
 
 /// The version of the JSON `mise tasks plan --json` prints. It goes up when a field changes
 /// meaning or goes away; new fields do not change it.
@@ -290,6 +290,10 @@ async fn run_entry_tasks(
 ) -> Result<Vec<(usize, Vec<Task>)>> {
     let mut tera = None;
     let mut out = vec![];
+    // A task with a `file` runs the file, not its `run`.
+    if task.file.is_some() {
+        return Ok(out);
+    }
     for (step, raw) in task.run().iter().enumerate() {
         let rendered;
         let entry = if raw.has_tera_template() {
@@ -320,7 +324,9 @@ async fn run_entry_tasks(
                     all.extend(env);
                     ctx.insert("env", &all);
                 }
-                tera = Some((get_tera(task.config_root.as_deref()), ctx));
+                // Without `exec()`: planning runs no command, so an entry that calls it is
+                // unresolved.
+                tera = Some((get_tera_without_exec(task.config_root.as_deref()), ctx));
             }
             let (tera, ctx) = tera.as_mut().expect("set above");
             match raw.render(tera, ctx) {
