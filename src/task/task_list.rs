@@ -305,10 +305,10 @@ fn err_no_scoped_task(
     }
     let mut err_msg = format!("no {}task {} found", globals.qualifier(), style::ered(name));
     if let Some(path) = non_executable {
+        // No command to run: for a global task file it would not help here.
         err_msg.push_str(&format!(
-            "\n\nA non-executable file exists at {}. If it is a project task rather than a global one, it has to be executable. {}",
-            display_path(&path),
-            file::make_executable_hint(&path)
+            "\n\nA non-executable file exists at {}. mise only loads project task files that are executable.",
+            display_path(&path)
         ));
     }
     let similar = similar_tasks(name, tasks);
