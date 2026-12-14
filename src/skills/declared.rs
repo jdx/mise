@@ -1562,7 +1562,7 @@ pub async fn upgrade_declared(
 /// Move one skill, returning whether it moved, or would. `moved` are the
 /// groups this run has already moved, or would.
 async fn upgrade(
-    config: &Config,
+    config: &Arc<Config>,
     declaration: &Declaration,
     moved: &[&str],
     cutoff: Option<Timestamp>,
@@ -1605,6 +1605,13 @@ async fn upgrade(
     let fetched = fetch(declaration, Some(pin), None, None, pr.as_ref())
         .await
         .inspect_err(|_| pr.finish_with_icon("not upgraded".into(), ProgressIcon::Error))?;
+    // Other projects may share the entry, so their patches and frontmatter
+    // changes must apply at the new commit before it moves.
+    if let Some(path) = lockfile.filter(|_| shared) {
+        check_shared_changes(config, declaration, path, &fetched.pin, pr.as_ref())
+            .await
+            .inspect_err(|_| pr.finish_with_icon("not upgraded".into(), ProgressIcon::Error))?;
+    }
     // written even where `tool_config.locked` keeps installs from doing so
     if let Some(path) = lockfile {
         let entry = declaration.lock_entry(&fetched);
@@ -1627,6 +1634,41 @@ async fn upgrade(
     declaration.remember(&fetched.pin, true)?;
     pr.finish_with_message(format!("upgraded {change}"));
     Ok(true)
+}
+
+/// Apply, at `pin`, the changes of every other project that shares
+/// `declaration`'s entry in the lockfile at `path`. Without
+/// `[monorepo].config_roots` those projects cannot be found, and there is
+/// nothing to check.
+async fn check_shared_changes(
+    config: &Arc<Config>,
+    declaration: &Declaration,
+    path: &Path,
+    pin: &Pin,
+    pr: &dyn SingleReport,
+) -> Result<()> {
+    if let Err(err) = config.monorepo_config_root_dirs(None) {
+        debug!(
+            "not checking other projects' changes to skill {}: {err:#}",
+            declaration.name
+        );
+        return Ok(());
+    }
+    let files = config.monorepo_lockfile_union().await?.config_files;
+    let writers = entries(config, &files, true, false, |p| writes(config, p, path))?;
+    let alike = writers.iter().filter(|d| {
+        d.config != declaration.config
+            && !d.is_group()
+            && d.decl.changes_files()
+            && d.lock_key() == declaration.lock_key()
+    });
+    for other in alike.unique_by(|d| &d.config) {
+        let files = other
+            .stored(pin)
+            .ok_or_else(|| eyre!("skill {} is not in the store", other.name))?;
+        other.patch(files, pr)?;
+    }
+    Ok(())
 }
 
 fn change(current: Option<&Pin>, pin: &Pin) -> String {

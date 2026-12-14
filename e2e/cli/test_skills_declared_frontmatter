@@ -101,3 +101,34 @@ skill bare '---\nname: bare\n---\n'
 assert_succeed "cd packages/a && mise skills upgrade"
 assert_succeed "cd packages/b && MISE_LOCKED=1 mise install && mise skills sync"
 assert_contains "cat packages/b/.agents/skills/bare/SKILL.md" "disable-model-invocation: true"
+
+# The same goes for a skill each project declares on its own.
+cd ../project || exit 1
+mkdir -p ../single/packages/a ../single/packages/b
+cp ../monorepo/mise.toml ../single/
+cd ../single || exit 1
+for package in a b; do
+  printf '[skills.pdf]\nsource = "git::file://%s"\nref = "main"\n' "$repo" >"packages/$package/mise.toml"
+done
+echo 'frontmatter = { disable-model-invocation = true }' >>packages/b/mise.toml
+assert_succeed "mise lock"
+cp mise.lock mise.lock.before
+
+skill pdf '# no frontmatter\n'
+assert_fail "cd packages/a && mise skills upgrade" "could not change the frontmatter of skill pdf"
+assert "cmp mise.lock mise.lock.before"
+
+skill pdf '---\nname: pdf\n---\nnew\n'
+assert_succeed "cd packages/a && mise skills upgrade"
+assert_succeed "cd packages/b && MISE_LOCKED=1 mise install && mise skills sync"
+assert_contains "cat packages/b/.agents/skills/pdf/SKILL.md" "disable-model-invocation: true"
+
+# One key cannot be both set and removed, which the schema cannot say.
+cd ../project || exit 1
+cat >mise.toml <<'EOF'
+[skills.pdf]
+source = "github:anthropics/skills"
+frontmatter = { model = "m" }
+frontmatter_remove = ["model"]
+EOF
+assert_fail "mise skills ls" "both sets and removes the frontmatter key"

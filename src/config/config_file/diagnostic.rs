@@ -74,6 +74,9 @@ pub struct MiseDiagnostic {
     message: String,
     /// Pre-rendered miette output for rich display
     rendered: String,
+    /// What is wrong with a TOML file, which `message` leaves to the snippet.
+    #[cfg(test)]
+    pub(super) detail: String,
 }
 
 impl fmt::Display for MiseDiagnostic {
@@ -89,7 +92,12 @@ impl MiseDiagnostic {
     pub(crate) fn new<D: Diagnostic + Send + Sync + 'static>(diagnostic: D) -> Self {
         let message = diagnostic.to_string();
         let rendered = format!("{:?}", miette::Report::new(diagnostic));
-        MiseDiagnostic { message, rendered }
+        MiseDiagnostic {
+            message,
+            rendered,
+            #[cfg(test)]
+            detail: String::new(),
+        }
     }
 
     /// Get the pre-rendered miette output
@@ -419,6 +427,8 @@ pub(crate) fn toml_parse_error(err: &toml::de::Error, source: &str, path: &Path)
     }
 
     let help = backslash_help(source, &span, &message);
+    #[cfg(test)]
+    let detail = message.clone();
     let diagnostic = TomlParseError {
         // miette prints this name above the snippet, so its control characters are escaped.
         src: NamedSource::new(display_path_escaped(path), source.to_string()),
@@ -427,7 +437,10 @@ pub(crate) fn toml_parse_error(err: &toml::de::Error, source: &str, path: &Path)
         help,
     };
 
-    eyre::Report::new(MiseDiagnostic::new(diagnostic))
+    let report = MiseDiagnostic::new(diagnostic);
+    #[cfg(test)]
+    let report = MiseDiagnostic { detail, ..report };
+    eyre::Report::new(report)
 }
 
 #[cfg(test)]
