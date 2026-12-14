@@ -64,3 +64,16 @@ mise -C node-project install node
 mise -C node-project use -g npm:cowsay@1.3.0
 assert_not_contains "cat '$MISE_CONFIG_DIR/mise.lock'" "cowsay"
 assert_fail "compgen -G '$MISE_DATA_DIR/installs/npm-cowsay/1.3.0~aube~*'"
+
+# A folder linked into `conf.d` is its own root, also when a new file in it is
+# written through the path outside `conf.d`.
+export MISE_CONFIG_DIR="$HOME/fragment-global"
+mkdir -p "$MISE_CONFIG_DIR/conf.d" "$HOME/fragment"
+ln -s "$HOME/fragment" "$MISE_CONFIG_DIR/conf.d/tools"
+printf '[tool_config]\nlocked = true\n' >"$HOME/fragment/mise.toml"
+echo 'lockfile_version = 5' >"$HOME/fragment/mise.local.lock"
+echo 'lockfile_version = 5' >"$MISE_CONFIG_DIR/mise.local.lock"
+echo 'lockfile_version = 5' >"$HOME/fragment/mise.lock"
+echo 'lockfile_version = 5' >"$MISE_CONFIG_DIR/mise.lock"
+mise -C node-project use -p "$HOME/fragment/mise.local.toml" npm:cowsay@1.2.0
+assert_fail "compgen -G '$MISE_DATA_DIR/installs/npm-cowsay/1.2.0~aube~*'"
