@@ -95,6 +95,7 @@ impl Link {
             if !file::is_symlink_to(&target, &path) {
                 if target.exists() {
                     if self.force {
+                        crate::tool_uninstall_hooks::forget_replaced(&target);
                         remove_all(&target)?;
                     } else {
                         return Err(eyre!(

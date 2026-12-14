@@ -6614,9 +6614,12 @@ pub trait Backend: Debug + Send + Sync {
             // the old files, so that a failed replacement is not left holding it.
             let install_path = tv.install_path();
             let record = crate::tool_uninstall_hooks::record_of(&install_path);
-            self.uninstall_version_unlocked(&ctx.config, &tv, ctx.pr.as_ref(), false)
-                .await?;
+            let removed = self
+                .uninstall_version_unlocked(&ctx.config, &tv, ctx.pr.as_ref(), false)
+                .await;
+            // Also when it failed only after the files were gone.
             crate::tool_uninstall_hooks::forget_removed(&record, &install_path);
+            removed?;
             ctx.pr.next_operation();
         }
 

@@ -308,7 +308,7 @@ A failing command warns and does not stop the removal. Safe mode skips them.
 can show a command that project has changed since it last installed the version.
 A reinstall such as `mise install --force` does not run them. While one removal
 is running a version's commands, another removal of the same version, including
-one a command starts itself, does not run them.
+one a command starts itself, fails and leaves the version in place.
 
 ## Next steps {#next-steps}
 

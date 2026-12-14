@@ -225,12 +225,14 @@ assert "test -e a/sourced"
 # a command that removes its own version again does not run a second time
 cat <<'EOF2' >a/mise.toml
 [tools]
-dummy = { version = "1.0.0", preuninstall = 'echo NESTED >>"$MISE_CONFIG_ROOT/ran"; mise uninstall dummy@1.0.0' }
+dummy = { version = "1.0.0", preuninstall = 'echo NESTED >>"$MISE_CONFIG_ROOT/ran"; mise uninstall dummy@1.0.0 || echo REFUSED >>"$MISE_CONFIG_ROOT/ran"; test -d "$MISE_TOOL_INSTALL_PATH" && echo STILL >>"$MISE_CONFIG_ROOT/ran"' }
 EOF2
 rm -f a/env.sh
 (cd a && mise trust && mise install)
 assert_succeed "cd a && mise uninstall dummy@1.0.0"
-assert "cat a/ran" "NESTED"
+assert "cat a/ran" "NESTED
+REFUSED
+STILL"
 
 # --no-config runs no recorded command
 cat <<'EOF2' >a/mise.toml
@@ -239,3 +241,57 @@ dummy = { version = "1.0.0", postuninstall = 'echo "NO-CONFIG"' }
 EOF2
 (cd a && mise trust && mise install)
 assert_not_contains "cd a && mise --no-config uninstall dummy@1.0.0 2>&1" "NO-CONFIG"
+
+# a version override does not hide the file that declares the command
+cat <<'EOF2' >a/mise.toml
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "OVERRIDDEN"' }
+EOF2
+(cd a && mise trust && MISE_DUMMY_VERSION=1.0.0 mise install)
+printf '[tools]\n' >a/mise.toml
+(cd a && mise trust)
+assert_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "OVERRIDDEN"
+
+# naming the version on the command line still records what its config declares, and a
+# preview that names it reads the config rather than the record
+cat <<'EOF2' >mise.toml
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "NAMED-INSTALL"' }
+EOF2
+mise trust
+mise install dummy@1.0.0
+assert_contains "mise uninstall --dry-run dummy@1.0.0 2>&1" "Would run postuninstall hook of"
+cat <<'EOF2' >mise.toml
+[tools]
+EOF2
+assert_contains "mise uninstall dummy@1.0.0 2>&1" "NAMED-INSTALL"
+
+# another file's pin does not hide that the declaring one withdrew its command, its
+# `tools = true` env reaches the command, and its scripts run once
+cat <<'EOF2' >a/mise.toml
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "HIDDEN"' }
+EOF2
+(cd a && mise trust && mise install)
+cat <<'EOF2' >a/mise.toml
+[tools]
+dummy = "1.0.0"
+EOF2
+printf '[tools]\ndummy = "2.0.0"\n' >a/mise.local.toml
+(cd a && mise trust mise.toml && mise trust mise.local.toml)
+assert_not_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "HIDDEN"
+rm a/mise.local.toml
+cat <<'EOF2' >a/mise.toml
+[env]
+_.source = "./env.sh"
+FROM_TOOLS = { value = "tools-env", tools = true }
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "GOT=$FROM_TOOLS"' }
+EOF2
+cat <<'EOF2' >a/env.sh
+echo ran >>"${BASH_SOURCE[0]%/*}/sources"
+EOF2
+(cd a && mise trust && mise install)
+rm -f a/sources
+assert_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "GOT=tools-env"
+assert "wc -l <a/sources | tr -d ' '" "1"

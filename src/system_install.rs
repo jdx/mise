@@ -153,8 +153,11 @@ pub(crate) async fn install<B: Backend + ?Sized>(
     );
     let replace = ctx.force;
     let config = ctx.config.clone();
-    let mut installed = backend.install_version(ctx, staged).await?;
-    crate::tool_uninstall_hooks::discard(&installed.install_path());
+    let staging = staged.install_path();
+    let result = backend.install_version(ctx, staged).await;
+    // Whether or not it succeeded: nothing stays at the staging path.
+    crate::tool_uninstall_hooks::discard(&staging);
+    let mut installed = result?;
     let manifest_path = stage.path().join(".mise-installs.toml");
     install_state::write_backend_meta_to(tv.ba(), &manifest_path)?;
     let request = Request::Install {

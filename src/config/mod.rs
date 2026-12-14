@@ -768,11 +768,6 @@ impl Config {
             .collect())
     }
 
-    /// [`Self::env_uncached`] with everything resolution found, such as unset keys.
-    pub(crate) async fn env_results_uncached(self: &Arc<Self>) -> Result<EnvResults> {
-        self.load_env(false).await
-    }
-
     pub async fn env_with_sources(self: &Arc<Self>) -> eyre::Result<&EnvWithSources> {
         self.env_with_sources
             .get_or_try_init(async || Ok(self.env_results().await?.env.clone()))
@@ -1379,6 +1374,8 @@ impl Config {
                 for cf in config.config_files.values() {
                     cf.set_template_env(&env);
                 }
+                // Kept, so that nothing asking this config again reruns its scripts.
+                let _ = config.env.set(env);
             }
             Err(err) if best_effort => {
                 warn!("failed to resolve env of {}: {err:#}", display_path(dir));
