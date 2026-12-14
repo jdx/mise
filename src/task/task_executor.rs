@@ -2863,12 +2863,13 @@ impl TaskExecutor {
         };
         // A retry decided before another task failed starts no command once the run is
         // stopping for that failure. It fails like the attempt before it, not as an
-        // interruption: the task ran, and its cleanup and history still apply.
-        if retry
-            && !allow_during_interruption
-            && !self.continue_on_error
-            && !self.failed_tasks.lock().unwrap().is_empty()
-        {
+        // interruption: the task ran, and its cleanup and history still apply. A failure
+        // between this check and the spawn is caught once the command is registered, and
+        // the command is stopped as the failure's sweep stops the others.
+        let failed_tasks = self.failed_tasks.clone();
+        let stops_retry = retry && !allow_during_interruption && !self.continue_on_error;
+        let retry_stopped = move || stops_retry && !failed_tasks.lock().unwrap().is_empty();
+        if retry_stopped() {
             bail!("not retried: the run is stopping because another task failed");
         }
         if let Some(on_spawn) = on_spawn {
@@ -3251,6 +3252,7 @@ impl TaskExecutor {
         let result = cmd
             // Cleanup the run owes keeps running when another task fails.
             .spare_from_failure_kill(allow_during_interruption)
+            .stop_once_registered_if(retry_stopped)
             .with_on_spawn(move || spawned_log.mark_spawned(logs_output))
             .execute_async_with_cancel_check(|| {
                 !allow_during_interruption && crate::ui::ctrlc::is_cancelled()
