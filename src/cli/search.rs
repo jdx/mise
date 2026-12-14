@@ -332,7 +332,7 @@ fn backend_homepage_url(prefix: &str, slug: &str) -> Option<String> {
                 None => format!("https://{}", packslip::model::project_host(&project)),
             }
         }
-        "asdf" | "github" | "spm" | "vfox" => format!("https://github.com/{slug}"),
+        "asdf" | "github" | "spinel" | "spm" | "vfox" => format!("https://github.com/{slug}"),
         "gitlab" => format!("https://gitlab.com/{slug}"),
         "forgejo" => format!("https://codeberg.org/{slug}"),
         "core" => format!("https://mise.jdx.dev/lang/{slug}.html"),
@@ -404,6 +404,7 @@ mod tests {
             ("aqua:o/r/cmd", "https://github.com/o/r"),
             ("github:o/r[bin=x]", "https://github.com/o/r"),
             ("gitlab:o/r", "https://gitlab.com/o/r"),
+            ("spinel:o/r", "https://github.com/o/r"),
             ("forgejo:o/r", "https://codeberg.org/o/r"),
             ("asdf:https://example.com/p", "https://example.com/p"),
             ("gem:bundler", "https://rubygems.org/gems/bundler"),

@@ -174,6 +174,7 @@ export default {
         return repo ? `https://github.com/${owner}/${repo}` : "";
       },
       pipx: (slug) => `https://pypi.org/project/${slug}`,
+      spinel: (slug) => `https://github.com/${slug}`,
       spm: (slug, options) =>
         slug.startsWith("http")
           ? slug
