@@ -98,24 +98,34 @@ pub fn load_into_docker(image_dir: &Path, tag: &str) -> Result<()> {
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let mut msg = format!(
-            "`docker load` failed ({}): {}. Ensure the docker daemon is running and \
-             your user has access to the socket.",
-            out.status,
-            stderr.trim()
-        );
-        // A write error here is usually the broken pipe caused by docker
-        // dying (so docker's stderr is the real cause), but if it's something
-        // else — e.g. a layer failed to decompress — surface it too so the
-        // truncated-archive error from docker doesn't mask the root cause.
-        if let Err(e) = &write_result {
-            msg.push_str(&format!("\n(while writing archive: {e})"));
-        }
-        bail!(msg);
+        bail!(load_failure(
+            &out.status.to_string(),
+            &stderr,
+            write_result.as_ref().err()
+        ));
     }
     // docker succeeded — don't swallow a writer error if one somehow occurred.
     write_result?;
     Ok(())
+}
+
+/// The message for a `docker load` that exited with `status`.
+fn load_failure(status: &str, stderr: &str, write_error: Option<&eyre::Report>) -> String {
+    let mut msg = format!(
+        "`docker load` failed ({status}): {}. Ensure the docker daemon is running and \
+         your user has access to the socket.",
+        stderr.trim()
+    );
+    // A write error here is usually the broken pipe caused by docker
+    // dying (so docker's stderr is the real cause), but if it's something
+    // else — e.g. a layer failed to decompress — surface it too so the
+    // truncated-archive error from docker doesn't mask the root cause.
+    // The whole chain: the cause, such as a layer over the extract_max_ratio
+    // limit, is below the context that names the layer.
+    if let Some(e) = write_error {
+        msg.push_str(&format!("\n(while writing archive: {e:#})"));
+    }
+    msg
 }
 
 fn write_docker_archive<W: Write>(
@@ -310,6 +320,33 @@ mod tests {
         let mut got = Vec::new();
         out.read_to_end(&mut got).unwrap();
         assert_eq!(got, data);
+    }
+
+    /// docker rejects the archive a failed writer cut short, and its error must
+    /// not be the only one shown.
+    #[test]
+    fn load_failure_names_why_the_archive_was_cut_short() {
+        let td = tempfile::tempdir().unwrap();
+        let blob = td.path().join("blob.tar");
+        std::fs::write(&blob, [0u8; 64]).unwrap();
+        let err = decompress_blob(
+            &blob,
+            &mut tempfile::tempfile().unwrap(),
+            &mut ExtractLimit::of(16),
+        )
+        .wrap_err("decompressing layer sha256:abc")
+        .unwrap_err();
+
+        let msg = load_failure("exit status: 1", "unexpected EOF\n", Some(&err));
+        assert!(msg.contains("`docker load` failed (exit status: 1): unexpected EOF."));
+        assert!(
+            msg.ends_with(
+                "\n(while writing archive: decompressing layer sha256:abc: unpacked size \
+                 exceeds 16 bytes, the limit set by the extract_max_ratio setting)"
+            ),
+            "{msg}"
+        );
+        assert!(!load_failure("exit status: 1", "", None).contains("while writing"));
     }
 
     #[test]
