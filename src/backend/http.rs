@@ -32,7 +32,7 @@ use eyre::{Result, WrapErr, bail};
 use mise_util::redactions::{strip_credentials_in_value, strip_url_credentials_in_value};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -417,6 +417,131 @@ fn header_map(
         }
     }
     Ok(headers)
+}
+
+/// The options that name a URL the http backend sends `headers` to.
+const URL_OPTIONS: [&str; 4] = [
+    "url",
+    "checksum_url",
+    "version_list_url",
+    "version_date_url",
+];
+
+/// Every URL option of `opts`, as written: at the top level, in a `platforms` table, and under
+/// a flat (`platforms_linux_x64_url`) or dotted (`platforms.linux-x64.url`) platform key.
+fn url_options(opts: &ToolVersionOptions) -> Vec<&str> {
+    let is_platform_key = |key: &str| {
+        key.starts_with("platform")
+            && URL_OPTIONS.iter().any(|name| {
+                key.strip_suffix(name)
+                    .is_some_and(|rest| rest.ends_with(['_', '.']))
+            })
+    };
+    let mut urls = vec![];
+    for (key, value) in &opts.opts {
+        match value {
+            toml::Value::String(url)
+                if URL_OPTIONS.contains(&key.as_str()) || is_platform_key(key) =>
+            {
+                urls.push(url.as_str());
+            }
+            toml::Value::Table(platforms) if key == "platforms" || key == "platform" => {
+                urls.extend(
+                    platforms
+                        .values()
+                        .filter_map(toml::Value::as_table)
+                        .flatten()
+                        .filter(|(key, _)| URL_OPTIONS.contains(&key.as_str()))
+                        .filter_map(|(_, url)| url.as_str()),
+                );
+            }
+            _ => {}
+        }
+    }
+    urls
+}
+
+/// The origin a URL option names, read from its text. The option is not rendered for this: a
+/// template can run a command, and what config load substituted is in the text already. `None`
+/// when a template tag starts before the host ends, and for a URL with no host (`file://`).
+fn url_option_origin(template: &str) -> Option<url::Origin> {
+    let literal = template.split('{').next().unwrap_or_default();
+    if literal.len() < template.len() {
+        let (_, rest) = literal.split_once("://")?;
+        if !rest.contains(['/', '?', '#']) {
+            return None;
+        }
+    }
+    let origin = url::Url::parse(literal).ok()?.origin();
+    origin.is_tuple().then_some(origin)
+}
+
+/// Which of a tool's URLs its `headers` are sent to.
+///
+/// Options are layered per key. A registry tool whose config sets a `url` on a private mirror
+/// and the `headers` to fetch it keeps the registry's `version_list_url`, `version_date_url`
+/// and `checksum_url`, and the registry's download too where the entry has a `url` per
+/// platform, which wins over a top-level one. Those are public hosts the config never names,
+/// and the headers are a credential for the mirror.
+///
+/// So once a tool sets a URL option of its own, a URL that is still the registry's gets the
+/// headers only on the origin of a URL the tool set. A tool that sets none has headers that can
+/// only be for the registry's URLs, and a tool with no registry entry wrote every URL itself:
+/// both send them to every URL. Redirects are not decided here; `headers_forward` is.
+///
+/// The registry's URLs are told apart by value, not by `ToolOptionSource`: the config layer of
+/// `Config::resolve_tool_opts_with_overrides` is a request's effective options, which repeat
+/// the registry's under its own source.
+#[derive(Debug)]
+enum HeaderScope {
+    /// Every URL of the tool.
+    All,
+    /// The URLs the tool set, and the registry's on one of `origins`.
+    OwnUrls {
+        /// The registry's URL options, as stored and as [`ToolVersionOptions::literal`]
+        /// reads them, since the backend reads some options one way and some the other.
+        registry_urls: HashSet<String>,
+        origins: Vec<url::Origin>,
+    },
+}
+
+impl HeaderScope {
+    /// The scope for `opts`, a tool's effective options, over `registry`, the options its
+    /// registry entry has for this backend.
+    fn new(opts: &ToolVersionOptions, registry: &ToolVersionOptions) -> Self {
+        let literal = registry.literal();
+        let registry_urls: HashSet<String> = url_options(registry)
+            .into_iter()
+            .chain(url_options(&literal))
+            .map(str::to_string)
+            .collect();
+        let own_urls: Vec<&str> = url_options(opts)
+            .into_iter()
+            .filter(|url| !registry_urls.contains(*url))
+            .collect();
+        if registry_urls.is_empty() || own_urls.is_empty() {
+            return Self::All;
+        }
+        Self::OwnUrls {
+            origins: own_urls.into_iter().filter_map(url_option_origin).collect(),
+            registry_urls,
+        }
+    }
+
+    /// Whether the headers go with a request for `url`, which the URL option written as
+    /// `template` rendered to.
+    fn sends_to(&self, template: &str, url: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::OwnUrls {
+                registry_urls,
+                origins,
+            } => {
+                !registry_urls.contains(template)
+                    || url::Url::parse(url).is_ok_and(|url| origins.contains(&url.origin()))
+            }
+        }
+    }
 }
 
 impl HttpBackend {
@@ -1261,6 +1386,31 @@ impl HttpBackend {
         Ok(())
     }
 
+    /// `headers` for the request to `url` that the `key` option, written as `template`, makes,
+    /// or none where `scope` keeps them from it.
+    fn headers_in_scope(
+        &self,
+        scope: &HeaderScope,
+        headers: HeaderMap,
+        key: &str,
+        template: &str,
+        url: &str,
+    ) -> HeaderMap {
+        if headers.is_empty() || scope.sends_to(template, url) {
+            return headers;
+        }
+        let host = url::Url::parse(url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_string))
+            .unwrap_or_else(|| "its host".to_string());
+        debug!(
+            "{}: not sending `headers` to {host} for {key}: that URL is the registry's, and \
+             the URL options this tool sets are on other origins",
+            self.ba.short
+        );
+        HeaderMap::new()
+    }
+
     /// Fetch versions from version_list_url if configured, with release dates from
     /// `version_date_expr` when it is set.
     async fn fetch_versions(&self, config: &Arc<Config>) -> Result<Vec<VersionInfo>> {
@@ -1286,17 +1436,32 @@ impl HttpBackend {
         }
 
         let headers = opts.headers(None)?;
-        let (versions, body) =
-            version_list::fetch_versions_with_body(&url, &headers, regex, json_path, version_expr)
-                .await?;
+        let scope = HeaderScope::new(&raw_opts, &self.ba.registry_opts());
+        let list_headers =
+            self.headers_in_scope(&scope, headers.clone(), "version_list_url", &url, &url);
+        let (versions, body) = version_list::fetch_versions_with_body(
+            &url,
+            &list_headers,
+            regex,
+            json_path,
+            version_expr,
+        )
+        .await?;
 
         let dates = if let Some(date_expr) = opts.version_date_expr() {
             let bodies = match opts.version_date_url() {
                 Some(date_url) => {
+                    let date_headers = self.headers_in_scope(
+                        &scope,
+                        headers,
+                        "version_date_url",
+                        date_url,
+                        date_url,
+                    );
                     version_list::fetch_date_sources(
                         date_url,
                         opts.version_date_next_expr(),
-                        &headers,
+                        &date_headers,
                     )
                     .await?
                 }
@@ -1329,14 +1494,17 @@ impl HttpBackend {
 
     /// Resolve the artifact URL for a target platform during `mise lock`.
     /// Renders `os()`/`arch()` for the target rather than the host.
+    /// Returns the URL as written, and as rendered.
     fn lock_url_for_target(
         &self,
         opts: &HttpOptions<'_>,
         tv: &ToolVersion,
         target: &PlatformTarget,
-    ) -> Option<String> {
-        opts.url_for_target(target)
-            .map(|template| template_string_for_target(&template, tv, target))
+    ) -> Option<(String, String)> {
+        opts.url_for_target(target).map(|template| {
+            let url = template_string_for_target(&template, tv, target);
+            (template, url)
+        })
     }
 
     /// Resolve a published checksum for a target platform without downloading
@@ -1370,6 +1538,13 @@ impl HttpBackend {
                 return None;
             }
         };
+        let headers = self.headers_in_scope(
+            &HeaderScope::new(opts.raw(), &tv.ba().registry_opts()),
+            headers,
+            "checksum_url",
+            &checksum_url_template,
+            &checksum_url,
+        );
 
         // 2a. Manifest with an extraction expression. The expression returns an
         // `algo:hash` string. The manifest is the same across platforms, so use
@@ -1607,7 +1782,7 @@ impl Backend for HttpBackend {
         // Fail closed when the platform can't be resolved so the lock
         // orchestration reports it as skipped, rather than returning an empty
         // entry that is miscounted as a successful platform (see #7113).
-        let Some(url) = self.lock_url_for_target(&opts, tv, target) else {
+        let Some((url_template, url)) = self.lock_url_for_target(&opts, tv, target) else {
             return Err(crate::errors::Error::UnsupportedTarget(format!(
                 "no URL configured for {} on {}; skipping",
                 self.ba.full(),
@@ -1651,7 +1826,13 @@ impl Backend for HttpBackend {
         // without the credentials is an authentication error, so a missing or
         // md5/sha1 checksum is settled here from the URL with its login and
         // the configured `headers`, which are sent but not recorded either.
-        let headers = opts.headers_for_target(Some(tv.version.as_str()), target)?;
+        let headers = self.headers_in_scope(
+            &HeaderScope::new(&raw_opts, &tv.ba().registry_opts()),
+            opts.headers_for_target(Some(tv.version.as_str()), target)?,
+            "url",
+            &url_template,
+            &url,
+        );
         let headers =
             (!headers.is_empty()).then_some(crate::lockfile::DownloadHeaders::Client(headers));
         let lock_url = resolve_lock_url(&url, headers.as_ref(), &mut checksum).await?;
@@ -1767,7 +1948,13 @@ impl Backend for HttpBackend {
             }
             None => {
                 ctx.pr.set_message(format!("download {filename}"));
-                let headers = opts.headers(Some(tv.version.as_str()))?;
+                let headers = self.headers_in_scope(
+                    &HeaderScope::new(&raw_opts, &tv.ba().registry_opts()),
+                    opts.headers(Some(tv.version.as_str()))?,
+                    "url",
+                    &url_template,
+                    &url,
+                );
                 if headers.is_empty() {
                     HTTP.download_file_linked(
                         &url,
@@ -3022,5 +3209,268 @@ mod tests {
             .cache_key(tmp.path(), &opts, &file_info, 0, Some("other"))
             .unwrap();
         assert_ne!(key, other);
+    }
+
+    /// A registry entry with one `url` for every platform, like `sentinel`'s.
+    const REGISTRY_ONE_URL: &str = r#"
+        url = "https://releases.vendor.example/tool/{{ version }}/tool_{{ version }}_{{ os() }}.zip"
+        checksum_url = "https://releases.vendor.example/tool/{{ version }}/SHA256SUMS"
+        version_list_url = "https://releases.vendor.example/tool/index.json"
+        version_date_url = "https://api.vendor.example/v1/releases/tool"
+    "#;
+
+    /// A registry entry with a `url` per platform, like `nim`'s.
+    const REGISTRY_PLATFORM_URLS: &str = r#"
+        version_list_url = "https://vendor.example/install.html"
+        [platforms.linux-x64]
+        url = "https://vendor.example/download/tool-{{ version }}-linux_x64.tar.xz"
+        checksum_url = "https://vendor.example/download/tool-{{ version }}-linux_x64.tar.xz.sha256"
+        [platforms.macos-arm64]
+        url = "https://vendor.example/download/tool-{{ version }}-macosx_arm64.tar.xz"
+    "#;
+
+    const MIRROR_URL: &str = "https://mirror.corp.example/tool_{{ version }}.zip";
+
+    /// The registry options in `registry`, and those with the tool's own `config` layered
+    /// over them per key, as `BackendArg::resolve_opts_with_layers` layers them.
+    fn layered(registry: &str, config: &str) -> (ToolVersionOptions, ToolVersionOptions) {
+        let registry: ToolVersionOptions = toml::from_str(registry).unwrap();
+        let mut opts = registry.clone();
+        opts.apply_overrides(&toml::from_str(config).unwrap());
+        (opts, registry)
+    }
+
+    fn scope_of(registry: &str, config: &str) -> HeaderScope {
+        let (opts, registry) = layered(registry, config);
+        HeaderScope::new(&opts, &registry)
+    }
+
+    /// Whether `scope` sends headers with the request an unrendered URL option makes.
+    fn sends(scope: &HeaderScope, url: &str) -> bool {
+        scope.sends_to(url, url)
+    }
+
+    #[test]
+    fn headers_for_a_mirror_stay_off_the_registry_urls() {
+        let scope = scope_of(
+            REGISTRY_ONE_URL,
+            &format!(
+                "url = '{MIRROR_URL}'\nheaders = {{ Authorization = 'Bearer {{{{ env.T }}}}' }}"
+            ),
+        );
+        assert!(scope.sends_to(MIRROR_URL, "https://mirror.corp.example/tool_1.0.0.zip"));
+        for (template, url) in [
+            (
+                "https://releases.vendor.example/tool/index.json",
+                "https://releases.vendor.example/tool/index.json",
+            ),
+            (
+                "https://api.vendor.example/v1/releases/tool",
+                "https://api.vendor.example/v1/releases/tool",
+            ),
+            (
+                "https://releases.vendor.example/tool/{{ version }}/SHA256SUMS",
+                "https://releases.vendor.example/tool/1.0.0/SHA256SUMS",
+            ),
+        ] {
+            assert!(!scope.sends_to(template, url), "{url}");
+        }
+    }
+
+    #[test]
+    fn headers_with_no_url_of_the_tools_own_go_to_the_registry_urls() {
+        for config in [
+            "headers = { Authorization = 'Bearer t' }",
+            "headers = { Authorization = 'Bearer t' }\nversion_regex = 'v(.*)'",
+            // restating a URL of the registry's adds no URL of the tool's own
+            "headers = { Authorization = 'Bearer t' }\n\
+             version_list_url = 'https://releases.vendor.example/tool/index.json'",
+        ] {
+            let scope = scope_of(REGISTRY_ONE_URL, config);
+            assert!(matches!(scope, HeaderScope::All), "{config}");
+            assert!(sends(
+                &scope,
+                "https://releases.vendor.example/tool/index.json"
+            ));
+        }
+    }
+
+    #[test]
+    fn a_tool_with_no_registry_entry_sends_headers_to_every_url() {
+        let scope = scope_of(
+            "",
+            "url = 'https://a.example/t.zip'\nversion_list_url = 'https://b.example/versions'\n\
+             checksum_url = 'https://c.example/SHA256SUMS'\nheaders = { X-Api-Key = 'k' }",
+        );
+        assert!(matches!(scope, HeaderScope::All));
+        for url in [
+            "https://a.example/t.zip",
+            "https://b.example/versions",
+            "https://c.example/SHA256SUMS",
+        ] {
+            assert!(sends(&scope, url), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_registry_url_gets_headers_on_the_origin_of_a_url_the_tool_set() {
+        // The tool lists versions from its own path on the release host: the registry's
+        // checksum file is on that origin, its release dates are not.
+        let scope = scope_of(
+            REGISTRY_ONE_URL,
+            "version_list_url = 'https://releases.vendor.example/private/index.json'",
+        );
+        assert!(sends(
+            &scope,
+            "https://releases.vendor.example/private/index.json"
+        ));
+        assert!(scope.sends_to(
+            "https://releases.vendor.example/tool/{{ version }}/SHA256SUMS",
+            "https://releases.vendor.example/tool/1.0.0/SHA256SUMS",
+        ));
+        assert!(!sends(
+            &scope,
+            "https://api.vendor.example/v1/releases/tool"
+        ));
+
+        // Another scheme or port is another origin, as it is for a redirect.
+        for own in [
+            "http://releases.vendor.example/private/index.json",
+            "https://releases.vendor.example:8443/private/index.json",
+        ] {
+            let scope = scope_of(REGISTRY_ONE_URL, &format!("version_list_url = '{own}'"));
+            assert!(sends(&scope, own), "{own}");
+            assert!(
+                !scope.sends_to(
+                    "https://releases.vendor.example/tool/{{ version }}/SHA256SUMS",
+                    "https://releases.vendor.example/tool/1.0.0/SHA256SUMS",
+                ),
+                "{own}"
+            );
+        }
+    }
+
+    #[test]
+    fn headers_stay_off_a_registry_download_that_wins_over_the_tools_url() {
+        let download = "https://vendor.example/download/tool-{{ version }}-linux_x64.tar.xz";
+        let rendered = "https://vendor.example/download/tool-1.0.0-linux_x64.tar.xz";
+
+        // The registry's `platforms.<platform>.url` is read before a top-level `url`, so
+        // the mirror is not what gets downloaded.
+        let scope = scope_of(REGISTRY_PLATFORM_URLS, &format!("url = '{MIRROR_URL}'"));
+        assert!(!scope.sends_to(download, rendered));
+        assert!(!sends(&scope, "https://vendor.example/install.html"));
+
+        // A `platforms` table of the tool's own replaces the registry's, and the version
+        // list is still the registry's.
+        for config in [
+            format!("[platforms.linux-x64]\nurl = '{MIRROR_URL}'"),
+            format!("platforms_linux_x64_url = '{MIRROR_URL}'"),
+            format!("'platforms.linux-x64.url' = '{MIRROR_URL}'"),
+        ] {
+            let scope = scope_of(REGISTRY_PLATFORM_URLS, &config);
+            assert!(
+                scope.sends_to(MIRROR_URL, "https://mirror.corp.example/tool_1.0.0.zip"),
+                "{config}"
+            );
+            assert!(
+                !sends(&scope, "https://vendor.example/install.html"),
+                "{config}"
+            );
+        }
+    }
+
+    #[test]
+    fn url_option_origin_is_read_without_rendering() {
+        let origin = |url: &str| url::Url::parse(url).unwrap().origin();
+        for (template, expected) in [
+            (MIRROR_URL, Some("https://mirror.corp.example")),
+            ("https://host.example", Some("https://host.example")),
+            (
+                "https://host.example:8443/a",
+                Some("https://host.example:8443"),
+            ),
+            (
+                "http://host.example/a?v={{ version }}",
+                Some("http://host.example"),
+            ),
+            (
+                "https://u:p@host.example/{{ version }}",
+                Some("https://host.example"),
+            ),
+            // the host is not known until the template is rendered
+            ("https://{{ version }}.example/a", None),
+            ("https://host.example{{ exec(command='id') }}/a", None),
+            ("https://u:{{ version }}@host.example/a", None),
+            ("{{ version }}", None),
+            ("file:///opt/archives/tool-{{ version }}.tar.gz", None),
+            ("not a url", None),
+        ] {
+            assert_eq!(
+                url_option_origin(template),
+                expected.map(origin),
+                "{template}"
+            );
+        }
+
+        // A URL whose host cannot be read sends its own request with headers, and adds
+        // no origin for the registry's URLs.
+        let own = "https://{{ version }}.corp.example/tool.zip";
+        let scope = scope_of(REGISTRY_ONE_URL, &format!("url = '{own}'"));
+        assert!(scope.sends_to(own, "https://1.0.0.corp.example/tool.zip"));
+        assert!(!sends(
+            &scope,
+            "https://releases.vendor.example/tool/index.json"
+        ));
+    }
+
+    /// The same decision for a tool of the compiled-in registry, with the options layered by
+    /// `resolve_opts_with_layers` as they are for an install and a version listing.
+    #[tokio::test]
+    async fn headers_for_a_mirror_stay_off_the_urls_of_a_registry_tool() {
+        let _config = Config::get().await.unwrap();
+        let ba: BackendArg = "sentinel".into();
+        let registry = ba.registry_opts();
+        let registry_urls: Vec<String> = url_options(&registry)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert!(
+            registry_urls.len() > 1,
+            "sentinel no longer has http URL options in the registry; use another http tool"
+        );
+
+        let own: ToolVersionOptions = toml::from_str(&format!(
+            "url = '{MIRROR_URL}'\nheaders = {{ Authorization = 'Bearer t' }}"
+        ))
+        .unwrap();
+        let opts = ba
+            .resolve_opts_with_layers(None, Some(own), None)
+            .into_effective();
+        let scope = HeaderScope::new(&opts, &registry);
+        assert!(scope.sends_to(MIRROR_URL, "https://mirror.corp.example/tool_1.0.0.zip"));
+        for url in &registry_urls {
+            assert!(!sends(&scope, url), "{url}");
+        }
+
+        // The config layer of a version listing is the request's effective options, which
+        // hold the registry's URLs as well.
+        let opts = ba
+            .resolve_opts_with_layers(None, Some(opts), None)
+            .into_effective();
+        let scope = HeaderScope::new(&opts, &registry);
+        for url in &registry_urls {
+            assert!(!sends(&scope, url), "{url}");
+        }
+
+        let headers_only: ToolVersionOptions =
+            toml::from_str("headers = { Authorization = 'Bearer t' }").unwrap();
+        let opts = ba
+            .resolve_opts_with_layers(None, Some(headers_only), None)
+            .into_effective();
+        let scope = HeaderScope::new(&opts, &registry);
+        for url in &registry_urls {
+            assert!(sends(&scope, url), "{url}");
+        }
     }
 }

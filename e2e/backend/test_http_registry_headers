@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+
+# `sentinel` is a registry tool on the http backend. Its registry entry lists versions,
+# release dates and checksums from HashiCorp's hosts. A config that only points `url` at a
+# private mirror, with the token that fetches it, keeps those three registry URLs, and
+# the token is for the mirror alone.
+#
+# Nothing but HashiCorp can answer for its hosts over TLS, so `url_replacements` sends
+# their requests to the fixture server. A replacement to another host drops credentials
+# by itself, so the server would see no token on them either way. What this test reads
+# is mise's own account of the requests it kept the headers from, along with the token
+# the mirror does get.
+
+FIXTURE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/http-registry-headers.XXXXXX")
+mkdir -p "$FIXTURE_DIR/archive" "$FIXTURE_DIR/mirror" "$FIXTURE_DIR/hc/sentinel/0.40.0" "$FIXTURE_DIR/hc-api/v1/releases"
+cat >"$FIXTURE_DIR/archive/sentinel" <<'TOOL'
+#!/usr/bin/env sh
+echo "Sentinel v0.40.0"
+TOOL
+chmod +x "$FIXTURE_DIR/archive/sentinel"
+tar -C "$FIXTURE_DIR/archive" -czf "$FIXTURE_DIR/mirror/sentinel_0.40.0.tar.gz" sentinel
+echo '{"versions": {"0.30.0": {}, "0.40.0": {}}}' >"$FIXTURE_DIR/hc/sentinel/index.json"
+echo '[{"version": "0.40.0", "timestamp_created": "2020-01-01T00:00:00.000Z"}]' >"$FIXTURE_DIR/hc-api/v1/releases/sentinel"
+(cd "$FIXTURE_DIR/mirror" && sha256sum sentinel_0.40.0.tar.gz) >"$FIXTURE_DIR/hc/sentinel/0.40.0/sentinel_0.40.0_SHA256SUMS"
+
+SEEN_LOG="$FIXTURE_DIR/seen"
+: >"$SEEN_LOG"
+
+start_http_server --dir "$FIXTURE_DIR" --handler - "$SEEN_LOG" <<'PY'
+import http.server
+import sys
+
+seen_log = sys.argv[1]
+
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        auth = self.headers.get("Authorization", "")
+        with open(seen_log, "a") as log:
+            log.write(f"{path} auth={auth!r}\n")
+        # The mirror is private; the stand-ins for the registry's hosts are public.
+        if path.startswith("/mirror/") and auth != "Bearer s3cret":
+            self.send_error(401)
+            return
+        super().do_GET()
+
+    def log_message(self, *args):
+        pass
+PY
+
+export MIRROR_TEST_TOKEN=s3cret
+REPLACEMENTS="url_replacements = { \"https://releases.hashicorp.com\" = \"http://127.0.0.1:$HTTP_PORT/hc\", \"https://api.releases.hashicorp.com\" = \"http://127.0.0.1:$HTTP_PORT/hc-api\" }"
+# shellcheck disable=SC2016 # the backticks are part of the message
+WITHHELD='not sending `headers` to'
+
+# The config names the mirror and no HashiCorp host.
+cat >mise.toml <<EOT
+[settings]
+$REPLACEMENTS
+
+[tools.sentinel]
+version = "latest"
+url = "http://127.0.0.1:$HTTP_PORT/mirror/sentinel_{{ version }}.tar.gz"
+headers = { Authorization = "Bearer {{ env.MIRROR_TEST_TOKEN }}" }
+EOT
+
+output="$(MISE_DEBUG=1 mise ls-remote sentinel 2>&1)"
+assert_contains_text "$output" "0.40.0"
+assert_contains_text "$output" "$WITHHELD releases.hashicorp.com for version_list_url"
+assert_contains_text "$output" "$WITHHELD api.releases.hashicorp.com for version_date_url"
+assert_not_contains_text "$output" "s3cret"
+
+output="$(MISE_DEBUG=1 mise install 2>&1)"
+assert_contains_text "$output" "$WITHHELD releases.hashicorp.com for checksum_url"
+assert_not_contains_text "$output" "$WITHHELD 127.0.0.1"
+assert_contains "mise x -- sentinel" "Sentinel v0.40.0"
+assert_contains "cat $SEEN_LOG" "/mirror/sentinel_0.40.0.tar.gz auth='Bearer s3cret'"
+assert_contains "cat $SEEN_LOG" "/hc/sentinel/index.json auth=''"
+assert_contains "cat $SEEN_LOG" "/hc-api/v1/releases/sentinel auth=''"
+assert_contains "cat $SEEN_LOG" "/hc/sentinel/0.40.0/sentinel_0.40.0_SHA256SUMS auth=''"
+
+# `mise lock` reads the checksum and the download for a platform the same way.
+output="$(MISE_DEBUG=1 mise lock --platform linux-x64 2>&1)"
+assert_contains_text "$output" "$WITHHELD releases.hashicorp.com for checksum_url"
+assert_not_contains_text "$output" "$WITHHELD 127.0.0.1"
+assert_not_contains "cat mise.lock" "s3cret"
+
+# Headers with no URL of the config's own can only be for the registry's URLs, so they
+# are attached as before.
+rm -f mise.lock
+mise cache clear
+: >"$SEEN_LOG"
+cat >mise.toml <<EOT
+[settings]
+$REPLACEMENTS
+
+[tools.sentinel]
+version = "latest"
+headers = { Authorization = "Bearer {{ env.MIRROR_TEST_TOKEN }}" }
+EOT
+output="$(MISE_DEBUG=1 mise ls-remote sentinel 2>&1)"
+assert_contains_text "$output" "0.40.0"
+assert_contains "cat $SEEN_LOG" "/hc/sentinel/index.json"
+assert_not_contains_text "$output" "$WITHHELD"
