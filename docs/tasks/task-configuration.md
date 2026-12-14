@@ -85,7 +85,9 @@ run = [
 ```
 
 These steps are not [`depends`](#depends) edges, so
-[`mise tasks deps`](/cli/tasks/deps.html) does not show them.
+[`mise tasks deps`](/cli/tasks/deps.html) does not show them. They also don't
+change the [default output style](/tasks/running-tasks.html#output-in-run-groups),
+so tasks running in parallel here can print unlabelled lines.
 
 `{ parallel = [...] }` runs scripts in parallel without giving each one a task
 of its own:
@@ -101,8 +103,10 @@ run = [
 Each script runs as the task's own scripts do: in its directory, with its
 `env`, `tools`, `shell`, `secrets` and [`usage`](#usage) values, and in its
 [`cache.sandbox`](/tasks/caching.html#cache-sandbox). The task's `sources`
-check and cache entry cover its parallel scripts too. Its output is labeled with
-the task name and a number, such as `[check#1]`. As with `{ tasks = [...] }`,
+check and cache entry cover its parallel scripts too. Each is named after the
+task with a number, such as `[check#1]`; its output lines carry that label only
+in [output styles](/tasks/running-tasks.html#output-in-run-groups) that label
+lines, such as `prefix`. As with `{ tasks = [...] }`,
 the step finishes when all of its scripts have, a failing script stops the
 others, and [`jobs`](/configuration/settings.html#jobs) limits how many run at
 once. With `--continue-on-error`, the other scripts finish instead of being
