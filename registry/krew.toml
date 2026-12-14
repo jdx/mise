@@ -1,3 +1,5 @@
-backends = ["aqua:kubernetes-sigs/krew"]
+backends = [
+  { full = "aqua:kubernetes-sigs/krew", options = { symlink_bins = "true" } },
+]
 description = "Find and install kubectl plugins"
 version_order = "semver"

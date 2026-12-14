@@ -4680,6 +4680,23 @@ impl AquaBackend {
                     [only] => {
                         renames.insert(only.clone(), rename_binary_name(only, new_name));
                     }
+                    // The package already has the wanted name, so renaming another
+                    // executable to it would collide.
+                    // Only Windows runs `tool.exe` as `tool`; elsewhere they are two
+                    // commands. Case is ignored everywhere, as in the collision check
+                    // below, which would reject a table renaming to another case.
+                    _ if names.iter().any(|name| {
+                        let name = name.to_lowercase();
+                        let new_name = new_name.to_lowercase();
+                        name == new_name
+                            || (cfg!(windows) && without_windows_exe_suffix(&name) == new_name)
+                    }) =>
+                    {
+                        bail!(
+                            "rename_exe = \"{new_name}\" is not needed: this package already has an executable of that name (it has {})\nhint: remove rename_exe",
+                            names.join(", "),
+                        )
+                    }
                     _ => bail!(
                         "rename_exe = \"{new_name}\" needs a package with one executable, but this one has {}\nhint: name the executable to rename: rename_exe = {{ \"{}\" = \"{new_name}\" }}",
                         names.join(", "),

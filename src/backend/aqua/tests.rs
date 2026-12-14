@@ -2274,6 +2274,49 @@ fn test_rename_exe_rejects_ambiguous_and_unsafe_renames() {
 }
 
 #[test]
+fn test_rename_exe_does_not_suggest_a_name_the_package_already_has() {
+    // krew's recipe links both names from one file.
+    let pkg = files_pkg(&[
+        ("krew", Some("krew-{{.OS}}_{{.Arch}}")),
+        ("kubectl-krew", Some("krew-{{.OS}}_{{.Arch}}")),
+    ]);
+    let root = Path::new("install");
+    for name in ["kubectl-krew", "Kubectl-Krew", "krew"] {
+        let err = renamed_dsts(&pkg, root, &format!("\"{name}\""))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("hint: remove rename_exe"), "{err}");
+        assert!(!err.contains("rename_exe = {"), "{err}");
+    }
+
+    // Without an installed `.exe`, the name with one is a different command.
+    let err = renamed_dsts(&pkg, root, r#""kubectl-krew.exe""#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("rename_exe = {"), "{err}");
+
+    // Only Windows lets a command leave its suffix out.
+    let links = AquaBackend::srcs_for_platform(&pkg, "1.0.0", root, "windows", "amd64").unwrap();
+    for (name, not_needed) in [("kubectl-krew.exe", true), ("kubectl-krew", cfg!(windows))] {
+        let err = AquaBackend::renamed_links(links.clone(), &toml::Value::String(name.into()))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err.contains("hint: remove rename_exe"), not_needed, "{err}");
+    }
+    for file in ["tool.cmd", "tool.exe"] {
+        let pkg = files_pkg(&[(file, None), ("other", None)]);
+        let err = renamed_dsts(&pkg, root, r#""tool""#)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err.contains("hint: remove rename_exe"),
+            cfg!(windows),
+            "{err}"
+        );
+    }
+}
+
+#[test]
 fn test_rename_exe_keeps_the_windows_extension() {
     let pkg = files_pkg(&[("krew", Some("krew-{{.OS}}_{{.Arch}}.exe"))]);
     let root = Path::new("install");
