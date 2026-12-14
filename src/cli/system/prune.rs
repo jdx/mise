@@ -185,12 +185,6 @@ impl SystemPrune {
         if matches!(distro, Distro::Dnf) && system::packages::dnf::ostree_booted() {
             bail!("dnf: cannot prune a host booted from an ostree image");
         }
-        if Settings::safe_mode() {
-            bail!(
-                "{}: cannot prune in safe mode, which ignores what project configs declare",
-                self.manager
-            );
-        }
         let plan = self.distro_plan(distro, &Config::get().await?).await?;
         if plan.is_empty() {
             info!("{}: nothing to prune", self.manager);
@@ -238,6 +232,12 @@ impl SystemPrune {
     /// What prune would remove, given what `config` and the tracked configs
     /// declare now.
     async fn distro_plan(&self, distro: Distro, config: &Arc<Config>) -> Result<Vec<PrunePackage>> {
+        if Settings::safe_mode() {
+            bail!(
+                "{}: cannot prune in safe mode, which ignores what project configs declare",
+                self.manager
+            );
+        }
         let tracked = config.get_tracked_config_files_and_unread().await?;
         if !tracked.unread.is_empty() {
             bail!(
