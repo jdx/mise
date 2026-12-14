@@ -156,14 +156,23 @@ impl SetAsideKeg {
         recover_set_aside_kegs()?;
         let keg = keg_path(name, pkg_version);
         let record = set_aside_record(name, pkg_version);
-        mise_util::file::create_dir_all(&record)?;
+        mise_util::file::create_dir_all(set_aside_root().join(name))?;
+        // Written outside the recovery scan and renamed into it, so recovery
+        // never sees a record that lacks its marker.
+        let staging_root = prefix::prefix().join("var/homebrew/mise-rebuild-discard");
+        mise_util::file::create_dir_all(&staging_root)?;
+        let staging = tempfile::tempdir_in(&staging_root)?;
+        let staged = staging.path().join("record");
+        mise_util::file::create_dir_all(&staged)?;
         // A keg Homebrew left unlinked, such as a keg-only one, carries no
         // marker; restoring it must not link it.
         if record_keg(name, &prefix::linked_keg_record(name)).is_none()
             && !has_public_link_into(&keg)
         {
-            mise_util::file::write(record.join(SAVED_UNLINKED), "")?;
+            mise_util::file::write(staged.join(SAVED_UNLINKED), "")?;
         }
+        std::fs::rename(&staged, &record)
+            .wrap_err_with(|| format!("failed to create {}", record.display()))?;
         std::fs::rename(&keg, record.join(SAVED_KEG))
             .wrap_err_with(|| format!("failed to set aside {}", keg.display()))?;
         Ok(Self {
@@ -899,6 +908,8 @@ pub(super) fn resolve_symlinks(path: &Path, keg: Option<(&Path, &Path)>) -> Opti
 pub(super) fn install_prepared(prepared: PreparedBottle, pr: &dyn SingleReport) -> Result<()> {
     pr.set_message("link".to_string());
     let _commit_lock = commit_lock(pr)?;
+    // or a later recovery would undo this install
+    recover_set_aside_kegs()?;
     // Another mise process may have completed the same formula while this
     // process prepared its bottle outside the commit lock.
     if keg_installed(&prepared.name, &prepared.pkg_version) {

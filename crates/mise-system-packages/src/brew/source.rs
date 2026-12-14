@@ -191,6 +191,9 @@ pub(super) async fn build(
     // complete. Recheck after locking because another process may have
     // installed this formula while the downloads above were in progress.
     let _commit_lock = pour::commit_lock(pr)?;
+    // a rebuild that stopped during the downloads is undone first, so that
+    // this build gets its own rollback and no later recovery undoes it
+    pour::recover_set_aside_kegs()?;
     let installed = pour::keg_installed(name, &pkg_version);
     if installed && pour::built_with(name, &formula.selected_options) {
         return Ok(());
