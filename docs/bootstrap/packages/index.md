@@ -369,6 +369,11 @@ mise bootstrap packages upgrade --dry-run
 mise bootstrap packages upgrade --manager apt
 ```
 
+With [shell completions](/cli/completion.html), Tab completes the
+`manager:package` arguments of `upgrade` and `apply` from
+`[bootstrap.packages]`. It offers the entries that can run on this machine and
+are not declared absent.
+
 Missing packages are skipped with a warning; use `apply` to install them. The
 manager decides which version is current. Managers that honor pins upgrade a
 pinned entry to its pin, and each manager's page says what it runs.
