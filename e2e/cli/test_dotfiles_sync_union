@@ -74,11 +74,11 @@ assert "cat $second/notes/index" "$(cat ~/notes/index)"
 # ---- the setting can be added to an entry that is already tracked, and removed
 manifest="git --git-dir=$origin show main:.mise-history/manifest.json"
 assert_not_contains "$manifest | jq -c '.enrollment[] | select(.path == \"home/.plain\")'" union
-sed -i 's|"~/.plain" = { mode = "track" }|"~/.plain" = { mode = "track", merge = "union" }|' "$MISE_CONFIG_DIR/config.toml"
+sed -i.bak 's|"~/.plain" = { mode = "track" }|"~/.plain" = { mode = "track", merge = "union" }|' "$MISE_CONFIG_DIR/config.toml"
 assert_succeed 'mise dot save'
 assert_succeed 'mise dot sync'
 assert_contains "$manifest | jq -c '.enrollment[] | select(.path == \"home/.plain\")'" union
-sed -i 's|"~/.plain" = { mode = "track", merge = "union" }|"~/.plain" = { mode = "track" }|' "$MISE_CONFIG_DIR/config.toml"
+sed -i.bak 's|"~/.plain" = { mode = "track", merge = "union" }|"~/.plain" = { mode = "track" }|' "$MISE_CONFIG_DIR/config.toml"
 assert_succeed 'mise dot save'
 assert_succeed 'mise dot sync'
 assert_not_contains "$manifest | jq -c '.enrollment[] | select(.path == \"home/.plain\")'" union

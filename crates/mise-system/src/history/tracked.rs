@@ -446,8 +446,8 @@ impl TrackedSet {
                 continue;
             }
             // Each declaration was checked alone; layers can still combine
-            // them. Encryption wins and the entry stays enrolled: leaving it
-            // out would read as untracking it.
+            // them. Both are recorded, since leaving `merge` out would read as
+            // removing it everywhere; `union_merges` ignores it meanwhile.
             if request.policy.encrypt && request.policy.union {
                 set.invalid.push(PathReason {
                     path: display_path(&target),
@@ -473,7 +473,9 @@ impl TrackedSet {
                         .map(|pattern| pattern.as_str().to_owned())
                         .collect()
                 }),
-                merge: (request.policy.union && !request.policy.encrypt)
+                merge: request
+                    .policy
+                    .union
                     .then(|| crate::files::UNION.to_string()),
             });
             set.manifest.enrollment.sort_by(|a, b| a.path.cmp(&b.path));

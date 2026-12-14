@@ -351,14 +351,6 @@ impl Manifest {
                 }),
                 _ => choose(&before, &ours, &theirs, path)?.cloned(),
             };
-            // one side turned on encryption and the other union, which
-            // cannot hold together: git would merge the ciphertext
-            let both = |entry: &Enrollment| entry.encrypt && entry.merge.is_some();
-            if entry.as_ref().is_some_and(both) && !ours.into_iter().chain(theirs).any(both) {
-                bail!(
-                    "enrollment conflict in {path}: merge = \"union\" cannot be combined with encrypt; reconcile repository metadata before syncing"
-                );
-            }
             if let Some(entry) = entry {
                 enrollment.push(entry);
             }
@@ -1322,8 +1314,10 @@ mod tests {
         manifest.validate().unwrap();
     }
 
+    /// Two machines, or two config layers, can leave an entry with both
+    /// settings. It stays readable, and git never merges the ciphertext.
     #[test]
-    fn encryption_and_union_merge_from_two_machines_conflict() {
+    fn union_merge_is_inactive_while_an_entry_is_encrypted() {
         let base = Manifest {
             enrollment: vec![enrollment("home/notes")],
             recipients: vec!["age1example".into()],
@@ -1334,12 +1328,11 @@ mod tests {
         let mut union = base.clone();
         union.enrollment[0].merge = Some("union".into());
 
-        assert!(Manifest::merge(&base, &encrypted, &union).is_err());
-        assert_eq!(Manifest::merge(&base, &base, &union).unwrap(), union);
-        assert_eq!(
-            Manifest::merge(&base, &encrypted, &base).unwrap(),
-            encrypted
-        );
+        assert!(union.union_merges("home/notes/index"));
+        let both = Manifest::merge(&base, &encrypted, &union).unwrap();
+        both.validate().unwrap();
+        assert_eq!(both.enrollment[0].merge.as_deref(), Some("union"));
+        assert!(!both.union_merges("home/notes/index"));
     }
 
     fn enrollment(path: &str) -> Enrollment {

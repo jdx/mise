@@ -368,7 +368,12 @@ fn rule_14() -> Value {
         "then": {
             "properties": {
                 "mode": {"const": "track"},
-                "encrypt": {"const": false}
+                "encrypt": {"const": false},
+                "block": false,
+                "line": false,
+                "position": false,
+                "template": false,
+                "comment": false
             },
             "required": ["mode"]
         }
