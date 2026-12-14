@@ -335,10 +335,18 @@ async fn run_entry_tasks(
                     &rendered
                 }
                 Err(err) => {
+                    // The engine's own message is about where else `exec()` is refused.
+                    let reason = match format!("{err:#}") {
+                        reason if reason.contains("exec() is not available") => {
+                            "it calls `exec()`, which runs a command; planning runs none"
+                                .to_string()
+                        }
+                        reason => reason,
+                    };
                     unresolved.push(Unresolved {
                         field: "run",
                         value: entry_text(raw),
-                        reason: format!("{err:#}"),
+                        reason,
                     });
                     continue;
                 }

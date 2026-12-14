@@ -125,6 +125,9 @@ run = [{ task = "inner" }]
 depends = ["lint"]
 run = "true"
 
+[tasks.spaced]
+run = [{ task = "compile", args = ["app"], env = { MODE = "hello world" } }]
+
 [tasks.execs]
 run = [{ task = "{{ exec(command='touch ran-exec; echo lint') }}" }]
 
@@ -163,10 +166,11 @@ assert "jq -c '[.tasks[].name]' plan.json" '["outer","inner"]'
 # A `run` entry that calls `exec()` is not rendered: planning runs no command.
 mise tasks plan --json execs >plan.json
 assert "jq -c '[.tasks[].name]' plan.json" '["execs"]'
-assert "jq -c '.tasks[0].unresolved[0].field' plan.json" '"run"'
+assert "jq -c '.tasks[0].unresolved[0] | [.field, (.reason | test(\"planning runs none\"))]' plan.json" '["run",true]'
 assert "ls | grep -c '^ran-' || true" "0"
 
 # The text form keeps argument boundaries.
 assert_contains "mise tasks plan compile 'a b'" "compile 'a b'"
+assert_contains "mise tasks plan spaced" "run: MODE='hello world' compile app"
 
 assert_fail "mise tasks plan missing" "no task"

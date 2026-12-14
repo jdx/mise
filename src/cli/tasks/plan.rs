@@ -83,15 +83,15 @@ impl TasksPlan {
 }
 
 /// The call as it could be typed, quoted so that an argument with a space or an empty one
-/// stays one argument.
+/// stays one argument. An env value is quoted after its `KEY=`, which a shell would not read
+/// as an assignment inside the quotes.
 fn call(task: &PlannedTask) -> String {
-    let words = task
+    let env = task
         .env
         .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .chain([task.name.clone()])
-        .chain(task.args.iter().cloned());
-    shell_words::join(words)
+        .map(|(k, v)| format!("{k}={}", shell_words::quote(v)));
+    let words = shell_words::join(std::iter::once(&task.name).chain(&task.args));
+    env.chain([words]).join(" ")
 }
 
 fn display(plan: &TaskPlan) -> Result<()> {
