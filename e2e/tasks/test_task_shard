@@ -95,7 +95,8 @@ assert_contains "mise run build 2>&1" "sources up-to-date, skipping"
 assert "wc -l <built.txt | tr -d ' '" "2"
 
 # A directory the walk cannot read fails the shard instead of dropping its files.
-if [[ "$(id -u)" != 0 ]]; then
+# Unix permissions only: as root, or where chmod does not stop reads, nothing is unreadable.
+if [[ "$(id -u)" != 0 ]] && [[ "$(uname -s)" != MINGW* && "$(uname -s)" != MSYS* && "$(uname -s)" != CYGWIN* ]]; then
   mkdir -p locked/sub
   touch locked/a.test locked/sub/x.test
   chmod 000 locked/sub
@@ -105,6 +106,13 @@ shard = ["locked/**/*.test"]
 run = "echo never"
 EOF
   assert_fail "MISE_ENV=locked mise run --shard 1/2 locked"
+  # The same for a file named outright under a directory that cannot be searched.
+  cat <<'EOF' >mise.literal.toml
+[tasks.literal]
+shard = ["locked/a.test", "locked/sub/x.test"]
+run = "echo never"
+EOF
+  assert_fail_contains "MISE_ENV=literal mise run --shard 1/2 literal 2>&1" "cannot read"
   chmod 755 locked/sub
 fi
 

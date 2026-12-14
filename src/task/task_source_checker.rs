@@ -2174,6 +2174,18 @@ pub(crate) async fn unkeyed_dependency_inputs(
             );
             return None;
         }
+        let partial = task_cwd(dep, config)
+            .await
+            .is_ok_and(|root| partial_run_path(dep, &root).exists());
+        if partial {
+            // It last ran one shard, which changed its outputs without changing its sources, so
+            // a result cached from before that run would not match what this task reads.
+            debug!(
+                "dependency {} last ran one shard; a task that depends on it will not use the artifact cache",
+                dep.name
+            );
+            return None;
+        }
         let state = async {
             let sources = task_cache_inputs(dep, config, persist_content_hash_cache)
                 .await?
@@ -2487,7 +2499,7 @@ fn file_metadatas(
                 let Some(file) = entry.map(|entry| entry.into_path()) else {
                     continue;
                 };
-                if let Ok(metadata) = file.metadata() {
+                if let Some(metadata) = listed_metadata(&file, walk_errors)? {
                     metadatas.insert(file, metadata);
                 }
             }
@@ -2496,7 +2508,7 @@ fn file_metadatas(
 
     for path in paths {
         let file = resolve_task_path(root, path);
-        if let Ok(metadata) = file.metadata() {
+        if let Some(metadata) = listed_metadata(&file, walk_errors)? {
             metadatas.insert(file, metadata);
         }
     }
@@ -2508,6 +2520,23 @@ fn file_metadatas(
         .collect_vec();
 
     Ok(metadatas)
+}
+
+/// The metadata of a file a walk or a literal path listed. A file that is not there, or a
+/// symlink that loops or points at nothing, is left out either way; with
+/// [`WalkErrors::Fail`] any other error, such as a directory on the way that cannot be
+/// searched, fails rather than leaving the file out.
+fn listed_metadata(file: &Path, walk_errors: WalkErrors) -> Result<Option<fs::Metadata>> {
+    match file.metadata() {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(_) if walk_errors == WalkErrors::Skip => Ok(None),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound || is_filesystem_loop_error(&err) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(eyre::eyre!("cannot read {}: {err}", display_path(file))),
+    }
 }
 
 /// Convert file metadata to a hash string for comparison
