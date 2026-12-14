@@ -1067,6 +1067,12 @@ files count at their full length, including the holes of a sparse file, and
 each hard link counts as a file of its own, since copying a bottle's config
 files or re-signing its binaries can write each name separately.
 
+The index of a conda channel is held to the same limit, counted over all the
+compressed responses of one fetch from it. The largest index of conda-forge
+unpacks to about 8 times its size. A part of the index that is read into
+memory, the shard index or a shard, may also not decompress to more than
+128 MiB. This setting does not change that limit, and `0` does not lift it.
+
 Raise it for a tool that legitimately unpacks to more, such as an archive of
 mostly empty disk images. `0` means no limit.
 """
