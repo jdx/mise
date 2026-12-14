@@ -203,6 +203,22 @@ fn same_task_without_phase(task: &Task, other: &Task) -> bool {
         && env_key(task) == env_key(other)
 }
 
+/// Whether `cell`, a matrix cell, runs `task` (any cell of it, or the task before its matrix
+/// is expanded) with the same args and env apart from the cell's `MISE_TASK_MATRIX`.
+pub(crate) fn is_cell_of(cell: &Task, task: &Task) -> bool {
+    let without_label = |t: &Task| {
+        env_key(t)
+            .into_iter()
+            .filter(|(k, _)| k != crate::task::task_matrix::MATRIX_ENV)
+            .collect_vec()
+    };
+    cell.matrix_cell.is_some()
+        && cell.name == task.name
+        && cell.global == task.global
+        && cell.args == task.args
+        && without_label(cell) == without_label(task)
+}
+
 /// manages a dependency graph of tasks so `mise run` knows what to run next
 impl Deps {
     pub async fn new(config: &Arc<Config>, tasks: Vec<Task>) -> eyre::Result<Self> {
@@ -427,10 +443,27 @@ impl Deps {
                         .node_indices()
                         .find(|&idx| same_task_without_phase(&graph[idx], &target))
                 });
-            if let Some(target_idx) = target_idx {
+            // A target that runs as matrix cells, such as a remote task whose `#MISE` header
+            // declared its matrix after the target was resolved, is waited for in every cell.
+            let target_idxs = match target_idx {
+                Some(idx) => vec![idx],
+                None => {
+                    let cells = graph
+                        .node_indices()
+                        .filter(|&idx| is_cell_of(&graph[idx], &target))
+                        .collect_vec();
+                    let in_phase = cells
+                        .iter()
+                        .copied()
+                        .filter(|&idx| graph[idx].run_phase == waiting_key.3)
+                        .collect_vec();
+                    if in_phase.is_empty() { cells } else { in_phase }
+                }
+            };
+            for target_idx in target_idxs {
                 graph.update_edge(waiting_idx, target_idx, ());
                 declared_edges.push((
-                    waiting_key,
+                    waiting_key.clone(),
                     task_key(&graph[target_idx]),
                     TaskEdgeKind::WaitFor,
                 ));

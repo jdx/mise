@@ -2305,10 +2305,14 @@ impl Task {
                         .collect_vec())
                 } else {
                     // Full identity matching: user explicitly wants a specific env/args variant,
-                    // which a matrix task runs as each of its cells.
-                    Ok(task_matrix::expand_all(vec![t])?
-                        .into_iter()
-                        .filter(|t| tasks_to_run.contains(t))
+                    // which a matrix task runs as each of its cells, whatever versions they have.
+                    Ok(tasks_to_run
+                        .iter()
+                        .filter(|tr| {
+                            let tr: &Task = tr;
+                            tr == &t || crate::task::deps::is_cell_of(tr, &t)
+                        })
+                        .map(|tr| (*tr).clone())
                         .collect_vec())
                 }
             })

@@ -105,11 +105,7 @@ impl Task {
     pub fn matrix_axes(&self, overrides: &MatrixAxes) -> MatrixAxes {
         let mut axes = self.matrix.clone();
         for (tool, versions) in overrides {
-            let key = axes
-                .keys()
-                .find(|key| same_tool(key, tool))
-                .cloned()
-                .unwrap_or_else(|| tool.clone());
+            let key = tool_key(axes.keys(), tool);
             axes.insert(key, versions.clone());
         }
         axes
@@ -126,23 +122,35 @@ impl Task {
         let settings = Settings::get();
         let enable_tools = settings.enable_tools();
         let disable_tools = settings.disable_tools();
-        for (tool, versions) in &axes {
-            let Some(version) = versions.first() else {
+        for (i, (tool, versions)) in axes.iter().enumerate() {
+            if versions.is_empty() {
                 bail!("task {}: matrix tool {tool} lists no versions", self.name);
-            };
-            // A tool the settings leave out is dropped from the toolset without a word, so every
-            // cell would run the same tools under a label that says otherwise.
-            let arg = TaskToolValue::String(version.clone()).to_tool_arg(tool)?;
-            if !crate::toolset::tool_enabled_for_backend(
-                enable_tools.as_ref(),
-                &disable_tools,
-                &arg.ba,
-            ) {
+            }
+            // Two names of one tool would write the same entry of each cell's tools, so the
+            // label would name versions the cell does not run.
+            if let Some(other) = axes.keys().take(i).find(|other| same_tool(other, tool)) {
                 bail!(
-                    "task {}: matrix tool {tool} is left out by the enable_tools or \
-                     disable_tools setting",
+                    "task {}: matrix tools {other} and {tool} are the same tool; list its \
+                     versions under one name",
                     self.name
                 );
+            }
+            // A tool the settings leave out is dropped from the toolset without a word, so every
+            // cell would run the same tools under a label that says otherwise. The backend can
+            // depend on the version, so each one is checked.
+            for version in versions {
+                let arg = TaskToolValue::String(version.clone()).to_tool_arg(tool)?;
+                if !crate::toolset::tool_enabled_for_backend(
+                    enable_tools.as_ref(),
+                    &disable_tools,
+                    &arg.ba,
+                ) {
+                    bail!(
+                        "task {}: matrix tool {tool} is left out by the enable_tools or \
+                         disable_tools setting",
+                        self.name
+                    );
+                }
             }
         }
         Ok(cells(&axes))
@@ -169,12 +177,7 @@ impl Task {
     fn with_matrix_cell(&self, cell: MatrixCell) -> Task {
         let mut task = self.clone();
         for (tool, version) in &cell {
-            let key = task
-                .tools
-                .keys()
-                .find(|key| same_tool(key, tool))
-                .cloned()
-                .unwrap_or_else(|| tool.clone());
+            let key = tool_key(task.tools.keys(), tool);
             let value = match task.tools.get(&key) {
                 Some(TaskToolValue::Map(map)) => TaskToolValue::Map(TaskToolValueMap {
                     version: version.clone(),
@@ -197,6 +200,16 @@ impl Task {
     pub(crate) fn matrix_label(&self) -> Option<String> {
         self.matrix_cell.as_ref().map(cell_label)
     }
+}
+
+/// The key among `keys` that names `tool`: `tool` itself if it is one, else another name of the
+/// same tool, else `tool` as a new key.
+fn tool_key<'a>(keys: impl Iterator<Item = &'a String> + Clone, tool: &str) -> String {
+    keys.clone()
+        .find(|key| *key == tool)
+        .or_else(|| keys.into_iter().find(|key| same_tool(key, tool)))
+        .cloned()
+        .unwrap_or_else(|| tool.to_string())
 }
 
 /// Whether two tool names, such as `node`, `nodejs` and `core:node`, name the same tool.
@@ -326,6 +339,24 @@ mod tests {
         let task = task.with_matrix_cell(cell);
         assert_eq!(task.tools.len(), 1, "{:?}", task.tools);
         assert!(matches!(&task.tools["nodejs"], TaskToolValue::String(v) if v == "20"));
+    }
+
+    #[test]
+    fn a_cell_prefers_the_tool_of_its_own_name() {
+        let task = Task {
+            tools: IndexMap::from([
+                (
+                    "nodejs".to_string(),
+                    TaskToolValue::String("18".to_string()),
+                ),
+                ("node".to_string(), TaskToolValue::String("19".to_string())),
+            ]),
+            ..Default::default()
+        };
+        let cell = MatrixCell::from([("node".to_string(), "20".to_string())]);
+        let task = task.with_matrix_cell(cell);
+        assert!(matches!(&task.tools["nodejs"], TaskToolValue::String(v) if v == "18"));
+        assert!(matches!(&task.tools["node"], TaskToolValue::String(v) if v == "20"));
     }
 
     #[test]
