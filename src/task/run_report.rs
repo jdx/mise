@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use eyre::Context;
 use itertools::Itertools;
@@ -60,6 +60,19 @@ struct Entry {
     exit_code: Option<i32>,
     started: Option<(SystemTime, Instant)>,
     ended: Option<(SystemTime, Instant)>,
+    /// Time spent waiting for the task's locks, in waits that are over.
+    lock_wait: Duration,
+    /// When the wait for a lock that is still going on began.
+    lock_wait_since: Option<Instant>,
+}
+
+impl Entry {
+    /// Adds a wait still going on to `lock_wait`, ending it at `now`.
+    fn end_lock_wait(&mut self, now: Instant) {
+        if let Some(since) = self.lock_wait_since.take() {
+            self.lock_wait += now.saturating_duration_since(since);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -84,6 +97,7 @@ struct TaskJson<'a> {
     duration_ms: Option<u128>,
     started_at: Option<String>,
     ended_at: Option<String>,
+    lock_wait_ms: Option<u128>,
 }
 
 #[derive(Serialize)]
@@ -145,6 +159,8 @@ impl RunReport {
             exit_code: None,
             started: None,
             ended: None,
+            lock_wait: Duration::ZERO,
+            lock_wait_since: None,
         });
         state.tasks.len() - 1
     }
@@ -164,6 +180,17 @@ impl RunReport {
         id
     }
 
+    /// Records that a started task has to wait for a lock. A task still waiting when it
+    /// ends, or when the report is written, waited until then.
+    pub fn start_lock_wait(&self, id: usize) {
+        self.state.lock().unwrap().tasks[id].lock_wait_since = Some(Instant::now());
+    }
+
+    /// Records that a task got the locks it was waiting for.
+    pub fn end_lock_wait(&self, id: usize) {
+        self.state.lock().unwrap().tasks[id].end_lock_wait(Instant::now());
+    }
+
     /// Records how a started task ended. `NotRun` takes back the start of a task that was
     /// abandoned before it ran anything.
     pub fn finish(&self, id: usize, status: TaskReportStatus, exit_code: Option<i32>) {
@@ -175,11 +202,14 @@ impl RunReport {
             entry.exit_code = None;
             entry.started = None;
             entry.ended = None;
+            entry.lock_wait = Duration::ZERO;
+            entry.lock_wait_since = None;
             return;
         }
         let now = (SystemTime::now(), Instant::now());
         entry.started.get_or_insert(now);
         entry.ended = Some(now);
+        entry.end_lock_wait(now.1);
         entry.exit_code = exit_code;
         // After `--timeout`, a task that fails was stopped by mise.
         entry.status = if timed_out && status == TaskReportStatus::Failed {
@@ -200,6 +230,7 @@ impl RunReport {
         for entry in state.tasks.iter_mut() {
             if entry.started.is_some() && entry.ended.is_none() {
                 entry.ended = Some(now);
+                entry.end_lock_wait(now.1);
                 entry.status = TaskReportStatus::Cancelled;
             }
         }
@@ -231,6 +262,7 @@ impl RunReport {
                 },
                 started_at: e.started.map(|(t, _)| timestamp(t)),
                 ended_at: e.ended.map(|(t, _)| timestamp(t)),
+                lock_wait_ms: e.started.map(|_| e.lock_wait.as_millis()),
             })
             .collect();
         let json = RunJson {
@@ -389,6 +421,49 @@ mod tests {
         assert_eq!(json["status"], "timed_out");
         assert_eq!(json["tasks"][0]["status"], "cancelled");
         assert!(json["tasks"][0]["ended_at"].is_string());
+    }
+
+    #[test]
+    fn counts_lock_waits_and_only_them() {
+        let report = RunReport::new();
+        let (a, b, c) = (task("a"), task("b"), task("c"));
+        report.schedule(&c);
+        let id = report.start(&a);
+        // Two waits add up; the time between them is not one.
+        for _ in 0..2 {
+            report.start_lock_wait(id);
+            std::thread::sleep(Duration::from_millis(20));
+            report.end_lock_wait(id);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        report.finish(id, TaskReportStatus::Passed, Some(0));
+        let id = report.start(&b);
+        report.finish(id, TaskReportStatus::Passed, Some(0));
+
+        let json = report_json(&report, false);
+        let waited = json["tasks"][0]["lock_wait_ms"].as_u64().unwrap();
+        assert!((40..200).contains(&waited), "{waited}");
+        assert_eq!(json["tasks"][1]["lock_wait_ms"], 0);
+        assert!(json["tasks"][2]["lock_wait_ms"].is_null());
+    }
+
+    #[test]
+    fn a_wait_cut_short_by_the_end_of_the_run_counts() {
+        let report = RunReport::new();
+        let (a, b) = (task("a"), task("b"));
+        // One task fails while waiting, one is still waiting when the report is written.
+        let failed = report.start(&a);
+        report.start_lock_wait(failed);
+        std::thread::sleep(Duration::from_millis(20));
+        report.finish(failed, TaskReportStatus::Failed, Some(1));
+        let waiting = report.start(&b);
+        report.start_lock_wait(waiting);
+        std::thread::sleep(Duration::from_millis(20));
+
+        let json = report_json(&report, true);
+        for task in json["tasks"].as_array().unwrap() {
+            assert!(task["lock_wait_ms"].as_u64().unwrap() >= 20, "{task}");
+        }
     }
 
     #[test]

@@ -83,6 +83,32 @@ assert "jq -r '.tasks[] | select(.name == \"child\") | .status' nested.json" "no
 # A sandbox that lets MISE_* through still keeps the outer report path out.
 assert_contains "MISE_TASK_REPORT_FILE=sandbox.json mise run --deny-env --allow-env 'MISE_*' env" "report=unset"
 
+# The report tells the time a task waited for a lock from the time it ran.
+cat <<'EOF' >>mise.toml
+
+[tasks.first]
+run = "sleep 1"
+lock = "cpu"
+
+[tasks.second]
+run = "sleep 1"
+lock = "cpu"
+
+# Forgetting the inherited lock makes the nested run wait for its parent.
+[tasks.holder]
+run = "env -u MISE_TASK_LOCKS mise run --report-file blocked.json --lock-timeout 1s first || true"
+lock = "cpu"
+EOF
+mise run --jobs 2 --report-file lock.json first ::: second
+# Either one can get the lock first: the other waited for as long as it ran.
+assert "jq -c '[.tasks[].lock_wait_ms] | sort | [.[0] == 0, .[1] >= 500]' lock.json" "[true,true]"
+assert "jq -r '[.tasks[] | .duration_ms >= .lock_wait_ms] | all' lock.json" "true"
+assert "jq -r '.tasks[0].lock_wait_ms' env.json" "0"
+
+# A wait that ends at --lock-timeout is reported too.
+mise run holder
+assert "jq -c '.tasks[0] | [.status, .lock_wait_ms >= 1000]' blocked.json" '["failed",true]'
+
 # A dry run runs nothing to report, so the env var conflicts with it like the flag.
 rm -f dry.json
 assert_fail "MISE_TASK_REPORT_FILE=dry.json mise run --dry-run ok"

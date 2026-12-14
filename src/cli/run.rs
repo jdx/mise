@@ -2144,6 +2144,7 @@ impl Run {
                 injected,
                 covered,
                 env_resolved,
+                report_id,
             }))
             .catch_unwind()
             .await

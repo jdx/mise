@@ -279,7 +279,8 @@ combined with `--dry-run`.
       "exit_code": null,
       "duration_ms": 2,
       "started_at": "2026-11-04T12:00:00.100Z",
-      "ended_at": "2026-11-04T12:00:00.102Z"
+      "ended_at": "2026-11-04T12:00:00.102Z",
+      "lock_wait_ms": 0
     },
     {
       "name": "test",
@@ -288,7 +289,8 @@ combined with `--dry-run`.
       "exit_code": 3,
       "duration_ms": 1300,
       "started_at": "2026-11-04T12:00:00.110Z",
-      "ended_at": "2026-11-04T12:00:01.410Z"
+      "ended_at": "2026-11-04T12:00:01.410Z",
+      "lock_wait_ms": 0
     },
     {
       "name": "deploy",
@@ -297,15 +299,23 @@ combined with `--dry-run`.
       "exit_code": null,
       "duration_ms": null,
       "started_at": null,
-      "ended_at": null
+      "ended_at": null,
+      "lock_wait_ms": null
     }
   ]
 }
 ```
 
 `tasks` lists every task the run scheduled, dependencies included, in the order
-they started, followed by the tasks that never started. A task's `status` is one
-of:
+they started, followed by the tasks that never started.
+
+A task's `duration_ms` includes the time it waited for its
+[`lock`](/tasks/task-configuration.html#lock), and `lock_wait_ms` is that wait,
+so `duration_ms - lock_wait_ms` is the time it spent on everything else.
+`lock_wait_ms` is `0` for a task that did not wait, including one without a
+`lock`, and `null` for one that never started.
+
+A task's `status` is one of:
 
 | Status      | Meaning                                                                                                       |
 | ----------- | ------------------------------------------------------------------------------------------------------------- |

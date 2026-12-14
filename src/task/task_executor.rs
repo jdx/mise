@@ -89,6 +89,8 @@ pub struct TaskRunContext<'a> {
     pub covered: Cover,
     /// Set once the task's env has been resolved and its secrets registered for redaction.
     pub env_resolved: Option<Arc<AtomicBool>>,
+    /// This execution's entry in the run report, when the run writes one.
+    pub report_id: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -877,6 +879,7 @@ impl TaskExecutor {
             injected,
             covered,
             env_resolved,
+            report_id,
         } = ctx;
         // Every task reaches this point before it runs, whether it was named, a dependency, or
         // the rendered name of a `run` entry, so this is where a run that must not execute
@@ -1389,6 +1392,10 @@ impl TaskExecutor {
                 }
                 *permit = None;
                 confirm_guard = None;
+                let report = self.run_report.as_ref().zip(report_id);
+                if let Some((report, id)) = report {
+                    report.start_lock_wait(id);
+                }
                 let held = acquisition
                     .wait(
                         self.lock_timeout,
@@ -1397,6 +1404,9 @@ impl TaskExecutor {
                         || Self::check_interruption(allow_during_interruption),
                     )
                     .await?;
+                if let Some((report, id)) = report {
+                    report.end_lock_wait(id);
+                }
                 let permit_now = if needs_permit {
                     match semaphore.clone().try_acquire_owned() {
                         Ok(p) => Some(p),
