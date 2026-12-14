@@ -1,6 +1,8 @@
 description = "Flutter is an open source framework for building beautiful, natively compiled, multi-platform applications from a single codebase"
 url = "https://flutter.dev"
 version_order = "source"
+# Only stable releases are listed, so the channel name means the newest of them.
+version_aliases = { stable = "latest" }
 
 bins = ["dart", "flutter", "flutter-dev"]
 [[backends]]

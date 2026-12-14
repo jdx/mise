@@ -130,6 +130,9 @@ pub struct RegistryTool {
     /// suggested replacement, shown as a warning when the tool is installed.
     pub deprecated: Option<&'static str>,
     pub(crate) version_order: VersionOrder,
+    /// Names a version can be requested by, mapped to the version they stand
+    /// for, such as `stable = "latest"`
+    pub version_aliases: &'static [(&'static str, &'static str)],
     pub backends: &'static [RegistryBackend],
     pub bins: &'static [&'static str],
     #[allow(unused)]
@@ -539,6 +542,23 @@ fn parse_registry_tool(short: &str, value: &toml::Value) -> Result<(RegistryTool
         }
     }
 
+    let version_aliases = table
+        .get("version_aliases")
+        .map(|value| {
+            value
+                .as_table()
+                .ok_or_else(|| eyre::eyre!("version_aliases must be a table"))?
+                .iter()
+                .map(|(from, to)| {
+                    let to = to
+                        .as_str()
+                        .ok_or_else(|| eyre::eyre!("version_aliases must contain only strings"))?;
+                    Ok((leak_string(from.to_string()), leak_string(to.to_string())))
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
     let aliases = string_array(table.get("aliases"), "aliases")?;
     let bins = if table.contains_key("bins") {
         string_array(table.get("bins"), "bins")?
@@ -594,6 +614,7 @@ fn parse_registry_tool(short: &str, value: &toml::Value) -> Result<(RegistryTool
         url,
         deprecated,
         version_order,
+        version_aliases: leak_vec(version_aliases),
         backends: leak_vec(backends),
         bins: leak_vec(bins),
         aliases: leak_vec(aliases),
@@ -1102,6 +1123,18 @@ impl RegistryTool {
             opts: RawBackendOptions::from(opts),
             ..Default::default()
         }
+    }
+
+    /// The version `version` stands for, when `full` is one of this entry's
+    /// backends. A backend the user picked instead may give the name its own
+    /// meaning.
+    pub(crate) fn version_alias(&self, full: &str, version: &str) -> Option<&'static str> {
+        let full = crate::backend::canonical_backend_full(full);
+        self.backends.iter().find(|b| b.full == full)?;
+        self.version_aliases
+            .iter()
+            .find(|(from, _)| *from == version)
+            .map(|(_, to)| *to)
     }
 
     pub(crate) fn version_order(&self, full: &str) -> Option<VersionOrder> {
@@ -2586,6 +2619,7 @@ url = "https://example.com/tool-{{ version }}.tar.gz"
             url: None,
             deprecated: None,
             version_order: VersionOrder::Source,
+            version_aliases: &[],
             backends: BACKENDS,
             bins: &[],
             aliases: &[],
@@ -2612,6 +2646,26 @@ url = "https://example.com/tool-{{ version }}.tar.gz"
             opts.get_nested_string("platforms.linux-x64.asset_pattern"),
             Some("tool-linux.tar.gz".to_string())
         );
+    }
+
+    #[test]
+    fn test_version_alias_applies_to_listed_backends() {
+        let value = toml::from_str::<toml::Value>(
+            r#"
+backends = ["pipx:copier"]
+version_aliases = { stable = "latest" }
+version_order = "source"
+"#,
+        )
+        .unwrap();
+        let (tool, _) = super::parse_registry_tool("test", &value).unwrap();
+
+        // the registry stores `pipx:` as `pypi:`, and either spelling finds it
+        for full in ["pipx:copier", "pypi:copier"] {
+            assert_eq!(tool.version_alias(full, "stable"), Some("latest"));
+        }
+        assert_eq!(tool.version_alias("pipx:other", "stable"), None);
+        assert_eq!(tool.version_alias("pipx:copier", "beta"), None);
     }
 
     #[test]
@@ -2642,6 +2696,7 @@ url = "https://example.com/tool-{{ version }}.tar.gz"
             url: None,
             deprecated: None,
             version_order: VersionOrder::Semver,
+            version_aliases: &[],
             backends: BACKENDS,
             bins: &[],
             aliases: &[],

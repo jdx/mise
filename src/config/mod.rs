@@ -1543,14 +1543,32 @@ impl Config {
         Ok(map)
     }
 
-    /// An alias that needs no network: a configured or backend-provided one.
+    /// Whether `v` asks for the latest release: `latest` itself, or an alias
+    /// for it loaded with the config or listed in the registry. It does not ask
+    /// the backend for aliases, so it cannot fail.
+    pub fn asks_for_latest(&self, ba: &BackendArg, v: &str) -> bool {
+        v == "latest"
+            || self
+                .all_aliases
+                .get(&ba.short)
+                .and_then(|aliases| aliases.versions.get(v))
+                .map(String::as_str)
+                .or_else(|| ba.registry_version_alias(v))
+                == Some("latest")
+    }
+
+    /// An alias that needs no network: a configured, backend-provided or
+    /// registry one.
     pub fn resolve_static_alias(&self, backend: &ABackend, v: &str) -> Result<Option<String>> {
         if let Some(plugin_aliases) = self.all_aliases.get(&backend.ba().short)
             && let Some(alias) = plugin_aliases.versions.get(v)
         {
             return Ok(Some(alias.clone()));
         }
-        Ok(backend.get_aliases()?.get(v).cloned())
+        if let Some(alias) = backend.get_aliases()?.get(v) {
+            return Ok(Some(alias.clone()));
+        }
+        Ok(backend.ba().registry_version_alias(v).map(String::from))
     }
 
     pub async fn resolve_alias(&self, backend: &ABackend, v: &str) -> Result<String> {
