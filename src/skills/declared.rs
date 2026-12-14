@@ -1861,11 +1861,15 @@ async fn upgrade_group(
             .inspect_err(|_| pr.finish_with_icon("not upgraded".into(), ProgressIcon::Error))?;
         // Those declared on their own or taken from the directory share the
         // entry, in whichever project, so their patches and frontmatter
-        // changes must apply at the new commit before anything moves.
-        let alike = proposed
-            .iter()
-            .chain(&writers)
-            .filter(|d| !d.is_group() && d.lock_key() == member.lock_key());
+        // changes must apply at the new commit before anything moves. One
+        // that another lockfile pins, as a global one may be, stays put.
+        let pinned_in = member.maintained_lockfile(config);
+        let alike = proposed.iter().chain(&writers).filter(|d| {
+            !d.is_group()
+                && d.lock_key() == member.lock_key()
+                && (d.config == member.config
+                    || pinned_in.is_some() && d.maintained_lockfile(config) == pinned_in)
+        });
         for own in alike.unique_by(|d| &d.config) {
             let built = own
                 .stored(&fetched.pin)

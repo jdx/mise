@@ -132,3 +132,17 @@ frontmatter = { model = "m" }
 frontmatter_remove = ["model"]
 EOF
 assert_fail "mise skills ls" "both sets and removes the frontmatter key"
+
+# A global entry of the same directory is pinned on its own, so its changes are
+# not checked when a project's entry moves.
+skill pdf '---\nname: pdf\n---\n'
+mkdir -p ../apart
+cd ../apart || exit 1
+mkdir -p "$MISE_CONFIG_DIR"
+printf '[skills.globalset]\nsource = "git::file://%s"\npath = "skills/*"\nref = "main"\nfrontmatter = { disable-model-invocation = true }\n' "$repo" >"$MISE_CONFIG_DIR/config.toml"
+printf '[settings]\nlockfile = true\n[skills.projectset]\nsource = "git::file://%s"\npath = "skills/*"\nref = "main"\n' "$repo" >mise.toml
+assert_succeed "mise install"
+
+skill pdf '# no frontmatter\n'
+assert_succeed "mise skills upgrade projectset"
+assert_contains "cat mise.lock" "commit = \"$(git -C "$repo" rev-parse HEAD)\""
