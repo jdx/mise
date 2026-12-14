@@ -1316,11 +1316,12 @@ fn declared_source_metadatas(
     task: &Task,
     root: &Path,
     match_root: &Path,
+    walk_errors: WalkErrors,
 ) -> Result<Vec<(PathBuf, fs::Metadata)>> {
     let matcher = build_source_matcher(match_root, root, &task.sources);
     let glob_patterns = source_glob_patterns(&task.sources);
     let pruner = DirPruner::for_sources(match_root, root, &task.sources);
-    get_file_metadatas(root, &glob_patterns, &matcher, &pruner)
+    file_metadatas(root, &glob_patterns, &matcher, &pruner, walk_errors)
 }
 
 /// The files a task's `sources` select right now, relative to the task's directory where
@@ -1330,12 +1331,31 @@ pub(crate) async fn task_declared_source_paths(
     task: &Task,
     config: &Arc<Config>,
 ) -> Result<Vec<PathBuf>> {
+    declared_source_paths(task, config, WalkErrors::Skip).await
+}
+
+/// [`task_declared_source_paths`], failing on a directory the walk cannot read rather than
+/// leaving its files out: `mise run --shard` would otherwise hand them to no shard.
+pub(crate) async fn task_declared_source_paths_complete(
+    task: &Task,
+    config: &Arc<Config>,
+) -> Result<Vec<PathBuf>> {
+    declared_source_paths(task, config, WalkErrors::Fail).await
+}
+
+async fn declared_source_paths(
+    task: &Task,
+    config: &Arc<Config>,
+    walk_errors: WalkErrors,
+) -> Result<Vec<PathBuf>> {
     let root = task_cwd(task, config).await?;
     let match_root = task_source_match_root(&root, config);
-    Ok(declared_source_metadatas(task, &root, &match_root)?
-        .into_iter()
-        .map(|(path, _)| path.strip_prefix(&root).unwrap_or(&path).to_path_buf())
-        .collect())
+    Ok(
+        declared_source_metadatas(task, &root, &match_root, walk_errors)?
+            .into_iter()
+            .map(|(path, _)| path.strip_prefix(&root).unwrap_or(&path).to_path_buf())
+            .collect(),
+    )
 }
 
 /// Collect source file metadatas for a task, anchored at the correct workspace root.
@@ -1352,7 +1372,8 @@ async fn collect_source_metadatas(task: &Task, config: &Arc<Config>) -> Result<S
     // before the workspace root config (mise.toml) even though
     // the workspace root has a shorter path.
     let match_root_owned = task_source_match_root(&root, config);
-    let mut source_metadatas = declared_source_metadatas(task, &root, &match_root_owned)?;
+    let mut source_metadatas =
+        declared_source_metadatas(task, &root, &match_root_owned, WalkErrors::Skip)?;
     let matched_sources = !source_metadatas.is_empty();
     // Always include every file that contributed to the task definition,
     // regardless of excludes — a stray `!mise.toml` must not silently
@@ -1876,7 +1897,8 @@ pub(crate) async fn mark_sources_stale(task: &Task, config: &Arc<Config>) -> Res
     if let Some(dir) = path.parent() {
         file::create_dir_all(dir)?;
     }
-    file::write(&path, "")?;
+    // Different on every partial run, so the tasks that depend on this one see each.
+    file::write(&path, unique_suffix())?;
     Ok(())
 }
 
@@ -1960,7 +1982,15 @@ async fn dependency_entries(
             ));
             continue;
         }
-        let state = source_existing_hash(dep, &root, use_content_hash);
+        let mut state = source_existing_hash(dep, &root, use_content_hash);
+        // A dependency that last ran one shard changed its outputs without recording it in
+        // its source state, so the snapshot carries that run too.
+        if let Ok(partial) = fs::read_to_string(partial_run_path(dep, &root)) {
+            state = Some(format!(
+                "{}+partial:{partial}",
+                state.as_deref().unwrap_or("none")
+            ));
+        }
         // An unreadable record invalidates the whole snapshot, see `UNREADABLE_SNAPSHOT`.
         let upstream = match recorded_dependency_state(dep, &root) {
             Ok(recorded) => {
@@ -2410,11 +2440,31 @@ fn output_entries(
 
 /// Get file metadata for a list of include-side patterns or paths, retaining
 /// only files that `matcher` selects as a source.
+/// What a walk does with a directory it cannot read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WalkErrors {
+    /// Leave its files out.
+    Skip,
+    /// Fail, except for a symlink that loops or points at nothing.
+    Fail,
+}
+
+#[cfg(test)]
 fn get_file_metadatas(
     root: &Path,
     patterns_or_paths: &[String],
     matcher: &SourceMatcher,
     pruner: &DirPruner,
+) -> Result<Vec<(PathBuf, fs::Metadata)>> {
+    file_metadatas(root, patterns_or_paths, matcher, pruner, WalkErrors::Skip)
+}
+
+fn file_metadatas(
+    root: &Path,
+    patterns_or_paths: &[String],
+    matcher: &SourceMatcher,
+    pruner: &DirPruner,
+    walk_errors: WalkErrors,
 ) -> Result<Vec<(PathBuf, fs::Metadata)>> {
     if patterns_or_paths.is_empty() {
         return Ok(vec![]);
@@ -2429,7 +2479,14 @@ fn get_file_metadatas(
         for expanded in expand_enumeration_patterns(pattern)? {
             let pattern = resolve_task_path(root, expanded);
             let files = glob_walk_pruned(&pattern, false, pruner)?;
-            for file in files.flatten().map(|entry| entry.into_path()) {
+            for entry in files {
+                let entry = match walk_errors {
+                    WalkErrors::Skip => entry.ok(),
+                    WalkErrors::Fail => prune_symlink_walk_error(entry)?,
+                };
+                let Some(file) = entry.map(|entry| entry.into_path()) else {
+                    continue;
+                };
                 if let Ok(metadata) = file.metadata() {
                     metadatas.insert(file, metadata);
                 }

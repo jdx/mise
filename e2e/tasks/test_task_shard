@@ -94,6 +94,20 @@ mise run --dry-run --shard 1/3 build
 assert_contains "mise run build 2>&1" "sources up-to-date, skipping"
 assert "wc -l <built.txt | tr -d ' '" "2"
 
+# A directory the walk cannot read fails the shard instead of dropping its files.
+if [[ "$(id -u)" != 0 ]]; then
+  mkdir -p locked/sub
+  touch locked/a.test locked/sub/x.test
+  chmod 000 locked/sub
+  cat <<'EOF' >mise.locked.toml
+[tasks.locked]
+shard = ["locked/**/*.test"]
+run = "echo never"
+EOF
+  assert_fail "MISE_ENV=locked mise run --shard 1/2 locked"
+  chmod 755 locked/sub
+fi
+
 # Patterns that match nothing fail every shard instead of passing it.
 assert_fail_contains "mise run --shard 1/2 typo 2>&1" "match no files"
 

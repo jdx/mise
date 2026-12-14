@@ -2755,18 +2755,7 @@ impl TaskExecutor {
             if let Some(locks) = env.get(task_lock::LOCKS_ENV) {
                 filtered.insert(task_lock::LOCKS_ENV.to_string(), locks.clone());
             }
-            // The task's slice under `--shard`, which mise sets for it: without it a test
-            // runner would run every file. filter_env can read an allowed name back from
-            // mise's own environment, so a task with no slice drops what it found there.
-            for key in [
-                crate::task::task_shard::SHARD_ENV,
-                crate::task::task_shard::SHARD_FILES_ENV,
-            ] {
-                match env.get(key) {
-                    Some(value) => filtered.insert(key.to_string(), value.clone()),
-                    None => filtered.remove(key),
-                };
-            }
+            keep_own_shard_env(env, &mut filtered);
             // filter_env reads allowed names back from mise's own process
             // environment, which still holds inherited secrets. `env_remove`
             // cannot undo this because the runner sets `env` afterwards.
@@ -3302,6 +3291,7 @@ impl TaskExecutor {
             // from mise's own environment, which still holds inherited secrets.
             mise_util::env::strip_inherited_secrets_for_child(&mut filtered, &mut BTreeSet::new());
             strip_inherited_report_file(env, &mut filtered);
+            keep_own_shard_env(env, &mut filtered);
             filtered
         } else {
             env.clone()
@@ -4195,6 +4185,28 @@ fn shell_from_shebang(path: &Path) -> Option<Vec<String>> {
 /// [`TaskRunPhase::Script`] phase keeps it out of the cache and the sources check, and keeps
 /// it apart from a configured task with the same name, and from the arguments a task without
 /// a `usage` spec appends to its last script.
+/// Gives a sandbox-filtered environment the task's own `--shard` slice: without it a test
+/// runner would run every file. `filter_env` can read an allowed name back from mise's own
+/// environment, so a task with no slice drops what it found there, under any spelling where
+/// names ignore case.
+fn keep_own_shard_env(env: &BTreeMap<String, String>, filtered: &mut BTreeMap<String, String>) {
+    for key in [
+        crate::task::task_shard::SHARD_ENV,
+        crate::task::task_shard::SHARD_FILES_ENV,
+    ] {
+        filtered.retain(|name, _| {
+            if cfg!(windows) {
+                !name.eq_ignore_ascii_case(key)
+            } else {
+                name != key
+            }
+        });
+        if let Some(value) = env.get(key) {
+            filtered.insert(key.to_string(), value.clone());
+        }
+    }
+}
+
 fn parallel_script_task(parent: &Task, script: &str, n: usize) -> Task {
     let mut t = parent.clone();
     t.name = format!("{}#{n}", parent.name);

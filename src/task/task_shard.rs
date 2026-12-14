@@ -79,7 +79,7 @@ pub async fn shard_files(task: &Task, config: &Arc<Config>) -> Result<Vec<String
     let mut patterns = task.clone();
     patterns.sources = task.shard.clone();
     Ok(
-        crate::task::task_source_checker::task_declared_source_paths(&patterns, config)
+        crate::task::task_source_checker::task_declared_source_paths_complete(&patterns, config)
             .await?
             .into_iter()
             .map(|path| path.to_string_lossy().into_owned())
