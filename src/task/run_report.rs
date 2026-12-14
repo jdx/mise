@@ -429,20 +429,20 @@ mod tests {
         let (a, b, c) = (task("a"), task("b"), task("c"));
         report.schedule(&c);
         let id = report.start(&a);
-        // Two waits add up; the time between them is not one.
-        for _ in 0..2 {
-            report.start_lock_wait(id);
-            std::thread::sleep(Duration::from_millis(20));
-            report.end_lock_wait(id);
-            std::thread::sleep(Duration::from_millis(100));
+        // Two waits add up; the time between them is not one. The instants are given, so
+        // the sum is exact however the test is scheduled.
+        let t0 = Instant::now();
+        for start in [0, 1000] {
+            let entry = &mut report.state.lock().unwrap().tasks[id];
+            entry.lock_wait_since = Some(t0 + Duration::from_millis(start));
+            entry.end_lock_wait(t0 + Duration::from_millis(start + 20));
         }
         report.finish(id, TaskReportStatus::Passed, Some(0));
         let id = report.start(&b);
         report.finish(id, TaskReportStatus::Passed, Some(0));
 
         let json = report_json(&report, false);
-        let waited = json["tasks"][0]["lock_wait_ms"].as_u64().unwrap();
-        assert!((40..200).contains(&waited), "{waited}");
+        assert_eq!(json["tasks"][0]["lock_wait_ms"], 40);
         assert_eq!(json["tasks"][1]["lock_wait_ms"], 0);
         assert!(json["tasks"][2]["lock_wait_ms"].is_null());
     }
