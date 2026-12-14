@@ -1383,6 +1383,11 @@ through `mise activate`, `mise env` and `mise exec`, so tools that read it, such
 as `gh`, can use it. A value set in mise's `[env]` takes precedence; a value
 already in your shell environment is replaced. Git credential helpers and Cargo
 do not read this variable. Set it to `GH_TOKEN` for gh's preferred name.
+
+mise itself uses the exported token only for the host of
+[`github.oauth_api_url`](#github.oauth_api_url), even under a name it reads for
+every host, such as `GITHUB_TOKEN`. See
+[native GitHub OAuth](/dev-tools/github-tokens.html#native-github-oauth).
 """
 env = "MISE_GITHUB_OAUTH_EXPORT_ENV"
 type = "String"

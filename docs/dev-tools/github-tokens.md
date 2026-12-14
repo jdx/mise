@@ -71,7 +71,9 @@ Each provider reads the variables in rows 1 and 2 of the
 [priority table](#token-priority), in that order. The Enterprise variables
 apply only to hosts other than github.com, gitlab.com and codeberg.org; the
 others apply to every host, including Enterprise hosts when the Enterprise
-variable is unset. mise does not read `GH_TOKEN` itself, although a
+variable is unset. The exception is the [native OAuth](#native-github-oauth)
+token that mise exports as `GITHUB_TOKEN` itself, which mise uses only for the
+host it was issued for. mise does not read `GH_TOKEN` itself, although a
 `gh auth token` [credential command](#credential-command) can. A tool's
 `install_env` can also set these variables while that tool installs.
 
@@ -260,6 +262,27 @@ to another name, such as `GH_TOKEN`, or to `""` to keep your shell's value and
 the token to mise itself. Exporting it does not configure Git credential helpers
 or Cargo registry authentication.
 
+For its own requests, mise keeps the exported token bound to its host. A mise
+that runs in that shell, under `mise exec` or in a task sends it only to the
+host of `github.oauth_api_url`, and looks up every other GitHub host as if the
+variable were not exported: a GitHub Enterprise host gets its
+`github_tokens.toml`, gh or credential-command token, or the `GITHUB_TOKEN` your
+shell held before mise replaced it, and never the github.com OAuth token.
+`mise token github` reports the exported token as `GitHub OAuth`:
+
+```text
+$ mise token github
+github.com: ghu_…1234 (source: GitHub OAuth)
+$ mise token github github.mycompany.com
+github.mycompany.com: (none)
+```
+
+mise recognizes its export by the `__MISE_GITHUB_OAUTH_EXPORT` variable it sets
+beside it, which holds the variable's name, the host and a SHA-256 hash of the
+token, not the token. If you set the variable to another value yourself, it is
+your token again and applies to every host. Other programs do not read the
+marker: to `gh` or a script, the export is an ordinary `GITHUB_TOKEN`.
+
 `mise token github --oauth --raw` prints the token for a command that needs the
 value. Copying it into `MISE_GITHUB_TOKEN` makes that variable win over OAuth
 from then on.
@@ -371,6 +394,11 @@ mise checks these sources in order and uses the first token it finds:
 
 A wrong or expired token from a higher source hides a working one further down,
 because mise stops at the first token it finds.
+
+The [native OAuth](#native-github-oauth) token that mise exported under one of
+the variables in rows 1 and 2 counts there only for the host of
+`github.oauth_api_url`. For any other host mise skips it and goes on down the
+list.
 
 Tokens are looked up by host. `api.github.com` and `raw.githubusercontent.com`
 use the token for `github.com`, so key token files and CLI logins by

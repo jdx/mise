@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+
+# The native GitHub OAuth token is issued for one host, and mise exports it as
+# GITHUB_TOKEN, a variable it reads as a token for every host. A mise started
+# where that export is set (an activated shell, `mise exec`, a task) must keep
+# the token to its host, as a mise in a plain shell does.
+unset GITHUB_TOKEN GITHUB_API_TOKEN MISE_GITHUB_TOKEN MISE_GITHUB_ENTERPRISE_TOKEN
+
+# The mock at 127.0.0.1 is the host the token is issued for; github.com and
+# ghe.example.com are the other hosts.
+start_http_server --handler "$ROOT/e2e/fixtures/mock-github-oauth.py"
+export MISE_GITHUB_OAUTH_CLIENT_ID=Iv1.mock
+export MISE_GITHUB_OAUTH_OPEN_BROWSER=false
+export MISE_GITHUB_OAUTH_AUTH_URL="http://127.0.0.1:$HTTP_PORT/login"
+export MISE_GITHUB_OAUTH_API_URL="http://127.0.0.1:$HTTP_PORT/api"
+assert "mise token github 127.0.0.1 --oauth --raw" "ghu-native-oauth-token"
+
+mkdir -p "$MISE_CONFIG_DIR"
+cat >"$MISE_CONFIG_DIR/github_tokens.toml" <<'EOF'
+[tokens."ghe.example.com"]
+token = "ghe-toml-token"
+EOF
+
+MARKER=__MISE_GITHUB_OAUTH_EXPORT
+
+# What a mise run as "$1 mise ..." must answer, wherever it runs: the OAuth
+# token for its own host, nothing for github.com, and the per-host token for the
+# Enterprise host.
+assert_token_stays_with_its_host() {
+  assert "$1 mise token github 127.0.0.1 --unmask" "127.0.0.1: ghu-native-oauth-token (source: GitHub OAuth)"
+  assert "$1 mise token github github.com" "github.com: (none)"
+  assert "$1 mise token github ghe.example.com --unmask" "ghe.example.com: ghe-toml-token (source: github_tokens.toml)"
+}
+
+# The control: a plain shell, where nothing is exported
+assert_token_stays_with_its_host ""
+
+# `mise exec` hands its command the token and the marker that binds it
+assert "mise x -- printenv GITHUB_TOKEN" "ghu-native-oauth-token"
+assert_contains "mise x -- printenv $MARKER" ":GITHUB_TOKEN:127.0.0.1"
+assert_not_contains "mise x -- printenv $MARKER" "ghu-native-oauth-token"
+assert_token_stays_with_its_host "mise x --"
+
+# So does a task
+cat >mise.toml <<'EOF'
+[tasks.tokens]
+run = [
+  "mise token github 127.0.0.1 --unmask",
+  "mise token github github.com",
+  "mise token github ghe.example.com --unmask",
+]
+EOF
+assert_contains "mise run tokens" "127.0.0.1: ghu-native-oauth-token (source: GitHub OAuth)"
+assert_contains "mise run tokens" "github.com: (none)"
+assert_contains "mise run tokens" "ghe.example.com: ghe-toml-token (source: github_tokens.toml)"
+rm mise.toml
+
+# `mise env` prints both, for a shell that evals it
+assert_contains "mise env --shell bash" "export GITHUB_TOKEN=ghu-native-oauth-token"
+assert_contains "mise env --shell bash" "export $MARKER="
+
+# An activated shell
+eval "$(mise activate bash)"
+eval "$(mise hook-env -s bash)"
+assert "printenv GITHUB_TOKEN" "ghu-native-oauth-token"
+assert_contains "printenv $MARKER" ":GITHUB_TOKEN:127.0.0.1"
+assert_token_stays_with_its_host ""
+assert_token_stays_with_its_host "mise x --"
+
+# A token the user sets there is theirs: it applies to every host and beats the
+# per-host sources, as documented
+assert "GITHUB_TOKEN=personal-token mise token github ghe.example.com --unmask" "ghe.example.com: personal-token (source: GITHUB_TOKEN)"
+assert "GITHUB_TOKEN=personal-token mise token github 127.0.0.1 --unmask" "127.0.0.1: personal-token (source: GITHUB_TOKEN)"
+assert "MISE_GITHUB_TOKEN=personal-token mise token github github.com --unmask" "github.com: personal-token (source: MISE_GITHUB_TOKEN)"
+
+# The marker without its token changes nothing
+assert "env -u GITHUB_TOKEN mise token github github.com" "github.com: (none)"
+assert "env -u GITHUB_TOKEN mise token github ghe.example.com --unmask" "ghe.example.com: ghe-toml-token (source: github_tokens.toml)"
+
+# The marker follows the token to another variable name
+export MISE_GITHUB_OAUTH_EXPORT_ENV=MISE_GITHUB_TOKEN
+eval "$(mise hook-env -s bash --force)"
+assert "echo ${GITHUB_TOKEN-unset}" "unset"
+assert "printenv MISE_GITHUB_TOKEN" "ghu-native-oauth-token"
+assert_contains "printenv $MARKER" ":MISE_GITHUB_TOKEN:127.0.0.1"
+assert_token_stays_with_its_host ""
+
+# and is unset with it when the export is turned off
+export MISE_GITHUB_OAUTH_EXPORT_ENV=
+eval "$(mise hook-env -s bash --force)"
+assert "echo ${MISE_GITHUB_TOKEN-unset} ${__MISE_GITHUB_OAUTH_EXPORT-unset}" "unset unset"
+unset MISE_GITHUB_OAUTH_EXPORT_ENV
+eval "$(mise hook-env -s bash --force)"
+assert "printenv GITHUB_TOKEN" "ghu-native-oauth-token"
+assert_contains "printenv $MARKER" ":GITHUB_TOKEN:127.0.0.1"
+
+# or when the shell is deactivated
+mise deactivate
+assert "echo ${GITHUB_TOKEN-unset} ${__MISE_GITHUB_OAUTH_EXPORT-unset}" "unset unset"
+
+# A GITHUB_TOKEN the shell already had is replaced by the export. For the hosts
+# the OAuth token is not for, it is still the user's token for every host.
+export GITHUB_TOKEN=personal-token
+assert "mise x -- printenv GITHUB_TOKEN" "ghu-native-oauth-token"
+assert "mise x -- mise token github 127.0.0.1 --unmask" "127.0.0.1: ghu-native-oauth-token (source: GitHub OAuth)"
+assert "mise x -- mise token github github.com --unmask" "github.com: personal-token (source: GITHUB_TOKEN)"
+assert "mise x -- mise token github ghe.example.com --unmask" "ghe.example.com: personal-token (source: GITHUB_TOKEN)"
+unset GITHUB_TOKEN
+
+# A sandbox that lets only GITHUB_TOKEN through keeps the token bound
+assert "mise x --deny-env --allow-env GITHUB_TOKEN -- printenv GITHUB_TOKEN" "ghu-native-oauth-token"
+assert "mise x --deny-env --allow-env GITHUB_TOKEN -- mise token github github.com" "github.com: (none)"

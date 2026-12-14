@@ -6,8 +6,8 @@ use reqwest::{RequestBuilder, Response};
 use url::Url;
 
 use crate::http::{
-    HttpCancellation, client, download_to_file, http_cancellation, http_retry_attempts,
-    is_transient, retry_delay, should_retry_status, text_limited,
+    HttpCancellation, choose_github_token, client, download_to_file, http_cancellation,
+    http_retry_attempts, is_transient, retry_delay, should_retry_status, text_limited,
 };
 
 /// The `nil, err` result of the `try_*` functions.
@@ -139,30 +139,24 @@ fn into_headers(table: &Table) -> Result<HeaderMap> {
 }
 
 fn github_token(lua: &Lua) -> Option<String> {
-    if let Ok(resolver) = lua.named_registry_value::<mlua::Function>("github_token_fn")
-        && let Ok(token) = resolver.call::<String>(())
-    {
-        let token = token.trim();
-        if !token.is_empty() {
-            return Some(token.to_string());
-        }
-    }
+    github_token_with_env(lua, &|key| std::env::var(key).ok())
+}
 
-    if let Ok(token) = lua.named_registry_value::<String>("github_token") {
-        let token = token.trim();
-        if !token.is_empty() {
-            return Some(token.to_string());
-        }
-    }
-
-    ["MISE_GITHUB_TOKEN", "GITHUB_API_TOKEN", "GITHUB_TOKEN"]
-        .into_iter()
-        .find_map(|key| {
-            std::env::var(key)
-                .ok()
-                .map(|token| token.trim().to_string())
-                .filter(|token| !token.is_empty())
-        })
+fn github_token_with_env(lua: &Lua, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let resolver = lua
+        .named_registry_value::<mlua::Function>("github_token_fn")
+        .ok();
+    let resolve = resolver
+        .as_ref()
+        .map(|resolver| move || resolver.call::<String>(()).ok());
+    let configured = lua.named_registry_value::<String>("github_token").ok();
+    choose_github_token(
+        resolve
+            .as_ref()
+            .map(|resolve| resolve as &dyn Fn() -> Option<String>),
+        configured.as_deref(),
+        env,
+    )
 }
 
 fn add_default_headers(lua: &Lua, url: &str, mut headers: HeaderMap) -> HeaderMap {
