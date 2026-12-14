@@ -135,6 +135,27 @@ impl GitRepo {
         })
     }
 
+    /// The path of every file at `commit`, symlinks and submodules left out.
+    pub(super) async fn list_files(&self, commit: &str) -> Result<Vec<String>> {
+        self.fetch(commit, false).await?;
+        let listing = self.output(&["ls-tree", "-r", "-z", commit]).await?;
+        let entries = parse_tree(&listing);
+        // a path that is not UTF-8 cannot be written to `[skills]`
+        let records = listing.split(|b| *b == 0).filter(|r| !r.is_empty()).count();
+        if entries.len() < records {
+            warn!(
+                "left out {} paths of {} that mise cannot read as text",
+                records - entries.len(),
+                self.url
+            );
+        }
+        Ok(entries
+            .into_iter()
+            .filter(|entry| entry.kind == "file")
+            .map(|entry| entry.name)
+            .collect())
+    }
+
     /// Write the skill directory `dir` at `commit` into `dest`, leaving out
     /// symlinks and submodules.
     pub(super) async fn fetch_dir(
@@ -158,14 +179,12 @@ impl GitRepo {
                 self.url
             );
             if skill_dir {
-                ensure!(
-                    entries
-                        .iter()
-                        .any(|e| e.name == "SKILL.md" && e.kind == "file"),
-                    "{} at {commit} holds no SKILL.md in {}",
-                    self.url,
-                    if dir.is_empty() { "its root" } else { &dir }
-                );
+                if !entries
+                    .iter()
+                    .any(|e| e.name == "SKILL.md" && e.kind == "file")
+                {
+                    return Err(crate::packslip::NoSkillMd::new(&self.url, &dir, commit).into());
+                }
                 skill_dir = false;
             }
             file::create_dir_all(&dest)?;

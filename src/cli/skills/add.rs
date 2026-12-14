@@ -24,7 +24,8 @@ use crate::skills::AddRequest;
 /// root), and recorded in `mise.lock` as `mise install` would. Nothing is
 /// written if one of them cannot be fetched. An entry that already has the name is replaced.
 /// With `--all`, every skill in a directory of the repository is added instead,
-/// and entries that are already there are kept.
+/// and entries that are already there are kept. With no directory named, that
+/// is `skills`, or the whole repository if `skills` holds none.
 ///
 /// See https://mise.jdx.dev/dev-tools/packslip-resources.html#adding-skills
 #[derive(Debug, usage_rs::Args)]
@@ -40,6 +41,10 @@ use crate::skills::AddRequest;
     example(
         "mise skills add --all github:anthropics/skills",
         help = "Add every skill in a repository's `skills` directory"
+    ),
+    example(
+        "mise skills add --all --dry-run github:arktypeio/arktype",
+        help = "Show the skills a repository holds, wherever it keeps them"
     ),
     example(
         "mise skills add -g https://github.com/org/repo/tree/v1.2.0/skills/foo",
@@ -82,9 +87,11 @@ pub(super) struct SkillsAdd {
 
     /// Add every skill in the directories named, or in `skills` when none is named
     ///
-    /// Only their direct children that hold a SKILL.md are added. A skill
-    /// that is already declared is left as it is, so running it again adds
-    /// what the repository has gained.
+    /// Only their direct children that hold a SKILL.md are added. If none is
+    /// named and `skills` holds no skill, the whole repository is searched,
+    /// except directories whose name starts with a `.`. A skill that is
+    /// already declared is left as it is, so running it again adds what the
+    /// repository has gained.
     #[usage(long, conflicts = ["name"])]
     all: bool,
 

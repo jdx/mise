@@ -61,6 +61,15 @@ impl Origin {
             Self::Git(repo) => repo.list_dir(commit, dir).await,
         }
     }
+
+    /// The path of every file at `commit`. A repository too large to list
+    /// whole is an error.
+    async fn list_files(&self, commit: &str) -> Result<Vec<String>> {
+        match self {
+            Self::GitHub { api_url, repo } => github::list_repo_files(api_url, repo, commit).await,
+            Self::Git(repo) => repo.list_files(commit).await,
+        }
+    }
 }
 
 /// Where fetched skills are kept, as

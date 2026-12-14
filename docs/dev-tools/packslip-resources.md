@@ -455,6 +455,25 @@ from the same commit. A skill whose name is already declared is left as it is,
 `ref` and `patches` included, so running the command again adds only what the
 repository has gained.
 
+When you name no directory and `skills` holds no skill, mise searches the whole
+repository, so you do not have to look up where a repository keeps its skills.
+`--dry-run` shows what it finds without adding anything:
+
+```sh
+mise skills add --all --dry-run github:arktypeio/arktype
+```
+
+```text
+Would add skill arktype to ~/src/app/mise.toml: source = "github:arktypeio/arktype", path = "ark/type/skills/arktype"
+```
+
+That search leaves out directories whose name starts with a `.`, such as
+`.agents/skills`, which usually hold the skills for working on the repository
+itself, and any `SKILL.md` inside another skill. Name such a directory to add
+its skills. If two skills share a directory name, mise adds none and lists
+both paths. The search is one request to GitHub's git trees API, and mise stops
+with an error for a repository too large for GitHub to list in one answer.
+
 #### Every skill of a directory {#skill-groups}
 
 A `path` that ends in `/*` declares every skill in a directory, so that one

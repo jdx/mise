@@ -18,7 +18,8 @@ written to `[skills]` under its directory's name (the repository's for the
 root), and recorded in `mise.lock` as `mise install` would. Nothing is
 written if one of them cannot be fetched. An entry that already has the name is replaced.
 With `--all`, every skill in a directory of the repository is added instead,
-and entries that are already there are kept.
+and entries that are already there are kept. With no directory named, that
+is `skills`, or the whole repository if `skills` holds none.
 
 See <https://mise.jdx.dev/dev-tools/packslip-resources.html#adding-skills>
 
@@ -37,7 +38,7 @@ See <https://mise.jdx.dev/dev-tools/packslip-resources.html#adding-skills>
   Without it, a URL gives its own and `github:owner/repo` follows the default branch. With a URL whose branch name holds a `/`, it says where the name ends.
 - **`--all`** — Add every skill in the directories named, or in `skills` when none is named
 
-  Only their direct children that hold a SKILL.md are added. A skill that is already declared is left as it is, so running it again adds what the repository has gained.
+  Only their direct children that hold a SKILL.md are added. If none is named and `skills` holds no skill, the whole repository is searched, except directories whose name starts with a `.`. A skill that is already declared is left as it is, so running it again adds what the repository has gained.
 - **`--name <NAME>`** — The name to add the skill under, over its directory's
 - **`-n --dry-run`** — Show what would change without changing anything
 - **`--minimum-release-age <MINIMUM_RELEASE_AGE>`** — Only fetch commits made before this date or older than this duration
@@ -63,6 +64,12 @@ Add every skill in a repository's `skills` directory
 
 ```
 mise skills add --all github:anthropics/skills
+```
+
+Show the skills a repository holds, wherever it keeps them
+
+```
+mise skills add --all --dry-run github:arktypeio/arktype
 ```
 
 Add a skill to the global config
