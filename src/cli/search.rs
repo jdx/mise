@@ -6,6 +6,7 @@ use eyre::eyre;
 use itertools::Itertools;
 use xx::regex;
 
+use crate::backend::packslip as packslip_backend;
 use crate::fuzzy::{FuzzyMatcher, FuzzyPattern};
 use crate::registry::RegistryTool;
 use crate::tool_catalog::{ToolCatalogEntry, ToolCatalogSource};
@@ -281,57 +282,70 @@ fn search_description(tool: &ToolCatalogEntry) -> String {
 fn get_description(tool: &RegistryTool) -> String {
     let description = tool.description.unwrap_or_default();
     // an explicit registry url is the real homepage; the backend-derived link
-    // is only a guess (e.g. http:oc would otherwise become github.com/oc)
-    let backend = match tool.url {
-        Some(url) => url.to_string(),
-        None => get_backends(
-            tool.backends()
-                .into_iter()
-                .filter(|b| {
-                    crate::backend::is_backend_name_allowed(b.split(':').next().unwrap_or(b))
-                })
-                .collect(),
-        )
-        .into_iter()
-        .next()
-        .unwrap_or_default(),
-    };
-    format_description(description, &backend)
+    // is only a guess (e.g. a tool published from a monorepo)
+    let url = tool.url.map(str::to_string).or_else(|| {
+        tool.backends()
+            .into_iter()
+            .filter(|b| crate::backend::is_backend_name_allowed(b.split(':').next().unwrap_or(b)))
+            .find_map(inferred_url)
+    });
+    format_description(description, url.as_deref().unwrap_or_default())
 }
 
-fn format_description(description: &str, backend: &str) -> String {
-    if description.is_empty() {
-        backend.to_string()
-    } else {
-        format!("{description}. {backend}")
+fn format_description(description: &str, url: &str) -> String {
+    match (description.is_empty(), url.is_empty()) {
+        (true, _) => url.to_string(),
+        (false, true) => description.to_string(),
+        (false, false) => format!("{description}. {url}"),
     }
 }
 
-fn get_backends(backends: Vec<&'static str>) -> Vec<String> {
-    if backends.is_empty() {
-        return vec!["".to_string()];
-    }
-    backends
-        .iter()
-        .map(|backend| {
-            let prefix = backend.split(':').next().unwrap_or("");
-            let slug = backend.split(':').next_back().unwrap_or("");
-            let slug = regex!(r"^(.*?)\[.*\]$").replace_all(slug, "$1");
-            backend_homepage_url(prefix, &slug)
-                .unwrap_or_else(|| format!("https://github.com/{slug}"))
-        })
-        .collect()
+fn inferred_url(backend: &str) -> Option<String> {
+    let (prefix, slug) = backend.split_once(':')?;
+    let slug = regex!(r"^(.*?)\[.*\]$").replace_all(slug, "$1");
+    backend_homepage_url(prefix, &slug)
 }
 
+/// The project page a backend name points to, or `None` when the name does not
+/// say where that is. The registry page does the same in `docs/registry.data.ts`.
 fn backend_homepage_url(prefix: &str, slug: &str) -> Option<String> {
-    match prefix {
-        "core" => Some(format!("https://mise.jdx.dev/lang/{slug}.html")),
-        "cargo" => Some(format!("https://crates.io/crates/{slug}")),
-        "go" => Some(format!("https://pkg.go.dev/{slug}")),
-        "pipx" => Some(format!("https://pypi.org/project/{slug}")),
-        "npm" => Some(format!("https://www.npmjs.com/package/{slug}")),
-        _ => None,
+    if matches!(prefix, "asdf" | "spm" | "vfox")
+        && (slug.starts_with("https://") || slug.starts_with("http://"))
+    {
+        return Some(slug.to_string());
     }
+    let url = match prefix {
+        "aqua" => {
+            let mut parts = slug.split('/');
+            let (owner, repo) = (parts.next()?, parts.next()?);
+            // a GitHub owner has no dot: this is a host, as in `oracle.com/sqlcl`
+            if owner.contains('.') {
+                return None;
+            }
+            format!("https://github.com/{owner}/{repo}")
+        }
+        "packslip" => {
+            // the project name is a github.com repository or a vendor's host
+            let project = packslip_backend::project_name(slug).ok()?;
+            match packslip::model::repository(&project) {
+                Some((host, owner, repo)) => format!("https://{host}/{owner}/{repo}"),
+                None => format!("https://{}", packslip::model::project_host(&project)),
+            }
+        }
+        "asdf" | "github" | "spinel" | "spm" | "vfox" => format!("https://github.com/{slug}"),
+        "gitlab" => format!("https://gitlab.com/{slug}"),
+        "forgejo" => format!("https://codeberg.org/{slug}"),
+        "core" => format!("https://mise.jdx.dev/lang/{slug}.html"),
+        "cargo" => format!("https://crates.io/crates/{slug}"),
+        "conda" => format!("https://anaconda.org/conda-forge/{slug}"),
+        "dotnet" => format!("https://www.nuget.org/packages/{slug}"),
+        "gem" => format!("https://rubygems.org/gems/{slug}"),
+        "go" => format!("https://pkg.go.dev/{slug}"),
+        "npm" => format!("https://www.npmjs.com/package/{slug}"),
+        "pipx" | "pypi" => format!("https://pypi.org/project/{slug}"),
+        _ => return None,
+    };
+    Some(url)
 }
 
 fn get_aqua_description(id: &str, search_backend: &str) -> String {
@@ -367,5 +381,43 @@ mod tests {
             get_description(tool),
             "OpenShift Client CLI (oc). https://github.com/openshift/oc"
         );
+    }
+
+    #[test]
+    fn description_does_not_repeat_the_packslip_host() {
+        let tool = crate::registry::REGISTRY.get("jactionlint").unwrap();
+        assert!(
+            get_description(tool).ends_with(". https://github.com/jdx/jactionlint"),
+            "{}",
+            get_description(tool)
+        );
+    }
+
+    #[test]
+    fn infers_urls_from_backend_names() {
+        for (backend, url) in [
+            ("packslip:github.com/o/r", "https://github.com/o/r"),
+            ("packslip:o/r", "https://github.com/o/r"),
+            ("packslip:github.com/o/r/sub", "https://github.com/o/r"),
+            ("packslip:tool.example.com", "https://tool.example.com"),
+            ("packslip:example.com/tool", "https://example.com"),
+            ("aqua:o/r/cmd", "https://github.com/o/r"),
+            ("github:o/r[bin=x]", "https://github.com/o/r"),
+            ("gitlab:o/r", "https://gitlab.com/o/r"),
+            ("spinel:o/r", "https://github.com/o/r"),
+            ("forgejo:o/r", "https://codeberg.org/o/r"),
+            ("asdf:https://example.com/p", "https://example.com/p"),
+            ("gem:bundler", "https://rubygems.org/gems/bundler"),
+        ] {
+            assert_eq!(inferred_url(backend).as_deref(), Some(url), "{backend}");
+        }
+        for backend in [
+            "http:nim",
+            "s3:tool",
+            "aqua:oracle.com/sqlcl",
+            "packslip:github.com",
+        ] {
+            assert_eq!(inferred_url(backend), None, "{backend}");
+        }
     }
 }
