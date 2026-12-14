@@ -139,7 +139,17 @@ impl GitRepo {
     pub(super) async fn list_files(&self, commit: &str) -> Result<Vec<String>> {
         self.fetch(commit, false).await?;
         let listing = self.output(&["ls-tree", "-r", "-z", commit]).await?;
-        Ok(parse_tree(&listing)
+        let entries = parse_tree(&listing);
+        // a path that is not UTF-8 cannot be written to `[skills]`
+        let records = listing.split(|b| *b == 0).filter(|r| !r.is_empty()).count();
+        if entries.len() < records {
+            warn!(
+                "left out {} paths of {} that mise cannot read as text",
+                records - entries.len(),
+                self.url
+            );
+        }
+        Ok(entries
             .into_iter()
             .filter(|entry| entry.kind == "file")
             .map(|entry| entry.name)

@@ -954,9 +954,18 @@ async fn not_at_root(
         Some(dirs) => err.wrap_err(format!(
             "{repo} has no skill at its root. Its skills are in {}: name those directories \
              after the repository to add them",
-            dirs.join(", ")
+            dirs.iter().map(|dir| as_argument(dir)).join(", ")
         )),
         None => err.wrap_err(format!("could not add a skill from {repo}")),
+    }
+}
+
+/// The skill directory `dir` as a path to give on the command line, where one
+/// that ends in `SKILL.md` is read as the file of the directory above it.
+fn as_argument(dir: &str) -> String {
+    match skill_path(dir) == dir {
+        true => dir.to_string(),
+        false => format!("{dir}/SKILL.md"),
     }
 }
 
@@ -1264,6 +1273,10 @@ mod tests {
         // what `[skills]` cannot hold is found, and left out with a warning
         assert!(addable("github:o/r", "pkg/deep", None));
         assert!(!addable("github:o/r", "pkg/a:b", None));
+        // a directory called SKILL.md is named by the file in it
+        assert_eq!(as_argument("pkg/deep"), "pkg/deep");
+        assert_eq!(as_argument("pkg/SKILL.md"), "pkg/SKILL.md/SKILL.md");
+        assert_eq!(skill_path(&as_argument("pkg/SKILL.md")), "pkg/SKILL.md");
         assert!(!addable("github:o/r", "pkg/a\\b", None));
     }
 
