@@ -603,7 +603,7 @@ impl Daemons {
             } else {
                 set.clone()
             };
-            let previous = runtime::read_state(&root)?;
+            let mut previous = runtime::read_state(&root)?;
             if set.daemons.is_empty() && previous.ids.is_empty() {
                 continue;
             }
@@ -615,6 +615,13 @@ impl Daemons {
                 crate::daemons::glue::toolset(&scoped, install.then_some(&here)).await?;
             let runtime =
                 crate::daemons::glue::runtime_from_toolset(&scoped, &ts, Some(&previous.bin)).await;
+            // A start or registration drops these from the state itself. Logs
+            // are left alone, since they can outlive the daemon.
+            if matches!(action, "ls" | "urls" | "status" | "stop")
+                && let Ok(runtime) = &runtime
+            {
+                runtime.drop_forgotten(&root, &set, &mut previous).await;
+            }
             if matches!(action, "ls" | "urls") {
                 // Every listed root, labels or not. A root kept only by its
                 // recorded ids declares nothing now and so contributes no

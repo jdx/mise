@@ -76,6 +76,30 @@ assert_contains "mise daemons ls --json" '"status": "running"'
 assert "test $(pitchfork config list --json | jq length) -eq 1"
 mise daemons stop
 
+# A daemon removed from the configuration stays listed while pitchfork knows it,
+# and is forgotten once pitchfork does not. The long name makes pitchfork wrap
+# its "not found" message.
+cat >>mise.toml <<'TOML'
+[daemons.retired-daemon-with-a-name-long-enough-to-wrap-the-pitchfork-error]
+run = "exec sleep 600"
+ready_delay = 0
+TOML
+retired="retired-daemon-with-a-name-long-enough-to-wrap-the-pitchfork-error"
+mise daemons start
+cp original.toml mise.toml
+# Until this, pitchfork still reads it from the registered configuration.
+mise daemons register
+assert_contains "mise daemons ls --json" "$retired"
+mise daemons stop "$retired"
+assert_contains "mise daemons ls --json" "$retired"
+pitchfork clean
+assert_not_contains "mise daemons ls --json" "$retired"
+assert_succeed "mise daemons status"
+mise daemons start
+retired_state=$(find "$MISE_STATE_DIR/daemons" -name state.json -exec jq -r --arg root "$PWD" 'select(.root == $root) | input_filename' {} +)
+assert "jq '.ids | length' '$retired_state'" "1"
+mise daemons stop
+
 # Evaluate the activation output, preserving each simulated shell's environment.
 hook_session() {
   local key="daemon_session_$1"
