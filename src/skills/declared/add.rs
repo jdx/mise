@@ -461,6 +461,7 @@ async fn skills_anywhere(
 ) -> Result<Result<Vec<String>, String>> {
     let repo = origin.repo();
     let (mut dirs, root) = skill_dirs(&origin.list_files(commit).await?);
+    let found = dirs.len();
     // one that `[skills]` cannot hold does not keep the rest from being added
     dirs.retain(|dir| {
         let writable = writable(dir);
@@ -485,6 +486,10 @@ async fn skills_anywhere(
     Ok(match (dirs.is_empty(), root) {
         (false, _) => Ok(dirs),
         (true, true) => Err("its root is a skill itself, so add it without --all".to_string()),
+        // they are there, and the warnings above name them
+        (true, false) if found > 0 => {
+            Err("`[skills]` can hold none of the skills in it".to_string())
+        }
         (true, false) => Err("no directory in it holds a SKILL.md".to_string()),
     })
 }
