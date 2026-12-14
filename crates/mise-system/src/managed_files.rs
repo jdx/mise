@@ -1530,33 +1530,33 @@ fn missing_principals(
         )
     {
         validate_numeric_ids(kind, path, owner, group)?;
-        if let Some(owner) = owner {
-            if user_must_exist(
+        if let Some(owner) = owner
+            && user_must_exist(
                 "managed system files require owner",
                 owner,
                 accounts,
                 allow_pending_accounts,
-            )? && lookup_user(owner)?.is_none()
-            {
-                missing.push(format!(
-                    "user '{owner}' does not exist; managed {kind} {} names it as its owner",
-                    path.display()
-                ));
-            }
+            )?
+            && lookup_user(owner)?.is_none()
+        {
+            missing.push(format!(
+                "user '{owner}' does not exist; managed {kind} {} names it as its owner",
+                path.display()
+            ));
         }
-        if let Some(group) = group {
-            if group_must_exist(
+        if let Some(group) = group
+            && group_must_exist(
                 "managed system files require group",
                 group,
                 accounts,
                 allow_pending_accounts,
-            )? && lookup_group(group)?.is_none()
-            {
-                missing.push(format!(
-                    "group '{group}' does not exist; managed {kind} {} names it as its group",
-                    path.display()
-                ));
-            }
+            )?
+            && lookup_group(group)?.is_none()
+        {
+            missing.push(format!(
+                "group '{group}' does not exist; managed {kind} {} names it as its group",
+                path.display()
+            ));
         }
     }
     Ok(missing)
