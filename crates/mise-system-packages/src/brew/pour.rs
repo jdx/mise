@@ -133,10 +133,10 @@ fn restore_keg(name: &str, pkg_version: &str) -> Result<()> {
             .wrap_err_with(|| format!("failed to restore {}", keg.display()))?;
     }
     if keg.exists() {
-        // the record, not the keg's marker: an earlier restore of an unlinked
-        // keg leaves the marker behind even once the keg is linked again
+        // the record decides, not the keg's marker, and restoring an unlinked
+        // keg must not mark it keg-only
         let unlinked = record.join(SAVED_UNLINKED).exists();
-        link_keg(name, pkg_version, unlinked)?;
+        link_into_prefix(name, pkg_version, unlinked)?;
         if unlinked {
             // the replacement may have linked itself before it was undone
             super::maintenance::remove_public_links(name, &keg)?;
@@ -167,6 +167,13 @@ impl SetAsideKeg {
         recover_set_aside_kegs()?;
         let keg = keg_path(name, pkg_version);
         let record = set_aside_record(name, pkg_version);
+        // With no record, a saved keg here is left over from a committed
+        // rebuild. It has to go before a record exists, or recovery would
+        // take it for this rebuild's.
+        let saved = saved_keg_path(name, pkg_version);
+        if saved.exists() {
+            mise_util::file::remove_all(&saved)?;
+        }
         mise_util::file::create_dir_all(set_aside_root().join(name))?;
         // Written outside the recovery scan and renamed into it, so recovery
         // never sees a record that lacks its marker.
@@ -184,11 +191,6 @@ impl SetAsideKeg {
         }
         std::fs::rename(&staged, &record)
             .wrap_err_with(|| format!("failed to create {}", record.display()))?;
-        let saved = saved_keg_path(name, pkg_version);
-        // with no record, anything here is left over from a committed rebuild
-        if saved.exists() {
-            mise_util::file::remove_all(&saved)?;
-        }
         std::fs::rename(&keg, &saved)
             .wrap_err_with(|| format!("failed to set aside {}", keg.display()))?;
         Ok(Self {
@@ -1314,11 +1316,16 @@ fn materialize_brew_dirs(dest: &Path) -> Result<()> {
 /// failure partway through removes the links already created — the caller
 /// rolls the keg back on error, and nothing may be left dangling into it.
 pub(super) fn link_keg(name: &str, pkg_version: &str, keg_only: bool) -> Result<()> {
+    if keg_only {
+        write_keg_file(&keg_path(name, pkg_version).join(KEG_ONLY_MARKER), "")?;
+    }
+    link_into_prefix(name, pkg_version, keg_only)
+}
+
+/// [`link_keg`] without recording that the formula is keg-only.
+fn link_into_prefix(name: &str, pkg_version: &str, keg_only: bool) -> Result<()> {
     let prefix_path = prefix::prefix();
     let keg = keg_path(name, pkg_version);
-    if keg_only {
-        write_keg_file(&keg.join(KEG_ONLY_MARKER), "")?;
-    }
     // <prefix>/opt/<name> -> ../Cellar/<name>/<version> (always, even keg-only)
     let opt_link = prefix_path.join("opt").join(name);
 
@@ -1532,6 +1539,17 @@ mod tests {
         std::fs::remove_file(keg.join(KEG_ONLY_MARKER)).ok();
         drop(SetAsideKeg::new("widget", "1.0")?);
         assert!(!command.exists());
+        assert!(
+            !keg.join(KEG_ONLY_MARKER).exists(),
+            "unlinked is not keg-only"
+        );
+
+        // a leftover from a committed rebuild is never restored
+        let saved = saved_keg_path("widget", "1.0");
+        mise_util::file::create_dir_all(&saved)?;
+        mise_util::file::write(saved.join("stale"), "")?;
+        drop(SetAsideKeg::new("widget", "1.0")?);
+        assert!(keg.join("old").exists() && !keg.join("stale").exists());
 
         // also when the replacement linked itself before it was undone
         let aside = SetAsideKeg::new("widget", "1.0")?;
