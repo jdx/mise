@@ -149,6 +149,19 @@ assert "cmp mise.lock mise.lock.before"
 mv root.toml mise.toml
 rm loop
 
+# What discovery itself skips does not stop it: a pattern it refuses, or a
+# match that leads out of the monorepo.
+cp mise.toml root.toml
+mkdir ../outside
+chmod 000 ../outside
+ln -s ../../outside packages/z
+sed 's|\["packages/\*"\]|["packages/*", "../outside", "packages/**"]|' root.toml >mise.toml
+assert_succeed "cd packages/a && mise skills upgrade pdf"
+each_has more
+chmod 755 ../outside
+rm packages/z
+mv root.toml mise.toml
+
 # The same for a directory entry that both projects take.
 for package in a:scripts b:refs; do
   printf '%s\n' '[skills.all]' "source = \"git::$url\"" 'ref = "main"' 'path = "skills/*"' \

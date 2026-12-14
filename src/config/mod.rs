@@ -2665,28 +2665,47 @@ fn monorepo_config_root_dirs_for(
 }
 
 /// Fail on a directory of a `config_roots` pattern that is there and cannot be
-/// read. One that is not there holds no project.
+/// read. One that is not there holds no project, and what discovery refuses,
+/// a pattern or a match that leads out of the root, is none of its business.
 fn check_config_root_readable(root: &Path, pattern: &str) -> Result<()> {
-    let readable = |dir: &Path| match std::fs::read_dir(dir) {
-        Err(err)
-            if !matches!(
-                err.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
+    if escapes_config_root(pattern) || pattern.contains("**") {
+        return Ok(());
+    }
+    let canonical_root = root.canonicalize()?;
+    let readable = |dir: &Path| {
+        if dir
+            .canonicalize()
+            .is_ok_and(|dir| !dir.starts_with(&canonical_root))
         {
-            Err(err)
-                .wrap_err_with(|| format!("[monorepo].config_roots: cannot read {}", dir.display()))
+            return Ok(());
         }
-        _ => Ok(()),
+        match std::fs::read_dir(dir) {
+            Err(err)
+                if !matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Err(err).wrap_err_with(|| {
+                    format!("[monorepo].config_roots: cannot read {}", dir.display())
+                })
+            }
+            _ => Ok(()),
+        }
     };
     let literal: PathBuf = Path::new(pattern)
         .components()
         .take_while(|part| !part.as_os_str().to_string_lossy().contains('*'))
         .collect();
     readable(&root.join(literal))?;
-    if pattern.contains('*') {
-        for entry in glob::glob(&root.join(pattern).to_string_lossy())? {
-            readable(&entry?)?;
+    if pattern.contains('*')
+        && let Ok(entries) = glob::glob(&root.join(pattern).to_string_lossy())
+    {
+        for entry in entries {
+            match entry {
+                Ok(dir) => readable(&dir)?,
+                Err(err) => readable(err.path())?,
+            }
         }
     }
     Ok(())
@@ -7753,6 +7772,15 @@ fn expand_bootstrap_config_roots(root: &Path, patterns: &[String]) -> Result<Vec
     )
 }
 
+fn escapes_config_root(pattern: &str) -> bool {
+    Path::new(pattern).components().any(|component| {
+        matches!(
+            component,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    })
+}
+
 /// Expands safe, single-level config-root patterns for a named config section.
 fn expand_config_roots_inner_for(
     section: &str,
@@ -7776,12 +7804,7 @@ fn expand_config_roots_inner_for(
 
     for pattern in patterns {
         // Reject absolute paths and parent directory escapes.
-        if Path::new(pattern).components().any(|component| {
-            matches!(
-                component,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        }) {
+        if escapes_config_root(pattern) {
             warn!(
                 "[{section}].config_roots: '{}' must be a relative path within the config root",
                 pattern
