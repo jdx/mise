@@ -332,6 +332,16 @@
             }
           }
         },
+        "matrix": {
+          "type": "object",
+          "description": "[experimental] run the task once per combination of these tool versions, e.g. `{ node = [\"20\", \"22\"] }`",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
         "hide": {
           "type": "boolean",
           "description": "do not display this task",
@@ -536,6 +546,11 @@
         "timeout": {
           "type": "string",
           "description": "timeout for this task"
+        },
+        "retry": {
+          "type": "integer",
+          "description": "[experimental] how many times to run the task's commands again after they fail; a task that fails and then passes is reported as flaky",
+          "minimum": 0
         },
         "lock": {
           "description": "resources this task holds while its commands run, so runs that need the same one wait their turn",

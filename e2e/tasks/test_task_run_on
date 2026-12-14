@@ -93,6 +93,18 @@ run = "echo nope; exit 7"
 sources = ["src/**"]
 outputs = []
 
+[tasks.flaky]
+retry = 2
+run = "echo one-more-try; exit 3"
+sources = ["src/**"]
+outputs = []
+
+[tasks.cells]
+matrix = { jq = ["1.7", "1.8"] }
+run = "true"
+sources = ["src/**"]
+outputs = []
+
 [tasks.args]
 run = 'printf "<%s>\n" "\$@"'
 sources = ["src/**"]
@@ -191,6 +203,9 @@ assert 'mise run --on box fail >/dev/null 2>&1 || echo $?' "7"
 assert "(mise run --on box fail 2>&1 || true) | grep -c 'task failed'" "1"
 assert_fail "test -e $remote_stage"
 
+# A task's retries are counted on this machine: the host runs each attempt once.
+assert "(mise run --on box flaky 2>&1 || true) | grep -c 'one-more-try'" "3"
+
 # Arguments reach the task as the words they were given as.
 assert "mise run --on box args one 'two words' -- --three 2>/dev/null" "<one>
 <two words>
@@ -276,6 +291,7 @@ assert_fail_contains "mise run --on in-project build 2>&1" "is a path in the pro
 assert_fail_contains "mise run --on box variant 2>&1" "sets environment variables for it"
 # also for a variable the dependency sets itself
 assert_fail_contains "mise run --on box overrides 2>&1" "task has-env cannot run with --on: the task that depends on it sets environment variables for it"
+assert_fail_contains "mise run --on box cells 2>&1" "task cells cannot run with --on: it has a"
 printf 'outside\n' >../outside.txt
 assert_fail_contains "mise run --on box outside 2>&1" "is outside"
 assert_empty "cat $ssh_log"

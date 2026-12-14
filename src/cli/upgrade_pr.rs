@@ -1,0 +1,1827 @@
+//! `mise upgrade --pr`: run the upgrade, then commit what it changed in the
+//! project's config and lockfiles to a branch and open (or update) a GitHub pull
+//! request for it.
+//!
+//! Every upgrade goes into one pull request on one branch. The config and the
+//! lockfile are shared files, so one pull request per tool would leave every
+//! other one conflicting as soon as the first merged. A later run force-pushes
+//! the same branch and rewrites the open pull request's description instead of
+//! opening another.
+//!
+//! The versions in the description come from the toolset before and after the
+//! upgrade, compared only for equality: which version is newer is the backend's
+//! business, decided during the upgrade itself.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use eyre::{Result, WrapErr, bail, eyre};
+use indexmap::{IndexMap, IndexSet};
+use itertools::Itertools;
+use reqwest::Method;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::json;
+
+use crate::backend::ABackend;
+use crate::config::{Config, Settings};
+use crate::file::display_path;
+use crate::toolset::{ConfigScope, ToolVersion, ToolsetBuilder};
+
+impl PrOptions {
+    fn scope(&self) -> ConfigScope {
+        self.scope.unwrap_or(ConfigScope::LocalOnly)
+    }
+}
+
+/// The branch every upgrade goes to unless `--pr-branch` names another.
+pub(super) const DEFAULT_BRANCH: &str = "mise/upgrade";
+/// The git remote that is pushed to and whose URL names the GitHub repository.
+const REMOTE: &str = "origin";
+/// Marks a pull request description as written by `mise upgrade --pr`.
+const BODY_MARKER: &str = "<!-- mise upgrade --pr -->";
+
+/// What `--pr` and the flags that go with it ask for.
+#[derive(Debug, Default)]
+pub(super) struct PrOptions {
+    pub branch: Option<String>,
+    pub base: Option<String>,
+    pub verify: Option<String>,
+    pub title: Option<String>,
+    pub scope: Option<ConfigScope>,
+    /// Leave a lazy tool with nothing installed unresolved, as a bare upgrade does.
+    pub defer_lazy: bool,
+}
+
+/// One tool whose resolved versions the upgrade changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ToolChange {
+    pub name: String,
+    pub from: Vec<String>,
+    pub to: Vec<String>,
+    /// Where to read about each version in `to`, when the backend knows.
+    pub release_urls: Vec<Option<String>>,
+}
+
+/// An advisory that affects a version upgraded from and not the one upgraded to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FixedAdvisory {
+    pub id: String,
+    pub tool: String,
+    pub version: String,
+    pub summary: String,
+    pub url: String,
+}
+
+/// The tool versions a toolset resolves, in the order it lists them.
+struct Snapshot {
+    items: Vec<(ABackend, ToolVersion)>,
+}
+
+impl Snapshot {
+    /// The versions of the tools whose request comes from a file in `root`:
+    /// only those files go into the pull request.
+    async fn take(config: &Arc<Config>, opts: &PrOptions, root: &Path) -> Result<Self> {
+        let builder = ToolsetBuilder::new().with_scope(opts.scope());
+        let builder = if opts.defer_lazy {
+            builder.with_deferred_lazy_resolution_online()
+        } else {
+            builder
+        };
+        let ts = builder.build(config).await?;
+        let root = canonical(root);
+        Ok(Self {
+            items: ts
+                .list_current_versions()
+                .into_iter()
+                .filter(|(_, tv)| {
+                    tv.request
+                        .source()
+                        .path()
+                        .is_some_and(|path| canonical(path).starts_with(&root))
+                })
+                .collect(),
+        })
+    }
+
+    /// Each tool's versions, keyed by the name shown for it.
+    fn versions(&self) -> IndexMap<String, IndexSet<String>> {
+        let mut versions: IndexMap<String, IndexSet<String>> = IndexMap::new();
+        for (_, tv) in &self.items {
+            versions
+                .entry(tool_name(tv))
+                .or_default()
+                .insert(tv.version.clone());
+        }
+        versions
+    }
+
+    /// The config files, version files and lockfiles the tools come from.
+    fn source_paths(&self, config: &Config) -> BTreeSet<PathBuf> {
+        let mut paths = BTreeSet::new();
+        for (_, tv) in &self.items {
+            let source = tv.request.source();
+            if let Some(path) = source.path() {
+                paths.insert(path.to_path_buf());
+            }
+            if let Some((lockfile, _)) =
+                crate::lockfile::lockfile_path_for_tool_source(config, source)
+            {
+                paths.insert(lockfile);
+            }
+        }
+        paths
+    }
+}
+
+/// `path` with symlinks resolved, so a config path and git's root compare equal.
+fn canonical(path: &Path) -> PathBuf {
+    if let Ok(path) = dunce::canonicalize(path) {
+        return path;
+    }
+    // A file that is gone, such as a deleted sidecar: resolve its directory.
+    match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) => canonical(dir).join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// The files the upgrade may commit: the config, version files and lockfiles
+/// the tools come from, and the lockfiles' dependency graph sidecars.
+struct Candidates {
+    files: HashSet<PathBuf>,
+    dirs: Vec<PathBuf>,
+}
+
+/// The dependency graph sidecar directories of the lockfiles among `paths`.
+fn sidecar_dirs(paths: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
+    paths
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "lock"))
+        .filter_map(|p| crate::lockfile::sidecar_dir_for(p).ok())
+        .map(|dir| canonical(&dir))
+        .unique()
+        .collect()
+}
+
+/// Whether `name` is one mise gives a lockfile: `mise.lock`, `mise.local.lock`
+/// or `mise.<env>[.local].lock`, with or without a leading dot.
+fn is_lockfile_name(name: &str) -> bool {
+    let name = name.strip_prefix('.').unwrap_or(name);
+    name == "mise.lock" || (name.starts_with("mise.") && name.ends_with(".lock"))
+}
+
+impl Candidates {
+    fn new(paths: &BTreeSet<PathBuf>) -> Self {
+        Self {
+            files: paths.iter().map(|p| canonical(p)).collect(),
+            dirs: sidecar_dirs(paths),
+        }
+    }
+
+    /// Whether `path` is one of them. Any mise lockfile counts too, such as an
+    /// old one a monorepo migration removes.
+    fn contains(&self, path: &Path) -> bool {
+        let path = canonical(path);
+        if self.files.contains(&path) || self.dirs.iter().any(|dir| path.starts_with(dir)) {
+            return true;
+        }
+        path.file_name()
+            .is_some_and(|name| is_lockfile_name(&name.to_string_lossy()))
+    }
+}
+
+/// The config files of `config`, the files they include, and the lockfiles
+/// that go with them. Also every config file mise would read in the
+/// directories from the current one up to `root`, present or not, so one a
+/// verification task creates, such as an ignored mise.local.toml, is noticed
+/// and removed again.
+fn config_paths(config: &Config, root: &Path) -> BTreeSet<PathBuf> {
+    let monorepo_root = config.monorepo_lockfile_root();
+    let mut configs = BTreeSet::new();
+    for (path, cf) in &config.config_files {
+        configs.insert(path.clone());
+        // Local includes; a remote one's cached copy is mise's, not the
+        // project's.
+        configs.extend(
+            cf.included_paths()
+                .into_iter()
+                .filter(|path| !path.starts_with(*crate::dirs::CACHE)),
+        );
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let root = canonical(root);
+        for dir in cwd.ancestors() {
+            if !canonical(dir).starts_with(&root) {
+                break;
+            }
+            configs.extend(
+                crate::config::DEFAULT_CONFIG_FILENAMES
+                    .iter()
+                    .filter(|name| !name.contains(['*', '?', '[', '{']))
+                    .map(|name| dir.join(name)),
+            );
+        }
+    }
+    let lockfiles = configs
+        .iter()
+        .map(|path| crate::lockfile::lockfile_path_for_config(path, monorepo_root.as_deref()).0)
+        .collect_vec();
+    configs.extend(lockfiles);
+    configs
+}
+
+/// The config files mise loads in the directories from the current one up to
+/// `root`, conf.d fragments included, by the loader's own patterns.
+fn config_fragments(root: &Path) -> BTreeSet<PathBuf> {
+    let Ok(cwd) = std::env::current_dir() else {
+        return BTreeSet::new();
+    };
+    let root = canonical(root);
+    cwd.ancestors()
+        .take_while(|dir| canonical(dir).starts_with(&root))
+        .flat_map(|dir| {
+            crate::config::config_paths_in_dir_with_filenames(
+                dir,
+                &crate::config::DEFAULT_CONFIG_FILENAMES,
+            )
+        })
+        .collect()
+}
+
+fn tool_name(tv: &ToolVersion) -> String {
+    crate::toolset::install_state::state_short(&tv.ba().short).into_owned()
+}
+
+/// Runs the upgrade `run` performs, then turns what it changed into a pull request.
+pub(super) async fn run<F>(opts: PrOptions, run: F) -> Result<()>
+where
+    F: std::future::Future<Output = Result<()>>,
+{
+    Settings::get().ensure_experimental("mise upgrade --pr")?;
+    let root =
+        crate::git::Git::get_root().wrap_err("`mise upgrade --pr` runs in a git repository")?;
+    let git = GitRepo::new(root);
+    let base = match opts.base.clone() {
+        Some(base) => base,
+        None => git.current_branch()?.ok_or_else(|| {
+            eyre!("HEAD is not on a branch; pass --pr-base to name the branch the pull request targets")
+        })?,
+    };
+    let branch = opts
+        .branch
+        .clone()
+        .unwrap_or_else(|| DEFAULT_BRANCH.to_string());
+    if branch == base {
+        bail!("the pull request branch and its base are both {branch}; pass another --pr-branch");
+    }
+    let repo = GithubRepo::from_remote_url(&git.remote_url(REMOTE)?)?;
+    // `git push origin` force-pushes to every push URL, so each has to be the
+    // repository the pull request is opened in.
+    for url in git.push_urls(REMOTE)? {
+        if !GithubRepo::from_remote_url(&url).is_ok_and(|pushed| pushed.same_repository(&repo)) {
+            bail!(
+                "the {REMOTE} remote pushes to {}, which is not {}/{} on {}, the repository it fetches from; `mise upgrade --pr` pushes only to the repository it opens the pull request in",
+                mise_util::redactions::redact_url_userinfo_in_arg(&url),
+                repo.owner,
+                repo.name,
+                repo.host
+            );
+        }
+    }
+    if crate::github::resolve_token_for_api_url(&repo.api_url).is_none() {
+        bail!(
+            "`mise upgrade --pr` needs a GitHub token for {}; set GITHUB_TOKEN or see https://mise.jdx.dev/dev-tools/github-tokens.html",
+            repo.host
+        );
+    }
+    let status_before = git.changed_paths()?;
+    let dirty = status_before
+        .iter()
+        .filter(|(_, untracked)| !**untracked)
+        .map(|(path, _)| path)
+        .collect_vec();
+    if !dirty.is_empty() {
+        bail!(
+            "commit or stash these changes before `mise upgrade --pr`, which commits what the upgrade changes:\n{}",
+            dirty
+                .iter()
+                .map(|p| format!("  {}", p.display()))
+                .join("\n")
+        );
+    }
+
+    let config = Config::get().await?;
+    let before = Snapshot::take(&config, &opts, &git.root).await?;
+    let mut known = before.source_paths(&config);
+    known.extend(config_paths(&config, &git.root));
+    let candidates = Candidates::new(&known);
+    // An untracked config or lockfile would be committed whole, with whatever
+    // else it holds, so it has to be committed or ignored first.
+    let untracked = status_before
+        .iter()
+        .filter(|(path, untracked)| **untracked && candidates.contains(&git.root.join(path)))
+        .map(|(path, _)| path)
+        .collect_vec();
+    if !untracked.is_empty() {
+        bail!(
+            "commit, ignore or remove these files before `mise upgrade --pr`, which would otherwise commit them:\n{}",
+            untracked
+                .iter()
+                .map(|p| format!("  {}", p.display()))
+                .join("\n")
+        );
+    }
+    let start = Start {
+        // Config, lockfiles and sidecars outside the commit, such as a parent
+        // directory's or an ignored mise.local.toml, are put back from here.
+        saved: SavedFiles::read(known.iter().cloned(), sidecar_dirs(&known))?,
+        // And the untracked files that were there, which git cannot restore.
+        untracked: UntrackedFiles::read(
+            status_before
+                .iter()
+                .filter(|(_, untracked)| **untracked)
+                .map(|(path, _)| git.root.join(path)),
+        )?,
+        before,
+        known,
+    };
+
+    let target = Target { branch, base };
+    let result = publish(&opts, &git, &repo, &target, &start, run).await;
+    // The checkout is left as it was whether or not a pull request was opened.
+    // Each step is tried, and every failure reported.
+    let failures = [
+        git.restore(&status_before),
+        start.saved.restore(),
+        start.untracked.restore(),
+    ]
+    .into_iter()
+    .filter_map(Result::err)
+    .map(|err| format!("{err:#}"))
+    .collect_vec();
+    if let Ok(Some(pr)) = &result {
+        miseprintln!("{}", pr.html_url);
+    }
+    if !failures.is_empty() {
+        let restoring = format!(
+            "could not put the checkout back as it was:\n{}",
+            failures.iter().map(|f| format!("  {f}")).join("\n")
+        );
+        return Err(match result {
+            Err(err) => eyre!("{err:#}\n\n{restoring}"),
+            Ok(_) => eyre!(restoring),
+        });
+    }
+    result.map(|_| ())
+}
+
+/// What `run` records before the upgrade.
+struct Start {
+    before: Snapshot,
+    known: BTreeSet<PathBuf>,
+    saved: SavedFiles,
+    untracked: UntrackedFiles,
+}
+
+/// An untracked file as it was: its bytes and permissions, or where it
+/// linked to.
+enum Untracked {
+    File(Vec<u8>, std::fs::Permissions),
+    Link(PathBuf),
+}
+
+/// The untracked files that were there before the run, which git cannot put
+/// back. A directory git lists, such as a nested repository, is left alone.
+/// A link on Windows, where a junction or a directory link cannot be told
+/// apart reliably enough to recreate it, is refused.
+struct UntrackedFiles(Vec<(PathBuf, Untracked)>);
+
+impl UntrackedFiles {
+    fn read(paths: impl IntoIterator<Item = PathBuf>) -> Result<Self> {
+        let mut files = vec![];
+        for path in paths {
+            let shown = || format!("reading {}", display_path(&path));
+            let meta = std::fs::symlink_metadata(&path).wrap_err_with(shown)?;
+            let kept = if meta.file_type().is_symlink() {
+                if cfg!(windows) {
+                    bail!(
+                        "commit, ignore or remove {} before `mise upgrade --pr`: an untracked link cannot be put back on Windows",
+                        display_path(&path)
+                    );
+                }
+                Untracked::Link(std::fs::read_link(&path).wrap_err_with(shown)?)
+            } else if meta.is_file() {
+                Untracked::File(
+                    std::fs::read(&path).wrap_err_with(shown)?,
+                    meta.permissions(),
+                )
+            } else {
+                continue;
+            };
+            files.push((path, kept));
+        }
+        Ok(Self(files))
+    }
+
+    fn restore(&self) -> Result<()> {
+        let mut failures = vec![];
+        for (path, kept) in &self.0 {
+            let meta = std::fs::symlink_metadata(path).ok();
+            let is_link = meta.as_ref().is_some_and(|m| m.file_type().is_symlink());
+            let is_file = meta.as_ref().is_some_and(|m| m.is_file());
+            let unchanged = match kept {
+                Untracked::File(bytes, permissions) => {
+                    is_file
+                        && std::fs::read(path).ok().as_ref() == Some(bytes)
+                        && meta.as_ref().map(|m| m.permissions()).as_ref() == Some(permissions)
+                }
+                Untracked::Link(target) => {
+                    is_link && std::fs::read_link(path).ok().as_ref() == Some(target)
+                }
+            };
+            if unchanged {
+                continue;
+            }
+            let result = (|| -> Result<()> {
+                // A regular file that was one is written in place, which
+                // keeps its permissions; anything else in the way (a link,
+                // or a file where a link was) is removed first. On Windows a
+                // directory link is removed as a directory.
+                let in_place = is_file && matches!(kept, Untracked::File(..));
+                if meta.is_some() && !in_place {
+                    std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path))?;
+                }
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                match kept {
+                    // Only the permissions changed: nothing to write.
+                    Untracked::File(bytes, permissions)
+                        if in_place && std::fs::read(path).ok().as_ref() == Some(bytes) =>
+                    {
+                        std::fs::set_permissions(path, permissions.clone())?;
+                    }
+                    Untracked::File(bytes, permissions) => {
+                        // A file the run made read-only gets its old permissions
+                        // back first, with the owner allowed to write on Unix.
+                        if in_place && meta.as_ref().is_some_and(|m| m.permissions().readonly()) {
+                            #[cfg(unix)]
+                            let writable = {
+                                use std::os::unix::fs::PermissionsExt;
+                                std::fs::Permissions::from_mode(permissions.mode() | 0o200)
+                            };
+                            #[cfg(not(unix))]
+                            let writable = permissions.clone();
+                            std::fs::set_permissions(path, writable)?;
+                        }
+                        std::fs::write(path, bytes)?;
+                        std::fs::set_permissions(path, permissions.clone())?;
+                    }
+                    Untracked::Link(target) => file_symlink(target, path)?,
+                }
+                Ok(())
+            })();
+            if let Err(err) = result {
+                failures.push(format!("{}: {err}", display_path(path)));
+            }
+        }
+        if !failures.is_empty() {
+            bail!("{}", failures.join("; "));
+        }
+        Ok(())
+    }
+}
+
+/// Creates the symlink `link` to `target` as it was. Links are only saved on
+/// Unix.
+fn file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (target, link);
+        Err(std::io::Error::other("links are not restored here"))
+    }
+}
+
+/// Runs the upgrade, commits what it changed, and opens or updates the pull
+/// request. Returns no pull request when the upgrade changed nothing.
+async fn publish<F>(
+    opts: &PrOptions,
+    git: &GitRepo,
+    repo: &GithubRepo,
+    target: &Target,
+    start: &Start,
+    run: F,
+) -> Result<Option<PullRequest>>
+where
+    F: std::future::Future<Output = Result<()>>,
+{
+    run.await?;
+
+    // A config file outside the repository, such as a parent directory's or
+    // one it includes, cannot go into the pull request, which would then not
+    // match what was upgraded. A lockfile outside it, such as the global one,
+    // can be relocked by an install without any request changing.
+    let root = canonical(&git.root);
+    let outside = start
+        .saved
+        .changed()
+        .into_iter()
+        .filter(|path| !canonical(path).starts_with(&root) && start.saved.has_file(path))
+        .filter(|path| {
+            !path
+                .file_name()
+                .is_some_and(|name| is_lockfile_name(&name.to_string_lossy()))
+        })
+        .collect_vec();
+    if !outside.is_empty() {
+        bail!(
+            "the upgrade changed {}, outside the repository, so no pull request was opened; name the tools to upgrade",
+            outside.iter().map(display_path).join(", ")
+        );
+    }
+
+    let before = &start.before;
+    let mut known = start.known.clone();
+    let config = Config::reset().await?;
+    let after = Snapshot::take(&config, opts, &git.root).await?;
+    known.extend(after.source_paths(&config));
+    known.extend(config_paths(&config, &git.root));
+    let candidates = Candidates::new(&known);
+    let changed_files = || -> Result<Vec<PathBuf>> {
+        Ok(git
+            .changed_paths()?
+            .into_keys()
+            .filter(|path| candidates.contains(&git.root.join(path)))
+            .collect())
+    };
+    let files = changed_files()?;
+    if files.is_empty() {
+        info!(
+            "the upgrade changed no config or lockfile, so there is no pull request to open; without a lockfile, pass --bump to write new versions to the config"
+        );
+        return Ok(None);
+    }
+    let mut tools = tool_changes(before, &after);
+    for change in &mut tools {
+        change.release_urls = release_urls(&config, &after, change).await;
+    }
+    let advisories = fixed_advisories(before, &after, &tools).await;
+
+    let title = opts.title.clone().unwrap_or_else(|| default_title(&tools));
+    let body = pr_body(&tools, &advisories, &files);
+    let message = commit_message(&title, &tools);
+    // Committed before verification, so nothing the task writes can get in.
+    let commit = git.commit_paths(&files, &message)?;
+
+    if let Some(task) = &opts.verify {
+        info!("verifying the upgrade with `mise run {task}`");
+        let committed = files
+            .iter()
+            .map(|f| std::fs::read(git.root.join(f)).ok())
+            .collect_vec();
+        // Config git does not see, such as an ignored mise.local.toml, can
+        // change the tools the task runs with too. Lockfiles outside the
+        // repository are left out: the task's own installs can relock the
+        // global lockfile, and the restore puts them back anyway.
+        let inside: BTreeSet<PathBuf> = known
+            .iter()
+            .filter(|path| canonical(path).starts_with(&root))
+            .cloned()
+            .collect();
+        // Config files outside it, such as a parent directory's, are
+        // compared too; only lockfiles are left out there.
+        let outside_configs = known.iter().filter(|path| {
+            !canonical(path).starts_with(&root)
+                && !path
+                    .file_name()
+                    .is_some_and(|name| is_lockfile_name(&name.to_string_lossy()))
+        });
+        let loaded = SavedFiles::read(
+            inside.iter().chain(outside_configs).cloned(),
+            sidecar_dirs(&inside),
+        )?;
+        let fragments = config_fragments(&git.root);
+        // Forced, and without the artifact cache: outputs from before the
+        // upgrade must not count as a pass.
+        let status = Command::new(&*crate::env::MISE_BIN)
+            .args(["run", "--force", "--task-cache", "off", task])
+            .envs(crate::env::mise_env_for_child())
+            .status()
+            .wrap_err_with(|| format!("running `mise run {task}`"))?;
+        // A config fragment the task created, such as an ignored
+        // `.mise/conf.d/local.toml`, is mise config too. It is removed again.
+        // mise caches what its config patterns match; reset, it looks again.
+        // A reset that fails, say on a fragment the task left invalid, is
+        // reported only after that fragment is removed.
+        let reloaded = Config::reset().await;
+        let created = config_fragments(&git.root)
+            .difference(&fragments)
+            .cloned()
+            .collect_vec();
+        for path in &created {
+            if let Err(err) = std::fs::remove_file(path) {
+                warn!("could not remove {}: {err}", display_path(path));
+            }
+        }
+        if !status.success() {
+            bail!("`mise run {task}` failed, so no pull request was opened");
+        }
+        if !created.is_empty() {
+            bail!(
+                "`mise run {task}` created {}, so no pull request was opened",
+                created.iter().map(display_path).join(", ")
+            );
+        }
+        // The pull request has to be what passed verification.
+        let now = changed_files()?;
+        let rewritten = now
+            .iter()
+            .filter(|f| match files.iter().position(|c| c == *f) {
+                Some(i) => std::fs::read(git.root.join(f)).ok() != committed[i],
+                // A file git did not list before, such as a mise.local.toml
+                // the task stopped ignoring, is new only if mise did not
+                // know it; `loaded` compares the ones it did.
+                None => !loaded.has(&git.root.join(f)),
+            })
+            .chain(files.iter().filter(|f| !now.contains(f)))
+            .map(|f| f.display().to_string())
+            .chain(loaded.changed().iter().map(display_path))
+            .unique()
+            .collect_vec();
+        if !rewritten.is_empty() {
+            bail!(
+                "`mise run {task}` changed {}, so no pull request was opened",
+                rewritten.join(", ")
+            );
+        }
+        reloaded?;
+    }
+
+    git.push(repo, &commit, &target.branch)?;
+    repo.open_or_update(&target.branch, &target.base, &title, &body)
+        .await
+        .map(Some)
+}
+
+/// The branch the upgrade is pushed to and the one the pull request targets.
+struct Target {
+    branch: String,
+    base: String,
+}
+
+/// The files under a directory and their bytes.
+type DirFiles = BTreeMap<PathBuf, Vec<u8>>;
+
+/// A file as it was: its bytes, if it was there, and whether its path was a
+/// symlink, which is written through rather than replaced.
+struct SavedFile {
+    path: PathBuf,
+    bytes: Option<Vec<u8>>,
+    link: bool,
+}
+
+/// The files under `dir`, without reading them.
+fn list_dir_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = vec![];
+    for entry in walkdir::WalkDir::new(dir) {
+        let entry = entry?;
+        if !entry.file_type().is_dir() {
+            files.push(entry.into_path());
+        }
+    }
+    Ok(files)
+}
+
+/// A directory as it was: the bytes of its regular files, and every entry
+/// that was in it, links included, so cleanup removes only new ones.
+struct SavedDir {
+    files: DirFiles,
+    /// The links in it and what each pointed to.
+    links: BTreeMap<PathBuf, PathBuf>,
+    entries: BTreeSet<PathBuf>,
+}
+
+/// The links among `entries` and their targets.
+fn read_dir_links(entries: &BTreeSet<PathBuf>) -> Result<BTreeMap<PathBuf, PathBuf>> {
+    entries
+        .iter()
+        .filter(|path| path.is_symlink())
+        .map(|path| {
+            let target = std::fs::read_link(path)
+                .wrap_err_with(|| format!("reading {}", display_path(path)))?;
+            Ok((path.clone(), target))
+        })
+        .collect()
+}
+
+/// Files and directories as they were, to compare with and put back afterwards.
+struct SavedFiles {
+    files: Vec<SavedFile>,
+    /// Each directory's files, or none when the directory was not there.
+    dirs: Vec<(PathBuf, Option<SavedDir>)>,
+    /// Directories that were not there above those, deepest first.
+    absent: Vec<PathBuf>,
+}
+
+/// The bytes of `path`, or none if there is no such file. A file that cannot
+/// be read is an error, not a missing file, so it is never removed.
+fn read_file(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        // Also missing: a possible config under a directory name that is a
+        // file, such as `mise/config.toml` next to a file called `mise`.
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err).wrap_err_with(|| format!("reading {}", display_path(path))),
+    }
+}
+
+/// The files under `dir` and their bytes, or none if it is not a directory.
+fn read_dir_files(dir: &Path) -> Result<Option<DirFiles>> {
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let mut files = BTreeMap::new();
+    for entry in walkdir::WalkDir::new(dir) {
+        let entry = entry?;
+        if entry.file_type().is_file() {
+            let path = entry.into_path();
+            let bytes = std::fs::read(&path)
+                .wrap_err_with(|| format!("reading {}", display_path(&path)))?;
+            files.insert(path, bytes);
+        }
+    }
+    Ok(Some(files))
+}
+
+impl SavedFiles {
+    fn read(
+        files: impl IntoIterator<Item = PathBuf>,
+        dirs: impl IntoIterator<Item = PathBuf>,
+    ) -> Result<Self> {
+        let mut saved = vec![];
+        for path in files {
+            // A directory where a config file could be, such as a `.mise.toml`
+            // directory, is not one; config discovery skips it too.
+            if path.is_dir() {
+                continue;
+            }
+            let link = path.is_symlink();
+            saved.push(SavedFile {
+                bytes: read_file(&path)?,
+                path,
+                link,
+            });
+        }
+        let files = saved;
+        let mut saved_dirs = vec![];
+        let mut absent = BTreeSet::new();
+        for dir in dirs {
+            let contents = match read_dir_files(&dir)? {
+                Some(files) => {
+                    let entries = list_dir_files(&dir)?.into_iter().collect();
+                    Some(SavedDir {
+                        files,
+                        links: read_dir_links(&entries)?,
+                        entries,
+                    })
+                }
+                None => None,
+            };
+            if contents.is_none() {
+                absent.extend(
+                    dir.ancestors()
+                        .skip(1)
+                        .take_while(|d| !d.exists())
+                        .map(Path::to_path_buf),
+                );
+            }
+            saved_dirs.push((dir, contents));
+        }
+        let absent = absent
+            .into_iter()
+            .sorted_by_key(|d| std::cmp::Reverse(d.components().count()))
+            .collect();
+        Ok(Self {
+            files,
+            dirs: saved_dirs,
+            absent,
+        })
+    }
+
+    /// Whether `path` is one of the files saved.
+    fn has(&self, path: &Path) -> bool {
+        self.has_file(path) || {
+            let path = canonical(path);
+            self.dirs.iter().any(|(dir, _)| path.starts_with(dir))
+        }
+    }
+
+    /// Whether `path` is one of the files saved by name, not one found in a
+    /// saved sidecar directory.
+    fn has_file(&self, path: &Path) -> bool {
+        let path = canonical(path);
+        self.files
+            .iter()
+            .any(|saved| canonical(&saved.path) == path)
+    }
+
+    /// The files that are no longer as they were, added and removed ones too.
+    fn changed(&self) -> Vec<PathBuf> {
+        let mut changed = vec![];
+        for saved in &self.files {
+            if read_file(&saved.path).ok().as_ref() != Some(&saved.bytes)
+                || (saved.path.is_symlink() && !saved.link)
+            {
+                changed.push(saved.path.clone());
+            }
+        }
+        for (dir, saved) in &self.dirs {
+            let Ok(now) = read_dir_files(dir) else {
+                changed.push(dir.clone());
+                continue;
+            };
+            if let Some(saved) = saved {
+                changed.extend(
+                    saved
+                        .links
+                        .iter()
+                        .filter(|(path, target)| {
+                            std::fs::read_link(path).ok().as_ref() != Some(*target)
+                        })
+                        .map(|(path, _)| path.clone()),
+                );
+            }
+            let saved = saved
+                .as_ref()
+                .map(|saved| saved.files.clone())
+                .unwrap_or_default();
+            let now = now.unwrap_or_default();
+            changed.extend(
+                now.keys()
+                    .chain(saved.keys())
+                    .unique()
+                    .filter(|path| now.get(*path) != saved.get(*path))
+                    .cloned(),
+            );
+        }
+        changed
+    }
+
+    /// Puts every file back, and returns what could not be.
+    fn restore(&self) -> Result<()> {
+        let mut failures = vec![];
+        // `link` says whether the path was a symlink. One that has become a
+        // symlink is removed rather than written through, so its target is
+        // left alone.
+        let put_back =
+            |path: &Path, saved: Option<&Vec<u8>>, link: bool, failures: &mut Vec<String>| {
+                let replaced = path.is_symlink() && !link;
+                let result = match (read_file(path), saved) {
+                    (Ok(now), saved) if now.as_ref() == saved && !replaced => Ok(()),
+                    (_, Some(bytes)) => (if replaced {
+                        std::fs::remove_file(path)
+                    } else {
+                        Ok(())
+                    })
+                    .and_then(|()| path.parent().map_or(Ok(()), std::fs::create_dir_all))
+                    .and_then(|()| std::fs::write(path, bytes)),
+                    (_, None) => std::fs::remove_file(path),
+                };
+                if let Err(err) = result {
+                    failures.push(format!("{}: {err}", display_path(path)));
+                }
+            };
+        for saved in &self.files {
+            put_back(&saved.path, saved.bytes.as_ref(), saved.link, &mut failures);
+        }
+        for (dir, saved) in &self.dirs {
+            match saved {
+                Some(saved) => {
+                    // Listed without reading them, so a file that cannot be
+                    // read is still removed. Entries that were there, such as
+                    // a link, are left alone.
+                    match list_dir_files(dir) {
+                        Ok(now) => {
+                            for path in now.iter().filter(|p| !saved.entries.contains(*p)) {
+                                put_back(path, None, false, &mut failures);
+                            }
+                        }
+                        Err(err) => failures.push(format!("{}: {err}", display_path(dir))),
+                    }
+                    for (path, bytes) in &saved.files {
+                        put_back(path, Some(bytes), false, &mut failures);
+                    }
+                    // A link that was removed, retargeted or replaced is made
+                    // again as it was.
+                    for (path, target) in &saved.links {
+                        if std::fs::read_link(path).ok().as_ref() == Some(target) {
+                            continue;
+                        }
+                        let result = match std::fs::symlink_metadata(path) {
+                            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+                            Ok(_) => std::fs::remove_file(path),
+                            Err(_) => Ok(()),
+                        }
+                        .and_then(|()| path.parent().map_or(Ok(()), std::fs::create_dir_all))
+                        .and_then(|()| file_symlink(target, path));
+                        if let Err(err) = result {
+                            failures.push(format!("{}: {err}", display_path(path)));
+                        }
+                    }
+                }
+                // Nothing in it was there before the run.
+                None if dir.exists() => {
+                    if let Err(err) = std::fs::remove_dir_all(dir) {
+                        failures.push(format!("{}: {err}", display_path(dir)));
+                    }
+                }
+                None => {}
+            }
+        }
+        for dir in &self.absent {
+            // Only if empty: anything else in it is not ours to remove.
+            let _ = std::fs::remove_dir(dir);
+        }
+        if !failures.is_empty() {
+            bail!("{}", failures.join("; "));
+        }
+        Ok(())
+    }
+}
+
+/// The tools whose versions differ between the two snapshots. A version in
+/// both is unchanged; nothing here decides which version is newer.
+fn tool_changes(before: &Snapshot, after: &Snapshot) -> Vec<ToolChange> {
+    let before = before.versions();
+    let after = after.versions();
+    let names = before
+        .keys()
+        .chain(after.keys())
+        .unique()
+        .cloned()
+        .collect_vec();
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let empty = IndexSet::new();
+            let old = before.get(&name).unwrap_or(&empty);
+            let new = after.get(&name).unwrap_or(&empty);
+            let from = old.difference(new).cloned().collect_vec();
+            let to = new.difference(old).cloned().collect_vec();
+            (!from.is_empty() || !to.is_empty()).then(|| ToolChange {
+                name,
+                release_urls: vec![None; to.len()],
+                from,
+                to,
+            })
+        })
+        .collect()
+}
+
+async fn release_urls(
+    config: &Arc<Config>,
+    after: &Snapshot,
+    change: &ToolChange,
+) -> Vec<Option<String>> {
+    let mut urls = vec![];
+    for version in &change.to {
+        let found = after
+            .items
+            .iter()
+            .find(|(_, tv)| tool_name(tv) == change.name && &tv.version == version);
+        let url = match found {
+            Some((backend, tv)) => {
+                backend
+                    .resolved_release_url(config, version, version, &tv.request.options())
+                    .await
+            }
+            None => None,
+        };
+        urls.push(url);
+    }
+    urls
+}
+
+/// The advisories `mise audit` reports for a version upgraded from that it does
+/// not report for the versions upgraded to. A failed lookup leaves the section
+/// out rather than the pull request.
+async fn fixed_advisories(
+    before: &Snapshot,
+    after: &Snapshot,
+    tools: &[ToolChange],
+) -> Vec<FixedAdvisory> {
+    let pick = |snapshot: &Snapshot, keep: &dyn Fn(&ToolChange, &str) -> bool| {
+        snapshot
+            .items
+            .iter()
+            .filter(|(_, tv)| {
+                tools
+                    .iter()
+                    .any(|c| c.name == tool_name(tv) && keep(c, &tv.version))
+            })
+            .cloned()
+            .collect_vec()
+    };
+    let old = pick(before, &|c, v| c.from.iter().any(|f| f == v));
+    if old.is_empty() {
+        return vec![];
+    }
+    // Every version the tool still has, not only the new ones: an advisory
+    // that affects a version left in place is not fixed.
+    let new = pick(after, &|_, _| true);
+    let scan = async {
+        let old = crate::audit::scan(old).await?;
+        let new = crate::audit::scan(new).await?;
+        Ok::<_, eyre::Report>((old, new))
+    };
+    let (old, new) = match scan.await {
+        Ok(reports) => reports,
+        Err(err) => {
+            warn!("could not look up advisories for the pull request: {err:#}");
+            return vec![];
+        }
+    };
+    let still = new
+        .findings
+        .iter()
+        .map(|f| (f.tool.clone(), f.id.clone()))
+        .collect::<HashSet<_>>();
+    old.findings
+        .into_iter()
+        .filter(|f| !still.contains(&(f.tool.clone(), f.id.clone())))
+        .map(|f| FixedAdvisory {
+            id: f.id,
+            tool: f.tool,
+            version: f.version,
+            summary: f.summary,
+            url: f.url,
+        })
+        .unique_by(|a| (a.tool.clone(), a.version.clone(), a.id.clone()))
+        .collect()
+}
+
+pub(super) fn default_title(tools: &[ToolChange]) -> String {
+    match tools {
+        [tool] if tool.to.len() == 1 => format!("Upgrade {} to {}", tool.name, tool.to[0]),
+        [tool] => format!("Upgrade {}", tool.name),
+        [] => "Upgrade tools".to_string(),
+        tools => format!(
+            "Upgrade {} tools ({})",
+            tools.len(),
+            tools.iter().map(|t| t.name.as_str()).join(", ")
+        ),
+    }
+}
+
+fn versions_text(versions: &[String]) -> String {
+    if versions.is_empty() {
+        "-".to_string()
+    } else {
+        versions.join(", ")
+    }
+}
+
+pub(super) fn commit_message(title: &str, tools: &[ToolChange]) -> String {
+    let mut message = format!("{title}\n");
+    if !tools.is_empty() {
+        message.push('\n');
+        for tool in tools {
+            let _ = writeln!(
+                message,
+                "- {}: {} -> {}",
+                tool.name,
+                versions_text(&tool.from),
+                versions_text(&tool.to)
+            );
+        }
+    }
+    message
+}
+
+/// Escapes what would end a Markdown table cell or start a link.
+fn cell(text: &str) -> String {
+    text.replace('|', "\\|").replace('\n', " ")
+}
+
+pub(super) fn pr_body(
+    tools: &[ToolChange],
+    advisories: &[FixedAdvisory],
+    files: &[PathBuf],
+) -> String {
+    let mut body = String::new();
+    if !tools.is_empty() {
+        body.push_str("| Tool | From | To | Release notes |\n| --- | --- | --- | --- |\n");
+        for tool in tools {
+            let notes = tool
+                .to
+                .iter()
+                .zip(&tool.release_urls)
+                .filter_map(|(version, url)| {
+                    url.as_ref()
+                        .map(|url| format!("[{}]({url})", cell(version)))
+                })
+                .join(", ");
+            let _ = writeln!(
+                body,
+                "| {} | {} | {} | {} |",
+                cell(&tool.name),
+                cell(&versions_text(&tool.from)),
+                cell(&versions_text(&tool.to)),
+                notes
+            );
+        }
+    }
+    if !advisories.is_empty() {
+        body.push_str("\n### Fixed advisories\n\n");
+        for a in advisories {
+            let summary = if a.summary.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", a.summary.replace('\n', " "))
+            };
+            let _ = writeln!(
+                body,
+                "- [{}]({}) in {}@{}{summary}",
+                a.id, a.url, a.tool, a.version
+            );
+        }
+    }
+    body.push_str("\n### Files\n\n");
+    for file in files {
+        let _ = writeln!(body, "- `{}`", file.display());
+    }
+    let _ = write!(
+        body,
+        "\nOpened by `mise upgrade --pr`. A later run replaces this branch and description.\n\n{BODY_MARKER}\n"
+    );
+    body
+}
+
+/// A GitHub repository, as named by a git remote URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct GithubRepo {
+    pub host: String,
+    pub owner: String,
+    pub name: String,
+    pub api_url: String,
+    /// Whether the remote is an http(s) one, whose port is the web server's.
+    web: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct PullRequest {
+    number: u64,
+    html_url: String,
+}
+
+impl GithubRepo {
+    /// Reads `https://host/owner/repo.git`, `ssh://git@host/owner/repo.git` and
+    /// `git@host:owner/repo.git`. github.com uses api.github.com, a `*.ghe.com`
+    /// host its `api.` subdomain, and any other host is taken for a GitHub
+    /// Enterprise Server, whose API is under `/api/v3`.
+    pub(super) fn from_remote_url(remote: &str) -> Result<Self> {
+        // The URL can carry a token, which must not reach a log.
+        let shown = mise_util::redactions::redact_url_userinfo_in_arg(remote);
+        let invalid =
+            || eyre!("cannot read a GitHub repository from the {REMOTE} remote URL {shown}");
+        let (scheme, authority, path) = if let Some((scheme, rest)) = remote.split_once("://") {
+            let (authority, path) = rest.split_once('/').ok_or_else(invalid)?;
+            (
+                scheme.to_ascii_lowercase(),
+                authority.to_string(),
+                path.to_string(),
+            )
+        } else if let Some((authority, path)) = remote.split_once(':') {
+            ("ssh".to_string(), authority.to_string(), path.to_string())
+        } else {
+            return Err(invalid());
+        };
+        // Leave out any user name or credentials in front of the host.
+        let authority = authority.rsplit('@').next().unwrap_or_default();
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => (host, Some(port)),
+            _ => (authority, None),
+        };
+        // A scheme's own port is the same server as no port at all.
+        let port = port
+            .filter(|port| !matches!((scheme.as_str(), *port), ("https", "443") | ("http", "80")));
+        let mut host = host.to_ascii_lowercase();
+        // GitHub's SSH endpoint over port 443.
+        if host == "ssh.github.com" {
+            host = "github.com".to_string();
+        }
+        let path = path.trim_end_matches('/');
+        let path = path.strip_suffix(".git").unwrap_or(path);
+        let (owner, name) = path.split_once('/').ok_or_else(invalid)?;
+        if host.is_empty() || owner.is_empty() || name.is_empty() || name.contains('/') {
+            return Err(invalid());
+        }
+        let api_url = if host == "github.com" {
+            crate::github::API_URL.to_string()
+        } else if host.ends_with(".ghe.com") {
+            format!("https://api.{host}")
+        } else {
+            // An ssh remote's port is the ssh server's; the API is on https.
+            let (scheme, port) = match scheme.as_str() {
+                "http" | "https" => (scheme.as_str(), port),
+                _ => ("https", None),
+            };
+            let port = port.map(|p| format!(":{p}")).unwrap_or_default();
+            format!("{scheme}://{host}{port}{}", crate::github::API_PATH)
+        };
+        Ok(Self {
+            web: matches!(scheme.as_str(), "http" | "https"),
+            host,
+            owner: owner.to_string(),
+            name: name.to_string(),
+            api_url,
+        })
+    }
+
+    /// Whether both name one repository. Two http(s) remotes also have to be
+    /// on the same server, whose port their API URLs keep; an ssh remote's
+    /// port says nothing about the web server's.
+    fn same_repository(&self, other: &Self) -> bool {
+        self.host == other.host
+            && self.owner.eq_ignore_ascii_case(&other.owner)
+            && self.name.eq_ignore_ascii_case(&other.name)
+            && (!(self.web && other.web) || self.api_url == other.api_url)
+    }
+
+    fn url(&self, path: &str) -> Result<url::Url> {
+        let base = self.api_url.trim_end_matches('/');
+        Ok(url::Url::parse(&format!(
+            "{base}/repos/{}/{}/{path}",
+            self.owner, self.name
+        ))?)
+    }
+
+    async fn request<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        url: url::Url,
+        body: Option<serde_json::Value>,
+    ) -> Result<T> {
+        let client = crate::http::HTTP.reqwest()?;
+        let headers = crate::github::get_headers(url.clone(), &self.api_url)?;
+        let mut request = client
+            .request(method.clone(), url.clone())
+            .headers(headers)
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json");
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request
+            .send()
+            .await
+            .wrap_err_with(|| format!("{method} {url}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            bail!("GitHub answered {status} to {method} {url}: {text}");
+        }
+        Ok(response.json::<T>().await?)
+    }
+
+    /// Updates the open pull request from `branch` to `base`, or opens one.
+    async fn open_or_update(
+        &self,
+        branch: &str,
+        base: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<PullRequest> {
+        let mut url = self.url("pulls")?;
+        url.query_pairs_mut()
+            .append_pair("state", "open")
+            .append_pair("head", &format!("{}:{branch}", self.owner))
+            .append_pair("base", base);
+        let open: Vec<PullRequest> = self.request(Method::GET, url, None).await?;
+        if let Some(existing) = open.first() {
+            info!("updating pull request #{}", existing.number);
+            let url = self.url(&format!("pulls/{}", existing.number))?;
+            return self
+                .request(
+                    Method::PATCH,
+                    url,
+                    Some(json!({ "title": title, "body": body })),
+                )
+                .await;
+        }
+        info!("opening a pull request from {branch} to {base}");
+        self.request(
+            Method::POST,
+            self.url("pulls")?,
+            Some(json!({ "title": title, "body": body, "head": branch, "base": base })),
+        )
+        .await
+    }
+}
+
+/// The git commands the pull request needs, run in the repository's root.
+struct GitRepo {
+    root: PathBuf,
+}
+
+impl GitRepo {
+    fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    fn cmd(&self) -> Command {
+        let mut cmd = Command::new("git");
+        crate::git::sanitize_git_command(&mut cmd);
+        cmd.arg("-C").arg(&self.root);
+        cmd
+    }
+
+    fn read(&self, mut cmd: Command, stdin: Option<&str>) -> Result<String> {
+        use std::io::Write;
+        let shown = format!("{cmd:?}");
+        cmd.stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let mut child = cmd.spawn().wrap_err_with(|| format!("running {shown}"))?;
+        if let Some(input) = stdin
+            && let Some(mut pipe) = child.stdin.take()
+        {
+            pipe.write_all(input.as_bytes())?;
+        }
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            bail!(
+                "{shown} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        // Only the end: a status line can start with a space.
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .trim_end()
+            .to_string())
+    }
+
+    fn git(&self, args: &[&str]) -> Result<String> {
+        let mut cmd = self.cmd();
+        cmd.args(args);
+        self.read(cmd, None)
+    }
+
+    fn current_branch(&self) -> Result<Option<String>> {
+        let branch = self.git(&["branch", "--show-current"])?;
+        Ok((!branch.is_empty()).then_some(branch))
+    }
+
+    /// The URL the remote fetches from.
+    fn remote_url(&self, remote: &str) -> Result<String> {
+        self.git(&["remote", "get-url", remote])
+            .wrap_err_with(|| format!("`mise upgrade --pr` pushes to the {remote} remote"))
+    }
+
+    /// Every URL `git push` sends to for the remote.
+    fn push_urls(&self, remote: &str) -> Result<Vec<String>> {
+        Ok(self
+            .git(&["remote", "get-url", "--push", "--all", remote])
+            .wrap_err_with(|| format!("`mise upgrade --pr` pushes to the {remote} remote"))?
+            .lines()
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// Tracked files that differ from HEAD (false) and untracked files git does
+    /// not ignore (true), relative to the root.
+    fn changed_paths(&self) -> Result<BTreeMap<PathBuf, bool>> {
+        let out = self.git(&["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
+        let mut paths = BTreeMap::new();
+        let mut entries = out.split('\0');
+        while let Some(entry) = entries.next() {
+            if entry.len() < 4 {
+                continue;
+            }
+            let (status, path) = entry.split_at(3);
+            paths.insert(PathBuf::from(path), status.starts_with("??"));
+            // A rename lists where it came from next.
+            if status.starts_with('R') || status.starts_with('C') {
+                entries.next();
+            }
+        }
+        Ok(paths)
+    }
+
+    /// Commits `files` as they are in the working tree on top of HEAD, without
+    /// moving HEAD, touching the index or running hooks, and returns the commit.
+    fn commit_paths(&self, files: &[PathBuf], message: &str) -> Result<String> {
+        let tmp = tempfile::tempdir()?;
+        let index = tmp.path().join("index");
+        let with_index = |args: &[&str]| {
+            let mut cmd = self.cmd();
+            cmd.env("GIT_INDEX_FILE", &index).args(args);
+            cmd
+        };
+        self.read(with_index(&["read-tree", "HEAD"]), None)?;
+        let mut add = with_index(&["add", "--all", "--"]);
+        add.args(files);
+        self.read(add, None)?;
+        let tree = self.read(with_index(&["write-tree"]), None)?;
+        let mut commit = self.cmd();
+        // Unsigned: a signing prompt has no terminal here, and the commit is
+        // replaced by the next run anyway.
+        commit.args([
+            "commit-tree",
+            "--no-gpg-sign",
+            &tree,
+            "-p",
+            "HEAD",
+            "-F",
+            "-",
+        ]);
+        if self.git(&["config", "user.email"]).is_err()
+            && std::env::var_os("GITHUB_ACTIONS").is_some()
+        {
+            // GitHub Actions checks out with no identity; commit as its bot.
+            for (key, value) in [
+                ("GIT_AUTHOR_NAME", "github-actions[bot]"),
+                (
+                    "GIT_AUTHOR_EMAIL",
+                    "41898282+github-actions[bot]@users.noreply.github.com",
+                ),
+                ("GIT_COMMITTER_NAME", "github-actions[bot]"),
+                (
+                    "GIT_COMMITTER_EMAIL",
+                    "41898282+github-actions[bot]@users.noreply.github.com",
+                ),
+            ] {
+                commit.env(key, value);
+            }
+        }
+        self.read(commit, Some(message))
+    }
+
+    /// Force-pushes `commit` to `branch`, which belongs to `mise upgrade --pr`.
+    fn push(&self, repo: &GithubRepo, commit: &str, branch: &str) -> Result<()> {
+        let mut cmd = Command::new("git");
+        crate::git::sanitize_git_command(&mut cmd);
+        cmd.arg("-C").arg(&self.root);
+        // Lets git authenticate with mise's GitHub token when nothing else does.
+        // The helper answers only for github.com; an Enterprise Server push
+        // uses git's own credentials.
+        if repo.host == "github.com" {
+            cmd.arg("-c")
+                .arg(crate::git::github_credential_config("github.com"));
+        }
+        cmd.args([
+            "push",
+            "--force",
+            "--quiet",
+            REMOTE,
+            &format!("{commit}:refs/heads/{branch}"),
+        ]);
+        info!("pushing the upgrade to {branch}");
+        self.read(cmd, None)?;
+        Ok(())
+    }
+
+    /// Puts the index and every tracked file back as HEAD has them, and
+    /// removes the untracked files that were not there in `before`. The
+    /// checkout had no tracked changes to begin with, so its index was HEAD's.
+    fn restore(&self, before: &BTreeMap<PathBuf, bool>) -> Result<()> {
+        // Drops anything staged; a staged new file becomes untracked.
+        self.git(&["reset", "--quiet"])?;
+        let tracked = self
+            .changed_paths()?
+            .into_iter()
+            .filter(|(_, untracked)| !untracked)
+            .map(|(path, _)| path)
+            .collect_vec();
+        if !tracked.is_empty() {
+            let mut cmd = self.cmd();
+            cmd.args(["checkout", "HEAD", "--"]).args(&tracked);
+            self.read(cmd, None)?;
+        }
+        // Listed again now that .gitignore is back as it was, so an ignored
+        // file it stopped ignoring is not taken for a new one.
+        let created = self
+            .changed_paths()?
+            .into_iter()
+            .filter(|(path, untracked)| *untracked && !before.contains_key(path))
+            .map(|(path, _)| self.root.join(path))
+            .collect_vec();
+        let mut failures = vec![];
+        for path in created {
+            if let Err(err) = std::fs::remove_file(&path) {
+                failures.push(format!("{}: {err}", display_path(&path)));
+            }
+        }
+        if !failures.is_empty() {
+            bail!("could not remove {}", failures.join("; "));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo(remote: &str) -> GithubRepo {
+        GithubRepo::from_remote_url(remote).unwrap()
+    }
+
+    #[test]
+    fn reads_github_remote_urls() {
+        for remote in [
+            "https://github.com/jdx/mise.git",
+            "https://github.com/jdx/mise",
+            "https://x-access-token:secret@github.com/jdx/mise.git",
+            "git@github.com:jdx/mise.git",
+            "ssh://git@github.com/jdx/mise.git",
+            "ssh://git@github.com:22/jdx/mise",
+        ] {
+            let repo = repo(remote);
+            assert_eq!(repo.host, "github.com", "{remote}");
+            assert_eq!((repo.owner.as_str(), repo.name.as_str()), ("jdx", "mise"));
+            assert_eq!(repo.api_url, "https://api.github.com", "{remote}");
+        }
+    }
+
+    #[test]
+    fn reads_enterprise_remote_urls() {
+        assert_eq!(
+            repo("https://git.example.com/team/app.git").api_url,
+            "https://git.example.com/api/v3"
+        );
+        assert_eq!(
+            repo("git@git.example.com:team/app.git").api_url,
+            "https://git.example.com/api/v3"
+        );
+        assert_eq!(
+            repo("https://acme.ghe.com/team/app").api_url,
+            "https://api.acme.ghe.com"
+        );
+        assert_eq!(
+            repo("http://127.0.0.1:8080/team/app.git").api_url,
+            "http://127.0.0.1:8080/api/v3"
+        );
+        assert_eq!(
+            repo("https://git.example.com:8443/team/app.git").api_url,
+            "https://git.example.com:8443/api/v3"
+        );
+        assert_eq!(
+            repo("ssh://git@git.example.com:2222/team/app.git").api_url,
+            "https://git.example.com/api/v3"
+        );
+        assert_eq!(
+            repo("ssh://git@ssh.github.com:443/jdx/mise.git").host,
+            "github.com"
+        );
+    }
+
+    #[test]
+    fn same_repository_compares_web_ports() {
+        let https = repo("https://git.example.com:8443/team/app.git");
+        assert!(https.same_repository(&repo("https://git.example.com:8443/team/App")));
+        assert!(!https.same_repository(&repo("https://git.example.com:9443/team/app.git")));
+        assert!(https.same_repository(&repo("git@git.example.com:team/app.git")));
+        assert!(!https.same_repository(&repo("https://git.example.com:8443/team/other.git")));
+        let default = repo("https://git.example.com/team/app.git");
+        assert!(default.same_repository(&repo("https://git.example.com:443/team/app.git")));
+        assert_eq!(
+            repo("https://git.example.com:443/team/app.git").api_url,
+            "https://git.example.com/api/v3"
+        );
+    }
+
+    #[test]
+    fn lockfile_names() {
+        for name in [
+            "mise.lock",
+            "mise.local.lock",
+            "mise.staging.lock",
+            ".mise.lock",
+        ] {
+            assert!(is_lockfile_name(name), "{name}");
+        }
+        for name in ["misenotes.lock", "mise.toml", "Cargo.lock", "mise.lock.bak"] {
+            assert!(!is_lockfile_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn saved_files_put_back_what_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kept = tmp.path().join("kept.toml");
+        let gone = tmp.path().join("gone.lock");
+        let sidecars = tmp.path().join(".mise/locks/mise.lock");
+        std::fs::write(&kept, "a").unwrap();
+        let saved = SavedFiles::read([kept.clone(), gone.clone()], [sidecars.clone()]).unwrap();
+        assert!(saved.changed().is_empty());
+
+        std::fs::write(&kept, "b").unwrap();
+        std::fs::write(&gone, "new").unwrap();
+        std::fs::create_dir_all(&sidecars).unwrap();
+        std::fs::write(sidecars.join("node.toml"), "graph").unwrap();
+        assert_eq!(saved.changed().len(), 3);
+
+        saved.restore().unwrap();
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "a");
+        assert!(!gone.exists());
+        assert!(!tmp.path().join(".mise").exists());
+        assert!(saved.changed().is_empty());
+    }
+
+    // Creating a symlink on Windows needs a privilege CI may not have.
+    #[cfg(unix)]
+    #[test]
+    fn untracked_files_keep_links_and_skip_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("notes.txt");
+        let link = tmp.path().join("link");
+        let nested = tmp.path().join("nested");
+        std::fs::write(&file, "notes").unwrap();
+        crate::file::make_symlink(&file, &link).unwrap();
+        std::fs::create_dir(&nested).unwrap();
+        let saved = UntrackedFiles::read([file.clone(), link.clone(), nested.clone()]).unwrap();
+        assert_eq!(saved.0.len(), 2);
+
+        std::fs::write(&file, "changed").unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, "a file now").unwrap();
+        saved.restore().unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "notes");
+        assert_eq!(std::fs::read_link(&link).unwrap(), file);
+
+        use std::os::unix::fs::PermissionsExt;
+        let notes = UntrackedFiles::read([file.clone()]).unwrap();
+        std::fs::write(&file, "edited").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        notes.restore().unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "notes");
+        assert!(!std::fs::metadata(&file).unwrap().permissions().readonly());
+
+        let script = tmp.path().join("run.sh");
+        std::fs::write(&script, "#!/bin/sh").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let saved = UntrackedFiles::read([script.clone()]).unwrap();
+        std::fs::remove_file(&script).unwrap();
+        std::fs::write(&script, "changed").unwrap();
+        saved.restore().unwrap();
+        let mode = std::fs::metadata(&script).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_files_skip_directories_and_replace_new_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(".mise.toml");
+        let config = tmp.path().join("mise.local.toml");
+        let other = tmp.path().join("other.toml");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&config, "mine").unwrap();
+        std::fs::write(&other, "other").unwrap();
+        let saved = SavedFiles::read([dir, config.clone()], []).unwrap();
+        assert_eq!(saved.files.len(), 1);
+
+        std::fs::remove_file(&config).unwrap();
+        std::os::unix::fs::symlink(&other, &config).unwrap();
+        assert_eq!(saved.changed(), vec![config.clone()]);
+        saved.restore().unwrap();
+        assert!(!config.is_symlink());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "mine");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "other");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_restore_keeps_links_that_were_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("locks");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("graph.json"), "old").unwrap();
+        std::os::unix::fs::symlink("missing", dir.join("link")).unwrap();
+        let saved = SavedFiles::read([], [dir.clone()]).unwrap();
+
+        std::fs::write(dir.join("graph.json"), "new").unwrap();
+        std::fs::write(dir.join("added.json"), "added").unwrap();
+        std::fs::remove_file(dir.join("link")).unwrap();
+        std::os::unix::fs::symlink("elsewhere", dir.join("link")).unwrap();
+        assert!(saved.changed().contains(&dir.join("link")));
+        saved.restore().unwrap();
+        assert_eq!(
+            std::fs::read_link(dir.join("link")).unwrap(),
+            Path::new("missing")
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("graph.json")).unwrap(),
+            "old"
+        );
+        assert!(!dir.join("added.json").exists());
+        assert!(dir.join("link").is_symlink());
+    }
+
+    #[test]
+    fn a_config_under_a_file_counts_as_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("mise"), "").unwrap();
+        assert_eq!(
+            read_file(&tmp.path().join("mise/config.toml")).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn invalid_remote_errors_hide_credentials() {
+        let err = GithubRepo::from_remote_url("https://user:secret@github.com/jdx")
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("secret"), "{err}");
+    }
+
+    #[test]
+    fn rejects_remotes_that_name_no_repository() {
+        for remote in [
+            "/srv/git/app.git",
+            "https://github.com/jdx",
+            "https://github.com/a/b/c",
+        ] {
+            assert!(GithubRepo::from_remote_url(remote).is_err(), "{remote}");
+        }
+    }
+
+    fn change(name: &str, from: &[&str], to: &[&str]) -> ToolChange {
+        ToolChange {
+            name: name.to_string(),
+            from: from.iter().map(|s| s.to_string()).collect(),
+            to: to.iter().map(|s| s.to_string()).collect(),
+            release_urls: vec![None; to.len()],
+        }
+    }
+
+    #[test]
+    fn titles_name_one_tool_or_count_several() {
+        assert_eq!(
+            default_title(&[change("node", &["20.1.0"], &["22.3.0"])]),
+            "Upgrade node to 22.3.0"
+        );
+        assert_eq!(
+            default_title(&[
+                change("node", &["20.1.0"], &["22.3.0"]),
+                change("python", &["3.12.0"], &["3.13.1"]),
+            ]),
+            "Upgrade 2 tools (node, python)"
+        );
+    }
+
+    #[test]
+    fn body_lists_versions_release_notes_advisories_and_files() {
+        let mut node = change("node", &["20.1.0"], &["22.3.0"]);
+        node.release_urls = vec![Some("https://example.com/v22.3.0".into())];
+        let body = pr_body(
+            &[node, change("a|b", &[], &["1.0.0"])],
+            &[FixedAdvisory {
+                id: "GHSA-1".into(),
+                tool: "node".into(),
+                version: "20.1.0".into(),
+                summary: "bad".into(),
+                url: "https://osv.dev/GHSA-1".into(),
+            }],
+            &[PathBuf::from("mise.toml"), PathBuf::from("mise.lock")],
+        );
+        assert!(
+            body.contains("| node | 20.1.0 | 22.3.0 | [22.3.0](https://example.com/v22.3.0) |")
+        );
+        assert!(body.contains("| a\\|b | - | 1.0.0 |  |"));
+        assert!(body.contains("- [GHSA-1](https://osv.dev/GHSA-1) in node@20.1.0: bad"));
+        assert!(body.contains("- `mise.lock`"));
+        assert!(body.ends_with(&format!("{BODY_MARKER}\n")));
+    }
+
+    #[test]
+    fn commit_message_lists_each_tool() {
+        assert_eq!(
+            commit_message(
+                "Upgrade node to 22.3.0",
+                &[change("node", &["20.1.0"], &["22.3.0"])]
+            ),
+            "Upgrade node to 22.3.0\n\n- node: 20.1.0 -> 22.3.0\n"
+        );
+    }
+}

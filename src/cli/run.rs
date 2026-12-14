@@ -322,8 +322,8 @@ pub(crate) struct Run {
     /// the run ends
     ///
     /// Written on success, failure, Ctrl-C and `--timeout`. Each task gets a
-    /// status (`passed`, `failed`, `cancelled`, `skipped`, `cached` or
-    /// `not_run`), its exit code, duration and timestamps. Tasks the run starts
+    /// status (`passed`, `flaky`, `failed`, `cancelled`, `skipped`, `cached`
+    /// or `not_run`), its exit code, duration and timestamps. Tasks the run starts
     /// do not inherit `MISE_TASK_REPORT_FILE`.
     #[usage(
         long,
@@ -365,6 +365,21 @@ pub(crate) struct Run {
     /// Extra tools to use with the tasks, e.g. node@24 python@3.13
     #[usage(short, long, value_name = "TOOL@VERSION")]
     pub tool: Vec<ToolArg>,
+
+    /// [experimental] Run the named tasks once per version of a tool, e.g. `node=20,22`
+    ///
+    /// Repeat the flag for more tools: the tasks run once per combination. These versions
+    /// replace those the task's `matrix` lists for the same tool, so one version per tool
+    /// runs a single cell. Put this flag before the task name.
+    #[usage(long, value_name = "TOOL=VERSIONS")]
+    pub matrix: Vec<String>,
+
+    /// [experimental] Print the matrix cells of the named task as JSON without running it
+    ///
+    /// The JSON is what GitHub Actions' `strategy.matrix` takes:
+    /// `{"include":[{"node":"20"},{"node":"22"}]}`.
+    #[usage(long, conflicts = ["dry_run", "affected_json"])]
+    pub matrix_json: bool,
 
     #[usage(skip)]
     pub is_linear: bool,
@@ -505,6 +520,13 @@ pub(crate) struct Run {
     /// Overrides the `task.timeout` setting.
     #[usage(long)]
     pub timeout: Option<String>,
+
+    /// Run a failed task's commands again, up to N more times
+    ///
+    /// Replaces every task's own `retry`; `--retry 0` turns retries off. A task
+    /// that fails and then passes is reported as flaky. Experimental.
+    #[usage(long, value_name = "N")]
+    pub retry: Option<u32>,
 
     /// Fail a task that waits longer than this for a lock, e.g. 30s or 5m
     ///
@@ -1166,6 +1188,36 @@ struct SelectedTasks<'a> {
     causes: &'a [BTreeSet<crate::task::task_affected::AffectedTaskCause>],
 }
 
+/// Prints the cells `--matrix-json` asks for. The named tasks must share one matrix, which is
+/// what one GitHub Actions job list can hold.
+fn print_matrix_json(
+    tasks: &[Task],
+    overrides: &crate::task::task_matrix::MatrixAxes,
+) -> Result<()> {
+    let mut matrices: Vec<(Vec<String>, Vec<crate::task::task_matrix::MatrixCell>)> = vec![];
+    for task in tasks {
+        let cells = task.matrix_cells(overrides)?;
+        if cells.is_empty() {
+            continue;
+        }
+        match matrices.iter_mut().find(|(_, c)| *c == cells) {
+            Some((names, _)) => names.push(task.name.clone()),
+            None => matrices.push((vec![task.name.clone()], cells)),
+        }
+    }
+    match matrices.as_slice() {
+        [] => bail!("no task to run has a matrix; give it one with `matrix` or --matrix"),
+        [(_, cells)] => {
+            miseprintln!("{}", crate::task::task_matrix::github_matrix_json(cells)?);
+            Ok(())
+        }
+        _ => bail!(
+            "--matrix-json prints one matrix, but these tasks have different ones: {}",
+            matrices.iter().flat_map(|(names, _)| names).join(", ")
+        ),
+    }
+}
+
 async fn display_affected_json(
     config: &Arc<Config>,
     revisions: &crate::task::workspace::git::WorkspaceGitRevisions,
@@ -1427,6 +1479,12 @@ impl Run {
         matches!(self.task.as_deref(), Some("-h" | "--help"))
     }
 
+    /// Whether the task's arguments ask for its help, which runs nothing unless the task takes
+    /// its arguments raw.
+    pub(crate) fn asks_task_help(&self) -> bool {
+        is_task_help(&self.args)
+    }
+
     pub(crate) async fn run(mut self) -> Result<()> {
         let report_path = self
             .report_file
@@ -1509,8 +1567,7 @@ impl Run {
         // Check if --help or -h is in the task args BEFORE toolset/deps
         // NOTE: Only check self.args, not self.args_last, because args_last contains
         // arguments after explicit -- which should always be passed through to the task
-        let has_help_in_task_args =
-            self.args.contains(&"--help".to_string()) || self.args.contains(&"-h".to_string());
+        let has_help_in_task_args = self.asks_task_help();
 
         let mut config = Config::get().await?;
 
@@ -1619,10 +1676,13 @@ impl Run {
         if !self.affected {
             retain_tagged(&config, &mut task_list, &self.tag, &args, self.no_cache).await?;
         }
+        // The command line named tasks, so a shorthand's trust stands.
+        crate::config::config_file::confirm_task_shorthand();
         // Nothing was affected, so there is nothing to install tools or dependencies for.
         if self.affected_json || (self.affected && task_list.is_empty()) {
             return Ok(());
         }
+        let matrix_overrides = crate::task::task_matrix::parse_matrix_args(&self.matrix)?;
         warn_secrets_flag_in_task_args(&task_list);
 
         // Args after -- go directly to tasks (no prefix). They are also
@@ -1664,6 +1724,10 @@ impl Run {
             fetcher.fetch_tasks(&config, &mut task_list),
         )
         .await?;
+        // After the fetch: a remote file task's `matrix` can come from its `#MISE` header.
+        if self.matrix_json {
+            return print_matrix_json(&task_list, &matrix_overrides);
+        }
 
         // Re-render sources, outputs, and dependencies with this invocation's
         // usage arg/flag values before resolving the execution graph. A task `task.skip`
@@ -1683,6 +1747,12 @@ impl Run {
                 }
             }
         }
+        // A task with a matrix, or one `--matrix` applies to, runs as each of its cells.
+        let task_list = task_list
+            .into_iter()
+            .map(|task| task.expand_matrix(&matrix_overrides))
+            .flatten_ok()
+            .collect::<Result<Vec<_>>>()?;
         // A process that requires explicit trust (a task hook, an MCP request) has no typed
         // `mise run` behind it. Task files already need trust there, but the inline tasks of a
         // tasks-only `mise.toml` load without it, so check every task this run would reach. The
@@ -2101,6 +2171,7 @@ impl Run {
         let results_display = crate::task::task_results_display::TaskResultsDisplay::new(
             this.output_handler.clone().unwrap(),
             this.executor.as_ref().unwrap().failed_tasks.clone(),
+            this.executor.as_ref().unwrap().flaky_tasks.clone(),
             this.continue_on_error,
             this.timings(),
             this.is_interrupted(),
@@ -2432,6 +2503,7 @@ impl Run {
                 // An interrupted task's output may be all there is to go on;
                 // one stopped because a sibling failed says nothing more.
                 let outcome = match &result {
+                    Ok(outcome) if outcome.attempts > 1 => SummaryOutcome::Flaky(outcome.attempts),
                     Ok(_) => SummaryOutcome::Passed,
                     Err(_) if interrupted || RUN_TIMED_OUT.load(Ordering::SeqCst) => {
                         SummaryOutcome::Failed
@@ -2650,6 +2722,7 @@ impl Run {
             secrets_denied: self.secrets_denied,
             cli_secrets: self.cli_secrets.take(),
             affected: self.affected.then(|| self.affected_revisions()),
+            retry: self.retry,
             sandbox: crate::sandbox::SandboxConfig::from_settings_and_cli(
                 &Settings::get().sandbox,
                 self.deny_all,
@@ -2779,6 +2852,9 @@ impl Run {
         if !task.pass_through_env.is_empty() {
             Settings::get()
                 .ensure_experimental(mise_config::experimental::TASK_PASS_THROUGH_ENV.what)?;
+        }
+        if self.retry.is_some() || task.retry.is_some_and(|retry| retry > 0) {
+            Settings::get().ensure_experimental(mise_config::experimental::TASK_RETRY.what)?;
         }
         if let Some(path) = &task.file
             && path.exists()
@@ -3008,6 +3084,13 @@ fn render_usage_help(spec: &usage::Spec, args: &[String]) -> String {
         usage::docs::cli::Style::PLAIN
     };
     usage::docs::cli::render_help_styled(spec, cmd, true, style)
+}
+
+/// Whether `args`, a task's arguments as parsed, ask for the task's help.
+pub(crate) fn is_task_help(args: &[String]) -> bool {
+    unescape_task_args(args)
+        .iter()
+        .any(|arg| arg == "--help" || arg == "-h")
 }
 
 #[cfg(test)]

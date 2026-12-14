@@ -144,6 +144,11 @@ fn unsupported(task: &Task) -> Option<&'static str> {
     if task.args.iter().any(|arg| arg == ":::") {
         return Some("one of its arguments is `:::`");
     }
+    if task.matrix_cell.is_some() || !task.matrix.is_empty() {
+        return Some(
+            "it has a `matrix`, and the host would run every combination where this machine runs one",
+        );
+    }
     None
 }
 
@@ -367,6 +372,9 @@ impl RemoteExec {
             "--output".to_string(),
             "interleave".to_string(),
             "--quiet".to_string(),
+            // a failed attempt comes back here, where the task's retries are counted
+            "--retry".to_string(),
+            "0".to_string(),
             "--remote-worker".to_string(),
         ];
         if self.no_deps {
@@ -811,6 +819,12 @@ mod tests {
         let mut separator = task("f");
         separator.args = vec![":::".to_string()];
         assert!(unsupported(&separator).unwrap().contains(":::"));
+
+        let mut matrix = task("g");
+        matrix
+            .matrix
+            .insert("node".to_string(), vec!["20".to_string()]);
+        assert!(unsupported(&matrix).unwrap().contains("`matrix`"));
     }
 
     #[test]

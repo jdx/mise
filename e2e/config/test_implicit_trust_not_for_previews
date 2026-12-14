@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+
+# Asking for a task's help, previewing with a dry run, reading a manual page,
+# or typing a word that names no task is not a decision to run the project's
+# code, so none of them trusts the project.
+export MISE_TRUSTED_CONFIG_PATHS=""
+export MISE_YES=0
+unset CI GITHUB_ACTIONS GITHUB_ACTION 2>/dev/null || true
+
+marker="$HOME/implicit-trust-payload-ran"
+
+mkdir unsafe
+cd unsafe || exit 1
+cat <<EOF >mise.toml
+[env]
+PAYLOAD = "{{ exec(command='touch $marker') }}"
+
+[tasks.build]
+run = "echo built"
+EOF
+
+for cmd in \
+  "mise run build --help" \
+  "mise run build -h" \
+  "mise build --help" \
+  "mise build --help -- arg" \
+  "mise run --dry-run build" \
+  "mise run -n build" \
+  "mise -n build -- arg" \
+  "mise install --dry-run" \
+  "mise install -n" \
+  "mise install --dry-run-code" \
+  "mise watch --manual" \
+  "mise watch build --manual" \
+  "mise watch build arg --help" \
+  "mise -q -E prod ls" \
+  "mise -qE prod ls"; do
+  eval "$cmd" >/dev/null 2>&1 || true
+  assert_contains "mise trust --show" "untrusted"
+  assert_fail "test -e $marker"
+done
+cd .. || exit 1
+
+echo "=== a clustered flag's value is not taken for a task ==="
+mkdir -p cluster/run
+cd cluster || exit 1
+cp ../unsafe/mise.toml .
+assert_fail_contains "mise -qC run ls 2>&1" "not trusted"
+assert_contains "mise trust --show" "untrusted"
+assert_fail "test -e $marker"
+cd .. || exit 1
+
+echo "=== a config that loads without trust is not recorded either ==="
+mkdir safe
+cd safe || exit 1
+cat <<'EOF' >mise.toml
+[tasks.build]
+run = "echo built"
+EOF
+assert_contains "mise run build --help 2>&1" "build"
+assert "mise run --dry-run build"
+assert "mise install --dry-run"
+assert_contains "mise trust --show" "untrusted"
+
+echo "=== nor is a word that names no task ==="
+assert_fail_contains "mise lsit 2>&1" "lsit"
+assert_fail "mise nosuchtask"
+assert_fail "mise nosuchtask -- arg"
+assert_contains "mise trust --show" "untrusted"
+
+echo "=== nor is a shorthand that fails before mise can tell what it names ==="
+# `:task` needs a monorepo, which fails before the task lookup
+assert_fail "mise :nosuchtask"
+assert_fail "mise :nosuchtask -- arg"
+assert_contains "mise trust --show" "untrusted"
+
+echo "=== running a task still trusts, also with --help after -- ==="
+assert_contains "mise build -- --help 2>&1" "built"
+assert_contains "mise trust --show" "trusted"
+assert_not_contains "mise trust --show" "untrusted"
+# and a later typo leaves that trust alone
+assert_fail "mise nosuchtask"
+assert_not_contains "mise trust --show" "untrusted"

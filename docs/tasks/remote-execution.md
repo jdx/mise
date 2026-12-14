@@ -73,6 +73,8 @@ mise also refuses, before it connects:
 - a task with a `run` entry that starts other tasks or parallel scripts
   (`{ task = ... }`, `{ tasks = [...] }`, `{ parallel = [...] }`); make those
   tasks [dependencies](#dependencies) instead;
+- a task with a [`matrix`](/tasks/task-configuration.html#matrix): the host
+  would run every combination where your machine runs one;
 - a global task, a task whose directory or sources lie outside the project,
   and tasks from two unrelated projects in one run;
 - a dependency that the task depending on it gives environment variables
@@ -266,6 +268,10 @@ The task's stdout and stderr arrive as it prints them and go through the
 [output style](/tasks/running-tasks.html#output) of the run, like a local
 task's, with the task's prefix, redactions and `silent` settings. What mise
 prints on the host while it installs tools arrives on stderr.
+
+A task's [`retry`](/tasks/task-configuration.html#retry) and `--retry` are
+counted on your machine: each attempt sends what changed and runs the task on
+the host once more.
 
 A task's `timeout`, `--timeout`, and Ctrl-C end the SSH client, which a task
 without a terminal does not notice. Before mise removes the directory of the

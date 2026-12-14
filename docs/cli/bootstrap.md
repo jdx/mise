@@ -48,10 +48,16 @@ resource-level changes.
   A repository of global config (`config.toml`, `conf.d/`, `tasks/`) is cloned into the global config directory, normally ~/.config/mise. A setup repository shared with `mise dotfiles origin set` restores its tracked files instead. `OWNER/REPO` is short for `https://github.com/OWNER/REPO.git`. Append `?ref=<branch>` to adopt a branch other than the default branch.
 - **`--replace-history`** — Discard this machine's dotfile history and adopt the repository's
 
-  Use it with `--adopt` when the two histories are unrelated. Files that differ from the repository still stop the adoption until you resolve them, or add `--take-remote-all` to take the repository's version of each.
+  Use it with `--adopt` when the two histories are unrelated. Files that differ from the repository still stop the adoption until you resolve them, or add `--take-remote-all` to take the repository's version of each, with `--keep-local` for the ones to keep as they are here.
 - **`--take-remote-all`** — Take the setup repository's version of every existing file that differs while adopting
 
-  The replaced versions are saved first, so `mise dot undo` restores them.
+  The replaced versions are saved first, so `mise dot undo` restores them. Paths named by `--keep-local` keep this machine's version instead.
+- **`--keep-local <PATH>`** — Keep this machine's version of a file that differs while adopting
+
+  Repeat it for each file. The file is not written: it is saved on top of the adopted history, and the next `mise dot sync` shares it, as with `mise dot pull --keep-local`. Every other file that differs takes the repository's version, so it needs `--take-remote-all`. A path that does not differ from the repository is an error.
+- **`--json`** — With `--adopt` and `--dry-run`, print the dotfile plan as JSON
+
+  Prints `{"paths": [...]}` on stdout, one object per path with its `path`, its `action` (`write`, `create`, `delete`, `keep`, `permissions`, `skipped`, or `held`), the `reason` a path is held or skipped, the `conflict` kind of a path held for a conflict (such as `needs-adoption`), and its `group`. The rest of the preview goes to stderr, and the bootstrap of the incoming configuration is not previewed. Only for a setup repository shared with `mise dot origin set`.
 - **`--from-dir <DIR>`** — Directory for the `--from` checkout (default: `$MISE_DATA_DIR/bootstrap-repo`)
 - **`--config-dir <DIR>`** — Link the global config directory to this directory of the `--from` checkout
 
@@ -156,6 +162,18 @@ Use a setup repository's dotfile history instead of this machine's
 
 ```
 mise bootstrap --adopt example/setup --replace-history --yes
+```
+
+Take the repository's version of every differing file except ~/.zshrc
+
+```
+mise bootstrap --adopt example/setup --replace-history --take-remote-all --keep-local ~/.zshrc --yes
+```
+
+Print the dotfile plan of an adoption as JSON
+
+```
+mise bootstrap --adopt example/setup --dry-run --json
 ```
 
 Refresh package metadata and fast-forward repositories first

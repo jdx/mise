@@ -675,15 +675,31 @@ A repository of global config (`config.toml`, `conf.d/`, `tasks/`) is cloned int
         long_help #"""
 Discard this machine's dotfile history and adopt the repository's
 
-Use it with `--adopt` when the two histories are unrelated. Files that differ from the repository still stop the adoption until you resolve them, or add `--take-remote-all` to take the repository's version of each.
+Use it with `--adopt` when the two histories are unrelated. Files that differ from the repository still stop the adoption until you resolve them, or add `--take-remote-all` to take the repository's version of each, with `--keep-local` for the ones to keep as they are here.
 """#
     }
     flag --take-remote-all help="Take the setup repository's version of every existing file that differs while adopting" requires=--adopt {
         long_help #"""
 Take the setup repository's version of every existing file that differs while adopting
 
-The replaced versions are saved first, so `mise dot undo` restores them.
+The replaced versions are saved first, so `mise dot undo` restores them. Paths named by `--keep-local` keep this machine's version instead.
 """#
+    }
+    flag --keep-local help="Keep this machine's version of a file that differs while adopting" var=#true requires=--take-remote-all {
+        long_help #"""
+Keep this machine's version of a file that differs while adopting
+
+Repeat it for each file. The file is not written: it is saved on top of the adopted history, and the next `mise dot sync` shares it, as with `mise dot pull --keep-local`. Every other file that differs takes the repository's version, so it needs `--take-remote-all`. A path that does not differ from the repository is an error.
+"""#
+        arg <PATH>
+    }
+    flag --json help="With `--adopt` and `--dry-run`, print the dotfile plan as JSON" {
+        long_help #"""
+With `--adopt` and `--dry-run`, print the dotfile plan as JSON
+
+Prints `{"paths": [...]}` on stdout, one object per path with its `path`, its `action` (`write`, `create`, `delete`, `keep`, `permissions`, `skipped`, or `held`), the `reason` a path is held or skipped, the `conflict` kind of a path held for a conflict (such as `needs-adoption`), and its `group`. The rest of the preview goes to stderr, and the bootstrap of the incoming configuration is not previewed. Only for a setup repository shared with `mise dot origin set`.
+"""#
+        requires "--adopt" "--dry-run"
     }
     flag --from-dir help="Directory for the `--from` checkout (default: `$MISE_DATA_DIR/bootstrap-repo`)" requires=--from {
         arg <DIR>
@@ -1387,6 +1403,11 @@ In `sync` mode the watcher pulls on its own when there are no conflicts. When in
                 arg <PATH>
             }
             flag --keep-local help="Resolve a conflict by keeping this machine's version; the next sync pushes it" var=#true {
+                long_help #"""
+Resolve a conflict by keeping this machine's version; the next sync pushes it
+
+The kept version must be saved, except on a machine whose setup was adopted with no history of its own: there the file is saved on top of the adopted history.
+"""#
                 arg <PATH>
             }
             flag --take-remote-all help="Resolve every remaining conflict with the origin's version" conflicts=--keep-local-all {
@@ -1400,7 +1421,14 @@ Paths named by `--keep-local` keep this machine's version; every other conflict 
                 long_help #"""
 Resolve every remaining conflict by keeping this machine's version
 
-Paths named by `--take-remote` take the origin's version; every other conflict keeps this machine's. Each kept path must already be saved.
+Paths named by `--take-remote` take the origin's version; every other conflict keeps this machine's. Each kept path must already be saved, except on a machine adopted with no history of its own.
+"""#
+            }
+            flag --json help="With `--dry-run`, print the plan as JSON" requires=--dry-run {
+                long_help #"""
+With `--dry-run`, print the plan as JSON
+
+Prints `{"paths": [...]}`, one object per path with its `path`, its `action` (`write`, `create`, `delete`, `keep`, `permissions`, `skipped`, or `held`), the `reason` a path is held or skipped, the `conflict` kind of a path held for a conflict (such as `needs-adoption` or `same-hunk`), and its `group`.
 """#
             }
             flag "-h --help" help="Print help" action=help builtin=#true
@@ -1409,6 +1437,7 @@ Paths named by `--take-remote` take the origin's version; every other conflict k
             example "mise dot pull --take-remote ~/.zshrc" help="Resolve a conflict with the origin's version"
             example "mise dot pull --keep-local ~/.zshrc" help="Resolve a conflict by keeping this machine's version"
             example "mise dot pull --take-remote-all --keep-local ~/.zshrc" help="Take the origin's version of every conflict except one"
+            example "mise dot pull --dry-run --json" help="Print the plan as JSON, such as to list the conflicts"
         }
         cmd recover help="Recover an interrupted dotfile operation" effect=destructive {
             long_help #"""
@@ -3125,6 +3154,8 @@ future logins, not to the shell running this command.
     example "mise bootstrap --from https://github.com/example/dotfiles.git --from-dir ~/.dotfiles --config-dir .config/mise" help="Clone a dotfiles repository and link ~/.config/mise to its .config/mise"
     example "mise bootstrap --adopt example/mise-config" help="Clone global config into ~/.config/mise, then apply it"
     example "mise bootstrap --adopt example/setup --replace-history --yes" help="Use a setup repository's dotfile history instead of this machine's"
+    example "mise bootstrap --adopt example/setup --replace-history --take-remote-all --keep-local ~/.zshrc --yes" help="Take the repository's version of every differing file except ~/.zshrc"
+    example "mise bootstrap --adopt example/setup --dry-run --json" help="Print the dotfile plan of an adoption as JSON"
     example "mise bootstrap --update" help="Refresh package metadata and fast-forward repositories first"
 }
 cmd cache help="Manage the mise cache" effect=read {
@@ -4139,6 +4170,11 @@ In `sync` mode the watcher pulls on its own when there are no conflicts. When in
             arg <PATH>
         }
         flag --keep-local help="Resolve a conflict by keeping this machine's version; the next sync pushes it" var=#true {
+            long_help #"""
+Resolve a conflict by keeping this machine's version; the next sync pushes it
+
+The kept version must be saved, except on a machine whose setup was adopted with no history of its own: there the file is saved on top of the adopted history.
+"""#
             arg <PATH>
         }
         flag --take-remote-all help="Resolve every remaining conflict with the origin's version" conflicts=--keep-local-all {
@@ -4152,7 +4188,14 @@ Paths named by `--keep-local` keep this machine's version; every other conflict 
             long_help #"""
 Resolve every remaining conflict by keeping this machine's version
 
-Paths named by `--take-remote` take the origin's version; every other conflict keeps this machine's. Each kept path must already be saved.
+Paths named by `--take-remote` take the origin's version; every other conflict keeps this machine's. Each kept path must already be saved, except on a machine adopted with no history of its own.
+"""#
+        }
+        flag --json help="With `--dry-run`, print the plan as JSON" requires=--dry-run {
+            long_help #"""
+With `--dry-run`, print the plan as JSON
+
+Prints `{"paths": [...]}`, one object per path with its `path`, its `action` (`write`, `create`, `delete`, `keep`, `permissions`, `skipped`, or `held`), the `reason` a path is held or skipped, the `conflict` kind of a path held for a conflict (such as `needs-adoption` or `same-hunk`), and its `group`.
 """#
         }
         flag "-h --help" help="Print help" action=help builtin=#true
@@ -4161,6 +4204,7 @@ Paths named by `--take-remote` take the origin's version; every other conflict k
         example "mise dot pull --take-remote ~/.zshrc" help="Resolve a conflict with the origin's version"
         example "mise dot pull --keep-local ~/.zshrc" help="Resolve a conflict by keeping this machine's version"
         example "mise dot pull --take-remote-all --keep-local ~/.zshrc" help="Take the origin's version of every conflict except one"
+        example "mise dot pull --dry-run --json" help="Print the plan as JSON, such as to list the conflicts"
     }
     cmd recover help="Recover an interrupted dotfile operation" effect=destructive {
         long_help #"""
@@ -4785,18 +4829,31 @@ dispatch, and pushes to the current branch. It prints YAML unless you pass
 --write, which saves `.github/workflows/<NAME>.yml` in the repository root and
 replaces an existing file. Define the task and review the triggers before
 committing the workflow.
+
+With --upgrade-pr, the workflow instead runs `mise upgrade --bump --pr` every
+Monday and on manual dispatch, which keeps one pull request open with the
+newest versions of the project's tools; --task then names a task that must
+pass before the pull request is opened or updated. See
+https://mise.jdx.dev/dev-tools/mise-lock.html#upgrade-pull-requests
 """#
-        flag "-t --task" help="The task to run when the workflow is triggered" default=ci {
+        flag "-t --task" help="The task to run when the workflow is triggered [default: ci]" {
+            long_help #"""
+The task to run when the workflow is triggered [default: ci]
+
+With --upgrade-pr, the task that verifies the upgrade, and no task by default.
+"""#
             arg <TASK>
         }
         flag "-w --write" help="Write the workflow to `.github/workflows/<NAME>.yml` instead of printing it"
-        flag --name help="Name of the workflow and its file" default=ci {
+        flag --name help="Name of the workflow and its file [default: ci, or mise-upgrade with --upgrade-pr]" {
             arg <NAME>
         }
+        flag --upgrade-pr help="Generate a scheduled workflow that opens a pull request upgrading the project's tools"
         flag "-h --help" help="Print help" action=help builtin=#true
         example "mise generate github-action" help="Print a workflow that runs the ci task"
         example "mise generate github-action --write" help="Save it as .github/workflows/ci.yml"
         example "mise generate github-action --task lint --name lint --write" help="Save a workflow that runs the lint task as .github/workflows/lint.yml"
+        example "mise generate github-action --upgrade-pr --write" help="Save a weekly workflow that opens a tool upgrade pull request as .github/workflows/mise-upgrade.yml"
     }
     cmd install-script help="Generate a script that downloads and runs a pinned mise" effect=write {
         long_help #"""
@@ -6915,7 +6972,7 @@ Redactions are not applied, and tasks run one at a time. Set the `raw` setting t
         long_help #"""
 Write a JSON report of every task the run scheduled to this file when the run ends
 
-Written on success, failure, Ctrl-C and `--timeout`. Each task gets a status (`passed`, `failed`, `cancelled`, `skipped`, `cached` or `not_run`), its exit code, duration and timestamps. Tasks the run starts do not inherit `MISE_TASK_REPORT_FILE`.
+Written on success, failure, Ctrl-C and `--timeout`. Each task gets a status (`passed`, `flaky`, `failed`, `cancelled`, `skipped`, `cached` or `not_run`), its exit code, duration and timestamps. Tasks the run starts do not inherit `MISE_TASK_REPORT_FILE`.
 """#
         arg <PATH>
     }
@@ -6946,6 +7003,22 @@ Defaults to `sh -o errexit -c` on Unix and `cmd /c` on Windows, from the `unix_d
     flag "-S --silent" help="Do not show any output except for errors" env=MISE_SILENT
     flag "-t --tool" help="Extra tools to use with the tasks, e.g. node@24 python@3.13" var=#true {
         arg <TOOL@VERSION>
+    }
+    flag --matrix help="[experimental] Run the named tasks once per version of a tool, e.g. `node=20,22`" var=#true {
+        long_help #"""
+[experimental] Run the named tasks once per version of a tool, e.g. `node=20,22`
+
+Repeat the flag for more tools: the tasks run once per combination. These versions replace those the task's `matrix` lists for the same tool, so one version per tool runs a single cell. Put this flag before the task name.
+"""#
+        arg "<TOOL=VERSIONS>"
+    }
+    flag --matrix-json help="[experimental] Print the matrix cells of the named task as JSON without running it" {
+        long_help #"""
+[experimental] Print the matrix cells of the named task as JSON without running it
+
+The JSON is what GitHub Actions' `strategy.matrix` takes: `{"include":[{"node":"20"},{"node":"22"}]}`.
+"""#
+        conflicts "--dry-run" "--affected-json"
     }
     flag --allow-env help="Allow a specific env var through (implies `--deny-env` for everything else)" var=#true {
         long_help #"""
@@ -7042,6 +7115,14 @@ Overrides the `task.timeout` setting.
 """#
         arg <TIMEOUT>
     }
+    flag --retry help="Run a failed task's commands again, up to N more times" {
+        long_help #"""
+Run a failed task's commands again, up to N more times
+
+Replaces every task's own `retry`; `--retry 0` turns retries off. A task that fails and then passes is reported as flaky. Experimental.
+"""#
+        arg <N>
+    }
     flag --lock-timeout help="Fail a task that waits longer than this for a lock, e.g. 30s or 5m" {
         long_help #"""
 Fail a task that waits longer than this for a lock, e.g. 30s or 5m
@@ -7072,6 +7153,43 @@ Set `task.timings = true` to show it by default.
     example "mise run --secrets DEPLOY_KEY deploy" help="Give \"deploy\" the DEPLOY_KEY secret (experimental); its dependencies do not get it"
     complete dir type=dir
     complete path type=path
+}
+cmd sbom help="Print a software bill of materials (SBOM) for the project's tools" effect=read {
+    long_help #"""
+Print a software bill of materials (SBOM) for the project's tools
+
+Writes a CycloneDX 1.6 JSON document listing each tool version the current
+config uses, for handing to a security or compliance process. It reads the
+same set of tools as `mise audit`, and identifies them the same way.
+
+A tool has a package URL (`purl`) when `mise audit` can look it up: npm,
+pipx, cargo, gem, go and dotnet packages, tools released from a GitHub or
+GitLab repository (github, gitlab, aqua, packslip), and the core tools go,
+node, python, deno, bun and erlang. Other tools are listed without one.
+
+Download URLs, checksums and provenance come from `mise.lock`, for every
+platform it has locked rather than only this one. Run `mise lock` first.
+A tool without a lockfile entry is still listed, with no downloads.
+
+The libraries inside a tool, such as the dependencies of an npm package, are
+not listed, and neither are licenses, which mise does not know.
+
+The document is printed even when a version does not resolve, listing that
+tool without a version, and then the command exits with status 1.
+"""#
+    flag --monorepo help="Also list the tools of every config root in `[monorepo].config_roots`" env=MISE_MONOREPO {
+        long_help #"""
+Also list the tools of every config root in `[monorepo].config_roots`
+
+Requires `monorepo_root = true` and an explicit `config_roots` list in the
+monorepo root's config. Uses the active MISE_ENV.
+"""#
+    }
+    flag --no-global help="Skip tools from global and system configs and `MISE_<TOOL>_VERSION` environment variables"
+    flag "-h --help" help="Print help" action=help builtin=#true
+    example "mise sbom > mise.cdx.json" help="Write the bill of materials for the current project"
+    example "mise sbom --no-global > mise.cdx.json" help="Leave out your global tools"
+    example "mise sbom --monorepo --no-global > mise.cdx.json" help="List the tools of every project in a monorepo"
 }
 cmd search help="Search for available tools" effect=read {
     long_help #"""
@@ -8400,7 +8518,7 @@ Redactions are not applied, and tasks run one at a time. Set the `raw` setting t
             long_help #"""
 Write a JSON report of every task the run scheduled to this file when the run ends
 
-Written on success, failure, Ctrl-C and `--timeout`. Each task gets a status (`passed`, `failed`, `cancelled`, `skipped`, `cached` or `not_run`), its exit code, duration and timestamps. Tasks the run starts do not inherit `MISE_TASK_REPORT_FILE`.
+Written on success, failure, Ctrl-C and `--timeout`. Each task gets a status (`passed`, `flaky`, `failed`, `cancelled`, `skipped`, `cached` or `not_run`), its exit code, duration and timestamps. Tasks the run starts do not inherit `MISE_TASK_REPORT_FILE`.
 """#
             arg <PATH>
         }
@@ -8431,6 +8549,22 @@ Defaults to `sh -o errexit -c` on Unix and `cmd /c` on Windows, from the `unix_d
         flag "-S --silent" help="Do not show any output except for errors" env=MISE_SILENT
         flag "-t --tool" help="Extra tools to use with the tasks, e.g. node@24 python@3.13" var=#true {
             arg <TOOL@VERSION>
+        }
+        flag --matrix help="[experimental] Run the named tasks once per version of a tool, e.g. `node=20,22`" var=#true {
+            long_help #"""
+[experimental] Run the named tasks once per version of a tool, e.g. `node=20,22`
+
+Repeat the flag for more tools: the tasks run once per combination. These versions replace those the task's `matrix` lists for the same tool, so one version per tool runs a single cell. Put this flag before the task name.
+"""#
+            arg "<TOOL=VERSIONS>"
+        }
+        flag --matrix-json help="[experimental] Print the matrix cells of the named task as JSON without running it" {
+            long_help #"""
+[experimental] Print the matrix cells of the named task as JSON without running it
+
+The JSON is what GitHub Actions' `strategy.matrix` takes: `{"include":[{"node":"20"},{"node":"22"}]}`.
+"""#
+            conflicts "--dry-run" "--affected-json"
         }
         flag --allow-env help="Allow a specific env var through (implies `--deny-env` for everything else)" var=#true {
             long_help #"""
@@ -8526,6 +8660,14 @@ Stop the run if it takes longer than this, e.g. 30s or 5m
 Overrides the `task.timeout` setting.
 """#
             arg <TIMEOUT>
+        }
+        flag --retry help="Run a failed task's commands again, up to N more times" {
+            long_help #"""
+Run a failed task's commands again, up to N more times
+
+Replaces every task's own `retry`; `--retry 0` turns retries off. A task that fails and then passes is reported as flaky. Experimental.
+"""#
+            arg <N>
         }
         flag --lock-timeout help="Fail a task that waits longer than this for a lock, e.g. 30s or 5m" {
             long_help #"""
@@ -9237,6 +9379,40 @@ Connect the install commands' stdin, stdout, and stderr to the terminal
 Implies `--jobs=1`.
 """#
     }
+    flag --pr help="Commit the upgrade to a branch and open a GitHub pull request for it" {
+        long_help #"""
+Commit the upgrade to a branch and open a GitHub pull request for it
+
+Upgrades as usual, then commits what changed in the project's config files and lockfiles to the `mise/upgrade` branch (`--pr-branch`), pushes it to the `origin` remote, and opens a pull request against the current branch (`--pr-base`). The description lists each tool's old and new version, a link to the release notes where the backend knows one, and the advisories `mise audit` reports for the old version but not the new.
+
+All upgrades go into one pull request. A later run force-pushes the same branch and rewrites the open pull request instead of opening another. Only project config is upgraded, as with `--no-global`, and the versions upgraded from stay installed: the checkout is left as it was, and the upgrade lives on the branch.
+
+Needs a clean working tree and a GitHub token (see https://mise.jdx.dev/dev-tools/github-tokens.html). Experimental.
+"""#
+        conflicts "--dry-run" "--dry-run-code" "--global" "--local" "--inactive" "--prune"
+    }
+    flag --pr-branch help="Branch to push the upgrade to [default: mise/upgrade]" requires=--pr {
+        arg <BRANCH>
+    }
+    flag --pr-base help="Branch the pull request targets [default: the current branch]" requires=--pr {
+        arg <BRANCH>
+    }
+    flag --pr-verify help="Run this task after upgrading, and open no pull request if it fails" requires=--pr {
+        long_help #"""
+Run this task after upgrading, and open no pull request if it fails
+
+The task runs as with `mise run --force`, so outputs from before the upgrade do not count. A task that changes a config file mise loaded, creates one in the repository, or changes a lockfile in the repository stops the pull request too; other files it writes are not committed.
+"""#
+        arg <TASK>
+    }
+    flag --pr-title help="Title of the pull request and its commit" requires=--pr {
+        long_help #"""
+Title of the pull request and its commit
+
+Defaults to `Upgrade node to 22.3.0` for one tool, or `Upgrade 3 tools (node, python, go)` for several.
+"""#
+        arg <TITLE>
+    }
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[INSTALLED_TOOL@VERSION]…" help="Tools to upgrade, such as node@20 python@3.10" help_long=#"""
 Tools to upgrade, such as node@20 python@3.10
@@ -9251,6 +9427,7 @@ Upgrades every configured tool when omitted.
     example "mise upgrade --interactive" help="Choose tools from a menu"
     example "mise upgrade --vulnerable" help="Upgrade only tools with a known vulnerability (see `mise audit`)"
     example "mise upgrade --global claude" help="Upgrade claude within the global config's request, leaving project config alone"
+    example "mise upgrade --bump --pr" help="Open a GitHub pull request that upgrades every tool and relocks mise.lock"
 }
 cmd usage hide=#true help="Generate a usage CLI spec" effect=read {
     long_help #"""

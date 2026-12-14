@@ -161,17 +161,24 @@ async fn fetch_remote_task(
     config: &Arc<Config>,
     task: Task,
 ) -> eyre::Result<Task> {
-    if !task
-        .file
-        .as_ref()
-        .is_some_and(|f| TaskFetcher::is_remote_source(&f.to_string_lossy()))
-    {
+    if !task.awaits_fetch() {
         return Ok(task);
     }
     let run_phase = task.run_phase;
     let mut tasks = vec![task];
     fetcher.fetch_tasks(config, &mut tasks).await?;
     Ok(tasks.remove(0).with_run_phase(run_phase))
+}
+
+/// [`fetch_remote_task`], then the cells of a task with a `matrix`: a remote file task whose
+/// `matrix` comes from its fetched `#MISE` header runs as each of its cells, like any other.
+async fn fetch_remote_dependency(
+    fetcher: &TaskFetcher,
+    config: &Arc<Config>,
+    task: Task,
+) -> eyre::Result<Vec<Task>> {
+    let task = fetch_remote_task(fetcher, config, task).await?;
+    crate::task::task_matrix::expand_all(vec![task])
 }
 
 /// Extract a hashable key from a task, including env vars set via dependencies
@@ -190,6 +197,22 @@ fn same_task_without_phase(task: &Task, other: &Task) -> bool {
         && task.global == other.global
         && task.args == other.args
         && env_key(task) == env_key(other)
+}
+
+/// Whether `cell`, a matrix cell, runs `task` (any cell of it, or the task before its matrix
+/// is expanded) with the same args and env apart from the cell's `MISE_TASK_MATRIX`.
+pub(crate) fn is_cell_of(cell: &Task, task: &Task) -> bool {
+    let without_label = |t: &Task| {
+        env_key(t)
+            .into_iter()
+            .filter(|(k, _)| k != crate::task::task_matrix::MATRIX_ENV)
+            .collect_vec()
+    };
+    cell.matrix_cell.is_some()
+        && cell.name == task.name
+        && cell.global == task.global
+        && cell.args == task.args
+        && without_label(cell) == without_label(task)
 }
 
 /// manages a dependency graph of tasks so `mise run` knows what to run next
@@ -274,11 +297,15 @@ impl Deps {
                 TaskRunPhase::Script => TaskRunPhase::Script,
                 TaskRunPhase::Normal | TaskRunPhase::Post => TaskRunPhase::Normal,
             };
-            let t = fetch_remote_task(&fetcher, config, t.clone().with_run_phase(phase)).await?;
-            stack.push(t.clone());
-            add_idx(&t, &mut graph);
-            if !roots.contains(&task_key(&t)) {
-                roots.push(task_key(&t));
+            let t = t.clone().with_run_phase(phase);
+            // A root with a `matrix` is expanded before it gets here, unless the matrix comes
+            // from the `#MISE` header of a remote file, which a `run` entry starts unfetched.
+            for t in fetch_remote_dependency(&fetcher, config, t).await? {
+                stack.push(t.clone());
+                add_idx(&t, &mut graph);
+                if !roots.contains(&task_key(&t)) {
+                    roots.push(task_key(&t));
+                }
             }
         }
         // Only `wait_for` reads these, and collecting them resolves every kind of edge.
@@ -325,8 +352,12 @@ impl Deps {
             // (add_idx may have returned an existing index with an unfetched task)
             graph[a_idx] = a.clone();
             let resolved = a.resolve_depends(config, &all_tasks_to_run).await?;
+            let mut depends = vec![];
             for b in resolved.depends {
-                let b = fetch_remote_task(&fetcher, config, b.with_run_phase(a.run_phase)).await?;
+                let b = b.with_run_phase(a.run_phase);
+                depends.extend(fetch_remote_dependency(&fetcher, config, b).await?);
+            }
+            for b in depends {
                 let b_idx = add_idx(&b, &mut graph);
                 graph.update_edge(a_idx, b_idx, ());
                 dep_edges
@@ -339,9 +370,12 @@ impl Deps {
             for b in resolved.wait_for {
                 wait_edges.push((task_key(&a), b));
             }
+            let mut depends_post = vec![];
             for b in resolved.depends_post {
-                let b = fetch_remote_task(&fetcher, config, b.with_run_phase(TaskRunPhase::Post))
-                    .await?;
+                let b = b.with_run_phase(TaskRunPhase::Post);
+                depends_post.extend(fetch_remote_dependency(&fetcher, config, b).await?);
+            }
+            for b in depends_post {
                 add_idx(&b, &mut graph);
                 direct_post_parents
                     .entry(task_key(&b))
@@ -405,10 +439,27 @@ impl Deps {
                         .node_indices()
                         .find(|&idx| same_task_without_phase(&graph[idx], &target))
                 });
-            if let Some(target_idx) = target_idx {
+            // A target that runs as matrix cells, such as a remote task whose `#MISE` header
+            // declared its matrix after the target was resolved, is waited for in every cell.
+            let target_idxs = match target_idx {
+                Some(idx) => vec![idx],
+                None => {
+                    let cells = graph
+                        .node_indices()
+                        .filter(|&idx| is_cell_of(&graph[idx], &target))
+                        .collect_vec();
+                    let in_phase = cells
+                        .iter()
+                        .copied()
+                        .filter(|&idx| graph[idx].run_phase == waiting_key.3)
+                        .collect_vec();
+                    if in_phase.is_empty() { cells } else { in_phase }
+                }
+            };
+            for target_idx in target_idxs {
                 graph.update_edge(waiting_idx, target_idx, ());
                 declared_edges.push((
-                    waiting_key,
+                    waiting_key.clone(),
                     task_key(&graph[target_idx]),
                     TaskEdgeKind::WaitFor,
                 ));

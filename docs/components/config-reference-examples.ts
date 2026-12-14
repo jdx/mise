@@ -490,6 +490,19 @@ run = "mdbook build"
 [tasks.docs.tools]
 mdbook = "latest"
 `,
+  "tasks.<name>.matrix": toml`
+# Runs \`npm test\` once with each Node version (experimental)
+[tasks.test]
+run = "npm test"
+matrix = { node = ["20", "22", "24"] }
+`,
+  "tasks.<name>.matrix.<key>": toml`
+[tasks.test]
+run = "npm test"
+
+[tasks.test.matrix]
+node = ["20", "22", "24"]
+`,
   "tasks.<name>.hide": toml`
 # Left out of \`mise tasks\`, still runnable
 [tasks.internal-setup]

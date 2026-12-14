@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+
+# A conda channel cannot have mise fill the cache from a small response: an
+# index of a few kilobytes that decodes to more than `extract_max_ratio`
+# allows (256 MiB, or 100 times what was sent) fails and leaves nothing
+# behind, whether the file is zstd or it was sent as gzip.
+
+CHANNEL_ROOT="$TMPDIR/conda-channels"
+mkdir -p "$CHANNEL_ROOT"
+start_http_server --dir "$CHANNEL_ROOT" \
+  --handler "$ROOT/e2e/fixtures/conda_repodata_channels.py" index-zst index-gzip
+CHANNELS="http://127.0.0.1:$HTTP_PORT"
+
+# Each tool has its own name: versions are cached by tool, not by channel.
+tool() {
+  echo "MISE_CONDA_CHANNEL=$CHANNELS/$1 mise ls-remote conda:$1"
+}
+CACHED_OVER_1_MIB="find '$MISE_CACHE_DIR/conda' -type f -size +1024k"
+
+assert_fail "$(tool index-zst)" "response body from $CHANNELS/index-zst/noarch/repodata.json.zst decompresses to more than the 256.0 MiB that the extract_max_ratio setting allows"
+assert_empty "$CACHED_OVER_1_MIB"
+
+assert_fail "$(tool index-gzip)" "response body from $CHANNELS/index-gzip/noarch/repodata.json decompresses to more than the 256.0 MiB that the extract_max_ratio setting allows"
+assert_empty "$CACHED_OVER_1_MIB"
+
+# The limit is the one archives have: a larger ratio allows the file, which is
+# an index of one package followed by spaces.
+assert "MISE_EXTRACT_MAX_RATIO=2000 $(tool index-gzip)" "1.0"

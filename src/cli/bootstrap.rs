@@ -107,6 +107,14 @@ mod pull;
         help = "Use a setup repository's dotfile history instead of this machine's"
     ),
     example(
+        "mise bootstrap --adopt example/setup --replace-history --take-remote-all --keep-local ~/.zshrc --yes",
+        help = "Take the repository's version of every differing file except ~/.zshrc"
+    ),
+    example(
+        "mise bootstrap --adopt example/setup --dry-run --json",
+        help = "Print the dotfile plan of an adoption as JSON"
+    ),
+    example(
         "mise bootstrap --update",
         help = "Refresh package metadata and fast-forward repositories first"
     )
@@ -140,15 +148,40 @@ pub(crate) struct Bootstrap {
     ///
     /// Use it with `--adopt` when the two histories are unrelated. Files that
     /// differ from the repository still stop the adoption until you resolve them,
-    /// or add `--take-remote-all` to take the repository's version of each.
+    /// or add `--take-remote-all` to take the repository's version of each,
+    /// with `--keep-local` for the ones to keep as they are here.
     #[usage(long, requires = "adopt")]
     replace_history: bool,
 
     /// Take the setup repository's version of every existing file that differs while adopting
     ///
     /// The replaced versions are saved first, so `mise dot undo` restores them.
+    /// Paths named by `--keep-local` keep this machine's version instead.
     #[usage(long, requires = "adopt")]
     take_remote_all: bool,
+
+    /// Keep this machine's version of a file that differs while adopting
+    ///
+    /// Repeat it for each file. The file is not written: it is saved on top of
+    /// the adopted history, and the next `mise dot sync` shares it, as with
+    /// `mise dot pull --keep-local`. Every other file that differs takes the
+    /// repository's version, so it needs `--take-remote-all`. A path that
+    /// does not differ from the repository is an error.
+    #[usage(long, value_name = "PATH", requires = "take_remote_all")]
+    keep_local: Vec<PathBuf>,
+
+    /// With `--adopt` and `--dry-run`, print the dotfile plan as JSON
+    ///
+    /// Prints `{"paths": [...]}` on stdout, one object per path with its
+    /// `path`, its `action` (`write`, `create`, `delete`, `keep`,
+    /// `permissions`, `skipped`, or `held`), the `reason` a path is held or
+    /// skipped, the `conflict` kind of a path held for a conflict (such as
+    /// `needs-adoption`), and its `group`. The rest of the preview goes to
+    /// stderr, and the bootstrap of the incoming configuration is not
+    /// previewed. Only for a setup repository shared with `mise dot origin
+    /// set`.
+    #[usage(long, requires = ["adopt", "dry_run"])]
+    json: bool,
 
     /// Directory for the `--from` checkout (default: `$MISE_DATA_DIR/bootstrap-repo`)
     #[usage(long, value_name = "DIR", requires = "from")]
@@ -3872,16 +3905,26 @@ impl Bootstrap {
         // its files are written by the same recoverable pull as any other
         // incoming change; the ordinary bootstrap then runs from them
         if let Some(url) = expanded.as_deref()
-            && let Some(outcome) = system::history::sync::onboard::from_git(
-                url,
-                adopt_branch.as_deref(),
-                self.yes,
-                self.dry_run,
-                self.replace_history,
-                self.take_remote_all,
-            )
-            .await?
+            && let Some(outcome) =
+                system::history::sync::onboard::from_git(system::history::sync::onboard::Adopt {
+                    url,
+                    branch: adopt_branch.as_deref(),
+                    yes: self.yes,
+                    dry_run: self.dry_run,
+                    replace_history: self.replace_history,
+                    take_remote_all: self.take_remote_all,
+                    keep_local: self.keep_local.clone(),
+                    json: self.json,
+                })
+                .await?
         {
+            if self.json {
+                miseprintln!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "paths": outcome.plan }))?
+                );
+                return Ok(());
+            }
             if self.dry_run {
                 if let Some(preview) = outcome.preview_config.as_ref() {
                     self.run_child_bootstrap(preview.path().to_path_buf())
@@ -3903,6 +3946,16 @@ impl Bootstrap {
                 warn!("ongoing synchronization still needs credentials on this host (see above)");
             }
             return Ok(());
+        }
+        // an ordinary repository of global config is cloned, not merged
+        // file by file: there is no plan to print and no conflict to keep
+        if let Some(url) = expanded.as_deref()
+            && (self.json || !self.keep_local.is_empty())
+        {
+            let flag = if self.json { "--json" } else { "--keep-local" };
+            bail!(
+                "{flag} needs a setup repository shared with `mise dot origin set`; {url} is an ordinary repository of global config"
+            );
         }
         let (url, git_ref, checkout) = if let Some(url) = expanded.as_deref() {
             let checkout = crate::env::MISE_GLOBAL_CONFIG_FILE
@@ -4233,6 +4286,8 @@ impl Bootstrap {
             timings: false,
             tmpdir: Default::default(),
             tool: Default::default(),
+            matrix: vec![],
+            matrix_json: false,
             output_handler: None,
             context_builder: Default::default(),
             executor: None,
@@ -4253,6 +4308,7 @@ impl Bootstrap {
             report_file: None,
             run_report: None,
             timeout: None,
+            retry: None,
             lock_timeout: None,
             skip_deps: false,
             // a dry run must not auto-install tools before the (not actually
@@ -4286,12 +4342,14 @@ fn bootstrap_from_child_args(checkout: &Path, args: &[String]) -> Vec<OsString> 
     let mut args = args.iter().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--replace-history" | "--take-remote-all" => {}
-            "--from" | "--adopt" | "--from-dir" | "--config-dir" | "--cd" | "-C" => {
+            "--replace-history" | "--take-remote-all" | "--json" => {}
+            "--from" | "--adopt" | "--from-dir" | "--config-dir" | "--keep-local" | "--cd"
+            | "-C" => {
                 args.next();
             }
             _ if arg.starts_with("--from=")
                 || arg.starts_with("--adopt=")
+                || arg.starts_with("--keep-local=")
                 || arg.starts_with("--from-dir=")
                 || arg.starts_with("--config-dir=")
                 || arg.starts_with("--cd=")
@@ -9699,6 +9757,8 @@ mod tests {
                 args.extend([flag, "jdx/dotfiles"].map(String::from));
             }
             args.push("--replace-history".to_string());
+            args.push("--take-remote-all".to_string());
+            args.extend(["--keep-local", "~/.zshrc", "--keep-local=~/.bashrc"].map(String::from));
             args.push("--yes".to_string());
             assert_eq!(
                 bootstrap_from_child_args(Path::new("/checkout"), &args),

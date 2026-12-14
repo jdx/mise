@@ -17,14 +17,19 @@ dispatch, and pushes to the current branch. It prints YAML unless you pass
 replaces an existing file. Define the task and review the triggers before
 committing the workflow.
 
+With --upgrade-pr, the workflow instead runs `mise upgrade --bump --pr` every
+Monday and on manual dispatch, which keeps one pull request open with the
+newest versions of the project's tools; --task then names a task that must
+pass before the pull request is opened or updated. See
+<https://mise.jdx.dev/dev-tools/mise-lock.html#upgrade-pull-requests>
+
 ## Flags
-- **`-t --task <TASK>`** — The task to run when the workflow is triggered
+- **`-t --task <TASK>`** — The task to run when the workflow is triggered [default: ci]
 
-  **Default:** `ci`
+  With --upgrade-pr, the task that verifies the upgrade, and no task by default.
 - **`-w --write`** — Write the workflow to `.github/workflows/<NAME>.yml` instead of printing it
-- **`--name <NAME>`** — Name of the workflow and its file
-
-  **Default:** `ci`
+- **`--name <NAME>`** — Name of the workflow and its file [default: ci, or mise-upgrade with --upgrade-pr]
+- **`--upgrade-pr`** — Generate a scheduled workflow that opens a pull request upgrading the project's tools
 - **`-h --help`** — Print help
 
 ## Examples
@@ -45,6 +50,12 @@ Save a workflow that runs the lint task as .github/workflows/lint.yml
 
 ```
 mise generate github-action --task lint --name lint --write
+```
+
+Save a weekly workflow that opens a tool upgrade pull request as .github/workflows/mise-upgrade.yml
+
+```
+mise generate github-action --upgrade-pr --write
 ```
 
 <!-- generated reference navigation -->

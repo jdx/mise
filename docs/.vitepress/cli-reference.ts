@@ -47,6 +47,10 @@ const guides: Record<string, [string, string]> = {
   en: ["Shell setup", "/shell-setup.html"],
   shell: ["Shell setup", "/shell-setup.html"],
   completion: ["Shell completions", "/shell-setup.html#autocompletion"],
+  sbom: [
+    "Software bill of materials",
+    "/security.html#software-bill-of-materials",
+  ],
   "shell-alias": ["Shell aliases", "/shell-aliases.html"],
   vars: ["Config variables", "/configuration/vars.html"],
   env: ["Environment variables", "/environments/"],
@@ -223,7 +227,7 @@ const guides: Record<string, [string, string]> = {
 const categories = [
   [
     "Install and inspect tools",
-    "use install install-into installs uninstall unuse upgrade outdated lock latest ls ls-remote tool where which bin-paths registry search backends link sync prune reshim tool-stub packslip",
+    "use install install-into installs uninstall unuse upgrade outdated lock sbom latest ls ls-remote tool where which bin-paths registry search backends link sync prune reshim tool-stub packslip",
   ],
   [
     "Shell and environment",
