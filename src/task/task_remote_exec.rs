@@ -252,31 +252,41 @@ impl RemoteExec {
 
     /// The host's workspace, connecting when this is the run's first task to get there.
     async fn session(&self) -> Result<&TaskHost> {
+        if let Some(session) = self.session.get() {
+            return Ok(session);
+        }
+        // Held until the workspace is published, so that `close` finds it either
+        // here, still being opened, or in `session`.
+        let mut connecting = self.connecting.lock().await;
+        if let Some(session) = self.session.get() {
+            return Ok(session);
+        }
+        let connect = connecting.get_or_insert_with(|| {
+            tokio::spawn(TaskHost::connect(
+                self.host.clone(),
+                self.connect_timeout,
+                self.given_up.clone(),
+            ))
+        });
+        let session = connect.await;
+        *connecting = None;
+        let session = session.wrap_err("the connection to the host was given up")??;
+        if !session.same_platform() {
+            warn!(
+                "remote host '{}' is {}, not this machine's {}-{}: what the tasks build there is for that platform, and their results are not stored in this machine's task cache",
+                session.name(),
+                session.platform(),
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+            );
+        }
+        // only ever under the lock, so nothing is there yet
         self.session
-            .get_or_try_init(|| async {
-                let mut connecting = self.connecting.lock().await;
-                let connect = connecting.get_or_insert_with(|| {
-                    tokio::spawn(TaskHost::connect(
-                        self.host.clone(),
-                        self.connect_timeout,
-                        self.given_up.clone(),
-                    ))
-                });
-                let session = connect.await;
-                *connecting = None;
-                let session = session.wrap_err("the connection to the host was given up")??;
-                if !session.same_platform() {
-                    warn!(
-                        "remote host '{}' is {}, not this machine's {}-{}: what the tasks build there is for that platform, and their results are not stored in this machine's task cache",
-                        session.name(),
-                        session.platform(),
-                        std::env::consts::OS,
-                        std::env::consts::ARCH,
-                    );
-                }
-                Ok(session)
-            })
-            .await
+            .set(session)
+            .map_err(|_| eyre!("the host's workspace was opened twice"))?;
+        self.session
+            .get()
+            .ok_or_else(|| eyre!("the host's workspace was not kept"))
     }
 
     /// Whether a task that ran on the host produced what it would have produced here, so
@@ -413,6 +423,9 @@ impl RemoteExec {
                 session.name()
             )
         })?;
+        // Not while another task compares the working tree with what the host has: an
+        // output is away for a moment while it is replaced.
+        let _sending = self.sending.lock().await;
         let installed = install_output_archive(task, &dir, &archive).wrap_err_with(|| {
             format!(
                 "task {} ran on {}, but its outputs could not be put into {}",
@@ -439,15 +452,18 @@ impl RemoteExec {
 
     /// Remove the host's workspace and end the connection, if a task opened one.
     pub async fn close(&self) {
+        // A connection that is still being made stops waiting for the host. A command
+        // the host already runs for it, such as an inventory host's
+        // `bootstrap_command`, is not followed there and may run to its end.
+        self.given_up.notify_one();
+        // waits for a task that is publishing the workspace right now
+        let mut connecting = self.connecting.lock().await;
         if let Some(session) = self.session.get() {
             session.close().await;
             return;
         }
-        // Given up while it connected: what runs on the host for that is stopped, and
-        // the directory is removed if it was created.
-        self.given_up.notify_one();
-        let connect = self.connecting.lock().await.take();
-        if let Some(connect) = connect
+        // Given up while it connected: the directory is removed if it was created.
+        if let Some(connect) = connecting.take()
             && let Ok(Ok(session)) = connect.await
         {
             session.close().await;
@@ -513,19 +529,37 @@ impl RemoteExec {
     }
 
     /// The paths in the host's workspace of what went there and is no longer on this
-    /// machine, or has become a directory or stopped being one.
+    /// machine, or has become a directory or stopped being one. Where a directory above
+    /// such a path has become something else here, that directory is among them.
     fn gone(&self) -> Vec<String> {
         let synced = self.synced.lock().unwrap();
-        synced
-            .iter()
-            .filter(
-                |(path, sent)| match fs::symlink_metadata(self.root.join(path)) {
-                    Ok(metadata) => metadata.is_dir() != sent.dir,
-                    Err(err) => err.kind() == std::io::ErrorKind::NotFound,
-                },
-            )
-            .map(|(path, _)| path.clone())
-            .collect()
+        let mut gone = std::collections::BTreeSet::new();
+        for (path, sent) in synced.iter() {
+            match fs::symlink_metadata(self.root.join(path)) {
+                Ok(metadata) if metadata.is_dir() == sent.dir => {}
+                Ok(_) => {
+                    gone.insert(path.clone());
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    gone.insert(path.clone());
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotADirectory => {
+                    gone.insert(path.clone());
+                    // the host still has a directory where this machine has a file
+                    let replaced = Path::new(path)
+                        .ancestors()
+                        .skip(1)
+                        .find(|above| fs::symlink_metadata(self.root.join(above)).is_ok());
+                    if let Some(replaced) = replaced.and_then(Path::to_str)
+                        && !replaced.is_empty()
+                    {
+                        gone.insert(replaced.to_string());
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        gone.into_iter().collect()
     }
 
     /// Archive the `files` the host does not have as they are now. Returns the archive,
@@ -554,7 +588,7 @@ impl RemoteExec {
         let mut builder = Builder::new(encoder);
         let mut sent = vec![];
         for (path, file, fingerprint) in changed {
-            append(&mut builder, path, file)
+            append(&mut builder, &self.root, path, file)
                 .wrap_err_with(|| format!("failed to archive {}", display_path(file)))?;
             sent.push((path.clone(), fingerprint));
         }
@@ -589,10 +623,13 @@ async fn sources(
 
 /// The files in the project that the symbolic link `file` leads to, through other links
 /// if need be, by their path in the host's workspace. Empty when `file` is no link. A
-/// link to a directory is followed no further: what is beneath it was not declared.
+/// link to a directory is followed no further: what is beneath it was not declared. Nor
+/// is one whose target is outside the project, also when it only gets there through a
+/// linked directory on the way.
 fn link_targets(root: &Path, file: &Path) -> Vec<(String, PathBuf)> {
     let mut targets = vec![];
     let mut link = file.to_path_buf();
+    let mut real_root = None;
     // as many links as the kernel follows
     for _ in 0..40 {
         let Ok(target) = fs::read_link(&link) else {
@@ -602,6 +639,15 @@ fn link_targets(root: &Path, file: &Path) -> Vec<(String, PathBuf)> {
         let Some(path) = workspace_path(root, &target).filter(|path| !path.is_empty()) else {
             break;
         };
+        // where the target really is, with the links in the directories above it followed
+        let real_root = real_root.get_or_insert_with(|| fs::canonicalize(root));
+        let inside = match (&*real_root, target.parent().map(fs::canonicalize)) {
+            (Ok(real_root), Some(Ok(parent))) => parent.starts_with(real_root),
+            _ => false,
+        };
+        if !inside {
+            break;
+        }
         match fs::symlink_metadata(&target) {
             Ok(metadata) if !metadata.is_dir() => targets.push((path, target.clone())),
             _ => break,
@@ -611,9 +657,31 @@ fn link_targets(root: &Path, file: &Path) -> Vec<(String, PathBuf)> {
     targets
 }
 
-/// Add `file` to the archive as `path`. A symbolic link is sent as a link.
+/// The target the link at `path` in the host's workspace gets for a link to `target`
+/// here. An absolute path into the project would lead nowhere on the host, where the
+/// project is somewhere else, so it becomes a path relative to the link.
+fn host_link_target(root: &Path, path: &str, target: PathBuf) -> PathBuf {
+    if !target.is_absolute() {
+        return target;
+    }
+    let Some(inside) = workspace_path(root, &lexical_normalize(&target)) else {
+        return target;
+    };
+    let above = path.matches('/').count();
+    let mut relative = vec![".."; above];
+    if !inside.is_empty() {
+        relative.push(&inside);
+    } else if above == 0 {
+        relative.push(".");
+    }
+    PathBuf::from(relative.join("/"))
+}
+
+/// Add `file`, which is in the project `root`, to the archive as `path`. A symbolic link
+/// is sent as a link.
 fn append(
     builder: &mut Builder<flate2::write::GzEncoder<File>>,
+    root: &Path,
     path: &str,
     file: &Path,
 ) -> Result<()> {
@@ -641,7 +709,8 @@ fn append(
     if metadata.file_type().is_symlink() {
         header.set_mode(0o777);
         header.set_size(0);
-        builder.append_link(&mut header, path, fs::read_link(file)?)?;
+        let target = host_link_target(root, path, fs::read_link(file)?);
+        builder.append_link(&mut header, path, target)?;
     } else if metadata.is_dir() {
         header.set_mode(mode(&metadata));
         header.set_size(0);
@@ -823,6 +892,47 @@ mod tests {
         assert_eq!(gone, ["deleted.txt", "now-a-dir"]);
     }
 
+    #[test]
+    fn a_directory_that_became_a_file_here_is_removed_from_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("pkg/lib")).unwrap();
+        fs::write(dir.path().join("pkg/lib/a.txt"), "a").unwrap();
+        let remote = remote(dir.path());
+        let fingerprint = Fingerprint::of(&dir.path().join("pkg/lib/a.txt")).unwrap();
+        remote
+            .synced
+            .lock()
+            .unwrap()
+            .insert("pkg/lib/a.txt".to_string(), fingerprint);
+
+        fs::remove_dir_all(dir.path().join("pkg/lib")).unwrap();
+        fs::write(dir.path().join("pkg/lib"), "now a file").unwrap();
+        assert_eq!(remote.gone(), ["pkg/lib", "pkg/lib/a.txt"]);
+    }
+
+    #[test]
+    fn an_absolute_link_into_the_project_is_sent_as_a_relative_one() {
+        let root = Path::new("/work/project");
+        let target = |path: &str, target: &str| {
+            host_link_target(root, path, PathBuf::from(target))
+                .to_string_lossy()
+                .into_owned()
+        };
+        assert_eq!(
+            target("current", "/work/project/data/v1.txt"),
+            "data/v1.txt"
+        );
+        assert_eq!(
+            target("a/b/current", "/work/project/data/v1.txt"),
+            "../../data/v1.txt"
+        );
+        assert_eq!(target("a/self", "/work/project"), "..");
+        assert_eq!(target("self", "/work/project"), ".");
+        // already relative, and a path of the host's own
+        assert_eq!(target("a/current", "../data/v1.txt"), "../data/v1.txt");
+        assert_eq!(target("python", "/usr/bin/python3"), "/usr/bin/python3");
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_link_brings_the_file_it_leads_to_and_nothing_outside_the_project() {
@@ -840,6 +950,9 @@ mod tests {
         symlink("data/versions", root.join("all")).unwrap();
         symlink(outside.path().join("secret.txt"), root.join("away")).unwrap();
         symlink("missing.txt", root.join("dangling")).unwrap();
+        // inside the project as it is written, outside it through a linked directory
+        symlink(outside.path(), root.join("alias")).unwrap();
+        symlink("alias/secret.txt", root.join("through")).unwrap();
 
         let paths = |name: &str| {
             link_targets(root, &root.join(name))
@@ -857,5 +970,6 @@ mod tests {
         assert_eq!(paths("all"), Vec::<String>::new());
         assert_eq!(paths("away"), Vec::<String>::new());
         assert_eq!(paths("dangling"), Vec::<String>::new());
+        assert_eq!(paths("through"), Vec::<String>::new());
     }
 }

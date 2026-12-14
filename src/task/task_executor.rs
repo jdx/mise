@@ -1513,14 +1513,15 @@ impl TaskExecutor {
         let exec_result: Result<()> = async {
             if let Some(host) = host {
                 Self::check_interruption(allow_during_interruption)?;
-                remove_auto_output(task, config).await?;
-                self.exec_on_host(
+                // Boxed: this future is already as large as a nested task run's stack
+                // allows, and a run without `--on` must not pay for this path.
+                Box::pin(self.exec_on_host(
                     config,
                     host,
                     &dependency_state.source_dependencies,
                     confirm_guard,
                     exec_ctx,
-                )
+                ))
                 .await?;
             } else if let Some(file) = task_file {
                 let exec_start = std::time::Instant::now();
@@ -1646,17 +1647,6 @@ impl TaskExecutor {
             }
             None => None,
         };
-        // What a host of another platform built is not what any key of this machine
-        // describes, also when this run did not look at the cache (`--task-cache off`).
-        if artifact_cache.is_none()
-            && host.is_some_and(|host| !host.same_platform())
-            && let Err(err) = TaskArtifactCache::forget_current(task, config).await
-        {
-            warn!(
-                "task {} artifact cache state update failed: {err}",
-                task.name
-            );
-        }
         let cache_key = if let Some(cache) = artifact_cache {
             if let Some(source) = cache.source_changed_since_key(task, config).await {
                 warn!(
@@ -2560,6 +2550,7 @@ impl TaskExecutor {
         } else {
             Some(acquire_runtime_lock(task.interactive).await)
         };
+        remove_auto_output(task, config).await?;
         let job = host.start(config, task, dependencies, ctx.env).await?;
         let on_host = TaskExecContext {
             on_host: true,
@@ -2568,7 +2559,19 @@ impl TaskExecutor {
         self.exec_program(&job.program, &job.args, false, None, None, on_host)
             .await?;
         Self::check_interruption(ctx.allow_during_interruption)?;
-        host.finish(config, task, job).await
+        host.finish(config, task, job).await?;
+        // What a host of another platform built is not what any cache key of this
+        // machine describes, also when this run does not look at the cache
+        // (`--task-cache off`) and so has no key to clear the marker through.
+        if !host.same_platform()
+            && let Err(err) = TaskArtifactCache::forget_current(task, config).await
+        {
+            warn!(
+                "task {} artifact cache state update failed: {err}",
+                task.name
+            );
+        }
+        Ok(())
     }
 
     async fn exec_file(

@@ -119,8 +119,9 @@ For each task that runs, mise sends:
 
 - the files the task's `sources` select, with the script of a
   [file task](/tasks/file-tasks.html). A symbolic link is sent as a link, along
-  with the file in the project it points to. A link to a directory is sent
-  alone: declare what the task reads beneath it;
+  with the file in the project it points to. A link to a directory, or to a
+  file outside the project, is sent alone: declare what the task reads beneath
+  a linked directory;
 - the project's config files that mise loaded, and the
   [`mise.lock`](/dev-tools/mise-lock.html) next to each;
 - the declared `outputs` of the tasks it depends on directly, as they are in
@@ -275,7 +276,8 @@ host; without them a task keeps running until it next writes output. A process
 that detached itself from the task is not found.
 
 A run that ends while mise still connects to the host, or still puts mise
-there, stops that and removes the directory if it exists by then.
+there, stops waiting for that and removes the directory if it exists by then.
+A `bootstrap_command` that is already running on the host is not stopped.
 
 ## Limitations
 

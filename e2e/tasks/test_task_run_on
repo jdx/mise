@@ -138,6 +138,18 @@ run = "cat out/mode.txt"
 sources = ["src/**"]
 outputs = []
 
+[tasks.has-env]
+run = "echo never"
+sources = ["src/**"]
+outputs = []
+env = { FLAVOR = "plain" }
+
+[tasks.overrides]
+depends = ["FLAVOR=salty has-env"]
+run = "echo never"
+sources = ["src/**"]
+outputs = []
+
 [tasks.outside]
 run = "echo never"
 sources = ["../outside.txt"]
@@ -262,6 +274,8 @@ assert_fail_contains "mise run --on box --deny-net build 2>&1" "--on cannot be c
 assert_fail_contains "mise run --on 'bad host' build 2>&1" "neither an inventory host nor an SSH destination"
 assert_fail_contains "mise run --on in-project build 2>&1" "is a path in the project"
 assert_fail_contains "mise run --on box variant 2>&1" "sets environment variables for it"
+# also for a variable the dependency sets itself
+assert_fail_contains "mise run --on box overrides 2>&1" "task has-env cannot run with --on: the task that depends on it sets environment variables for it"
 printf 'outside\n' >../outside.txt
 assert_fail_contains "mise run --on box outside 2>&1" "is outside"
 assert_empty "cat $ssh_log"

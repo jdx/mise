@@ -69,8 +69,10 @@ impl TaskHost {
     }
 
     /// Connect to `host`, create its workspace and put mise there. A
-    /// notification on `given_up` ends that early: what was started on the
-    /// host stops, and the workspace is removed if it exists by then.
+    /// notification on `given_up` ends that early: the `ssh` that was waited
+    /// for is ended, and the workspace is removed if it exists by then. A
+    /// command the host runs without reading its input, such as a
+    /// `bootstrap_command`, does not notice and is not looked for.
     pub async fn connect(
         host: RemoteHost,
         connect_timeout: u16,
@@ -383,6 +385,9 @@ const RECORD_PID_SCRIPT: &str = r#"echo "$$" >"$1" && shift && exec "$@""#;
 /// some of that outlives even that. A process id whose command does not name
 /// the workspace belongs to something else by now and is left alone, and so
 /// is a process that has ended and only waits for its parent to notice.
+/// Processes are known by their id and start time together, so an id that
+/// went to a new process during the wait is not killed. A `ps` without
+/// `lstart` leaves it at the first signal.
 const STOP_SCRIPT: &str = r#"staging=$1
 roots=
 for f in "$staging"/pid-*; do
@@ -405,22 +410,26 @@ tree=$(ps -A -o pid= -o ppid= | awk -v roots="$roots" '
     for (pid in keep) printf "%s ", pid
   }')
 test -n "$tree" || tree=$roots
-kill -TERM $tree 2>/dev/null
+list=$(echo $tree | tr ' ' ',')
 running() {
-  ps -o pid= -o stat= -p "$(echo $tree | tr ' ' ',')" 2>/dev/null |
-    awk '$2 !~ /^Z/ { printf "%s ", $1 }'
+  ps -o pid= -o stat= -o lstart= -p "$list" 2>/dev/null | awk '$2 !~ /^Z/ { $2 = ""; print }'
+}
+running >"$staging/stopping"
+kill -TERM $tree 2>/dev/null
+left() {
+  running | grep -Fxf "$staging/stopping" | awk '{ printf "%s ", $1 }'
 }
 pause() {
   if sleep 0.1 2>/dev/null; then i=$((i + 1)); else sleep 1 && i=$((i + 10)); fi
 }
 i=0
-while left=$(running) && test -n "$left" && test "$i" -lt "$2"; do pause; done
-test -n "$left" || exit 0
-kill -KILL $left 2>/dev/null
+while pids=$(left) && test -n "$pids" && test "$i" -lt "$2"; do pause; done
+test -n "$pids" || exit 0
+kill -KILL $pids 2>/dev/null
 pause
-left=$(running)
-test -z "$left" && exit 0
-echo "still running: $left" >&2
+pids=$(left)
+test -z "$pids" && exit 0
+echo "still running: $pids" >&2
 exit 1"#;
 
 /// How long [`STOP_SCRIPT`] lets the tasks end by themselves, in tenths of a
