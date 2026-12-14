@@ -240,14 +240,34 @@ without touching `/etc/shells` or the account, and `apply --dry-run` says the
 path is resolved after installation.
 
 Many systems accept only shells listed in `/etc/shells`, so mise adds the path
-there when it is missing. Then, if the account's shell differs, mise runs
-`chsh -s /opt/homebrew/bin/fish`, which may ask for your password.
+there when it is missing. Then, if the account's shell differs, mise changes it
+with `chsh`.
 
 `/etc/shells` is usually owned by root. When mise cannot write it directly, it
 uses sudo, which can prompt for a password in an interactive terminal; otherwise
 mise needs passwordless sudo, and it never elevates when
 [`system_packages.sudo`](/configuration/settings.html#system_packages.sudo) is
 `false`.
+
+Your own `chsh -s /opt/homebrew/bin/fish` asks for your account password on
+Linux and macOS, even when sudo needs none, and it fails in a run that has no
+terminal to ask on. Root's `chsh` asks for nothing. So mise picks the command by
+whether sudo works without asking you anything:
+
+- If it does, mise runs `sudo chsh -s /opt/homebrew/bin/fish <user>`. That is
+  the case with a `NOPASSWD` rule, while sudo still remembers a password you
+  typed earlier in the run, and in a run without a terminal that gets the sudo
+  password from [`--ask-sudo-password`](/bootstrap/remote.html#sudo) or a
+  `SUDO_ASKPASS` helper.
+- Otherwise mise runs your own `chsh -s /opt/homebrew/bin/fish`, which asks for
+  your password in a terminal and fails without one. That is the case when sudo
+  would ask for a password, is not installed, or is turned off with
+  `system_packages.sudo = false`. mise does not use `doas` or `run0` for this
+  step.
+
+`apply --dry-run` prints the command for the state sudo is in at that moment. A
+full `mise bootstrap --dry-run` can therefore show plain `chsh` where the real
+run uses `sudo chsh`, because an earlier step asked for the sudo password.
 
 This changes only the account's login shell. It does not affect the shell you
 are in, so `mise bootstrap` ends with a follow-up reminding you to start a new

@@ -8,6 +8,21 @@ cat <<'EOF' >"$HOME/bin/chsh"
 printf '%s\n' "$*" >>"$CHSH_LOG"
 EOF
 chmod +x "$HOME/bin/chsh"
+# A sudo that needs a password, so the tests below get the user's own chsh and
+# never the machine's real sudo and chsh. With FAKE_SUDO_NOPASSWD set it asks
+# for nothing, logs the command and runs it.
+export SUDO_LOG="$PWD/sudo.log"
+cat <<'EOF' >"$HOME/bin/sudo"
+#!/usr/bin/env bash
+if [[ -z ${FAKE_SUDO_NOPASSWD:-} ]]; then
+  echo "sudo: a password is required" >&2
+  exit 1
+fi
+[[ $* == "-n true" ]] && exit 0
+printf '%s\n' "$*" >>"$SUDO_LOG"
+exec "$@"
+EOF
+chmod +x "$HOME/bin/sudo"
 export MISE_TEST_SHELLS_FILE="$PWD/shells"
 
 cat <<EOF >mise.toml
@@ -108,6 +123,25 @@ EOF
 assert_succeed "mise bootstrap user apply --yes"
 assert_contains "cat '$MISE_TEST_SHELLS_FILE'" "/tmp/mise-test-shell"
 assert "cat '$CHSH_LOG'" "-s /tmp/mise-test-shell"
+
+# When sudo asks for nothing, root's chsh changes the shell, since the user's
+# own chsh asks for the account password. Root is not asked to elevate.
+if [[ $(id -u) != 0 ]]; then
+  user="$(id -un)"
+  cat <<EOF >mise.toml
+[bootstrap.user]
+login_shell = "/tmp/mise-test-elevated-shell"
+EOF
+  rm -f "$CHSH_LOG"
+  assert_contains "FAKE_SUDO_NOPASSWD=1 mise bootstrap user apply --dry-run --yes" "sudo chsh -s /tmp/mise-test-elevated-shell $user"
+  assert_not_contains "mise bootstrap user apply --dry-run --yes" "sudo chsh"
+  assert_not_contains "FAKE_SUDO_NOPASSWD=1 MISE_SYSTEM_PACKAGES_SUDO=0 mise bootstrap user apply --dry-run --yes" "sudo chsh"
+  assert_fail "test -f '$SUDO_LOG'"
+  assert_fail "test -f '$CHSH_LOG'"
+  assert_succeed "FAKE_SUDO_NOPASSWD=1 mise bootstrap user apply --yes"
+  assert "cat '$SUDO_LOG'" "chsh -s /tmp/mise-test-elevated-shell $user"
+  assert "cat '$CHSH_LOG'" "-s /tmp/mise-test-elevated-shell $user"
+fi
 
 # Invalid values warn and are skipped like other malformed [bootstrap.user] entries.
 # schema: invalid

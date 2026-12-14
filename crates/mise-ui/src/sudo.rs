@@ -171,6 +171,30 @@ pub fn elevates_without_prompt() -> bool {
             .is_ok_and(|status| status.success())
 }
 
+/// Whether [`run`] would get a command to root with nobody typing a password
+/// at a terminal: [`elevates_without_prompt`], or, with no terminal, a
+/// `SUDO_ASKPASS` helper to answer the `sudo -A` that [`run`] then uses.
+///
+/// For a step that also has an unelevated way that asks for a password of its
+/// own, such as a user's `chsh`, and should go through root only when that
+/// asks for nothing.
+pub fn runs_without_prompt() -> bool {
+    elevates_without_prompt() || answers_from_askpass()
+}
+
+/// Whether [`run`] would call `sudo -A`, as [`build_argv`] and
+/// [`check_elevation`] decide it.
+fn answers_from_askpass() -> bool {
+    if runs_unelevated() || !Settings::get().system_packages.sudo || prompts_disabled() {
+        return false;
+    }
+    let elevator = elevator();
+    is_sudo(&elevator)
+        && mise_util::file::which(&elevator).is_some()
+        && !console::user_attended_stderr()
+        && askpass_configured()
+}
+
 /// The argv that [`run`] would execute, including the `sudo` prefix when
 /// elevation would be used. For logging and `--dry-run`.
 pub fn argv(program: &str, args: &[String]) -> Vec<String> {

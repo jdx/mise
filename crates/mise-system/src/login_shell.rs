@@ -178,8 +178,22 @@ pub fn apply(request: &LoginShellRequest, dry_run: bool) -> Result<()> {
         );
     };
     let user = target_user()?;
-    let args = chsh_args(&shell, &user);
     ensure_shell_listed(&shell, dry_run)?;
+    // decided after `/etc/shells`: a password sudo was given for that write
+    // still counts here
+    let runner = chsh_runner(
+        crate::sudo::is_root(),
+        root_acts_for_sudo_user(),
+        crate::sudo::runs_without_prompt,
+    );
+    let args = chsh_args(&shell, &user.name, runner);
+    if runner == ChshRunner::Sudo {
+        if dry_run {
+            miseprintln!("{}", shell_words::join(crate::sudo::argv("chsh", &args)));
+            return Ok(());
+        }
+        return crate::sudo::run("chsh", &args, &[]);
+    }
     let display = shell_words::join(&args);
     if dry_run {
         miseprintln!("chsh {display}");
@@ -225,27 +239,58 @@ fn display_shell(shell: PathBuf) -> String {
     shell.to_string_lossy().to_string()
 }
 
-#[cfg(unix)]
-fn chsh_args(shell: &str, user: &nix::unistd::User) -> Vec<String> {
-    chsh_args_for_user_name(shell, &user.name)
+/// Which account runs `chsh`, and whose shell it changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChshRunner {
+    /// mise is root in its own right, such as in a container:
+    /// `chsh -s <shell>` changes root's shell.
+    Root,
+    /// mise is root under sudo: `chsh -s <shell> <user>` changes the shell of
+    /// `SUDO_USER`.
+    RootForSudoUser,
+    /// mise is not root, and sudo gets to root with nobody typing a password:
+    /// `sudo chsh -s <shell> <user>`. Root's `chsh` asks for nothing.
+    Sudo,
+    /// The user's own `chsh -s <shell>`. It authenticates the account, which
+    /// on Linux (PAM) and macOS means a password prompt, and fails where
+    /// nobody can answer one.
+    User,
 }
 
-#[cfg(unix)]
-fn chsh_args_for_user_name(shell: &str, user_name: &str) -> Vec<String> {
+/// `elevates` is asked only when mise is not root. When it says no, sudo is
+/// forbidden, missing, or would ask for a password itself: the user's own
+/// `chsh` then asks at most the same one question, and also works for an
+/// account that has no sudo rights.
+fn chsh_runner(
+    is_root: bool,
+    acts_for_sudo_user: bool,
+    elevates: impl FnOnce() -> bool,
+) -> ChshRunner {
+    if is_root && acts_for_sudo_user {
+        ChshRunner::RootForSudoUser
+    } else if is_root {
+        ChshRunner::Root
+    } else if elevates() {
+        ChshRunner::Sudo
+    } else {
+        ChshRunner::User
+    }
+}
+
+/// Whether mise is root on behalf of `SUDO_USER`, the account [`target_user`]
+/// then changes.
+fn root_acts_for_sudo_user() -> bool {
+    crate::sudo::is_root()
+        && mise_util::env::var("SUDO_USER").is_ok_and(|user| !user.is_empty() && user != "root")
+}
+
+/// Root has to name the account; a user's own `chsh` changes the caller's.
+fn chsh_args(shell: &str, user_name: &str, runner: ChshRunner) -> Vec<String> {
     let mut args = vec!["-s".to_string(), shell.to_string()];
-    if nix::unistd::geteuid().is_root()
-        && let Ok(sudo_user) = mise_util::env::var("SUDO_USER")
-        && !sudo_user.is_empty()
-        && sudo_user != "root"
-    {
+    if matches!(runner, ChshRunner::RootForSudoUser | ChshRunner::Sudo) {
         args.push(user_name.to_string());
     }
     args
-}
-
-#[cfg(not(unix))]
-fn chsh_args(shell: &str, _user: &TargetUser) -> Vec<String> {
-    vec!["-s".to_string(), shell.to_string()]
 }
 
 fn shells_file() -> PathBuf {
@@ -425,16 +470,50 @@ mod tests {
         assert_eq!(shells_line_entry("   "), None);
     }
 
-    #[cfg(unix)]
     #[test]
     fn test_chsh_args_for_root_sudo_user() {
         unsafe { std::env::set_var("SUDO_USER", "alice") };
-        let args = chsh_args_for_user_name("/bin/zsh", "alice");
-        if nix::unistd::geteuid().is_root() {
+        let runner = chsh_runner(crate::sudo::is_root(), root_acts_for_sudo_user(), || false);
+        let args = chsh_args("/bin/zsh", "alice", runner);
+        if crate::sudo::is_root() {
+            assert_eq!(runner, ChshRunner::RootForSudoUser);
             assert_eq!(args, vec!["-s", "/bin/zsh", "alice"]);
         } else {
+            assert_eq!(runner, ChshRunner::User);
             assert_eq!(args, vec!["-s", "/bin/zsh"]);
         }
         unsafe { std::env::remove_var("SUDO_USER") };
+    }
+
+    #[test]
+    fn test_chsh_runner_uses_sudo_only_when_it_asks_for_nothing() {
+        // not root: sudo when it gets to root without a prompt, else the user's own chsh
+        assert_eq!(chsh_runner(false, false, || true), ChshRunner::Sudo);
+        assert_eq!(chsh_runner(false, false, || false), ChshRunner::User);
+        // SUDO_USER means nothing to a process that is not root
+        assert_eq!(chsh_runner(false, true, || true), ChshRunner::Sudo);
+        assert_eq!(chsh_runner(false, true, || false), ChshRunner::User);
+    }
+
+    #[test]
+    fn test_chsh_runner_as_root_never_asks_about_sudo() {
+        let unasked = || -> bool { panic!("root does not elevate") };
+        assert_eq!(chsh_runner(true, false, unasked), ChshRunner::Root);
+        assert_eq!(
+            chsh_runner(true, true, unasked),
+            ChshRunner::RootForSudoUser
+        );
+    }
+
+    #[test]
+    fn test_chsh_args_name_the_user_only_for_root() {
+        let args = |runner| chsh_args("/usr/bin/zsh", "alice", runner);
+        assert_eq!(args(ChshRunner::User), vec!["-s", "/usr/bin/zsh"]);
+        assert_eq!(args(ChshRunner::Root), vec!["-s", "/usr/bin/zsh"]);
+        assert_eq!(args(ChshRunner::Sudo), vec!["-s", "/usr/bin/zsh", "alice"]);
+        assert_eq!(
+            args(ChshRunner::RootForSudoUser),
+            vec!["-s", "/usr/bin/zsh", "alice"]
+        );
     }
 }
