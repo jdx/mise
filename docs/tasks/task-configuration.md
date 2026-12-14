@@ -1333,8 +1333,9 @@ Unlike the global-only inline shell settings, this default applies only to
 project tasks. It does not change the interpreter for hooks, tool
 installation, or tasks from another config root.
 
-`shell = "mise"` runs every task under this root with the
-[built-in shell](/tasks/builtin-shell.html).
+`shell = "mise"` runs the tasks under this root with the
+[built-in shell](/tasks/builtin-shell.html). Executable file tasks on Linux and
+macOS still run directly unless `use_file_shell_for_executable_tasks` is set.
 
 ### `task_config.includes` {#task_config.includes}
 

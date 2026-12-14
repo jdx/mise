@@ -6,6 +6,7 @@ Describe 'built-in task shell' {
         $script:TestRoot = Join-Path $TestDrive ([System.Guid]::NewGuid().ToString())
         New-Item -ItemType Directory -Path $script:TestRoot | Out-Null
         $env:MISE_TRUSTED_CONFIG_PATHS = $script:TestRoot
+        $script:OriginalExperimental = [Environment]::GetEnvironmentVariable('MISE_EXPERIMENTAL', 'Process')
         $env:MISE_EXPERIMENTAL = '1'
         # Take Git for Windows off PATH, so neither its bash nor its coreutils (`rm`, `cp`,
         # `mkdir`) can run the task: the built-in shell has to.
@@ -38,7 +39,7 @@ run = "false && echo not-run || exit 7"
         Set-Location $script:OriginalDir
         $env:PATH = $script:OriginalPath
         $env:MISE_TRUSTED_CONFIG_PATHS = $script:OriginalTrusted
-        Remove-Item -Path Env:\MISE_EXPERIMENTAL -ErrorAction SilentlyContinue
+        $env:MISE_EXPERIMENTAL = $script:OriginalExperimental
     }
 
     It 'runs a POSIX-style task with &&, an env assignment, a glob and built-in file commands' {

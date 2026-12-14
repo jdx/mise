@@ -118,12 +118,13 @@ fn run(args: &[String]) -> Result<i32> {
     })))
 }
 
-/// `script` with `args` quoted for the shell and appended.
+/// `script` with `args` quoted for the shell and appended to its last command. The
+/// newline a file ends with is dropped first, or the arguments would be a command of their own.
 fn with_args(script: &str, args: &[String]) -> String {
     if args.is_empty() {
         script.to_string()
     } else {
-        format!("{script} {}", join_args(args))
+        format!("{} {}", script.trim_end(), join_args(args))
     }
 }
 
@@ -228,7 +229,7 @@ mod tests {
             "a b", "it's", "''", "$HOME", "*", "a\\b", "c\"d", "`x`", "~", "{a,b}", "#x", "",
             "x;y", "\\'",
         ]);
-        let list = deno_task_shell::parser::parse(&with_args("echo", &args)).unwrap();
+        let list = deno_task_shell::parser::parse(&with_args("echo\n", &args)).unwrap();
         let [item] = list.items.as_slice() else {
             panic!("one command expected")
         };
