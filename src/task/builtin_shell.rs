@@ -316,6 +316,11 @@ mod tests {
     #[test]
     fn forwarded_args_skip_what_ends_the_file() {
         let args = sv(&["a b"]);
+        // a quoted `#` is text, not a comment
+        assert_eq!(
+            last_command_words("echo 'a#b' \"c #d\" # note\n", &args),
+            sv(&["echo", "a#b", "c #d", "a b"])
+        );
         for script in ["echo got\n", "echo got # note\n", "echo got\n# footer\n"] {
             assert_eq!(
                 last_command_words(script, &args),

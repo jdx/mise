@@ -46,8 +46,10 @@ or `MISE_EXPERIMENTAL=1`.
 
 The value is exactly `mise`, with no arguments. A file task opts in with a
 `#MISE shell="mise"` header; the built-in shell then reads the file, and the
-task's arguments go to its last command. On Linux and macOS an
-executable file task runs directly, under its shebang, unless
+task's arguments go to its last command. A file whose last command is a
+subshell, such as `(cd sub && make)`, takes no arguments: passing it any is an
+error. On Linux and macOS an executable file task runs directly, under its
+shebang, unless
 [`use_file_shell_for_executable_tasks`](/configuration/settings.html#use_file_shell_for_executable_tasks)
 is set, as with any other `shell`.
 
