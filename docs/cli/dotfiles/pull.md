@@ -22,12 +22,17 @@ In `sync` mode the watcher pulls on its own when there are no conflicts. When in
 - **`-y --yes`** — Accepted for compatibility; pull skips the apply confirmation
 - **`--take-remote <PATH>`** — Resolve a conflict with the origin's version
 - **`--keep-local <PATH>`** — Resolve a conflict by keeping this machine's version; the next sync pushes it
+
+  The kept version must be saved, except on a machine whose setup was adopted with no history of its own: there the file is saved on top of the adopted history.
 - **`--take-remote-all`** — Resolve every remaining conflict with the origin's version
 
   Paths named by `--keep-local` keep this machine's version; every other conflict takes the origin's. Use it on a newly connected machine, where each existing file that differs is a separate conflict.
 - **`--keep-local-all`** — Resolve every remaining conflict by keeping this machine's version
 
-  Paths named by `--take-remote` take the origin's version; every other conflict keeps this machine's. Each kept path must already be saved.
+  Paths named by `--take-remote` take the origin's version; every other conflict keeps this machine's. Each kept path must already be saved, except on a machine adopted with no history of its own.
+- **`--json`** — With `--dry-run`, print the plan as JSON
+
+  Prints `{"paths": [...]}`, one object per path with its `path`, its `action` (`write`, `create`, `delete`, `keep`, `permissions`, `skipped`, or `held`), the `reason` a path is held or skipped, the `conflict` kind of a path held for a conflict (such as `needs-adoption` or `same-hunk`), and its `group`.
 - **`-h --help`** — Print help
 
 ## Examples
@@ -54,6 +59,12 @@ Take the origin's version of every conflict except one
 
 ```
 mise dot pull --take-remote-all --keep-local ~/.zshrc
+```
+
+Print the plan as JSON, such as to list the conflicts
+
+```
+mise dot pull --dry-run --json
 ```
 
 <!-- generated reference navigation -->

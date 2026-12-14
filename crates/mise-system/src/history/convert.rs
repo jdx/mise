@@ -564,6 +564,7 @@ mod tests {
                 local_mode: None,
                 remote_mode: None,
                 live_mode: None,
+                keep_live: false,
             },
         );
         run::write_status(state_dir, &status)?;
@@ -595,6 +596,7 @@ mod tests {
                 local_mode: None,
                 remote_mode: None,
                 live_mode: None,
+                keep_live: false,
             },
         );
         run::write_status(state_dir, &status)?;

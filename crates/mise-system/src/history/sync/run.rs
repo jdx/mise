@@ -60,6 +60,19 @@ pub struct Resolution {
     pub local_mode: Option<u32>,
     pub remote_mode: Option<u32>,
     pub live_mode: Option<u32>,
+    /// With `take_remote`: a machine with no history of its own keeps its
+    /// live file. The repository's history is adopted as if its version
+    /// were taken, but the file is not written; it is saved on top of the
+    /// adopted history instead, so the next sync shares it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_live: bool,
+}
+
+impl Resolution {
+    /// Whether the repository's version is written to the live file.
+    pub fn writes_remote(&self) -> bool {
+        self.take_remote && !self.keep_live
+    }
 }
 
 /// Derived from the repository after every sync; rebuilt when it
