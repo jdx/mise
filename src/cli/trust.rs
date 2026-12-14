@@ -214,7 +214,7 @@ impl Trust {
                 continue; // gone since the listing
             };
             if target_is_gone(&path, &seen.target) {
-                stale.push(Stale::Entry(path, seen));
+                stale.push(Stale::Entry(path, Box::new(seen)));
             }
         }
         Ok(stale)
@@ -238,7 +238,7 @@ impl Trust {
                     }
                 }
                 Stale::Entry(path, seen) => {
-                    if EntryStamp::of(&path)?.as_ref() != Some(&seen) {
+                    if EntryStamp::of(&path)?.as_ref() != Some(&*seen) {
                         debug!("keeping {}: changed since the scan", display_path(&path));
                         continue;
                     }
@@ -260,7 +260,7 @@ impl Trust {
 /// Something in a trust or ignore directory that [`Trust::clean`] means to remove.
 enum Stale {
     /// An entry whose target is gone, as the scan saw it.
-    Entry(PathBuf, EntryStamp),
+    Entry(PathBuf, Box<EntryStamp>),
     /// The temporary file of a `.hash` sidecar's write.
     HashInWriting(PathBuf),
 }
@@ -283,7 +283,7 @@ impl EntryStamp {
         let Some(record) = FileStamp::of(path)? else {
             return Ok(None);
         };
-        let mut metadata = [None, None, None];
+        let mut metadata = [None, None, None, None];
         for (stamp, ext) in metadata.iter_mut().zip(TRUST_METADATA_EXTENSIONS) {
             *stamp = FileStamp::of(&config_file::with_appended_extension(path, ext))?;
         }
@@ -349,7 +349,12 @@ fn remove_if_present(path: &Path) -> Result<()> {
 }
 
 /// The suffixes `config_file` appends to a trust entry for the metadata that belongs to it.
-const TRUST_METADATA_EXTENSIONS: [&str; 3] = ["hash", "monorepo", config_file::ENV_FILE_APPROVAL];
+const TRUST_METADATA_EXTENSIONS: [&str; 4] = [
+    "hash",
+    "monorepo",
+    config_file::ENV_FILE_APPROVAL,
+    config_file::FILE_APPROVAL,
+];
 
 /// Whether a file in the trust directory is the temporary file of a `.hash` sidecar's write.
 fn is_trust_hash_in_writing(path: &Path) -> bool {
@@ -453,15 +458,6 @@ fn refused_roots(
         }
     }
     roots.into_iter().unique().collect()
-}
-
-/// Whether a record is of a config file going by its name: the path can hold something else by
-/// the time the record is revoked.
-fn names_a_config(recorded: &Path) -> bool {
-    recorded.extension().is_some_and(|ext| ext == "toml")
-        || recorded.file_name().is_some_and(|name| {
-            name == ".tool-versions" || name == crate::env::MISE_DEFAULT_CONFIG_FILENAME.as_str()
-        })
 }
 
 /// The project whose configs a paranoid untrust or ignore of a directory, or with no path, acts
@@ -635,11 +631,7 @@ pub(super) fn untrust_config_file(
             recorded.extend(
                 config_file::trusted_configs_of_project(project)
                     .into_iter()
-                    .filter(|recorded| {
-                        !recorded.is_dir()
-                            || (names_a_config(recorded)
-                                && config::config_files_in_dir_for_any_env(recorded).is_empty())
-                    }),
+                    .filter(|recorded| !recorded.is_dir() || config_file::is_file_record(recorded)),
             );
         }
         recorded
@@ -672,7 +664,7 @@ pub(super) fn untrust_config_file(
     if path.is_file()
         && path != cfr
         && !Settings::get().paranoid.config()
-        && (Settings::get().paranoid.env_files()
+        && ((named_file && Settings::get().paranoid.env_files())
             || config_file::config_root::linked_project(&path).is_none())
     {
         config_file::untrust(&path)?;

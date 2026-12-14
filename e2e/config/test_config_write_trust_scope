@@ -60,6 +60,22 @@ ln -s ../link-target/mise.toml link-holder/mise.toml
 mise -C link-holder trust --untrust >/dev/null 2>&1 || true
 assert_contains "cd link-target && mise trust --show" "mise.toml: trusted"
 
+echo "=== a directory that replaces a written file is not trusted by its record ==="
+mkdir replaced
+cd replaced || exit 1
+assert "mise set FOO=bar"
+assert_contains "mise trust --show" "mise.toml: trusted"
+rm mise.toml
+mkdir mise.toml
+echo '[env]' >mise.toml/mise.toml
+assert_contains "cd mise.toml && mise trust --show" "mise.toml: untrusted"
+# untrusting the project removes that record, so a file put back asks again
+assert "mise trust --untrust ."
+rm -r mise.toml
+echo '[env]' >mise.toml
+assert_not_contains "mise trust --show" "mise.toml: trusted"
+cd .. || exit 1
+
 echo "=== untrusting the project removes the record of the written file ==="
 mkdir untrust
 cd untrust || exit 1

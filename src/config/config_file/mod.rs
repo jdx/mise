@@ -1398,7 +1398,8 @@ pub fn is_trusted(path: &Path) -> bool {
 /// a trusted directory above it, `trusted_config_paths`, or CI is not counted: those trust every
 /// directory below them, so they do not say that `dir` is a project.
 pub(crate) fn has_own_trust_record(dir: &Path) -> bool {
-    TrustRecord::find(&record_identity(dir)).owned
+    let record = TrustRecord::find(&record_identity(dir));
+    record.owned && !record.is_for_file()
 }
 
 /// Whether an env file has content-bound trust, which a trusted project config does not give.
@@ -1456,7 +1457,9 @@ fn check_trust(path: &Path, canonical: &Path, content_bound: bool, kind: TrustAs
     // linked to it, or a record an older version wrote) takes nothing from it. Such a file is
     // never remembered as trusted, so the memo above cannot answer for it.
     let env_file_approval = kind == TrustAs::Config && record.is_env_file_approval();
-    let trusted = if env_file_approval {
+    // Nor is a record of a file approval of a directory that has replaced it.
+    let replaced = record.is_for_file() && canonical.is_dir();
+    let trusted = if env_file_approval || replaced {
         is_global_config_trusted(path, canonical) || trusted_config_path_matches(canonical)
     } else {
         // `trusted_config_paths` is trusted by configuration and overrides the
@@ -2039,6 +2042,12 @@ fn write_trust_record(
     } else if env_file_path.exists() {
         file::remove_file(&env_file_path)?;
     }
+    let file_path = with_appended_extension(&hashed_path, FILE_APPROVAL);
+    if canonicalized_path.is_file() {
+        file::write(file_path, "")?;
+    } else if file_path.exists() {
+        file::remove_file(&file_path)?;
+    }
     if !record_points_at(&hashed_path, canonicalized_path) {
         file::make_symlink_or_file(canonicalized_path, &hashed_path)?;
     }
@@ -2050,7 +2059,7 @@ fn write_trust_record(
         if marker.exists() {
             file::write(with_appended_extension(&hashed_path, "monorepo"), "")?;
         }
-        for ext in ["hash", "monorepo", ENV_FILE_APPROVAL] {
+        for ext in ["hash", "monorepo", ENV_FILE_APPROVAL, FILE_APPROVAL] {
             let sidecar = with_appended_extension(&legacy, ext);
             if sidecar.exists() {
                 file::remove_file(&sidecar)?;
@@ -2076,11 +2085,24 @@ fn is_trust_record_written(canonicalized_path: &Path, hash: Option<&str>, env_fi
         && with_appended_extension(&record, ENV_FILE_APPROVAL)
             .try_exists()
             .is_ok_and(|exists| exists == env_file)
+        && with_appended_extension(&record, FILE_APPROVAL)
+            .try_exists()
+            .is_ok_and(|exists| exists == canonicalized_path.is_file())
         && legacy_records(&dirs::TRUSTED_CONFIGS, canonicalized_path).is_empty()
 }
 
 /// The sidecar of a trust record that approves an env file and not a config.
 pub const ENV_FILE_APPROVAL: &str = "env-file";
+
+/// The sidecar of a trust record that was written for a file. A directory that has since taken
+/// the file's place is not what was approved.
+pub const FILE_APPROVAL: &str = "file";
+
+/// Whether the trust record at `identity`, a path as a record holds it, was written for a file,
+/// whatever is at that path now.
+pub fn is_file_record(identity: &Path) -> bool {
+    TrustRecord::find(identity).is_for_file()
+}
 
 /// Whether the trust record of `path` approves it as an env file only.
 #[cfg(test)]
@@ -2813,7 +2835,7 @@ pub fn untrust_recorded(identity: &Path) -> eyre::Result<()> {
         if record_points_at(&hashed_path, identity) {
             file::remove_file(&hashed_path)?;
         }
-        for ext in ["hash", "monorepo", ENV_FILE_APPROVAL] {
+        for ext in ["hash", "monorepo", ENV_FILE_APPROVAL, FILE_APPROVAL] {
             let sidecar = with_appended_extension(&hashed_path, ext);
             if sidecar.exists() {
                 file::remove_file(&sidecar)?;
@@ -2974,6 +2996,11 @@ impl TrustRecord {
     fn is_env_file_approval(&self) -> bool {
         remove_by!("2027.11.0", "legacy-trust-record-names");
         self.has_hash() && (self.legacy || self.sidecar(ENV_FILE_APPROVAL).exists())
+    }
+
+    /// Whether the record was written for a file.
+    fn is_for_file(&self) -> bool {
+        self.owned && self.sidecar(FILE_APPROVAL).exists()
     }
 
     /// Whether the record has a hash and `path` still has the content it approved.
