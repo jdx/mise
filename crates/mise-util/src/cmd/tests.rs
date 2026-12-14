@@ -1248,31 +1248,69 @@ fn a_raw_command_is_tracked_while_it_runs() {
 
 #[cfg(unix)]
 #[test]
-fn a_new_command_takes_over_the_record_left_under_its_pid() {
+fn a_command_does_not_share_the_record_of_an_earlier_one_under_its_pid() {
     let mut child = std::process::Command::new("sleep")
         .arg("30")
         .spawn()
         .unwrap();
     let pid = child.id();
+    let earlier = super::claim_pid(pid);
     super::STOPPING_DESCENDANTS.lock().unwrap().insert(
-        pid,
+        earlier,
         super::Stopping {
-            command_started: Some("another".to_string()),
+            command_started: None,
             descendants: Default::default(),
         },
     );
-    let started = super::process_table()
-        .into_iter()
-        .find(|p| p.pid == pid)
-        .map(|p| p.started);
-    let before = super::pid_registrations(pid);
-    let registered = super::RunningPidGuard::new(Some(pid));
-    // What an older command's timeout compares to leave this one alone.
-    assert_ne!(super::pid_registrations(pid), before);
-    let record = super::STOPPING_DESCENDANTS.lock().unwrap().remove(&pid);
-    drop(registered);
+    let later = super::claim_pid(pid);
+    // Not taken for the exited command, so it can still be signalled.
+    let signal_pid = super::signal_descendants(pid, nix::sys::signal::Signal::SIGTERM);
+    // Finishing does not drop the other command's record.
+    super::forget_descendants(later);
+    let kept = super::STOPPING_DESCENDANTS.lock().unwrap().remove(&earlier);
     let _ = child.kill();
     let _ = child.wait();
-    assert!(started.is_some());
-    assert_eq!(record.and_then(|r| r.command_started), started);
+    assert!(signal_pid);
+    assert!(kept.is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn only_the_recorded_processes_are_killed_once_a_pid_is_taken_over() {
+    let sleep = || {
+        std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap()
+    };
+    let (mut recorded, mut reused) = (sleep(), sleep());
+    let table = super::process_table();
+    let started = |pid| {
+        let process = table.iter().find(|p| p.pid == pid).unwrap();
+        process.started.clone()
+    };
+    // No command has this PID, so no other test uses the key.
+    let command = (u32::MAX, 1);
+    super::STOPPING_DESCENDANTS.lock().unwrap().insert(
+        command,
+        super::Stopping {
+            command_started: None,
+            descendants: [
+                (recorded.id(), started(recorded.id())),
+                (reused.id(), "another".to_string()),
+            ]
+            .into(),
+        },
+    );
+    super::kill_recorded_descendants(command);
+    super::STOPPING_DESCENDANTS.lock().unwrap().remove(&command);
+    let status = recorded.wait().unwrap();
+    let spared = reused.try_wait().unwrap().is_none();
+    let _ = reused.kill();
+    let _ = reused.wait();
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(nix::sys::signal::Signal::SIGKILL as i32)
+    );
+    assert!(spared);
 }
