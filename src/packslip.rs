@@ -1801,6 +1801,8 @@ pub fn stub(tool: &str, shell: usage_rs::complete::Shell) -> Result<String> {
     // nothing saved, and the name is unset.
     let saved = completions::saved_name(tool);
     let no_script = crate::tool_completions::NO_SCRIPT_STATUS;
+    // What the fish loader's child shell exits with for any other failure of mise's.
+    let other_failure = no_script + 1;
     let helpers = completions::zsh_helpers_name(tool);
     let forget = completions::zsh_forget_helpers(tool);
     let shadowed = completions::zsh_shadowed_name(tool);
@@ -1872,12 +1874,9 @@ if [[ "${{compstate[nmatches]:-0}}" != "$__mise_matches" ]]; then
 elif [[ "$__mise_fn" != _{tool} || "${{functions[_{tool}]}}" != "$__mise_stub" ]]; then
   "$__mise_fn" "$@"
   __mise_ret=$?
-elif [[ $__mise_status == {no_script} && -n ${{{saved}:-}} && -z ${{__mise_fallback_{ident}:-}} ]]; then
-  # That status says this version of {tool} prints no completion script.
-  # The stub took the place of a completion the command already had, so
-  # that one is put back and handles this completion; the stub returns
-  # when mise next registers. Any other failure may pass, and leaves the
-  # stub where it is.
+elif [[ -n ${{{saved}:-}} && -z ${{__mise_fallback_{ident}:-}} ]]; then
+  # mise had no script to give. The stub took the place of a completion the
+  # command already had, and that one handles this completion.
   # What it had may be this stub again, installed as a file. The call below
   # sees this variable and does not fall back a second time.
   local __mise_fallback_{ident}=1
@@ -1889,9 +1888,15 @@ elif [[ $__mise_status == {no_script} && -n ${{{saved}:-}} && -z ${{__mise_fallb
   compdef "${{{saved}}}" '{tool}'
   if (( ${{+functions[${{{saved}}}]}} )); then
     "${{{saved}}}" "$@"
-    return $?
+    __mise_ret=$?
   fi
-  return 0
+  # That status says mise has no script for this version of {tool} and will
+  # not have one by asking again, so the completion it had stays until mise
+  # next registers. Any other failure may pass, and the stub is put back
+  # below to ask again at the next completion.
+  if [[ $__mise_status == {no_script} ]]; then
+    return $__mise_ret
+  fi
 fi
 functions[_{tool}]="$__mise_stub"
 compdef _{tool} '{tool}'
@@ -1941,6 +1946,29 @@ return $__mise_ret
   done < <(eval "compgen ${{__mise_spec% *}} -- \"\$2\"" 2>/dev/null)
   return 0
 }}
+# Puts the stub back at the next prompt.
+{func}_restub_later() {{
+  {func}_restub() {{
+    # Runs first at the prompt, so this is the last command's status,
+    # which a prompt that shows it must get back unchanged.
+    local __mise_status=$?
+    complete -F {func} '{tool}'
+    if declare -p PROMPT_COMMAND 2>/dev/null | grep -q '^declare -a'; then
+      local __mise_i
+      for __mise_i in "${{!PROMPT_COMMAND[@]}}"; do
+        [[ ${{PROMPT_COMMAND[__mise_i]}} == "{func}_restub" ]] && unset 'PROMPT_COMMAND[__mise_i]'
+      done
+    else
+      PROMPT_COMMAND=${{PROMPT_COMMAND//{func}_restub;/}}
+    fi
+    return $__mise_status
+  }}
+  if declare -p PROMPT_COMMAND 2>/dev/null | grep -q '^declare -a'; then
+    PROMPT_COMMAND=("{func}_restub" "${{PROMPT_COMMAND[@]}}")
+  else
+    PROMPT_COMMAND="{func}_restub;${{PROMPT_COMMAND:-}}"
+  fi
+}}
 {func}() {{
   local __mise_script __mise_status=0
   __mise_script=$(command mise completion bash --tool '{tool}' 2>/dev/null) || __mise_status=$?
@@ -1952,42 +1980,26 @@ return $__mise_ret
     # completion is handed to it below. The stub comes back at the next
     # prompt, so later completions ask mise again and a version switch is
     # followed.
-    {func}_restub() {{
-      # Runs first at the prompt, so this is the last command's status,
-      # which a prompt that shows it must get back unchanged.
-      local __mise_status=$?
-      complete -F {func} '{tool}'
-      if declare -p PROMPT_COMMAND 2>/dev/null | grep -q '^declare -a'; then
-        local __mise_i
-        for __mise_i in "${{!PROMPT_COMMAND[@]}}"; do
-          [[ ${{PROMPT_COMMAND[__mise_i]}} == "{func}_restub" ]] && unset 'PROMPT_COMMAND[__mise_i]'
-        done
-      else
-        PROMPT_COMMAND=${{PROMPT_COMMAND//{func}_restub;/}}
-      fi
-      return $__mise_status
-    }}
-    if declare -p PROMPT_COMMAND 2>/dev/null | grep -q '^declare -a'; then
-      PROMPT_COMMAND=("{func}_restub" "${{PROMPT_COMMAND[@]}}")
-    else
-      PROMPT_COMMAND="{func}_restub;${{PROMPT_COMMAND:-}}"
-    fi
+    {func}_restub_later
     {func}_hand_over "$@"
     return $?
   fi
-  # Nothing usable came back. That status says this version of {tool} prints
-  # no completion script: where the stub took the place of a completion the
-  # command already had, that one is put back and handles this completion,
-  # and the stub returns when mise next registers.
-  # Not when what it had was this loader, from a stub installed as a file:
-  # bash would retry into it without end.
-  if [[ $__mise_status == {no_script} && -n ${{{saved}:-}} && ${{{saved}}} != *{func}* ]]; then
+  # mise had no script to give. Where the stub took the place of a completion
+  # the command already had, that one is put back and handles this
+  # completion. Not when what it had was this loader, from a stub installed
+  # as a file: bash would retry into it without end.
+  if [[ -n ${{{saved}:-}} && ${{{saved}}} != *{func}* ]]; then
     complete -r '{tool}' 2>/dev/null || :
     eval "${{{saved}}}"
+    # That status says mise has no script for this version of {tool} and will
+    # not have one by asking again, so the completion it had stays until mise
+    # next registers. Any other failure may pass, and the stub comes back at
+    # the next prompt to ask again.
+    [[ $__mise_status == {no_script} ]] || {func}_restub_later
     {func}_hand_over "$@"
     return $?
   fi
-  # Any other failure may pass: stay registered and offer nothing this time.
+  # With nothing to go back to, stay registered and offer nothing this time.
   complete -F {func} '{tool}'
   return 0
 }}
@@ -2010,19 +2022,29 @@ function {loader}
     $__mise_fish --no-config -c '
         set fish_complete_path
         command mise completion fish --tool $argv[1] 2>/dev/null | source
-        test $pipestatus[1] -eq {no_script}; and exit {no_script}
+        set -l __mise_status $pipestatus[1]
+        test $__mise_status -eq {no_script}; and exit {no_script}
+        test $__mise_status -ne 0; and exit {other_failure}
         complete --do-complete "$argv[2]"
+        exit 0
     ' -- '{tool}' $__mise_line
-    # That status says this version of {tool} prints no completion script.
-    # Where the stub took the place of completions the command already had,
-    # those are put back and handle this completion; the stub returns when
-    # mise next registers. Any other failure may pass, and leaves the stub.
-    if test $status -eq {no_script}; and set -q {saved}[1]; and not string match -q -- '*{loader}*' ${saved}
+    set -l __mise_status $status
+    # mise had no script to give. Where the stub took the place of completions
+    # the command already had, those are put back and handle this completion.
+    if test $__mise_status -ne 0; and set -q {saved}[1]; and not string match -q -- '*{loader}*' ${saved}
         complete -e -c '{tool}'
         for __mise_rule in ${saved}
             eval $__mise_rule
         end
         complete --do-complete "$__mise_line"
+        # That status says mise has no script for this version of {tool} and
+        # will not have one by asking again, so the completions it had stay
+        # until mise next registers. Any other failure may pass, and the stub
+        # is put back to ask again at the next completion.
+        if test $__mise_status -ne {no_script}
+            complete -e -c '{tool}'
+            complete -c '{tool}' -f -a '({loader})'
+        end
     end
 end
 complete -c '{tool}' -f -a '({loader})'
@@ -2041,21 +2063,25 @@ function global:{loader} {{
     if ($global:{loader}_busy) {{ return }}
     $global:{loader}_busy = $true
     $__mise_stay = $true
+    $__mise_handed = $false
     try {{
         $__mise_script = @(& mise completion powershell --tool '{tool}' 2>$null) -join "`n"
         $__mise_status = $LASTEXITCODE
         $__mise_saved = Get-Variable -Scope Global -Name '{saved}' -ValueOnly -ErrorAction Ignore
         if ($__mise_script) {{
             Invoke-Expression $__mise_script
-        }} elseif ($__mise_status -eq {no_script} -and $null -ne $__mise_saved) {{
-            # That status says this version of {tool} prints no completion
-            # script. This completer took the place of one the command already
-            # had, so that one is put back and handles this completion; this
-            # one returns when mise next registers. Any other failure may pass.
+        }} elseif ($null -ne $__mise_saved) {{
+            # mise had no script to give. This completer took the place of one
+            # the command already had, and that one handles this completion.
             Register-ArgumentCompleter -Native -CommandName '{tool}' -ScriptBlock $__mise_saved
-            $__mise_stay = $false
+            $__mise_handed = $true
+            # That status says mise has no script for this version of {tool}
+            # and will not have one by asking again, so the completer it had
+            # stays until mise next registers. Any other failure may pass, and
+            # this one is put back below to ask again.
+            if ($__mise_status -eq {no_script}) {{ $__mise_stay = $false }}
         }}
-        if ($__mise_script -or -not $__mise_stay) {{
+        if ($__mise_script -or $__mise_handed) {{
             $__mise_cursor = $cursorPosition - $commandAst.Extent.StartOffset
             $__mise_line = $commandAst.Extent.Text.PadRight([Math]::Max($commandAst.Extent.Text.Length, $__mise_cursor))
             (TabExpansion2 -inputScript $__mise_line -cursorColumn $__mise_cursor).CompletionMatches
@@ -2082,6 +2108,34 @@ Register-ArgumentCompleter -Native -CommandName '{tool}' -ScriptBlock $function:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A loader falls back for good only where asking again gives the same, so a
+    /// generator that ran and gave no script is told apart from one that did not finish.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_generator_that_finished_has_no_script() {
+        let install = tempfile::tempdir().unwrap();
+        let run = |script: &'static str, timeout: u64| {
+            let install = install.path().to_path_buf();
+            async move {
+                run_resource_command(
+                    Path::new("/bin/sh"),
+                    &["-c".to_string(), script.to_string()],
+                    &BTreeMap::new(),
+                    &install,
+                    std::time::Duration::from_millis(timeout),
+                )
+                .await
+            }
+        };
+        assert_eq!(run("echo script", 5000).await.unwrap(), "script");
+        let failed = run("exit 1", 5000).await.unwrap_err();
+        assert!(crate::tool_completions::is_no_script(&failed), "{failed}");
+        let silent = run("true", 5000).await.unwrap_err();
+        assert!(crate::tool_completions::is_no_script(&silent), "{silent}");
+        let slow = run("sleep 5", 200).await.unwrap_err();
+        assert!(!crate::tool_completions::is_no_script(&slow), "{slow}");
+    }
 
     #[tokio::test]
     async fn test_fetch_text_returns_the_body_of_a_reachable_url() {

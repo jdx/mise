@@ -213,15 +213,17 @@ pub(crate) async fn registry_script(
         .map(Some)
 }
 
-/// A tool was run for its completion script and printed none: the active version has no
-/// completion for that shell. A timeout or a config that does not load is not this.
+/// mise has no completion script to give for the active version of a tool, and asking
+/// again gives the same: the tool ran and printed none, or the command line that is to
+/// print one is not one mise runs. A timeout or a config that does not load is not this.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct NoScript(pub(crate) String);
 
 /// The status `mise completion --tool` exits with for [`NoScript`]. It tells a loader
-/// that asking again will not help, so the completion the command had before can take
-/// over, where any other failure may pass and leaves the loader in place.
+/// that asking again will not help, so the completion the command had before takes over
+/// until mise next registers. After any other failure that completion answers too, but
+/// the loader stays to ask again.
 pub const NO_SCRIPT_STATUS: i32 = 3;
 
 /// Whether `err` says the tool has no completion script ([`NoScript`]).
@@ -315,19 +317,21 @@ async fn executable(
     // them, and an absolute one replaces them.
     if Path::new(program).file_name() != Some(OsStr::new(program)) || program.contains(['/', '\\'])
     {
-        bail!(
+        return Err(NoScript(format!(
             "the completion of {command} in {source} runs {program}: name one of the executables of {}, not a path",
             tv.style()
-        );
+        ))
+        .into());
     }
     // The spawnable lookup, so that on Windows a launcher (`tool.cmd`) is found past the
     // interpreter script of the same name.
     match backend.which_spawnable(config, tv, program).await? {
         Some(path) => Ok(path),
-        None => bail!(
+        None => Err(NoScript(format!(
             "the completion of {command} in {source} runs {program}, which is not an executable of {}",
             tv.style()
-        ),
+        ))
+        .into()),
     }
 }
 
