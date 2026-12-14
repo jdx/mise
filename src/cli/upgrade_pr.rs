@@ -204,7 +204,13 @@ fn config_paths(config: &Config, root: &Path) -> BTreeSet<PathBuf> {
     let mut configs = BTreeSet::new();
     for (path, cf) in &config.config_files {
         configs.insert(path.clone());
-        configs.extend(cf.included_paths());
+        // Local includes; a remote one's cached copy is mise's, not the
+        // project's.
+        configs.extend(
+            cf.included_paths()
+                .into_iter()
+                .filter(|path| !path.starts_with(*crate::dirs::CACHE)),
+        );
     }
     if let Ok(cwd) = std::env::current_dir() {
         let root = canonical(root);
@@ -316,12 +322,11 @@ where
         // directory's or an ignored mise.local.toml, are put back from here.
         saved: SavedFiles::read(known.iter().cloned(), sidecar_dirs(&known))?,
         // And the untracked files that were there, which git cannot restore.
-        untracked: SavedFiles::read(
+        untracked: UntrackedFiles::read(
             status_before
                 .iter()
                 .filter(|(_, untracked)| **untracked)
                 .map(|(path, _)| git.root.join(path)),
-            [],
         )?,
         before,
         known,
@@ -361,7 +366,77 @@ struct Start {
     before: Snapshot,
     known: BTreeSet<PathBuf>,
     saved: SavedFiles,
-    untracked: SavedFiles,
+    untracked: UntrackedFiles,
+}
+
+/// An untracked file as it was: its bytes, or where it linked to.
+enum Untracked {
+    File(Vec<u8>),
+    Link(PathBuf),
+}
+
+/// The untracked files that were there before the run, which git cannot put
+/// back. A directory git lists, such as a nested repository, is left alone.
+struct UntrackedFiles(Vec<(PathBuf, Untracked)>);
+
+impl UntrackedFiles {
+    fn read(paths: impl IntoIterator<Item = PathBuf>) -> Result<Self> {
+        let mut files = vec![];
+        for path in paths {
+            let shown = || format!("reading {}", display_path(&path));
+            let meta = std::fs::symlink_metadata(&path).wrap_err_with(shown)?;
+            let kept = if meta.file_type().is_symlink() {
+                Untracked::Link(std::fs::read_link(&path).wrap_err_with(shown)?)
+            } else if meta.is_file() {
+                Untracked::File(std::fs::read(&path).wrap_err_with(shown)?)
+            } else {
+                continue;
+            };
+            files.push((path, kept));
+        }
+        Ok(Self(files))
+    }
+
+    fn restore(&self) -> Result<()> {
+        let mut failures = vec![];
+        for (path, kept) in &self.0 {
+            let meta = std::fs::symlink_metadata(path).ok();
+            let is_link = meta.as_ref().is_some_and(|m| m.file_type().is_symlink());
+            let unchanged = match kept {
+                Untracked::File(bytes) => {
+                    !is_link && std::fs::read(path).ok().as_ref() == Some(bytes)
+                }
+                Untracked::Link(target) => {
+                    is_link && std::fs::read_link(path).ok().as_ref() == Some(target)
+                }
+            };
+            if unchanged {
+                continue;
+            }
+            let result = (|| -> Result<()> {
+                if meta.is_some_and(|m| !m.is_dir()) {
+                    std::fs::remove_file(path)?;
+                }
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                match kept {
+                    Untracked::File(bytes) => std::fs::write(path, bytes)?,
+                    Untracked::Link(target) => {
+                        crate::file::make_symlink(target, path)?;
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(err) = result {
+                failures.push(format!("{}: {err}", display_path(path)));
+            }
+        }
+        if !failures.is_empty() {
+            bail!("{}", failures.join("; "));
+        }
+        Ok(())
+    }
 }
 
 /// Runs the upgrade, commits what it changed, and opens or updates the pull
@@ -514,7 +589,16 @@ struct SavedFiles {
 fn read_file(path: &Path) -> Result<Option<Vec<u8>>> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // Also missing: a possible config under a directory name that is a
+        // file, such as `mise/config.toml` next to a file called `mise`.
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
         Err(err) => Err(err).wrap_err_with(|| format!("reading {}", display_path(path))),
     }
 }
@@ -576,6 +660,7 @@ impl SavedFiles {
     fn has(&self, path: &Path) -> bool {
         let path = canonical(path);
         self.files.iter().any(|(saved, _)| canonical(saved) == path)
+            || self.dirs.iter().any(|(dir, _)| path.starts_with(dir))
     }
 
     /// The files that are no longer as they were, added and removed ones too.
@@ -906,6 +991,9 @@ impl GithubRepo {
             Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => (host, Some(port)),
             _ => (authority, None),
         };
+        // A scheme's own port is the same server as no port at all.
+        let port = port
+            .filter(|port| !matches!((scheme.as_str(), *port), ("https", "443") | ("http", "80")));
         let mut host = host.to_ascii_lowercase();
         // GitHub's SSH endpoint over port 443.
         if host == "ssh.github.com" {
@@ -1287,6 +1375,12 @@ mod tests {
         assert!(!https.same_repository(&repo("https://git.example.com:9443/team/app.git")));
         assert!(https.same_repository(&repo("git@git.example.com:team/app.git")));
         assert!(!https.same_repository(&repo("https://git.example.com:8443/team/other.git")));
+        let default = repo("https://git.example.com/team/app.git");
+        assert!(default.same_repository(&repo("https://git.example.com:443/team/app.git")));
+        assert_eq!(
+            repo("https://git.example.com:443/team/app.git").api_url,
+            "https://git.example.com/api/v3"
+        );
     }
 
     #[test]
@@ -1325,6 +1419,38 @@ mod tests {
         assert!(!gone.exists());
         assert!(!tmp.path().join(".mise").exists());
         assert!(saved.changed().is_empty());
+    }
+
+    // Creating a symlink on Windows needs a privilege CI may not have.
+    #[cfg(unix)]
+    #[test]
+    fn untracked_files_keep_links_and_skip_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("notes.txt");
+        let link = tmp.path().join("link");
+        let nested = tmp.path().join("nested");
+        std::fs::write(&file, "notes").unwrap();
+        crate::file::make_symlink(&file, &link).unwrap();
+        std::fs::create_dir(&nested).unwrap();
+        let saved = UntrackedFiles::read([file.clone(), link.clone(), nested.clone()]).unwrap();
+        assert_eq!(saved.0.len(), 2);
+
+        std::fs::write(&file, "changed").unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, "a file now").unwrap();
+        saved.restore().unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "notes");
+        assert_eq!(std::fs::read_link(&link).unwrap(), file);
+    }
+
+    #[test]
+    fn a_config_under_a_file_counts_as_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("mise"), "").unwrap();
+        assert_eq!(
+            read_file(&tmp.path().join("mise/config.toml")).unwrap(),
+            None
+        );
     }
 
     #[test]
