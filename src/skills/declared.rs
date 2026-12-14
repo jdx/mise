@@ -1608,7 +1608,7 @@ async fn upgrade(
     // Other projects may share the entry, so their patches and frontmatter
     // changes must apply at the new commit before it moves.
     if let Some(path) = lockfile.filter(|_| shared) {
-        check_shared_changes(config, declaration, path, &fetched.pin, pr.as_ref())
+        check_shared_changes(config, declaration, path, &fetched.pin, cutoff, pr.as_ref())
             .await
             .inspect_err(|_| pr.finish_with_icon("not upgraded".into(), ProgressIcon::Error))?;
     }
@@ -1636,6 +1636,66 @@ async fn upgrade(
     Ok(true)
 }
 
+/// Give the directory entries of `writers` that nothing has listed what they
+/// need for the precedence of an install to say whether one takes
+/// `declaration`'s skill, with changes, at `pin`. Returns whether one might.
+///
+/// One that names the skill's directory holds it at `pin`, so it needs no
+/// lookup. Those ranked above it in its project are listed, and one that
+/// cannot be is taken not to hold the skill, so that it stops no upgrade.
+async fn settle_unlisted(
+    config: &Config,
+    writers: &mut [Declaration],
+    declaration: &Declaration,
+    pin: &Pin,
+    cutoff: Option<Timestamp>,
+) -> bool {
+    let takes_it = |d: &Declaration| {
+        d.is_group()
+            && d.members().is_none()
+            && d.member(config, &declaration.name, pin)
+                .is_some_and(|m| m.lock_key() == declaration.lock_key())
+    };
+    // where the lowest ranked one with changes stands in each project
+    let mut lowest: IndexMap<PathBuf, usize> = IndexMap::new();
+    for (i, group) in writers.iter().enumerate() {
+        if takes_it(group) && group.decl.changes_files() {
+            lowest.insert(config_root(&group.config), i);
+        }
+    }
+    for (i, group) in writers.iter_mut().enumerate() {
+        let above = lowest
+            .get(&config_root(&group.config))
+            .is_some_and(|lowest| i <= *lowest);
+        if !above || !group.is_group() || group.members().is_some() {
+            continue;
+        }
+        let listed = if takes_it(group) {
+            Ok(group::Listed {
+                pin: pin.clone(),
+                names: vec![declaration.name.clone()],
+            })
+        } else {
+            async {
+                let pin = match group.known() {
+                    Some(pin) => pin,
+                    None => group.resolve(cutoff, None, None).await?,
+                };
+                let names = group
+                    .list_members(&pin.commit, group.locked.is_some())
+                    .await?;
+                Ok::<_, eyre::Report>(group::Listed { pin, names })
+            }
+            .await
+        };
+        match listed {
+            Ok(listed) => group.settled = Some(listed),
+            Err(err) => debug!("could not list skills {}: {err:#}", group.name),
+        }
+    }
+    !lowest.is_empty()
+}
+
 /// Apply, at `pin`, the changes of every other project that shares
 /// `declaration`'s entry in the lockfile at `path`. Without
 /// `[monorepo].config_roots` those projects cannot be found, and there is
@@ -1645,6 +1705,7 @@ async fn check_shared_changes(
     declaration: &Declaration,
     path: &Path,
     pin: &Pin,
+    cutoff: Option<Timestamp>,
     pr: &dyn SingleReport,
 ) -> Result<()> {
     if let Err(err) = config.monorepo_config_root_dirs(None) {
@@ -1656,30 +1717,7 @@ async fn check_shared_changes(
     }
     let files = config.monorepo_lockfile_union().await?.config_files;
     let mut writers = entries(config, &files, true, false, |p| writes(config, p, path))?;
-    // A directory entry nothing has listed has no skills yet. If one would
-    // take this skill at the new commit, list them all, so that the precedence
-    // an install gives them says which of them are used.
-    let takes_it = |d: &Declaration| {
-        d.is_group()
-            && d.members().is_none()
-            && d.decl.changes_files()
-            && d.member(config, &declaration.name, pin)
-                .is_some_and(|m| m.lock_key() == declaration.lock_key())
-    };
-    if writers.iter().any(takes_it) {
-        for group in writers
-            .iter_mut()
-            .filter(|d| d.is_group() && d.members().is_none())
-        {
-            let pin = match group.known() {
-                Some(pin) => pin,
-                None => group.resolve(None, None, None).await?,
-            };
-            let names = group
-                .list_members(&pin.commit, group.locked.is_some())
-                .await?;
-            group.settled = Some(group::Listed { pin, names });
-        }
+    if settle_unlisted(config, &mut writers, declaration, pin, cutoff).await {
         writers = group::expand(config, writers, true, false)?;
     }
     let alike = writers.iter().filter(|d| {
