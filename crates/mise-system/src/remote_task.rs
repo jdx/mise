@@ -53,11 +53,29 @@ pub struct TaskCommand {
 impl TaskHost {
     /// Check the parts of `host` a task run uses, before anything connects.
     pub fn validate(host: &RemoteHost) -> Result<()> {
-        host.validate_with_source(false)
+        host.validate_with_source(false)?;
+        // `mise bootstrap remote` uploads the project before it looks for mise;
+        // here mise is found first, in a workspace that is still empty.
+        if let Some(remote_mise) = &host.remote_mise
+            && remote_mise.contains('/')
+            && !remote_mise.starts_with('/')
+            && !remote_mise.starts_with("~/")
+        {
+            bail!(
+                "remote_mise {remote_mise:?} is a path in the project, which is not on the host yet when mise is looked for; use an absolute path, a `~/` path or a command name"
+            );
+        }
+        Ok(())
     }
 
-    /// Connect to `host`, create its workspace and put mise there.
-    pub async fn connect(host: RemoteHost, connect_timeout: u16) -> Result<Self> {
+    /// Connect to `host`, create its workspace and put mise there. A
+    /// notification on `given_up` ends that early: what was started on the
+    /// host stops, and the workspace is removed if it exists by then.
+    pub async fn connect(
+        host: RemoteHost,
+        connect_timeout: u16,
+        given_up: std::sync::Arc<tokio::sync::Notify>,
+    ) -> Result<Self> {
         let ssh = mise_util::file::which_spawnable("ssh")
             .ok_or_else(|| eyre!("required command 'ssh' not found"))?;
         let control_directory = if cfg!(unix) {
@@ -79,7 +97,15 @@ impl TaskHost {
             os: String::new(),
             arch: String::new(),
         };
-        if let Err(err) = this.open().await {
+        let name = this.host.name.clone();
+        // dropping `open` ends the `ssh` it waits for
+        let opened = tokio::select! {
+            opened = this.open() => opened,
+            () = given_up.notified() => {
+                Err(eyre!("the run ended before remote host '{name}' was ready"))
+            }
+        };
+        if let Err(err) = opened {
             this.close().await;
             return Err(err);
         }
@@ -165,6 +191,24 @@ impl TaskHost {
         self.session(true)
             .status_with_stdin_async(&["tar", "-xzf", "-", "-C", &project], File::open(archive)?)
             .await
+    }
+
+    /// Remove `paths`, which are relative to the workspace, from it: files
+    /// that this machine sent and no longer has.
+    pub async fn remove(&self, paths: &[String]) -> Result<()> {
+        let project = self.project();
+        let session = self.session(true);
+        for paths in paths.chunks(200) {
+            let mut argv = vec!["sh", "-c", REMOVE_SCRIPT, "sh", project.as_str()];
+            argv.extend(
+                paths
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|path| !path.is_empty()),
+            );
+            session.output_async(&argv).await?;
+        }
+        Ok(())
     }
 
     /// A path in the staging directory, outside the workspace, for a file
@@ -294,15 +338,20 @@ impl TaskHost {
         let session = self.session(true);
         if !self.staging.is_empty() {
             // A run that timed out or was interrupted ended its `ssh`, which a
-            // task without a terminal does not notice. Best effort: a host
-            // without `ps` keeps the task until it next writes output.
-            let stop = ["sh", "-c", STOP_SCRIPT, "sh", &self.staging];
+            // task without a terminal does not notice. A host without `ps`
+            // keeps the task until it next writes output.
+            let stop = ["sh", "-c", STOP_SCRIPT, "sh", &self.staging, STOP_GRACE];
             let stop = session.output_async(&stop);
-            if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(10), stop).await {
-                debug!(
-                    "{}: could not stop what still runs: {error:#}",
+            match tokio::time::timeout(Duration::from_secs(15), stop).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => warn!(
+                    "could not stop every process the tasks started on {}: {error:#}",
                     self.host.name
-                );
+                ),
+                Err(_) => warn!(
+                    "timed out stopping what the tasks started on {}; some of it may still run there",
+                    self.host.name
+                ),
             }
             let mut cleanup = Err(eyre!("remote cleanup not attempted"));
             for _ in 0..2 {
@@ -326,38 +375,60 @@ impl TaskHost {
 /// follows, so the id is that of the `mise run` on the host.
 const RECORD_PID_SCRIPT: &str = r#"echo "$$" >"$1" && shift && exec "$@""#;
 
-/// Ends each `mise run` that [`RECORD_PID_SCRIPT`] recorded under the staging
-/// directory `$1` and that still runs, with the processes it started, and
-/// waits a moment for it. mise ends only the task's own process when it is
-/// told to stop, so the script signals the whole tree. A process id whose
-/// command does not name the workspace belongs to something else by now and
-/// is left alone.
-const STOP_SCRIPT: &str = r#"for f in "$1"/pid-*; do
+/// Ends every `mise run` that [`RECORD_PID_SCRIPT`] recorded under the staging
+/// directory `$1` and that still runs, with the processes they started. mise
+/// ends only the task's own process when it is told to stop, so the script
+/// signals the whole of each tree, all of them before it waits for any. What
+/// is left after `$2` tenths of a second is killed, and the script fails when
+/// some of that outlives even that. A process id whose command does not name
+/// the workspace belongs to something else by now and is left alone, and so
+/// is a process that has ended and only waits for its parent to notice.
+const STOP_SCRIPT: &str = r#"staging=$1
+roots=
+for f in "$staging"/pid-*; do
   test -f "$f" || continue
   p=$(cat "$f")
   case "$p" in '' | *[!0-9]*) continue ;; esac
   case "$(ps -o args= -p "$p" 2>/dev/null)" in
-  *"$1/project"*) ;;
-  *) continue ;;
+  *"$staging/project"*) roots="$roots $p" ;;
   esac
-  tree=$(ps -A -o pid= -o ppid= | awk -v root="$p" '
-    { parent[$1] = $2 }
-    END {
-      keep[root] = 1
-      do {
-        added = 0
-        for (pid in parent) if (!(pid in keep) && (parent[pid] in keep)) { keep[pid] = 1; added = 1 }
-      } while (added)
-      for (pid in keep) print pid
-    }')
-  # shellcheck disable=SC2086
-  kill -TERM $tree 2>/dev/null
-  i=0
-  while kill -0 "$p" 2>/dev/null && test "$i" -lt 5; do
-    sleep 1
-    i=$((i + 1))
-  done
-done"#;
+done
+test -n "$roots" || exit 0
+tree=$(ps -A -o pid= -o ppid= | awk -v roots="$roots" '
+  BEGIN { n = split(roots, root, " "); for (i = 1; i <= n; i++) keep[root[i]] = 1 }
+  { parent[$1] = $2 }
+  END {
+    do {
+      added = 0
+      for (pid in parent) if (!(pid in keep) && (parent[pid] in keep)) { keep[pid] = 1; added = 1 }
+    } while (added)
+    for (pid in keep) printf "%s ", pid
+  }')
+test -n "$tree" || tree=$roots
+kill -TERM $tree 2>/dev/null
+running() {
+  ps -o pid= -o stat= -p "$(echo $tree | tr ' ' ',')" 2>/dev/null |
+    awk '$2 !~ /^Z/ { printf "%s ", $1 }'
+}
+pause() {
+  if sleep 0.1 2>/dev/null; then i=$((i + 1)); else sleep 1 && i=$((i + 10)); fi
+}
+i=0
+while left=$(running) && test -n "$left" && test "$i" -lt "$2"; do pause; done
+test -n "$left" || exit 0
+kill -KILL $left 2>/dev/null
+pause
+left=$(running)
+test -z "$left" && exit 0
+echo "still running: $left" >&2
+exit 1"#;
+
+/// How long [`STOP_SCRIPT`] lets the tasks end by themselves, in tenths of a
+/// second.
+const STOP_GRACE: &str = "50";
+
+/// Removes the paths after `$1` from the directory `$1`.
+const REMOVE_SCRIPT: &str = r#"cd "$1" && shift && rm -rf -- "$@""#;
 
 /// Up to 64 KiB of what a failed transfer wrote to stderr, for its error.
 async fn read_some(reader: impl tokio::io::AsyncRead + Unpin) -> String {
@@ -415,23 +486,30 @@ mod tests {
                 .spawn()
                 .unwrap()
         };
-        // starts a child first, as a task does
-        let ours = waiting("sleep 300 & read line", format!("{staging}/project"));
+        // Two tasks that each started a child first, as a task does. One of the
+        // children does not end when it is asked to.
+        let asked = waiting("sleep 300 & read line", format!("{staging}/project"));
+        let deaf = waiting(
+            "(trap '' TERM; exec sleep 300) & read line",
+            format!("{staging}/project"),
+        );
         let mut other = waiting("read line", "elsewhere/project".to_string());
-        std::fs::write(dir.path().join("pid-1"), format!("{}\n", ours.id())).unwrap();
+        std::fs::write(dir.path().join("pid-1"), format!("{}\n", asked.id())).unwrap();
+        std::fs::write(dir.path().join("pid-2"), format!("{}\n", deaf.id())).unwrap();
         // a process id that something else got since the task ended
-        std::fs::write(dir.path().join("pid-2"), format!("{}\n", other.id())).unwrap();
-        std::fs::write(dir.path().join("pid-3"), "1; echo no\n").unwrap();
+        std::fs::write(dir.path().join("pid-3"), format!("{}\n", other.id())).unwrap();
+        std::fs::write(dir.path().join("pid-4"), "1; echo no\n").unwrap();
 
-        let started = std::time::Instant::now();
+        // The tasks are children of this test, which does not look at them while
+        // the script runs: it must not wait for a process that has ended.
         let stopped = Command::new("sh")
-            .args(["-c", STOP_SCRIPT, "sh", staging])
-            .status()
+            .args(["-c", STOP_SCRIPT, "sh", staging, "1"])
+            .output()
             .unwrap();
-        assert!(stopped.success());
-        // its stdout closes once the child it started has ended too
-        assert!(!ours.wait_with_output().unwrap().status.success());
-        assert!(started.elapsed() < Duration::from_secs(120));
+        assert!(stopped.status.success(), "{stopped:?}");
+        // their stdout closes once the children they started have ended too
+        assert!(!asked.wait_with_output().unwrap().status.success());
+        assert!(!deaf.wait_with_output().unwrap().status.success());
         assert!(other.try_wait().unwrap().is_none());
         other.kill().unwrap();
         other.wait().unwrap();

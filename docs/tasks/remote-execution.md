@@ -28,7 +28,7 @@ experimental = true
 node = "24"
 
 [tasks.build]
-run = "npm run build"
+run = ["npm ci", "npm run build"]
 sources = ["package.json", "package-lock.json", "src/**"]
 outputs = ["dist"]
 ```
@@ -75,6 +75,9 @@ mise also refuses, before it connects:
   tasks [dependencies](#dependencies) instead;
 - a global task, a task whose directory or sources lie outside the project,
   and tasks from two unrelated projects in one run;
+- a dependency that the task depending on it gives environment variables
+  (`depends = ["MODE=release build"]`): the host loads `build` by its name and
+  would not see them;
 - the `--allow-*` and `--deny-*` sandbox flags, `--shell`, and `--tool`.
 
 `--dry-run` prints the tasks as it does without `--on` and connects to nothing.
@@ -106,18 +109,22 @@ default it uploads the mise you are running, or downloads the same version's
 official release when the host has another platform, into the temporary
 directory of the run. An inventory host can set `mise_bin`, `remote_mise`,
 `bootstrap_command` or `install_mise` instead. With `install_mise = true`, mise
-stays on the host and is not uploaded again while the version matches.
+stays on the host and is not uploaded again while the version matches. A
+`remote_mise` that is a path in the project, such as `./bin/mise`, is refused:
+mise is looked for on the host before the project's files are there.
 
 ## What is sent, and what comes back
 
 For each task that runs, mise sends:
 
 - the files the task's `sources` select, with the script of a
-  [file task](/tasks/file-tasks.html);
+  [file task](/tasks/file-tasks.html). A symbolic link is sent as a link, along
+  with the file in the project it points to. A link to a directory is sent
+  alone: declare what the task reads beneath it;
 - the project's config files that mise loaded, and the
   [`mise.lock`](/dev-tools/mise-lock.html) next to each;
 - the declared `outputs` of the tasks it depends on directly, as they are in
-  your working tree.
+  your working tree, without what those tasks exclude with a `!` pattern.
 
 Nothing else leaves your machine: no other project files, no `.git`, no global
 config, and nothing of your shell's environment except the variables described
@@ -130,13 +137,16 @@ The files go to a directory that `mktemp` creates under the host's `/tmp`,
 readable by the SSH user alone. mise removes it when the run ends, whether the
 tasks pass or fail. The tasks of one run share it, so a later task also finds
 what an earlier one left there, such as a `node_modules` or `target` directory.
-A file is sent once per run unless it changes. What the host's mise records
+A file is sent once per run unless it changes, and one that mise sent and that
+is gone from your machine when a later task starts is removed there. What the
+host's mise records
 about a run, such as task history, is kept in that directory and removed with
 it. Only the tools it installs and its download cache stay on the host.
 
 When a task succeeds, mise replaces the task's declared `outputs` in your
 working tree with the ones on the host. An output the task did not produce there
-is removed here. A file the task writes without declaring it stays on the host
+is removed here; what the task excludes from its outputs with a `!` pattern
+stays as it is on your machine. A file the task writes without declaring it stays on the host
 and is removed with the directory. `outputs = []` and a task with `sources` but
 no `outputs` bring back nothing but the output and the exit status.
 
@@ -259,9 +269,13 @@ prints on the host while it installs tools arrives on stderr.
 A task's `timeout`, `--timeout`, and Ctrl-C end the SSH client, which a task
 without a terminal does not notice. Before mise removes the directory of the
 run, it therefore ends each task that still runs on the host, with the
-processes the task started. This needs `ps` and `awk` on the host; without them
-a task keeps running until it next writes output. A process that detached
-itself from the task is not found.
+processes the task started: it asks them to end, kills what is left after five
+seconds, and warns if something outlives that. This needs `ps` and `awk` on the
+host; without them a task keeps running until it next writes output. A process
+that detached itself from the task is not found.
+
+A run that ends while mise still connects to the host, or still puts mise
+there, stops that and removes the directory if it exists by then.
 
 ## Limitations
 

@@ -1646,6 +1646,17 @@ impl TaskExecutor {
             }
             None => None,
         };
+        // What a host of another platform built is not what any key of this machine
+        // describes, also when this run did not look at the cache (`--task-cache off`).
+        if artifact_cache.is_none()
+            && host.is_some_and(|host| !host.same_platform())
+            && let Err(err) = TaskArtifactCache::forget_current(task, config).await
+        {
+            warn!(
+                "task {} artifact cache state update failed: {err}",
+                task.name
+            );
+        }
         let cache_key = if let Some(cache) = artifact_cache {
             if let Some(source) = cache.source_changed_since_key(task, config).await {
                 warn!(

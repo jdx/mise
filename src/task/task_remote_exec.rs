@@ -8,9 +8,9 @@
 //! cache entry) is what a local run does, so a later run without `--on` finds the task up
 //! to date.
 //!
-//! What is sent is what the task declares: the files its `sources` select, the config
-//! files that define it, and the outputs of its direct dependencies. Nothing else in the
-//! project leaves this machine.
+//! What is sent is what the task declares: the files its `sources` select (with the file
+//! a symbolic link among them points to), the config files that define it, and the
+//! outputs of its direct dependencies. Nothing else in the project leaves this machine.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
@@ -26,9 +26,7 @@ use crate::config::Config;
 use crate::file::display_path;
 use crate::system::remote::RemoteHost;
 use crate::system::remote_task::{TaskCommand, TaskHost};
-use crate::task::task_cache::{
-    install_output_archive, resolve_output_roots, validate_output_patterns,
-};
+use crate::task::task_cache::{install_output_archive, output_entries, validate_output_patterns};
 use crate::task::task_source_checker::{
     lexical_normalize, task_cwd, task_source_match_root, task_source_paths,
 };
@@ -50,6 +48,8 @@ pub struct RemoteExec {
     /// The connection while it is made, in a task of its own: a run that is given up
     /// meanwhile (`--timeout`) still has a directory on the host to remove.
     connecting: tokio::sync::Mutex<Option<tokio::task::JoinHandle<Result<TaskHost>>>>,
+    /// Tells the connection that is being made that the run has ended.
+    given_up: Arc<tokio::sync::Notify>,
     /// The files the host's workspace holds, by their path in it, as they were on this
     /// machine when they went there or came from there.
     synced: StdMutex<HashMap<String, Fingerprint>>,
@@ -61,25 +61,31 @@ pub struct RemoteExec {
 /// Files that went to the host, by their path in its workspace.
 type Sent = Vec<(String, Fingerprint)>;
 
-/// Enough of a file's state to tell that it has not changed since it was sent.
+/// Enough of a file's state to tell that it has not changed since it was sent. Of a
+/// directory, only that it is one and its mode: what it holds has entries of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Fingerprint {
+    dir: bool,
     len: u64,
     modified: Option<SystemTime>,
     link: Option<PathBuf>,
+    mode: u32,
 }
 
 impl Fingerprint {
     fn of(path: &Path) -> Option<Self> {
         let metadata = fs::symlink_metadata(path).ok()?;
+        let dir = metadata.is_dir();
         Some(Self {
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
+            dir,
+            len: if dir { 0 } else { metadata.len() },
+            modified: metadata.modified().ok().filter(|_| !dir),
             link: metadata
                 .file_type()
                 .is_symlink()
                 .then(|| fs::read_link(path).ok())
                 .flatten(),
+            mode: mode(&metadata),
         })
     }
 }
@@ -169,6 +175,7 @@ impl RemoteExec {
         tmp: PathBuf,
     ) -> Result<Self> {
         let mut root: Option<PathBuf> = None;
+        let defined = config.tasks().await?;
         for task in tasks {
             if task.run().is_empty() && task.file.is_none() {
                 // only groups its dependencies: nothing of it runs anywhere
@@ -176,6 +183,17 @@ impl RemoteExec {
             }
             if let Some(why) = unsupported(task) {
                 bail!("task {} cannot run with --on: {why}", task.name);
+            }
+            // The host loads the task by its name, as the config defines it.
+            if defined
+                .get(&task.name)
+                .is_some_and(|defined| task.env.0.len() > defined.env.0.len())
+            {
+                bail!(
+                    "task {} cannot run with --on: the task that depends on it sets environment variables for it (`depends = [\"NAME=value {}\"]`), which the host would not see",
+                    task.name,
+                    task.name
+                );
             }
             let dir = task_cwd(task, config).await?;
             let task_root = task_source_match_root(&dir, config);
@@ -202,6 +220,8 @@ impl RemoteExec {
                 validate_output_patterns(task, &dir)
                     .wrap_err_with(|| format!("task {} cannot run with --on", task.name))?;
             }
+            // as the sources are now; a dependency may still add to them
+            sources(config, root, task).await?;
         }
         let root = match root {
             Some(root) => root,
@@ -218,6 +238,7 @@ impl RemoteExec {
             tmp,
             session: tokio::sync::OnceCell::new(),
             connecting: tokio::sync::Mutex::new(None),
+            given_up: Arc::new(tokio::sync::Notify::new()),
             synced: StdMutex::new(HashMap::new()),
             sending: tokio::sync::Mutex::new(()),
             jobs: AtomicU64::new(0),
@@ -238,6 +259,7 @@ impl RemoteExec {
                     tokio::spawn(TaskHost::connect(
                         self.host.clone(),
                         self.connect_timeout,
+                        self.given_up.clone(),
                     ))
                 });
                 let session = connect.await;
@@ -274,12 +296,28 @@ impl RemoteExec {
         dependencies: &[Task],
         env: &BTreeMap<String, String>,
     ) -> Result<RemoteJob> {
+        // before anything connects: a task whose inputs cannot be sent opens no workspace
+        let files = self.inputs(config, task, dependencies).await?;
         let session = self.session().await?;
         let id = self.jobs.fetch_add(1, Ordering::Relaxed).to_string();
-        let files = self.inputs(config, task, dependencies).await?;
         // One task at a time: tasks that start together share sources, and two
         // extractions of one file fail on the host.
         let sending = self.sending.lock().await;
+        let gone = self.gone();
+        if !gone.is_empty() {
+            debug!(
+                "{}: removing {} file(s) that are no longer here",
+                session.name(),
+                gone.len()
+            );
+            session.remove(&gone).await.wrap_err_with(|| {
+                format!("failed to remove stale files from {}", session.name())
+            })?;
+            let mut synced = self.synced.lock().unwrap();
+            for path in &gone {
+                synced.remove(path);
+            }
+        }
         let (archive, sent) = self.archive_changed(&id, &files)?;
         if let Some(archive) = archive {
             debug!(
@@ -384,16 +422,16 @@ impl RemoteExec {
             )
         });
         let _ = fs::remove_file(&archive);
-        // The host has these files already, so a task that depends on this one does not
-        // send them back.
+        // The host has what came from it already, so a task that depends on this one does
+        // not send it back. What the task excludes from its outputs stayed as it was here,
+        // and the host may not have it.
         let mut synced = self.synced.lock().unwrap();
-        for root in installed? {
-            for file in walk(&dir.join(root)) {
-                if let (Some(path), Some(fingerprint)) =
-                    (workspace_path(&self.root, &file), Fingerprint::of(&file))
-                {
-                    synced.insert(path, fingerprint);
-                }
+        for received in installed? {
+            let file = dir.join(received);
+            if let (Some(path), Some(fingerprint)) =
+                (workspace_path(&self.root, &file), Fingerprint::of(&file))
+            {
+                synced.insert(path, fingerprint);
             }
         }
         Ok(())
@@ -405,8 +443,9 @@ impl RemoteExec {
             session.close().await;
             return;
         }
-        // Given up while it connected. The connection goes on to its end, since only
-        // then is there a host to remove the directory from.
+        // Given up while it connected: what runs on the host for that is stopped, and
+        // the directory is removed if it was created.
+        self.given_up.notify_one();
         let connect = self.connecting.lock().await.take();
         if let Some(connect) = connect
             && let Ok(Ok(session)) = connect.await
@@ -422,22 +461,9 @@ impl RemoteExec {
         task: &Task,
         dependencies: &[Task],
     ) -> Result<BTreeMap<String, PathBuf>> {
-        let mut files = BTreeMap::new();
-        let dir = task_cwd(task, config).await?;
         // The files `sources` select, and the files that define the task: its config
         // file and its script.
-        for source in task_source_paths(task, config).await? {
-            let source = lexical_normalize(&dir.join(source));
-            let Some(path) = workspace_path(&self.root, &source) else {
-                bail!(
-                    "task {} cannot run with --on: its source {} is outside {}, which is all that is sent to the host",
-                    task.name,
-                    display_path(&source),
-                    display_path(&self.root)
-                );
-            };
-            files.insert(path, source);
-        }
+        let mut files = sources(config, &self.root, task).await?;
         // The project's config, so the host resolves the same task, tools and
         // environment, and the lockfiles that pin the tools. Config from outside the
         // project (the global config) stays here.
@@ -465,15 +491,41 @@ impl RemoteExec {
                 continue;
             }
             let dependency_dir = task_cwd(dependency, config).await?;
-            for root in resolve_output_roots(dependency, &dependency_dir, false)? {
-                for file in walk(&dependency_dir.join(root)) {
-                    if let Some(path) = workspace_path(&self.root, &file) {
-                        files.insert(path, file);
-                    }
+            // without what the dependency excludes from its outputs, and with the
+            // directories, which may be empty
+            for output in output_entries(dependency, &dependency_dir)? {
+                if let Some(path) = workspace_path(&self.root, &output)
+                    && !path.is_empty()
+                {
+                    files.insert(path, output);
                 }
             }
         }
+        // A link is sent as a link, so the file it leads to goes with it.
+        let targets = files
+            .values()
+            .flat_map(|file| link_targets(&self.root, file))
+            .collect::<Vec<_>>();
+        for (path, target) in targets {
+            files.entry(path).or_insert(target);
+        }
         Ok(files)
+    }
+
+    /// The paths in the host's workspace of what went there and is no longer on this
+    /// machine, or has become a directory or stopped being one.
+    fn gone(&self) -> Vec<String> {
+        let synced = self.synced.lock().unwrap();
+        synced
+            .iter()
+            .filter(
+                |(path, sent)| match fs::symlink_metadata(self.root.join(path)) {
+                    Ok(metadata) => metadata.is_dir() != sent.dir,
+                    Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+                },
+            )
+            .map(|(path, _)| path.clone())
+            .collect()
     }
 
     /// Archive the `files` the host does not have as they are now. Returns the archive,
@@ -511,6 +563,54 @@ impl RemoteExec {
     }
 }
 
+/// The files the `sources` of `task` select, with the files that define it, by their path
+/// in the host's workspace. Fails for one outside `root`, which is all the host gets.
+async fn sources(
+    config: &Arc<Config>,
+    root: &Path,
+    task: &Task,
+) -> Result<BTreeMap<String, PathBuf>> {
+    let dir = task_cwd(task, config).await?;
+    let mut files = BTreeMap::new();
+    for source in task_source_paths(task, config).await? {
+        let source = lexical_normalize(&dir.join(source));
+        let Some(path) = workspace_path(root, &source) else {
+            bail!(
+                "task {} cannot run with --on: its source {} is outside {}, which is all that is sent to the host",
+                task.name,
+                display_path(&source),
+                display_path(root)
+            );
+        };
+        files.insert(path, source);
+    }
+    Ok(files)
+}
+
+/// The files in the project that the symbolic link `file` leads to, through other links
+/// if need be, by their path in the host's workspace. Empty when `file` is no link. A
+/// link to a directory is followed no further: what is beneath it was not declared.
+fn link_targets(root: &Path, file: &Path) -> Vec<(String, PathBuf)> {
+    let mut targets = vec![];
+    let mut link = file.to_path_buf();
+    // as many links as the kernel follows
+    for _ in 0..40 {
+        let Ok(target) = fs::read_link(&link) else {
+            break;
+        };
+        let target = lexical_normalize(&link.parent().unwrap_or(root).join(target));
+        let Some(path) = workspace_path(root, &target).filter(|path| !path.is_empty()) else {
+            break;
+        };
+        match fs::symlink_metadata(&target) {
+            Ok(metadata) if !metadata.is_dir() => targets.push((path, target.clone())),
+            _ => break,
+        }
+        link = target;
+    }
+    targets
+}
+
 /// Add `file` to the archive as `path`. A symbolic link is sent as a link.
 fn append(
     builder: &mut Builder<flate2::write::GzEncoder<File>>,
@@ -522,8 +622,12 @@ fn append(
         EntryType::Symlink
     } else if metadata.is_file() {
         EntryType::File
+    } else if metadata.is_dir() {
+        EntryType::Directory
     } else {
-        return Err(eyre!("it is neither a file nor a symbolic link"));
+        return Err(eyre!(
+            "it is neither a file, a directory nor a symbolic link"
+        ));
     };
     let mut header = Header::new_gnu(entry_type);
     header.set_mtime(
@@ -538,6 +642,10 @@ fn append(
         header.set_mode(0o777);
         header.set_size(0);
         builder.append_link(&mut header, path, fs::read_link(file)?)?;
+    } else if metadata.is_dir() {
+        header.set_mode(mode(&metadata));
+        header.set_size(0);
+        builder.append_data(&mut header, path, std::io::empty())?;
     } else {
         header.set_mode(mode(&metadata));
         header.set_size(metadata.len());
@@ -555,17 +663,6 @@ fn mode(metadata: &fs::Metadata) -> u32 {
 #[cfg(not(unix))]
 fn mode(_metadata: &fs::Metadata) -> u32 {
     0o644
-}
-
-/// The files and symbolic links at or beneath `path`.
-fn walk(path: &Path) -> Vec<PathBuf> {
-    walkdir::WalkDir::new(path)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| !entry.file_type().is_dir())
-        .map(|entry| entry.into_path())
-        .collect()
 }
 
 #[cfg(test)]
@@ -641,30 +738,39 @@ mod tests {
         assert_eq!(workspace_path(root, Path::new("/work/project/a\nb")), None);
     }
 
+    fn remote(dir: &Path) -> RemoteExec {
+        RemoteExec {
+            host: crate::system::remote::ad_hoc_host("example.test", dir.into(), &[]).unwrap(),
+            connect_timeout: 10,
+            root: dir.to_path_buf(),
+            cwd: String::new(),
+            no_deps: false,
+            tmp: dir.to_path_buf(),
+            session: tokio::sync::OnceCell::new(),
+            connecting: tokio::sync::Mutex::new(None),
+            given_up: Arc::new(tokio::sync::Notify::new()),
+            synced: StdMutex::new(HashMap::new()),
+            sending: tokio::sync::Mutex::new(()),
+            jobs: AtomicU64::new(0),
+        }
+    }
+
     #[test]
     fn only_files_that_changed_since_they_were_sent_are_archived() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.txt");
         fs::write(&file, "one").unwrap();
-        let remote = RemoteExec {
-            host: crate::system::remote::ad_hoc_host("example.test", dir.path().into(), &[])
-                .unwrap(),
-            connect_timeout: 10,
-            root: dir.path().to_path_buf(),
-            cwd: String::new(),
-            no_deps: false,
-            tmp: dir.path().to_path_buf(),
-            session: tokio::sync::OnceCell::new(),
-            connecting: tokio::sync::Mutex::new(None),
-            synced: StdMutex::new(HashMap::new()),
-            sending: tokio::sync::Mutex::new(()),
-            jobs: AtomicU64::new(0),
-        };
-        let files = BTreeMap::from([("a.txt".to_string(), file.clone())]);
+        let empty = dir.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        let remote = remote(dir.path());
+        let files = BTreeMap::from([
+            ("a.txt".to_string(), file.clone()),
+            ("empty".to_string(), empty),
+        ]);
 
         let (archive, sent) = remote.archive_changed("0", &files).unwrap();
         assert!(archive.is_some());
-        assert_eq!(sent.len(), 1);
+        assert_eq!(sent.len(), 2);
         remote.synced.lock().unwrap().extend(sent);
 
         let (archive, sent) = remote.archive_changed("1", &files).unwrap();
@@ -674,5 +780,82 @@ mod tests {
         let (archive, sent) = remote.archive_changed("2", &files).unwrap();
         assert!(archive.is_some());
         assert_eq!(sent.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_change_of_mode_alone_sends_the_file_again() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("run.sh");
+        fs::write(&file, "true").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        let before = Fingerprint::of(&file).unwrap();
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), modified);
+        assert_ne!(Fingerprint::of(&file).unwrap(), before);
+    }
+
+    #[test]
+    fn what_was_sent_and_is_gone_here_is_removed_from_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["kept.txt", "deleted.txt", "now-a-dir"] {
+            fs::write(dir.path().join(name), name).unwrap();
+        }
+        let remote = remote(dir.path());
+        for name in ["kept.txt", "deleted.txt", "now-a-dir"] {
+            let fingerprint = Fingerprint::of(&dir.path().join(name)).unwrap();
+            remote
+                .synced
+                .lock()
+                .unwrap()
+                .insert(name.to_string(), fingerprint);
+        }
+        assert_eq!(remote.gone(), Vec::<String>::new());
+
+        fs::remove_file(dir.path().join("deleted.txt")).unwrap();
+        fs::remove_file(dir.path().join("now-a-dir")).unwrap();
+        fs::create_dir(dir.path().join("now-a-dir")).unwrap();
+        let mut gone = remote.gone();
+        gone.sort();
+        assert_eq!(gone, ["deleted.txt", "now-a-dir"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_brings_the_file_it_leads_to_and_nothing_outside_the_project() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("secret.txt"), "no").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("data/versions")).unwrap();
+        fs::write(root.join("data/versions/v2.json"), "{}").unwrap();
+        fs::write(root.join("data/versions/other.json"), "{}").unwrap();
+        symlink("versions/v2.json", root.join("data/latest.json")).unwrap();
+        symlink("data/latest.json", root.join("current.json")).unwrap();
+        symlink("data/versions", root.join("all")).unwrap();
+        symlink(outside.path().join("secret.txt"), root.join("away")).unwrap();
+        symlink("missing.txt", root.join("dangling")).unwrap();
+
+        let paths = |name: &str| {
+            link_targets(root, &root.join(name))
+                .into_iter()
+                .map(|(path, _)| path)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            paths("current.json"),
+            ["data/latest.json", "data/versions/v2.json"]
+        );
+        // not a link
+        assert_eq!(paths("data/versions/v2.json"), Vec::<String>::new());
+        // a directory, a file outside the project, and nothing
+        assert_eq!(paths("all"), Vec::<String>::new());
+        assert_eq!(paths("away"), Vec::<String>::new());
+        assert_eq!(paths("dangling"), Vec::<String>::new());
     }
 }

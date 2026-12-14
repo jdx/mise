@@ -1598,10 +1598,7 @@ pub fn pack_outputs(task: &Task, root: &Path, path: &Path) -> Result<()> {
     for output in &roots {
         ensure_no_symlink_ancestors(root, output)?;
     }
-    let roots = roots
-        .into_iter()
-        .filter(|output| fs::symlink_metadata(root.join(output)).is_ok())
-        .collect_vec();
+    let roots = existing_outputs(root, roots)?;
     let patterns = task.outputs.patterns();
     write_archive(
         path,
@@ -1613,11 +1610,59 @@ pub fn pack_outputs(task: &Task, root: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The `outputs` that exist beneath `root`. One that cannot be looked at is an error,
+/// not a missing output: the machine that gets the archive removes what it lacks.
+fn existing_outputs(root: &Path, outputs: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    let mut existing = Vec::new();
+    for output in outputs {
+        match fs::symlink_metadata(root.join(&output)) {
+            Ok(_) => existing.push(output),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(err) => {
+                return Err(err)
+                    .wrap_err_with(|| format!("failed to inspect output {}", output.display()));
+            }
+        }
+    }
+    Ok(existing)
+}
+
+/// The outputs `task` declares that exist beneath `root`, as [`pack_outputs`] selects
+/// them: files, symbolic links and directories, without what the task's patterns exclude.
+pub(crate) fn output_entries(task: &Task, root: &Path) -> Result<Vec<PathBuf>> {
+    let patterns = task.outputs.patterns();
+    let matcher = build_output_matcher(root, &patterns)?;
+    let pruner = DirPruner::for_outputs(root, &patterns);
+    let roots = remove_nested_roots(resolve_output_roots(task, root, false)?);
+    let mut entries = BTreeSet::new();
+    for output in existing_outputs(root, roots)? {
+        let output = root.join(output);
+        if fs::symlink_metadata(&output)?.file_type().is_symlink() {
+            if is_output(&matcher, &output, false) {
+                entries.insert(output);
+            }
+            continue;
+        }
+        for entry in pruner.walk_dir(&output, false) {
+            let entry = entry?;
+            if is_output(&matcher, entry.path(), entry.file_type().is_dir()) {
+                entries.insert(entry.into_path());
+            }
+        }
+    }
+    Ok(entries.into_iter().collect())
+}
+
 /// Replace the outputs of `task` beneath `root` with those in `archive`, which
 /// [`pack_outputs`] wrote on another machine. The archive is held to the task's declared
 /// outputs the way a cache entry is: one that holds anything else changes nothing and fails.
 /// A declared output the archive lacks is removed, so `root` ends up with the outputs the
-/// other machine had. Returns the output roots that were installed.
+/// other machine had; what the task's patterns exclude beneath an output stays as it is
+/// here. Returns what the archive held, as paths relative to `root`.
 pub(crate) fn install_output_archive(
     task: &Task,
     root: &Path,
@@ -1643,6 +1688,7 @@ pub(crate) fn install_output_archive(
         .filter(|output| fs::symlink_metadata(staging.path().join(output)).is_ok())
         .collect_vec();
     // `ensure_declared_outputs` checks what is beneath the roots; nothing may be beside them.
+    let mut received = Vec::new();
     for entry in WalkDir::new(staging.path())
         .min_depth(1)
         .follow_links(false)
@@ -1655,6 +1701,7 @@ pub(crate) fn install_output_archive(
         {
             bail!("the archive contains undeclared output {}", rel.display());
         }
+        received.push(rel.to_path_buf());
     }
     for rel in &roots {
         ensure_no_symlink_ancestors(staging.path(), rel)?;
@@ -1668,8 +1715,40 @@ pub(crate) fn install_output_archive(
     for rel in &remove {
         ensure_no_symlink_ancestors(root, rel)?;
     }
-    install_transactionally(root, staging.path(), &roots, &remove, Some(&output_matcher))?;
-    Ok(roots)
+    // An output directory the archive lacks goes, but not what the task excludes beneath
+    // it: that is put back into a directory of its own.
+    let mut install = roots;
+    for rel in &remove {
+        if !install.iter().any(|output| output.starts_with(rel))
+            && holds_excluded(&root.join(rel), &output_matcher)?
+        {
+            file::create_dir_all(staging.path().join(rel))?;
+            install.push(rel.clone());
+        }
+    }
+    install_transactionally(
+        root,
+        staging.path(),
+        &install,
+        &remove,
+        Some(&output_matcher),
+    )?;
+    Ok(received)
+}
+
+/// Whether the directory `output` holds a file or symbolic link that `matcher` excludes
+/// from the task's outputs.
+fn holds_excluded(output: &Path, matcher: &Override) -> Result<bool> {
+    if !fs::symlink_metadata(output).is_ok_and(|metadata| metadata.is_dir()) {
+        return Ok(false);
+    }
+    for entry in WalkDir::new(output).follow_links(false) {
+        let entry = entry?;
+        if !entry.file_type().is_dir() && !is_output(matcher, entry.path(), false) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn ensure_safe_relative(path: &Path) -> Result<()> {
