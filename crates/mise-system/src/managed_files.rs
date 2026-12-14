@@ -263,6 +263,7 @@ pub fn prepare_status_requests_from_config(
     for (path, (file, base, origin)) in merged_files_from_config(config)? {
         let state = file.state;
         let phase = file.phase;
+        let (owner, group) = (file.owner.clone(), file.group.clone());
         match ManagedFileRequest::from_toml(
             config,
             path.clone(),
@@ -280,6 +281,8 @@ pub fn prepare_status_requests_from_config(
                     );
                 }
                 validate_present_ancestors(&path, state, &directory_states)?;
+                // the entry skips the principal checks of the files step
+                validate_numeric_ids("file", &path, owner.as_deref(), group.as_deref())?;
                 unavailable.push(
                     ResourcePlan::new(
                         ResourceId::new("file", path.to_string_lossy().into_owned()),
@@ -1450,6 +1453,46 @@ pub fn validate_account_principals(
     validate_principals(files, directories, accounts, allow_pending_accounts)
 }
 
+/// An all-digit owner or group that no account can have is never made usable
+/// by an earlier step, so it fails even a dry run.
+#[cfg(unix)]
+fn validate_numeric_ids(
+    kind: &str,
+    path: &Path,
+    owner: Option<&str>,
+    group: Option<&str>,
+) -> Result<()> {
+    if let Some(owner) = owner
+        && is_numeric_id(owner)
+        && numeric_id(owner).is_none()
+    {
+        bail!(
+            "owner '{owner}' of managed {kind} {} is not a usable UID",
+            path.display()
+        );
+    }
+    if let Some(group) = group
+        && is_numeric_id(group)
+        && numeric_id(group).is_none()
+    {
+        bail!(
+            "group '{group}' of managed {kind} {} is not a usable GID",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn validate_numeric_ids(
+    _kind: &str,
+    _path: &Path,
+    _owner: Option<&str>,
+    _group: Option<&str>,
+) -> Result<()> {
+    Ok(())
+}
+
 /// The owners and groups that managed entries name but that neither the
 /// system nor a pending bootstrap account provides, one message each. A
 /// bootstrap account that is absent or cannot be converged is an error.
@@ -1486,13 +1529,8 @@ fn missing_principals(
                 }),
         )
     {
+        validate_numeric_ids(kind, path, owner, group)?;
         if let Some(owner) = owner {
-            if is_numeric_id(owner) && numeric_id(owner).is_none() {
-                bail!(
-                    "owner '{owner}' of managed {kind} {} is not a usable UID",
-                    path.display()
-                );
-            }
             if user_must_exist(
                 "managed system files require owner",
                 owner,
@@ -1507,12 +1545,6 @@ fn missing_principals(
             }
         }
         if let Some(group) = group {
-            if is_numeric_id(group) && numeric_id(group).is_none() {
-                bail!(
-                    "group '{group}' of managed {kind} {} is not a usable GID",
-                    path.display()
-                );
-            }
             if group_must_exist(
                 "managed system files require group",
                 group,
