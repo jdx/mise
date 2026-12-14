@@ -63,6 +63,8 @@ type Sent = Vec<(String, Fingerprint)>;
 
 /// Enough of a file's state to tell that it has not changed since it was sent. Of a
 /// directory, only that it is one and its mode: what it holds has entries of its own.
+/// Of a symbolic link, the target it gets on the host, which changes with the links in
+/// the directories on its way while the link itself stays as it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Fingerprint {
     dir: bool,
@@ -73,8 +75,9 @@ struct Fingerprint {
 }
 
 impl Fingerprint {
-    fn of(path: &Path) -> Option<Self> {
-        let metadata = fs::symlink_metadata(path).ok()?;
+    /// Of `file` in the project `root`, which is `path` in the host's workspace.
+    fn of(root: &Path, path: &str, file: &Path) -> Option<Self> {
+        let metadata = fs::symlink_metadata(file).ok()?;
         let dir = metadata.is_dir();
         Some(Self {
             dir,
@@ -83,7 +86,7 @@ impl Fingerprint {
             link: metadata
                 .file_type()
                 .is_symlink()
-                .then(|| fs::read_link(path).ok())
+                .then(|| host_link_target(root, path, file).ok())
                 .flatten(),
             mode: mode(&metadata),
         })
@@ -493,8 +496,8 @@ impl RemoteExec {
         let mut synced = self.synced.lock().unwrap();
         for received in installed? {
             let file = dir.join(received);
-            if let (Some(path), Some(fingerprint)) =
-                (workspace_path(&self.root, &file), Fingerprint::of(&file))
+            if let Some(path) = workspace_path(&self.root, &file)
+                && let Some(fingerprint) = Fingerprint::of(&self.root, &path, &file)
             {
                 synced.insert(path, fingerprint);
             }
@@ -648,7 +651,7 @@ impl RemoteExec {
             files
                 .iter()
                 .filter_map(|(path, file)| {
-                    let fingerprint = Fingerprint::of(file)?;
+                    let fingerprint = Fingerprint::of(&self.root, path, file)?;
                     (synced.get(path) != Some(&fingerprint)).then_some((path, file, fingerprint))
                 })
                 .collect::<Vec<_>>()
@@ -981,11 +984,14 @@ mod tests {
         let file = dir.path().join("run.sh");
         fs::write(&file, "true").unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
-        let before = Fingerprint::of(&file).unwrap();
+        let before = Fingerprint::of(dir.path(), "run.sh", &file).unwrap();
         let modified = fs::metadata(&file).unwrap().modified().unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), modified);
-        assert_ne!(Fingerprint::of(&file).unwrap(), before);
+        assert_ne!(
+            Fingerprint::of(dir.path(), "run.sh", &file).unwrap(),
+            before
+        );
     }
 
     #[test]
@@ -996,7 +1002,7 @@ mod tests {
         }
         let remote = remote(dir.path());
         for name in ["kept.txt", "deleted.txt", "now-a-dir"] {
-            let fingerprint = Fingerprint::of(&dir.path().join(name)).unwrap();
+            let fingerprint = Fingerprint::of(dir.path(), name, &dir.path().join(name)).unwrap();
             remote
                 .synced
                 .lock()
@@ -1019,7 +1025,12 @@ mod tests {
         fs::create_dir_all(dir.path().join("pkg/lib")).unwrap();
         fs::write(dir.path().join("pkg/lib/a.txt"), "a").unwrap();
         let remote = remote(dir.path());
-        let fingerprint = Fingerprint::of(&dir.path().join("pkg/lib/a.txt")).unwrap();
+        let fingerprint = Fingerprint::of(
+            dir.path(),
+            "pkg/lib/a.txt",
+            &dir.path().join("pkg/lib/a.txt"),
+        )
+        .unwrap();
         remote
             .synced
             .lock()
@@ -1132,6 +1143,43 @@ mod tests {
         // the link in between is sent the same way, whatever brought it along
         assert_eq!(paths("chain"), ["absolute", "deep/file"]);
         assert_eq!(sent_as("chain"), "absolute");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_sent_again_when_a_link_on_its_way_leads_elsewhere() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for version in ["v1", "v2"] {
+            fs::create_dir_all(root.join(version).join("sub")).unwrap();
+            fs::write(root.join(version).join("file"), version).unwrap();
+        }
+        symlink("v1/sub", root.join("sym")).unwrap();
+        // reads `v1/file`, then `v2/file`, and is the same link all along
+        symlink("sym/../file", root.join("current")).unwrap();
+        let remote = remote(root);
+        let files = BTreeMap::from([("current".to_string(), root.join("current"))]);
+        let sent_as = || host_link_target(root, "current", &root.join("current")).unwrap();
+
+        let (archive, sent) = remote.archive_changed("0", &files).unwrap();
+        assert!(archive.is_some());
+        assert_eq!(sent_as(), Path::new("v1/file"));
+        remote.synced.lock().unwrap().extend(sent);
+        let (archive, _) = remote.archive_changed("1", &files).unwrap();
+        assert_eq!(archive, None);
+
+        fs::remove_file(root.join("sym")).unwrap();
+        symlink("v2/sub", root.join("sym")).unwrap();
+        assert_eq!(fs::read_to_string(root.join("current")).unwrap(), "v2");
+        let (archive, sent) = remote.archive_changed("2", &files).unwrap();
+        assert!(archive.is_some());
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent_as(), Path::new("v2/file"));
+        // and the file it leads to now goes with it
+        let targets = link_targets(root, &root.join("current"));
+        assert_eq!(targets[0].0, "v2/file");
     }
 
     #[cfg(unix)]
