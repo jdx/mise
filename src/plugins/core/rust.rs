@@ -1128,7 +1128,7 @@ impl Backend for RustPlugin {
 
     async fn list_bin_paths(&self, config: &Arc<Config>, tv: &ToolVersion) -> Result<Vec<PathBuf>> {
         let runtime = RustRuntime::resolve_recorded_for_tool_version(config, tv).await?;
-        runtime.bin_paths(&dirs::DATA.join("rust-proxies"))
+        runtime.bin_paths(&rust_proxies_root())
     }
 
     async fn exec_env(
@@ -1548,14 +1548,25 @@ impl RustHomes {
         configured_rustup: Option<PathBuf>,
         ambient_rustup: Option<PathBuf>,
     ) -> Self {
+        // `mise env`, activation and tasks export the homes mise selected, even the
+        // defaults it selects alongside an external rustup. A later mise process
+        // inherits them, so an environment variable naming the default home is not
+        // a choice between providers.
+        let default_cargo = dirs::HOME.join(".cargo");
+        let default_rustup = dirs::HOME.join(".rustup");
+        let moves_home = |ambient: &Option<PathBuf>, default: &Path| {
+            ambient.as_ref().is_some_and(|path| {
+                resolve_rust_home(path.clone()) != resolve_rust_home(default.to_path_buf())
+            })
+        };
         let cargo_explicit = config_env.contains_key("CARGO_HOME")
             || config_env.contains_key("MISE_CARGO_HOME")
             || configured_cargo.is_some()
-            || ambient_cargo.is_some();
+            || moves_home(&ambient_cargo, &default_cargo);
         let rustup_explicit = config_env.contains_key("RUSTUP_HOME")
             || config_env.contains_key("MISE_RUSTUP_HOME")
             || configured_rustup.is_some()
-            || ambient_rustup.is_some();
+            || moves_home(&ambient_rustup, &default_rustup);
         Self {
             cargo: select_rust_home(
                 config_env,
@@ -1563,7 +1574,7 @@ impl RustHomes {
                 "MISE_CARGO_HOME",
                 configured_cargo,
                 ambient_cargo,
-                dirs::HOME.join(".cargo"),
+                default_cargo,
             ),
             rustup: select_rust_home(
                 config_env,
@@ -1571,7 +1582,7 @@ impl RustHomes {
                 "MISE_RUSTUP_HOME",
                 configured_rustup,
                 ambient_rustup,
-                dirs::HOME.join(".rustup"),
+                default_rustup,
             ),
             explicit: cargo_explicit || rustup_explicit,
         }
@@ -1707,6 +1718,11 @@ const RUSTUP_PROXY_NAMES: &[&str] = &[
     "rust-lldb",
 ];
 
+/// Where mise links the proxies of external rustups.
+fn rust_proxies_root() -> PathBuf {
+    dirs::DATA.join("rust-proxies")
+}
+
 /// Symlinks the rustup proxies found in `external` into a dir under `proxies_root`.
 fn link_rustup_proxies(external: &Path, proxies_root: &Path) -> Result<PathBuf> {
     let key = crate::hash::hash_sha256_to_str(&external.to_string_lossy());
@@ -1770,9 +1786,12 @@ fn external_rustup_bin_dir(
     paths: &[PathBuf],
     provider_is_usable: impl Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
+    // PATH can hold the proxy links an earlier mise process exported; the provider
+    // is the rustup they point to.
+    let proxies_root = rust_proxies_root();
     paths
         .iter()
-        .filter(|path| !file::is_mise_dispatch_dir_here(path))
+        .filter(|path| !path.starts_with(&proxies_root) && !file::is_mise_dispatch_dir_here(path))
         .find(|path| {
             [RUSTUP_BIN, CARGO_BIN, RUSTC_BIN]
                 .iter()
@@ -2798,6 +2817,47 @@ targets = ["wasm32-wasip1", " wasm32-wasip1 "]
         assert_eq!(homes.cargo, dirs::HOME.join(".cargo"));
         assert_eq!(homes.rustup, dirs::HOME.join(".rustup"));
         assert!(!homes.explicit);
+    }
+
+    #[test]
+    fn rust_homes_exported_at_their_defaults_are_not_explicit() {
+        let default_cargo = dirs::HOME.join(".cargo");
+        let default_rustup = dirs::HOME.join(".rustup");
+        let homes = RustHomes::from_sources(
+            &IndexMap::new(),
+            None,
+            Some(default_cargo.clone()),
+            None,
+            Some(default_rustup.clone()),
+        );
+
+        assert_eq!(homes.cargo, default_cargo);
+        assert_eq!(homes.rustup, default_rustup);
+        assert!(!homes.explicit);
+
+        let moved = RustHomes::from_sources(
+            &IndexMap::new(),
+            None,
+            Some(default_cargo),
+            None,
+            Some(dirs::HOME.join("other-rustup")),
+        );
+        assert!(moved.explicit);
+    }
+
+    #[test]
+    fn rust_runtime_skips_exported_proxy_links_on_path() {
+        let root = tempfile::tempdir().unwrap();
+        file::create_dir_all(rust_proxies_root()).unwrap();
+        let links = tempfile::tempdir_in(rust_proxies_root()).unwrap();
+        let external = root.path().join("external");
+        create_proxy_dir(links.path(), &[RUSTUP_BIN, CARGO_BIN, RUSTC_BIN]);
+        create_proxy_dir(&external, &[RUSTUP_BIN, CARGO_BIN, RUSTC_BIN]);
+
+        let paths = [links.path().to_path_buf(), external.clone()];
+        let found = external_rustup_bin_dir(&paths, |_| true);
+
+        assert_eq!(found, Some(external));
     }
 
     #[test]
