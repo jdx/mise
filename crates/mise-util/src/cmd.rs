@@ -646,12 +646,25 @@ fn forget_descendants(pid: u32) {
     }
 }
 
+/// How many commands have been registered under each PID. A [`TimeoutGuard`]
+/// knows its command by PID alone, so this is how it tells that a newer one has
+/// taken the PID over.
+#[cfg(unix)]
+static PID_REGISTRATIONS: Lazy<Mutex<HashMap<u32, u32>>> = Lazy::new(Default::default);
+
+#[cfg(unix)]
+fn pid_registrations(pid: u32) -> u32 {
+    PID_REGISTRATIONS
+        .lock()
+        .unwrap()
+        .get(&pid)
+        .copied()
+        .unwrap_or_default()
+}
+
 /// Point a record kept for `pid` at the command that has just started under it.
-/// One kept through [`CmdLineRunner::terminate_all`] can outlast its command,
-/// and would otherwise have the new one taken for exited and left running. What
-/// the old command left behind stays recorded. Only for a command that is to be
-/// killed: at other times the record still shields it from the old command's
-/// timeout, which knows it by PID alone.
+/// One can outlast its command, and would otherwise have the new one taken for
+/// exited and left running. What the old command left behind stays recorded.
 #[cfg(unix)]
 fn adopt_stopping_record(pid: u32) {
     let mut stopping = STOPPING_DESCENDANTS.lock().unwrap();
@@ -1016,6 +1029,8 @@ impl TimeoutGuard {
         let cancel = Arc::new((Mutex::new(false), Condvar::new()));
         let state_clone = state.clone();
         let cancel_clone = cancel.clone();
+        #[cfg(unix)]
+        let registration = pid_registrations(pid);
         thread::spawn(move || {
             let (lock, cvar) = &*cancel_clone;
             let guard = lock.lock().unwrap();
@@ -1038,12 +1053,15 @@ impl TimeoutGuard {
             #[cfg(unix)]
             {
                 debug_assert!(interruptible, "Unix can always signal a command");
+                if pid_registrations(pid) != registration {
+                    return;
+                }
                 signal_process_tree(pid, nix::sys::signal::Signal::SIGTERM);
                 drop(guard);
                 let guard = lock.lock().unwrap();
                 let grace_deadline = std::time::Instant::now() + TIMEOUT_GRACE;
                 let (_guard, cancelled) = wait_for_cancel_or_deadline(cvar, guard, grace_deadline);
-                if !cancelled {
+                if !cancelled && pid_registrations(pid) == registration {
                     signal_process_tree(pid, nix::sys::signal::Signal::SIGKILL);
                 }
             }
@@ -1117,10 +1135,13 @@ static TERMINATING: AtomicBool = AtomicBool::new(false);
 /// Track a started command for `kill_all`. One that started after
 /// `terminate_all` began missed its signals, so it is killed here instead.
 fn register_running_pid(pid: u32, spared: bool) {
+    #[cfg(unix)]
+    {
+        *PID_REGISTRATIONS.lock().unwrap().entry(pid).or_default() += 1;
+        adopt_stopping_record(pid);
+    }
     RUNNING_PIDS.lock().unwrap().insert(pid, spared);
     if TERMINATING.load(Ordering::SeqCst) {
-        #[cfg(unix)]
-        adopt_stopping_record(pid);
         #[cfg(unix)]
         signal_process_tree(pid, nix::sys::signal::SIGKILL);
         #[cfg(windows)]

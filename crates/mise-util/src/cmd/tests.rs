@@ -1265,8 +1265,12 @@ fn a_new_command_takes_over_the_record_left_under_its_pid() {
         .into_iter()
         .find(|p| p.pid == pid)
         .map(|p| p.started);
-    super::adopt_stopping_record(pid);
+    let before = super::pid_registrations(pid);
+    let registered = super::RunningPidGuard::new(Some(pid));
+    // What an older command's timeout compares to leave this one alone.
+    assert_ne!(super::pid_registrations(pid), before);
     let record = super::STOPPING_DESCENDANTS.lock().unwrap().remove(&pid);
+    drop(registered);
     let _ = child.kill();
     let _ = child.wait();
     assert!(started.is_some());
