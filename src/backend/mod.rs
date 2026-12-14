@@ -5339,11 +5339,9 @@ pub trait Backend: Debug + Send + Sync {
                 // it was published, may have been dated on demand while the
                 // cutoff was applied. Without that, the versions this message
                 // exists to name are exactly the ones it cannot see.
-                if let Some(created_at) = on_demand_release_date(&backend, &v.version)
-                    .or_else(|| release_date_floor(&backend, &v.version))
-                {
-                    v.created_at = Some(created_at);
-                }
+                let exact = on_demand_release_date(&backend, &v.version);
+                let floor = release_date_floor(&backend, &v.version);
+                apply_release_date(&mut v, exact, floor, before);
                 v
             })
             .filter(|v| {
@@ -9085,6 +9083,25 @@ mod latest_version_tests {
         assert_eq!(unchecked_release(&backend.ba().short, "3.0.0"), None);
     }
 
+    #[test]
+    fn test_a_partial_release_date_only_moves_a_version_past_the_cutoff() {
+        let before = parse_into_timestamp("2025-06-01").unwrap();
+        for (listed, floor, expected) in [
+            (None, "2025-12-01", Some("2025-12-01")),
+            (Some("2025-01-01"), "2025-12-01", Some("2025-12-01")),
+            (Some("2026-01-01"), "2025-12-01", Some("2026-01-01")),
+            (Some("2025-07-01"), "2025-01-01", Some("2025-07-01")),
+            (None, "2025-01-01", None),
+        ] {
+            let mut v = VersionInfo {
+                created_at: listed.map(String::from),
+                ..Default::default()
+            };
+            apply_release_date(&mut v, None, Some(floor.to_string()), before);
+            assert_eq!(v.created_at.as_deref(), expected, "{listed:?} {floor}");
+        }
+    }
+
     #[tokio::test]
     async fn test_a_partial_release_date_holds_back_but_never_passes() {
         let _settings = crate::test::SettingsGuard::lock();
@@ -10897,6 +10914,23 @@ fn released_after(created_at: &str, before: Timestamp) -> bool {
         ..Default::default()
     }
     .hidden_by_date(before)
+}
+
+/// Gives a listed version the date the cutoff went by: the one read on demand, or else a lower
+/// bound, which only ever moves a version the listing allows past `before`.
+fn apply_release_date(
+    v: &mut VersionInfo,
+    exact: Option<String>,
+    floor: Option<String>,
+    before: Timestamp,
+) {
+    if exact.is_some() {
+        v.created_at = exact;
+    } else if !v.hidden_by_date(before)
+        && let Some(at_least) = floor.filter(|at_least| released_after(at_least, before))
+    {
+        v.created_at = Some(at_least);
+    }
 }
 
 fn remember_on_demand_release_date(backend: &str, version: &str, created_at: Option<&str>) {
