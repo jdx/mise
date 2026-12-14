@@ -35,6 +35,15 @@ mise use -g pipx:pycowsay@0.0.0.1
 assert_not_contains "mise ls pipx:pycowsay" "(missing)"
 assert_contains "mise -C '$HOME' exec -- pycowsay hi" "hi"
 
+# With a uv too old to resolve a graph, the install falls back to the version
+# alone, so a working one is kept rather than rebuilt.
+mise use -g uv@0.8.5
+MISE_LOCKFILE=0 mise -C "$HOME" exec pipx:pycowsay@0.0.0.2 -- pycowsay hi
+touch "$MISE_DATA_DIR/installs/pipx-pycowsay/0.0.0.2/kept"
+mise use -g pipx:pycowsay@0.0.0.2
+assert_succeed "test -e '$MISE_DATA_DIR/installs/pipx-pycowsay/0.0.0.2/kept'"
+assert_contains "mise -C '$HOME' exec -- pycowsay hi" "hi"
+
 # A config file `mise use` has yet to create is already under its root's
 # `tool_config.locked`, so the lockfile will not record a graph: install none.
 mkdir locked-root
