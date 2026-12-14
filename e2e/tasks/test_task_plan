@@ -194,7 +194,7 @@ depends = [
 run = "true"
 
 [tasks.overlaid]
-vars = { EXTRA = "new" }
+vars = { EXTRA = "new", MODE = { value = "tool", tools = true } }
 sources = ["{{usage.name}}-{{vars.EXTRA}}.in"]
 
 [tasks.described]
@@ -296,17 +296,19 @@ mise tasks plan --json loaded_exec_dep app >plan.json
 assert "jq -c '[.tasks[] | [.name, .args]]' plan.json" '[["loaded_exec_dep",["app"]],["compile",["app"]],["compile",["{{name}}"]]]'
 assert "jq -c '.tasks[0] | [.sources.patterns, [.unresolved[] | [.field, (.reason | test(\"planning runs none\"))]]]' plan.json" '[["app.in"],[["depends",true]]]'
 
-# A file task whose config table adds `vars` renders with them.
+# A file task whose config table adds `vars` renders with them, except a `tools = true` one,
+# which a run leaves out of the templates too.
 mkdir -p mise-tasks
 cat <<'SCRIPT' >mise-tasks/overlaid
 #!/usr/bin/env bash
-#MISE sources=["{{usage.name}}.in"]
+#MISE vars={MODE="plain"}
+#MISE sources=["{{usage.name}}-{{vars.MODE}}.in"]
 #USAGE arg "<name>"
 true
 SCRIPT
 chmod +x mise-tasks/overlaid
 mise tasks plan --json overlaid app >plan.json
-assert "jq -c '.tasks[0] | [.sources.patterns, .unresolved]' plan.json" '[["app.in","app-new.in"],[]]'
+assert "jq -c '.tasks[0] | [.sources.patterns, .unresolved]' plan.json" '[["app-plain.in","app-new.in"],[]]'
 
 # A table that adds no `vars` leaves the file task's own as they loaded: their command does
 # not run again, and the source that uses them resolves.

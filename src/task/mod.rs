@@ -3425,7 +3425,8 @@ impl Task {
     pub(crate) fn vars_are_literal(&self) -> bool {
         let vars = self.vars.0.iter().cloned();
         let overlay = self.overlay_vars.iter().map(|(d, _)| d.clone());
-        literal_directive_values(vars.chain(overlay)).is_some()
+        // The `tools = true` ones are not part of the context.
+        literal_directive_values(vars.chain(overlay).filter(|d| !d.options().tools)).is_some()
     }
 
     /// Whether `dep` is still a template, which names no task to look up: it waits for the
@@ -3469,7 +3470,9 @@ impl Task {
         // `vars` can be added to it as they are written. One that needs evaluating leaves no
         // context to reuse.
         if !other.vars.0.is_empty() {
-            let added = literal_directive_values(other.vars.0.iter().cloned());
+            // Like the context a run builds, which leaves out the `tools = true` ones.
+            let applied = other.vars.0.iter().filter(|d| !d.options().tools);
+            let added = literal_directive_values(applied.cloned());
             self.loaded_tera_ctx = match (self.loaded_tera_ctx.take(), added) {
                 (Some(loaded), Some(added)) => {
                     let mut ctx = tera::Context::clone(&loaded);
