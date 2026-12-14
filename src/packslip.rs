@@ -1894,8 +1894,13 @@ return $__mise_ret
     return 0
   fi
   __mise_spec=${{__mise_spec#complete }}
-  local IFS=$'\n'
-  COMPREPLY=($(eval "compgen ${{__mise_spec% *}} -- \"\$2\"" 2>/dev/null))
+  # compgen splits a word list with the shell's own IFS, so only its output
+  # is read a line at a time.
+  local __mise_word
+  COMPREPLY=()
+  while IFS= read -r __mise_word; do
+    COMPREPLY[${{#COMPREPLY[@]}}]=$__mise_word
+  done < <(eval "compgen ${{__mise_spec% *}} -- \"\$2\"" 2>/dev/null)
   return 0
 }}
 {func}() {{
