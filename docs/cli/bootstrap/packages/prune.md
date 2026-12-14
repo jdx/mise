@@ -18,7 +18,8 @@ existing formulae with `mise bootstrap packages import`.
 
 For `pacman` and `aur`, removes every repository (`pacman`) or foreign
 (`aur`) package that is neither declared, listed in
-`system_packages.pacman_keep_files`, nor needed by a package that stays,
+`system_packages.pacman_keep_files` (read from global settings only), nor
+needed by a package that stays,
 including packages you installed yourself. `base`, pacman, sudo, mise, the
 AUR helper and installed kernels always stay.
 
@@ -30,7 +31,8 @@ distribution protects always stay.
 For `brew-cask`, removes only casks mise installed and can prove are
 unchanged. For a package plugin that supports uninstalling, removes only
 packages mise installed. A package is kept while the current config, or any
-trusted config mise has tracked, still declares it.
+trusted config mise has tracked, still declares it. Prune fails if a tracked
+config cannot be read.
 
 ## Flags
 - **`-m --manager <MANAGER>`** — Package manager to prune: `brew`, `brew-cask`, `apt`, `dnf`, `pacman`, `aur`, or a package plugin
