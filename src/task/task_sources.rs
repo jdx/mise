@@ -111,10 +111,9 @@ impl TaskOutputsExt for TaskOutputs {
                 let mut ctx = crate::tera::BASE_CONTEXT.clone();
                 ctx.insert("env", &env_map);
                 ctx.insert("config_root", &config_root.to_string_lossy().to_string());
-                let rendered = raw_templates
+                *files = raw_templates
                     .iter()
-                    .enumerate()
-                    .map(|(i, tmpl)| {
+                    .map(|tmpl| {
                         if !contains_template_syntax(tmpl)
                             || super::tera_template_has_usage_ref(tmpl)
                         {
@@ -122,16 +121,13 @@ impl TaskOutputsExt for TaskOutputs {
                         }
                         match render_str(&mut tera, tmpl, &ctx) {
                             Ok(file) => Ok(file),
-                            // It calls `exec()` where no command runs: it keeps the value
-                            // it has, which the task loaded with.
-                            Err(err) if super::exec_was_refused(&err) => {
-                                Ok(files.get(i).unwrap_or(tmpl).clone())
-                            }
+                            // It calls `exec()` where no command runs. The value it loaded
+                            // with was rendered with another env, so it stays a template.
+                            Err(err) if super::exec_was_refused(&err) => Ok(tmpl.clone()),
                             Err(err) => Err(err),
                         }
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                *files = rendered;
             } else {
                 *files = raw_templates.clone();
             }

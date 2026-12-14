@@ -346,9 +346,10 @@ assert "wc -l <count-described" "$loaded"
 # Flags after the task name are the task's, also one the planner has itself.
 assert "mise tasks plan flagged --mode fast --json | grep outputs" "  outputs: fast-true.out"
 
-# A task started with env keeps an output that loading rendered with `exec()`.
+# A task started with env renders its outputs with that env, so one that calls `exec()` is
+# unresolved: the value it loaded with may not be the one the run gives it.
 mise tasks plan --json calls_exec_output >plan.json
-assert "jq -c '.tasks[1] | [.name, .env, .outputs.patterns, .unresolved]' plan.json" '["exec_output",{"MODE":"fast"},["made.out"],[]]'
+assert "jq -c '.tasks[1] | [.name, .env, [.unresolved[] | [.field, (.reason | test(\"planning runs none\"))]]]' plan.json" '["exec_output",{"MODE":"fast"},[["outputs",true]]]'
 
 # The text form keeps argument boundaries.
 assert_contains "mise tasks plan compile 'a b'" "compile 'a b'"
