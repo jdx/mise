@@ -336,6 +336,9 @@ impl SystemPrune {
         }
         let config = Config::get().await?;
         let mut plan = self.cask_plan(&*config).await?;
+        if self.zap {
+            brew::plan_cask_zap(&mut plan)?;
+        }
         for skipped in &plan.skipped {
             warn!("brew-cask:{}: skipped: {}", skipped.token, skipped.reason);
         }
@@ -382,14 +385,14 @@ impl SystemPrune {
                 info!("brew-cask: skipped");
                 return Ok(());
             }
-            // a config may have changed while the prompt was open
-            let mut fresh = self.cask_plan(&*reload_config().await?).await?;
-            fresh.remove.retain(|candidate| {
-                plan.remove.iter().any(|approved| {
-                    approved.token == candidate.token && approved.version == candidate.version
+            // A config may have changed while the prompt was open. Only drop casks: the
+            // approved ones keep the `zap` paths that were shown.
+            let fresh = self.cask_plan(&*reload_config().await?).await?;
+            plan.remove.retain(|approved| {
+                fresh.remove.iter().any(|candidate| {
+                    candidate.token == approved.token && candidate.version == approved.version
                 })
             });
-            plan = fresh;
         }
         let removed = brew::apply_cask_prune_plan(&plan, false)?;
         info!("brew-cask: pruned {removed} casks");
@@ -402,11 +405,7 @@ impl SystemPrune {
         let configured = system::prune_declarations(config, "brew-cask", &["brew-cask"])
             .await?
             .take("brew-cask");
-        let mut plan = brew::cask_prune_plan(&configured, self.force).await?;
-        if self.zap {
-            brew::plan_cask_zap(&mut plan)?;
-        }
-        Ok(plan)
+        brew::cask_prune_plan(&configured, self.force).await
     }
 
     #[cfg(not(unix))]
