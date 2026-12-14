@@ -325,3 +325,15 @@ EOF2
 assert_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "SECRET="
 (cd a && mise install)
 assert_not_contains "cd b && mise uninstall dummy@1.0.0 2>&1" "disposable-private-value"
+
+# nor does a redacted value the command inherits from the caller
+cat <<'EOF2' >a/mise.toml
+[env]
+CALLER_SECRET = { required = true, tools = true, redact = true }
+[tools]
+dummy = { version = "1.0.0", postuninstall = 'echo "CALLER=$CALLER_SECRET"' }
+EOF2
+(cd a && mise trust && CALLER_SECRET=caller-private-value mise install)
+assert_contains "cd b && CALLER_SECRET=caller-private-value mise uninstall dummy@1.0.0 2>&1" "CALLER="
+(cd a && CALLER_SECRET=caller-private-value mise install)
+assert_not_contains "cd b && CALLER_SECRET=caller-private-value mise uninstall dummy@1.0.0 2>&1" "caller-private-value"

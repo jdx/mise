@@ -660,8 +660,12 @@ async fn hook_env(
         });
     let mut env_remove = BTreeSet::new();
     let (mut env_paths, mut env_paths_append) = (vec![], vec![]);
+    let mut redactions = config.redaction_keys();
+    let mut redaction_exclusions = BTreeSet::new();
     match config.env_results().await {
         Ok(results) => {
+            redactions.extend(results.redactions.iter().cloned());
+            redaction_exclusions.extend(results.redaction_exclusions.iter().cloned());
             for (key, (value, _)) in results.env.clone() {
                 vars.entry(key).or_insert(value);
             }
@@ -719,16 +723,23 @@ async fn hook_env(
             }
             // Ahead of the others, as in `final_env`.
             env_paths.splice(0..0, results.env_paths);
-            // `redact = true` values must not show in the command's output.
-            config.add_redactions_excluding(
-                results.redactions,
-                &vars,
-                &results.redaction_exclusions,
-            );
+            redactions.extend(results.redactions);
+            redaction_exclusions.extend(results.redaction_exclusions);
             env_paths_append.extend(results.env_paths_append);
         }
         Err(err) => warn!("uninstall hook: skipping env that needs tools: {err:#}"),
     }
+
+    // `redact = true` values must not show in the command's output, including those it
+    // inherits: a `required` or `default` entry leaves the caller's value in place.
+    let mut seen = std::env::vars_os()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .collect::<BTreeMap<String, String>>();
+    seen.extend(vars.clone());
+    for key in &env_remove {
+        remove_var(&mut seen, key);
+    }
+    config.add_redactions_excluding(redactions, &seen, &redaction_exclusions);
 
     let mut path_env = PathEnv::new();
     for path in env_paths
