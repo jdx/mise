@@ -175,7 +175,10 @@ pub fn register() {
     host::register(Host {
         config: || Box::pin(async { Ok(Config::get().await? as Arc<dyn BootstrapConfig>) }),
         reload_config: || {
-            Box::pin(async { Ok(Config::reset().await? as Arc<dyn BootstrapConfig>) })
+            Box::pin(async {
+                config::forget_tracked_parses();
+                Ok(Config::reset().await? as Arc<dyn BootstrapConfig>)
+            })
         },
         loaded_config: || config::is_loaded().then(|| Config::get_() as Arc<dyn BootstrapConfig>),
         environments_for_config_path: config::environments_for_config_path,

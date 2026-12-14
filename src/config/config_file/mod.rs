@@ -1818,6 +1818,13 @@ pub(crate) fn is_persisted_ignored(path: &Path) -> bool {
     }
 }
 
+/// Whether `path`, which may not be resolvable, is recorded in the persisted ignore list.
+/// [`is_persisted_ignored`] counts every unresolvable path as ignored; this finds only an
+/// entry recorded for the path as written.
+pub(crate) fn is_recorded_ignored(path: &Path) -> bool {
+    is_canonical_path_persisted_ignored(&record_identity(path))
+}
+
 /// [`is_persisted_ignored`] for a path that is already canonical.
 fn is_canonical_path_persisted_ignored(path: &Path) -> bool {
     static ONCE: Once = Once::new();

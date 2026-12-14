@@ -166,11 +166,11 @@ import os, pty, sys
 pid, fd = pty.fork()
 if pid == 0:
     os.execvp("mise", ["mise", "bootstrap", "packages", "prune", "--manager", sys.argv[1]])
+# the second argument is a command to run while the prompt is open
 output = b""
 while b"prune " not in output or b"?" not in output:
     output += os.read(fd, 1024)
-with open("mise.toml", "w") as f:
-    f.write('[bootstrap.packages]\n"%s" = "latest"\n' % sys.argv[2])
+os.system(sys.argv[2])
 os.write(fd, b"y")
 try:
     while chunk := os.read(fd, 1024):
@@ -189,11 +189,33 @@ printf '[%s,%s]\n' "$(cat "$metadata/cask/kept-app.json")" "$(cat "$metadata/cas
   >"$metadata/cask.json"
 for case in "brew brew:stray" "brew-cask brew-cask:stray-app"; do
   : >mise.toml
-  # shellcheck disable=SC2086
-  env -u CI MISE_YES=0 python3 confirm.py $case
+  declare="printf '[bootstrap.packages]\\n\"${case#* }\" = \"latest\"\\n' >mise.toml"
+  env -u CI MISE_YES=0 python3 confirm.py "${case% *}" "$declare"
 done
 assert_succeed "test -d $prefix/Cellar/stray/1"
 assert_succeed "test -d $prefix/Caskroom/stray-app"
+
+# root can read and search anything
+if [[ $EUID -ne 0 ]]; then
+  # nor does a config that stops being readable while the prompt is open
+  : >mise.toml
+  assert_fail "env -u CI MISE_YES=0 python3 confirm.py brew 'chmod 000 other/mise.toml'" \
+    "cannot tell what these configs declare"
+  assert_succeed "test -d $prefix/Cellar/stray/1"
+  chmod 644 other/mise.toml
+
+  # an ignored project is not waited for, even once it cannot be searched
+  mkdir ignored
+  echo '[tools]' >ignored/mise.toml
+  (cd ignored && mise ls >/dev/null)
+  chmod 000 ignored
+  assert_fail "mise bootstrap packages prune --manager brew --dry-run" "cannot tell what these configs declare"
+  chmod 755 ignored
+  assert_succeed "mise trust --ignore ignored"
+  chmod 000 ignored
+  assert_succeed "mise bootstrap packages prune --manager brew --dry-run"
+  chmod 755 ignored
+fi
 
 # safe mode ignores project declarations, so nothing can be pruned
 for manager in brew brew-cask fake; do

@@ -1925,10 +1925,9 @@ impl Config {
             }
         }
         // Listed after the configs are read, so one that stops being searchable meanwhile
-        // is not missed by both scans. Only the setting applies here: the persisted ignore
-        // list counts a path it cannot resolve as ignored, which every unreadable one is.
+        // is not missed by both scans.
         for path in Tracker::list_unreadable()? {
-            if !config_file::is_config_ignored_via_setting(&path) && !unread.contains(&path) {
+            if !unreadable_config_is_ignored(&path) && !unread.contains(&path) {
                 unread.push(path);
             }
         }
@@ -4693,6 +4692,17 @@ fn is_default_config_dir_override_filtered(path: &Path) -> bool {
 
 pub(crate) fn config_dir_is_ignored(dir: &Path, include_ignored: bool) -> bool {
     !include_ignored && config_file::is_ignored_via_setting(dir)
+}
+
+/// [`config_path_is_ignored`] for a config that cannot be looked up, where only an ignore
+/// someone asked for counts.
+fn unreadable_config_is_ignored(path: &Path) -> bool {
+    if config_file::is_config_ignored_via_setting(path) {
+        return true;
+    }
+    let recorded = config_file::is_recorded_ignored(path)
+        || (!is_global_config(path) && config_file::is_recorded_ignored(&config_trust_root(path)));
+    recorded && !config_file::is_trusted_via_config_paths(path)
 }
 
 pub(crate) fn config_path_is_ignored(path: &Path, include_ignored: bool) -> bool {
@@ -11967,6 +11977,12 @@ struct TrackedFailure {
 /// Tracked configs whose failed `include` this process has already reported.
 static REPORTED_INCLUDE_FAILURES: Lazy<std::sync::Mutex<HashSet<PathBuf>>> =
     Lazy::new(Default::default);
+/// Read every tracked config again, for a caller that must see it as it is now: a file can
+/// stop being readable, or change, without its size or modification time changing.
+pub(crate) fn forget_tracked_parses() {
+    TRACKED_PARSES.lock().unwrap().clear();
+}
+
 static TRACKED_PARSES: Lazy<std::sync::Mutex<HashMap<PathBuf, TrackedParse>>> =
     Lazy::new(Default::default);
 
