@@ -163,6 +163,7 @@ fn member_decl(group: &SkillDecl, dir: &str, name: &str) -> Option<SkillDecl> {
     let mut decl = SkillDecl::new(name, &group.source, &path, group.git_ref.as_deref()).ok()?;
     decl.path = Some(path);
     decl.version = group.version.clone();
+    decl.exclude = group.exclude.clone();
     decl.dirs = group.dirs.clone();
     Some(decl)
 }

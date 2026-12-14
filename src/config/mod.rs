@@ -1298,6 +1298,20 @@ impl Config {
         self.monorepo_config_root_dirs(Some(filenames))
     }
 
+    /// Whether `[monorepo].config_roots` names anything, an error if part of
+    /// what it names cannot be read. Discovery only warns about such a part and
+    /// goes on without it, which is not enough where every project matters.
+    pub(crate) fn readable_monorepo_config_roots(&self) -> Result<bool> {
+        let Some(config) = find_monorepo_config(&self.config_files) else {
+            return Ok(false);
+        };
+        let patterns = config.monorepo.config_roots.unwrap_or_default();
+        for pattern in &patterns {
+            check_config_root_readable(&config.root, pattern)?;
+        }
+        Ok(!patterns.is_empty())
+    }
+
     /// Resolve `[monorepo].config_roots`.
     ///
     /// `None` matches any existing directory and is used for lockfile migration
@@ -2651,6 +2665,91 @@ fn monorepo_config_root_dirs_for(
         bail!("[monorepo].config_roots did not match any config roots");
     }
     Ok(roots)
+}
+
+/// Fail on a directory of a `config_roots` pattern that is there and cannot be
+/// read. One that is not there holds no project, and what discovery refuses,
+/// a pattern or a match that leads out of the root, is none of its business.
+fn check_config_root_readable(root: &Path, pattern: &str) -> Result<()> {
+    if escapes_config_root(pattern) || pattern.contains("**") {
+        return Ok(());
+    }
+    let canonical_root = root.canonicalize()?;
+    let readable = |dir: &Path| {
+        let outside = match dir.canonicalize() {
+            Ok(dir) => !dir.starts_with(&canonical_root),
+            Err(_) => !follow_links(dir).starts_with(follow_links(root)),
+        };
+        if outside {
+            return Ok(());
+        }
+        match std::fs::read_dir(dir) {
+            Err(err)
+                if !matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Err(err).wrap_err_with(|| {
+                    format!("[monorepo].config_roots: cannot read {}", dir.display())
+                })
+            }
+            _ => Ok(()),
+        }
+    };
+    let literal: PathBuf = Path::new(pattern)
+        .components()
+        .take_while(|part| !part.as_os_str().to_string_lossy().contains('*'))
+        .collect();
+    readable(&root.join(literal))?;
+    if pattern.contains('*')
+        && let Ok(entries) = glob::glob(&root.join(pattern).to_string_lossy())
+    {
+        for entry in entries {
+            match entry {
+                Ok(dir) => readable(&dir)?,
+                Err(err) => readable(err.path())?,
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Where `path` leads, following each link in turn for as long as they can be
+/// read, so that a path that cannot be resolved still says where it is.
+fn follow_links(path: &Path) -> PathBuf {
+    // as many as Linux follows, so that a loop ends
+    const MAX_LINKS: usize = 40;
+    let parts = |path: &Path| {
+        path.components()
+            .map(|part| part.as_os_str().to_owned())
+            .collect_vec()
+    };
+    let mut resolved = PathBuf::new();
+    // the parts still to walk, the next one last
+    let mut rest = parts(path);
+    rest.reverse();
+    let mut links = 0;
+    while let Some(part) = rest.pop() {
+        if part == "." {
+            continue;
+        }
+        // what is resolved holds no link, so this is its parent
+        if part == ".." {
+            resolved.pop();
+            continue;
+        }
+        let next = resolved.join(&part);
+        match std::fs::read_link(&next) {
+            Ok(target) if links < MAX_LINKS => {
+                links += 1;
+                // an absolute target starts over when its root is joined
+                rest.extend(parts(&target).into_iter().rev());
+            }
+            _ => resolved = next,
+        }
+    }
+    resolved
 }
 
 static MONOREPO_LOCKFILE_ROOT_FROM_DIR: Lazy<Mutex<HashMap<PathBuf, Option<PathBuf>>>> =
@@ -7714,6 +7813,15 @@ fn expand_bootstrap_config_roots(root: &Path, patterns: &[String]) -> Result<Vec
     )
 }
 
+fn escapes_config_root(pattern: &str) -> bool {
+    Path::new(pattern).components().any(|component| {
+        matches!(
+            component,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    })
+}
+
 /// Expands safe, single-level config-root patterns for a named config section.
 fn expand_config_roots_inner_for(
     section: &str,
@@ -7737,12 +7845,7 @@ fn expand_config_roots_inner_for(
 
     for pattern in patterns {
         // Reject absolute paths and parent directory escapes.
-        if Path::new(pattern).components().any(|component| {
-            matches!(
-                component,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        }) {
+        if escapes_config_root(pattern) {
             warn!(
                 "[{section}].config_roots: '{}' must be a relative path within the config root",
                 pattern
@@ -11236,6 +11339,36 @@ mod tests;
 
 /// Deliberately not inside the `#[cfg(unix)]` module above: `first_config_file` only inspects
 /// path components, so it behaves the same everywhere and is worth compiling on Windows too.
+#[cfg(all(test, unix))]
+mod follow_links_tests {
+    use std::os::unix::fs::symlink;
+
+    use super::follow_links;
+
+    #[test]
+    fn links_are_followed_from_where_they_really_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("repo/deep/er")).unwrap();
+        // a chain that only leaves the repository on its second link
+        symlink("../hop/inner", root.join("repo/deep/chain")).unwrap();
+        symlink("../outside", root.join("repo/hop")).unwrap();
+        assert_eq!(
+            follow_links(&root.join("repo/deep/chain")),
+            root.join("outside/inner")
+        );
+        // `..` is relative to where an earlier link lands, not to its name
+        symlink("deep/er", root.join("repo/short")).unwrap();
+        symlink("../../there", root.join("repo/deep/er/back")).unwrap();
+        assert_eq!(
+            follow_links(&root.join("repo/short/back")),
+            root.join("repo/there")
+        );
+        symlink("loop", root.join("repo/loop")).unwrap();
+        assert!(follow_links(&root.join("repo/loop/c")).starts_with(root.join("repo")));
+    }
+}
+
 #[cfg(test)]
 mod write_target_tests {
     use super::*;

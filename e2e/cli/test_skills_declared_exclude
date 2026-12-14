@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+
+# `exclude` leaves files out of the skill mise links, while mise.lock pins the
+# files fetched.
+work="$HOME/work"
+git init -q -b main "$work"
+g() {
+  GIT_COMMITTER_DATE="2020-01-01T00:00:00Z" \
+    git -C "$work" -c user.name=t -c user.email=t@example.com "$@"
+}
+for name in pdf web; do
+  mkdir -p "$work/skills/$name/scripts/lib" "$work/skills/$name/refs"
+  printf -- '---\nname: %s\n---\nbody\n' "$name" >"$work/skills/$name/SKILL.md"
+  echo run >"$work/skills/$name/scripts/run.sh"
+  echo util >"$work/skills/$name/scripts/lib/util.sh"
+  echo big >"$work/skills/$name/refs/big.md"
+done
+g add -A
+g commit -qm one
+url="file://$work"
+
+mkdir project
+cd project || exit 1
+git init -q .
+config() {
+  printf '%s\n' '[settings]' 'experimental = true' 'lockfile = true' \
+    '[skills.pdf]' "source = \"git::$url\"" 'ref = "main"' "$@" >mise.toml
+}
+links=.agents/skills
+
+config
+assert_succeed "mise install"
+assert_succeed "mise skills sync"
+assert "cat $links/pdf/scripts/run.sh" "run"
+cp mise.lock mise.lock.whole
+whole=$(mise skills ls --json | jq -r '.[0].path')
+
+# The full copy is not linked while the one without the files is missing.
+config 'exclude = ["scripts/**"]'
+assert_contains "mise skills ls 2>&1" "its excluded files are not left out yet"
+assert_succeed "mise install"
+assert_succeed "mise skills sync"
+assert "test -f $links/pdf/SKILL.md"
+assert "cat $links/pdf/refs/big.md" "big"
+assert_fail "test -e $links/pdf/scripts"
+assert "mise skills ls --json | jq -c '.[0].excluded'" '["scripts/lib/util.sh","scripts/run.sh"]'
+# the lockfile is the same, and so are the files fetched
+assert "cmp mise.lock mise.lock.whole"
+assert "cat $whole/scripts/run.sh" "run"
+
+# A glob that matches nothing is reported.
+config 'exclude = ["nope/**"]'
+assert_contains "mise install 2>&1" 'exclude "nope/**" matches no file'
+# and reported again once the copy is stored
+assert_contains "mise install 2>&1" 'exclude "nope/**" matches no file'
+
+# A patch applies to what is left, and may add a file back.
+mkdir patches
+cat >patches/run.patch <<'PATCH'
+diff --git a/scripts/run.sh b/scripts/run.sh
+new file mode 100644
+--- /dev/null
++++ b/scripts/run.sh
+@@ -0,0 +1 @@
++ours
+PATCH
+config 'exclude = ["scripts", "refs/"]' 'patches = ["patches/run.patch"]'
+assert_succeed "mise install"
+assert_succeed "mise skills sync"
+assert "cat $links/pdf/scripts/run.sh" "ours"
+assert_fail "test -e $links/pdf/scripts/lib"
+assert_fail "test -e $links/pdf/refs"
+assert "mise skills ls --json | jq -c '.[0].excluded'" '["refs/big.md","scripts/lib/util.sh"]'
+
+# The globs of a directory entry apply to each of its skills.
+printf '%s\n' '[settings]' 'experimental = true' \
+  '[skills.all]' "source = \"git::$url\"" 'ref = "main"' 'path = "skills/*"' \
+  'exclude = ["scripts/**"]' >mise.toml
+assert_succeed "mise install"
+assert_succeed "mise skills sync"
+for name in pdf web; do
+  assert "cat $links/$name/refs/big.md" "big"
+  assert_fail "test -e $links/$name/scripts"
+done
+
+# A `path:` skill is linked where it is, so nothing can be left out of it.
+# schema: invalid
+cat >mise.toml <<EOF
+[skills.local]
+source = "path:skills/local"
+exclude = ["scripts/**"]
+EOF
+assert_fail "mise skills ls" "edit the directory instead"
+
+# Projects of a monorepo that share a lock entry each get their own copy when
+# `mise lock` moves it, whatever their `exclude`.
+mkdir -p ../monorepo/packages/a ../monorepo/packages/b
+cd ../monorepo || exit 1
+git init -q .
+printf '%s\n' 'monorepo_root = true' '[settings]' 'experimental = true' \
+  '[monorepo]' 'lockfile = true' 'config_roots = ["packages/*"]' >mise.toml
+for package in a:scripts b:refs; do
+  printf '%s\n' '[skills.pdf]' "source = \"git::$url\"" 'ref = "main"' \
+    "exclude = [\"${package#*:}\"]" >"packages/${package%:*}/mise.toml"
+done
+assert_succeed "mise lock"
+echo two >>"$work/skills/pdf/SKILL.md"
+g commit -qam two
+assert_succeed "mise lock --bump"
+for package in a b; do
+  assert_not_contains "cd packages/$package && mise skills ls 2>&1" "are not left out yet"
+  assert_contains "cd packages/$package && cat \"\$(mise skills ls --json | jq -r '.[0].path')/SKILL.md\"" "two"
+done
+
+# `mise skills upgrade` in one project makes the other's copy too.
+each_has() {
+  for package in a b; do
+    assert_contains "cd packages/$package && cat \"\$(mise skills ls --json | jq -r '.[] | select(.name == \"pdf\") | .path')/SKILL.md\"" "$1"
+  done
+}
+echo three >>"$work/skills/pdf/SKILL.md"
+g commit -qam three
+assert_succeed "cd packages/a && mise skills upgrade pdf"
+each_has three
+
+# A project that cannot be read stops the upgrade, as its copy could not be made.
+cp packages/b/mise.toml b.toml
+echo '[skills' >packages/b/mise.toml
+echo more >>"$work/skills/pdf/SKILL.md"
+g commit -qam more
+cp mise.lock mise.lock.before
+assert_fail "cd packages/a && mise skills upgrade pdf" "could not upgrade"
+assert "cmp mise.lock mise.lock.before"
+mv b.toml packages/b/mise.toml
+
+# So does a `config_roots` that finds none of them, unlike leaving it out.
+cp mise.toml root.toml
+sed 's|packages/\*|missing/*|' root.toml >mise.toml
+assert_fail "cd packages/a && mise skills upgrade pdf" "did not match any config roots"
+assert "cmp mise.lock mise.lock.before"
+mv root.toml mise.toml
+
+# And one of several that cannot be read, which discovery only warns about.
+cp mise.toml root.toml
+ln -s loop loop
+sed 's|\["packages/\*"\]|["packages/*", "loop/c"]|' root.toml >mise.toml
+assert_fail "cd packages/a && mise skills upgrade pdf" "cannot read"
+assert "cmp mise.lock mise.lock.before"
+mv root.toml mise.toml
+rm loop
+
+# What discovery itself skips does not stop it: a pattern it refuses, or a
+# match that leads out of the monorepo.
+cp mise.toml root.toml
+mkdir ../outside
+chmod 000 ../outside
+ln -s ../../outside packages/z
+sed 's|\["packages/\*"\]|["packages/*", "../outside", "packages/**"]|' root.toml >mise.toml
+assert_succeed "cd packages/a && mise skills upgrade pdf"
+each_has more
+# nor one that cannot be resolved because of what is out there
+rm packages/z
+ln -s ../../outside/inner packages/z
+echo again >>"$work/skills/pdf/SKILL.md"
+g commit -qam again
+assert_succeed "cd packages/a && mise skills upgrade pdf"
+each_has again
+# even where the link leaves the monorepo only through a second one
+rm packages/z
+mkdir links
+ln -s ../../outside links/hop
+ln -s ../links/hop/inner packages/z
+echo chain >>"$work/skills/pdf/SKILL.md"
+g commit -qam chain
+assert_succeed "cd packages/a && mise skills upgrade pdf"
+each_has chain
+chmod 755 ../outside
+rm -r packages/z links
+mv root.toml mise.toml
+
+# The same for a directory entry that both projects take.
+for package in a:scripts b:refs; do
+  printf '%s\n' '[skills.all]' "source = \"git::$url\"" 'ref = "main"' 'path = "skills/*"' \
+    "exclude = [\"${package#*:}\"]" >"packages/${package%:*}/mise.toml"
+done
+assert_succeed "mise lock"
+echo four >>"$work/skills/pdf/SKILL.md"
+g commit -qam four
+assert_succeed "cd packages/a && mise skills upgrade all"
+each_has four
+
+# It stops as well where part of `config_roots` cannot be read.
+echo five >>"$work/skills/pdf/SKILL.md"
+g commit -qam five
+cp mise.lock mise.lock.before
+ln -s loop loop
+sed 's|\["packages/\*"\]|["packages/*", "loop/c"]|' mise.toml >loop.toml
+mv loop.toml mise.toml
+assert_fail "cd packages/a && mise skills upgrade all" "could not upgrade"
+assert "cmp mise.lock mise.lock.before"
