@@ -1948,13 +1948,13 @@ fn epoch_secs() -> u64 {
 }
 
 fn rfc3339_in(from_now: Duration) -> String {
-    let at = chrono::Utc::now() + chrono::Duration::from_std(from_now).unwrap_or_default();
-    at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    let at = jiff::Timestamp::now() + jiff::SignedDuration::try_from(from_now).unwrap_or_default();
+    format!("{at:.0}")
 }
 
 fn rfc3339_ago(ago: Duration) -> String {
-    let at = chrono::Utc::now() - chrono::Duration::from_std(ago).unwrap_or_default();
-    at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    let at = jiff::Timestamp::now() - jiff::SignedDuration::try_from(ago).unwrap_or_default();
+    format!("{at:.0}")
 }
 
 #[derive(Clone, Copy)]

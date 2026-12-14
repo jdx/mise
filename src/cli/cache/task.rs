@@ -2,7 +2,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytesize::ByteSize;
-use chrono::{DateTime, SecondsFormat, Utc};
 use comfy_table::Row;
 use eyre::{Result, bail};
 use itertools::Itertools;
@@ -155,7 +154,7 @@ pub(super) async fn resolve_tasks(task_spec: &str) -> Result<(Arc<Config>, Vec<T
 fn format_timestamp(timestamp: u64) -> String {
     i64::try_from(timestamp)
         .ok()
-        .and_then(|timestamp| DateTime::<Utc>::from_timestamp(timestamp, 0))
-        .map(|timestamp| timestamp.to_rfc3339_opts(SecondsFormat::Secs, true))
+        .and_then(|timestamp| jiff::Timestamp::from_second(timestamp).ok())
+        .map(|timestamp| format!("{timestamp:.0}"))
         .unwrap_or_else(|| "unknown".to_string())
 }

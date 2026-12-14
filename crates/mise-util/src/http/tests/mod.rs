@@ -1459,3 +1459,39 @@ async fn test_linked_download_waits_while_its_staged_file_is_in_use() {
 
     *cas::TEST_ROOT.lock().unwrap() = None;
 }
+
+#[test]
+fn last_modified_is_strong_only_a_minute_before_the_response() {
+    let date = "Mon, 14 Dec 2026 12:00:00 GMT";
+    assert!(is_strong_last_modified(
+        "Mon, 14 Dec 2026 11:59:00 GMT",
+        date
+    ));
+    assert!(is_strong_last_modified(
+        "Mon, 14 Dec 2026 06:59:00 -0500",
+        date
+    ));
+    assert!(!is_strong_last_modified(
+        "Mon, 14 Dec 2026 11:59:01 GMT",
+        date
+    ));
+    assert!(!is_strong_last_modified(
+        "Mon, 14 Dec 2026 12:00:00 GMT",
+        date
+    ));
+    // A date still ahead of this clock is never a validator.
+    assert!(!is_strong_last_modified(
+        "Thu, 01 Jan 2099 00:00:00 GMT",
+        "Fri, 02 Jan 2099 00:00:00 GMT"
+    ));
+    assert!(!is_strong_last_modified("not a date", date));
+    assert!(!is_strong_last_modified(
+        "Mon, 14 Dec 2026 11:00:00 GMT",
+        "soon"
+    ));
+    // The day of the week has to match the date.
+    assert!(!is_strong_last_modified(
+        "Tue, 14 Dec 2026 11:00:00 GMT",
+        date
+    ));
+}

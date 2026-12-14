@@ -10,10 +10,6 @@ include = ["src/**/*"]
 [dependencies]
 async-trait = "0.1"
 base64 = "0.23"
-chrono = { version = "0.4", default-features = false, features = [
-  "std",
-  "clock",
-] }
 eyre = "0.6"
 flate2 = "1"
 fslock = "0.2"
@@ -21,6 +17,7 @@ futures-util = "0.3"
 glob = "0.3"
 hex = "0.4"
 jdx-tar = "1"
+jiff = "1"
 log = "0.4"
 calm_io = "0.1"
 mise-settings = { path = "../mise-settings", version = "2026" }

@@ -139,7 +139,9 @@ pub(super) fn write_homebrew_metadata(
     version: &str,
     on_request: bool,
 ) -> Result<()> {
-    let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S%.3f").to_string();
+    let timestamp = jiff::Timestamp::now()
+        .strftime("%Y%m%d%H%M%S%.3f")
+        .to_string();
     // Built beside `.metadata` and renamed into place, so a failed write never
     // leaves a bare `.metadata` that would read as Homebrew ownership.
     let stage = token_dir.join(format!(
@@ -175,7 +177,7 @@ fn install_time(version_dir: &Path) -> i64 {
         .ok()
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or_else(
-            || chrono::Utc::now().timestamp(),
+            || jiff::Timestamp::now().as_second(),
             |age| age.as_secs() as i64,
         )
 }

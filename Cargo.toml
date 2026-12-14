@@ -112,10 +112,6 @@ aws-sdk-s3 = { version = "1", default-features = false, features = [
 base64 = "0.23"
 bytesize = "2"
 calm_io = "0.1"
-chrono = { version = "0.4", default-features = false, features = [
-  "std",
-  "clock",
-] }
 usage_rs = { package = "usage-rs", version = "7.0", features = [
   "completions",
   "config",

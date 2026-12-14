@@ -175,24 +175,20 @@ async fn check_disabled_dotfiles() -> Option<DotfilesDiagnosis> {
 /// success. `None` when nothing is known.
 fn sync_failure_duration(
     status: &crate::system::history::sync::run::SyncStatus,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
 ) -> Option<u64> {
     let since = status
         .failing_since
         .as_deref()
-        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .and_then(|at| at.parse::<jiff::Timestamp>().ok())
         .or_else(|| {
             [&status.last_fetch, &status.last_publish]
                 .into_iter()
                 .flatten()
-                .filter_map(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                .filter_map(|at| at.parse::<jiff::Timestamp>().ok())
                 .max()
         })?;
-    Some(
-        (now - since.with_timezone(&chrono::Utc))
-            .num_seconds()
-            .max(0) as u64,
-    )
+    Some(now.duration_since(since).as_secs().max(0) as u64)
 }
 
 enum SystemLoginShellDiagnosis {
@@ -1071,7 +1067,7 @@ impl Doctor {
                 )
                 .map(|d| d.as_secs())
                 .unwrap_or(900);
-                let failing_for = sync_failure_duration(&status, chrono::Utc::now());
+                let failing_for = sync_failure_duration(&status, jiff::Timestamp::now());
                 // a single failed attempt is transient; a repository that has
                 // not answered for a few fetch intervals is a problem
                 if failing_for.is_some_and(|secs| secs > fetch_interval.saturating_mul(3)) {
@@ -2059,15 +2055,15 @@ mod tests {
 
     use crate::system::history::sync::run::SyncStatus;
 
-    fn ago(now: chrono::DateTime<chrono::Utc>, secs: i64) -> Option<String> {
-        Some((now - chrono::Duration::seconds(secs)).to_rfc3339())
+    fn ago(now: jiff::Timestamp, secs: i64) -> Option<String> {
+        Some((now - jiff::SignedDuration::from_secs(secs)).to_string())
     }
 
     #[test]
     fn a_failure_run_is_measured_from_its_start() {
         // the fetch is stamped before a publication can fail, so a repository
         // whose publications keep failing still has a recent fetch
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let status = SyncStatus {
             failing_since: ago(now, 100),
             last_fetch: ago(now, 10),
@@ -2078,7 +2074,7 @@ mod tests {
 
     #[test]
     fn an_origin_that_never_worked_still_counts() {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let status = SyncStatus {
             failing_since: ago(now, 30),
             ..Default::default()
@@ -2088,7 +2084,7 @@ mod tests {
 
     #[test]
     fn an_older_record_falls_back_to_the_last_success() {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let status = SyncStatus {
             last_publish: ago(now, 50),
             last_fetch: ago(now, 80),

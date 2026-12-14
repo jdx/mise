@@ -1059,7 +1059,7 @@ impl Store {
             .next()
             .and_then(|seconds| seconds.parse().ok())
             .unwrap_or(0);
-        let age = chrono::Utc::now().timestamp().saturating_sub(started);
+        let age = jiff::Timestamp::now().as_second().saturating_sub(started);
         if age < 0 || age as u64 > window.as_secs() {
             return Ok(None);
         }

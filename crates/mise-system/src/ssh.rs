@@ -774,7 +774,9 @@ pub fn requests_from_config(config: &Config) -> Result<SshRequests> {
     read_current_keys(&mut requests.authorized_keys)?;
     // Milliseconds keep two quick applies apart; apply still refuses to
     // replace a backup that exists.
-    let backup_suffix = chrono::Local::now().format("%Y%m%dT%H%M%S%.3f").to_string();
+    let backup_suffix = jiff::ZonedDateTime::now()
+        .strftime("%Y%m%dT%H%M%S%.3f")
+        .to_string();
     for request in &mut requests.authorized_keys {
         request.compute(&backup_suffix);
     }

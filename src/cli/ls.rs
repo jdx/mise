@@ -1,5 +1,4 @@
 use crate::semver::version_sort_key;
-use chrono::{DateTime, SecondsFormat, Utc};
 use comfy_table::{Attribute, Cell, Color};
 use eyre::{Result, ensure};
 use indexmap::IndexMap;
@@ -820,8 +819,8 @@ async fn json_tool_version_from(
 fn format_timestamp(timestamp: u64) -> String {
     i64::try_from(timestamp)
         .ok()
-        .and_then(|timestamp| DateTime::<Utc>::from_timestamp(timestamp, 0))
-        .map(|timestamp| timestamp.to_rfc3339_opts(SecondsFormat::Secs, true))
+        .and_then(|timestamp| jiff::Timestamp::from_second(timestamp).ok())
+        .map(|timestamp| format!("{timestamp:.0}"))
         .unwrap_or_else(|| "unknown".to_string())
 }
 
