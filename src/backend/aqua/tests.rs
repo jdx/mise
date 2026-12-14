@@ -2851,3 +2851,30 @@ fn an_undatable_tag_hides_every_tag_of_its_version() {
     });
     assert_eq!(tags, vec![tag("v2.0.0")]);
 }
+
+#[test]
+fn every_tag_of_a_version_takes_its_newest_date() {
+    let tag = |name: &str, date: Option<&str>| (name.to_string(), date.map(String::from), None);
+    let old = Some("2020-01-01T00:00:00Z");
+    let new = Some("2026-01-01T00:00:00Z");
+    let mut tags = vec![
+        tag("1.0.0", old),
+        tag("v1.0.0", new),
+        tag("2.0.0", old),
+        tag("v2.0.0", None),
+        tag("3.0.0", old),
+    ];
+    date_versions_by_newest_tag(&mut tags, |tag| {
+        Some(tag.trim_start_matches('v').to_string())
+    });
+    assert_eq!(
+        tags,
+        vec![
+            tag("1.0.0", new),
+            tag("v1.0.0", new),
+            tag("2.0.0", None),
+            tag("v2.0.0", None),
+            tag("3.0.0", old),
+        ]
+    );
+}
