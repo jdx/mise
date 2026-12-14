@@ -121,7 +121,8 @@ assert_contains "grep '\"POST\"' $API_LOG" '"head": "mise/upgrade"'
 assert_contains "grep '\"POST\"' $API_LOG" '"base": "main"'
 assert_contains "grep '\"POST\"' $API_LOG" '"title": "Upgrade dummy to 2.0.0"'
 assert_contains "grep '\"POST\"' $API_LOG" '| dummy | 1.0.0 | 2.0.0 |'
-assert_contains "grep '\"POST\"' $API_LOG" "- \`mise.lock\`"
+assert_contains "grep '\"POST\"' $API_LOG" '### Files'
+assert_contains "grep '\"POST\"' $API_LOG" 'mise.lock'
 
 # A second run updates the open pull request.
 assert_contains "mise upgrade --bump --pr --pr-title 'chore(deps): upgrade tools'" "https://github.example/acme/app/pull/1"
