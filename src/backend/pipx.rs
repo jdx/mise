@@ -914,6 +914,7 @@ impl Backend for PIPXBackend {
                 );
                 tv.uv_lock = None;
                 tv.uv_python = None;
+                tv.uv_graph_unavailable = !PipxOptions::new(&request_options).has_index_options();
             }
         }
         reset_selected_python_install_path(&mut tv)?;
