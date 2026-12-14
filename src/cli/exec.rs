@@ -574,8 +574,11 @@ impl Exec {
             .or_else(|| env::var(crate::shims::ACTIVE_WRAPPERS_ENV).ok());
         if sandbox.is_active() {
             env = sandbox.filter_env(&env);
-            if let Some(active_wrappers) = active_wrappers {
-                env.insert(crate::shims::ACTIVE_WRAPPERS_ENV.into(), active_wrappers);
+            if let Some(active_wrappers) = &active_wrappers {
+                env.insert(
+                    crate::shims::ACTIVE_WRAPPERS_ENV.into(),
+                    active_wrappers.clone(),
+                );
             }
         }
         // The grants go in after the sandbox filter: under deny-env it copies allow_env names
@@ -643,7 +646,15 @@ impl Exec {
 
         // The shim of a wrapper this config does not have is another project's. Looking the
         // program up without it finds what `mise x` runs when that shim was never written.
-        let skip_wrapper_dirs = !config_wraps_command(&config, &ts, &program)?;
+        // A wrapper that is already running would skip itself, after searching again without
+        // the project's directories, so a wrapper naming itself looks past its own shim.
+        let is_running = active_wrappers.as_deref().is_some_and(|active| {
+            crate::shims::lists_command_wrapper(
+                active,
+                crate::shims::command_name_without_exe_suffix(&program),
+            )
+        });
+        let skip_wrapper_dirs = is_running || !config_wraps_command(&config, &ts, &program)?;
         time!("exec");
         // shell_body_mode: true only for the `-c`/`--command` path, where
         // parse_command synthesized `shell + [flags.., body]`. A positional
