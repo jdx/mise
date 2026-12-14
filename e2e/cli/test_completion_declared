@@ -268,6 +268,24 @@ assert "mise -C registry-default completion bash --tool kubectl" "complete -W 'c
 # Like the table, the registry's completions are experimental.
 assert_not_contains "MISE_EXPERIMENTAL=0 mise -C registry-default hook-env -s bash --force 2>&1" "__mise_complete_kubectl"
 assert_fail "MISE_EXPERIMENTAL=0 mise -C registry-default completion bash --tool kubectl" "mise does not know the bash completion"
+# The registry's entry is for its own tool. Where another tool provides the
+# command, there is no script to print for it, so no loader either.
+mkdir -p registry-shadowed impostor-1.0.0/bin
+cp kubectl-1.0.0/bin/kubectl impostor-1.0.0/bin/kubectl
+mise link "http:impostor@1.0.0" "$PWD/impostor-1.0.0"
+cat >registry-shadowed/mise.toml <<'EOF'
+[tools]
+"http:impostor" = "1.0.0"
+kubectl = "1.0.0"
+EOF
+assert_not_contains "mise -C registry-shadowed hook-env -s bash --force" "__mise_complete_kubectl"
+cat >registry-shadowed/mise.toml <<'EOF'
+[tools]
+kubectl = "1.0.0"
+"http:impostor" = "1.0.0"
+EOF
+assert_contains "mise -C registry-shadowed hook-env -s bash --force" "__mise_complete_kubectl"
+
 # The config has the last word over the registry.
 cat >registry-replaced/mise.toml <<'EOF'
 [tools]
