@@ -940,21 +940,37 @@ static IMPLICITLY_TRUST_ACTIVE_CONFIG: AtomicBool = AtomicBool::new(false);
 /// Set when the first word of the command line was taken for a task name, as in `mise build`.
 static TASK_SHORTHAND: AtomicBool = AtomicBool::new(false);
 
-/// The roots this command trusted without asking, because it implied trust.
+/// The roots this command trusted without asking, because it implied trust, each as its record
+/// holds it, so taking the trust back does not follow a link put at the path since.
 static IMPLICIT_GRANTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 pub fn set_task_shorthand(shorthand: bool) {
     TASK_SHORTHAND.store(shorthand, Ordering::Relaxed);
 }
 
-/// Takes back the trust a task shorthand implied, for a word that turned out to name no task,
-/// such as a mistyped command. Trust from before the command stays.
-pub fn revoke_shorthand_trust() {
+/// Keeps the trust a task shorthand implied: the word named a task, or a command to run.
+pub fn confirm_task_shorthand() {
+    TASK_SHORTHAND.store(false, Ordering::Relaxed);
+}
+
+/// Takes back, when dropped, the trust a task shorthand implied, unless
+/// [`confirm_task_shorthand`] was called: the word named no task, as with a mistyped command, or
+/// mise failed before it could tell. Trust from before the command stays.
+#[must_use]
+pub struct ShorthandTrustGuard;
+
+impl Drop for ShorthandTrustGuard {
+    fn drop(&mut self) {
+        revoke_shorthand_trust();
+    }
+}
+
+fn revoke_shorthand_trust() {
     if !TASK_SHORTHAND.load(Ordering::Relaxed) {
         return;
     }
     for root in std::mem::take(&mut *IMPLICIT_GRANTS.lock().unwrap()) {
-        if let Err(err) = untrust(&root) {
+        if let Err(err) = untrust_recorded(&root) {
             warn!("could not untrust {}: {err:#}", display_path(&root));
         }
     }
@@ -1039,7 +1055,10 @@ pub fn trust_active_config() -> Result<()> {
         if !is_trusted(&config_root) {
             trust(&config_root)?;
             granted_by_this_command(&config_root);
-            IMPLICIT_GRANTS.lock().unwrap().push(config_root);
+            IMPLICIT_GRANTS
+                .lock()
+                .unwrap()
+                .push(record_identity(&config_root));
             newly_trusted = true;
         }
     }
@@ -1175,7 +1194,10 @@ pub fn trust_check(path: &Path) -> eyre::Result<()> {
         let config_root = config_trust_root(path);
         if implicit_trust_may_record(path, &config_root) {
             if !is_trusted(&config_root) {
-                IMPLICIT_GRANTS.lock().unwrap().push(config_root.clone());
+                IMPLICIT_GRANTS
+                    .lock()
+                    .unwrap()
+                    .push(record_identity(&config_root));
             }
             trust_and_reload_settings(&config_root)?;
             return Ok(());

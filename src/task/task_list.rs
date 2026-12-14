@@ -720,9 +720,7 @@ pub async fn get_task_lists(
             let prompts = is_default_task && prompt && console::user_attended_stderr();
             if !prompts {
                 let found = if globals == GlobalTasks::Include {
-                    err_no_task(config, &t, effective_context.as_ref())
-                        .await
-                        .inspect_err(|_| crate::config::config_file::revoke_shorthand_trust())?
+                    err_no_task(config, &t, effective_context.as_ref()).await?
                 } else {
                     err_no_scoped_task(config, &t, &all_tasks, globals)?
                 };

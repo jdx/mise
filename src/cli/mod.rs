@@ -531,7 +531,9 @@ impl Commands {
         }
         matches!(self, Self::Daemons(cmd) if cmd.starts())
             || matches!(self, Self::Run(cmd) if !cmd.only_prints_help() && !cmd.asks_task_help())
-            || matches!(self, Self::Watch(cmd) if !cmd.only_prints_help() && !cmd.shows_manual())
+            || matches!(self, Self::Watch(cmd) if !cmd.only_prints_help()
+                && !cmd.asks_task_help()
+                && !cmd.shows_manual())
             || matches!(self, Self::Exec(_) | Self::Install(_))
     }
 
@@ -1289,6 +1291,7 @@ impl Cli {
         }
         config_file::set_implicitly_trust_active_config(cli.implicitly_trusts_active_config());
         config_file::set_task_shorthand(naked_run || cli.task.is_some());
+        let _shorthand_trust = config_file::ShorthandTrustGuard;
         config_file::set_command_origin(
             cli.command
                 .as_ref()
@@ -1534,6 +1537,7 @@ impl Cli {
                         allow_env: vec![],
                     })));
                 } else if let Some(cmd) = external::COMMANDS.get(&task) {
+                    config_file::confirm_task_shorthand();
                     external::execute(
                         &task.into(),
                         cmd.clone(),
@@ -1546,8 +1550,6 @@ impl Cli {
                     return Err(request_exit(0));
                 }
             }
-            // Only a word taken for a task gets here, and it named none.
-            config_file::revoke_shorthand_trust();
             if let Some(page) = render_page(Cli::spec(), Cli::command(), false) {
                 miseprint!("{page}")?;
             }

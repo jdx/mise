@@ -32,6 +32,7 @@ for cmd in \
   "mise install --dry-run-code" \
   "mise watch --manual" \
   "mise watch build --manual" \
+  "mise watch build arg --help" \
   "mise -q -E prod ls" \
   "mise -qE prod ls"; do
   eval "$cmd" >/dev/null 2>&1 || true
@@ -65,6 +66,12 @@ echo "=== nor is a word that names no task ==="
 assert_fail_contains "mise lsit 2>&1" "lsit"
 assert_fail "mise nosuchtask"
 assert_fail "mise nosuchtask -- arg"
+assert_contains "mise trust --show" "untrusted"
+
+echo "=== nor is a shorthand that fails before mise can tell what it names ==="
+# `:task` needs a monorepo, which fails before the task lookup
+assert_fail "mise :nosuchtask"
+assert_fail "mise :nosuchtask -- arg"
 assert_contains "mise trust --show" "untrusted"
 
 echo "=== running a task still trusts, also with --help after -- ==="

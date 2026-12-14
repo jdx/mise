@@ -1540,6 +1540,8 @@ impl Run {
         if !self.affected {
             retain_tagged(&config, &mut task_list, &self.tag, &args, self.no_cache).await?;
         }
+        // The command line named tasks, so a shorthand's trust stands.
+        crate::config::config_file::confirm_task_shorthand();
         // Nothing was affected, so there is nothing to install tools or dependencies for.
         if self.affected_json || (self.affected && task_list.is_empty()) {
             return Ok(());

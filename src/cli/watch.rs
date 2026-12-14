@@ -107,6 +107,16 @@ impl Watch {
         self.watchexec.manual
     }
 
+    /// Whether the task's arguments ask for its help, which watches and runs only that.
+    pub(crate) fn asks_task_help(&self) -> bool {
+        let before_separator = self
+            .args
+            .split(|arg| arg == "--")
+            .next()
+            .unwrap_or_default();
+        crate::cli::run::is_task_help(before_separator)
+    }
+
     /// `mise watch -- --help` prints this command's own help and runs nothing the project defines.
     pub(crate) fn only_prints_help(&self) -> bool {
         matches!(self.task.as_deref(), Some("-h" | "--help"))
