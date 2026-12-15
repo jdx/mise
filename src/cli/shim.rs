@@ -727,22 +727,37 @@ async fn which_shim(
 /// What a `PATH` entry holds under the name a shim passes on.
 #[derive(Debug, PartialEq)]
 enum FallbackEntry {
-    /// A directory of mise's, or a shim of mise's in another directory.
+    /// A shim of mise's: a lookup of the name that reaches it runs mise.
     Mise,
     Program(PathBuf),
+    /// Nothing of that name, or a directory of mise's without it.
     Missing,
 }
 
 /// The program a shim passes the command on to when no tool provides it: an executable of the
 /// same name on `PATH` that does not lead back to mise.
+///
+/// A shim run by name runs because nothing earlier on `PATH` took the command. A shim run by its
+/// path was handed the command by something, often a program earlier on `PATH` that found the shim
+/// with `command -v` and execs it. Either way a program that a lookup of the name passes before
+/// it reaches mise's shim is not the next one: it would be handed the command it has just passed
+/// on, and the two would pass it back and forth. Such a program is still better than an error, so
+/// it is the last resort.
+///
+/// The lookup is on this process's `PATH`, which `mise x` and tasks reorder (the command wrapper
+/// directory goes first), while the programs are searched for on the inherited one.
 fn system_fallback_bin(bin_name: &str) -> Option<PathBuf> {
     let mise_bin = file::canonicalize_or_self(&env::MISE_BIN);
     let shims = file::ShimsDirs::current();
-    let entries = env::PATH.iter().map(|dir| {
-        if shims.contains(dir) || file::is_command_wrapper_dir(dir) {
-            return FallbackEntry::Mise;
-        }
+    let entry = |dir: &Path| {
         let bin = dir.join(bin_name);
+        if shims.contains(dir) || file::is_command_wrapper_dir(dir) {
+            return if bin.exists() {
+                FallbackEntry::Mise
+            } else {
+                FallbackEntry::Missing
+            };
+        }
         if !bin.is_file() || !file::is_executable(&bin) {
             FallbackEntry::Missing
         } else if file::is_active_mise_shim(&bin)
@@ -753,73 +768,85 @@ fn system_fallback_bin(bin_name: &str) -> Option<PathBuf> {
         } else {
             FallbackEntry::Program(bin)
         }
-    });
-    next_program(entries)
+    };
+    let passed: HashSet<_> = env::PATH_NON_PRISTINE
+        .iter()
+        .take_while(|dir| entry(dir) != FallbackEntry::Mise)
+        .map(|dir| lookup_key(dir))
+        .collect();
+    next_program(
+        env::PATH
+            .iter()
+            .map(|dir| (entry(dir), passed.contains(&lookup_key(dir)))),
+    )
 }
 
-/// The first program after the first entry of mise's, then the first one before it.
-///
-/// A shim run by name runs because nothing earlier on `PATH` took the command. A shim run by its
-/// path was handed the command by something, often a program earlier on `PATH` that found the shim
-/// with `command -v` and execs it. Either way the next program is the one after mise's entry:
-/// one before it would be handed the command it has just passed on, and the two would pass it back
-/// and forth. A program before it is still better than an error, so look there last.
-///
-/// Entries are looked at in order and no further than the program chosen: a `PATH` entry can be a
-/// slow mount.
-fn next_program(entries: impl IntoIterator<Item = FallbackEntry>) -> Option<PathBuf> {
-    let mut before = None;
-    let mut after_mise = false;
-    for entry in entries {
-        match entry {
-            FallbackEntry::Mise => after_mise = true,
-            FallbackEntry::Program(bin) if after_mise => return Some(bin),
-            FallbackEntry::Program(bin) => {
-                before.get_or_insert(bin);
+/// The first program a lookup did not pass over on its way to mise's shim, else the first one it
+/// did. Entries are looked at in order and no further than the program chosen: a `PATH` entry can
+/// be a slow mount.
+fn next_program(entries: impl IntoIterator<Item = (FallbackEntry, bool)>) -> Option<PathBuf> {
+    let mut last_resort = None;
+    for (entry, passed) in entries {
+        if let FallbackEntry::Program(bin) = entry {
+            if !passed {
+                return Some(bin);
             }
-            FallbackEntry::Missing => {}
+            last_resort.get_or_insert(bin);
         }
     }
-    before
+    last_resort
 }
 
 #[cfg(test)]
 mod fallback_order_tests {
-    use super::FallbackEntry::{Mise, Missing, Program};
+    use super::FallbackEntry::{self, Mise, Missing, Program};
     use super::next_program;
     use std::path::PathBuf;
 
-    fn program(dir: &str) -> super::FallbackEntry {
+    fn program(dir: &str) -> FallbackEntry {
         Program(PathBuf::from(dir))
     }
 
     #[test]
-    fn a_program_after_the_shim_wins_over_one_before_it() {
-        let entries = vec![program("/wrapper"), Mise, Missing, program("/usr/bin")];
+    fn a_program_after_the_shim_wins_over_one_passed_over() {
+        let entries = [
+            (program("/wrapper"), true),
+            (Mise, false),
+            (Missing, false),
+            (program("/usr/bin"), false),
+        ];
         assert_eq!(next_program(entries), Some(PathBuf::from("/usr/bin")));
     }
 
     #[test]
-    fn a_program_before_the_shim_is_the_last_resort() {
-        let entries = vec![Missing, program("/wrapper"), Mise, Missing];
+    fn a_program_passed_over_is_the_last_resort() {
+        let entries = [
+            (Missing, true),
+            (program("/wrapper"), true),
+            (program("/other"), true),
+            (Mise, false),
+        ];
         assert_eq!(next_program(entries), Some(PathBuf::from("/wrapper")));
     }
 
     #[test]
-    fn the_first_entry_of_mises_sets_the_start() {
-        let entries = vec![program("/a"), Mise, program("/b"), Mise, program("/c")];
-        assert_eq!(next_program(entries), Some(PathBuf::from("/b")));
-    }
-
-    #[test]
-    fn without_an_entry_of_mises_path_order_holds() {
-        let entries = vec![Missing, program("/wrapper"), program("/usr/bin")];
-        assert_eq!(next_program(entries), Some(PathBuf::from("/wrapper")));
+    fn a_program_ahead_of_the_shims_wins_when_the_lookup_did_not_pass_it() {
+        // `mise x` puts the command wrapper directory first, so the lookup reached mise before
+        // `~/.cargo/bin`, which the inherited PATH lists ahead of the shims directory.
+        let entries = [
+            (program("/home/me/.cargo/bin"), false),
+            (Mise, false),
+            (program("/usr/bin"), false),
+        ];
+        assert_eq!(
+            next_program(entries),
+            Some(PathBuf::from("/home/me/.cargo/bin"))
+        );
     }
 
     #[test]
     fn entries_after_the_chosen_program_are_not_looked_at() {
-        let entries = [Mise, program("/usr/bin")]
+        let entries = [(Mise, false), (program("/usr/bin"), false)]
             .into_iter()
             .chain(std::iter::from_fn(|| {
                 panic!("looked past the chosen program")
@@ -829,8 +856,11 @@ mod fallback_order_tests {
 
     #[test]
     fn nothing_to_run() {
-        assert_eq!(next_program(vec![Missing, Mise, Missing]), None);
-        assert_eq!(next_program(vec![]), None);
+        assert_eq!(
+            next_program([(Missing, true), (Mise, false), (Missing, false)]),
+            None
+        );
+        assert_eq!(next_program([]), None);
     }
 }
 
