@@ -987,6 +987,7 @@ impl Iterator for GlobWalker {
     fn next(&mut self) -> Option<Self::Item> {
         while let Some(entry) = self.walker.next() {
             let entry = match entry {
+                Ok(entry) if is_ancestor_link(&entry) => continue,
                 Ok(entry) => entry,
                 Err(err) => return Some(Err(err)),
             };
@@ -1013,6 +1014,27 @@ impl Iterator for GlobWalker {
         }
         None
     }
+}
+
+/// Whether `entry` is a followed symlink to a directory the walk is already inside.
+///
+/// walkdir 3 yields such a link as a directory entry and then reports the loop as
+/// an error; walkdir 2 reported only the error. These walks list directories as
+/// matches, so the entry is dropped and the loop error that follows it stands
+/// alone, as before. The test is walkdir's own: the link resolves to the same
+/// directory as one of its path's ancestors.
+fn is_ancestor_link(entry: &DirEntry) -> bool {
+    if entry.depth() == 0 || !entry.path_is_symlink() || !entry.file_type().is_dir() {
+        return false;
+    }
+    let Ok(target) = fs::canonicalize(entry.path()) else {
+        return false;
+    };
+    entry
+        .path()
+        .ancestors()
+        .skip(1)
+        .any(|ancestor| fs::canonicalize(ancestor).is_ok_and(|ancestor| ancestor == target))
 }
 
 /// Return a successful walk entry, pruning expected errors from following
@@ -1191,7 +1213,12 @@ impl DirPruner {
         let pruner = self.clone();
         let mut walker = WalkDir::new(dir).follow_links(follow_links).into_iter();
         std::iter::from_fn(move || {
-            let entry = walker.next()?;
+            let entry = loop {
+                match walker.next()? {
+                    Ok(entry) if is_ancestor_link(&entry) => continue,
+                    entry => break entry,
+                }
+            };
             if let Ok(entry) = &entry
                 && entry.file_type().is_dir()
                 && pruner.excludes_entry(entry)
@@ -2848,6 +2875,9 @@ mod tests {
             .collect_vec();
 
         assert!(paths.contains(&tree.join("input.txt").as_path()));
+        // the looping links are reported only as errors, not also as directories
+        assert!(!paths.contains(&tree.join("a").as_path()), "{paths:?}");
+        assert!(!paths.contains(&tree.join("b").as_path()), "{paths:?}");
         assert_eq!(entries.iter().filter(|entry| entry.is_err()).count(), 2);
         assert!(
             entries.len() < 10,
@@ -3112,6 +3142,41 @@ mod tests {
             .walk_dir(&root.join("dist/cache"), true)
             .collect::<Result<Vec<_>, _>>()?;
         assert_eq!(inside.len(), 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pruner_walk_reports_symlink_loops_only_as_errors() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::create_dir_all(root.join("dist/sub"))?;
+        fs::write(root.join("dist/a.txt"), "")?;
+        std::os::unix::fs::symlink("..", root.join("dist/sub/up"))?;
+        let pruner = DirPruner::for_outputs(root, &["dist".to_string()]);
+
+        let entries = pruner.walk_dir(&root.join("dist"), true).collect_vec();
+        let walked = entries
+            .iter()
+            .filter_map(|entry| entry.as_ref().ok())
+            .map(|entry| entry.path().to_path_buf())
+            .sorted()
+            .collect_vec();
+        assert_eq!(
+            walked,
+            [
+                root.join("dist"),
+                root.join("dist/a.txt"),
+                root.join("dist/sub"),
+            ]
+        );
+        let errors = entries
+            .iter()
+            .filter_map(|entry| entry.as_ref().err())
+            .collect_vec();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].path(), Some(root.join("dist/sub/up").as_path()));
+        assert!(errors[0].loop_ancestor().is_some());
         Ok(())
     }
 

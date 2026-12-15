@@ -23,6 +23,24 @@ pub const EPHEMERAL_OPT_KEYS: &[&str] = &[
     "skills",
 ];
 
+/// Option keys a task's cache key leaves out, because they cannot change what a task
+/// that runs the tool produces: they pick which version resolves (the resolved version
+/// is in the key already), say where the tool applies (`os`), order installs, or only
+/// steer mise's own upkeep of the tool.
+const NON_TASK_RESULT_OPT_KEYS: &[&str] = &[
+    "os",
+    "depends",
+    "preuninstall",
+    "postuninstall",
+    "install_before",
+    "minimum_release_age",
+    "version_order",
+    "prerelease",
+    "auto_update",
+    "bump",
+    "skills",
+];
+
 /// Options that hold nothing but credentials: the http backend's `headers`
 /// (`Authorization = "Bearer ..."`), and `headers_forward`, which is an error
 /// without them.
@@ -71,6 +89,29 @@ pub(crate) fn strip_option_credentials(value: &toml::Value) -> toml::Value {
                 .collect(),
         ),
         _ => value.clone(),
+    }
+}
+
+/// Whether `key` names one of [`NON_TASK_RESULT_OPT_KEYS`], under its own name or as a
+/// flat per-platform key (`platforms_linux_x64_bump`).
+fn is_non_task_result_opt(key: &str) -> bool {
+    NON_TASK_RESULT_OPT_KEYS
+        .iter()
+        .any(|name| key == *name || is_flat_platform_opt(key, name))
+}
+
+/// Removes the keys `left_out` names from a per-platform options table, and returns
+/// whether that emptied it: a table that held only removed keys goes with them, so
+/// `platforms.linux-x64` after its `headers` are removed keys like no table. A table
+/// written empty stays. Only the table's own keys are options; the values inside them,
+/// such as the file names `rename_exe` maps, are data and are kept whatever their names.
+fn strip_platform(platform: &mut serde_json::Value, left_out: &dyn Fn(&str) -> bool) -> bool {
+    match platform {
+        serde_json::Value::Object(options) if !options.is_empty() => {
+            options.retain(|key, _| !left_out(key));
+            options.is_empty()
+        }
+        _ => false,
     }
 }
 
@@ -349,6 +390,56 @@ impl ResolvedToolOptions {
 
     pub(crate) fn effective(&self) -> &ToolVersionOptions {
         &self.options
+    }
+
+    /// The options that go into the cache key of a task that sees the tool, or `None`
+    /// when there are none, so a tool without options keys the same as before options
+    /// were part of the key.
+    ///
+    /// Only options mise reads from config and the registry count. Those an install
+    /// manifest supplies depend on what this machine installed earlier, and would give
+    /// another machine sharing a remote cache a different key for the same config.
+    /// [`NON_TASK_RESULT_OPT_KEYS`] and credentials are left out: a rotated token
+    /// should not rerun every task.
+    pub(crate) fn task_cache_options(&self) -> eyre::Result<Option<serde_json::Value>> {
+        let options = self.options_from_sources(&[
+            ToolOptionSource::Registry,
+            ToolOptionSource::BackendAlias,
+            ToolOptionSource::Config,
+            ToolOptionSource::Request,
+            ToolOptionSource::InlineBackendArg,
+        ]);
+        let mut map = serde_json::Map::new();
+        // mise's typed options serialize their defaults (null, `install_env = {}`,
+        // `lazy_bins = []`), which mean the option is not set.
+        if let serde_json::Value::Object(core) = serde_json::to_value(&options.core)? {
+            map.extend(core.into_iter().filter(|(key, value)| {
+                !NON_TASK_RESULT_OPT_KEYS.contains(&key.as_str())
+                    && !matches!(value, serde_json::Value::Null)
+                    && *value != serde_json::json!({})
+                    && *value != serde_json::json!([])
+            }));
+        }
+        let left_out = |key: &str| is_credential_opt(key) || is_non_task_result_opt(key);
+        for (key, value) in &options.opts {
+            if left_out(key) {
+                continue;
+            }
+            let mut value = serde_json::to_value(value)?;
+            let emptied = match &mut value {
+                serde_json::Value::Object(platforms)
+                    if (key == "platforms" || key == "platform") && !platforms.is_empty() =>
+                {
+                    platforms.retain(|_, platform| !strip_platform(platform, &left_out));
+                    platforms.is_empty()
+                }
+                _ => false,
+            };
+            if !emptied {
+                map.insert(key.clone(), value);
+            }
+        }
+        Ok((!map.is_empty()).then_some(serde_json::Value::Object(map)))
     }
 
     pub(crate) fn effective_mut(&mut self) -> &mut ToolVersionOptions {
@@ -1314,6 +1405,152 @@ mod tests {
         ] {
             assert!(!ToolVersionOptions::is_typed_core_option(key), "{key}");
         }
+    }
+
+    #[test]
+    fn task_cache_options_keep_what_can_change_a_task_result() {
+        let config: ToolVersionOptions = toml::from_str(
+            r#"
+            postinstall = "echo installed"
+            uvx_args = "--with ruff"
+            minimum_release_age = "7d"
+            bump = false
+            headers = { Authorization = "Bearer tok3n" }
+            [platforms.linux-x64]
+            url = "https://dl.example.com/tool-linux.tar.gz"
+            headers = { Authorization = "Bearer tok3n" }
+            "#,
+        )
+        .unwrap();
+        let mut resolved = ResolvedToolOptions::default();
+        resolved.apply_overrides(&config, ToolOptionSource::Config);
+        let manifest: ToolVersionOptions = toml::from_str(r#"pipx_args = "--old""#).unwrap();
+        resolved.apply_overrides(&manifest, ToolOptionSource::InstallManifest);
+
+        let options = resolved.task_cache_options().unwrap().unwrap();
+        assert_eq!(
+            options,
+            serde_json::json!({
+                "postinstall": "echo installed",
+                "uvx_args": "--with ruff",
+                "platforms": {
+                    "linux-x64": { "url": "https://dl.example.com/tool-linux.tar.gz" }
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn task_cache_options_are_none_without_options_that_count() {
+        assert_eq!(
+            ResolvedToolOptions::default().task_cache_options().unwrap(),
+            None
+        );
+        let config: ToolVersionOptions = toml::from_str(
+            r#"
+            os = ["linux"]
+            prerelease = true
+            version_order = "semver"
+            "#,
+        )
+        .unwrap();
+        let mut resolved = ResolvedToolOptions::default();
+        resolved.apply_overrides(&config, ToolOptionSource::Config);
+        assert_eq!(resolved.task_cache_options().unwrap(), None);
+    }
+
+    #[test]
+    fn task_cache_options_ignore_platform_only_credentials() {
+        let options = |toml: &str| {
+            let config: ToolVersionOptions = toml::from_str(toml).unwrap();
+            let mut resolved = ResolvedToolOptions::default();
+            resolved.apply_overrides(&config, ToolOptionSource::Config);
+            resolved.task_cache_options().unwrap()
+        };
+        let url = r#"url = "https://dl.example.com/tool.tar.gz""#;
+        assert_eq!(
+            options(&format!(
+                "{url}\n[platforms.linux-x64]\nheaders = {{ Authorization = \"Bearer tok3n\" }}"
+            )),
+            options(url)
+        );
+        assert_eq!(
+            options("[platforms.linux-x64]\nheaders = { Authorization = \"Bearer tok3n\" }"),
+            None
+        );
+    }
+
+    #[test]
+    fn task_cache_options_keep_options_written_empty() {
+        let options = |toml: &str| {
+            let config: ToolVersionOptions = toml::from_str(toml).unwrap();
+            let mut resolved = ResolvedToolOptions::default();
+            resolved.apply_overrides(&config, ToolOptionSource::Config);
+            resolved.task_cache_options().unwrap()
+        };
+        let base = r#"rename_exe = { old = "new" }"#;
+        assert_ne!(
+            options(&format!("{base}\n[platforms.linux-x64]\nrename_exe = {{}}")),
+            options(base)
+        );
+        assert_eq!(
+            options("[platforms.linux-x64]\nrename_exe = {}"),
+            Some(serde_json::json!({ "platforms": { "linux-x64": { "rename_exe": {} } } }))
+        );
+    }
+
+    #[test]
+    fn task_cache_options_keep_data_keys_named_like_credentials() {
+        let options = |toml: &str| {
+            let config: ToolVersionOptions = toml::from_str(toml).unwrap();
+            let mut resolved = ResolvedToolOptions::default();
+            resolved.apply_overrides(&config, ToolOptionSource::Config);
+            resolved.task_cache_options().unwrap()
+        };
+        assert_ne!(
+            options("[platforms.linux-x64]\nrename_exe = { headers = \"foo\" }"),
+            options("[platforms.linux-x64]\nrename_exe = { headers = \"bar\" }")
+        );
+        assert_ne!(
+            options("rename_exe = { headers = \"foo\" }"),
+            options("rename_exe = { headers = \"bar\" }")
+        );
+    }
+
+    #[test]
+    fn task_cache_options_ignore_platform_forms_of_left_out_keys() {
+        let options = |toml: &str| {
+            let config: ToolVersionOptions = toml::from_str(toml).unwrap();
+            let mut resolved = ResolvedToolOptions::default();
+            resolved.apply_overrides(&config, ToolOptionSource::Config);
+            resolved.task_cache_options().unwrap()
+        };
+        assert_eq!(
+            options(
+                r#"
+                platforms_linux_x64_minimum_release_age = "7d"
+                [platforms.linux-x64]
+                bump = false
+                prerelease = true
+                "#
+            ),
+            None
+        );
+        assert_eq!(
+            options(
+                r#"
+                [platforms.linux-x64]
+                url = "https://dl.example.com/tool-linux.tar.gz"
+                skills = false
+                "#
+            ),
+            options(
+                r#"
+                [platforms.linux-x64]
+                url = "https://dl.example.com/tool-linux.tar.gz"
+                "#
+            )
+        );
     }
 
     #[test]

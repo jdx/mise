@@ -1659,6 +1659,58 @@ pub async fn populate_aube_locks(
     Ok(())
 }
 
+/// Record the repository an `npm:` tool's package was built from in its
+/// entry, as an install with `npm.provenance` on does, so a lockfile written
+/// by `mise lock` is not changed by the first install. The package is checked
+/// against the integrity the entry's dependency graph pins it to, which is
+/// what an install of that graph fetches. An entry that already names a
+/// repository keeps it: an install verifies against that pin. Entries of a
+/// package whose pins disagree are left as they are, as locking leaves them.
+pub async fn record_npm_provenance(lockfile: &mut Lockfile, tools: &[Tool]) -> Result<()> {
+    if lockfile.lockfile_version() < super::PACKAGE_PROVENANCE_LOCKFILE_VERSION
+        || !crate::backend::npm::NPMBackend::uses_embedded_aube()
+    {
+        return Ok(());
+    }
+    for (ba, tv) in tools {
+        let backend = tv.backend()?;
+        if backend.get_type() != BackendType::Npm {
+            continue;
+        }
+        let short = crate::toolset::install_state::state_short(&ba.short).into_owned();
+        let backend_name = ba.stored_full();
+        let options = backend.lockfile_options(&tv.request, &PlatformTarget::from_current())?;
+        let package = lockfile
+            .package_entries(Some(backend_name.as_str()))
+            .unwrap_or_default();
+        if super::package_pins_disagree(&package) {
+            continue;
+        }
+        let Some(entries) = lockfile.tools_for_mut(&short) else {
+            continue;
+        };
+        let Some(entry) = entries.iter_mut().find(|entry| {
+            entry.version == tv.version
+                && entry.backend.as_deref().is_none_or(|b| b == backend_name)
+                && entry.options == options
+        }) else {
+            continue;
+        };
+        if entry.provenance.is_some() {
+            continue;
+        }
+        let Some(graph) = &entry.aube else {
+            continue;
+        };
+        let npm = crate::backend::npm::NPMBackend::from_arg(ba.clone());
+        entry.provenance = npm
+            .aube_lock_provenance(tv, graph.load()?)
+            .await
+            .map_err(|e| e.wrap_err(format!("{short}@{}", tv.version)))?;
+    }
+    Ok(())
+}
+
 pub async fn populate_uv_locks(
     config: &Arc<Config>,
     lockfile: &mut Lockfile,

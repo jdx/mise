@@ -1,6 +1,7 @@
 //! `[completions]`: how mise completes a command that an active tool provides, keyed by the
 //! command.
 
+use std::collections::BTreeMap;
 use std::fmt::Formatter;
 
 use indexmap::IndexMap;
@@ -51,6 +52,13 @@ pub struct CompletionOptions {
     #[serde(default)]
     #[schemars(length(min = 1), extend("uniqueItems" = true))]
     pub shells: Option<Vec<CompletionShell>>,
+    /// environment variables set only for the command that prints the script, in which {shell} stands for the shell as in `run`; they replace a variable of the same name in the environment mise runs it in, apart from PATH, which mise sets
+    #[serde(default)]
+    #[schemars(extend(
+        "propertyNames" = {"pattern": "^[^=\\u0000]+$", "not": {"pattern": "^[Pp][Aa][Tt][Hh]$"}},
+        "additionalProperties" = {"type": "string", "pattern": "^[^\\u0000]*$"},
+    ))]
+    pub env: BTreeMap<String, String>,
 }
 
 /// a shell mise registers completions in
@@ -82,6 +90,15 @@ impl CompletionDecl {
             Self::Command(run) => Some(run),
             Self::Off(_) => None,
             Self::Detailed(options) => Some(&options.run),
+        }
+    }
+
+    /// The environment variables set for the command that prints the script, before
+    /// `{shell}` is replaced in their values; `None` for the forms with no table.
+    pub fn env(&self) -> Option<&BTreeMap<String, String>> {
+        match self {
+            Self::Detailed(options) => Some(&options.env),
+            Self::Command(_) | Self::Off(_) => None,
         }
     }
 
@@ -133,7 +150,8 @@ impl<'de> Deserialize<'de> for CompletionDecl {
 }
 
 /// Reads `[completions]`, refusing what mise could not act on: a key that is not a command
-/// name, a blank command, or an empty list of shells.
+/// name, a blank command, an empty list of shells, an environment variable no process can
+/// be given, or `PATH`, which mise sets for the command itself.
 pub fn deserialize_completions<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<IndexMap<String, CompletionDecl>, D::Error> {
@@ -170,6 +188,26 @@ pub fn deserialize_completions<'de, D: Deserializer<'de>>(
                 "the completion of {name:?} lists {} twice (shells[{i}])",
                 repeated.as_str()
             )));
+        }
+        for (key, value) in decl.env().into_iter().flatten() {
+            if key.is_empty() || key.contains(['=', '\0']) {
+                return Err(D::Error::custom(format!(
+                    "the completion of {name:?} sets the environment variable {key:?}: a name is not empty and holds no `=` or NUL"
+                )));
+            }
+            // mise puts the tool's directories on PATH for the command; `run` names the
+            // tool's own executable, so there is nothing for a declared PATH to find. Any
+            // spelling, as Windows does not tell `Path` from `PATH`.
+            if key.eq_ignore_ascii_case("PATH") {
+                return Err(D::Error::custom(format!(
+                    "the completion of {name:?} sets {key}: mise sets PATH for the command that prints the script"
+                )));
+            }
+            if value.contains('\0') {
+                return Err(D::Error::custom(format!(
+                    "the completion of {name:?} sets {key} to a value that holds NUL"
+                )));
+            }
         }
     }
     Ok(completions)
@@ -217,6 +255,22 @@ mod tests {
     }
 
     #[test]
+    fn a_table_sets_environment_variables() {
+        let completions = parse(
+            "[completions]\napm = { run = \"apm\", env = { _APM_COMPLETE = \"{shell}_source\" }, shells = [\"zsh\"] }",
+        )
+        .unwrap();
+        let decl = &completions["apm"];
+        assert_eq!(decl.run(), Some("apm"));
+        assert_eq!(
+            decl.env().unwrap().get("_APM_COMPLETE").map(String::as_str),
+            Some("{shell}_source")
+        );
+        let completions = parse("[completions]\nkubectl = \"kubectl completion {shell}\"").unwrap();
+        assert_eq!(completions["kubectl"].env(), None);
+    }
+
+    #[test]
     fn false_turns_completions_off_in_every_shell() {
         let completions = parse("[completions]\nhk = false").unwrap();
         let decl = &completions["hk"];
@@ -260,9 +314,70 @@ mod tests {
                 "missing field `run`",
             ),
             ("[completions]\nhk = 1", "a command, false, or a table"),
+            (
+                "[completions]\nhk = { run = \"hk\", env = { \"A=B\" = \"c\" } }",
+                "holds no `=` or NUL",
+            ),
+            (
+                "[completions]\nhk = { run = \"hk\", env = { \"\" = \"c\" } }",
+                "holds no `=` or NUL",
+            ),
+            (
+                "[completions]\nhk = { run = \"hk\", env = { Path = \"/bin\" } }",
+                "mise sets PATH",
+            ),
+            (
+                "[completions]\nhk = { run = \"hk\", env = { A = \"\\u0000\" } }",
+                "a value that holds NUL",
+            ),
+            (
+                "[completions]\nhk = { run = \"hk\", env = { A = 1 } }",
+                "expected a string",
+            ),
         ] {
             let err = parse(body).unwrap_err();
             assert!(err.contains(expected), "{body}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_schema_takes_the_environment_the_parser_takes() {
+        let schema = serde_json::to_value(schemars::schema_for!(CompletionOptions)).unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        for (key, value) in [
+            ("_APM_COMPLETE", "{shell}_source"),
+            ("A", ""),
+            ("PATHS", "x"),
+            ("A=B", "x"),
+            ("", "x"),
+            ("A\0", "x"),
+            ("A", "x\0"),
+            ("PATH", "/bin"),
+            ("Path", "/bin"),
+        ] {
+            let table = toml::Table::from_iter([
+                ("run".to_string(), toml::Value::from("hk")),
+                (
+                    "env".to_string(),
+                    toml::Value::Table(toml::Table::from_iter([(
+                        key.to_string(),
+                        toml::Value::from(value),
+                    )])),
+                ),
+            ]);
+            let body = toml::to_string(&toml::Table::from_iter([(
+                "completions".to_string(),
+                toml::Value::Table(toml::Table::from_iter([(
+                    "hk".to_string(),
+                    toml::Value::Table(table.clone()),
+                )])),
+            )]))
+            .unwrap();
+            assert_eq!(
+                validator.is_valid(&serde_json::to_value(&table).unwrap()),
+                parse(&body).is_ok(),
+                "{key:?} = {value:?}"
+            );
         }
     }
 

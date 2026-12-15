@@ -1,7 +1,6 @@
 use std::cmp::Ordering;
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use mlua::chunk::AsChunk;
 use mlua::{FromLuaMulti, IntoLua, Lua, Table, Value};
@@ -197,14 +196,12 @@ impl Plugin {
     /// Register a lazy resolver for the GitHub token. The resolver is only
     /// invoked when a Lua plugin actually makes an HTTP request to a GitHub
     /// API URL — keeping `mise hook-env`, completion, etc. from running e.g.
-    /// `github.credential_command` when no token is needed.
-    pub fn set_github_token_resolver(
-        &self,
-        resolver: Arc<dyn Fn() -> Option<String> + Send + Sync>,
-    ) -> Result<()> {
+    /// `github.credential_command` when no token is needed. It is given the
+    /// host of that request.
+    pub fn set_github_token_resolver(&self, resolver: crate::GithubTokenResolver) -> Result<()> {
         let func = self
             .lua
-            .create_function(move |_, ()| Ok(resolver().unwrap_or_default()))?;
+            .create_function(move |_, host: String| Ok(resolver(&host).unwrap_or_default()))?;
         self.lua.set_named_registry_value("github_token_fn", func)?;
         Ok(())
     }
@@ -508,6 +505,8 @@ impl Ord for Plugin {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     #[test]

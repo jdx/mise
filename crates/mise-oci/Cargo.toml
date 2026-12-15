@@ -39,7 +39,7 @@ tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 url = "2"
-walkdir = "2"
+walkdir = "3"
 
 [dev-dependencies]
 mockito = "1"

@@ -228,11 +228,14 @@ moved to another repository, or to move to an unlocked release from before it
 published provenance, first edit or remove the `provenance` line in every entry
 of the package and its `[package-pins]` or `[package-pin-conflicts]` record: while its entries pin different
 repositories, a version with no entry has none to be checked against, so installing it fails. The entry is
-recorded by `mise install`, not by `mise lock`, and only while `npm.provenance`
-or the paranoid `provenance` category is on. A version that is already installed
-is not verified again; reinstall it to check it against the entry. To add the
-pin to an existing version 3 lockfile, run `mise lock --upgrade` and then
-`mise install --force`.
+recorded only while `npm.provenance` or the paranoid `provenance` category is
+on, by `mise install` and by `mise lock`. `mise lock` checks the package against
+the integrity its dependency graph pins, which is what an install of that graph
+fetches, so a lockfile it writes does not change on the first install. It does
+not check again a version whose entry already names a repository. A version that
+is already installed is not verified again by `mise install`; reinstall it to
+check it against the entry. To add the pin to an existing version 3 lockfile,
+run `mise lock --upgrade`.
 
 Locking a package back to a release from before it published provenance prunes
 the entries that named its repository. A version 5 lockfile keeps that

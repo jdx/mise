@@ -53,9 +53,14 @@ impl InstallProvenanceVerifier for NpmProvenanceVerifier {
     fn verify(&self, packages: Vec<InstallProvenanceSubject>) -> InstallProvenanceFuture<'_> {
         Box::pin(async move {
             for subject in packages.iter().filter(|s| s.name == self.package) {
-                let repository = verify_subject(subject, self.pinned.as_deref())
-                    .await
-                    .map_err(|e| miette!("{e:#}"))?;
+                let repository = verify_package(
+                    &subject.name,
+                    &subject.version,
+                    subject.integrity.as_deref(),
+                    self.pinned.as_deref(),
+                )
+                .await
+                .map_err(|e| miette!("{e:#}"))?;
                 if let (Some(repository), Ok(mut verified)) = (repository, self.verified.lock()) {
                     *verified = Some(repository);
                 }
@@ -129,13 +134,19 @@ fn unverified(
     }
 }
 
-/// Verifies `subject`'s provenance and returns the repository it was built
+/// Verifies the provenance of `name@version`, a registry package whose
+/// tarball is pinned by `integrity`, and returns the repository it was built
 /// from, or `None` when there is none to verify and nothing pins one.
-async fn verify_subject(
-    subject: &InstallProvenanceSubject,
+///
+/// An install verifies the package aube hands it; `mise lock` verifies the
+/// tool's package against the integrity of the graph it records, which an
+/// install of that graph then holds the tarball to.
+pub(crate) async fn verify_package(
+    name: &str,
+    version: &str,
+    integrity: Option<&str>,
     pinned: Option<&str>,
 ) -> eyre::Result<Option<String>> {
-    let (name, version) = (&subject.name, &subject.version);
     let registry = npm_registry::package_registry(name);
     let public = npm_registry::is_public_registry(&registry);
     // Another registry is asked only when it is listed as a mirror of the
@@ -232,7 +243,7 @@ async fn verify_subject(
     // Only a package that publishes provenance needs a digest to check it
     // against; an older release pinned by sha1 and one with no attestations
     // install as they do with this off.
-    let integrity = subject.integrity.as_deref().ok_or_else(|| {
+    let integrity = integrity.ok_or_else(|| {
         eyre::eyre!("npm:{name}@{version} has no pinned integrity to verify provenance against")
     })?;
     let sha512 = sha512_from_integrity(integrity).ok_or_else(|| {

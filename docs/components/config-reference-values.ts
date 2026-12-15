@@ -255,6 +255,8 @@ export const values: Record<string, string> = {
   "wrappers.<command>.env.<NAME>": '"always"',
   "completions.<key>.run": '"kubectl completion {shell}"',
   "completions.<key>.shells": '["bash", "zsh", "fish"]',
+  "completions.<key>.env": '{ _APM_COMPLETE = "{shell}_source" }',
+  "completions.<key>.env.<NAME>": '"{shell}_source"',
   "plugins.<name>": '"https://github.com/my-org/asdf-my-tool"',
   "secrets.fnox.profile": '"production"',
 

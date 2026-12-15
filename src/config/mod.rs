@@ -4819,6 +4819,19 @@ pub fn is_system_config(path: &Path) -> bool {
     config_set_contains(&system_config_files(), path)
 }
 
+/// How global, override or system config discovery names `path`, when it is
+/// one of those files: the name it has when found from outside its directory,
+/// which differs from the name found from inside through a linked home.
+pub(crate) fn discovered_global_spelling(path: &Path) -> Option<PathBuf> {
+    [
+        global_config_files(),
+        override_config_files(),
+        system_config_files(),
+    ]
+    .iter()
+    .find_map(|set| config_set_get(set, path).cloned())
+}
+
 /// Membership test that tolerates symlinked path prefixes (e.g. Fedora Atomic's
 /// `/home` -> `/var/home`, where the shell PWD and `$HOME` disagree on the
 /// prefix). The fast path is raw equality (no filesystem hit); only on a miss do

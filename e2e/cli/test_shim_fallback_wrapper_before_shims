@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+
+# A shim with no version passes the command on to the program after the shim directory on PATH,
+# even when a wrapper before it found the shim and execs it by path.
+# https://github.com/jdx/mise/issues/16853
+mise_bin="$(command -v mise)"
+shimdir="$MISE_DATA_DIR/shims"
+wrapperdir="$TMPDIR/wrapper-bin"
+systemdir="$TMPDIR/system-bin"
+original_path="$PATH"
+
+export MISE_NOT_FOUND_AUTO_INSTALL=0
+mkdir -p "$shimdir" "$wrapperdir" "$systemdir"
+ln -s "$mise_bin" "$shimdir/wrapped-tool"
+cat >"$systemdir/wrapped-tool" <<'EOF'
+#!/usr/bin/env bash
+echo "system-wrapped-tool $*"
+EOF
+# The wrapper looked the shim up once and execs it by path with an extra argument.
+cat >"$wrapperdir/wrapped-tool" <<EOF
+#!/usr/bin/env bash
+export WRAPPER_HOPS=\$(( \${WRAPPER_HOPS:-0} + 1 ))
+if [[ \$WRAPPER_HOPS -ge 20 ]]; then
+  echo fixture-hop-limit
+  exit 77
+fi
+echo wrapper-ran >&2
+exec "$shimdir/wrapped-tool" --extra "\$@"
+EOF
+chmod +x "$systemdir/wrapped-tool" "$wrapperdir/wrapped-tool"
+
+export PATH="$wrapperdir:$shimdir:$systemdir:$original_path"
+status=0
+output="$(run_with_timeout 15 wrapped-tool arg 2>&1)" || status=$?
+[[ $status -eq 0 ]] || fail "wrapped-tool exited with status $status: $output"
+assert_contains_text "$output" "system-wrapped-tool --extra arg"
+assert_not_contains_text "$output" "recursion detected"
+[[ $(grep -c wrapper-ran <<<"$output") -eq 1 ]] || fail "the wrapper ran more than once: $output"
+
+# The same with the shim directory listed by a relative path or with a trailing slash, and with
+# the wrapper directory listed again after the shim directory, under its own or another name.
+ln -s "$wrapperdir" "$TMPDIR/wrapper-link"
+check_wrapped_tool() {
+  local dir="$1" path="$2" status=0 output
+  output="$(cd "$dir" && export PATH="$path:$original_path" && run_with_timeout 15 wrapped-tool arg 2>&1)" || status=$?
+  [[ $status -eq 0 ]] || fail "wrapped-tool exited with status $status on PATH=$path: $output"
+  assert_contains_text "$output" "system-wrapped-tool --extra arg"
+  [[ $(grep -c wrapper-ran <<<"$output") -eq 1 ]] || fail "the wrapper ran more than once on PATH=$path: $output"
+}
+check_wrapped_tool "$MISE_DATA_DIR" "$wrapperdir:./shims:$systemdir"
+check_wrapped_tool "$PWD" "$wrapperdir:$shimdir/:$systemdir"
+check_wrapped_tool "$PWD" "$wrapperdir:$shimdir:$wrapperdir:$systemdir"
+check_wrapped_tool "$PWD" "$wrapperdir:$shimdir:$wrapperdir/../wrapper-bin:$systemdir"
+check_wrapped_tool "$PWD" "$wrapperdir:$shimdir:$TMPDIR/wrapper-link:$systemdir"
+# The real program's directory listed before the shim directory under another name, as `/bin` is
+# for `/usr/bin` on many systems, with nothing new after the shim directory.
+ln -s "$systemdir" "$TMPDIR/system-link"
+check_wrapped_tool "$PWD" "$wrapperdir:$TMPDIR/system-link:$shimdir:$systemdir"
+
+# A wrapper run by its path, with the real program before it and the wrapper listed again after the
+# shim directory. Once the wrapper has sent the command back, the shim runs the real program.
+status=0
+output="$(export PATH="$systemdir:$wrapperdir:$shimdir:$wrapperdir:$original_path" && run_with_timeout 15 "$wrapperdir/wrapped-tool" arg 2>&1)" || status=$?
+[[ $status -eq 0 ]] || fail "wrapped-tool exited with status $status: $output"
+assert_contains_text "$output" "system-wrapped-tool --extra --extra arg"
+[[ $(grep -c wrapper-ran <<<"$output") -eq 2 ]] || fail "the wrapper did not run exactly twice: $output"
+
+# With nothing after the shim directory, a program before it is still run.
+ln -s "$mise_bin" "$shimdir/earlier-tool"
+cat >"$systemdir/earlier-tool" <<'EOF'
+#!/usr/bin/env bash
+echo earlier-tool-ran
+EOF
+chmod +x "$systemdir/earlier-tool"
+export PATH="$systemdir:$shimdir:$original_path"
+assert_contains "$shimdir/earlier-tool" "earlier-tool-ran"

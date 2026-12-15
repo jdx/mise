@@ -251,6 +251,7 @@ jobs:
           chmod 777 "$container_tmp_dir" "$container_var_tmp_dir" "$container_home_dir"
 
           set +e
+          # The container has no FUSE, so AppImages extract themselves instead of mounting
           docker run --rm \
             --read-only \
             -w /tmp \
@@ -264,6 +265,7 @@ jobs:
             -e GITHUB_TOKEN="${POOL_TOKEN:-${GITHUB_TOKEN:-}}" \
             -e GITHUB_STEP_SUMMARY=/tmp/github-summary/summary.md \
             -e TEST_TOOL_JOBS="$TEST_TOOL_JOBS" \
+            -e APPIMAGE_EXTRACT_AND_RUN=1 \
             -e TEST_TRANCHE="$TEST_TRANCHE" \
             -e TEST_TRANCHE_COUNT="$TEST_TRANCHE_COUNT" \
             -e MISE_EXPERIMENTAL=1 \
@@ -319,6 +321,7 @@ jobs:
           chmod 777 "$container_tmp_dir" "$container_var_tmp_dir" "$container_home_dir"
 
           set +e
+          # The container has no FUSE, so AppImages extract themselves instead of mounting
           docker run --rm \
             --read-only \
             -w /tmp \
@@ -332,6 +335,7 @@ jobs:
             -e GITHUB_TOKEN="${POOL_TOKEN:-${GITHUB_TOKEN:-}}" \
             -e GITHUB_STEP_SUMMARY=/tmp/github-summary/summary.md \
             -e TEST_TOOL_JOBS="$TEST_TOOL_JOBS" \
+            -e APPIMAGE_EXTRACT_AND_RUN=1 \
             -e MISE_EXPERIMENTAL=1 \
             -e MISE_LOCKFILE=1 \
             -e MISE_USE_VERSIONS_HOST_TRACK=0 \
