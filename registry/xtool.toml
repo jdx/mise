@@ -1,11 +1,18 @@
 description = "Cross-platform Xcode replacement to build and deploy iOS apps with SwiftPM"
 os = ["linux", "macos"]
-test = { cmd = "xtool --version", expected = "xtool {{version}}" }
+# The Linux AppImage needs FUSE to mount itself; CI containers have none, so the
+# test extracts it instead
+test = { cmd = "env APPIMAGE_EXTRACT_AND_RUN=1 xtool --version", expected = "xtool {{version}}" }
 version_order = "semver"
 
 bins = ["xtool"]
 [[backends]]
 full = "github:xtool-org/xtool"
+
+[backends.options]
+# 1.11.0 is the first release with both the xtool-*.AppImage and xtool.app.zip
+# assets; older Linux releases were named Supersign-*, and had no macOS build.
+version_regex = '^(1\.(1[1-9]|[2-9]\d)|[2-9]|[1-9]\d+)\.'
 
 # Linux releases are AppImages; name the download `xtool` so it runs as `xtool`
 [backends.options.platforms.linux-arm64]
