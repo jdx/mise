@@ -466,15 +466,16 @@ fn status_one(request: &RepoRequest) -> Result<RepoStatus> {
 /// current.
 fn bare_status(request: &RepoRequest) -> Result<RepoStatus> {
     if !is_bare_repo(&request.path) {
+        // an empty directory is no repository, whoever owns one above it
+        if is_dir_empty(&request.path)? {
+            return Ok(missing_status(request));
+        }
         if git_refuses_owner(bare_git(&request.path)) {
             return Ok(conflict_status(
                 request,
                 "git refuses a repository that another user owns; see git's safe.directory setting"
                     .to_string(),
             ));
-        }
-        if is_dir_empty(&request.path)? {
-            return Ok(missing_status(request));
         }
         let reason = if is_git_repo(&request.path) {
             "path is a checkout with a working tree, not a bare repository"
@@ -1065,9 +1066,15 @@ fn is_bare_repo(path: &Path) -> bool {
 /// repository only when it is named with `--git-dir`, which also skips its
 /// ownership check; `-C` keeps that check, and the setting on the command
 /// line lets git find the repository the config declares.
+///
+/// An inherited `GIT_DIR` or `GIT_WORK_TREE`, as in a git hook, would point
+/// git at another repository whatever `-C` says, so they are cleared.
 fn bare_git(path: &Path) -> Command {
     let mut cmd = Command::new("git");
-    cmd.args(["-c", "safe.bareRepository=all", "-C"]).arg(path);
+    cmd.env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .args(["-c", "safe.bareRepository=all", "-C"])
+        .arg(path);
     cmd
 }
 
