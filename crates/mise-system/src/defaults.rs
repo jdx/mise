@@ -326,8 +326,9 @@ fn status_sync(requests: &[DefaultsRequest]) -> Result<Vec<DefaultsStatus>> {
     Ok(out)
 }
 
-/// A domain whose sandbox container could not be written, which usually takes a
-/// person to fix, by granting the terminal Full Disk Access.
+/// A domain whose sandbox container could not be written, which takes a person to
+/// fix: by granting the terminal Full Disk Access, or by opening an app that has no
+/// container yet.
 #[derive(Debug)]
 pub struct UnwrittenDomain {
     pub domain: String,
@@ -347,12 +348,36 @@ impl UnwrittenDomain {
 
 /// Write the given entries (already filtered to unset/differing ones).
 ///
-/// A sandbox container that cannot be written does not stop the other entries:
+/// A sandbox container that cannot be written, or a sandboxed app that has no
+/// container yet, does not stop the other entries:
 /// its domain is returned for the caller to report. Any other failure is an error.
 pub async fn apply(requests: &[DefaultsRequest], dry_run: bool) -> Result<Vec<UnwrittenDomain>> {
     validate_requests(requests)?;
+    // what a dry run shows would be left unwritten, as apply would leave it
+    let mut uncontained = IndexMap::<(String, HostScope), UnwrittenDomain>::new();
     for req in requests {
         if dry_run {
+            let error = match req.scope {
+                DefaultsScope::User => uncontained_error_for(&req.domain, req.host)?,
+                DefaultsScope::System => None,
+            };
+            if let Some(error) = error {
+                let domain = canonical_domain(&req.domain).to_string();
+                uncontained
+                    .entry((domain.clone(), req.host))
+                    .or_insert_with(|| {
+                        warn!("defaults: {error}");
+                        UnwrittenDomain {
+                            domain,
+                            host: req.host,
+                            keys: vec![],
+                            error,
+                        }
+                    })
+                    .keys
+                    .push(req.key.clone());
+                continue;
+            }
             if let Some(write_args) = req.value.write_args().filter(|_| req.path.is_none()) {
                 let (domain, host) = match req.scope {
                     DefaultsScope::User => command_target(&req.domain, req.host)?,
@@ -379,10 +404,10 @@ pub async fn apply(requests: &[DefaultsRequest], dry_run: bool) -> Result<Vec<Un
         }
         debug!("setting macOS preference {req}");
     }
-    let mut unwritten = vec![];
     if dry_run {
-        return Ok(unwritten);
+        return Ok(uncontained.into_values().collect());
     }
+    let mut unwritten = vec![];
     let (system, user): (Vec<_>, Vec<_>) =
         requests.iter().cloned().partition(|req| req.is_system());
     if !user.is_empty() {
@@ -686,6 +711,18 @@ fn command_target(domain: &str, host: HostScope) -> Result<(String, HostScope)> 
     macos::command_target(domain, host)
 }
 
+/// Why `domain` cannot be written yet, when it belongs to a sandboxed app that has
+/// no container.
+#[cfg(target_os = "macos")]
+fn uncontained_error_for(domain: &str, host: HostScope) -> Result<Option<eyre::Report>> {
+    macos::uncontained_error_for(domain, host)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn uncontained_error_for(_domain: &str, _host: HostScope) -> Result<Option<eyre::Report>> {
+    Ok(None)
+}
+
 #[cfg(not(target_os = "macos"))]
 fn command_target(domain: &str, host: HostScope) -> Result<(String, HostScope)> {
     Ok((domain.to_string(), host))
@@ -781,6 +818,9 @@ mod macos {
         host: core_foundation_sys::string::CFStringRef,
         /// The sandbox container plist (without `.plist`), if the domain has one.
         container: Option<std::path::PathBuf>,
+        /// The installed sandboxed app whose domain this is, when the app has no
+        /// container yet. Its preferences cannot be read or written until it has one.
+        uncontained_app: Option<std::path::PathBuf>,
     }
 
     /// The machine-wide preferences of a domain: any user on any host, which
@@ -798,6 +838,7 @@ mod macos {
             user: unsafe { kCFPreferencesAnyUser },
             host: unsafe { kCFPreferencesAnyHost },
             container: None,
+            uncontained_app: None,
         }
     }
 
@@ -814,6 +855,10 @@ mod macos {
     }
 
     fn locate(domain: &str, host: HostScope) -> Result<Location> {
+        locate_in(&preferences_home(), domain, host)
+    }
+
+    fn locate_in(home: &std::path::Path, domain: &str, host: HostScope) -> Result<Location> {
         if canonical_domain(domain) == "NSGlobalDomain" {
             return Ok(Location {
                 _application: None,
@@ -821,9 +866,16 @@ mod macos {
                 user: unsafe { kCFPreferencesCurrentUser },
                 host: host_id(host),
                 container: None,
+                uncontained_app: None,
             });
         }
-        let container = container_plist(&preferences_home(), domain, host)?;
+        let container = container_plist(home, domain, host)?;
+        // Without a container, Core Foundation would use ~/Library/Preferences, which a
+        // sandboxed app never reads.
+        let uncontained_app = match container {
+            Some(_) => None,
+            None => sandboxed_app(domain),
+        };
         // A container path already selects the ByHost folder for current-host entries.
         let (application, host) = match &container {
             Some(path) => (
@@ -838,7 +890,107 @@ mod macos {
             user: unsafe { kCFPreferencesCurrentUser },
             host,
             container,
+            uncontained_app,
         })
+    }
+
+    #[link(name = "CoreServices", kind = "framework")]
+    unsafe extern "C" {
+        fn LSCopyApplicationURLsForBundleIdentifier(
+            bundle_id: core_foundation_sys::string::CFStringRef,
+            error: *mut core_foundation_sys::error::CFErrorRef,
+        ) -> core_foundation_sys::array::CFArrayRef;
+    }
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        static kSecCodeInfoEntitlementsDict: core_foundation_sys::string::CFStringRef;
+        fn SecStaticCodeCreateWithPath(
+            path: core_foundation_sys::url::CFURLRef,
+            flags: u32,
+            code: *mut core_foundation_sys::base::CFTypeRef,
+        ) -> i32;
+        fn SecCodeCopySigningInformation(
+            code: core_foundation_sys::base::CFTypeRef,
+            flags: u32,
+            information: *mut core_foundation_sys::dictionary::CFDictionaryRef,
+        ) -> i32;
+    }
+
+    /// `kSecCSSigningInformation | kSecCSRequirementInformation`, which includes the
+    /// entitlements.
+    const SIGNING_AND_REQUIREMENT_INFORMATION: u32 = (1 << 1) | (1 << 2);
+
+    /// The app Launch Services would open for the bundle identifier `domain`, if that
+    /// app has the App Sandbox entitlement. Anything that cannot be determined counts
+    /// as not sandboxed, which keeps the preferences in ~/Library/Preferences.
+    pub(super) fn sandboxed_app(domain: &str) -> Option<std::path::PathBuf> {
+        // whether an app is sandboxed does not change during a run, and status and
+        // apply look up every key of a domain
+        static APPS: std::sync::LazyLock<
+            std::sync::Mutex<std::collections::HashMap<String, Option<std::path::PathBuf>>>,
+        > = std::sync::LazyLock::new(Default::default);
+        let mut apps = APPS.lock().unwrap_or_else(|err| err.into_inner());
+        apps.entry(domain.to_string())
+            .or_insert_with(|| find_sandboxed_app(domain))
+            .clone()
+    }
+
+    fn find_sandboxed_app(domain: &str) -> Option<std::path::PathBuf> {
+        use core_foundation::array::CFArray;
+        use core_foundation::url::CFURL;
+        let id = CFString::new(domain);
+        let urls = unsafe {
+            LSCopyApplicationURLsForBundleIdentifier(id.as_concrete_TypeRef(), std::ptr::null_mut())
+        };
+        if urls.is_null() {
+            return None;
+        }
+        let urls: CFArray<CFURL> = unsafe { CFArray::wrap_under_create_rule(urls) };
+        // the first is the best match since macOS 10.15
+        let app = urls.get(0)?;
+        let sandboxed = entitlements(&app)?
+            .as_dictionary()?
+            .get("com.apple.security.app-sandbox")?
+            .as_boolean()?;
+        sandboxed.then(|| app.to_path()).flatten()
+    }
+
+    fn entitlements(app: &core_foundation::url::CFURL) -> Option<plist::Value> {
+        use core_foundation::base::CFType;
+        use core_foundation::dictionary::CFDictionary;
+        let mut code = std::ptr::null();
+        let status =
+            unsafe { SecStaticCodeCreateWithPath(app.as_concrete_TypeRef(), 0, &mut code) };
+        if status != 0 || code.is_null() {
+            return None;
+        }
+        let code = unsafe { CFType::wrap_under_create_rule(code) };
+        let mut information = std::ptr::null();
+        let status = unsafe {
+            SecCodeCopySigningInformation(
+                code.as_CFTypeRef(),
+                SIGNING_AND_REQUIREMENT_INFORMATION,
+                &mut information,
+            )
+        };
+        if status != 0 || information.is_null() {
+            return None;
+        }
+        let information: CFDictionary =
+            unsafe { CFDictionary::wrap_under_create_rule(information) };
+        let key = unsafe { kSecCodeInfoEntitlementsDict };
+        let entitlements = *information.find(key.cast())?;
+        to_plist(entitlements).ok()
+    }
+
+    pub(super) fn uncontained_error_for(
+        domain: &str,
+        host: HostScope,
+    ) -> Result<Option<eyre::Report>> {
+        Ok(locate(domain, host)?
+            .uncontained_app
+            .map(|app| uncontained_error(domain, &app)))
     }
 
     /// `defaults` passes a path domain to Core Foundation as `apply` does, so a container
@@ -888,6 +1040,10 @@ mod macos {
     }
 
     fn read_at(location: &Location, key: &str) -> Result<Option<plist::Value>> {
+        // nothing the app reads exists yet
+        if location.uncontained_app.is_some() {
+            return Ok(None);
+        }
         let key = CFString::new(key);
         let value = unsafe {
             CFPreferencesCopyValue(
@@ -901,9 +1057,13 @@ mod macos {
             return Ok(None);
         }
         let value = unsafe { CFPropertyList::wrap_under_create_rule(value) };
-        let data = create_data(value.as_CFTypeRef(), kCFPropertyListXMLFormat_v1_0)
+        Ok(Some(to_plist(value.as_CFTypeRef())?))
+    }
+
+    fn to_plist(value: core_foundation_sys::base::CFTypeRef) -> Result<plist::Value> {
+        let data = create_data(value, kCFPropertyListXMLFormat_v1_0)
             .map_err(|err| eyre::eyre!("failed to serialize macOS preference: {err}"))?;
-        Ok(Some(plist::Value::from_reader_xml(data.bytes())?))
+        Ok(plist::Value::from_reader_xml(data.bytes())?)
     }
 
     /// A container's folder must exist first: see `create_container_folder`.
@@ -961,11 +1121,18 @@ mod macos {
     }
 
     pub(super) fn write_all(requests: &[DefaultsRequest]) -> Result<Vec<UnwrittenDomain>> {
+        write_all_in(&preferences_home(), requests)
+    }
+
+    pub(super) fn write_all_in(
+        home: &std::path::Path,
+        requests: &[DefaultsRequest],
+    ) -> Result<Vec<UnwrittenDomain>> {
         // Resolve each domain once, so an app creating its container during apply
         // cannot split a read, write, and synchronize across two plists.
         let mut locations = IndexMap::new();
         let writes = prepare_writes(requests, |domain, key, host| {
-            read_at(located(&mut locations, domain, host)?, key)
+            read_at(located(&mut locations, home, domain, host)?, key)
         })?;
         let mut failed = IndexMap::new();
         for ((domain, key, host), value) in &writes {
@@ -973,7 +1140,11 @@ mod macos {
             if failed.contains_key(&id) {
                 continue;
             }
-            let location = located(&mut locations, domain, *host)?;
+            let location = located(&mut locations, home, domain, *host)?;
+            if let Some(app) = &location.uncontained_app {
+                defer(&mut failed, id, uncontained_error(domain, app));
+                continue;
+            }
             // only a container has a folder to create
             if let Err(err) = create_container_folder(location, domain) {
                 defer(&mut failed, id, err);
@@ -1018,14 +1189,25 @@ mod macos {
         failed.insert(id, err);
     }
 
+    fn uncontained_error(domain: &str, app: &std::path::Path) -> eyre::Report {
+        let name = app
+            .file_stem()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| app.display().to_string());
+        eyre::eyre!(
+            "cannot write {domain}: {name} is sandboxed and has no container yet; open {name} once, then run this again"
+        )
+    }
+
     fn located<'a>(
         locations: &'a mut IndexMap<(String, HostScope), Location>,
+        home: &std::path::Path,
         domain: &str,
         host: HostScope,
     ) -> Result<&'a Location> {
         let key = (domain.to_string(), host);
         if !locations.contains_key(&key) {
-            let location = locate(domain, host)?;
+            let location = locate_in(home, domain, host)?;
             locations.insert(key.clone(), location);
         }
         Ok(&locations[&key])
@@ -1797,6 +1979,32 @@ mod tests {
             );
             assert_eq!(current.unwrap(), Some(plist::Value::Boolean(true)));
         }
+    }
+
+    /// Safari is sandboxed and ships with macOS; a home without its container stands in
+    /// for a Mac where it has never been launched.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_sandboxed_app_without_container_is_not_written() {
+        let safari = macos::sandboxed_app("com.apple.Safari").expect("Safari is sandboxed");
+        assert_eq!(safari.file_stem().unwrap(), "Safari");
+        // not sandboxed, and not an app
+        assert_eq!(macos::sandboxed_app("com.apple.dock"), None);
+        assert_eq!(macos::sandboxed_app("com.example.mise-no-such-app"), None);
+
+        let home = tempfile::tempdir().unwrap();
+        let request = DefaultsRequest {
+            domain: "com.apple.Safari".into(),
+            key: "MiseUncontainedTest".into(),
+            ..scoped("", DefaultsScope::User, HostScope::Any)
+        };
+        let unwritten = macos::write_all_in(home.path(), std::slice::from_ref(&request)).unwrap();
+        assert_eq!(unwritten.len(), 1, "{unwritten:?}");
+        assert!(unwritten[0].covers(&request));
+        assert_eq!(unwritten[0].keys, ["MiseUncontainedTest"]);
+        let error = unwritten[0].error.to_string();
+        assert!(error.contains("open Safari once"), "{error}");
+        assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
     }
 
     /// The sandbox round trip expects ByHost files named with this UUID, so it must match

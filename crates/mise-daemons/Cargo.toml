@@ -28,7 +28,7 @@ tempfile = "3"
 tera = "2"
 tokio = { version = "1", features = ["full"] }
 toml = { version = "1", features = ["parse", "preserve_order"] }
-walkdir = "2"
+walkdir = "3"
 which = "8"
 
 [target.'cfg(unix)'.dependencies]

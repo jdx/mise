@@ -3170,7 +3170,7 @@ impl Lockfile {
             // npm provenance is verified by default, so most lockfiles that hit
             // this never asked for a pin; only the paranoid category warns.
             let message = format!(
-                "npm package provenance requires lockfile revision {PACKAGE_PROVENANCE_LOCKFILE_VERSION}; omitting it from revision {}. Run `mise lock --upgrade`, then `mise install --force` to verify and record it",
+                "npm package provenance requires lockfile revision {PACKAGE_PROVENANCE_LOCKFILE_VERSION}; omitting it from revision {}. Run `mise lock --upgrade` to verify and record it",
                 self.lockfile_version
             );
             if Settings::get().paranoid.provenance() {

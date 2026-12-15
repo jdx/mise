@@ -425,6 +425,12 @@ impl ToolRequest {
         self.resolved_options().effective().clone()
     }
 
+    /// The options that go into the cache key of a task that sees this tool; see
+    /// [`ResolvedToolOptions::task_cache_options`].
+    pub(crate) fn task_cache_options(&self) -> Result<Option<serde_json::Value>> {
+        self.resolved_options().task_cache_options()
+    }
+
     /// Whether this request's `lazy = true` may claim command names: bootstrap shims, the
     /// shim farms on PATH, and an install when one of those commands runs. Like `[wrappers]`,
     /// that hands commands such as `git` to whatever the config names, so safe mode honours it

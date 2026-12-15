@@ -343,9 +343,21 @@ impl Vfox {
             if let Some(owner) = &attestation.github_owner
                 && let Some(repo) = &attestation.github_repo
             {
-                let token = std::env::var("MISE_GITHUB_TOKEN")
-                    .or_else(|_| std::env::var("GITHUB_TOKEN"))
-                    .or(Err("GitHub artifact attestation verification requires either the MISE_GITHUB_TOKEN or GITHUB_TOKEN environment variable set"))?;
+                // Through the application's resolver when it set one, as for
+                // the Lua http module: see `choose_github_token`. Attestations
+                // are read from github.com's API.
+                let resolve = self
+                    .github_token_resolver
+                    .as_deref()
+                    .map(|resolve| move || resolve("api.github.com"));
+                let token = crate::http::choose_github_token(
+                    resolve
+                        .as_ref()
+                        .map(|resolve| resolve as &dyn Fn() -> Option<String>),
+                    self.github_token.as_deref(),
+                    &|key| std::env::var(key).ok(),
+                )
+                .ok_or("GitHub artifact attestation verification requires a GitHub token: set the MISE_GITHUB_TOKEN or GITHUB_TOKEN environment variable")?;
                 mise_sigstore::verify_github_attestation(
                     file,
                     owner.as_str(),

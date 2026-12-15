@@ -1079,6 +1079,8 @@ With `--prune`, also removes files that dotfile groups deployed but no active en
 Run a command and save tracked files before and after it
 
 Runs the command with your terminal and environment and saves a checkpoint before and after it, even when the command fails or changes nothing, so `mise dot undo` can reverse what it did to your tracked files. Edits you make while it runs are part of the same operation. Packages, services, and other system changes are not recorded and cannot be undone. If saving fails, mise warns and still exits with the command's status.
+
+Files tracked with `mode = "track-local"` are recorded as an operation of their own in the local-only history: `mise dot --local history diff --operation` shows what the command changed in them. To reverse that, pass the operation's checkpoint to `mise dot --local undo`: with no reference, undo reverses the newest operation that changed a file, which is an earlier one when the command changed no local-only file.
 """#
             flag --label help="Describe this operation in history" {
                 arg <LABEL>
@@ -1357,7 +1359,7 @@ Reconnecting a repository this machine already follows keeps that connection's b
                     long_help #"""
 How to sync with the repository: sync, fetch-only, or manual
 
-`sync` pushes saved checkpoints and applies incoming changes automatically. `fetch-only` fetches automatically and never pushes. `manual` makes no network calls after the first sync that connecting runs: `mise dot sync` pushes and fetches, and `mise dot pull` applies, only when you run them; local history is still saved automatically. When omitted, mise prompts; with `--yes`, it uses the `history.sync` setting.
+`sync` pushes saved checkpoints and applies incoming changes automatically. `fetch-only` fetches automatically and never pushes. `manual` makes no network calls after the first sync that connecting runs: `mise dot sync` pushes and fetches, and `mise dot pull` applies, only when you run them; local history is still saved automatically. mise writes a mode you choose here or at the prompt to the `history.sync` setting in the file that holds the connection, even when another config file already sets it. When omitted, mise prompts; with `--yes`, it uses the `history.sync` setting and writes nothing, so the mode keeps following that setting.
 """#
                     arg <MODE>
                 }
@@ -2939,10 +2941,19 @@ that only one platform has, see `mise bootstrap linux systemd-units` and
 """#
         flag "-h --help" help="Print help" action=help builtin=#true
         cmd apply help="Apply the service state declared in `[bootstrap.services]`" effect=destructive {
+            long_help #"""
+Apply the service state declared in `[bootstrap.services]`
+
+With no name, applies every declared service. With names, applies only
+those and leaves every other declared service as it is.
+"""#
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
             flag --force-restart help="Skip `restart_when` checks: restart services that need it without waiting"
             flag "-h --help" help="Print help" action=help builtin=#true
+            arg "[NAME]…" help="Names of the services to apply, as declared in `[bootstrap.services]` (default: all)" required=#false var=#true
+            example "mise bootstrap services apply --dry-run" help="Show what would change"
+            example "mise bootstrap services apply mise-history --yes" help="Apply one service and leave the others as they are"
         }
         cmd remove help="Uninstall a user-scope service" effect=destructive {
             long_help #"""
@@ -3846,6 +3857,8 @@ With `--prune`, also removes files that dotfile groups deployed but no active en
 Run a command and save tracked files before and after it
 
 Runs the command with your terminal and environment and saves a checkpoint before and after it, even when the command fails or changes nothing, so `mise dot undo` can reverse what it did to your tracked files. Edits you make while it runs are part of the same operation. Packages, services, and other system changes are not recorded and cannot be undone. If saving fails, mise warns and still exits with the command's status.
+
+Files tracked with `mode = "track-local"` are recorded as an operation of their own in the local-only history: `mise dot --local history diff --operation` shows what the command changed in them. To reverse that, pass the operation's checkpoint to `mise dot --local undo`: with no reference, undo reverses the newest operation that changed a file, which is an earlier one when the command changed no local-only file.
 """#
         flag --label help="Describe this operation in history" {
             arg <LABEL>
@@ -4124,7 +4137,7 @@ Reconnecting a repository this machine already follows keeps that connection's b
                 long_help #"""
 How to sync with the repository: sync, fetch-only, or manual
 
-`sync` pushes saved checkpoints and applies incoming changes automatically. `fetch-only` fetches automatically and never pushes. `manual` makes no network calls after the first sync that connecting runs: `mise dot sync` pushes and fetches, and `mise dot pull` applies, only when you run them; local history is still saved automatically. When omitted, mise prompts; with `--yes`, it uses the `history.sync` setting.
+`sync` pushes saved checkpoints and applies incoming changes automatically. `fetch-only` fetches automatically and never pushes. `manual` makes no network calls after the first sync that connecting runs: `mise dot sync` pushes and fetches, and `mise dot pull` applies, only when you run them; local history is still saved automatically. mise writes a mode you choose here or at the prompt to the `history.sync` setting in the file that holds the connection, even when another config file already sets it. When omitted, mise prompts; with `--yes`, it uses the `history.sync` setting and writes nothing, so the mode keeps following that setting.
 """#
                 arg <MODE>
             }

@@ -7306,6 +7306,20 @@
                 },
                 "minItems": 1,
                 "uniqueItems": true
+              },
+              "env": {
+                "type": "object",
+                "description": "environment variables set only for the command that prints the script, in which {shell} stands for the shell as in `run`; they replace a variable of the same name in the environment mise runs it in, apart from PATH, which mise sets",
+                "additionalProperties": {
+                  "type": "string",
+                  "pattern": "^[^\\u0000]*$"
+                },
+                "propertyNames": {
+                  "pattern": "^[^=\\u0000]+$",
+                  "not": {
+                    "pattern": "^[Pp][Aa][Tt][Hh]$"
+                  }
+                }
               }
             },
             "required": ["run"]

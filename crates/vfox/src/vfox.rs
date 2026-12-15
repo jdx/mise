@@ -112,7 +112,11 @@ pub struct Vfox {
     /// URL — avoiding e.g. spawning `github.credential_command` for innocuous
     /// commands like `mise hook-env` that never need a token. Takes precedence
     /// over `github_token` when both are set.
-    pub github_token_resolver: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    ///
+    /// It is given the host of the request (`api.github.com`, or
+    /// `api.<tenant>.ghe.com`), so a token that belongs to one GitHub host is
+    /// not sent to another.
+    pub github_token_resolver: Option<GithubTokenResolver>,
     /// Optional runtime env type (`gnu` or `musl`) exposed to plugin hooks.
     pub runtime_env_type: Option<String>,
     url_rewriter: Option<UrlRewriter>,
@@ -121,6 +125,10 @@ pub struct Vfox {
     log_tx: Option<mpsc::Sender<String>>,
     log_handler: Option<Arc<dyn Fn(String) + Send + Sync>>,
 }
+
+/// Resolves the GitHub token for a request to the host it is given; see
+/// [`Vfox::github_token_resolver`].
+pub type GithubTokenResolver = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// Runs a child that writes to the terminal, under mise's terminal lock.
 ///

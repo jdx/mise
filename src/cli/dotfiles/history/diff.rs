@@ -65,6 +65,7 @@ impl HistoryDiff {
             bail!("comparing checkpoints requires git");
         };
         let path = self.path.as_deref().map(display_arg);
+        let mut capture = false;
         let (from, to, label, sides) =
             if self.operation {
                 if self.b.is_some() {
@@ -83,6 +84,7 @@ impl HistoryDiff {
                     outcome.checkpoint.operation.as_ref().ok_or_else(|| {
                         eyre::eyre!("checkpoint {} is not an operation", outcome.id)
                     })?;
+                capture = operation.kind == crate::system::history::store::OperationKind::Capture;
                 let before = operation
                     .before
                     .as_ref()
@@ -177,6 +179,14 @@ impl HistoryDiff {
             }
         } else {
             info!("{label}: no differences");
+            // A capture is an operation in each history, and each diff
+            // shows its own side. Nothing links the two records, so this
+            // names no operation of the other history.
+            if capture && !crate::system::history::local::active() && !tracked.local.is_empty() {
+                info!(
+                    "a capture's local-only files are recorded separately: find it in `mise dot --local history`, then pass its checkpoint to `mise dot --local history diff --operation`"
+                );
+            }
         }
         if self.exit_code && result.changed {
             return Err(crate::request_exit(1));

@@ -2778,7 +2778,8 @@ pub fn token_source_for_token(host: &str, token: &str) -> Option<TokenSource> {
 ///
 /// Priority:
 /// 1. `MISE_GITHUB_ENTERPRISE_TOKEN` env var (non-github.com only)
-/// 2. `MISE_GITHUB_TOKEN` / `GITHUB_API_TOKEN` / `GITHUB_TOKEN` env vars
+/// 2. `MISE_GITHUB_TOKEN` / `GITHUB_API_TOKEN` / `GITHUB_TOKEN` env vars (the
+///    OAuth token mise exported under one of them counts only for its own host)
 /// 3. `credential_command` (if set)
 /// 4. native GitHub OAuth device-flow token (if configured)
 /// 5. `github_tokens.toml` (per-host)
@@ -2830,14 +2831,14 @@ fn resolve_token_inner(
     let lookup_hosts = token_lookup_hosts(host);
 
     // 1. Enterprise token (non-github.com only)
-    if !is_ghcom && let Some(token) = env::scoped_var("MISE_GITHUB_ENTERPRISE_TOKEN") {
-        return Some((token, TokenSource::EnvVar("MISE_GITHUB_ENTERPRISE_TOKEN")));
+    if !is_ghcom && let Some(found) = env_token("MISE_GITHUB_ENTERPRISE_TOKEN", host) {
+        return Some(found);
     }
 
     // 2. Standard env vars (checked individually for correct precedence and source reporting)
     for var_name in GITHUB_TOKEN_ENV_VARS {
-        if let Some(token) = env::scoped_var(var_name) {
-            return Some((token, TokenSource::EnvVar(var_name)));
+        if let Some(found) = env_token(var_name, host) {
+            return Some(found);
         }
     }
 
@@ -2893,6 +2894,56 @@ fn resolve_token_inner(
     }
 
     None
+}
+
+/// The token `var_name` supplies for `host`. A variable the user set applies to
+/// every host. One that holds the OAuth token mise exported itself (see
+/// [`oauth::EXPORT_MARKER_ENV`]) applies only to the host that token was issued
+/// for; for any other host the variable counts as what it was before mise
+/// replaced it, so the lookup goes on as it would in a shell without the export.
+fn env_token(var_name: &'static str, host: &str) -> Option<(String, TokenSource)> {
+    let token = env::scoped_var(var_name)?;
+    let Some(api_host) = oauth::exported_token_api_host(var_name, &token) else {
+        return Some((token, TokenSource::EnvVar(var_name)));
+    };
+    if oauth::host_matches_api_host(canonical_token_host(host), &api_host) {
+        return Some((token, TokenSource::GithubOauth));
+    }
+    replaced_env_token(var_name).map(|replaced| (replaced, TokenSource::EnvVar(var_name)))
+}
+
+/// The token the user had in `var_name` before mise put its OAuth export
+/// there: a personal `GITHUB_TOKEN` in the shell that was activated.
+///
+/// The value under the export can be an older export instead of a token the
+/// user set. `eval "$(mise env)"` leaves a token and its marker in the shell
+/// with nothing recording that mise set them, so a later `mise exec`, whose
+/// token has been refreshed since, finds the older one as the value it replaced.
+/// That one is described by the marker that was replaced with it, not by the
+/// marker of the current export, and it is not a token for every host either.
+fn replaced_env_token(var_name: &str) -> Option<String> {
+    let replaced = pristine_env_var(var_name)?.trim().to_string();
+    if replaced.is_empty() {
+        return None;
+    }
+    let is_an_export = oauth::exported_token_api_host(var_name, &replaced).is_some()
+        || pristine_env_var(oauth::EXPORT_MARKER_ENV)
+            .is_some_and(|marker| oauth::marker_describes(&marker, var_name, &replaced));
+    (!is_an_export).then_some(replaced)
+}
+
+/// A variable of the environment as it was before mise changed it.
+fn pristine_env_var(name: &str) -> Option<String> {
+    // The pristine environment is computed once per process, and tests change
+    // the variables it is computed from.
+    if crate::testing::in_tests() {
+        return test_support::PRISTINE_ENV_OVERRIDE
+            .read()
+            .ok()?
+            .get(name)
+            .cloned();
+    }
+    env::PRISTINE_ENV.get(name).cloned()
 }
 
 /// Resolve the GitHub token from a full API base URL (e.g., "https://api.github.com").
@@ -3161,13 +3212,20 @@ pub mod test_support {
     //! `resolve_token` only consults them while [`crate::testing::in_tests`] is true, which
     //! never holds in a release binary.
 
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::sync::RwLock;
 
     /// Overrides the `github_tokens.toml` source in [`super::resolve_token`].
     /// Keyed by the same lookup hosts `resolve_token` walks — e.g. `"github.com"`.
     /// Hold [`super::TEST_ENV_LOCK`] while mutating; always clear before returning.
     pub static TOKENS_FILE_OVERRIDE: RwLock<Option<HashMap<String, String>>> = RwLock::new(None);
+
+    /// Stands in for the pristine environment in [`super::resolve_token`]: what a
+    /// token variable, and the marker beside it, held before mise replaced them
+    /// with its OAuth export.
+    /// Hold [`super::TEST_ENV_LOCK`] while mutating; always clear before returning.
+    pub static PRISTINE_ENV_OVERRIDE: RwLock<BTreeMap<String, String>> =
+        RwLock::new(BTreeMap::new());
 
     pub fn lookup_tokens_file_override(lookup_hosts: &[&str]) -> Option<String> {
         let guard = TOKENS_FILE_OVERRIDE.read().ok()?;

@@ -498,7 +498,12 @@ where
 /// Cut `matches` after `query` when it names one of them, so that a caller
 /// taking the last match gets that exact version, whatever else matched.
 fn ends_at_exact(matches: &mut Vec<String>, query: &str) -> bool {
-    let Some(index) = matches.iter().position(|v| v == query) else {
+    let bare = |v: &str| v.strip_prefix(['v', 'V']).unwrap_or(v).to_string();
+    let Some(index) = matches
+        .iter()
+        .position(|v| v == query)
+        .or_else(|| matches.iter().position(|v| bare(v) == bare(query)))
+    else {
         return false;
     };
     matches.truncate(index + 1);
@@ -3342,6 +3347,19 @@ fn install_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ends_at_exact_ignores_a_leading_v() {
+        let mut matches = vec![
+            "7.5.0".to_string(),
+            "7.6.0".to_string(),
+            "7.6.1".to_string(),
+        ];
+        assert!(ends_at_exact(&mut matches, "v7.6.0"));
+        assert_eq!(matches, ["7.5.0", "7.6.0"]);
+        let mut matches = vec!["7.6.0".to_string(), "7.6.1".to_string()];
+        assert!(!ends_at_exact(&mut matches, "v7"));
+    }
     use crate::args::BackendResolution;
     use crate::install_context::InstallContext;
     use crate::toolset::{ToolRequest, ToolSource, Toolset, install_state};

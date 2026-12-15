@@ -227,3 +227,84 @@ fn test_add_default_headers_attaches_to_ghe_api_host() {
         Some("2022-11-28")
     );
 }
+
+fn env_with_github_token(key: &str) -> Option<String> {
+    (key == "GITHUB_TOKEN").then(|| " ghp_from_env\n".to_string())
+}
+
+/// Standalone vfox has no resolver, and reads the token variables itself.
+#[test]
+fn test_github_token_reads_the_environment_without_a_resolver() {
+    let lua = Lua::new();
+
+    assert_eq!(
+        github_token_with_env(&lua, "api.github.com", &env_with_github_token).as_deref(),
+        Some("ghp_from_env")
+    );
+    assert_eq!(
+        github_token_with_env(&lua, "api.github.com", &|_| None),
+        None
+    );
+}
+
+/// mise's resolver has already read the token variables, and left out a
+/// `GITHUB_TOKEN` that holds the OAuth token it exported for another GitHub
+/// host. Its empty answer must not be replaced by reading the variable again.
+#[test]
+fn test_github_token_does_not_read_the_environment_past_a_resolver() {
+    let lua = Lua::new();
+    let resolver = lua.create_function(|_, ()| Ok(String::new())).unwrap();
+    lua.set_named_registry_value("github_token_fn", resolver)
+        .unwrap();
+
+    assert_eq!(
+        github_token_with_env(&lua, "api.github.com", &env_with_github_token),
+        None
+    );
+
+    // The token the application configured is still used.
+    lua.set_named_registry_value("github_token", "ghp_string")
+        .unwrap();
+    assert_eq!(
+        github_token_with_env(&lua, "api.github.com", &env_with_github_token).as_deref(),
+        Some("ghp_string")
+    );
+}
+
+/// The resolver is asked about the host of the request, so the application can
+/// keep a github.com token away from an Enterprise Cloud tenant's API.
+#[test]
+fn test_add_default_headers_resolves_the_token_for_the_request_host() {
+    let lua = Lua::new();
+    let resolver = lua
+        .create_function(|_, host: String| {
+            Ok(match host.as_str() {
+                "api.github.com" => "ghp_github_com".to_string(),
+                "api.octocorp.ghe.com" => "ghp_octocorp".to_string(),
+                _ => String::new(),
+            })
+        })
+        .unwrap();
+    lua.set_named_registry_value("github_token_fn", resolver)
+        .unwrap();
+    let authorization = |url: &str| {
+        add_default_headers(&lua, url, HeaderMap::default())
+            .get(AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+    };
+
+    assert_eq!(
+        authorization("https://api.github.com/repos/owner/repo").as_deref(),
+        Some("Bearer ghp_github_com")
+    );
+    assert_eq!(
+        authorization("https://api.octocorp.ghe.com/repos/owner/repo").as_deref(),
+        Some("Bearer ghp_octocorp")
+    );
+    // No token for this tenant: the github.com token is not sent in its place.
+    assert_eq!(
+        authorization("https://api.othercorp.ghe.com/repos/owner/repo"),
+        None
+    );
+}
