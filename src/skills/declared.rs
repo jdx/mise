@@ -364,32 +364,13 @@ impl Declaration {
         {
             return Some(Pin::of(git_ref.to_ascii_lowercase()));
         }
-        let path = self.resolution_file();
-        if let Ok(record) = file::read_to_string(&path) {
-            return Pin::parse(&record);
-        }
-        self.resolved_as_found(&path)
-    }
-
-    /// What an older mise remembered under the config path as it found it
-    /// then, which is a different file when a link is resolved in it. The
-    /// record is copied to `path`, unless another run is writing there.
-    fn resolved_as_found(&self, path: &Path) -> Option<Pin> {
-        crate::remove_by!("2027.12.0", "skill-resolution-config-as-found");
-        let (found, record) = config_spellings(&self.config)
-            .into_iter()
-            .map(|config| self.resolution_file_of(&config))
-            .filter(|found| found != path)
-            .find_map(|found| Some((found.clone(), file::read_to_string(&found).ok()?)))?;
-        let pin = Pin::parse(&record)?;
-        // `remember` asks for this while it holds the lock on `path`
-        if let Ok(Some(_lock)) = store_lock(path).try_lock()
-            && !path.exists()
-            && let Err(err) = file::write_atomic(path, &record)
-        {
-            debug!("could not copy {}: {err:#}", display_path(&found));
-        }
-        Some(pin)
+        let record = read_resolution(&self.resolution_file(), || {
+            config_spellings(&self.config)
+                .iter()
+                .map(|config| self.resolution_file_of(config))
+                .collect()
+        })?;
+        Pin::parse(&record)
     }
 
     /// The commit to use: the locked one, or else the resolved one.
@@ -2780,20 +2761,39 @@ fn config_key(config: &Path) -> PathBuf {
     }
 }
 
-/// The names an older mise gave `config`: as found now, and under `$HOME` or
-/// the config directory as given, the way it is found from another directory.
+/// The names an older mise gave `config`: as found now, and as global,
+/// override or system config discovery lists it, the way it is found from
+/// another directory. A config found from the current directory is named
+/// through its real path already.
 fn config_spellings(config: &Path) -> Vec<PathBuf> {
     crate::remove_by!("2027.12.0", "skill-resolution-config-as-found");
-    let key = config_key(config);
-    let mut spellings = vec![config.to_path_buf()];
-    for base in [*dirs::CONFIG, *dirs::HOME] {
-        if let Ok(real) = dunce::canonicalize(base)
-            && let Ok(rest) = key.strip_prefix(&real)
-        {
-            spellings.push(base.join(rest));
-        }
+    std::iter::once(config.to_path_buf())
+        .chain(crate::config::discovered_global_spelling(config))
+        .unique()
+        .collect()
+}
+
+/// The record at `path`, or else what an older mise remembered in one of
+/// `older`, under a config path spelled another way. That is copied to
+/// `path`, unless another run is writing there: `remember` asks for this
+/// while it holds the lock on `path`. The copy need not reach the disk, as
+/// the record it copies is still there to read.
+fn read_resolution(path: &Path, older: impl FnOnce() -> Vec<PathBuf>) -> Option<String> {
+    if let Ok(record) = file::read_to_string(path) {
+        return Some(record);
     }
-    spellings.into_iter().unique().collect()
+    crate::remove_by!("2027.12.0", "skill-resolution-config-as-found");
+    let (found, record) = older()
+        .into_iter()
+        .filter(|found| found != path)
+        .find_map(|found| Some((found.clone(), file::read_to_string(&found).ok()?)))?;
+    if let Ok(Some(_lock)) = store_lock(path).try_lock()
+        && !path.exists()
+        && let Err(err) = file::write_atomic_unsynced(path, &record)
+    {
+        debug!("could not copy {}: {err:#}", display_path(&found));
+    }
+    Some(record)
 }
 
 fn short(commit: &str) -> &str {
@@ -2940,6 +2940,38 @@ mod tests {
         std::fs::rename(&real, root.path().join("config.toml")).unwrap();
         std::os::unix::fs::symlink(root.path().join("config.toml"), &real).unwrap();
         assert_eq!(config_key(&linked), real);
+    }
+
+    #[test]
+    fn a_record_under_an_older_name_is_read_and_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new");
+        let older = dir.path().join("old");
+        std::fs::write(&older, "old").unwrap();
+        let read = || read_resolution(&path, || vec![path.clone(), older.clone()]);
+        assert_eq!(read().as_deref(), Some("old"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+        // the record under the new name wins once there is one
+        std::fs::write(&path, "new").unwrap();
+        assert_eq!(read().as_deref(), Some("new"));
+        assert_eq!(std::fs::read_to_string(&older).unwrap(), "old");
+        std::fs::remove_file(&older).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(read(), None);
+    }
+
+    #[test]
+    fn a_record_is_not_copied_while_another_run_writes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new");
+        let older = dir.path().join("old");
+        std::fs::write(&older, "old").unwrap();
+        let _held = store_lock(&path).lock().unwrap();
+        assert_eq!(
+            read_resolution(&path, || vec![older.clone()]).as_deref(),
+            Some("old")
+        );
+        assert!(!path.exists());
     }
 
     #[test]
