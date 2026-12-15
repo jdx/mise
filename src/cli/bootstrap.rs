@@ -4773,23 +4773,26 @@ fn is_config_target(config: &Config, path: &std::path::Path) -> bool {
 /// `.tool-versions` or idiomatic version file is not.
 fn is_simulated_config_target(config: &Config, path: &std::path::Path) -> bool {
     is_config_target(config, path)
-        && !is_miserc_filename(path)
+        && (!is_miserc_filename(path) || config.config_files.contains_key(path))
         && (!config.config_files.contains_key(path)
             || path.extension().is_some_and(|ext| ext == "toml")
             || config::config_file::is_mise_toml_filename(path))
 }
 
-/// A miserc file sits in the config directory but has its own schema (`env` is
-/// a list there), so the preview must not read it as a config file.
+/// A miserc file has its own schema (`env` is a list there), so the preview
+/// must not read it as a config file. `miserc.toml` is one only directly in a
+/// config directory: in `conf.d/` it is an ordinary config fragment.
 fn is_miserc_filename(path: &std::path::Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            matches!(
-                name,
-                "miserc.toml" | "miserc.local.toml" | ".miserc.toml" | ".miserc.local.toml"
-            )
-        })
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    match name {
+        ".miserc.toml" | ".miserc.local.toml" => true,
+        "miserc.toml" | "miserc.local.toml" => path.parent().is_some_and(|parent| {
+            parent == *dirs::CONFIG || parent == *dirs::SYSTEM_CONFIG || parent.ends_with(".config")
+        }),
+        _ => false,
+    }
 }
 
 fn is_mise_config_target(path: &std::path::Path) -> bool {

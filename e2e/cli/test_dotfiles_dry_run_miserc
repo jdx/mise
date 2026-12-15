@@ -13,3 +13,15 @@ env = ["personal"]
 TOML
 
 assert_not_contains "mise dot apply --dry-run 2>&1" "failed to parse config source"
+
+# in conf.d/ the same name is an ordinary config fragment and is still previewed
+cat <<'TOML' >conf-miserc.toml
+[env]
+FROM_FRAGMENT = "1"
+TOML
+cat <<'TOML' >mise.toml
+[dotfiles]
+"~/.config/mise/miserc.toml" = "miserc.toml"
+"~/.config/mise/conf.d/miserc.toml" = "conf-miserc.toml"
+TOML
+assert_not_contains "mise dot apply --dry-run 2>&1" "failed to parse config source"
