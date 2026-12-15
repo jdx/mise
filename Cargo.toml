@@ -182,7 +182,7 @@ notify = { version = "9", default-features = false, features = [
   "macos_fsevent",
 ] }
 num_cpus = "1"
-object = { version = "0.40", default-features = false, features = [
+object = { version = "0.41", default-features = false, features = [
   "elf",
   "read_core",
   "std",
@@ -340,7 +340,7 @@ aws-smithy-http-client = { version = "1", default-features = false, features = [
   "rustls-aws-lc",
 ] }
 insta = { version = "1", features = ["filters", "json"] }
-jsonschema = { version = "0.64", default-features = false }
+jsonschema = { version = "0.65", default-features = false }
 mockito = "1"
 opentelemetry_sdk = { version = "0.33", default-features = false, features = [
   "testing",
