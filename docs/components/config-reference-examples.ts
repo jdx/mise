@@ -1578,6 +1578,12 @@ GITHUB_TOKEN = "GITHUB_TOKEN"
 env = "NPM_TOKEN"
 description = "Token for the private registry"
 `,
+  "bootstrap.secrets.<key>.fnox_profile": toml`
+[bootstrap.secrets.NPM_TOKEN]
+env = "NPM_TOKEN"
+fnox = "NPM_TOKEN"
+fnox_profile = "prod"
+`,
   "bootstrap.groups": toml`
 [bootstrap.groups.deploy]
 gid = 1500

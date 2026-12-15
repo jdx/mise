@@ -570,9 +570,11 @@ fn resolve_secret(
     })?;
     match resolve_declaration(&declaration, prompt) {
         Ok(value) => {
+            // keyed by name, which is unique: two declarations may share an
+            // environment variable and still get different values from fnox
             resolution
                 .redaction_env
-                .insert(declaration.env, value.clone());
+                .insert(name.to_string(), value.clone());
             resolution.values.insert(name.to_string(), value.clone());
             Ok(value)
         }
@@ -1143,6 +1145,7 @@ mod tests {
             declaration_from_toml(
                 "cache.token".to_string(),
                 SecretTomlConfig::Env("CACHE_TOKEN".to_string()),
+                Path::new("/project"),
             )
             .is_ok()
         );
@@ -1150,6 +1153,7 @@ mod tests {
             declaration_from_toml(
                 "cache token".to_string(),
                 SecretTomlConfig::Env("CACHE_TOKEN".to_string()),
+                Path::new("/project"),
             )
             .is_err()
         );

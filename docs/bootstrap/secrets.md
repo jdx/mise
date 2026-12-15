@@ -110,15 +110,21 @@ template = "tera"
 
 The environment variable still wins, so a CI secret or a value you exported
 skips fnox. When it has no value, mise asks fnox only for a secret that a
-template actually uses, and runs `fnox get` from the directory of the config
-that declares it, so fnox finds that project's `fnox.toml`. With a
+template actually uses, and runs `fnox get` from the config root of the config
+that declares it (`/project` for `/project/.mise/config.toml`), so fnox finds that project's `fnox.toml`. With a
 `merge = "missing"` dotfile, mise asks only when the target lacks a key that
 needs the secret; if every key is present, fnox never runs. Other hooks and
 installers do not inherit the value, and `mise bootstrap secrets status` lists
 the input as `fnox` without contacting fnox.
 
-fnox must be on `PATH` by the time a template needs the secret. On a new
-machine, install it in an earlier bootstrap phase.
+fnox must be on `PATH` when mise resolves the secret. A full `mise bootstrap`
+renders most templates before it changes anything, so install fnox before you
+run it. The exception is a `merge = "missing"` template, whose secrets mise
+resolves when it applies that entry, so an earlier bootstrap phase can install
+fnox.
+
+Two [config roots](/bootstrap.html) that declare the same fnox input conflict,
+even with identical settings, because each would read its own `fnox.toml`.
 
 ## Supply values
 
