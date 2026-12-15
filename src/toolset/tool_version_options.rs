@@ -92,6 +92,29 @@ pub(crate) fn strip_option_credentials(value: &toml::Value) -> toml::Value {
     }
 }
 
+/// Whether `key` names one of [`NON_TASK_RESULT_OPT_KEYS`], under its own name or as a
+/// flat per-platform key (`platforms_linux_x64_bump`).
+fn is_non_task_result_opt(key: &str) -> bool {
+    NON_TASK_RESULT_OPT_KEYS
+        .iter()
+        .any(|name| key == *name || is_flat_platform_opt(key, name))
+}
+
+/// Whether `value` holds nothing once its own empty values are pruned: a null, or an
+/// empty list or table. Tables are pruned in place, so one that held only credentials,
+/// such as `platforms.linux-x64` after its `headers` are removed, keys like no table.
+fn is_empty_json(value: &mut serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => true,
+        serde_json::Value::Array(values) => values.is_empty(),
+        serde_json::Value::Object(values) => {
+            values.retain(|_, value| !is_empty_json(value));
+            values.is_empty()
+        }
+        _ => false,
+    }
+}
+
 /// Removes [`CREDENTIAL_OPT_KEYS`] from the tables in `value`, at any depth.
 fn remove_credential_opts(value: &mut toml::Value) {
     match value {
@@ -394,15 +417,16 @@ impl ResolvedToolOptions {
         let serde_json::Value::Object(map) = &mut value else {
             return Ok(None);
         };
-        map.retain(|key, value| {
-            !NON_TASK_RESULT_OPT_KEYS.contains(&key.as_str())
-                && match value {
-                    serde_json::Value::Null => false,
-                    serde_json::Value::Array(values) => !values.is_empty(),
-                    serde_json::Value::Object(values) => !values.is_empty(),
-                    _ => true,
+        for key in ["platforms", "platform"] {
+            if let Some(serde_json::Value::Object(platforms)) = map.get_mut(key) {
+                for platform in platforms.values_mut() {
+                    if let serde_json::Value::Object(platform) = platform {
+                        platform.retain(|key, _| !is_non_task_result_opt(key));
+                    }
                 }
-        });
+            }
+        }
+        map.retain(|key, value| !is_non_task_result_opt(key) && !is_empty_json(value));
         Ok((!map.is_empty()).then_some(value))
     }
 
@@ -1421,6 +1445,63 @@ mod tests {
         let mut resolved = ResolvedToolOptions::default();
         resolved.apply_overrides(&config, ToolOptionSource::Config);
         assert_eq!(resolved.task_cache_options().unwrap(), None);
+    }
+
+    #[test]
+    fn task_cache_options_ignore_platform_only_credentials() {
+        let options = |toml: &str| {
+            let config: ToolVersionOptions = toml::from_str(toml).unwrap();
+            let mut resolved = ResolvedToolOptions::default();
+            resolved.apply_overrides(&config, ToolOptionSource::Config);
+            resolved.task_cache_options().unwrap()
+        };
+        let url = r#"url = "https://dl.example.com/tool.tar.gz""#;
+        assert_eq!(
+            options(&format!(
+                "{url}\n[platforms.linux-x64]\nheaders = {{ Authorization = \"Bearer tok3n\" }}"
+            )),
+            options(url)
+        );
+        assert_eq!(
+            options("[platforms.linux-x64]\nheaders = { Authorization = \"Bearer tok3n\" }"),
+            None
+        );
+    }
+
+    #[test]
+    fn task_cache_options_ignore_platform_forms_of_left_out_keys() {
+        let options = |toml: &str| {
+            let config: ToolVersionOptions = toml::from_str(toml).unwrap();
+            let mut resolved = ResolvedToolOptions::default();
+            resolved.apply_overrides(&config, ToolOptionSource::Config);
+            resolved.task_cache_options().unwrap()
+        };
+        assert_eq!(
+            options(
+                r#"
+                platforms_linux_x64_minimum_release_age = "7d"
+                [platforms.linux-x64]
+                bump = false
+                prerelease = true
+                "#
+            ),
+            None
+        );
+        assert_eq!(
+            options(
+                r#"
+                [platforms.linux-x64]
+                url = "https://dl.example.com/tool-linux.tar.gz"
+                skills = false
+                "#
+            ),
+            options(
+                r#"
+                [platforms.linux-x64]
+                url = "https://dl.example.com/tool-linux.tar.gz"
+                "#
+            )
+        );
     }
 
     #[test]
