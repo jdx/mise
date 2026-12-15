@@ -359,16 +359,35 @@ Sandboxed apps such as Safari keep their preferences in
 reads and writes the container's file, and current-host entries use the
 container's `ByHost` folder. These are the same files `defaults` uses.
 
-An app that has never been launched has no container yet, so launch it once
-before you apply its preferences. macOS protects other apps' containers, so
-your terminal may need Full Disk Access (System Settings > Privacy & Security)
-before `apply` can write them.
+An app that has never been launched has no container yet. When a domain is the
+bundle identifier of an installed app that has the App Sandbox entitlement but no
+container, mise does not write the domain to `~/Library/Preferences`, where the
+app would never read it. `status` shows its preferences as unset, and `apply`
+asks you to open the app once and run it again. macOS protects other apps'
+containers, so your terminal may need Full Disk Access (System Settings >
+Privacy & Security) before `apply` can write them.
 
-A container that cannot be written does not stop the run. mise writes the other
-preferences, continues with the rest of `apply` or `mise bootstrap`, including
-the `post-defaults` and `final` hooks, and then exits with an error that lists
-the preferences it could not write. Grant access, restart your terminal, and run
-it again. Any other failed write stops the run at once.
+A container that cannot be written, or an app that has no container yet, does
+not stop the run. mise writes the other preferences, continues with the rest of
+`apply` or `mise bootstrap`, including the `post-defaults` and `final` hooks,
+and then exits with an error that lists the preferences it could not write.
+Grant access and restart your terminal, or open the app, then run it again. Any
+other failed write stops the run at once.
+
+To create a container during bootstrap instead, open the app in the background
+from a `pre-defaults` hook. macOS creates the container shortly after the app
+starts, so wait for it:
+
+```toml
+[bootstrap.hooks.pre-defaults]
+run = '''
+open -gj -b com.apple.Safari
+for _ in $(seq 20); do
+  [ -d ~/Library/Containers/com.apple.Safari ] && break
+  sleep 0.5
+done
+'''
+```
 
 ## How configs combine {#semantics}
 
