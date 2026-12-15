@@ -1050,7 +1050,7 @@ async fn baseline(
 }
 
 /// Whether this process is the command running inside a live capture wrapper.
-fn inside_capture() -> Result<bool> {
+pub(crate) fn inside_capture() -> Result<bool> {
     let Some(parent) = std::env::var_os(crate::system::history::scope::ENV_VAR) else {
         return Ok(false);
     };

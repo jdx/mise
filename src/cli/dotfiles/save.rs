@@ -270,6 +270,17 @@ impl DotfilesSave {
         if let Some(reason) = store.unavailable() {
             bail!("cannot save: {reason}");
         }
+        // A capture holds the operation lock until the command it runs, which
+        // this is part of, has exited, and saves every tracked file in its
+        // outcome: waiting for the lock could only time out. A save that
+        // rewrites history is not one the outcome stands in for.
+        if !self.re_encrypt && !self.rehome && super::track::inside_capture()? {
+            info!("history: the enclosing capture saves this when the command finishes");
+            if self.description.is_some() || !self.label.is_empty() {
+                warn!("history: the description and labels of this save are not recorded");
+            }
+            return Ok(());
+        }
         // a save is a write: it waits for no running operation, refuses to
         // interleave with one, and closes one that died
         let _operation = crate::system::history::scope::take_operation_lock(store, tracked)?;

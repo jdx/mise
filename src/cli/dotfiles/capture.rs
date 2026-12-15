@@ -18,8 +18,10 @@ use crate::system::history::store::{OperationKind, Summary};
 ///
 /// Files tracked with `mode = "track-local"` are recorded as an operation of
 /// their own in the local-only history: `mise dot --local history diff
-/// --operation` shows what the command changed in them, and `mise dot --local
-/// undo` reverses it.
+/// --operation` shows what the command changed in them. To reverse that, pass
+/// the operation's checkpoint to `mise dot --local undo`: with no reference,
+/// undo reverses the newest operation that changed a file, which is an earlier
+/// one when the command changed no local-only file.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     example(
@@ -129,7 +131,7 @@ impl DotfilesCapture {
     /// The local-only side of a capture another mise runs (see
     /// [`LocalCapture`]): opens the operation, reports it, and finishes it
     /// once that mise closes this process's stdin, having written how the
-    /// command failed, if it did.
+    /// command ended (see [`report`]).
     async fn hold(self) -> Result<()> {
         let scope = self.begin().await;
         let operation = scope
@@ -141,11 +143,16 @@ impl DotfilesCapture {
             writeln!(stdout, "{READY} {operation}")?;
             stdout.flush()?;
         }
-        let mut error = String::new();
-        // a stdin that fails reads as closed: the operation is still finished
-        let _ = std::io::stdin().lock().read_to_string(&mut error);
-        let error = Some(error.trim().to_string()).filter(|error| !error.is_empty());
-        self.finish(scope, error).await;
+        let mut reported = String::new();
+        if std::io::stdin()
+            .lock()
+            .read_to_string(&mut reported)
+            .is_err()
+        {
+            // a stdin that fails reads as closed with nothing reported
+            reported.clear();
+        }
+        self.finish(scope, recorded_error(&reported)).await;
         Ok(())
     }
 }
@@ -153,6 +160,39 @@ impl DotfilesCapture {
 /// The first word of the line a holding capture prints once its operation is
 /// open; the operation's id follows when it recorded one.
 const READY: &str = "ready";
+
+/// The line a capture writes when the command succeeded.
+const SUCCEEDED: &str = "succeeded";
+
+/// What starts the line a capture writes when the command failed; how it
+/// failed follows.
+const FAILED: &str = "failed ";
+
+/// Recorded when the capture was gone before it wrote either.
+const INTERRUPTED: &str = "the capture was interrupted before the command's result was known; changes the command made afterwards are not part of this operation";
+
+/// What a capture writes to the one holding its local-only operation once
+/// the command is over: one whole line. A pipe that closes without it means
+/// the capture died, which must never read as a command that succeeded.
+fn report(error: Option<&str>) -> String {
+    match error {
+        None => format!("{SUCCEEDED}\n"),
+        Some(error) => format!("{FAILED}{}\n", error.replace(['\r', '\n'], " ")),
+    }
+}
+
+/// The error to record for what was read where a [`report`] was expected:
+/// none for a command that succeeded.
+fn recorded_error(reported: &str) -> Option<String> {
+    let line = reported.strip_suffix('\n');
+    if line == Some(SUCCEEDED) {
+        return None;
+    }
+    let error = line
+        .and_then(|line| line.strip_prefix(FAILED))
+        .unwrap_or(INTERRUPTED);
+    Some(error.to_string())
+}
 
 /// The local-only history's record of a captured command: a `mise dot
 /// capture` in the local scope that holds the operation open there while this
@@ -237,7 +277,7 @@ impl LocalCapture {
     /// for it.
     fn finish(mut self, error: Option<&str>) {
         if let Some(mut stdin) = self.stdin.take() {
-            let _ = stdin.write_all(error.unwrap_or_default().as_bytes());
+            let _ = stdin.write_all(report(error).as_bytes());
             // dropped here: the closed pipe is what ends the hold
         }
         match self.child.wait() {
@@ -269,4 +309,30 @@ fn exit_code(status: ExitStatus) -> i32 {
         }
     }
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_whole_report_is_a_result() {
+        assert_eq!(recorded_error(&report(None)), None);
+        assert_eq!(
+            recorded_error(&report(Some("command exited with exit status: 3"))),
+            Some("command exited with exit status: 3".to_string())
+        );
+        assert_eq!(
+            recorded_error(&report(Some("could not run x:\nnot found"))),
+            Some("could not run x: not found".to_string())
+        );
+        // the capture died: nothing written, or a line cut short
+        for cut in ["", "succeeded", "succ", "failed command exited", "\n"] {
+            assert_eq!(
+                recorded_error(cut),
+                Some(INTERRUPTED.to_string()),
+                "{cut:?}"
+            );
+        }
+    }
 }

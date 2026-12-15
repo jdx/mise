@@ -839,8 +839,14 @@ own:
 mise dot capture --label "theme switch" -- ./switch-theme.sh
 mise dot history diff --operation           # what it changed in shared files
 mise dot --local history diff --operation   # what it changed in local-only files
-mise dot --local undo                       # put the local-only files back
+mise dot --local history --label "theme switch"   # its local-only checkpoint, say 7
+mise dot --local undo 7                     # put the local-only files back
 ```
+
+Pass the checkpoint to `undo`: with no reference it reverses the newest
+operation that changed a file, which is an earlier one when the command changed
+no local-only file. A `mise dot save` the command runs is left to the capture,
+which saves every tracked file when the command finishes.
 
 A local-only path may lie inside a tracked directory, such as
 `~/.config/app/state.json` inside a shared `~/.config/app`: the shared history

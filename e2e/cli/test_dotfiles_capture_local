@@ -17,7 +17,7 @@ assert_contains "mise dot --local history diff --operation --patch" "+local-v2"
 assert "mise dot --local history --label tweak --json | jq -r '.[] | \"\\(.trigger) \\(.operation.kind) \\(.operation.status)\"'" "capture capture completed"
 # the shared side has nothing to show, and says where the rest is
 assert_contains "mise dot history diff --operation 2>&1" "no differences"
-assert_contains "mise dot history diff --operation 2>&1" "mise dot --local history diff --operation"
+assert_contains "mise dot history diff --operation 2>&1" "a capture's local-only files are recorded separately"
 
 # a command that edits both is one operation in each history
 assert_succeed "mise dot capture --label both -- sh -c 'echo shared-v2 >~/.config/app/settings.toml; echo local-v3 >~/.localrc'"
@@ -42,11 +42,39 @@ echo other-v1 >~/.otherrc
 assert_contains "MISE_HISTORY_LOCK_WAIT=0 mise dot capture --label enroll -- mise dot track --local ~/.otherrc --yes 2>&1" "the enclosing capture will save the baseline"
 assert_contains "mise dot --local history diff --operation --patch" "+other-v1"
 
+# A save the command runs is left to the capture too, which saves every
+# tracked file when the command finishes: of a local-only file, of a shared
+# one, and of both.
+assert_contains "MISE_HISTORY_LOCK_WAIT=0 mise dot capture --label saved -- sh -c 'echo local-v5b >~/.localrc; mise dot save ~/.localrc' 2>&1" "the enclosing capture saves this"
+assert_contains "mise dot --local history diff --operation --patch" "+local-v5b"
+assert_contains "MISE_HISTORY_LOCK_WAIT=0 mise dot capture --label saved-shared -- sh -c 'echo shared-v3 >~/.config/app/settings.toml; mise dot save ~/.config/app' 2>&1" "the enclosing capture saves this"
+assert_contains "mise dot history diff --operation --patch" "+shared-v3"
+assert_succeed "MISE_HISTORY_LOCK_WAIT=0 mise dot capture --label saved-all -- sh -c 'echo shared-v4 >~/.config/app/settings.toml; echo local-v5c >~/.localrc; mise dot save'"
+assert_contains "mise dot history diff --operation --patch" "+shared-v4"
+assert_contains "mise dot --local history diff --operation --patch" "+local-v5c"
+
 # the local side of an operation is undone on its own
 echo local-v6 >~/.localrc
 assert_succeed "mise dot capture --label undone -- sh -c 'echo local-v7 >~/.localrc'"
 assert_succeed "mise dot --local undo --yes"
 assert "cat ~/.localrc" "local-v6"
+
+# A capture that dies while the command still runs must not leave a completed
+# operation in the local-only history: its pipe closes with no result written,
+# which is recorded as a failure.
+mise dot capture --label killed -- sh -c 'echo $PPID >capture.pid; echo $$ >command.pid; exec sleep 300' &
+for _ in $(seq 1 150); do
+  [[ -s command.pid ]] && break
+  sleep 0.2
+done
+kill -9 "$(cat capture.pid)"
+wait 2>/dev/null || true
+for _ in $(seq 1 150); do
+  [[ "$(mise dot --local history --label killed --json 2>/dev/null | jq -r '.[0].operation.status // empty')" == failed ]] && break
+  sleep 0.2
+done
+assert "mise dot --local history --label killed --json | jq -r '.[0].operation.status'" "failed"
+kill "$(cat command.pid)"
 
 # without a local-only entry nothing is recorded there
 assert_succeed "mise dot untrack ~/.localrc ~/.otherrc"
