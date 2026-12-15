@@ -700,25 +700,11 @@ async fn which_shim(
     // Installed tools were tried above.
     let inactive_wrapper = invoked_from_wrapper_dir(bin_name, &env::PATH)
         && !missing_version_may_provide(config, &ts, shim_name, bin_name).await;
-    if Settings::get().not_found_system_fallback || inactive_wrapper {
-        let mise_bin = file::canonicalize_or_self(&env::MISE_BIN);
-        for path in &*env::PATH {
-            if file::is_mise_shims_dir(path) || file::is_command_wrapper_dir(path) {
-                continue;
-            }
-            let bin = path.join(bin_name);
-            if bin.is_file() && file::is_executable(&bin) {
-                if file::is_active_mise_shim(&bin) {
-                    continue;
-                }
-                // Skip if this binary is a mise shim (symlink pointing to the mise binary)
-                if file::canonicalize_cached(&bin).is_some_and(|bin| bin == mise_bin) {
-                    continue;
-                }
-                trace!("shim[{bin_name}] SYSTEM {bin}", bin = display_path(&bin));
-                return Ok((ShimCommand::SystemFallback(bin), ts));
-            }
-        }
+    if (Settings::get().not_found_system_fallback || inactive_wrapper)
+        && let Some(bin) = system_fallback_bin(bin_name)
+    {
+        trace!("shim[{bin_name}] SYSTEM {bin}", bin = display_path(&bin));
+        return Ok((ShimCommand::SystemFallback(bin), ts));
     }
     let mut tvs = ts.list_rtvs_with_bin(config, shim_name).await?;
     if tvs.is_empty() && shim_name != bin_name {
@@ -735,6 +721,102 @@ async fn which_shim(
     match err_no_version_set(config, ts, shim_name, tvs).await {
         Ok(_) => unreachable!("err_no_version_set always returns an error"),
         Err(err) => Err(err),
+    }
+}
+
+/// What a `PATH` entry holds under the name a shim passes on.
+#[derive(Debug, PartialEq)]
+enum FallbackEntry {
+    /// A directory of mise's, or a shim of mise's in another directory.
+    Mise,
+    Program(PathBuf),
+    Missing,
+}
+
+/// The program a shim passes the command on to when no tool provides it: an executable of the
+/// same name on `PATH` that does not lead back to mise.
+fn system_fallback_bin(bin_name: &str) -> Option<PathBuf> {
+    let mise_bin = file::canonicalize_or_self(&env::MISE_BIN);
+    let shims = file::ShimsDirs::current();
+    let entries = env::PATH.iter().map(|dir| {
+        if shims.contains(dir) || file::is_command_wrapper_dir(dir) {
+            return FallbackEntry::Mise;
+        }
+        let bin = dir.join(bin_name);
+        if !bin.is_file() || !file::is_executable(&bin) {
+            FallbackEntry::Missing
+        } else if file::is_active_mise_shim(&bin)
+            // A symlink to the mise binary is a shim, whichever directory it is in.
+            || file::canonicalize_cached(&bin).is_some_and(|bin| bin == mise_bin)
+        {
+            FallbackEntry::Mise
+        } else {
+            FallbackEntry::Program(bin)
+        }
+    });
+    next_program(entries.collect())
+}
+
+/// The first program after the first entry of mise's, then the first one before it.
+///
+/// A shim run by name runs because nothing earlier on `PATH` took the command. A shim run by its
+/// path was handed the command by something, often a program earlier on `PATH` that found the shim
+/// with `command -v` and execs it. Either way the next program is the one after mise's entry:
+/// one before it would be handed the command it has just passed on, and the two would pass it back
+/// and forth. A program before it is still better than an error, so look there last.
+fn next_program(mut entries: Vec<FallbackEntry>) -> Option<PathBuf> {
+    let start = entries
+        .iter()
+        .position(|entry| *entry == FallbackEntry::Mise)
+        .unwrap_or(0);
+    let after = entries.split_off(start);
+    after
+        .into_iter()
+        .chain(entries)
+        .find_map(|entry| match entry {
+            FallbackEntry::Program(bin) => Some(bin),
+            FallbackEntry::Mise | FallbackEntry::Missing => None,
+        })
+}
+
+#[cfg(test)]
+mod fallback_order_tests {
+    use super::FallbackEntry::{Mise, Missing, Program};
+    use super::next_program;
+    use std::path::PathBuf;
+
+    fn program(dir: &str) -> super::FallbackEntry {
+        Program(PathBuf::from(dir))
+    }
+
+    #[test]
+    fn a_program_after_the_shim_wins_over_one_before_it() {
+        let entries = vec![program("/wrapper"), Mise, Missing, program("/usr/bin")];
+        assert_eq!(next_program(entries), Some(PathBuf::from("/usr/bin")));
+    }
+
+    #[test]
+    fn a_program_before_the_shim_is_the_last_resort() {
+        let entries = vec![Missing, program("/wrapper"), Mise, Missing];
+        assert_eq!(next_program(entries), Some(PathBuf::from("/wrapper")));
+    }
+
+    #[test]
+    fn the_first_entry_of_mises_sets_the_start() {
+        let entries = vec![program("/a"), Mise, program("/b"), Mise, program("/c")];
+        assert_eq!(next_program(entries), Some(PathBuf::from("/b")));
+    }
+
+    #[test]
+    fn without_an_entry_of_mises_path_order_holds() {
+        let entries = vec![Missing, program("/wrapper"), program("/usr/bin")];
+        assert_eq!(next_program(entries), Some(PathBuf::from("/wrapper")));
+    }
+
+    #[test]
+    fn nothing_to_run() {
+        assert_eq!(next_program(vec![Missing, Mise, Missing]), None);
+        assert_eq!(next_program(vec![]), None);
     }
 }
 
