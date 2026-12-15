@@ -355,21 +355,24 @@ impl TaskArtifactCacheBuilder {
             .map(|(name, value)| (name, value_digest(&value)))
             .collect();
         // A tool's options enter as a digest, like env values: they are rendered
-        // templates, and `install_env` or a URL can carry a token. A tool without
-        // options keeps the plain `backend@version` it always had.
+        // templates, and `install_env` or a URL can carry a token. That includes
+        // inline backend options (`http:tool[url=...]`), so the tool is named
+        // without them; they are in the digest. A tool without options keeps the
+        // plain `backend@version` it always had.
         let mut tools = toolset
             .list_current_versions()
             .into_iter()
             .map(|(_, tv)| {
+                let tool = format!("{}@{}", tv.ba().full_without_opts(), tv.display_version());
                 Ok(match tv.request.task_cache_options()? {
                     Some(options) => {
                         let options = canonical_json(&options)?;
                         format!(
-                            "{tv} options:{}",
+                            "{tool} options:{}",
                             value_digest(std::str::from_utf8(&options)?)
                         )
                     }
-                    None => tv.to_string(),
+                    None => tool,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
