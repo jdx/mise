@@ -1890,7 +1890,20 @@ impl Backend for UnifiedGitBackend {
         let raw_opts = tv.request.options();
         let opts = self.options(&raw_opts);
         let mise_bins_dir = tv.install_path().join(MISE_BINS_DIR);
-        if opts.filter_bins().is_some() || mise_bins_dir.is_dir() {
+        if let Some(bins) = opts.filter_bins() {
+            // An install made before `filter_bins` was set has no `.mise-bins`; build
+            // it rather than dropping the tool from PATH.
+            if !mise_bins_dir.is_dir() {
+                self.create_symlink_bin_dir(tv, bins).wrap_err_with(|| {
+                    format!(
+                        "could not create {MISE_BINS_DIR}; reinstall {}",
+                        self.ba.tool_name
+                    )
+                })?;
+            }
+            return Ok(vec![tv.runtime_path().join(MISE_BINS_DIR)]);
+        }
+        if mise_bins_dir.is_dir() {
             return Ok(vec![tv.runtime_path().join(MISE_BINS_DIR)]);
         }
 
