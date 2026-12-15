@@ -1375,15 +1375,22 @@ impl Backend for NPMBackend {
 
     /// A package `.npmrc` routes to another registry is not the public npm
     /// package of the same name, so it has no known advisory source.
-    async fn advisory_queries(&self, tv: &ToolVersion) -> Vec<crate::audit::AdvisoryQuery> {
+    async fn advisory_queries(
+        &self,
+        config: &Arc<Config>,
+        tv: &ToolVersion,
+    ) -> Vec<crate::audit::AdvisoryQuery> {
         let name = self.tool_name();
-        if !npm_registry::is_public_registry(&match Config::get().await {
-            Ok(config) => npm_registry::package_registry(&config, &name)
-                .await
-                .unwrap_or_default(),
-            Err(_) => String::new(),
-        }) {
-            return vec![];
+        // `config` is the one asking for the version, whose `[env]` can name
+        // another registry than the current directory's in a monorepo.
+        match npm_registry::package_registry(config, &name).await {
+            Ok(registry) if npm_registry::is_public_registry(&registry) => {}
+            Ok(_) => return vec![],
+            // The name is not sent to OSV without knowing it is a public one.
+            Err(err) => {
+                warn!("not checking npm:{name}, its registry could not be read: {err:#}");
+                return vec![];
+            }
         }
         crate::audit::queries_for(&self.get_type(), &name, &tv.version)
     }

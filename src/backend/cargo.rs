@@ -299,7 +299,11 @@ impl Backend for CargoBackend {
     /// A crate from another registry is not the crates.io crate of the same
     /// name, so it has no known advisory source. A git install is looked up by
     /// its repository either way.
-    async fn advisory_queries(&self, tv: &ToolVersion) -> Vec<crate::audit::AdvisoryQuery> {
+    async fn advisory_queries(
+        &self,
+        _config: &Arc<Config>,
+        tv: &ToolVersion,
+    ) -> Vec<crate::audit::AdvisoryQuery> {
         if self.git_url().is_none()
             && registry::alternate(&tv.request.options().literal()).is_some()
         {
@@ -832,12 +836,13 @@ mod tests {
         let backend = CargoBackend::from_arg("cargo:tool".into());
         let git = CargoBackend::from_arg("cargo:https://github.com/owner/tool".into());
 
-        assert!(!backend.advisory_queries(&tv).await.is_empty());
+        let config = Config::get().await.unwrap();
+        assert!(!backend.advisory_queries(&config, &tv).await.is_empty());
         let mut partial = SettingsPartial::empty();
         partial.cargo.registry_name = Some("internal".to_string());
         Settings::reset(Some(partial));
-        let private = backend.advisory_queries(&tv).await;
-        let from_git = git.advisory_queries(&tv).await;
+        let private = backend.advisory_queries(&config, &tv).await;
+        let from_git = git.advisory_queries(&config, &tv).await;
         Settings::reset(None);
 
         assert!(private.is_empty(), "{private:?}");
