@@ -12,7 +12,7 @@ configuration for task execution and management.
 - `task_config.shell` (`string`): default shell to run tasks with in this config scope, or "mise" for the built-in shell.
 - `task_config.cache` (`table`, experimental): default local artifact cache configuration for eligible tasks with sources and explicit outputs.
 - `task_config.cache.enabled` (`boolean`): store and restore eligible task outputs from the local mise cache. Default: `false`.
-- `task_config.cache.audit` (`boolean`): report project files read or written outside declared cache sources and outputs. Default: `false`.
+- `task_config.cache.audit` (`boolean`): report project files read or written outside declared cache sources and outputs. Needs Linux and strace: elsewhere mise warns and runs the task without auditing. A task that is raw or interactive, or that receives secrets, is not audited either. Default: `false`.
 - `task_config.cache.sandbox` (`boolean`): run eligible tasks in a sandbox that allows reading their sources and writing their outputs, and blocks the network and undeclared environment variables (enforced on Linux). Default: `false`.
 - `task_config.cache.env` (`string[]`): ambient environment variable names whose values affect eligible task cache keys.
 - `task_config.cache.command_inputs` (`string[]`): commands whose stdout and stderr affect eligible task cache keys.

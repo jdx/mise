@@ -245,7 +245,7 @@ dev tools to use.
 - `tools.<pypi:…>.indexes` (`table[]`): extra uv package indexes: an array of { name, url, explicit } tables (requires uv and a dependency graph).
 - `tools.<pypi:…>.indexes[].name` (`string`): unique index name: ASCII letters, digits, dashes and underscores.
 - `tools.<pypi:…>.indexes[].url` (`string`): index url, without credentials.
-- `tools.<pypi:…>.indexes[].explicit` (`boolean | string | integer`): only use this index for packages pinned to it in sources. Choices: `0`, `1`.
+- `tools.<pypi:…>.indexes[].explicit` (`boolean`): only use this index for packages pinned to it in sources.
 - `tools.<pypi:…>.indexes[].exclude-newer` (`false`): false skips the minimum_release_age cutoff for this index, which serves no upload times.
 - `tools.<pypi:…>.sources` (`table`): pin packages to a named entry of indexes: a table of package = { index = "name" } (requires uv and a dependency graph).
 - `tools.<pypi:…>.sources.<key>` (`table`): the index a package is installed from.

@@ -60,7 +60,7 @@ page you can filter and browse: https://mise.jdx.dev/configuration/reference.htm
 
 ## Other
 
-- [`completions`](https://mise.jdx.dev/configuration/reference/completions.md): shell completions for commands that active tools provide, keyed by the command; registered while the tool is active, in shells mise is activated in (3 keys)
+- [`completions`](https://mise.jdx.dev/configuration/reference/completions.md): shell completions for commands that active tools provide, keyed by the command; registered while the tool is active, in shells mise is activated in (5 keys)
 - [`skills`](https://mise.jdx.dev/configuration/reference/skills.md): agent skills from a GitHub repository or a local directory, linked with `mise skills sync` and keyed by the name each is linked under (10 keys)
 
 ## Deprecated

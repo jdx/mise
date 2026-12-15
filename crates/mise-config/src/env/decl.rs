@@ -369,7 +369,7 @@ pub struct VarsRequiredTable {
     #[serde(default)]
     #[schemars(schema_with = "refs::env_redact")]
     pub redact: Option<()>,
-    /// fail unless the process environment, a higher-precedence config file, or a saved answer supplies a value: true, or help text shown in the error
+    /// fail unless the process environment, another config file, or a saved answer supplies a value: true, or help text shown in the error
     #[schemars(schema_with = "required_true_or_text")]
     pub required: (),
 }
@@ -498,7 +498,7 @@ pub struct EnvToolsDecl(pub bool);
 #[schemars(extend("default" = false))]
 pub struct EnvFileExpandDecl(pub bool);
 
-/// search the config file's directory and each parent directory for a relative env._.file path. An absolute path searches its own directory and each parent for its file name
+/// search the config root and each parent directory for a relative env._.file path; the config root is the project directory, which for .mise/config.toml or .config/mise.toml is the directory that holds .mise or .config. An absolute path searches its own directory and each parent for its file name
 #[derive(JsonSchema)]
 #[schemars(extend("default" = false))]
 pub struct EnvFileFindUpDecl(pub bool);
@@ -516,12 +516,12 @@ pub enum EnvPathPositionDecl {
 #[derive(JsonSchema)]
 pub struct EnvRedactDecl(pub bool);
 
-/// require this environment variable to be defined before mise runs or in a later config file. Can be a boolean or a help string. A variable that carries its own `value` cannot also be `required = true`.
+/// require this environment variable to be defined before mise runs or in another config file. Can be a boolean or a help string. A variable that carries its own `value` cannot also be `required = true`.
 #[derive(JsonSchema)]
 #[serde(untagged)]
 #[schemars(transform = crate::schema::one_of)]
 pub enum EnvRequiredDecl {
-    /// require this environment variable to be defined before mise runs or in a later config file
+    /// require this environment variable to be defined before mise runs or in another config file
     Flag(bool),
     /// require this environment variable with user help text on how to set it
     Help(String),

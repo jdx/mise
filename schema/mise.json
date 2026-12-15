@@ -1118,7 +1118,7 @@
     },
     "env_file_find_up": {
       "type": "boolean",
-      "description": "search the config file's directory and each parent directory for a relative env._.file path. An absolute path searches its own directory and each parent for its file name",
+      "description": "search the config root and each parent directory for a relative env._.file path; the config root is the project directory, which for .mise/config.toml or .config/mise.toml is the directory that holds .mise or .config. An absolute path searches its own directory and each parent for its file name",
       "default": false
     },
     "env_path": {
@@ -1151,11 +1151,11 @@
       "description": "redact the value from logs"
     },
     "env_required": {
-      "description": "require this environment variable to be defined before mise runs or in a later config file. Can be a boolean or a help string. A variable that carries its own `value` cannot also be `required = true`.",
+      "description": "require this environment variable to be defined before mise runs or in another config file. Can be a boolean or a help string. A variable that carries its own `value` cannot also be `required = true`.",
       "oneOf": [
         {
           "type": "boolean",
-          "description": "require this environment variable to be defined before mise runs or in a later config file"
+          "description": "require this environment variable to be defined before mise runs or in another config file"
         },
         {
           "type": "string",
@@ -4017,7 +4017,7 @@
             },
             "audit": {
               "type": "boolean",
-              "description": "report project files read or written outside declared cache sources and outputs",
+              "description": "report project files read or written outside declared cache sources and outputs. Needs Linux and strace: elsewhere mise warns and runs the task without auditing. A task that is raw or interactive, or that receives secrets, is not audited either",
               "default": false
             },
             "sandbox": {
@@ -4487,7 +4487,7 @@
             },
             "audit": {
               "type": "boolean",
-              "description": "report project files read or written outside declared cache sources and outputs",
+              "description": "report project files read or written outside declared cache sources and outputs. Needs Linux and strace: elsewhere mise warns and runs the task without auditing. A task that is raw or interactive, or that receives secrets, is not audited either",
               "default": false
             },
             "sandbox": {
@@ -6536,8 +6536,8 @@
                 "description": "index url, without credentials"
               },
               "explicit": {
-                "description": "only use this index for packages pinned to it in sources",
-                "$ref": "#/$defs/tool_bool"
+                "type": "boolean",
+                "description": "only use this index for packages pinned to it in sources"
               },
               "exclude-newer": {
                 "type": "boolean",
@@ -7099,7 +7099,7 @@
                 "$ref": "#/$defs/env_redact"
               },
               "required": {
-                "description": "fail unless the process environment, a higher-precedence config file, or a saved answer supplies a value: true, or help text shown in the error",
+                "description": "fail unless the process environment, another config file, or a saved answer supplies a value: true, or help text shown in the error",
                 "oneOf": [
                   {
                     "const": true
@@ -12164,6 +12164,7 @@
                 "description": "a Git section, such as user",
                 "patternProperties": {
                   "^[A-Za-z][A-Za-z0-9-]*$": {
+                    "description": "a Git variable's value, such as user.email, or a subsection, such as url.\"git@github.com:\"",
                     "anyOf": [
                       {
                         "$ref": "#/$defs/bootstrap_git_value"
@@ -13330,7 +13331,42 @@
             "description": "Version request for the preset's tool."
           },
           "port": {
-            "$ref": "#/$defs/daemon_port"
+            "description": "The server's port, the same in every checkout: a fixed port, or \"auto\" (the default) for the preset's default port moved by a slot derived from the provider's state directory, `$MISE_STATE_DIR/daemon-providers/<name>`, so it is never the preset's default port itself.",
+            "oneOf": [
+              {
+                "type": "integer",
+                "maximum": 65535,
+                "minimum": 1
+              },
+              {
+                "type": "string",
+                "description": "Move the preset's default port by the provider's slot.",
+                "const": "auto"
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "auto": {
+                    "description": "Derive the port from the provider's slot.",
+                    "const": true
+                  },
+                  "base": {
+                    "type": "integer",
+                    "description": "Port the slot is counted from. Defaults to the preset's port. The server never gets this port itself: its slot is at least 1.",
+                    "minimum": 1,
+                    "maximum": 65535
+                  },
+                  "stride": {
+                    "type": "integer",
+                    "description": "Distance between consecutive slots. Defaults to 1.",
+                    "minimum": 1,
+                    "maximum": 65535
+                  }
+                },
+                "required": ["auto"]
+              }
+            ]
           },
           "ports": {
             "type": "object",

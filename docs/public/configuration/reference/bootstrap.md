@@ -611,7 +611,7 @@ is `success` or `failure`.
 - `bootstrap.settings.macos.spotlight.indexing` (`boolean`): whether Spotlight indexes the mounted volumes, as `mdutil -a -i on|off` sets it; false stops `mds_stores` from indexing build output on a CI machine.
 - `bootstrap.settings.git` (`table`): global Git configuration that `git config --global` writes, by section, such as user.email or url."git@github.com:".insteadOf; `git` is built in, not a plugin.
 - `bootstrap.settings.git.<key>` (`table`): a Git section, such as user.
-- `bootstrap.settings.git.<key>.<key>` (`table`): a Git subsection, such as url."git@github.com:".
+- `bootstrap.settings.git.<key>.<key>` (`string | boolean | integer | string[] | boolean[] | integer[] | table`): a Git variable's value, such as user.email, or a subsection, such as url."git@github.com:".
 - `bootstrap.settings.git.<key>.<key>.<key>` (`string | boolean | integer | string[] | boolean[] | integer[]`)
 - `bootstrap.settings.<key>` (`table`, experimental): settings for the bootstrap settings plugin of this name.
 

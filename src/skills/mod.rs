@@ -599,8 +599,11 @@ async fn auto_sync_into(config: &Arc<Config>, target: &SkillsTarget, scope: Skil
             // the tools' cannot be listed. Nothing is pruned then.
             Err(err) => {
                 let mut known = declared::skills(config, scope)?;
-                // mise's own skill depends on no tool either
-                if scope != SkillsScope::Project {
+                // mise's own skill depends on no tool either. A tool's skill
+                // of the same name comes before it, and which tools have one
+                // is what could not be listed: a link to another skill there
+                // is left as it is.
+                if scope != SkillsScope::Project && !builtin::name_is_taken_in(dir) {
                     known.append_builtin(builtin::skills());
                 }
                 if known.found.is_empty() {

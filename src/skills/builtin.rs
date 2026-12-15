@@ -75,6 +75,18 @@ pub(super) fn is_builtin(skill: &Skill) -> bool {
     skill.path.starts_with(store_dir())
 }
 
+/// Whether `dir` links the name of mise's own skill to something else: a
+/// tool's skill of that name, which comes before this one, or a link a person
+/// made.
+pub(super) fn name_is_taken_in(dir: &Path) -> bool {
+    taken_in(dir, &store_dir())
+}
+
+fn taken_in(dir: &Path, store: &Path) -> bool {
+    let link = dir.join(NAME);
+    file::is_symlink_or_junction(&link) && !file::is_symlink_to(&link, &store.join(NAME))
+}
+
 /// Bring a built-in skill that was written before up to date with this mise.
 /// An upgrade of mise changes what it says, and the links to it are only
 /// remade by `mise skills sync`; this keeps what those links show current
@@ -134,14 +146,16 @@ fn field(rest: &mut &[u8]) -> Result<String> {
 /// the other has that it lacks. A lock is held from the check of the stamp to
 /// the new stamp, so one finishes before the other starts, and the stamp is
 /// gone while the files change: a write that stopped halfway leaves no stamp
-/// for either version to trust.
+/// for either version to trust. The lock file is beside `dir`, not in the
+/// cache: `mise cache clear` removes the cache, and a second mise would then
+/// lock a new file while the first still held the one that was removed.
 fn write(dir: &Path) -> Result<()> {
     let stamp = dir.join(STAMP_FILE);
     let current = || std::fs::read_to_string(&stamp).is_ok_and(|on_disk| on_disk == STAMP);
     if current() {
         return Ok(());
     }
-    let _lock = LockFile::new(dir).lock()?;
+    let _lock = LockFile::at(&dir.with_extension("lock")).lock()?;
     // another mise of this version may have written it while this one waited
     if current() {
         return Ok(());
@@ -312,6 +326,27 @@ mod tests {
             std::fs::read_to_string(dir.join(STAMP_FILE)).unwrap(),
             STAMP
         );
+        // the lock is beside the skill: inside it, the cleanup would remove it
+        assert!(tmp.path().join("mise.lock").is_file());
+        assert!(!dir.join("mise.lock").exists());
+    }
+
+    #[test]
+    fn a_link_to_another_skill_of_the_name_takes_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let agents = tmp.path().join("agents");
+        let tool = tmp.path().join("tool/skills").join(NAME);
+        for dir in [&store.join(NAME), &agents, &tool] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let link = agents.join(NAME);
+        assert!(!taken_in(&agents, &store));
+        file::make_symlink(&store.join(NAME), &link).unwrap();
+        assert!(!taken_in(&agents, &store));
+        file::remove_all(&link).unwrap();
+        file::make_symlink(&tool, &link).unwrap();
+        assert!(taken_in(&agents, &store));
     }
 
     #[test]

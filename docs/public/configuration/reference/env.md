@@ -13,7 +13,7 @@ environment variables to set.
 - `env._.file.paths` (`string[]`): files to load; each may be a glob pattern.
 - `env._.file.tools` (`boolean`): load tools before resolving.
 - `env._.file.expand` (`boolean`): enable shell-style variable expansion for values loaded by env._.file. Default: `false`.
-- `env._.file.find_up` (`boolean`): search the config file's directory and each parent directory for a relative env._.file path. An absolute path searches its own directory and each parent for its file name. Default: `false`.
+- `env._.file.find_up` (`boolean`): search the config root and each parent directory for a relative env._.file path; the config root is the project directory, which for .mise/config.toml or .config/mise.toml is the directory that holds .mise or .config. An absolute path searches its own directory and each parent for its file name. Default: `false`.
 - `env._.file.redact` (`boolean`): redact the value from logs.
 - `env._.file.required` (`boolean | string`): no effect on a file or script: a path that does not exist is skipped whether or not this is set.
 - `env._.path` (`table | string | (string | table)[]`): directories to add to PATH, ahead of tool paths unless `position = "append"`.
@@ -33,14 +33,14 @@ environment variables to set.
 - `env.<NAME>.value` (`string | integer | boolean`): environment variable value; false removes the variable.
 - `env.<NAME>.tools` (`boolean`): load tools before resolving.
 - `env.<NAME>.redact` (`boolean`): redact the value from logs.
-- `env.<NAME>.required` (`string | boolean`): a variable with its own value cannot be required; only `required = false` is accepted; or a variable without a value must be required: `true` or help text on how to set it; or require this environment variable to be defined before mise runs or in a later config file. Can be a boolean or a help string. A variable that carries its own `value` cannot also be `required = true`.
+- `env.<NAME>.required` (`string | boolean`): a variable with its own value cannot be required; only `required = false` is accepted; or a variable without a value must be required: `true` or help text on how to set it; or require this environment variable to be defined before mise runs or in another config file. Can be a boolean or a help string. A variable that carries its own `value` cannot also be `required = true`.
 - `env.<NAME>.default` (`string | integer`): fallback value to use when the environment variable is unset or empty.
 - `env.<NAME>.age` (`string | table`, experimental): age-encrypted value (simplified format); or [experimental] age-encrypted value (complex format).
 - `env.<NAME>.age.value` (`string`, experimental): age-encrypted value.
 - `env.<NAME>.age.format` (`string`, experimental): compression format for the encrypted value. Choices: `"raw"`, `"zstd"`.
 - `env.<NAME>.age.tools` (`boolean`): load tools before resolving.
 - `env.<NAME>.age.redact` (`boolean`): redact the value from logs.
-- `env.<NAME>.age.required` (`boolean | string`): require this environment variable to be defined before mise runs or in a later config file. Can be a boolean or a help string. A variable that carries its own `value` cannot also be `required = true`.
+- `env.<NAME>.age.required` (`boolean | string`): require this environment variable to be defined before mise runs or in another config file. Can be a boolean or a help string. A variable that carries its own `value` cannot also be `required = true`.
 
 ## Examples
 

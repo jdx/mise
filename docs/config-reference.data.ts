@@ -130,6 +130,14 @@ function placeholderChildren(nodes: Schema[]): Schema[] {
     .filter((v) => v && typeof v === "object");
 }
 
+// Whether a `patternProperties` pattern names keys (`^github:`, `^(core:)?python(\[.*\])?$`)
+// and is not only the shape a key's name has: its labels are then free of pattern syntax.
+function names(pattern: string): boolean {
+  return patternLabels(pattern).every(
+    (label) => !/[\\[\]()*+?^$|]/.test(label),
+  );
+}
+
 // Every key below `key`, at any depth.
 function descendants(key: Key): Key[] {
   return key.children.flatMap((c) => [c, ...descendants(c)]);
@@ -244,15 +252,30 @@ export function describeKey(
   }
   // An open table: its other keys are names the user picks.
   const value = placeholderChildren(nodes);
+  // A pattern that is the shape of a name, not a name (`^[A-Za-z][A-Za-z0-9-]*$` under
+  // `bootstrap.settings.git`), says what the keys the user picks hold when they match it.
+  // It is another form of the open table's key, and has no line of its own.
+  const shapes = nodes.flatMap((n) =>
+    Object.entries(n.patternProperties ?? {})
+      .filter(([pattern]) => !names(pattern))
+      .map(([, s]) => s as Schema),
+  );
   const hasNamed = key.children.length > 0;
   let shared = new Set<string>();
-  if (value.length > 0) {
+  if (value.length > 0 || shapes.length > 0) {
     // a section's open table has the same names wherever it is nested (`tasks.<name>.env`)
     const placeholder = placeholders[path] ?? placeholders[name] ?? "<key>";
+    const open = value.length === 1 ? value[0] : { allOf: value };
     const entry = describeKey(
       root,
       placeholder,
-      value.length === 1 ? value[0] : { allOf: value },
+      shapes.length === 0
+        ? open
+        : {
+            // the pattern's own words cover both forms; without them the forms speak
+            description: first(shapes, (s) => s.description),
+            anyOf: value.length > 0 ? [...shapes, open] : shapes,
+          },
       path,
       render,
       depth + 1,
@@ -266,6 +289,7 @@ export function describeKey(
     for (const [pattern, patternSchema] of Object.entries(
       n.patternProperties ?? {},
     )) {
+      if (!names(pattern)) continue;
       for (const label of patternLabels(pattern)) {
         const entry = describeKey(
           root,

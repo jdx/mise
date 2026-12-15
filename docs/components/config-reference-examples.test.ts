@@ -81,3 +81,27 @@ test("a snippet is written from the key's type when nothing is written for it", 
   const key = current.find((k) => k.path === "tasks.<name>.timeout")!;
   assert.match(generated(key), /^\[tasks\.build\]\ntimeout = /);
 });
+
+test("a key that holds a value or a table is listed with both", () => {
+  // `[bootstrap.settings.git.user]` takes `email = "..."`, and `[...git.url]` takes a
+  // subsection: the schema says which by a pattern on the name, not by a second key
+  const all: Key[] = [];
+  const collect = (key: Key) => {
+    all.push(key);
+    key.children.forEach(collect);
+  };
+  keys.forEach(collect);
+  const git = all.filter((key) =>
+    key.path.startsWith("bootstrap.settings.git."),
+  );
+  assert.deepEqual(
+    git.map((key) => key.path),
+    [
+      "bootstrap.settings.git.<key>",
+      "bootstrap.settings.git.<key>.<key>",
+      "bootstrap.settings.git.<key>.<key>.<key>",
+    ],
+  );
+  const types = git[1].type.split(" | ");
+  assert.ok(types.includes("string") && types.includes("table"), git[1].type);
+});

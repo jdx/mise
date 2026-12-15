@@ -10,10 +10,10 @@ Shared servers owned by the user. Only allowed in global configuration.
 - `daemon_providers.<name>` (`table`): A PostgreSQL, CockroachDB or NATS server that every checkout shares, with a separate database or NATS account for each.
 - `daemon_providers.<name>.preset` (`string`): Service preset that runs the server. Choices: `"postgres"`, `"cockroachdb"`, `"nats"`.
 - `daemon_providers.<name>.version` (`string`): Version request for the preset's tool.
-- `daemon_providers.<name>.port` (`integer | "auto" | table`): A fixed port, or "auto" to derive one from the project root so the primary checkout keeps the base port and each linked git worktree gets its own.
-- `daemon_providers.<name>.port.auto` (`true`): Enable per-worktree port allocation.
-- `daemon_providers.<name>.port.base` (`integer`): Port used by the primary checkout. Defaults to the preset's port; required for custom daemons.
-- `daemon_providers.<name>.port.stride` (`integer`): Distance between consecutive worktree slots. Defaults to 1.
+- `daemon_providers.<name>.port` (`integer | "auto" | table`): The server's port, the same in every checkout: a fixed port, or "auto" (the default) for the preset's default port moved by a slot derived from the provider's state directory, `$MISE_STATE_DIR/daemon-providers/<name>`, so it is never the preset's default port itself.
+- `daemon_providers.<name>.port.auto` (`true`): Derive the port from the provider's slot.
+- `daemon_providers.<name>.port.base` (`integer`): Port the slot is counted from. Defaults to the preset's port. The server never gets this port itself: its slot is at least 1.
+- `daemon_providers.<name>.port.stride` (`integer`): Distance between consecutive slots. Defaults to 1.
 - `daemon_providers.<name>.ports` (`table`): Overrides for the preset's additional named ports.
 - `daemon_providers.<name>.ports.<key>` (`integer | table`): Port for this named port of the preset: a fixed port, or an allocation that gives each linked git worktree its own.
 - `daemon_providers.<name>.ports.<key>.auto` (`true`): Enable per-worktree allocation of this named port.

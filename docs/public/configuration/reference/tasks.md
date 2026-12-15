@@ -67,7 +67,7 @@ task runner tasks.
 - `tasks.<name>.outputs.auto` (`boolean`): automatically touch an internal tracked file instead of specifying outputs; `false` is the same as leaving `outputs` unset.
 - `tasks.<name>.cache` (`table`, experimental): local artifact cache for declared task outputs.
 - `tasks.<name>.cache.enabled` (`boolean`): store and restore task outputs from the local mise cache. Default: `false`.
-- `tasks.<name>.cache.audit` (`boolean`): report project files read or written outside declared cache sources and outputs. Default: `false`.
+- `tasks.<name>.cache.audit` (`boolean`): report project files read or written outside declared cache sources and outputs. Needs Linux and strace: elsewhere mise warns and runs the task without auditing. A task that is raw or interactive, or that receives secrets, is not audited either. Default: `false`.
 - `tasks.<name>.cache.sandbox` (`boolean`): run the task in a sandbox that allows reading its sources and writing its outputs, and blocks the network and undeclared environment variables (enforced on Linux). Default: `false`.
 - `tasks.<name>.cache.env` (`string[]`): ambient environment variable names whose values affect the cache key.
 - `tasks.<name>.cache.command_inputs` (`string[]`): commands whose stdout and stderr affect the cache key.

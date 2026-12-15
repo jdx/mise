@@ -386,7 +386,7 @@
             },
             "audit": {
               "type": "boolean",
-              "description": "report project files read or written outside declared cache sources and outputs",
+              "description": "report project files read or written outside declared cache sources and outputs. Needs Linux and strace: elsewhere mise warns and runs the task without auditing. A task that is raw or interactive, or that receives secrets, is not audited either",
               "default": false
             },
             "sandbox": {
@@ -1195,7 +1195,7 @@
                 "$ref": "#/$defs/env_redact"
               },
               "required": {
-                "description": "fail unless the process environment, a higher-precedence config file, or a saved answer supplies a value: true, or help text shown in the error",
+                "description": "fail unless the process environment, another config file, or a saved answer supplies a value: true, or help text shown in the error",
                 "oneOf": [
                   {
                     "const": true
@@ -2008,11 +2008,11 @@
       "description": "[experimental] age-encrypted value (simplified format)"
     },
     "env_required": {
-      "description": "require this environment variable to be defined before mise runs or in a later config file. Can be a boolean or a help string. A variable that carries its own `value` cannot also be `required = true`.",
+      "description": "require this environment variable to be defined before mise runs or in another config file. Can be a boolean or a help string. A variable that carries its own `value` cannot also be `required = true`.",
       "oneOf": [
         {
           "type": "boolean",
-          "description": "require this environment variable to be defined before mise runs or in a later config file"
+          "description": "require this environment variable to be defined before mise runs or in another config file"
         },
         {
           "type": "string",
@@ -2869,8 +2869,8 @@
                 "description": "index url, without credentials"
               },
               "explicit": {
-                "description": "only use this index for packages pinned to it in sources",
-                "$ref": "#/$defs/tool_bool"
+                "type": "boolean",
+                "description": "only use this index for packages pinned to it in sources"
               },
               "exclude-newer": {
                 "type": "boolean",
@@ -3472,7 +3472,7 @@
     },
     "env_file_find_up": {
       "type": "boolean",
-      "description": "search the config file's directory and each parent directory for a relative env._.file path. An absolute path searches its own directory and each parent for its file name",
+      "description": "search the config root and each parent directory for a relative env._.file path; the config root is the project directory, which for .mise/config.toml or .config/mise.toml is the directory that holds .mise or .config. An absolute path searches its own directory and each parent for its file name",
       "default": false
     },
     "tool_bool_text": {

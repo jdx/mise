@@ -511,6 +511,33 @@ pub struct DaemonProviderRefDecl {
     pub resource: Option<String>,
 }
 
+// A provider reads the shapes a daemon's `port` has, and means something else by them: it is one
+// server for every checkout, so its slot comes from its own state directory, never a checkout.
+/// The server's port, the same in every checkout: a fixed port, or "auto" (the default) for the preset's default port moved by a slot derived from the provider's state directory, `$MISE_STATE_DIR/daemon-providers/<name>`, so it is never the preset's default port itself.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(transform = crate::schema::one_of)]
+pub enum DaemonProviderPort {
+    Fixed(#[schemars(range(min = 1, max = 65535))] u16),
+    /// Move the preset's default port by the provider's slot.
+    Auto(#[schemars(extend("const" = "auto"))] String),
+    Slot(DaemonProviderPortAuto),
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonProviderPortAuto {
+    /// Derive the port from the provider's slot.
+    #[schemars(schema_with = "always_true")]
+    pub auto: bool,
+    /// Port the slot is counted from. Defaults to the preset's port. The server never gets this port itself: its slot is at least 1.
+    #[schemars(range(min = 1, max = 65535))]
+    pub base: Option<u16>,
+    /// Distance between consecutive slots. Defaults to 1.
+    #[schemars(range(min = 1, max = 65535))]
+    pub stride: Option<u16>,
+}
+
 // One `[daemon_providers]` entry: a shared server owned by the user.
 /// A PostgreSQL, CockroachDB or NATS server that every checkout shares, with a separate database or NATS account for each.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -521,9 +548,7 @@ pub struct DaemonProviderDecl {
     pub preset: String,
     /// Version request for the preset's tool.
     pub version: String,
-    #[serde(default)]
-    #[schemars(schema_with = "refs::daemon_port")]
-    pub port: Option<DaemonPort>,
+    pub port: Option<DaemonProviderPort>,
     /// Overrides for the preset's additional named ports.
     pub ports: Option<std::collections::BTreeMap<String, DaemonPortNumber>>,
     /// Preset options, such as `database`.

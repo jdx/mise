@@ -51,7 +51,6 @@ pub struct PypiIndex {
     pub url: String,
     /// only use this index for packages pinned to it in sources
     #[serde(default)]
-    #[schemars(schema_with = "refs::tool_bool")]
     pub explicit: Option<bool>,
     /// false skips the minimum_release_age cutoff for this index, which serves no upload times
     #[serde(default, rename = "exclude-newer")]
