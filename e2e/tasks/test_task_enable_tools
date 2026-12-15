@@ -92,4 +92,4 @@ cat <<'EOF' >>mise.toml
 enable_tools = ["tiny", "nope"]
 run = "rtx-tiny"
 EOF
-assert_contains "mise run typo 2>&1" "enable_tools names nope, which is not one of the tools of its config"
+assert_contains "mise run typo 2>&1" "enable_tools names nope, which matches none of the tools it could run with"

@@ -3921,7 +3921,7 @@ impl TaskExecutor {
             .context_builder
             .build_toolset_for_task(config, task, task_cf, &tools)
             .await?;
-        task_tool_scope::apply(config, task, &tools, &mut toolset);
+        task_tool_scope::apply(config, task, task_cf, &tools, &mut toolset);
         trace!(
             "task {} ToolsetBuilder::build took {}ms",
             task.name,

@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+
+# A monorepo task's enable_tools can name a tool by a [tool_alias] of its own
+# config, which the root config does not have.
+export MISE_EXPERIMENTAL=1
+
+cat <<'EOF' >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["projects/*"]
+EOF
+
+mkdir -p projects/app
+cat <<'EOF' >projects/app/mise.toml
+[tool_alias]
+tinytool = "vfox:jdx/vfox-tiny"
+
+[tools]
+"vfox:jdx/vfox-tiny" = "1"
+dummy = "1.0.0"
+
+[tasks.check]
+enable_tools = ["tinytool"]
+run = '''
+command -v rtx-tiny >/dev/null && echo tiny-on-path || echo tiny-not-on-path
+command -v dummy >/dev/null && echo dummy-on-path || echo dummy-not-on-path
+'''
+EOF
+
+mise --cd projects/app install
+
+output="$(mise run //projects/app:check 2>&1)"
+assert_contains "echo \"$output\"" "tiny-on-path"
+assert_contains "echo \"$output\"" "dummy-not-on-path"
+assert_not_contains "echo \"$output\"" "matches none of the tools"

@@ -8394,6 +8394,7 @@ echo "hello world"
 #MISE output="prefix"
 #MISE tools={node={prefix="20"}, python="3.11"}
 #MISE matrix={node=["20", "22"]}
+#MISE enable_tools=["shellcheck"]
 #MISE confirm="Are you sure?"
 #MISE skip_if="test -f done.txt"
 #MISE vars={GREETING="hi"}
@@ -8465,6 +8466,7 @@ echo "test"
         assert_eq!(task.quiet, true);
         assert_eq!(task.output, Some(TaskOutput::Prefix));
         assert_eq!(task.matrix["node"], ["20", "22"]);
+        assert_eq!(task.enable_tools, Some(vec!["shellcheck".to_string()]));
         assert!(!task.tools.is_empty());
         assert_eq!(
             task.tools.get("node"),
