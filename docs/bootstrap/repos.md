@@ -259,8 +259,9 @@ URLs, so is a trailing `.git`. Exact matching applies to:
 in each checkout that exists and whose origin matches, including checkouts with
 local changes. It runs the command directly, without a shell, with the checkout
 as the working directory, and skips missing and conflicting repositories with a
-warning. It clears `GIT_DIR`, `GIT_COMMON_DIR`, and `GIT_WORK_TREE`, so Git
-commands act on each repository even when they are set, as in a Git hook:
+warning. It clears the variables that tie Git to one repository, such as
+`GIT_DIR` and `GIT_INDEX_FILE`, so Git commands act on each repository even
+when they are set, as in a Git hook:
 
 ```sh
 mise bootstrap repos exec -- git status --short

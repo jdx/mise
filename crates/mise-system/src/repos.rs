@@ -1071,9 +1071,9 @@ fn is_bare_repo(path: &Path) -> bool {
 /// ownership check; `-C` keeps that check, and the setting on the command
 /// line lets git find the repository the config declares.
 ///
-/// An inherited `GIT_DIR`, `GIT_COMMON_DIR` or `GIT_WORK_TREE`, as in a git
-/// hook, would point git at another repository whatever `-C` says, so they
-/// are cleared.
+/// Inherited variables such as `GIT_DIR`, as in a git hook, would point git
+/// at another repository whatever `-C` says, so [`GIT_LOCATION_VARS`] are
+/// cleared.
 fn bare_git(path: &Path) -> Command {
     let mut cmd = Command::new("git");
     for var in GIT_LOCATION_VARS {
@@ -1083,9 +1083,27 @@ fn bare_git(path: &Path) -> Command {
     cmd
 }
 
-/// The variables that tell git which repository to use, whatever its
-/// working directory or `-C` says.
-const GIT_LOCATION_VARS: [&str; 3] = ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"];
+/// The variables that tie git to one repository, such as the one a git hook
+/// runs in, whatever its working directory or `-C` says: the list
+/// `git rev-parse --local-env-vars` prints, which git itself clears before it
+/// works in a submodule. `GIT_CONFIG_PARAMETERS` and `GIT_CONFIG_COUNT` are
+/// left out: they carry config the user set, such as `safe.directory`, not a
+/// repository.
+const GIT_LOCATION_VARS: [&str; 13] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+];
 
 fn bare_git_output(path: &Path, args: &[&str]) -> Result<String> {
     let mut cmd = bare_git(path);
