@@ -12,6 +12,7 @@
 //! matches. Origins are compared transport-agnostically for common network
 //! forms, so an ssh origin matches its https equivalent.
 
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -171,12 +172,13 @@ impl RepoRequest {
             .config
             .unwrap_or_default()
             .into_iter()
-            .map(|entry| {
-                let entry = entry.trim().to_string();
-                match entry.split_once('=') {
-                    Some((key, _)) if !key.trim().is_empty() => Ok(entry),
-                    _ => bail!("`config` entry `{entry}` must be `key=value`"),
+            .map(|entry| match entry.split_once('=') {
+                // the value goes to git as written: its spaces can matter,
+                // as at the end of a `pretty.*` format
+                Some((key, value)) if !key.trim().is_empty() => {
+                    Ok(format!("{}={value}", key.trim()))
                 }
+                _ => bail!("`config` entry `{entry}` must be `key=value`"),
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
@@ -390,7 +392,7 @@ fn status_one(request: &RepoRequest) -> Result<RepoStatus> {
         return bare_status(request);
     }
     if !is_git_repo(&request.path) {
-        if git_refuses_owner(&request.path) {
+        if git_refuses_owner(git_at(&request.path)) {
             return Ok(conflict_status(
                 request,
                 "git refuses a repository that another user owns; see git's safe.directory setting"
@@ -465,7 +467,7 @@ fn status_one(request: &RepoRequest) -> Result<RepoStatus> {
 /// current.
 fn bare_status(request: &RepoRequest) -> Result<RepoStatus> {
     if !is_bare_repo(&request.path) {
-        if git_refuses_owner(&request.path) {
+        if git_refuses_owner(bare_git(&request.path)) {
             return Ok(conflict_status(
                 request,
                 "git refuses a repository that another user owns; see git's safe.directory setting"
@@ -482,8 +484,14 @@ fn bare_status(request: &RepoRequest) -> Result<RepoStatus> {
         };
         return Ok(conflict_status(request, reason.to_string()));
     }
-    let origin = git_output(&request.path, &["config", "--get", "remote.origin.url"]).ok();
-    let state = if origin_matches_config(origin.as_deref(), &request.url) {
+    let path = &request.path;
+    let origin = bare_git_output(path, &["config", "--get", "remote.origin.url"]).ok();
+    let state = if bare_unfinished_clone_marker(path).exists() {
+        RepoState::Conflict(
+            "an earlier bare clone into this path did not finish; delete it and apply again"
+                .to_string(),
+        )
+    } else if origin_matches_config(origin.as_deref(), &request.url) {
         RepoState::Current
     } else {
         RepoState::Conflict("origin does not match configured url".to_string())
@@ -491,8 +499,8 @@ fn bare_status(request: &RepoRequest) -> Result<RepoStatus> {
     Ok(RepoStatus {
         request: request.clone(),
         origin,
-        current_ref: current_ref(&request.path).ok(),
-        current_sha: current_sha(&request.path).ok(),
+        current_ref: bare_git_output(path, &["rev-parse", "--abbrev-ref", "HEAD"]).ok(),
+        current_sha: bare_git_output(path, &["rev-parse", "HEAD"]).ok(),
         state,
     })
 }
@@ -538,6 +546,7 @@ fn clone_repo(request: &RepoRequest, dry_run: bool) -> Result<()> {
     // git refuses a path that is not empty, so a `.git` there after a failed
     // clone is one this clone made
     let had_git_dir = request.path.join(".git").exists();
+    let had_bare_repo = request.bare && is_bare_repo(&request.path);
     let mut cmd = Command::new("git");
     for arg in clone_command_parts(request).into_iter().skip(1) {
         cmd.arg(arg);
@@ -554,7 +563,22 @@ fn clone_repo(request: &RepoRequest, dry_run: bool) -> Result<()> {
             bail!("{err:#}; and marking {request} as unfinished failed: {mark}");
         }
     }
+    // git deletes a bare clone that fails, unless it is killed before it
+    // can; what is left then would look current
+    if request.bare
+        && !had_bare_repo
+        && is_bare_repo(&request.path)
+        && let Err(mark) = std::fs::write(bare_unfinished_clone_marker(&request.path), "")
+    {
+        bail!("{err:#}; and marking {request} as unfinished failed: {mark}");
+    }
     Err(err)
+}
+
+/// Marks a bare clone that git left behind after it failed. Status reports
+/// it as a conflict: nothing in it can be trusted to be complete.
+fn bare_unfinished_clone_marker(path: &Path) -> PathBuf {
+    path.join("mise-unfinished-clone")
 }
 
 /// Marks a checkout whose clone failed after git created it; status reports
@@ -807,11 +831,13 @@ fn update_unpinned_repo(request: &RepoRequest, dry_run: bool) -> Result<()> {
 /// bare clone has no refspec of its own, so without one the fetch moves no
 /// ref and local branches, which worktrees may have checked out, stay put.
 fn update_bare_repo(request: &RepoRequest, dry_run: bool) -> Result<()> {
-    let args = ["fetch", "--prune", "--tags", "origin"];
+    let mut cmd = bare_git(&request.path);
+    cmd.args(["fetch", "--prune", "--tags", "origin"]);
     if dry_run {
-        return print_git_command(&request.path, &args);
+        miseprintln!("{}", describe_command(&cmd));
+        return Ok(());
     }
-    git_run(&request.path, &args)
+    run_command(&mut cmd)
 }
 
 fn ref_is_current(
@@ -1018,21 +1044,26 @@ fn is_full_sha(git_ref: &str) -> bool {
     matches!(git_ref.len(), 40 | 64) && git_ref.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// Whether `path` is itself a bare repository, not a directory inside one.
+/// Whether `path` is itself a bare repository. `--git-dir` turns off the
+/// search of parent directories, so a directory inside one is not.
 fn is_bare_repo(path: &Path) -> bool {
-    match git_output(
-        path,
-        &["rev-parse", "--is-bare-repository", "--absolute-git-dir"],
-    ) {
-        Ok(out) => {
-            let mut lines = out.lines();
-            lines.next() == Some("true")
-                && lines
-                    .next()
-                    .is_some_and(|git_dir| paths_equal(path, Path::new(git_dir)))
-        }
-        Err(_) => false,
-    }
+    bare_git_output(path, &["rev-parse", "--is-bare-repository"]).is_ok_and(|out| out == "true")
+}
+
+/// `git --git-dir=<path>`. A bare repository is named this way rather than
+/// with `-C`, which git refuses under `safe.bareRepository=explicit`.
+fn bare_git(path: &Path) -> Command {
+    let mut arg = OsString::from("--git-dir=");
+    arg.push(path);
+    let mut cmd = Command::new("git");
+    cmd.arg(arg);
+    cmd
+}
+
+fn bare_git_output(path: &Path, args: &[&str]) -> Result<String> {
+    let mut cmd = bare_git(path);
+    cmd.args(args);
+    command_output(cmd)
 }
 
 fn is_git_repo(path: &Path) -> bool {
@@ -1059,11 +1090,8 @@ fn refuse_untrusted_checkout_path(request: &RepoRequest) -> Result<()> {
 
 /// git's ownership check refuses a repository another user owns, so mise does
 /// not run git there: that repository's `.git/config` can name commands git runs.
-fn git_refuses_owner(path: &Path) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(["rev-parse", "--show-toplevel"])
+fn git_refuses_owner(mut git: Command) -> bool {
+    git.args(["rev-parse", "--git-dir"])
         .output()
         .is_ok_and(|output| {
             !output.status.success()
@@ -1194,22 +1222,39 @@ fn git_failure(message: String) -> eyre::Report {
     eyre::Report::new(GitFailure(message))
 }
 
+/// `git -C <path>`, for a checkout with a working tree.
+fn git_at(path: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(path);
+    cmd
+}
+
 fn git_output(path: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(args)
+    let mut cmd = git_at(path);
+    cmd.args(args);
+    command_output(cmd)
+}
+
+fn command_output(mut cmd: Command) -> Result<String> {
+    let output = cmd
         .output()
         .map_err(|err| git_failure(format!("git failed: {err:#}")))?;
     if !output.status.success() {
         return Err(git_failure(format!(
-            "git -C {} {} failed: {}",
-            path.display(),
-            shell_words::join(args),
+            "{} failed: {}",
+            describe_command(&cmd),
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// The command line `cmd` runs, quoted for a shell.
+fn describe_command(cmd: &Command) -> String {
+    let parts = std::iter::once(cmd.get_program())
+        .chain(cmd.get_args())
+        .map(|part| part.to_string_lossy().into_owned());
+    shell_words::join(parts)
 }
 
 fn git_success(path: &Path, args: &[&str]) -> Result<bool> {
@@ -1674,11 +1719,15 @@ mod tests {
             true,
             None,
             false,
-            &[" core.autocrlf=false ", "a.b="],
+            &[" core.autocrlf =false", "a.b=", "pretty.x=%s "],
         ))
         .unwrap();
         assert!(ok.bare);
-        assert_eq!(ok.config, vec!["core.autocrlf=false", "a.b="]);
+        // the key is trimmed, the value kept as written
+        assert_eq!(
+            ok.config,
+            vec!["core.autocrlf=false", "a.b=", "pretty.x=%s "]
+        );
         assert_eq!(
             clone_command_parts(&ok)[..5],
             [
@@ -1696,7 +1745,7 @@ mod tests {
         );
         let err = request(config(true, None, true, &[])).unwrap_err();
         assert!(err.to_string().contains("`submodules` cannot be combined"));
-        for bad in ["core.autocrlf", "=value", " =value"] {
+        for bad in ["core.autocrlf", "=value", " =value", "=x=y"] {
             let err = request(config(false, None, false, &[bad])).unwrap_err();
             assert!(
                 err.to_string().contains("must be `key=value`"),
@@ -1803,13 +1852,22 @@ config = ["a.b=c", "d.e=f"]"#,
         );
         test_git(tmp.path(), &["init", "-q", checkout.to_str().unwrap()]);
         let url = "https://example.com/repo.git".to_string();
+        // a bare clone git left behind when it failed
+        let unfinished = tmp.path().join("unfinished.git");
+        test_git(
+            tmp.path(),
+            &["init", "-q", "--bare", unfinished.to_str().unwrap()],
+        );
+        test_git(&unfinished, &["config", "remote.origin.url", &url]);
+        fs::write(bare_unfinished_clone_marker(&unfinished), "").unwrap();
 
         let statuses = status(&[
             RepoRequest {
                 bare: false,
                 ..bare_request(&bare, url.clone())
             },
-            bare_request(&checkout, url),
+            bare_request(&checkout, url.clone()),
+            bare_request(&unfinished, url),
         ])
         .await
         .unwrap();
@@ -1822,6 +1880,11 @@ config = ["a.b=c", "d.e=f"]"#,
             matches!(&statuses[1].state, RepoState::Conflict(reason) if reason.contains("working tree")),
             "{:?}",
             statuses[1].state
+        );
+        assert!(
+            matches!(&statuses[2].state, RepoState::Conflict(reason) if reason.contains("did not finish")),
+            "{:?}",
+            statuses[2].state
         );
     }
 

@@ -366,7 +366,15 @@ assert_contains "mise bootstrap repos update --dry-run" "fetch --prune --tags or
 assert_succeed "mise bootstrap repos update --yes"
 assert "git -C bare.git rev-parse refs/remotes/origin/main" "$(git -C "$SRC" rev-parse main)"
 
+# mise names a bare repository with --git-dir, which safe.bareRepository=explicit allows
+git config --global safe.bareRepository explicit
+assert_contains "mise bootstrap repos status" "current"
+assert_contains "mise bootstrap repos update --dry-run" "--git-dir="
+assert_succeed "mise bootstrap repos update --yes"
+git config --global --unset safe.bareRepository
+
 # bare cannot be combined with ref
+# schema: invalid
 cat <<EOF2 >mise.toml
 [bootstrap.repos]
 "$PWD/bare.git" = { url = "$SRC_URL", bare = true, ref = "main" }

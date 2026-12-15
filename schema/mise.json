@@ -10349,13 +10349,13 @@
                 "oneOf": [
                   {
                     "type": "string",
-                    "pattern": "^[^=]*\\S[^=]*="
+                    "pattern": "^[^=]*[^=\\s][^=]*="
                   },
                   {
                     "type": "array",
                     "items": {
                       "type": "string",
-                      "pattern": "^[^=]*\\S[^=]*="
+                      "pattern": "^[^=]*[^=\\s][^=]*="
                     }
                   }
                 ]
@@ -10366,6 +10366,31 @@
               }
             },
             "required": ["url"],
+            "if": {
+              "properties": {
+                "bare": {
+                  "const": true
+                }
+              },
+              "required": ["bare"]
+            },
+            "then": {
+              "not": {
+                "anyOf": [
+                  {
+                    "required": ["ref"]
+                  },
+                  {
+                    "properties": {
+                      "submodules": {
+                        "const": true
+                      }
+                    },
+                    "required": ["submodules"]
+                  }
+                ]
+              }
+            },
             "additionalProperties": false
           }
         },

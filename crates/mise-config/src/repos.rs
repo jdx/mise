@@ -6,6 +6,7 @@ use serde::Deserialize;
 
 /// git repository to clone to this path, then keep on ref when one is set
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
+#[schemars(transform = bare_has_no_checkout)]
 pub struct RepoTomlConfig {
     /// git repository URL
     // Optional in the type, required by the schema. An `Option` field is optional to serde
@@ -48,8 +49,65 @@ pub struct RepoTomlConfig {
 fn config_entries(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
         "oneOf": [
-            {"type": "string", "pattern": "^[^=]*\\S[^=]*="},
-            {"type": "array", "items": {"type": "string", "pattern": "^[^=]*\\S[^=]*="}}
+            {"type": "string", "pattern": "^[^=]*[^=\\s][^=]*="},
+            {"type": "array", "items": {"type": "string", "pattern": "^[^=]*[^=\\s][^=]*="}}
         ]
     })
+}
+
+/// `bare = true` makes a repository with no working tree, so `ref` and `submodules` cannot go
+/// with it; mise rejects the entry.
+fn bare_has_no_checkout(schema: &mut Schema) {
+    schema.insert(
+        "if".into(),
+        serde_json::json!({"properties": {"bare": {"const": true}}, "required": ["bare"]}),
+    );
+    schema.insert(
+        "then".into(),
+        serde_json::json!({"not": {"anyOf": [
+            {"required": ["ref"]},
+            {"properties": {"submodules": {"const": true}}, "required": ["submodules"]}
+        ]}}),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn validator() -> jsonschema::Validator {
+        let schema = serde_json::to_value(schemars::schema_for!(RepoTomlConfig)).unwrap();
+        jsonschema::validator_for(&schema).unwrap()
+    }
+
+    #[test]
+    fn the_config_schema_refuses_an_empty_key() {
+        let validator = validator();
+        let entry = |config: &str| serde_json::json!({"url": "u", "config": config});
+        for good in ["a.b=c", "a.b=", " a.b = c ", "a.b=x=y"] {
+            assert!(validator.is_valid(&entry(good)), "{good}");
+        }
+        for bad in ["a.b", "=c", " =c", "=x=y", "=="] {
+            assert!(!validator.is_valid(&entry(bad)), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_schema_refuses_ref_or_submodules_with_bare() {
+        let validator = validator();
+        let valid = |entry| validator.is_valid(&entry);
+        assert!(valid(serde_json::json!({"url": "u", "bare": true})));
+        assert!(valid(
+            serde_json::json!({"url": "u", "bare": true, "submodules": false})
+        ));
+        assert!(valid(
+            serde_json::json!({"url": "u", "bare": false, "ref": "main"})
+        ));
+        assert!(!valid(
+            serde_json::json!({"url": "u", "bare": true, "ref": "main"})
+        ));
+        assert!(!valid(
+            serde_json::json!({"url": "u", "bare": true, "submodules": true})
+        ));
+    }
 }
