@@ -1067,11 +1067,13 @@ fn is_bare_repo(path: &Path) -> bool {
 /// ownership check; `-C` keeps that check, and the setting on the command
 /// line lets git find the repository the config declares.
 ///
-/// An inherited `GIT_DIR` or `GIT_WORK_TREE`, as in a git hook, would point
-/// git at another repository whatever `-C` says, so they are cleared.
+/// An inherited `GIT_DIR`, `GIT_COMMON_DIR` or `GIT_WORK_TREE`, as in a git
+/// hook, would point git at another repository whatever `-C` says, so they
+/// are cleared.
 fn bare_git(path: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.env_remove("GIT_DIR")
+        .env_remove("GIT_COMMON_DIR")
         .env_remove("GIT_WORK_TREE")
         .args(["-c", "safe.bareRepository=all", "-C"])
         .arg(path);
