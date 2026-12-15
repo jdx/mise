@@ -14,3 +14,6 @@ filter_bins = ["ccache"]
 
 [backends.options.platforms.windows-x64]
 filter_bins = ["ccache.exe"]
+
+[backends.options.platforms.windows-arm64]
+filter_bins = ["ccache.exe"]
