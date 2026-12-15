@@ -79,10 +79,11 @@ pub(crate) struct DotfilesOriginSet {
     /// `manual` makes no network calls after the first sync that connecting
     /// runs: `mise dot sync` pushes and fetches, and `mise dot pull` applies,
     /// only when you run them; local history is still saved automatically.
-    /// mise writes the mode to the `history.sync` setting in the file that
-    /// holds the connection, even when another config file already sets it.
-    /// When omitted, mise prompts; with
-    /// `--yes`, it uses the `history.sync` setting.
+    /// mise writes a mode you choose here or at the prompt to the
+    /// `history.sync` setting in the file that holds the connection, even
+    /// when another config file already sets it. When omitted, mise prompts;
+    /// with `--yes`, it uses the `history.sync` setting and writes nothing,
+    /// so the mode keeps following that setting.
     #[usage(long, value_name = "MODE")]
     sync: Option<String>,
 
