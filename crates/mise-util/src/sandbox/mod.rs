@@ -535,7 +535,7 @@ impl SandboxConfig {
 
     /// Whether `filter_env` lets the variable `key` through: always without `deny_env`,
     /// otherwise only the essential keys, `cache_env` and `allow_env`/`pass_through_env`
-    /// patterns.
+    /// patterns. (`filter_env` also keeps the marker of a GitHub OAuth token it let through.)
     pub fn keeps_env_key(&self, key: &str) -> bool {
         if !self.effective_deny_env() {
             return true;
@@ -601,6 +601,9 @@ impl SandboxConfig {
                 filtered.insert(key.to_string(), val);
             }
         }
+        // An allowed variable that holds the GitHub OAuth token mise exported
+        // stays bound to its host for a mise the sandboxed command runs.
+        crate::github::oauth::keep_export_marker(env, &mut filtered);
         filtered
     }
 
@@ -1176,6 +1179,59 @@ mod tests {
     fn test_env_pattern_matches_star_only() {
         assert!(env_pattern_matches("*", "ANYTHING"));
         assert!(env_pattern_matches("*", ""));
+    }
+
+    /// An allowed variable that holds the GitHub OAuth token mise exported takes
+    /// its marker along, so a mise inside the sandbox still knows the token is
+    /// for one host. The marker never passes on its own.
+    #[test]
+    fn test_filter_env_keeps_the_oauth_export_marker_with_its_token() {
+        use crate::github::oauth::{EXPORT_MARKER_ENV, test_support::insert_export};
+
+        let mut env = BTreeMap::new();
+        insert_export(&mut env, "GITHUB_TOKEN", "api.github.com", "ghu-token");
+        assert!(env.contains_key(EXPORT_MARKER_ENV));
+
+        let allow = SandboxConfig {
+            deny_env: true,
+            allow_env: vec!["GITHUB_TOKEN".to_string()],
+            ..Default::default()
+        };
+        let filtered = allow.filter_env(&env);
+        assert_eq!(
+            filtered.get("GITHUB_TOKEN").map(String::as_str),
+            Some("ghu-token")
+        );
+        assert_eq!(filtered.get(EXPORT_MARKER_ENV), env.get(EXPORT_MARKER_ENV));
+
+        let deny = SandboxConfig {
+            deny_env: true,
+            ..Default::default()
+        };
+        let filtered = deny.filter_env(&env);
+        assert!(!filtered.contains_key("GITHUB_TOKEN"));
+        assert!(!filtered.contains_key(EXPORT_MARKER_ENV));
+
+        // Two exports under different names: each allowed one keeps its binding.
+        insert_export(
+            &mut env,
+            "MISE_GITHUB_TOKEN",
+            "github.mycompany.com",
+            "ghu-other",
+        );
+        let both = SandboxConfig {
+            deny_env: true,
+            allow_env: vec!["GITHUB_TOKEN".to_string(), "MISE_GITHUB_TOKEN".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            both.filter_env(&env).get(EXPORT_MARKER_ENV),
+            env.get(EXPORT_MARKER_ENV)
+        );
+        let one = allow.filter_env(&env);
+        let marker = one.get(EXPORT_MARKER_ENV).expect("the marker is kept");
+        assert!(marker.ends_with(":GITHUB_TOKEN:api.github.com"), "{marker}");
+        assert!(!marker.contains("MISE_GITHUB_TOKEN"), "{marker}");
     }
 
     #[test]

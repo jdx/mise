@@ -289,7 +289,7 @@ async fn test_github_token_resolver_not_called_for_local_hooks() {
     vfox.install_dir = temp_dir.path().join("installs");
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_inner = calls.clone();
-    vfox.github_token_resolver = Some(Arc::new(move || {
+    vfox.github_token_resolver = Some(Arc::new(move |_host: &str| {
         calls_inner.fetch_add(1, Ordering::SeqCst);
         None
     }));

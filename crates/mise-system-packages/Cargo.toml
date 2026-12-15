@@ -36,7 +36,7 @@ toml = { version = "1", features = ["parse", "preserve_order"] }
 unicode-normalization = "0.1"
 url = "2"
 urlencoding = "2"
-walkdir = "2"
+walkdir = "3"
 
 [target.'cfg(unix)'.dependencies]
 mise-brew-metadata = { path = "../mise-brew-metadata", version = "0.1" }

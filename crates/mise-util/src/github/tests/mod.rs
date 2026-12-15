@@ -22,11 +22,13 @@ fn replaced_release(digest: Option<&str>) -> GithubRelease {
     }
 }
 
-const GITHUB_TOKEN_VARS: [&str; 4] = [
+const GITHUB_TOKEN_VARS: [&str; 5] = [
     "MISE_GITHUB_TOKEN",
     "GITHUB_API_TOKEN",
     "GITHUB_TOKEN",
     "MISE_GITHUB_ENTERPRISE_TOKEN",
+    // Says which of the above holds mise's own OAuth export, if any.
+    oauth::EXPORT_MARKER_ENV,
 ];
 
 /// Holds [`super::TEST_ENV_LOCK`] and puts the token variables back in `Drop`.
@@ -53,6 +55,7 @@ impl GithubTokenGuard {
         env::remove_var("GITHUB_API_TOKEN");
         env::set_var("GITHUB_TOKEN", "ghp_test");
         env::remove_var("MISE_GITHUB_ENTERPRISE_TOKEN");
+        env::remove_var(oauth::EXPORT_MARKER_ENV);
 
         Self { _lock: lock, prev }
     }

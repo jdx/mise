@@ -330,7 +330,8 @@ fn capture_dir(state_dir: &Path, dir: &Path) -> std::result::Result<DirCapture, 
             let dest = std::fs::read_link(entry.path()).map_err(|err| err.to_string())?;
             links.push(DirLinkSnapshot { rel, dest });
         } else if file_type.is_file() {
-            let metadata = entry.metadata().map_err(|err| err.to_string())?;
+            let metadata =
+                std::fs::symlink_metadata(entry.path()).map_err(|err| err.to_string())?;
             total += metadata.len();
             if total > DIR_SNAPSHOT_MAX {
                 return Err(format!(
@@ -346,7 +347,8 @@ fn capture_dir(state_dir: &Path, dir: &Path) -> std::result::Result<DirCapture, 
                 mode: mode_of(&metadata),
             });
         } else if file_type.is_dir() {
-            let metadata = entry.metadata().map_err(|err| err.to_string())?;
+            let metadata =
+                std::fs::symlink_metadata(entry.path()).map_err(|err| err.to_string())?;
             dirs.push(DirDirSnapshot {
                 rel,
                 mode: mode_of(&metadata),

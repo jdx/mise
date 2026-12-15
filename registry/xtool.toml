@@ -1,0 +1,35 @@
+description = "Cross-platform Xcode replacement to build and deploy iOS apps with SwiftPM"
+os = ["linux", "macos"]
+test = { cmd = "xtool --version", expected = "xtool {{version}}" }
+version_order = "semver"
+
+bins = ["xtool"]
+[[backends]]
+full = "github:xtool-org/xtool"
+
+[backends.options]
+# 1.11.0 is the first release with both the xtool-*.AppImage and xtool.app.zip
+# assets; older Linux releases were named Supersign-*, and had no macOS build.
+version_regex = '^(1\.(1[1-9]|[2-9]\d)|[2-9]|[1-9]\d+)\.'
+
+# Linux releases are AppImages; name the download `xtool` so it runs as `xtool`
+[backends.options.platforms.linux-arm64]
+asset_pattern = "xtool-aarch64.AppImage"
+bin = "xtool"
+
+[backends.options.platforms.linux-x64]
+asset_pattern = "xtool-x86_64.AppImage"
+bin = "xtool"
+
+# macOS releases are a universal xtool.app bundle, whose name autodetection does
+# not tie to macOS. Keep the bundle and run the CLI wrapper in Resources/bin,
+# which sets XTL_CLI=1 before starting the app binary.
+[backends.options.platforms.macos-arm64]
+asset_pattern = "xtool.app.zip"
+bin_path = "xtool.app/Contents/Resources/bin"
+strip_components = 0
+
+[backends.options.platforms.macos-x64]
+asset_pattern = "xtool.app.zip"
+bin_path = "xtool.app/Contents/Resources/bin"
+strip_components = 0

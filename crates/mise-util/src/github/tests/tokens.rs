@@ -148,6 +148,315 @@ fn test_enterprise_token_is_not_sent_to_public_raw_content() {
     }
 }
 
+/// What `oauth::inject_token_env` leaves in the environment of an activated
+/// shell, `mise exec` or a task: the OAuth token for `api_host` in `var_name`,
+/// and the marker that says so.
+fn export_oauth_token(var_name: &str, api_host: &str, token: &str) {
+    let mut exported = crate::env_diff::EnvMap::new();
+    oauth::test_support::insert_export(&mut exported, var_name, api_host, token);
+    for (key, value) in exported {
+        env::set_var(key, value);
+    }
+}
+
+/// Git credential helpers are left out, as in the enterprise test above: they
+/// can block or prompt, and they come after everything checked here.
+fn token_for(host: &str) -> Option<(String, TokenSource)> {
+    resolve_token_inner(host, false, None)
+}
+
+/// The github.com OAuth token mise exports as `GITHUB_TOKEN` is what the next
+/// mise in that shell finds first. It belongs to github.com, so a GitHub
+/// Enterprise host must not receive it.
+#[test]
+fn test_exported_oauth_token_is_not_sent_to_another_host() {
+    let _guard = GithubTokenGuard::new();
+    export_oauth_token("GITHUB_TOKEN", "api.github.com", "ghu_exported");
+
+    for host in ["github.com", "api.github.com", "raw.githubusercontent.com"] {
+        assert_eq!(
+            token_for(host),
+            Some(("ghu_exported".to_string(), TokenSource::GithubOauth)),
+            "{host}"
+        );
+    }
+    for host in [
+        "github.mycompany.com",
+        "api.github.mycompany.com",
+        "octocorp.ghe.com",
+        "api.octocorp.ghe.com",
+        "localhost",
+    ] {
+        let found = token_for(host);
+        assert_ne!(
+            found.as_ref().map(|(token, _)| token.as_str()),
+            Some("ghu_exported"),
+            "{host} must not receive the github.com OAuth token"
+        );
+        assert_ne!(
+            found.map(|(_, source)| source),
+            Some(TokenSource::GithubOauth),
+            "{host}"
+        );
+    }
+    // None of these hosts is in `github_tokens.toml` or gh's `hosts.yml`.
+    assert_eq!(token_for("github.mycompany.com"), None);
+
+    let api_url = "https://github.mycompany.com/api/v3";
+    let headers = get_headers(format!("{api_url}/repos/corp/tool/releases"), api_url).unwrap();
+    assert_ne!(
+        headers
+            .get(reqwest::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok()),
+        Some("Bearer ghu_exported")
+    );
+}
+
+/// The other direction: an OAuth token for a GitHub Enterprise instance must
+/// not reach github.com or another instance.
+#[test]
+fn test_exported_enterprise_oauth_token_is_not_sent_to_github_com() {
+    let _guard = GithubTokenGuard::new();
+    export_oauth_token("GITHUB_TOKEN", "github.mycompany.com", "ghu_enterprise");
+
+    assert_eq!(
+        token_for("github.mycompany.com"),
+        Some(("ghu_enterprise".to_string(), TokenSource::GithubOauth))
+    );
+    for host in [
+        "github.com",
+        "api.github.com",
+        "raw.githubusercontent.com",
+        "api.octocorp.ghe.com",
+        "github.othercompany.com",
+    ] {
+        assert_ne!(
+            token_for(host).map(|(token, _)| token).as_deref(),
+            Some("ghu_enterprise"),
+            "{host} must not receive the Enterprise OAuth token"
+        );
+    }
+
+    let headers = get_headers("https://api.github.com/repos/acme/tool/releases", API_URL).unwrap();
+    assert_ne!(
+        headers
+            .get(reqwest::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok()),
+        Some("Bearer ghu_enterprise")
+    );
+}
+
+/// `github.oauth_export_env` may name any of the variables mise reads. A
+/// variable that holds the export is passed over for other hosts, and the next
+/// one, which the user set, still applies to them.
+#[test]
+fn test_exported_oauth_token_is_bound_under_every_variable_mise_reads() {
+    let _guard = GithubTokenGuard::new();
+    env::set_var("GITHUB_TOKEN", "ghp_user");
+    export_oauth_token(
+        "MISE_GITHUB_TOKEN",
+        "github.mycompany.com",
+        "ghu_enterprise",
+    );
+
+    assert_eq!(
+        token_for("github.mycompany.com"),
+        Some(("ghu_enterprise".to_string(), TokenSource::GithubOauth))
+    );
+    assert_eq!(
+        token_for("github.com"),
+        Some(("ghp_user".to_string(), TokenSource::EnvVar("GITHUB_TOKEN")))
+    );
+
+    env::remove_var("MISE_GITHUB_TOKEN");
+    export_oauth_token(
+        "MISE_GITHUB_ENTERPRISE_TOKEN",
+        "api.github.com",
+        "ghu_exported",
+    );
+    assert_eq!(
+        token_for("github.mycompany.com"),
+        Some(("ghp_user".to_string(), TokenSource::EnvVar("GITHUB_TOKEN")))
+    );
+}
+
+/// A token the user set applies to every host, whatever the marker says: it
+/// describes one value of one variable, and anything else is not mise's export.
+#[test]
+fn test_a_token_the_user_set_still_applies_to_every_host() {
+    let _guard = GithubTokenGuard::new();
+    let hosts = ["github.com", "github.mycompany.com", "api.octocorp.ghe.com"];
+    let user_token = Some(("ghp_user".to_string(), TokenSource::EnvVar("GITHUB_TOKEN")));
+
+    // The user replaced the exported value after mise set it.
+    export_oauth_token("GITHUB_TOKEN", "api.github.com", "ghu_exported");
+    env::set_var("GITHUB_TOKEN", "ghp_user");
+    for host in hosts {
+        assert_eq!(token_for(host), user_token, "{host}");
+    }
+
+    // The export went to another variable, which mise does not read. Only the
+    // marker is set: the guard does not put `GH_TOKEN` back.
+    let mut exported = crate::env_diff::EnvMap::new();
+    oauth::test_support::insert_export(&mut exported, "GH_TOKEN", "api.github.com", "ghp_user");
+    env::set_var(
+        oauth::EXPORT_MARKER_ENV,
+        &exported[oauth::EXPORT_MARKER_ENV],
+    );
+    for host in hosts {
+        assert_eq!(token_for(host), user_token, "{host}");
+    }
+
+    // The marker is not one mise wrote.
+    for marker in [
+        "",
+        "ghp_user",
+        "::",
+        "GITHUB_TOKEN",
+        ":GITHUB_TOKEN:api.github.com",
+    ] {
+        env::set_var(oauth::EXPORT_MARKER_ENV, marker);
+        for host in hosts {
+            assert_eq!(token_for(host), user_token, "{marker:?} {host}");
+        }
+    }
+}
+
+/// The environment before mise changed it, as [`pristine_env_var`] sees it in
+/// tests. Cleared on drop.
+struct PristineEnv;
+
+impl PristineEnv {
+    fn set(vars: impl IntoIterator<Item = (String, String)>) -> Self {
+        *test_support::PRISTINE_ENV_OVERRIDE.write().unwrap() = vars.into_iter().collect();
+        Self
+    }
+}
+
+impl Drop for PristineEnv {
+    fn drop(&mut self) {
+        test_support::PRISTINE_ENV_OVERRIDE.write().unwrap().clear();
+    }
+}
+
+/// In an activated shell the export replaces a `GITHUB_TOKEN` the user already
+/// had. For the hosts the OAuth token is not for, that replaced value is still
+/// the user's general token, as it is in a shell without the export.
+#[test]
+fn test_a_token_the_export_replaced_still_applies_to_other_hosts() {
+    let _guard = GithubTokenGuard::new();
+    export_oauth_token("GITHUB_TOKEN", "github.mycompany.com", "ghu_enterprise");
+    let _pristine = PristineEnv::set([("GITHUB_TOKEN".to_string(), " ghp_personal\n".to_string())]);
+
+    assert_eq!(
+        token_for("github.mycompany.com"),
+        Some(("ghu_enterprise".to_string(), TokenSource::GithubOauth))
+    );
+    assert_eq!(
+        token_for("api.github.com"),
+        Some((
+            "ghp_personal".to_string(),
+            TokenSource::EnvVar("GITHUB_TOKEN")
+        ))
+    );
+}
+
+/// What the export replaced can be an older export instead of a token the user
+/// set, and that one is not a token for every host either.
+#[test]
+fn test_an_export_that_replaced_an_older_export_stays_bound() {
+    let _guard = GithubTokenGuard::new();
+    let mut older = crate::env_diff::EnvMap::new();
+    oauth::test_support::insert_export(
+        &mut older,
+        "GITHUB_TOKEN",
+        "github.mycompany.com",
+        "ghu_before_refresh",
+    );
+    let tokens_for_other_hosts = || {
+        ["github.com", "api.github.com", "api.octocorp.ghe.com"]
+            .map(|host| token_for(host).map(|(token, _)| token))
+    };
+
+    // `eval "$(mise env)"` put a token and its marker in the shell, the token was
+    // refreshed, and `mise exec` replaced both: the older pair is what it
+    // replaced. The older token matches the marker it came with, not the new one.
+    export_oauth_token("GITHUB_TOKEN", "github.mycompany.com", "ghu_refreshed");
+    let _pristine = PristineEnv::set(older);
+    assert_eq!(
+        token_for("github.mycompany.com"),
+        Some(("ghu_refreshed".to_string(), TokenSource::GithubOauth))
+    );
+    for token in tokens_for_other_hosts() {
+        assert_ne!(token.as_deref(), Some("ghu_before_refresh"));
+        assert_ne!(token.as_deref(), Some("ghu_refreshed"));
+    }
+
+    // Without activation there is nothing older: the "replaced" value is the
+    // export itself, under the marker both environments share.
+    let mut current = crate::env_diff::EnvMap::new();
+    oauth::test_support::insert_export(
+        &mut current,
+        "GITHUB_TOKEN",
+        "github.mycompany.com",
+        "ghu_refreshed",
+    );
+    let _pristine = PristineEnv::set(current);
+    for token in tokens_for_other_hosts() {
+        assert_ne!(token.as_deref(), Some("ghu_refreshed"));
+    }
+}
+
+/// Two exports can be in one environment: `eval "$(mise env)"` left one in the
+/// shell, `github.oauth_export_env` changed, and `mise exec` added the other.
+/// The marker binds both, so neither becomes a token for every host.
+#[test]
+fn test_two_exports_under_different_names_both_stay_bound() {
+    let _guard = GithubTokenGuard::new();
+    let mut exported = crate::env_diff::EnvMap::new();
+    oauth::test_support::insert_export(
+        &mut exported,
+        "GITHUB_TOKEN",
+        "api.github.com",
+        "ghu_left_by_mise_env",
+    );
+    oauth::test_support::insert_export(
+        &mut exported,
+        "MISE_GITHUB_TOKEN",
+        "api.github.com",
+        "ghu_from_mise_exec",
+    );
+    for (key, value) in exported {
+        env::set_var(key, value);
+    }
+
+    assert_eq!(
+        token_for("github.com"),
+        Some(("ghu_from_mise_exec".to_string(), TokenSource::GithubOauth))
+    );
+    for host in ["github.mycompany.com", "api.octocorp.ghe.com"] {
+        let token = token_for(host).map(|(token, _)| token);
+        assert_ne!(token.as_deref(), Some("ghu_left_by_mise_env"), "{host}");
+        assert_ne!(token.as_deref(), Some("ghu_from_mise_exec"), "{host}");
+    }
+}
+
+/// A marker left behind without its token supplies nothing.
+#[test]
+fn test_an_export_marker_without_its_token_changes_nothing() {
+    let _guard = GithubTokenGuard::new();
+    export_oauth_token("GITHUB_TOKEN", "api.github.com", "ghu_exported");
+    env::remove_var("GITHUB_TOKEN");
+
+    for host in ["github.com", "github.mycompany.com"] {
+        assert_ne!(
+            token_for(host).map(|(token, _)| token).as_deref(),
+            Some("ghu_exported"),
+            "{host}"
+        );
+    }
+}
+
 /// The token must never ride a cleartext request.
 #[test]
 fn test_raw_githubusercontent_over_http_gets_no_token() {

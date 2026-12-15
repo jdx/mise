@@ -287,9 +287,11 @@ the others. It recognizes `Authorization`, `Cookie`, and names built from words 
 `X-Password`, is forwarded, so send secrets in a header mise recognizes. A
 request to `api.github.com`, or to a GitHub Enterprise Cloud
 `api.*.ghe.com` host, that has no `Authorization` header gets the
-[GitHub token](/dev-tools/github-tokens.html) mise resolves for `github.com`
-(even for a `ghe.com` host) and an `X-GitHub-Api-Version` header. For a GitHub
-Enterprise Cloud host that needs its own token, set `Authorization` yourself.
+[GitHub token](/dev-tools/github-tokens.html) mise resolves for that host
+(`github.com`, or `<name>.ghe.com`) and an `X-GitHub-Api-Version` header. A
+token mise holds for one host, such as a native OAuth token or a
+`github_tokens.toml` entry, is not sent to another. A token variable you set
+yourself, such as `GITHUB_TOKEN`, applies to every host.
 A plugin that calls `api.github.com` therefore needs no token handling, and no
 plugin needs a retry loop of its own. Do not attach a GitHub token to
 `github.com` release-download URLs: GitHub then redirects to a host that

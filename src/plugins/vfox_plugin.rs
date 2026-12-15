@@ -192,8 +192,11 @@ impl VfoxPlugin {
         // `github.credential_command` (or hitting other token sources) for
         // operations that never need a token, like `mise hook-env` or shell
         // completion. `resolve_token` itself caches results per-process.
-        vfox.github_token_resolver = Some(Arc::new(|| {
-            crate::github::resolve_token("github.com").map(|(token, _)| token)
+        // The token is resolved for the host the plugin's request goes to
+        // (`api.github.com`, or `api.<tenant>.ghe.com`), so a token for one
+        // GitHub host is not sent to another.
+        vfox.github_token_resolver = Some(Arc::new(|host: &str| {
+            crate::github::resolve_token(host).map(|(token, _)| token)
         }));
         vfox.set_url_rewriter(crate::http::apply_url_replacements);
         // A mirror an operator's URL replacement chose keeps its netrc login
