@@ -1070,10 +1070,16 @@ fn is_filesystem_loop_error(error: &std::io::Error) -> bool {
 /// but not what is inside it). In `outputs` every entry covers its subtree,
 /// as [`build_output_matcher`] adds a `/**` twin to each. Anything the pruner
 /// cannot read with certainty is left out, so it only ever walks too much.
+///
+/// In `sources`, a `!@gitignore` entry that no positive entry follows also
+/// skips the directories git ignores below the match root, the way `git
+/// ls-files` and ripgrep do. Git ignores everything below such a directory
+/// unless it tracks a file there, and then it does not ignore the directory.
 #[derive(Clone, Default)]
 pub(crate) struct DirPruner {
     root: PathBuf,
     excluded: Arc<Vec<Override>>,
+    gitignored: Option<Arc<GitIgnored>>,
 }
 
 impl DirPruner {
@@ -1081,26 +1087,46 @@ impl DirPruner {
         Self::default()
     }
 
-    pub(crate) fn for_sources(match_root: &Path, task_cwd: &Path, sources: &[String]) -> Self {
-        Self::build(match_root, task_cwd, sources, false)
+    /// The pruner for the `sources` that built `matcher`, which also tells it
+    /// what git ignores.
+    pub(crate) fn for_sources(
+        matcher: &SourceMatcher,
+        task_cwd: &Path,
+        sources: &[String],
+    ) -> Self {
+        let (mut pruner, drops_gitignored) = Self::build(matcher.path(), task_cwd, sources, false);
+        if drops_gitignored {
+            pruner.gitignored = matcher.gitignored.clone();
+        }
+        pruner
     }
 
     pub(crate) fn for_outputs(root: &Path, outputs: &[String]) -> Self {
-        Self::build(root, root, outputs, true)
+        Self::build(root, root, outputs, true).0
     }
 
-    fn build(match_root: &Path, task_cwd: &Path, entries: &[String], outputs: bool) -> Self {
+    /// The pruner, and whether a `!@gitignore` entry drops git-ignored paths
+    /// that no later entry can include again.
+    fn build(
+        match_root: &Path,
+        task_cwd: &Path,
+        entries: &[String],
+        outputs: bool,
+    ) -> (Self, bool) {
         let mut excluded: Vec<Override> = vec![];
+        let mut drops_gitignored = false;
         let normalized_root = lexical_normalize(match_root);
         for entry in entries {
             // Dropping git-ignored files never includes a path again, so it
             // leaves the excluded directories excluded.
             if !outputs && is_gitignore_entry(entry) {
+                drops_gitignored = true;
                 continue;
             }
             let normalized = normalize_pattern(match_root, task_cwd, entry);
             let Ok(alternatives) = expand_glob_braces(&normalized) else {
                 excluded.clear();
+                drops_gitignored = false;
                 continue;
             };
             for alternative in alternatives {
@@ -1108,6 +1134,7 @@ impl DirPruner {
                     // A positive entry could include a path below any
                     // directory an earlier entry excluded.
                     excluded.clear();
+                    drops_gitignored = false;
                     continue;
                 };
                 let subtree = match body.strip_suffix("/**") {
@@ -1136,10 +1163,12 @@ impl DirPruner {
                 }
             }
         }
-        Self {
+        let pruner = Self {
             root: normalized_root,
             excluded: Arc::new(excluded),
-        }
+            gitignored: None,
+        };
+        (pruner, drops_gitignored)
     }
 
     /// Returns true when every path below the directory `dir` is excluded.
@@ -1152,13 +1181,24 @@ impl DirPruner {
     /// excluded. A walk that starts at `dir` has not passed through its
     /// ancestors, so it must check them itself.
     fn excludes_from(&self, dir: &Path, ancestors: bool) -> bool {
-        if self.excluded.is_empty() {
+        if self.excluded.is_empty() && self.gitignored.is_none() {
             return false;
         }
         let dir = lexical_normalize(dir);
         let Ok(relative) = dir.strip_prefix(&self.root) else {
             return false;
         };
+        // Outside the root the source matcher may not consult git, so only
+        // directories below it are skipped. Git checks the rules of every
+        // ancestor itself, so a walk root needs no separate ancestor check.
+        if !relative.as_os_str().is_empty()
+            && self
+                .gitignored
+                .as_ref()
+                .is_some_and(|gitignored| gitignored.is_ignored(&dir, true))
+        {
+            return true;
+        }
         // Hand the matcher the rooted path: it strips its own root, and a
         // relative root would otherwise be stripped from the path twice.
         let excluded = |path: &Path| {
@@ -1331,7 +1371,7 @@ fn declared_source_metadatas(
 ) -> Result<Vec<(PathBuf, fs::Metadata)>> {
     let matcher = build_source_matcher(match_root, root, &task.sources);
     let glob_patterns = source_glob_patterns(&task.sources);
-    let pruner = DirPruner::for_sources(match_root, root, &task.sources);
+    let pruner = DirPruner::for_sources(&matcher, root, &task.sources);
     file_metadatas(root, &glob_patterns, &matcher, &pruner, walk_errors)
 }
 
@@ -3015,7 +3055,8 @@ mod tests {
     fn pruned_dirs(sources: &[&str], dirs: &[&str]) -> Vec<bool> {
         let sources = sources.iter().map(|s| s.to_string()).collect_vec();
         let root = Path::new("/project");
-        let pruner = DirPruner::for_sources(root, root, &sources);
+        let matcher = build_source_matcher(root, root, &sources);
+        let pruner = DirPruner::for_sources(&matcher, root, &sources);
         dirs.iter()
             .map(|dir| pruner.excludes(&root.join(dir)))
             .collect()
@@ -3064,7 +3105,9 @@ mod tests {
         );
         assert_eq!(pruned_dirs(&["**/*.ts", "!**"], &["a"]), [false]);
         let root = Path::new("/project");
-        let pruner = DirPruner::for_sources(root, root, &["!/other/**".to_string()]);
+        let sources = ["!/other/**".to_string()];
+        let matcher = build_source_matcher(root, root, &sources);
+        let pruner = DirPruner::for_sources(&matcher, root, &sources);
         assert!(!pruner.excludes(Path::new("/elsewhere/other")));
     }
 
@@ -3129,7 +3172,7 @@ mod tests {
         let patterns = source_glob_patterns(&sources);
 
         let plain = get_file_metadatas(root, &patterns, &matcher, &DirPruner::none())?;
-        let pruner = DirPruner::for_sources(root, root, &sources);
+        let pruner = DirPruner::for_sources(&matcher, root, &sources);
         let pruned = get_file_metadatas(root, &patterns, &matcher, &pruner)?;
         let names = |files: &[(PathBuf, fs::Metadata)]| {
             files.iter().map(|(path, _)| path.clone()).collect_vec()
@@ -3144,6 +3187,81 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()?;
         assert_eq!(walked, [root.join("src/a.ts")]);
         assert!(walker.pruned());
+        Ok(())
+    }
+
+    #[test]
+    fn pruner_skips_directories_git_ignores_when_the_entry_drops_them() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(["-c", "core.excludesFile="])
+                .args(args)
+                .current_dir(root)
+                .status()
+                .expect("git runs");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        fs::write(root.join(".gitignore"), "deps/\nforced/\n")?;
+        for file in [
+            "src/logo.png",
+            "deps/p1/a.png",
+            "forced/kept.png",
+            "forced/other.png",
+        ] {
+            fs::create_dir_all(root.join(file).parent().unwrap())?;
+            fs::write(root.join(file), "")?;
+        }
+        // Git does not ignore a directory that holds a file it tracks.
+        git(&["add", "-f", "forced/kept.png"]);
+
+        let pruned = |sources: &[&str]| {
+            let sources = sources.iter().map(|s| s.to_string()).collect_vec();
+            let matcher = build_source_matcher(root, root, &sources);
+            let pruner = DirPruner::for_sources(&matcher, root, &sources);
+            ["deps", "deps/p1", "forced", "src"]
+                .map(|dir| pruner.excludes_from(&root.join(dir), true))
+        };
+        let anywhere = ["**/*.png", "!@gitignore"];
+        assert_eq!(pruned(&anywhere), [true, true, false, false]);
+        // A later `!` entry leaves git-ignored paths dropped.
+        assert_eq!(
+            pruned(&["**/*.png", "!@gitignore", "!src/gen/**"]),
+            [true, true, false, false]
+        );
+        // A later positive entry can include them again, and without the
+        // entry nothing is dropped.
+        for sources in [
+            &["**/*.png", "!@gitignore", "deps/p1/a.png"][..],
+            &["!@gitignore", "**/*.png"],
+            &["**/*.png"],
+        ] {
+            assert_eq!(pruned(sources), [false; 4], "{sources:?}");
+        }
+
+        let sources = anywhere.map(String::from);
+        let matcher = build_source_matcher(root, root, &sources);
+        let patterns = source_glob_patterns(&sources);
+        let pruner = DirPruner::for_sources(&matcher, root, &sources);
+        let names = |files: Vec<(PathBuf, fs::Metadata)>| {
+            files.into_iter().map(|(path, _)| path).collect_vec()
+        };
+        let plain = names(get_file_metadatas(
+            root,
+            &patterns,
+            &matcher,
+            &DirPruner::none(),
+        )?);
+        assert_eq!(
+            plain,
+            [root.join("forced/kept.png"), root.join("src/logo.png")]
+        );
+        assert_eq!(
+            names(get_file_metadatas(root, &patterns, &matcher, &pruner)?),
+            plain
+        );
         Ok(())
     }
 

@@ -869,7 +869,8 @@ with `!`, escape it as `\!` (`"\\!important.txt"` in a TOML basic string).
 To keep freshness checks fast, mise does not walk into a directory when no source
 can come from it. That covers a directory that fails a leading component of a
 pattern (`packages/*/node_modules` for `packages/*/src/**/*`), and one that a `!`
-entry ending in `/**` excludes (`!**/node_modules/**`). This is conservative: any
+entry ending in `/**` excludes (`!**/node_modules/**`) or that
+[`!@gitignore`](#excluding-files-git-ignores) drops. This is conservative: any
 positive entry after the `!` entry, even an unrelated one, turns that skipping
 off, and `task_source_files()` still walks excluded directories. An entry
 without the trailing `/**`, such as `!**/node_modules`, excludes only the paths it
@@ -898,8 +899,14 @@ mise reads the repository's own rules: every `.gitignore` in the work tree and
 (`core.excludesFile`), so the same files count as sources on every machine.
 Inside a submodule, that submodule's own rules and tracked files apply, as in
 git. Files inside `.git` are always excluded. Outside a git work tree, the entry
-excludes nothing. mise still walks ignored directories to find the files in
-them, so add `!**/node_modules/**` as well to skip a large directory.
+excludes nothing.
+
+When no positive entry follows `!@gitignore`, mise does not walk into a
+directory git ignores, the way `git ls-files` and ripgrep do not, so
+`["**/*.png", "!@gitignore"]` stays fast next to a large ignored `node_modules`.
+A directory that holds a file git tracks is not ignored and is still walked.
+With a positive entry after `!@gitignore`, mise walks ignored directories again
+and drops their files afterwards; add `!**/node_modules/**` to skip a large one.
 `mise watch` ignores what git ignores already; see [`watch`](#watch).
 
 #### Dependency invalidation
