@@ -2939,10 +2939,19 @@ that only one platform has, see `mise bootstrap linux systemd-units` and
 """#
         flag "-h --help" help="Print help" action=help builtin=#true
         cmd apply help="Apply the service state declared in `[bootstrap.services]`" effect=destructive {
+            long_help #"""
+Apply the service state declared in `[bootstrap.services]`
+
+With no name, applies every declared service. With names, applies only
+those and leaves every other declared service as it is.
+"""#
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
             flag --force-restart help="Skip `restart_when` checks: restart services that need it without waiting"
             flag "-h --help" help="Print help" action=help builtin=#true
+            arg "[NAME]…" help="Names of the services to apply, as declared in `[bootstrap.services]` (default: all)" required=#false var=#true
+            example "mise bootstrap services apply --dry-run" help="Show what would change"
+            example "mise bootstrap services apply mise-history --yes" help="Apply one service and leave the others as they are"
         }
         cmd remove help="Uninstall a user-scope service" effect=destructive {
             long_help #"""

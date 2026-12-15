@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -1423,8 +1423,26 @@ enum BootstrapServicesCommands {
 }
 
 /// Apply the service state declared in `[bootstrap.services]`
+///
+/// With no name, applies every declared service. With names, applies only
+/// those and leaves every other declared service as it is.
 #[derive(Debug, usage_rs::Args)]
+#[usage(
+    verbatim_doc_comment,
+    example(
+        "mise bootstrap services apply --dry-run",
+        help = "Show what would change"
+    ),
+    example(
+        "mise bootstrap services apply mise-history --yes",
+        help = "Apply one service and leave the others as they are"
+    )
+)]
 struct BootstrapServicesApply {
+    /// Names of the services to apply, as declared in `[bootstrap.services]` (default: all)
+    #[usage(value_name = "NAME")]
+    names: Vec<String>,
+
     /// Show what would change without changing anything
     #[usage(long, short = 'n')]
     dry_run: bool,
@@ -5521,14 +5539,78 @@ impl BootstrapServicesApply {
 
     async fn run_inner(self) -> Result<()> {
         let config = Config::get().await?;
-        let requests = system::services::requests_from_config(&config)?;
-        let user_requests = system::user_services::requests_from_config(&config)?;
-        let gated = system::services::apply(&requests, self.dry_run, self.yes)?;
+        let (requests, user_requests) = if self.names.is_empty() {
+            (
+                system::services::requests_from_config(&config)?,
+                system::user_services::requests_from_config(&config)?,
+            )
+        } else {
+            self.named_requests(&config)?
+        };
+        let gated = if requests.is_empty() && !self.names.is_empty() {
+            // nothing named is a system service: "already converged" would
+            // speak for the ones left out
+            system::services::GatedServices::default()
+        } else {
+            system::services::apply(&requests, self.dry_run, self.yes)?
+        };
         // System services that wait for `restart_when` are applied after the
         // user services, so that a busy one holds none of them up.
         let user = apply_user_services(&user_requests, self.dry_run, self.yes, None).await;
         gated.wait_after(user)
     }
+
+    /// The declared services `self.names` selects. Only those are inspected,
+    /// and where systemd units are unsupported only a named one is rejected:
+    /// the ones left out are not applied.
+    fn named_requests(
+        &self,
+        config: &Config,
+    ) -> Result<(
+        Vec<system::services::ServiceRequest>,
+        Vec<system::user_services::UserServiceRequest>,
+    )> {
+        let requests = system::services::declared_requests_from_config(config)?;
+        let mut user_requests = system::user_services::requests_from_config(config)?;
+        let declared = requests
+            .iter()
+            .map(|request| request.name.as_str())
+            .chain(user_requests.iter().map(|request| request.name.as_str()));
+        check_declared_services(&self.names, declared)?;
+        let requests = system::services::select_requests(requests, &self.names, &user_requests)?;
+        user_requests.retain(|request| self.names.contains(&request.name));
+        Ok((requests, user_requests))
+    }
+}
+
+/// Fails when `names` holds one that `[bootstrap.services]` does not declare:
+/// a typo must not read as "nothing to apply".
+fn check_declared_services<'a>(
+    names: &[String],
+    declared: impl Iterator<Item = &'a str>,
+) -> Result<()> {
+    let declared = declared.collect::<BTreeSet<_>>();
+    let unknown = names
+        .iter()
+        .filter(|name| !declared.contains(name.as_str()))
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let available = if declared.is_empty() {
+        "no service is declared".to_string()
+    } else {
+        format!(
+            "declared: {}",
+            declared.into_iter().collect::<Vec<_>>().join(", ")
+        )
+    };
+    bail!(
+        "{} {} not declared in [bootstrap.services]; {available}",
+        unknown.join(", "),
+        if unknown.len() == 1 { "is" } else { "are" },
+    )
 }
 
 /// Converge user-scope services, reporting an unavailable service manager as
@@ -9512,6 +9594,31 @@ mod tests {
     };
     use crate::cli::{Cli, Commands};
     use crate::system::remote;
+
+    #[test]
+    fn named_services_must_be_declared() {
+        use super::check_declared_services;
+        let names = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        let declared = ["mise-history", "agent"];
+        assert!(check_declared_services(&names(&["agent"]), declared.into_iter()).is_ok());
+        assert_eq!(
+            check_declared_services(&names(&["agent", "nope"]), declared.into_iter())
+                .unwrap_err()
+                .to_string(),
+            "'nope' is not declared in [bootstrap.services]; declared: agent, mise-history"
+        );
+        assert_eq!(
+            check_declared_services(&names(&["a", "b"]), std::iter::empty())
+                .unwrap_err()
+                .to_string(),
+            "'a', 'b' are not declared in [bootstrap.services]; no service is declared"
+        );
+    }
 
     #[test]
     fn skipped_parts_cover_compose_and_user_services() {
