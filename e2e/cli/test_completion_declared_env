@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+
+# `env` in a `[completions]` table sets environment variables for the command
+# that prints the script alone, as a Click-based CLI needs
+# (`_TOOL_COMPLETE={shell}_source tool`), with `{shell}` replaced in the values.
+
+export MISE_OFFLINE=1
+export CALL_LOG="$PWD/calls"
+
+mkdir -p 1.0.0/bin
+cat >1.0.0/bin/clicky <<'EOF'
+#!/bin/sh
+echo "clicky ${_CLICKY_COMPLETE:-unset}${1:+ $*}" >>"$CALL_LOG"
+case "$_CLICKY_COMPLETE" in
+bash_source) echo "complete -W 'from-env' clicky" ;;
+zsh_source) echo "_clicky() { compadd 'from-env'; }; compdef _clicky clicky" ;;
+bash_alt) echo "complete -W 'from-alt' clicky" ;;
+*) echo "Usage: clicky [OPTIONS] COMMAND" ;;
+esac
+EOF
+chmod +x 1.0.0/bin/clicky
+mise link "http:clicky@1.0.0" "$PWD/1.0.0"
+
+cat >mise.toml <<'EOF'
+[tools]
+"http:clicky" = "1.0.0"
+
+[completions]
+clicky = { run = "clicky", env = { _CLICKY_COMPLETE = "{shell}_source" }, shells = ["bash", "zsh"] }
+EOF
+assert_contains "mise hook-env -s bash --force" "__mise_complete_clicky"
+assert "mise completion bash --tool clicky" "complete -W 'from-env' clicky"
+assert_contains "mise completion zsh --tool clicky" "compdef _clicky clicky"
+assert "cat '$CALL_LOG'" "clicky bash_source
+clicky zsh_source"
+# The variable is set for the generator only, not in the shell's environment.
+assert_not_contains "mise hook-env -s bash --force" "_CLICKY_COMPLETE"
+assert_not_contains "mise env -s bash" "_CLICKY_COMPLETE"
+
+# The script is cached, and a changed value is a new entry that runs the tool
+# again.
+assert "mise completion bash --tool clicky" "complete -W 'from-env' clicky"
+assert "wc -l <'$CALL_LOG' | tr -d ' '" "2"
+sed -i.bak 's/{shell}_source/{shell}_alt/' mise.toml
+assert "mise completion bash --tool clicky" "complete -W 'from-alt' clicky"
+assert "tail -n 1 '$CALL_LOG'" "clicky bash_alt"
+
+# The table still runs only the tool's own executable: `env` in `run` is not a
+# way to set the variable.
+cat >mise.toml <<'EOF'
+[tools]
+"http:clicky" = "1.0.0"
+
+[completions]
+clicky = "env _CLICKY_COMPLETE={shell}_source clicky"
+EOF
+assert_fail "mise completion bash --tool clicky" "runs env, which is not an executable"
+
+# A name no process can be given is refused when the config is read.
+# schema: invalid
+cat >mise.toml <<'EOF'
+[tools]
+"http:clicky" = "1.0.0"
+
+[completions]
+clicky = { run = "clicky", env = { "A=B" = "x" } }
+EOF
+assert_fail "mise completion bash --tool clicky" "is not empty and holds no"
+
+# So is PATH, which mise sets for the command, in any spelling.
+# schema: invalid
+cat >mise.toml <<'EOF'
+[tools]
+"http:clicky" = "1.0.0"
+
+[completions]
+clicky = { run = "clicky", env = { Path = "/elsewhere" } }
+EOF
+assert_fail "mise completion bash --tool clicky" "mise sets PATH"

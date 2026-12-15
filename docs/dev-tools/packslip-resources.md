@@ -153,6 +153,28 @@ experimental = true
 scw = { run = "scw autocomplete script shell={shell}", shells = ["bash", "zsh", "fish"] }
 ```
 
+Some tools print their completion script when an environment variable is set,
+not when they are given arguments. CLIs built on Python's Click, for example,
+print it for `_TOOL_COMPLETE={shell}_source tool`. Set such variables in
+`env`. mise sets them only for the command that prints the script, and `{shell}`
+stands for the shell in their values as it does in `run`:
+
+```toml
+[settings]
+experimental = true
+
+[tools]
+"github:microsoft/apm" = "latest"
+
+[completions]
+apm = { run = "apm", env = { _APM_COMPLETE = "{shell}_source" }, shells = ["bash", "zsh", "fish"] }
+```
+
+`run` still starts with the tool's own executable; a variable is not set by
+running `env`. A variable in `env` replaces one of the same name in the
+environment mise runs the command in. `PATH` is the exception: mise sets it for
+the command, so `env` cannot.
+
 `false` turns a command's completions off, whether a parent config declares
 them or a packslip release ships them:
 
