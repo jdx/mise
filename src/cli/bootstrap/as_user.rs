@@ -10,6 +10,12 @@ use eyre::{Result, WrapErr, bail};
 use super::{BootstrapPart, bootstrap_part_name};
 use crate::system::bootstrap_user::{self, BootstrapUser};
 
+/// The exit code of a part that finished but left settings a person has to
+/// fix, such as a sandboxed app's preferences. It has already printed them;
+/// the root bootstrap goes on and fails at the end, as it does for its own.
+/// `EX_TEMPFAIL`: run it again once they are fixed.
+pub(super) const DEFERRED_EXIT_CODE: i32 = 75;
+
 /// Apply one bootstrap part as this account, from a configuration on stdin
 ///
 /// A root bootstrap acting for an account (see `mise bootstrap pull install
@@ -188,6 +194,9 @@ impl BootstrapAsUser {
             )
             .status()
             .wrap_err("running mise bootstrap")?;
+        if status.code() == Some(DEFERRED_EXIT_CODE) {
+            return Err(crate::request_exit(DEFERRED_EXIT_CODE));
+        }
         if !status.success() {
             bail!("mise bootstrap --only {} failed with {status}", self.part);
         }
@@ -198,6 +207,19 @@ impl BootstrapAsUser {
 /// Runs `part` as `user` with a copy of the configuration in the working
 /// directory, and waits for it. Its output goes where this bootstrap's does.
 pub(super) fn run_part(user: &BootstrapUser, part: BootstrapPart, flags: PartFlags) -> Result<()> {
+    match run_part_deferring(user, part, flags)? {
+        Some(deferred) => Err(deferred),
+        None => Ok(()),
+    }
+}
+
+/// Like `run_part`, but a part that finished with settings left for a person
+/// to fix returns them for the caller to report at the end.
+pub(super) fn run_part_deferring(
+    user: &BootstrapUser,
+    part: BootstrapPart,
+    flags: PartFlags,
+) -> Result<Option<eyre::Report>> {
     let name = bootstrap_part_name(&part);
     info!("bootstrap: {name} as {}", user.name);
     let root = std::env::current_dir()?;
@@ -232,10 +254,17 @@ pub(super) fn run_part(user: &BootstrapUser, part: BootstrapPart, flags: PartFla
     let written = writer
         .join()
         .unwrap_or_else(|_| Err(eyre::eyre!("copying the configuration panicked")));
-    if !status.success() {
+    let deferred = status.code() == Some(DEFERRED_EXIT_CODE);
+    if !status.success() && !deferred {
         bail!("bootstrap {name} as {} failed with {status}", user.name);
     }
-    written.wrap_err_with(|| format!("copying the configuration for {}", user.name))
+    written.wrap_err_with(|| format!("copying the configuration for {}", user.name))?;
+    Ok(deferred.then(|| {
+        eyre::eyre!(
+            "bootstrap {name} as {} left settings unapplied; see the errors above",
+            user.name
+        )
+    }))
 }
 
 /// Names this root run, so the account's copy is replaced once per run.

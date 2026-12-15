@@ -669,18 +669,22 @@ impl ToolVersion {
         let ToolRequest::Version { version, .. } = &self.request else {
             return false;
         };
-        if version != &self.version {
+        // `v7.6.0` and `7.6.0` name the same release, so a leading `v` does not
+        // make a pin fuzzy.
+        let bare = |v: &str| v.strip_prefix(['v', 'V']).unwrap_or(v).to_string();
+        if version != &self.version && bare(version) != bare(&self.version) {
             return false;
         }
         // `latest` and rolling channels are moving pointers. A backend may list
         // one as a literal version, which would make the strings match, but the
         // request commits to the pointer, not to whichever release it names today.
-        if version == "latest" {
-            return false;
-        }
-        !self
-            .backend()
-            .is_ok_and(|backend| backend.is_rolling_channel(version))
+        let moving = |v: &str| {
+            v == "latest"
+                || self
+                    .backend()
+                    .is_ok_and(|backend| backend.is_rolling_channel(v))
+        };
+        !(moving(version) || moving(&bare(version)) || moving(&bare(&self.version)))
     }
 
     pub fn ba(&self) -> &BackendArg {
@@ -1607,9 +1611,14 @@ impl ToolVersion {
                     false,
                 )
                 .await?;
-            if all_versions.iter().any(|m| m == v) {
+            let bare = |s: &str| s.strip_prefix(['v', 'V']).unwrap_or(s).to_string();
+            if let Some(m) = all_versions
+                .iter()
+                .find(|m| *m == v)
+                .or_else(|| all_versions.iter().find(|m| bare(m) == bare(v)))
+            {
                 // Exact match exists but was filtered by date - use it anyway
-                return Ok(v.to_string());
+                return Ok(m.clone());
             }
             // Nothing matched because the cutoff hid every candidate. Returning
             // the request text would hand a prefix like `1` to the installer as
@@ -2490,6 +2499,11 @@ mod tests {
         // comparison, not a version parse.
         assert!(pinned("2026.9.9", "2026.9.9"));
         assert!(pinned("nightly-2026-09-15", "nightly-2026-09-15"));
+        // A leading `v` on either side still names the same release.
+        assert!(pinned("v2.0.1", "2.0.1"));
+        assert!(pinned("2.0.1", "v2.0.1"));
+        assert!(!pinned("v2", "2.0.1"));
+        assert!(!pinned("vlatest", "latest"));
 
         // Fuzzy requests let release age pick the version, so it still governs.
         assert!(!pinned("2", "2.0.1"));

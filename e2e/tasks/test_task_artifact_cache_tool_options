@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+
+# A tool's options are part of the cache key of a task that sees the tool, so
+# changing one reruns the task, while options that only pick the version or
+# steer mise's upkeep of the tool leave the key alone.
+
+write_config() {
+  cat <<EOF >mise.toml
+[settings]
+experimental = true
+
+[tools]
+tiny = $1
+
+[task_config]
+includes = ["tasks.toml"]
+EOF
+}
+
+cat <<'EOF' >tasks.toml
+[check]
+run = "rtx-tiny; printf 'ran\n' >> runs.txt"
+sources = ["tasks.toml"]
+outputs = []
+cache = { enabled = true }
+EOF
+
+cache_key() {
+  mise run --task-cache-explain-json --dry-run check | head -1 | jq -r .cache_key
+}
+
+same_key() {
+  if [[ $2 == "$3" ]]; then ok "$1"; else fail "$1: $2 != $3"; fi
+}
+
+different_key() {
+  if [[ $2 != "$3" ]]; then ok "$1"; else fail "$1: both $2"; fi
+}
+
+# Before the install a dry run keys on the requested `1` rather than the resolved
+# version, so install first to compare keys of the same version.
+write_config '"1"'
+mise install
+plain="$(cache_key)"
+
+write_config '{ version = "1", postinstall = "echo installed" }'
+postinstall="$(cache_key)"
+different_key "postinstall changes the key" "$postinstall" "$plain"
+
+write_config '{ version = "1", postinstall = "echo installed again" }'
+different_key "a changed postinstall changes the key" "$(cache_key)" "$postinstall"
+
+# Options that cannot change what the task produces keep the key as it was.
+write_config '{ version = "1", bump = false, minimum_release_age = "1d", os = ["linux", "macos"] }'
+same_key "version-selection and upkeep options leave the key alone" "$(cache_key)" "$plain"
+
+# A cached run is reused while the options stay the same.
+write_config '{ version = "1", postinstall = "echo installed" }'
+mise run check
+same_key "running the task keeps the key" "$(cache_key)" "$postinstall"
+mise run check
+assert "wc -l < runs.txt | tr -d ' '" "1"
+
+# Changing the option reruns the task.
+write_config '{ version = "1", postinstall = "echo installed again" }'
+mise run check
+assert "wc -l < runs.txt | tr -d ' '" "2"
