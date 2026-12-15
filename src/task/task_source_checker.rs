@@ -1123,8 +1123,27 @@ impl DirPruner {
                 drops_gitignored = true;
                 continue;
             }
-            let normalized = normalize_pattern(match_root, task_cwd, entry);
-            let Ok(alternatives) = expand_glob_braces(&normalized) else {
+            // Read `!` the way the entry's matcher does. The source matcher
+            // takes only the entry's own leading `!` as a negation, so
+            // `{!a,!b}/*.png` names files that start with `!`; the output
+            // matcher expands braces first.
+            let alternatives = if outputs {
+                expand_glob_braces(&normalize_pattern(match_root, task_cwd, entry))
+            } else {
+                let (prefix, body) = split_negation(entry);
+                expand_glob_braces(body).map(|alternatives| {
+                    alternatives
+                        .into_iter()
+                        .map(|alternative| match prefix {
+                            Some(prefix) => {
+                                normalize_parts(match_root, task_cwd, prefix, &alternative)
+                            }
+                            None => alternative,
+                        })
+                        .collect_vec()
+                })
+            };
+            let Ok(alternatives) = alternatives else {
                 excluded.clear();
                 drops_gitignored = false;
                 continue;
@@ -3226,6 +3245,15 @@ mod tests {
         };
         let anywhere = ["**/*.png", "!@gitignore"];
         assert_eq!(pruned(&anywhere), [true, true, false, false]);
+        // A `!` inside braces names a file, so the entry is a positive one.
+        assert_eq!(
+            pruned(&["**/*.png", "!@gitignore", "{!a,!b}/*.png"]),
+            [false; 4]
+        );
+        assert_eq!(
+            pruned(&["**/*.png", "!@gitignore", "!{deps,x}/nothing/**"]),
+            [true, true, false, false]
+        );
         // A later `!` entry leaves git-ignored paths dropped.
         assert_eq!(
             pruned(&["**/*.png", "!@gitignore", "!src/gen/**"]),
