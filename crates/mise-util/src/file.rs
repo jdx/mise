@@ -599,7 +599,8 @@ fn copy_dir_all_preserve_symlinks_skipping(
                     )
                 })?;
             }
-            directory_permissions.push((dest, entry.metadata()?.permissions()));
+            // walkdir's own `Permissions` type cannot be applied with `fs::set_permissions`.
+            directory_permissions.push((dest, fs::symlink_metadata(entry.path())?.permissions()));
         } else if entry.file_type().is_symlink() {
             create_dir_all(dest.parent().unwrap())?;
             make_symlink(&fs::read_link(entry.path())?, &dest)?;
@@ -621,7 +622,9 @@ fn copy_dir_all_preserve_symlinks_skipping(
 
 /// The total size of the regular files in `entries`. Only sizes a progress bar, so
 /// an entry that cannot be read counts as empty and is left for the copy to report.
-fn regular_file_bytes(entries: impl Iterator<Item = walkdir::Result<walkdir::DirEntry>>) -> u64 {
+fn regular_file_bytes(
+    entries: impl Iterator<Item = Result<walkdir::DirEntry, walkdir::Error>>,
+) -> u64 {
     entries
         .filter_map(|entry| entry.ok())
         .filter(|entry| entry.file_type().is_file())

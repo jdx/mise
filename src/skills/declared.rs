@@ -887,6 +887,7 @@ fn set_aside(skill_dir: &Path) -> Result<Option<PathBuf>> {
 #[cfg(unix)]
 fn write_protect(dir: &Path) {
     use std::os::unix::fs::PermissionsExt;
+    use walkdir::os::unix::MetadataExt;
 
     for entry in walkdir::WalkDir::new(dir).into_iter().flatten() {
         if !entry.file_type().is_file() {
@@ -895,7 +896,7 @@ fn write_protect(dir: &Path) {
         let Ok(metadata) = entry.metadata() else {
             continue;
         };
-        let mode = metadata.permissions().mode();
+        let mode = metadata.mode();
         if mode & 0o222 == 0 {
             continue;
         }

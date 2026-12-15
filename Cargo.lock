@@ -4589,7 +4589,7 @@ dependencies = [
  "gix-path",
  "gix-utils",
  "libc",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -5233,7 +5233,7 @@ checksum = "0bf760ebf69878d9fd8f110c89703d90ce35095324d1f1edcb595c63945ee757"
 dependencies = [
  "bitflags 2.13.2",
  "ignore",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -5676,7 +5676,7 @@ dependencies = [
  "rust-embed",
  "thiserror 1.0.69",
  "unic-langid",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -5696,7 +5696,7 @@ dependencies = [
  "rust-embed",
  "thiserror 1.0.69",
  "unic-langid",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -6105,7 +6105,7 @@ dependencies = [
  "memchr",
  "regex-automata",
  "same-file",
- "walkdir",
+ "walkdir 2.5.1",
  "winapi-util",
 ]
 
@@ -6475,7 +6475,7 @@ dependencies = [
  "log",
  "simd_cesu8",
  "thiserror 2.0.21",
- "walkdir",
+ "walkdir 2.5.1",
  "windows-link 0.2.1",
 ]
 
@@ -7260,7 +7260,7 @@ dependencies = [
  "uuid",
  "versions",
  "vfox",
- "walkdir",
+ "walkdir 3.0.0",
  "which",
  "winapi",
  "windows-sys 0.101.0",
@@ -7301,7 +7301,7 @@ dependencies = [
  "eyre",
  "log",
  "tempfile",
- "walkdir",
+ "walkdir 3.0.0",
  "zip",
 ]
 
@@ -7378,7 +7378,7 @@ dependencies = [
  "tera 2.4.0",
  "tokio",
  "toml 1.2.3+spec-1.1.0",
- "walkdir",
+ "walkdir 3.0.0",
  "which",
  "windows-sys 0.101.0",
 ]
@@ -7441,7 +7441,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
- "walkdir",
+ "walkdir 3.0.0",
  "zstd",
 ]
 
@@ -7560,7 +7560,7 @@ dependencies = [
  "uuid",
  "versions",
  "vfox",
- "walkdir",
+ "walkdir 3.0.0",
  "which",
  "windows-sys 0.101.0",
  "zeroize",
@@ -7605,7 +7605,7 @@ dependencies = [
  "unicode-normalization",
  "url",
  "urlencoding",
- "walkdir",
+ "walkdir 3.0.0",
 ]
 
 [[package]]
@@ -7741,7 +7741,7 @@ dependencies = [
  "url",
  "urlencoding",
  "versions",
- "walkdir",
+ "walkdir 3.0.0",
  "which",
  "windows-sys 0.101.0",
  "xattr",
@@ -8047,7 +8047,7 @@ dependencies = [
  "notify-types",
  "objc2-core-foundation",
  "objc2-core-services",
- "walkdir",
+ "walkdir 2.5.1",
  "windows-sys 0.61.2",
  "xxhash-rust",
 ]
@@ -8063,7 +8063,7 @@ dependencies = [
  "notify",
  "notify-types",
  "rustc-hash 2.1.4",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -10428,7 +10428,7 @@ dependencies = [
  "strum 0.27.2",
  "thiserror 2.0.21",
  "toml 0.8.23",
- "walkdir",
+ "walkdir 2.5.1",
  "zeroize",
 ]
 
@@ -10506,7 +10506,7 @@ checksum = "e98f580cf7a2863aeb6827800283f52cbe6fb3f3bb7c1843783f903c16dcb8ad"
 dependencies = [
  "rust-embed-impl",
  "rust-embed-utils",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -10520,7 +10520,7 @@ dependencies = [
  "quote",
  "rust-embed-utils",
  "syn 2.0.119",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -10530,7 +10530,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "915e33dccbe7deb2b8a342dc4c517503fe85e0230ddbae40a4fb0220493dad9b"
 dependencies = [
  "sha2 0.11.3",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -12268,7 +12268,7 @@ dependencies = [
  "enum-as-inner",
  "libc",
  "thiserror 1.0.69",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -13396,6 +13396,18 @@ checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
 dependencies = [
  "same-file",
  "winapi-util",
+]
+
+[[package]]
+name = "walkdir"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05d7cdb816457d06cd03c1acc71e66b07779ebd36f79365ba39d11f67e2f4886"
+dependencies = [
+ "cc",
+ "libc",
+ "same-file",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
