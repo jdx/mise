@@ -1067,6 +1067,11 @@ files count at their full length, including the holes of a sparse file, and
 each hard link counts as a file of its own, since copying a bottle's config
 files or re-signing its binaries can write each name separately.
 
+The limit also holds for the archives of a vfox plugin, for conda packages and
+for the base image layers that `mise oci` unpacks. The packages of one conda
+install count together, against the limit for their combined size, and so do
+the layers of one image.
+
 The index of a conda channel is held to the same limit, counted over all the
 compressed responses of one fetch from it. The largest index of conda-forge
 unpacks to about 8 times its size. A part of the index that is read into
