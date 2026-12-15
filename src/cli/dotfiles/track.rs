@@ -1049,8 +1049,17 @@ async fn baseline(
     .await?
 }
 
+/// [`inside_capture`], of a capture that is still running. One that was
+/// killed leaves its marker behind and saves nothing more.
+pub(crate) fn inside_running_capture() -> Result<bool> {
+    let Ok(parent) = std::env::var(crate::system::history::scope::ENV_VAR) else {
+        return Ok(false);
+    };
+    Ok(inside_capture()? && crate::system::history::scope::capture_alive(&parent)?)
+}
+
 /// Whether this process is the command running inside a live capture wrapper.
-pub(crate) fn inside_capture() -> Result<bool> {
+fn inside_capture() -> Result<bool> {
     let Some(parent) = std::env::var_os(crate::system::history::scope::ENV_VAR) else {
         return Ok(false);
     };

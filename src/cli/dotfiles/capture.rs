@@ -5,6 +5,7 @@ use eyre::{Result, WrapErr};
 
 use crate::system::history::OperationScope;
 use crate::system::history::local;
+use crate::system::history::scope::CaptureAlive;
 use crate::system::history::store::{OperationKind, Summary};
 
 /// Run a command and save tracked files before and after it
@@ -56,6 +57,7 @@ impl DotfilesCapture {
             .split_first()
             .ok_or_else(|| eyre::eyre!("provide a command after --"))?;
         let scope = self.begin().await;
+        let _alive = alive(scope.as_ref());
         let local_capture = LocalCapture::begin(self.label.as_deref(), &self.command).await;
         let mut command = Command::new(program);
         command.args(args);
@@ -134,6 +136,7 @@ impl DotfilesCapture {
     /// command ended (see [`report`]).
     async fn hold(self) -> Result<()> {
         let scope = self.begin().await;
+        let _alive = alive(scope.as_ref());
         let operation = scope
             .as_ref()
             .and_then(OperationScope::operation_id)
@@ -154,6 +157,20 @@ impl DotfilesCapture {
         }
         self.finish(scope, recorded_error(&reported)).await;
         Ok(())
+    }
+}
+
+/// Marks the capture that owns `scope`'s operation as running, for a mise
+/// its command runs (see [`CaptureAlive`]). Never in the way of the command:
+/// a failure only warns, and such a mise then waits for the operation lock.
+fn alive(scope: Option<&OperationScope>) -> Option<CaptureAlive> {
+    let operation = scope?.operation_id()?;
+    match crate::system::history::scope::hold_capture(&operation) {
+        Ok(alive) => Some(alive),
+        Err(err) => {
+            warn!("history: a save this command runs will wait for the capture: {err:#}");
+            None
+        }
     }
 }
 

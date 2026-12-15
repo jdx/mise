@@ -938,6 +938,77 @@ fn would_record(state_dir: &Path, tracked: &TrackedSet, kind: OperationKind) -> 
     records_file_history(&Store::open_in(state_dir)?, tracked, Some(kind))
 }
 
+/// Held by the process that runs a capture, for as long as it lives.
+///
+/// A mise that the captured command runs leaves its save to the capture,
+/// which holds the operation lock until the command has exited. Neither the
+/// operation marker nor that lock says whether the capture is still there: a
+/// capture that was killed leaves its marker behind, and whoever closes its
+/// record holds the lock while doing so. This lock is the capture's alone.
+pub struct CaptureAlive {
+    _lock: fslock::LockFile,
+    path: PathBuf,
+}
+
+impl Drop for CaptureAlive {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn capture_alive_path(state_dir: &Path, operation: &str) -> Option<PathBuf> {
+    // the id reaches a child through its environment: only a plain one
+    // names a file
+    let plain = !operation.is_empty()
+        && operation
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '-');
+    plain.then(|| store::store_dir_in(state_dir).join(format!("capture-{operation}.alive")))
+}
+
+/// Marks the capture recording `operation` in this process's history as
+/// running, until the result is dropped.
+pub fn hold_capture(operation: &str) -> Result<CaptureAlive> {
+    hold_capture_in(&super::local::root(), operation)
+}
+
+fn hold_capture_in(state_dir: &Path, operation: &str) -> Result<CaptureAlive> {
+    let Some(path) = capture_alive_path(state_dir, operation) else {
+        bail!("operation {operation:?} cannot be marked as running");
+    };
+    let Some(lock) = LockFile::at(&path).try_lock()? else {
+        bail!("operation {operation} is already marked as running");
+    };
+    Ok(CaptureAlive { _lock: lock, path })
+}
+
+/// Whether the capture recording `operation` in this process's history is
+/// still running.
+pub fn capture_alive(operation: &str) -> Result<bool> {
+    capture_alive_in(&super::local::root(), operation)
+}
+
+fn capture_alive_in(state_dir: &Path, operation: &str) -> Result<bool> {
+    let Some(path) = capture_alive_path(state_dir, operation) else {
+        return Ok(false);
+    };
+    // Another process asking the same question holds the lock for a moment;
+    // a capture holds it until it is gone.
+    for attempt in 0..3 {
+        if !path.exists() {
+            return Ok(false);
+        }
+        if let Some(_free) = LockFile::at(&path).try_lock()? {
+            let _ = std::fs::remove_file(&path);
+            return Ok(false);
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+    Ok(true)
+}
+
 /// Takes the operation lock, or fails naming the operation that holds it.
 /// A marker whose lock is free is stale: its pending record is closed as
 /// failed first. Every write to the store that is not an operation of its
@@ -949,7 +1020,10 @@ pub fn take_operation_lock(store: &Store, tracked: &TrackedSet) -> Result<fslock
 
 /// Network synchronization may skip a capture while a write operation owns
 /// the files, but must never save an intermediate application state.
-pub fn try_operation_lock(store: &Store, tracked: &TrackedSet) -> Result<Option<fslock::LockFile>> {
+pub(crate) fn try_operation_lock(
+    store: &Store,
+    tracked: &TrackedSet,
+) -> Result<Option<fslock::LockFile>> {
     let Some(lock) = LockFile::at(&store::operation_lock_in(store.state_dir())).try_lock()? else {
         return Ok(None);
     };
@@ -1273,6 +1347,36 @@ fn outcome_trigger(kind: OperationKind) -> Trigger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_capture_is_alive_while_its_lock_is_held() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let state = temp.path();
+        std::fs::create_dir_all(store::store_dir_in(state))?;
+        let operation = "0190-abc";
+        assert!(!capture_alive_in(state, operation)?);
+
+        let held = hold_capture_in(state, operation)?;
+        assert!(capture_alive_in(state, operation)?);
+        assert!(hold_capture_in(state, operation).is_err());
+        // another capture's lock says nothing about this one
+        assert!(!capture_alive_in(state, "0190-def")?);
+        drop(held);
+        assert!(!capture_alive_in(state, operation)?);
+
+        // the file a killed capture leaves behind is unlocked, and removed
+        let stale = capture_alive_path(state, operation).unwrap();
+        std::fs::write(&stale, "")?;
+        assert!(!capture_alive_in(state, operation)?);
+        assert!(!stale.exists());
+
+        // an id that is no plain name is never a file
+        for operation in ["", "../operation", "a/b", "a b"] {
+            assert!(!capture_alive_in(state, operation)?);
+            assert!(hold_capture_in(state, operation).is_err());
+        }
+        Ok(())
+    }
     use crate::history::shadow::HistoryRepo;
 
     #[test]
