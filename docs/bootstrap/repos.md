@@ -125,9 +125,10 @@ A bare repository is `current` once it exists and its origin matches `url`.
 refspecs name and leaves local branches, which worktrees may have checked out,
 where they are.
 
-mise runs Git in a bare repository with `--git-dir`, so it works when Git's
+A declared bare repository works when Git's
 [`safe.bareRepository`](https://git-scm.com/docs/git-config#Documentation/git-config.txt-safebareRepository)
-is `explicit`.
+is `explicit`: mise allows it on the command line for that repository only.
+Git's ownership check still applies, as for any checkout.
 
 `bare` cannot be combined with `ref` or `submodules`, which need a working tree.
 A checkout with a working tree where `bare = true` is declared, or a bare

@@ -12,7 +12,6 @@
 //! matches. Origins are compared transport-agnostically for common network
 //! forms, so an ssh origin matches its https equivalent.
 
-use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -1044,19 +1043,31 @@ fn is_full_sha(git_ref: &str) -> bool {
     matches!(git_ref.len(), 40 | 64) && git_ref.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// Whether `path` is itself a bare repository. `--git-dir` turns off the
-/// search of parent directories, so a directory inside one is not.
+/// Whether `path` is itself a bare repository, not a directory inside one.
 fn is_bare_repo(path: &Path) -> bool {
-    bare_git_output(path, &["rev-parse", "--is-bare-repository"]).is_ok_and(|out| out == "true")
+    match bare_git_output(
+        path,
+        &["rev-parse", "--is-bare-repository", "--absolute-git-dir"],
+    ) {
+        Ok(out) => {
+            let mut lines = out.lines();
+            lines.next() == Some("true")
+                && lines
+                    .next()
+                    .is_some_and(|git_dir| paths_equal(path, Path::new(git_dir)))
+        }
+        Err(_) => false,
+    }
 }
 
-/// `git --git-dir=<path>`. A bare repository is named this way rather than
-/// with `-C`, which git refuses under `safe.bareRepository=explicit`.
+/// `git -c safe.bareRepository=all -C <path>`, for a declared bare
+/// repository. Under `safe.bareRepository=explicit` git finds a bare
+/// repository only when it is named with `--git-dir`, which also skips its
+/// ownership check; `-C` keeps that check, and the setting on the command
+/// line lets git find the repository the config declares.
 fn bare_git(path: &Path) -> Command {
-    let mut arg = OsString::from("--git-dir=");
-    arg.push(path);
     let mut cmd = Command::new("git");
-    cmd.arg(arg);
+    cmd.args(["-c", "safe.bareRepository=all", "-C"]).arg(path);
     cmd
 }
 

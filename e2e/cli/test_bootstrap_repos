@@ -366,12 +366,16 @@ assert_contains "mise bootstrap repos update --dry-run" "fetch --prune --tags or
 assert_succeed "mise bootstrap repos update --yes"
 assert "git -C bare.git rev-parse refs/remotes/origin/main" "$(git -C "$SRC" rev-parse main)"
 
-# mise names a bare repository with --git-dir, which safe.bareRepository=explicit allows
+# a declared bare repository works under safe.bareRepository=explicit
 git config --global safe.bareRepository explicit
 assert_contains "mise bootstrap repos status" "current"
-assert_contains "mise bootstrap repos update --dry-run" "--git-dir="
+assert_contains "mise bootstrap repos update --dry-run" "safe.bareRepository=all"
 assert_succeed "mise bootstrap repos update --yes"
 git config --global --unset safe.bareRepository
+
+# git's ownership check still refuses a bare repository another user owns
+assert_contains "GIT_CONFIG_NOSYSTEM=1 GIT_TEST_ASSUME_DIFFERENT_OWNER=1 mise bootstrap repos status" "safe.directory"
+assert_fail "GIT_CONFIG_NOSYSTEM=1 GIT_TEST_ASSUME_DIFFERENT_OWNER=1 mise bootstrap repos update --yes" "safe.directory"
 
 # bare cannot be combined with ref
 # schema: invalid
