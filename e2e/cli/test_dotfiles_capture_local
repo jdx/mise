@@ -109,6 +109,14 @@ assert_contains "MISE_HISTORY_LOCK_WAIT=0 mise dot capture --label enroll-save -
 assert_contains "mise dot --local history diff --operation --patch" "+more-v1"
 assert_contains "mise dot history diff --operation --patch" "+more-shared-v1"
 
+# A save may name a directory that only holds tracked files: those are the
+# entries it saves, and the capture saves them.
+mkdir -p ~/.config/solo
+echo solo-v1 >~/.config/solo/settings.toml
+assert_succeed "mise dot track ~/.config/solo/settings.toml --yes"
+assert_contains "MISE_HISTORY_LOCK_WAIT=0 mise dot capture --label directory -- sh -c 'echo solo-v2 >~/.config/solo/settings.toml; mise dot save ~/.config/solo' 2>&1" "the enclosing capture saves this"
+assert_contains "mise dot history diff --operation --patch" "+solo-v2"
+
 # A capture saves the entries its own configuration declares. A save its
 # command runs under a profile the capture does not use may name another: that
 # save is not left to the capture, which would not make it. It waits for the

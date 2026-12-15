@@ -338,8 +338,9 @@ fn previously_captured(store: &Store, entries: &[Entry], path: &Path) -> Result<
     Ok(repo.object_at(snapshot, &tree_path)?.is_some())
 }
 
-/// The entries a save of `explicit` (of everything, when empty) saves. `None`
-/// when a path belongs to no entry.
+/// The entries a save of `explicit` (of everything, when empty) saves: for
+/// each path, the entry that holds it and the entries beneath it. `None` when
+/// a path has neither.
 fn saved_entries(
     tracked: &crate::system::history::tracked::TrackedSet,
     explicit: &[PathBuf],
@@ -353,8 +354,20 @@ fn saved_entries(
                 .collect(),
         );
     }
-    explicit
-        .iter()
-        .map(|path| tracked.entry_for(path).map(|entry| entry.path.clone()))
-        .collect()
+    let mut saved = Vec::new();
+    for path in explicit {
+        let known = saved.len();
+        saved.extend(tracked.entry_for(path).map(|entry| entry.path.clone()));
+        saved.extend(
+            tracked
+                .entries
+                .iter()
+                .filter(|entry| entry.path.starts_with(path))
+                .map(|entry| entry.path.clone()),
+        );
+        if saved.len() == known {
+            return None;
+        }
+    }
+    Some(saved)
 }
