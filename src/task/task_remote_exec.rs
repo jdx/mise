@@ -762,16 +762,25 @@ fn real_directory(path: &Path) -> Option<PathBuf> {
 
 /// The target the symbolic link `file` gets in the host's workspace, where it is
 /// `path`. A link that leads out of the project, or nowhere, is sent as it is written.
-/// So is a relative one whose spelling says where it leads. Any other gets the path
-/// from the link to where it leads here: an absolute path into the project would lead
-/// nowhere on the host, where the project is somewhere else, and one through a linked
-/// directory and `..` reads like another file than it leads to.
+/// So is a relative one whose spelling says where it leads, by way of directories the
+/// host has. Any other gets the path from the link to where it leads here: an absolute
+/// path into the project would lead nowhere on the host, where the project is somewhere
+/// else; one through a linked directory and `..` reads like another file than it leads
+/// to; and one through any directory and `..` needs that directory, which may not be
+/// sent.
 fn host_link_target(root: &Path, path: &str, file: &Path) -> Result<PathBuf> {
     let target = fs::read_link(file)?;
     let Some((inside, _)) = real_target(root, file) else {
         return Ok(target);
     };
-    if !target.is_absolute() {
+    // `..` only at the start: up from the link, then down to the target, all of which
+    // is on the host
+    let direct = !target.is_absolute()
+        && !target
+            .components()
+            .skip_while(|part| matches!(part, Component::ParentDir | Component::CurDir))
+            .any(|part| matches!(part, Component::ParentDir));
+    if direct {
         let spelled = file
             .parent()
             .and_then(|dir| workspace_path(root, &lexical_normalize(&dir.join(&target))));
@@ -1143,6 +1152,14 @@ mod tests {
         // the link in between is sent the same way, whatever brought it along
         assert_eq!(paths("chain"), ["absolute", "deep/file"]);
         assert_eq!(sent_as("chain"), "absolute");
+        // Through a directory that is no link, and may not be on the host: the file
+        // is the one the link spells, and the link is sent without the detour.
+        symlink("links/../file", root.join("detour")).unwrap();
+        symlink("../links/../deep/file", root.join("deep/detour")).unwrap();
+        assert_eq!(paths("detour"), ["file"]);
+        assert_eq!(sent_as("detour"), "file");
+        assert_eq!(paths("deep/detour"), ["deep/file"]);
+        assert_eq!(sent_as("deep/detour"), "../deep/file");
     }
 
     #[cfg(unix)]

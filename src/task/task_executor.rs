@@ -1612,7 +1612,6 @@ impl TaskExecutor {
                         host,
                         &dependency_state.source_dependencies,
                         &mut confirm_guard,
-                        attempt <= retries,
                         exec_ctx,
                     ))
                     .await?;
@@ -2668,7 +2667,6 @@ impl TaskExecutor {
         host: &crate::task::task_remote_exec::RemoteExec,
         dependencies: &[Task],
         guard: &mut Option<RuntimeLockGuard<'static>>,
-        retried_on_failure: bool,
         ctx: TaskExecContext<'_>,
     ) -> Result<()> {
         let task = ctx.task;
@@ -2693,8 +2691,9 @@ impl TaskExecutor {
             .await
         {
             // What ended is the SSH client. A `timeout` ends it alone, so the task may
-            // still run on the host, in the directory the next attempt uses.
-            if retried_on_failure {
+            // still run on the host, in the directory a next attempt and the other
+            // tasks of the run use. An interrupted run stops them all as it closes.
+            if !crate::ui::ctrlc::is_cancelled() {
                 host.stop(&job).await;
             }
             return Err(err);

@@ -123,11 +123,13 @@ mise is looked for on the host before the project's files are there.
 For each task that runs, mise sends:
 
 - the files the task's `sources` select, with the script of a
-  [file task](/tasks/file-tasks.html). A symbolic link is sent as a link, along
-  with the file in the project it leads to; an absolute link into the project
-  becomes a relative one, so it leads to the same file on the host. A link to a
-  directory, or to a file outside the project, is sent alone: declare what the
-  task reads beneath a linked directory;
+  [file task](/tasks/file-tasks.html). A symbolic link to a file is sent as a
+  link, along with the file in the project it leads to; an absolute link into
+  the project becomes a relative one, so it leads to the same file on the host.
+  A link to a file outside the project is sent alone. `sources` select files,
+  here as for [freshness](/tasks/task-configuration.html#sources): a link to a
+  directory, or one that leads nowhere, is not sent for being named in them.
+  Select the files the task reads beneath a linked directory instead;
 - the project's config files that mise loaded, and the
   [`mise.lock`](/dev-tools/mise-lock.html) next to each;
 - the declared `outputs` of the tasks it depends on directly, as they are in
@@ -284,14 +286,15 @@ prints on the host while it installs tools arrives on stderr.
 
 A task's [`retry`](/tasks/task-configuration.html#retry) and `--retry` are
 counted on your machine: each attempt sends what changed and runs the task on
-the host once more. Before that, mise ends what the failed attempt still runs
-on the host, as a `timeout` leaves the task running there.
+the host once more.
 
 A task's `timeout`, `--timeout`, and Ctrl-C end the SSH client, which a task
-without a terminal does not notice. Before mise removes the directory of the
-run, it therefore ends each task that still runs on the host, with the
-processes the task started: it asks them to end, kills what is left after five
-seconds, and warns if something outlives that. This needs `ps` and `awk` on the
+without a terminal does not notice. When a task fails or times out, mise
+therefore ends what it still runs on the host right away, with the processes
+the task started, so that a retry does not run beside it. Before mise removes
+the directory of the run, it does the same for every task. It asks the
+processes to end, kills what is left after five seconds, and warns if
+something outlives that. This needs `ps` and `awk` on the
 host; without them a task keeps running until it next writes output. A process
 that detached itself from the task is not found.
 

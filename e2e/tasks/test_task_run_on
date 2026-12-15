@@ -220,6 +220,11 @@ assert 'mise run --on box fail >/dev/null 2>&1 || echo $?' "7"
 # reported once, by this machine
 assert "(mise run --on box fail 2>&1 || true) | grep -c 'task failed'" "1"
 assert_fail "test -e $remote_stage"
+# What the failed task may still run on the host is stopped as it fails, and not only
+# when the run ends: once for the task, once for the run.
+: >"$ssh_log"
+mise run --on box fail >/dev/null 2>&1 || true
+assert "grep -c 'kill -TERM' $ssh_log" "2"
 
 # A task's retries are counted on this machine: the host runs each attempt once.
 assert "(mise run --on box flaky 2>&1 || true) | grep -c 'one-more-try'" "3"
