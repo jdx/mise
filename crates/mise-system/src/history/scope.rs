@@ -423,6 +423,13 @@ impl OperationScope {
         }
     }
 
+    /// The id of the operation this scope records, which [`ENV_VAR`] names
+    /// to child processes. `None` for a scope that records nothing itself.
+    pub fn operation_id(&self) -> Option<String> {
+        self.writer()
+            .map(|shared| lock_unpoisoned(&shared).pending.checkpoint.uuid.clone())
+    }
+
     /// The protective checkpoint this operation took, if any.
     pub fn before(&self) -> Option<(u64, String)> {
         self.writer()
@@ -931,6 +938,177 @@ fn would_record(state_dir: &Path, tracked: &TrackedSet, kind: OperationKind) -> 
     records_file_history(&Store::open_in(state_dir)?, tracked, Some(kind))
 }
 
+/// Held by the process that runs a capture, for as long as it lives.
+///
+/// A mise that the captured command runs leaves its save to the capture,
+/// which holds the operation lock until the command has exited. Neither the
+/// operation marker nor that lock says whether the capture is still there: a
+/// capture that was killed leaves its marker behind, and whoever closes its
+/// record holds the lock while doing so. This lock is the capture's alone.
+pub struct CaptureAlive {
+    _lock: fslock::LockFile,
+    path: PathBuf,
+    /// The entries the capture saves, for [`capture_tracks`].
+    tracked: PathBuf,
+}
+
+impl Drop for CaptureAlive {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.tracked);
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn capture_file(state_dir: &Path, operation: &str, kind: &str) -> Option<PathBuf> {
+    // the id reaches a child through its environment: only a plain one
+    // names a file
+    let plain = !operation.is_empty()
+        && operation
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '-');
+    plain.then(|| store::store_dir_in(state_dir).join(format!("capture-{operation}.{kind}")))
+}
+
+fn capture_alive_path(state_dir: &Path, operation: &str) -> Option<PathBuf> {
+    capture_file(state_dir, operation, "alive")
+}
+
+fn capture_tracked_path(state_dir: &Path, operation: &str) -> Option<PathBuf> {
+    capture_file(state_dir, operation, "tracked")
+}
+
+/// Marks the capture recording `operation` in this process's history as
+/// running, until the result is dropped. `tracked` are the entries it saves
+/// whatever they are set to: the ones its own configuration declares, which
+/// [`OperationScope::prepare_capture`] names once the command has finished.
+pub fn hold_capture(operation: &str, tracked: &[PathBuf]) -> Result<CaptureAlive> {
+    hold_capture_in(&super::local::root(), operation, tracked)
+}
+
+fn hold_capture_in(state_dir: &Path, operation: &str, tracked: &[PathBuf]) -> Result<CaptureAlive> {
+    let (Some(path), Some(list)) = (
+        capture_alive_path(state_dir, operation),
+        capture_tracked_path(state_dir, operation),
+    ) else {
+        bail!("operation {operation:?} cannot be marked as running");
+    };
+    let Some(lock) = LockFile::at(&path).try_lock()? else {
+        bail!("operation {operation} is already marked as running");
+    };
+    // dropped, and both files removed, when the list cannot be written
+    let alive = CaptureAlive {
+        _lock: lock,
+        path,
+        tracked: list,
+    };
+    write_capture_tracked(&alive.tracked, tracked_names(tracked))?;
+    Ok(alive)
+}
+
+/// The entries at `paths` as a capture lists them. One whose path is not
+/// text is left out, and so is never left to a capture.
+fn tracked_names(paths: &[PathBuf]) -> std::collections::BTreeSet<String> {
+    paths
+        .iter()
+        .filter_map(|path| path.to_str().map(str::to_owned))
+        .collect()
+}
+
+fn write_capture_tracked(list: &Path, tracked: std::collections::BTreeSet<String>) -> Result<()> {
+    mise_util::file::write_atomic_unsynced(list, serde_json::to_string(&tracked)?)
+}
+
+fn read_capture_tracked(list: &Path) -> Result<std::collections::BTreeSet<String>> {
+    Ok(serde_json::from_str(&mise_util::file::read_to_string(
+        list,
+    )?)?)
+}
+
+/// Whether the running capture recording `operation` in this process's
+/// history saves every entry at `paths`. It saves the entries its own
+/// configuration declares: a mise its command runs with another, such as a
+/// different profile, may track files the capture does not, and so may the
+/// capture itself, for an entry enrolled under a profile it does not use.
+pub fn capture_tracks(operation: &str, paths: &[PathBuf]) -> bool {
+    capture_tracks_in(&super::local::root(), operation, paths)
+}
+
+fn capture_tracks_in(state_dir: &Path, operation: &str, paths: &[PathBuf]) -> bool {
+    let Some(list) = capture_tracked_path(state_dir, operation) else {
+        return false;
+    };
+    match read_capture_tracked(&list) {
+        Ok(tracked) => paths
+            .iter()
+            .all(|path| path.to_str().is_some_and(|path| tracked.contains(path))),
+        Err(err) => {
+            debug!("history: what the capture saves is not known: {err:#}");
+            false
+        }
+    }
+}
+
+/// Adds entries enrolled while the capture recording `operation` runs to the
+/// ones it lists: it reloads what is tracked when its command finishes, and
+/// saves these too. `local` names a capture in the local-only history.
+pub fn capture_tracks_also(operation: &str, paths: &[PathBuf], local: bool) -> Result<()> {
+    let state_dir = if local {
+        super::local::local_root()
+    } else {
+        super::local::root()
+    };
+    capture_tracks_also_in(&state_dir, operation, paths)
+}
+
+fn capture_tracks_also_in(state_dir: &Path, operation: &str, paths: &[PathBuf]) -> Result<()> {
+    let Some(list) = capture_tracked_path(state_dir, operation) else {
+        return Ok(());
+    };
+    if !list.exists() {
+        // no capture is there to remove a list made here
+        return Ok(());
+    }
+    let mut tracked = read_capture_tracked(&list)?;
+    tracked.extend(tracked_names(paths));
+    write_capture_tracked(&list, tracked)
+}
+
+/// Whether the capture recording `operation` in this process's history is
+/// still running.
+pub fn capture_alive(operation: &str) -> Result<bool> {
+    capture_alive_in(&super::local::root(), operation)
+}
+
+/// [`capture_alive`], for the capture recording `operation` in the local-only
+/// history, whichever history this process works on.
+pub fn local_capture_alive(operation: &str) -> Result<bool> {
+    capture_alive_in(&super::local::local_root(), operation)
+}
+
+fn capture_alive_in(state_dir: &Path, operation: &str) -> Result<bool> {
+    let Some(path) = capture_alive_path(state_dir, operation) else {
+        return Ok(false);
+    };
+    // Another process asking the same question holds the lock for a moment;
+    // a capture holds it until it is gone.
+    for attempt in 0..3 {
+        if !path.exists() {
+            return Ok(false);
+        }
+        if let Some(_free) = LockFile::at(&path).try_lock()? {
+            if let Some(list) = capture_tracked_path(state_dir, operation) {
+                let _ = std::fs::remove_file(list);
+            }
+            let _ = std::fs::remove_file(&path);
+            return Ok(false);
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+    Ok(true)
+}
+
 /// Takes the operation lock, or fails naming the operation that holds it.
 /// A marker whose lock is free is stale: its pending record is closed as
 /// failed first. Every write to the store that is not an operation of its
@@ -1269,6 +1447,72 @@ fn outcome_trigger(kind: OperationKind) -> Trigger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_capture_is_alive_while_its_lock_is_held() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let state = temp.path();
+        std::fs::create_dir_all(store::store_dir_in(state))?;
+        let operation = "0190-abc";
+        assert!(!capture_alive_in(state, operation)?);
+
+        let tracked = [
+            PathBuf::from("/home/me/.zshrc"),
+            PathBuf::from("/home/me/.config/app"),
+        ];
+        let held = hold_capture_in(state, operation, &tracked)?;
+        assert!(capture_alive_in(state, operation)?);
+        assert!(hold_capture_in(state, operation, &[]).is_err());
+        // another capture's lock says nothing about this one
+        assert!(!capture_alive_in(state, "0190-def")?);
+
+        // it saves the entries it listed and the ones enrolled since, and no
+        // other: a mise with another configuration may track more
+        let work = PathBuf::from("/home/me/.workrc");
+        assert!(capture_tracks_in(state, operation, &tracked));
+        assert!(capture_tracks_in(state, operation, &tracked[..1]));
+        assert!(capture_tracks_in(state, operation, &[]));
+        assert!(!capture_tracks_in(
+            state,
+            operation,
+            &[tracked[0].clone(), work.clone()]
+        ));
+        assert!(!capture_tracks_in(state, "0190-def", &tracked));
+        capture_tracks_also_in(state, operation, std::slice::from_ref(&work))?;
+        assert!(capture_tracks_in(
+            state,
+            operation,
+            &[tracked[0].clone(), work.clone()]
+        ));
+        // an enrollment makes no list for a capture that is not there
+        capture_tracks_also_in(state, "0190-def", std::slice::from_ref(&work))?;
+        assert!(!capture_tracks_in(
+            state,
+            "0190-def",
+            std::slice::from_ref(&work)
+        ));
+
+        drop(held);
+        assert!(!capture_alive_in(state, operation)?);
+        assert!(!capture_tracks_in(state, operation, &tracked));
+
+        // the file a killed capture leaves behind is unlocked, and removed
+        let stale = capture_alive_path(state, operation).unwrap();
+        let stale_list = capture_tracked_path(state, operation).unwrap();
+        std::fs::write(&stale, "")?;
+        std::fs::write(&stale_list, "[]")?;
+        assert!(!capture_alive_in(state, operation)?);
+        assert!(!stale.exists());
+        assert!(!stale_list.exists());
+
+        // an id that is no plain name is never a file
+        for operation in ["", "../operation", "a/b", "a b"] {
+            assert!(!capture_alive_in(state, operation)?);
+            assert!(hold_capture_in(state, operation, &[]).is_err());
+            assert!(!capture_tracks_in(state, operation, &[]));
+        }
+        Ok(())
+    }
     use crate::history::shadow::HistoryRepo;
 
     #[test]

@@ -24,9 +24,20 @@ pub const ENV: &str = "__MISE_HISTORY_LOCAL";
 /// command's ordinary mise operations in the local history.
 pub const OPERATION_ENV: &str = "__MISE_LOCAL_CAPTURE_PARENT";
 
+/// Set, with [`ENV`], for the `mise dot capture` that records in the local-only
+/// history a command another mise runs: it opens the operation, says so on
+/// stdout, and finishes it when its stdin closes.
+pub const HOLD_ENV: &str = "__MISE_LOCAL_CAPTURE_HOLD";
+
 /// Whether this process works on the local-only history.
 pub fn active() -> bool {
     std::env::var_os(ENV).is_some()
+}
+
+/// Whether this process records, in the local-only history, a command that
+/// the mise which started it runs.
+pub fn holding() -> bool {
+    active() && std::env::var_os(HOLD_ENV).is_some()
 }
 
 /// The directory the local-only store lives under.
@@ -89,6 +100,7 @@ where
 /// A command the local scope runs on the user's behalf is outside it.
 pub fn restore_env(command: &mut Command) {
     command.env_remove(ENV);
+    command.env_remove(HOLD_ENV);
     if active() {
         if let Some(operation) = std::env::var_os(super::scope::ENV_VAR) {
             command.env(OPERATION_ENV, operation);

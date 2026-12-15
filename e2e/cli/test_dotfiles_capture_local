@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# `mise dot capture` records its operation in the local-only history too, so
+# what a command changed in `mode = "track-local"` files can be compared and
+# undone there, like the shared side of the same operation.
+require_cmd git
+export MISE_HISTORY_NOTIFY=false
+mkdir -p ~/.config/app
+echo shared-v1 >~/.config/app/settings.toml
+echo local-v1 >~/.localrc
+assert_succeed "mise dot track ~/.config/app --yes"
+assert_succeed "mise dot track --local ~/.localrc --yes"
+
+# a command that edits only a local-only file is an operation there
+assert_succeed "mise dot capture --label tweak -- sh -c 'echo local-v2 >~/.localrc'"
+assert_contains "mise dot --local history diff --operation --patch" "-local-v1"
+assert_contains "mise dot --local history diff --operation --patch" "+local-v2"
+assert "mise dot --local history --label tweak --json | jq -r '.[] | \"\\(.trigger) \\(.operation.kind) \\(.operation.status)\"'" "capture capture completed"
+# the shared side has nothing to show, and says where the rest is
+assert_contains "mise dot history diff --operation 2>&1" "no differences"
+assert_contains "mise dot history diff --operation 2>&1" "a capture's local-only files are recorded separately"
+
+# a command that edits both is one operation in each history
+assert_succeed "mise dot capture --label both -- sh -c 'echo shared-v2 >~/.config/app/settings.toml; echo local-v3 >~/.localrc'"
+assert_contains "mise dot history diff --operation --patch" "+shared-v2"
+assert_not_contains "mise dot history diff --operation --patch" "local-v3"
+assert_contains "mise dot --local history diff --operation --patch" "+local-v3"
+assert_not_contains "mise dot --local history diff --operation --patch" "shared-v2"
+
+# the command's exit status is kept, and the failure recorded on both sides
+assert "mise dot capture --label broke -- sh -c 'echo local-v4 >~/.localrc; exit 3'; echo \$?" "3"
+assert "mise dot history --label broke --json | jq -r '.[0].operation.status'" "failed"
+assert "mise dot --local history --label broke --json | jq -r '.[0].operation.status'" "failed"
+assert_contains "mise dot --local history diff --operation --patch" "+local-v4"
+
+# A mise that the command runs joins the local operation instead of waiting
+# for the lock the capture holds on that history: a nested capture records
+# nothing of its own, and a local-only enrollment leaves its baseline to it.
+assert_succeed "MISE_HISTORY_LOCK_WAIT=0 mise dot capture --label outer -- mise dot capture --label inner -- sh -c 'echo local-v5 >~/.localrc'"
+assert_contains "mise dot --local history diff --operation --patch" "+local-v5"
+assert "mise dot --local history --label inner --json | jq length" "0"
+echo other-v1 >~/.otherrc
+assert_contains "MISE_HISTORY_LOCK_WAIT=0 mise dot capture --label enroll -- mise dot track --local ~/.otherrc --yes 2>&1" "the enclosing capture will save the baseline"
+assert_contains "mise dot --local history diff --operation --patch" "+other-v1"
+
+# A save the command runs is left to the capture too, which saves every
+# tracked file when the command finishes: of a local-only file, of a shared
+# one, and of both.
+assert_contains "MISE_HISTORY_LOCK_WAIT=0 mise dot capture --label saved -- sh -c 'echo local-v5b >~/.localrc; mise dot save ~/.localrc' 2>&1" "the enclosing capture saves this"
+assert_contains "mise dot --local history diff --operation --patch" "+local-v5b"
+assert_contains "MISE_HISTORY_LOCK_WAIT=0 mise dot capture --label saved-shared -- sh -c 'echo shared-v3 >~/.config/app/settings.toml; mise dot save ~/.config/app' 2>&1" "the enclosing capture saves this"
+assert_contains "mise dot history diff --operation --patch" "+shared-v3"
+assert_succeed "MISE_HISTORY_LOCK_WAIT=0 mise dot capture --label saved-all -- sh -c 'echo shared-v4 >~/.config/app/settings.toml; echo local-v5c >~/.localrc; mise dot save'"
+assert_contains "mise dot history diff --operation --patch" "+shared-v4"
+assert_contains "mise dot --local history diff --operation --patch" "+local-v5c"
+
+# the local side of an operation is undone on its own
+echo local-v6 >~/.localrc
+assert_succeed "mise dot capture --label undone -- sh -c 'echo local-v7 >~/.localrc'"
+assert_succeed "mise dot --local undo --yes"
+assert "cat ~/.localrc" "local-v6"
+
+# A capture that dies while the command still runs must not leave a completed
+# operation in the local-only history: its pipe closes with no result written,
+# which is recorded as a failure. A save the command runs after that is made,
+# since no capture is left to make it, and a capture it runs holds a local-only
+# operation of its own rather than joining the one that is gone.
+cat >survivor.sh <<'EOF'
+echo $PPID >capture.pid
+while [ ! -e go ]; do sleep 0.2; done
+echo shared-v5 >~/.config/app/settings.toml
+mise dot save ~/.config/app >save.out 2>&1
+echo $? >save.status
+mise dot capture --label again -- sh -c 'echo local-v8 >~/.localrc' >again.out 2>&1
+echo $? >again.status
+EOF
+mise dot capture --label killed -- sh survivor.sh &
+for _ in $(seq 1 150); do
+  [[ -s capture.pid ]] && break
+  sleep 0.2
+done
+kill -9 "$(cat capture.pid)"
+wait 2>/dev/null || true
+for _ in $(seq 1 150); do
+  [[ "$(mise dot --local history --label killed --json 2>/dev/null | jq -r '.[0].operation.status // empty')" == failed ]] && break
+  sleep 0.2
+done
+assert "mise dot --local history --label killed --json | jq -r '.[0].operation.status'" "failed"
+touch go
+for _ in $(seq 1 150); do
+  [[ -s again.status ]] && break
+  sleep 0.2
+done
+assert "cat save.status" "0"
+assert "cat again.status" "0"
+# closing the dead capture's record saves the files as they are now, so the
+# save itself finds nothing left to do
+assert_contains "cat save.out" "recovering interrupted operation"
+assert_not_contains "cat save.out" "the enclosing capture"
+assert_contains "mise dot history diff 2>&1" "no differences"
+assert "mise dot --local history --label again --json | jq -r '.[] | \"\\(.operation.kind) \\(.operation.status)\"'" "capture completed"
+assert_contains "mise dot --local history diff --operation --patch" "+local-v8"
+
+# An entry enrolled inside a capture is one the capture saves, so a save of it
+# there is left to the capture as well, in either history.
+echo more-v1 >~/.morerc
+mkdir -p ~/.config/more
+echo more-shared-v1 >~/.config/more/settings.toml
+assert_contains "MISE_HISTORY_LOCK_WAIT=0 mise dot capture --label enroll-save -- sh -c 'mise dot track --local ~/.morerc --yes && mise dot save ~/.morerc && mise dot track ~/.config/more --yes && mise dot save ~/.config/more' 2>&1" "the enclosing capture saves this"
+assert_contains "mise dot --local history diff --operation --patch" "+more-v1"
+assert_contains "mise dot history diff --operation --patch" "+more-shared-v1"
+
+# A save may name a directory that only holds tracked files: those are the
+# entries it saves, and the capture saves them.
+mkdir -p ~/.config/solo
+echo solo-v1 >~/.config/solo/settings.toml
+assert_succeed "mise dot track ~/.config/solo/settings.toml --yes"
+assert_contains "MISE_HISTORY_LOCK_WAIT=0 mise dot capture --label directory -- sh -c 'echo solo-v2 >~/.config/solo/settings.toml; mise dot save ~/.config/solo' 2>&1" "the enclosing capture saves this"
+assert_contains "mise dot history diff --operation --patch" "+solo-v2"
+
+# A capture saves the entries its own configuration declares. A save its
+# command runs under a profile the capture does not use may name another: that
+# save is not left to the capture, which would not make it. It waits for the
+# capture like any other operation, so run by the command itself it fails
+# rather than report a save that nothing made.
+cat <<'EOF' >"$MISE_CONFIG_DIR/config.work.toml"
+[dotfiles]
+"~/.workrc" = { mode = "track", autosave = false }
+EOF
+echo work-v1 >~/.workrc
+assert_succeed "mise -E work dot save ~/.workrc"
+cat >work.sh <<'EOF'
+echo work-v2 >~/.workrc
+mise -E work dot save ~/.workrc >work.out 2>&1
+echo $? >work.status
+mise -E work dot save ~/.config/app >work-app.out 2>&1 || true
+EOF
+assert_succeed "MISE_HISTORY_LOCK_WAIT=0 mise dot capture --label profile -- sh work.sh"
+assert_not_contains "cat work.out" "the enclosing capture saves this"
+assert_contains "cat work.out" "the enclosing capture does not save every file of this save"
+assert_contains "cat work.out" "another history operation is running"
+assert "cat work.status" "1"
+# nor is a save under that profile that names a file the capture does save:
+# it records the profile's entries too
+assert_contains "cat work-app.out" "the enclosing capture does not save every file of this save"
+assert_contains "mise -E work dot history diff 2>&1" ".workrc"
+# with the profile, the capture declares the file and the save is left to it
+assert_contains "MISE_ENV=work MISE_HISTORY_LOCK_WAIT=0 mise dot capture --label profile -- sh -c 'echo work-v3 >~/.workrc; mise dot save ~/.workrc' 2>&1" "the enclosing capture saves this"
+assert_contains "mise -E work dot history diff --operation --patch" "+work-v3"
+rm "$MISE_CONFIG_DIR/config.work.toml"
+
+# without a local-only entry nothing is recorded there
+assert_succeed "mise dot untrack ~/.localrc ~/.otherrc ~/.morerc"
+before="$(mise dot --local history --json | jq length)"
+assert_succeed "mise dot capture --label shared-only -- true"
+assert "mise dot --local history --json | jq length" "$before"

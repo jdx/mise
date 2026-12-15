@@ -270,6 +270,33 @@ impl DotfilesSave {
         if let Some(reason) = store.unavailable() {
             bail!("cannot save: {reason}");
         }
+        // A capture holds the operation lock until the command it runs, which
+        // this is part of, has exited, and saves every file it tracks in its
+        // outcome: waiting for the lock could only time out. A save that
+        // rewrites history is not one the outcome stands in for, and a
+        // capture that was killed saves nothing: both take the lock. So does
+        // a save that records an entry the capture's configuration does not
+        // declare, which this process may under another, such as a profile.
+        let capture = if self.re_encrypt || self.rehome {
+            None
+        } else {
+            super::track::running_capture()?
+        };
+        if let Some(capture) = capture {
+            let saved = saved_entries(tracked, &draft.explicit_paths);
+            if saved.is_some_and(|saved| {
+                crate::system::history::scope::capture_tracks(&capture, &saved)
+            }) {
+                info!("history: the enclosing capture saves this when the command finishes");
+                if self.description.is_some() || !self.label.is_empty() {
+                    warn!("history: the description and labels of this save are not recorded");
+                }
+                return Ok(());
+            }
+            info!(
+                "history: the enclosing capture does not save every file of this save; waiting for it to finish"
+            );
+        }
         // a save is a write: it waits for no running operation, refuses to
         // interleave with one, and closes one that died
         let _operation = crate::system::history::scope::take_operation_lock(store, tracked)?;
@@ -309,4 +336,38 @@ fn previously_captured(store: &Store, entries: &[Entry], path: &Path) -> Result<
     };
     let tree_path = display_to_tree_path(&display_path(path));
     Ok(repo.object_at(snapshot, &tree_path)?.is_some())
+}
+
+/// The entries a save of `explicit` records that another process's save
+/// might not. Every save records the entries its own configuration declares,
+/// whichever paths it names: those are the ones it enrolls, and it reads each
+/// that is saved automatically. Naming a path adds the entry that holds it
+/// and the entries beneath it. Entries that are only enrolled, under a
+/// profile not in use, are the same for every process. `None` when a named
+/// path has no entry.
+fn saved_entries(
+    tracked: &crate::system::history::tracked::TrackedSet,
+    explicit: &[PathBuf],
+) -> Option<Vec<PathBuf>> {
+    let mut saved: Vec<PathBuf> = tracked
+        .entries
+        .iter()
+        .filter(|entry| entry.declared_in.is_some())
+        .map(|entry| entry.path.clone())
+        .collect();
+    for path in explicit {
+        let known = saved.len();
+        saved.extend(tracked.entry_for(path).map(|entry| entry.path.clone()));
+        saved.extend(
+            tracked
+                .entries
+                .iter()
+                .filter(|entry| entry.path.starts_with(path))
+                .map(|entry| entry.path.clone()),
+        );
+        if saved.len() == known {
+            return None;
+        }
+    }
+    Some(saved)
 }
