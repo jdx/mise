@@ -1,4 +1,6 @@
-backends = ["github:ccache/ccache"]
+backends = [
+  { full = "github:ccache/ccache", options = { filter_bins = ["ccache"] } },
+]
 bins = ["ccache"]
 description = "ccache – a fast compiler cache"
 test = { cmd = "ccache --version", expected = "ccache version {{version}}" }
