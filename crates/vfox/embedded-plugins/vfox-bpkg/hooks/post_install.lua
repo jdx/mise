@@ -18,21 +18,31 @@ function PLUGIN:PostInstall(ctx)
         srcDir = path
     end
 
-    -- Create bin directory
+    -- The files have to be where they appear to be. A link among these could lead elsewhere
+    -- once `bin/` below is replaced or something is moved into it, and `mv` would follow it
+    -- and take files from there.
+    for _, part in ipairs({ srcDir, srcDir .. "/lib", srcDir .. "/bpkg.sh" }) do
+        cmd.exec("test ! -L '" .. part .. "'")
+    end
+
+    -- Create bin directory. Everything moves into an empty one by rename: copying onto a
+    -- name the archive already had, or through a `bin` link it shipped, would write wherever
+    -- that link leads.
+    cmd.exec("rm -rf '" .. path .. "/bin'")
     cmd.exec("mkdir -p '" .. path .. "/bin'")
 
     -- bpkg uses symlinks to lib/ directory, so we need to:
-    -- 1. Copy the lib directory
-    -- 2. Copy the main bpkg.sh script
-    -- 3. Copy the symlinks (they point to lib/)
+    -- 1. Move the lib directory
+    -- 2. Move the main bpkg.sh script
+    -- 3. Move the symlinks (they point to lib/)
 
-    -- Copy lib directory
-    cmd.exec("cp -r '" .. srcDir .. "/lib' '" .. path .. "/bin/'")
+    -- Move lib directory
+    cmd.exec("mv '" .. srcDir .. "/lib' '" .. path .. "/bin/lib'")
 
-    -- Copy main script
-    cmd.exec("cp -f '" .. srcDir .. "/bpkg.sh' '" .. path .. "/bin/'")
+    -- Move main script
+    cmd.exec("mv '" .. srcDir .. "/bpkg.sh' '" .. path .. "/bin/bpkg.sh'")
 
-    -- Copy all symlinks (they'll still point to lib/ which we copied)
+    -- Move all symlinks (they'll still point to lib/ which we moved)
     local scripts = {
         "bpkg",
         "bpkg-env",
@@ -55,13 +65,13 @@ function PLUGIN:PostInstall(ctx)
     for _, script in ipairs(scripts) do
         local src = srcDir .. "/" .. script
         local dst = path .. "/bin/" .. script
-        -- Copy symlink as symlink (-P preserves symlinks)
-        cmd.exec("cp -P '" .. src .. "' '" .. dst .. "' 2>/dev/null || true")
+        -- A rename keeps a symlink as a symlink; older releases lack some scripts
+        cmd.exec("mv '" .. src .. "' '" .. dst .. "' 2>/dev/null || true")
     end
 
-    -- Make all scripts executable
+    -- Make all scripts executable. `chmod` follows links, so only regular files get it.
     cmd.exec("chmod +x '" .. path .. "/bin/bpkg.sh'")
-    cmd.exec("find '" .. path .. "/bin/lib' -name '*.sh' -exec chmod +x {} \\;")
+    cmd.exec("find '" .. path .. "/bin/lib' -type f -name '*.sh' -exec chmod +x {} \\;")
 
     -- Verify main bpkg script was installed
     local file = io.open(path .. "/bin/bpkg.sh", "r")
