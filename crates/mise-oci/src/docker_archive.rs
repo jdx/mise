@@ -22,6 +22,7 @@ use serde::Serialize;
 use crate::layout::ImageLayout;
 use crate::manifest::{ImageIndex, ImageManifest};
 use mise_util::cmd::{RunningPidGuard, prepare_noninteractive_child};
+use mise_util::file::ExtractLimit;
 
 #[derive(Serialize)]
 struct ManifestEntry {
@@ -97,24 +98,34 @@ pub fn load_into_docker(image_dir: &Path, tag: &str) -> Result<()> {
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let mut msg = format!(
-            "`docker load` failed ({}): {}. Ensure the docker daemon is running and \
-             your user has access to the socket.",
-            out.status,
-            stderr.trim()
-        );
-        // A write error here is usually the broken pipe caused by docker
-        // dying (so docker's stderr is the real cause), but if it's something
-        // else — e.g. a layer failed to decompress — surface it too so the
-        // truncated-archive error from docker doesn't mask the root cause.
-        if let Err(e) = &write_result {
-            msg.push_str(&format!("\n(while writing archive: {e})"));
-        }
-        bail!(msg);
+        bail!(load_failure(
+            &out.status.to_string(),
+            &stderr,
+            write_result.as_ref().err()
+        ));
     }
     // docker succeeded — don't swallow a writer error if one somehow occurred.
     write_result?;
     Ok(())
+}
+
+/// The message for a `docker load` that exited with `status`.
+fn load_failure(status: &str, stderr: &str, write_error: Option<&eyre::Report>) -> String {
+    let mut msg = format!(
+        "`docker load` failed ({status}): {}. Ensure the docker daemon is running and \
+         your user has access to the socket.",
+        stderr.trim()
+    );
+    // A write error here is usually the broken pipe caused by docker
+    // dying (so docker's stderr is the real cause), but if it's something
+    // else — e.g. a layer failed to decompress — surface it too so the
+    // truncated-archive error from docker doesn't mask the root cause.
+    // The whole chain: the cause, such as a layer over the extract_max_ratio
+    // limit, is below the context that names the layer.
+    if let Some(e) = write_error {
+        msg.push_str(&format!("\n(while writing archive: {e:#})"));
+    }
+    msg
 }
 
 fn write_docker_archive<W: Write>(
@@ -129,12 +140,20 @@ fn write_docker_archive<W: Write>(
     let config_name = format!("{}.json", hex_of(&manifest.config.digest));
     append_bytes(&mut builder, &config_name, config_bytes)?;
 
+    // The image's manifest chooses how many layers there are, so they share
+    // one extract_max_ratio limit.
+    let blobs = manifest
+        .layers
+        .iter()
+        .map(|layer| layout.blob_path(&layer.digest));
+    let mut limit = ExtractLimit::for_inputs(blobs).wrap_err("reading the layers' sizes")?;
+
     let mut layer_names = Vec::new();
     for (i, layer) in manifest.layers.iter().enumerate() {
         let name = format!("{i}/layer.tar");
         let blob_path = layout.blob_path(&layer.digest);
         let mut tmp = tempfile::tempfile().wrap_err("creating temp file for layer")?;
-        decompress_blob(&blob_path, &mut tmp)
+        decompress_blob(&blob_path, &mut tmp, &mut limit)
             .wrap_err_with(|| format!("decompressing layer {}", layer.digest))?;
         let size = tmp.seek(SeekFrom::End(0))?;
         tmp.seek(SeekFrom::Start(0))?;
@@ -161,8 +180,9 @@ fn write_docker_archive<W: Write>(
 /// Decompress a layer blob into `dst`, sniffing the compression from magic
 /// bytes rather than trusting the manifest media type — base images pass
 /// their layers through byte-for-byte, so we can see OCI gzip, docker gzip,
-/// zstd, or plain tar here.
-fn decompress_blob(path: &Path, dst: &mut std::fs::File) -> Result<()> {
+/// zstd, or plain tar here. Fails once what the blobs written so far have
+/// decompressed to is larger than `limit` allows.
+fn decompress_blob(path: &Path, dst: &mut std::fs::File, limit: &mut ExtractLimit) -> Result<()> {
     let mut f = std::fs::File::open(path)?;
     let mut magic = [0u8; 4];
     let n = f.read(&mut magic)?;
@@ -170,11 +190,11 @@ fn decompress_blob(path: &Path, dst: &mut std::fs::File) -> Result<()> {
     if n >= 2 && magic[0] == 0x1f && magic[1] == 0x8b {
         // MultiGzDecoder: layer blobs are occasionally multi-member gzip
         // streams (pigz, some registries' recompression).
-        std::io::copy(&mut flate2::read::MultiGzDecoder::new(f), dst)?;
+        std::io::copy(&mut limit.reader(flate2::read::MultiGzDecoder::new(f)), dst)?;
     } else if n >= 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
-        zstd::stream::copy_decode(f, &mut *dst)?;
+        std::io::copy(&mut limit.reader(zstd::stream::read::Decoder::new(f)?), dst)?;
     } else {
-        std::io::copy(&mut f, dst)?;
+        std::io::copy(&mut limit.reader(f), dst)?;
     }
     Ok(())
 }
@@ -286,7 +306,7 @@ mod tests {
         let zst_path = td.path().join("blob.zst");
         std::fs::write(&zst_path, zstd::encode_all(data.as_slice(), 0).unwrap()).unwrap();
         let mut out = tempfile::tempfile().unwrap();
-        decompress_blob(&zst_path, &mut out).unwrap();
+        decompress_blob(&zst_path, &mut out, &mut ExtractLimit::of(1024)).unwrap();
         out.seek(SeekFrom::Start(0)).unwrap();
         let mut got = Vec::new();
         out.read_to_end(&mut got).unwrap();
@@ -295,10 +315,74 @@ mod tests {
         let plain_path = td.path().join("blob.tar");
         std::fs::write(&plain_path, &data).unwrap();
         let mut out = tempfile::tempfile().unwrap();
-        decompress_blob(&plain_path, &mut out).unwrap();
+        decompress_blob(&plain_path, &mut out, &mut ExtractLimit::of(1024)).unwrap();
         out.seek(SeekFrom::Start(0)).unwrap();
         let mut got = Vec::new();
         out.read_to_end(&mut got).unwrap();
         assert_eq!(got, data);
+    }
+
+    /// docker rejects the archive a failed writer cut short, and its error must
+    /// not be the only one shown.
+    #[test]
+    fn load_failure_names_why_the_archive_was_cut_short() {
+        let td = tempfile::tempdir().unwrap();
+        let blob = td.path().join("blob.tar");
+        std::fs::write(&blob, [0u8; 64]).unwrap();
+        let err = decompress_blob(
+            &blob,
+            &mut tempfile::tempfile().unwrap(),
+            &mut ExtractLimit::of(16),
+        )
+        .wrap_err("decompressing layer sha256:abc")
+        .unwrap_err();
+
+        let msg = load_failure("exit status: 1", "unexpected EOF\n", Some(&err));
+        assert!(msg.contains("`docker load` failed (exit status: 1): unexpected EOF."));
+        assert!(
+            msg.ends_with(
+                "\n(while writing archive: decompressing layer sha256:abc: unpacked size \
+                 exceeds 16 bytes, the limit set by the extract_max_ratio setting)"
+            ),
+            "{msg}"
+        );
+        assert!(!load_failure("exit status: 1", "", None).contains("while writing"));
+    }
+
+    #[test]
+    fn decompress_stops_at_the_extract_limit() {
+        let td = tempfile::tempdir().unwrap();
+        let zeroes = vec![0u8; 64 * 1024];
+        let gz_path = td.path().join("blob.gz");
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gz.write_all(&zeroes).unwrap();
+        std::fs::write(&gz_path, gz.finish().unwrap()).unwrap();
+        let zst_path = td.path().join("blob.zst");
+        std::fs::write(&zst_path, zstd::encode_all(zeroes.as_slice(), 0).unwrap()).unwrap();
+        let plain_path = td.path().join("blob.tar");
+        std::fs::write(&plain_path, &zeroes).unwrap();
+
+        for path in [&gz_path, &zst_path, &plain_path] {
+            let mut out = tempfile::tempfile().unwrap();
+            let mut limit = ExtractLimit::of(zeroes.len() as u64 - 1);
+            let err = decompress_blob(path, &mut out, &mut limit).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("the limit set by the extract_max_ratio setting"),
+                "{}: {err:#}",
+                path.display()
+            );
+            let written = out.seek(SeekFrom::End(0)).unwrap();
+            assert!(written < zeroes.len() as u64, "{}", path.display());
+        }
+
+        // The layers of an image share the limit: each fits, both do not.
+        let mut limit = ExtractLimit::of(zeroes.len() as u64 + 1);
+        decompress_blob(&gz_path, &mut tempfile::tempfile().unwrap(), &mut limit).unwrap();
+        let err =
+            decompress_blob(&zst_path, &mut tempfile::tempfile().unwrap(), &mut limit).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unpacked size exceeds"),
+            "{err:#}"
+        );
     }
 }

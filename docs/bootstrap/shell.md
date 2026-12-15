@@ -240,14 +240,61 @@ without touching `/etc/shells` or the account, and `apply --dry-run` says the
 path is resolved after installation.
 
 Many systems accept only shells listed in `/etc/shells`, so mise adds the path
-there when it is missing. Then, if the account's shell differs, mise runs
-`chsh -s /opt/homebrew/bin/fish`, which may ask for your password.
+there when it is missing. Then, if the account's shell differs, mise changes it
+with `chsh`.
 
 `/etc/shells` is usually owned by root. When mise cannot write it directly, it
 uses sudo, which can prompt for a password in an interactive terminal; otherwise
 mise needs passwordless sudo, and it never elevates when
 [`system_packages.sudo`](/configuration/settings.html#system_packages.sudo) is
 `false`.
+
+Your own `chsh -s /opt/homebrew/bin/fish` asks for your account password on
+Linux and macOS, even when sudo needs none, and it fails in a run that has no
+terminal to ask on. Root's `chsh` asks for nothing. So when mise may use sudo,
+it tries root's `chsh` first:
+
+- mise runs `sudo -n chsh -s /opt/homebrew/bin/fish <user>`. With `-n`, sudo
+  never asks: it runs `chsh` or refuses. It runs it with a `NOPASSWD` rule that
+  covers `chsh`, and while sudo still remembers a password you typed earlier in
+  the run.
+- In a run without a terminal that has a `SUDO_ASKPASS` helper, which includes
+  [`--ask-sudo-password`](/bootstrap/remote.html#sudo), mise runs
+  `sudo -A chsh -s /opt/homebrew/bin/fish <user>` instead and the helper
+  answers.
+- When sudo refuses, mise says so and runs your own
+  `chsh -s /opt/homebrew/bin/fish`, which asks for your password in a terminal
+  and fails without one. sudo records the refused command in its log.
+- mise runs your own `chsh` without trying sudo when sudo is not installed or
+  is turned off with `system_packages.sudo = false`. It does not use `doas` or
+  `run0` for this step.
+
+An error from `chsh` itself, such as a locked `/etc/passwd`, ends the step.
+
+Root's `chsh` sets a shell that does not exist, or that the account may not
+execute, with only a warning, and the account can then no longer log in. So
+mise gives sudo's `chsh` only a file that your account can execute; an execute
+bit for somebody else, as in mode `0641` on your own file, does not count. For
+any other path it asks sudo whether sudo would run `chsh`: if so, the step
+fails and the login shell stays as it is; if not, the path goes to your own
+`chsh`, which refuses it. When mise itself runs as root (`sudo mise ...`), it
+does not make this check.
+
+`apply --dry-run` runs nothing, so it cannot try sudo. It asks sudo whether it
+would run the command without a password
+(`sudo -n -l chsh -s /opt/homebrew/bin/fish <user>`) and prints
+`sudo -n chsh ...` for a yes and `chsh ...` for a no. With a `SUDO_ASKPASS`
+helper and no terminal it prints `sudo -A chsh ...` and does not call the
+helper. sudo's answer can differ from what a real run does:
+
+- With a `NOPASSWD` rule for some other command, sudo can say yes and still
+  need a password to run `chsh`. The real run then ends on your own `chsh`.
+- With `Defaults listpw=always` in sudoers, listing needs a password, and sudo
+  says no to a command that a `NOPASSWD` rule lets it run. The real run tries
+  sudo first regardless, and changes the shell with it.
+- A full `mise bootstrap --dry-run` on a host whose sudo needs a password shows
+  plain `chsh`, where the real run's `sudo -n chsh` works because an earlier
+  step asked for the sudo password.
 
 This changes only the account's login shell. It does not affect the shell you
 are in, so `mise bootstrap` ends with a follow-up reminding you to start a new

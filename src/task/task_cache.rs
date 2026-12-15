@@ -1556,6 +1556,12 @@ pub(crate) fn validate_config(task: &Task, root: &Path) -> Result<()> {
             task.name
         );
     }
+    validate_output_patterns(task, root)
+}
+
+/// Check that every output the task declares is a path beneath `root` that mise can
+/// archive and put back, which is what storing or sending the outputs relies on.
+pub(crate) fn validate_output_patterns(task: &Task, root: &Path) -> Result<()> {
     let patterns = task.outputs.patterns();
     if !patterns.is_empty() && output_glob_patterns(&patterns).is_empty() {
         bail!(
@@ -1582,6 +1588,167 @@ pub(crate) fn validate_config(task: &Task, root: &Path) -> Result<()> {
     build_output_matcher(root, &patterns)
         .wrap_err_with(|| format!("task {} has an invalid cache output pattern", task.name))?;
     Ok(())
+}
+
+/// Archive the outputs `task` declares, as they are beneath `root` now, into `path`: the
+/// archive a cache entry holds. An output that does not exist is left out.
+pub fn pack_outputs(task: &Task, root: &Path, path: &Path) -> Result<()> {
+    validate_output_patterns(task, root)?;
+    let roots = remove_nested_roots(resolve_output_roots(task, root, false)?);
+    for output in &roots {
+        ensure_no_symlink_ancestors(root, output)?;
+    }
+    let roots = existing_outputs(root, roots)?;
+    let patterns = task.outputs.patterns();
+    write_archive(
+        path,
+        root,
+        &roots,
+        &build_output_matcher(root, &patterns)?,
+        &DirPruner::for_outputs(root, &patterns),
+    )?;
+    Ok(())
+}
+
+/// The `outputs` that exist beneath `root`. One that cannot be looked at is an error,
+/// not a missing output: the machine that gets the archive removes what it lacks.
+fn existing_outputs(root: &Path, outputs: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    let mut existing = Vec::new();
+    for output in outputs {
+        match fs::symlink_metadata(root.join(&output)) {
+            Ok(_) => existing.push(output),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(err) => {
+                return Err(err)
+                    .wrap_err_with(|| format!("failed to inspect output {}", output.display()));
+            }
+        }
+    }
+    Ok(existing)
+}
+
+/// The outputs `task` declares that exist beneath `root`, as [`pack_outputs`] selects
+/// them: files, symbolic links and directories, without what the task's patterns exclude.
+pub(crate) fn output_entries(task: &Task, root: &Path) -> Result<Vec<PathBuf>> {
+    let patterns = task.outputs.patterns();
+    let matcher = build_output_matcher(root, &patterns)?;
+    let pruner = DirPruner::for_outputs(root, &patterns);
+    let roots = remove_nested_roots(resolve_output_roots(task, root, false)?);
+    let mut entries = BTreeSet::new();
+    for output in existing_outputs(root, roots)? {
+        let output = root.join(output);
+        if fs::symlink_metadata(&output)?.file_type().is_symlink() {
+            if is_output(&matcher, &output, false) {
+                entries.insert(output);
+            }
+            continue;
+        }
+        for entry in pruner.walk_dir(&output, false) {
+            let entry = entry?;
+            if is_output(&matcher, entry.path(), entry.file_type().is_dir()) {
+                entries.insert(entry.into_path());
+            }
+        }
+    }
+    Ok(entries.into_iter().collect())
+}
+
+/// Replace the outputs of `task` beneath `root` with those in `archive`, which
+/// [`pack_outputs`] wrote on another machine. The archive is held to the task's declared
+/// outputs the way a cache entry is: one that holds anything else changes nothing and fails.
+/// A declared output the archive lacks is removed, so `root` ends up with the outputs the
+/// other machine had; what the task's patterns exclude beneath an output stays as it is
+/// here. Returns what the archive held, as paths relative to `root`.
+pub(crate) fn install_output_archive(
+    task: &Task,
+    root: &Path,
+    archive: &Path,
+) -> Result<Vec<PathBuf>> {
+    validate_output_patterns(task, root)?;
+    let _output_lock =
+        crate::lock_file::LockFile::new(&root.join(".mise-task-artifact-cache-output")).lock()?;
+    let staging = tempfile::Builder::new()
+        .prefix(".mise-task-cache-")
+        .tempdir_in(root)?;
+    file::untar(
+        archive,
+        staging.path(),
+        ExtractionFormat::TarZst,
+        &ExtractOptions {
+            preserve_mtime: false,
+            ..Default::default()
+        },
+    )?;
+    let roots = remove_nested_roots(resolve_output_roots(task, staging.path(), false)?)
+        .into_iter()
+        .filter(|output| fs::symlink_metadata(staging.path().join(output)).is_ok())
+        .collect_vec();
+    // `ensure_declared_outputs` checks what is beneath the roots; nothing may be beside them.
+    let mut received = Vec::new();
+    for entry in WalkDir::new(staging.path())
+        .min_depth(1)
+        .follow_links(false)
+    {
+        let entry = entry?;
+        let rel = entry.path().strip_prefix(staging.path())?;
+        if !roots
+            .iter()
+            .any(|output| rel.starts_with(output) || output.starts_with(rel))
+        {
+            bail!("the archive contains undeclared output {}", rel.display());
+        }
+        received.push(rel.to_path_buf());
+    }
+    for rel in &roots {
+        ensure_no_symlink_ancestors(staging.path(), rel)?;
+        ensure_no_symlink_ancestors(root, rel)?;
+    }
+    let output_matcher = build_output_matcher(root, &task.outputs.patterns())?;
+    ensure_declared_outputs(task, staging.path(), &roots, &output_matcher)?;
+    let mut remove = resolve_output_roots(task, root, false)?;
+    remove.extend(roots.iter().cloned());
+    let remove = remove_nested_roots(remove);
+    for rel in &remove {
+        ensure_no_symlink_ancestors(root, rel)?;
+    }
+    // An output directory the archive lacks goes, but not what the task excludes beneath
+    // it: that is put back into a directory of its own.
+    let mut install = roots;
+    for rel in &remove {
+        if !install.iter().any(|output| output.starts_with(rel))
+            && holds_excluded(&root.join(rel), &output_matcher)?
+        {
+            file::create_dir_all(staging.path().join(rel))?;
+            install.push(rel.clone());
+        }
+    }
+    install_transactionally(
+        root,
+        staging.path(),
+        &install,
+        &remove,
+        Some(&output_matcher),
+    )?;
+    Ok(received)
+}
+
+/// Whether the directory `output` holds a file or symbolic link that `matcher` excludes
+/// from the task's outputs.
+fn holds_excluded(output: &Path, matcher: &Override) -> Result<bool> {
+    if !fs::symlink_metadata(output).is_ok_and(|metadata| metadata.is_dir()) {
+        return Ok(false);
+    }
+    for entry in WalkDir::new(output).follow_links(false) {
+        let entry = entry?;
+        if !entry.file_type().is_dir() && !is_output(matcher, entry.path(), false) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn ensure_safe_relative(path: &Path) -> Result<()> {

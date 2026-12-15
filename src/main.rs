@@ -84,6 +84,15 @@ fn main() -> ExitCode {
     if let Some(code) = backend::aube_host::try_run_embedded_cli(&early_args) {
         return exit::status(code);
     }
+    // A task with `shell = "mise"` runs its script in this binary, started with a private
+    // argument. It needs none of mise's own setup.
+    if let Some(code) = task::builtin_shell::try_run(&early_args) {
+        // A Windows exit code is 32 bits wide, and the task's is passed on whole.
+        #[cfg(windows)]
+        mise::exit::exit_with_windows_status(code as u32);
+        #[cfg(not(windows))]
+        return exit::status(code);
+    }
     // Before the hook-env fast path: anything that builds an `eyre::Report` there makes eyre
     // install its default handler, after which this install fails (mise#14954).
     if let Err(err) = install_error_hooks() {

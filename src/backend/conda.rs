@@ -6,6 +6,7 @@ use crate::backend::static_helpers::{lock_url, with_login_of};
 use crate::backend::{MISE_BINS_DIR, VersionInfo, runtime_path_for_install_path};
 use crate::config::Config;
 use crate::config::Settings;
+use crate::file::ExtractLimit;
 use crate::http::decode_limit::{
     Compression, DecodeBudget, DecodeFailure, DecodeLimits, DecodePlan, bound_decoding,
 };
@@ -85,6 +86,29 @@ impl PartialEq for CondaPackageInfo {
 struct InstalledPackage {
     index: IndexJson,
     paths: Vec<PathsEntry>,
+}
+
+/// The `extract_max_ratio` limit of one install. The solve chooses how many packages
+/// an environment has, so they share the limit for their archives' combined size. It
+/// is counted for two things, because the second can be far more than the first.
+struct InstallLimit {
+    /// The tar streams the packages decode to, which rattler unpacks.
+    unpacked: ExtractLimit,
+    /// What linking the unpacked packages into the environment writes.
+    linked: ExtractLimit,
+}
+
+impl InstallLimit {
+    fn for_archives(archives: &[PathBuf]) -> Result<Self> {
+        Ok(Self::of(ExtractLimit::for_inputs(archives)?))
+    }
+
+    fn of(limit: ExtractLimit) -> Self {
+        Self {
+            unpacked: limit.clone(),
+            linked: limit,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1026,10 +1050,191 @@ impl CondaBackend {
     }
 
     /// Extract a downloaded conda package archive into dest using rattler.
-    async fn extract_package(archive: &std::path::Path, dest: &std::path::Path) -> Result<()> {
+    ///
+    /// rattler writes whatever a package decodes to, so the package is first decoded
+    /// without being written, and refused if that is more than `limit` has left.
+    async fn extract_package(
+        archive: &std::path::Path,
+        dest: &std::path::Path,
+        limit: &mut ExtractLimit,
+    ) -> Result<()> {
+        file::run_blocking(|| Self::count_unpacked(archive, limit))
+            .wrap_err_with(|| format!("failed to extract {}", archive.display()))?;
         rattler_package_streaming::tokio::fs::extract(archive, dest)
             .await
             .map_err(|e| eyre::eyre!("failed to extract {}: {}", archive.display(), e))?;
+        Ok(())
+    }
+
+    /// Reads the package `archive` through the decoders rattler extracts it with, so
+    /// that the tar streams it writes the package's files from count against `limit`.
+    /// Those streams hold every byte rattler writes: it leaves the holes of a sparse
+    /// member as holes and makes a hard link a link.
+    fn count_unpacked(archive: &Path, limit: &mut ExtractLimit) -> Result<()> {
+        use rattler_conda_types::package::CondaArchiveType;
+
+        let mut package = std::fs::File::open(archive)?;
+        let mut sink = std::io::sink();
+        match CondaArchiveType::try_from(archive) {
+            Some(CondaArchiveType::TarBz2) => {
+                let tar = rattler_package_streaming::read::stream_tar_bz2(package).into_inner();
+                std::io::copy(&mut limit.reader(tar), &mut sink)?;
+            }
+            // A zip that rattler reads from front to back. Its `.tar.zst` members
+            // hold the package's files, and rattler reads the others and drops them.
+            Some(CondaArchiveType::Conda) => {
+                while let Some(mut member) = zip::read::read_zipfile_from_stream(&mut package)? {
+                    let is_tar_zst = member
+                        .mangled_name()?
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().ends_with(".tar.zst"));
+                    if is_tar_zst {
+                        let tar = zstd::stream::read::Decoder::new(&mut member)?;
+                        std::io::copy(&mut limit.reader(tar), &mut sink)?;
+                    } else {
+                        std::io::copy(&mut limit.reader(&mut member), &mut sink)?;
+                    }
+                }
+            }
+            // Not a package: rattler refuses it.
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// Counts what linking the package unpacked at `package_dir` can write into the
+    /// environment against `limit`. That can be more than the package's tar streams
+    /// hold:
+    ///
+    /// - rattler copies a file it cannot link, as when the environment is on another
+    ///   file system. A copy fills the holes of a sparse file, each name of a
+    ///   hard-linked file is copied in full, and where a symlink cannot be made, what
+    ///   it points to is copied in its place.
+    /// - A file with a prefix placeholder is written with the placeholder replaced by
+    ///   the path of the environment, wherever it occurs.
+    /// - A noarch python package gets a script for each of its entry points, which
+    ///   is far longer than the line of `info/link.json` that asks for it.
+    ///
+    /// `paths_json` is what [`Self::read_package_paths`] returned, so its paths stay
+    /// inside the package.
+    fn count_linked(
+        package_dir: &Path,
+        index_json: &IndexJson,
+        paths_json: &PathsJson,
+        prefix: &Prefix,
+        python_info: Option<&PythonInfo>,
+        limit: &mut ExtractLimit,
+    ) -> std::io::Result<()> {
+        // rattler refuses a noarch python package in an environment with no python
+        if let Some(python_info) = python_info.filter(|_| index_json.noarch.is_python()) {
+            Self::count_entry_points(package_dir, prefix, python_info, limit)?;
+        }
+        let prefix_len = prefix.path().as_os_str().len() as u64;
+        for entry in &paths_json.paths {
+            // of the file itself, or of the file a symlink leads to
+            let Ok(metadata) = package_dir.join(&entry.relative_path).metadata() else {
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            let placeholder = entry
+                .prefix_placeholder
+                .as_ref()
+                .map(|placeholder| placeholder.placeholder.as_str());
+            let path = package_dir.join(&entry.relative_path);
+            Self::count_linked_file(&path, metadata.len(), placeholder, prefix_len, limit)?;
+        }
+        Ok(())
+    }
+
+    /// Counts what linking the file of `len` bytes at `path` can write against `limit`.
+    fn count_linked_file(
+        path: &Path,
+        len: u64,
+        placeholder: Option<&str>,
+        prefix_len: u64,
+        limit: &mut ExtractLimit,
+    ) -> std::io::Result<()> {
+        // the size alone is counted first, so a file that cannot fit is never read
+        let unread = Self::linked_size(len, placeholder, prefix_len, 0);
+        limit.take(unread)?;
+        if placeholder.is_some() {
+            let shebang_len = Self::shebang_line_len(path)?;
+            let linked = Self::linked_size(len, placeholder, prefix_len, shebang_len);
+            limit.take(linked.saturating_sub(unread))?;
+        }
+        Ok(())
+    }
+
+    /// The length of the first line of the file at `path` when rattler reads it as a shebang,
+    /// else 0.
+    fn shebang_line_len(path: &Path) -> std::io::Result<u64> {
+        use std::io::{BufRead, Read};
+
+        let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
+        let mut start = Vec::new();
+        (&mut file).take(2).read_to_end(&mut start)?;
+        if start != b"#!" {
+            return Ok(0);
+        }
+        Ok(2 + file.skip_until(b'\n')? as u64)
+    }
+
+    /// The most a file of `len` bytes can take once linked into an environment whose path is
+    /// `prefix_len` bytes long. `shebang_len` is what [`Self::shebang_line_len`] found.
+    fn linked_size(len: u64, placeholder: Option<&str>, prefix_len: u64, shebang_len: u64) -> u64 {
+        // the fixed text of the `'''exec'` lines rattler can turn a python shebang into
+        const SHEBANG_WRAPPER: u64 = 64;
+
+        // rattler looks for the placeholder as UTF-8, UTF-16 and UTF-32. In each
+        // of them the path is at most this many times as long as the placeholder,
+        // and it skips an empty one.
+        let chars = placeholder.map_or(0, |placeholder| placeholder.chars().count() as u64);
+        if chars == 0 {
+            return len;
+        }
+        let linked = len.saturating_mul(prefix_len.div_ceil(chars).max(1));
+        if shebang_len == 0 {
+            return linked;
+        }
+        // rattler reads a shebang line lossily, so each byte of it that is not UTF-8 is
+        // written as the three bytes of a replacement character
+        linked
+            .saturating_add(shebang_len.saturating_mul(2))
+            .saturating_add(SHEBANG_WRAPPER)
+    }
+
+    /// Counts what rattler writes for the entry points of the noarch python package
+    /// unpacked at `package_dir`: the script it generates for each one that
+    /// `info/link.json` lists and, on Windows, a copy of the launcher beside it.
+    fn count_entry_points(
+        package_dir: &Path,
+        prefix: &Prefix,
+        python_info: &PythonInfo,
+        limit: &mut ExtractLimit,
+    ) -> std::io::Result<()> {
+        use rattler::install::{get_windows_launcher, python_entry_point_template};
+
+        let entry_points = match LinkJson::from_package_directory(package_dir) {
+            Ok(LinkJson {
+                noarch: NoArchLinks::Python(entry_points),
+                ..
+            }) => entry_points.entry_points,
+            Ok(_) => return Ok(()),
+            // a package need not have the file
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        // as rattler chooses between the two kinds of entry point
+        let windows = CondaPlatform::current().filter(|platform| platform.is_windows());
+        let launcher = windows.map_or(0, |platform| get_windows_launcher(&platform).len() as u64);
+        let prefix = prefix.path().to_string_lossy();
+        for entry_point in &entry_points {
+            let script =
+                python_entry_point_template(&prefix, windows.is_some(), entry_point, python_info);
+            limit.take((script.len() as u64).saturating_add(launcher))?;
+        }
         Ok(())
     }
 
@@ -1100,15 +1305,20 @@ impl CondaBackend {
     /// through the links of the packages before it. The symlinks of a package are
     /// therefore linked first and the whole prefix is checked before any of its files
     /// are written, and no package is linked after a check fails.
+    ///
+    /// `limit` is the `extract_max_ratio` limit of the whole install. A package that
+    /// takes the install over it is refused before it is unpacked, or else before any
+    /// of it is linked.
     async fn install_package(
         archive: &Path,
         prefix: &Prefix,
         driver: &InstallDriver,
         python_info: Option<PythonInfo>,
+        limit: &mut InstallLimit,
     ) -> Result<InstalledPackage> {
         let temp_dir = tempfile::tempdir()?;
         let package_dir = temp_dir.path();
-        Self::extract_package(archive, package_dir).await?;
+        Self::extract_package(archive, package_dir, &mut limit.unpacked).await?;
         file::ensure_symlinks_stay_within(package_dir).wrap_err_with(|| {
             format!(
                 "refusing to install conda package {}: it has a symlink that leads outside the package",
@@ -1117,6 +1327,15 @@ impl CondaBackend {
         })?;
         let (index_json, paths_json) =
             Self::read_package_paths(archive, package_dir, prefix, python_info.as_ref())?;
+        Self::count_linked(
+            package_dir,
+            &index_json,
+            &paths_json,
+            prefix,
+            python_info.as_ref(),
+            &mut limit.linked,
+        )
+        .wrap_err_with(|| format!("failed to link {}", archive.display()))?;
         let paths_version = paths_json.paths_version;
         let (links, files): (Vec<_>, Vec<_>) = paths_json
             .paths
@@ -1324,11 +1543,14 @@ impl CondaBackend {
         let driver = InstallDriver::default();
 
         let mut packages = Vec::new();
+        let mut limit = InstallLimit::for_archives(&downloaded)?;
         for (record, archive) in all_records.iter().zip(downloaded.iter()) {
             let name = record.package_record.name.as_normalized();
             ctx.pr.set_message(format!("installing {name}"));
-            packages
-                .push(Self::install_package(archive, &prefix, &driver, python_info.clone()).await?);
+            let python_info = python_info.clone();
+            let package =
+                Self::install_package(archive, &prefix, &driver, python_info, &mut limit).await?;
+            packages.push(package);
         }
 
         Self::make_bins_executable(&install_path)?;
@@ -1514,11 +1736,14 @@ impl CondaBackend {
         let driver = InstallDriver::default();
 
         let mut packages = Vec::new();
+        let mut limit = InstallLimit::for_archives(&downloaded)?;
         for archive in &downloaded {
             let filename = archive.file_name().and_then(|n| n.to_str()).unwrap_or("?");
             ctx.pr.set_message(format!("installing {filename}"));
-            packages
-                .push(Self::install_package(archive, &prefix, &driver, python_info.clone()).await?);
+            let python_info = python_info.clone();
+            let package =
+                Self::install_package(archive, &prefix, &driver, python_info, &mut limit).await?;
+            packages.push(package);
         }
 
         Self::make_bins_executable(&install_path)?;
@@ -2542,9 +2767,12 @@ fn exact_match_spec(tool_name: &str, version: &str) -> Result<MatchSpec> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::InstallLimit;
     use super::{CondaBackend, CondaOptions, CondaPackageInfo, MISE_BINS_DIR, rewrite_request_url};
     #[cfg(unix)]
     use crate::file;
+    use crate::file::ExtractLimit;
     use crate::toolset::ToolVersionOptions;
     use itertools::Itertools;
     use rattler_conda_types::package::{
@@ -3746,17 +3974,353 @@ mod tests {
     /// Links the packages into a fresh prefix in the given order, as an install does.
     #[cfg(unix)]
     async fn link_packages(dir: &Path, archives: &[&Path]) -> eyre::Result<()> {
-        use rattler::install::InstallDriver;
+        link_packages_within(dir, archives, ExtractLimit::of(u64::MAX)).await
+    }
+
+    /// [`link_packages`] for an install with the given `extract_max_ratio` limit, into
+    /// an environment that has a python.
+    #[cfg(unix)]
+    async fn link_packages_within(
+        dir: &Path,
+        archives: &[&Path],
+        limit: ExtractLimit,
+    ) -> eyre::Result<()> {
+        use rattler::install::{InstallDriver, PythonInfo};
         use rattler_conda_types::prefix::Prefix;
+        use rattler_conda_types::{Subdir, Version};
+        use std::str::FromStr;
+
+        let python = Version::from_str("3.12.0")?;
+        let python = PythonInfo::from_version(&python, None, Subdir::current().unwrap())?;
 
         let prefix = dir.join("prefix");
         file::remove_all(&prefix)?;
         let prefix = Prefix::create(prefix)?;
         let driver = InstallDriver::default();
+        let mut limit = InstallLimit::of(limit);
         for archive in archives {
-            CondaBackend::install_package(archive, &prefix, &driver, None).await?;
+            let python = Some(python.clone());
+            CondaBackend::install_package(archive, &prefix, &driver, python, &mut limit).await?;
         }
         Ok(())
+    }
+
+    /// Writes a conda package of the format `file_name` ends in, holding one file of
+    /// `len` zeroes.
+    fn write_package_of_zeroes(dir: &Path, file_name: &str, len: u64) -> PathBuf {
+        use rattler_conda_types::compression_level::CompressionLevel;
+        use rattler_package_streaming::write::{write_conda_package, write_tar_bz2_package};
+
+        let root = dir.join(format!("{file_name}.d"));
+        let member = root.join("share/zeroes");
+        std::fs::create_dir_all(member.parent().unwrap()).unwrap();
+        std::fs::File::create(&member)
+            .unwrap()
+            .set_len(len)
+            .unwrap();
+        let archive = dir.join(file_name);
+        let out = std::fs::File::create(&archive).unwrap();
+        let level = CompressionLevel::Lowest;
+        if file_name.ends_with(".conda") {
+            let name = file_name.trim_end_matches(".conda");
+            write_conda_package(out, &root, &[member], level, None, name, None, None).unwrap();
+        } else {
+            write_tar_bz2_package(out, &root, &[member], level, None, None).unwrap();
+        }
+        archive
+    }
+
+    /// rattler unpacks a package to whatever size it decodes to, so one that decodes
+    /// to more than `extract_max_ratio` allows is refused before rattler is given it.
+    #[tokio::test]
+    async fn extract_package_refuses_a_package_over_the_extract_limit() {
+        const MIB: u64 = 1024 * 1024;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        for file_name in ["zeroes-1.0-0.tar.bz2", "zeroes-1.0-0.conda"] {
+            let archive = write_package_of_zeroes(dir, file_name, 4 * MIB);
+            assert!(archive.metadata().unwrap().len() < MIB / 4, "{file_name}");
+
+            let dest = dir.join(format!("{file_name}.over"));
+            let mut limit = ExtractLimit::of(MIB);
+            let err = CondaBackend::extract_package(&archive, &dest, &mut limit)
+                .await
+                .unwrap_err();
+            let err = format!("{err:#}");
+            assert!(
+                err.contains(
+                    "unpacked size exceeds 1048576 bytes, the limit set by the extract_max_ratio setting"
+                ),
+                "{file_name}: {err}"
+            );
+            assert!(!dest.exists(), "{file_name}");
+
+            // Within the limit, rattler extracts it as before.
+            let dest = dir.join(format!("{file_name}.within"));
+            let mut limit = ExtractLimit::of(8 * MIB);
+            CondaBackend::extract_package(&archive, &dest, &mut limit)
+                .await
+                .unwrap();
+            let unpacked = dest.join("share/zeroes").metadata().unwrap().len();
+            assert_eq!(unpacked, 4 * MIB, "{file_name}");
+        }
+    }
+
+    /// The solve chooses how many packages are installed, so the limit is that of
+    /// the install: packages that each fit can be over it together.
+    #[tokio::test]
+    async fn extract_package_counts_the_packages_of_an_install_together() {
+        const MIB: u64 = 1024 * 1024;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let first = write_package_of_zeroes(dir, "first-1.0-0.conda", MIB);
+        let second = write_package_of_zeroes(dir, "second-1.0-0.tar.bz2", MIB);
+
+        let mut limit = ExtractLimit::of(MIB + MIB / 2);
+        CondaBackend::extract_package(&first, &dir.join("first"), &mut limit)
+            .await
+            .unwrap();
+        let err = CondaBackend::extract_package(&second, &dir.join("second"), &mut limit)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unpacked size exceeds 1572864 bytes"),
+            "{err:#}"
+        );
+        assert!(!dir.join("second").exists());
+
+        // The limit `install_fresh` and `install_locked` make allows both.
+        let mut limit = ExtractLimit::for_inputs([&first, &second]).unwrap();
+        for (archive, dest) in [(&first, "first-default"), (&second, "second-default")] {
+            CondaBackend::extract_package(archive, &dir.join(dest), &mut limit)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// A conda package whose `pkg` tar stream is `entries` and whose paths.json is
+    /// `paths`. An entry is a path with either `len` bytes or the path it is a hard
+    /// link to. With `entry_points` it is a noarch python package that has them.
+    #[cfg(unix)]
+    fn write_conda_package_of(
+        dir: &Path,
+        name: &str,
+        entries: &[(&str, Result<u64, &str>)],
+        paths: serde_json::Value,
+        entry_points: &[String],
+    ) -> PathBuf {
+        use std::io::{Read, Write};
+
+        let mut index =
+            serde_json::json!({"name": name, "version": "1.0", "build": "0", "build_number": 0});
+        let paths = serde_json::json!({"paths": paths, "paths_version": 1});
+        let mut info = vec![("info/paths.json", paths)];
+        if !entry_points.is_empty() {
+            index["noarch"] = "python".into();
+            let noarch = serde_json::json!({"type": "python", "entry_points": entry_points});
+            let link = serde_json::json!({"noarch": noarch, "package_metadata_version": 1});
+            info.push(("info/link.json", link));
+        }
+        info.push(("info/index.json", index));
+        let mut tar = jdx_tar::Builder::new(zstd::Encoder::new(Vec::new(), 0).unwrap());
+        for (path, json) in info {
+            let json = json.to_string();
+            let mut header = jdx_tar::Header::new_gnu(jdx_tar::EntryType::File);
+            header.set_mode(0o644);
+            header.set_size(json.len() as u64);
+            tar.append_data(&mut header, path, json.as_bytes()).unwrap();
+        }
+        for (path, content) in entries {
+            match content {
+                Ok(len) => {
+                    let mut header = jdx_tar::Header::new_gnu(jdx_tar::EntryType::File);
+                    header.set_mode(0o644);
+                    header.set_size(*len);
+                    tar.append_data(&mut header, path, std::io::repeat(b'a').take(*len))
+                        .unwrap();
+                }
+                Err(target) => {
+                    let mut header = jdx_tar::Header::new_gnu(jdx_tar::EntryType::Hardlink);
+                    header.set_mode(0o644);
+                    header.set_size(0);
+                    tar.append_link(&mut header, path, target).unwrap();
+                }
+            }
+        }
+        let tar = tar.into_inner().unwrap().finish().unwrap();
+
+        let archive = dir.join(format!("{name}-1.0-0.conda"));
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file(format!("pkg-{name}-1.0-0.tar.zst"), options)
+            .unwrap();
+        zip.write_all(&tar).unwrap();
+        zip.finish().unwrap();
+        archive
+    }
+
+    /// Linking can write more than a package's tar stream holds, so what it can write
+    /// counts against the limit before any of the package is linked.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn install_package_counts_what_linking_writes() {
+        const MIB: u64 = 1024 * 1024;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let prefix = dir.join("prefix");
+        let hardlink = |path: &str| serde_json::json!({"_path": path, "path_type": "hardlink"});
+        let over = |limit: u64| {
+            format!(
+                "unpacked size exceeds {limit} bytes, the limit set by the extract_max_ratio setting"
+            )
+        };
+        // A package with one file of `len` bytes that has five names in `share/<name>`.
+        let five_names = |name: &str, len: u64| {
+            let names = ["a", "b", "c", "d", "e"].map(|file| format!("share/{name}/{file}"));
+            let entries: Vec<_> = names
+                .iter()
+                .map(|path| (path.as_str(), Ok(len)))
+                .take(1)
+                .chain(
+                    names[1..]
+                        .iter()
+                        .map(|path| (path.as_str(), Err(names[0].as_str()))),
+                )
+                .collect();
+            let paths: Vec<_> = names.iter().map(|path| hardlink(path)).collect();
+            write_conda_package_of(dir, name, &entries, paths.into(), &[])
+        };
+
+        // Each name of a hard-linked file is written in full when it is copied.
+        let links = five_names("links", MIB / 4);
+        let result = link_packages_within(dir, &[links.as_path()], ExtractLimit::of(MIB)).await;
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains(&over(MIB)), "{err}");
+        assert!(!prefix.join("share").exists());
+        link_packages_within(dir, &[links.as_path()], ExtractLimit::of(2 * MIB))
+            .await
+            .unwrap();
+        let linked = prefix.join("share/links/e").metadata().unwrap();
+        assert_eq!(linked.len(), MIB / 4);
+
+        // A placeholder is replaced by the path of the environment wherever it occurs,
+        // which is far longer than this one.
+        let text = serde_json::json!({
+            "_path": "share/text",
+            "path_type": "hardlink",
+            "file_mode": "text",
+            "prefix_placeholder": "a",
+        });
+        let entries = [("share/text", Ok(MIB / 4))];
+        let grows = write_conda_package_of(dir, "grows", &entries, vec![text].into(), &[]);
+        let result = link_packages_within(dir, &[grows.as_path()], ExtractLimit::of(MIB)).await;
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains(&over(MIB)), "{err}");
+        assert!(!prefix.join("share").exists());
+
+        // The same file without a placeholder is linked as it is.
+        let paths = vec![hardlink("share/text")];
+        let plain = write_conda_package_of(dir, "plain", &entries, paths.into(), &[]);
+        link_packages_within(dir, &[plain.as_path()], ExtractLimit::of(MIB))
+            .await
+            .unwrap();
+        assert_eq!(prefix.join("share/text").metadata().unwrap().len(), MIB / 4);
+
+        // What the packages of an install link counts together. These two decode to a
+        // quarter of the limit between them, and each links five eighths of it.
+        let first = five_names("first", MIB / 8);
+        let second = five_names("second", MIB / 8);
+        for package in [&first, &second] {
+            link_packages_within(dir, &[package.as_path()], ExtractLimit::of(MIB))
+                .await
+                .unwrap();
+        }
+        let both = [first.as_path(), second.as_path()];
+        let result = link_packages_within(dir, &both, ExtractLimit::of(MIB)).await;
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains(&over(MIB)), "{err}");
+        assert!(prefix.join("share/first").exists());
+        assert!(!prefix.join("share/second").exists());
+    }
+
+    /// A rewritten python shebang can take more lines than replacing the placeholder does,
+    /// and a shebang line that is not UTF-8 is longer once rattler has decoded it.
+    #[test]
+    fn a_placeholder_file_is_charged_for_its_rewritten_shebang() {
+        let temp = tempfile::tempdir().unwrap();
+        let prefix_len = "/opt/new env".len() as u64;
+        let charged = |content: &[u8]| {
+            let path = temp.path().join("script");
+            std::fs::write(&path, content).unwrap();
+            let shebang_len = CondaBackend::shebang_line_len(&path).unwrap();
+            let len = content.len() as u64;
+            CondaBackend::linked_size(len, Some("/opt/old"), prefix_len, shebang_len)
+        };
+
+        // what rattler writes for this when the path of the environment has a space
+        let linked = "#!/bin/sh\n'''exec' \"/opt/new env/bin/python\" \"$0\" \"$@\" #'''\n";
+        assert!(charged(b"#!/opt/old/bin/python\n") >= linked.len() as u64);
+
+        let mut invalid = b"#!".to_vec();
+        invalid.extend([0xff; 100]);
+        invalid.push(b'\n');
+        let decoded = String::from_utf8_lossy(&invalid).len() as u64;
+        assert!(charged(&invalid) >= decoded);
+
+        // no shebang: only the placeholder grows the file
+        assert_eq!(charged(b"prefix=/opt/old\n"), 2 * 16);
+        assert_eq!(CondaBackend::linked_size(100, None, prefix_len, 0), 100);
+    }
+
+    /// A file too large to link is refused from its size, before it is read for a shebang.
+    #[test]
+    fn a_placeholder_file_over_the_limit_is_not_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing");
+        let mut limit = ExtractLimit::of(1024);
+        let err =
+            CondaBackend::count_linked_file(&missing, 2048, Some("a"), 10, &mut limit).unwrap_err();
+        assert!(err.to_string().contains("unpacked size exceeds"), "{err}");
+    }
+
+    /// rattler writes a script for each entry point of a noarch python package, which
+    /// is many times the size of the line in `info/link.json` that asks for it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn install_package_counts_the_entry_points_it_generates() {
+        const KIB: u64 = 1024;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let prefix = dir.join("prefix");
+        let entry_points: Vec<_> = (0..400).map(|i| format!("cmd{i} = pkg:main")).collect();
+        let package =
+            write_conda_package_of(dir, "scripts", &[], serde_json::json!([]), &entry_points);
+
+        // The package, with no file to link, unpacks to less than the limit.
+        let mut limit = ExtractLimit::of(32 * KIB);
+        CondaBackend::extract_package(&package, &dir.join("unpacked"), &mut limit)
+            .await
+            .unwrap();
+
+        let result =
+            link_packages_within(dir, &[package.as_path()], ExtractLimit::of(32 * KIB)).await;
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(
+            err.contains(
+                "unpacked size exceeds 32768 bytes, the limit set by the extract_max_ratio setting"
+            ),
+            "{err}"
+        );
+        assert!(!prefix.join("bin").exists());
+
+        link_packages_within(dir, &[package.as_path()], ExtractLimit::of(1024 * KIB))
+            .await
+            .unwrap();
+        let scripts: u64 = (0..400)
+            .map(|i| prefix.join(format!("bin/cmd{i}")).metadata().unwrap().len())
+            .sum();
+        assert!(scripts > 32 * KIB, "{scripts}");
     }
 
     /// Tools from different channels share the lockfile's `conda-packages` section, so a

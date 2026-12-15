@@ -171,6 +171,130 @@ pub fn elevates_without_prompt() -> bool {
             .is_ok_and(|status| status.success())
 }
 
+/// A sudo command line that asks nobody at a terminal, from [`unprompted`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnpromptedCommand {
+    sudo: String,
+    /// The `SUDO_ASKPASS` helper answers (`sudo -A`); otherwise sudo fails
+    /// instead of asking (`sudo -n`).
+    askpass: bool,
+    program: String,
+    args: Vec<String>,
+}
+
+/// How a command run by [`UnpromptedCommand::run`] ended. `stderr` is what
+/// sudo and the command wrote there, with sudo's own messages in English; it
+/// has not been shown to the user.
+#[derive(Debug)]
+pub struct UnpromptedOutput {
+    pub status: std::process::ExitStatus,
+    pub stderr: String,
+}
+
+impl UnpromptedCommand {
+    /// The full command line, for logging and `--dry-run`.
+    pub fn argv(&self) -> Vec<String> {
+        let flag = if self.askpass { "-A" } else { "-n" };
+        [&self.sudo, flag, &self.program]
+            .into_iter()
+            .map(str::to_string)
+            .chain(self.args.iter().cloned())
+            .collect()
+    }
+
+    /// Whether sudo says it would run the command, asked without running
+    /// anything: for showing a command, as in a dry run. Do not let a no
+    /// decide whether to [`run`](Self::run), which is the only exact answer.
+    ///
+    /// The question is `sudo -n -l program args...`, about this very command:
+    /// a rule may allow `true` but not `program`, or the reverse. sudoers'
+    /// `listpw` decides whether listing needs a password, so the answer is
+    /// wrong both ways. By default one `NOPASSWD` rule for any command is
+    /// enough to list, and a command that is allowed only with a password
+    /// then gets a yes although `sudo -n` refuses to run it. With
+    /// `listpw=always` listing needs a password, and a command that a
+    /// `NOPASSWD` rule lets sudo run gets a no.
+    ///
+    /// With a `SUDO_ASKPASS` helper the answer is yes and sudo is not asked,
+    /// so that a dry run does not call the helper.
+    pub fn expected_to_run(&self) -> bool {
+        self.askpass || policy_allows(&self.sudo, &self.program, &self.args)
+    }
+
+    /// Run it. Nothing can prompt: `sudo -n` fails instead of asking, `sudo -A`
+    /// asks its helper, and the command gets no stdin. A sudo that refuses is
+    /// not an error here: the caller reads `status` and `stderr` and decides,
+    /// because sudo's refusal and the command's own failure both exit non-zero.
+    pub fn run(&self) -> Result<UnpromptedOutput> {
+        let argv = self.argv();
+        let _progress_pause = pause_progress_for_child();
+        log::info!("$ {}", argv.join(" "));
+        let output = Command::new(&argv[0])
+            .args(&argv[1..])
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::piped())
+            .output()?;
+        Ok(UnpromptedOutput {
+            status: output.status,
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+}
+
+/// The sudo command line that runs `program args...` as root with nobody
+/// typing a password at a terminal, or fails: `sudo -n`, or `sudo -A` when
+/// there is no terminal and a `SUDO_ASKPASS` helper, as in [`run`].
+///
+/// For a step that also has an unelevated way that asks for a password of its
+/// own, such as a user's `chsh`: it tries root first, which asks for nothing,
+/// and falls back to its own way when sudo refuses. Whether sudo will refuse
+/// is only known by running it; see [`UnpromptedCommand::expected_to_run`].
+///
+/// `None` as root, when elevation is turned off, and for doas and run0.
+pub fn unprompted(program: &str, args: &[String]) -> Option<UnpromptedCommand> {
+    if runs_unelevated() || !Settings::get().system_packages.sudo {
+        return None;
+    }
+    let sudo = elevator();
+    if !is_sudo(&sudo) || mise_util::file::which(&sudo).is_none() {
+        return None;
+    }
+    Some(UnpromptedCommand {
+        sudo,
+        askpass: answers_from_askpass(),
+        program: program.to_string(),
+        args: args.to_vec(),
+    })
+}
+
+/// `sudo -n -l program args...`: exits 0 when the policy lets this user run
+/// the command, without running it and without asking for a password.
+fn policy_allows(sudo: &str, program: &str, args: &[String]) -> bool {
+    Command::new(sudo)
+        .args(["-n", "-l", program])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Whether [`run`] would call `sudo -A`, as [`build_argv`] and
+/// [`check_elevation`] decide it.
+fn answers_from_askpass() -> bool {
+    if runs_unelevated() || !Settings::get().system_packages.sudo || prompts_disabled() {
+        return false;
+    }
+    let elevator = elevator();
+    is_sudo(&elevator)
+        && mise_util::file::which(&elevator).is_some()
+        && !console::user_attended_stderr()
+        && askpass_configured()
+}
+
 /// The argv that [`run`] would execute, including the `sudo` prefix when
 /// elevation would be used. For logging and `--dry-run`.
 pub fn argv(program: &str, args: &[String]) -> Vec<String> {
@@ -768,6 +892,88 @@ mod tests {
         assert_eq!(noninteractive_flag("pkexec"), None);
         assert!(is_sudo("/usr/bin/sudo"));
         assert!(!is_sudo("run0"));
+    }
+
+    fn unprompted_chsh(sudo: &str, askpass: bool) -> UnpromptedCommand {
+        UnpromptedCommand {
+            sudo: sudo.to_string(),
+            askpass,
+            program: "chsh".to_string(),
+            args: ["-s", "/usr/bin/zsh", "alice"].map(str::to_string).to_vec(),
+        }
+    }
+
+    #[test]
+    fn unprompted_argv_puts_the_flag_before_the_command() {
+        assert_eq!(
+            unprompted_chsh("sudo", false).argv(),
+            ["sudo", "-n", "chsh", "-s", "/usr/bin/zsh", "alice"]
+        );
+        assert_eq!(
+            unprompted_chsh("/usr/bin/sudo", true).argv(),
+            ["/usr/bin/sudo", "-A", "chsh", "-s", "/usr/bin/zsh", "alice"]
+        );
+    }
+
+    #[test]
+    fn askpass_is_expected_to_run_without_asking_sudo() {
+        // a sudo that cannot be started would say no
+        assert!(unprompted_chsh("/nonexistent/sudo", true).expected_to_run());
+        assert!(!unprompted_chsh("/nonexistent/sudo", false).expected_to_run());
+    }
+
+    /// Writes a stand-in for sudo and returns its directory and path.
+    #[cfg(unix)]
+    fn fake_sudo(name: &str, script: &str) -> (std::path::PathBuf, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mise-sudo-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sudo = dir.join("sudo");
+        std::fs::write(&sudo, format!("#!/bin/sh\n{script}")).unwrap();
+        std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = sudo.to_string_lossy().to_string();
+        (dir, path)
+    }
+
+    /// The list check passes only for `chsh`, and a run refuses the way
+    /// `sudo -n` does.
+    #[cfg(unix)]
+    #[test]
+    fn policy_check_asks_about_the_command_itself_and_a_refusal_is_returned() {
+        let (dir, sudo) = fake_sudo(
+            "listed",
+            "if [ \"$1 $2\" = '-n -l' ]; then [ \"$3\" = chsh ]; exit; fi\n\
+             echo \"sudo: a password is required (LC_ALL=$LC_ALL)\" >&2\nexit 1\n",
+        );
+        let args = ["-s", "/usr/bin/zsh", "alice"].map(str::to_string);
+        assert!(policy_allows(&sudo, "chsh", &args));
+        assert!(!policy_allows(&sudo, "true", &[]));
+        assert!(!policy_allows("/nonexistent/sudo", "chsh", &args));
+
+        let command = unprompted_chsh(&sudo, false);
+        assert!(command.expected_to_run());
+        let output = command.run().unwrap();
+        assert!(!output.status.success());
+        assert_eq!(output.stderr, "sudo: a password is required (LC_ALL=C)\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `listpw=always`: listing needs a password although a `NOPASSWD` rule
+    /// lets sudo run the command. The check says no and the run works.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_the_policy_check_refuses_can_still_run() {
+        let (dir, sudo) = fake_sudo(
+            "unlisted",
+            "if [ \"$1 $2\" = '-n -l' ]; then echo 'sudo: a password is required' >&2; exit 1; fi\n\
+             [ \"$1 $2\" = '-n chsh' ]\n",
+        );
+        let command = unprompted_chsh(&sudo, false);
+        assert!(!command.expected_to_run());
+        let output = command.run().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stderr, "");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]

@@ -10102,6 +10102,23 @@ Values below 1 are treated as 1.
 \fB\-n, \-\-dry\-run\fR
 Print the tasks in the order they would run, without running them
 .TP
+\fB\-\-on\fR \fI<HOST>\fR
+[experimental] Run the tasks' commands on another machine over SSH
+
+HOST is a host of the `[bootstrap.remote.hosts]` inventory, or else an SSH destination such as `user@devbox`. This machine still schedules the run and checks which tasks are up to date. For each task that has to run, mise sends the files its `sources` select and the project's config to a temporary directory on the host, runs the task there with the project's tools, prints its output here, and brings back its declared `outputs`. Every task of the run needs `sources`.
+
+See https://mise.jdx.dev/tasks/remote\-execution.html
+.TP
+\fB\-\-outputs\-archive\fR \fI<FILE>\fR
+Write the task's declared outputs to this archive once it succeeds
+
+`\-\-on` passes this to the mise it starts on the host.
+.TP
+\fB\-\-remote\-worker\fR
+Run as the host's half of `mise run \-\-on`
+
+The mise that started the run prints the closing `task failed` line, so this one only exits with the task's status.
+.TP
 \fB\-o, \-\-output\fR \fI<OUTPUT>\fR
 How task output is displayed
 
@@ -10270,6 +10287,11 @@ With no task name, selects every task with the tag, as if the task were `**`. Th
 Stop the run if it takes longer than this, e.g. 30s or 5m
 
 Overrides the `task.timeout` setting.
+.TP
+\fB\-\-shard\fR \fI<K/N>\fR
+Run one slice of each task's `shard` files, such as 3/8 for the third of 8
+
+A task that lists files in `shard` gets this shard's share of them in `MISE_SHARD_FILES`, one per line; other tasks run in full. The files are split by path, so every machine computes the same slices. Experimental.
 .TP
 \fB\-\-retry\fR \fI<N>\fR
 Run a failed task's commands again, up to N more times

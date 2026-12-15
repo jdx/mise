@@ -62,7 +62,7 @@ jobs:
     if: needs.changes.outputs.aube == 'true'
     permissions:
       contents: write
-    uses: jdx/renovate-config/.github/workflows/aube-lock.yml@673bd80ee0b75fed9586ac98486dd91ba9b9de9d # v1.2.3
+    uses: jdx/renovate-config/.github/workflows/aube-lock.yml@bb61ec162a7eda99a0d0d56acf8d3fcb21927339 # v1.2.4
     secrets:
       AUBE_LOCK_APP_CLIENT_ID: Iv23ct0esfAqqzDuwjhI
       AUBE_LOCK_APP_PRIVATE_KEY: ${{ secrets.AUBE_LOCK_APP_PRIVATE_KEY }}

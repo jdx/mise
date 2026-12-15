@@ -266,6 +266,33 @@ pub(crate) struct Run {
     #[usage(long, short = 'n')]
     pub dry_run: bool,
 
+    /// [experimental] Run the tasks' commands on another machine over SSH
+    ///
+    /// HOST is a host of the `[bootstrap.remote.hosts]` inventory, or else an
+    /// SSH destination such as `user@devbox`. This machine still schedules the
+    /// run and checks which tasks are up to date. For each task that has to
+    /// run, mise sends the files its `sources` select and the project's config
+    /// to a temporary directory on the host, runs the task there with the
+    /// project's tools, prints its output here, and brings back its declared
+    /// `outputs`. Every task of the run needs `sources`.
+    ///
+    /// See https://mise.jdx.dev/tasks/remote-execution.html
+    #[usage(long, value_name = "HOST")]
+    pub on: Option<String>,
+
+    /// Write the task's declared outputs to this archive once it succeeds
+    ///
+    /// `--on` passes this to the mise it starts on the host.
+    #[usage(long, hide = true, value_name = "FILE")]
+    pub outputs_archive: Option<PathBuf>,
+
+    /// Run as the host's half of `mise run --on`
+    ///
+    /// The mise that started the run prints the closing `task failed` line, so
+    /// this one only exits with the task's status.
+    #[usage(long, hide = true)]
+    pub remote_worker: bool,
+
     /// How task output is displayed
     ///
     /// - `prefix` - Print stdout/stderr by line, prefixed with the task's label
@@ -494,6 +521,13 @@ pub(crate) struct Run {
     #[usage(long)]
     pub timeout: Option<String>,
 
+    /// Run one slice of each task's `shard` files, such as 3/8 for the third of 8
+    ///
+    /// A task that lists files in `shard` gets this shard's share of them in
+    /// `MISE_SHARD_FILES`, one per line; other tasks run in full. The files are
+    /// split by path, so every machine computes the same slices. Experimental.
+    #[usage(long, value_name = "K/N")]
+    pub shard: Option<String>,
     /// Run a failed task's commands again, up to N more times
     ///
     /// Replaces every task's own `retry`; `--retry 0` turns retries off. A task
@@ -543,6 +577,12 @@ pub(crate) struct Run {
     /// What `--secrets` and `--secrets-all` grant, once the named tasks are known.
     #[usage(skip)]
     pub cli_secrets: Option<crate::secrets::CliSecretGrant>,
+}
+
+/// The host of `mise run --on`, and where the run leaves what it opened there.
+struct OnHost {
+    host: crate::system::remote::RemoteHost,
+    exec: Arc<std::sync::OnceLock<Arc<crate::task::task_remote_exec::RemoteExec>>>,
 }
 
 /// C3: `mise run deploy --secrets X` hands `--secrets` to the task, which is almost never
@@ -1399,6 +1439,47 @@ impl Run {
         })
     }
 
+    /// `--on` runs every task on the host or none: refuse what it cannot carry there.
+    fn check_on_flags(&self) -> Result<()> {
+        Settings::get().ensure_experimental("remote task execution")?;
+        if cfg!(windows) {
+            bail!("mise run --on is not supported from Windows yet");
+        }
+        let sandbox_flags = self.deny_all
+            || self.deny_read
+            || self.deny_write
+            || self.deny_net
+            || self.deny_unix
+            || self.deny_env
+            || !self.allow_read.is_empty()
+            || !self.allow_write.is_empty()
+            || !self.allow_net.is_empty()
+            || !self.allow_unix.is_empty()
+            || !self.allow_env.is_empty();
+        let unsupported = [
+            (
+                self.raw || Settings::get().raw,
+                "--raw: a task on a host gets no terminal",
+            ),
+            (
+                !self.secrets.is_empty() || self.secrets_all,
+                "--secrets: secrets are not sent to a host",
+            ),
+            (
+                sandbox_flags,
+                "the --allow-* and --deny-* flags: set the sandbox on the task instead",
+            ),
+            (!self.tool.is_empty(), "--tool"),
+            (self.shell.is_some(), "--shell"),
+            (self.outputs_archive.is_some(), "--outputs-archive"),
+            (self.remote_worker, "--remote-worker"),
+        ];
+        if let Some((_, what)) = unsupported.iter().find(|(given, _)| *given) {
+            bail!("--on cannot be combined with {what}");
+        }
+        Ok(())
+    }
+
     /// The parser leaves `--help` to the task, so `mise run --help` arrives here as a task name.
     /// It prints this command's own help and runs nothing the project defines.
     pub(crate) fn only_prints_help(&self) -> bool {
@@ -1468,6 +1549,10 @@ impl Run {
             .unwrap_or_else(|| default_task.to_string());
 
         Settings::ensure_not_safe("running tasks")?;
+        // Before any tool, dependency or daemon starts.
+        if let Some(shard) = &self.shard {
+            shard.parse::<crate::task::task_shard::Shard>()?;
+        }
 
         if let Some(rev) = &self.at {
             let args = crate::cli::run_at_child_args(&env::ARGS.read().unwrap());
@@ -1479,6 +1564,11 @@ impl Run {
                 report_writer,
             )
             .await;
+        }
+
+        // After `--at`, whose child checks the setting of the revision it runs.
+        if self.shard.is_some() {
+            Settings::get().ensure_experimental(mise_config::experimental::TASK_SHARD.what)?;
         }
 
         // Unescape task args early so we can check for help flags
@@ -1549,6 +1639,16 @@ impl Run {
         if !self.skip_deps {
             self.skip_deps = Settings::get().task.skip_depends;
         }
+
+        // Before tools are installed or anything starts: `--on` either runs every task
+        // of this run on the host or fails here.
+        let on_host = match &self.on {
+            Some(on) => {
+                self.check_on_flags()?;
+                Some(crate::task::task_remote_exec::resolve_host(&config, on)?)
+            }
+            None => None,
+        };
 
         time!("run init");
         let tmpdir = tempfile::tempdir()?;
@@ -1860,8 +1960,20 @@ impl Run {
         let telemetry = self.telemetry.clone();
         let run_report = self.run_report.clone();
         let task_history = self.task_history.clone();
+        // What `--outputs-archive` archives once the task has succeeded.
+        let outputs_archive = self
+            .outputs_archive
+            .clone()
+            .map(|path| (path, config.clone(), execution_tasks.clone()));
+        // The host's workspace is removed however the run ends, so the run leaves it
+        // here instead of owning it.
+        let on_host = on_host.map(|host| OnHost {
+            host,
+            exec: Arc::new(std::sync::OnceLock::new()),
+        });
+        let remote_exec = on_host.as_ref().map(|on_host| on_host.exec.clone());
         let result = if let Some(timeout) = timeout {
-            let run = self.parallelize_tasks(config, execution_tasks, previewed_tools);
+            let run = self.parallelize_tasks(config, execution_tasks, previewed_tools, on_host);
             tokio::pin!(run);
             match tokio::time::timeout(timeout, run.as_mut()).await {
                 Ok(result) => result,
@@ -1894,13 +2006,24 @@ impl Run {
                 }
             }
         } else {
-            self.parallelize_tasks(config, execution_tasks, previewed_tools)
+            self.parallelize_tasks(config, execution_tasks, previewed_tools, on_host)
                 .await
         };
+        if let Some(remote) = remote_exec.as_ref().and_then(|exec| exec.get()) {
+            remote.close().await;
+        }
         if let Some(t) = telemetry {
             t.finish();
         }
         result?;
+        if let Some((path, config, tasks)) = outputs_archive {
+            let [task] = tasks.as_slice() else {
+                bail!("--outputs-archive takes exactly one task");
+            };
+            let dir = crate::task::task_source_checker::task_cwd(task, &config).await?;
+            crate::task::task_cache::pack_outputs(task, &dir, &path)
+                .wrap_err_with(|| format!("failed to archive the outputs of task {}", task.name))?;
+        }
 
         time!("run done");
         Ok(())
@@ -1911,11 +2034,29 @@ impl Run {
         mut config: Arc<Config>,
         tasks: Vec<Task>,
         previewed_tools: Vec<ToolVersion>,
+        on_host: Option<OnHost>,
     ) -> Result<()> {
         time!("parallelize_tasks start");
 
         // Step 1: Prepare tasks (resolve dependencies, fetch, validate)
         let tasks = self.prepare_tasks(&config, tasks).await?;
+        // Every task of the graph has to be one mise can send, before a daemon starts or
+        // a tool is installed for any of them. Nothing connects yet.
+        let remote_exec = match on_host {
+            Some(OnHost { host, exec }) => {
+                let remote = crate::task::task_remote_exec::RemoteExec::new(
+                    &config,
+                    host,
+                    tasks.all(),
+                    self.skip_deps,
+                    self.no_deps,
+                    self.tmpdir.clone(),
+                )
+                .await?;
+                Some(exec.get_or_init(|| Arc::new(remote)).clone())
+            }
+            None => None,
+        };
         // Start the daemons these tasks require and wait for pitchfork to
         // report them ready, before any task body runs. Daemons are a
         // dependency of the task, so `--skip-deps` skips them too; that is also
@@ -1970,6 +2111,7 @@ impl Run {
         }
         if let Some(executor) = &mut self.executor {
             executor.run_report = self.run_report.clone();
+            executor.remote = remote_exec;
         }
 
         // Validate every scheduled invocation before starting the scheduler so
@@ -2051,7 +2193,17 @@ impl Run {
             this.timings(),
             this.is_interrupted(),
         );
-        let result = results_display.display_results(num_tasks, timer);
+        // The mise that runs this one with `--on` prints the closing `task failed`.
+        let failed_on_host = (this.remote_worker && !this.is_interrupted())
+            .then(|| {
+                let failed = this.executor.as_ref().unwrap().failed_tasks.lock().unwrap();
+                failed.first().map(|(_, status)| status.unwrap_or(1))
+            })
+            .flatten();
+        let result = match failed_on_host {
+            Some(status) => Err(crate::request_exit(status)),
+            None => results_display.display_results(num_tasks, timer),
+        };
         if this.task_cache_stats {
             this.display_task_cache_stats();
         }
@@ -2547,6 +2699,15 @@ impl Run {
             self.validate_task(task)?;
             self.output_handler.as_mut().unwrap().init_task(task);
         }
+        // Each shard of a CI matrix would otherwise run everything. A task a `run` entry
+        // starts is not in the graph yet, so this can only warn.
+        if let Some(shard) = &self.shard
+            && !tasks.all().any(|task| !task.shard.is_empty())
+        {
+            warn!(
+                "--shard {shard}: no task of this run lists `shard` files, so every task runs in full"
+            );
+        }
 
         Ok(())
     }
@@ -2587,6 +2748,7 @@ impl Run {
             secrets_denied: self.secrets_denied,
             cli_secrets: self.cli_secrets.take(),
             affected: self.affected.then(|| self.affected_revisions()),
+            shard: self.shard.as_deref().map(str::parse).transpose()?,
             retry: self.retry,
             sandbox: crate::sandbox::SandboxConfig::from_settings_and_cli(
                 &Settings::get().sandbox,
@@ -2717,6 +2879,9 @@ impl Run {
         if !task.pass_through_env.is_empty() {
             Settings::get()
                 .ensure_experimental(mise_config::experimental::TASK_PASS_THROUGH_ENV.what)?;
+        }
+        if self.shard.is_some() || !task.shard.is_empty() {
+            Settings::get().ensure_experimental(mise_config::experimental::TASK_SHARD.what)?;
         }
         if self.retry.is_some() || task.retry.is_some_and(|retry| retry > 0) {
             Settings::get().ensure_experimental(mise_config::experimental::TASK_RETRY.what)?;
