@@ -2956,9 +2956,12 @@ impl NPMBackend {
                 verifier,
             );
             install_options.runtime = self.aube_embed_runtime(ctx, bound_node).await;
-            let install = aube::embed::install_with_overrides(
-                install_options,
-                Self::aube_embed_install_overrides(),
+            let install = aube::embed::scope_env(
+                Self::aube_scoped_env(&ctx.config).await?,
+                aube::embed::install_with_overrides(
+                    install_options,
+                    Self::aube_embed_install_overrides(),
+                ),
             );
             tokio::pin!(install);
             let mut progress = AubeProgress::default();
@@ -3016,11 +3019,14 @@ impl NPMBackend {
         // the registry takes.
         ctx.pr.set_message("checking package".into());
         let package = package.to_string();
-        let install = aube::embed::add_with_overrides(
-            &install_path,
-            std::slice::from_ref(&package),
-            opts,
-            Self::aube_embed_install_overrides(),
+        let install = aube::embed::scope_env(
+            Self::aube_scoped_env(&ctx.config).await?,
+            aube::embed::add_with_overrides(
+                &install_path,
+                std::slice::from_ref(&package),
+                opts,
+                Self::aube_embed_install_overrides(),
+            ),
         );
         tokio::pin!(install);
         // Drain events alongside the install rather than after it: the
@@ -3209,6 +3215,16 @@ impl NPMBackend {
         }))
     }
 
+    /// The environment the in-process aube reads its configuration from
+    /// (`npm_config_*`, registry auth, proxies, `${VAR}` in `.npmrc`): the
+    /// process environment with mise's `[env]` on top, so a registry set there
+    /// reaches the install as it does for `npm` and the other package managers.
+    async fn aube_scoped_env(config: &Arc<Config>) -> Result<Vec<(String, String)>> {
+        let mut env: BTreeMap<String, String> = std::env::vars().collect();
+        env.extend(config.env().await?);
+        Ok(env.into_iter().collect())
+    }
+
     /// Keep embedded aube's regenerable state inside mise's npm cache tree.
     /// Project-local materialization means installed tools no longer depend on
     /// this store, so `mise cache prune npm` can reclaim it by normal cache age.
@@ -3381,9 +3397,16 @@ impl NPMBackend {
             .with_prompt_decision_handler(Arc::new(AubePromptHandler {
                 yes: Settings::cli_yes(),
             }));
-        aube::embed::install_with_overrides(install_options, Self::aube_embed_install_overrides())
-            .await
-            .map_err(|error| self.format_aube_install_error(error))?;
+        let config = Config::get().await?;
+        aube::embed::scope_env(
+            Self::aube_scoped_env(&config).await?,
+            aube::embed::install_with_overrides(
+                install_options,
+                Self::aube_embed_install_overrides(),
+            ),
+        )
+        .await
+        .map_err(|error| self.format_aube_install_error(error))?;
         // aube resolved the git source by the URL of the request, and wrote it
         // into the graph and left it in the project. Both are committed beside
         // the lockfile, so they are kept without the URL's credentials; an
