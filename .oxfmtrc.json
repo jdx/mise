@@ -19,6 +19,7 @@
     "docs/.vitepress/theme/custom.css",
     "docs/.vitepress/theme/showreel/test/captures/",
     "docs/cli",
+    "docs/public/configuration",
     "docs/public/site.webmanifest",
     "docs/registry.md",
     "docs/plugin-publishing.md",

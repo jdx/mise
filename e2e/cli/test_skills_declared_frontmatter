@@ -53,7 +53,8 @@ EOF
 assert_succeed "mise install"
 assert_succeed "mise skills sync"
 assert_contains "cat $linked" "disable-model-invocation: true"
-assert "mise skills ls --json | jq '[.[] | select(.path | contains(\"/patched/\") | not)] | length'" "0"
+# (mise's own skill is not a declared one, so it is never patched)
+assert "mise skills ls --json | jq '[.[] | select(.tool != \"mise\") | select(.path | contains(\"/patched/\") | not)] | length'" "0"
 
 # A `path:` skill is edited where it is, so it takes no frontmatter.
 # schema: invalid

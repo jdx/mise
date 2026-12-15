@@ -223,6 +223,9 @@ mise skills ls
 mise skills ls --json
 ```
 
+The list also has `mise`, [mise's own skill](/agents.html#mise-skill), which
+is built into the binary and belongs to no tool.
+
 Link them where your agent reads skills:
 
 ```sh

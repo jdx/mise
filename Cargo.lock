@@ -7271,6 +7271,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mise-agent-docs"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
 name = "mise-agent-env"
 version = "0.1.0"
 

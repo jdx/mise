@@ -346,6 +346,9 @@ jobs:
             echo "SHOWREEL_OVERVIEW_CHAPTERS=$stage/overview-chapters.json" >>"$GITHUB_ENV"
           fi
 
+      # docs:build ends with crates/mise-agent-docs, which writes the Markdown
+      # copy of every page into the site.
+      - run: rustup update stable --no-self-update && rustup default stable
       # Built once, then uploaded.
       - run: mise run docs:build
       - run: mise run --skip-deps docs:release

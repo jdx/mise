@@ -1,0 +1,637 @@
+//! Turns one VitePress page into Markdown that reads the same without the
+//! site: no frontmatter, scripts or Vue components, containers as block quotes,
+//! code fences with a plain language, and links that work from a file.
+
+use std::sync::LazyLock;
+
+use regex::{Captures, Regex};
+
+use super::links::Links;
+use super::settings::{Attrs, Settings};
+
+pub(crate) struct Context<'a> {
+    pub(crate) links: &'a Links,
+    pub(crate) settings: &'a Settings,
+}
+
+macro_rules! regex {
+    ($name:ident, $re:literal) => {
+        static $name: LazyLock<Regex> = LazyLock::new(|| Regex::new($re).unwrap());
+    };
+}
+
+regex!(FRONTMATTER, r"\A---\r?\n(?s:.*?)\r?\n---\r?\n");
+regex!(SCRIPT, r"(?m)^<script\b[^>]*>(?s:.*?)</script>[ \t]*\r?\n?");
+// Block quote markers and indentation, then the fence and its info string.
+regex!(FENCE, r"^((?:[ \t]*>)*[ \t]*)(`{3,}|~{3,})(.*)$");
+regex!(FENCE_TITLE, r"\[([^\]]+)\]");
+regex!(CONTAINER, r"^([ \t]*):{3,}[ \t]*([A-Za-z-]+)[ \t]*(.*)$");
+regex!(CONTAINER_END, r"^[ \t]*:{3,}[ \t]*$");
+regex!(TAB, r"^[ \t]*==[ \t]+(.+)$");
+regex!(HEADING_ID, r"^(#{1,6}[ \t].*?)[ \t]*\{#[^}]+\}[ \t]*$");
+regex!(COMMENT, r"<!--.*?-->");
+regex!(SPAN_V_PRE, r"<span v-pre>(.*?)</span>");
+regex!(BADGE, r#"<Badge\b[^>]*\btext="([^"]*)"[^>]*/>"#);
+regex!(COMPONENT, r"</?([A-Z][A-Za-z]*[a-z][A-Za-z]*)\b[^>]*>");
+regex!(
+    COMPONENT_LINE,
+    r"^[ \t]*<([A-Z][A-Za-z]*[a-z][A-Za-z]*)\b([^>]*?)/?>[ \t]*$"
+);
+regex!(ATTR, r#"(:?)([a-z]+)(?:="([^"]*)")?"#);
+// `](url)` and `](url "title")`. The label is left alone, so a label that
+// holds code or brackets needs no parsing.
+regex!(LINK, r#"\]\(<?([^()\s<>]+)>?((?:\s+"[^"]*")?)\)"#);
+regex!(LINK_DEFINITION, r"^(\[[^\]]+\]:[ \t]+)(\S+)(.*)$");
+regex!(HTML_LINK, r#"\b(href|src)="([^"]+)""#);
+regex!(MEMBER_LIST, r"(?s)const\s+(\w+)\s*=\s*\[(.*?)\n\]");
+
+/// A `:::` container that is open.
+enum Container {
+    /// Written as a block quote, whose marker goes after this indentation.
+    Quote(String),
+    /// Only its content is written.
+    Plain,
+    Tabs,
+}
+
+struct Fence {
+    marker: char,
+    len: usize,
+    prefix: String,
+}
+
+struct Writer {
+    lines: Vec<String>,
+    containers: Vec<Container>,
+}
+
+impl Writer {
+    /// A line of the page, inside whichever containers are open.
+    fn push(&mut self, line: &str) {
+        let mut line = line.trim_end().to_string();
+        for container in self.containers.iter().rev() {
+            if let Container::Quote(indent) = container {
+                let rest = line
+                    .strip_prefix(indent.as_str())
+                    .unwrap_or(line.trim_start());
+                line = format!("{indent}> {rest}").trim_end().to_string();
+            }
+        }
+        self.lines.push(line);
+    }
+
+    fn blank(&mut self) {
+        self.push("");
+    }
+}
+
+/// The Markdown for the page at `path` (`tasks/index.md`), whose source is `source`.
+pub(crate) fn transform(ctx: &Context, path: &str, source: &str) -> Result<String, String> {
+    // Blank lines take the place of what is dropped, so that an error names
+    // the line of the source.
+    let blank = |text: &str| "\n".repeat(text.matches('\n').count());
+    let source = FRONTMATTER.replace(source, |c: &Captures| blank(&c[0]));
+    let mut scripts = String::new();
+    let source = replace_outside_fences(&source, |text| {
+        SCRIPT
+            .replace_all(text, |c: &Captures| {
+                scripts.push_str(&c[0]);
+                blank(&c[0])
+            })
+            .into_owned()
+    });
+    let mut out = Writer {
+        lines: vec![],
+        containers: vec![],
+    };
+    write(ctx, path, &source, &scripts, &mut out)?;
+    Ok(finish(out.lines))
+}
+
+/// Applies `edit` to the stretches of `source` between code fences.
+fn replace_outside_fences(source: &str, mut edit: impl FnMut(&str) -> String) -> String {
+    let mut out = String::new();
+    let mut text = String::new();
+    let mut fence: Option<Fence> = None;
+    for line in source.split_inclusive('\n') {
+        let bare = line.trim_end_matches(['\n', '\r']);
+        match &fence {
+            Some(open) => {
+                out.push_str(line);
+                if closes(open, bare) {
+                    fence = None;
+                }
+            }
+            None => {
+                if let Some(open) = opens(bare) {
+                    out.push_str(&edit(&text));
+                    text.clear();
+                    out.push_str(line);
+                    fence = Some(open);
+                } else {
+                    text.push_str(line);
+                }
+            }
+        }
+    }
+    out.push_str(&edit(&text));
+    out
+}
+
+// The checks below run on every line of every page, in a build script that is
+// not optimized, so each looks for a plain substring before it runs a regex.
+
+fn opens(line: &str) -> Option<Fence> {
+    if !line.contains("```") && !line.contains("~~~") {
+        return None;
+    }
+    let c = FENCE.captures(line)?;
+    let marker = c[2].chars().next()?;
+    // A backtick fence cannot have a backtick in its info string: that is a code span.
+    if marker == '`' && c[3].contains('`') {
+        return None;
+    }
+    Some(Fence {
+        marker,
+        len: c[2].len(),
+        prefix: c[1].to_string(),
+    })
+}
+
+fn closes(fence: &Fence, line: &str) -> bool {
+    let run = if fence.marker == '`' { "```" } else { "~~~" };
+    line.contains(run)
+        && FENCE.captures(line).is_some_and(|c| {
+            c[2].starts_with(fence.marker) && c[2].len() >= fence.len && c[3].trim().is_empty()
+        })
+}
+
+fn write(
+    ctx: &Context,
+    path: &str,
+    source: &str,
+    scripts: &str,
+    out: &mut Writer,
+) -> Result<(), String> {
+    let mut fence: Option<Fence> = None;
+    let mut in_comment = false;
+    let mut v_pre_divs = 0;
+    let depth = out.containers.len();
+    for (i, line) in source.lines().enumerate() {
+        let at = |what: String| format!("docs/{path}:{}: {what}", i + 1);
+        if let Some(open) = &fence {
+            if closes(open, line) {
+                fence = None;
+            }
+            out.push(line);
+            continue;
+        }
+        if in_comment {
+            in_comment = !line.contains("-->");
+            continue;
+        }
+        if let Some(open) = opens(line) {
+            let c = FENCE.captures(line).expect("opens matched");
+            let info = c[3].trim();
+            let lang: String = info
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '+' | '#'))
+                .collect();
+            let lang = if lang == "mise-toml" { "toml" } else { &lang };
+            if let Some(title) = FENCE_TITLE.captures(info) {
+                let title = &title[1];
+                let named = title.contains(['.', '/', '~']) && !title.contains(' ');
+                let title = if named {
+                    format!("`{title}`:")
+                } else {
+                    format!("{title}:")
+                };
+                out.push(&format!("{}{title}", open.prefix));
+                out.push(&open.prefix);
+            }
+            out.push(&format!("{}{}{lang}", open.prefix, &c[2]));
+            fence = Some(open);
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.starts_with("<!--") {
+            let rest = COMMENT.replace_all(trimmed, "");
+            if rest.trim().is_empty() {
+                continue;
+            }
+            if rest.starts_with("<!--") {
+                in_comment = true;
+                continue;
+            }
+        }
+        // A `<div v-pre>` keeps Vue from reading `{{ }}` in what it wraps.
+        if trimmed == "<div v-pre>" {
+            v_pre_divs += 1;
+            continue;
+        }
+        if trimmed == "</div>" && v_pre_divs > 0 {
+            v_pre_divs -= 1;
+            continue;
+        }
+        let container = trimmed.starts_with(":::");
+        if container && CONTAINER_END.is_match(line) {
+            if out.containers.len() > depth
+                && matches!(out.containers.pop(), Some(Container::Quote(_)))
+            {
+                // Without it the next paragraph would continue the quote.
+                out.blank();
+            }
+            continue;
+        }
+        if container && let Some(c) = CONTAINER.captures(line) {
+            let (indent, kind, title) = (&c[1], &c[2], c[3].trim());
+            let alert = match kind {
+                "tip" => Some("TIP"),
+                "info" | "note" => Some("NOTE"),
+                "warning" => Some("WARNING"),
+                "danger" => Some("CAUTION"),
+                "details" => {
+                    let title = if title.is_empty() { "Details" } else { title };
+                    out.push(&format!("{indent}**{}**", inline(ctx, path, title)));
+                    out.blank();
+                    out.containers.push(Container::Plain);
+                    continue;
+                }
+                "code-group" | "v-pre" | "raw" => {
+                    out.containers.push(Container::Plain);
+                    continue;
+                }
+                "tabs" => {
+                    out.containers.push(Container::Tabs);
+                    continue;
+                }
+                other => {
+                    return Err(at(format!(
+                        "no Markdown form for a `::: {other}` container"
+                    )));
+                }
+            };
+            out.containers.push(Container::Quote(indent.to_string()));
+            out.push(&format!("{indent}[!{}]", alert.expect("an alert")));
+            if !title.is_empty() {
+                out.push(&format!("{indent}**{}**", inline(ctx, path, title)));
+                out.push(indent);
+            }
+            continue;
+        }
+        if matches!(out.containers.last(), Some(Container::Tabs))
+            && let Some(c) = TAB.captures(line)
+        {
+            out.blank();
+            out.push(&format!("**{}**", &c[1]));
+            out.blank();
+            continue;
+        }
+        if trimmed.starts_with('<')
+            && let Some(c) = COMPONENT_LINE.captures(line).filter(|c| &c[1] != "Badge")
+        {
+            let markdown = component(ctx, &c[1], &c[2], scripts).map_err(at)?;
+            out.blank();
+            write(ctx, path, &markdown, scripts, out)?;
+            out.blank();
+            continue;
+        }
+        // A link's label can start on the line before, so look for its end.
+        if !line.contains(['<', '{']) && !line.contains("](") && !line.starts_with('[') {
+            out.push(line);
+            continue;
+        }
+        let line = match HEADING_ID.captures(line).filter(|_| line.starts_with('#')) {
+            Some(c) => c[1].to_string(),
+            None => line.to_string(),
+        };
+        let line = if line.contains("v-pre") {
+            SPAN_V_PRE
+                .replace_all(&line, "$1")
+                .replace("<code v-pre>", "<code>")
+        } else {
+            line
+        };
+        if line.contains('<')
+            && let Some(c) = text_spans(&line)
+                .filter(|(_, code)| !code)
+                .find_map(|(text, _)| COMPONENT.captures(text).filter(|c| &c[1] != "Badge"))
+        {
+            return Err(at(format!(
+                "no Markdown form for <{}>: add one to build/agent_docs/page.rs",
+                &c[1]
+            )));
+        }
+        let definition = LINK_DEFINITION
+            .captures(&line)
+            .filter(|_| line.starts_with('['));
+        let line = match definition {
+            Some(c) => format!("{}{}{}", &c[1], ctx.links.rewrite(path, &c[2]), &c[3]),
+            None => inline(ctx, path, &line),
+        };
+        out.push(&line);
+    }
+    out.containers.truncate(depth);
+    Ok(())
+}
+
+/// The parts of a line, each with whether it is a code span.
+fn text_spans(line: &str) -> impl Iterator<Item = (&str, bool)> {
+    let mut spans = vec![];
+    let mut rest = line;
+    while let Some(start) = rest.find('`') {
+        let ticks = rest[start..].chars().take_while(|c| *c == '`').count();
+        let body = &rest[start + ticks..];
+        let fence = &rest[start..start + ticks];
+        // The closing run has exactly as many backticks as the opening one.
+        let end = body
+            .match_indices(fence)
+            .map(|(i, _)| i)
+            .find(|i| !body[i + ticks..].starts_with('`') && !body[..*i].ends_with('`'));
+        let Some(end) = end else {
+            break;
+        };
+        let stop = start + ticks + end + ticks;
+        spans.push((&rest[..start], false));
+        spans.push((&rest[start..stop], true));
+        rest = &rest[stop..];
+    }
+    spans.push((rest, false));
+    spans.into_iter().filter(|(text, _)| !text.is_empty())
+}
+
+/// The changes made inside a line, which leave code spans as they are.
+fn inline(ctx: &Context, path: &str, line: &str) -> String {
+    text_spans(line)
+        .map(|(text, code)| {
+            if code {
+                return text.to_string();
+            }
+            let mut text = text.to_string();
+            if text.contains('<') {
+                text = COMMENT.replace_all(&text, "").into_owned();
+                text = BADGE.replace_all(&text, "($1)").into_owned();
+                text = HTML_LINK
+                    .replace_all(&text, |c: &Captures| {
+                        format!("{}=\"{}\"", &c[1], ctx.links.rewrite(path, &c[2]))
+                    })
+                    .into_owned();
+            }
+            if text.contains("](") {
+                text = LINK
+                    .replace_all(&text, |c: &Captures| {
+                        format!("]({}{})", ctx.links.rewrite(path, &c[1]), &c[2])
+                    })
+                    .into_owned();
+            }
+            text
+        })
+        .collect()
+}
+
+/// What a component on a line of its own shows, in the syntax of a docs page.
+fn component(ctx: &Context, name: &str, attrs: &str, scripts: &str) -> Result<String, String> {
+    let attr = |name: &str| {
+        ATTR.captures_iter(attrs)
+            .find(|c| &c[2] == name)
+            .map(|c| c.get(3).map(|v| v.as_str().to_string()).unwrap_or_default())
+    };
+    match name {
+        "Settings" => {
+            let keys = attr("keys").map(|keys| {
+                keys.trim_matches(['[', ']'])
+                    .split(',')
+                    .map(|k| k.trim().trim_matches('\'').to_string())
+                    .filter(|k| !k.is_empty())
+                    .collect()
+            });
+            ctx.settings.render(&Attrs {
+                child: attr("child"),
+                prefix: attr("prefix"),
+                keys,
+                level: attr("level").and_then(|l| l.parse().ok()).unwrap_or(2),
+                index: attr("index").is_some(),
+                intro: attr("intro").map(|v| v != "false"),
+            })
+        }
+        "Registry" => Ok(
+            "The site builds this table in the browser from mise's registry: see \
+             <https://mise.jdx.dev/registry.html>. `mise registry` lists every tool \
+             with its backends, and `mise registry <name>` shows one tool."
+                .to_string(),
+        ),
+        "Releases" => Ok("The site draws the timeline from the release list: see \
+             <https://mise.jdx.dev/releases.html> or \
+             <https://github.com/jdx/mise/releases>."
+            .to_string()),
+        "VPTeamMembers" => {
+            let list = attr("members").unwrap_or_default();
+            let members = MEMBER_LIST
+                .captures_iter(scripts)
+                .find(|c| c[1] == list)
+                .ok_or_else(|| {
+                    format!("<VPTeamMembers> names no list in the page's script: {list}")
+                })?;
+            let quoted = |s: &str| {
+                let s = s.trim_start().strip_prefix('\'')?;
+                s.split('\'').next().map(str::to_string)
+            };
+            // Each member is a `name: '...'` followed by its links.
+            let people: Vec<String> = members[2]
+                .split("name:")
+                .skip(1)
+                .filter_map(|member| {
+                    let link = member.split("link:").nth(1).and_then(quoted)?;
+                    Some(format!("- [{}]({link})", quoted(member)?))
+                })
+                .collect();
+            if people.is_empty() {
+                return Err(format!("<VPTeamMembers> found nobody in `{list}`"));
+            }
+            Ok(people.join("\n"))
+        }
+        other => Err(format!(
+            "no Markdown form for <{other}>: add one to build/agent_docs/page.rs"
+        )),
+    }
+}
+
+/// Drops the blank lines at the start and the repeated ones outside code.
+fn finish(lines: Vec<String>) -> String {
+    let mut out = String::new();
+    let mut fence: Option<Fence> = None;
+    let mut blank = true;
+    for line in lines {
+        match &fence {
+            Some(open) => {
+                if closes(open, &line) {
+                    fence = None;
+                }
+            }
+            None => {
+                let is_blank = line.trim().is_empty();
+                if is_blank && blank {
+                    continue;
+                }
+                blank = is_blank;
+                fence = opens(&line);
+            }
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    let trimmed = out.trim_end().len();
+    out.truncate(trimmed);
+    out.push('\n');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SETTINGS: &str = r#"
+[node.mirror_url]
+description = "Where to download node from."
+docs = "See [the node page](/lang/node.html)."
+optional = true
+type = "Url"
+"#;
+
+    fn md(path: &str, source: &str) -> Result<String, String> {
+        let links = Links {
+            pages: [
+                "index.md",
+                "faq.md",
+                "tasks/index.md",
+                "lang/node.md",
+                "cli/settings/set.md",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            assets: ["shims.png"].into_iter().map(String::from).collect(),
+            absolute: false,
+        };
+        let settings = Settings::parse(SETTINGS).unwrap();
+        transform(
+            &Context {
+                links: &links,
+                settings: &settings,
+            },
+            path,
+            source,
+        )
+    }
+
+    fn page(source: &str) -> String {
+        md("faq.md", source).unwrap()
+    }
+
+    #[test]
+    fn frontmatter_scripts_and_comments_are_dropped() {
+        let source = "---\ndescription: \"x\"\n---\n\n# Title\n\n<script setup>\nimport A from 'a';\n</script>\n\n<!-- cli: skip -->\nText `mise x`<!-- cli: skip --> here.\n\n<!-- errors: unchecked\nmore -->\nEnd.\n";
+        assert_eq!(page(source), "# Title\n\nText `mise x` here.\n\nEnd.\n");
+    }
+
+    #[test]
+    fn containers_become_alerts_and_wrappers_go() {
+        let source = "::: warning\nCareful with [this](/faq.html).\n:::\nNext.\n\n::: tip Remember\nBody.\n:::\n\n::: details More\nHidden.\n:::\n\n::: code-group\n\n```sh [macOS]\nbrew install mise\n```\n\n:::\n";
+        assert_eq!(
+            page(source),
+            "> [!WARNING]\n> Careful with [this](faq.md).\n\nNext.\n\n> [!TIP]\n> **Remember**\n>\n> Body.\n\n**More**\n\nHidden.\n\nmacOS:\n\n```sh\nbrew install mise\n```\n"
+        );
+    }
+
+    #[test]
+    fn an_indented_container_stays_in_its_list_item() {
+        let source = "- Item\n\n  ::: warning\n  Careful.\n\n  ```sh\n  rm x\n  ```\n  :::\n";
+        assert_eq!(
+            page(source),
+            "- Item\n\n  > [!WARNING]\n  > Careful.\n  >\n  > ```sh\n  > rm x\n  > ```\n"
+        );
+    }
+
+    #[test]
+    fn tabs_become_headed_sections() {
+        let source = "::: tabs\n== VS Code\n\n![a](./shims.png)\n\n== IntelliJ\nText.\n:::\n";
+        assert_eq!(
+            page(source),
+            "**VS Code**\n\n![a](https://mise.jdx.dev/shims.png)\n\n**IntelliJ**\n\nText.\n"
+        );
+    }
+
+    #[test]
+    fn a_fence_keeps_its_code_and_loses_its_decoration() {
+        let source = "```mise-toml [mise.toml]\n[tools]\n# [x](/faq.html) <Foo /> ::: tip\nnode = \"24\"\n\n\n```\n\n```toml editor share\na = 1\n```\n\n````md\n```sh\n:::\n```\n````\n";
+        assert_eq!(
+            page(source),
+            "`mise.toml`:\n\n```toml\n[tools]\n# [x](/faq.html) <Foo /> ::: tip\nnode = \"24\"\n\n\n```\n\n```toml\na = 1\n```\n\n````md\n```sh\n:::\n```\n````\n"
+        );
+    }
+
+    #[test]
+    fn inline_markup_is_plain_markdown() {
+        let source = "## Tools {#tools}\n\nNew <Badge type=\"warning\" text=\"experimental\" /> and <span v-pre>`{{ x }}`</span>, <code v-pre>{{ y }}</code>, `<Tab>` and `[a](/faq.html)`.\n\nSee [`[tasks]`](/tasks/ \"Tasks\"), [home](/), [x](https://mise.jdx.dev/tasks/#a) and [gone](/gone.html).\n\n[ref]: /lang/node.html\n";
+        assert_eq!(
+            page(source),
+            "## Tools\n\nNew (experimental) and `{{ x }}`, <code>{{ y }}</code>, `<Tab>` and `[a](/faq.html)`.\n\nSee [`[tasks]`](tasks/index.md \"Tasks\"), [home](index.md), [x](tasks/index.md#a) and [gone](https://mise.jdx.dev/gone.html).\n\n[ref]: lang/node.md\n"
+        );
+    }
+
+    #[test]
+    fn a_v_pre_div_leaves_what_it_wraps() {
+        let source =
+            "<div v-pre>\n\n```jinja\n{{ x }}\n```\n\n</div>\n\n<div class=\"a\">\nkept\n</div>\n";
+        assert_eq!(
+            page(source),
+            "```jinja\n{{ x }}\n```\n\n<div class=\"a\">\nkept\n</div>\n"
+        );
+    }
+
+    #[test]
+    fn links_are_relative_to_the_page() {
+        assert_eq!(
+            md(
+                "tasks/index.md",
+                "[faq](/faq.html) <a href=\"/lang/node.html\">n</a>\n"
+            )
+            .unwrap(),
+            "[faq](../faq.md) <a href=\"../lang/node.md\">n</a>\n"
+        );
+    }
+
+    #[test]
+    fn settings_are_written_out() {
+        let out = page("# Node\n\n<Settings child=\"node\" :level=\"3\" />\n\nAfter.\n");
+        assert!(out.starts_with("# Node\n\nSet these under `[settings]` in a config file, with [`mise settings set`](cli/settings/set.md)"), "{out}");
+        assert!(out.contains("\n\n### `node.mirror_url`\n\nWhere to download node from.\n\n- Type: `URL`\n- Default: unset\n\nSee [the node page](lang/node.md).\n\nAfter.\n"), "{out}");
+    }
+
+    #[test]
+    fn team_members_come_from_the_page_script() {
+        let source = "<script setup>\nconst board = [\n  {\n    name: 'A B',\n    links: [\n      { icon: 'github', link: 'https://github.com/ab' },\n    ]\n  },\n  {\n    name: 'C',\n    links: [{ icon: 'github', link: 'https://github.com/c' }]\n  }\n]\n</script>\n\n<VPTeamMembers :members=\"board\" />\n";
+        assert_eq!(
+            page(source),
+            "- [A B](https://github.com/ab)\n- [C](https://github.com/c)\n"
+        );
+    }
+
+    #[test]
+    fn a_component_or_container_with_no_markdown_form_is_an_error() {
+        assert_eq!(
+            md("faq.md", "# T\n\n<Chart :data=\"d\" />\n").unwrap_err(),
+            "docs/faq.md:3: no Markdown form for <Chart>: add one to build/agent_docs/page.rs"
+        );
+        assert_eq!(
+            md("faq.md", "Text <NewThing>x</NewThing>.\n").unwrap_err(),
+            "docs/faq.md:1: no Markdown form for <NewThing>: add one to build/agent_docs/page.rs"
+        );
+        assert_eq!(
+            md("faq.md", "::: mystery\nx\n:::\n").unwrap_err(),
+            "docs/faq.md:1: no Markdown form for a `::: mystery` container"
+        );
+        // Placeholders are not components.
+        assert_eq!(page("Use <NAME> and <T>.\n"), "Use <NAME> and <T>.\n");
+    }
+}

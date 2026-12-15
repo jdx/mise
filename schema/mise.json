@@ -3299,6 +3299,11 @@
               "description": "Link the active tools' agent skills into the project after `mise install`, `mise use`, and `mise upgrade`.",
               "type": "boolean"
             },
+            "builtin": {
+              "default": true,
+              "description": "Offer mise's own agent skill, which holds this version's documentation and tells an agent how to read and change config and tasks.",
+              "type": "boolean"
+            },
             "dir": {
               "description": "Where `mise skills sync` links skills: a path under the project root, or under the home directory with `--global`.",
               "type": "string"

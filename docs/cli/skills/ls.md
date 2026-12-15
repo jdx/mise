@@ -15,7 +15,8 @@ List the skills of the active tools and of `[skills]`
 Each line is a skill of a tool that is installed and active in the current
 directory, or one `[skills]` declares that `mise install` has fetched, with
 the version or commit it belongs to and the directory holding its
-`SKILL.md`.
+`SKILL.md`. mise's own skill, `mise`, is listed too unless the
+`skills.builtin` setting is off.
 
 ## Flags
 - **`-J --json`** — Output in JSON format
@@ -23,13 +24,14 @@ the version or commit it belongs to and the directory holding its
 
 ## Examples
 
-List the skills of the active tools
+List the skills of the active tools, and mise's own
 
 ```
 mise skills ls
-Skill         Tool                        Version  Path
-hk-configure  packslip:github.com/jdx/hk  2.5.0    ~/.local/share/mise/installs/packslip-github-com-jdx-hk/2.5.0/skills/hk-configure
-hk-debug      packslip:github.com/jdx/hk  2.5.0    ~/.local/share/mise/installs/packslip-github-com-jdx-hk/2.5.0/skills/hk-debug
+Skill         Tool                        Version    Path
+hk-configure  packslip:github.com/jdx/hk  2.5.0      ~/.local/share/mise/installs/packslip-github-com-jdx-hk/2.5.0/skills/hk-configure
+hk-debug      packslip:github.com/jdx/hk  2.5.0      ~/.local/share/mise/installs/packslip-github-com-jdx-hk/2.5.0/skills/hk-debug
+mise          mise                        2026.12.9  ~/.local/share/mise/builtin-skills/mise
 ```
 
 <!-- generated reference navigation -->

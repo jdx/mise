@@ -1,6 +1,5 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { createMarkdownRenderer } from "vitepress";
 import {
   choices,
   expand,
@@ -54,6 +53,9 @@ const elsewhere: Record<string, string> = {
 };
 
 async function markdownRenderer() {
+  // Imported here so that docs/.vitepress/reference-md.ts, which needs only
+  // referenceKeys and referenceMarkdown, runs without the site's dependencies.
+  const { createMarkdownRenderer } = await import("vitepress");
   const config = (globalThis as any).VITEPRESS_CONFIG;
   if (config) {
     return createMarkdownRenderer(
@@ -428,12 +430,12 @@ export function referenceMarkdown(keys: Key[]): Map<string, string> {
       key.choices.length > 0 &&
         `Choices: ${key.choices.map((c) => `\`${c}\``).join(", ")}.`,
       key.default && `Default: \`${key.default}\`.`,
-      key.link && `Documented in ${SITE_URL}${key.link}.`,
+      key.link && `Documented in [the guide](${SITE_URL}${key.link}).`,
       key.sameAs &&
         `Same keys as \`${key.sameAs}\`${
           sectionOf.get(key.sameAs) === sectionOf.get(key.path)
             ? ""
-            : `, in ${SITE_URL}/${file(sectionOf.get(key.sameAs)!)}`
+            : `, in [\`${sectionOf.get(key.sameAs)}\`](${SITE_URL}/${file(sectionOf.get(key.sameAs)!)})`
         }.`,
     ]
       .filter(Boolean)
@@ -465,7 +467,7 @@ and \`<list>[].<key>\` is a key of each table in a list.`;
       file(key.path),
       [
         `# \`${key.path}\` in mise.toml`,
-        `Part of the mise.toml reference, ${SITE_URL}/configuration/reference.md, generated from ${SITE_URL}/schema/mise.json. ${conventions}`,
+        `Part of the [mise.toml reference](${SITE_URL}/configuration/reference.md), generated from ${SITE_URL}/schema/mise.json. ${conventions}`,
         `Type: ${about(key)}`,
         details(key),
         below(key).join("\n"),

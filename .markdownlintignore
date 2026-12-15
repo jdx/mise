@@ -5,6 +5,7 @@ CHANGELOG.md
 crates/vfox/embedded-plugins/
 docs/node_modules/
 docs/cli/watch.md
+docs/public/configuration/
 node_modules/
 test/
 /tasks.md
