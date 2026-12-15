@@ -59,6 +59,7 @@ pub fn declared_requests_from_config(config: &Config) -> Result<Vec<ServiceReque
 pub fn select_requests(
     declared: Vec<ServiceRequest>,
     names: &[String],
+    _defined: &[String],
 ) -> Result<Vec<ServiceRequest>> {
     match declared
         .into_iter()

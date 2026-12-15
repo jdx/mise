@@ -445,7 +445,8 @@ config. A name that `[bootstrap.services]` does not declare fails before
 anything changes. On macOS and Windows, where systemd units are not
 supported, naming your user services applies them from a config that also
 declares units for Linux; `apply` with no name refuses that config. When two
-entries name one unit, such as `docker` and `docker.service`, name both.
+entries name one unit, such as `docker` and `docker.service`, or a user
+service and an entry for the `dev.mise.<name>` unit it runs as, name both.
 
 `mise bootstrap status` and `mise bootstrap plan` list user services as
 `user-service:<name>`. `mise bootstrap status --json` includes each user
