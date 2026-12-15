@@ -1988,6 +1988,16 @@ impl Lock {
             ))
             .await?;
         }
+        // An install records the provenance it verified; `mise lock` checks the
+        // graphs it records the same way, so the first install leaves the
+        // lockfile as it is.
+        if run.setup.installed.is_none() {
+            Box::pin(lockfile::generate::record_npm_provenance(
+                &mut lockfile,
+                &graph_tools,
+            ))
+            .await?;
+        }
 
         // Prune stale versions AFTER provenance checks complete
         if !generate {

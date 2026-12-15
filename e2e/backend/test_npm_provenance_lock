@@ -30,6 +30,20 @@ TOML
   assert_succeed "mise -C $mode lock"
   assert_contains "cat $mode/mise.lock" 'repository = "github.com/sigstore/sigstore-js"'
 
+  # `mise lock` records the repository too, also for a version that is
+  # installed already, so the first install leaves its lockfile as it is.
+  # With provenance off it records none.
+  : >"$mode/mise.lock"
+  assert_succeed "MISE_NPM_PROVENANCE=0 mise -C $mode lock"
+  assert_not_contains "cat $mode/mise.lock" 'repository = '
+  : >"$mode/mise.lock"
+  assert_succeed "mise -C $mode lock"
+  assert_contains "cat $mode/mise.lock" 'repository = "github.com/sigstore/sigstore-js"'
+  cp "$mode/mise.lock" "$mode/mise.lock.locked"
+  assert_succeed "mise -C $mode uninstall npm:@sigstore/bundle@3.1.0"
+  assert_succeed "mise -C $mode install"
+  assert_succeed "diff $mode/mise.lock.locked $mode/mise.lock"
+
   # Old entries that pin the package to other repositories record a conflict.
   # Re-locking the requested release, which has a pin of its own, replaces
   # them, also under an alias config no longer names, and keeps the conflict
