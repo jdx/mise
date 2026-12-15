@@ -49,11 +49,12 @@ tar -C "$registry_tmpdir" -cf - registry | zstd -q -10 -c >"$registry_archive"
 # Load the archive the way a floating client does before publishing it. A bad
 # archive only makes clients warn and fall back to their baked-in registry, so
 # fail on that warning. Force warnings on: an inherited quiet setting or a log
-# level of error would hide it.
+# level of error would hide it. Set quiet off rather than unsetting it, so
+# `quiet = true` in a config file can't turn it back on.
 registry_check_cache="$registry_tmpdir/cache"
 mkdir -p "$registry_check_cache/mise-registry"
 cp "$registry_archive" "$registry_check_cache/mise-registry/registry.tar.zst"
-registry_check="$(env -u MISE_QUIET -u MISE_SILENT MISE_LOG_LEVEL=warn \
+registry_check="$(env MISE_QUIET=0 MISE_SILENT=0 MISE_LOG_LEVEL=warn \
 	MISE_CACHE_DIR="$registry_check_cache" MISE_REGISTRY_FLOATING=1 MISE_PREFER_OFFLINE=1 \
 	mise registry --json 2>&1 >/dev/null)"
 if grep -q 'floating mise registry' <<<"$registry_check"; then
