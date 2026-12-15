@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# A miserc.toml dotfile is not a config file: `dot apply --dry-run` must not
+# parse it as one (its `env` is a list) and warn.
+
+mkdir -p repo
+cd repo || exit 1
+cat <<'TOML' >mise.toml
+[dotfiles]
+"~/.config/mise/miserc.toml" = "miserc.toml"
+TOML
+cat <<'TOML' >miserc.toml
+env = ["personal"]
+TOML
+
+assert_not_contains "mise dot apply --dry-run 2>&1" "failed to parse config source"
