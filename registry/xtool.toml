@@ -1,8 +1,6 @@
 description = "Cross-platform Xcode replacement to build and deploy iOS apps with SwiftPM"
 os = ["linux", "macos"]
-# The Linux AppImage needs FUSE to mount itself; CI containers have none, so the
-# test extracts it instead
-test = { cmd = "env APPIMAGE_EXTRACT_AND_RUN=1 xtool --version", expected = "xtool {{version}}" }
+test = { cmd = "xtool --version", expected = "xtool {{version}}" }
 version_order = "semver"
 
 bins = ["xtool"]
