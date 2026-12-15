@@ -287,11 +287,27 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
-        // A killed orphan can briefly be a zombie before init reaps it.
-        let status = CmdLineRunner::new("/bin/ps")
-            .args(["-o", "stat=", "-p", &pid.to_string()])
-            .read()
-            .await;
-        assert!(status.is_err() || status.unwrap().trim().starts_with('Z'));
+        // `killpg` only queues the signal, so on a loaded machine the orphan
+        // can still be running when `ps` first looks. It sleeps for 30
+        // seconds, so one still alive well after the kill was never killed;
+        // the wait stays under the 2s per-test ceiling of the Mac runners. A
+        // killed orphan can also briefly be a zombie before init reaps it.
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        loop {
+            let status = CmdLineRunner::new("/bin/ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .read()
+                .await;
+            let stat = match status {
+                Err(_) => return,
+                Ok(stat) if stat.trim().starts_with('Z') => return,
+                Ok(stat) => stat,
+            };
+            assert!(
+                Instant::now() < deadline,
+                "orphan {pid} survived its parent: stat {stat:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }
