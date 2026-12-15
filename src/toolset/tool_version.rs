@@ -669,7 +669,10 @@ impl ToolVersion {
         let ToolRequest::Version { version, .. } = &self.request else {
             return false;
         };
-        if version != &self.version {
+        // `v7.6.0` and `7.6.0` name the same release, so a leading `v` does not
+        // make a pin fuzzy.
+        let bare = |v: &str| v.strip_prefix(['v', 'V']).unwrap_or(v).to_string();
+        if version != &self.version && bare(version) != bare(&self.version) {
             return false;
         }
         // `latest` and rolling channels are moving pointers. A backend may list
@@ -2490,6 +2493,10 @@ mod tests {
         // comparison, not a version parse.
         assert!(pinned("2026.9.9", "2026.9.9"));
         assert!(pinned("nightly-2026-09-15", "nightly-2026-09-15"));
+        // A leading `v` on either side still names the same release.
+        assert!(pinned("v2.0.1", "2.0.1"));
+        assert!(pinned("2.0.1", "v2.0.1"));
+        assert!(!pinned("v2", "2.0.1"));
 
         // Fuzzy requests let release age pick the version, so it still governs.
         assert!(!pinned("2", "2.0.1"));
