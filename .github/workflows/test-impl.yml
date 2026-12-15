@@ -511,6 +511,7 @@ jobs:
           - run: mise run test:crates-standalone
           - run: ./scripts/test-standalone.sh
           - run: ./scripts/test-check-glibc.sh
+          - run: ./scripts/test-registry-add-bins.sh
           # Online checks (action refs, known-vulnerable actions, impostor commits)
           # run here only; locally: JACTIONLINT_ONLINE=1 hk check --all
           # lint:clippy is skipped here: the Clippy steps below run the same

@@ -40,16 +40,8 @@ mise registry --json --hide-aliased |
 	jq -r '.[] | select(.bins | length > 0) | [.short, (.bins | tojson)] | @tsv' |
 	while IFS=$'\t' read -r short bins; do
 		registry_file="$registry_tmpdir/registry/$short.toml"
-		if [[ -f $registry_file ]] && ! grep -q '^bins[[:space:]]*=' "$registry_file"; then
-			# bins is a top-level key, so it must come before the first table
-			# header (such as [completions]); appended after one, it would
-			# belong to that table.
-			awk -v bins="bins = $bins" '
-				!done && /^[[:space:]]*\[/ { print bins; print ""; done = 1 }
-				{ print }
-				END { if (!done) { print ""; print bins } }
-			' "$registry_file" >"$registry_file.tmp"
-			mv "$registry_file.tmp" "$registry_file"
+		if [[ -f $registry_file ]]; then
+			./scripts/registry-add-bins.sh "$registry_file" "$bins"
 		fi
 	done
 tar -C "$registry_tmpdir" -cf - registry | zstd -q -10 -c >"$registry_archive"
