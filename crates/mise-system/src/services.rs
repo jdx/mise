@@ -102,11 +102,38 @@ pub fn status_requests_from_config(config: &Config) -> Result<Vec<ServiceRequest
     requests_from_config(config)
 }
 
-/// Inspects the requests an apply was narrowed to by name, which
-/// [`prepare_requests_from_config`] returned uninspected.
-pub fn inspect_selected(mut requests: Vec<ServiceRequest>) -> Result<Vec<ServiceRequest>> {
-    inspect_requests(&mut requests);
-    Ok(requests)
+/// Every entry of `[bootstrap.services]` that names a unit of the system or
+/// user manager, uninspected, for [`select_requests`] to narrow by name.
+pub fn declared_requests_from_config(config: &Config) -> Result<Vec<ServiceRequest>> {
+    prepare_requests_from_config(config)
+}
+
+/// The requests in `declared` that `names` selects, inspected. Two entries
+/// can name one unit (`docker` and `docker.service`), so selecting one of
+/// them without the other is refused: applying it would change the unit the
+/// other one declares.
+pub fn select_requests(
+    declared: Vec<ServiceRequest>,
+    names: &[String],
+) -> Result<Vec<ServiceRequest>> {
+    let (mut selected, rest): (Vec<_>, Vec<_>) = declared
+        .into_iter()
+        .partition(|request| names.contains(&request.name));
+    for request in &selected {
+        let shared = rest
+            .iter()
+            .find(|other| other.unit == request.unit && other.user == request.user);
+        if let Some(other) = shared {
+            bail!(
+                "bootstrap services '{}' and '{}' both manage {}; name both to apply it",
+                request.name,
+                other.name,
+                request.unit
+            );
+        }
+    }
+    inspect_requests(&mut selected);
+    Ok(selected)
 }
 
 pub fn inspect_requests(requests: &mut [ServiceRequest]) {
@@ -993,6 +1020,55 @@ mod tests {
         );
         assert!(normalize_unit_name("../docker").is_err());
         assert!(normalize_unit_name("--help").is_err());
+    }
+
+    #[test]
+    fn selecting_one_of_two_entries_for_a_unit_is_refused() {
+        let declared = || {
+            ["docker", "docker.service", "nginx"]
+                .into_iter()
+                .map(|name| {
+                    let mut request =
+                        ServiceRequest::from_toml(name.to_string(), Default::default()).unwrap();
+                    // inspected already, so the test starts no systemctl
+                    request.inspection = Some(ServiceInspection::Unavailable(String::new()));
+                    request
+                })
+                .collect::<Vec<_>>()
+        };
+        let names = |selected: Vec<ServiceRequest>| {
+            selected
+                .into_iter()
+                .map(|request| request.name)
+                .collect::<Vec<_>>()
+        };
+
+        let err = select_requests(declared(), &["docker".to_string()]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "bootstrap services 'docker' and 'docker.service' both manage docker.service; name both to apply it"
+        );
+        // the same unit name in the user manager is another unit
+        let mut split = declared();
+        split[1].user = true;
+        assert_eq!(
+            names(select_requests(split, &["docker".to_string()]).unwrap()),
+            ["docker"]
+        );
+        assert_eq!(
+            names(
+                select_requests(
+                    declared(),
+                    &["docker".to_string(), "docker.service".to_string()]
+                )
+                .unwrap()
+            ),
+            ["docker", "docker.service"]
+        );
+        assert_eq!(
+            names(select_requests(declared(), &["nginx".to_string()]).unwrap()),
+            ["nginx"]
+        );
     }
 
     #[test]

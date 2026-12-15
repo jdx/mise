@@ -8,14 +8,24 @@ pub use super::services_common::*;
 #[derive(Clone, Debug)]
 pub struct ServiceRequest {
     pub name: String,
+    /// A `scope = "user"` entry with no definition of its own, which manages
+    /// a unit of the systemd user manager.
+    existing_user_unit: bool,
 }
 
 pub fn prepare_requests_from_config(config: &Config) -> Result<Vec<ServiceRequest>> {
     reject_existing_user_units(config)?;
     Ok(compose_system_declarations(config)?
         .into_keys()
-        .map(|name| ServiceRequest { name })
+        .map(system_request)
         .collect())
+}
+
+fn system_request(name: String) -> ServiceRequest {
+    ServiceRequest {
+        name,
+        existing_user_unit: false,
+    }
 }
 
 pub fn requests_from_config(config: &Config) -> Result<Vec<ServiceRequest>> {
@@ -26,17 +36,44 @@ pub fn status_requests_from_config(config: &Config) -> Result<Vec<ServiceRequest
     prepare_requests_from_config(config)
 }
 
-/// The requests an apply was narrowed to by name. A system service among
-/// them is rejected as [`requests_from_config`] rejects a config that
-/// declares one; the system services left out are not this apply's concern.
-pub fn inspect_selected(requests: Vec<ServiceRequest>) -> Result<Vec<ServiceRequest>> {
-    if let Some(request) = requests.first() {
-        bail!(
+/// Every entry of `[bootstrap.services]` that names a systemd unit, for
+/// [`select_requests`] to narrow by name. None of them can be applied here,
+/// but unlike [`prepare_requests_from_config`] this rejects none either: an
+/// apply that names other services leaves these out.
+pub fn declared_requests_from_config(config: &Config) -> Result<Vec<ServiceRequest>> {
+    let system = compose_system_declarations(config)?;
+    let existing = compose_existing_user_unit_declarations(config)?;
+    Ok(system
+        .into_keys()
+        .map(system_request)
+        .chain(existing.into_keys().map(|name| ServiceRequest {
+            name,
+            existing_user_unit: true,
+        }))
+        .collect())
+}
+
+/// Fails when `names` selects one of `declared`, as [`requests_from_config`]
+/// fails for a config that declares one; otherwise there is nothing for the
+/// system side of the apply to do.
+pub fn select_requests(
+    declared: Vec<ServiceRequest>,
+    names: &[String],
+) -> Result<Vec<ServiceRequest>> {
+    match declared
+        .into_iter()
+        .find(|request| names.contains(&request.name))
+    {
+        Some(request) if request.existing_user_unit => bail!(
+            "managing an existing systemd user unit is only supported on Linux; set `command` on '{}' to define a user service",
+            request.name
+        ),
+        Some(request) => bail!(
             "bootstrap system services are only supported on Linux; '{}' is not a `scope = \"user\"` service",
             request.name
-        );
+        ),
+        None => Ok(vec![]),
     }
-    Ok(requests)
 }
 
 pub fn inspect_requests(_requests: &mut [ServiceRequest]) {}

@@ -5,7 +5,7 @@
 # test_bootstrap_restart_when, so the test can see which units were touched.
 
 if [[ "$(uname)" != "Linux" ]]; then
-  # System services exist only on Linux. Elsewhere an apply of everything
+  # systemd units exist only on Linux. Elsewhere an apply of everything
   # still refuses a config that declares one, and so does naming it, but
   # naming a user service applies that one.
   cat <<'EOF' >mise.toml
@@ -20,6 +20,19 @@ EOF
   assert_fail "mise bootstrap services apply --dry-run" "bootstrap system services are only supported on Linux"
   assert_fail "mise bootstrap services apply docker --dry-run" "bootstrap system services are only supported on Linux; 'docker' is not"
   assert_fail "mise bootstrap services apply nope --dry-run" "'nope' is not declared in [bootstrap.services]; declared: agent, docker"
+  assert_succeed "mise bootstrap services apply agent --dry-run"
+
+  # the same for a unit of the systemd user manager
+  cat <<'EOF' >mise.toml
+[bootstrap.services.pipewire]
+scope = "user"
+
+[bootstrap.services.agent]
+scope = "user"
+command = "/bin/sleep 300"
+EOF
+  assert_fail "mise bootstrap services apply --dry-run" "managing an existing systemd user unit is only supported on Linux"
+  assert_fail "mise bootstrap services apply pipewire --dry-run" "set \`command\` on 'pipewire' to define a user service"
   assert_succeed "mise bootstrap services apply agent --dry-run"
   exit 0
 fi
@@ -98,9 +111,12 @@ assert_fail "test -e $UNITS/dev.mise.other.service"
 assert_succeed "mise bootstrap services apply --yes"
 assert_succeed "test -f $UNITS/dev.mise.other.service"
 
-# Names select system-scope entries too. A unit that does not exist fails an
-# apply that includes it, and is left alone by one that names another service.
+# Names select the units mise does not define too: one of the systemd user
+# manager, then one of the system manager. A unit that does not exist fails
+# an apply that includes it, and is left alone by one that names another
+# service. Neither apply changes the host.
 missing="mise-bootstrap-missing-$$"
+cp mise.toml defined.toml
 cat <<EOF >>mise.toml
 
 [bootstrap.services.$missing]
@@ -111,3 +127,28 @@ EOF
 assert_fail "mise bootstrap services apply --yes" "refusing unsafe change"
 assert_fail "mise bootstrap services apply $missing --yes" "refusing unsafe change"
 assert_succeed "mise bootstrap services apply agent --yes"
+
+cp defined.toml mise.toml
+cat <<EOF >>mise.toml
+
+[bootstrap.services.$missing]
+state = "stopped"
+enabled = false
+EOF
+assert_fail "mise bootstrap services apply --yes" "refusing unsafe change"
+assert_fail "mise bootstrap services apply $missing --yes" "refusing unsafe change"
+assert_contains "mise bootstrap services apply $missing --dry-run --yes 2>&1" "manual action required"
+assert_not_contains "mise bootstrap services apply agent --dry-run --yes 2>&1" "$missing"
+assert_succeed "mise bootstrap services apply agent --yes"
+
+# Two entries can name one unit. Naming one of them would change the unit the
+# other declares, so that is refused; naming both is not.
+cat <<EOF >>mise.toml
+
+[bootstrap.services."$missing.service"]
+state = "stopped"
+enabled = false
+EOF
+assert_fail "mise bootstrap services apply $missing --dry-run" "bootstrap services '$missing' and '$missing.service' both manage $missing.service; name both to apply it"
+assert_contains "mise bootstrap services apply $missing $missing.service --dry-run --yes 2>&1" "manual action required"
+assert_succeed "mise bootstrap services apply agent --dry-run"

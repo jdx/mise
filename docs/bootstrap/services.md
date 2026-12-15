@@ -442,9 +442,10 @@ mise bootstrap services remove <name>     # remove an installed user service
 Naming services limits `apply`, and its `--dry-run`, to those entries: every
 other declared service is left as it is, whether or not it differs from the
 config. A name that `[bootstrap.services]` does not declare fails before
-anything changes. On macOS and Windows, where system services are not
+anything changes. On macOS and Windows, where systemd units are not
 supported, naming your user services applies them from a config that also
-declares system services for Linux; `apply` with no name refuses that config.
+declares units for Linux; `apply` with no name refuses that config. When two
+entries name one unit, such as `docker` and `docker.service`, name both.
 
 `mise bootstrap status` and `mise bootstrap plan` list user services as
 `user-service:<name>`. `mise bootstrap status --json` includes each user

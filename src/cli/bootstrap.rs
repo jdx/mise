@@ -5554,8 +5554,8 @@ impl BootstrapServicesApply {
     }
 
     /// The declared services `self.names` selects. Only those are inspected,
-    /// and where system services are unsupported only a named one is
-    /// rejected: the ones left out are not applied.
+    /// and where systemd units are unsupported only a named one is rejected:
+    /// the ones left out are not applied.
     fn named_requests(
         &self,
         config: &Config,
@@ -5563,16 +5563,18 @@ impl BootstrapServicesApply {
         Vec<system::services::ServiceRequest>,
         Vec<system::user_services::UserServiceRequest>,
     )> {
-        let mut requests = system::services::prepare_requests_from_config(config)?;
+        let requests = system::services::declared_requests_from_config(config)?;
         let mut user_requests = system::user_services::requests_from_config(config)?;
         let declared = requests
             .iter()
             .map(|request| request.name.as_str())
             .chain(user_requests.iter().map(|request| request.name.as_str()));
         check_declared_services(&self.names, declared)?;
-        requests.retain(|request| self.names.contains(&request.name));
         user_requests.retain(|request| self.names.contains(&request.name));
-        Ok((system::services::inspect_selected(requests)?, user_requests))
+        Ok((
+            system::services::select_requests(requests, &self.names)?,
+            user_requests,
+        ))
     }
 }
 
