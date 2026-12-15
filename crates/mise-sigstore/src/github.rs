@@ -153,7 +153,7 @@ pub(crate) async fn verify_github_attestation_sources_for_sha512_with_trust_root
     }
 
     let digest = ArtifactDigest::new(HashAlgorithm::Sha2512, sha512)
-        .map_err(|e| AttestationError::Verification(e.to_string()))?;
+        .map_err(|e| AttestationError::Verification(model::error_chain(&e)))?;
     verify_github_attestation_sources_with_trust_roots(
         Artifact::from_digest(digest),
         attestations,
@@ -178,7 +178,7 @@ pub async fn verify_forge_attestation_sources_for_sha512(
     }
 
     let digest = ArtifactDigest::new(HashAlgorithm::Sha2512, sha512)
-        .map_err(|e| AttestationError::Verification(e.to_string()))?;
+        .map_err(|e| AttestationError::Verification(model::error_chain(&e)))?;
     verify_sources(
         Artifact::from_digest(digest),
         attestations,

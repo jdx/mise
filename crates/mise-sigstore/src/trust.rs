@@ -132,13 +132,13 @@ fn tuf_http_client(credentials: Option<HeaderValue>) -> Result<reqwest::Client> 
             .timeout(Duration::from_secs(120))
             .user_agent(sigstore_verify::types::USER_AGENT)
     })
-    .map_err(|e| AttestationError::TrustRoot(e.to_string()))
+    .map_err(|e| AttestationError::TrustRoot(model::error_chain(&e)))
 }
 
 pub(crate) async fn production_trusted_root() -> Result<TrustedRoot> {
     TrustedRoot::from_tuf(select_tuf_config(current_tuf_mirror())?)
         .await
-        .map_err(|e| AttestationError::TrustRoot(e.to_string()))
+        .map_err(|e| AttestationError::TrustRoot(model::error_chain(&e)))
 }
 
 pub(crate) fn github_embedded_trusted_root() -> Result<TrustedRoot> {
@@ -148,7 +148,7 @@ pub(crate) fn github_embedded_trusted_root() -> Result<TrustedRoot> {
 pub(crate) async fn github_tuf_trusted_root() -> Result<TrustedRoot> {
     TrustedRoot::from_tuf(with_http_client(TufConfig::github(), None)?)
         .await
-        .map_err(|e| AttestationError::TrustRoot(e.to_string()))
+        .map_err(|e| AttestationError::TrustRoot(model::error_chain(&e)))
 }
 
 /// Per-process cache so we only fetch the Sigstore TUF root or parse the

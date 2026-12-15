@@ -102,7 +102,12 @@ pub(crate) fn verify_public_key_bundle(
         bundle,
         &ValidationOptions::new().with_require_inclusion_proof(true),
     )
-    .map_err(|e| AttestationError::Verification(format!("bundle validation failed: {e}")))?;
+    .map_err(|e| {
+        AttestationError::Verification(format!(
+            "bundle validation failed: {}",
+            model::error_chain(&e)
+        ))
+    })?;
 
     let scheme = match KeyAlgorithm::from_spki(public_key) {
         Ok(KeyAlgorithm::Ed25519) => SigningScheme::Ed25519,
@@ -142,7 +147,10 @@ pub(crate) fn verify_public_key_bundle(
                 verify_signature(public_key, artifact, &msg_sig.signature, scheme)
             }
             .map_err(|e| {
-                AttestationError::Verification(format!("signature verification failed: {e}"))
+                AttestationError::Verification(format!(
+                    "signature verification failed: {}",
+                    model::error_chain(&e)
+                ))
             })?;
         }
         SignatureContent::DsseEnvelope(envelope) => {
@@ -321,6 +329,10 @@ pub(crate) fn verify_raw_signature(
         }
     };
     let signature = SignatureBytes::from_bytes(signature);
-    verify_signature(public_key, artifact, &signature, scheme)
-        .map_err(|e| AttestationError::Verification(format!("signature verification failed: {e}")))
+    verify_signature(public_key, artifact, &signature, scheme).map_err(|e| {
+        AttestationError::Verification(format!(
+            "signature verification failed: {}",
+            model::error_chain(&e)
+        ))
+    })
 }

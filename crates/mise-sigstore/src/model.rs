@@ -39,21 +39,42 @@ pub enum AttestationError {
     TrustRoot(String),
 }
 
+/// Render an error with its causes, as `outer: cause: root cause`.
+///
+/// sigstore-rust keeps the detail of an error (the URL that failed, the
+/// HTTP status, the certificate field that did not match) in its source
+/// chain, so `to_string()` alone shows only a summary such as "TUF
+/// repository load failed". A cause whose text the message already ends
+/// with (a `{0}`-style variant) is not repeated.
+pub(crate) fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut message = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        let cause_message = cause.to_string();
+        if !cause_message.is_empty() && !message.ends_with(&cause_message) {
+            message.push_str(": ");
+            message.push_str(&cause_message);
+        }
+        source = cause.source();
+    }
+    message
+}
+
 impl From<sigstore_verify::Error> for AttestationError {
     fn from(err: sigstore_verify::Error) -> Self {
-        AttestationError::Sigstore(err.to_string())
+        AttestationError::Sigstore(error_chain(&err))
     }
 }
 
 impl From<sigstore_verify::types::Error> for AttestationError {
     fn from(err: sigstore_verify::types::Error) -> Self {
-        AttestationError::Sigstore(err.to_string())
+        AttestationError::Sigstore(error_chain(&err))
     }
 }
 
 impl From<sigstore_verify::trust_root::Error> for AttestationError {
     fn from(err: sigstore_verify::trust_root::Error) -> Self {
-        AttestationError::Sigstore(err.to_string())
+        AttestationError::Sigstore(error_chain(&err))
     }
 }
 
