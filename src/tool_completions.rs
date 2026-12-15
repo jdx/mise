@@ -169,6 +169,7 @@ pub(crate) async fn script(
     };
     let line = CommandLine {
         run,
+        env: declared.decl.env(),
         source: &source,
         registry: false,
     };
@@ -205,6 +206,7 @@ pub(crate) async fn registry_script(
     };
     let line = CommandLine {
         run: completion.run,
+        env: None,
         source: "mise's registry",
         registry: true,
     };
@@ -235,6 +237,9 @@ pub fn is_no_script(err: &eyre::Report) -> bool {
 struct CommandLine<'a> {
     /// The command line, in which `{shell}` stands for the shell.
     run: &'a str,
+    /// The environment variables set for it alone, in whose values `{shell}` stands for
+    /// the shell.
+    env: Option<&'a BTreeMap<String, String>>,
     /// Where it is written, for messages.
     source: &'a str,
     /// Whether it is the registry's, which has to print what `mise test-tool` holds it
@@ -257,13 +262,15 @@ async fn generate(
 ) -> Result<String> {
     let CommandLine {
         run,
+        env,
         source,
         registry,
     } = *line;
     let argv = argv(run, shell)
         .wrap_err_with(|| format!("the completion of {command} in {source} is not a command"))?;
+    let declared_env = declared_env(env, shell);
     let path = executable(config, backend, tv, command, &argv, source).await?;
-    let cache = cache_path(tv, command, shell, &argv, &path);
+    let cache = cache_path(tv, command, shell, &argv, &declared_env, &path);
     let _generating = crate::packslip::lock_generation(&cache).await;
     // An empty entry is what an interrupted generation leaves behind, not a completion.
     // Nor is one a config's command line cached that the registry would not have taken:
@@ -274,14 +281,16 @@ async fn generate(
     {
         return Ok(cached);
     }
-    let script = print(tv, &path, &argv, &tools_on_path(config).await)
-        .await
-        .wrap_err_with(|| {
-            format!(
-                "`{}`, the completion of {command} in {source}, printed no script",
-                argv.join(" ")
-            )
-        })?;
+    // The declaration has the last word over what mise adds, as it was written for this
+    // command.
+    let mut env = tools_on_path(config).await;
+    env.extend(declared_env);
+    let script = print(tv, &path, &argv, &env).await.wrap_err_with(|| {
+        format!(
+            "`{}`, the completion of {command} in {source}, printed no script",
+            argv.join(" ")
+        )
+    })?;
     // The registry's command line is the one the latest release takes. An older version
     // may not know it, and some print something else and exit 0, which must not be
     // cached or read by the shell as a completion script.
@@ -483,22 +492,38 @@ fn argv(run: &str, shell: &str) -> Result<Vec<String>> {
         .collect())
 }
 
+/// The environment variables `env` declares for a command line, with `{shell}` replaced in
+/// each value.
+fn declared_env(env: Option<&BTreeMap<String, String>>, shell: &str) -> BTreeMap<String, String> {
+    env.into_iter()
+        .flatten()
+        .map(|(key, value)| (key.clone(), value.replace("{shell}", shell)))
+        .collect()
+}
+
 /// Where the script `argv` printed is kept: in the cache of the tool version, which an
-/// install of that version clears. The name carries the command line and the executable's
-/// size and modification time, so a changed declaration, or a tool that was rebuilt or
-/// updated itself in place, is asked again.
+/// install of that version clears. The name carries the command line, the environment it
+/// declares, and the executable's size and modification time, so a changed declaration, or
+/// a tool that was rebuilt or updated itself in place, is asked again.
 fn cache_path(
     tv: &ToolVersion,
     command: &str,
     shell: &str,
     argv: &[String],
+    env: &BTreeMap<String, String>,
     executable: &Path,
 ) -> PathBuf {
     let stamp = executable
         .metadata()
         .ok()
         .map(|meta| (meta.len(), meta.modified().ok()));
-    let key = crate::hash::hash_to_str(&(argv, executable, stamp));
+    // Without declared variables the key is the one mise used before they existed, so
+    // the scripts it cached are still found.
+    let key = if env.is_empty() {
+        crate::hash::hash_to_str(&(argv, executable, stamp))
+    } else {
+        crate::hash::hash_to_str(&(argv, env, executable, stamp))
+    };
     tv.cache_path()
         .join("completions")
         .join(format!("{command}.{shell}.{key}.completion"))
@@ -525,6 +550,16 @@ mod tests {
         );
         assert!(argv("  ", "zsh").is_err());
         assert!(argv("tool 'unclosed", "zsh").is_err());
+    }
+
+    #[test]
+    fn shell_is_replaced_in_declared_environment_values() {
+        let env = BTreeMap::from([("_APM_COMPLETE".to_string(), "{shell}_source".to_string())]);
+        assert_eq!(
+            declared_env(Some(&env), "zsh"),
+            BTreeMap::from([("_APM_COMPLETE".to_string(), "zsh_source".to_string())])
+        );
+        assert!(declared_env(None, "zsh").is_empty());
     }
 
     #[test]
