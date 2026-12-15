@@ -24,6 +24,10 @@ pub struct SetOptions {
     /// The branch asked for; `None` takes the repository's own default branch.
     pub branch: Option<String>,
     pub mode: SyncMode,
+    /// Whether the user chose `mode` for this connection (`--sync`, or the
+    /// prompt's answer) instead of taking the `history.sync` setting. A
+    /// chosen mode is written beside the origin whatever the setting says.
+    pub mode_chosen: bool,
 }
 
 /// The connected repository's fetched branch while another is previewed.
@@ -213,10 +217,14 @@ async fn set_inner(
     let mut status = run::read_status(state_dir)?;
     *accepted = true;
 
-    // the mode is recorded only when it differs from what the settings
-    // say, so `mise settings set history.sync …` keeps working afterwards
-    let mode =
-        (opts.mode.as_str() != mise_settings::Settings::get().history.sync).then_some(opts.mode);
+    // A mode the user chose is recorded beside the origin even when the
+    // settings already say it: the file that says so may be another one (a
+    // `conf.d` drop-in, say), and removing that file later must not change
+    // the mode of this connection. `mise settings set history.sync …` writes
+    // the same file, so it keeps working afterwards. A mode taken from the
+    // settings is theirs to keep.
+    let differs = opts.mode.as_str() != mise_settings::Settings::get().history.sync;
+    let mode = (opts.mode_chosen || differs).then_some(opts.mode);
     write_config(&opts.url, &branch, mode)?;
     // another repository or branch starts from a clean slate: the previous
     // one's per-path state, pending changes, and conflicts would read its
@@ -234,9 +242,14 @@ async fn set_inner(
     status.adopted = repo_state == RepoState::Unmarked || status.adopted;
     run::write_status(state_dir, &status)?;
     info!(
-        "history: connected {} ({}); [history.origin] written to {}",
+        "history: connected {} ({}); {} written to {}",
         opts.url,
         opts.mode.as_str(),
+        if mode.is_some() {
+            "[history.origin] and history.sync"
+        } else {
+            "[history.origin]"
+        },
         display_path(origin_file()?)
     );
 
