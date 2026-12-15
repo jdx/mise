@@ -29,12 +29,14 @@ pub use vfox::InstallResult;
 pub use vfox::TerminalLock;
 pub use vfox::Vfox;
 
+pub use extract::set_extract_max_ratio;
 pub use http::{cancel_http_requests, set_http_timeout};
 
 mod config;
 mod context;
 pub mod embedded_plugins;
 mod error;
+mod extract;
 mod hook_dependencies;
 mod hooks;
 mod http;
