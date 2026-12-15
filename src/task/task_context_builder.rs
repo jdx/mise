@@ -447,6 +447,7 @@ impl TaskContextBuilder {
             && task.inherited_env.0.is_empty()
             && task.overlay_env.is_empty()
             && task.tools.is_empty()
+            && task.enable_tools.is_none()
         {
             let cache = self
                 .env_resolution_cache
@@ -610,6 +611,7 @@ impl TaskContextBuilder {
             && task.inherited_env.0.is_empty()
             && task.overlay_env.is_empty()
             && task.tools.is_empty()
+            && task.enable_tools.is_none()
         {
             let mut cache = self
                 .env_resolution_cache

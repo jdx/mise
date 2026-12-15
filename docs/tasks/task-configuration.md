@@ -43,7 +43,7 @@ experimental = true
 | [Command](#command)                                       | [`run`](#run), [`run_windows`](/tasks/task-configuration.html#run-windows), [`file`](#file), [`shell`](#shell), [`dir`](#dir), [`usage`](#usage), [`raw_args`](/tasks/task-configuration.html#raw-args), [`extends`](#extends) |
 | [Description and visibility](#description-and-visibility) | [`description`](#description), [`alias`](#alias), [`tags`](#tags), [`hide`](#hide), [`confirm`](#confirm)                                                                                                                      |
 | [Ordering](#ordering)                                     | [`depends`](#depends), [`depends_post`](/tasks/task-configuration.html#depends-post), [`wait_for`](/tasks/task-configuration.html#wait-for), [`daemons`](/tasks/task-configuration.html#daemons)                               |
-| [Environment and tools](#environment-and-tools)           | [`env`](#env), [`vars`](#task-vars), [`secrets`](/tasks/task-configuration.html#secrets), [`tools`](#tools)                                                                                                                    |
+| [Environment and tools](#environment-and-tools)           | [`env`](#env), [`vars`](#task-vars), [`secrets`](/tasks/task-configuration.html#secrets), [`tools`](#tools), [`enable_tools`](/tasks/task-configuration.html#enable-tools)                                                     |
 | [Skipping work](#skipping-work)                           | [`skip_if`](/tasks/task-configuration.html#skip-if), [`sources`](#sources), [`outputs`](#outputs), [`watch`](#watch), [`cache`](/tasks/task-configuration.html#cache)                                                          |
 | [Execution](#execution)                                   | [`timeout`](#timeout), [`retry`](/tasks/task-configuration.html#retry), [`shard`](/tasks/task-configuration.html#shard), [`lock`](#lock), [`raw`](#raw), [`interactive`](#interactive)                                         |
 | [Output](#output-properties)                              | [`output`](#output), [`quiet`](#quiet), [`silent`](#silent)                                                                                                                                                                    |
@@ -719,6 +719,42 @@ or installing its tools.
 Run `mise install --include-task-tools` to install the tools of every task in
 the current scope without running any task. Use it to prepare CI caches or
 container images; add `--monorepo` to include every configured monorepo root.
+
+### `enable_tools`
+
+- **Type**: `string[]`
+
+Run the task with only these tools of the config, instead of every tool in
+`[tools]`. The others are not on the task's `PATH` and are not part of its
+[cache key](/tasks/caching.html#what-goes-into-the-cache-key), so a new version
+of a tool the task does not use leaves its cached result valid. The file that
+defines a task is part of its key as well, so this needs the versions in
+another file, such as a `conf.d` file or `.tool-versions`.
+
+```mise-toml
+[tools]
+go = "1.25"
+shellcheck = "0.11.0"
+
+[tasks.lint-shell]
+enable_tools = ["shellcheck"]
+run = "shellcheck scripts/*.sh"
+```
+
+The versions still come from `[tools]`. The task's own [`tools`](#tools),
+including the tools of its [`matrix`](/tasks/task-configuration.html#matrix), are always included, as are
+tools given with `mise run --tool`, and a version given there overrides the
+config's. Name each tool as `[tools]` does: `shellcheck` does not match a tool listed as
+`aqua:koalaman/shellcheck`, and mise warns about a name that matches none. Names
+otherwise match as they do in the
+[`enable_tools` setting](/configuration/settings.html#enable_tools), which this
+narrows further: a tool the setting leaves out stays out. A tool that another
+backend runs on, such as `node` for `npm:prettier`, has to be listed too. The
+option does not apply to the task's dependencies.
+
+Only the tools mise adds to the task's `PATH` are narrowed. A tool already on
+the `PATH` mise inherits, or reachable through mise's shims, can still run, and
+it is not part of the key.
 
 ### `matrix` <Badge type="warning" text="experimental" />
 

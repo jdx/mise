@@ -343,7 +343,9 @@ that is changed and then restored during the run is accepted too.
   `task_config.global_env`.
 - The mise variables the task can see, from `[vars]` and the task's `vars`.
 - The output of each `cache.command_inputs` command.
-- The resolved tool versions.
+- The resolved tool versions, of only the tools a task's
+  [`enable_tools`](/tasks/task-configuration.html#enable-tools) names when it
+  sets it.
 - The cache keys of cached dependencies.
 - The operating system and architecture.
 - For a task that runs in the [derived sandbox](#cache-sandbox), a marker and

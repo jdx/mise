@@ -76,6 +76,7 @@ mod task_source_gitignore;
 pub(crate) mod task_sources;
 pub(crate) mod task_template;
 pub mod task_tool_installer;
+pub(crate) mod task_tool_scope;
 // Some graph traversal APIs are currently consumed only by tests and follow-up
 // workspace-task features.
 #[allow(dead_code)]
@@ -532,6 +533,9 @@ pub struct Task {
     /// Orthogonal to `quiet`/`silent` verbosity; see [`TaskOutput`].
     pub output: Option<TaskOutput>,
     pub tools: IndexMap<String, TaskToolValue>,
+    /// The project tools the task runs with, besides its own `tools`; `None` for all of them.
+    /// See `task_tool_scope`.
+    pub enable_tools: Option<Vec<String>>,
     /// [experimental] Tool versions to run the task with, one run per combination.
     pub matrix: IndexMap<String, Vec<String>>,
     /// The combination of `matrix` versions this copy of the task runs with, set on the
@@ -3833,6 +3837,9 @@ impl Task {
         for (k, v) in other.tools {
             self.tools.insert(k, v);
         }
+        if other.enable_tools.is_some() {
+            self.enable_tools = other.enable_tools;
+        }
         if !other.matrix.is_empty() {
             self.matrix = other.matrix;
         }
@@ -4790,6 +4797,7 @@ impl Task {
             silent: decl.silent.unwrap_or_default(),
             output: decl.output,
             tools: decl.tools,
+            enable_tools: decl.enable_tools,
             matrix: decl.matrix,
             usage: decl.usage,
             timeout: decl.timeout,
@@ -4882,6 +4890,7 @@ impl Default for Task {
             config_precedence: usize::MAX,
             quiet: false,
             tools: Default::default(),
+            enable_tools: None,
             matrix: Default::default(),
             matrix_cell: None,
             usage: "".to_string(),

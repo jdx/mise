@@ -27,6 +27,7 @@ use crate::task::task_source_checker::{
     sources_are_fresh, task_cwd, unkeyed_dependency_inputs,
 };
 use crate::task::task_sources::TaskOutputsExt;
+use crate::task::task_tool_scope;
 use crate::task::workspace::git::WorkspaceGitRevisions;
 use crate::task::{
     Deps, FailedTasks, GetMatchingExt, Task, TaskCacheAudit, TaskCacheMode, TaskCacheOutput,
@@ -3916,10 +3917,11 @@ impl TaskExecutor {
         } else {
             task.cf(config)
         };
-        let toolset = self
+        let mut toolset = self
             .context_builder
             .build_toolset_for_task(config, task, task_cf, &tools)
             .await?;
+        task_tool_scope::apply(config, task, &tools, &mut toolset);
         trace!(
             "task {} ToolsetBuilder::build took {}ms",
             task.name,
