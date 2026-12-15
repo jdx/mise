@@ -22,11 +22,13 @@ use base64::Engine as _;
 use miette::miette;
 
 use crate::backend::npm_registry;
-use crate::config::Settings;
+use crate::config::{Config, Settings};
 use crate::github::sigstore::{Attestation, verify_forge_attestation_sources_for_sha512};
 use crate::http::HTTP;
 
 pub(crate) struct NpmProvenanceVerifier {
+    /// The config the install runs under, whose `[env]` picks the registry.
+    config: Arc<Config>,
     package: String,
     /// The repository `mise.lock` pins the package to, if it does.
     pinned: Option<String>,
@@ -34,8 +36,9 @@ pub(crate) struct NpmProvenanceVerifier {
 }
 
 impl NpmProvenanceVerifier {
-    pub(crate) fn new(package: &str, pinned: Option<&str>) -> Arc<Self> {
+    pub(crate) fn new(config: &Arc<Config>, package: &str, pinned: Option<&str>) -> Arc<Self> {
         Arc::new(Self {
+            config: config.clone(),
             package: package.to_string(),
             pinned: pinned.map(str::to_string),
             verified: Mutex::new(None),
@@ -53,7 +56,7 @@ impl InstallProvenanceVerifier for NpmProvenanceVerifier {
     fn verify(&self, packages: Vec<InstallProvenanceSubject>) -> InstallProvenanceFuture<'_> {
         Box::pin(async move {
             for subject in packages.iter().filter(|s| s.name == self.package) {
-                let repository = verify_subject(subject, self.pinned.as_deref())
+                let repository = verify_subject(&self.config, subject, self.pinned.as_deref())
                     .await
                     .map_err(|e| miette!("{e:#}"))?;
                 if let (Some(repository), Ok(mut verified)) = (repository, self.verified.lock()) {
@@ -132,11 +135,12 @@ fn unverified(
 /// Verifies `subject`'s provenance and returns the repository it was built
 /// from, or `None` when there is none to verify and nothing pins one.
 async fn verify_subject(
+    config: &Arc<Config>,
     subject: &InstallProvenanceSubject,
     pinned: Option<&str>,
 ) -> eyre::Result<Option<String>> {
     let (name, version) = (&subject.name, &subject.version);
-    let registry = npm_registry::package_registry(name).await?;
+    let registry = npm_registry::package_registry(config, name).await?;
     let public = npm_registry::is_public_registry(&registry);
     // Another registry is asked only when it is listed as a mirror of the
     // public one, or when the lockfile pins a repository: that install fails
@@ -159,7 +163,7 @@ async fn verify_subject(
     let fetched = if public {
         HTTP.get_text(&url).await
     } else {
-        npm_registry::get_text_for_package(name, &url).await
+        npm_registry::get_text_for_package(config, name, &url).await
     };
     let body = match fetched {
         Ok(body) => body,

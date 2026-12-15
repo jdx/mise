@@ -1377,11 +1377,12 @@ impl Backend for NPMBackend {
     /// package of the same name, so it has no known advisory source.
     async fn advisory_queries(&self, tv: &ToolVersion) -> Vec<crate::audit::AdvisoryQuery> {
         let name = self.tool_name();
-        if !npm_registry::is_public_registry(
-            &npm_registry::package_registry(&name)
+        if !npm_registry::is_public_registry(&match Config::get().await {
+            Ok(config) => npm_registry::package_registry(&config, &name)
                 .await
                 .unwrap_or_default(),
-        ) {
+            Err(_) => String::new(),
+        }) {
             return vec![];
         }
         crate::audit::queries_for(&self.get_type(), &name, &tv.version)
@@ -1457,7 +1458,7 @@ impl Backend for NPMBackend {
                 .collect::<BTreeMap<_, _>>();
             return Ok(Some(crate::hash::hash_to_str(&(env, npmrcs))));
         }
-        let registry = npm_registry::package_registry(&self.tool_name()).await?;
+        let registry = npm_registry::package_registry(config, &self.tool_name()).await?;
         Ok((!npm_registry::is_public_registry(&registry)).then_some(registry))
     }
 
@@ -1507,7 +1508,7 @@ impl Backend for NPMBackend {
         // for version metadata. User .npmrc and NPM_CONFIG_* registry/auth
         // settings still apply via aube-registry's config loader.
         timeout::run_with_timeout_async(
-            async || npm_registry::list_versions(&self.tool_name()).await,
+            async || npm_registry::list_versions(config, &self.tool_name()).await,
             Settings::get().fetch_remote_versions_timeout(),
         )
         .await
@@ -1617,7 +1618,7 @@ impl Backend for NPMBackend {
                             if Settings::get().npm.shell_out {
                                 return this.latest_dist_tag_npm_view(config).await;
                             }
-                            npm_registry::latest_dist_tag(&this.tool_name()).await
+                            npm_registry::latest_dist_tag(config, &this.tool_name()).await
                         },
                         |_| !may_be_stale || !fetched.load(std::sync::atomic::Ordering::Relaxed),
                     )
@@ -1824,7 +1825,7 @@ impl Backend for NPMBackend {
         match package_manager {
             NpmPackageManager::Auto => unreachable!("auto package manager should be resolved"),
             NpmPackageManager::Aube => {
-                let verifier = self.provenance_verifier(&tv);
+                let verifier = self.provenance_verifier(&ctx.config, &tv);
                 let install_path = tv.install_path();
                 let receipt = bound_node_receipt(&install_path);
                 if receipt.exists() {
@@ -2233,7 +2234,8 @@ impl NPMBackend {
         let archive = download_dir.join("package.tgz");
         ctx.pr
             .set_message(format!("download {}@{}", self.tool_name(), tv.version));
-        npm_registry::download_tarball(&self.tool_name(), &tv.version, &archive).await?;
+        npm_registry::download_tarball(&ctx.config, &self.tool_name(), &tv.version, &archive)
+            .await?;
         ctx.pr
             .set_message(format!("verify {}@{}", self.tool_name(), tv.version));
         crate::hash::ensure_checksum(&archive, digest, Some(ctx.pr.as_ref()), algorithm)?;
@@ -2881,9 +2883,14 @@ impl NPMBackend {
 
     /// The verifier for an install with provenance on, pinned to the
     /// repository the lockfile records for the tool.
-    fn provenance_verifier(&self, tv: &ToolVersion) -> Option<Arc<NpmProvenanceVerifier>> {
+    fn provenance_verifier(
+        &self,
+        config: &Arc<Config>,
+        tv: &ToolVersion,
+    ) -> Option<Arc<NpmProvenanceVerifier>> {
         Self::provenance_enabled().then(|| {
             NpmProvenanceVerifier::new(
+                config,
                 &self.tool_name(),
                 tv.npm_provenance.as_ref().map(|p| p.repository.as_str()),
             )

@@ -65,8 +65,9 @@ pub(crate) async fn scoped_env(config: &Arc<Config>) -> Result<Vec<(String, Stri
     Ok(env)
 }
 
-/// The registry setup for the current directory's config: the npm registry
-/// config and the HTTP client built from it.
+/// The registry setup for `config`'s environment: the npm registry config and
+/// the HTTP client built from it. A caller passes the config its install runs
+/// under, so a lookup and the install it feeds see the same `[env]`.
 ///
 /// Registry URLs, scoped registries, and auth come from the environment above
 /// and the user's `~/.npmrc`; the neutral project dir keeps a cwd `.npmrc` out
@@ -77,8 +78,8 @@ pub(crate) async fn scoped_env(config: &Arc<Config>) -> Result<Vec<(String, Stri
 /// cache, `prefer_offline()` serves the cache and only falls back to the
 /// network on a miss. (Offline state is set from the CLI/env at startup, so
 /// resolving it once at client construction is sufficient.)
-async fn context() -> Result<Arc<RegistryContext>> {
-    let env = scoped_env(&Config::get().await?).await?;
+async fn context(config: &Arc<Config>) -> Result<Arc<RegistryContext>> {
+    let env = scoped_env(config).await?;
     let key = crate::hash::hash_to_str(&env);
     if let Some(found) = CONTEXTS.lock().unwrap().get(&key) {
         return Ok(found.clone());
@@ -145,8 +146,8 @@ fn meta_dir() -> PathBuf {
 /// Fetch the full packument for `name`, honoring the configured registry and
 /// on-disk cache. The full (non-corgi) route is used so the `time` map is
 /// present for release-date / `minimum_release_age` filtering.
-async fn fetch_packument(name: &str) -> Result<aube_registry::Packument> {
-    Ok(context()
+async fn fetch_packument(config: &Arc<Config>, name: &str) -> Result<aube_registry::Packument> {
+    Ok(context(config)
         .await?
         .client()?
         .fetch_packument_with_time_cached(name, &meta_dir())
@@ -166,8 +167,8 @@ fn all_versions_deprecated(packument: &aube_registry::Packument) -> bool {
 /// sorted to match the order `npm view versions` produced — prefix resolution
 /// (e.g. `npm:@angular/cli@19`) depends on it. Anything unparseable keeps a
 /// stable position at the end.
-pub(crate) async fn list_versions(name: &str) -> Result<Vec<VersionInfo>> {
-    let packument = fetch_packument(name).await?;
+pub(crate) async fn list_versions(config: &Arc<Config>, name: &str) -> Result<Vec<VersionInfo>> {
+    let packument = fetch_packument(config, name).await?;
     let all_versions_deprecated = all_versions_deprecated(&packument);
     let versions = packument.versions.iter().filter_map(|(version, metadata)| {
         (all_versions_deprecated || metadata.deprecated.is_none()).then_some(version)
@@ -200,8 +201,8 @@ fn sort_versions<'a>(versions: impl Iterator<Item = &'a String>) -> Vec<&'a Stri
 }
 
 /// Resolve the `latest` dist-tag for a package, if the registry publishes one.
-pub(crate) async fn latest_dist_tag(name: &str) -> Result<Option<String>> {
-    let packument = fetch_packument(name).await?;
+pub(crate) async fn latest_dist_tag(config: &Arc<Config>, name: &str) -> Result<Option<String>> {
+    let packument = fetch_packument(config, name).await?;
     let all_versions_deprecated = all_versions_deprecated(&packument);
     Ok(packument
         .dist_tags
@@ -221,7 +222,7 @@ pub(crate) async fn latest_dist_tag(name: &str) -> Result<Option<String>> {
 /// metadata and tarball requests.
 pub(crate) async fn search_tools(query: &str, limit: usize) -> Result<Vec<vfox::BackendTool>> {
     let timeout = Settings::get().fetch_remote_versions_timeout();
-    Ok(context()
+    Ok(context(&Config::get().await?)
         .await?
         .client()?
         .search_packages(query, limit, timeout)
@@ -242,7 +243,7 @@ pub(crate) async fn search_registry(query: &str) -> Result<String> {
     } else {
         query.to_string()
     };
-    Ok(context()
+    Ok(context(&Config::get().await?)
         .await?
         .config
         .registry_for(&routing_name)
@@ -250,8 +251,8 @@ pub(crate) async fn search_registry(query: &str) -> Result<String> {
 }
 
 /// The registry `.npmrc` and `NPM_CONFIG_*` route metadata queries for `name` to.
-pub(crate) async fn package_registry(name: &str) -> Result<String> {
-    Ok(context().await?.config.registry_for(name).to_string())
+pub(crate) async fn package_registry(config: &Arc<Config>, name: &str) -> Result<String> {
+    Ok(context(config).await?.config.registry_for(name).to_string())
 }
 
 /// Whether `registry` is the public npm registry, whose lists the versions
@@ -277,9 +278,13 @@ fn is_listed_registry(registry: &str, listed: &[String]) -> bool {
 /// and credentials it gives that registry, as aube sends its metadata and
 /// tarball requests. An HTTP error status is returned as the
 /// [`reqwest::Error`] that carries it.
-pub(crate) async fn get_text_for_package(name: &str, url: &str) -> Result<String> {
+pub(crate) async fn get_text_for_package(
+    config: &Arc<Config>,
+    name: &str,
+    url: &str,
+) -> Result<String> {
     eyre::ensure!(!Settings::get().offline(), "offline mode is enabled");
-    let context = context().await?;
+    let context = context(config).await?;
     let response = context
         .client()?
         .authed_request_for_package(
@@ -299,8 +304,13 @@ pub(crate) async fn get_text_for_package(name: &str, url: &str) -> Result<String
 
 /// Download the exact npm registry tarball for a package version, honoring
 /// user npm registry and authentication configuration.
-pub(crate) async fn download_tarball(name: &str, version: &str, path: &Path) -> Result<()> {
-    let context = context().await?;
+pub(crate) async fn download_tarball(
+    config: &Arc<Config>,
+    name: &str,
+    version: &str,
+    path: &Path,
+) -> Result<()> {
+    let context = context(config).await?;
     let client = context.client()?;
     let metadata = client.fetch_single_version_metadata(name, version).await?;
     let dist = metadata
