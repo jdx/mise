@@ -281,8 +281,8 @@ async fn generate(
     {
         return Ok(cached);
     }
-    // The declaration has the last word over what mise adds, as it was written for this
-    // command.
+    // Config refuses a declared PATH, so these add to what mise sets and replace nothing
+    // of it.
     let mut env = tools_on_path(config).await;
     env.extend(declared_env);
     let script = print(tv, &path, &argv, &env).await.wrap_err_with(|| {

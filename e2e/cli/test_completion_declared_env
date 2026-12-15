@@ -65,4 +65,15 @@ cat >mise.toml <<'EOF'
 [completions]
 clicky = { run = "clicky", env = { "A=B" = "x" } }
 EOF
-assert_fail "mise completion bash --tool clicky" 'holds no `=` or NUL'
+assert_fail "mise completion bash --tool clicky" "is not empty and holds no"
+
+# So is PATH, which mise sets for the command, in any spelling.
+# schema: invalid
+cat >mise.toml <<'EOF'
+[tools]
+"http:clicky" = "1.0.0"
+
+[completions]
+clicky = { run = "clicky", env = { Path = "/elsewhere" } }
+EOF
+assert_fail "mise completion bash --tool clicky" "mise sets PATH"

@@ -172,7 +172,8 @@ apm = { run = "apm", env = { _APM_COMPLETE = "{shell}_source" }, shells = ["bash
 
 `run` still starts with the tool's own executable; a variable is not set by
 running `env`. A variable in `env` replaces one of the same name in the
-environment mise runs the command in.
+environment mise runs the command in. `PATH` is the exception: mise sets it for
+the command, so `env` cannot.
 
 `false` turns a command's completions off, whether a parent config declares
 them or a packslip release ships them:
