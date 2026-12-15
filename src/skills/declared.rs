@@ -328,10 +328,18 @@ impl Declaration {
     /// fetched skill needs no network until its entry changes. Each entry of
     /// each config file remembers its own: what another resolved, perhaps under
     /// other settings, is not this one's choice.
+    ///
+    /// The config file is named the same way however it was found: the global
+    /// config is found under `$HOME` from most directories, but under the real
+    /// path of a linked home from inside it.
     fn resolution_file(&self) -> PathBuf {
+        self.resolution_file_of(&config_key(&self.config))
+    }
+
+    fn resolution_file_of(&self, config: &Path) -> PathBuf {
         let key = format!(
             "{}\0{}\0{}\0{}",
-            self.config.display(),
+            config.display(),
             self.name,
             match &self.decl.version {
                 // no ref holds a `:`, so a version is never taken for one
@@ -356,7 +364,32 @@ impl Declaration {
         {
             return Some(Pin::of(git_ref.to_ascii_lowercase()));
         }
-        Pin::parse(&file::read_to_string(self.resolution_file()).ok()?)
+        let path = self.resolution_file();
+        if let Ok(record) = file::read_to_string(&path) {
+            return Pin::parse(&record);
+        }
+        self.resolved_as_found(&path)
+    }
+
+    /// What an older mise remembered under the config path as it found it
+    /// then, which is a different file when a link is resolved in it. The
+    /// record is copied to `path`, unless another run is writing there.
+    fn resolved_as_found(&self, path: &Path) -> Option<Pin> {
+        crate::remove_by!("2027.12.0", "skill-resolution-config-as-found");
+        let (found, record) = config_spellings(&self.config)
+            .into_iter()
+            .map(|config| self.resolution_file_of(&config))
+            .filter(|found| found != path)
+            .find_map(|found| Some((found.clone(), file::read_to_string(&found).ok()?)))?;
+        let pin = Pin::parse(&record)?;
+        // `remember` asks for this while it holds the lock on `path`
+        if let Ok(Some(_lock)) = store_lock(path).try_lock()
+            && !path.exists()
+            && let Err(err) = file::write_atomic(path, &record)
+        {
+            debug!("could not copy {}: {err:#}", display_path(&found));
+        }
+        Some(pin)
     }
 
     /// The commit to use: the locked one, or else the resolved one.
@@ -2734,6 +2767,35 @@ fn store_lock(path: &Path) -> LockFile {
     LockFile::at(&path.with_file_name(format!(".{name}.lock")))
 }
 
+/// `config` with the links in its directory resolved, so that a file found
+/// through a linked home or config directory has one name. The file keeps its
+/// own name: one linked from a dotfiles checkout is named where it is listed.
+fn config_key(config: &Path) -> PathBuf {
+    let (Some(dir), Some(name)) = (config.parent(), config.file_name()) else {
+        return config.to_path_buf();
+    };
+    match dunce::canonicalize(dir) {
+        Ok(dir) => dir.join(name),
+        Err(_) => config.to_path_buf(),
+    }
+}
+
+/// The names an older mise gave `config`: as found now, and under `$HOME` or
+/// the config directory as given, the way it is found from another directory.
+fn config_spellings(config: &Path) -> Vec<PathBuf> {
+    crate::remove_by!("2027.12.0", "skill-resolution-config-as-found");
+    let key = config_key(config);
+    let mut spellings = vec![config.to_path_buf()];
+    for base in [*dirs::CONFIG, *dirs::HOME] {
+        if let Ok(real) = dunce::canonicalize(base)
+            && let Ok(rest) = key.strip_prefix(&real)
+        {
+            spellings.push(base.join(rest));
+        }
+    }
+    spellings.into_iter().unique().collect()
+}
+
 fn short(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
 }
@@ -2860,6 +2922,24 @@ mod tests {
         assert!(is_intact(dir.path(), &recorded));
         std::os::unix::fs::symlink("SKILL.md", dir.path().join("other.md")).unwrap();
         assert!(!is_intact(dir.path(), &recorded));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_has_one_name_through_a_linked_home() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("var/home/me/.config/mise");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("config.toml"), "").unwrap();
+        std::os::unix::fs::symlink("var/home", root.path().join("home")).unwrap();
+        let linked = root.path().join("home/me/.config/mise/config.toml");
+        let real = real.canonicalize().unwrap().join("config.toml");
+        assert_eq!(config_key(&linked), real);
+        assert_eq!(config_key(&real), real);
+        // a config file linked from a dotfiles checkout keeps its own name
+        std::fs::rename(&real, root.path().join("config.toml")).unwrap();
+        std::os::unix::fs::symlink(root.path().join("config.toml"), &real).unwrap();
+        assert_eq!(config_key(&linked), real);
     }
 
     #[test]
