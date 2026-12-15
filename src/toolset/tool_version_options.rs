@@ -100,16 +100,22 @@ fn is_non_task_result_opt(key: &str) -> bool {
         .any(|name| key == *name || is_flat_platform_opt(key, name))
 }
 
-/// Whether `value` holds nothing once its own empty values are pruned: a null, or an
-/// empty list or table. Tables are pruned in place, so one that held only credentials,
-/// such as `platforms.linux-x64` after its `headers` are removed, keys like no table.
-fn is_empty_json(value: &mut serde_json::Value) -> bool {
+/// Removes the keys `drop_here` names from `value` when it is a table, and credentials
+/// from the tables inside it at any depth. Returns whether that emptied `value`: a table
+/// that held only removed keys goes with them, so `platforms.linux-x64` after its
+/// `headers` are removed keys like no table. A table written empty stays, since it can
+/// override a fallback (`platforms.linux-x64.rename_exe = {}` stops the base renames).
+fn strip_json(value: &mut serde_json::Value, drop_here: &dyn Fn(&str) -> bool) -> bool {
     match value {
-        serde_json::Value::Null => true,
-        serde_json::Value::Array(values) => values.is_empty(),
-        serde_json::Value::Object(values) => {
-            values.retain(|_, value| !is_empty_json(value));
-            values.is_empty()
+        serde_json::Value::Array(values) => {
+            for value in values {
+                strip_json(value, &is_credential_opt);
+            }
+            false
+        }
+        serde_json::Value::Object(map) if !map.is_empty() => {
+            map.retain(|key, value| !drop_here(key) && !strip_json(value, &is_credential_opt));
+            map.is_empty()
         }
         _ => false,
     }
@@ -402,32 +408,44 @@ impl ResolvedToolOptions {
     /// [`NON_TASK_RESULT_OPT_KEYS`] and credentials are left out: a rotated token
     /// should not rerun every task.
     pub(crate) fn task_cache_options(&self) -> eyre::Result<Option<serde_json::Value>> {
-        let mut options = self.options_from_sources(&[
+        let options = self.options_from_sources(&[
             ToolOptionSource::Registry,
             ToolOptionSource::BackendAlias,
             ToolOptionSource::Config,
             ToolOptionSource::Request,
             ToolOptionSource::InlineBackendArg,
         ]);
-        options.opts.retain(|key, value| {
-            remove_credential_opts(value);
-            !is_credential_opt(key)
-        });
-        let mut value = serde_json::to_value(&options)?;
-        let serde_json::Value::Object(map) = &mut value else {
-            return Ok(None);
-        };
-        for key in ["platforms", "platform"] {
-            if let Some(serde_json::Value::Object(platforms)) = map.get_mut(key) {
-                for platform in platforms.values_mut() {
-                    if let serde_json::Value::Object(platform) = platform {
-                        platform.retain(|key, _| !is_non_task_result_opt(key));
-                    }
+        let mut map = serde_json::Map::new();
+        // mise's typed options serialize their defaults (null, `install_env = {}`,
+        // `lazy_bins = []`), which mean the option is not set.
+        if let serde_json::Value::Object(core) = serde_json::to_value(&options.core)? {
+            map.extend(core.into_iter().filter(|(key, value)| {
+                !NON_TASK_RESULT_OPT_KEYS.contains(&key.as_str())
+                    && !matches!(value, serde_json::Value::Null)
+                    && *value != serde_json::json!({})
+                    && *value != serde_json::json!([])
+            }));
+        }
+        let left_out = |key: &str| is_credential_opt(key) || is_non_task_result_opt(key);
+        for (key, value) in &options.opts {
+            if left_out(key) {
+                continue;
+            }
+            let mut value = serde_json::to_value(value)?;
+            let emptied = match &mut value {
+                serde_json::Value::Object(platforms)
+                    if (key == "platforms" || key == "platform") && !platforms.is_empty() =>
+                {
+                    platforms.retain(|_, platform| !strip_json(platform, &left_out));
+                    platforms.is_empty()
                 }
+                _ => strip_json(&mut value, &|_| false),
+            };
+            if !emptied {
+                map.insert(key.clone(), value);
             }
         }
-        map.retain(|key, value| !is_non_task_result_opt(key) && !is_empty_json(value));
-        Ok((!map.is_empty()).then_some(value))
+        Ok((!map.is_empty()).then_some(serde_json::Value::Object(map)))
     }
 
     pub(crate) fn effective_mut(&mut self) -> &mut ToolVersionOptions {
@@ -1465,6 +1483,25 @@ mod tests {
         assert_eq!(
             options("[platforms.linux-x64]\nheaders = { Authorization = \"Bearer tok3n\" }"),
             None
+        );
+    }
+
+    #[test]
+    fn task_cache_options_keep_options_written_empty() {
+        let options = |toml: &str| {
+            let config: ToolVersionOptions = toml::from_str(toml).unwrap();
+            let mut resolved = ResolvedToolOptions::default();
+            resolved.apply_overrides(&config, ToolOptionSource::Config);
+            resolved.task_cache_options().unwrap()
+        };
+        let base = r#"rename_exe = { old = "new" }"#;
+        assert_ne!(
+            options(&format!("{base}\n[platforms.linux-x64]\nrename_exe = {{}}")),
+            options(base)
+        );
+        assert_eq!(
+            options("[platforms.linux-x64]\nrename_exe = {}"),
+            Some(serde_json::json!({ "platforms": { "linux-x64": { "rename_exe": {} } } }))
         );
     }
 
