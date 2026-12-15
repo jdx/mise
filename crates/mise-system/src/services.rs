@@ -112,22 +112,25 @@ pub fn declared_requests_from_config(config: &Config) -> Result<Vec<ServiceReque
 /// can name one unit (`docker` and `docker.service`), so selecting one of
 /// them without the other is refused: applying it would change the unit the
 /// other one declares. The same holds for an entry that names a unit of one
-/// of the user services mise defines, whose names are `defined`: applying
-/// `agent` writes `dev.mise.agent.service` and removes `dev.mise.agent.timer`.
+/// of the user services mise defines, which are `defined` (see
+/// [`owns_unit`]).
 pub fn select_requests(
     declared: Vec<ServiceRequest>,
     names: &[String],
-    defined: &[String],
+    defined: &[crate::user_services::UserServiceRequest],
 ) -> Result<Vec<ServiceRequest>> {
     for request in declared.iter().filter(|request| request.user) {
-        let owner = defined.iter().find(|name| owns_unit(name, &request.unit));
+        let unit = effective_unit(&request.unit);
+        let owner = defined
+            .iter()
+            .find(|service| owns_unit(&service.name, service.state == ServiceState::Absent, &unit));
         if let Some(owner) = owner
-            && names.contains(owner) != names.contains(&request.name)
+            && names.contains(&owner.name) != names.contains(&request.name)
         {
             bail!(
-                "bootstrap services '{owner}' and '{}' both manage {}; name both to apply it",
-                request.name,
-                request.unit
+                "bootstrap services '{}' and '{}' both manage {unit}; name both to apply it",
+                owner.name,
+                request.name
             );
         }
     }
@@ -135,15 +138,15 @@ pub fn select_requests(
         .into_iter()
         .partition(|request| names.contains(&request.name));
     for request in &selected {
+        let unit = effective_unit(&request.unit);
         let shared = rest
             .iter()
-            .find(|other| other.unit == request.unit && other.user == request.user);
+            .find(|other| effective_unit(&other.unit) == unit && other.user == request.user);
         if let Some(other) = shared {
             bail!(
-                "bootstrap services '{}' and '{}' both manage {}; name both to apply it",
+                "bootstrap services '{}' and '{}' both manage {unit}; name both to apply it",
                 request.name,
-                other.name,
-                request.unit
+                other.name
             );
         }
     }
@@ -151,13 +154,27 @@ pub fn select_requests(
     Ok(selected)
 }
 
-/// Whether `unit` is one of the two the user service `name` owns in the
-/// systemd user manager: the one it runs as, or its sibling, which an apply
-/// removes (`crate::systemd` names both `dev.mise.<name>`).
-fn owns_unit(name: &str, unit: &str) -> bool {
+/// The unit `systemctl` acts on when given `unit`: a name with no unit type
+/// is a service, so `dev.mise.agent` is `dev.mise.agent.service`.
+fn effective_unit(unit: &str) -> std::borrow::Cow<'_, str> {
+    if crate::systemd::UNIT_SUFFIXES
+        .iter()
+        .any(|suffix| unit.ends_with(suffix))
+    {
+        unit.into()
+    } else {
+        format!("{unit}.service").into()
+    }
+}
+
+/// Whether applying the user service `name` changes `unit` in the systemd
+/// user manager (`crate::systemd` names its units `dev.mise.<name>`): the
+/// service it runs as, and its timer, since an apply writes one of the two
+/// and removes the other. Removing an `absent` service leaves the timer.
+fn owns_unit(name: &str, absent: bool, unit: &str) -> bool {
     unit.strip_prefix("dev.mise.")
         .and_then(|unit| unit.strip_prefix(name))
-        .is_some_and(|kind| kind == ".service" || kind == ".timer")
+        .is_some_and(|kind| kind == ".service" || (kind == ".timer" && !absent))
 }
 
 pub fn inspect_requests(requests: &mut [ServiceRequest]) {
@@ -1048,9 +1065,9 @@ mod tests {
 
     #[test]
     fn selecting_one_of_two_entries_for_a_unit_is_refused() {
-        let declared = || {
-            ["docker", "docker.service", "nginx", "dev.mise.agent.timer"]
-                .into_iter()
+        let declared = |names: &[&str]| {
+            names
+                .iter()
                 .map(|name| {
                     let mut request =
                         ServiceRequest::from_toml(name.to_string(), Default::default()).unwrap();
@@ -1061,9 +1078,18 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let select = |names: &[&str]| {
+        let agent = |state| {
+            let config = ServiceTomlConfig {
+                command: Some("/bin/true".into()),
+                state,
+                ..Default::default()
+            };
+            crate::user_services::UserServiceRequest::from_toml("agent".into(), config, None)
+                .unwrap()
+        };
+        let select = |declared: Vec<ServiceRequest>, state, names: &[&str]| {
             let names: Vec<_> = names.iter().map(|name| name.to_string()).collect();
-            select_requests(declared(), &names, &["agent".to_string()])
+            select_requests(declared, &names, &[agent(state)])
                 .map(|selected| {
                     selected
                         .into_iter()
@@ -1072,42 +1098,74 @@ mod tests {
                 })
                 .map_err(|err| err.to_string())
         };
+        let running = ServiceState::default();
+        let both = |a: &str, b: &str, unit: &str| {
+            format!("bootstrap services '{a}' and '{b}' both manage {unit}; name both to apply it")
+        };
 
+        let system = || declared(&["docker", "docker.service", "nginx", "a.b", "a.b.service"]);
         assert_eq!(
-            select(&["docker"]).unwrap_err(),
-            "bootstrap services 'docker' and 'docker.service' both manage docker.service; name both to apply it"
+            select(system(), running, &["docker"]).unwrap_err(),
+            both("docker", "docker.service", "docker.service")
         );
         assert_eq!(
-            select(&["docker", "docker.service"]).unwrap(),
+            select(system(), running, &["docker", "docker.service"]).unwrap(),
             ["docker", "docker.service"]
         );
-        assert_eq!(select(&["nginx"]).unwrap(), ["nginx"]);
+        assert_eq!(select(system(), running, &["nginx"]).unwrap(), ["nginx"]);
+        // a name with a dot and no unit type is a service too
+        assert_eq!(
+            select(system(), running, &["a.b"]).unwrap_err(),
+            both("a.b", "a.b.service", "a.b.service")
+        );
+        // the same unit name in the user manager is another unit
+        let mut split = system();
+        split[1].user = true;
+        assert_eq!(select(split, running, &["docker"]).unwrap(), ["docker"]);
 
         // `agent` is a user service mise defines: it owns the timer another
         // entry manages, whichever of the two is named
-        let both = "bootstrap services 'agent' and 'dev.mise.agent.timer' both manage dev.mise.agent.timer; name both to apply it";
-        assert_eq!(select(&["agent"]).unwrap_err(), both);
-        assert_eq!(select(&["dev.mise.agent.timer"]).unwrap_err(), both);
+        let timer = || declared(&["dev.mise.agent.timer"]);
+        let shared = both("agent", "dev.mise.agent.timer", "dev.mise.agent.timer");
+        assert_eq!(select(timer(), running, &["agent"]).unwrap_err(), shared);
         assert_eq!(
-            select(&["agent", "dev.mise.agent.timer"]).unwrap(),
+            select(timer(), running, &["dev.mise.agent.timer"]).unwrap_err(),
+            shared
+        );
+        assert_eq!(
+            select(timer(), running, &["agent", "dev.mise.agent.timer"]).unwrap(),
             ["dev.mise.agent.timer"]
         );
-
-        // the same unit name in the user manager is another unit
-        let mut split = declared();
-        split[1].user = true;
-        let selected = select_requests(split, &["docker".to_string()], &[]).unwrap();
-        assert_eq!(selected.len(), 1);
+        // removing an absent service leaves its timer alone
+        assert_eq!(
+            select(timer(), ServiceState::Absent, &["agent"]).unwrap(),
+            Vec::<String>::new()
+        );
+        // its service unit, under either name, is the one it removes
+        for name in ["dev.mise.agent", "dev.mise.agent.service"] {
+            assert_eq!(
+                select(declared(&[name]), ServiceState::Absent, &["agent"]).unwrap_err(),
+                both("agent", name, "dev.mise.agent.service")
+            );
+        }
     }
 
     #[test]
     fn owns_the_service_and_the_timer_of_a_user_service() {
-        assert!(owns_unit("agent", "dev.mise.agent.service"));
-        assert!(owns_unit("agent", "dev.mise.agent.timer"));
-        assert!(!owns_unit("agent", "dev.mise.agent.socket"));
-        assert!(!owns_unit("agent", "dev.mise.agent2.timer"));
-        assert!(!owns_unit("agent", "agent.service"));
-        assert!(owns_unit("a.b", "dev.mise.a.b.timer"));
+        assert!(owns_unit("agent", false, "dev.mise.agent.service"));
+        assert!(owns_unit("agent", false, "dev.mise.agent.timer"));
+        assert!(owns_unit("agent", true, "dev.mise.agent.service"));
+        assert!(!owns_unit("agent", true, "dev.mise.agent.timer"));
+        assert!(!owns_unit("agent", false, "dev.mise.agent.socket"));
+        assert!(!owns_unit("agent", false, "dev.mise.agent2.timer"));
+        assert!(!owns_unit("agent", false, "agent.service"));
+        assert!(owns_unit("a.b", false, "dev.mise.a.b.timer"));
+        assert_eq!(effective_unit("dev.mise.agent"), "dev.mise.agent.service");
+        assert_eq!(
+            effective_unit("dev.mise.agent.timer"),
+            "dev.mise.agent.timer"
+        );
+        assert_eq!(effective_unit("docker"), "docker.service");
     }
 
     #[test]

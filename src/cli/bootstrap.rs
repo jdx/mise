@@ -5570,15 +5570,9 @@ impl BootstrapServicesApply {
             .map(|request| request.name.as_str())
             .chain(user_requests.iter().map(|request| request.name.as_str()));
         check_declared_services(&self.names, declared)?;
-        let defined: Vec<_> = user_requests
-            .iter()
-            .map(|request| request.name.clone())
-            .collect();
+        let requests = system::services::select_requests(requests, &self.names, &user_requests)?;
         user_requests.retain(|request| self.names.contains(&request.name));
-        Ok((
-            system::services::select_requests(requests, &self.names, &defined)?,
-            user_requests,
-        ))
+        Ok((requests, user_requests))
     }
 }
 

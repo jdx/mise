@@ -814,7 +814,7 @@ fn render_timer(request: &SystemdRequest, out: &mut String) {
 /// as a fully-qualified unit name and written verbatim (e.g. pointing a timer at
 /// a foreign unit). A bare name is resolved to the `dev.mise.<name>.service` unit
 /// mise writes for the same-named service entry.
-const UNIT_SUFFIXES: &[&str] = &[
+pub(crate) const UNIT_SUFFIXES: &[&str] = &[
     ".service",
     ".socket",
     ".device",

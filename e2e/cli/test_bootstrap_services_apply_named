@@ -166,3 +166,13 @@ EOF
 assert_fail "mise bootstrap services apply agent --dry-run" "bootstrap services 'agent' and 'dev.mise.agent.timer' both manage dev.mise.agent.timer; name both to apply it"
 assert_fail "mise bootstrap services apply dev.mise.agent.timer --dry-run" "name both to apply it"
 assert_succeed "mise bootstrap services apply other --dry-run"
+
+# so is one that names the service unit without its `.service`
+cat <<EOF >>mise.toml
+
+[bootstrap.services."dev.mise.other"]
+scope = "user"
+state = "stopped"
+enabled = false
+EOF
+assert_fail "mise bootstrap services apply other --dry-run" "bootstrap services 'other' and 'dev.mise.other' both manage dev.mise.other.service; name both to apply it"
