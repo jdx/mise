@@ -118,7 +118,7 @@ toml_edit = { version = "0.25", features = ["parse"] }
 url = "2"
 urlencoding = "2"
 versions = { version = "8", features = ["serde"] }
-walkdir = "2"
+walkdir = "3"
 which = "8"
 xx = { version = "2", default-features = false, features = ["glob"] }
 xz2 = "0.1"

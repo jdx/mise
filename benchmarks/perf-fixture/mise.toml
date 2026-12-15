@@ -7,8 +7,8 @@
 # of what a deterministic benchmark needs.
 [tools]
 node = "26.15.0"
-python = "3.15.2"
-go = "1.27.4"
+python = "3.15.3"
+go = "1.27.5"
 
 [env]
 BENCH_FIXTURE = "1"

@@ -265,7 +265,7 @@ versions = { version = "8", features = ["serde"] }
 vfox = { path = "crates/vfox", default-features = false }
 aqua-registry = { path = "crates/aqua-registry" }
 mise-interactive-config = { path = "crates/mise-interactive-config", version = "2026" }
-walkdir = "2"
+walkdir = "3"
 which = "8"
 xx = { version = "2", default-features = false, features = ["glob"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }

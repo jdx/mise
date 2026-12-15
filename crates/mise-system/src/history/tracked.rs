@@ -1260,7 +1260,9 @@ fn walk_entry(
                 Ok(_) => {}
             }
         }
-        let meta = match candidate.metadata() {
+        // std's metadata, not walkdir's: `classify_file` also classifies paths
+        // that no walk produced.
+        let meta = match std::fs::symlink_metadata(candidate.path()) {
             Ok(meta) => meta,
             Err(err) => {
                 walk.omitted.push(PathReason {

@@ -1887,10 +1887,10 @@ impl Backend for UnifiedGitBackend {
         _config: &Arc<Config>,
         tv: &ToolVersion,
     ) -> Result<Vec<std::path::PathBuf>> {
-        let raw_opts = tv.request.options();
-        let opts = self.options(&raw_opts);
         let mise_bins_dir = tv.install_path().join(MISE_BINS_DIR);
-        if opts.filter_bins().is_some() || mise_bins_dir.is_dir() {
+        // An install made before `filter_bins` was set has no `.mise-bins`; it keeps its
+        // normal bin paths until it is reinstalled, rather than losing the tool from PATH.
+        if mise_bins_dir.is_dir() {
             return Ok(vec![tv.runtime_path().join(MISE_BINS_DIR)]);
         }
 

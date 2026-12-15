@@ -83,6 +83,43 @@ pub(crate) const HTTP_HEADERS_RESOLVER_REGISTRY_KEY: &str = "http_headers_resolv
 /// plugin named, before the URL rewriter ran.
 pub(crate) type HttpHeadersResolver = Arc<dyn Fn(&Url, &Url) -> HeaderMap + Send + Sync>;
 
+/// The variables a GitHub token is read from when vfox runs on its own, in
+/// precedence order.
+const GITHUB_TOKEN_ENV_VARS: [&str; 3] = ["MISE_GITHUB_TOKEN", "GITHUB_API_TOKEN", "GITHUB_TOKEN"];
+
+/// The GitHub token for a request to GitHub's API: what the application's
+/// resolver returns, then the token it configured, then the token variables of
+/// the environment (`env` reads one).
+///
+/// The environment is read only when there is no resolver, which is standalone
+/// vfox. An application that registers one has already decided what those
+/// variables mean for a request to github.com, so its empty answer is final.
+/// mise leaves out a `GITHUB_TOKEN` holding the OAuth token it exported for
+/// another GitHub host, and reading the variable here would send that token to
+/// github.com after all.
+pub(crate) fn choose_github_token(
+    resolver: Option<&dyn Fn() -> Option<String>>,
+    configured: Option<&str>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let nonblank = |token: String| {
+        let token = token.trim();
+        (!token.is_empty()).then(|| token.to_string())
+    };
+    resolver
+        .and_then(|resolve| resolve())
+        .and_then(nonblank)
+        .or_else(|| configured.map(str::to_string).and_then(nonblank))
+        .or_else(|| {
+            if resolver.is_some() {
+                return None;
+            }
+            GITHUB_TOKEN_ENV_VARS
+                .into_iter()
+                .find_map(|key| env(key).and_then(nonblank))
+        })
+}
+
 static HTTP_CANCELLATION: LazyLock<HttpCancellation> = LazyLock::new(Default::default);
 
 #[derive(Clone)]
