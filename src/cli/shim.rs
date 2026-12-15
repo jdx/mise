@@ -724,142 +724,127 @@ async fn which_shim(
     }
 }
 
-/// What a `PATH` entry holds under the name a shim passes on.
-#[derive(Debug, PartialEq)]
-enum FallbackEntry {
-    /// A shim of mise's: a lookup of the name that reaches it runs mise.
-    Mise,
-    Program(PathBuf),
-    /// Nothing of that name, or a directory of mise's without it.
-    Missing,
-}
-
 /// The program a shim passes the command on to when no tool provides it: an executable of the
 /// same name on `PATH` that does not lead back to mise.
 ///
 /// A shim run by name runs because nothing earlier on `PATH` took the command. A shim run by its
 /// path was handed the command by something, often a program earlier on `PATH` that found the shim
-/// with `command -v` and execs it. Either way a program that a lookup of the name passes before
-/// it reaches mise's shim is not the next one: it would be handed the command it has just passed
-/// on, and the two would pass it back and forth. Such a program is still better than an error, so
-/// it is the last resort.
-///
-/// The lookup is on this process's `PATH`, which `mise x` and tasks reorder (the command wrapper
-/// directory goes first), while the programs are searched for on the inherited one.
+/// with `command -v` and execs it. Either way the next program is one after mise's shim on the
+/// `PATH` the command was looked up on: one before it would be handed the command it has just
+/// passed on, and the two would pass it back and forth. That is this process's `PATH`, which
+/// `mise x` and tasks reorder (the command wrapper directory goes first), while the programs are
+/// searched for on the inherited one, which may also hold directories this `PATH` dropped. A
+/// program in neither place after the shim is still better than an error, so it is the last
+/// resort.
 fn system_fallback_bin(bin_name: &str) -> Option<PathBuf> {
     let mise_bin = file::canonicalize_or_self(&env::MISE_BIN);
     let shims = file::ShimsDirs::current();
-    let entry = |dir: &Path| {
-        let bin = dir.join(bin_name);
-        if shims.contains(dir) || file::is_command_wrapper_dir(dir) {
-            return if bin.exists() {
-                FallbackEntry::Mise
-            } else {
-                FallbackEntry::Missing
-            };
-        }
-        if !bin.is_file() || !file::is_executable(&bin) {
-            FallbackEntry::Missing
-        } else if file::is_active_mise_shim(&bin)
+    let is_mise_dir = |dir: &Path| shims.contains(dir) || file::is_command_wrapper_dir(dir);
+    let is_mise_shim = |bin: &Path| {
+        file::is_active_mise_shim(bin)
             // A symlink to the mise binary is a shim, whichever directory it is in.
-            || file::canonicalize_cached(&bin).is_some_and(|bin| bin == mise_bin)
-        {
-            FallbackEntry::Mise
-        } else {
-            FallbackEntry::Program(bin)
-        }
+            || file::canonicalize_cached(bin).is_some_and(|bin| bin == mise_bin)
     };
-    let passed: HashSet<_> = env::PATH_NON_PRISTINE
-        .iter()
-        .take_while(|dir| entry(dir) != FallbackEntry::Mise)
-        .map(|dir| lookup_key(dir))
-        .collect();
-    next_program(
-        env::PATH
-            .iter()
-            .map(|dir| (entry(dir), passed.contains(&lookup_key(dir)))),
-    )
+    let after_shim = dirs_after_mise_shim(bin_name, |bin| {
+        bin.parent().is_some_and(is_mise_dir) || is_mise_shim(bin)
+    });
+    let programs = env::PATH.iter().filter_map(|dir| {
+        if is_mise_dir(dir) {
+            return None;
+        }
+        let bin = dir.join(bin_name);
+        if !bin.is_file() || !file::is_executable(&bin) || is_mise_shim(&bin) {
+            return None;
+        }
+        let after = after_shim.contains(&lookup_key(dir));
+        Some((bin, after))
+    });
+    next_program(programs)
 }
 
-/// The first program a lookup did not pass over on its way to mise's shim, else the first one it
-/// did. Entries are looked at in order and no further than the program chosen: a `PATH` entry can
-/// be a slow mount.
-fn next_program(entries: impl IntoIterator<Item = (FallbackEntry, bool)>) -> Option<PathBuf> {
+/// The directories of this process's `PATH` after the first mise shim that a lookup of `bin_name`
+/// on it finds, as the platform looks it up (on Windows with the `PATHEXT` extensions). Empty when
+/// the lookup finds none, as for a shim run by its path from a directory not on `PATH`.
+fn dirs_after_mise_shim(bin_name: &str, leads_to_mise: impl Fn(&Path) -> bool) -> HashSet<PathBuf> {
+    let Ok(path) = std::env::join_paths(env::PATH_NON_PRISTINE.iter()) else {
+        return HashSet::new();
+    };
+    let cwd = crate::dirs::CWD.clone().unwrap_or_default();
+    let shim_dir = which::which_in_all(looked_up_name(bin_name), Some(path), cwd)
+        .ok()
+        .and_then(|mut bins| bins.find(|bin| leads_to_mise(bin)))
+        .and_then(|shim| shim.parent().map(lookup_key));
+    let Some(shim_dir) = shim_dir else {
+        return HashSet::new();
+    };
+    env::PATH_NON_PRISTINE
+        .iter()
+        .map(|dir| lookup_key(dir))
+        .skip_while(|dir| *dir != shim_dir)
+        .skip(1)
+        .collect()
+}
+
+/// The first program after mise's shim, else the first program. Programs are looked at in order
+/// and no further than the one chosen: a `PATH` entry can be a slow mount.
+fn next_program(programs: impl IntoIterator<Item = (PathBuf, bool)>) -> Option<PathBuf> {
     let mut last_resort = None;
-    for (entry, passed) in entries {
-        if let FallbackEntry::Program(bin) = entry {
-            if !passed {
-                return Some(bin);
-            }
-            last_resort.get_or_insert(bin);
+    for (bin, after_shim) in programs {
+        if after_shim {
+            return Some(bin);
         }
+        last_resort.get_or_insert(bin);
     }
     last_resort
 }
 
 #[cfg(test)]
 mod fallback_order_tests {
-    use super::FallbackEntry::{self, Mise, Missing, Program};
     use super::next_program;
     use std::path::PathBuf;
 
-    fn program(dir: &str) -> FallbackEntry {
-        Program(PathBuf::from(dir))
+    fn program(dir: &str, after_shim: bool) -> (PathBuf, bool) {
+        (PathBuf::from(dir), after_shim)
     }
 
     #[test]
-    fn a_program_after_the_shim_wins_over_one_passed_over() {
-        let entries = [
-            (program("/wrapper"), true),
-            (Mise, false),
-            (Missing, false),
-            (program("/usr/bin"), false),
-        ];
-        assert_eq!(next_program(entries), Some(PathBuf::from("/usr/bin")));
+    fn a_program_after_the_shim_wins_over_one_before_it() {
+        let programs = [program("/wrapper", false), program("/usr/bin", true)];
+        assert_eq!(next_program(programs), Some(PathBuf::from("/usr/bin")));
     }
 
     #[test]
-    fn a_program_passed_over_is_the_last_resort() {
-        let entries = [
-            (Missing, true),
-            (program("/wrapper"), true),
-            (program("/other"), true),
-            (Mise, false),
-        ];
-        assert_eq!(next_program(entries), Some(PathBuf::from("/wrapper")));
+    fn a_program_ahead_of_the_shim_is_the_last_resort() {
+        let programs = [program("/wrapper", false), program("/other", false)];
+        assert_eq!(next_program(programs), Some(PathBuf::from("/wrapper")));
     }
 
     #[test]
-    fn a_program_ahead_of_the_shims_wins_when_the_lookup_did_not_pass_it() {
-        // `mise x` puts the command wrapper directory first, so the lookup reached mise before
-        // `~/.cargo/bin`, which the inherited PATH lists ahead of the shims directory.
-        let entries = [
-            (program("/home/me/.cargo/bin"), false),
-            (Mise, false),
-            (program("/usr/bin"), false),
+    fn inherited_order_holds_among_programs_after_the_shim() {
+        // `mise x` puts the command wrapper directory first, so `~/.cargo/bin`, which the
+        // inherited PATH lists ahead of the shims directory, comes after the shim mise reached.
+        let programs = [
+            program("/home/me/.cargo/bin", true),
+            program("/usr/bin", true),
         ];
         assert_eq!(
-            next_program(entries),
+            next_program(programs),
             Some(PathBuf::from("/home/me/.cargo/bin"))
         );
     }
 
     #[test]
-    fn entries_after_the_chosen_program_are_not_looked_at() {
-        let entries = [(Mise, false), (program("/usr/bin"), false)]
+    fn programs_after_the_chosen_one_are_not_looked_at() {
+        let programs = [program("/usr/bin", true)]
             .into_iter()
             .chain(std::iter::from_fn(|| {
                 panic!("looked past the chosen program")
             }));
-        assert_eq!(next_program(entries), Some(PathBuf::from("/usr/bin")));
+        assert_eq!(next_program(programs), Some(PathBuf::from("/usr/bin")));
     }
 
     #[test]
     fn nothing_to_run() {
-        assert_eq!(
-            next_program([(Missing, true), (Mise, false), (Missing, false)]),
-            None
-        );
         assert_eq!(next_program([]), None);
     }
 }
