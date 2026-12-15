@@ -12,6 +12,8 @@ Run a command and save tracked files before and after it
 
 Runs the command with your terminal and environment and saves a checkpoint before and after it, even when the command fails or changes nothing, so `mise dot undo` can reverse what it did to your tracked files. Edits you make while it runs are part of the same operation. Packages, services, and other system changes are not recorded and cannot be undone. If saving fails, mise warns and still exits with the command's status.
 
+Files tracked with `mode = "track-local"` are recorded as an operation of their own in the local-only history: `mise dot --local history diff --operation` shows what the command changed in them, and `mise dot --local undo` reverses it.
+
 ## Arguments
 - **`<-- COMMAND>…`** — Command and arguments to run, after --
 

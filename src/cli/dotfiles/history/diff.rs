@@ -177,6 +177,16 @@ impl HistoryDiff {
             }
         } else {
             info!("{label}: no differences");
+            // an operation is recorded in both histories, and each diff
+            // shows its own side
+            if self.operation
+                && !crate::system::history::local::active()
+                && !tracked.local.is_empty()
+            {
+                info!(
+                    "local-only files are compared by `mise dot --local history diff --operation`"
+                );
+            }
         }
         if self.exit_code && result.changed {
             return Err(crate::request_exit(1));

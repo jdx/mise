@@ -829,8 +829,18 @@ mise dot --local undo                  # undo the latest local-only rollback
 
 Commands that name a path go to the history that keeps it; one command cannot
 name paths of both. `mise dot --local` selects the local-only history for
-commands without a path. `mise dot capture` saves a labeled checkpoint there
-before and after the command, and the history watcher watches both.
+commands without a path. The history watcher watches both.
+
+`mise dot capture` records its operation in both histories, each with its own
+before and after checkpoints, so each side can be compared and undone on its
+own:
+
+```sh
+mise dot capture --label "theme switch" -- ./switch-theme.sh
+mise dot history diff --operation           # what it changed in shared files
+mise dot --local history diff --operation   # what it changed in local-only files
+mise dot --local undo                       # put the local-only files back
+```
 
 A local-only path may lie inside a tracked directory, such as
 `~/.config/app/state.json` inside a shared `~/.config/app`: the shared history

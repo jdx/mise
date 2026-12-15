@@ -48,10 +48,10 @@ assert_succeed "mise dot rollback ~/.config/app --yes"
 assert "cat ~/.config/app/settings.toml" "shared-v1"
 assert "cat ~/.config/app/state.json" '{"window":2}'
 
-# capture labels both histories; watch --once reconciles both
+# capture is an operation in both histories; watch --once reconciles both
 echo local-v3 >~/.localrc
 assert_succeed "mise dot capture --label tweak -- true"
-assert "mise dot --local history --label tweak --json | jq length" "2"
+assert "mise dot --local history --label tweak --json | jq -r '.[].operation.kind'" "capture"
 assert_succeed "mise dot watch --once"
 
 # local-only history is never shared

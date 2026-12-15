@@ -423,6 +423,13 @@ impl OperationScope {
         }
     }
 
+    /// The id of the operation this scope records, which [`ENV_VAR`] names
+    /// to child processes. `None` for a scope that records nothing itself.
+    pub fn operation_id(&self) -> Option<String> {
+        self.writer()
+            .map(|shared| lock_unpoisoned(&shared).pending.checkpoint.uuid.clone())
+    }
+
     /// The protective checkpoint this operation took, if any.
     pub fn before(&self) -> Option<(u64, String)> {
         self.writer()
