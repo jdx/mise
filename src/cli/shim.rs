@@ -746,7 +746,7 @@ fn system_fallback_bin(bin_name: &str) -> Option<PathBuf> {
             || file::canonicalize_cached(bin).is_some_and(|bin| bin == mise_bin)
     };
     let cwd = crate::dirs::CWD.clone().unwrap_or_default();
-    let after_shim = dirs_after_mise_shim(bin_name, &cwd, |bin| {
+    let shim_on_path = MiseShimOnPath::find(bin_name, &cwd, |bin| {
         bin.parent().is_some_and(is_mise_dir) || is_mise_shim(bin)
     });
     let programs = env::PATH.iter().filter_map(|dir| {
@@ -757,42 +757,60 @@ fn system_fallback_bin(bin_name: &str) -> Option<PathBuf> {
         if !bin.is_file() || !file::is_executable(&bin) || is_mise_shim(&bin) {
             return None;
         }
-        let after = after_shim.contains(&path_entry_key(dir, &cwd));
+        let after = shim_on_path.is_after(dir, &cwd);
         Some((bin, after))
     });
     next_program(programs)
 }
 
-/// The directories of this process's `PATH` after the first mise shim that a lookup of `bin_name`
-/// on it finds, as the platform looks it up (on Windows with the `PATHEXT` extensions). Empty when
-/// the lookup finds none, as for a shim run by its path from a directory not on `PATH`. A directory
-/// the lookup passed before the shim is not after it, even if `PATH` lists it again later.
+/// Where the first mise shim is that a lookup of `bin_name` on this process's `PATH` finds, as the
+/// platform looks it up (on Windows with the `PATHEXT` extensions).
 ///
 /// Each entry is looked up on its own, so a relative entry needs no comparison with the absolute
-/// path a lookup returns. The directories are keyed by [`path_entry_key`].
-fn dirs_after_mise_shim(
-    bin_name: &str,
-    cwd: &Path,
-    leads_to_mise: impl Fn(&Path) -> bool,
-) -> HashSet<PathBuf> {
-    let name = looked_up_name(bin_name);
-    let mut dirs = env::PATH_NON_PRISTINE.iter();
-    let mut passed = HashSet::new();
-    for dir in dirs.by_ref() {
-        if which::which_in(name, Some(dir), cwd).is_ok_and(|bin| leads_to_mise(&bin)) {
-            return dirs
-                .map(|dir| path_entry_key(dir, cwd))
-                .filter(|dir| !passed.contains(dir))
-                .collect();
+/// path a lookup returns.
+struct MiseShimOnPath {
+    /// The entries before the shim, by the directory they name: another spelling of one of them
+    /// later on `PATH`, such as a symlink or a path with `..`, is still a directory the lookup
+    /// passed.
+    passed: HashSet<PathBuf>,
+    /// The entries after the shim, by [`path_entry_key`]. Empty when the lookup finds no shim, as
+    /// for a shim run by its path from a directory not on `PATH`.
+    after: HashSet<PathBuf>,
+}
+
+impl MiseShimOnPath {
+    fn find(bin_name: &str, cwd: &Path, leads_to_mise: impl Fn(&Path) -> bool) -> Self {
+        let name = looked_up_name(bin_name);
+        let mut dirs = env::PATH_NON_PRISTINE.iter();
+        let mut passed = HashSet::new();
+        for dir in dirs.by_ref() {
+            if which::which_in(name, Some(dir), cwd).is_ok_and(|bin| leads_to_mise(&bin)) {
+                let after = dirs.map(|dir| path_entry_key(dir, cwd)).collect();
+                return Self { passed, after };
+            }
+            passed.insert(dir_identity(dir, cwd));
         }
-        passed.insert(path_entry_key(dir, cwd));
+        Self {
+            passed,
+            after: HashSet::new(),
+        }
     }
-    HashSet::new()
+
+    /// Whether `dir` comes after the shim and the lookup did not pass it on the way there.
+    fn is_after(&self, dir: &Path, cwd: &Path) -> bool {
+        self.after.contains(&path_entry_key(dir, cwd))
+            && !self.passed.contains(&dir_identity(dir, cwd))
+    }
 }
 
 /// A `PATH` entry as a lookup from `cwd` uses it: a relative entry names a directory under `cwd`.
 fn path_entry_key(dir: &Path, cwd: &Path) -> PathBuf {
     lookup_key(&cwd.join(dir))
+}
+
+/// The directory a `PATH` entry names, whatever its spelling.
+fn dir_identity(dir: &Path, cwd: &Path) -> PathBuf {
+    lookup_key(&file::canonicalize_path_entry_or_self(&cwd.join(dir)))
 }
 
 /// The first program after mise's shim, else the first program. Programs are looked at in order

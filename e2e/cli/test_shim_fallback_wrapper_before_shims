@@ -38,19 +38,20 @@ assert_not_contains_text "$output" "recursion detected"
 [[ $(grep -c wrapper-ran <<<"$output") -eq 1 ]] || fail "the wrapper ran more than once: $output"
 
 # The same with the shim directory listed by a relative path or with a trailing slash, and with
-# the wrapper directory listed again after the shim directory.
-relative_shimdir="$(realpath --relative-to=. "$shimdir")"
-for path in \
-  "$wrapperdir:$relative_shimdir:$systemdir" \
-  "$wrapperdir:$shimdir/:$systemdir" \
-  "$wrapperdir:$shimdir:$wrapperdir:$systemdir"; do
-  export PATH="$path:$original_path"
-  status=0
-  output="$(run_with_timeout 15 wrapped-tool arg 2>&1)" || status=$?
+# the wrapper directory listed again after the shim directory, under its own or another name.
+ln -s "$wrapperdir" "$TMPDIR/wrapper-link"
+check_wrapped_tool() {
+  local dir="$1" path="$2" status=0 output
+  output="$(cd "$dir" && export PATH="$path:$original_path" && run_with_timeout 15 wrapped-tool arg 2>&1)" || status=$?
   [[ $status -eq 0 ]] || fail "wrapped-tool exited with status $status on PATH=$path: $output"
   assert_contains_text "$output" "system-wrapped-tool --extra arg"
   [[ $(grep -c wrapper-ran <<<"$output") -eq 1 ]] || fail "the wrapper ran more than once on PATH=$path: $output"
-done
+}
+check_wrapped_tool "$MISE_DATA_DIR" "$wrapperdir:./shims:$systemdir"
+check_wrapped_tool "$PWD" "$wrapperdir:$shimdir/:$systemdir"
+check_wrapped_tool "$PWD" "$wrapperdir:$shimdir:$wrapperdir:$systemdir"
+check_wrapped_tool "$PWD" "$wrapperdir:$shimdir:$wrapperdir/../wrapper-bin:$systemdir"
+check_wrapped_tool "$PWD" "$wrapperdir:$shimdir:$TMPDIR/wrapper-link:$systemdir"
 
 # With nothing after the shim directory, a program before it is still run.
 ln -s "$mise_bin" "$shimdir/earlier-tool"
