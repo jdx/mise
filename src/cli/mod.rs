@@ -1521,12 +1521,16 @@ impl Cli {
                         task_cache_explain: false,
                         task_cache_explain_json: false,
                         task_cache_stats: false,
+                        on: None,
+                        outputs_archive: None,
+                        remote_worker: false,
                         // `mise run` reads this from its flag; a bare `mise <task>` has none.
                         report_file: std::env::var_os(crate::task::run_report::REPORT_FILE_ENV)
                             .filter(|path| !path.is_empty())
                             .map(PathBuf::from),
                         run_report: None,
                         timeout: None,
+                        shard: None,
                         retry: None,
                         lock_timeout: None,
                         skip_deps: false,

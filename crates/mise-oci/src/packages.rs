@@ -24,7 +24,7 @@ use crate::layout::ImageLayout;
 use crate::manifest::Descriptor;
 use mise_system::ManagerPackages;
 use mise_system::packages::PackageRequest;
-use mise_util::file;
+use mise_util::file::{self, ExtractLimit};
 
 #[derive(Debug, Clone)]
 struct FsEntry {
@@ -231,9 +231,24 @@ fn collect_package_requests(
 }
 
 fn unpack_base_layers(layout: &ImageLayout, layers: &[Descriptor], rootfs: &Path) -> Result<()> {
+    // The image's manifest chooses how many layers there are, so they share
+    // one extract_max_ratio limit.
+    let blobs = layers.iter().map(|layer| layout.blob_path(&layer.digest));
+    let mut limit = ExtractLimit::for_inputs(blobs).wrap_err("reading the base layers' sizes")?;
+    unpack_base_layers_within(layout, layers, rootfs, &mut limit)
+}
+
+/// Unpacks `layers` on top of each other into `rootfs`, stopping once their
+/// decoded tar streams together are larger than `limit` allows.
+fn unpack_base_layers_within(
+    layout: &ImageLayout,
+    layers: &[Descriptor],
+    rootfs: &Path,
+    limit: &mut ExtractLimit,
+) -> Result<()> {
     for layer in layers {
         let path = layout.blob_path(&layer.digest);
-        let reader = open_layer_reader(layer, &path)?;
+        let reader = limit.reader(open_layer_reader(layer, &path)?);
         let mut archive = Archive::new(reader);
         let mut options = UnpackOptions::default();
         let mut unpacker = EntryUnpacker::new(rootfs, &mut options)
@@ -1368,5 +1383,65 @@ mod tests {
             "dbus machine-id symlink must be preserved"
         );
         assert_eq!(fs::read_link(&dbus).unwrap(), Path::new("/etc/machine-id"));
+    }
+
+    /// A gzipped layer in `layout` holding the file `name`, `len` zeroes.
+    fn zeroes_layer(layout: &ImageLayout, name: &str, len: u64) -> Descriptor {
+        let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        let mut tar = jdx_tar::Builder::new(gz);
+        let mut header = jdx_tar::Header::new_gnu(jdx_tar::EntryType::File);
+        header.set_mode(0o644);
+        header.set_size(len);
+        tar.append_data(&mut header, name, std::io::repeat(0).take(len))
+            .unwrap();
+        let blob = tar.into_inner().unwrap().finish().unwrap();
+        let (digest, size) = layout.write_blob(&blob).unwrap();
+        Descriptor {
+            media_type: crate::manifest::MEDIA_TYPE_OCI_LAYER_GZIP.to_string(),
+            size,
+            digest,
+            annotations: Default::default(),
+            platform: None,
+        }
+    }
+
+    #[test]
+    fn base_layers_stop_unpacking_at_the_extract_limit() {
+        const LEN: u64 = 300 * 1024;
+        let td = TempDir::with_prefix("mise-oci-layer-limit-").unwrap();
+        let layout = ImageLayout::init(&td.path().join("layout")).unwrap();
+        let layers = [
+            zeroes_layer(&layout, "a", LEN),
+            zeroes_layer(&layout, "b", LEN),
+        ];
+        let unpack = |name: &str, limit: &mut ExtractLimit| {
+            let rootfs = td.path().join(name);
+            file::create_dir_all(&rootfs).unwrap();
+            let result = unpack_base_layers_within(&layout, &layers, &rootfs, limit);
+            (rootfs, result)
+        };
+
+        // One layer is over the limit.
+        let (rootfs, result) = unpack("one", &mut ExtractLimit::of(LEN - 1));
+        let err = format!("{:#}", result.unwrap_err());
+        let expected = format!(
+            "unpacked size exceeds {} bytes, the limit set by the extract_max_ratio setting",
+            LEN - 1
+        );
+        assert!(err.contains(&expected), "{err}");
+        assert!(rootfs.join("a").metadata().map_or(0, |m| m.len()) < LEN);
+        assert!(!rootfs.join("b").exists());
+
+        // Each layer fits; the two of them do not, however the manifest
+        // splits the image.
+        let (rootfs, result) = unpack("both", &mut ExtractLimit::of(LEN + LEN / 2));
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("unpacked size exceeds"), "{err}");
+        assert_eq!(rootfs.join("a").metadata().unwrap().len(), LEN);
+        assert!(rootfs.join("b").metadata().map_or(0, |m| m.len()) < LEN);
+
+        let (rootfs, result) = unpack("fits", &mut ExtractLimit::of(4 * LEN));
+        result.unwrap();
+        assert_eq!(rootfs.join("b").metadata().unwrap().len(), LEN);
     }
 }

@@ -311,7 +311,7 @@ impl RemoteHost {
         self.validate_with_source(true)
     }
 
-    fn validate_with_source(&self, archive: bool) -> Result<()> {
+    pub(crate) fn validate_with_source(&self, archive: bool) -> Result<()> {
         validate_ssh_atom("host", &self.host)?;
         if let Some(user) = &self.user {
             validate_ssh_atom("user", user)?;
@@ -725,7 +725,7 @@ async fn remote_directory_exists(session: &SshSession<'_>, path: &str) -> Result
 /// cannot use it as its working directory (on macOS, `getcwd` needs read access
 /// to the directory itself, not only search access to its parents), which
 /// `docs/bootstrap/remote.md` documents with the workaround.
-fn staging_creation_script() -> &'static str {
+pub(crate) fn staging_creation_script() -> &'static str {
     r#"set -eu
 staging=$(mktemp -d /tmp/mise-bootstrap.XXXXXXXXXX)
 case "$staging" in
@@ -1086,11 +1086,11 @@ fn bootstrap_env(
 /// file is removed or how, and it needs nothing beyond a POSIX shell, `cat`
 /// and `rm`. The variable that holds the text is reserved: no secret can be
 /// forwarded in it.
-const FORWARDED_SECRETS_SCRIPT: &str = r#"set -eu; __mise_forwarded_secrets=$(cat -- "$1"); rm -f -- "$1"; shift; eval "$__mise_forwarded_secrets"; unset __mise_forwarded_secrets; exec "$@""#;
+pub(crate) const FORWARDED_SECRETS_SCRIPT: &str = r#"set -eu; __mise_forwarded_secrets=$(cat -- "$1"); rm -f -- "$1"; shift; eval "$__mise_forwarded_secrets"; unset __mise_forwarded_secrets; exec "$@""#;
 
 /// The text of the file [`FORWARDED_SECRETS_SCRIPT`] reads: one
 /// `export NAME='value'` line per secret.
-fn forwarded_secrets_file(values: &[(String, String)]) -> String {
+pub(crate) fn forwarded_secrets_file(values: &[(String, String)]) -> String {
     let mut contents = String::new();
     for (name, value) in values {
         // always single-quoted: an unquoted `{a,b}` would be brace-expanded
@@ -1618,20 +1618,7 @@ async fn upload_source(session: &SshSession<'_>, tar: &Path, project: &str) -> R
         }
         source
     };
-    let mut command = tokio::process::Command::new(tar);
-    command.kill_on_drop(true);
-    command.args(["-czf"]);
-    command.arg(&archive);
-    if session.host.copy_links {
-        command.arg("-h");
-    }
-    for exclude in &session.host.exclude {
-        command.arg(format!("--exclude={exclude}"));
-    }
-    let status = command
-        .args(["-C"])
-        .arg(archive_source)
-        .arg(".")
+    let status = archive_command(tar, session.host, &archive_source, &archive)
         .status()
         .await?;
     if !status.success() {
@@ -1640,6 +1627,42 @@ async fn upload_source(session: &SshSession<'_>, tar: &Path, project: &str) -> R
     session
         .status_with_stdin_async(&["tar", "-xzf", "-", "-C", project], File::open(archive)?)
         .await
+}
+
+/// The local `tar` command that packs the contents of `source` into `archive`
+/// for a host, leaving out its `exclude` patterns and, with `copy_links`,
+/// following links.
+fn archive_command(
+    tar: &Path,
+    host: &RemoteHost,
+    source: &Path,
+    archive: &Path,
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(tar);
+    command.kill_on_drop(true);
+    command.args(["-czf"]);
+    command.arg(archive);
+    if cfg!(target_os = "macos") {
+        // macOS tar records each file's extended attributes twice: as pax
+        // headers, which GNU tar on the host warns about once per file, and
+        // as an AppleDouble `._<name>` member, which a Linux host unpacks as
+        // a file and a Mac host turns back into attributes, quarantine
+        // included. `--no-xattrs` drops the headers and COPYFILE_DISABLE the
+        // members. `--no-mac-metadata` would also drop the members, but GNU
+        // tar rejects it and may be the `tar` on PATH. Other platforms get
+        // neither: GNU and BusyBox tar store no attributes unless asked, and
+        // BusyBox tar rejects the flag.
+        command.env("COPYFILE_DISABLE", "1");
+        command.arg("--no-xattrs");
+    }
+    if host.copy_links {
+        command.arg("-h");
+    }
+    for exclude in &host.exclude {
+        command.arg(format!("--exclude={exclude}"));
+    }
+    command.args(["-C"]).arg(source).arg(".");
+    command
 }
 
 fn validate_copy_link(source: &Path, link: &Path) -> Result<()> {
@@ -1770,7 +1793,7 @@ fn clear_readonly_attribute(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-async fn provision_mise(
+pub(crate) async fn provision_mise(
     session: &SshSession<'_>,
     staging: &str,
     project: &str,
@@ -1900,8 +1923,8 @@ async fn provision_mise(
 }
 
 /// The mise a remote run uses, and whether it came from `install_mise`.
-struct ProvisionedMise {
-    path: String,
+pub(crate) struct ProvisionedMise {
+    pub(crate) path: String,
     /// `Some(true)` when this run wrote the `install_mise` executable,
     /// `Some(false)` when an identical one was already there.
     installed: Option<bool>,
@@ -3209,7 +3232,7 @@ impl SshSession<'_> {
     /// short answer (a path, a version, a platform), so each stream is read
     /// only up to [`Self::OUTPUT_LIMIT`]: a host that keeps writing ends the
     /// command with an error instead of filling memory.
-    async fn output_async(&self, remote_argv: &[&str]) -> Result<String> {
+    pub(crate) async fn output_async(&self, remote_argv: &[&str]) -> Result<String> {
         self.output_limited_async(remote_argv, Self::OUTPUT_LIMIT)
             .await
     }
@@ -3277,7 +3300,11 @@ impl SshSession<'_> {
         Ok(buf)
     }
 
-    async fn status_with_stdin_async(&self, remote_argv: &[&str], input: File) -> Result<()> {
+    pub(crate) async fn status_with_stdin_async(
+        &self,
+        remote_argv: &[&str],
+        input: File,
+    ) -> Result<()> {
         let args = self.args(false, remote_argv);
         let shown = self.shown(&args);
         debug!("$ {shown}");
@@ -3406,7 +3433,7 @@ impl SshSession<'_> {
         .await
     }
 
-    async fn cleanup(&self, path: &str) -> Result<()> {
+    pub(crate) async fn cleanup(&self, path: &str) -> Result<()> {
         validate_staging_path(path)?;
         let mut command = tokio::process::Command::new(&self.ssh);
         command
@@ -3424,7 +3451,7 @@ impl SshSession<'_> {
         Ok(())
     }
 
-    async fn close(&self) {
+    pub(crate) async fn close(&self) {
         let Some(control_path) = &self.control_path else {
             return;
         };
@@ -3500,7 +3527,7 @@ fn validate_value(kind: &str, value: &str) -> Result<()> {
 /// remote shell commands and into the socket paths of OpenSSH's `-R`, which
 /// expands `${VAR}` from mise's own environment and `%` tokens. So only the
 /// characters `mktemp` writes are accepted after the fixed prefix.
-fn validate_staging_path(path: &str) -> Result<()> {
+pub(crate) fn validate_staging_path(path: &str) -> Result<()> {
     let plain = path
         .strip_prefix("/tmp/mise-bootstrap.")
         .is_some_and(|suffix| {
@@ -3566,11 +3593,11 @@ fn validate_remote_executable(command: &str) -> Result<()> {
     Ok(())
 }
 
-fn shell_quote(value: &str) -> String {
+pub(crate) fn shell_quote(value: &str) -> String {
     shell_words::join([value])
 }
 
-fn normalize_os(value: &str) -> String {
+pub(crate) fn normalize_os(value: &str) -> String {
     match value.trim().to_ascii_lowercase().as_str() {
         "darwin" | "macos" => "macos".to_string(),
         "linux" => "linux".to_string(),
@@ -3578,7 +3605,7 @@ fn normalize_os(value: &str) -> String {
     }
 }
 
-fn normalize_arch(value: &str) -> String {
+pub(crate) fn normalize_arch(value: &str) -> String {
     match value.trim().to_ascii_lowercase().as_str() {
         "x86_64" | "amd64" => "x86_64".to_string(),
         "aarch64" | "arm64" => "aarch64".to_string(),
@@ -3838,6 +3865,76 @@ mod tests {
         // `./cache` is anchored at the source, so the nested copy still counts
         let host = source_host(&source, &["./cache"])?;
         assert!(check_source(&host, &home, 1024, 100).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn archive_command_asks_only_macos_tar_to_leave_out_attributes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let archive = temp.path().join("source.tar.gz");
+        let mut host = source_host(temp.path(), &["*.log"])?;
+        host.copy_links = true;
+        let command = archive_command(Path::new("tar"), &host, temp.path(), &archive);
+        let command = command.as_std();
+
+        let mut expected = vec!["-czf".into(), archive.into_os_string()];
+        if cfg!(target_os = "macos") {
+            expected.push("--no-xattrs".into());
+        }
+        expected.push("-h".into());
+        assert!(host.exclude.contains(&"*.log".to_string()));
+        for exclude in &host.exclude {
+            expected.push(format!("--exclude={exclude}").into());
+        }
+        expected.extend(["-C".into(), temp.path().into(), ".".into()]);
+        assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
+
+        let copyfile_disabled = command
+            .get_envs()
+            .any(|(name, value)| name == "COPYFILE_DISABLE" && value.is_some());
+        assert_eq!(copyfile_disabled, cfg!(target_os = "macos"));
+        Ok(())
+    }
+
+    /// macOS tar stores a file's extended attributes as pax headers and again
+    /// as an AppleDouble `._<name>` member unless it is told not to.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_source_archive_holds_no_extended_attributes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        fs::create_dir_all(&source)?;
+        fs::write(source.join("mise.toml"), "[tools]\n")?;
+        let attribute = "dev.jdx.mise.upload-test";
+        let status = std::process::Command::new("/usr/bin/xattr")
+            .args(["-w", attribute, "1"])
+            .arg(source.join("mise.toml"))
+            .status()?;
+        assert!(status.success(), "xattr failed with {status}");
+
+        // the system tar is the one that stores them, whichever is on PATH
+        let archive = temp.path().join("source.tar.gz");
+        let host = source_host(&source, &[])?;
+        let status = archive_command(Path::new("/usr/bin/tar"), &host, &source, &archive)
+            .status()
+            .await?;
+        assert!(status.success(), "tar failed with {status}");
+
+        let unpacked = std::process::Command::new("/usr/bin/gzip")
+            .arg("-dc")
+            .arg(&archive)
+            .output()?;
+        assert!(unpacked.status.success());
+        let holds = |text: &str| {
+            unpacked
+                .stdout
+                .windows(text.len())
+                .any(|window| window == text.as_bytes())
+        };
+        assert!(holds("./mise.toml"));
+        assert!(!holds("LIBARCHIVE.xattr"), "a pax header was archived");
+        assert!(!holds("._mise.toml"), "an AppleDouble member was archived");
+        assert!(!holds(attribute));
         Ok(())
     }
 

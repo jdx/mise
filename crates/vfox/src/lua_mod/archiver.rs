@@ -1,4 +1,5 @@
 use crate::error::Result;
+use crate::extract::{TarCompression, extract_limit, untar};
 use crate::unzip::extract_zip;
 use mlua::{ExternalResult, Lua, MultiValue, Table, Value};
 use std::collections::BTreeSet;
@@ -143,23 +144,24 @@ fn decompress_archive(archive: &Path, destination: &Path) -> mlua::Result<()> {
     if filename.ends_with(".zip") {
         // `ZipArchive::extract` refuses entry names that leave the destination
         // (`../x`, `/x`) and links that point out of it.
-        std::fs::File::open(archive)
-            .map_err(zip::result::ZipError::from)
-            .and_then(zip::ZipArchive::new)
-            .and_then(|mut zip| extract_zip(&mut zip, destination))
-            .map_err(|err| {
-                mlua::Error::runtime(format!(
-                    "failed to extract {} into {}: {err}",
-                    archive.display(),
-                    destination.display()
-                ))
-            })?;
+        let unzip = || -> zip::result::ZipResult<()> {
+            let limit = extract_limit(archive)?;
+            let mut zip = zip::ZipArchive::new(std::fs::File::open(archive)?)?;
+            extract_zip(&mut zip, destination, limit)
+        };
+        unzip().map_err(|err| {
+            mlua::Error::runtime(format!(
+                "failed to extract {} into {}: {err}",
+                archive.display(),
+                destination.display()
+            ))
+        })?;
     } else if filename.ends_with(".tar.gz") {
-        xx::archive::untar_gz(archive, destination).into_lua_err()?;
+        untar(archive, destination, TarCompression::Gz).into_lua_err()?;
     } else if filename.ends_with(".tar.xz") {
-        xx::archive::untar_xz(archive, destination).into_lua_err()?;
+        untar(archive, destination, TarCompression::Xz).into_lua_err()?;
     } else if filename.ends_with(".tar.bz2") {
-        xx::archive::untar_bz2(archive, destination).into_lua_err()?;
+        untar(archive, destination, TarCompression::Bz2).into_lua_err()?;
     } else {
         return Err(mlua::Error::runtime(format!(
             "unsupported archive format: {}",
@@ -374,6 +376,53 @@ mod tests {
             })
             .exec();
         assert!(!outside.exists());
+    }
+
+    #[test]
+    fn test_decompress_stops_at_the_extract_limit() {
+        use crate::extract::tests::{tar_of_zeroes, write_compressed};
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let bomb = tar_of_zeroes("pkg/padding", 1024 * 1024);
+        let zip = temp_dir.path().join("pkg.zip");
+        {
+            let mut writer = zip::ZipWriter::new(std::fs::File::create(&zip).unwrap());
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer.start_file("pkg/padding", options).unwrap();
+            std::io::Write::write_all(&mut writer, &vec![0; 1024 * 1024]).unwrap();
+            writer.finish().unwrap();
+        }
+        for name in ["pkg.tar.gz", "pkg.tar.xz", "pkg.tar.bz2", "pkg.zip"] {
+            let archive = temp_dir.path().join(name);
+            if !name.ends_with(".zip") {
+                write_compressed(&archive, &bomb);
+            }
+            let archive = archive.to_string_lossy().to_string();
+            for strip in [0, 1] {
+                let dst_path = temp_dir.path().join(format!("{name}-{strip}"));
+                let dst_path_str = dst_path.to_string_lossy().to_string();
+                let archive = archive.clone();
+                let lua = Lua::new();
+                mod_archiver(&lua).unwrap();
+                let err = lua
+                    .load(mlua::chunk! {
+                        local archiver = require("archiver")
+                        archiver.decompress($archive, $dst_path_str, {strip_components = $strip})
+                    })
+                    .exec()
+                    .unwrap_err();
+                // The minimum, 256 KiB in tests: the archives are about 1 KiB.
+                assert!(
+                    err.to_string().contains(
+                        "unpacked size exceeds 262144 bytes, the limit set by the extract_max_ratio setting"
+                    ),
+                    "{name} strip {strip}: {err}"
+                );
+                let padding = if strip == 0 { "pkg/padding" } else { "padding" };
+                let written = dst_path.join(padding).metadata().map_or(0, |m| m.len());
+                assert!(written <= 256 * 1024, "{name} strip {strip}: {written}");
+            }
+        }
     }
 
     #[test]

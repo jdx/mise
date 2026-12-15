@@ -11,7 +11,7 @@ use serde::{Deserialize, Deserializer, de::Error as _};
 use super::shapes::{
     RustCacheDecl, SilentDecl, TaskAlias, TaskCacheDecl, TaskConfirmDecl, TaskDaemonsDecl,
     TaskDepends, TaskDependsPost, TaskLockDecl, TaskOutputDecl, TaskOutputsDecl, TaskRunDecl,
-    TaskSecretsDecl, TaskSourcesDecl, TaskTags, TaskWaitFor,
+    TaskSecretsDecl, TaskShardDecl, TaskSourcesDecl, TaskTags, TaskWaitFor,
 };
 use super::{
     G7_TEXT, RunEntry, Silent, TaskCacheConfig, TaskConfirm, TaskDaemons, TaskDep, TaskLock,
@@ -126,10 +126,13 @@ pub struct TaskDecl {
     #[serde(default, deserialize_with = "crate::de::deserialize_arr")]
     #[schemars(with = "TaskSourcesDecl")]
     pub sources: Vec<String>,
+    #[serde(default, deserialize_with = "crate::de::deserialize_arr")]
+    #[schemars(with = "TaskShardDecl")]
+    pub shard: Vec<String>,
     #[serde(default)]
     #[schemars(schema_with = "crate::schema::refs::task_watch")]
     pub watch: Option<TaskWatchOptions>,
-    /// specify a shell command to run the script with
+    /// specify a shell command to run the script with, or "mise" for the built-in shell
     #[serde(default)]
     pub shell: Option<String>,
     /// Specify usage (https://usage.jdx.dev/) specs for the task
@@ -252,6 +255,8 @@ pub struct TaskTemplate {
     pub dir: Option<String>,
     #[serde(default, deserialize_with = "crate::de::deserialize_arr")]
     pub sources: Vec<String>,
+    #[serde(default, deserialize_with = "crate::de::deserialize_arr")]
+    pub shard: Vec<String>,
     #[serde(default)]
     pub watch: Option<TaskWatchOptions>,
     #[serde(default)]

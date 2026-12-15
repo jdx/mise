@@ -116,6 +116,7 @@ pub mod remote_repository;
 pub mod remote_rollout;
 pub mod remote_status;
 pub mod remote_sudo;
+pub mod remote_task;
 pub mod repeat;
 pub mod repos;
 pub mod resources;

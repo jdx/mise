@@ -532,12 +532,29 @@
             }
           ]
         },
+        "shard": {
+          "description": "[experimental] files `mise run --shard` splits between shards; each shard's task gets its share in `MISE_SHARD_FILES`",
+          "oneOf": [
+            {
+              "type": "array",
+              "description": "files to split between shards, matched like `sources` (entries starting with `!` are excluded)",
+              "items": {
+                "type": "string",
+                "description": "glob pattern or path to files to split between shards (entries starting with `!` are excluded)"
+              }
+            },
+            {
+              "type": "string",
+              "description": "glob pattern or path to files to split between shards"
+            }
+          ]
+        },
         "watch": {
           "$ref": "#/$defs/task_watch"
         },
         "shell": {
           "type": "string",
-          "description": "specify a shell command to run the script with"
+          "description": "specify a shell command to run the script with, or \"mise\" for the built-in shell"
         },
         "usage": {
           "type": "string",
