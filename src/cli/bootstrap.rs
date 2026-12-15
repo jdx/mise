@@ -3603,7 +3603,9 @@ impl Bootstrap {
                 host_check_error = write_error;
             }
             if let Some(user) = as_user.as_ref().filter(|_| user_share) {
-                as_user::run_part(user, BootstrapPart::Defaults, part_flags)?;
+                let deferred =
+                    as_user::run_part_deferring(user, BootstrapPart::Defaults, part_flags)?;
+                host_check_error = install::join_errors(host_check_error.take(), deferred);
             }
             if !login_items.is_empty() && as_user.is_none() {
                 if macos {
@@ -3870,6 +3872,11 @@ impl Bootstrap {
         }
         follow_up.print()?;
         if let Some(err) = host_check_error {
+            if in_user_part {
+                // the root bootstrap this part runs for reports it at its end
+                error!("{err:#}");
+                return Err(crate::request_exit(as_user::DEFERRED_EXIT_CODE));
+            }
             return Err(err);
         }
         Ok(summary)

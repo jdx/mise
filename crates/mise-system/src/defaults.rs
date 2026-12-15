@@ -353,8 +353,31 @@ impl UnwrittenDomain {
 /// its domain is returned for the caller to report. Any other failure is an error.
 pub async fn apply(requests: &[DefaultsRequest], dry_run: bool) -> Result<Vec<UnwrittenDomain>> {
     validate_requests(requests)?;
+    // what a dry run shows would be left unwritten, as apply would leave it
+    let mut uncontained = IndexMap::<(String, HostScope), UnwrittenDomain>::new();
     for req in requests {
         if dry_run {
+            let error = match req.scope {
+                DefaultsScope::User => uncontained_error_for(&req.domain, req.host)?,
+                DefaultsScope::System => None,
+            };
+            if let Some(error) = error {
+                let domain = canonical_domain(&req.domain).to_string();
+                uncontained
+                    .entry((domain.clone(), req.host))
+                    .or_insert_with(|| {
+                        warn!("defaults: {error}");
+                        UnwrittenDomain {
+                            domain,
+                            host: req.host,
+                            keys: vec![],
+                            error,
+                        }
+                    })
+                    .keys
+                    .push(req.key.clone());
+                continue;
+            }
             if let Some(write_args) = req.value.write_args().filter(|_| req.path.is_none()) {
                 let (domain, host) = match req.scope {
                     DefaultsScope::User => command_target(&req.domain, req.host)?,
@@ -381,10 +404,10 @@ pub async fn apply(requests: &[DefaultsRequest], dry_run: bool) -> Result<Vec<Un
         }
         debug!("setting macOS preference {req}");
     }
-    let mut unwritten = vec![];
     if dry_run {
-        return Ok(unwritten);
+        return Ok(uncontained.into_values().collect());
     }
+    let mut unwritten = vec![];
     let (system, user): (Vec<_>, Vec<_>) =
         requests.iter().cloned().partition(|req| req.is_system());
     if !user.is_empty() {
@@ -688,6 +711,18 @@ fn command_target(domain: &str, host: HostScope) -> Result<(String, HostScope)> 
     macos::command_target(domain, host)
 }
 
+/// Why `domain` cannot be written yet, when it belongs to a sandboxed app that has
+/// no container.
+#[cfg(target_os = "macos")]
+fn uncontained_error_for(domain: &str, host: HostScope) -> Result<Option<eyre::Report>> {
+    macos::uncontained_error_for(domain, host)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn uncontained_error_for(_domain: &str, _host: HostScope) -> Result<Option<eyre::Report>> {
+    Ok(None)
+}
+
 #[cfg(not(target_os = "macos"))]
 fn command_target(domain: &str, host: HostScope) -> Result<(String, HostScope)> {
     Ok((domain.to_string(), host))
@@ -890,6 +925,18 @@ mod macos {
     /// app has the App Sandbox entitlement. Anything that cannot be determined counts
     /// as not sandboxed, which keeps the preferences in ~/Library/Preferences.
     pub(super) fn sandboxed_app(domain: &str) -> Option<std::path::PathBuf> {
+        // whether an app is sandboxed does not change during a run, and status and
+        // apply look up every key of a domain
+        static APPS: std::sync::LazyLock<
+            std::sync::Mutex<std::collections::HashMap<String, Option<std::path::PathBuf>>>,
+        > = std::sync::LazyLock::new(Default::default);
+        let mut apps = APPS.lock().unwrap_or_else(|err| err.into_inner());
+        apps.entry(domain.to_string())
+            .or_insert_with(|| find_sandboxed_app(domain))
+            .clone()
+    }
+
+    fn find_sandboxed_app(domain: &str) -> Option<std::path::PathBuf> {
         use core_foundation::array::CFArray;
         use core_foundation::url::CFURL;
         let id = CFString::new(domain);
@@ -935,6 +982,15 @@ mod macos {
         let key = unsafe { kSecCodeInfoEntitlementsDict };
         let entitlements = *information.find(key.cast())?;
         to_plist(entitlements).ok()
+    }
+
+    pub(super) fn uncontained_error_for(
+        domain: &str,
+        host: HostScope,
+    ) -> Result<Option<eyre::Report>> {
+        Ok(locate(domain, host)?
+            .uncontained_app
+            .map(|app| uncontained_error(domain, &app)))
     }
 
     /// `defaults` passes a path domain to Core Foundation as `apply` does, so a container
