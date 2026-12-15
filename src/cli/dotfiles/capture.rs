@@ -57,7 +57,7 @@ impl DotfilesCapture {
             .split_first()
             .ok_or_else(|| eyre::eyre!("provide a command after --"))?;
         let scope = self.begin().await;
-        let alive = alive(scope.as_ref());
+        let alive = alive(scope.as_ref()).await;
         let local_capture = LocalCapture::begin(self.label.as_deref(), &self.command).await;
         let mut command = Command::new(program);
         command.args(args);
@@ -139,7 +139,7 @@ impl DotfilesCapture {
     /// command ended (see [`report`]).
     async fn hold(self) -> Result<()> {
         let scope = self.begin().await;
-        let alive = alive(scope.as_ref());
+        let alive = alive(scope.as_ref()).await;
         let operation = scope
             .as_ref()
             .and_then(OperationScope::operation_id)
@@ -168,9 +168,9 @@ impl DotfilesCapture {
 /// Marks the capture that owns `scope`'s operation as running, for a mise
 /// its command runs (see [`CaptureAlive`]). Never in the way of the command:
 /// a failure only warns, and such a mise then waits for the operation lock.
-fn alive(scope: Option<&OperationScope>) -> Option<CaptureAlive> {
+async fn alive(scope: Option<&OperationScope>) -> Option<CaptureAlive> {
     let operation = scope?.operation_id()?;
-    match crate::system::history::scope::hold_capture(&operation) {
+    match crate::system::history::scope::hold_capture(&operation, &declared().await) {
         Ok(alive) => Some(alive),
         Err(err) => {
             warn!("history: a save this command runs will wait for the capture: {err:#}");
@@ -328,6 +328,27 @@ impl LocalCapture {
 }
 
 /// Whether this machine's config declares any local-only entry.
+/// The entries this process's configuration declares: the ones a capture
+/// saves in its outcome even when they are not saved automatically. An
+/// entry enrolled under a profile this process does not use is not one.
+async fn declared() -> Vec<std::path::PathBuf> {
+    let tracked = match crate::config::Config::get().await {
+        Ok(config) => crate::system::history::tracked::TrackedSet::from_config(&config),
+        Err(err) => Err(err),
+    };
+    match tracked {
+        Ok(tracked) => tracked
+            .entries
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect(),
+        Err(err) => {
+            debug!("history: a save this command runs will wait for the capture: {err:#}");
+            Vec::new()
+        }
+    }
+}
+
 async fn declares_local() -> bool {
     match crate::config::Config::get().await {
         Ok(config) => crate::system::history::tracked::TrackedSet::from_config(&config)

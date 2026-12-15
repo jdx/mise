@@ -271,16 +271,31 @@ impl DotfilesSave {
             bail!("cannot save: {reason}");
         }
         // A capture holds the operation lock until the command it runs, which
-        // this is part of, has exited, and saves every tracked file in its
+        // this is part of, has exited, and saves every file it tracks in its
         // outcome: waiting for the lock could only time out. A save that
         // rewrites history is not one the outcome stands in for, and a
-        // capture that was killed saves nothing: both take the lock.
-        if !self.re_encrypt && !self.rehome && super::track::inside_running_capture()? {
-            info!("history: the enclosing capture saves this when the command finishes");
-            if self.description.is_some() || !self.label.is_empty() {
-                warn!("history: the description and labels of this save are not recorded");
+        // capture that was killed saves nothing: both take the lock. So does
+        // a save of a file the capture's configuration does not declare,
+        // which this process may track under another, such as a profile.
+        let capture = if self.re_encrypt || self.rehome {
+            None
+        } else {
+            super::track::running_capture()?
+        };
+        if let Some(capture) = capture {
+            let saved = saved_entries(tracked, &draft.explicit_paths);
+            if saved.is_some_and(|saved| {
+                crate::system::history::scope::capture_tracks(&capture, &saved)
+            }) {
+                info!("history: the enclosing capture saves this when the command finishes");
+                if self.description.is_some() || !self.label.is_empty() {
+                    warn!("history: the description and labels of this save are not recorded");
+                }
+                return Ok(());
             }
-            return Ok(());
+            info!(
+                "history: the enclosing capture does not save every file of this save; waiting for it to finish"
+            );
         }
         // a save is a write: it waits for no running operation, refuses to
         // interleave with one, and closes one that died
@@ -321,4 +336,25 @@ fn previously_captured(store: &Store, entries: &[Entry], path: &Path) -> Result<
     };
     let tree_path = display_to_tree_path(&display_path(path));
     Ok(repo.object_at(snapshot, &tree_path)?.is_some())
+}
+
+/// The entries a save of `explicit` (of everything, when empty) saves. `None`
+/// when a path belongs to no entry.
+fn saved_entries(
+    tracked: &crate::system::history::tracked::TrackedSet,
+    explicit: &[PathBuf],
+) -> Option<Vec<PathBuf>> {
+    if explicit.is_empty() {
+        return Some(
+            tracked
+                .entries
+                .iter()
+                .map(|entry| entry.path.clone())
+                .collect(),
+        );
+    }
+    explicit
+        .iter()
+        .map(|path| tracked.entry_for(path).map(|entry| entry.path.clone()))
+        .collect()
 }

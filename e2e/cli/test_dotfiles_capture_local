@@ -100,8 +100,44 @@ assert_contains "mise dot history diff 2>&1" "no differences"
 assert "mise dot --local history --label again --json | jq -r '.[] | \"\\(.operation.kind) \\(.operation.status)\"'" "capture completed"
 assert_contains "mise dot --local history diff --operation --patch" "+local-v8"
 
+# An entry enrolled inside a capture is one the capture saves, so a save of it
+# there is left to the capture as well, in either history.
+echo more-v1 >~/.morerc
+mkdir -p ~/.config/more
+echo more-shared-v1 >~/.config/more/settings.toml
+assert_contains "MISE_HISTORY_LOCK_WAIT=0 mise dot capture --label enroll-save -- sh -c 'mise dot track --local ~/.morerc --yes && mise dot save ~/.morerc && mise dot track ~/.config/more --yes && mise dot save ~/.config/more' 2>&1" "the enclosing capture saves this"
+assert_contains "mise dot --local history diff --operation --patch" "+more-v1"
+assert_contains "mise dot history diff --operation --patch" "+more-shared-v1"
+
+# A capture saves the entries its own configuration declares. A save its
+# command runs under a profile the capture does not use may name another: that
+# save is not left to the capture, which would not make it. It waits for the
+# capture like any other operation, so run by the command itself it fails
+# rather than report a save that nothing made.
+cat <<'EOF' >"$MISE_CONFIG_DIR/config.work.toml"
+[dotfiles]
+"~/.workrc" = { mode = "track", autosave = false }
+EOF
+echo work-v1 >~/.workrc
+assert_succeed "mise -E work dot save ~/.workrc"
+cat >work.sh <<'EOF'
+echo work-v2 >~/.workrc
+mise -E work dot save ~/.workrc >work.out 2>&1
+echo $? >work.status
+EOF
+assert_succeed "MISE_HISTORY_LOCK_WAIT=0 mise dot capture --label profile -- sh work.sh"
+assert_not_contains "cat work.out" "the enclosing capture saves this"
+assert_contains "cat work.out" "the enclosing capture does not save every file of this save"
+assert_contains "cat work.out" "another history operation is running"
+assert "cat work.status" "1"
+assert_contains "mise -E work dot history diff 2>&1" ".workrc"
+# with the profile, the capture declares the file and the save is left to it
+assert_contains "MISE_ENV=work MISE_HISTORY_LOCK_WAIT=0 mise dot capture --label profile -- sh -c 'echo work-v3 >~/.workrc; mise dot save ~/.workrc' 2>&1" "the enclosing capture saves this"
+assert_contains "mise -E work dot history diff --operation --patch" "+work-v3"
+rm "$MISE_CONFIG_DIR/config.work.toml"
+
 # without a local-only entry nothing is recorded there
-assert_succeed "mise dot untrack ~/.localrc ~/.otherrc"
+assert_succeed "mise dot untrack ~/.localrc ~/.otherrc ~/.morerc"
 before="$(mise dot --local history --json | jq length)"
 assert_succeed "mise dot capture --label shared-only -- true"
 assert "mise dot --local history --json | jq length" "$before"
