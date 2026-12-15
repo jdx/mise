@@ -949,10 +949,7 @@ pub fn take_operation_lock(store: &Store, tracked: &TrackedSet) -> Result<fslock
 
 /// Network synchronization may skip a capture while a write operation owns
 /// the files, but must never save an intermediate application state.
-pub(crate) fn try_operation_lock(
-    store: &Store,
-    tracked: &TrackedSet,
-) -> Result<Option<fslock::LockFile>> {
+pub fn try_operation_lock(store: &Store, tracked: &TrackedSet) -> Result<Option<fslock::LockFile>> {
     let Some(lock) = LockFile::at(&store::operation_lock_in(store.state_dir())).try_lock()? else {
         return Ok(None);
     };
