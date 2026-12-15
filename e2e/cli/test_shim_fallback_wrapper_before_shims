@@ -52,6 +52,10 @@ check_wrapped_tool "$PWD" "$wrapperdir:$shimdir/:$systemdir"
 check_wrapped_tool "$PWD" "$wrapperdir:$shimdir:$wrapperdir:$systemdir"
 check_wrapped_tool "$PWD" "$wrapperdir:$shimdir:$wrapperdir/../wrapper-bin:$systemdir"
 check_wrapped_tool "$PWD" "$wrapperdir:$shimdir:$TMPDIR/wrapper-link:$systemdir"
+# The real program's directory listed before the shim directory under another name, as `/bin` is
+# for `/usr/bin` on many systems, with nothing new after the shim directory.
+ln -s "$systemdir" "$TMPDIR/system-link"
+check_wrapped_tool "$PWD" "$wrapperdir:$TMPDIR/system-link:$shimdir:$systemdir"
 
 # With nothing after the shim directory, a program before it is still run.
 ln -s "$mise_bin" "$shimdir/earlier-tool"
