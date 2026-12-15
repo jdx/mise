@@ -24,7 +24,7 @@ The origin holds tracked-file history, not a checkout of your global config: con
   Reconnecting a repository this machine already follows keeps that connection's branch. A repository with no branches gets `main`, which the first push creates.
 - **`--sync <MODE>`** — How to sync with the repository: sync, fetch-only, or manual
 
-  `sync` pushes saved checkpoints and applies incoming changes automatically. `fetch-only` fetches automatically and never pushes. `manual` makes no network calls after the first sync that connecting runs: `mise dot sync` pushes and fetches, and `mise dot pull` applies, only when you run them; local history is still saved automatically. When omitted, mise prompts; with `--yes`, it uses the `history.sync` setting.
+  `sync` pushes saved checkpoints and applies incoming changes automatically. `fetch-only` fetches automatically and never pushes. `manual` makes no network calls after the first sync that connecting runs: `mise dot sync` pushes and fetches, and `mise dot pull` applies, only when you run them; local history is still saved automatically. mise writes a mode you choose here or at the prompt to the `history.sync` setting in the file that holds the connection, even when another config file already sets it. When omitted, mise prompts; with `--yes`, it uses the `history.sync` setting and writes nothing, so the mode keeps following that setting.
 - **`-y --yes`** — Skip the sync mode prompt and use the `history.sync` setting
 - **`-h --help`** — Print help
 

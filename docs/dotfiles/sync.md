@@ -105,7 +105,10 @@ creates.
 
 mise writes the connection to `[history.origin]` in your
 `~/.config/mise/config.local.toml`, so it stays on this machine, and the mode
-to the [`history.sync`](/configuration/settings.html#history.sync) setting.
+to the [`history.sync`](/configuration/settings.html#history.sync) setting in
+the same file. A mode you choose with `--sync` or at the prompt is written
+there even when another config file already sets it, so removing that file
+later does not change how this connection syncs.
 `mise dot origin` shows what is connected, and `mise dot origin --remove`
 disconnects; local checkpoints and fetched history stay.
 
