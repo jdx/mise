@@ -1,4 +1,5 @@
 use super::*;
+use crate::extract::{TarCompression, extract_limit, untar};
 use crate::unzip::extract_zip;
 
 impl Vfox {
@@ -460,23 +461,26 @@ impl Vfox {
             }
             Result::Ok(())
         };
+        // Every archive is unpacked within the `extract_max_ratio` limit. One that is
+        // over it fails here, and the temporary directory goes with what was written.
         if filename.ends_with(".tar.gz") || filename.ends_with(".tgz") {
-            xx::archive::untar_gz(file, tmp.path())?;
+            untar(file, tmp.path(), TarCompression::Gz)?;
             move_to_install()?;
         } else if filename.ends_with(".tar.xz") || filename.ends_with(".txz") {
-            xx::archive::untar_xz(file, tmp.path())?;
+            untar(file, tmp.path(), TarCompression::Xz)?;
             move_to_install()?;
         } else if filename.ends_with(".tar.bz2")
             || filename.ends_with(".tbz2")
             || filename.ends_with(".tbz")
         {
-            xx::archive::untar_bz2(file, tmp.path())?;
+            untar(file, tmp.path(), TarCompression::Bz2)?;
             move_to_install()?;
         } else if filename.ends_with(".zip") {
+            let limit = extract_limit(file)?;
             // `extract_zip` creates symlink entries (rejecting ones that escape the
             // destination); `xx::archive::unzip` would write them as regular files.
             zip::ZipArchive::new(std::fs::File::open(file)?)
-                .and_then(|mut archive| extract_zip(&mut archive, tmp.path()))
+                .and_then(|mut archive| extract_zip(&mut archive, tmp.path(), limit))
                 .map_err(|err| format!("failed to extract {file:?}: {err}"))?;
             move_to_install()?;
         } else {
@@ -751,6 +755,68 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
             .collect();
         assert_eq!(entries, vec!["tool-abcd1234".to_string()]);
+    }
+
+    /// The names in `dir`, which holds the install directories.
+    fn entries(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn extracting_a_tarball_stops_at_the_extract_limit() {
+        use crate::extract::tests::{tar_of_zeroes, write_compressed};
+        let temp = tempfile::tempdir().unwrap();
+        let bomb = tar_of_zeroes("tool-1.0/padding", 1024 * 1024);
+        for extension in ["tar.gz", "tgz", "tar.xz", "txz", "tar.bz2", "tbz2", "tbz"] {
+            let archive = temp.path().join(format!("tool-1.0.{extension}"));
+            write_compressed(&archive, &bomb);
+            // Under 100 times the archive's size, the limit is the minimum: 256 KiB in tests.
+            assert!(archive.metadata().unwrap().len() < 2 * 1024, "{extension}");
+            let installs = temp.path().join(format!("installs-{extension}"));
+            let install_dir = installs.join("tool-abcd1234");
+            let err = Vfox::test().extract(&archive, &install_dir).unwrap_err();
+            assert!(
+                err.to_string().contains(
+                    "unpacked size exceeds 262144 bytes, the limit set by the extract_max_ratio setting"
+                ),
+                "{extension}: {err}"
+            );
+            // Neither the install directory nor what was unpacked before the limit.
+            assert_eq!(entries(&installs), Vec::<String>::new(), "{extension}");
+        }
+    }
+
+    #[test]
+    fn extracting_a_zip_stops_at_the_extract_limit() {
+        use std::io::Write;
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("tool-1.0.zip");
+        {
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            // Each member is under the limit of 256 KiB; together they are over it.
+            for i in 0..4 {
+                zip.start_file(format!("tool-1.0/padding-{i}"), options)
+                    .unwrap();
+                zip.write_all(&vec![0; 128 * 1024]).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        assert!(archive.metadata().unwrap().len() < 2 * 1024);
+        let installs = temp.path().join("installs");
+        let install_dir = installs.join("tool-abcd1234");
+        let err = Vfox::test().extract(&archive, &install_dir).unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "unpacked size exceeds 262144 bytes, the limit set by the extract_max_ratio setting"
+            ),
+            "{err}"
+        );
+        assert_eq!(entries(&installs), Vec::<String>::new());
     }
 
     /// Packs `tree` (a directory under `temp`) into `archive` with the system `tar`.
