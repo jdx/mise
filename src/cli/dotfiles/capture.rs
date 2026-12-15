@@ -57,7 +57,7 @@ impl DotfilesCapture {
             .split_first()
             .ok_or_else(|| eyre::eyre!("provide a command after --"))?;
         let scope = self.begin().await;
-        let _alive = alive(scope.as_ref());
+        let alive = alive(scope.as_ref());
         let local_capture = LocalCapture::begin(self.label.as_deref(), &self.command).await;
         let mut command = Command::new(program);
         command.args(args);
@@ -80,6 +80,9 @@ impl DotfilesCapture {
             Ok(status) => Some(format!("command exited with {status}")),
             Err(err) => Some(format!("{err:#}")),
         };
+        // The last snapshot is next. A mise that a process the command left
+        // behind runs from here on saves for itself, after this capture.
+        drop(alive);
         self.finish(scope, error.clone()).await;
         if let Some(local_capture) = local_capture {
             local_capture.finish(error.as_deref());
@@ -136,7 +139,7 @@ impl DotfilesCapture {
     /// command ended (see [`report`]).
     async fn hold(self) -> Result<()> {
         let scope = self.begin().await;
-        let _alive = alive(scope.as_ref());
+        let alive = alive(scope.as_ref());
         let operation = scope
             .as_ref()
             .and_then(OperationScope::operation_id)
@@ -155,6 +158,8 @@ impl DotfilesCapture {
             // a stdin that fails reads as closed with nothing reported
             reported.clear();
         }
+        // as in `run`: nothing is left to this capture once it snapshots
+        drop(alive);
         self.finish(scope, recorded_error(&reported)).await;
         Ok(())
     }
@@ -231,13 +236,24 @@ impl LocalCapture {
         // Inside a capture that holds an operation there, this command is
         // part of that one, as it is of the enclosing shared operation. A
         // save of its own would only wait for the lock that capture holds.
-        if std::env::var_os(local::OPERATION_ENV).is_some() {
-            return None;
-        }
+        // A capture that is gone, killed while its command ran on, records
+        // nothing more: this one then holds an operation of its own.
+        let outlived = match std::env::var(local::OPERATION_ENV) {
+            Ok(parent) => {
+                // a capture that cannot be asked about counts as running
+                if crate::system::history::scope::local_capture_alive(&parent).unwrap_or(true) {
+                    return None;
+                }
+                true
+            }
+            Err(std::env::VarError::NotPresent) => false,
+            // no capture has an id like that
+            Err(std::env::VarError::NotUnicode(_)) => true,
+        };
         if !declares_local().await {
             return None;
         }
-        match Self::spawn(label, command) {
+        match Self::spawn(label, command, outlived) {
             Ok(capture) => capture,
             Err(err) => {
                 warn!("history: local-only history does not record this command: {err:#}");
@@ -246,7 +262,9 @@ impl LocalCapture {
         }
     }
 
-    fn spawn(label: Option<&str>, command: &[String]) -> Result<Option<Self>> {
+    /// `outlived`: this process is the command of a capture that is gone,
+    /// whose operation the holder must not take itself to be part of.
+    fn spawn(label: Option<&str>, command: &[String], outlived: bool) -> Result<Option<Self>> {
         let mut args = vec!["dot", "capture"];
         if let Some(label) = label {
             args.extend(["--label", label]);
@@ -254,7 +272,11 @@ impl LocalCapture {
         // only for the process list: a holding capture runs no command
         args.push("--");
         args.extend(command.iter().map(String::as_str));
-        let mut child = local::command(args)?
+        let mut holder = local::command(args)?;
+        if outlived {
+            holder.env_remove(crate::system::history::scope::ENV_VAR);
+        }
+        let mut child = holder
             .env(local::HOLD_ENV, "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

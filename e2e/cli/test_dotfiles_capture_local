@@ -62,13 +62,16 @@ assert "cat ~/.localrc" "local-v6"
 # A capture that dies while the command still runs must not leave a completed
 # operation in the local-only history: its pipe closes with no result written,
 # which is recorded as a failure. A save the command runs after that is made,
-# since no capture is left to make it.
+# since no capture is left to make it, and a capture it runs holds a local-only
+# operation of its own rather than joining the one that is gone.
 cat >survivor.sh <<'EOF'
 echo $PPID >capture.pid
 while [ ! -e go ]; do sleep 0.2; done
 echo shared-v5 >~/.config/app/settings.toml
 mise dot save ~/.config/app >save.out 2>&1
 echo $? >save.status
+mise dot capture --label again -- sh -c 'echo local-v8 >~/.localrc' >again.out 2>&1
+echo $? >again.status
 EOF
 mise dot capture --label killed -- sh survivor.sh &
 for _ in $(seq 1 150); do
@@ -84,15 +87,18 @@ done
 assert "mise dot --local history --label killed --json | jq -r '.[0].operation.status'" "failed"
 touch go
 for _ in $(seq 1 150); do
-  [[ -s save.status ]] && break
+  [[ -s again.status ]] && break
   sleep 0.2
 done
 assert "cat save.status" "0"
+assert "cat again.status" "0"
 # closing the dead capture's record saves the files as they are now, so the
 # save itself finds nothing left to do
 assert_contains "cat save.out" "recovering interrupted operation"
 assert_not_contains "cat save.out" "the enclosing capture"
 assert_contains "mise dot history diff 2>&1" "no differences"
+assert "mise dot --local history --label again --json | jq -r '.[] | \"\\(.operation.kind) \\(.operation.status)\"'" "capture completed"
+assert_contains "mise dot --local history diff --operation --patch" "+local-v8"
 
 # without a local-only entry nothing is recorded there
 assert_succeed "mise dot untrack ~/.localrc ~/.otherrc"

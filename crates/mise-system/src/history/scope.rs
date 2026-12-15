@@ -988,6 +988,12 @@ pub fn capture_alive(operation: &str) -> Result<bool> {
     capture_alive_in(&super::local::root(), operation)
 }
 
+/// [`capture_alive`], for the capture recording `operation` in the local-only
+/// history, whichever history this process works on.
+pub fn local_capture_alive(operation: &str) -> Result<bool> {
+    capture_alive_in(&super::local::local_root(), operation)
+}
+
 fn capture_alive_in(state_dir: &Path, operation: &str) -> Result<bool> {
     let Some(path) = capture_alive_path(state_dir, operation) else {
         return Ok(false);
