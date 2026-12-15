@@ -23,6 +23,16 @@ pub(crate) struct SecretDeclaration {
     pub env: String,
     pub description: Option<String>,
     pub allow_empty: bool,
+    pub fnox: Option<FnoxSecret>,
+}
+
+/// A secret fetched with `fnox get` when its environment variable has no value.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct FnoxSecret {
+    pub key: String,
+    pub profile: Option<String>,
+    /// Where fnox looks for `fnox.toml`: the declaring config's root.
+    pub dir: std::path::PathBuf,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -32,6 +42,16 @@ pub enum SecretState {
     Missing,
     Empty,
     InvalidUnicode,
+    /// The variable has no value, but the declaration names a fnox secret that
+    /// is fetched when a template needs it.
+    Fnox,
+}
+
+impl SecretState {
+    /// Whether a run can get this input's value.
+    pub fn is_usable(self) -> bool {
+        matches!(self, Self::Available | Self::Fnox)
+    }
 }
 
 impl std::fmt::Display for SecretState {
@@ -41,6 +61,7 @@ impl std::fmt::Display for SecretState {
             Self::Missing => write!(f, "missing"),
             Self::Empty => write!(f, "empty"),
             Self::InvalidUnicode => write!(f, "invalid_unicode"),
+            Self::Fnox => write!(f, "fnox"),
         }
     }
 }
@@ -112,7 +133,8 @@ fn secrets_from_config_files(
                 source: None,
             };
             for (name, declaration) in bootstrap.secrets {
-                let declaration = declaration_from_toml(name.clone(), declaration)?;
+                let declaration =
+                    declaration_from_toml(name.clone(), declaration, &cf.config_root())?;
                 merged
                     .entry(name)
                     .or_insert_with(|| (declaration, origin.clone()));
@@ -207,7 +229,7 @@ impl SecretValues {
                 state: if resolution.values.contains_key(&declaration.name) {
                     SecretState::Available
                 } else {
-                    env_state(declaration)
+                    env_state_without_fnox(declaration)
                 },
                 name: declaration.name.clone(),
                 env: declaration.env.clone(),
@@ -583,6 +605,8 @@ fn resolve_declaration(declaration: &SecretDeclaration, prompt: bool) -> Result<
     };
     let value = match value {
         Some(value) => value,
+        None if declaration.fnox.is_some() => fnox_value(declaration)
+            .map_err(|error| format!("{} ({}): {error}", declaration.name, declaration.env))?,
         None if prompt => prompt_value(declaration).map_err(|error| error.to_string())?,
         None => return Err(format!("{} ({})", declaration.name, declaration.env)),
     };
@@ -595,7 +619,11 @@ fn resolve_declaration(declaration: &SecretDeclaration, prompt: bool) -> Result<
     Ok(value)
 }
 
-fn declaration_from_toml(name: String, declaration: SecretTomlConfig) -> Result<SecretDeclaration> {
+fn declaration_from_toml(
+    name: String,
+    declaration: SecretTomlConfig,
+    config_root: &Path,
+) -> Result<SecretDeclaration> {
     if name.is_empty()
         || !name
             .chars()
@@ -603,10 +631,25 @@ fn declaration_from_toml(name: String, declaration: SecretTomlConfig) -> Result<
     {
         bail!("invalid bootstrap secret name '{name}': use ASCII letters, digits, '.', '_' or '-'");
     }
-    let (env, description, allow_empty) = match declaration {
-        SecretTomlConfig::Env(env) => (env, None, false),
+    let (env, description, allow_empty, fnox) = match declaration {
+        SecretTomlConfig::Env(env) => (env, None, false, None),
         SecretTomlConfig::Options(options) => {
-            (options.env, options.description, options.allow_empty)
+            if options.fnox_profile.is_some() && options.fnox.is_none() {
+                bail!("bootstrap secret '{name}' sets fnox_profile without fnox");
+            }
+            if options
+                .fnox
+                .as_deref()
+                .is_some_and(|key| key.trim().is_empty())
+            {
+                bail!("bootstrap secret '{name}' has an empty fnox secret name");
+            }
+            let fnox = options.fnox.map(|key| FnoxSecret {
+                key,
+                profile: options.fnox_profile,
+                dir: config_root.to_path_buf(),
+            });
+            (options.env, options.description, options.allow_empty, fnox)
         }
     };
     if !valid_env_name(&env) {
@@ -617,6 +660,7 @@ fn declaration_from_toml(name: String, declaration: SecretTomlConfig) -> Result<
         env,
         description,
         allow_empty,
+        fnox,
     })
 }
 
@@ -628,7 +672,56 @@ fn valid_env_name(name: &str) -> bool {
         && characters.all(|character| character == '_' || character.is_ascii_alphanumeric())
 }
 
+/// Asks fnox for the declaration's secret. fnox runs only here, for a secret
+/// a template needs and the environment does not supply.
+fn fnox_value(declaration: &SecretDeclaration) -> Result<String> {
+    let fnox = declaration
+        .fnox
+        .as_ref()
+        .ok_or_else(|| eyre::eyre!("no fnox secret is declared"))?;
+    let mut cmd = std::process::Command::new("fnox");
+    cmd.arg("get");
+    if let Some(profile) = &fnox.profile {
+        cmd.arg("--profile").arg(profile);
+    }
+    cmd.arg("--").arg(&fnox.key).current_dir(&fnox.dir);
+    cmd.stdin(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::piped());
+    debug!(
+        "bootstrap secret '{}': running fnox get {}",
+        declaration.name, fnox.key
+    );
+    let output = cmd.output().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            eyre::eyre!("fnox is not installed or not on PATH")
+        } else {
+            eyre::eyre!("failed to run fnox: {err}")
+        }
+    })?;
+    if !output.status.success() {
+        bail!("`fnox get {}` failed with {}", fnox.key, output.status);
+    }
+    let mut value = String::from_utf8(output.stdout)
+        .map_err(|_| eyre::eyre!("`fnox get {}` printed non-Unicode data", fnox.key))?;
+    if value.ends_with('\n') {
+        value.pop();
+        if value.ends_with('\r') {
+            value.pop();
+        }
+    }
+    Ok(value)
+}
+
 fn env_state(declaration: &SecretDeclaration) -> SecretState {
+    let state = env_state_without_fnox(declaration);
+    if declaration.fnox.is_some() && matches!(state, SecretState::Missing | SecretState::Empty) {
+        return SecretState::Fnox;
+    }
+    state
+}
+
+fn env_state_without_fnox(declaration: &SecretDeclaration) -> SecretState {
     match std::env::var_os(&declaration.env) {
         None => SecretState::Missing,
         Some(value) => match value.into_string() {
@@ -1025,6 +1118,7 @@ mod tests {
             env: "MISE_TEST_UNSET_TOKEN".to_string(),
             description: None,
             allow_empty: false,
+            fnox: None,
         };
         let at_limit = format!("head -c {FORWARDED_VALUE_LIMIT} /dev/zero | tr '\\0' a; echo");
         let value = run_secret_command(&declaration, &at_limit, "host").await?;
@@ -1083,6 +1177,7 @@ mod tests {
                     env: "TOKEN".to_string(),
                     description: None,
                     allow_empty: false,
+                    fnox: None,
                 },
             )]),
             ..Default::default()
@@ -1152,6 +1247,7 @@ mod tests {
                         env: "MISE_TEST_UNAVAILABLE_SECRET".to_string(),
                         description: None,
                         allow_empty: false,
+                        fnox: None,
                     },
                 )]
                 .into_iter()

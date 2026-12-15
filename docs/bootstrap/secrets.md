@@ -42,11 +42,13 @@ Then [supply the values](#supply-values) when you apply.
 The short form maps a name to an environment variable, as in
 `cache_token = "MISE_CACHE_TOKEN"`. The table form takes these keys:
 
-| Key           | Default  | Meaning                                             |
-| ------------- | -------- | --------------------------------------------------- |
-| `env`         | Required | Environment variable that holds the value           |
-| `description` | None     | Text mise shows when it prompts for the value       |
-| `allow_empty` | `false`  | Accept an empty value, which mise otherwise rejects |
+| Key            | Default  | Meaning                                                          |
+| -------------- | -------- | ---------------------------------------------------------------- |
+| `env`          | Required | Environment variable that holds the value                        |
+| `description`  | None     | Text mise shows when it prompts for the value                    |
+| `allow_empty`  | `false`  | Accept an empty value, which mise otherwise rejects              |
+| `fnox`         | None     | [fnox](#fetch-from-fnox) secret to fetch when `env` has no value |
+| `fnox_profile` | None     | fnox profile for `fnox`                                          |
 
 Names use ASCII letters, digits, `.`, `_`, and `-`. The environment variable
 name must be a valid shell variable name.
@@ -88,6 +90,35 @@ to preview everything else.
 shell, JSON, TOML, or any other format, so the `.env` example above works only
 for values that fit on one line without quoting. Encode the value for the format
 the service reads, especially when it can contain quotes or newlines.
+
+## Fetch from fnox {#fetch-from-fnox}
+
+Set `fnox` to the name of a [fnox](https://fnox.jdx.dev/) secret and mise runs
+`fnox get` for it, with no `fnox exec` wrapper:
+
+```toml
+[bootstrap.secrets.cache_token]
+env = "MISE_CACHE_TOKEN"
+fnox = "CACHE_TOKEN"
+fnox_profile = "prod" # optional
+
+[dotfiles."~/.config/example/credentials"]
+source = "dotfiles/credentials.tmpl"
+merge = "missing"
+template = "tera"
+```
+
+The environment variable still wins, so a CI secret or a value you exported
+skips fnox. When it has no value, mise asks fnox only for a secret that a
+template actually uses, and runs `fnox get` from the directory of the config
+that declares it, so fnox finds that project's `fnox.toml`. With a
+`merge = "missing"` dotfile, mise asks only when the target lacks a key that
+needs the secret; if every key is present, fnox never runs. Other hooks and
+installers do not inherit the value, and `mise bootstrap secrets status` lists
+the input as `fnox` without contacting fnox.
+
+fnox must be on `PATH` by the time a template needs the secret. On a new
+machine, install it in an earlier bootstrap phase.
 
 ## Supply values
 
