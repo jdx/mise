@@ -275,8 +275,8 @@ impl DotfilesSave {
         // outcome: waiting for the lock could only time out. A save that
         // rewrites history is not one the outcome stands in for, and a
         // capture that was killed saves nothing: both take the lock. So does
-        // a save of a file the capture's configuration does not declare,
-        // which this process may track under another, such as a profile.
+        // a save that records an entry the capture's configuration does not
+        // declare, which this process may under another, such as a profile.
         let capture = if self.re_encrypt || self.rehome {
             None
         } else {
@@ -338,23 +338,23 @@ fn previously_captured(store: &Store, entries: &[Entry], path: &Path) -> Result<
     Ok(repo.object_at(snapshot, &tree_path)?.is_some())
 }
 
-/// The entries a save of `explicit` (of everything, when empty) saves: for
-/// each path, the entry that holds it and the entries beneath it. `None` when
-/// a path has neither.
+/// The entries a save of `explicit` records that another process's save
+/// might not. Every save records the entries its own configuration declares,
+/// whichever paths it names: those are the ones it enrolls, and it reads each
+/// that is saved automatically. Naming a path adds the entry that holds it
+/// and the entries beneath it. Entries that are only enrolled, under a
+/// profile not in use, are the same for every process. `None` when a named
+/// path has no entry.
 fn saved_entries(
     tracked: &crate::system::history::tracked::TrackedSet,
     explicit: &[PathBuf],
 ) -> Option<Vec<PathBuf>> {
-    if explicit.is_empty() {
-        return Some(
-            tracked
-                .entries
-                .iter()
-                .map(|entry| entry.path.clone())
-                .collect(),
-        );
-    }
-    let mut saved = Vec::new();
+    let mut saved: Vec<PathBuf> = tracked
+        .entries
+        .iter()
+        .filter(|entry| entry.declared_in.is_some())
+        .map(|entry| entry.path.clone())
+        .collect();
     for path in explicit {
         let known = saved.len();
         saved.extend(tracked.entry_for(path).map(|entry| entry.path.clone()));

@@ -132,12 +132,16 @@ cat >work.sh <<'EOF'
 echo work-v2 >~/.workrc
 mise -E work dot save ~/.workrc >work.out 2>&1
 echo $? >work.status
+mise -E work dot save ~/.config/app >work-app.out 2>&1 || true
 EOF
 assert_succeed "MISE_HISTORY_LOCK_WAIT=0 mise dot capture --label profile -- sh work.sh"
 assert_not_contains "cat work.out" "the enclosing capture saves this"
 assert_contains "cat work.out" "the enclosing capture does not save every file of this save"
 assert_contains "cat work.out" "another history operation is running"
 assert "cat work.status" "1"
+# nor is a save under that profile that names a file the capture does save:
+# it records the profile's entries too
+assert_contains "cat work-app.out" "the enclosing capture does not save every file of this save"
 assert_contains "mise -E work dot history diff 2>&1" ".workrc"
 # with the profile, the capture declares the file and the save is left to it
 assert_contains "MISE_ENV=work MISE_HISTORY_LOCK_WAIT=0 mise dot capture --label profile -- sh -c 'echo work-v3 >~/.workrc; mise dot save ~/.workrc' 2>&1" "the enclosing capture saves this"
