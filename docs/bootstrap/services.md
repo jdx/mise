@@ -435,8 +435,14 @@ mise bootstrap services status --missing  # exit 1 if any service would change
 mise bootstrap services apply --dry-run   # print the commands
 mise bootstrap services apply             # apply after a confirmation prompt
 mise bootstrap services apply --yes       # apply without prompting
+mise bootstrap services apply <name>...   # apply only the named services
 mise bootstrap services remove <name>     # remove an installed user service
 ```
+
+Naming services limits `apply`, and its `--dry-run`, to those entries: every
+other declared service is left as it is, whether or not it differs from the
+config. A name that `[bootstrap.services]` does not declare fails before
+anything changes.
 
 `mise bootstrap status` and `mise bootstrap plan` list user services as
 `user-service:<name>`. `mise bootstrap status --json` includes each user

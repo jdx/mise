@@ -3967,8 +3967,11 @@ mise bootstrap services remove mise\-history
 .RE
 .SH "MISE BOOTSTRAP SERVICES APPLY"
 Apply the service state declared in `[bootstrap.services]`
+
+With no name, applies every declared service. With names, applies only
+those and leaves every other declared service as it is.
 .PP
-\fBUsage:\fR mise bootstrap services apply [OPTIONS]
+\fBUsage:\fR mise bootstrap services apply [OPTIONS] [<NAME>] ...
 .PP
 \fBOptions:\fR
 .PP
@@ -3984,6 +3987,24 @@ Skip `restart_when` checks: restart services that need it without waiting
 .TP
 \fB\-h, \-\-help\fR
 Print help
+\fBArguments:\fR
+.PP
+.TP
+\fB<NAME>\fR
+Names of the services to apply, as declared in `[bootstrap.services]` (default: all)
+\fBExamples:\fR
+.PP
+Show what would change
+.PP
+.RS 4
+mise bootstrap services apply \-\-dry\-run
+.RE
+.PP
+Apply one service and leave the others as they are
+.PP
+.RS 4
+mise bootstrap services apply mise\-history \-\-yes
+.RE
 .SH "MISE BOOTSTRAP SERVICES REMOVE"
 Uninstall a user\-scope service
 
