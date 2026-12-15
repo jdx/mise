@@ -12,6 +12,7 @@
 //! matches. Origins are compared transport-agnostically for common network
 //! forms, so an ssh origin matches its https equivalent.
 
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -358,8 +359,11 @@ pub async fn exec(
         if status.request.bare {
             // as `bare_git` does, so git finds the declared bare repository
             // under `safe.bareRepository=explicit` and still checks its owner
-            let count = std::env::var("GIT_CONFIG_COUNT").ok();
-            cmd.envs(allow_bare_repository_env(count.as_deref()));
+            let params = std::env::var_os("GIT_CONFIG_PARAMETERS");
+            cmd.env(
+                "GIT_CONFIG_PARAMETERS",
+                allow_bare_repository_params(params),
+            );
         }
         let result = cmd.status();
         let failed = match result {
@@ -1111,19 +1115,17 @@ const GIT_LOCATION_VARS: [&str; 13] = [
     "GIT_COMMON_DIR",
 ];
 
-/// The environment that adds `safe.bareRepository=all` to the command-scope
-/// config git reads from `GIT_CONFIG_COUNT`, after the `count` entries the
-/// user set there.
-fn allow_bare_repository_env(count: Option<&str>) -> [(String, String); 3] {
-    let n: usize = count.and_then(|count| count.parse().ok()).unwrap_or(0);
-    [
-        (
-            format!("GIT_CONFIG_KEY_{n}"),
-            "safe.bareRepository".to_string(),
-        ),
-        (format!("GIT_CONFIG_VALUE_{n}"), "all".to_string()),
-        ("GIT_CONFIG_COUNT".to_string(), (n + 1).to_string()),
-    ]
+/// `GIT_CONFIG_PARAMETERS`, where git keeps `-c` settings, with
+/// `safe.bareRepository=all` added after the inherited ones. Git reads that
+/// variable after `GIT_CONFIG_COUNT`, and a later entry wins, so the
+/// allowance beats an inherited `explicit` while the other settings stay.
+fn allow_bare_repository_params(inherited: Option<OsString>) -> OsString {
+    let mut params = inherited.unwrap_or_default();
+    if !params.is_empty() {
+        params.push(" ");
+    }
+    params.push("'safe.bareRepository'='all'");
+    params
 }
 
 fn bare_git_output(path: &Path, args: &[&str]) -> Result<String> {
@@ -1821,23 +1823,14 @@ mod tests {
     }
 
     #[test]
-    fn bare_repository_allowance_follows_the_users_config_entries() {
-        let env = |count| allow_bare_repository_env(count).map(|(k, v)| format!("{k}={v}"));
+    fn bare_repository_allowance_comes_after_inherited_settings() {
         assert_eq!(
-            env(None),
-            [
-                "GIT_CONFIG_KEY_0=safe.bareRepository",
-                "GIT_CONFIG_VALUE_0=all",
-                "GIT_CONFIG_COUNT=1"
-            ]
+            allow_bare_repository_params(None),
+            "'safe.bareRepository'='all'"
         );
         assert_eq!(
-            env(Some("2")),
-            [
-                "GIT_CONFIG_KEY_2=safe.bareRepository",
-                "GIT_CONFIG_VALUE_2=all",
-                "GIT_CONFIG_COUNT=3"
-            ]
+            allow_bare_repository_params(Some("'safe.bareRepository'='explicit' 'a.b'='c'".into())),
+            "'safe.bareRepository'='explicit' 'a.b'='c' 'safe.bareRepository'='all'"
         );
     }
 

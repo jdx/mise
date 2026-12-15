@@ -373,6 +373,8 @@ assert_contains "mise bootstrap repos update --dry-run" "safe.bareRepository=all
 assert_contains "GIT_DIR=$SRC/.git mise bootstrap repos status" "current"
 assert_succeed "mise bootstrap repos update --yes"
 assert_contains "mise bootstrap repos exec -- git rev-parse --is-bare-repository" "true"
+# an inherited `-c safe.bareRepository=explicit`, as in a hook, does not undo it
+assert_contains "GIT_CONFIG_PARAMETERS=\"'safe.bareRepository'='explicit'\" mise bootstrap repos exec -- git rev-parse --is-bare-repository" "true"
 git config --global --unset safe.bareRepository
 # exec runs git in the declared repository, not one an inherited GIT_DIR names
 assert_contains "GIT_DIR=$SRC/.git mise bootstrap repos exec -- git rev-parse --absolute-git-dir" "$PWD/bare.git"
