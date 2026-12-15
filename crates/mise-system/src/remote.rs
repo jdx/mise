@@ -311,7 +311,7 @@ impl RemoteHost {
         self.validate_with_source(true)
     }
 
-    fn validate_with_source(&self, archive: bool) -> Result<()> {
+    pub(crate) fn validate_with_source(&self, archive: bool) -> Result<()> {
         validate_ssh_atom("host", &self.host)?;
         if let Some(user) = &self.user {
             validate_ssh_atom("user", user)?;
@@ -725,7 +725,7 @@ async fn remote_directory_exists(session: &SshSession<'_>, path: &str) -> Result
 /// cannot use it as its working directory (on macOS, `getcwd` needs read access
 /// to the directory itself, not only search access to its parents), which
 /// `docs/bootstrap/remote.md` documents with the workaround.
-fn staging_creation_script() -> &'static str {
+pub(crate) fn staging_creation_script() -> &'static str {
     r#"set -eu
 staging=$(mktemp -d /tmp/mise-bootstrap.XXXXXXXXXX)
 case "$staging" in
@@ -1086,11 +1086,11 @@ fn bootstrap_env(
 /// file is removed or how, and it needs nothing beyond a POSIX shell, `cat`
 /// and `rm`. The variable that holds the text is reserved: no secret can be
 /// forwarded in it.
-const FORWARDED_SECRETS_SCRIPT: &str = r#"set -eu; __mise_forwarded_secrets=$(cat -- "$1"); rm -f -- "$1"; shift; eval "$__mise_forwarded_secrets"; unset __mise_forwarded_secrets; exec "$@""#;
+pub(crate) const FORWARDED_SECRETS_SCRIPT: &str = r#"set -eu; __mise_forwarded_secrets=$(cat -- "$1"); rm -f -- "$1"; shift; eval "$__mise_forwarded_secrets"; unset __mise_forwarded_secrets; exec "$@""#;
 
 /// The text of the file [`FORWARDED_SECRETS_SCRIPT`] reads: one
 /// `export NAME='value'` line per secret.
-fn forwarded_secrets_file(values: &[(String, String)]) -> String {
+pub(crate) fn forwarded_secrets_file(values: &[(String, String)]) -> String {
     let mut contents = String::new();
     for (name, value) in values {
         // always single-quoted: an unquoted `{a,b}` would be brace-expanded
@@ -1793,7 +1793,7 @@ fn clear_readonly_attribute(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-async fn provision_mise(
+pub(crate) async fn provision_mise(
     session: &SshSession<'_>,
     staging: &str,
     project: &str,
@@ -1923,8 +1923,8 @@ async fn provision_mise(
 }
 
 /// The mise a remote run uses, and whether it came from `install_mise`.
-struct ProvisionedMise {
-    path: String,
+pub(crate) struct ProvisionedMise {
+    pub(crate) path: String,
     /// `Some(true)` when this run wrote the `install_mise` executable,
     /// `Some(false)` when an identical one was already there.
     installed: Option<bool>,
@@ -3232,7 +3232,7 @@ impl SshSession<'_> {
     /// short answer (a path, a version, a platform), so each stream is read
     /// only up to [`Self::OUTPUT_LIMIT`]: a host that keeps writing ends the
     /// command with an error instead of filling memory.
-    async fn output_async(&self, remote_argv: &[&str]) -> Result<String> {
+    pub(crate) async fn output_async(&self, remote_argv: &[&str]) -> Result<String> {
         self.output_limited_async(remote_argv, Self::OUTPUT_LIMIT)
             .await
     }
@@ -3300,7 +3300,11 @@ impl SshSession<'_> {
         Ok(buf)
     }
 
-    async fn status_with_stdin_async(&self, remote_argv: &[&str], input: File) -> Result<()> {
+    pub(crate) async fn status_with_stdin_async(
+        &self,
+        remote_argv: &[&str],
+        input: File,
+    ) -> Result<()> {
         let args = self.args(false, remote_argv);
         let shown = self.shown(&args);
         debug!("$ {shown}");
@@ -3429,7 +3433,7 @@ impl SshSession<'_> {
         .await
     }
 
-    async fn cleanup(&self, path: &str) -> Result<()> {
+    pub(crate) async fn cleanup(&self, path: &str) -> Result<()> {
         validate_staging_path(path)?;
         let mut command = tokio::process::Command::new(&self.ssh);
         command
@@ -3447,7 +3451,7 @@ impl SshSession<'_> {
         Ok(())
     }
 
-    async fn close(&self) {
+    pub(crate) async fn close(&self) {
         let Some(control_path) = &self.control_path else {
             return;
         };
@@ -3523,7 +3527,7 @@ fn validate_value(kind: &str, value: &str) -> Result<()> {
 /// remote shell commands and into the socket paths of OpenSSH's `-R`, which
 /// expands `${VAR}` from mise's own environment and `%` tokens. So only the
 /// characters `mktemp` writes are accepted after the fixed prefix.
-fn validate_staging_path(path: &str) -> Result<()> {
+pub(crate) fn validate_staging_path(path: &str) -> Result<()> {
     let plain = path
         .strip_prefix("/tmp/mise-bootstrap.")
         .is_some_and(|suffix| {
@@ -3589,11 +3593,11 @@ fn validate_remote_executable(command: &str) -> Result<()> {
     Ok(())
 }
 
-fn shell_quote(value: &str) -> String {
+pub(crate) fn shell_quote(value: &str) -> String {
     shell_words::join([value])
 }
 
-fn normalize_os(value: &str) -> String {
+pub(crate) fn normalize_os(value: &str) -> String {
     match value.trim().to_ascii_lowercase().as_str() {
         "darwin" | "macos" => "macos".to_string(),
         "linux" => "linux".to_string(),
@@ -3601,7 +3605,7 @@ fn normalize_os(value: &str) -> String {
     }
 }
 
-fn normalize_arch(value: &str) -> String {
+pub(crate) fn normalize_arch(value: &str) -> String {
     match value.trim().to_ascii_lowercase().as_str() {
         "x86_64" | "amd64" => "x86_64".to_string(),
         "aarch64" | "arm64" => "aarch64".to_string(),

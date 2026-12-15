@@ -168,6 +168,7 @@ export const sidebar: SidebarItem[] = [
           },
         ],
       },
+      { text: "Remote task execution", link: "/tasks/remote-execution" },
       {
         text: "Monorepo tasks",
         link: "/tasks/monorepo",

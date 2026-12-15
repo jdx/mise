@@ -116,6 +116,9 @@ struct TaskExecContext<'a> {
     /// The private temp directory of a task that runs under `cache.sandbox`,
     /// shared by all of its run entries.
     sandbox_tmp: Option<&'a Arc<tempfile::TempDir>>,
+    /// The program is the SSH client of `mise run --on`: the task itself runs on the host,
+    /// where the host's mise sandboxes and audits it.
+    on_host: bool,
     /// Called as each of the task's commands is about to start, to count its attempt.
     on_spawn: Option<&'a (dyn Fn() + Sync)>,
     /// The commands run for a retry, which a run stopping because another task failed does
@@ -586,6 +589,8 @@ pub struct TaskExecutor {
     pub output_forwarder: Option<crate::otel::TaskOutputForwarder>,
     /// What `mise run --report-file` writes; tasks a `run` entry injects are listed in it.
     pub run_report: Option<Arc<crate::task::run_report::RunReport>>,
+    /// `mise run --on`: the host every task's commands run on instead of this machine.
+    pub remote: Option<Arc<crate::task::task_remote_exec::RemoteExec>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -655,6 +660,7 @@ impl TaskExecutor {
             retry: config.retry,
             output_forwarder: None,
             run_report: None,
+            remote: None,
         }
     }
 
@@ -1632,6 +1638,7 @@ impl TaskExecutor {
             secrets: spawn_secrets.as_ref(),
             covered,
             sandbox_tmp: sandbox_tmp.as_ref(),
+            on_host: false,
             on_spawn: None,
             retry: false,
         };
@@ -1656,6 +1663,11 @@ impl TaskExecutor {
         // Every run entry's output goes to the task's log, which is written whether the
         // entries pass or fail, so the body runs in a block that the error leaves. The log
         // keeps every attempt's output.
+        // With `--on`, a task that has commands runs them on the host. A dry run starts
+        // nothing, so it shows the commands as it does without `--on`.
+        let host = self.remote.as_ref().filter(|_| {
+            !self.dry_run && !parallel_script && (task_file.is_some() || !task.run().is_empty())
+        });
         let exec_result: Result<()> = loop {
             // Recorded as the attempt's first command starts, so a run that ends while it
             // runs (`--timeout`) still reports the attempts that began, and one that ends
@@ -1675,7 +1687,19 @@ impl TaskExecutor {
                 ..exec_ctx
             };
             let attempt_result: Result<()> = async {
-                if let Some(file) = &task_file {
+                if let Some(host) = host {
+                    Self::check_interruption(allow_during_interruption)?;
+                    // Boxed: this future is already as large as a nested task run's stack
+                    // allows, and a run without `--on` must not pay for this path.
+                    Box::pin(self.exec_on_host(
+                        config,
+                        host,
+                        &dependency_state.source_dependencies,
+                        &mut confirm_guard,
+                        exec_ctx,
+                    ))
+                    .await?;
+                } else if let Some(file) = &task_file {
                     let exec_start = std::time::Instant::now();
                     Self::check_interruption(allow_during_interruption)?;
                     if !parallel_script {
@@ -1842,6 +1866,17 @@ impl TaskExecutor {
                     task.name,
                     display_path(&source)
                 );
+                None
+            } else if host.is_some() {
+                // The key holds what this machine resolved (its platform, the values its
+                // config renders to), and the outputs are what the host made of its own:
+                // nothing is stored under it, and it no longer describes the working tree.
+                if let Err(err) = cache.clear_current() {
+                    warn!(
+                        "task {} artifact cache state update failed: {err}",
+                        task.name
+                    );
+                }
                 None
             } else if !self.task_cache.writes() {
                 // A read-only run stores nothing, but like a raw run its key still
@@ -2713,6 +2748,63 @@ impl TaskExecutor {
         Ok(inputs)
     }
 
+    /// Run the task on the host of `mise run --on`: send what it reads, run it there with
+    /// its output handled like a local task's, and bring its declared outputs back.
+    async fn exec_on_host(
+        &self,
+        config: &Arc<Config>,
+        host: &crate::task::task_remote_exec::RemoteExec,
+        dependencies: &[Task],
+        guard: &mut Option<RuntimeLockGuard<'static>>,
+        ctx: TaskExecContext<'_>,
+    ) -> Result<()> {
+        let task = ctx.task;
+        let header = format!("$ mise run {} (on {})", task.display_name, host.name());
+        ctx.run_log.push(config.redact(&header).trim());
+        if !self.quiet(Some(task)) {
+            let cmd = style::ebold(&header).bright().to_string();
+            let cmd = trunc(ctx.prefix, config.redact(&cmd).trim());
+            self.eprint(task, ctx.prefix, &cmd);
+        }
+        if guard.is_none() && !ctx.covered.is_covered() {
+            *guard = Some(acquire_runtime_lock(task.interactive).await);
+        }
+        remove_auto_output(task, config).await?;
+        let job = host.start(config, task, dependencies, ctx.env).await?;
+        let on_host = TaskExecContext {
+            on_host: true,
+            ..ctx
+        };
+        if let Err(err) = self
+            .exec_program(&job.program, &job.args, false, None, None, on_host)
+            .await
+        {
+            // What ended is the SSH client. A `timeout` ends it alone, so the task may
+            // still run on the host, in the directory a next attempt and the other
+            // tasks of the run use. An interrupted run stops them all as it closes.
+            if !crate::ui::ctrlc::is_cancelled() {
+                host.stop(&job).await;
+            }
+            return Err(err);
+        }
+        Self::check_interruption(ctx.allow_during_interruption)?;
+        // What a host built is not what any cache key of this machine describes, also
+        // when this run does not look at the cache (`--task-cache off`) and so has no
+        // key to clear the marker through. Before the outputs are replaced: with the
+        // marker left, a later run would take the host's outputs for its own.
+        TaskArtifactCache::forget_current(task, config)
+            .await
+            .wrap_err_with(|| {
+                format!(
+                    "task {} ran on {}, but its artifact cache state could not be cleared, so its outputs were not fetched",
+                    task.name,
+                    host.name()
+                )
+            })?;
+        host.finish(config, task, job).await?;
+        Ok(())
+    }
+
     async fn exec_file(
         &self,
         config: &Arc<Config>,
@@ -2811,11 +2903,12 @@ impl TaskExecutor {
             secrets,
             covered: _,
             sandbox_tmp,
+            on_host,
             on_spawn,
             retry,
         } = ctx;
 
-        let sandbox_tmp = sandbox_tmp.map(|dir| dir.path());
+        let sandbox_tmp = sandbox_tmp.filter(|_| !on_host).map(|dir| dir.path());
         #[cfg(not(windows))]
         let _ = cmd_verbatim;
         // `program` is shadowed several times below — `to_executable`, POSIX-shell resolution,
@@ -2855,8 +2948,12 @@ impl TaskExecutor {
                 );
             }
         }
-        let (mut sandbox, output_dirs) =
-            Box::pin(self.build_sandbox_and_output_dirs(task, &config, SandboxUse::Run)).await?;
+        let (mut sandbox, output_dirs) = if on_host {
+            // The sandbox is for the task, not for the SSH client that reaches it.
+            (SandboxConfig::default(), Vec::new())
+        } else {
+            Box::pin(self.build_sandbox_and_output_dirs(task, &config, SandboxUse::Run)).await?
+        };
         let _created_output_dirs = task_cache_sandbox::CreatedDirs::create(&output_dirs)?;
         // Under `cache.sandbox` the shared temp directory is closed and the task
         // writes to its own. A `#!` run script is a file mise wrote to the
@@ -2941,7 +3038,7 @@ impl TaskExecutor {
         let program =
             crate::path::resolve_posix_shell_program_path(&program, env).unwrap_or(program);
         // strace records descendant argv, which would carry values
-        let audit = if raw || self.dry_run || secrets.is_some() {
+        let audit = if raw || self.dry_run || secrets.is_some() || on_host {
             None
         } else {
             TaskCacheAudit::prepare(task, &config).await?
