@@ -100,22 +100,16 @@ fn is_non_task_result_opt(key: &str) -> bool {
         .any(|name| key == *name || is_flat_platform_opt(key, name))
 }
 
-/// Removes the keys `drop_here` names from `value` when it is a table, and credentials
-/// from the tables inside it at any depth. Returns whether that emptied `value`: a table
-/// that held only removed keys goes with them, so `platforms.linux-x64` after its
-/// `headers` are removed keys like no table. A table written empty stays, since it can
-/// override a fallback (`platforms.linux-x64.rename_exe = {}` stops the base renames).
-fn strip_json(value: &mut serde_json::Value, drop_here: &dyn Fn(&str) -> bool) -> bool {
-    match value {
-        serde_json::Value::Array(values) => {
-            for value in values {
-                strip_json(value, &is_credential_opt);
-            }
-            false
-        }
-        serde_json::Value::Object(map) if !map.is_empty() => {
-            map.retain(|key, value| !drop_here(key) && !strip_json(value, &is_credential_opt));
-            map.is_empty()
+/// Removes the keys `left_out` names from a per-platform options table, and returns
+/// whether that emptied it: a table that held only removed keys goes with them, so
+/// `platforms.linux-x64` after its `headers` are removed keys like no table. A table
+/// written empty stays. Only the table's own keys are options; the values inside them,
+/// such as the file names `rename_exe` maps, are data and are kept whatever their names.
+fn strip_platform(platform: &mut serde_json::Value, left_out: &dyn Fn(&str) -> bool) -> bool {
+    match platform {
+        serde_json::Value::Object(options) if !options.is_empty() => {
+            options.retain(|key, _| !left_out(key));
+            options.is_empty()
         }
         _ => false,
     }
@@ -436,10 +430,10 @@ impl ResolvedToolOptions {
                 serde_json::Value::Object(platforms)
                     if (key == "platforms" || key == "platform") && !platforms.is_empty() =>
                 {
-                    platforms.retain(|_, platform| !strip_json(platform, &left_out));
+                    platforms.retain(|_, platform| !strip_platform(platform, &left_out));
                     platforms.is_empty()
                 }
-                _ => strip_json(&mut value, &|_| false),
+                _ => false,
             };
             if !emptied {
                 map.insert(key.clone(), value);
@@ -1502,6 +1496,24 @@ mod tests {
         assert_eq!(
             options("[platforms.linux-x64]\nrename_exe = {}"),
             Some(serde_json::json!({ "platforms": { "linux-x64": { "rename_exe": {} } } }))
+        );
+    }
+
+    #[test]
+    fn task_cache_options_keep_data_keys_named_like_credentials() {
+        let options = |toml: &str| {
+            let config: ToolVersionOptions = toml::from_str(toml).unwrap();
+            let mut resolved = ResolvedToolOptions::default();
+            resolved.apply_overrides(&config, ToolOptionSource::Config);
+            resolved.task_cache_options().unwrap()
+        };
+        assert_ne!(
+            options("[platforms.linux-x64]\nrename_exe = { headers = \"foo\" }"),
+            options("[platforms.linux-x64]\nrename_exe = { headers = \"bar\" }")
+        );
+        assert_ne!(
+            options("rename_exe = { headers = \"foo\" }"),
+            options("rename_exe = { headers = \"bar\" }")
         );
     }
 
