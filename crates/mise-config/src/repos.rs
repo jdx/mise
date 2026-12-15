@@ -1,4 +1,4 @@
-use schemars::JsonSchema;
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::Deserialize;
 
 // The doc comments on these types are their descriptions in schema/mise.json, which editors show
@@ -27,6 +27,13 @@ pub struct RepoTomlConfig {
     /// clone with `--recurse-submodules`; applies to the first clone only
     #[serde(default)]
     pub submodules: Option<bool>,
+    /// clone with `--bare`, so the path is the repository itself with no working tree; `update` runs `git fetch` in it. Cannot be combined with `ref` or `submodules`
+    #[serde(default)]
+    pub bare: Option<bool>,
+    /// git config for the new repository as `key=value`, or a list of them, passed to `git clone --config`; applies to the first clone only
+    #[serde(default, deserialize_with = "crate::de::deserialize_opt_arr")]
+    #[schemars(schema_with = "config_entries")]
+    pub config: Option<Vec<String>>,
     /// when git cannot clone or update this repository, warn and go on with the run instead of stopping it
     #[serde(default)]
     pub optional: Option<bool>,
@@ -35,4 +42,14 @@ pub struct RepoTomlConfig {
     #[serde(skip)]
     #[schemars(skip)]
     pub rendered: bool,
+}
+
+/// `key=value`, or a list of them, as `git clone --config` takes them.
+fn config_entries(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "oneOf": [
+            {"type": "string", "pattern": "^[^=]*\\S[^=]*="},
+            {"type": "array", "items": {"type": "string", "pattern": "^[^=]*\\S[^=]*="}}
+        ]
+    })
 }

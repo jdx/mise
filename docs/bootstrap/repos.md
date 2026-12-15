@@ -91,11 +91,43 @@ no effect on an existing checkout, which keeps the shape it was cloned with.
 | `filter`     | Passes `--filter=<spec>`, for example `"blob:none"` for a blobless clone                                                                |
 | `depth`      | Passes `--depth <n> --no-single-branch` for a shallow clone; cannot be combined with a full commit SHA or a `ref` starting with `refs/` |
 | `submodules` | When `true`, passes `--recurse-submodules` (and `--also-filter-submodules` with `filter`)                                               |
+| `config`     | A `key=value` string, or a list of them, each passed as `--config=<key=value>` to set Git config in the new repository                  |
 
 ```toml
 [bootstrap.repos]
 "~/src/large" = { url = "git@github.com:example/large.git", filter = "blob:none", depth = 1 }
+"~/src/work" = { url = "git@github.com:example/work.git", config = ["user.email=me@work.example", "core.autocrlf=false"] }
 ```
+
+Git applies `config` before it fetches anything, so settings such as
+`remote.origin.fetch` shape the clone itself. To change the config of a
+repository that already exists, run `git config` in it, or use
+[`mise bootstrap repos exec`](#run-a-command-in-every-repository).
+
+## Bare repositories {#bare}
+
+Set `bare = true` to clone with `git clone --bare`. The path is the repository
+itself, with no working tree, which suits a repository you work on through
+[`git worktree`](https://git-scm.com/docs/git-worktree) checkouts.
+
+A bare clone copies the remote's branches as its own local branches and sets no
+fetch refspec, so a later `git fetch` updates no branch. To track the remote's
+branches as `origin/*`, set the refspec with `config`:
+
+```toml
+[bootstrap.repos]
+"~/src/project.git" = { url = "git@github.com:example/project.git", bare = true, config = "remote.origin.fetch=+refs/heads/*:refs/remotes/origin/*" }
+```
+
+A bare repository is `current` once it exists and its origin matches `url`.
+`apply` only clones a missing one. `update` runs
+`git fetch --prune --tags origin` in it, which updates the refs your fetch
+refspecs name and leaves local branches, which worktrees may have checked out,
+where they are.
+
+`bare` cannot be combined with `ref` or `submodules`, which need a working tree.
+A checkout with a working tree where `bare = true` is declared, or a bare
+repository where it is not, is a conflict.
 
 ## Optional repositories {#optional}
 
@@ -290,6 +322,9 @@ match a configured path, as written or expanded.
 | `filter`     | Partial clone filter, such as `"blob:none"`; see [Clone options](#clone-options) | None                            |
 | `depth`      | Number of commits for a shallow clone, at least `1`                              | None; full history              |
 | `submodules` | `true` clones submodules too                                                     | `false`                         |
+| `bare`       | `true` makes a bare clone; see [Bare repositories](#bare)                        | `false`                         |
+| `config`     | `key=value` Git config for the first clone, or a list of them                    | None                            |
+| `optional`   | `true` warns instead of stopping when Git fails; see [Optional](#optional)       | `false`                         |
 
 ## See also
 

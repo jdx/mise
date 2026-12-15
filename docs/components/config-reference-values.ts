@@ -511,6 +511,9 @@ export const values: Record<string, string> = {
     "repos.<key>.filter": '"blob:none"',
     "repos.<key>.depth": "1",
     "repos.<key>.submodules": "true",
+    "repos.<key>.bare": "true",
+    "repos.<key>.config":
+      '["remote.origin.fetch=+refs/heads/*:refs/remotes/origin/*"]',
     "settings.macos.dock.apps":
       '["/Applications/Safari.app", "~/Applications/Zed.app"]',
     "settings.macos.dock.autohide_delay": "0",
