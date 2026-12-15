@@ -1553,7 +1553,10 @@ pub async fn generate(
             !unpinnable.iter().any(|skipped| *skipped == short)
         })
         .collect_vec();
+    // `mise lock` resolves under the config of the directory it runs in.
+    let config = crate::config::Config::get().await?;
     Box::pin(populate_aube_locks(
+        &config,
         &mut candidate,
         &aube_tools,
         Some(report.as_ref()),
@@ -1577,6 +1580,7 @@ pub fn tools_on_platforms(tools: &[Tool], platforms: &[Platform]) -> Vec<Tool> {
 }
 
 pub async fn populate_aube_locks(
+    config: &Arc<crate::config::Config>,
     lockfile: &mut Lockfile,
     tools: &[Tool],
     report: Option<&dyn crate::ui::progress_report::SingleReport>,
@@ -1653,9 +1657,7 @@ pub async fn populate_aube_locks(
         if let Some(report) = report {
             report.set_message(format!("{}@{} dependencies", ba.short, tv.version));
         }
-        let graph = npm
-            .resolve_aube_lock(&crate::config::Config::get().await?, tv)
-            .await?;
+        let graph = npm.resolve_aube_lock(config, tv).await?;
         lockfile.set_aube_lock(&ba.short, &tv.version, &backend_name, &options, graph)?;
     }
     Ok(())

@@ -1981,6 +1981,7 @@ impl Lock {
                 .cloned()
                 .collect::<Vec<_>>();
             Box::pin(lockfile::generate::populate_aube_locks(
+                run.setup.config,
                 &mut lockfile,
                 &aube_tools,
                 None,
