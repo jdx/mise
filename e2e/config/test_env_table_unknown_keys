@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2016 # the backticks are part of the expected messages
+
+# A table under [vars] or [env] with neither a value nor `required` names the keys mise does not
+# read, instead of only saying that the variable has no value.
+# https://github.com/jdx/mise/discussions/13269
+
+cat <<EOF >mise.toml # schema: invalid
+[vars.claude]
+model = "x"
+effort = "high"
+EOF
+
+assert_fail_contains "mise vars" "Var 'claude' has no value, and mise does not read these keys of its table: \`model\`, \`effort\`."
+assert_fail_contains "mise vars" 'A table under `[vars]` is a var and may only hold its options: `value`, `default`, `required`, `age`, `prompt`, `redact`, `tools`. Data that only your scripts read belongs under `[_]`.'
+
+cat <<EOF >mise.toml # schema: invalid
+[env.claude]
+model = "x"
+effort = "high"
+EOF
+
+assert_fail_contains "mise env" "Environment variable 'claude' has no value, and mise does not read these keys of its table: \`model\`, \`effort\`."
+assert_fail_contains "mise env" 'A table under `[env]` is an environment variable and may only hold its options: `value`, `default`, `required`, `age`, `redact`, `tools`. Data that only your scripts read belongs under `[_]`.'
+
+# a table that holds only options still works, and the data can live under [_]
+cat <<EOF >mise.toml
+[_.claude]
+model = "x"
+effort = "high"
+
+[vars]
+region = { required = true }
+
+[env]
+STAGE = { required = true }
+EOF
+
+region=eu assert_fail_contains "mise env" "Required environment variable 'STAGE' is not defined"
+STAGE=dev region=eu assert_succeed "mise env"
