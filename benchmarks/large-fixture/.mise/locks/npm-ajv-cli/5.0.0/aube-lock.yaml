@@ -49,8 +49,8 @@ packages:
   fast-deep-equal@3.1.3:
     resolution: {integrity: sha512-f3qQ9oQy9j2AhBe/H9VC91wLmKBCCU/gDOnKNAYG5hswO7BLKj09Hc5HYNz9cGI++xlpDCIgDaitVs03ATR84Q==}
 
-  fast-json-patch@2.2.1:
-    resolution: {integrity: sha512-4j5uBaTnsYAV5ebkidvxiLUYOwjQ+JSFljeqfTxCrH9bDmlCQaOJFS84oDJ2rAXZq2yskmk3ORfoP9DCwqFNig==}
+  fast-json-patch@2.2.2:
+    resolution: {integrity: sha512-hwJab2GVCtC0KVI3KjAD7wk6h90lMlZGbyBao2VPnWQd2WshZw2/WxPnwlIQTLcZo5iTNTmGFoMQttqoeN/eZQ==}
     engines: {node: '>= 0.4.0'}
 
   fast-uri@3.1.9:
@@ -113,7 +113,7 @@ snapshots:
   ajv-cli@5.0.0:
     dependencies:
       ajv: 8.20.0
-      fast-json-patch: 2.2.1
+      fast-json-patch: 2.2.2
       glob: 7.2.3
       js-yaml: 3.15.3
       json-schema-migrate: 2.0.0
@@ -146,7 +146,7 @@ snapshots:
 
   fast-deep-equal@3.1.3: {}
 
-  fast-json-patch@2.2.1:
+  fast-json-patch@2.2.2:
     dependencies:
       fast-deep-equal: 2.0.1
 

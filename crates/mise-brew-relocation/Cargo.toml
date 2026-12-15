@@ -14,7 +14,7 @@ readme = "README.md"
 [target.'cfg(unix)'.dependencies]
 eyre = "0.6"
 log = "0.4"
-walkdir = "2"
+walkdir = "3"
 
 [dev-dependencies]
 tempfile = "3"

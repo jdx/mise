@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+
+# A home directory reached through a link (`/home` -> `/var/home`) names the
+# global config two ways: under `$HOME` from most directories, and under the
+# real path from inside home. A global skill fetched from one is installed
+# from the other, so a sync there keeps its link.
+export MISE_SKILLS_AUTO_SYNC=1 MISE_SKILLS_PRUNE=1
+
+work="$HOME/work"
+repo="$HOME/remote/repo.git"
+git init -q -b main "$work"
+mkdir -p "$work/skills/pdf"
+printf -- '---\nname: pdf\n---\none\n' >"$work/skills/pdf/SKILL.md"
+GIT_COMMITTER_DATE=2020-01-01T00:00:00Z \
+  git -C "$work" -c user.name=t -c user.email=t@example.com add -A
+GIT_COMMITTER_DATE=2020-01-01T00:00:00Z \
+  git -C "$work" -c user.name=t -c user.email=t@example.com commit -qm one
+git clone -q --bare "$work" "$repo"
+
+elsewhere="$HOME/elsewhere"
+mkdir -p "$HOME/var/home/me/.config/mise" "$elsewhere"
+ln -s var/home "$HOME/home"
+export HOME="$HOME/home/me"
+export MISE_CONFIG_DIR="$HOME/.config/mise"
+cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[settings]
+experimental = true
+[settings.skills]
+global_dirs = [".agents/skills"]
+[skills.pdf]
+source = "git::file://$repo"
+ref = "main"
+EOF
+
+cd "$HOME" || exit 1
+assert_succeed "mise skills upgrade --global --yes"
+assert_contains "cat $HOME/.agents/skills/pdf/SKILL.md" "one"
+
+cd "$elsewhere" || exit 1
+assert_contains "mise skills ls --json" '"name": "pdf"'
+assert_succeed "mise skills sync --global"
+assert_contains "cat $HOME/.agents/skills/pdf/SKILL.md" "one"
+
+# and the other way: fetched from elsewhere, installed from inside home
+rm -rf "$MISE_DATA_DIR/skills" "$HOME/.agents"
+assert_succeed "mise skills upgrade --global --yes"
+assert_contains "cat $HOME/.agents/skills/pdf/SKILL.md" "one"
+cd "$HOME" || exit 1
+assert_contains "mise skills ls --json" '"name": "pdf"'
+assert_succeed "mise skills sync --global"
+assert_contains "cat $HOME/.agents/skills/pdf/SKILL.md" "one"
