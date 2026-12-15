@@ -678,12 +678,13 @@ impl ToolVersion {
         // `latest` and rolling channels are moving pointers. A backend may list
         // one as a literal version, which would make the strings match, but the
         // request commits to the pointer, not to whichever release it names today.
-        if version == "latest" {
-            return false;
-        }
-        !self
-            .backend()
-            .is_ok_and(|backend| backend.is_rolling_channel(version))
+        let moving = |v: &str| {
+            v == "latest"
+                || self
+                    .backend()
+                    .is_ok_and(|backend| backend.is_rolling_channel(v))
+        };
+        !(moving(version) || moving(&bare(version)) || moving(&bare(&self.version)))
     }
 
     pub fn ba(&self) -> &BackendArg {
@@ -1610,9 +1611,14 @@ impl ToolVersion {
                     false,
                 )
                 .await?;
-            if all_versions.iter().any(|m| m == v) {
+            let bare = |s: &str| s.strip_prefix(['v', 'V']).unwrap_or(s).to_string();
+            if let Some(m) = all_versions
+                .iter()
+                .find(|m| *m == v)
+                .or_else(|| all_versions.iter().find(|m| bare(m) == bare(v)))
+            {
                 // Exact match exists but was filtered by date - use it anyway
-                return Ok(v.to_string());
+                return Ok(m.clone());
             }
             // Nothing matched because the cutoff hid every candidate. Returning
             // the request text would hand a prefix like `1` to the installer as
@@ -2497,6 +2503,7 @@ mod tests {
         assert!(pinned("v2.0.1", "2.0.1"));
         assert!(pinned("2.0.1", "v2.0.1"));
         assert!(!pinned("v2", "2.0.1"));
+        assert!(!pinned("vlatest", "latest"));
 
         // Fuzzy requests let release age pick the version, so it still governs.
         assert!(!pinned("2", "2.0.1"));
