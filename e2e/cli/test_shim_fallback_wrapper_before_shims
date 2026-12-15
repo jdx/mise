@@ -57,6 +57,14 @@ check_wrapped_tool "$PWD" "$wrapperdir:$shimdir:$TMPDIR/wrapper-link:$systemdir"
 ln -s "$systemdir" "$TMPDIR/system-link"
 check_wrapped_tool "$PWD" "$wrapperdir:$TMPDIR/system-link:$shimdir:$systemdir"
 
+# A wrapper run by its path, with the real program before it and the wrapper listed again after the
+# shim directory. Once the wrapper has sent the command back, the shim runs the real program.
+status=0
+output="$(export PATH="$systemdir:$wrapperdir:$shimdir:$wrapperdir:$original_path" && run_with_timeout 15 "$wrapperdir/wrapped-tool" arg 2>&1)" || status=$?
+[[ $status -eq 0 ]] || fail "wrapped-tool exited with status $status: $output"
+assert_contains_text "$output" "system-wrapped-tool --extra --extra arg"
+[[ $(grep -c wrapper-ran <<<"$output") -eq 2 ]] || fail "the wrapper did not run exactly twice: $output"
+
 # With nothing after the shim directory, a program before it is still run.
 ln -s "$mise_bin" "$shimdir/earlier-tool"
 cat >"$systemdir/earlier-tool" <<'EOF'

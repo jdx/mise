@@ -37,6 +37,15 @@ impl Chain {
             })
     }
 
+    /// Whether this process already handed `bin_name` on to `fallback`, a canonical path as
+    /// [`Self::record`] takes it.
+    pub(super) fn handed_off_to(&self, bin_name: &str, fallback: &Path) -> bool {
+        let fallback = fallback.as_os_str().as_encoded_bytes();
+        self.handoffs
+            .iter()
+            .any(|(name, path)| name == bin_name && path == fallback)
+    }
+
     pub(super) fn record(self, bin_name: &str, fallback: &Path) -> Result<()> {
         env::set_var(CHAIN_ENV, self.extended(bin_name, fallback)?);
         Ok(())
@@ -127,6 +136,18 @@ mod tests {
             .extended("tool", Path::new("/next/tool"))
             .unwrap_err();
         assert!(err.to_string().contains("32-entry limit"));
+    }
+
+    #[test]
+    fn handed_off_to_reports_this_process_handoffs() {
+        let value = start()
+            .extended("tool", Path::new("/wrapper/tool"))
+            .unwrap();
+        let chain = Chain::parse(&value, PID);
+        assert!(chain.handed_off_to("tool", Path::new("/wrapper/tool")));
+        assert!(!chain.handed_off_to("tool", Path::new("/usr/bin/tool")));
+        assert!(!chain.handed_off_to("other", Path::new("/wrapper/tool")));
+        assert!(!Chain::parse(&value, PID + 1).handed_off_to("tool", Path::new("/wrapper/tool")));
     }
 
     #[test]

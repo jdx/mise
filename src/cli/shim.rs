@@ -66,7 +66,13 @@ pub(crate) async fn handle_shim() -> Result<()> {
     let mut config = Config::get().await?;
     env::PREFER_OFFLINE.store(true, Ordering::Relaxed);
     trace!("shim[{bin_name}] args: {}", args.join(" "));
-    let (mut command, mut ts) = which_shim(&mut config, &env::MISE_BIN_NAME, &args).await?;
+    // A fallback this process already handed the command to, and that sent it back here.
+    #[cfg(unix)]
+    let handed_off = |bin: &Path| fallback_chain.handed_off_to(bin_name, bin);
+    #[cfg(not(unix))]
+    let handed_off = |_: &Path| false;
+    let (mut command, mut ts) =
+        which_shim(&mut config, &env::MISE_BIN_NAME, &args, &handed_off).await?;
     // A due `auto_update` upgrades this shim's tool before it runs, so look
     // the binary up again to launch the new version. Never while completing.
     // Nor for a shim that only passes the command on: the binary it runs is not this shim's tool.
@@ -76,7 +82,7 @@ pub(crate) async fn handle_shim() -> Result<()> {
         && super::tool_update::update_before_launch(&config, &ts, shim_name).await
     {
         config = Config::reset().await?;
-        (command, ts) = which_shim(&mut config, &env::MISE_BIN_NAME, &args).await?;
+        (command, ts) = which_shim(&mut config, &env::MISE_BIN_NAME, &args, &handed_off).await?;
     }
     let (bin, wrapper) = match command {
         ShimCommand::Tool(bin) => (bin, None),
@@ -575,6 +581,7 @@ async fn which_shim(
     config: &mut Arc<Config>,
     bin_name: &str,
     args: &[String],
+    handed_off: &(dyn Fn(&Path) -> bool + Sync),
 ) -> Result<(ShimCommand, Toolset)> {
     let shim_name = command_name_without_exe_suffix(bin_name);
     let completion_offline = is_offline_completion(shim_name, args);
@@ -701,7 +708,7 @@ async fn which_shim(
     let inactive_wrapper = invoked_from_wrapper_dir(bin_name, &env::PATH)
         && !missing_version_may_provide(config, &ts, shim_name, bin_name).await;
     if (Settings::get().not_found_system_fallback || inactive_wrapper)
-        && let Some(bin) = system_fallback_bin(bin_name)
+        && let Some(bin) = system_fallback_bin(bin_name, handed_off)
     {
         trace!("shim[{bin_name}] SYSTEM {bin}", bin = display_path(&bin));
         return Ok((ShimCommand::SystemFallback(bin), ts));
@@ -736,7 +743,12 @@ async fn which_shim(
 /// searched for on the inherited one, which may also hold directories this `PATH` dropped. A
 /// program in neither place after the shim is still better than an error, so it is the last
 /// resort.
-fn system_fallback_bin(bin_name: &str) -> Option<PathBuf> {
+///
+/// Which program before the shim handed the command on cannot be told from `PATH` alone, so a
+/// program this process already handed the command to, and that sent it back, goes last unless
+/// it comes after the shim: a program there may exec itself again on purpose, as
+/// `bash -c 'bash ...'` does.
+fn system_fallback_bin(bin_name: &str, handed_off: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     let mise_bin = file::canonicalize_or_self(&env::MISE_BIN);
     let shims = file::ShimsDirs::current();
     let is_mise_dir = |dir: &Path| shims.contains(dir) || file::is_command_wrapper_dir(dir);
@@ -757,7 +769,12 @@ fn system_fallback_bin(bin_name: &str) -> Option<PathBuf> {
         if !bin.is_file() || !file::is_executable(&bin) || is_mise_shim(&bin) {
             return None;
         }
-        Some((bin, shim_on_path.place(dir, &cwd)))
+        let place = match shim_on_path.place(dir, &cwd) {
+            Place::AfterShim => Place::AfterShim,
+            _ if handed_off(&file::canonicalize_or_self(&bin)) => Place::HandedOffBefore,
+            place => place,
+        };
+        Some((bin, place))
     });
     next_program(programs)
 }
@@ -817,6 +834,8 @@ enum Place {
     AgainAfterShim,
     /// Before mise's shim only, or not on that `PATH`.
     Elsewhere,
+    /// Not after mise's shim, and this process already handed the command to it.
+    HandedOffBefore,
 }
 
 /// A `PATH` entry as a lookup from `cwd` uses it: a relative entry names a directory under `cwd`.
@@ -830,24 +849,27 @@ fn dir_identity(dir: &Path, cwd: &Path) -> PathBuf {
 }
 
 /// The first program after mise's shim in a directory not passed on the way to it, else the first
-/// one after the shim in a directory that was, else the first program. Programs are looked at in
-/// order and no further than the one chosen: a `PATH` entry can be a slow mount.
+/// one after the shim in a directory that was, else the first other program, else the first one
+/// this process already handed the command to. Programs are looked at in order and no further than
+/// the one chosen: a `PATH` entry can be a slow mount.
 fn next_program(programs: impl IntoIterator<Item = (PathBuf, Place)>) -> Option<PathBuf> {
     let mut again_after_shim = None;
     let mut elsewhere = None;
+    let mut handed_off_before = None;
     for (bin, place) in programs {
         match place {
             Place::AfterShim => return Some(bin),
             Place::AgainAfterShim => again_after_shim.get_or_insert(bin),
             Place::Elsewhere => elsewhere.get_or_insert(bin),
+            Place::HandedOffBefore => handed_off_before.get_or_insert(bin),
         };
     }
-    again_after_shim.or(elsewhere)
+    again_after_shim.or(elsewhere).or(handed_off_before)
 }
 
 #[cfg(test)]
 mod fallback_order_tests {
-    use super::Place::{self, AfterShim, AgainAfterShim, Elsewhere};
+    use super::Place::{self, AfterShim, AgainAfterShim, Elsewhere, HandedOffBefore};
     use super::next_program;
     use std::path::PathBuf;
 
@@ -889,6 +911,19 @@ mod fallback_order_tests {
             program("/usr/bin", AgainAfterShim),
         ];
         assert_eq!(next_program(programs), Some(PathBuf::from("/bin")));
+    }
+
+    #[test]
+    fn a_program_that_sent_the_command_back_goes_last() {
+        // PATH=/real:/wrapper:shims:/wrapper, after the wrapper sent the command back once.
+        let programs = [
+            program("/real", Elsewhere),
+            program("/wrapper", HandedOffBefore),
+            program("/wrapper", HandedOffBefore),
+        ];
+        assert_eq!(next_program(programs), Some(PathBuf::from("/real")));
+        let programs = [program("/wrapper", HandedOffBefore)];
+        assert_eq!(next_program(programs), Some(PathBuf::from("/wrapper")));
     }
 
     #[test]
