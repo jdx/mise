@@ -23,6 +23,24 @@ pub const EPHEMERAL_OPT_KEYS: &[&str] = &[
     "skills",
 ];
 
+/// Option keys a task's cache key leaves out, because they cannot change what a task
+/// that runs the tool produces: they pick which version resolves (the resolved version
+/// is in the key already), say where the tool applies (`os`), order installs, or only
+/// steer mise's own upkeep of the tool.
+const NON_TASK_RESULT_OPT_KEYS: &[&str] = &[
+    "os",
+    "depends",
+    "preuninstall",
+    "postuninstall",
+    "install_before",
+    "minimum_release_age",
+    "version_order",
+    "prerelease",
+    "auto_update",
+    "bump",
+    "skills",
+];
+
 /// Options that hold nothing but credentials: the http backend's `headers`
 /// (`Authorization = "Bearer ..."`), and `headers_forward`, which is an error
 /// without them.
@@ -349,6 +367,43 @@ impl ResolvedToolOptions {
 
     pub(crate) fn effective(&self) -> &ToolVersionOptions {
         &self.options
+    }
+
+    /// The options that go into the cache key of a task that sees the tool, or `None`
+    /// when there are none, so a tool without options keys the same as before options
+    /// were part of the key.
+    ///
+    /// Only options mise reads from config and the registry count. Those an install
+    /// manifest supplies depend on what this machine installed earlier, and would give
+    /// another machine sharing a remote cache a different key for the same config.
+    /// [`NON_TASK_RESULT_OPT_KEYS`] and credentials are left out: a rotated token
+    /// should not rerun every task.
+    pub(crate) fn task_cache_options(&self) -> eyre::Result<Option<serde_json::Value>> {
+        let mut options = self.options_from_sources(&[
+            ToolOptionSource::Registry,
+            ToolOptionSource::BackendAlias,
+            ToolOptionSource::Config,
+            ToolOptionSource::Request,
+            ToolOptionSource::InlineBackendArg,
+        ]);
+        options.opts.retain(|key, value| {
+            remove_credential_opts(value);
+            !is_credential_opt(key)
+        });
+        let mut value = serde_json::to_value(&options)?;
+        let serde_json::Value::Object(map) = &mut value else {
+            return Ok(None);
+        };
+        map.retain(|key, value| {
+            !NON_TASK_RESULT_OPT_KEYS.contains(&key.as_str())
+                && match value {
+                    serde_json::Value::Null => false,
+                    serde_json::Value::Array(values) => !values.is_empty(),
+                    serde_json::Value::Object(values) => !values.is_empty(),
+                    _ => true,
+                }
+        });
+        Ok((!map.is_empty()).then_some(value))
     }
 
     pub(crate) fn effective_mut(&mut self) -> &mut ToolVersionOptions {
@@ -1314,6 +1369,58 @@ mod tests {
         ] {
             assert!(!ToolVersionOptions::is_typed_core_option(key), "{key}");
         }
+    }
+
+    #[test]
+    fn task_cache_options_keep_what_can_change_a_task_result() {
+        let config: ToolVersionOptions = toml::from_str(
+            r#"
+            postinstall = "echo installed"
+            uvx_args = "--with ruff"
+            minimum_release_age = "7d"
+            bump = false
+            headers = { Authorization = "Bearer tok3n" }
+            [platforms.linux-x64]
+            url = "https://dl.example.com/tool-linux.tar.gz"
+            headers = { Authorization = "Bearer tok3n" }
+            "#,
+        )
+        .unwrap();
+        let mut resolved = ResolvedToolOptions::default();
+        resolved.apply_overrides(&config, ToolOptionSource::Config);
+        let manifest: ToolVersionOptions = toml::from_str(r#"pipx_args = "--old""#).unwrap();
+        resolved.apply_overrides(&manifest, ToolOptionSource::InstallManifest);
+
+        let options = resolved.task_cache_options().unwrap().unwrap();
+        assert_eq!(
+            options,
+            serde_json::json!({
+                "postinstall": "echo installed",
+                "uvx_args": "--with ruff",
+                "platforms": {
+                    "linux-x64": { "url": "https://dl.example.com/tool-linux.tar.gz" }
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn task_cache_options_are_none_without_options_that_count() {
+        assert_eq!(
+            ResolvedToolOptions::default().task_cache_options().unwrap(),
+            None
+        );
+        let config: ToolVersionOptions = toml::from_str(
+            r#"
+            os = ["linux"]
+            prerelease = true
+            version_order = "semver"
+            "#,
+        )
+        .unwrap();
+        let mut resolved = ResolvedToolOptions::default();
+        resolved.apply_overrides(&config, ToolOptionSource::Config);
+        assert_eq!(resolved.task_cache_options().unwrap(), None);
     }
 
     #[test]

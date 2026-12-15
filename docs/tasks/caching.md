@@ -343,7 +343,12 @@ that is changed and then restored during the run is accepted too.
   `task_config.global_env`.
 - The mise variables the task can see, from `[vars]` and the task's `vars`.
 - The output of each `cache.command_inputs` command.
-- The resolved tool versions.
+- The resolved tool versions, and a digest of each tool's options, such as
+  `postinstall`, `install_env`, or backend options like `uvx_args`. Options that
+  only choose the version (`minimum_release_age`, `prerelease`,
+  `version_order`), and `os`, `depends`, `bump`, `skills`, `auto_update`,
+  uninstall hooks, and credentials such as `headers`, are left out. So are
+  options mise read back from an earlier install rather than from config.
 - The cache keys of cached dependencies.
 - The operating system and architecture.
 - For a task that runs in the [derived sandbox](#cache-sandbox), a marker and

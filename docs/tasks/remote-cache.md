@@ -159,8 +159,8 @@ entry contains:
   task's name, `run` entries, shell, output patterns, directory, source hash,
   resolved tool versions, operating system, and architecture. It lists the
   cache keys of cached dependencies and the text of each `cache.command_inputs`
-  command, with hashes of the command's output. Arguments and variable values
-  appear only as BLAKE3 digests: the description names the task's own `env`
+  command, with hashes of the command's output. Arguments, variable values,
+  and tool options appear only as BLAKE3 digests: the description names the task's own `env`
   entries, every variable in `cache.env` or `task_config.global_env`, and every
   mise variable the task can see, from `[vars]` and the task's `vars`, and
   shows whether each environment variable is set.
