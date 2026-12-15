@@ -1734,7 +1734,7 @@ impl Lock {
             // raises the revision of what this writes.
             lockfile_version: (self.upgrade && lockfile.needs_upgrade())
                 .then_some(lockfile::CURRENT_LOCKFILE_VERSION),
-            config: None,
+            config: Some(run.setup.config),
         };
         *lockfile = lockfile::generate::generate(
             lockfile,
