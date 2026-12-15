@@ -142,13 +142,25 @@ function util.download_url(version)
     .. ".tar.gz"
 end
 
+-- Makes `dir`, a directory below `root`, the install directory. Its content moves by
+-- rename: copying it onto `root` would write through a symlink the archive put at one
+-- of the same names, to wherever that leads.
+local function promote(root, dir)
+  local parent, name = root:match("^(.*)/([^/]+)/*$")
+  local staging = parent .. "/." .. name .. ".promote"
+  run("test ! -L " .. shell_quote(dir))
+  run("rm -rf " .. shell_quote(staging))
+  run("mv " .. shell_quote(dir) .. " " .. shell_quote(staging))
+  run("rm -rf " .. shell_quote(root))
+  run("mv " .. shell_quote(staging) .. " " .. shell_quote(root))
+end
+
 function util.post_install(root, version)
   local extracted = root .. "/elasticsearch-" .. version
   if exists(extracted .. "/bin/elasticsearch") then
     run("find " .. shell_quote(extracted) .. " -name '*.exe' -delete")
     run("find " .. shell_quote(extracted) .. " -name '*.bat' -delete")
-    run("cp -R " .. shell_quote(extracted .. "/.") .. " " .. shell_quote(root))
-    run("rm -rf " .. shell_quote(extracted))
+    promote(root, extracted)
   end
   run("test -x " .. shell_quote(root .. "/bin/elasticsearch"))
 end

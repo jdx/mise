@@ -48,6 +48,16 @@ function PLUGIN:PostInstall(ctx)
     local binDir = rootPath .. "/bin"
     os.execute(string.format('mkdir -p "%s"', binDir))
 
+    -- A link in the payload would make `mv` take a file from elsewhere, or `chmod` below
+    -- change one
+    local parts = { "usr", "usr/local", "usr/local/bin", "usr/local/bin/carthage" }
+    for _, part in ipairs(parts) do
+        local ok = os.execute(string.format('test ! -L "%s/%s"', payload_dir, part))
+        if ok ~= true and ok ~= 0 then
+            error(part .. " in the package is a symlink")
+        end
+    end
+
     local move_cmd = string.format('mv "%s/usr/local/bin/carthage" "%s/carthage"', payload_dir, binDir)
     result = os.execute(move_cmd)
     if not result then
