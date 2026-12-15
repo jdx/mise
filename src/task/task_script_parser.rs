@@ -1337,6 +1337,8 @@ impl ScriptShell {
 /// How the template functions quote a value for the shell that reads the script.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ArgQuoting {
+    /// mise's built-in shell, which has no `\'` outside quotes.
+    BuiltinShell,
     Fish,
     Posix,
     /// A shell whose quoting mise does not know, such as `cmd`: the value goes in as it is.
@@ -1355,7 +1357,7 @@ impl ArgQuoting {
     fn reads_alike(self, other: Self, v: &usage::parse::ParseValue) -> bool {
         if self == Self::Unknown || other == Self::Unknown {
             let plain = Self::unquoted(v);
-            return [Self::Fish, Self::Posix, Self::Raw]
+            return [Self::BuiltinShell, Self::Fish, Self::Posix, Self::Raw]
                 .into_iter()
                 .all(|quoting| quoting.escape(v) == plain);
         }
@@ -1387,9 +1389,12 @@ impl ArgQuoting {
         };
         // No shell runs the script then: the executor refuses a blank `--shell`, and the kernel
         // a blank shebang.
-        let Some(program) = shell.first() else {
+        let Some((program, args)) = shell.split_first() else {
             return Self::Raw;
         };
+        if super::builtin_shell::is_builtin_shell(program, args) {
+            return Self::BuiltinShell;
+        }
         match program.parse() {
             Ok(ShellType::Fish) => Self::Fish,
             Ok(ShellType::Zsh | ShellType::Bash) => Self::Posix,
@@ -1407,10 +1412,15 @@ impl ArgQuoting {
                 .iter()
                 .map(|value| crate::shell::fish_escape(value.into()))
                 .join(" "),
+            // usage joins these with POSIX quoting, which writes a `'` as `\'`
+            (Self::BuiltinShell, usage::parse::ParseValue::MultiString(values)) => {
+                super::builtin_shell::join_args(values)
+            }
             // these are already escaped
             (_, usage::parse::ParseValue::MultiString(_)) => v.to_string(),
             (Self::Fish, _) => crate::shell::fish_escape(v.to_string().into()).to_string(),
             (Self::Posix, _) => shell_words::quote(&v.to_string()).to_string(),
+            (Self::BuiltinShell, _) => super::builtin_shell::join_args(&[v.to_string()]),
             (Self::Raw | Self::Unknown, _) => v.to_string(),
         }
     }

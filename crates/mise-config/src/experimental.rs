@@ -86,6 +86,7 @@ experimental! {
 /// their own, with the mise version to revisit each by.
 pub const OTHERS: &[(&str, &str)] = &[
     ("OpenTelemetry export", "2027.12.0"),
+    ("built-in task shell", "2027.12.0"),
     ("environment cache", "2027.6.0"),
     ("identity install layout", "2027.12.0"),
     ("remote task sources", "2027.3.0"),
@@ -145,6 +146,11 @@ mod tests {
             "OpenTelemetry export",
             "the `otel` settings",
             "OpenTelemetry export",
+        ),
+        (
+            "the built-in task shell",
+            "`mise` as a task's `shell`, a value of a key that is not experimental otherwise",
+            "built-in task shell",
         ),
         ("daemon presets", "`mise daemons init`", "DAEMONS"),
         (

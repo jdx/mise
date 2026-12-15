@@ -3998,7 +3998,7 @@
         },
         "shell": {
           "type": "string",
-          "description": "default shell to run tasks with in this config scope"
+          "description": "default shell to run tasks with in this config scope, or \"mise\" for the built-in shell"
         },
         "cache": {
           "type": "object",
@@ -4649,7 +4649,7 @@
         },
         "shell": {
           "type": "string",
-          "description": "specify a shell command to run the script with"
+          "description": "specify a shell command to run the script with, or \"mise\" for the built-in shell"
         },
         "usage": {
           "type": "string",

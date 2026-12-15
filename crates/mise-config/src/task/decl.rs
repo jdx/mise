@@ -132,7 +132,7 @@ pub struct TaskDecl {
     #[serde(default)]
     #[schemars(schema_with = "crate::schema::refs::task_watch")]
     pub watch: Option<TaskWatchOptions>,
-    /// specify a shell command to run the script with
+    /// specify a shell command to run the script with, or "mise" for the built-in shell
     #[serde(default)]
     pub shell: Option<String>,
     /// Specify usage (https://usage.jdx.dev/) specs for the task

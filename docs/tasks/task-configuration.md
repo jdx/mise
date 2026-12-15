@@ -181,6 +181,11 @@ run = "[[ -f Cargo.lock ]] && cargo clippy"
 A [shebang](/tasks/toml-tasks.html#shell-shebang) on the first line of a `run`
 script also selects the interpreter, and lets editors highlight the script.
 
+`shell = "mise"` runs the script with mise's
+[built-in shell](/tasks/builtin-shell.html) <Badge type="warning" text="experimental" />,
+a subset of `sh` with its own `rm`, `cp` and `mkdir` that works the same on
+Windows, macOS and Linux without bash.
+
 When the shell is PowerShell (`pwsh` or `powershell`), mise passes `-NoProfile`
 so your PowerShell profile is not loaded, matching the non-interactive behavior
 of `sh -c`. This keeps a profile that changes `PATH`, such as a mise activation
@@ -1409,6 +1414,10 @@ shell = "bash -c"
 Unlike the global-only inline shell settings, this default applies only to
 project tasks. It does not change the interpreter for hooks, tool
 installation, or tasks from another config root.
+
+`shell = "mise"` runs the tasks under this root with the
+[built-in shell](/tasks/builtin-shell.html). Executable file tasks on Linux and
+macOS still run directly unless `use_file_shell_for_executable_tasks` is set.
 
 ### `task_config.includes` {#task_config.includes}
 
