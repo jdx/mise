@@ -43,3 +43,17 @@ assert_contains "mise dot origin set file://$origin --yes 2>&1" \
   "[history.origin] written to ~/.config/mise/config.local.toml"
 assert_not_contains "cat $local_config" "sync ="
 assert "mise dot status --json | jq -r .history.sync.mode" "manual"
+
+# a mode this file already sets in an inline table is written into that table,
+# whether or not it is the one named
+rm ~/.config/mise/conf.d/distro.toml
+cat <<'EOF' >"$local_config"
+[settings]
+history = { sync = "manual" }
+EOF
+assert_succeed "mise dot origin set file://$origin --sync manual --yes"
+assert_contains "cat $local_config" "[history.origin]"
+assert_contains "cat $local_config" 'history = { sync = "manual" }'
+assert_succeed "mise dot origin set file://$origin --sync fetch-only --yes"
+assert_contains "cat $local_config" 'history = { sync = "fetch-only" }'
+assert "mise dot status --json | jq -r .history.sync.mode" "fetch-only"
