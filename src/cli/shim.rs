@@ -745,7 +745,8 @@ fn system_fallback_bin(bin_name: &str) -> Option<PathBuf> {
             // A symlink to the mise binary is a shim, whichever directory it is in.
             || file::canonicalize_cached(bin).is_some_and(|bin| bin == mise_bin)
     };
-    let after_shim = dirs_after_mise_shim(bin_name, |bin| {
+    let cwd = crate::dirs::CWD.clone().unwrap_or_default();
+    let after_shim = dirs_after_mise_shim(bin_name, &cwd, |bin| {
         bin.parent().is_some_and(is_mise_dir) || is_mise_shim(bin)
     });
     let programs = env::PATH.iter().filter_map(|dir| {
@@ -756,7 +757,7 @@ fn system_fallback_bin(bin_name: &str) -> Option<PathBuf> {
         if !bin.is_file() || !file::is_executable(&bin) || is_mise_shim(&bin) {
             return None;
         }
-        let after = after_shim.contains(&lookup_key(dir));
+        let after = after_shim.contains(&path_entry_key(dir, &cwd));
         Some((bin, after))
     });
     next_program(programs)
@@ -765,24 +766,28 @@ fn system_fallback_bin(bin_name: &str) -> Option<PathBuf> {
 /// The directories of this process's `PATH` after the first mise shim that a lookup of `bin_name`
 /// on it finds, as the platform looks it up (on Windows with the `PATHEXT` extensions). Empty when
 /// the lookup finds none, as for a shim run by its path from a directory not on `PATH`.
-fn dirs_after_mise_shim(bin_name: &str, leads_to_mise: impl Fn(&Path) -> bool) -> HashSet<PathBuf> {
-    let Ok(path) = std::env::join_paths(env::PATH_NON_PRISTINE.iter()) else {
+///
+/// Each entry is looked up on its own, so a relative entry needs no comparison with the absolute
+/// path a lookup returns. The directories are keyed by [`path_entry_key`].
+fn dirs_after_mise_shim(
+    bin_name: &str,
+    cwd: &Path,
+    leads_to_mise: impl Fn(&Path) -> bool,
+) -> HashSet<PathBuf> {
+    let name = looked_up_name(bin_name);
+    let mut dirs = env::PATH_NON_PRISTINE.iter();
+    let found = dirs
+        .by_ref()
+        .any(|dir| which::which_in(name, Some(dir), cwd).is_ok_and(|bin| leads_to_mise(&bin)));
+    if !found {
         return HashSet::new();
-    };
-    let cwd = crate::dirs::CWD.clone().unwrap_or_default();
-    let shim_dir = which::which_in_all(looked_up_name(bin_name), Some(path), cwd)
-        .ok()
-        .and_then(|mut bins| bins.find(|bin| leads_to_mise(bin)))
-        .and_then(|shim| shim.parent().map(lookup_key));
-    let Some(shim_dir) = shim_dir else {
-        return HashSet::new();
-    };
-    env::PATH_NON_PRISTINE
-        .iter()
-        .map(|dir| lookup_key(dir))
-        .skip_while(|dir| *dir != shim_dir)
-        .skip(1)
-        .collect()
+    }
+    dirs.map(|dir| path_entry_key(dir, cwd)).collect()
+}
+
+/// A `PATH` entry as a lookup from `cwd` uses it: a relative entry names a directory under `cwd`.
+fn path_entry_key(dir: &Path, cwd: &Path) -> PathBuf {
+    lookup_key(&cwd.join(dir))
 }
 
 /// The first program after mise's shim, else the first program. Programs are looked at in order

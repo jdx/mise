@@ -37,6 +37,15 @@ assert_contains_text "$output" "system-wrapped-tool --extra arg"
 assert_not_contains_text "$output" "recursion detected"
 [[ $(grep -c wrapper-ran <<<"$output") -eq 1 ]] || fail "the wrapper ran more than once: $output"
 
+# The same with the shim directory listed by a relative path.
+relative_shimdir="$(realpath --relative-to=. "$shimdir")"
+export PATH="$wrapperdir:$relative_shimdir:$systemdir:$original_path"
+status=0
+output="$(run_with_timeout 15 wrapped-tool arg 2>&1)" || status=$?
+[[ $status -eq 0 ]] || fail "wrapped-tool exited with status $status: $output"
+assert_contains_text "$output" "system-wrapped-tool --extra arg"
+[[ $(grep -c wrapper-ran <<<"$output") -eq 1 ]] || fail "the wrapper ran more than once: $output"
+
 # With nothing after the shim directory, a program before it is still run.
 ln -s "$mise_bin" "$shimdir/earlier-tool"
 cat >"$systemdir/earlier-tool" <<'EOF'
