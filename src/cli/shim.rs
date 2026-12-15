@@ -765,7 +765,8 @@ fn system_fallback_bin(bin_name: &str) -> Option<PathBuf> {
 
 /// The directories of this process's `PATH` after the first mise shim that a lookup of `bin_name`
 /// on it finds, as the platform looks it up (on Windows with the `PATHEXT` extensions). Empty when
-/// the lookup finds none, as for a shim run by its path from a directory not on `PATH`.
+/// the lookup finds none, as for a shim run by its path from a directory not on `PATH`. A directory
+/// the lookup passed before the shim is not after it, even if `PATH` lists it again later.
 ///
 /// Each entry is looked up on its own, so a relative entry needs no comparison with the absolute
 /// path a lookup returns. The directories are keyed by [`path_entry_key`].
@@ -776,13 +777,17 @@ fn dirs_after_mise_shim(
 ) -> HashSet<PathBuf> {
     let name = looked_up_name(bin_name);
     let mut dirs = env::PATH_NON_PRISTINE.iter();
-    let found = dirs
-        .by_ref()
-        .any(|dir| which::which_in(name, Some(dir), cwd).is_ok_and(|bin| leads_to_mise(&bin)));
-    if !found {
-        return HashSet::new();
+    let mut passed = HashSet::new();
+    for dir in dirs.by_ref() {
+        if which::which_in(name, Some(dir), cwd).is_ok_and(|bin| leads_to_mise(&bin)) {
+            return dirs
+                .map(|dir| path_entry_key(dir, cwd))
+                .filter(|dir| !passed.contains(dir))
+                .collect();
+        }
+        passed.insert(path_entry_key(dir, cwd));
     }
-    dirs.map(|dir| path_entry_key(dir, cwd)).collect()
+    HashSet::new()
 }
 
 /// A `PATH` entry as a lookup from `cwd` uses it: a relative entry names a directory under `cwd`.
