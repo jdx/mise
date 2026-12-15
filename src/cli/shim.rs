@@ -754,7 +754,7 @@ fn system_fallback_bin(bin_name: &str) -> Option<PathBuf> {
             FallbackEntry::Program(bin)
         }
     });
-    next_program(entries.collect())
+    next_program(entries)
 }
 
 /// The first program after the first entry of mise's, then the first one before it.
@@ -764,19 +764,23 @@ fn system_fallback_bin(bin_name: &str) -> Option<PathBuf> {
 /// with `command -v` and execs it. Either way the next program is the one after mise's entry:
 /// one before it would be handed the command it has just passed on, and the two would pass it back
 /// and forth. A program before it is still better than an error, so look there last.
-fn next_program(mut entries: Vec<FallbackEntry>) -> Option<PathBuf> {
-    let start = entries
-        .iter()
-        .position(|entry| *entry == FallbackEntry::Mise)
-        .unwrap_or(0);
-    let after = entries.split_off(start);
-    after
-        .into_iter()
-        .chain(entries)
-        .find_map(|entry| match entry {
-            FallbackEntry::Program(bin) => Some(bin),
-            FallbackEntry::Mise | FallbackEntry::Missing => None,
-        })
+///
+/// Entries are looked at in order and no further than the program chosen: a `PATH` entry can be a
+/// slow mount.
+fn next_program(entries: impl IntoIterator<Item = FallbackEntry>) -> Option<PathBuf> {
+    let mut before = None;
+    let mut after_mise = false;
+    for entry in entries {
+        match entry {
+            FallbackEntry::Mise => after_mise = true,
+            FallbackEntry::Program(bin) if after_mise => return Some(bin),
+            FallbackEntry::Program(bin) => {
+                before.get_or_insert(bin);
+            }
+            FallbackEntry::Missing => {}
+        }
+    }
+    before
 }
 
 #[cfg(test)]
@@ -811,6 +815,16 @@ mod fallback_order_tests {
     fn without_an_entry_of_mises_path_order_holds() {
         let entries = vec![Missing, program("/wrapper"), program("/usr/bin")];
         assert_eq!(next_program(entries), Some(PathBuf::from("/wrapper")));
+    }
+
+    #[test]
+    fn entries_after_the_chosen_program_are_not_looked_at() {
+        let entries = [Mise, program("/usr/bin")]
+            .into_iter()
+            .chain(std::iter::from_fn(|| {
+                panic!("looked past the chosen program")
+            }));
+        assert_eq!(next_program(entries), Some(PathBuf::from("/usr/bin")));
     }
 
     #[test]

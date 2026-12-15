@@ -77,9 +77,11 @@ the config for the current directory, picks the version, sets that project's
 When a shim cannot find the configured version, it installs it, as long as
 [`not_found_auto_install`](/configuration/settings.html#not_found_auto_install)
 is on. Otherwise it runs the next executable with the same name on `PATH`: the
-first one after the shim directory, or the first one before it if there is none
-after it. A wrapper earlier on `PATH` that execs the shim therefore reaches the
-program after the shim directory, not itself again. That fallback is convenient for tools you also want outside mise, but for a command
+first one after mise's first entry on `PATH`, or the first one before that entry
+if there is none after it. mise's entry is usually the shim directory, but it can
+also be the [command wrapper](#command-wrappers) directory or another directory
+holding a mise shim of that name. A wrapper earlier on `PATH` that execs the shim
+therefore reaches the program after mise's entry, not itself again. That fallback is convenient for tools you also want outside mise, but for a command
 the OS also ships, such as `python3` on Debian or Ubuntu, the shim can silently
 run an unrelated system binary. Set
 [`not_found_system_fallback`](/configuration/settings.html#not_found_system_fallback)
