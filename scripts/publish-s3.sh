@@ -41,7 +41,15 @@ mise registry --json --hide-aliased |
 	while IFS=$'\t' read -r short bins; do
 		registry_file="$registry_tmpdir/registry/$short.toml"
 		if [[ -f $registry_file ]] && ! grep -q '^bins[[:space:]]*=' "$registry_file"; then
-			printf '\nbins = %s\n' "$bins" >>"$registry_file"
+			# A top-level key must come before the first table header
+			# (`[completions]`, `[[backends]]`, ...); appended at the end, it
+			# would belong to that table instead.
+			BINS_LINE="bins = $bins" awk '
+				!done && /^\[/ { print ENVIRON["BINS_LINE"]; print ""; done = 1 }
+				{ print }
+				END { if (!done) { print ""; print ENVIRON["BINS_LINE"] } }
+			' "$registry_file" >"$registry_file.tmp"
+			mv "$registry_file.tmp" "$registry_file"
 		fi
 	done
 tar -C "$registry_tmpdir" -cf - registry | zstd -q -10 -c >"$registry_archive"
