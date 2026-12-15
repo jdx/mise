@@ -40,11 +40,28 @@ mise registry --json --hide-aliased |
 	jq -r '.[] | select(.bins | length > 0) | [.short, (.bins | tojson)] | @tsv' |
 	while IFS=$'\t' read -r short bins; do
 		registry_file="$registry_tmpdir/registry/$short.toml"
-		if [[ -f $registry_file ]] && ! grep -q '^bins[[:space:]]*=' "$registry_file"; then
-			printf '\nbins = %s\n' "$bins" >>"$registry_file"
+		if [[ -f $registry_file ]]; then
+			./scripts/registry-add-bins.sh "$registry_file" "$bins"
 		fi
 	done
 tar -C "$registry_tmpdir" -cf - registry | zstd -q -10 -c >"$registry_archive"
+
+# Load the archive the way a floating client does before publishing it. A bad
+# archive only makes clients warn and fall back to their baked-in registry, so
+# fail on that warning. Force warnings on: an inherited quiet setting or a log
+# level of error would hide it. Set quiet off rather than unsetting it, so
+# `quiet = true` in a config file can't turn it back on.
+registry_check_cache="$registry_tmpdir/cache"
+mkdir -p "$registry_check_cache/mise-registry"
+cp "$registry_archive" "$registry_check_cache/mise-registry/registry.tar.zst"
+registry_check="$(env MISE_QUIET=0 MISE_SILENT=0 MISE_LOG_LEVEL=warn \
+	MISE_CACHE_DIR="$registry_check_cache" MISE_REGISTRY_FLOATING=1 MISE_PREFER_OFFLINE=1 \
+	mise registry --json 2>&1 >/dev/null)"
+if grep -q 'floating mise registry' <<<"$registry_check"; then
+	echo "$registry_check" >&2
+	echo "refusing to publish an invalid registry archive" >&2
+	exit 1
+fi
 aws s3 cp "$registry_archive" "s3://$AWS_S3_BUCKET/registry/latest.tar.zst" --cache-control "$cache_hour" --no-progress --content-type "application/zstd"
 
 # Upload shell-specific mise.run scripts

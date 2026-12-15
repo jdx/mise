@@ -27,6 +27,8 @@ name = "vfox-cli"
 path = "src/bin.rs"
 
 [dependencies]
+bzip2 = "0.6"
+flate2 = "1"
 glob = "0.3"
 homedir = "0.3"
 http = "1"
@@ -46,6 +48,7 @@ reqwest = { version = "0.13", default-features = false, features = [
 ] } # TODO: replace with xx
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tar = "0.4"
 toml = "1"
 thiserror = "2"
 tokio = { version = "1", features = [
@@ -56,6 +59,7 @@ tokio = { version = "1", features = [
   "time",
 ] }
 url = "2"
+xz2 = "0.1"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 xx = { version = "2", default-features = false, features = [
   "archive",
