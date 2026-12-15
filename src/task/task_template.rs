@@ -142,6 +142,11 @@ impl Task {
             self.confirm = template.confirm.clone();
         }
 
+        // shard: local overrides completely if non-empty
+        if self.shard.is_empty() && !template.shard.is_empty() {
+            self.shard = template.shard.clone();
+        }
+
         // sources: local overrides completely if non-empty
         if self.sources.is_empty() && !template.sources.is_empty() {
             self.sources = template.sources.clone();

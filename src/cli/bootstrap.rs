@@ -4305,6 +4305,7 @@ impl Bootstrap {
             report_file: None,
             run_report: None,
             timeout: None,
+            shard: None,
             retry: None,
             lock_timeout: None,
             skip_deps: false,

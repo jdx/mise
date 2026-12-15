@@ -45,7 +45,7 @@ experimental = true
 | [Ordering](#ordering)                                     | [`depends`](#depends), [`depends_post`](/tasks/task-configuration.html#depends-post), [`wait_for`](/tasks/task-configuration.html#wait-for), [`daemons`](/tasks/task-configuration.html#daemons)                               |
 | [Environment and tools](#environment-and-tools)           | [`env`](#env), [`vars`](#task-vars), [`secrets`](/tasks/task-configuration.html#secrets), [`tools`](#tools)                                                                                                                    |
 | [Skipping work](#skipping-work)                           | [`skip_if`](/tasks/task-configuration.html#skip-if), [`sources`](#sources), [`outputs`](#outputs), [`watch`](#watch), [`cache`](/tasks/task-configuration.html#cache)                                                          |
-| [Execution](#execution)                                   | [`timeout`](#timeout), [`retry`](/tasks/task-configuration.html#retry), [`lock`](#lock), [`raw`](#raw), [`interactive`](#interactive)                                                                                          |
+| [Execution](#execution)                                   | [`timeout`](#timeout), [`retry`](/tasks/task-configuration.html#retry), [`shard`](/tasks/task-configuration.html#shard), [`lock`](#lock), [`raw`](#raw), [`interactive`](#interactive)                                         |
 | [Output](#output-properties)                              | [`output`](#output), [`quiet`](#quiet), [`silent`](#silent)                                                                                                                                                                    |
 | [Sandbox](#sandbox)                                       | `deny_all`, `deny_read`, `deny_write`, `deny_net`, `deny_env`, `deny_unix`, `allow_read`, `allow_write`, `allow_net`, `allow_unix`, `allow_env`, `pass_through_env`                                                            |
 | [Deprecated](#deprecated)                                 | [`rust_cache`](/tasks/task-configuration.html#rust-cache)                                                                                                                                                                      |
@@ -1060,6 +1060,28 @@ task with [`cache`](/tasks/task-configuration.html#cache) stores its result when
 that attempt's output, as it would after a first-try pass; the run's
 [task log](/tasks/running-tasks.html#read-the-output-of-the-last-run) keeps the
 output of every attempt.
+
+### `shard` <Badge type="warning" text="experimental" />
+
+- **Type**: `string | string[]`
+- **Default**: `[]`
+
+The files [`mise run --shard K/N`](/tasks/running-tasks.html#sharding) splits
+between N CI jobs. The patterns are matched like [`sources`](#sources),
+relative to the task's directory, and a pattern that starts with `!` excludes
+files. Each shard's task receives its files in `MISE_SHARD_FILES`, one per
+line:
+
+```mise-toml
+[tasks.test]
+shard = ["tests/**/*.test.ts", "!tests/fixtures/**"]
+run = "vitest run $MISE_SHARD_FILES"
+```
+
+Without `--shard` the task runs as usual and `MISE_SHARD_FILES` is not set.
+An unquoted `$MISE_SHARD_FILES` splits on spaces too; see
+[splitting a task across CI jobs](/tasks/running-tasks.html#sharding) for paths
+that can hold one.
 
 ### `lock`
 

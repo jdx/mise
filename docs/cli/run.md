@@ -177,6 +177,9 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
 - **`--timeout <TIMEOUT>`** — Stop the run if it takes longer than this, e.g. 30s or 5m
 
   Overrides the `task.timeout` setting.
+- **`--shard <K/N>`** — Run one slice of each task's `shard` files, such as 3/8 for the third of 8
+
+  A task that lists files in `shard` gets this shard's share of them in `MISE_SHARD_FILES`, one per line; other tasks run in full. The files are split by path, so every machine computes the same slices. Experimental.
 - **`--retry <N>`** — Run a failed task's commands again, up to N more times
 
   Replaces every task's own `retry`; `--retry 0` turns retries off. A task that fails and then passes is reported as flaky. Experimental.

@@ -304,6 +304,17 @@ impl SourceMatcher {
         self.decide(&self.inner, path, is_dir).unwrap_or(false)
     }
 
+    /// Whether a `!` entry excludes `path`, rather than no entry selecting it.
+    fn excluded(&self, path: &Path, is_dir: bool) -> bool {
+        let path = lexical_normalize(path);
+        let decision = if path.is_absolute() && !path.starts_with(self.path()) {
+            self.matched_outside(&path)
+        } else {
+            self.decide(&self.inner, &path, is_dir)
+        };
+        decision == Some(false)
+    }
+
     /// Whether `sources` select `path`, an absolute path outside the root.
     /// `None` when no entry decides it.
     fn matched_outside(&self, path: &Path) -> Option<bool> {
@@ -1316,11 +1327,12 @@ fn declared_source_metadatas(
     task: &Task,
     root: &Path,
     match_root: &Path,
+    walk_errors: WalkErrors,
 ) -> Result<Vec<(PathBuf, fs::Metadata)>> {
     let matcher = build_source_matcher(match_root, root, &task.sources);
     let glob_patterns = source_glob_patterns(&task.sources);
     let pruner = DirPruner::for_sources(match_root, root, &task.sources);
-    get_file_metadatas(root, &glob_patterns, &matcher, &pruner)
+    file_metadatas(root, &glob_patterns, &matcher, &pruner, walk_errors)
 }
 
 /// The files a task's `sources` select right now, relative to the task's directory where
@@ -1330,12 +1342,31 @@ pub(crate) async fn task_declared_source_paths(
     task: &Task,
     config: &Arc<Config>,
 ) -> Result<Vec<PathBuf>> {
+    declared_source_paths(task, config, WalkErrors::Skip).await
+}
+
+/// [`task_declared_source_paths`], failing on a directory the walk cannot read rather than
+/// leaving its files out: `mise run --shard` would otherwise hand them to no shard.
+pub(crate) async fn task_declared_source_paths_complete(
+    task: &Task,
+    config: &Arc<Config>,
+) -> Result<Vec<PathBuf>> {
+    declared_source_paths(task, config, WalkErrors::Fail).await
+}
+
+async fn declared_source_paths(
+    task: &Task,
+    config: &Arc<Config>,
+    walk_errors: WalkErrors,
+) -> Result<Vec<PathBuf>> {
     let root = task_cwd(task, config).await?;
     let match_root = task_source_match_root(&root, config);
-    Ok(declared_source_metadatas(task, &root, &match_root)?
-        .into_iter()
-        .map(|(path, _)| path.strip_prefix(&root).unwrap_or(&path).to_path_buf())
-        .collect())
+    Ok(
+        declared_source_metadatas(task, &root, &match_root, walk_errors)?
+            .into_iter()
+            .map(|(path, _)| path.strip_prefix(&root).unwrap_or(&path).to_path_buf())
+            .collect(),
+    )
 }
 
 /// Collect source file metadatas for a task, anchored at the correct workspace root.
@@ -1352,7 +1383,8 @@ async fn collect_source_metadatas(task: &Task, config: &Arc<Config>) -> Result<S
     // before the workspace root config (mise.toml) even though
     // the workspace root has a shorter path.
     let match_root_owned = task_source_match_root(&root, config);
-    let mut source_metadatas = declared_source_metadatas(task, &root, &match_root_owned)?;
+    let mut source_metadatas =
+        declared_source_metadatas(task, &root, &match_root_owned, WalkErrors::Skip)?;
     let matched_sources = !source_metadatas.is_empty();
     // Always include every file that contributed to the task definition,
     // regardless of excludes — a stray `!mise.toml` must not silently
@@ -1533,6 +1565,10 @@ pub(crate) async fn sources_are_fresh(
             );
         }
         if source_metadatas.is_empty() {
+            return Ok(false);
+        }
+        if partial_run_path(task, &root).exists() {
+            debug!("task {} last ran only one shard of its files", task.name);
             return Ok(false);
         }
 
@@ -1733,6 +1769,8 @@ pub(crate) async fn save_checksum(
         }
         file::write(&path, &hash)?;
     }
+    // This run did all of the task's work.
+    let _ = std::fs::remove_file(partial_run_path(task, &root));
     // Persist the state each dependency with sources had when this task started, so a later
     // invocation notices a dependency that ran on its own since, including one that finished
     // while this task was running.
@@ -1856,6 +1894,32 @@ fn source_existing_hash(task: &Task, root: &Path, content_hash: bool) -> Option<
     }
 }
 
+/// Records that a run changed the task's outputs without doing all of its work (one slice
+/// under `mise run --shard`), so the next check finds the sources stale whatever the
+/// outputs' timestamps say. The next full run's `save_checksum` removes it.
+///
+/// A file of its own: the source hash file is also the baseline `only_changed` measures
+/// from, which must stay at the last complete run.
+pub(crate) async fn mark_sources_stale(task: &Task, config: &Arc<Config>) -> Result<()> {
+    if task.sources.is_empty() {
+        return Ok(());
+    }
+    let path = partial_run_path(task, &task_cwd(task, config).await?);
+    if let Some(dir) = path.parent() {
+        file::create_dir_all(dir)?;
+    }
+    // Different on every partial run, so the tasks that depend on this one see each.
+    file::write(&path, unique_suffix())?;
+    Ok(())
+}
+
+/// The marker [`mark_sources_stale`] writes.
+fn partial_run_path(task: &Task, root: &Path) -> PathBuf {
+    dirs::STATE
+        .join("task-sources")
+        .join(format!("{}-partial", task_state_key(task, root)))
+}
+
 /// Path to the stored fingerprint of the dependencies a task last completed against.
 fn dependencies_hash_path(task: &Task, root: &Path) -> PathBuf {
     dirs::STATE
@@ -1929,7 +1993,15 @@ async fn dependency_entries(
             ));
             continue;
         }
-        let state = source_existing_hash(dep, &root, use_content_hash);
+        let mut state = source_existing_hash(dep, &root, use_content_hash);
+        // A dependency that last ran one shard changed its outputs without recording it in
+        // its source state, so the snapshot carries that run too.
+        if let Ok(partial) = fs::read_to_string(partial_run_path(dep, &root)) {
+            state = Some(format!(
+                "{}+partial:{partial}",
+                state.as_deref().unwrap_or("none")
+            ));
+        }
         // An unreadable record invalidates the whole snapshot, see `UNREADABLE_SNAPSHOT`.
         let upstream = match recorded_dependency_state(dep, &root) {
             Ok(recorded) => {
@@ -2109,6 +2181,18 @@ pub(crate) async fn unkeyed_dependency_inputs(
             // It does not run, so its sources say nothing about the outputs this task reads.
             debug!(
                 "dependency {} is skipped; a task that depends on it will not use the artifact cache",
+                dep.name
+            );
+            return None;
+        }
+        let partial = task_cwd(dep, config)
+            .await
+            .is_ok_and(|root| partial_run_path(dep, &root).exists());
+        if partial {
+            // It last ran one shard, which changed its outputs without changing its sources, so
+            // a result cached from before that run would not match what this task reads.
+            debug!(
+                "dependency {} last ran one shard; a task that depends on it will not use the artifact cache",
                 dep.name
             );
             return None;
@@ -2379,11 +2463,31 @@ fn output_entries(
 
 /// Get file metadata for a list of include-side patterns or paths, retaining
 /// only files that `matcher` selects as a source.
+/// What a walk does with a directory it cannot read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WalkErrors {
+    /// Leave its files out.
+    Skip,
+    /// Fail, except for a symlink that loops or points at nothing.
+    Fail,
+}
+
+#[cfg(test)]
 fn get_file_metadatas(
     root: &Path,
     patterns_or_paths: &[String],
     matcher: &SourceMatcher,
     pruner: &DirPruner,
+) -> Result<Vec<(PathBuf, fs::Metadata)>> {
+    file_metadatas(root, patterns_or_paths, matcher, pruner, WalkErrors::Skip)
+}
+
+fn file_metadatas(
+    root: &Path,
+    patterns_or_paths: &[String],
+    matcher: &SourceMatcher,
+    pruner: &DirPruner,
+    walk_errors: WalkErrors,
 ) -> Result<Vec<(PathBuf, fs::Metadata)>> {
     if patterns_or_paths.is_empty() {
         return Ok(vec![]);
@@ -2398,8 +2502,33 @@ fn get_file_metadatas(
         for expanded in expand_enumeration_patterns(pattern)? {
             let pattern = resolve_task_path(root, expanded);
             let files = glob_walk_pruned(&pattern, false, pruner)?;
-            for file in files.flatten().map(|entry| entry.into_path()) {
-                if let Ok(metadata) = file.metadata() {
+            for entry in files {
+                let entry = match walk_errors {
+                    WalkErrors::Skip => entry.ok(),
+                    // A file a `!` entry excludes is never read, so an error on it does not
+                    // fail the walk. A directory is not skipped that way: excluding it leaves
+                    // the files below it selected, and the pruner already keeps the walk out
+                    // of one whose whole subtree is excluded.
+                    WalkErrors::Fail => match entry {
+                        Err(err)
+                            if err.path().is_some_and(|path| {
+                                fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.is_dir())
+                                    && matcher.excluded(path, false)
+                            }) =>
+                        {
+                            None
+                        }
+                        entry => prune_symlink_walk_error(entry)?,
+                    },
+                };
+                let Some(file) = entry.map(|entry| entry.into_path()) else {
+                    continue;
+                };
+                // An excluded file is never read, so one that cannot be read does not fail.
+                if !is_source(matcher, &file) {
+                    continue;
+                }
+                if let Some(metadata) = listed_metadata(&file, walk_errors)? {
                     metadatas.insert(file, metadata);
                 }
             }
@@ -2408,7 +2537,10 @@ fn get_file_metadatas(
 
     for path in paths {
         let file = resolve_task_path(root, path);
-        if let Ok(metadata) = file.metadata() {
+        if !is_source(matcher, &file) {
+            continue;
+        }
+        if let Some(metadata) = listed_metadata(&file, walk_errors)? {
             metadatas.insert(file, metadata);
         }
     }
@@ -2420,6 +2552,23 @@ fn get_file_metadatas(
         .collect_vec();
 
     Ok(metadatas)
+}
+
+/// The metadata of a file a walk or a literal path listed. A file that is not there, or a
+/// symlink that loops or points at nothing, is left out either way; with
+/// [`WalkErrors::Fail`] any other error, such as a directory on the way that cannot be
+/// searched, fails rather than leaving the file out.
+fn listed_metadata(file: &Path, walk_errors: WalkErrors) -> Result<Option<fs::Metadata>> {
+    match file.metadata() {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(_) if walk_errors == WalkErrors::Skip => Ok(None),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound || is_filesystem_loop_error(&err) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(eyre::eyre!("cannot read {}: {err}", display_path(file))),
+    }
 }
 
 /// Convert file metadata to a hash string for comparison

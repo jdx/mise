@@ -534,6 +534,8 @@ pub struct TaskExecutorConfig {
     pub cli_secrets: Option<crate::secrets::CliSecretGrant>,
     /// The revisions `mise run --affected` compares, passed on to every task of the run.
     pub affected: Option<WorkspaceGitRevisions>,
+    /// `mise run --shard`: the slice of each task's `shard` files this run executes.
+    pub shard: Option<crate::task::task_shard::Shard>,
     /// `mise run --retry`: replaces every task's own `retry`.
     pub retry: Option<u32>,
 }
@@ -570,6 +572,7 @@ pub struct TaskExecutor {
     secrets_denied: Option<SecretsDenied>,
     cli_secrets: Option<crate::secrets::CliSecretGrant>,
     affected: Option<WorkspaceGitRevisions>,
+    shard: Option<crate::task::task_shard::Shard>,
     retry: Option<u32>,
     /// Forwards task stdout/stderr to the OTEL log pipeline (when enabled).
     pub output_forwarder: Option<crate::otel::TaskOutputForwarder>,
@@ -640,6 +643,7 @@ impl TaskExecutor {
             secrets_denied: Self::secrets_denied_from(config.secrets_denied),
             cli_secrets: config.cli_secrets,
             affected: config.affected,
+            shard: config.shard,
             retry: config.retry,
             output_forwarder: None,
             run_report: None,
@@ -718,6 +722,51 @@ impl TaskExecutor {
     /// time can't both see an empty list and both claim to be the cause.
     pub fn add_failed_task(&self, task: Task, status: Option<i32>) -> bool {
         record_failed_task(&self.failed_tasks, task, status)
+    }
+
+    /// `mise run --shard`: the slice of its `shard` files a task runs, `None` inside when it
+    /// runs unsliced. The outer `None` means this shard has no files and the task skips.
+    async fn choose_shard_slice(
+        &self,
+        config: &Arc<Config>,
+        task: &Task,
+        prefix: &str,
+        parallel_script: bool,
+    ) -> Result<Option<Option<Arc<(crate::task::task_shard::Shard, Vec<String>)>>>> {
+        let shard = match self.shard {
+            _ if parallel_script => return Ok(Some(task.parallel_parent.shard_slice.clone())),
+            Some(shard) if !task.shard.is_empty() => shard,
+            _ => return Ok(Some(None)),
+        };
+        let files = crate::task::task_shard::shard_files(task, config).await?;
+        let total = files.len();
+        // Every shard would skip, and the whole CI matrix pass without running it.
+        if total == 0 {
+            bail!(
+                "task {}: its `shard` patterns match no files, so --shard {shard} has nothing to run",
+                task.name
+            );
+        }
+        let slice = shard.slice(files);
+        // An empty list could make a test runner run everything.
+        if slice.is_empty() {
+            if !self.quiet(Some(task)) {
+                self.eprint(
+                    task,
+                    prefix,
+                    &format!("no files in shard {shard} of {total} files, skipping"),
+                );
+            }
+            return Ok(None);
+        }
+        if !self.quiet(Some(task)) {
+            self.eprint(
+                task,
+                prefix,
+                &format!("shard {shard}: {} of {total} files", slice.len()),
+            );
+        }
+        Ok(Some(Some(Arc::new((shard, slice)))))
     }
 
     fn eprint(&self, task: &Task, prefix: &str, line: &str) {
@@ -950,10 +999,13 @@ impl TaskExecutor {
             .into());
         }
         // Checked here, where every task runs and before it can be skipped or restored from
-        // the cache, so a task a `run` entry starts needs `experimental` for its `retry` as
-        // one named on the command line does.
+        // the cache, so a task a `run` entry starts needs `experimental` for its `retry` and
+        // `shard` as one named on the command line does.
         if self.retry.is_some() || task.retry.is_some_and(|retry| retry > 0) {
             Settings::get().ensure_experimental(mise_config::experimental::TASK_RETRY.what)?;
+        }
+        if self.shard.is_some() || !task.shard.is_empty() {
+            Settings::get().ensure_experimental(mise_config::experimental::TASK_SHARD.what)?;
         }
         let prefix = task.estyled_prefix();
         let total_start = std::time::Instant::now();
@@ -979,6 +1031,17 @@ impl TaskExecutor {
         // A `{ parallel = [...] }` script is part of its task's run: the task's own sources
         // check and cache entry cover it, so it has none of its own.
         let parallel_script = task.run_phase == TaskRunPhase::Script;
+        // `mise run --shard`: a task that lists `shard` files runs with its slice of them. The
+        // slice is part of the run, not of the task's state: a sliced run neither skips for
+        // fresh sources, nor records them as caught up, nor uses the artifact cache, as the
+        // next shard run on this machine has other files to run.
+        // Boxed, as the run path's other calls are: inline it overflows nested task runs.
+        let Some(shard_slice) =
+            Box::pin(self.choose_shard_slice(config, task, &prefix, parallel_script)).await?
+        else {
+            return Ok(TaskRunOutcome::default());
+        };
+        let sliced = shard_slice.is_some();
         // The dependency state this run builds on, taken before anything runs so a dependency
         // that finishes in another invocation meanwhile is not recorded as consumed.
         // Only a task with `sources` is judged by freshness or the artifact cache, so only it
@@ -1017,6 +1080,7 @@ impl TaskExecutor {
         if !artifact_cache_enabled
             && !parallel_script
             && !self.force
+            && !sliced
             && !dependency_did_work
             && sources_are_fresh(task, config, dependency_snapshot.as_deref()).await?
         {
@@ -1029,7 +1093,7 @@ impl TaskExecutor {
         let PreparedTaskContext {
             toolset: ts,
             mut env,
-            env_remove,
+            mut env_remove,
             task_env,
             template_extras,
             mise_set_inherited,
@@ -1038,6 +1102,7 @@ impl TaskExecutor {
         } = self
             .prepare_task_context(config, task, otel_span_cx.as_ref())
             .await?;
+        set_shard_env(&mut env, &mut env_remove, shard_slice.as_deref());
         // A granted secret registers its redaction only once fnox returns it, below, so a
         // task with a grant that skips or stops before then keeps its args out of history.
         if grant.is_empty()
@@ -1114,8 +1179,9 @@ impl TaskExecutor {
         } else {
             Some(Vec::new())
         };
-        let artifact_cache = if artifact_cache_enabled && unkeyed_inputs.is_none() {
-            // No key can describe this run, so nothing is looked up, stored or published.
+        let artifact_cache = if artifact_cache_enabled && (sliced || unkeyed_inputs.is_none()) {
+            // No key can describe this run, or it runs only one shard's slice, so nothing is
+            // looked up, stored or published.
             // An earlier key must not keep approving the outputs this run may leave partial.
             if !self.dry_run
                 && let Err(err) = TaskArtifactCache::forget_current(task, config).await
@@ -1562,6 +1628,16 @@ impl TaskExecutor {
             retry: false,
         };
 
+        // The slice's outputs must not make a later full run look up to date, so the sources
+        // are marked stale until one completes. Only now, once the task is about to run: a dry
+        // run, a met `skip_if` or a declined confirmation changes no output.
+        if sliced && !parallel_script && !self.dry_run {
+            Box::pin(crate::task::task_source_checker::mark_sources_stale(
+                task, config,
+            ))
+            .await?;
+        }
+
         let timer = std::time::Instant::now();
         let retries = self.retries(task, task_file.is_some());
         let mut attempt: u32 = 1;
@@ -1722,7 +1798,7 @@ impl TaskExecutor {
 
         // A dry run ran nothing, so it must not record that the task caught up with its
         // dependencies.
-        if !parallel_script && !self.dry_run {
+        if !parallel_script && !self.dry_run && !sliced {
             save_checksum(task, config, dependency_snapshot.as_deref()).await?;
         }
         // A raw or interactive run stores no artifact, but its key still identifies the
@@ -2006,13 +2082,14 @@ impl TaskExecutor {
                             }))
                         }),
                         source_baseline,
+                        shard_slice: shard_slice_from_env(exec.env),
                     };
                     let scripts: Vec<Task> = parallel
                         .iter()
                         .map(|script| {
                             parallel_scripts += 1;
                             let mut t = parallel_script_task(task, script, parallel_scripts);
-                            t.parallel_parent = parallel_parent.clone();
+                            t.parallel_parent = Box::new(parallel_parent.clone());
                             t
                         })
                         .collect();
@@ -2801,6 +2878,7 @@ impl TaskExecutor {
             if let Some(locks) = env.get(task_lock::LOCKS_ENV) {
                 filtered.insert(task_lock::LOCKS_ENV.to_string(), locks.clone());
             }
+            keep_own_shard_env(env, &mut filtered);
             // filter_env reads allowed names back from mise's own process
             // environment, which still holds inherited secrets. `env_remove`
             // cannot undo this because the runner sets `env` afterwards.
@@ -3351,6 +3429,7 @@ impl TaskExecutor {
             // from mise's own environment, which still holds inherited secrets.
             mise_util::env::strip_inherited_secrets_for_child(&mut filtered, &mut BTreeSet::new());
             strip_inherited_report_file(env, &mut filtered);
+            keep_own_shard_env(env, &mut filtered);
             filtered
         } else {
             env.clone()
@@ -4244,6 +4323,72 @@ fn shell_from_shebang(path: &Path) -> Option<Vec<String>> {
 /// [`TaskRunPhase::Script`] phase keeps it out of the cache and the sources check, and keeps
 /// it apart from a configured task with the same name, and from the arguments a task without
 /// a `usage` spec appends to its last script.
+/// Gives a sandbox-filtered environment the task's own `--shard` slice: without it a test
+/// runner would run every file. `filter_env` can read an allowed name back from mise's own
+/// environment, so a task with no slice drops what it found there, under any spelling where
+/// names ignore case.
+fn keep_own_shard_env(env: &BTreeMap<String, String>, filtered: &mut BTreeMap<String, String>) {
+    for key in [
+        crate::task::task_shard::SHARD_ENV,
+        crate::task::task_shard::SHARD_FILES_ENV,
+    ] {
+        filtered.retain(|name, _| {
+            if cfg!(windows) {
+                !name.eq_ignore_ascii_case(key)
+            } else {
+                name != key
+            }
+        });
+        if let Some(value) = env.get(key) {
+            filtered.insert(key.to_string(), value.clone());
+        }
+    }
+}
+
+/// The slice a task runs, read back from the shard variables mise set for it.
+fn shard_slice_from_env(
+    env: &BTreeMap<String, String>,
+) -> Option<Arc<(crate::task::task_shard::Shard, Vec<String>)>> {
+    let shard = env.get(crate::task::task_shard::SHARD_ENV)?.parse().ok()?;
+    let files = env.get(crate::task::task_shard::SHARD_FILES_ENV)?;
+    Some(Arc::new((
+        shard,
+        files.lines().map(str::to_string).collect(),
+    )))
+}
+
+/// A task that runs no slice gets no shard variables, not those of a sharded task whose
+/// script started this `mise run`; one that runs a slice gets its own.
+fn set_shard_env(
+    env: &mut BTreeMap<String, String>,
+    env_remove: &mut BTreeSet<String>,
+    shard_slice: Option<&(crate::task::task_shard::Shard, Vec<String>)>,
+) {
+    for key in [
+        crate::task::task_shard::SHARD_ENV,
+        crate::task::task_shard::SHARD_FILES_ENV,
+    ] {
+        env.remove(key);
+        env_remove.insert(key.to_string());
+    }
+    if let Some((shard, files)) = shard_slice {
+        for key in [
+            crate::task::task_shard::SHARD_ENV,
+            crate::task::task_shard::SHARD_FILES_ENV,
+        ] {
+            env_remove.remove(key);
+        }
+        env.insert(
+            crate::task::task_shard::SHARD_ENV.to_string(),
+            shard.to_string(),
+        );
+        env.insert(
+            crate::task::task_shard::SHARD_FILES_ENV.to_string(),
+            files.join("\n"),
+        );
+    }
+}
+
 fn parallel_script_task(parent: &Task, script: &str, n: usize) -> Task {
     let mut t = parent.clone();
     t.name = format!("{}#{n}", parent.name);

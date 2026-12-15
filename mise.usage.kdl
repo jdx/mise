@@ -7090,6 +7090,14 @@ Overrides the `task.timeout` setting.
 """#
         arg <TIMEOUT>
     }
+    flag --shard help="Run one slice of each task's `shard` files, such as 3/8 for the third of 8" {
+        long_help #"""
+Run one slice of each task's `shard` files, such as 3/8 for the third of 8
+
+A task that lists files in `shard` gets this shard's share of them in `MISE_SHARD_FILES`, one per line; other tasks run in full. The files are split by path, so every machine computes the same slices. Experimental.
+"""#
+        arg "<K/N>"
+    }
     flag --retry help="Run a failed task's commands again, up to N more times" {
         long_help #"""
 Run a failed task's commands again, up to N more times
@@ -8610,6 +8618,14 @@ Stop the run if it takes longer than this, e.g. 30s or 5m
 Overrides the `task.timeout` setting.
 """#
             arg <TIMEOUT>
+        }
+        flag --shard help="Run one slice of each task's `shard` files, such as 3/8 for the third of 8" {
+            long_help #"""
+Run one slice of each task's `shard` files, such as 3/8 for the third of 8
+
+A task that lists files in `shard` gets this shard's share of them in `MISE_SHARD_FILES`, one per line; other tasks run in full. The files are split by path, so every machine computes the same slices. Experimental.
+"""#
+            arg "<K/N>"
         }
         flag --retry help="Run a failed task's commands again, up to N more times" {
             long_help #"""

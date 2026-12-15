@@ -68,6 +68,7 @@ pub mod task_results_display;
 pub mod task_run_log;
 pub mod task_scheduler;
 mod task_script_parser;
+pub mod task_shard;
 pub mod task_source_checker;
 mod task_source_gitignore;
 pub(crate) mod task_sources;
@@ -138,6 +139,9 @@ pub(crate) struct ParallelParent {
     /// What `--secrets` or `--secrets-all` granted the task. The script is part of the task,
     /// so it receives the same grant, which its generated name would not find.
     pub cli_grant: Option<crate::secrets::SecretGrant>,
+    /// Under `mise run --shard`, the slice the task chose. The script runs that slice rather
+    /// than looking for the files again. Behind an `Arc`, as every `Task` carries this field.
+    pub shard_slice: Option<Arc<(task_shard::Shard, Vec<String>)>>,
 }
 
 pub(crate) struct ResolvedTaskDependencies {
@@ -430,8 +434,9 @@ pub struct Task {
     /// post dependency must run once in each phase.
     pub(crate) run_phase: TaskRunPhase,
     /// For a `{ parallel = [...] }` script ([`TaskRunPhase::Script`]): what it takes from its
-    /// task rather than working out itself.
-    pub(crate) parallel_parent: ParallelParent,
+    /// task rather than working out itself. Boxed: every `Task` carries it, most of them
+    /// empty, and nested task runs hold enough tasks on the stack to overflow it otherwise.
+    pub(crate) parallel_parent: Box<ParallelParent>,
     pub name: String,
     pub display_name: String,
     pub description: String,
@@ -497,6 +502,8 @@ pub struct Task {
     pub raw_args: bool,
     pub interactive: bool,
     pub sources: Vec<String>,
+    /// [experimental] The files `mise run --shard` splits between shards; see `task_shard`.
+    pub shard: Vec<String>,
     /// Original unrendered source templates, preserved so they can be
     /// re-rendered once task usage arguments are available.
     pub raw_sources: Option<Vec<String>>,
@@ -3778,6 +3785,9 @@ impl Task {
             .get_or_insert_with(|| self.sources.clone())
             .extend(other_raw_sources);
         self.sources.extend(other.sources);
+        if !other.shard.is_empty() {
+            self.shard = other.shard;
+        }
         // This is a complete ambient snapshot, not an overlay delta. Keep the
         // file task's environment when it has one so path rendering matches
         // command execution; use the TOML task snapshot only as a fallback.
@@ -3862,6 +3872,7 @@ impl Task {
         self.aliases.iter().any(|s| contains_template_syntax(s))
             || contains_template_syntax(&self.description)
             || self.sources.iter().any(|s| contains_template_syntax(s))
+            || self.shard.iter().any(|s| contains_template_syntax(s))
             || self.outputs.has_tera_template()
             || daemons_have_template(self.daemons.as_ref())
             || deps_have_template(&self.depends)
@@ -3942,7 +3953,7 @@ impl Task {
         if contains_template_syntax(&self.description) {
             self.description = render_str(&mut tera, &self.description, &tera_ctx)?;
         }
-        for s in &mut self.sources {
+        for s in self.sources.iter_mut().chain(self.shard.iter_mut()) {
             if contains_template_syntax(s) && !tera_template_has_usage_ref(s) {
                 *s = render_str(&mut tera, s, &tera_ctx)?;
             }
@@ -4051,7 +4062,8 @@ impl Task {
             outputs
                 .iter()
                 .any(|output| tera_template_has_usage_ref(output))
-        }) || has_usage_deps(&self.depends_raw)
+        }) || self.shard.iter().any(|s| tera_template_has_usage_ref(s))
+            || has_usage_deps(&self.depends_raw)
             || has_usage_deps(&self.depends_post_raw)
             || has_usage_deps(&self.wait_for_raw)
             || self
@@ -4089,6 +4101,7 @@ impl Task {
                 .iter()
                 .any(|output| tera_template_has_usage_ref(output))
         });
+        let has_usage_shard = self.shard.iter().any(|s| tera_template_has_usage_ref(s));
         if !self.has_usage_runtime_templates() {
             return Ok(());
         }
@@ -4108,7 +4121,7 @@ impl Task {
                 Err(err) => return Err(err),
             },
         };
-        if (has_usage_sources || has_usage_outputs)
+        if (has_usage_sources || has_usage_outputs || has_usage_shard)
             && let Some(env) = &self.raw_path_env
         {
             tera_ctx.insert("env", env);
@@ -4139,6 +4152,13 @@ impl Task {
         if has_usage_outputs && let Some(raw) = &self.raw_outputs.templates {
             let files = raw.iter().map(&mut render).collect::<Result<Vec<_>>>()?;
             self.outputs = TaskOutputs::Files(files);
+        }
+        // The first pass left a `shard` pattern that refers to `usage` as written; it is
+        // rendered in place now that the arguments are known.
+        for pattern in &mut self.shard {
+            if tera_template_has_usage_ref(pattern) {
+                *pattern = render(pattern)?;
+            }
         }
 
         let mut refused = vec![];
@@ -4758,6 +4778,7 @@ impl Task {
             raw_args: decl.raw_args.unwrap_or(false),
             interactive: decl.interactive.unwrap_or(false),
             sources: decl.sources,
+            shard: decl.shard,
             watch: decl.watch,
             outputs: decl.outputs,
             cache: decl.cache,
@@ -4801,7 +4822,7 @@ impl Default for Task {
     fn default() -> Self {
         Task {
             run_phase: TaskRunPhase::Normal,
-            parallel_parent: ParallelParent::default(),
+            parallel_parent: Box::default(),
             name: "".to_string(),
             display_name: "".to_string(),
             description: "".to_string(),
@@ -4834,6 +4855,7 @@ impl Default for Task {
             trailing_args: vec![],
             interactive: false,
             sources: vec![],
+            shard: vec![],
             raw_sources: None,
             raw_path_env: None,
             loaded_tera_ctx: None,
@@ -8365,6 +8387,7 @@ echo "hello world"
 #MISE skip_if="test -f done.txt"
 #MISE vars={GREETING="hi"}
 #MISE timeout="5m"
+#MISE shard=["tests/**/*.sh"]
 #MISE retry=2
 #MISE lock=["sim", "test-db"]
 #MISE global=true
@@ -8447,6 +8470,7 @@ echo "test"
 
         assert_eq!(task.vars.0.len(), 1);
         assert_eq!(task.timeout, Some("5m".to_string()));
+        assert_eq!(task.shard, vec!["tests/**/*.sh".to_string()]);
         assert_eq!(task.retry, Some(2));
         assert_eq!(
             task.lock,

@@ -68,6 +68,8 @@ experimental! {
     SPINEL = "the spinel backend", revisit "2027.12.0";
     /// A task's `cache` and `[task_config].cache`.
     TASK_CACHE = "task artifact caching", revisit "2027.6.0";
+    /// A task's `shard` and `mise run --shard`.
+    TASK_SHARD = "task sharding", revisit "2027.12.0";
     /// A task's `retry` and `mise run --retry`.
     TASK_RETRY = "task retries", revisit "2027.12.0";
     /// `[task_config].global_env` and `global_pass_through_env`.

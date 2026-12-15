@@ -494,6 +494,13 @@ pub(crate) struct Run {
     #[usage(long)]
     pub timeout: Option<String>,
 
+    /// Run one slice of each task's `shard` files, such as 3/8 for the third of 8
+    ///
+    /// A task that lists files in `shard` gets this shard's share of them in
+    /// `MISE_SHARD_FILES`, one per line; other tasks run in full. The files are
+    /// split by path, so every machine computes the same slices. Experimental.
+    #[usage(long, value_name = "K/N")]
+    pub shard: Option<String>,
     /// Run a failed task's commands again, up to N more times
     ///
     /// Replaces every task's own `retry`; `--retry 0` turns retries off. A task
@@ -1468,6 +1475,10 @@ impl Run {
             .unwrap_or_else(|| default_task.to_string());
 
         Settings::ensure_not_safe("running tasks")?;
+        // Before any tool, dependency or daemon starts.
+        if let Some(shard) = &self.shard {
+            shard.parse::<crate::task::task_shard::Shard>()?;
+        }
 
         if let Some(rev) = &self.at {
             let args = crate::cli::run_at_child_args(&env::ARGS.read().unwrap());
@@ -1479,6 +1490,11 @@ impl Run {
                 report_writer,
             )
             .await;
+        }
+
+        // After `--at`, whose child checks the setting of the revision it runs.
+        if self.shard.is_some() {
+            Settings::get().ensure_experimental(mise_config::experimental::TASK_SHARD.what)?;
         }
 
         // Unescape task args early so we can check for help flags
@@ -2547,6 +2563,15 @@ impl Run {
             self.validate_task(task)?;
             self.output_handler.as_mut().unwrap().init_task(task);
         }
+        // Each shard of a CI matrix would otherwise run everything. A task a `run` entry
+        // starts is not in the graph yet, so this can only warn.
+        if let Some(shard) = &self.shard
+            && !tasks.all().any(|task| !task.shard.is_empty())
+        {
+            warn!(
+                "--shard {shard}: no task of this run lists `shard` files, so every task runs in full"
+            );
+        }
 
         Ok(())
     }
@@ -2587,6 +2612,7 @@ impl Run {
             secrets_denied: self.secrets_denied,
             cli_secrets: self.cli_secrets.take(),
             affected: self.affected.then(|| self.affected_revisions()),
+            shard: self.shard.as_deref().map(str::parse).transpose()?,
             retry: self.retry,
             sandbox: crate::sandbox::SandboxConfig::from_settings_and_cli(
                 &Settings::get().sandbox,
@@ -2717,6 +2743,9 @@ impl Run {
         if !task.pass_through_env.is_empty() {
             Settings::get()
                 .ensure_experimental(mise_config::experimental::TASK_PASS_THROUGH_ENV.what)?;
+        }
+        if self.shard.is_some() || !task.shard.is_empty() {
+            Settings::get().ensure_experimental(mise_config::experimental::TASK_SHARD.what)?;
         }
         if self.retry.is_some() || task.retry.is_some_and(|retry| retry > 0) {
             Settings::get().ensure_experimental(mise_config::experimental::TASK_RETRY.what)?;

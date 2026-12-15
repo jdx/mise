@@ -193,6 +193,7 @@ export const values: Record<string, string> = {
   "tasks.<name>.depends_post": '["notify"]',
   "tasks.<name>.wait_for": '["lint"]',
   "tasks.<name>.outputs": '["dist/**/*"]',
+  "tasks.<name>.shard": '["tests/**/*.test.ts"]',
   "tasks.<name>.daemons": '["postgres"]',
   "tasks.<name>.secrets": '["DEPLOY_KEY"]',
   "tasks.<name>.deny_net": "true",
