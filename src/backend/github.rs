@@ -1887,33 +1887,9 @@ impl Backend for UnifiedGitBackend {
         _config: &Arc<Config>,
         tv: &ToolVersion,
     ) -> Result<Vec<std::path::PathBuf>> {
-        let raw_opts = tv.request.options();
-        let opts = self.options(&raw_opts);
         let mise_bins_dir = tv.install_path().join(MISE_BINS_DIR);
-        if let Some(bins) = opts.filter_bins() {
-            // An install made before `filter_bins` was set has no `.mise-bins`; build
-            // it rather than dropping the tool from PATH. A version registered with
-            // `mise link` points outside mise's installs, which listing must not write to.
-            if !mise_bins_dir.is_dir() {
-                let owned = dunce::canonicalize(tv.install_path())
-                    .is_ok_and(|real| real.starts_with(&**crate::dirs::INSTALLS));
-                if !owned {
-                    return Ok(self
-                        .discover_bin_paths(tv)?
-                        .into_iter()
-                        .map(|path| runtime_path_for_install_path(tv, path))
-                        .collect());
-                }
-                self.create_symlink_bin_dir_atomic(tv, bins)
-                    .wrap_err_with(|| {
-                        format!(
-                            "could not create {MISE_BINS_DIR}; reinstall {}",
-                            self.ba.tool_name
-                        )
-                    })?;
-            }
-            return Ok(vec![tv.runtime_path().join(MISE_BINS_DIR)]);
-        }
+        // An install made before `filter_bins` was set has no `.mise-bins`; it keeps its
+        // normal bin paths until it is reinstalled, rather than losing the tool from PATH.
         if mise_bins_dir.is_dir() {
             return Ok(vec![tv.runtime_path().join(MISE_BINS_DIR)]);
         }
@@ -4011,51 +3987,10 @@ impl UnifiedGitBackend {
         }
     }
 
-    /// Builds `.mise-bins` aside and publishes it once every entry is in place, so a
-    /// concurrent command never sees a partial directory and a failed build leaves none.
-    fn create_symlink_bin_dir_atomic(&self, tv: &ToolVersion, bins: Vec<String>) -> Result<()> {
-        let install_path = tv.install_path();
-        let final_dir = install_path.join(MISE_BINS_DIR);
-        let staging = install_path.join(format!("{MISE_BINS_DIR}.tmp-{}", std::process::id()));
-        file::remove_all(&staging)?;
-        let built = self
-            .create_symlink_bin_dir_at(tv, bins, &staging)
-            .and_then(|found| {
-                if found {
-                    Ok(())
-                } else {
-                    bail!("none of the filter_bins binaries were found")
-                }
-            });
-        if let Err(err) = built {
-            file::remove_all(&staging)?;
-            return Err(err);
-        }
-        if let Err(err) = std::fs::rename(&staging, &final_dir) {
-            file::remove_all(&staging)?;
-            // Another process published it first.
-            if !final_dir.is_dir() {
-                return Err(err.into());
-            }
-        }
-        Ok(())
-    }
-
     /// Creates a `.mise-bins` directory with symlinks only to the binaries specified in filter_bins.
     fn create_symlink_bin_dir(&self, tv: &ToolVersion, bins: Vec<String>) -> Result<()> {
-        self.create_symlink_bin_dir_at(tv, bins, &tv.install_path().join(MISE_BINS_DIR))
-            .map(|_| ())
-    }
-
-    /// Links the `filter_bins` binaries into `symlink_dir`; whether any was found.
-    fn create_symlink_bin_dir_at(
-        &self,
-        tv: &ToolVersion,
-        bins: Vec<String>,
-        symlink_dir: &Path,
-    ) -> Result<bool> {
-        file::create_dir_all(symlink_dir)?;
-        let mut any_found = false;
+        let symlink_dir = tv.install_path().join(MISE_BINS_DIR);
+        file::create_dir_all(&symlink_dir)?;
 
         // Find where the actual binaries are
         let install_path = tv.install_path();
@@ -4087,7 +4022,6 @@ impl UnifiedGitBackend {
                         super::mise_bins::link(&src, &dst)?;
                     }
                     found = true;
-                    any_found = true;
                     break;
                 }
             }
@@ -4099,7 +4033,7 @@ impl UnifiedGitBackend {
                 );
             }
         }
-        Ok(any_found)
+        Ok(())
     }
 
     /// When skipping full provenance re-verification (lockfile has checksum+provenance),
