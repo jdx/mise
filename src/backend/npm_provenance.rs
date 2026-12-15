@@ -136,7 +136,7 @@ async fn verify_subject(
     pinned: Option<&str>,
 ) -> eyre::Result<Option<String>> {
     let (name, version) = (&subject.name, &subject.version);
-    let registry = npm_registry::package_registry(name);
+    let registry = npm_registry::package_registry(name).await?;
     let public = npm_registry::is_public_registry(&registry);
     // Another registry is asked only when it is listed as a mirror of the
     // public one, or when the lockfile pins a repository: that install fails

@@ -1377,7 +1377,11 @@ impl Backend for NPMBackend {
     /// package of the same name, so it has no known advisory source.
     async fn advisory_queries(&self, tv: &ToolVersion) -> Vec<crate::audit::AdvisoryQuery> {
         let name = self.tool_name();
-        if !npm_registry::is_public_registry(&npm_registry::package_registry(&name)) {
+        if !npm_registry::is_public_registry(
+            &npm_registry::package_registry(&name)
+                .await
+                .unwrap_or_default(),
+        ) {
             return vec![];
         }
         crate::audit::queries_for(&self.get_type(), &name, &tv.version)
@@ -1453,7 +1457,7 @@ impl Backend for NPMBackend {
                 .collect::<BTreeMap<_, _>>();
             return Ok(Some(crate::hash::hash_to_str(&(env, npmrcs))));
         }
-        let registry = npm_registry::package_registry(&self.tool_name());
+        let registry = npm_registry::package_registry(&self.tool_name()).await?;
         Ok((!npm_registry::is_public_registry(&registry)).then_some(registry))
     }
 
@@ -2957,7 +2961,7 @@ impl NPMBackend {
             );
             install_options.runtime = self.aube_embed_runtime(ctx, bound_node).await;
             let install = aube::embed::scope_env(
-                Self::aube_scoped_env(&ctx.config).await?,
+                npm_registry::scoped_env(&ctx.config).await?,
                 aube::embed::install_with_overrides(
                     install_options,
                     Self::aube_embed_install_overrides(),
@@ -3020,7 +3024,7 @@ impl NPMBackend {
         ctx.pr.set_message("checking package".into());
         let package = package.to_string();
         let install = aube::embed::scope_env(
-            Self::aube_scoped_env(&ctx.config).await?,
+            npm_registry::scoped_env(&ctx.config).await?,
             aube::embed::add_with_overrides(
                 &install_path,
                 std::slice::from_ref(&package),
@@ -3215,16 +3219,6 @@ impl NPMBackend {
         }))
     }
 
-    /// The environment the in-process aube reads its configuration from
-    /// (`npm_config_*`, registry auth, proxies, `${VAR}` in `.npmrc`): the
-    /// process environment with mise's `[env]` on top, so a registry set there
-    /// reaches the install as it does for `npm` and the other package managers.
-    async fn aube_scoped_env(config: &Arc<Config>) -> Result<Vec<(String, String)>> {
-        let mut env: BTreeMap<String, String> = std::env::vars().collect();
-        env.extend(config.env().await?);
-        Ok(env.into_iter().collect())
-    }
-
     /// Keep embedded aube's regenerable state inside mise's npm cache tree.
     /// Project-local materialization means installed tools no longer depend on
     /// this store, so `mise cache prune npm` can reclaim it by normal cache age.
@@ -3399,7 +3393,7 @@ impl NPMBackend {
             }));
         let config = Config::get().await?;
         aube::embed::scope_env(
-            Self::aube_scoped_env(&config).await?,
+            npm_registry::scoped_env(&config).await?,
             aube::embed::install_with_overrides(
                 install_options,
                 Self::aube_embed_install_overrides(),

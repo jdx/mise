@@ -12,8 +12,9 @@
 //! authenticate mise-owned metadata queries. User-level `~/.npmrc` (or
 //! `NPM_CONFIG_USERCONFIG`) and `NPM_CONFIG_*` env vars still apply.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock as Lazy;
+use std::sync::{Arc, LazyLock as Lazy, Mutex};
 
 use aube_registry::NetworkMode;
 use aube_registry::client::RegistryClient;
@@ -22,43 +23,92 @@ use eyre::Result;
 
 use crate::backend::VersionInfo;
 use crate::backend::npm::is_semver_prerelease;
-use crate::config::{Settings, SettingsExt};
+use crate::config::{Config, Settings, SettingsExt};
 
-/// npm registry configuration from the environment and the user's
-/// `~/.npmrc`, read once per process.
-static CONFIG: Lazy<NpmConfig> = Lazy::new(|| NpmConfig::load(&meta_dir()));
+/// What `aube-registry` needs to talk to one registry setup: the npm config
+/// and the client built from it.
+struct RegistryContext {
+    config: NpmConfig,
+    client: std::result::Result<RegistryClient, String>,
+}
 
-/// Process-wide npm registry client. Registry URLs, scoped registries, and
-/// auth are read once from the environment and the user's `~/.npmrc`; the
-/// neutral project dir keeps a cwd `.npmrc` out of mise-owned queries.
+/// One context per distinct environment, built on first use. `[env]` can set
+/// `NPM_CONFIG_REGISTRY` and friends, so the process environment alone does not
+/// decide the registry; the key is the whole environment the config was read
+/// from. A process normally sees one.
+static CONTEXTS: Lazy<Mutex<HashMap<String, Arc<RegistryContext>>>> = Lazy::new(Default::default);
+
+/// The environment `aube-registry` and the embedded aube read their npm
+/// settings from (`npm_config_*`, registry auth, proxies, `${VAR}` in
+/// `.npmrc`): the process environment with mise's `[env]` on top. Variables
+/// that are not valid UTF-8 are skipped, as aube cannot read them either.
+pub(crate) async fn scoped_env(config: &Arc<Config>) -> Result<Vec<(String, String)>> {
+    let configured = config.env().await?;
+    let removed = &config.env_results().await?.env_remove;
+    // Windows names variables without regard to case, so `[env]`'s
+    // `NPM_CONFIG_REGISTRY` must displace an inherited `npm_config_registry`.
+    let same_name = |a: &str, b: &str| {
+        if cfg!(windows) {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    // `[env]` can unset a variable (`NPM_CONFIG_REGISTRY = false`) as well as set one.
+    let mut env: Vec<(String, String)> = crate::env::vars_safe()
+        .filter(|(key, _)| {
+            !removed.iter().any(|name| same_name(name, key))
+                && !configured.keys().any(|name| same_name(name, key))
+        })
+        .collect();
+    env.extend(configured);
+    Ok(env)
+}
+
+/// The registry setup for the current directory's config: the npm registry
+/// config and the HTTP client built from it.
+///
+/// Registry URLs, scoped registries, and auth come from the environment above
+/// and the user's `~/.npmrc`; the neutral project dir keeps a cwd `.npmrc` out
+/// of mise-owned queries.
 ///
 /// The network mode honors mise's offline flags so metadata queries don't hit
 /// the network when the user asked for offline — `offline()` fails on a cold
 /// cache, `prefer_offline()` serves the cache and only falls back to the
 /// network on a miss. (Offline state is set from the CLI/env at startup, so
 /// resolving it once at client construction is sufficient.)
-static CLIENT: Lazy<std::result::Result<RegistryClient, String>> = Lazy::new(|| {
+async fn context() -> Result<Arc<RegistryContext>> {
+    let env = scoped_env(&Config::get().await?).await?;
+    let key = crate::hash::hash_to_str(&env);
+    if let Some(found) = CONTEXTS.lock().unwrap().get(&key) {
+        return Ok(found.clone());
+    }
     // Before the first registry request, so the memoized User-Agent is
     // mise's rather than standalone aube's.
     crate::backend::aube_host::init();
-    let config = CONFIG.clone();
     let mode = network_mode();
-    // Create the on-disk packument cache dir once here (client init runs at
-    // most once per process) rather than on every async fetch — keeps the
-    // blocking mkdir + its sync lock off the Tokio worker in the hot path.
+    // Create the on-disk packument cache dir here rather than on every async
+    // fetch — keeps the blocking mkdir + its sync lock off the Tokio worker in
+    // the hot path.
     let _ = crate::file::create_dir_all(meta_dir());
-    RegistryClient::try_from_config(config)
-        .map(|client| client.with_network_mode(mode))
-        .map_err(|err| {
-            let mut msg = format!("Could not initialize the npm registry HTTP client: {err}");
-            let mut source = std::error::Error::source(&err);
-            while let Some(cause) = source {
-                msg.push_str(&format!(": {cause}"));
-                source = cause.source();
-            }
-            msg
-        })
-});
+    let built = aube::embed::scope_env(env, async {
+        let config = NpmConfig::load(&meta_dir());
+        let client = RegistryClient::try_from_config(config.clone())
+            .map(|client| client.with_network_mode(mode))
+            .map_err(|err| {
+                let mut msg = format!("Could not initialize the npm registry HTTP client: {err}");
+                let mut source = std::error::Error::source(&err);
+                while let Some(cause) = source {
+                    msg.push_str(&format!(": {cause}"));
+                    source = cause.source();
+                }
+                msg
+            });
+        Arc::new(RegistryContext { config, client })
+    })
+    .await;
+    Ok(CONTEXTS.lock().unwrap().entry(key).or_insert(built).clone())
+}
 
 fn network_mode() -> NetworkMode {
     let settings = Settings::get();
@@ -79,8 +129,10 @@ pub(crate) fn serves_unrevalidated_packuments() -> bool {
     network_mode() != NetworkMode::Online
 }
 
-fn client() -> Result<&'static RegistryClient> {
-    CLIENT.as_ref().map_err(|err| eyre::eyre!("{err}"))
+impl RegistryContext {
+    fn client(&self) -> Result<&RegistryClient> {
+        self.client.as_ref().map_err(|err| eyre::eyre!("{err}"))
+    }
 }
 
 /// Neutral mise-owned directory used both as the client's "project dir" (so
@@ -94,7 +146,9 @@ fn meta_dir() -> PathBuf {
 /// on-disk cache. The full (non-corgi) route is used so the `time` map is
 /// present for release-date / `minimum_release_age` filtering.
 async fn fetch_packument(name: &str) -> Result<aube_registry::Packument> {
-    Ok(client()?
+    Ok(context()
+        .await?
+        .client()?
         .fetch_packument_with_time_cached(name, &meta_dir())
         .await?)
 }
@@ -167,7 +221,9 @@ pub(crate) async fn latest_dist_tag(name: &str) -> Result<Option<String>> {
 /// metadata and tarball requests.
 pub(crate) async fn search_tools(query: &str, limit: usize) -> Result<Vec<vfox::BackendTool>> {
     let timeout = Settings::get().fetch_remote_versions_timeout();
-    Ok(client()?
+    Ok(context()
+        .await?
+        .client()?
         .search_packages(query, limit, timeout)
         .await?
         .into_iter()
@@ -180,18 +236,22 @@ pub(crate) async fn search_tools(query: &str, limit: usize) -> Result<Vec<vfox::
 
 /// The registry an npm search for `query` goes to, so cached search results
 /// are not reused after `.npmrc` points somewhere else.
-pub(crate) fn search_registry(query: &str) -> String {
+pub(crate) async fn search_registry(query: &str) -> Result<String> {
     let routing_name = if query.starts_with('@') && !query.contains('/') {
         format!("{query}/")
     } else {
         query.to_string()
     };
-    CONFIG.registry_for(&routing_name).to_string()
+    Ok(context()
+        .await?
+        .config
+        .registry_for(&routing_name)
+        .to_string())
 }
 
 /// The registry `.npmrc` and `NPM_CONFIG_*` route metadata queries for `name` to.
-pub(crate) fn package_registry(name: &str) -> String {
-    CONFIG.registry_for(name).to_string()
+pub(crate) async fn package_registry(name: &str) -> Result<String> {
+    Ok(context().await?.config.registry_for(name).to_string())
 }
 
 /// Whether `registry` is the public npm registry, whose lists the versions
@@ -219,8 +279,15 @@ fn is_listed_registry(registry: &str, listed: &[String]) -> bool {
 /// [`reqwest::Error`] that carries it.
 pub(crate) async fn get_text_for_package(name: &str, url: &str) -> Result<String> {
     eyre::ensure!(!Settings::get().offline(), "offline mode is enabled");
-    let response = client()?
-        .authed_request_for_package(reqwest::Method::GET, url, CONFIG.registry_for(name), name)
+    let context = context().await?;
+    let response = context
+        .client()?
+        .authed_request_for_package(
+            reqwest::Method::GET,
+            url,
+            context.config.registry_for(name),
+            name,
+        )
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await?
@@ -233,13 +300,13 @@ pub(crate) async fn get_text_for_package(name: &str, url: &str) -> Result<String
 /// Download the exact npm registry tarball for a package version, honoring
 /// user npm registry and authentication configuration.
 pub(crate) async fn download_tarball(name: &str, version: &str, path: &Path) -> Result<()> {
-    let metadata = client()?
-        .fetch_single_version_metadata(name, version)
-        .await?;
+    let context = context().await?;
+    let client = context.client()?;
+    let metadata = client.fetch_single_version_metadata(name, version).await?;
     let dist = metadata
         .dist
         .ok_or_else(|| eyre::eyre!("npm package {name}@{version} has no dist metadata"))?;
-    let bytes = client()?.fetch_tarball_bytes(&dist.tarball, false).await?;
+    let bytes = client.fetch_tarball_bytes(&dist.tarball, false).await?;
     crate::file::write(path, bytes)?;
     Ok(())
 }
