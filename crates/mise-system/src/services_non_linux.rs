@@ -7,7 +7,7 @@ pub use super::services_common::*;
 
 #[derive(Clone, Debug)]
 pub struct ServiceRequest {
-    pub(super) name: String,
+    pub name: String,
 }
 
 pub fn prepare_requests_from_config(config: &Config) -> Result<Vec<ServiceRequest>> {
@@ -24,6 +24,19 @@ pub fn requests_from_config(config: &Config) -> Result<Vec<ServiceRequest>> {
 
 pub fn status_requests_from_config(config: &Config) -> Result<Vec<ServiceRequest>> {
     prepare_requests_from_config(config)
+}
+
+/// The requests an apply was narrowed to by name. A system service among
+/// them is rejected as [`requests_from_config`] rejects a config that
+/// declares one; the system services left out are not this apply's concern.
+pub fn inspect_selected(requests: Vec<ServiceRequest>) -> Result<Vec<ServiceRequest>> {
+    if let Some(request) = requests.first() {
+        bail!(
+            "bootstrap system services are only supported on Linux; '{}' is not a `scope = \"user\"` service",
+            request.name
+        );
+    }
+    Ok(requests)
 }
 
 pub fn inspect_requests(_requests: &mut [ServiceRequest]) {}

@@ -5532,19 +5532,14 @@ impl BootstrapServicesApply {
 
     async fn run_inner(self) -> Result<()> {
         let config = Config::get().await?;
-        let mut requests = system::services::prepare_requests_from_config(&config)?;
-        let mut user_requests = system::user_services::requests_from_config(&config)?;
-        if !self.names.is_empty() {
-            let declared = requests
-                .iter()
-                .map(|request| request.name.as_str())
-                .chain(user_requests.iter().map(|request| request.name.as_str()));
-            check_declared_services(&self.names, declared)?;
-            requests.retain(|request| self.names.contains(&request.name));
-            user_requests.retain(|request| self.names.contains(&request.name));
-        }
-        // only the services this run applies are inspected
-        system::services::inspect_requests(&mut requests);
+        let (requests, user_requests) = if self.names.is_empty() {
+            (
+                system::services::requests_from_config(&config)?,
+                system::user_services::requests_from_config(&config)?,
+            )
+        } else {
+            self.named_requests(&config)?
+        };
         let gated = if requests.is_empty() && !self.names.is_empty() {
             // nothing named is a system service: "already converged" would
             // speak for the ones left out
@@ -5556,6 +5551,28 @@ impl BootstrapServicesApply {
         // user services, so that a busy one holds none of them up.
         let user = apply_user_services(&user_requests, self.dry_run, self.yes, None).await;
         gated.wait_after(user)
+    }
+
+    /// The declared services `self.names` selects. Only those are inspected,
+    /// and where system services are unsupported only a named one is
+    /// rejected: the ones left out are not applied.
+    fn named_requests(
+        &self,
+        config: &Config,
+    ) -> Result<(
+        Vec<system::services::ServiceRequest>,
+        Vec<system::user_services::UserServiceRequest>,
+    )> {
+        let mut requests = system::services::prepare_requests_from_config(config)?;
+        let mut user_requests = system::user_services::requests_from_config(config)?;
+        let declared = requests
+            .iter()
+            .map(|request| request.name.as_str())
+            .chain(user_requests.iter().map(|request| request.name.as_str()));
+        check_declared_services(&self.names, declared)?;
+        requests.retain(|request| self.names.contains(&request.name));
+        user_requests.retain(|request| self.names.contains(&request.name));
+        Ok((system::services::inspect_selected(requests)?, user_requests))
     }
 }
 

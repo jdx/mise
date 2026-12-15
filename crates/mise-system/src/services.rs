@@ -102,6 +102,13 @@ pub fn status_requests_from_config(config: &Config) -> Result<Vec<ServiceRequest
     requests_from_config(config)
 }
 
+/// Inspects the requests an apply was narrowed to by name, which
+/// [`prepare_requests_from_config`] returned uninspected.
+pub fn inspect_selected(mut requests: Vec<ServiceRequest>) -> Result<Vec<ServiceRequest>> {
+    inspect_requests(&mut requests);
+    Ok(requests)
+}
+
 pub fn inspect_requests(requests: &mut [ServiceRequest]) {
     if requests.is_empty() {
         return;

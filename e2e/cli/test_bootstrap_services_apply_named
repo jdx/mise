@@ -5,6 +5,22 @@
 # test_bootstrap_restart_when, so the test can see which units were touched.
 
 if [[ "$(uname)" != "Linux" ]]; then
+  # System services exist only on Linux. Elsewhere an apply of everything
+  # still refuses a config that declares one, and so does naming it, but
+  # naming a user service applies that one.
+  cat <<'EOF' >mise.toml
+[bootstrap.services.docker]
+state = "stopped"
+enabled = false
+
+[bootstrap.services.agent]
+scope = "user"
+command = "/bin/sleep 300"
+EOF
+  assert_fail "mise bootstrap services apply --dry-run" "bootstrap system services are only supported on Linux"
+  assert_fail "mise bootstrap services apply docker --dry-run" "bootstrap system services are only supported on Linux; 'docker' is not"
+  assert_fail "mise bootstrap services apply nope --dry-run" "'nope' is not declared in [bootstrap.services]; declared: agent, docker"
+  assert_succeed "mise bootstrap services apply agent --dry-run"
   exit 0
 fi
 
