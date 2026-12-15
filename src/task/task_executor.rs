@@ -724,6 +724,51 @@ impl TaskExecutor {
         record_failed_task(&self.failed_tasks, task, status)
     }
 
+    /// `mise run --shard`: the slice of its `shard` files a task runs, `None` inside when it
+    /// runs unsliced. The outer `None` means this shard has no files and the task skips.
+    async fn choose_shard_slice(
+        &self,
+        config: &Arc<Config>,
+        task: &Task,
+        prefix: &str,
+        parallel_script: bool,
+    ) -> Result<Option<Option<Arc<(crate::task::task_shard::Shard, Vec<String>)>>>> {
+        let shard = match self.shard {
+            _ if parallel_script => return Ok(Some(task.parallel_parent.shard_slice.clone())),
+            Some(shard) if !task.shard.is_empty() => shard,
+            _ => return Ok(Some(None)),
+        };
+        let files = crate::task::task_shard::shard_files(task, config).await?;
+        let total = files.len();
+        // Every shard would skip, and the whole CI matrix pass without running it.
+        if total == 0 {
+            bail!(
+                "task {}: its `shard` patterns match no files, so --shard {shard} has nothing to run",
+                task.name
+            );
+        }
+        let slice = shard.slice(files);
+        // An empty list could make a test runner run everything.
+        if slice.is_empty() {
+            if !self.quiet(Some(task)) {
+                self.eprint(
+                    task,
+                    prefix,
+                    &format!("no files in shard {shard} of {total} files, skipping"),
+                );
+            }
+            return Ok(None);
+        }
+        if !self.quiet(Some(task)) {
+            self.eprint(
+                task,
+                prefix,
+                &format!("shard {shard}: {} of {total} files", slice.len()),
+            );
+        }
+        Ok(Some(Some(Arc::new((shard, slice)))))
+    }
+
     fn eprint(&self, task: &Task, prefix: &str, line: &str) {
         self.output_handler.eprint(task, prefix, line);
     }
@@ -990,40 +1035,11 @@ impl TaskExecutor {
         // slice is part of the run, not of the task's state: a sliced run neither skips for
         // fresh sources, nor records them as caught up, nor uses the artifact cache, as the
         // next shard run on this machine has other files to run.
-        let shard_slice = match self.shard {
-            _ if parallel_script => task.parallel_parent.shard_slice.clone(),
-            Some(shard) if !task.shard.is_empty() => {
-                let files = crate::task::task_shard::shard_files(task, config).await?;
-                let total = files.len();
-                // Every shard would skip, and the whole CI matrix pass without running it.
-                if total == 0 {
-                    bail!(
-                        "task {}: its `shard` patterns match no files, so --shard {shard} has nothing to run",
-                        task.name
-                    );
-                }
-                let slice = shard.slice(files);
-                // An empty list could make a test runner run everything.
-                if slice.is_empty() {
-                    if !self.quiet(Some(task)) {
-                        self.eprint(
-                            task,
-                            &prefix,
-                            &format!("no files in shard {shard} of {total} files, skipping"),
-                        );
-                    }
-                    return Ok(TaskRunOutcome::default());
-                }
-                if !self.quiet(Some(task)) {
-                    self.eprint(
-                        task,
-                        &prefix,
-                        &format!("shard {shard}: {} of {total} files", slice.len()),
-                    );
-                }
-                Some((shard, slice))
-            }
-            _ => None,
+        // Boxed, as the run path's other calls are: inline it overflows nested task runs.
+        let Some(shard_slice) =
+            Box::pin(self.choose_shard_slice(config, task, &prefix, parallel_script)).await?
+        else {
+            return Ok(TaskRunOutcome::default());
         };
         let sliced = shard_slice.is_some();
         // The dependency state this run builds on, taken before anything runs so a dependency
@@ -1086,31 +1102,7 @@ impl TaskExecutor {
         } = self
             .prepare_task_context(config, task, otel_span_cx.as_ref())
             .await?;
-        // A task that runs no slice gets no shard variables, not those of a sharded task whose
-        // script started this `mise run`.
-        for key in [
-            crate::task::task_shard::SHARD_ENV,
-            crate::task::task_shard::SHARD_FILES_ENV,
-        ] {
-            env.remove(key);
-            env_remove.insert(key.to_string());
-        }
-        if let Some((shard, files)) = &shard_slice {
-            for key in [
-                crate::task::task_shard::SHARD_ENV,
-                crate::task::task_shard::SHARD_FILES_ENV,
-            ] {
-                env_remove.remove(key);
-            }
-            env.insert(
-                crate::task::task_shard::SHARD_ENV.to_string(),
-                shard.to_string(),
-            );
-            env.insert(
-                crate::task::task_shard::SHARD_FILES_ENV.to_string(),
-                files.join("\n"),
-            );
-        }
+        set_shard_env(&mut env, &mut env_remove, shard_slice.as_deref());
         // A granted secret registers its redaction only once fnox returns it, below, so a
         // task with a grant that skips or stops before then keeps its args out of history.
         if grant.is_empty()
@@ -1640,7 +1632,10 @@ impl TaskExecutor {
         // are marked stale until one completes. Only now, once the task is about to run: a dry
         // run, a met `skip_if` or a declined confirmation changes no output.
         if sliced && !parallel_script && !self.dry_run {
-            crate::task::task_source_checker::mark_sources_stale(task, config).await?;
+            Box::pin(crate::task::task_source_checker::mark_sources_stale(
+                task, config,
+            ))
+            .await?;
         }
 
         let timer = std::time::Instant::now();
@@ -2087,21 +2082,14 @@ impl TaskExecutor {
                             }))
                         }),
                         source_baseline,
-                        shard_slice: exec
-                            .env
-                            .get(crate::task::task_shard::SHARD_ENV)
-                            .and_then(|shard| shard.parse().ok())
-                            .zip(exec.env.get(crate::task::task_shard::SHARD_FILES_ENV))
-                            .map(|(shard, files)| {
-                                (shard, files.lines().map(str::to_string).collect())
-                            }),
+                        shard_slice: shard_slice_from_env(exec.env),
                     };
                     let scripts: Vec<Task> = parallel
                         .iter()
                         .map(|script| {
                             parallel_scripts += 1;
                             let mut t = parallel_script_task(task, script, parallel_scripts);
-                            t.parallel_parent = parallel_parent.clone();
+                            t.parallel_parent = Box::new(parallel_parent.clone());
                             t
                         })
                         .collect();
@@ -4354,6 +4342,50 @@ fn keep_own_shard_env(env: &BTreeMap<String, String>, filtered: &mut BTreeMap<St
         if let Some(value) = env.get(key) {
             filtered.insert(key.to_string(), value.clone());
         }
+    }
+}
+
+/// The slice a task runs, read back from the shard variables mise set for it.
+fn shard_slice_from_env(
+    env: &BTreeMap<String, String>,
+) -> Option<Arc<(crate::task::task_shard::Shard, Vec<String>)>> {
+    let shard = env.get(crate::task::task_shard::SHARD_ENV)?.parse().ok()?;
+    let files = env.get(crate::task::task_shard::SHARD_FILES_ENV)?;
+    Some(Arc::new((
+        shard,
+        files.lines().map(str::to_string).collect(),
+    )))
+}
+
+/// A task that runs no slice gets no shard variables, not those of a sharded task whose
+/// script started this `mise run`; one that runs a slice gets its own.
+fn set_shard_env(
+    env: &mut BTreeMap<String, String>,
+    env_remove: &mut BTreeSet<String>,
+    shard_slice: Option<&(crate::task::task_shard::Shard, Vec<String>)>,
+) {
+    for key in [
+        crate::task::task_shard::SHARD_ENV,
+        crate::task::task_shard::SHARD_FILES_ENV,
+    ] {
+        env.remove(key);
+        env_remove.insert(key.to_string());
+    }
+    if let Some((shard, files)) = shard_slice {
+        for key in [
+            crate::task::task_shard::SHARD_ENV,
+            crate::task::task_shard::SHARD_FILES_ENV,
+        ] {
+            env_remove.remove(key);
+        }
+        env.insert(
+            crate::task::task_shard::SHARD_ENV.to_string(),
+            shard.to_string(),
+        );
+        env.insert(
+            crate::task::task_shard::SHARD_FILES_ENV.to_string(),
+            files.join("\n"),
+        );
     }
 }
 

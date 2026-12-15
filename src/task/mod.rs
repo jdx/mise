@@ -140,8 +140,8 @@ pub(crate) struct ParallelParent {
     /// so it receives the same grant, which its generated name would not find.
     pub cli_grant: Option<crate::secrets::SecretGrant>,
     /// Under `mise run --shard`, the slice the task chose. The script runs that slice rather
-    /// than looking for the files again.
-    pub shard_slice: Option<(task_shard::Shard, Vec<String>)>,
+    /// than looking for the files again. Behind an `Arc`, as every `Task` carries this field.
+    pub shard_slice: Option<Arc<(task_shard::Shard, Vec<String>)>>,
 }
 
 pub(crate) struct ResolvedTaskDependencies {
@@ -434,8 +434,9 @@ pub struct Task {
     /// post dependency must run once in each phase.
     pub(crate) run_phase: TaskRunPhase,
     /// For a `{ parallel = [...] }` script ([`TaskRunPhase::Script`]): what it takes from its
-    /// task rather than working out itself.
-    pub(crate) parallel_parent: ParallelParent,
+    /// task rather than working out itself. Boxed: every `Task` carries it, most of them
+    /// empty, and nested task runs hold enough tasks on the stack to overflow it otherwise.
+    pub(crate) parallel_parent: Box<ParallelParent>,
     pub name: String,
     pub display_name: String,
     pub description: String,
@@ -4821,7 +4822,7 @@ impl Default for Task {
     fn default() -> Self {
         Task {
             run_phase: TaskRunPhase::Normal,
-            parallel_parent: ParallelParent::default(),
+            parallel_parent: Box::default(),
             name: "".to_string(),
             display_name: "".to_string(),
             description: "".to_string(),
