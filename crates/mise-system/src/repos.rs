@@ -355,6 +355,12 @@ pub async fn exec(
         for var in GIT_LOCATION_VARS {
             cmd.env_remove(var);
         }
+        if status.request.bare {
+            // as `bare_git` does, so git finds the declared bare repository
+            // under `safe.bareRepository=explicit` and still checks its owner
+            let count = std::env::var("GIT_CONFIG_COUNT").ok();
+            cmd.envs(allow_bare_repository_env(count.as_deref()));
+        }
         let result = cmd.status();
         let failed = match result {
             Ok(exit) => !exit.success(),
@@ -1105,6 +1111,21 @@ const GIT_LOCATION_VARS: [&str; 13] = [
     "GIT_COMMON_DIR",
 ];
 
+/// The environment that adds `safe.bareRepository=all` to the command-scope
+/// config git reads from `GIT_CONFIG_COUNT`, after the `count` entries the
+/// user set there.
+fn allow_bare_repository_env(count: Option<&str>) -> [(String, String); 3] {
+    let n: usize = count.and_then(|count| count.parse().ok()).unwrap_or(0);
+    [
+        (
+            format!("GIT_CONFIG_KEY_{n}"),
+            "safe.bareRepository".to_string(),
+        ),
+        (format!("GIT_CONFIG_VALUE_{n}"), "all".to_string()),
+        ("GIT_CONFIG_COUNT".to_string(), (n + 1).to_string()),
+    ]
+}
+
 fn bare_git_output(path: &Path, args: &[&str]) -> Result<String> {
     let mut cmd = bare_git(path);
     cmd.args(args);
@@ -1797,6 +1818,27 @@ mod tests {
                 "{bad}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn bare_repository_allowance_follows_the_users_config_entries() {
+        let env = |count| allow_bare_repository_env(count).map(|(k, v)| format!("{k}={v}"));
+        assert_eq!(
+            env(None),
+            [
+                "GIT_CONFIG_KEY_0=safe.bareRepository",
+                "GIT_CONFIG_VALUE_0=all",
+                "GIT_CONFIG_COUNT=1"
+            ]
+        );
+        assert_eq!(
+            env(Some("2")),
+            [
+                "GIT_CONFIG_KEY_2=safe.bareRepository",
+                "GIT_CONFIG_VALUE_2=all",
+                "GIT_CONFIG_COUNT=3"
+            ]
+        );
     }
 
     #[test]
