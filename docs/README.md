@@ -186,7 +186,10 @@ Every page is also published as Markdown, at its address with `.md` in place of
 [The mise skill](/agents.html#mise-skill)). `build/agent_docs/` writes both from
 the page's source: it drops frontmatter, scripts, and comments, turns `:::`
 containers into alerts, writes `<Settings>` out from `settings.toml`, and
-rewrites links to other pages as relative `.md` paths.
+rewrites links to other pages as relative `.md` paths. A heading keeps the id
+that links to it use, as an `<a id>` line above it where a Markdown reader would
+make a different id from its text. An image beside a page is linked at its file
+in the repository, since the site serves it under a hashed name.
 
 It fails on a Vue component or a container it has no Markdown form for. When a
 page needs a new one, add its form to `build/agent_docs/page.rs` in the same

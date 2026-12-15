@@ -5,41 +5,41 @@ and `<list>[].<key>` is a key of each table in a list.
 
 Type: `table | table[]`
 
-environment variables to set
+environment variables to set.
 
-- `env._` (`table`): environment modules
-- `env._.file` (`table | string | (string | table)[]`): files to load variables from (dotenv, json, yaml, or toml)
-- `env._.file.path` (`string | string[]`): file to load, or a list of them; may be a glob pattern
-- `env._.file.paths` (`string[]`): files to load; each may be a glob pattern
-- `env._.file.tools` (`boolean`): load tools before resolving
-- `env._.file.expand` (`boolean`): enable shell-style variable expansion for values loaded by env._.file Default: `false`.
-- `env._.file.find_up` (`boolean`): search the config file's directory and each parent directory for a relative env._.file path. An absolute path searches its own directory and each parent for its file name Default: `false`.
-- `env._.file.redact` (`boolean`): redact the value from logs
-- `env._.file.required` (`boolean | string`): require this environment variable to be defined before mise runs or in a later config file. Can be a boolean or a help string. A variable that carries its own `value` cannot also be `required = true`.
-- `env._.path` (`table | string | (string | table)[]`): directories to add to PATH, ahead of tool paths unless `position = "append"`
-- `env._.path.path` (`string | string[]`): directory to add to PATH, or a list of them
-- `env._.path.paths` (`string[]`): directories to add to PATH
-- `env._.path.tools` (`boolean`): load tools before resolving
-- `env._.path.position` (`string`): where env._.path puts the directory. prepend (the default) adds it ahead of tool paths. append adds it after tool paths and ahead of the inherited PATH Choices: `"prepend"`, `"append"`. Default: `"prepend"`.
-- `env._.python` (`table`): python environment
-- `env._.python.venv` (`string | table`): python virtual environment to activate
-- `env._.python.venv.create` (`boolean`): create a new virtual environment if one does not exist Default: `false`.
-- `env._.python.venv.path` (`string`): path to python virtual environment to use
-- `env._.python.venv.python` (`string`): python version to use
-- `env._.python.venv.python_create_args` (`string[]`): additional arguments to pass to python when creating a virtual environment
-- `env._.python.venv.uv_create_args` (`string[]`): additional arguments to pass to uv when creating a virtual environment
-- `env._.source` (`table | string | (string | table)[]`): bash scripts to run, taking the variables they export Same keys as `env._.file`.
-- `env.<NAME>` (`table | string | integer | boolean`): an environment variable: its value, or a table with `value`, `default`, `required` or `age`
-- `env.<NAME>.value` (`string | integer | boolean`): environment variable value; false removes the variable
-- `env.<NAME>.tools` (`boolean`): load tools before resolving
-- `env.<NAME>.redact` (`boolean`): redact the value from logs
-- `env.<NAME>.required` (`false | true | string | boolean`): a variable with its own value cannot be required; only `required = false` is accepted; or a variable without a value must be required: `true` or help text on how to set it; or require this environment variable to be defined before mise runs or in a later config file. Can be a boolean or a help string. A variable that carries its own `value` cannot also be `required = true`.
-- `env.<NAME>.default` (`string | integer`): fallback value to use when the environment variable is unset or empty
-- `env.<NAME>.age` (`string | table`, experimental): age-encrypted value (simplified format); or [experimental] age-encrypted value (complex format)
-- `env.<NAME>.age.value` (`string`, experimental): age-encrypted value
-- `env.<NAME>.age.format` (`string`, experimental): compression format for the encrypted value Choices: `"raw"`, `"zstd"`.
-- `env.<NAME>.age.tools` (`boolean`): load tools before resolving
-- `env.<NAME>.age.redact` (`boolean`): redact the value from logs
+- `env._` (`table`): environment modules.
+- `env._.file` (`table | string | (string | table)[]`): files to load variables from (dotenv, json, yaml, or toml).
+- `env._.file.path` (`string | string[]`): file to load, or a list of them; may be a glob pattern.
+- `env._.file.paths` (`string[]`): files to load; each may be a glob pattern.
+- `env._.file.tools` (`boolean`): load tools before resolving.
+- `env._.file.expand` (`boolean`): enable shell-style variable expansion for values loaded by env._.file. Default: `false`.
+- `env._.file.find_up` (`boolean`): search the config file's directory and each parent directory for a relative env._.file path. An absolute path searches its own directory and each parent for its file name. Default: `false`.
+- `env._.file.redact` (`boolean`): redact the value from logs.
+- `env._.file.required` (`boolean | string`): no effect on a file or script: a path that does not exist is skipped whether or not this is set.
+- `env._.path` (`table | string | (string | table)[]`): directories to add to PATH, ahead of tool paths unless `position = "append"`.
+- `env._.path.path` (`string | string[]`): directory to add to PATH, or a list of them.
+- `env._.path.paths` (`string[]`): directories to add to PATH.
+- `env._.path.tools` (`boolean`): load tools before resolving.
+- `env._.path.position` (`string`): where env._.path puts the directory. prepend (the default) adds it ahead of tool paths. append adds it after tool paths and ahead of the inherited PATH. Choices: `"prepend"`, `"append"`. Default: `"prepend"`.
+- `env._.python` (`table`): python environment.
+- `env._.python.venv` (`string | table`): python virtual environment to activate.
+- `env._.python.venv.create` (`boolean`): create a new virtual environment if one does not exist. Default: `false`.
+- `env._.python.venv.path` (`string`): path to python virtual environment to use.
+- `env._.python.venv.python` (`string`): python version to use.
+- `env._.python.venv.python_create_args` (`string[]`): additional arguments to pass to python when creating a virtual environment.
+- `env._.python.venv.uv_create_args` (`string[]`): additional arguments to pass to uv when creating a virtual environment.
+- `env._.source` (`table | string | (string | table)[]`): bash scripts to run, taking the variables they export; a table reads `path` or `paths`, `tools` and `redact`, and its `expand`, `find_up` and `required` have no effect. Same keys as `env._.file`.
+- `env.<NAME>` (`table | string | integer | boolean`): an environment variable: its value, or a table with `value`, `default`, `required` or `age`.
+- `env.<NAME>.value` (`string | integer | boolean`): environment variable value; false removes the variable.
+- `env.<NAME>.tools` (`boolean`): load tools before resolving.
+- `env.<NAME>.redact` (`boolean`): redact the value from logs.
+- `env.<NAME>.required` (`string | boolean`): a variable with its own value cannot be required; only `required = false` is accepted; or a variable without a value must be required: `true` or help text on how to set it; or require this environment variable to be defined before mise runs or in a later config file. Can be a boolean or a help string. A variable that carries its own `value` cannot also be `required = true`.
+- `env.<NAME>.default` (`string | integer`): fallback value to use when the environment variable is unset or empty.
+- `env.<NAME>.age` (`string | table`, experimental): age-encrypted value (simplified format); or [experimental] age-encrypted value (complex format).
+- `env.<NAME>.age.value` (`string`, experimental): age-encrypted value.
+- `env.<NAME>.age.format` (`string`, experimental): compression format for the encrypted value. Choices: `"raw"`, `"zstd"`.
+- `env.<NAME>.age.tools` (`boolean`): load tools before resolving.
+- `env.<NAME>.age.redact` (`boolean`): redact the value from logs.
 - `env.<NAME>.age.required` (`boolean | string`): require this environment variable to be defined before mise runs or in a later config file. Can be a boolean or a help string. A variable that carries its own `value` cannot also be `required = true`.
 
 ## Examples
@@ -76,7 +76,7 @@ source = "scripts/env.sh"
 file = ".env"                                    # one file
 
 # or several, with options
-# file = [".env", { path = ".env.local", required = false }]
+# file = [".env", { path = ".env.secrets", redact = true }]
 ```
 
 ### `env._.file.tools`
@@ -111,6 +111,7 @@ file = { path = ".env.secrets", redact = true }
 ### `env._.file.required`
 
 ```toml
+# Accepted, but it changes nothing: a file that does not exist is skipped either way
 [env._]
 file = { path = ".env.local", required = false }
 ```

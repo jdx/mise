@@ -72,9 +72,16 @@ fn pack_builtin_skill() -> Result<()> {
 
     let pages = agent_docs::render(&root, false)
         .map_err(|err| eyre!("docs for mise's own skill: {err}"))?;
+    // Not an error: the task that writes the index again builds mise first.
+    if let Some(stale) = agent_docs::stale_index(&pages) {
+        println!("cargo:warning={stale}");
+    }
     // Watch each page, by the file or directory it is in below docs/. Watching
     // docs/ itself would rebuild mise after every build of the site, which
-    // writes below docs/.vitepress.
+    // writes below docs/.vitepress. A new file or directory directly below
+    // docs/ is not among these, and the index stands in for it: it lists a
+    // page of every one of them (a test in crates/mise-agent-docs holds it to
+    // that), so adding one changes docs/public/llms.txt, which is watched.
     let watched: std::collections::BTreeSet<&str> = pages
         .iter()
         .filter_map(|page| page.path.split('/').next())

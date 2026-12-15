@@ -5,9 +5,9 @@ and `<list>[].<key>` is a key of each table in a list.
 
 Type: `table`
 
-policy for tools declared by this config root
+policy for tools declared by this config root.
 
-- `tool_config.locked` (`boolean`): require tools declared by this config root to resolve and install from their lockfiles Default: `false`.
+- `tool_config.locked` (`boolean`): require tools declared by this config root to resolve and install from their lockfiles. Default: `false`.
 
 ## Examples
 

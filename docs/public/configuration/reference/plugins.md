@@ -5,9 +5,9 @@ and `<list>[].<key>` is a key of each table in a list.
 
 Type: `table`
 
-plugins to use
+plugins to use.
 
-- `plugins.<name>` (`string`): url to plugin repository
+- `plugins.<name>` (`string`): url to plugin repository.
 
 ## Examples
 

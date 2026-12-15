@@ -5,4 +5,4 @@ and `<list>[].<key>` is a key of each table in a list.
 
 Type: `boolean`, deprecated
 
-deprecated alias of monorepo_root
+deprecated alias of monorepo_root.

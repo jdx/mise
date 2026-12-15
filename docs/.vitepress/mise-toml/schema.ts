@@ -52,36 +52,65 @@ function resolve(root: Schema, node: Schema): Schema {
   return n;
 }
 
-/** A short type such as `string | string[]`, `table` or `boolean`. */
+// The type a `const` or `enum` value has.
+const kind = (value: unknown): string =>
+  typeof value === "number"
+    ? Number.isInteger(value)
+      ? "integer"
+      : "number"
+    : typeof value;
+
+/** A short type such as `string | string[]`, `table` or `boolean`. A shape that allows one
+ * value is that value, such as `false`, and an `enum` with no `type` has the types of its
+ * values. */
 export function typeLabel(root: Schema, nodes: Schema[], depth = 0): string {
-  const labels = new Set<string>();
+  // each label in the order met; a constant comes with the type it is a value of
+  const labels = new Map<string, string | undefined>();
   const add = (n: Schema) => {
-    const types = Array.isArray(n.type) ? n.type : n.type ? [n.type] : [];
+    // `const` allows one value whatever `type` is beside it
+    if (n.const !== undefined) {
+      const constant = JSON.stringify(n.const);
+      if (!labels.has(constant)) labels.set(constant, kind(n.const));
+      return;
+    }
+    const types = Array.isArray(n.type)
+      ? n.type
+      : n.type
+        ? [n.type]
+        : (n.enum ?? []).map(kind);
     for (const t of types) {
       if (t === "array") {
         const items = expand(root, n.items ?? {});
         // a list of lists stops naming its items after a few levels
         const inner = depth > 3 ? "any" : typeLabel(root, items, depth + 1);
-        labels.add(
+        labels.set(
           inner === "any"
             ? "array"
             : `${inner.includes(" ") ? `(${inner})` : inner}[]`,
+          undefined,
         );
       } else if (t === "object") {
-        labels.add("table");
+        labels.set("table", undefined);
       } else if (t === "null") {
         // TOML has no null
       } else {
-        labels.add(t);
+        labels.set(t, undefined);
       }
     }
-    if (n.const !== undefined) labels.add(JSON.stringify(n.const));
   };
   for (const n of nodes) {
     // a branch of a combinator speaks for its own type
-    if (n.type || n.const !== undefined) add(n);
+    if (n.type || n.const !== undefined || Array.isArray(n.enum)) add(n);
   }
-  return labels.size ? [...labels].join(" | ") : "any";
+  // a constant adds nothing next to a type that already allows it
+  const shown = [...labels]
+    .filter(
+      ([, type]) =>
+        type === undefined ||
+        !(labels.has(type) || (type === "integer" && labels.has("number"))),
+    )
+    .map(([label]) => label);
+  return shown.length ? shown.join(" | ") : "any";
 }
 
 /** The values an `enum` among `nodes` allows, as written in TOML. */

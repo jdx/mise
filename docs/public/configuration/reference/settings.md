@@ -5,7 +5,7 @@ and `<list>[].<key>` is a key of each table in a list.
 
 Type: `table`
 
-mise settings Documented in [the guide](https://mise.jdx.dev/configuration/settings.html).
+mise settings. Documented in [the guide](https://mise.jdx.dev/configuration/settings.html).
 
 ## Examples
 

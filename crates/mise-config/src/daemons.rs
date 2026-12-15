@@ -125,7 +125,7 @@ pub struct DaemonPortAuto {
     pub stride: Option<u16>,
 }
 
-/// Hostname label the reverse proxy routes to this daemon, false to opt out, or true to use the daemon's name. Only a daemon with a port is routed. The hostname is <proxy>.<worktree>.<project>.<tld> in a linked git worktree and <proxy>.<project>.<tld> in the primary checkout.
+/// Hostname label the reverse proxy routes to this daemon, false to opt out, or true to use the daemon's name. Only a daemon with a port is routed. The hostname is `<proxy>.<worktree>.<project>.<tld>` in a linked git worktree and `<proxy>.<project>.<tld>` in the primary checkout.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(untagged)]
 #[schemars(transform = crate::schema::one_of)]
@@ -219,7 +219,7 @@ pub struct DaemonCommandDecl {
     /// false runs the process and its setup without the project's tool environment.
     pub mise: Option<bool>,
     pub port: Option<DaemonCommandPort>,
-    /// More named ports, each exported as <NAME>_<PORT>_PORT and moved by the same worktree slot as `port`.
+    /// More named ports, each exported as `<NAME>_<PORT>_PORT` and moved by the same worktree slot as `port`.
     #[schemars(extend("propertyNames" = {
         "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
         "not": {"enum": ["port", "container", "runtime"]}
@@ -234,7 +234,7 @@ pub struct DaemonCommandDecl {
     #[serde(default)]
     #[schemars(schema_with = "refs::daemon_proxy_idle_timeout")]
     pub proxy_idle_timeout: Option<DaemonProxyIdleTimeout>,
-    /// URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as <NAME>_URL and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later.
+    /// URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as `<NAME>_URL` and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later.
     pub url: Option<String>,
     /// In a linked Git worktree, use the daemon this project declares in the repository's main checkout instead of running one per worktree: the same process, port and data. A worktree of a bare repository has no main checkout and runs its own.
     pub main_checkout: Option<bool>,
@@ -263,7 +263,7 @@ pub struct DaemonTaskDecl {
     /// false runs the daemon's setup steps and probes without the project's tool environment; the task itself always runs through `mise run`.
     pub mise: Option<bool>,
     pub port: Option<DaemonCommandPort>,
-    /// More named ports, each exported as <NAME>_<PORT>_PORT and moved by the same worktree slot as `port`.
+    /// More named ports, each exported as `<NAME>_<PORT>_PORT` and moved by the same worktree slot as `port`.
     #[schemars(extend("propertyNames" = {
         "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
         "not": {"enum": ["port", "container", "runtime"]}
@@ -278,7 +278,7 @@ pub struct DaemonTaskDecl {
     #[serde(default)]
     #[schemars(schema_with = "refs::daemon_proxy_idle_timeout")]
     pub proxy_idle_timeout: Option<DaemonProxyIdleTimeout>,
-    /// URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as <NAME>_URL and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later.
+    /// URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as `<NAME>_URL` and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later.
     pub url: Option<String>,
     /// In a linked Git worktree, use the daemon this project declares in the repository's main checkout instead of running one per worktree: the same process, port and data. A worktree of a bare repository has no main checkout and runs its own.
     pub main_checkout: Option<bool>,
@@ -411,7 +411,7 @@ pub struct DaemonContainerDecl {
     /// Port the container listens on for `port`. Defaults to the port's `base`, or to the port itself when it is fixed.
     #[schemars(range(min = 1, max = 65535))]
     pub container_port: Option<u16>,
-    /// More published ports by name, each exported as <NAME>_<PORT>_PORT.
+    /// More published ports by name, each exported as `<NAME>_<PORT>_PORT`.
     pub ports: Option<std::collections::BTreeMap<String, DaemonContainerPort>>,
     /// Volumes as `source:target[:options]`. A source starting with `.`, `/` or `~` is a path, relative to the project root, and is created when missing; anything else is a named volume.
     pub volumes: Option<Vec<String>>,
@@ -437,7 +437,7 @@ pub struct DaemonContainerDecl {
     #[serde(default)]
     #[schemars(schema_with = "refs::daemon_proxy_idle_timeout")]
     pub proxy_idle_timeout: Option<DaemonProxyIdleTimeout>,
-    /// URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as <NAME>_URL and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later.
+    /// URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as `<NAME>_URL` and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later.
     pub url: Option<String>,
     /// In a linked Git worktree, use the daemon this project declares in the repository's main checkout instead of running one per worktree: the same process, port and data. A worktree of a bare repository has no main checkout and runs its own.
     pub main_checkout: Option<bool>,
@@ -530,7 +530,7 @@ pub struct DaemonProviderDecl {
     #[serde(default)]
     #[schemars(schema_with = "any_table")]
     pub options: Option<toml::Table>,
-    /// Persistent server data directory; a relative path resolves inside the provider's state directory. Defaults to $MISE_STATE_DIR/daemon-providers/<name>/data.
+    /// Persistent server data directory; a relative path resolves inside the provider's state directory. Defaults to `$MISE_STATE_DIR/daemon-providers/<name>/data`.
     #[schemars(length(min = 1))]
     pub data_dir: Option<String>,
     /// Tool to install the server from, in place of the preset's default.

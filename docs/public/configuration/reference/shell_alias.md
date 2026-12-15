@@ -5,9 +5,9 @@ and `<list>[].<key>` is a key of each table in a list.
 
 Type: `table`
 
-shell aliases
+shell aliases.
 
-- `shell_alias.<name>` (`string`): command to run
+- `shell_alias.<name>` (`string`): command to run.
 
 ## Examples
 

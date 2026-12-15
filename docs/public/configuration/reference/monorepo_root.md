@@ -5,7 +5,7 @@ and `<list>[].<key>` is a key of each table in a list.
 
 Type: `boolean`
 
-marks this config as a monorepo root for task path syntax
+marks this config as a monorepo root for task path syntax.
 
 ## Examples
 

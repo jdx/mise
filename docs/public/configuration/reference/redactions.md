@@ -5,13 +5,14 @@ and `<list>[].<key>` is a key of each table in a list.
 
 Type: `string[]`
 
-env or vars keys to redact from logs
+env or vars keys to redact from logs.
 
 ## Examples
 
 ### `redactions`
 
 ```toml
-# Hidden in output wherever they appear
+# Their values show as [redacted] in task output and in mise's own logs.
+# Raw and interactive task output is not redacted.
 redactions = ["API_TOKEN", "*_SECRET"]
 ```

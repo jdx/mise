@@ -72,7 +72,7 @@ pub enum EnvFileItem {
 }
 
 // `env._.source`
-/// bash scripts to run, taking the variables they export
+/// bash scripts to run, taking the variables they export; a table reads `path` or `paths`, `tools` and `redact`, and its `expand`, `find_up` and `required` have no effect
 #[derive(JsonSchema)]
 #[serde(untagged)]
 #[schemars(transform = crate::schema::one_of)]
@@ -465,6 +465,7 @@ pub struct EnvDirectiveDecl {
     #[serde(default)]
     #[schemars(schema_with = "refs::env_redact")]
     pub redact: Option<()>,
+    /// no effect on a file or script: a path that does not exist is skipped whether or not this is set
     #[serde(default)]
     #[schemars(schema_with = "refs::env_required")]
     pub required: Option<()>,

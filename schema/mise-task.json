@@ -902,7 +902,7 @@
               }
             },
             "source": {
-              "description": "bash scripts to run, taking the variables they export",
+              "description": "bash scripts to run, taking the variables they export; a table reads `path` or `paths`, `tools` and `redact`, and its `expand`, `find_up` and `required` have no effect",
               "oneOf": [
                 {
                   "$ref": "#/$defs/env_directive"
@@ -1088,7 +1088,7 @@
               ]
             },
             "source": {
-              "description": "bash scripts to run, taking the variables they export",
+              "description": "bash scripts to run, taking the variables they export; a table reads `path` or `paths`, `tools` and `redact`, and its `expand`, `find_up` and `required` have no effect",
               "oneOf": [
                 {
                   "$ref": "#/$defs/env_directive"
@@ -2115,6 +2115,7 @@
           "$ref": "#/$defs/env_redact"
         },
         "required": {
+          "description": "no effect on a file or script: a path that does not exist is skipped whether or not this is set",
           "$ref": "#/$defs/env_required"
         }
       },

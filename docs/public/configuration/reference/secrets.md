@@ -7,8 +7,8 @@ Type: `table`, experimental
 
 Sources for mise secrets: values resolved only when mise starts a task or `mise x` command that was granted them. Project config only.
 
-- `secrets.fnox` (`table`): Use fnox (fnox.toml discovered from this config's directory). https://mise.jdx.dev/environments/secrets/fnox.html
-- `secrets.fnox.profile` (`string`): fnox profile (fnox -P); defaults to FNOX_PROFILE, then "default"
+- `secrets.fnox` (`table`): Use fnox (fnox.toml discovered from this config's directory). https://mise.jdx.dev/environments/secrets/fnox.html.
+- `secrets.fnox.profile` (`string`): fnox profile (fnox -P); defaults to FNOX_PROFILE, then "default".
 
 ## Examples
 

@@ -5,117 +5,117 @@ and `<list>[].<key>` is a key of each table in a list.
 
 Type: `table`
 
-task runner tasks
+task runner tasks.
 
-- `tasks.<name>` (`string | (string | table)[] | table`): a task: a script, a list of scripts and task references, or a table
-- `tasks.<name>.alias` (`string | string[]`): alias for this task
-- `tasks.<name>.confirm` (`string | table`): prompt to answer before this task's own command runs, after its dependencies
-- `tasks.<name>.confirm.message` (`string`): confirmation message before running this task
-- `tasks.<name>.confirm.default` (`string`): default value for confirmation (yes/no/true/false) Choices: `"yes"`, `"no"`, `"y"`, `"n"`, `"true"`, `"false"`.
-- `tasks.<name>.confirm.yes` (`string`): custom label for the affirmative answer
-- `tasks.<name>.confirm.no` (`string`): custom label for the negative answer
-- `tasks.<name>.depends` (`string | (string | string[] | table)[] | table`): tasks that must finish before this task runs
-- `tasks.<name>.depends.task` (`string`): task name, alias, or pattern; needed unless `tag` is set
-- `tasks.<name>.depends.tag` (`string | string[] | array`): select the tasks that have this tag, or any of these tags; with `task`, only the tasks it matches that have one
-- `tasks.<name>.depends.args` (`string[]`): arguments to pass to the task
-- `tasks.<name>.depends.env` (`table`): environment variables to set for this dependency only
-- `tasks.<name>.depends.env.<NAME>` (`string`): value of this environment variable
-- `tasks.<name>.depends.optional` (`boolean`): do not fail when the task name or pattern has no matches
-- `tasks.<name>.daemons` (`boolean | string | string[]`, experimental): project daemons that must be running and ready before this task runs
-- `tasks.<name>.depends_post` (`string | (string | string[] | table)[] | table`): tasks to run after this task finishes Same keys as `tasks.<name>.depends`.
-- `tasks.<name>.wait_for` (`string | (string | string[] | table)[] | table`): tasks to wait for if they are already scheduled, without adding them to the run Same keys as `tasks.<name>.depends`.
-- `tasks.<name>.description` (`string`): description of task
+- `tasks.<name>` (`string | (string | table)[] | table`): a task: a script, a list of scripts and task references, or a table.
+- `tasks.<name>.alias` (`string | string[]`): alias for this task.
+- `tasks.<name>.confirm` (`string | table`): prompt to answer before this task's own command runs, after its dependencies.
+- `tasks.<name>.confirm.message` (`string`): confirmation message before running this task.
+- `tasks.<name>.confirm.default` (`string`): default value for confirmation (yes/no/true/false). Choices: `"yes"`, `"no"`, `"y"`, `"n"`, `"true"`, `"false"`.
+- `tasks.<name>.confirm.yes` (`string`): custom label for the affirmative answer.
+- `tasks.<name>.confirm.no` (`string`): custom label for the negative answer.
+- `tasks.<name>.depends` (`string | (string | string[] | table)[] | table`): tasks that must finish before this task runs.
+- `tasks.<name>.depends.task` (`string`): task name, alias, or pattern; needed unless `tag` is set.
+- `tasks.<name>.depends.tag` (`string | string[] | array`): select the tasks that have this tag, or any of these tags; with `task`, only the tasks it matches that have one.
+- `tasks.<name>.depends.args` (`string[]`): arguments to pass to the task.
+- `tasks.<name>.depends.env` (`table`): environment variables to set for this dependency only.
+- `tasks.<name>.depends.env.<NAME>` (`string`): value of this environment variable.
+- `tasks.<name>.depends.optional` (`boolean`): do not fail when the task name or pattern has no matches.
+- `tasks.<name>.daemons` (`boolean | string | string[]`, experimental): project daemons that must be running and ready before this task runs.
+- `tasks.<name>.depends_post` (`string | (string | string[] | table)[] | table`): tasks to run after this task finishes. Same keys as `tasks.<name>.depends`.
+- `tasks.<name>.wait_for` (`string | (string | string[] | table)[] | table`): tasks to wait for if they are already scheduled, without adding them to the run. Same keys as `tasks.<name>.depends`.
+- `tasks.<name>.description` (`string`): description of task.
 - `tasks.<name>.tags` (`string | string[]`)
-- `tasks.<name>.dir` (`string`): directory to run script in, default is the project's base directory Default: `"{{ config_root }}"`.
-- `tasks.<name>.env` (`table`): environment variables Same keys as `env`, in [`env`](https://mise.jdx.dev/configuration/reference/env.md).
-- `tasks.<name>.vars` (`table`): variables to set Same keys as `vars`, in [`vars`](https://mise.jdx.dev/configuration/reference/vars.md).
-- `tasks.<name>.tools` (`table`): tools to install/activate before running this task
-- `tasks.<name>.tools.<tool>` (`string | table`): a version of the tool, or a table with its version and options Same keys as `tools.<tool>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
-- `tasks.<name>.tools.<github:…>` (`string | table`): a tool installed with the github backend Same keys as `tools.<github:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
-- `tasks.<name>.tools.<gitlab:…>` (`string | table`): a tool installed with the gitlab backend Same keys as `tools.<gitlab:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
-- `tasks.<name>.tools.<forgejo:…>` (`string | table`): a tool installed with the forgejo backend Same keys as `tools.<forgejo:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
-- `tasks.<name>.tools.<http:…>` (`string | table`): a tool installed with the http backend Same keys as `tools.<http:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
-- `tasks.<name>.tools.<s3:…>` (`string | table`): a tool installed with the s3 backend Same keys as `tools.<s3:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
-- `tasks.<name>.tools.<aqua:…>` (`string | table`): a tool installed with the aqua backend Same keys as `tools.<aqua:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
-- `tasks.<name>.tools.<cargo:…>` (`string | table`): a tool installed with the cargo backend Same keys as `tools.<cargo:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
-- `tasks.<name>.tools.<npm:…>` (`string | table`): a tool installed with the npm backend Same keys as `tools.<npm:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
-- `tasks.<name>.tools.<pypi:…>` (`string | table`): a tool installed with the pypi backend Same keys as `tools.<pypi:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
-- `tasks.<name>.tools.<pipx:…>` (`string | table`): a tool installed with the pypi backend Same keys as `tools.<pypi:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
-- `tasks.<name>.tools.<gem:…>` (`string | table`): a tool installed with the gem backend
-- `tasks.<name>.tools.<gem:…>.source` (`string`): gem registry http(s) url used to resolve and install this gem
-- `tasks.<name>.tools.<go:…>` (`string | table`): a tool installed with the go backend
-- `tasks.<name>.tools.<go:…>.tags` (`string | string[]`): build tags passed to go install -tags
-- `tasks.<name>.tools.<conda:…>` (`string | table`): a tool installed with the conda backend
-- `tasks.<name>.tools.<conda:…>.channel` (`string`): conda channel to resolve the package from (default conda-forge)
-- `tasks.<name>.tools.<spm:…>` (`string | table`): a tool installed with the spm backend Same keys as `tools.<spm:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
-- `tasks.<name>.tools.<packslip:…>` (`string | table`): a tool installed with the packslip backend Same keys as `tools.<packslip:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
-- `tasks.<name>.tools.<spinel:…>` (`string | table`, experimental): a tool installed with the spinel backend Same keys as `tools.<spinel:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
-- `tasks.<name>.tools.python` (`string | table`): the core python tool
-- `tasks.<name>.tools.python.patch_sysconfig` (`boolean | string | integer`): patch sysconfig paths of precompiled python after install (default true, unix only) Choices: `0`, `1`.
-- `tasks.<name>.tools.python.virtualenv` (`string`, deprecated): virtualenv path to activate; use env._.python.venv instead
-- `tasks.<name>.tools.java` (`string | table`): the core java tool
-- `tasks.<name>.tools.java.release_type` (`string`): jdk metadata channel: ga (default) or ea for early access builds Choices: `"ga"`, `"ea"`.
-- `tasks.<name>.tools.rust` (`string | table`): the core rust tool Same keys as `tools.rust`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
-- `tasks.<name>.tools.dotnet` (`string | table`): the core dotnet tool
-- `tasks.<name>.tools.dotnet.runtime` (`string`): install a shared runtime instead of the sdk; the version is the runtime version Choices: `"dotnet"`, `"aspnetcore"`, `"windowsdesktop"`.
-- `tasks.<name>.tools.dotnet-core` (`string | table`): the core dotnet tool
-- `tasks.<name>.tools.dotnet-core.runtime` (`string`): install a shared runtime instead of the sdk; the version is the runtime version Choices: `"dotnet"`, `"aspnetcore"`, `"windowsdesktop"`.
-- `tasks.<name>.matrix` (`table`, experimental): run the task once per combination of these tool versions, e.g. `{ node = ["20", "22"] }`
+- `tasks.<name>.dir` (`string`): directory to run script in, default is the project's base directory. Default: `"{{ config_root }}"`.
+- `tasks.<name>.env` (`table`): environment variables. Same keys as `env`, in [`env`](https://mise.jdx.dev/configuration/reference/env.md).
+- `tasks.<name>.vars` (`table`): variables to set. Same keys as `vars`, in [`vars`](https://mise.jdx.dev/configuration/reference/vars.md).
+- `tasks.<name>.tools` (`table`): tools to install/activate before running this task.
+- `tasks.<name>.tools.<tool>` (`string | table`): a version of the tool, or a table with its version and options. Same keys as `tools.<tool>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
+- `tasks.<name>.tools.<github:…>` (`string | table`): a tool installed with the github backend. Same keys as `tools.<github:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
+- `tasks.<name>.tools.<gitlab:…>` (`string | table`): a tool installed with the gitlab backend. Same keys as `tools.<gitlab:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
+- `tasks.<name>.tools.<forgejo:…>` (`string | table`): a tool installed with the forgejo backend. Same keys as `tools.<forgejo:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
+- `tasks.<name>.tools.<http:…>` (`string | table`): a tool installed with the http backend. Same keys as `tools.<http:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
+- `tasks.<name>.tools.<s3:…>` (`string | table`): a tool installed with the s3 backend. Same keys as `tools.<s3:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
+- `tasks.<name>.tools.<aqua:…>` (`string | table`): a tool installed with the aqua backend. Same keys as `tools.<aqua:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
+- `tasks.<name>.tools.<cargo:…>` (`string | table`): a tool installed with the cargo backend. Same keys as `tools.<cargo:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
+- `tasks.<name>.tools.<npm:…>` (`string | table`): a tool installed with the npm backend. Same keys as `tools.<npm:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
+- `tasks.<name>.tools.<pypi:…>` (`string | table`): a tool installed with the pypi backend. Same keys as `tools.<pypi:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
+- `tasks.<name>.tools.<pipx:…>` (`string | table`): a tool installed with the pypi backend. Same keys as `tools.<pypi:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
+- `tasks.<name>.tools.<gem:…>` (`string | table`): a tool installed with the gem backend.
+- `tasks.<name>.tools.<gem:…>.source` (`string`): gem registry http(s) url used to resolve and install this gem.
+- `tasks.<name>.tools.<go:…>` (`string | table`): a tool installed with the go backend.
+- `tasks.<name>.tools.<go:…>.tags` (`string | string[]`): build tags passed to go install -tags.
+- `tasks.<name>.tools.<conda:…>` (`string | table`): a tool installed with the conda backend.
+- `tasks.<name>.tools.<conda:…>.channel` (`string`): conda channel to resolve the package from (default conda-forge).
+- `tasks.<name>.tools.<spm:…>` (`string | table`): a tool installed with the spm backend. Same keys as `tools.<spm:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
+- `tasks.<name>.tools.<packslip:…>` (`string | table`): a tool installed with the packslip backend. Same keys as `tools.<packslip:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
+- `tasks.<name>.tools.<spinel:…>` (`string | table`, experimental): a tool installed with the spinel backend. Same keys as `tools.<spinel:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
+- `tasks.<name>.tools.python` (`string | table`): the core python tool.
+- `tasks.<name>.tools.python.patch_sysconfig` (`boolean | string | integer`): patch sysconfig paths of precompiled python after install (default true, unix only). Choices: `0`, `1`.
+- `tasks.<name>.tools.python.virtualenv` (`string`, deprecated): virtualenv path to activate; use env._.python.venv instead.
+- `tasks.<name>.tools.java` (`string | table`): the core java tool.
+- `tasks.<name>.tools.java.release_type` (`string`): jdk metadata channel: ga (default) or ea for early access builds. Choices: `"ga"`, `"ea"`.
+- `tasks.<name>.tools.rust` (`string | table`): the core rust tool. Same keys as `tools.rust`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
+- `tasks.<name>.tools.dotnet` (`string | table`): the core dotnet tool.
+- `tasks.<name>.tools.dotnet.runtime` (`string`): install a shared runtime instead of the sdk; the version is the runtime version. Choices: `"dotnet"`, `"aspnetcore"`, `"windowsdesktop"`.
+- `tasks.<name>.tools.dotnet-core` (`string | table`): the core dotnet tool.
+- `tasks.<name>.tools.dotnet-core.runtime` (`string`): install a shared runtime instead of the sdk; the version is the runtime version. Choices: `"dotnet"`, `"aspnetcore"`, `"windowsdesktop"`.
+- `tasks.<name>.matrix` (`table`, experimental): run the task once per combination of these tool versions, e.g. `{ node = ["20", "22"] }`.
 - `tasks.<name>.matrix.<key>` (`string[]`)
-- `tasks.<name>.hide` (`boolean`): do not display this task Default: `false`.
-- `tasks.<name>.outputs` (`string[] | string | table`): files or directories this task creates; compared with `sources` to skip the task when it is up to date
-- `tasks.<name>.outputs.auto` (`boolean`): automatically touch an internal tracked file instead of specifying outputs; `false` is the same as leaving `outputs` unset
-- `tasks.<name>.cache` (`table`, experimental): local artifact cache for declared task outputs
-- `tasks.<name>.cache.enabled` (`boolean`): store and restore task outputs from the local mise cache Default: `false`.
-- `tasks.<name>.cache.audit` (`boolean`): report project files read or written outside declared cache sources and outputs Default: `false`.
-- `tasks.<name>.cache.sandbox` (`boolean`): run the task in a sandbox that allows reading its sources and writing its outputs, and blocks the network and undeclared environment variables (enforced on Linux) Default: `false`.
-- `tasks.<name>.cache.env` (`string[]`): ambient environment variable names whose values affect the cache key
-- `tasks.<name>.cache.command_inputs` (`string[]`): commands whose stdout and stderr affect the cache key
-- `tasks.<name>.rust_cache` (`boolean | table`, deprecated): deprecated no-op; use mbx for Rust action caching instead: https://mr-boxington.jdx.dev/getting-started
-- `tasks.<name>.rust_cache.enabled` (`boolean`, deprecated): deprecated no-op Default: `true`.
-- `tasks.<name>.rust_cache.verify` (`boolean`, deprecated): deprecated no-op Default: `false`.
+- `tasks.<name>.hide` (`boolean`): do not display this task. Default: `false`.
+- `tasks.<name>.outputs` (`string[] | string | table`): files or directories this task creates; compared with `sources` to skip the task when it is up to date.
+- `tasks.<name>.outputs.auto` (`boolean`): automatically touch an internal tracked file instead of specifying outputs; `false` is the same as leaving `outputs` unset.
+- `tasks.<name>.cache` (`table`, experimental): local artifact cache for declared task outputs.
+- `tasks.<name>.cache.enabled` (`boolean`): store and restore task outputs from the local mise cache. Default: `false`.
+- `tasks.<name>.cache.audit` (`boolean`): report project files read or written outside declared cache sources and outputs. Default: `false`.
+- `tasks.<name>.cache.sandbox` (`boolean`): run the task in a sandbox that allows reading its sources and writing its outputs, and blocks the network and undeclared environment variables (enforced on Linux). Default: `false`.
+- `tasks.<name>.cache.env` (`string[]`): ambient environment variable names whose values affect the cache key.
+- `tasks.<name>.cache.command_inputs` (`string[]`): commands whose stdout and stderr affect the cache key.
+- `tasks.<name>.rust_cache` (`boolean | table`, deprecated): deprecated no-op; use mbx for Rust action caching instead: https://mr-boxington.jdx.dev/getting-started.
+- `tasks.<name>.rust_cache.enabled` (`boolean`, deprecated): deprecated no-op. Default: `true`.
+- `tasks.<name>.rust_cache.verify` (`boolean`, deprecated): deprecated no-op. Default: `false`.
 - `tasks.<name>.output` (`string`): output style for this task (prefix, interleave, keep-order, replacing, summary, timed, quiet, silent). Independent of the quiet/silent verbosity fields. Choices: `"prefix"`, `"interleave"`, `"keep-order"`, `"replacing"`, `"summary"`, `"timed"`, `"quiet"`, `"silent"`.
-- `tasks.<name>.quiet` (`boolean`): do not display mise information for this task Default: `false`.
-- `tasks.<name>.silent` (`boolean | string`): suppress all output for this task Choices: `"stdout"`, `"stderr"`. Default: `false`.
-- `tasks.<name>.interactive` (`boolean`): mark task as interactive, acquiring exclusive terminal access while allowing other non-interactive tasks to run in parallel Default: `false`.
-- `tasks.<name>.raw` (`boolean`): directly connect task to stdin/stdout/stderr Default: `false`.
+- `tasks.<name>.quiet` (`boolean`): do not display mise information for this task. Default: `false`.
+- `tasks.<name>.silent` (`boolean | string`): suppress all output for this task. Choices: `"stdout"`, `"stderr"`. Default: `false`.
+- `tasks.<name>.interactive` (`boolean`): mark task as interactive, acquiring exclusive terminal access while allowing other non-interactive tasks to run in parallel. Default: `false`.
+- `tasks.<name>.raw` (`boolean`): directly connect task to stdin/stdout/stderr. Default: `false`.
 - `tasks.<name>.raw_args` (`boolean`): skip mise's argument parsing for this task — all arguments (including --help/-h) are forwarded verbatim to the underlying command. Use for tasks that proxy a tool with its own argument parser. Default: `false`.
-- `tasks.<name>.run` (`string | table | (string | table)[]`): script to run
-- `tasks.<name>.run.task` (`string`): single task name to run
-- `tasks.<name>.run.args` (`string[]`): arguments to pass to the task
-- `tasks.<name>.run.env` (`table`): environment variables to set for the task
-- `tasks.<name>.run.env.<NAME>` (`string`): value of this environment variable
-- `tasks.<name>.run.tasks` (`string[]`): parallel task group to run
-- `tasks.<name>.run.parallel` (`string[]`): scripts to run in parallel, each in the task's own environment
-- `tasks.<name>.run_windows` (`string | table | (string | table)[]`): script to run Same keys as `tasks.<name>.run`.
-- `tasks.<name>.file` (`string`): Execute an external script
-- `tasks.<name>.sources` (`string[] | string`): files this task reads; mise skips the task when none changed since its outputs were written
-- `tasks.<name>.shard` (`string[] | string`, experimental): files `mise run --shard` splits between shards; each shard's task gets its share in `MISE_SHARD_FILES`
-- `tasks.<name>.watch` (`table`): options used by `mise watch` for this task
-- `tasks.<name>.watch.no_vcs_ignore` (`boolean`): do not load VCS ignore files such as `.gitignore` when watching this task Default: `false`.
-- `tasks.<name>.shell` (`string`): specify a shell command to run the script with, or "mise" for the built-in shell
-- `tasks.<name>.usage` (`string`): Specify usage (https://usage.jdx.dev/) specs for the task
-- `tasks.<name>.timeout` (`string`): timeout for this task
-- `tasks.<name>.retry` (`integer`, experimental): how many times to run the task's commands again after they fail; a task that fails and then passes is reported as flaky
-- `tasks.<name>.lock` (`boolean | string | table | (string | table)[]`): resources this task holds while its commands run, so runs that need the same one wait their turn
-- `tasks.<name>.lock.name` (`string`): a lock name shared by every task on this machine that names it
-- `tasks.<name>.lock.count` (`integer`): how many of the lock's slots the task holds while it runs; `task.lock_pools` sets how many slots the lock has, one unless it says more, and a count above that is lowered to it
-- `tasks.<name>.lock.if_pool` (`boolean`): take the lock only on a machine whose `task.lock_pools` declares this name, so a project can join a pool where one exists without serializing runs where none does; the default is to take it everywhere
-- `tasks.<name>.skip_if` (`string`): shell command checked before the task runs; if it exits 0, the task is skipped and counts as successful
-- `tasks.<name>.deny_all` (`boolean`): block reads, writes, network, and env vars Default: `false`.
-- `tasks.<name>.deny_read` (`boolean`): block filesystem reads Default: `false`.
-- `tasks.<name>.deny_write` (`boolean`): block all filesystem writes Default: `false`.
-- `tasks.<name>.deny_net` (`boolean`): block all network access Default: `false`.
-- `tasks.<name>.deny_env` (`boolean`): block env var inheritance Default: `false`.
-- `tasks.<name>.deny_unix` (`boolean`): block connections to Unix sockets outside the sandbox; Linux 7.1 or later Default: `false`.
-- `tasks.<name>.allow_read` (`string[]`): allow reads from specific paths
-- `tasks.<name>.allow_write` (`string[]`): allow writes to specific paths
-- `tasks.<name>.allow_net` (`string[]`): allow network to specific hosts; not supported yet, so Linux and macOS reject it
-- `tasks.<name>.allow_unix` (`string[]`): allow connections to the Unix sockets at specific paths (implies deny_unix); Linux 7.1 or later
-- `tasks.<name>.allow_env` (`string[]`): allow specific env vars through
-- `tasks.<name>.pass_through_env` (`string[]`, experimental): ambient env vars preserved under environment denial without affecting the task cache key
+- `tasks.<name>.run` (`string | table | (string | table)[]`): script to run.
+- `tasks.<name>.run.task` (`string`): single task name to run.
+- `tasks.<name>.run.args` (`string[]`): arguments to pass to the task.
+- `tasks.<name>.run.env` (`table`): environment variables to set for the task.
+- `tasks.<name>.run.env.<NAME>` (`string`): value of this environment variable.
+- `tasks.<name>.run.tasks` (`string[]`): parallel task group to run.
+- `tasks.<name>.run.parallel` (`string[]`): scripts to run in parallel, each in the task's own environment.
+- `tasks.<name>.run_windows` (`string | table | (string | table)[]`): script to run. Same keys as `tasks.<name>.run`.
+- `tasks.<name>.file` (`string`): Execute an external script.
+- `tasks.<name>.sources` (`string[] | string`): files this task reads; mise skips the task when none changed since its outputs were written.
+- `tasks.<name>.shard` (`string[] | string`, experimental): files `mise run --shard` splits between shards; each shard's task gets its share in `MISE_SHARD_FILES`.
+- `tasks.<name>.watch` (`table`): options used by `mise watch` for this task.
+- `tasks.<name>.watch.no_vcs_ignore` (`boolean`): do not load VCS ignore files such as `.gitignore` when watching this task. Default: `false`.
+- `tasks.<name>.shell` (`string`): specify a shell command to run the script with, or "mise" for the built-in shell.
+- `tasks.<name>.usage` (`string`): Specify usage (https://usage.jdx.dev/) specs for the task.
+- `tasks.<name>.timeout` (`string`): timeout for this task.
+- `tasks.<name>.retry` (`integer`, experimental): how many times to run the task's commands again after they fail; a task that fails and then passes is reported as flaky.
+- `tasks.<name>.lock` (`boolean | string | table | (string | table)[]`): resources this task holds while its commands run, so runs that need the same one wait their turn.
+- `tasks.<name>.lock.name` (`string`): a lock name shared by every task on this machine that names it.
+- `tasks.<name>.lock.count` (`integer`): how many of the lock's slots the task holds while it runs; `task.lock_pools` sets how many slots the lock has, one unless it says more, and a count above that is lowered to it.
+- `tasks.<name>.lock.if_pool` (`boolean`): take the lock only on a machine whose `task.lock_pools` declares this name, so a project can join a pool where one exists without serializing runs where none does; the default is to take it everywhere.
+- `tasks.<name>.skip_if` (`string`): shell command checked before the task runs; if it exits 0, the task is skipped and counts as successful.
+- `tasks.<name>.deny_all` (`boolean`): block reads, writes, network, and env vars. Default: `false`.
+- `tasks.<name>.deny_read` (`boolean`): block filesystem reads. Default: `false`.
+- `tasks.<name>.deny_write` (`boolean`): block all filesystem writes. Default: `false`.
+- `tasks.<name>.deny_net` (`boolean`): block all network access. Default: `false`.
+- `tasks.<name>.deny_env` (`boolean`): block env var inheritance. Default: `false`.
+- `tasks.<name>.deny_unix` (`boolean`): block connections to Unix sockets outside the sandbox; Linux 7.1 or later. Default: `false`.
+- `tasks.<name>.allow_read` (`string[]`): allow reads from specific paths.
+- `tasks.<name>.allow_write` (`string[]`): allow writes to specific paths.
+- `tasks.<name>.allow_net` (`string[]`): allow network to specific hosts; not supported yet, so Linux and macOS reject it.
+- `tasks.<name>.allow_unix` (`string[]`): allow connections to the Unix sockets at specific paths (implies deny_unix); Linux 7.1 or later.
+- `tasks.<name>.allow_env` (`string[]`): allow specific env vars through.
+- `tasks.<name>.pass_through_env` (`string[]`, experimental): ambient env vars preserved under environment denial without affecting the task cache key.
 - `tasks.<name>.secrets` (`string | string[]`, experimental): Secret keys this task receives when it starts, e.g. ["DEPLOY_KEY"]. Dependencies do not inherit them. See `mise secrets ls`.
-- `tasks.<name>.extends` (`string`): name of the task template to extend
+- `tasks.<name>.extends` (`string`): name of the task template to extend.
 
 ## Examples
 

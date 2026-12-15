@@ -5,10 +5,10 @@ and `<list>[].<key>` is a key of each table in a list.
 
 Type: `string | table`
 
-minimum version of mise required to use this config
+minimum version of mise required to use this config.
 
-- `min_version.hard` (`string`): error if current mise is lower than this version
-- `min_version.soft` (`string`): warn if current mise is lower than this version
+- `min_version.hard` (`string`): error if current mise is lower than this version.
+- `min_version.soft` (`string`): warn if current mise is lower than this version.
 
 ## Examples
 

@@ -5,11 +5,11 @@ and `<list>[].<key>` is a key of each table in a list.
 
 Type: `table`, experimental
 
-shell completions for commands that active tools provide, keyed by the command; registered while the tool is active, in shells mise is activated in
+shell completions for commands that active tools provide, keyed by the command; registered while the tool is active, in shells mise is activated in.
 
-- `completions.<key>` (`string | boolean | false | table`)
-- `completions.<key>.run` (`string`): command that prints the completion script, starting with one of the tool's own executables; mise runs it without a shell when the command is completed, and {shell} stands for bash, zsh, fish or powershell
-- `completions.<key>.shells` (`string[]`): the shells the command prints a script for; every shell mise completes in when omitted
+- `completions.<key>` (`string | false | table`)
+- `completions.<key>.run` (`string`): command that prints the completion script, starting with one of the tool's own executables; mise runs it without a shell when the command is completed, and {shell} stands for bash, zsh, fish or powershell.
+- `completions.<key>.shells` (`string[]`): the shells the command prints a script for; every shell mise completes in when omitted.
 
 ## Examples
 

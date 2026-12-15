@@ -151,14 +151,18 @@ impl Settings {
         }
         let groups: Vec<String> = sections
             .iter()
-            .filter_map(|(heading, ..)| heading.map(|h| format!("`{h}`")))
+            .filter_map(|(heading, ..)| heading.map(|h| format!("[`{h}`](#{h})")))
             .collect();
         if attrs.index && !groups.is_empty() {
             out.push(format!("Groups: {}", groups.join(", ")));
         }
         for (heading, settings, level) in &sections {
             if let Some(heading) = heading {
-                out.push(format!("{} `{heading}`", "#".repeat(level - 1)));
+                // the id is the key, as on the site, so that links to it hold
+                out.push(format!(
+                    "{} `{heading}` {{#{heading}}}",
+                    "#".repeat(level - 1)
+                ));
             }
             for setting in settings {
                 out.push(setting.render(*level));
@@ -286,6 +290,7 @@ impl Setting {
         for (badge, _) in &restrictions {
             heading.push_str(&format!(" ({badge})"));
         }
+        heading.push_str(&format!(" {{#{}}}", self.key));
 
         let ty = self.text("type").unwrap_or_default();
         let mut facts = vec![match type_hint(ty) {
@@ -374,6 +379,20 @@ fn plain(value: &Value) -> String {
     }
 }
 
+/// A key as TOML takes it: bare where it can be, quoted where a dot or a
+/// space would otherwise make it something else.
+fn toml_key(key: &str) -> String {
+    let bare = !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+    if bare {
+        key.to_string()
+    } else {
+        toml_literal(&Value::String(key.to_string()))
+    }
+}
+
 /// A default as it would be written in TOML: `"30s"`, `8`, `["a", "b"]`.
 fn toml_literal(value: &Value) -> String {
     match value {
@@ -397,10 +416,13 @@ fn toml_literal(value: &Value) -> String {
         }
         Value::Table(table) if table.is_empty() => "{}".to_string(),
         Value::Table(table) => {
-            let entries: Vec<String> = table
+            // Sorted: the order a table keeps its keys in depends on how the
+            // toml crate was built, and the skill and the site must agree.
+            let mut entries: Vec<String> = table
                 .iter()
-                .map(|(k, v)| format!("{k} = {}", toml_literal(v)))
+                .map(|(k, v)| format!("{} = {}", toml_key(k), toml_literal(v)))
                 .collect();
+            entries.sort();
             format!("{{ {} }}", entries.join(", "))
         }
         other => other.to_string(),
@@ -464,10 +486,10 @@ type = "Duration"
         assert!(md.starts_with("Set these under `[settings]`"), "{md}");
         assert!(!md.contains("\"Set in\""), "{md}");
         assert!(md.contains(
-            "### `node.flavor` (deprecated)\n\n- Type: `string`\n- Default: `\"glibc\"`\n- Deprecated: Use `node.mirror_url`.\n- Choices:\n  - `glibc`\n  - `musl`: For Alpine."
+            "### `node.flavor` (deprecated) {#node.flavor}\n\n- Type: `string`\n- Default: `\"glibc\"`\n- Deprecated: Use `node.mirror_url`.\n- Choices:\n  - `glibc`\n  - `musl`: For Alpine."
         ), "{md}");
         assert!(md.contains(
-            "### `node.mirror_url` (experimental)\n\nWhere to download node from.\n\n- Type: `URL`\n- Default: unset\n- Environment variable: `MISE_NODE_MIRROR_URL`\n\nSee [node](/lang/node.html)."
+            "### `node.mirror_url` (experimental) {#node.mirror_url}\n\nWhere to download node from.\n\n- Type: `URL`\n- Default: unset\n- Environment variable: `MISE_NODE_MIRROR_URL`\n\nSee [node](/lang/node.html)."
         ), "{md}");
         assert!(md.contains(
             "- Type: `duration` (for example `30s`, `10m`, `1h` or `7d`)\n- Default: `\"30s\"`\n- Environment variable: `MISE_NODE_TIMEOUT` (comma-separated)"
@@ -485,14 +507,26 @@ type = "Duration"
             })
             .unwrap();
         assert!(
-            md.starts_with("Groups: `node`\n\n### `jobs`\n\nHow many jobs"),
+            md.starts_with("Groups: [`node`](#node)\n\n### `jobs` {#jobs}\n\nHow many jobs"),
             "{md}"
         );
-        assert!(md.contains("\n\n### `node`\n\n#### `node.flavor`"), "{md}");
+        assert!(
+            md.contains("\n\n### `node` {#node}\n\n#### `node.flavor`"),
+            "{md}"
+        );
         assert!(md.contains(
-            "### `yes` (global only)\n\nAnswer yes to prompts.\n\n- Type: `boolean`\n- Default: `false`\n- Environment variable: `MISE_YES`\n- Set in: global or system config, or `MISE_YES`."
+            "### `yes` (global only) {#yes}\n\nAnswer yes to prompts.\n\n- Type: `boolean`\n- Default: `false`\n- Environment variable: `MISE_YES`\n- Set in: global or system config, or `MISE_YES`."
         ), "{md}");
         assert!(!md.contains("secret"), "{md}");
+    }
+
+    #[test]
+    fn a_table_default_keeps_a_key_that_needs_quotes() {
+        let value: Value = toml::from_str("d = { plain = 1, \"a.b\" = \"x\" }").unwrap();
+        let literal = toml_literal(&value["d"]);
+        assert_eq!(literal, "{ \"a.b\" = \"x\", plain = 1 }");
+        let back: Value = toml::from_str(&format!("d = {literal}")).unwrap();
+        assert_eq!(back, value);
     }
 
     #[test]

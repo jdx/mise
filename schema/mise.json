@@ -573,7 +573,7 @@
       ]
     },
     "daemon_proxy": {
-      "description": "Hostname label the reverse proxy routes to this daemon, false to opt out, or true to use the daemon's name. Only a daemon with a port is routed. The hostname is <proxy>.<worktree>.<project>.<tld> in a linked git worktree and <proxy>.<project>.<tld> in the primary checkout.",
+      "description": "Hostname label the reverse proxy routes to this daemon, false to opt out, or true to use the daemon's name. Only a daemon with a port is routed. The hostname is `<proxy>.<worktree>.<project>.<tld>` in a linked git worktree and `<proxy>.<project>.<tld>` in the primary checkout.",
       "oneOf": [
         {
           "type": "string",
@@ -886,7 +886,7 @@
               }
             },
             "source": {
-              "description": "bash scripts to run, taking the variables they export",
+              "description": "bash scripts to run, taking the variables they export; a table reads `path` or `paths`, `tools` and `redact`, and its `expand`, `find_up` and `required` have no effect",
               "oneOf": [
                 {
                   "$ref": "#/$defs/env_directive"
@@ -1086,6 +1086,7 @@
           "$ref": "#/$defs/env_redact"
         },
         "required": {
+          "description": "no effect on a file or script: a path that does not exist is skipped whether or not this is set",
           "$ref": "#/$defs/env_required"
         }
       },
@@ -6991,7 +6992,7 @@
               ]
             },
             "source": {
-              "description": "bash scripts to run, taking the variables they export",
+              "description": "bash scripts to run, taking the variables they export; a table reads `path` or `paths`, `tools` and `redact`, and its `expand`, `find_up` and `required` have no effect",
               "oneOf": [
                 {
                   "$ref": "#/$defs/env_directive"
@@ -12770,7 +12771,7 @@
               },
               "ports": {
                 "type": "object",
-                "description": "More named ports, each exported as <NAME>_<PORT>_PORT and moved by the same worktree slot as `port`.",
+                "description": "More named ports, each exported as `<NAME>_<PORT>_PORT` and moved by the same worktree slot as `port`.",
                 "additionalProperties": {
                   "description": "Port for this named port of the daemon: a fixed port, or an allocation that gives each linked git worktree its own.",
                   "oneOf": [
@@ -12823,7 +12824,7 @@
               },
               "url": {
                 "type": "string",
-                "description": "URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as <NAME>_URL and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later."
+                "description": "URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as `<NAME>_URL` and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later."
               },
               "main_checkout": {
                 "type": "boolean",
@@ -12904,7 +12905,7 @@
               },
               "ports": {
                 "type": "object",
-                "description": "More named ports, each exported as <NAME>_<PORT>_PORT and moved by the same worktree slot as `port`.",
+                "description": "More named ports, each exported as `<NAME>_<PORT>_PORT` and moved by the same worktree slot as `port`.",
                 "additionalProperties": {
                   "description": "Port for this named port of the daemon: a fixed port, or an allocation that gives each linked git worktree its own.",
                   "oneOf": [
@@ -12957,7 +12958,7 @@
               },
               "url": {
                 "type": "string",
-                "description": "URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as <NAME>_URL and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later."
+                "description": "URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as `<NAME>_URL` and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later."
               },
               "main_checkout": {
                 "type": "boolean",
@@ -13139,7 +13140,7 @@
               },
               "ports": {
                 "type": "object",
-                "description": "More published ports by name, each exported as <NAME>_<PORT>_PORT.",
+                "description": "More published ports by name, each exported as `<NAME>_<PORT>_PORT`.",
                 "additionalProperties": {
                   "description": "A port the container listens on, published on 127.0.0.1 only. An integer publishes the same port number on the host; a table sets the container port and either a fixed host port or a per-worktree one.",
                   "oneOf": [
@@ -13228,7 +13229,7 @@
               },
               "url": {
                 "type": "string",
-                "description": "URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as <NAME>_URL and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later."
+                "description": "URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as `<NAME>_URL` and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later."
               },
               "main_checkout": {
                 "type": "boolean",
@@ -13361,7 +13362,7 @@
           },
           "data_dir": {
             "type": "string",
-            "description": "Persistent server data directory; a relative path resolves inside the provider's state directory. Defaults to $MISE_STATE_DIR/daemon-providers/<name>/data.",
+            "description": "Persistent server data directory; a relative path resolves inside the provider's state directory. Defaults to `$MISE_STATE_DIR/daemon-providers/<name>/data`.",
             "minLength": 1
           },
           "tool": {

@@ -28,8 +28,15 @@ regex!(FENCE_TITLE, r"\[([^\]]+)\]");
 regex!(CONTAINER, r"^([ \t]*):{3,}[ \t]*([A-Za-z-]+)[ \t]*(.*)$");
 regex!(CONTAINER_END, r"^[ \t]*:{3,}[ \t]*$");
 regex!(TAB, r"^[ \t]*==[ \t]+(.+)$");
-regex!(HEADING_ID, r"^(#{1,6}[ \t].*?)[ \t]*\{#[^}]+\}[ \t]*$");
-regex!(COMMENT, r"<!--.*?-->");
+// A heading, its text and the id the page gives it, if any.
+regex!(
+    HEADING,
+    r"^(#{1,6})[ \t]+(.*?)(?:[ \t]*\{#([^}]+)\})?[ \t]*$"
+);
+regex!(TAG, r"</?[A-Za-z][^>]*>");
+// An empty element that only names a place in the page.
+regex!(ANCHOR, r#"^<(?:a|span) id="([^"]+)">[ \t]*</(?:a|span)>$"#);
+regex!(LINK_TARGET, r"\]\([^)]*\)");
 regex!(SPAN_V_PRE, r"<span v-pre>(.*?)</span>");
 regex!(BADGE, r#"<Badge\b[^>]*\btext="([^"]*)"[^>]*/>"#);
 regex!(COMPONENT, r"</?([A-Z][A-Za-z]*[a-z][A-Za-z]*)\b[^>]*>");
@@ -63,18 +70,135 @@ struct Fence {
 struct Writer {
     lines: Vec<String>,
     containers: Vec<Container>,
+    /// The id each heading so far has on the site, which links name.
+    site_ids: Ids,
+    /// The id a Markdown reader gives each heading so far.
+    markdown_ids: Ids,
+}
+
+/// The ids of one page's headings. A second heading with the same text gets
+/// `-1` after its id, the next `-2`: the site and Markdown readers agree on that.
+#[derive(Default)]
+struct Ids(std::collections::BTreeSet<String>);
+
+impl Ids {
+    fn unique(&mut self, slug: String) -> String {
+        let mut id = slug.clone();
+        let mut n = 0;
+        while !self.0.insert(id.clone()) {
+            n += 1;
+            id = format!("{slug}-{n}");
+        }
+        id
+    }
+}
+
+/// What a reader sees of a heading: code without its backticks, a link as its
+/// label, and no tags.
+fn heading_text(heading: &str) -> String {
+    text_spans(heading)
+        .map(|(text, code)| {
+            if code {
+                return text.trim_matches('`').trim().to_string();
+            }
+            let text = TAG.replace_all(text, "");
+            LINK_TARGET.replace_all(&text, "").into_owned()
+        })
+        .collect()
+}
+
+/// The id VitePress gives a heading with this text and no id of its own: every
+/// run of spaces and punctuation is one hyphen.
+fn site_slug(text: &str) -> String {
+    let mut slug = String::new();
+    for c in text.chars() {
+        if c.is_whitespace() || "~`!@#$%^&*()-_+=[]{}|\\;:\"'“”‘’<>,.?/".contains(c) {
+            if !slug.ends_with('-') {
+                slug.push('-');
+            }
+        } else if !c.is_control() {
+            slug.extend(c.to_lowercase());
+        }
+    }
+    let slug = slug.trim_matches('-');
+    if slug.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("_{slug}")
+    } else {
+        slug.to_string()
+    }
+}
+
+/// The id a Markdown reader such as GitHub gives a heading with this text:
+/// punctuation is dropped and each space is a hyphen.
+fn markdown_slug(text: &str) -> String {
+    text.trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' '))
+        .map(|c| if c == ' ' { '-' } else { c })
+        .collect()
+}
+
+/// The text of a line outside its code spans.
+#[cfg(test)]
+pub(crate) fn prose_text(line: &str) -> String {
+    text_spans(line)
+        .filter(|(_, code)| !code)
+        .map(|(text, _)| text)
+        .collect()
+}
+
+/// Every id a link can name in a page of Markdown: its anchors, and the id a
+/// Markdown reader gives each heading.
+#[cfg(test)]
+pub(crate) fn section_ids(markdown: &str) -> std::collections::BTreeSet<String> {
+    let mut ids = Ids::default();
+    let mut anchors = vec![];
+    let mut fence: Option<Fence> = None;
+    for line in markdown.lines() {
+        if let Some(open) = &fence {
+            if closes(open, line) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(open) = opens(line) {
+            fence = Some(open);
+            continue;
+        }
+        let line = line.trim_start_matches(['>', ' ']);
+        if let Some(id) = line
+            .strip_prefix("<a id=\"")
+            .and_then(|rest| rest.strip_suffix("\"></a>"))
+        {
+            anchors.push(id.to_string());
+        } else if let Some(c) = HEADING.captures(line).filter(|_| line.starts_with('#')) {
+            ids.unique(markdown_slug(&heading_text(&c[2])));
+        }
+    }
+    ids.0.extend(anchors);
+    ids.0
 }
 
 impl Writer {
     /// A line of the page, inside whichever containers are open.
     fn push(&mut self, line: &str) {
-        let mut line = line.trim_end().to_string();
+        self.push_code(line.trim_end());
+    }
+
+    /// A line of a code block, whose spaces at the end are part of the code.
+    fn push_code(&mut self, line: &str) {
+        let mut line = line.to_string();
         for container in self.containers.iter().rev() {
             if let Container::Quote(indent) = container {
                 let rest = line
                     .strip_prefix(indent.as_str())
                     .unwrap_or(line.trim_start());
-                line = format!("{indent}> {rest}").trim_end().to_string();
+                line = if rest.is_empty() {
+                    format!("{indent}>")
+                } else {
+                    format!("{indent}> {rest}")
+                };
             }
         }
         self.lines.push(line);
@@ -103,6 +227,8 @@ pub(crate) fn transform(ctx: &Context, path: &str, source: &str) -> Result<Strin
     let mut out = Writer {
         lines: vec![],
         containers: vec![],
+        site_ids: Ids::default(),
+        markdown_ids: Ids::default(),
     };
     write(ctx, path, &source, &scripts, &mut out)?;
     Ok(finish(out.lines))
@@ -160,10 +286,51 @@ fn opens(line: &str) -> Option<Fence> {
 
 fn closes(fence: &Fence, line: &str) -> bool {
     let run = if fence.marker == '`' { "```" } else { "~~~" };
+    // A fence ends in the block quote it began in: inside a plain fence,
+    // `> ```` is a line of the code.
+    let quotes = |prefix: &str| prefix.matches('>').count();
     line.contains(run)
         && FENCE.captures(line).is_some_and(|c| {
-            c[2].starts_with(fence.marker) && c[2].len() >= fence.len && c[3].trim().is_empty()
+            c[2].starts_with(fence.marker)
+                && c[2].len() >= fence.len
+                && c[3].trim().is_empty()
+                && quotes(&c[1]) == quotes(&fence.prefix)
         })
+}
+
+/// `line` without its HTML comments. `open` says a comment began on an
+/// earlier line and has not ended, and is set when one begins here and does
+/// not end. A `<!--` in a code span is text, as it is on the site.
+fn without_comments(line: &str, open: &mut bool) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    loop {
+        if *open {
+            match rest.split_once("-->") {
+                Some((_, after)) => {
+                    *open = false;
+                    rest = after;
+                }
+                None => return out,
+            }
+        }
+        let mut start = None;
+        let mut offset = 0;
+        for (text, code) in text_spans(rest) {
+            if !code && let Some(i) = text.find("<!--") {
+                start = Some(offset + i);
+                break;
+            }
+            offset += text.len();
+        }
+        let Some(start) = start else {
+            out.push_str(rest);
+            return out;
+        };
+        out.push_str(&rest[..start]);
+        rest = &rest[start + "<!--".len()..];
+        *open = true;
+    }
 }
 
 fn write(
@@ -182,14 +349,29 @@ fn write(
         if let Some(open) = &fence {
             if closes(open, line) {
                 fence = None;
+                out.push(line);
+            } else {
+                out.push_code(line);
             }
-            out.push(line);
             continue;
         }
-        if in_comment {
-            in_comment = !line.contains("-->");
-            continue;
-        }
+        let uncommented;
+        let line = if in_comment || line.contains("<!--") {
+            let continued = in_comment;
+            uncommented = without_comments(line, &mut in_comment);
+            // a line that held only a comment leaves no blank line behind
+            if uncommented.trim().is_empty() {
+                continue;
+            }
+            // what follows a comment from the line before starts the line
+            if continued {
+                uncommented.trim_start()
+            } else {
+                uncommented.as_str()
+            }
+        } else {
+            line
+        };
         if let Some(open) = opens(line) {
             let c = FENCE.captures(line).expect("opens matched");
             let info = c[3].trim();
@@ -214,16 +396,6 @@ fn write(
             continue;
         }
         let trimmed = line.trim();
-        if trimmed.starts_with("<!--") {
-            let rest = COMMENT.replace_all(trimmed, "");
-            if rest.trim().is_empty() {
-                continue;
-            }
-            if rest.starts_with("<!--") {
-                in_comment = true;
-                continue;
-            }
-        }
         // A `<div v-pre>` keeps Vue from reading `{{ }}` in what it wraps.
         if trimmed == "<div v-pre>" {
             v_pre_divs += 1;
@@ -231,6 +403,12 @@ fn write(
         }
         if trimmed == "</div>" && v_pre_divs > 0 {
             v_pre_divs -= 1;
+            continue;
+        }
+        if trimmed.starts_with('<')
+            && let Some(c) = ANCHOR.captures(trimmed)
+        {
+            out.push(&format!("<a id=\"{}\"></a>", &c[1]));
             continue;
         }
         let container = trimmed.starts_with(":::");
@@ -296,13 +474,27 @@ fn write(
             out.blank();
             continue;
         }
+        let heading = HEADING.captures(line).filter(|_| line.starts_with('#'));
         // A link's label can start on the line before, so look for its end.
-        if !line.contains(['<', '{']) && !line.contains("](") && !line.starts_with('[') {
+        if heading.is_none()
+            && !line.contains(['<', '{'])
+            && !line.contains("](")
+            && !line.starts_with('[')
+        {
             out.push(line);
             continue;
         }
-        let line = match HEADING_ID.captures(line).filter(|_| line.starts_with('#')) {
-            Some(c) => c[1].to_string(),
+        // The id links to this heading name: the one the page gives it, or
+        // the one the site makes from its text.
+        let site_id = heading.as_ref().map(|c| match c.get(3) {
+            Some(id) => {
+                out.site_ids.0.insert(id.as_str().to_string());
+                id.as_str().to_string()
+            }
+            None => out.site_ids.unique(site_slug(&heading_text(&c[2]))),
+        });
+        let line = match &heading {
+            Some(c) => format!("{} {}", &c[1], &c[2]),
             None => line.to_string(),
         };
         let line = if line.contains("v-pre") {
@@ -329,6 +521,15 @@ fn write(
             Some(c) => format!("{}{}{}", &c[1], ctx.links.rewrite(path, &c[2]), &c[3]),
             None => inline(ctx, path, &line),
         };
+        // A Markdown reader makes its own id from the text. Where that is not
+        // the id links use, an anchor keeps those links working.
+        if let Some(site_id) = site_id {
+            let text = heading_text(line.trim_start_matches('#'));
+            let markdown_id = out.markdown_ids.unique(markdown_slug(&text));
+            if site_id != markdown_id && !site_id.is_empty() {
+                out.push(&format!("<a id=\"{site_id}\"></a>"));
+            }
+        }
         out.push(&line);
     }
     out.containers.truncate(depth);
@@ -369,7 +570,6 @@ fn inline(ctx: &Context, path: &str, line: &str) -> String {
             }
             let mut text = text.to_string();
             if text.contains('<') {
-                text = COMMENT.replace_all(&text, "").into_owned();
                 text = BADGE.replace_all(&text, "($1)").into_owned();
                 text = HTML_LINK
                     .replace_all(&text, |c: &Captures| {
@@ -510,7 +710,6 @@ type = "Url"
             .into_iter()
             .map(String::from)
             .collect(),
-            assets: ["shims.png"].into_iter().map(String::from).collect(),
             absolute: false,
         };
         let settings = Settings::parse(SETTINGS).unwrap();
@@ -526,6 +725,47 @@ type = "Url"
 
     fn page(source: &str) -> String {
         md("faq.md", source).unwrap()
+    }
+
+    #[test]
+    fn a_heading_keeps_the_id_that_links_use() {
+        let source = "<span id=\"old-name\"></span>\n\n## The mise skill {#mise-skill}\n\n## `mise.toml`\n\n### Plain words\n\n### Plain words\n\n## New <Badge type=\"warning\" text=\"beta\" />\n\nSee [it](#mise-skill).\n";
+        let markdown = page(source);
+        assert_eq!(
+            markdown,
+            "<a id=\"old-name\"></a>\n\n<a id=\"mise-skill\"></a>\n## The mise skill\n\n<a id=\"mise-toml\"></a>\n## `mise.toml`\n\n### Plain words\n\n### Plain words\n\n<a id=\"new\"></a>\n## New (beta)\n\nSee [it](#mise-skill).\n"
+        );
+        let ids = section_ids(&markdown);
+        let expected = [
+            "old-name",
+            "mise-skill",
+            "the-mise-skill",
+            "mise-toml",
+            "misetoml",
+            "plain-words",
+            "plain-words-1",
+            "new",
+            "new-beta",
+        ];
+        assert_eq!(ids, expected.into_iter().map(String::from).collect());
+    }
+
+    #[test]
+    fn a_comment_goes_and_the_text_around_it_stays() {
+        let source = "Before <!-- note\nmore --> after.\n\n<!-- only\na comment -->\nNext `<!-- kept -->` line. <!-- a `span` in it --> End.\n";
+        assert_eq!(
+            page(source),
+            "Before\nafter.\n\nNext `<!-- kept -->` line.  End.\n"
+        );
+    }
+
+    #[test]
+    fn code_keeps_its_trailing_spaces_and_its_quoted_fences() {
+        let source = "```toml\na = \"\"\"x  \n> ```\n## Literal {#keep}\n\"\"\"\n```\n\n::: tip\n```sh\necho  \n```\n:::\n";
+        assert_eq!(
+            page(source),
+            "```toml\na = \"\"\"x  \n> ```\n## Literal {#keep}\n\"\"\"\n```\n\n> [!TIP]\n> ```sh\n> echo  \n> ```\n"
+        );
     }
 
     #[test]
@@ -557,7 +797,7 @@ type = "Url"
         let source = "::: tabs\n== VS Code\n\n![a](./shims.png)\n\n== IntelliJ\nText.\n:::\n";
         assert_eq!(
             page(source),
-            "**VS Code**\n\n![a](https://mise.jdx.dev/shims.png)\n\n**IntelliJ**\n\nText.\n"
+            "**VS Code**\n\n![a](https://raw.githubusercontent.com/jdx/mise/main/docs/shims.png)\n\n**IntelliJ**\n\nText.\n"
         );
     }
 
@@ -605,7 +845,7 @@ type = "Url"
     fn settings_are_written_out() {
         let out = page("# Node\n\n<Settings child=\"node\" :level=\"3\" />\n\nAfter.\n");
         assert!(out.starts_with("# Node\n\nSet these under `[settings]` in a config file, with [`mise settings set`](cli/settings/set.md)"), "{out}");
-        assert!(out.contains("\n\n### `node.mirror_url`\n\nWhere to download node from.\n\n- Type: `URL`\n- Default: unset\n\nSee [the node page](lang/node.md).\n\nAfter.\n"), "{out}");
+        assert!(out.contains("\n\n<a id=\"node.mirror_url\"></a>\n### `node.mirror_url`\n\nWhere to download node from.\n\n- Type: `URL`\n- Default: unset\n\nSee [the node page](lang/node.md).\n\nAfter.\n"), "{out}");
     }
 
     #[test]

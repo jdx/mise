@@ -5,13 +5,13 @@ and `<list>[].<key>` is a key of each table in a list.
 
 Type: `table`
 
-commands that intercept a binary name before delegating to the active toolset
+commands that intercept a binary name before delegating to the active toolset.
 
-- `wrappers.<command>` (`string | table`): command to run
-- `wrappers.<command>.command` (`string`): command to run
-- `wrappers.<command>.args` (`string[]`): arguments inserted before the intercepted command's arguments
-- `wrappers.<command>.env` (`table`): environment variables set for the wrapper
-- `wrappers.<command>.env.<NAME>` (`string`): value of this environment variable
+- `wrappers.<command>` (`string | table`): command to run.
+- `wrappers.<command>.command` (`string`): command to run.
+- `wrappers.<command>.args` (`string[]`): arguments inserted before the intercepted command's arguments.
+- `wrappers.<command>.env` (`table`): environment variables set for the wrapper.
+- `wrappers.<command>.env.<NAME>` (`string`): value of this environment variable.
 
 ## Examples
 

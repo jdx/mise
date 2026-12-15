@@ -39,7 +39,7 @@ mise settings --local jobs=4
 mise tasks add lint -- cargo clippy
 ```
 
-By default they write the shared `mise.toml`. `mise.local.toml` holds one person's overrides and is not committed, so write there only when asked: `mise use --env local node@25`.
+By default they write the shared `mise.toml`. `mise.local.toml` holds one person's overrides and is not committed, so write there only when asked: `mise use --env local node@25`. `mise unuse` is the exception: it edits the first config that declares the tool, which can be `mise.local.toml`, so name the file when that matters: `mise unuse --path mise.toml node`.
 
 ## Rules that are easy to guess wrong
 
@@ -69,7 +69,7 @@ run = "./scripts/deploy --region {{ vars.region }}"
 - Never edit `mise.lock` by hand. `mise lock` writes it.
 - `enter`, `leave` and `cd` hooks and `[[watch_files]]` run only in a shell with `mise activate`. They do not run for the commands you run or in CI; use a task or a `postinstall` hook for those.
 - A file task must be executable, or mise does not list it.
-- Your shell probably has no activation, so a project's tools may not be on `PATH`. `mise exec -- <command>` and `mise run <task>` always use the project's tools and `[env]`, and install what is missing first.
+- Your shell probably has no activation, so a project's tools may not be on `PATH`. `mise exec -- <command>` and `mise run <task>` use the project's tools and `[env]`, and install what is missing first unless the `auto_install` setting or the one for that command (`exec_auto_install`, `task.run_auto_install`) is off. A missing tool is then not an error: the command runs whatever `PATH` has, so check `mise ls --current` for `(missing)` before you trust the version that ran.
 
 ## Check your change
 

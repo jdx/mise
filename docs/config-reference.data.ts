@@ -424,9 +424,28 @@ export function referenceMarkdown(keys: Key[]): Map<string, string> {
     ]
       .filter(Boolean)
       .join(", ");
+  // A placeholder such as <name> is an HTML tag to a Markdown reader, which
+  // drops it, so the word it is in is written as code. A code span stays as it is.
+  const literal = (text: string) =>
+    text
+      .split(/(`[^`]*`)/)
+      .map((part, i) =>
+        i % 2
+          ? part
+          : part.replace(/\S*<[A-Za-z][^>\s]*>\S*/g, (word) => {
+              const start = word.match(/^\(+/)?.[0] ?? "";
+              const end = word.match(/[,.;:)]+$/)?.[0] ?? "";
+              const code = word.slice(start.length, word.length - end.length);
+              return `${start}\`${code}\`${end}`;
+            }),
+      )
+      .join("");
+  // What follows a description starts a sentence of its own.
+  const sentence = (text: string) =>
+    !text || /[.!?:]$/.test(text) ? text : `${text}.`;
   const details = (key: Key) =>
     [
-      key.description,
+      sentence(literal(key.description)),
       key.choices.length > 0 &&
         `Choices: ${key.choices.map((c) => `\`${c}\``).join(", ")}.`,
       key.default && `Default: \`${key.default}\`.`,
@@ -482,7 +501,7 @@ and \`<list>[].<key>\` is a key of each table in a list.`;
       key.count > 0 && `(${key.count === 1 ? "1 key" : `${key.count} keys`})`;
     const summary = [
       [
-        key.description.split("\n")[0],
+        literal(key.description.split("\n")[0]),
         key.sameAs && `same keys as \`${key.sameAs}\``,
       ]
         .filter(Boolean)

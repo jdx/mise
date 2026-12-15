@@ -16,6 +16,7 @@ use eyre::{Result, eyre};
 
 use super::Skill;
 use crate::config::Settings;
+use crate::lock_file::LockFile;
 use crate::{dirs, file};
 
 /// The name of the skill, and of the tool `mise skills ls` says it belongs to.
@@ -67,6 +68,11 @@ fn skills_in(root: &Path) -> Vec<Skill> {
         dirs: vec![],
         excluded: vec![],
     }]
+}
+
+/// Whether `skill` is mise's own, not one a tool ships or a config declares.
+pub(super) fn is_builtin(skill: &Skill) -> bool {
+    skill.path.starts_with(store_dir())
 }
 
 /// Bring a built-in skill that was written before up to date with this mise.
@@ -123,10 +129,25 @@ fn field(rest: &mut &[u8]) -> Result<String> {
 /// The files are not synced one by one: that is a journal commit for each of
 /// a few hundred files, which took minutes on a busy disk. The stamp is
 /// written last and is synced, so a write that was interrupted is done again.
+///
+/// Two versions of mise can share this directory, and each removes the files
+/// the other has that it lacks. A lock is held from the check of the stamp to
+/// the new stamp, so one finishes before the other starts, and the stamp is
+/// gone while the files change: a write that stopped halfway leaves no stamp
+/// for either version to trust.
 fn write(dir: &Path) -> Result<()> {
     let stamp = dir.join(STAMP_FILE);
-    if std::fs::read_to_string(&stamp).is_ok_and(|on_disk| on_disk == STAMP) {
+    let current = || std::fs::read_to_string(&stamp).is_ok_and(|on_disk| on_disk == STAMP);
+    if current() {
         return Ok(());
+    }
+    let _lock = LockFile::new(dir).lock()?;
+    // another mise of this version may have written it while this one waited
+    if current() {
+        return Ok(());
+    }
+    if stamp.exists() {
+        file::remove_file(&stamp)?;
     }
     let files = files()?;
     let mut kept = BTreeSet::new();
@@ -274,6 +295,40 @@ mod tests {
             std::fs::read_to_string(skill.path.join(STAMP_FILE)).unwrap(),
             STAMP
         );
+    }
+
+    #[test]
+    fn a_copy_whose_write_stopped_halfway_is_written_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(NAME);
+        write(&dir).unwrap();
+        // what a write leaves that removed the stamp and then stopped
+        std::fs::remove_file(dir.join(STAMP_FILE)).unwrap();
+        std::fs::write(dir.join("SKILL.md"), "half").unwrap();
+        write(&dir).unwrap();
+        let skill = std::fs::read_to_string(dir.join("SKILL.md")).unwrap();
+        assert!(skill.starts_with("---\nname: mise\n"), "{skill}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(STAMP_FILE)).unwrap(),
+            STAMP
+        );
+    }
+
+    #[test]
+    fn only_the_skill_in_the_store_is_mises_own() {
+        let skill = |path: PathBuf| Skill {
+            name: NAME.to_string(),
+            tool: NAME.to_string(),
+            version: "1".to_string(),
+            path,
+            local: false,
+            dirs: vec![],
+            excluded: vec![],
+        };
+        assert!(is_builtin(&skill(store_dir().join(NAME))));
+        assert!(!is_builtin(&skill(
+            dirs::INSTALLS.join("mise/1/skills/mise")
+        )));
     }
 
     #[test]

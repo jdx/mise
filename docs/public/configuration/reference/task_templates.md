@@ -5,59 +5,59 @@ and `<list>[].<key>` is a key of each table in a list.
 
 Type: `table`
 
-task templates that can be extended by tasks via extends
+task templates that can be extended by tasks via extends.
 
-- `task_templates.<name>` (`table`): task template that can be extended by tasks
-- `task_templates.<name>.alias` (`string | string[]`): alias for this task
-- `task_templates.<name>.confirm` (`string | table`): prompt to answer before this task's own command runs, after its dependencies Same keys as `tasks.<name>.confirm`, in [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md).
-- `task_templates.<name>.depends` (`string | (string | string[] | table)[] | table`): tasks that must finish before this task runs Same keys as `tasks.<name>.depends`, in [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md).
-- `task_templates.<name>.daemons` (`boolean | string | string[]`, experimental): project daemons that must be running and ready before this task runs
-- `task_templates.<name>.depends_post` (`string | (string | string[] | table)[] | table`): tasks to run after this task finishes Same keys as `tasks.<name>.depends`, in [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md).
-- `task_templates.<name>.wait_for` (`string | (string | string[] | table)[] | table`): tasks to wait for if they are already scheduled, without adding them to the run Same keys as `tasks.<name>.depends`, in [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md).
-- `task_templates.<name>.description` (`string`): description of task
+- `task_templates.<name>` (`table`): task template that can be extended by tasks.
+- `task_templates.<name>.alias` (`string | string[]`): alias for this task.
+- `task_templates.<name>.confirm` (`string | table`): prompt to answer before this task's own command runs, after its dependencies. Same keys as `tasks.<name>.confirm`, in [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md).
+- `task_templates.<name>.depends` (`string | (string | string[] | table)[] | table`): tasks that must finish before this task runs. Same keys as `tasks.<name>.depends`, in [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md).
+- `task_templates.<name>.daemons` (`boolean | string | string[]`, experimental): project daemons that must be running and ready before this task runs.
+- `task_templates.<name>.depends_post` (`string | (string | string[] | table)[] | table`): tasks to run after this task finishes. Same keys as `tasks.<name>.depends`, in [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md).
+- `task_templates.<name>.wait_for` (`string | (string | string[] | table)[] | table`): tasks to wait for if they are already scheduled, without adding them to the run. Same keys as `tasks.<name>.depends`, in [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md).
+- `task_templates.<name>.description` (`string`): description of task.
 - `task_templates.<name>.tags` (`string | string[]`)
-- `task_templates.<name>.dir` (`string`): directory to run script in, default is the project's base directory Default: `"{{ config_root }}"`.
-- `task_templates.<name>.env` (`table`): environment variables Same keys as `env`, in [`env`](https://mise.jdx.dev/configuration/reference/env.md).
-- `task_templates.<name>.vars` (`table`): variables to set Same keys as `vars`, in [`vars`](https://mise.jdx.dev/configuration/reference/vars.md).
-- `task_templates.<name>.tools` (`table`): tools to install/activate before running this task Same keys as `tasks.<name>.tools`, in [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md).
-- `task_templates.<name>.matrix` (`table`, experimental): run the task once per combination of these tool versions, e.g. `{ node = ["20", "22"] }`
+- `task_templates.<name>.dir` (`string`): directory to run script in, default is the project's base directory. Default: `"{{ config_root }}"`.
+- `task_templates.<name>.env` (`table`): environment variables. Same keys as `env`, in [`env`](https://mise.jdx.dev/configuration/reference/env.md).
+- `task_templates.<name>.vars` (`table`): variables to set. Same keys as `vars`, in [`vars`](https://mise.jdx.dev/configuration/reference/vars.md).
+- `task_templates.<name>.tools` (`table`): tools to install/activate before running this task. Same keys as `tasks.<name>.tools`, in [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md).
+- `task_templates.<name>.matrix` (`table`, experimental): run the task once per combination of these tool versions, e.g. `{ node = ["20", "22"] }`.
 - `task_templates.<name>.matrix.<key>` (`string[]`)
-- `task_templates.<name>.outputs` (`string[] | string | table`): files or directories this task creates; compared with `sources` to skip the task when it is up to date
-- `task_templates.<name>.outputs.auto` (`boolean`): automatically touch an internal tracked file instead of specifying outputs; `false` is the same as leaving `outputs` unset
-- `task_templates.<name>.cache` (`table`, experimental): local artifact cache for declared task outputs Same keys as `tasks.<name>.cache`, in [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md).
-- `task_templates.<name>.rust_cache` (`boolean | table`, deprecated): deprecated no-op; use mbx for Rust action caching instead: https://mr-boxington.jdx.dev/getting-started
-- `task_templates.<name>.rust_cache.enabled` (`boolean`, deprecated): deprecated no-op Default: `true`.
-- `task_templates.<name>.rust_cache.verify` (`boolean`, deprecated): deprecated no-op Default: `false`.
+- `task_templates.<name>.outputs` (`string[] | string | table`): files or directories this task creates; compared with `sources` to skip the task when it is up to date.
+- `task_templates.<name>.outputs.auto` (`boolean`): automatically touch an internal tracked file instead of specifying outputs; `false` is the same as leaving `outputs` unset.
+- `task_templates.<name>.cache` (`table`, experimental): local artifact cache for declared task outputs. Same keys as `tasks.<name>.cache`, in [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md).
+- `task_templates.<name>.rust_cache` (`boolean | table`, deprecated): deprecated no-op; use mbx for Rust action caching instead: https://mr-boxington.jdx.dev/getting-started.
+- `task_templates.<name>.rust_cache.enabled` (`boolean`, deprecated): deprecated no-op. Default: `true`.
+- `task_templates.<name>.rust_cache.verify` (`boolean`, deprecated): deprecated no-op. Default: `false`.
 - `task_templates.<name>.output` (`string`): output style for this task (prefix, interleave, keep-order, replacing, summary, timed, quiet, silent). Independent of the quiet/silent verbosity fields. Choices: `"prefix"`, `"interleave"`, `"keep-order"`, `"replacing"`, `"summary"`, `"timed"`, `"quiet"`, `"silent"`.
-- `task_templates.<name>.silent` (`boolean | string`): suppress all output for this task Choices: `"stdout"`, `"stderr"`. Default: `false`.
-- `task_templates.<name>.run` (`string | table | (string | table)[]`): script to run Same keys as `tasks.<name>.run`, in [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md).
-- `task_templates.<name>.run_windows` (`string | table | (string | table)[]`): script to run Same keys as `tasks.<name>.run`, in [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md).
-- `task_templates.<name>.file` (`string`): Execute an external script
-- `task_templates.<name>.sources` (`string[] | string`): files this task reads; mise skips the task when none changed since its outputs were written
-- `task_templates.<name>.shard` (`string[] | string`, experimental): files `mise run --shard` splits between shards; each shard's task gets its share in `MISE_SHARD_FILES`
-- `task_templates.<name>.watch` (`table`): options used by `mise watch` for this task
-- `task_templates.<name>.watch.no_vcs_ignore` (`boolean`): do not load VCS ignore files such as `.gitignore` when watching this task Default: `false`.
-- `task_templates.<name>.shell` (`string`): specify a shell command to run the script with, or "mise" for the built-in shell
-- `task_templates.<name>.usage` (`string`): Specify usage (https://usage.jdx.dev/) specs for the task
-- `task_templates.<name>.timeout` (`string`): timeout for this task
-- `task_templates.<name>.retry` (`integer`, experimental): how many times to run the task's commands again after they fail; a task that fails and then passes is reported as flaky
-- `task_templates.<name>.lock` (`boolean | string | table | (string | table)[]`): resources this task holds while its commands run, so runs that need the same one wait their turn
-- `task_templates.<name>.lock.name` (`string`): a lock name shared by every task on this machine that names it
-- `task_templates.<name>.lock.count` (`integer`): how many of the lock's slots the task holds while it runs; `task.lock_pools` sets how many slots the lock has, one unless it says more, and a count above that is lowered to it
-- `task_templates.<name>.lock.if_pool` (`boolean`): take the lock only on a machine whose `task.lock_pools` declares this name, so a project can join a pool where one exists without serializing runs where none does; the default is to take it everywhere
-- `task_templates.<name>.skip_if` (`string`): shell command checked before the task runs; if it exits 0, the task is skipped and counts as successful
-- `task_templates.<name>.deny_all` (`boolean`): block reads, writes, network, and env vars Default: `false`.
-- `task_templates.<name>.deny_read` (`boolean`): block filesystem reads Default: `false`.
-- `task_templates.<name>.deny_write` (`boolean`): block all filesystem writes Default: `false`.
-- `task_templates.<name>.deny_net` (`boolean`): block all network access Default: `false`.
-- `task_templates.<name>.deny_env` (`boolean`): block env var inheritance Default: `false`.
-- `task_templates.<name>.deny_unix` (`boolean`): block connections to Unix sockets outside the sandbox; Linux 7.1 or later Default: `false`.
-- `task_templates.<name>.allow_read` (`string[]`): allow reads from specific paths
-- `task_templates.<name>.allow_write` (`string[]`): allow writes to specific paths
-- `task_templates.<name>.allow_net` (`string[]`): allow network to specific hosts; not supported yet, so Linux and macOS reject it
-- `task_templates.<name>.allow_unix` (`string[]`): allow connections to the Unix sockets at specific paths (implies deny_unix); Linux 7.1 or later
-- `task_templates.<name>.allow_env` (`string[]`): allow specific env vars through
-- `task_templates.<name>.pass_through_env` (`string[]`, experimental): ambient env vars preserved under environment denial without affecting the task cache key
+- `task_templates.<name>.silent` (`boolean | string`): suppress all output for this task. Choices: `"stdout"`, `"stderr"`. Default: `false`.
+- `task_templates.<name>.run` (`string | table | (string | table)[]`): script to run. Same keys as `tasks.<name>.run`, in [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md).
+- `task_templates.<name>.run_windows` (`string | table | (string | table)[]`): script to run. Same keys as `tasks.<name>.run`, in [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md).
+- `task_templates.<name>.file` (`string`): Execute an external script.
+- `task_templates.<name>.sources` (`string[] | string`): files this task reads; mise skips the task when none changed since its outputs were written.
+- `task_templates.<name>.shard` (`string[] | string`, experimental): files `mise run --shard` splits between shards; each shard's task gets its share in `MISE_SHARD_FILES`.
+- `task_templates.<name>.watch` (`table`): options used by `mise watch` for this task.
+- `task_templates.<name>.watch.no_vcs_ignore` (`boolean`): do not load VCS ignore files such as `.gitignore` when watching this task. Default: `false`.
+- `task_templates.<name>.shell` (`string`): specify a shell command to run the script with, or "mise" for the built-in shell.
+- `task_templates.<name>.usage` (`string`): Specify usage (https://usage.jdx.dev/) specs for the task.
+- `task_templates.<name>.timeout` (`string`): timeout for this task.
+- `task_templates.<name>.retry` (`integer`, experimental): how many times to run the task's commands again after they fail; a task that fails and then passes is reported as flaky.
+- `task_templates.<name>.lock` (`boolean | string | table | (string | table)[]`): resources this task holds while its commands run, so runs that need the same one wait their turn.
+- `task_templates.<name>.lock.name` (`string`): a lock name shared by every task on this machine that names it.
+- `task_templates.<name>.lock.count` (`integer`): how many of the lock's slots the task holds while it runs; `task.lock_pools` sets how many slots the lock has, one unless it says more, and a count above that is lowered to it.
+- `task_templates.<name>.lock.if_pool` (`boolean`): take the lock only on a machine whose `task.lock_pools` declares this name, so a project can join a pool where one exists without serializing runs where none does; the default is to take it everywhere.
+- `task_templates.<name>.skip_if` (`string`): shell command checked before the task runs; if it exits 0, the task is skipped and counts as successful.
+- `task_templates.<name>.deny_all` (`boolean`): block reads, writes, network, and env vars. Default: `false`.
+- `task_templates.<name>.deny_read` (`boolean`): block filesystem reads. Default: `false`.
+- `task_templates.<name>.deny_write` (`boolean`): block all filesystem writes. Default: `false`.
+- `task_templates.<name>.deny_net` (`boolean`): block all network access. Default: `false`.
+- `task_templates.<name>.deny_env` (`boolean`): block env var inheritance. Default: `false`.
+- `task_templates.<name>.deny_unix` (`boolean`): block connections to Unix sockets outside the sandbox; Linux 7.1 or later. Default: `false`.
+- `task_templates.<name>.allow_read` (`string[]`): allow reads from specific paths.
+- `task_templates.<name>.allow_write` (`string[]`): allow writes to specific paths.
+- `task_templates.<name>.allow_net` (`string[]`): allow network to specific hosts; not supported yet, so Linux and macOS reject it.
+- `task_templates.<name>.allow_unix` (`string[]`): allow connections to the Unix sockets at specific paths (implies deny_unix); Linux 7.1 or later.
+- `task_templates.<name>.allow_env` (`string[]`): allow specific env vars through.
+- `task_templates.<name>.pass_through_env` (`string[]`, experimental): ambient env vars preserved under environment denial without affecting the task cache key.
 
 ## Examples
 
@@ -118,21 +118,19 @@ run = "dropdb app && createdb app"
 ### `task_templates.<name>.depends`
 
 ```toml
-[task_templates.build]
-run = "cargo build"
-
-[task_templates.lint]
-run = "cargo clippy"
-
-# `mise run test` runs build and lint (in parallel) first
-[task_templates.test]
+[task_templates.cargo-test]
 depends = ["build", "lint"]
 run = "cargo test"
 
-# arguments and environment can be passed to a dependency
-[task_templates.release]
-depends = [{ task = "build", args = ["--release"], env = { CARGO_INCREMENTAL = "0" } }]
-run = "cargo publish"
+[tasks.build]
+run = "cargo build"
+
+[tasks.lint]
+run = "cargo clippy"
+
+# `mise run test` runs build and lint (in parallel) first
+[tasks.test]
+extends = "cargo-test"
 ```
 
 ### `task_templates.<name>.daemons`
@@ -152,25 +150,31 @@ run = "npm run dev"
 ### `task_templates.<name>.depends_post`
 
 ```toml
-# `mise run build` also runs notify afterwards
-[task_templates.build]
+[task_templates.cargo-build]
 run = "cargo build"
 depends_post = ["notify"]
 
-[task_templates.notify]
+[tasks.notify]
 run = "echo build finished"
+
+# `mise run build` also runs notify afterwards
+[tasks.build]
+extends = "cargo-build"
 ```
 
 ### `task_templates.<name>.wait_for`
 
 ```toml
-# lint is not required, but if it is part of the run, build waits for it
-[task_templates.build]
+[task_templates.cargo-build]
 run = "cargo build"
 wait_for = ["lint"]
 
-[task_templates.lint]
+[tasks.lint]
 run = "cargo clippy"
+
+# lint is not required, but if it is part of the run, build waits for it
+[tasks.build]
+extends = "cargo-build"
 ```
 
 ### `task_templates.<name>.description`

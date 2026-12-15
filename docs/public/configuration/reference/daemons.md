@@ -9,26 +9,26 @@ Project daemons: custom pitchfork commands or managed presets.
 
 - `daemons.<name>` (`string | table`): A daemon: a version request for the preset of the same name, or a table describing a custom command, task, preset, another project's daemon, or a shared provider.
 - `daemons.<name>.run` (`string`): Shell command for the daemon's long-running process.; or Shell command that replaces the preset's command.
-- `daemons.<name>.init` (`string | string[]`): idempotent setup commands run before the daemon's long-running process
+- `daemons.<name>.init` (`string | string[]`): idempotent setup commands run before the daemon's long-running process.
 - `daemons.<name>.mise` (`boolean`): false runs the process and its setup without the project's tool environment.; or false runs the daemon's setup steps and probes without the project's tool environment; the task itself always runs through `mise run`.; or false runs setup commands and readiness checks without the project's tool environment.
-- `daemons.<name>.port` (`integer | string | "auto" | table | integer[]`): A fixed port, or "auto" to derive one from the project root so the primary checkout keeps the base port and each linked git worktree gets its own.
+- `daemons.<name>.port` (`integer | "auto" | table | integer[]`): A fixed port, or "auto" to derive one from the project root so the primary checkout keeps the base port and each linked git worktree gets its own.
 - `daemons.<name>.port.auto` (`true`): Enable per-worktree port allocation.
 - `daemons.<name>.port.base` (`integer`): Port used by the primary checkout. Defaults to the preset's port; required for custom daemons.
 - `daemons.<name>.port.stride` (`integer`): Distance between consecutive worktree slots. Defaults to 1.
-- `daemons.<name>.ports` (`table`): More named ports, each exported as <NAME>_<PORT>_PORT and moved by the same worktree slot as `port`.; or Overrides for the preset's additional named ports.; or More published ports by name, each exported as <NAME>_<PORT>_PORT.
+- `daemons.<name>.ports` (`table`): More named ports, each exported as `<NAME>_<PORT>_PORT` and moved by the same worktree slot as `port`.; or Overrides for the preset's additional named ports.; or More published ports by name, each exported as `<NAME>_<PORT>_PORT`.
 - `daemons.<name>.ports.<key>` (`integer | table`): Port for this named port of the daemon: a fixed port, or an allocation that gives each linked git worktree its own.
 - `daemons.<name>.ports.<key>.auto` (`true`): Enable per-worktree allocation of this named port.; or Enable per-worktree port allocation, instead of a fixed host port.
 - `daemons.<name>.ports.<key>.base` (`integer`): Port used by the primary checkout.; or Port used by the primary checkout. Defaults to the preset's default for this port; independent of the daemon's own `port`.; or Host port used by the primary checkout. Defaults to the container port.
 - `daemons.<name>.ports.<key>.stride` (`integer`): Distance between consecutive worktree slots. Defaults to 1.
 - `daemons.<name>.ports.<key>.container` (`integer`): Port the container listens on.
 - `daemons.<name>.ports.<key>.host` (`integer`): Fixed host port. Defaults to the container port.
-- `daemons.<name>.proxy` (`string | boolean`): Hostname label the reverse proxy routes to this daemon, false to opt out, or true to use the daemon's name. Only a daemon with a port is routed. The hostname is <proxy>.<worktree>.<project>.<tld> in a linked git worktree and <proxy>.<project>.<tld> in the primary checkout.
+- `daemons.<name>.proxy` (`string | boolean`): Hostname label the reverse proxy routes to this daemon, false to opt out, or true to use the daemon's name. Only a daemon with a port is routed. The hostname is `<proxy>.<worktree>.<project>.<tld>` in a linked git worktree and `<proxy>.<project>.<tld>` in the primary checkout.
 - `daemons.<name>.proxy_tls` (`string`): Whether the proxy terminates TLS for this daemon or passes the connection through to it. Choices: `"terminate"`, `"passthrough"`.
 - `daemons.<name>.proxy_idle_timeout` (`string | boolean`): Stop this daemon after this long without proxy traffic when the proxy started it, for example "30m". false exempts it from idle shutdown even when pitchfork's proxy.idle_timeout is set; "0" does the same. Idle shutdown is off unless this or pitchfork's proxy.idle_timeout is set, and a daemon started with `mise daemons start` is never stopped for inactivity. Requires pitchfork 2.27.0. Choices: `false`.
-- `daemons.<name>.url` (`string`): URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as <NAME>_URL and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later.
+- `daemons.<name>.url` (`string`): URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as `<NAME>_URL` and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later.
 - `daemons.<name>.main_checkout` (`boolean`): In a linked Git worktree, use the daemon this project declares in the repository's main checkout instead of running one per worktree: the same process, port and data. A worktree of a bare repository has no main checkout and runs its own.
-- `daemons.<name>.task` (`string`): mise task run as this daemon's long-running process
-- `daemons.<name>.args` (`string[]`): arguments passed to the task after `--`
+- `daemons.<name>.task` (`string`): mise task run as this daemon's long-running process.
+- `daemons.<name>.args` (`string[]`): arguments passed to the task after `--`.
 - `daemons.<name>.data_dir` (`string`): Persistent preset data directory, relative to the declaring project root or absolute. Defaults to mise state storage.; or Host directory mounted at data_mount, relative to the declaring project root or absolute. Defaults to mise state storage.
 - `daemons.<name>.preset` (`string`): Service preset that supplies the daemon's command, port and data directory. Choices: `"cockroachdb"`, `"nats"`, `"postgres"`, `"redis"`, `"spicedb"`.
 - `daemons.<name>.version` (`string`): Version request for the preset's tool.

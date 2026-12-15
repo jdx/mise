@@ -861,12 +861,16 @@ impl Install {
                 )
             })
         };
-        // With nothing to install, no install syncs the skills,
-        // or once the last `[skills]` entry has gone, prunes its link.
+        // With nothing to install, no install syncs the skills, links mise's
+        // own, or once the last `[skills]` entry has gone, prunes its link.
         let settings = Settings::get();
         let prunes = settings.skills.auto_sync && settings.skills.prune;
-        if !has_work && (skills.declared || prunes) && !self.is_dry_run() {
-            crate::skills::auto_sync_skills(&install_config).await;
+        if !has_work && !self.is_dry_run() {
+            if skills.declared || prunes || crate::skills::auto_syncs_builtin() {
+                crate::skills::auto_sync_skills(&install_config).await;
+            } else {
+                crate::skills::refresh_builtin();
+            }
         }
         if self.is_dry_run() {
             if self.dry_run_code

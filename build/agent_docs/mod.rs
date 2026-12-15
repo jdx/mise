@@ -13,12 +13,14 @@
 //! Both include this directory with `#[path]`, so it uses only what both have:
 //! `regex` and `toml`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 mod links;
 mod page;
+#[cfg(test)]
+pub(crate) use page::{prose_text, section_ids};
 mod settings;
 
 /// Where the docs are published.
@@ -40,7 +42,6 @@ pub(crate) struct Page {
 pub(crate) fn render(root: &Path, absolute: bool) -> Result<Vec<Page>, String> {
     let docs = root.join("docs");
     let mut sources: BTreeMap<String, PathBuf> = BTreeMap::new();
-    let mut assets = BTreeSet::new();
     for (path, file) in walk(&docs, "")? {
         // The home page is a layout of components, and the README is for
         // people who edit the docs.
@@ -49,8 +50,6 @@ pub(crate) fn render(root: &Path, absolute: bool) -> Result<Vec<Page>, String> {
         }
         if path.ends_with(".md") {
             sources.insert(path, file);
-        } else {
-            assets.insert(path);
         }
     }
     // A Markdown file under `public/` is served as it is. The docs tooling
@@ -59,15 +58,12 @@ pub(crate) fn render(root: &Path, absolute: bool) -> Result<Vec<Page>, String> {
     for (path, file) in walk(&docs.join("public"), "")? {
         if path.ends_with(".md") {
             sources.insert(path, file);
-        } else {
-            assets.insert(path);
         }
     }
     sources.insert("index.md".to_string(), root.join(INDEX));
 
     let links = links::Links {
         pages: sources.keys().cloned().collect(),
-        assets,
         absolute,
     };
     let settings = settings::Settings::parse(&read(&root.join("settings.toml"))?)?;
@@ -83,18 +79,20 @@ pub(crate) fn render(root: &Path, absolute: bool) -> Result<Vec<Page>, String> {
     let index = pages.remove("index.md").expect("the index is a source");
     let mut ordered = vec![];
     let site = format!("{SITE}/");
-    for target in index
-        .split("](")
-        .skip(1)
-        .filter_map(|s| s.split(')').next())
-    {
-        let target = target.strip_prefix(&site).unwrap_or(target);
-        if target.ends_with(".md") && !links.pages.contains(target) {
-            return Err(format!(
-                "{INDEX} links to {target}, which is not a page: run `mise run render:llms`"
-            ));
-        }
-        if let Some((path, text)) = pages.remove_entry(target) {
+    let targets = |text: &str| -> Vec<String> {
+        text.split("](")
+            .skip(1)
+            .filter_map(|s| s.split(')').next())
+            .map(|target| target.strip_prefix(&site).unwrap_or(target).to_string())
+            .collect()
+    };
+    // The order is that of the entries, each a list item that starts with its
+    // link. A page that an entry's description mentions keeps its own place.
+    for entry in index.lines().filter(|line| line.starts_with("- [")) {
+        let page = targets(entry)
+            .first()
+            .and_then(|target| pages.remove_entry(target));
+        if let Some((path, text)) = page {
             ordered.push(Page { path, text });
         }
     }
@@ -105,6 +103,26 @@ pub(crate) fn render(root: &Path, absolute: bool) -> Result<Vec<Page>, String> {
     out.extend(ordered);
     out.extend(pages.into_iter().map(|(path, text)| Page { path, text }));
     Ok(out)
+}
+
+/// What is wrong with the index, if it was written before a page moved or
+/// went: it links to a page that is not there. `render` does not fail on it,
+/// because `mise run render:llms`, which writes the index again, builds mise
+/// first, and that build renders these pages.
+pub(crate) fn stale_index(pages: &[Page]) -> Option<String> {
+    let (index, rest) = pages.split_first()?;
+    let site = format!("{SITE}/");
+    index
+        .text
+        .split("](")
+        .skip(1)
+        .filter_map(|s| s.split(')').next())
+        .map(|target| target.strip_prefix(&site).unwrap_or(target))
+        .filter(|target| target.ends_with(".md") && !target.contains("://"))
+        .find(|target| !rest.iter().any(|page| page.path == *target))
+        .map(|target| {
+            format!("{INDEX} links to {target}, which is not a page: run `mise run render:llms`")
+        })
 }
 
 fn read(file: &Path) -> Result<String, String> {

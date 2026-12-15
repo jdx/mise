@@ -428,6 +428,20 @@ pub async fn scoped_skills(config: &Arc<Config>, scope: SkillsScope) -> Result<D
     }
 }
 
+/// Whether `skills.auto_sync` links a skill that depends on no tool or
+/// `[skills]` entry: mise's own. An install with nothing to install has it to
+/// link all the same.
+pub fn auto_syncs_builtin() -> bool {
+    let settings = Settings::get();
+    settings.skills.auto_sync && settings.skills.builtin
+}
+
+/// Bring mise's own skill, if it was written before, up to date with this
+/// mise, so the links to it show this version's docs after an upgrade.
+pub fn refresh_builtin() {
+    builtin::refresh();
+}
+
 /// With `skills.auto_sync` on, link the active tools' skills into the
 /// project after an install or a version change, and the global tools' skills
 /// into the home directory. Nothing fails an install here: a problem is
@@ -584,12 +598,16 @@ async fn auto_sync_into(config: &Arc<Config>, target: &SkillsTarget, scope: Skil
             // Declared skills depend on no tool, so they are linked even when
             // the tools' cannot be listed. Nothing is pruned then.
             Err(err) => {
-                let declared = declared::skills(config, scope)?;
-                if declared.found.is_empty() {
+                let mut known = declared::skills(config, scope)?;
+                // mise's own skill depends on no tool either
+                if scope != SkillsScope::Project {
+                    known.append_builtin(builtin::skills());
+                }
+                if known.found.is_empty() {
                     return Err(err);
                 }
                 warn!("could not list the skills of the tools: {err:#}");
-                (declared, false)
+                (known, false)
             }
         };
         // Reported, not warned: this runs after every install, and a skill
@@ -645,7 +663,8 @@ async fn hint_skills(config: &Arc<Config>, scope: SkillsScope) {
     let Ok(skills) = skills else {
         return;
     };
-    if skills.found.is_empty() {
+    // mise's own skill is always there, so it is no news after an install
+    if skills.found.iter().all(builtin::is_builtin) {
         return;
     }
     hint!(

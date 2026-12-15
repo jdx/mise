@@ -5,4 +5,4 @@ and `<list>[].<key>` is a key of each table in a list.
 
 Type: `table`, deprecated
 
-custom shorthands Same keys as `tool_alias`, in [`tool_alias`](https://mise.jdx.dev/configuration/reference/tool_alias.md).
+custom shorthands. Same keys as `tool_alias`, in [`tool_alias`](https://mise.jdx.dev/configuration/reference/tool_alias.md).

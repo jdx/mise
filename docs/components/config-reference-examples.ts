@@ -661,6 +661,47 @@ run = "npm ci && npm run {{ vars.script }}"
 extends = "node-ci"
 vars = { script = "test" }
 `,
+  // A template's dependencies are tasks, and a template is not a task itself, so these
+  // show a task that extends the template next to the tasks it names.
+  "task_templates.<name>.depends": toml`
+[task_templates.cargo-test]
+depends = ["build", "lint"]
+run = "cargo test"
+
+[tasks.build]
+run = "cargo build"
+
+[tasks.lint]
+run = "cargo clippy"
+
+# \`mise run test\` runs build and lint (in parallel) first
+[tasks.test]
+extends = "cargo-test"
+`,
+  "task_templates.<name>.depends_post": toml`
+[task_templates.cargo-build]
+run = "cargo build"
+depends_post = ["notify"]
+
+[tasks.notify]
+run = "echo build finished"
+
+# \`mise run build\` also runs notify afterwards
+[tasks.build]
+extends = "cargo-build"
+`,
+  "task_templates.<name>.wait_for": toml`
+[task_templates.cargo-build]
+run = "cargo build"
+wait_for = ["lint"]
+
+[tasks.lint]
+run = "cargo clippy"
+
+# lint is not required, but if it is part of the run, build waits for it
+[tasks.build]
+extends = "cargo-build"
+`,
   task_config: toml`
 [task_config]
 dir = "{{ config_root }}/scripts"   # where tasks run, unless they say otherwise
@@ -755,7 +796,7 @@ source = "scripts/env.sh"
 file = ".env"                                    # one file
 
 # or several, with options
-# file = [".env", { path = ".env.local", required = false }]
+# file = [".env", { path = ".env.secrets", redact = true }]
 `,
   "env._.path": toml`
 [env._]
@@ -775,6 +816,7 @@ venv = { path = ".venv", create = true }
 file = { path = ".env.secrets", redact = true }
 `,
   "env._.file.required": toml`
+# Accepted, but it changes nothing: a file that does not exist is skipped either way
 [env._]
 file = { path = ".env.local", required = false }
 `,
@@ -938,7 +980,7 @@ jobs = 4
 idiomatic_version_file_enable_tools = ["node", "python"]
 `,
   include: toml`
-include = ["mise.shared.toml", "config/*.toml"]
+include = ["mise.shared.toml", "config/ci.toml"]
 `,
   min_version: toml`
 # Refuse to run on a mise older than 2024.11.0
@@ -953,7 +995,8 @@ hard = "2024.11.0"   # mise refuses to run with an older version
 soft = "2025.1.0"    # mise warns, then carries on
 `,
   redactions: toml`
-# Hidden in output wherever they appear
+# Their values show as [redacted] in task output and in mise's own logs.
+# Raw and interactive task output is not redacted.
 redactions = ["API_TOKEN", "*_SECRET"]
 `,
   "secrets.fnox": toml`
@@ -1006,6 +1049,12 @@ monorepo_root = true
 affected_ignore = ["README.md", "LICENSE", ".github/renovate.json"]
 `,
   "monorepo.path_aliases": toml`
+monorepo_root = true
+
+# An alias points to one of the config roots
+[monorepo]
+config_roots = ["projects/frontend", "projects/backend"]
+
 [monorepo.path_aliases]
 web = "projects/frontend"
 api = "projects/backend"
@@ -2090,7 +2139,8 @@ export function exampleFor(path: string): string | undefined {
     const prefix = `${task[1]}.${taskSections[task[1] as keyof typeof taskSections]}`;
     return base.replace(/^(\[\[?)(tools|env|vars)\b/gm, `$1${prefix}.$2`);
   }
-  // a deps provider takes the keys of npm's
+  // a deps provider takes the keys of npm's; the comment on npm's names what npm runs, so
+  // the others get one that is true of every provider
   const provider = path.match(/^deps\.([a-z-]+)$/);
   if (
     provider &&
@@ -2098,10 +2148,12 @@ export function exampleFor(path: string): string | undefined {
     path !== "deps.disable" &&
     "deps.npm" in examples
   ) {
-    return examples["deps.npm"].replace(
-      /^\[deps\.npm\]/m,
-      `[deps.${provider[1]}]`,
-    );
+    return examples["deps.npm"]
+      .replace(
+        /^#.*\n/,
+        "# Run this provider before `mise exec` and `mise run` when it is stale\n",
+      )
+      .replace(/^\[deps\.npm\]/m, `[deps.${provider[1]}]`);
   }
   // a backend's platform tables take that backend's own options
   const platforms = path.match(
@@ -2113,7 +2165,8 @@ export function exampleFor(path: string): string | undefined {
     const table = (platform: string, value: string) =>
       `[tools."${name}".${platforms[2]}.${platform}]\n${option.key} = ${value}\n`;
     const linux = table("linux-x64", option.linux);
-    return `[tools."${name}"]\nversion = "1.2.3"\n\n${
+    const tool = option.tool ? `${option.tool}\n` : "";
+    return `[tools."${name}"]\nversion = "1.2.3"\n${tool}\n${
       platforms[3]
         ? linux
         : `${linux}\n${table("macos-arm64", option.macos ?? option.linux)}`
@@ -2123,10 +2176,17 @@ export function exampleFor(path: string): string | undefined {
 }
 
 // A repository and an option a platform can set, for each backend with platform tables:
-// its value on Linux, and on macOS when it differs.
+// its value on Linux, and on macOS when it differs. `tool` is a line for the tool's own
+// table: an option the backend reads there and not in a platform table.
 const platformOptions: Record<
   string,
-  { repository: string; key: string; linux: string; macos?: string }
+  {
+    repository: string;
+    key: string;
+    linux: string;
+    macos?: string;
+    tool?: string;
+  }
 > = {
   github: {
     repository: "owner/tool",
@@ -2159,5 +2219,12 @@ const platformOptions: Record<
     macos: '"s3://my-bucket/tools/tool-1.2.3-darwin-arm64.tar.gz"',
   },
   cargo: { repository: "cargo-edit", key: "bin", linux: '"cargo-add"' },
-  spm: { repository: "owner/tool", key: "filter_bins", linux: '["tool"]' },
+  // build from source on Linux, and require the release's artifact bundle on macOS
+  spm: {
+    repository: "owner/tool",
+    key: "artifactbundle",
+    linux: "false",
+    macos: "true",
+    tool: 'filter_bins = ["tool"]',
+  },
 };

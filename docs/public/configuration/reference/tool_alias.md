@@ -5,13 +5,13 @@ and `<list>[].<key>` is a key of each table in a list.
 
 Type: `table`
 
-Tool version aliases
+Tool version aliases.
 
-- `tool_alias.<tool>` (`string | table`): the backend this tool name points to, or a table with its backend and version aliases
-- `tool_alias.<tool>.backend` (`string`): where the alias goes
-- `tool_alias.<tool>.versions` (`table`): tool version aliases
-- `tool_alias.<tool>.versions.<key>` (`string`): version alias points to
-- `tool_alias.<tool>.<key>` (`string`): version alias points to
+- `tool_alias.<tool>` (`string | table`): the backend this tool name points to, or a table with its backend and version aliases.
+- `tool_alias.<tool>.backend` (`string`): where the alias goes.
+- `tool_alias.<tool>.versions` (`table`): tool version aliases.
+- `tool_alias.<tool>.versions.<key>` (`string`): version alias points to.
+- `tool_alias.<tool>.<key>` (`string`): version alias points to.
 
 ## Examples
 

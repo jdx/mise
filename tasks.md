@@ -186,11 +186,11 @@ Render help documentation
 
 ## `render:llms`
 
-- Depends: render:usage, render:help
+- Depends: render:usage, render:help, render:schema
 
 - **Usage:** `render:llms`
 
-Generate docs/public/llms.txt (docs index for AI agents)
+Generate docs/public/llms.txt and the mise.toml reference as Markdown (docs for AI agents)
 
 ## `render:mangen`
 
