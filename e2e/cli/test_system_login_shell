@@ -6,8 +6,42 @@ rm -f "$CHSH_LOG"
 cat <<'EOF' >"$HOME/bin/chsh"
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$CHSH_LOG"
+if [[ -n ${FAKE_CHSH_FAIL:-} ]]; then
+  echo "chsh: cannot lock /etc/passwd; try again later." >&2
+  exit 1
+fi
 EOF
 chmod +x "$HOME/bin/chsh"
+# A stand-in for sudo, so no test reaches the machine's real sudo and chsh.
+# FAKE_SUDO picks the account's sudoers rules:
+#   unset     a password for everything; mise ends on the user's own chsh
+#   nopasswd  may run anything without a password
+#   listed    passes the `sudo -n -l <command>` check but needs a password to
+#             run the command (one NOPASSWD rule for some other command)
+#   unlisted  fails the check but runs the command without a password
+#             (NOPASSWD with `Defaults listpw=always`)
+# Commands it is asked to run are logged, the check is not.
+export SUDO_LOG="$PWD/sudo.log"
+cat <<'EOF' >"$HOME/bin/sudo"
+#!/usr/bin/env bash
+refuse() {
+  echo "sudo: a password is required" >&2
+  exit 1
+}
+mode=${FAKE_SUDO:-}
+if [[ $1 == -n && $2 == -l ]]; then
+  [[ $mode == nopasswd || $mode == listed ]] || refuse
+  shift 2
+  echo "/usr/bin/$*"
+  exit 0
+fi
+printf '%s\n' "$*" >>"$SUDO_LOG"
+[[ $1 == -n || $1 == -A ]] || refuse
+[[ $mode == nopasswd || $mode == unlisted ]] || refuse
+shift
+exec "$@"
+EOF
+chmod +x "$HOME/bin/sudo"
 export MISE_TEST_SHELLS_FILE="$PWD/shells"
 
 cat <<EOF >mise.toml
@@ -108,6 +142,94 @@ EOF
 assert_succeed "mise bootstrap user apply --yes"
 assert_contains "cat '$MISE_TEST_SHELLS_FILE'" "/tmp/mise-test-shell"
 assert "cat '$CHSH_LOG'" "-s /tmp/mise-test-shell"
+
+# A real apply tries root's chsh through `sudo -n` first, since the user's own
+# chsh asks for the account password, and falls back to the user's own when
+# sudo refuses. Root is not asked to elevate.
+if [[ $(id -u) != 0 ]]; then
+  user="$(id -un)"
+  shell="$HOME/elevated-shell"
+  printf '#!/bin/sh\n' >"$shell"
+  chmod +x "$shell"
+  cat <<EOF >mise.toml
+[bootstrap.user]
+login_shell = "$shell"
+EOF
+  rm -f "$SUDO_LOG" "$CHSH_LOG"
+  # a dry run runs nothing, so it shows the command sudo's check answers for
+  assert_contains "FAKE_SUDO=nopasswd mise bootstrap user apply --dry-run --yes" "sudo -n chsh -s $shell $user"
+  assert_contains "FAKE_SUDO=listed mise bootstrap user apply --dry-run --yes" "sudo -n chsh -s $shell $user"
+  assert_not_contains "FAKE_SUDO=unlisted mise bootstrap user apply --dry-run --yes" "sudo -n chsh"
+  assert_not_contains "mise bootstrap user apply --dry-run --yes" "sudo -n chsh"
+  assert_not_contains "FAKE_SUDO=nopasswd MISE_SYSTEM_PACKAGES_SUDO=0 mise bootstrap user apply --dry-run --yes" "sudo -n chsh"
+  # with no terminal, a SUDO_ASKPASS helper answers sudo, and a dry run does not ask it
+  assert_contains "SUDO_ASKPASS=/nonexistent/askpass mise bootstrap user apply --dry-run --yes 2>/dev/null" "sudo -A chsh -s $shell $user"
+  assert_fail "test -f '$SUDO_LOG'"
+  assert_fail "test -f '$CHSH_LOG'"
+
+  assert_succeed "FAKE_SUDO=nopasswd mise bootstrap user apply --yes"
+  assert "cat '$SUDO_LOG'" "-n chsh -s $shell $user"
+  assert "cat '$CHSH_LOG'" "-s $shell $user"
+
+  # sudo's check says no, but a real run does not take that for an answer
+  rm -f "$SUDO_LOG" "$CHSH_LOG"
+  assert_succeed "FAKE_SUDO=unlisted mise bootstrap user apply --yes"
+  assert "cat '$SUDO_LOG'" "-n chsh -s $shell $user"
+  assert "cat '$CHSH_LOG'" "-s $shell $user"
+
+  # sudo refuses to run it: the user's own chsh does it, as before
+  for mode in listed ""; do
+    rm -f "$SUDO_LOG" "$CHSH_LOG"
+    assert_contains "FAKE_SUDO=$mode mise bootstrap user apply --yes 2>&1" "sudo did not run chsh (sudo: a password is required), running chsh as $user"
+    assert "cat '$SUDO_LOG'" "-n chsh -s $shell $user"
+    assert "cat '$CHSH_LOG'" "-s $shell"
+  done
+
+  # and when the user's own chsh fails too, the error still says what sudo said
+  assert_fail "FAKE_SUDO=listed FAKE_CHSH_FAIL=1 MISE_LOG_LEVEL=error mise bootstrap user apply --yes" "did not run (sudo: a password is required), and chsh as $user failed too"
+
+  # sudo is turned off: it is not tried
+  rm -f "$SUDO_LOG" "$CHSH_LOG"
+  assert_succeed "FAKE_SUDO=nopasswd MISE_SYSTEM_PACKAGES_SUDO=0 mise bootstrap user apply --yes"
+  assert_fail "test -f '$SUDO_LOG'"
+  assert "cat '$CHSH_LOG'" "-s $shell"
+
+  # chsh itself fails as root: that is the error, and the user's chsh is not tried
+  rm -f "$SUDO_LOG" "$CHSH_LOG"
+  assert_fail "FAKE_SUDO=nopasswd FAKE_CHSH_FAIL=1 mise bootstrap user apply --yes" "chsh: cannot lock /etc/passwd"
+  assert "cat '$CHSH_LOG'" "-s $shell $user"
+
+  # root's chsh would set a shell that is not there; mise refuses first
+  rm -f "$SUDO_LOG" "$CHSH_LOG"
+  cat <<EOF >mise.toml
+[bootstrap.user]
+login_shell = "/tmp/mise-test-missing-shell"
+EOF
+  assert_contains "FAKE_SUDO=nopasswd mise bootstrap user apply --dry-run --yes" "sudo -n chsh -s /tmp/mise-test-missing-shell $user"
+  assert_fail "FAKE_SUDO=nopasswd mise bootstrap user apply --yes" "/tmp/mise-test-missing-shell is not a file that $user can execute"
+  assert_fail "test -f '$SUDO_LOG'"
+  assert_fail "test -f '$CHSH_LOG'"
+  # and when sudo's check says no, the path is left to the user's own chsh
+  assert_succeed "FAKE_SUDO=unlisted mise bootstrap user apply --yes"
+  assert_fail "test -f '$SUDO_LOG'"
+  assert "cat '$CHSH_LOG'" "-s /tmp/mise-test-missing-shell"
+
+  # the same for a file with an execute bit that is not this account's
+  rm -f "$SUDO_LOG" "$CHSH_LOG"
+  foreign_shell="$HOME/foreign-shell"
+  printf '#!/bin/sh\n' >"$foreign_shell"
+  chmod 0641 "$foreign_shell"
+  cat <<EOF >mise.toml
+[bootstrap.user]
+login_shell = "$foreign_shell"
+EOF
+  assert_fail "FAKE_SUDO=nopasswd mise bootstrap user apply --yes" "$foreign_shell is not a file that $user can execute"
+  assert_fail "test -f '$SUDO_LOG'"
+  assert_fail "test -f '$CHSH_LOG'"
+  assert_succeed "FAKE_SUDO=unlisted mise bootstrap user apply --yes"
+  assert_fail "test -f '$SUDO_LOG'"
+  assert "cat '$CHSH_LOG'" "-s $foreign_shell"
+fi
 
 # Invalid values warn and are skipped like other malformed [bootstrap.user] entries.
 # schema: invalid
