@@ -1,5 +1,6 @@
+use crate::task::task_executor::FlakyTasks;
 use crate::task::task_output_handler::OutputHandler;
-use crate::task::{FailedTasks, Task};
+use crate::task::{FailedTasks, Task, TaskOutput};
 use crate::ui::{style, time};
 use crate::{Result, request_exit};
 
@@ -7,6 +8,7 @@ use crate::{Result, request_exit};
 pub struct TaskResultsDisplay {
     output_handler: OutputHandler,
     failed_tasks: FailedTasks,
+    flaky_tasks: FlakyTasks,
     continue_on_error: bool,
     show_timings: bool,
     interrupted: bool,
@@ -16,6 +18,7 @@ impl TaskResultsDisplay {
     pub fn new(
         output_handler: OutputHandler,
         failed_tasks: FailedTasks,
+        flaky_tasks: FlakyTasks,
         continue_on_error: bool,
         show_timings: bool,
         interrupted: bool,
@@ -23,6 +26,7 @@ impl TaskResultsDisplay {
         Self {
             output_handler,
             failed_tasks,
+            flaky_tasks,
             continue_on_error,
             show_timings,
             interrupted,
@@ -36,6 +40,7 @@ impl TaskResultsDisplay {
         if self.interrupted {
             return Err(request_exit(130));
         }
+        self.print_flaky_summary();
         self.maybe_print_failure_summary();
         self.exit_if_failed()?;
         Ok(())
@@ -61,6 +66,32 @@ impl TaskResultsDisplay {
         if self.show_timings && num_tasks > 1 {
             let msg = format!("Finished in {}", time::format_duration(timer.elapsed()));
             safe_eprintln!("{}", style::edim(msg));
+        }
+    }
+
+    /// List the tasks that passed only on a retry, whatever else happened: a flaky task
+    /// passed, so nothing else says so at the end of the run. A silent task, which shows
+    /// only errors, is left out.
+    fn print_flaky_summary(&self) {
+        let flaky: Vec<_> = self
+            .flaky_tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(task, _)| self.output_handler.output(Some(task)) != TaskOutput::Silent)
+            .cloned()
+            .collect();
+        if flaky.is_empty() {
+            return;
+        }
+        safe_eprintln!(
+            "{} {} task(s) passed only on a retry (flaky):",
+            style::eyellow("WARN"),
+            flaky.len()
+        );
+        for (task, attempt) in &flaky {
+            let prefix = task.estyled_prefix();
+            self.eprint(task, &prefix, &format!("passed on attempt {attempt}"));
         }
     }
 

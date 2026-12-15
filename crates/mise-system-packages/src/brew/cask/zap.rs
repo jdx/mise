@@ -766,7 +766,7 @@ pub(super) fn move_to_trash(
             if !path_is_below(&root.canonicalize()?, home) {
                 bail!("{} leads outside your home directory", root.display());
             }
-            let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S%.6f");
+            let stamp = jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S%.6f");
             let new = root.join(format!("mise-zap-{token}-{stamp}"));
             std::fs::create_dir(&new)?;
             folder.insert(new).clone()

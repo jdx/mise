@@ -193,6 +193,7 @@ export const values: Record<string, string> = {
   "tasks.<name>.depends_post": '["notify"]',
   "tasks.<name>.wait_for": '["lint"]',
   "tasks.<name>.outputs": '["dist/**/*"]',
+  "tasks.<name>.shard": '["tests/**/*.test.ts"]',
   "tasks.<name>.daemons": '["postgres"]',
   "tasks.<name>.secrets": '["DEPLOY_KEY"]',
   "tasks.<name>.deny_net": "true",
@@ -251,6 +252,8 @@ export const values: Record<string, string> = {
   "wrappers.<command>.args": '["--locked"]',
   "wrappers.<command>.env": '{ CARGO_TERM_COLOR = "always" }',
   "wrappers.<command>.env.<NAME>": '"always"',
+  "completions.<key>.run": '"kubectl completion {shell}"',
+  "completions.<key>.shells": '["bash", "zsh", "fish"]',
   "plugins.<name>": '"https://github.com/my-org/asdf-my-tool"',
   "secrets.fnox.profile": '"production"',
 

@@ -2,3 +2,6 @@ backends = ["aqua:wagoodman/dive"]
 description = "A tool for exploring each layer in a docker image"
 test = { cmd = "dive --version", expected = "dive {{version}}" }
 version_order = "semver"
+
+[completions]
+dive = "dive completion {shell}"

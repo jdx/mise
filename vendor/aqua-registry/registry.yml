@@ -4599,6 +4599,38 @@ packages:
             url: https://storage.googleapis.com/cloudsql-proxy/{{.Version}}/cloud_sql_proxy_x64.exe
   - type: github_release
     repo_owner: GoogleCloudPlatform
+    repo_name: khi
+    description: A log viewer for Kubernetes troubleshooting
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: Version == "v0.49.0"
+        asset: khi-0_49_0-{{.Arch}}-{{.OS}}
+        format: raw
+        windows_arm_emulation: true
+        supported_envs:
+          - darwin
+          - windows
+          - amd64
+      - version_constraint: Version == "v0.49.1"
+        asset: khi-{{trimV .Version}}-{{.Arch}}-{{.OS}}
+        format: raw
+        windows_arm_emulation: true
+        supported_envs:
+          - darwin
+          - windows
+          - amd64
+      - version_constraint: semver("<= 0.48.4")
+        no_asset: true
+      - version_constraint: "true"
+        asset: khi-{{.OS}}-{{.Arch}}
+        format: raw
+        windows_arm_emulation: true
+        supported_envs:
+          - darwin
+          - windows
+          - amd64
+  - type: github_release
+    repo_owner: GoogleCloudPlatform
     repo_name: terraformer
     description: CLI tool to generate terraform files from existing infrastructure (reverse Terraform). Infrastructure to Code
     version_constraint: "false"
@@ -6862,6 +6894,53 @@ packages:
           - darwin
           - windows
           - amd64
+  - type: github_release
+    repo_owner: Mattbusel
+    repo_name: throng
+    description: Run a swarm of coding agents and keep only changes that pass your build and tests
+    files:
+      - name: throng
+        src: "{{.AssetWithoutExt}}/throng"
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: Version == "v0.2.1"
+        asset: throng-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: zip
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          linux: unknown-linux-musl
+          windows: pc-windows-msvc
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
+        overrides:
+          - goos: linux
+            format: tar.gz
+        supported_envs:
+          - linux
+          - windows
+      - version_constraint: "true"
+        asset: throng-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-musl
+          windows: pc-windows-msvc
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
+        supported_envs:
+          - linux
+          - darwin/arm64
+          - windows
   - type: github_release
     repo_owner: Mattbusel
     repo_name: tokenviz
@@ -53704,36 +53783,6 @@ packages:
           - linux/amd64
           - windows/amd64
   - type: github_release
-    repo_owner: h5i-dev
-    repo_name: h5i
-    description: An Axum-based Rust web framework with Lean 4-verifiable application kernels that run on servers, bare-metal embedded devices, and GPUs, plus integrated security testing
-    version_constraint: "false"
-    version_overrides:
-      - version_constraint: "true"
-        asset: h5i-{{.Version}}-{{.Arch}}-{{.OS}}.{{.Format}}
-        format: tar.gz
-        windows_arm_emulation: true
-        replacements:
-          amd64: x86_64
-          arm64: aarch64
-          darwin: apple-darwin
-          linux: unknown-linux-musl
-          windows: pc-windows-msvc
-        checksum:
-          type: github_release
-          asset: "{{.Asset}}.sha256"
-          algorithm: sha256
-        overrides:
-          - goos: darwin
-            replacements:
-              amd64: amd64
-          - goos: windows
-            format: zip
-        supported_envs:
-          - linux
-          - darwin/arm64
-          - windows/amd64
-  - type: github_release
     repo_owner: hadolint
     repo_name: hadolint
     description: Dockerfile linter, validate inline bash, written in Haskell
@@ -76855,6 +76904,34 @@ packages:
             format: zip
   - type: github_release
     repo_owner: nao1215
+    repo_name: gomagi
+    description: Fast mutation testing for Go, built to run on every pull request
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: "true"
+        asset: gomagi_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+          cosign:
+            opts:
+              - --certificate-identity-regexp
+              - "^https://github\\.com/nao1215/gomagi/\\.github/workflows/.+\\.ya?ml@refs/tags/\\Q{{.Version}}\\E$"
+              - --certificate-oidc-issuer
+              - https://token.actions.githubusercontent.com
+            bundle:
+              type: github_release
+              asset: checksums.txt.sigstore.json
+        slsa_provenance:
+          type: github_release
+          asset: multiple.intoto.jsonl
+        overrides:
+          - goos: windows
+            format: zip
+  - type: github_release
+    repo_owner: nao1215
     repo_name: gup
     description: 'gup - Update binaries installed by "go install" with goroutines'
     version_constraint: "false"
@@ -78387,6 +78464,38 @@ packages:
           type: github_release
           asset: checksums.txt
           algorithm: sha256
+  - type: github_release
+    repo_owner: nocompiler-dev
+    repo_name: h5i
+    aliases:
+      - name: h5i-dev/h5i
+    description: An Axum-based Rust web framework with Lean 4-verifiable application kernels that run on servers, bare-metal embedded devices, and GPUs, plus integrated security testing
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: "true"
+        asset: h5i-{{.Version}}-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-musl
+          windows: pc-windows-msvc
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
+        overrides:
+          - goos: darwin
+            replacements:
+              amd64: amd64
+          - goos: windows
+            format: zip
+        supported_envs:
+          - linux
+          - darwin/arm64
+          - windows/amd64
   - type: http
     repo_owner: nodejs
     repo_name: node
@@ -100336,15 +100445,14 @@ packages:
           asset: ghcp_{{trimV .Version}}_checksums.txt
           algorithm: sha256
           cosign:
+            bundle:
+              type: github_release
+              asset: ghcp_{{trimV .Version}}_checksums.txt.sigstore.json
             opts:
               - --certificate-identity-regexp
               - "https://github\\.com/suzuki-shunsuke/go-release-workflow/\\.github/workflows/release\\.yaml@.*"
               - --certificate-oidc-issuer
               - "https://token.actions.githubusercontent.com"
-              - --signature
-              - https://github.com/suzuki-shunsuke/ghcp/releases/download/{{.Version}}/ghcp_{{trimV .Version}}_checksums.txt.sig
-              - --certificate
-              - https://github.com/suzuki-shunsuke/ghcp/releases/download/{{.Version}}/ghcp_{{trimV .Version}}_checksums.txt.pem
               - --certificate-github-workflow-repository
               - suzuki-shunsuke/ghcp
               - --certificate-github-workflow-ref

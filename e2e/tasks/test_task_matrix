@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+
+cat <<'EOF' >mise.toml
+[settings]
+experimental = true
+
+[task_config.cache]
+enabled = true
+
+[tasks.setup]
+run = "printf 'setup\n' >> setup.txt"
+
+[tasks.test]
+depends = ["setup"]
+matrix = { tiny = ["1", "2"] }
+run = '''
+rtx-tiny
+printf '%s\n' "$MISE_TASK_MATRIX" >> runs.txt
+'''
+sources = ["input.txt"]
+outputs = []
+
+[tasks.ci]
+depends = ["test"]
+run = "echo ci-done"
+
+[tasks.slow]
+matrix = { tiny = ["1", "2"] }
+run = "sleep 1; printf '%s\n' \"$MISE_TASK_MATRIX\" >> slow.txt"
+
+[tasks.after-slow]
+wait_for = ["slow"]
+run = "wc -l < slow.txt | tr -d ' ' > after.txt"
+
+[tasks.both]
+depends = ["slow", "after-slow"]
+run = "true"
+EOF
+
+printf 'one\n' >input.txt
+
+# Each cell runs with its own version, labelled in the output, and the shared
+# dependency runs once.
+output="$(mise run --output prefix test 2>&1)"
+assert_contains "echo \"$output\"" "[test tiny@1] rtx-tiny: v1.1.0"
+assert_contains "echo \"$output\"" "[test tiny@2] rtx-tiny: v2.1.0"
+assert "sort runs.txt" "tiny@1
+tiny@2"
+assert "wc -l < setup.txt | tr -d ' '" "1"
+
+# Each cell has its own cache entry: with local state gone, both are restored
+# from the cache and neither runs again.
+rm -rf "$MISE_STATE_DIR/task-artifacts" "$MISE_STATE_DIR/task-sources"
+output="$(mise run --output prefix test 2>&1)"
+assert_contains "echo \"$output\"" "[test tiny@1] rtx-tiny: v1.1.0"
+assert_contains "echo \"$output\"" "[test tiny@2] rtx-tiny: v2.1.0"
+assert_contains "echo \"$output\"" "restored result from cache"
+assert "wc -l < runs.txt | tr -d ' '" "2"
+assert "find \"$MISE_CACHE_DIR/task-artifacts/v2\" -type f -name '*.json' | wc -l | tr -d ' '" "2"
+
+# --matrix picks one cell, or versions the task does not list.
+rm -f runs.txt
+mise run --force --matrix tiny=2 test
+assert "cat runs.txt" "tiny@2"
+rm -f runs.txt
+assert_contains "mise run --force --matrix tiny=3.1.0 --output prefix test 2>&1" "[test tiny@3.1.0] rtx-tiny: v3.1.0"
+assert "cat runs.txt" "tiny@3.1.0"
+
+# A task that depends on a matrix task waits for every cell.
+rm -f runs.txt
+assert_contains "mise run --force ci" "ci-done"
+assert "sort runs.txt" "tiny@1
+tiny@2"
+
+# wait_for on a matrix task waits for every cell.
+mise run both
+assert "cat after.txt" "2"
+
+# The run report has an entry per cell.
+rm -f runs.txt
+mise run --force --report-file report.json test
+assert_json "jq '[.tasks[] | select(.name == \"test\") | .matrix] | sort_by(.tiny)' report.json" \
+  '[{"tiny": "1"}, {"tiny": "2"}]'
+
+# The cells as GitHub Actions' strategy.matrix takes them.
+assert "mise run --matrix-json test" '{"include":[{"tiny":"1"},{"tiny":"2"}]}'
+assert "mise run --matrix tiny=2 --matrix dummy=1.0.0,2.0.0 --matrix-json test" \
+  '{"include":[{"tiny":"2","dummy":"1.0.0"},{"tiny":"2","dummy":"2.0.0"}]}'
+assert_fail_contains "mise run --matrix-json setup" "no task to run has a matrix"
+assert_fail_contains "mise run --matrix tiny test" "expected TOOL=VERSION"
+
+# A matrix tool that the settings leave out is an error, not a silent no-op.
+assert_fail_contains "MISE_DISABLE_TOOLS=tiny mise run test" "matrix tool tiny is left out"
+
+# Matrix runs are experimental.
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise run test" "experimental"

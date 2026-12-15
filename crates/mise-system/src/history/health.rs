@@ -106,7 +106,7 @@ impl Health {
         let error = watcher.last_error.as_deref()?;
         let parse = |at: &Option<String>| {
             at.as_deref()
-                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                .and_then(|at| at.parse::<jiff::Timestamp>().ok())
         };
         match (parse(&watcher.last_error_at), parse(&watcher.started_at)) {
             (Some(failed), Some(started)) if failed < started => None,
@@ -131,9 +131,9 @@ pub(crate) fn write(state_dir: &Path, health: &mut Health) -> Result<()> {
 
 /// How old a record is, in seconds, if its timestamp parses.
 pub fn age_secs(health: &Health) -> Option<u64> {
-    let updated = chrono::DateTime::parse_from_rfc3339(&health.updated_at).ok()?;
-    let age = chrono::Utc::now().signed_duration_since(updated);
-    u64::try_from(age.num_seconds()).ok()
+    let updated = health.updated_at.parse::<jiff::Timestamp>().ok()?;
+    let age = jiff::Timestamp::now().duration_since(updated);
+    u64::try_from(age.as_secs()).ok()
 }
 
 #[cfg(test)]

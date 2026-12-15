@@ -28,6 +28,8 @@ const REPORT_VERSION: u32 = 1;
 pub enum TaskReportStatus {
     /// Ran and exited 0.
     Passed,
+    /// Failed, then passed when it was retried.
+    Flaky,
     /// Ran, or failed to start, and did not succeed.
     Failed,
     /// Stopped by an interrupt, by `--timeout`, or by mise after another task failed.
@@ -56,6 +58,8 @@ struct Entry {
     key: TaskKey,
     name: String,
     args: Vec<String>,
+    /// The versions of a matrix cell, for a task that runs as one.
+    matrix: Option<crate::task::task_matrix::MatrixCell>,
     status: TaskReportStatus,
     exit_code: Option<i32>,
     started: Option<(SystemTime, Instant)>,
@@ -64,6 +68,8 @@ struct Entry {
     lock_wait: Duration,
     /// When the wait for a lock that is still going on began.
     lock_wait_since: Option<Instant>,
+    /// How many times its commands ran, once they did.
+    attempts: Option<u32>,
 }
 
 impl Entry {
@@ -92,12 +98,15 @@ pub struct RunReport {
 struct TaskJson<'a> {
     name: &'a str,
     args: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    matrix: Option<&'a crate::task::task_matrix::MatrixCell>,
     status: TaskReportStatus,
     exit_code: Option<i32>,
     duration_ms: Option<u128>,
     started_at: Option<String>,
     ended_at: Option<String>,
     lock_wait_ms: Option<u128>,
+    attempts: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -155,12 +164,14 @@ impl RunReport {
             key,
             name: task.name.clone(),
             args: task.args.clone(),
+            matrix: task.matrix_cell.clone(),
             status: TaskReportStatus::NotRun,
             exit_code: None,
             started: None,
             ended: None,
             lock_wait: Duration::ZERO,
             lock_wait_since: None,
+            attempts: None,
         });
         state.tasks.len() - 1
     }
@@ -204,6 +215,7 @@ impl RunReport {
             entry.ended = None;
             entry.lock_wait = Duration::ZERO;
             entry.lock_wait_since = None;
+            entry.attempts = None;
             return;
         }
         let now = (SystemTime::now(), Instant::now());
@@ -214,9 +226,16 @@ impl RunReport {
         // After `--timeout`, a task that fails was stopped by mise.
         entry.status = if timed_out && status == TaskReportStatus::Failed {
             TaskReportStatus::Cancelled
+        } else if status == TaskReportStatus::Passed && entry.attempts.is_some_and(|n| n > 1) {
+            TaskReportStatus::Flaky
         } else {
             status
         };
+    }
+
+    /// Records how many times a started task's commands ran.
+    pub fn record_attempts(&self, id: usize, attempts: u32) {
+        self.state.lock().unwrap().tasks[id].attempts = Some(attempts);
     }
 
     pub fn mark_timed_out(&self) {
@@ -254,6 +273,7 @@ impl RunReport {
             .map(|e| TaskJson {
                 name: &e.name,
                 args: e.args.iter().map(|arg| redact_arg(arg)).collect(),
+                matrix: e.matrix.as_ref(),
                 status: e.status,
                 exit_code: e.exit_code,
                 duration_ms: match (e.started, e.ended) {
@@ -263,6 +283,7 @@ impl RunReport {
                 started_at: e.started.map(|(t, _)| timestamp(t)),
                 ended_at: e.ended.map(|(t, _)| timestamp(t)),
                 lock_wait_ms: e.started.map(|_| e.lock_wait.as_millis()),
+                attempts: e.attempts,
             })
             .collect();
         let json = RunJson {
@@ -408,6 +429,35 @@ mod tests {
         assert_eq!(tasks[2]["status"], "not_run");
         assert!(tasks[2]["started_at"].is_null());
         assert!(tasks[2]["duration_ms"].is_null());
+    }
+
+    #[test]
+    fn a_task_that_passes_on_a_retry_is_flaky() {
+        let report = RunReport::new();
+        let (a, b, c) = (task("a"), task("b"), task("c"));
+        let id = report.start(&a);
+        report.record_attempts(id, 2);
+        report.finish(id, TaskReportStatus::Passed, Some(0));
+        let id = report.start(&b);
+        report.record_attempts(id, 3);
+        report.finish(id, TaskReportStatus::Failed, Some(1));
+        let id = report.start(&c);
+        report.record_attempts(id, 1);
+        report.finish(id, TaskReportStatus::Passed, Some(0));
+
+        let json = report_json(&report, true);
+        let status = |name: &str| {
+            let task = json["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap();
+            (task["status"].clone(), task["attempts"].clone())
+        };
+        assert_eq!(status("a"), ("flaky".into(), 2.into()));
+        assert_eq!(status("b"), ("failed".into(), 3.into()));
+        assert_eq!(status("c"), ("passed".into(), 1.into()));
     }
 
     #[test]

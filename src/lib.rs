@@ -91,6 +91,7 @@ mod remote_source;
 pub(crate) mod result;
 pub mod runtime_symlinks;
 pub mod sandbox;
+pub mod sbom;
 pub mod secrets;
 pub mod semver;
 pub mod shell;
@@ -110,6 +111,7 @@ pub(crate) mod timeout;
 pub mod tokens;
 pub mod toml;
 pub mod tool_catalog;
+pub mod tool_completions;
 pub mod tool_purgatory;
 pub mod tool_stub;
 pub mod tool_uninstall_hooks;
@@ -155,6 +157,10 @@ pub fn register_util_hooks() {
     );
     mise_ui::set_interrupt_hook(vfox::cancel_http_requests);
     vfox::set_http_timeout(|| config::Settings::get().http_timeout());
+    // Zero or less is no limit, as for the archives mise unpacks itself.
+    vfox::set_extract_max_ratio(|| {
+        u64::try_from(config::Settings::get().extract_max_ratio).unwrap_or(0)
+    });
     mise_ui::progress_report::set_longest_plugin_name(|| {
         backend::list()
             .into_iter()

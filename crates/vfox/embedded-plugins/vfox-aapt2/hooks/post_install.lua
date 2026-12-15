@@ -56,6 +56,11 @@ function PLUGIN:PostInstall(ctx)
 	-- Make the binary executable on Unix systems
 	if RUNTIME.osType ~= "windows" then
 		local aapt2_path = rootPath .. "/aapt2"
+		-- `chmod` follows links, and the JAR can ship `aapt2` as one that leads anywhere
+		local ok = os.execute(string.format('test -f "%s" && test ! -L "%s"', aapt2_path, aapt2_path))
+		if ok ~= true and ok ~= 0 then
+			error("aapt2 in the downloaded JAR is not a regular file")
+		end
 		os.execute(string.format('chmod +x "%s"', aapt2_path))
 	end
 end

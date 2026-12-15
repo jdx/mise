@@ -32,3 +32,6 @@ url = "https://mirror.openshift.com/pub/openshift-v4/clients/ocp/{{ version }}/o
 
 [[backends]]
 full = "conda:openshift-cli"
+
+[completions]
+oc = "oc completion {shell}"

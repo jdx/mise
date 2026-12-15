@@ -221,6 +221,8 @@ These [`mise run`](/cli/run.html) flags change how a run proceeds:
 | `-c`, `--continue-on-error`   | Keep running after a task fails. See [When a task fails](#when-a-task-fails).                                                                                                                                       |
 | `--skip-deps`                 | Run only the named tasks, without their dependencies.                                                                                                                                                               |
 | `--timeout <DURATION>`        | Stop the whole run after a duration such as `30s` or `5m`. Overrides the [`task.timeout`](/configuration/settings.html#task.timeout) setting.                                                                       |
+| `--shard <K/N>`               | Run slice K of N of each task's [`shard`](/tasks/task-configuration.html#shard) files. See [Split a task across CI jobs](#sharding). Experimental.                                                                  |
+| `--retry <N>`                 | Run a failed task's commands again, up to N more times, in place of each task's own [`retry`](/tasks/task-configuration.html#retry). Experimental.                                                                  |
 | `--report-file <PATH>`        | Write a JSON report of every task's result when the run ends. See [Run report](#run-report).                                                                                                                        |
 | `-C`, `--cd <DIR>`            | Run as if mise started in another directory.                                                                                                                                                                        |
 | `-t`, `--tool <TOOL@VERSION>` | Add a tool to the run, such as `--tool node@24`.                                                                                                                                                                    |
@@ -252,6 +254,22 @@ With `--continue-on-error`, running tasks finish and the remaining tasks still
 start, including tasks that depend on the failed one. At the end, mise lists the
 failed tasks and exits with a non-zero status.
 
+A task with [`retry`](/tasks/task-configuration.html#retry), or a run with
+`--retry`, runs a failed task's commands again before any of this happens. A
+task that then passes is flaky: mise prints which attempt passed and lists the
+flaky tasks at the end of the run, and the run still succeeds.
+
+```console
+$ mise run --retry 2 test
+[test] $ ./run-tests.sh
+[test] 1 test failed
+[test] WARN attempt 1 of 3 exited with status 1, retrying
+[test] $ ./run-tests.sh
+[test] all tests passed
+WARN 1 task(s) passed only on a retry (flaky):
+[test] passed on attempt 2
+```
+
 ### Run report
 
 `mise run --report-file <PATH>` writes a JSON report when the run ends, whether
@@ -280,7 +298,8 @@ combined with `--dry-run`.
       "duration_ms": 2,
       "started_at": "2026-11-04T12:00:00.100Z",
       "ended_at": "2026-11-04T12:00:00.102Z",
-      "lock_wait_ms": 0
+      "lock_wait_ms": 0,
+      "attempts": null
     },
     {
       "name": "test",
@@ -290,7 +309,8 @@ combined with `--dry-run`.
       "duration_ms": 1300,
       "started_at": "2026-11-04T12:00:00.110Z",
       "ended_at": "2026-11-04T12:00:01.410Z",
-      "lock_wait_ms": 0
+      "lock_wait_ms": 0,
+      "attempts": 1
     },
     {
       "name": "deploy",
@@ -300,7 +320,8 @@ combined with `--dry-run`.
       "duration_ms": null,
       "started_at": null,
       "ended_at": null,
-      "lock_wait_ms": null
+      "lock_wait_ms": null,
+      "attempts": null
     }
   ]
 }
@@ -315,11 +336,18 @@ so `duration_ms - lock_wait_ms` is the time it spent on everything else.
 `lock_wait_ms` is `0` for a task that did not wait, including one without a
 `lock`, and `null` for one that never started.
 
+`attempts` is how many times mise started the task's commands: more than `1`
+when it was [retried](/tasks/task-configuration.html#retry), and `null` when it
+started none, such as for a skipped or cached task or one with only
+dependencies. A task that a Ctrl-C or `--timeout` stopped counts the attempt it
+was in.
+
 A task's `status` is one of:
 
 | Status      | Meaning                                                                                                       |
 | ----------- | ------------------------------------------------------------------------------------------------------------- |
 | `passed`    | It ran and exited 0.                                                                                          |
+| `flaky`     | It failed, then passed when it was [retried](/tasks/task-configuration.html#retry).                           |
 | `failed`    | It ran, or failed to start, and did not succeed. `exit_code` is its exit status, or `null` when it had none.  |
 | `cancelled` | mise stopped it: Ctrl-C, `--timeout`, or another task failing.                                                |
 | `skipped`   | It did not need to run: its [outputs were up to date](#skip-tasks-that-are-up-to-date), or `skip_if` was met. |
@@ -402,6 +430,9 @@ $ mise run --output summary test
 [test:lint] ERROR task failed
 ```
 
+A task that passed only when it was
+[retried](/tasks/task-configuration.html#retry) prints all of its output, the
+failed attempts included, followed by `[name] flaky: passed on attempt 2`.
 A task that mise stopped because another one failed prints
 `[name] cancelled`, and a dry run prints the commands it would run. mise holds
 the last 64 KiB of each task's output, and prints what it holds for tasks still
@@ -554,6 +585,77 @@ count even when its recorded commit did not change.
 Run from inside a submodule, `--affected` compares that submodule's own
 history. A separate checkout nested in the project, such as an ignored clone,
 counts its own changes.
+
+## Split a task across CI jobs {#sharding}
+
+<Badge type="warning" text="experimental" />
+
+A test suite too slow for one CI job can be spread over several. List the
+files to split in the task's [`shard`](/tasks/task-configuration.html#shard),
+and pass each job its slice with `--shard K/N`:
+
+```mise-toml [mise.toml]
+[settings]
+experimental = true
+
+[tasks.test]
+shard = ["tests/**/*_test.py"]
+run = "pytest $MISE_SHARD_FILES"
+```
+
+```yaml
+# .github/workflows/test.yml
+jobs:
+  test:
+    strategy:
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v3
+      - run: mise run --shard ${{ matrix.shard }}/4 test
+```
+
+```console
+$ mise run --shard 2/4 test
+[test] shard 2/4: 12 of 47 files
+[test] $ pytest $MISE_SHARD_FILES
+```
+
+The task receives its slice in `MISE_SHARD_FILES`, one path per line, relative
+to the task's directory, and the shard in `MISE_SHARD` (`2/4`). mise does not
+look inside the files or run the tests itself: the task decides what to do with
+its list. The shards together list every file exactly once. An unquoted
+`$MISE_SHARD_FILES` splits on spaces too; if a path can hold one, split the list
+on newlines instead:
+
+```sh
+printf '%s\n' "$MISE_SHARD_FILES" | tr '\n' '\0' | xargs -0 pytest
+```
+
+mise sorts the files by path and deals them out in turn, so the slices hold the
+same number of files, give or take one, and every job computes the same slices
+from the same checkout. They do not account for how long each file takes:
+mise records how long a task ran, not each file in it, and the timings of one
+job are not available to the others. A file added or removed moves other files
+between shards.
+
+- A shard with no files skips the task instead of running it with an empty
+  list, which many test runners would take as "run everything". When the
+  task's `shard` patterns match no files at all, the run fails instead, so a
+  mistyped pattern does not make every job pass.
+- Tasks that do not list `shard` files, such as the task's dependencies, run in
+  full in every shard. When no task of the run lists any, mise warns.
+- A shard run does not skip the task for
+  [up-to-date sources](#skip-tasks-that-are-up-to-date), does not use the
+  [artifact cache](/tasks/caching.html), and marks the task's sources as out of
+  date, so the next run without `--shard` runs every file even if the shard
+  wrote newer outputs: each shard runs different files.
+
+`--shard` composes with [`--affected`](#affected-tasks): `--affected` decides
+whether the task runs at all, and `--shard` picks its slice of the full list.
+`mise run --affected --shard 2/4 test` runs nothing when `test` is not affected,
+and the second of four slices of all its files when it is.
 
 ## See how long tasks take
 
@@ -731,6 +833,7 @@ plus these variables:
 | `MISE_AFFECTED_BASE`        | The base revision that `--affected` compares. Set under `--affected`.                                                                                                                                  |
 | `MISE_AFFECTED_HEAD`        | The head revision that `--affected` compares. Set under `--affected`.                                                                                                                                  |
 | `MISE_TASK_COLOR`           | The ANSI sequence for the task's label color. Empty when colors are off, the task is quiet, or the output style shows no label (`interleave`, `silent`).                                               |
+| `MISE_TASK_MATRIX`          | The [matrix](/tasks/matrix.html) combination the task runs with, such as `node@20 pnpm@9`. Set only for a task with a matrix.                                                                          |
 | `MISE_TASK_LOCKS`           | The [locks](/tasks/task-configuration.html#lock) the task holds, comma-separated, including those inherited from a parent task. Set only when the task holds or inherits a lock.                       |
 | `MISE_ENV`                  | The active [config environments](/configuration/environments.html), comma-separated, when any are set.                                                                                                 |
 | `TRACEPARENT`, `TRACESTATE` | The task's trace context, when [OpenTelemetry](/tasks/opentelemetry.html#trace-propagation) export is on.                                                                                              |

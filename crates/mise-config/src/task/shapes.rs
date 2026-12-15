@@ -247,6 +247,24 @@ pub enum TaskSourcesDecl {
 #[derive(JsonSchema)]
 pub struct TaskSourcePattern(pub String);
 
+/// files `mise run --shard` splits between shards; each shard's task gets its share in `MISE_SHARD_FILES`
+#[derive(JsonSchema)]
+#[serde(untagged)]
+#[schemars(
+    transform = crate::schema::one_of,
+    transform = crate::experimental::TASK_SHARD.labels()
+)]
+pub enum TaskShardDecl {
+    /// files to split between shards, matched like `sources` (entries starting with `!` are excluded)
+    Many(Vec<TaskShardPattern>),
+    /// glob pattern or path to files to split between shards
+    One(String),
+}
+
+/// glob pattern or path to files to split between shards (entries starting with `!` are excluded)
+#[derive(JsonSchema)]
+pub struct TaskShardPattern(pub String);
+
 /// local artifact cache for declared task outputs
 #[derive(JsonSchema)]
 #[serde(deny_unknown_fields)]

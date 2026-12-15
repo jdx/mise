@@ -1,5 +1,7 @@
-//! Register lazy completion loaders in activated shells. Reading a manifest here
-//! never executes a publisher's generator; that remains a tab-completion action.
+//! Register lazy completion loaders in activated shells, for the commands a packslip
+//! release ships a completion for and those `[completions]` declares one for. Nothing
+//! here executes a publisher's generator or a declared command; that remains a
+//! tab-completion action.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -73,7 +75,7 @@ pub(crate) fn clear(shell: &str) -> &'static str {
     }
 }
 
-pub fn activate(config: &Arc<Config>, ts: &Toolset, shell: &str) -> String {
+pub async fn activate(config: &Arc<Config>, ts: &Toolset, shell: &str) -> String {
     let Some(completion_shell) = Shell::from_name(shell) else {
         return String::new();
     };
@@ -105,11 +107,14 @@ pub fn activate(config: &Arc<Config>, ts: &Toolset, shell: &str) -> String {
             completion_shell.as_str(),
             artifact.as_ref(),
         ) {
-            if safe_command(name) {
+            if mise_config::completions::is_command_name(name) {
                 commands.insert(name.to_string());
             }
         }
     }
+    // What `[completions]` declares for a command replaces what the release ships for it.
+    crate::tool_completions::select_commands(config, ts, completion_shell.as_str(), &mut commands)
+        .await;
     registration(
         shell,
         completion_shell,
@@ -118,14 +123,35 @@ pub fn activate(config: &Arc<Config>, ts: &Toolset, shell: &str) -> String {
     )
 }
 
-fn safe_command(command: &str) -> bool {
-    command
-        .bytes()
-        .next()
-        .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_')
-        && command
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"_-.+".contains(&c))
+/// The shell variable activation saves a command's previous completion in before it
+/// registers the stub. The cleanup restores from it, and so does a stub that finds mise has
+/// no script for the active version.
+/// The zsh array of the functions the completion script of `command` defined when its
+/// loader last read it.
+pub(crate) fn zsh_helpers_name(command: &str) -> String {
+    format!("__mise_helpers_{}", super::completion_ident(command))
+}
+
+/// The zsh associative array of the functions that were in the way of that script: ones of
+/// the same names that existed before the loader read it, by name, with their bodies.
+pub(crate) fn zsh_shadowed_name(command: &str) -> String {
+    format!("__mise_shadowed_{}", super::completion_ident(command))
+}
+
+/// zsh that removes the functions the script of `command` defined and puts back the ones
+/// that were set aside for them, leaving the shell's functions as they were before the
+/// loader read the script. One line with no variable of its own outside an anonymous
+/// function, so a function can hold it for several commands.
+pub(crate) fn zsh_forget_helpers(command: &str) -> String {
+    let helpers = zsh_helpers_name(command);
+    let shadowed = zsh_shadowed_name(command);
+    format!(
+        "unfunction -- ${{{helpers}[@]:-}} 2>/dev/null || :; if (( ${{+{shadowed}}} )); then () {{ local name body; for name body in \"${{(@kv){shadowed}}}\"; do functions[$name]=$body; done }}; unset {shadowed}; fi"
+    )
+}
+
+pub(crate) fn saved_name(command: &str) -> String {
+    format!("__mise_completion_{}", crate::hash::hash_to_str(&command))
 }
 
 /// `compinit` is whether zsh may run `compinit -i` itself when `compdef` is
@@ -181,7 +207,7 @@ if ($__mise_completion_table_ready) {
         let Ok(stub) = super::stub(command, shell) else {
             continue;
         };
-        let saved = format!("__mise_completion_{}", crate::hash::hash_to_str(command));
+        let saved = saved_name(command);
         match shell {
             Shell::Bash => {
                 output.push_str(&format!(
@@ -197,7 +223,9 @@ if ($__mise_completion_table_ready) {
                     "typeset -g {saved}=\"${{_comps[{command}]-}}\"\ntypeset -g {saved}_function=\"${{functions[_{command}]-}}\"\n_{command}() {{\n{stub}\n}}\ncompdef _{command} '{command}'\n"
                 ));
                 cleanup.push_str(&format!(
-                    "if [[ -n ${{{saved}:-}} ]]; then compdef \"${{{saved}}}\" '{command}'; else compdef -d '{command}'; fi\nif [[ -n ${{{saved}_function:-}} ]]; then functions[_{command}]=\"${{{saved}_function}}\"; elif (( ${{+functions[_{command}]}} )); then unfunction _{command}; fi\nunset {saved} {saved}_function\n"
+                    "if [[ -n ${{{saved}:-}} ]]; then compdef \"${{{saved}}}\" '{command}'; else compdef -d '{command}'; fi\nif [[ -n ${{{saved}_function:-}} ]]; then functions[_{command}]=\"${{{saved}_function}}\"; elif (( ${{+functions[_{command}]}} )); then unfunction _{command}; fi\nunset {saved} {saved}_function\n{forget}\nunset {helpers}\n",
+                    forget = zsh_forget_helpers(command),
+                    helpers = zsh_helpers_name(command),
                 ));
             }
             Shell::Fish => {
@@ -299,7 +327,7 @@ mod tests {
     #[test]
     fn manifest_command_names_cannot_inject_shell_code() {
         for command in ["hk", "my-tool", "g++", "tool.exe"] {
-            assert!(safe_command(command));
+            assert!(mise_config::completions::is_command_name(command));
         }
         for command in [
             "",
@@ -310,7 +338,7 @@ mod tests {
             "tool\n",
             "-tool",
         ] {
-            assert!(!safe_command(command));
+            assert!(!mise_config::completions::is_command_name(command));
         }
     }
 }

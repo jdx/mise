@@ -1,7 +1,7 @@
 use crate::backend::backend_type::BackendType;
 use crate::backend::elf_glibc;
 use crate::backend::options::{BackendOptions, VersionOrder};
-use crate::backend::{SecurityFeature, VersionInfo};
+use crate::backend::{PartialReleaseDate, SecurityFeature, VersionInfo};
 
 use crate::args::BackendArg;
 use crate::backend::http::HttpBackend;
@@ -12,6 +12,7 @@ use crate::backend::static_helpers::{
 };
 use crate::config::{Settings, SettingsExt};
 use crate::dirs;
+use crate::duration::parse_into_timestamp;
 use crate::file::{ExtractOptions, ExtractionFormat};
 use crate::http::HTTP;
 use crate::install_context::InstallContext;
@@ -392,13 +393,20 @@ impl Backend for AquaBackend {
         &self.ba
     }
 
-    async fn _list_remote_versions(&self, _config: &Arc<Config>) -> Result<Vec<VersionInfo>> {
+    async fn _list_remote_versions(&self, config: &Arc<Config>) -> Result<Vec<VersionInfo>> {
+        Ok(self._list_remote_versions_checked(config).await?.0)
+    }
+
+    async fn _list_remote_versions_checked(
+        &self,
+        _config: &Arc<Config>,
+    ) -> Result<(Vec<VersionInfo>, bool)> {
         let pkg = match AQUA_REGISTRY.package(&self.id).await {
             Ok(pkg) => pkg,
             Err(e) => {
                 backend::record_version_listing_failure(&self.ba, &e);
                 warn_once!("Remote versions cannot be fetched for {}: {e:#}", self.id);
-                return Ok(vec![]);
+                return Ok((vec![], false));
             }
         };
 
@@ -407,14 +415,14 @@ impl Backend for AquaBackend {
                 "aqua package {} has no repo_owner and/or repo_name, so its versions cannot be listed. Pin an exact version to install it.",
                 self.id
             );
-            return Ok(vec![]);
+            return Ok((vec![], false));
         }
 
         // Always fetch the pre-release superset; the shared remote-versions
         // cache stores it untouched and the trait's read path filters on
         // `VersionInfo.prerelease` based on the current tool opts.
-        let tags_with_timestamps = match get_tags_with_release_dates(&pkg).await {
-            Ok(tags) => tags,
+        let listed = match get_tags_with_release_dates(&pkg).await {
+            Ok(listed) => listed,
             Err(e) => {
                 if strict_metadata() {
                     return Err(e).wrap_err_with(|| {
@@ -423,7 +431,7 @@ impl Backend for AquaBackend {
                 }
                 backend::record_version_listing_failure(&self.ba, &e);
                 warn_once!("Remote versions cannot be fetched for {}: {e:#}", self.id);
-                return Ok(vec![]);
+                return Ok((vec![], false));
             }
         };
 
@@ -431,7 +439,7 @@ impl Backend for AquaBackend {
         let (target_os, target_arch) = Self::to_aqua_platform(&target);
         let target_libc = Self::target_variant_libc(&target, None);
         let mut versions = Vec::new();
-        for (tag, created_at, prerelease) in tags_with_timestamps.into_iter().rev() {
+        for (tag, created_at, prerelease) in listed.tags.into_iter().rev() {
             let (version, versioned_pkg) = match versioned_package_from_tag(
                 &pkg,
                 &tag,
@@ -462,7 +470,7 @@ impl Backend for AquaBackend {
                 });
             }
         }
-        Ok(versions)
+        Ok((versions, listed.incomplete))
     }
 
     /// Date one `github_tag` version for the release-age cutoff: the listing
@@ -486,27 +494,41 @@ impl Backend for AquaBackend {
         let target = PlatformTarget::from_current();
         let (target_os, target_arch) = Self::to_aqua_platform(&target);
         let target_libc = Self::target_variant_libc(&target, None);
-        let mut tag = None;
-        // Newest first and only tags with an asset, the same selection
-        // `_list_remote_versions` makes, so the date is the listed version's.
-        for (candidate, _, _) in get_tags_with_release_dates(&pkg).await?.into_iter().rev() {
-            if let Ok(Some((v, versioned_pkg))) = versioned_package_from_tag(
+        // Only tags with an asset, the same selection `_list_remote_versions` makes. A version
+        // can have several tags and installing picks one, so it is as new as its newest. A tag
+        // that cannot be dated does not take away what is known about the others.
+        let listed = get_tags_with_release_dates(&pkg).await?;
+        let mut dates: Vec<String> = listed.floors.get(version).cloned().into_iter().collect();
+        let mut failed = None;
+        let mut undated = None;
+        for (tag, _, _) in listed.tags.into_iter().rev() {
+            let Ok(Some((v, versioned_pkg))) = versioned_package_from_tag(
                 &pkg,
-                &candidate,
+                &tag,
                 target_os,
                 target_arch,
                 target_libc.as_deref(),
-            ) && v == version
-                && package_has_asset(&versioned_pkg)
-            {
-                tag = Some(candidate);
-                break;
+            ) else {
+                continue;
+            };
+            if v != version || !package_has_asset(&versioned_pkg) {
+                continue;
+            }
+            match tag_release_date(&pkg, &versioned_pkg, &tag).await {
+                Ok(Some(date)) => dates.push(date),
+                Ok(None) => undated = Some(tag),
+                Err(e) => failed = Some(e),
             }
         }
-        let Some(tag) = tag else {
-            return Ok(None);
+        let Some(at_least) = newest_date(dates.iter().map(|date| Some(date.as_str()))) else {
+            return failed.map_or(Ok(None), Err);
         };
-        github::tag_commit_date(&format!("{}/{}", pkg.repo_owner, pkg.repo_name), &tag).await
+        let reason = match (failed, undated) {
+            (Some(e), _) => format!("{e:#}"),
+            (None, Some(tag)) => format!("tag {tag} has no date"),
+            (None, None) => return Ok(Some(at_least)),
+        };
+        Err(PartialReleaseDate { at_least, reason }.into())
     }
 
     // No `latest_stable_version` override: the trait tries
@@ -5632,6 +5654,7 @@ async fn get_tags(pkg: &AquaPackage) -> Result<Vec<String>> {
     }
     Ok(get_tags_with_release_dates(pkg)
         .await?
+        .tags
         .into_iter()
         .map(|(tag, _, _)| tag)
         .collect())
@@ -5714,35 +5737,239 @@ fn marked_release_version_info(
     }))
 }
 
+/// A tag, when it was released if known, and whether it is a pre-release if known.
+type DatedTag = (String, Option<String>, Option<bool>);
+
+struct ListedTags {
+    tags: Vec<DatedTag>,
+    /// Versions are missing because a repository could not be read.
+    incomplete: bool,
+    /// For a version with several tags that the listing leaves undated: the newest date known
+    /// of them, which the version cannot be older than.
+    floors: HashMap<String, String>,
+}
+
 /// Get tags with optional release timestamps and a pre-release flag.
-/// Returns `(tag_name, Option<released_at>, prerelease)` triples.
 ///
 /// Always fetches the pre-release superset so the shared remote-versions cache
 /// is independent of the `prerelease` tool option; callers filter on the
 /// returned `prerelease` flag at read time. Git tags (the `github_tag` version
 /// source) carry no pre-release flag, so those entries are reported as `None`
 /// ("unknown") and rely on the shared regex-based fuzzy-match filter.
-async fn get_tags_with_release_dates(
-    pkg: &AquaPackage,
-) -> Result<Vec<(String, Option<String>, Option<bool>)>> {
+async fn get_tags_with_release_dates(pkg: &AquaPackage) -> Result<ListedTags> {
     if let Some("github_tag") = pkg.version_source.as_deref() {
         // Tags carry no prerelease flag. Their dates are the ones mise-versions
         // already has; the rest stay `None` and are dated one at a time by
         // `fetch_version_created_at`, since a commit lookup per tag is thousands
         // of requests for a repository like aws/aws-cli.
-        let tags = github::list_tags_with_known_dates(
-            &format!("{}/{}", pkg.repo_owner, pkg.repo_name),
-            list_all_github_tags(pkg),
-        )
-        .await?;
-        return Ok(tags.into_iter().map(|t| (t.name, t.date, None)).collect());
+        let repo = format!("{}/{}", pkg.repo_owner, pkg.repo_name);
+        let tags = github::list_tags_with_known_dates(&repo, list_all_github_tags(pkg)).await?;
+        let mut tags: Vec<_> = tags.into_iter().map(|t| (t.name, t.date, None)).collect();
+        // A version or platform override can change where a tag's files come from.
+        let target = PlatformTarget::from_current();
+        let (target_os, target_arch) = AquaBackend::to_aqua_platform(&target);
+        let target_libc = AquaBackend::target_variant_libc(&target, None);
+        let release_repos: HashMap<String, String> = tags
+            .iter()
+            .filter_map(|(tag, _, _)| {
+                let (_, versioned_pkg) = versioned_package_from_tag(
+                    pkg,
+                    tag,
+                    target_os,
+                    target_arch,
+                    target_libc.as_deref(),
+                )
+                .ok()??;
+                // Versions that are not listed need no date
+                if !package_has_asset(&versioned_pkg) {
+                    return None;
+                }
+                Some((tag.clone(), release_repo(&versioned_pkg)?))
+            })
+            .collect();
+        let mut releases = HashMap::new();
+        let mut unreadable = HashSet::new();
+        for release_repo in release_repos.values() {
+            if releases.contains_key(release_repo) || unreadable.contains(release_repo) {
+                continue;
+            }
+            match github::list_release_versions(github::API_URL, release_repo, false).await {
+                Ok(listed) => {
+                    releases.insert(release_repo.clone(), listed);
+                }
+                // The package's own repository: without it there is nothing to date by
+                Err(e) if *release_repo == repo => return Err(e),
+                Err(e) => {
+                    warn!("could not list the releases of {release_repo}: {e:#}");
+                    unreadable.insert(release_repo.clone());
+                }
+            }
+        }
+        // An override's repository that cannot be read takes only its own versions out of the
+        // list: undated, they would pass the release-age cutoff.
+        let undatable: HashSet<&str> = release_repos
+            .iter()
+            .filter(|(_, release_repo)| unreadable.contains(*release_repo))
+            .map(|(tag, _)| tag.as_str())
+            .collect();
+        let version_of = |tag: &str| {
+            versioned_package_from_tag(pkg, tag, target_os, target_arch, target_libc.as_deref())
+                .ok()
+                .flatten()
+                .map(|(version, _)| version)
+        };
+        hide_versions_of(&mut tags, &undatable, version_of);
+        date_by_release(&mut tags, &releases, &release_repos);
+        // Only tags that are listed date a version
+        let floors = date_versions_by_newest_tag(&mut tags, |tag| {
+            versioned_package_from_tag(pkg, tag, target_os, target_arch, target_libc.as_deref())
+                .ok()
+                .flatten()
+                .filter(|(_, versioned_pkg)| package_has_asset(versioned_pkg))
+                .map(|(version, _)| version)
+        });
+        return Ok(ListedTags {
+            tags,
+            incomplete: !unreadable.is_empty(),
+            floors,
+        });
     }
     let repo = format!("{}/{}", pkg.repo_owner, pkg.repo_name);
     let releases = github::list_release_versions(github::API_URL, &repo, false).await?;
-    Ok(releases
+    let tags = releases
         .into_iter()
         .map(|r| (r.tag_name, r.released_at, Some(r.prerelease)))
-        .collect())
+        .collect();
+    Ok(ListedTags {
+        tags,
+        incomplete: false,
+        floors: HashMap::new(),
+    })
+}
+
+/// When `tag` was released: by its release, for a package that downloads from one and has it,
+/// else by its commit.
+async fn tag_release_date(
+    pkg: &AquaPackage,
+    versioned_pkg: &AquaPackage,
+    tag: &str,
+) -> Result<Option<String>> {
+    if let Some(repo) = release_repo(versioned_pkg)
+        && let Some(published) = release_published_at(&repo, tag).await?
+    {
+        return Ok(Some(published));
+    }
+    github::tag_commit_date(&format!("{}/{}", pkg.repo_owner, pkg.repo_name), tag).await
+}
+
+/// Drops every tag naming the same version as one of the `undatable` tags. Installing picks a tag
+/// by version, so it could take the undatable one while the cutoff saw another tag's date.
+fn hide_versions_of(
+    tags: &mut Vec<(String, Option<String>, Option<bool>)>,
+    undatable: &HashSet<&str>,
+    version_of: impl Fn(&str) -> Option<String>,
+) {
+    if undatable.is_empty() {
+        return;
+    }
+    let hidden: HashSet<String> = undatable.iter().filter_map(|tag| version_of(tag)).collect();
+    tags.retain(|(tag, _, _)| {
+        !undatable.contains(tag.as_str())
+            && version_of(tag).is_none_or(|version| !hidden.contains(&version))
+    });
+}
+
+/// The latest of `dates`, or `None` when there is none or any of them is unknown.
+fn newest_date<'a>(dates: impl Iterator<Item = Option<&'a str>>) -> Option<String> {
+    let dates: Option<Vec<_>> = dates
+        .map(|date| Some((parse_into_timestamp(date?).ok()?, date?)))
+        .collect();
+    dates?
+        .into_iter()
+        .max_by_key(|(timestamp, _)| *timestamp)
+        .map(|(_, date)| date.to_string())
+}
+
+/// Gives every tag of a version the newest of their dates: installing picks a tag by version, so
+/// an older tag's date must not pass the release-age cutoff for it. A version with an undated tag
+/// is left undated, for `fetch_version_created_at` to date all of its tags; the newest date
+/// known for it is returned.
+fn date_versions_by_newest_tag(
+    tags: &mut [DatedTag],
+    version_of: impl Fn(&str) -> Option<String>,
+) -> HashMap<String, String> {
+    let mut by_version: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, (tag, _, _)) in tags.iter().enumerate() {
+        if let Some(version) = version_of(tag) {
+            by_version.entry(version).or_default().push(i);
+        }
+    }
+    let mut floors = HashMap::new();
+    for (version, of_version) in by_version {
+        if of_version.len() < 2 {
+            continue;
+        }
+        let known = of_version.iter().filter_map(|&i| tags[i].1.as_deref());
+        let newest = newest_date(known.map(Some));
+        let all_known = of_version.iter().all(|&i| tags[i].1.is_some());
+        for &i in &of_version {
+            tags[i].1 = newest.clone().filter(|_| all_known);
+        }
+        if let Some(newest) = newest.filter(|_| !all_known) {
+            floors.insert(version, newest);
+        }
+    }
+    floors
+}
+
+/// The repository whose release holds `pkg`'s files, for a package that downloads from one.
+fn release_repo(pkg: &AquaPackage) -> Option<String> {
+    (pkg.package_type() == AquaPackageType::GithubRelease)
+        .then(|| format!("{}/{}", pkg.repo_owner, pkg.repo_name))
+}
+
+/// Dates each tag whose files come from a release by when GitHub published that release, for a
+/// package whose versions are tags. A tag's own date is the commit's, which whoever tags writes,
+/// so a backdated commit would pass the release-age cutoff at once. `releases` holds each
+/// repository's own. A tag with no release listed in its repository is left undated, and
+/// `fetch_version_created_at` asks for its release.
+fn date_by_release(
+    tags: &mut [(String, Option<String>, Option<bool>)],
+    releases: &HashMap<String, Vec<github::ReleaseVersion>>,
+    release_repos: &HashMap<String, String>,
+) {
+    let published: HashMap<(&str, &str), Option<&String>> = releases
+        .iter()
+        .flat_map(|(repo, releases)| {
+            releases
+                .iter()
+                .map(|r| ((repo.as_str(), r.tag_name.as_str()), r.released_at.as_ref()))
+        })
+        .collect();
+    for (name, date, _) in tags {
+        let Some(repo) = release_repos.get(name.as_str()) else {
+            continue;
+        };
+        *date = published
+            .get(&(repo.as_str(), name.as_str()))
+            .copied()
+            .flatten()
+            .cloned();
+    }
+}
+
+/// When GitHub published the release of `tag`, or `None` when it has none. A release the
+/// versions host lacks may only be too new for it to have seen, so GitHub is asked before that
+/// is believed.
+async fn release_published_at(repo: &str, tag: &str) -> Result<Option<String>> {
+    for use_versions_host in [true, false] {
+        match github::get_release_with_versions_host(repo, tag, use_versions_host).await {
+            Ok(release) => return Ok(Some(release.released_at().to_string())),
+            Err(e) if crate::http::error_code(&e) == Some(404) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
 }
 
 /// The version or tag is rendered into registry URL templates (`{{.Version}}`) and checksum and

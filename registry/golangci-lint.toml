@@ -7,3 +7,6 @@ idiomatic_files = [
   { path = ".golangci.json", version_json_path = ".version" },
 ]
 version_order = "source"
+
+[completions]
+golangci-lint = "golangci-lint completion {shell}"

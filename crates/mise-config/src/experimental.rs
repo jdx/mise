@@ -51,6 +51,8 @@ experimental! {
     AGE = "age encryption", revisit "2027.3.0";
     /// `[bootstrap.settings]`.
     BOOTSTRAP_SETTINGS = "bootstrap settings plugins", revisit "2027.12.0";
+    /// `[completions]`.
+    COMPLETIONS = "declared completions", revisit "2027.12.0";
     /// `[daemons]`, `[daemon_providers]`, `[daemons_settings]`, `[daemon_groups]` and a task's
     /// `daemons`.
     DAEMONS = "mise daemons", revisit "2027.12.0";
@@ -66,10 +68,16 @@ experimental! {
     SPINEL = "the spinel backend", revisit "2027.12.0";
     /// A task's `cache` and `[task_config].cache`.
     TASK_CACHE = "task artifact caching", revisit "2027.6.0";
+    /// A task's `shard` and `mise run --shard`.
+    TASK_SHARD = "task sharding", revisit "2027.12.0";
+    /// A task's `retry` and `mise run --retry`.
+    TASK_RETRY = "task retries", revisit "2027.12.0";
     /// `[task_config].global_env` and `global_pass_through_env`.
     TASK_GLOBAL_ENV = "global task environment configuration", revisit "2027.6.0";
     /// `[task_config].global_inputs` and `input_groups`.
     TASK_INPUT_GROUPS = "task input groups", revisit "2027.6.0";
+    /// A task's `matrix` and `mise run --matrix`.
+    TASK_MATRIX = "task matrix runs", revisit "2027.12.0";
     /// A task's `pass_through_env`.
     TASK_PASS_THROUGH_ENV = "task environment pass-through", revisit "2027.6.0";
 }
@@ -78,10 +86,13 @@ experimental! {
 /// their own, with the mise version to revisit each by.
 pub const OTHERS: &[(&str, &str)] = &[
     ("OpenTelemetry export", "2027.12.0"),
+    ("built-in task shell", "2027.12.0"),
     ("environment cache", "2027.6.0"),
     ("identity install layout", "2027.12.0"),
+    ("remote task execution", "2027.12.0"),
     ("remote task sources", "2027.3.0"),
     ("task plan", "2027.12.0"),
+    ("upgrade pull requests", "2027.12.0"),
 ];
 
 /// Every experimental feature, by the name of its constant or its entry in [`OTHERS`], and
@@ -137,6 +148,11 @@ mod tests {
             "the `otel` settings",
             "OpenTelemetry export",
         ),
+        (
+            "the built-in task shell",
+            "`mise` as a task's `shell`, a value of a key that is not experimental otherwise",
+            "built-in task shell",
+        ),
         ("daemon presets", "`mise daemons init`", "DAEMONS"),
         (
             "loading task `{}` from a `git::` file",
@@ -154,6 +170,16 @@ mod tests {
             "mise tasks plan",
             "the `mise tasks plan` command",
             "task plan",
+        ),
+        (
+            "remote task execution",
+            "the `--on` flag of `mise run`",
+            "remote task execution",
+        ),
+        (
+            "mise upgrade --pr",
+            "the `--pr` flag of `mise upgrade`",
+            "upgrade pull requests",
         ),
     ];
 

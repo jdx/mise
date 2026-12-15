@@ -60,6 +60,19 @@ pub struct Resolution {
     pub local_mode: Option<u32>,
     pub remote_mode: Option<u32>,
     pub live_mode: Option<u32>,
+    /// With `take_remote`: a machine with no history of its own keeps its
+    /// live file. The repository's history is adopted as if its version
+    /// were taken, but the file is not written; it is saved on top of the
+    /// adopted history instead, so the next sync shares it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_live: bool,
+}
+
+impl Resolution {
+    /// Whether the repository's version is written to the live file.
+    pub fn writes_remote(&self) -> bool {
+        self.take_remote && !self.keep_live
+    }
 }
 
 /// Derived from the repository after every sync; rebuilt when it
@@ -893,11 +906,32 @@ fn prepare(
     // configuration itself is unchanged or deliberately not tracked.
     if plans.iter().any(|plan| plan.apply.is_some()) {
         let validation = (|| -> Result<()> {
-            let prospective = super::preflight::prospective(repo, state_dir, tracked, &plans)?;
+            let prospective = super::preflight::prospective(
+                repo,
+                state_dir,
+                tracked,
+                &as_written(status, &plans),
+            )?;
+            // **A machine that keeps its own configuration over an adoption
+            // still takes the repository's files.** It has no history yet,
+            // so the declarations read from that configuration are all a
+            // prospective set holds: a new machine's configuration, which
+            // usually declares no dotfiles, would select none of them. Plan
+            // with the repository's enrollment instead; the incoming
+            // configuration bodies above are still validated, and the
+            // sources the configuration as written requires are still
+            // checked below.
+            let prospective = if keeps_configuration(status) {
+                let mut selected = tracked.clone();
+                selected.required_sources = prospective.required_sources;
+                selected
+            } else {
+                prospective
+            };
             plans = reconcile_set(&prospective)?;
             apply_resolutions(repo, status, shared, upstream, &mut plans)?;
             reconcile::skip_pointer_applications(&mut plans, shared);
-            super::preflight::sources(repo, &prospective, &plans)
+            super::preflight::sources(repo, &prospective, &as_written(status, &plans))
         })();
         if let Err(error) = validation {
             status.validation_error = Some(format!("{error:#}"));
@@ -942,6 +976,34 @@ fn repository_conflict(status: &mut SyncStatus, error: &eyre::Report) {
         remote: None,
         base: None,
     }];
+}
+
+/// The plans as they change this machine's files: a file kept over an
+/// adoption stays as it is, so the repository's version it records is
+/// never written here and is not validated as incoming.
+fn as_written(status: &SyncStatus, plans: &[PathPlan]) -> Vec<PathPlan> {
+    plans
+        .iter()
+        .cloned()
+        .map(|mut plan| {
+            if status
+                .resolutions
+                .get(&plan.branch_path)
+                .is_some_and(|choice| choice.keep_live)
+            {
+                plan.apply = None;
+            }
+            plan
+        })
+        .collect()
+}
+
+/// Whether a fresh adoption keeps a configuration file as it is here.
+fn keeps_configuration(status: &SyncStatus) -> bool {
+    status
+        .resolutions
+        .iter()
+        .any(|(path, choice)| choice.keep_live && is_configuration(path))
 }
 
 fn apply_resolutions(
@@ -1043,7 +1105,13 @@ fn apply_resolutions(
             continue;
         };
         let mut kind = None;
+        let kept = status
+            .resolutions
+            .get(&plan.branch_path)
+            .is_some_and(|choice| choice.keep_live);
+        // a kept file is never written, so its incoming version need not parse
         if let Some((_, oid)) = incoming
+            && !kept
             && is_configuration(&plan.branch_path)
             && path.extension().is_some_and(|ext| ext == "toml")
             && toml::from_str::<toml::Value>(&String::from_utf8_lossy(&repo.cat_object(oid)?))

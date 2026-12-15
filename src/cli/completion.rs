@@ -626,15 +626,16 @@ pub(crate) struct Completion {
     #[usage(long, requires = "--install", effect = "write")]
     force: bool,
 
-    /// Generate completions for a tool installed with the `packslip:` backend
+    /// Generate completions for a tool that mise installed
     ///
     /// TOOL is the tool or one of its executables; with --install, pass the
     /// executable's name. The script matches the version active in the current
-    /// directory and comes from the most verifiable source its packslip offers: a
-    /// file the vendor shipped, a script derived from its CLI spec, or a command of
-    /// the tool's own. With --install, mise writes a small stub that asks mise for
-    /// the script each time the shell completes the tool, so it follows version
-    /// changes without being rewritten.
+    /// directory. It comes from the command that `[completions]` declares for the
+    /// executable, or else from the most verifiable source the tool's packslip
+    /// offers: a file the vendor shipped, a script derived from its CLI spec, or a
+    /// command of the tool's own. With --install, mise writes a small stub that asks
+    /// mise for the script each time the shell completes the tool, so it follows
+    /// version changes without being rewritten.
     #[usage(long, verbatim_doc_comment)]
     tool: Option<String>,
 }
@@ -647,8 +648,24 @@ impl Completion {
                 return self.install_tool_stub(tool, shell.into());
             }
             let config = crate::config::Config::get().await?;
-            let script =
-                crate::packslip::completion_script(&config, tool, shell.packslip_name()).await?;
+            let script = match crate::packslip::completion_script(
+                &config,
+                tool,
+                shell.packslip_name(),
+            )
+            .await
+            {
+                Ok(script) => script,
+                // Its own status, by which a shell's loader tells a version of the
+                // tool that has no completion script from a failure that may pass.
+                Err(err) if crate::tool_completions::is_no_script(&err) => {
+                    error!("{err:#}");
+                    return Err(crate::exit::request(
+                        crate::tool_completions::NO_SCRIPT_STATUS,
+                    ));
+                }
+                Err(err) => return Err(err),
+            };
             miseprintln!("{}", script.trim());
             return Ok(());
         }

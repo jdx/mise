@@ -12,7 +12,7 @@ use tokio::sync::Mutex as TokioMutex;
 
 use jiff::{SignedDuration, Timestamp};
 
-use crate::args::{BackendArg, ToolVersionType, split_bracketed_opts};
+use crate::args::{BackendArg, ToolVersionType};
 use crate::cmd::CmdLineRunner;
 use crate::config::config_file::config_root;
 use crate::config::{Config, Settings, SettingsExt, global_config_path};
@@ -4760,8 +4760,10 @@ pub trait Backend: Debug + Send + Sync {
             None => self
                 .fetch_version_created_at(config, &listed.version)
                 .await
-                .ok()
-                .flatten()
+                .unwrap_or_else(|err| {
+                    err.downcast_ref::<PartialReleaseDate>()
+                        .map(|partial| partial.at_least.clone())
+                })
                 .map(|published| {
                     plausible_publish_time(self.max_publish_delay(), Some(listed), published)
                 }),
@@ -5337,9 +5339,9 @@ pub trait Backend: Debug + Send + Sync {
                 // it was published, may have been dated on demand while the
                 // cutoff was applied. Without that, the versions this message
                 // exists to name are exactly the ones it cannot see.
-                if let Some(created_at) = on_demand_release_date(&backend, &v.version) {
-                    v.created_at = Some(created_at);
-                }
+                let exact = on_demand_release_date(&backend, &v.version);
+                let floor = release_date_floor(&backend, &v.version);
+                apply_release_date(&mut v, exact, floor, before);
                 v
             })
             .filter(|v| {
@@ -5594,7 +5596,11 @@ pub trait Backend: Debug + Send + Sync {
         let tool = self.ba().short.clone();
         // Reuse an answer this run already paid for; the error message
         // below asks for the same versions again.
-        let created_at = match on_demand_release_date(&backend, candidate) {
+        let known = on_demand_release_date(&backend, candidate).or_else(|| {
+            release_date_floor(&backend, candidate)
+                .filter(|at_least| released_after(at_least, before))
+        });
+        let created_at = match known {
             Some(created_at) => Some(created_at),
             None => match self.fetch_version_created_at(config, candidate).await {
                 Ok(created_at) => {
@@ -5606,6 +5612,19 @@ pub trait Backend: Debug + Send + Sync {
                         note_undated_release(&tool, candidate, before, None);
                     }
                     created_at
+                }
+                // Part of a date is enough to hold a version back, never to pass it
+                Err(err)
+                    if err
+                        .downcast_ref::<PartialReleaseDate>()
+                        .is_some_and(|partial| released_after(&partial.at_least, before)) =>
+                {
+                    let at_least = err
+                        .downcast_ref::<PartialReleaseDate>()
+                        .map(|partial| partial.at_least.clone());
+                    // A later lookup may read nothing at all
+                    remember_release_date_floor(&backend, candidate, at_least.as_deref());
+                    at_least
                 }
                 Err(err) => {
                     // Allow a version whose date could not be read, the same as
@@ -6320,19 +6339,9 @@ pub trait Backend: Debug + Send + Sync {
         if tv.request.uses_resolved_version_as_pathname() {
             crate::toolset::tool_request::validate_installable_version(&tv.version)?;
         }
-        // Read the entry through the BackendArg so a tool alias reaches it, and only warn
-        // when the resolved backend is one of its own, so a plugin that overrides the
-        // shorthand doesn't get a warning about a CLI it doesn't install.
-        if let Some((rt, reason)) = self
-            .ba()
-            .registry_tool()
-            .and_then(|rt| rt.deprecated.map(|reason| (rt, reason)))
-            && rt.backends.iter().any(|rb| {
-                split_bracketed_opts(rb.full).map_or(rb.full, |(name, _)| name)
-                    == self.ba().full_without_opts()
-            })
-        {
-            warn_once!("{} is deprecated: {reason}", rt.short);
+        // Read through the BackendArg so a tool alias reaches the registry entry.
+        if let Some((short, reason)) = self.ba().registry_deprecation() {
+            warn_once!("{short} is deprecated: {reason}");
         }
         // Toolset installs preflight these options before doing any work, but direct callers
         // such as `install-into` must be protected here too, before `prepare_install_version`,
@@ -8315,6 +8324,8 @@ mod latest_version_tests {
         lazy_dates: BTreeMap<String, String>,
         /// Make every date lookup fail, the way an unreachable proxy or VCS host does.
         lazy_dates_fail: bool,
+        /// Lazy dates are only lower bounds.
+        lazy_dates_partial: bool,
         /// Listed dates may precede publication by this much, the way Node.js's do.
         publish_delay: Option<SignedDuration>,
         stable_calls: AtomicUsize,
@@ -8344,6 +8355,7 @@ mod latest_version_tests {
                 listing_keys: &[],
                 lazy_dates: BTreeMap::new(),
                 lazy_dates_fail: false,
+                lazy_dates_partial: false,
                 publish_delay: None,
                 stable_calls: AtomicUsize::new(0),
                 stable_info_calls: AtomicUsize::new(0),
@@ -8358,6 +8370,11 @@ mod latest_version_tests {
                 .map(|(version, date)| (version.to_string(), date.to_string()))
                 .collect();
             self
+        }
+
+        fn with_partial_lazy_dates(mut self, lazy_dates: &[(&str, &str)]) -> Self {
+            self.lazy_dates_partial = true;
+            self.with_lazy_dates(lazy_dates)
         }
 
         fn with_failing_lazy_dates(mut self) -> Self {
@@ -8443,6 +8460,15 @@ mod latest_version_tests {
             self.lazy_date_calls.fetch_add(1, Ordering::SeqCst);
             if self.lazy_dates_fail {
                 bail!("simulated release-date lookup failure");
+            }
+            if self.lazy_dates_partial
+                && let Some(at_least) = self.lazy_dates.get(version)
+            {
+                return Err(PartialReleaseDate {
+                    at_least: at_least.clone(),
+                    reason: "simulated unread tag".into(),
+                }
+                .into());
             }
             Ok(self.lazy_dates.get(version).cloned())
         }
@@ -9055,6 +9081,61 @@ mod latest_version_tests {
         );
         // This lookup read a date, so the install has nothing to warn about.
         assert_eq!(unchecked_release(&backend.ba().short, "3.0.0"), None);
+    }
+
+    #[test]
+    fn test_a_partial_release_date_only_moves_a_version_past_the_cutoff() {
+        let before = parse_into_timestamp("2025-06-01").unwrap();
+        for (listed, floor, expected) in [
+            (None, "2025-12-01", Some("2025-12-01")),
+            (Some("2025-01-01"), "2025-12-01", Some("2025-12-01")),
+            (Some("2026-01-01"), "2025-12-01", Some("2026-01-01")),
+            (Some("2025-07-01"), "2025-01-01", Some("2025-07-01")),
+            (None, "2025-01-01", None),
+        ] {
+            let mut v = VersionInfo {
+                created_at: listed.map(String::from),
+                ..Default::default()
+            };
+            apply_release_date(&mut v, None, Some(floor.to_string()), before);
+            assert_eq!(v.created_at.as_deref(), expected, "{listed:?} {floor}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_partial_release_date_holds_back_but_never_passes() {
+        let _settings = crate::test::SettingsGuard::lock();
+        let config = Config::get().await.unwrap();
+        let backend = partially_dated_backend("test-partial-date")
+            .with_partial_lazy_dates(&[("3.0.0", "2025-12-01"), ("2.0.0", "2025-01-01")]);
+        let before = parse_into_timestamp("2025-06-01").unwrap();
+
+        assert_eq!(
+            backend
+                .latest_version(&config, Some("latest".to_string()), Some(before))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("2.0.0")
+        );
+        // 2.0.0 may be newer than the part that was read, so install says so
+        assert!(unchecked_release(&backend.ba().short, "2.0.0").is_some());
+
+        // A later lookup that reads nothing still holds 3.0.0 back, but not under a cutoff
+        // the part that was read is older than.
+        let failing = partially_dated_backend("test-partial-date").with_failing_lazy_dates();
+        for (before, expected) in [("2025-06-01", "2.0.0"), ("2026-06-01", "3.0.0")] {
+            let picked = failing
+                .latest_version(
+                    &config,
+                    Some("latest".to_string()),
+                    Some(parse_into_timestamp(before).unwrap()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(picked.as_deref(), Some(expected), "{before}");
+        }
+        assert!(unchecked_release(&failing.ba().short, "3.0.0").is_some());
     }
 
     #[tokio::test]
@@ -10320,6 +10401,7 @@ mod latest_version_tests {
             listing_keys: &[],
             lazy_dates: BTreeMap::new(),
             lazy_dates_fail: false,
+            lazy_dates_partial: false,
             publish_delay: None,
             stable_calls: AtomicUsize::new(0),
             stable_info_calls: AtomicUsize::new(0),
@@ -10356,6 +10438,7 @@ mod latest_version_tests {
             listing_keys: &[],
             lazy_dates: BTreeMap::new(),
             lazy_dates_fail: false,
+            lazy_dates_partial: false,
             publish_delay: None,
             stable_calls: AtomicUsize::new(0),
             stable_info_calls: AtomicUsize::new(0),
@@ -10820,11 +10903,54 @@ fn plausible_publish_time(
     published
 }
 
+/// Lower bounds from a [`PartialReleaseDate`] that held a version back. Kept apart from the
+/// exact dates: one holds the version back under a cutoff it is after, and says nothing under a
+/// later one.
+static RELEASE_DATE_FLOORS: LazyLock<Mutex<OnDemandReleaseDates>> = LazyLock::new(Default::default);
+
+fn released_after(created_at: &str, before: Timestamp) -> bool {
+    VersionInfo {
+        created_at: Some(created_at.to_string()),
+        ..Default::default()
+    }
+    .hidden_by_date(before)
+}
+
+/// Gives a listed version the date the cutoff went by: the one read on demand, or else a lower
+/// bound, which only ever moves a version the listing allows past `before`.
+fn apply_release_date(
+    v: &mut VersionInfo,
+    exact: Option<String>,
+    floor: Option<String>,
+    before: Timestamp,
+) {
+    if exact.is_some() {
+        v.created_at = exact;
+    } else if !v.hidden_by_date(before)
+        && let Some(at_least) = floor.filter(|at_least| released_after(at_least, before))
+    {
+        v.created_at = Some(at_least);
+    }
+}
+
 fn remember_on_demand_release_date(backend: &str, version: &str, created_at: Option<&str>) {
+    remember_release_date(&ON_DEMAND_RELEASE_DATES, backend, version, created_at);
+}
+
+fn remember_release_date_floor(backend: &str, version: &str, at_least: Option<&str>) {
+    remember_release_date(&RELEASE_DATE_FLOORS, backend, version, at_least);
+}
+
+fn remember_release_date(
+    dates: &Mutex<OnDemandReleaseDates>,
+    backend: &str,
+    version: &str,
+    created_at: Option<&str>,
+) {
     let Some(created_at) = created_at else {
         return;
     };
-    if let Ok(mut dates) = ON_DEMAND_RELEASE_DATES.lock() {
+    if let Ok(mut dates) = dates.lock() {
         evict_oldest_release_dates(&mut dates, ON_DEMAND_RELEASE_DATE_LIMIT);
         dates.insert(
             (backend.to_string(), version.to_string()),
@@ -10842,6 +10968,16 @@ fn evict_oldest_release_dates<V>(dates: &mut IndexMap<(String, String), V>, limi
     while dates.len() >= limit {
         dates.shift_remove_index(0);
     }
+}
+
+/// [`Backend::fetch_version_created_at`] could read only part of what dates a version: it is no
+/// older than `at_least`, and may be newer. A cutoff before `at_least` holds the version back;
+/// any other cutoff is left unchecked.
+#[derive(Debug, thiserror::Error)]
+#[error("released at {at_least} or later: {reason}")]
+pub(crate) struct PartialReleaseDate {
+    pub(crate) at_least: String,
+    pub(crate) reason: String,
 }
 
 /// Versions a release-age cutoff let through because no date could be found,
@@ -10916,7 +11052,19 @@ pub(crate) fn warn_if_release_date_unchecked(ba: &BackendArg, version: &str) {
 }
 
 fn on_demand_release_date(backend: &str, version: &str) -> Option<String> {
-    ON_DEMAND_RELEASE_DATES
+    cached_release_date(&ON_DEMAND_RELEASE_DATES, backend, version)
+}
+
+fn release_date_floor(backend: &str, version: &str) -> Option<String> {
+    cached_release_date(&RELEASE_DATE_FLOORS, backend, version)
+}
+
+fn cached_release_date(
+    dates: &Mutex<OnDemandReleaseDates>,
+    backend: &str,
+    version: &str,
+) -> Option<String> {
+    dates
         .lock()
         .ok()?
         .get(&(backend.to_string(), version.to_string()))

@@ -12,9 +12,10 @@ description: "Show information about a tool"
 Show information about a tool
 
 Shows the tool's backend, its description and project URL when known, the
-installed, active, and requested versions, the config file that requests it,
-its tool options, and the backend's security features. Pass a field flag
-such as `--backend` to print one field, or `--json` for all of them.
+registry's notice when it marks the tool deprecated, the installed, active,
+and requested versions, the config file that requests it, its tool options,
+and the backend's security features. Pass a field flag such as `--backend`
+to print one field, or `--json` for all of them.
 
 ## Arguments
 - **`<TOOL>`** — The tool, such as `node` or `aqua:jqlang/jq`

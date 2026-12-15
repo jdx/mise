@@ -154,6 +154,8 @@ export const sidebar: SidebarItem[] = [
       { text: "Task discovery and precedence", link: "/tasks/task-discovery" },
       { text: "Dependencies and execution order", link: "/tasks/architecture" },
       { text: "Task templates", link: "/tasks/templates" },
+      { text: "Built-in shell (experimental)", link: "/tasks/builtin-shell" },
+      { text: "Matrix runs (experimental)", link: "/tasks/matrix" },
       {
         text: "Task caching",
         link: "/tasks/caching",
@@ -166,6 +168,7 @@ export const sidebar: SidebarItem[] = [
           },
         ],
       },
+      { text: "Remote task execution", link: "/tasks/remote-execution" },
       {
         text: "Monorepo tasks",
         link: "/tasks/monorepo",

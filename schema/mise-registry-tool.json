@@ -168,6 +168,46 @@
       "uniqueItems": true,
       "description": "Executable names provided by this tool. Used as discovery hints for shim auto-install."
     },
+    "completions": {
+      "type": "object",
+      "description": "How the tool's commands print their shell completion scripts, keyed by command. Used as the default for [completions] when the tool is installed by this shorthand",
+      "propertyNames": {
+        "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.+-]*$"
+      },
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "type": "string",
+            "description": "Command that prints the completion script, starting with one of the tool's own executables. {shell} stands for bash, zsh, fish or powershell",
+            "minLength": 1,
+            "pattern": ".*\\S.*"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "run": {
+                "type": "string",
+                "description": "Command that prints the completion script, starting with one of the tool's own executables. {shell} stands for bash, zsh, fish or powershell",
+                "minLength": 1,
+                "pattern": ".*\\S.*"
+              },
+              "shells": {
+                "type": "array",
+                "description": "Shells the command prints a script for (omit for all four)",
+                "items": {
+                  "type": "string",
+                  "enum": ["bash", "zsh", "fish", "powershell"]
+                },
+                "minItems": 1,
+                "uniqueItems": true
+              }
+            },
+            "required": ["run"],
+            "additionalProperties": false
+          }
+        ]
+      }
+    },
     "deprecated": {
       "type": "string",
       "description": "Reason the tool is deprecated, including what to use instead. Shown as a warning when the tool is installed"

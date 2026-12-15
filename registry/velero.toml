@@ -2,3 +2,6 @@ backends = ["aqua:velero-io/velero"]
 bins = ["velero"]
 description = "Backup and migrate Kubernetes applications and their persistent volumes"
 version_order = "semver"
+
+[completions]
+velero = { run = "velero completion {shell}", shells = ["bash", "zsh", "fish"] }

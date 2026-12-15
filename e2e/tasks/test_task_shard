@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export MISE_EXPERIMENTAL=1
+
+mkdir -p tests/unit tests/integration
+for f in tests/unit/a tests/unit/b tests/unit/c tests/integration/d tests/integration/e \
+  tests/f tests/g; do
+  touch "$f.test"
+done
+touch tests/helper.txt tests/unit/skip.test
+
+cat <<'EOF' >mise.toml
+[tasks.test]
+shard = ["tests/**/*.test", "!tests/unit/skip.test"]
+sources = ["tests/**"]
+run = 'printf "%s\n" "$MISE_SHARD_FILES" >>covered.txt'
+
+[tasks.lint]
+run = "echo lint ran"
+
+[tasks.ci]
+depends = ["lint", "test"]
+
+[tasks.build]
+shard = ["tests/**/*.test"]
+sources = ["tests/**"]
+outputs = ["out.txt"]
+run = 'echo built >>built.txt && touch out.txt'
+
+[tasks.par]
+shard = ["tests/**/*.test", "!tests/unit/skip.test"]
+run = [{ parallel = ['printf "%s\n" "$MISE_SHARD_FILES" >>par.txt'] }]
+
+[tasks.typo]
+shard = ["nothing/**/*.test"]
+run = "echo never"
+EOF
+
+# Three shards together cover every file exactly once, and each runs the
+# task's other dependencies in full.
+for k in 1 2 3; do
+  assert_contains "mise run --shard $k/3 ci 2>&1" "lint ran"
+done
+assert "sort covered.txt" "tests/f.test
+tests/g.test
+tests/integration/d.test
+tests/integration/e.test
+tests/unit/a.test
+tests/unit/b.test
+tests/unit/c.test"
+assert_empty "sort covered.txt | uniq -d"
+
+# The split is by path: sorted, then dealt out in turn.
+rm covered.txt
+assert_contains "mise run --shard 2/3 test 2>&1" "[test] shard 2/3: 2 of 7 files"
+assert "cat covered.txt" "tests/g.test
+tests/unit/a.test"
+
+# The task has sources, but a shard run neither skips for fresh sources nor
+# records them as fresh: the next shard still runs.
+rm covered.txt
+mise run --shard 1/3 test
+mise run --shard 1/3 test
+assert "wc -l <covered.txt | tr -d ' '" "6"
+
+# A shard with no files skips the task rather than run it with an empty list.
+assert_contains "mise run --shard 8/8 test 2>&1" "no files in shard 8/8 of 7 files, skipping"
+
+# Without --shard the task runs in full, with no MISE_SHARD_FILES.
+rm covered.txt
+mise run test
+assert_empty "cat covered.txt"
+
+# Nor does it see a MISE_SHARD_FILES it inherits, such as from a sharded task
+# whose script runs mise.
+rm covered.txt
+MISE_SHARD_FILES=tests/f.test MISE_SHARD=1/3 mise run --force test
+assert_empty "cat covered.txt"
+
+# A { parallel } script runs the slice its task chose.
+mise run --shard 2/3 par
+assert "cat par.txt" "tests/g.test
+tests/unit/a.test"
+
+# The outputs one shard wrote do not make a later full run look up to date.
+mise run --shard 1/3 build
+mise run build
+assert "wc -l <built.txt | tr -d ' '" "2"
+assert_contains "mise run build 2>&1" "sources up-to-date, skipping"
+
+# Previewing a shard changes nothing, so the task stays up to date.
+mise run --dry-run --shard 1/3 build
+assert_contains "mise run build 2>&1" "sources up-to-date, skipping"
+assert "wc -l <built.txt | tr -d ' '" "2"
+
+# A directory the walk cannot read fails the shard instead of dropping its files.
+# Unix permissions only: as root, or where chmod does not stop reads, nothing is unreadable.
+if [[ "$(id -u)" != 0 ]] && [[ "$(uname -s)" != MINGW* && "$(uname -s)" != MSYS* && "$(uname -s)" != CYGWIN* ]]; then
+  mkdir -p locked/sub
+  touch locked/a.test locked/sub/x.test
+  chmod 000 locked/sub
+  cat <<'EOF' >mise.locked.toml
+[tasks.locked]
+shard = ["locked/**/*.test"]
+run = "echo never"
+EOF
+  assert_fail "MISE_ENV=locked mise run --shard 1/2 locked"
+  # The same for a file named outright under a directory that cannot be searched.
+  cat <<'EOF' >mise.literal.toml
+[tasks.literal]
+shard = ["locked/a.test", "locked/sub/x.test"]
+run = "echo never"
+EOF
+  assert_fail_contains "MISE_ENV=literal mise run --shard 1/2 literal 2>&1" "cannot read"
+  # An excluded file under it is never read, so it does not fail the run.
+  cat <<'EOF' >mise.excluded.toml
+[tasks.excluded]
+shard = ["locked/a.test", "locked/sub/x.test", "!locked/sub/**"]
+run = 'echo "got $MISE_SHARD_FILES"'
+EOF
+  assert_contains "MISE_ENV=excluded mise run --shard 1/1 excluded 2>&1" "got locked/a.test"
+  # A symlink a `!` pattern excludes is not read either, even when its target cannot be.
+  ln -s sub/x.test locked/link.test
+  cat <<'EOF' >mise.excludedlink.toml
+[tasks.excludedlink]
+shard = ["locked/*.test", "!locked/link.test"]
+run = 'echo "got $MISE_SHARD_FILES"'
+EOF
+  assert_contains "MISE_ENV=excludedlink mise run --shard 1/1 excludedlink 2>&1" "got locked/a.test"
+  # Excluding a directory leaves the files below it selected, so one that cannot be read fails.
+  cat <<'EOF' >mise.excludeddir.toml
+[tasks.excludeddir]
+shard = ["locked/**/*.test", "!locked/sub"]
+run = "echo never"
+EOF
+  assert_fail "MISE_ENV=excludeddir mise run --shard 1/1 excludeddir"
+  chmod 755 locked/sub
+fi
+
+# A `shard` pattern is a template, as `sources` are.
+cat <<'EOF' >mise.templated.toml
+[env]
+SHARD_DIR = "integration"
+
+[tasks.templated]
+shard = ["tests/{{ env.SHARD_DIR }}/*.test"]
+run = 'echo "got $MISE_SHARD_FILES" | tr "\n" " "'
+EOF
+assert_contains "MISE_ENV=templated mise run --shard 1/1 templated 2>&1" "got tests/integration/d.test tests/integration/e.test"
+
+# A `shard` pattern can use the task's arguments.
+cat <<'EOF' >mise.usaged.toml
+[tasks.usaged]
+usage = 'arg "<dir>"'
+shard = ["tests/{{ usage.dir }}/*.test"]
+run = 'echo "got $MISE_SHARD_FILES" | tr "\n" " "'
+EOF
+assert_contains "MISE_ENV=usaged mise run --shard 1/1 usaged integration 2>&1" "got tests/integration/d.test tests/integration/e.test"
+
+# A file name with a newline cannot go in MISE_SHARD_FILES, so the run fails.
+if [[ "$(uname -s)" != MINGW* && "$(uname -s)" != MSYS* && "$(uname -s)" != CYGWIN* ]]; then
+  mkdir -p nl
+  touch "nl/a
+b.test"
+  cat <<'EOF' >mise.newline.toml
+[tasks.newline]
+shard = ["nl/*.test"]
+run = "echo never"
+EOF
+  assert_fail_contains "MISE_ENV=newline mise run --shard 1/1 newline 2>&1" "has a newline in its name"
+fi
+
+# Patterns that match nothing fail every shard instead of passing it.
+assert_fail_contains "mise run --shard 1/2 typo 2>&1" "match no files"
+
+assert_fail_contains "mise run --shard 4/3 test 2>&1" "invalid --shard"
+assert_fail_contains "mise run --shard 0/3 test 2>&1" "invalid --shard"
+assert_contains "mise run --shard 1/2 lint 2>&1" "files, so every task runs in full"
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise run --shard 1/2 test 2>&1" "task sharding is experimental"
+# A task a `run` entry starts needs experimental for its `shard` too.
+cat <<'EOF' >mise.nested.toml
+[tasks.nested]
+run = [{ task = "test" }]
+EOF
+assert_fail_contains "MISE_EXPERIMENTAL=0 MISE_ENV=nested mise run nested 2>&1" "task sharding is experimental"

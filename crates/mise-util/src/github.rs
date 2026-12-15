@@ -872,7 +872,7 @@ async fn fetch_release_versions_with_asset(repo: &str, asset: &str) -> Result<Ve
 /// unless a maintainer moved it.
 pub async fn newest_listed_stable_release(repo: &str) -> Option<ReleaseVersion> {
     let list = whole_list(repo, crate::versions_host::GithubList::Releases).await?;
-    let newest = newest_stable_if_fresh(list, chrono::Utc::now(), LISTED_LATEST_MAX_AGE);
+    let newest = newest_stable_if_fresh(list, jiff::Timestamp::now(), LISTED_LATEST_MAX_AGE);
     if newest.is_none() {
         debug!("mise-versions' release list for {repo} is too old or has no stable release");
     }
@@ -890,12 +890,12 @@ const LISTED_LATEST_MAX_AGE: std::time::Duration = std::time::Duration::from_sec
 /// without a readable `fetched_at` is not trusted for this.
 fn newest_stable_if_fresh(
     list: crate::versions_host::GithubVersionsList,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
     max_age: std::time::Duration,
 ) -> Option<ReleaseVersion> {
-    let fetched_at = chrono::DateTime::parse_from_rfc3339(list.fetched_at.as_deref()?).ok()?;
-    let age = now.signed_duration_since(fetched_at);
-    if age.to_std().is_ok_and(|age| age > max_age) {
+    let fetched_at: jiff::Timestamp = list.fetched_at.as_deref()?.parse().ok()?;
+    let age = now.duration_since(fetched_at);
+    if std::time::Duration::try_from(age).is_ok_and(|age| age > max_age) {
         return None;
     }
     list.releases

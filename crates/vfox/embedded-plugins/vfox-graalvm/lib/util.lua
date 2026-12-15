@@ -201,6 +201,27 @@ function util.sha256(url)
   return resp.body:match("^%s*([0-9a-fA-F]+)")
 end
 
+-- Makes `dir`, a directory below `root`, the install directory. Its content moves by
+-- rename: copying it onto `root` would write through a symlink the archive put at one
+-- of the same names, to wherever that leads.
+local function promote(root, dir)
+  local parent, name = root:match("^(.*)/([^/]+)/*$")
+  local staging = parent .. "/." .. name .. ".promote"
+  run("test ! -L " .. shell_quote(dir))
+  -- a link higher up, such as `Contents`, must not make this a directory from elsewhere
+  run(
+    'case "$(cd '
+      .. shell_quote(dir)
+      .. ' && pwd -P)" in "$(cd '
+      .. shell_quote(root)
+      .. ' && pwd -P)"/*) ;; *) exit 1 ;; esac'
+  )
+  run("rm -rf " .. shell_quote(staging))
+  run("mv " .. shell_quote(dir) .. " " .. shell_quote(staging))
+  run("rm -rf " .. shell_quote(root))
+  run("mv " .. shell_quote(staging) .. " " .. shell_quote(root))
+end
+
 function util.post_install(root)
   if exists(root .. "/bin/java") then
     return
@@ -231,9 +252,7 @@ function util.post_install(root)
     error("Could not find GraalVM Home under " .. root)
   end
 
-  run("cp -R " .. shell_quote(home .. "/.") .. " " .. shell_quote(root))
-  run("find " .. shell_quote(root) .. " -mindepth 1 -maxdepth 1 -type d -name 'graalvm*' -exec rm -rf {} +")
-  run("rm -rf " .. shell_quote(root .. "/Contents"))
+  promote(root, home)
   run("test -x " .. shell_quote(root .. "/bin/java"))
 end
 

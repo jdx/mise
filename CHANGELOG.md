@@ -1,5 +1,62 @@
 # Changelog
 
+## [2026.12.9](https://github.com/jdx/mise/releases/tag/v2026.12.9) - 2026-12-15
+
+### 🚀 Features
+
+- **(bootstrap)** add formula build options to brew packages by @jdx in [#16791](https://github.com/jdx/mise/pull/16791)
+- **(bootstrap)** keep chosen files while adopting, and print pull plans as JSON by @jdx in [#16824](https://github.com/jdx/mise/pull/16824)
+- **(completion)** complete tools from any backend, with defaults from the registry by @jdx in [#16813](https://github.com/jdx/mise/pull/16813)
+- **(config)** add per-tool preuninstall and postuninstall options by @jdx in [#16754](https://github.com/jdx/mise/pull/16754)
+- **(sbom)** add mise sbom to print a CycloneDX bill of materials by @jdx in [#16833](https://github.com/jdx/mise/pull/16833)
+- **(skills)** add exclude globs to leave files out of a fetched skill by @jdx in [#16806](https://github.com/jdx/mise/pull/16806)
+- **(skills)** find skills anywhere in a repository with `mise skills add --all` by @jdx in [#16764](https://github.com/jdx/mise/pull/16764)
+- **(skills)** change a fetched skill's frontmatter from mise.toml by @jdx in [#16804](https://github.com/jdx/mise/pull/16804)
+- **(task)** report how long each task waited for its lock by @jdx in [#16808](https://github.com/jdx/mise/pull/16808)
+- **(task)** retry failed tasks and report flaky passes by @jdx in [#16832](https://github.com/jdx/mise/pull/16832)
+- **(task)** run a task once per combination of tool versions by @jdx in [#16836](https://github.com/jdx/mise/pull/16836)
+- **(upgrade)** open a GitHub pull request that upgrades the project's tools with mise upgrade --pr by @jdx in [#16835](https://github.com/jdx/mise/pull/16835)
+- show deprecation notices in mise doctor, outdated and tool by @jdx in [#16821](https://github.com/jdx/mise/pull/16821)
+
+### 🐛 Bug Fixes
+
+- **(backend)** keep new npm and pypi tools usable when a lockfile exists by @jdx in [#16811](https://github.com/jdx/mise/pull/16811)
+- **(exec)** run a tool@version override of a locked npm or pipx tool by @jdx in [#16815](https://github.com/jdx/mise/pull/16815)
+- **(github)** look up release tags that hold a slash through the GitHub relay by @jdx in [#16814](https://github.com/jdx/mise/pull/16814)
+- **(registry)** stop mise search printing broken project URLs by @jdx in [#16822](https://github.com/jdx/mise/pull/16822)
+- **(task)** stop what a task started when a parallel sibling fails in a terminal by @jdx in [#16800](https://github.com/jdx/mise/pull/16800)
+
+### 🚜 Refactor
+
+- **(deps)** use jiff instead of chrono for dates and times by @jdx in [#16819](https://github.com/jdx/mise/pull/16819)
+
+### 📦️ Dependency Updates
+
+- float oxfmt on latest and refresh deny.toml advisory reasons by @jdx in [#16816](https://github.com/jdx/mise/pull/16816)
+- bump mbx to 2.1.0 by @jdx in [#16818](https://github.com/jdx/mise/pull/16818)
+
+### Security
+
+- **(backend)** date aqua release tags by when the release was published by @jdx in [#16828](https://github.com/jdx/mise/pull/16828)
+- **(conda)** bound what a channel's repodata decompresses to by @jdx in [#16834](https://github.com/jdx/mise/pull/16834)
+- **(config)** trust only the file a config write changed by @jdx in [#16823](https://github.com/jdx/mise/pull/16823)
+- **(config)** do not record trust for help, dry runs or unknown task names by @jdx in [#16825](https://github.com/jdx/mise/pull/16825)
+- **(http)** keep a mirror's headers off a registry tool's upstream URLs by @jdx in [#16829](https://github.com/jdx/mise/pull/16829)
+- **(task)** fetch an untrusted project's remote task file without the netrc login by @jdx in [#16820](https://github.com/jdx/mise/pull/16820)
+
+### 📦 Aqua Registry Updates
+
+#### New Packages (4)
+
+- [`GoogleCloudPlatform/khi`](https://github.com/GoogleCloudPlatform/khi)
+- [`Mattbusel/throng`](https://github.com/Mattbusel/throng)
+- [`nao1215/gomagi`](https://github.com/nao1215/gomagi)
+- [`nocompiler-dev/h5i`](https://github.com/nocompiler-dev/h5i)
+
+#### Updated Packages (1)
+
+- [`suzuki-shunsuke/ghcp`](https://github.com/suzuki-shunsuke/ghcp)
+
 ## [2026.12.8](https://github.com/jdx/mise/releases/tag/v2026.12.8) - 2026-12-14
 
 ### 🚀 Features

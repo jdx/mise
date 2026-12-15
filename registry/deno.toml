@@ -3,3 +3,6 @@ bins = ["deno"]
 description = "A modern runtime for JavaScript and TypeScript (Builtin plugin)"
 idiomatic_files = [".deno-version", "package.json"]
 version_order = "semver"
+
+[completions]
+deno = "deno completions {shell}"

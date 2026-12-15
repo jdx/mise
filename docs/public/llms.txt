@@ -91,9 +91,12 @@
 - [Task discovery and precedence](https://mise.jdx.dev/tasks/task-discovery.html): mise collects tasks from config files, from task files you include, and from executable scripts in task directories, in the current directory and each of its parents.
 - [Dependencies and execution order](https://mise.jdx.dev/tasks/architecture.html): When you run a task, mise builds a graph of that task and everything it depends on, then starts each task as soon as its prerequisites succeed, up to the job limit.
 - [Task templates](https://mise.jdx.dev/tasks/templates.html): Define a task template when several tasks share commands, tools, environment variables, or dependencies. Each task names its template with extends and sets only what differs.
+- [Built-in shell (experimental)](https://mise.jdx.dev/tasks/builtin-shell.html): mise runs a task's run script with sh -c on Linux and macOS and with cmd /c on Windows. A script such as rm -rf dist && FOO=1 cargo build works under sh but not under cmd, so on Windows it needs Git…
+- [Matrix runs (experimental)](https://mise.jdx.dev/tasks/matrix.html): A matrix runs a task once for each combination of tool versions, the way tox and nox test a Python package against several interpreters, but for any tool mise manages. Each combination is a cell.
 - [Task caching](https://mise.jdx.dev/tasks/caching.html): mise can skip a task whose inputs have not changed in two ways. Freshness checks compare file modification times and need only sources and outputs.
 - [Remote task cache](https://mise.jdx.dev/tasks/remote-cache.html): A remote cache lets CI jobs and developer machines reuse each other's task results. mise looks up entries on the server when the local artifact cache misses, and uploads new results from trusted CI…
 - [Remote cache protocol](https://mise.jdx.dev/tasks/remote-cache-protocol.html): This page specifies version 1 of the protocol between mise and a remote task cache. It is for people who implement a cache server or client. To use a remote cache, see Remote task cache.
+- [Remote task execution](https://mise.jdx.dev/tasks/remote-execution.html): mise run --on <host> runs a task's commands on another machine over SSH. mise sends the files the task declares as sources, runs the task there with the project's tools, prints its output on your…
 - [Monorepo tasks](https://mise.jdx.dev/tasks/monorepo.html): Use monorepo mode when one repository holds several projects that each need their own tools, environment variables, or tasks. Mark the root config as a monorepo root and list the project directories.
 - [Workspace project graph (experimental)](https://mise.jdx.dev/tasks/workspace-graph.html): mise can read Cargo, uv, Go, Gradle, and Node.js workspace manifests to learn which projects a monorepo contains and how they depend on each other.
 - [Project dependencies (experimental)](https://mise.jdx.dev/dev-tools/deps.html): mise deps installs a project's packages, such as node_modules or a Python virtual environment, by running the package manager's install command when the files it tracks change or its outputs go…
@@ -441,6 +444,7 @@
 - [mise registry](https://mise.jdx.dev/cli/registry.html): List registry shorthand names and their backends
 - [mise reshim](https://mise.jdx.dev/cli/reshim.html): Create shims for executables provided by installed tools
 - [mise run](https://mise.jdx.dev/cli/run.html): Run tasks and their dependencies
+- [mise sbom](https://mise.jdx.dev/cli/sbom.html): Print a software bill of materials (SBOM) for the project's tools
 - [mise search](https://mise.jdx.dev/cli/search.html): Search for available tools
 - [mise secrets](https://mise.jdx.dev/cli/secrets.html): [experimental] Inspect the project's secrets source
 - [mise secrets ls](https://mise.jdx.dev/cli/secrets/ls.html): [experimental] List secret names from the project's secrets source

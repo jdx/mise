@@ -2,3 +2,6 @@ backends = ["aqua:sigstore/cosign"]
 description = "Code signing and transparency for containers and binaries"
 test = { cmd = "cosign version", expected = "v{{version}}" }
 version_order = "semver"
+
+[completions]
+cosign = "cosign completion {shell}"

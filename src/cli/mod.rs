@@ -95,6 +95,7 @@ mod outdated;
 mod packslip;
 mod patrons;
 mod plugins;
+mod project_tools;
 pub(crate) mod prune;
 mod publish_system_install;
 mod registry;
@@ -103,6 +104,7 @@ mod render_help;
 mod reshim;
 pub(crate) mod run;
 mod run_at;
+mod sbom;
 mod search;
 mod secrets;
 #[cfg_attr(not(feature = "self_update"), path = "self_update_stub.rs")]
@@ -128,6 +130,7 @@ mod unset;
 mod untrust;
 mod unuse;
 mod upgrade;
+mod upgrade_pr;
 mod usage;
 mod r#use;
 mod vars;
@@ -390,6 +393,7 @@ pub(crate) enum Commands {
     RenderHelp(render_help::RenderHelp),
     Reshim(reshim::Reshim),
     Run(Box<run::Run>),
+    Sbom(sbom::Sbom),
     Search(search::Search),
     Secrets(secrets::Secrets),
     SelfUpdate(self_update::SelfUpdate),
@@ -508,6 +512,7 @@ impl Commands {
                 | Self::HookNotFound(_)
                 | Self::Lsp(_)
                 | Self::PublishSystemInstall(_)
+                | Self::Sbom(_)
                 | Self::Ssh(_)
                 | Self::ToolUpdate(_)
                 | Self::Trust(_)
@@ -515,10 +520,13 @@ impl Commands {
         ) && !matches!(self, Self::Lock(cmd) if cmd.check)
     }
 
-    /// Whether running this command is the user's decision to run the project's code. Asking a
-    /// command for its own help is not: the parser leaves `--help` to the task for `run` and
-    /// `watch`, so those see it here.
+    /// Whether running this command is the user's decision to run the project's code. Asking for
+    /// help or a preview is not: the parser leaves `--help` to the task for `run` and `watch`, so
+    /// those see it here.
     fn implicitly_trusts_active_config(&self) -> bool {
+        if self.is_dry_run() {
+            return false;
+        }
         // A shim that is not mise itself (the Windows `exe` and `file` modes, the scripts
         // `reshim` writes for an asdf plugin's shims) runs `mise x -- <tool>` in place of
         // `handle_shim` and names itself in `__MISE_SHIM_PATH`. The user typed the tool's name,
@@ -527,8 +535,10 @@ impl Commands {
             return false;
         }
         matches!(self, Self::Daemons(cmd) if cmd.starts())
-            || matches!(self, Self::Run(cmd) if !cmd.only_prints_help())
-            || matches!(self, Self::Watch(cmd) if !cmd.only_prints_help())
+            || matches!(self, Self::Run(cmd) if !cmd.only_prints_help() && !cmd.asks_task_help())
+            || matches!(self, Self::Watch(cmd) if !cmd.only_prints_help()
+                && !cmd.asks_task_help()
+                && !cmd.shows_manual())
             || matches!(self, Self::Exec(_) | Self::Install(_))
     }
 
@@ -593,6 +603,7 @@ impl Commands {
             Self::RenderHelp(cmd) => Box::pin(async move { cmd.run() }),
             Self::Reshim(cmd) => Box::pin(cmd.run()),
             Self::Run(cmd) => Box::pin((*cmd).run()),
+            Self::Sbom(cmd) => Box::pin(cmd.run()),
             Self::Search(cmd) => Box::pin(cmd.run()),
             Self::Secrets(cmd) => Box::pin(cmd.run()),
             Self::SelfUpdate(cmd) => Box::pin(cmd.run()),
@@ -1264,6 +1275,7 @@ impl Cli {
         // Pre-process args to handle naked runs before parsing
         let cmd = measure!("build_cli_command", { Cli::command() });
         let processed_args = preprocess_args_for_naked_run(cmd, args);
+        let naked_run = processed_args != *args;
         // Escape flags after task names so they go to tasks, not mise
         let processed_args = escape_task_args(cmd, &processed_args);
         let deprecated_backends_alias = uses_deprecated_backends_alias(cmd, args);
@@ -1283,15 +1295,9 @@ impl Cli {
         if let Some(Commands::ToolStub(tool_stub)) = &mut cli.command {
             tool_stub.inherit_root_cd(cli.cd.is_some());
         }
-        config_file::set_implicitly_trust_active_config(
-            cli.command
-                .as_ref()
-                .is_some_and(Commands::implicitly_trusts_active_config)
-                || cli
-                    .task
-                    .as_deref()
-                    .is_some_and(|task| !matches!(task, "help" | "-h" | "--help")),
-        );
+        config_file::set_implicitly_trust_active_config(cli.implicitly_trusts_active_config());
+        config_file::set_task_shorthand(naked_run || cli.task.is_some());
+        let _shorthand_trust = config_file::ShorthandTrustGuard;
         config_file::set_command_origin(
             cli.command
                 .as_ref()
@@ -1420,6 +1426,24 @@ impl Cli {
         measure!("run {cmd}", { cmd.run().await })
     }
 
+    /// [`Commands::implicitly_trusts_active_config`] for the whole command line, task shorthand
+    /// included.
+    fn implicitly_trusts_active_config(&self) -> bool {
+        if self.dry_run {
+            return false;
+        }
+        let shorthand = self
+            .task
+            .as_deref()
+            .is_some_and(|task| !matches!(task, "help" | "-h" | "--help"))
+            && !self.task_args.as_deref().is_some_and(run::is_task_help);
+        shorthand
+            || self
+                .command
+                .as_ref()
+                .is_some_and(Commands::implicitly_trusts_active_config)
+    }
+
     async fn get_command(self) -> Result<Commands> {
         if let Some(cmd) = self.command {
             Ok(cmd)
@@ -1481,6 +1505,8 @@ impl Cli {
                         timings: self.timings,
                         tmpdir: Default::default(),
                         tool: Default::default(),
+                        matrix: vec![],
+                        matrix_json: false,
                         output_handler: None,
                         context_builder: Default::default(),
                         executor: None,
@@ -1495,12 +1521,17 @@ impl Cli {
                         task_cache_explain: false,
                         task_cache_explain_json: false,
                         task_cache_stats: false,
+                        on: None,
+                        outputs_archive: None,
+                        remote_worker: false,
                         // `mise run` reads this from its flag; a bare `mise <task>` has none.
                         report_file: std::env::var_os(crate::task::run_report::REPORT_FILE_ENV)
                             .filter(|path| !path.is_empty())
                             .map(PathBuf::from),
                         run_report: None,
                         timeout: None,
+                        shard: None,
+                        retry: None,
                         lock_timeout: None,
                         skip_deps: false,
                         skip_tools: false,
@@ -1519,6 +1550,7 @@ impl Cli {
                         allow_env: vec![],
                     })));
                 } else if let Some(cmd) = external::COMMANDS.get(&task) {
+                    config_file::confirm_task_shorthand();
                     external::execute(
                         &task.into(),
                         cmd.clone(),

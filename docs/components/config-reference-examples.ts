@@ -490,6 +490,19 @@ run = "mdbook build"
 [tasks.docs.tools]
 mdbook = "latest"
 `,
+  "tasks.<name>.matrix": toml`
+# Runs \`npm test\` once with each Node version (experimental)
+[tasks.test]
+run = "npm test"
+matrix = { node = ["20", "22", "24"] }
+`,
+  "tasks.<name>.matrix.<key>": toml`
+[tasks.test]
+run = "npm test"
+
+[tasks.test.matrix]
+node = ["20", "22", "24"]
+`,
   "tasks.<name>.hide": toml`
 # Left out of \`mise tasks\`, still runnable
 [tasks.internal-setup]
@@ -841,6 +854,18 @@ env = { CARGO_TERM_COLOR = "always" }
 command = "cargo"
 args = ["--locked"]
 env = { CARGO_TERM_COLOR = "always" }
+`,
+  completions: toml`
+# each key is a command, and the value prints its completion script
+[completions]
+kubectl = "kubectl completion {shell}"
+scw = { run = "scw autocomplete script shell={shell}", shells = ["bash", "zsh", "fish"] }
+# turn off the completions a parent config or a packslip release provides
+hk = false
+`,
+  "completions.<key>": toml`
+[completions]
+kubectl = "kubectl completion {shell}"
 `,
 
   // ---------------------------------------------------------------- hooks, watch_files

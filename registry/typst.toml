@@ -2,3 +2,6 @@ backends = ["aqua:typst/typst", "github:typst/typst", "cargo:typst-cli"]
 description = "A new markup-based typesetting system that is powerful and easy to learn"
 test = { cmd = "typst --version", expected = "typst {{version}}" }
 version_order = "semver"
+
+[completions]
+typst = "typst completions {shell}"

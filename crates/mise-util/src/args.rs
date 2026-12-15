@@ -28,6 +28,18 @@ pub const GLOBAL_FLAGS_WITH_VALUES: &[&str] = &[
     "--output",
 ];
 
+/// Whether the short flags in `arg`, one or clustered (`-C`, `-qE`, `-j4`), take the next argument
+/// as a value: the first that takes one takes the rest of the cluster, or else the next argument.
+fn cluster_takes_next_arg(takes_value: impl Fn(&str) -> bool, arg: &str) -> bool {
+    let mut flags = arg.chars().skip(1);
+    while let Some(flag) = flags.next() {
+        if takes_value(&format!("-{flag}")) {
+            return flags.next().is_none();
+        }
+    }
+    false
+}
+
 /// The index of the first argument that is not a global flag or one of its
 /// values, against [`GLOBAL_FLAGS_WITH_VALUES`].
 ///
@@ -62,15 +74,8 @@ pub fn first_non_global_arg_idx_with(
                 let flag_name = arg.split('=').next().unwrap();
                 takes_value(flag_name)
             }
-        } else if let Some(flag_name) = arg.get(..2) {
-            // `arg.get(..2)` (not `&arg[..2]`) avoids panicking when the arg is
-            // not valid UTF-8 in the first place: args are read lossily, so a
-            // malformed byte becomes a multi-byte U+FFFD and byte index 2 may not
-            // be a char boundary. A short flag is always ASCII, so a non-ASCII
-            // prefix simply matches no value-taking flag.
-            arg.len() == 2 && takes_value(flag_name)
         } else {
-            false
+            cluster_takes_next_arg(&takes_value, arg)
         };
 
         if flag_takes_separate_value && i + 1 < args.len() {
@@ -80,4 +85,27 @@ pub fn first_non_global_arg_idx_with(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clustered_flag_takes_its_value_as_the_parser_does() {
+        let index = |line: &str| {
+            let args: Vec<String> = line.split(' ').map(String::from).collect();
+            first_non_global_arg_idx_cached(&args)
+        };
+        // the value is the next argument
+        assert_eq!(index("mise -E prod ls"), Some(3));
+        assert_eq!(index("mise -qE prod ls"), Some(3));
+        assert_eq!(index("mise -qC dir ls"), Some(3));
+        // the value is the rest of the cluster
+        assert_eq!(index("mise -Eprod ls"), Some(2));
+        assert_eq!(index("mise -qEprod ls"), Some(2));
+        assert_eq!(index("mise -qj4 ls"), Some(2));
+        // no flag in the cluster takes a value
+        assert_eq!(index("mise -qv ls"), Some(2));
+    }
 }

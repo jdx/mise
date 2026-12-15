@@ -1,3 +1,6 @@
 backends = ["aqua:helm/helm"]
 description = "The Kubernetes Package Manager"
 version_order = "semver"
+
+[completions]
+helm = "helm completion {shell}"

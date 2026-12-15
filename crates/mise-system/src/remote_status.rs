@@ -1,9 +1,9 @@
 //! What `mise bootstrap remote status` reports for one host, and how it is
 //! shown. The SSH side lives in [`crate::remote::status`].
 
-use chrono::{DateTime, Utc};
 use eyre::{Result, bail};
 use indexmap::IndexMap;
+use jiff::Timestamp;
 use serde::Serialize;
 
 use crate::last_applied::LastApplied;
@@ -172,7 +172,7 @@ impl HostStatus {
     }
 
     /// The table row: Host, SSH, mise, Last applied, Drift.
-    pub fn row(&self, now: DateTime<Utc>) -> Vec<String> {
+    pub fn row(&self, now: Timestamp) -> Vec<String> {
         let ssh = if self.reachable { "ok" } else { "unreachable" };
         let mise = match &self.mise_version {
             Some(version) if *version == self.local_mise_version => version.clone(),
@@ -243,8 +243,8 @@ mod tests {
       "summary": {}
     }"#;
 
-    fn at(time: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(time).unwrap().to_utc()
+    fn at(time: &str) -> Timestamp {
+        time.parse().unwrap()
     }
 
     #[test]

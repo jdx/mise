@@ -4,3 +4,6 @@ idiomatic_files = [
   { path = "dagger.json", version_regex = '"engineVersion"\s*:\s*"v?([^"]+)"' },
 ]
 version_order = "source"
+
+[completions]
+dagger = "dagger completion {shell}"

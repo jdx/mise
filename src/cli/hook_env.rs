@@ -290,7 +290,7 @@ impl HookEnv {
 
         miseprint!(
             "{}",
-            crate::packslip::completions::activate(&config, &ts, &shell.to_string())
+            crate::packslip::completions::activate(&config, &ts, &shell.to_string()).await
         )?;
 
         hooks::run_all_hooks(&config, &ts, &*shell).await;

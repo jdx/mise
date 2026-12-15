@@ -2797,7 +2797,7 @@ pub fn extract_limit(input: &Path) -> Result<u64> {
 }
 
 /// [`extract_limit`] for `size` bytes of input.
-fn extract_limit_for_size(size: u64) -> u64 {
+pub(crate) fn extract_limit_for_size(size: u64) -> u64 {
     let ratio = Settings::get().extract_max_ratio;
     if ratio <= 0 {
         return u64::MAX;
@@ -2838,6 +2838,72 @@ pub fn extract_limit_error(limit: u64) -> std::io::Error {
     std::io::Error::other(format!(
         "unpacked size exceeds {limit} bytes, the limit set by the extract_max_ratio setting"
     ))
+}
+
+/// One [`extract_limit`] for code that decodes archives itself instead of
+/// unpacking them through this module: everything read through
+/// [`Self::reader`] counts against it. Archives whose number their source
+/// chooses, such as the layers of an image or the packages of a conda
+/// environment, share the limit of a single archive of their combined size,
+/// like the archives of an [`ExtractBudget`].
+#[derive(Debug, Clone)]
+pub struct ExtractLimit {
+    limit: u64,
+    remaining: u64,
+}
+
+impl ExtractLimit {
+    /// The limit for the archives at `inputs` together.
+    pub fn for_inputs<P: AsRef<Path>>(inputs: impl IntoIterator<Item = P>) -> Result<Self> {
+        let mut size = 0u64;
+        for input in inputs {
+            size = size.saturating_add(input.as_ref().metadata()?.len());
+        }
+        Ok(Self::of(extract_limit_for_size(size)))
+    }
+
+    /// A limit of `limit` bytes, whatever the setting and the size of the
+    /// archives.
+    pub fn of(limit: u64) -> Self {
+        Self {
+            limit,
+            remaining: limit,
+        }
+    }
+
+    /// `decoder`, failing once it and the readers before it have produced
+    /// more than the limit.
+    pub fn reader<R: Read>(&mut self, decoder: R) -> ExtractLimitReader<'_, R> {
+        ExtractLimitReader {
+            inner: decoder,
+            limit: self,
+        }
+    }
+
+    /// Counts `bytes` that are about to be written, and fails if that takes
+    /// what was counted so far over the limit.
+    pub fn take(&mut self, bytes: u64) -> std::io::Result<()> {
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes)
+            .ok_or_else(|| extract_limit_error(self.limit))?;
+        Ok(())
+    }
+}
+
+/// See [`ExtractLimit::reader`].
+#[derive(Debug)]
+pub struct ExtractLimitReader<'a, R> {
+    inner: R,
+    limit: &'a mut ExtractLimit,
+}
+
+impl<R: Read> Read for ExtractLimitReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.limit.take(n as u64)?;
+        Ok(n)
+    }
 }
 
 /// Fails once more than `remaining` bytes have been read from `inner`.

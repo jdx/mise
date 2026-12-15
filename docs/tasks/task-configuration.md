@@ -45,7 +45,7 @@ experimental = true
 | [Ordering](#ordering)                                     | [`depends`](#depends), [`depends_post`](/tasks/task-configuration.html#depends-post), [`wait_for`](/tasks/task-configuration.html#wait-for), [`daemons`](/tasks/task-configuration.html#daemons)                               |
 | [Environment and tools](#environment-and-tools)           | [`env`](#env), [`vars`](#task-vars), [`secrets`](/tasks/task-configuration.html#secrets), [`tools`](#tools)                                                                                                                    |
 | [Skipping work](#skipping-work)                           | [`skip_if`](/tasks/task-configuration.html#skip-if), [`sources`](#sources), [`outputs`](#outputs), [`watch`](#watch), [`cache`](/tasks/task-configuration.html#cache)                                                          |
-| [Execution](#execution)                                   | [`timeout`](#timeout), [`lock`](#lock), [`raw`](#raw), [`interactive`](#interactive)                                                                                                                                           |
+| [Execution](#execution)                                   | [`timeout`](#timeout), [`retry`](/tasks/task-configuration.html#retry), [`shard`](/tasks/task-configuration.html#shard), [`lock`](#lock), [`raw`](#raw), [`interactive`](#interactive)                                         |
 | [Output](#output-properties)                              | [`output`](#output), [`quiet`](#quiet), [`silent`](#silent)                                                                                                                                                                    |
 | [Sandbox](#sandbox)                                       | `deny_all`, `deny_read`, `deny_write`, `deny_net`, `deny_env`, `deny_unix`, `allow_read`, `allow_write`, `allow_net`, `allow_unix`, `allow_env`, `pass_through_env`                                                            |
 | [Deprecated](#deprecated)                                 | [`rust_cache`](/tasks/task-configuration.html#rust-cache)                                                                                                                                                                      |
@@ -180,6 +180,11 @@ run = "[[ -f Cargo.lock ]] && cargo clippy"
 
 A [shebang](/tasks/toml-tasks.html#shell-shebang) on the first line of a `run`
 script also selects the interpreter, and lets editors highlight the script.
+
+`shell = "mise"` runs the script with mise's
+[built-in shell](/tasks/builtin-shell.html) <Badge type="warning" text="experimental" />,
+a subset of `sh` with its own `rm`, `cp` and `mkdir` that works the same on
+Windows, macOS and Linux without bash.
 
 When the shell is PowerShell (`pwsh` or `powershell`), mise passes `-NoProfile`
 so your PowerShell profile is not loaded, matching the non-interactive behavior
@@ -715,6 +720,22 @@ Run `mise install --include-task-tools` to install the tools of every task in
 the current scope without running any task. Use it to prepare CI caches or
 container images; add `--monorepo` to include every configured monorepo root.
 
+### `matrix` <Badge type="warning" text="experimental" />
+
+- **Type**: `{ [tool]: string[] }`
+
+Run the task once per combination of these tool versions. Each run uses the
+task's `tools` with that combination's versions in place.
+
+```mise-toml
+[tasks.test]
+run = "npm test"
+matrix = { node = ["20", "22", "24"] }
+```
+
+See [Matrix runs](/tasks/matrix.html) for how each combination runs, caching,
+and starting one CI job per combination.
+
 ## Skipping work
 
 ### `skip_if`
@@ -1000,6 +1021,72 @@ that ignores Ctrl+C, such as a batch file waiting at
 `Terminate batch job (Y/N)?`. The run-wide timeout ends the process tree on
 Windows at once. The run-wide timeout does not stop the processes of
 [`raw`](#raw) tasks.
+
+### `retry` <Badge type="warning" text="experimental" />
+
+- **Type**: `integer`
+- **Default**: `0`
+
+How many times to run the task's commands again after they fail. A test suite
+with a flaky test can pass on its second try instead of failing the CI job:
+
+```mise-toml
+[tasks.test]
+run = "cargo test"
+retry = 2 # up to 3 attempts in all
+```
+
+A task that fails and then passes is reported as flaky: its output says which
+attempt passed, the end of the run lists it, and the
+[run report](/tasks/running-tasks.html#run-report) gives it the status `flaky`.
+A flaky task counts as passed, so its dependents run and the run succeeds.
+[`mise run --retry N`](/cli/run.html) replaces every task's own `retry` for one
+run, and `--retry 0` turns retries off.
+
+Each attempt runs every command of the task again, from the first, with the
+same environment, secrets, and [`lock`](#lock), and the task's
+[`timeout`](#timeout) applies to each attempt's commands afresh: a command that
+times out is a failure that is retried. Tasks that depend on the task wait for
+its last attempt. The retries happen inside the run, so
+[`mise run --timeout`](/cli/run.html) limits all attempts together.
+
+mise does not retry a task:
+
+- when it was stopped: by Ctrl-C, by `mise run --timeout`, or because another
+  task failed and the run is stopping (without `--continue-on-error`).
+- that is [`interactive`](#interactive): the person at the terminal sees it
+  fail and can run it again.
+- whose `run` starts other tasks with `{ task = ... }`, `{ tasks = [...] }`, or
+  `{ parallel = [...] }` entries. Those tasks retry by their own `retry`, and
+  `parallel` scripts by the `retry` of the task they belong to.
+
+[`raw`](#raw) tasks are retried; their output goes straight to the terminal. A
+task with [`cache`](/tasks/task-configuration.html#cache) stores its result when an attempt passes, with only
+that attempt's output, as it would after a first-try pass; the run's
+[task log](/tasks/running-tasks.html#read-the-output-of-the-last-run) keeps the
+output of every attempt.
+
+### `shard` <Badge type="warning" text="experimental" />
+
+- **Type**: `string | string[]`
+- **Default**: `[]`
+
+The files [`mise run --shard K/N`](/tasks/running-tasks.html#sharding) splits
+between N CI jobs. The patterns are matched like [`sources`](#sources),
+relative to the task's directory, and a pattern that starts with `!` excludes
+files. Each shard's task receives its files in `MISE_SHARD_FILES`, one per
+line:
+
+```mise-toml
+[tasks.test]
+shard = ["tests/**/*.test.ts", "!tests/fixtures/**"]
+run = "vitest run $MISE_SHARD_FILES"
+```
+
+Without `--shard` the task runs as usual and `MISE_SHARD_FILES` is not set.
+An unquoted `$MISE_SHARD_FILES` splits on spaces too; see
+[splitting a task across CI jobs](/tasks/running-tasks.html#sharding) for paths
+that can hold one.
 
 ### `lock`
 
@@ -1327,6 +1414,10 @@ shell = "bash -c"
 Unlike the global-only inline shell settings, this default applies only to
 project tasks. It does not change the interpreter for hooks, tool
 installation, or tasks from another config root.
+
+`shell = "mise"` runs the tasks under this root with the
+[built-in shell](/tasks/builtin-shell.html). Executable file tasks on Linux and
+macOS still run directly unless `use_file_shell_for_executable_tasks` is set.
 
 ### `task_config.includes` {#task_config.includes}
 

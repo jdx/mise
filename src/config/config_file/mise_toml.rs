@@ -832,6 +832,7 @@ pub struct MiseToml {
     daemon_providers: IndexMap<String, toml::Table>,
     daemon_groups: IndexMap<String, crate::daemons::GroupDeclaration>,
     wrappers: IndexMap<String, CommandWrapper>,
+    completions: IndexMap<String, mise_config::completions::CompletionDecl>,
     doc: Mutex<OnceCell<DocumentMut>>,
     hooks: IndexMap<Hooks, HookDef>,
     tools: Mutex<IndexMap<BackendArg, MiseTomlToolList>>,
@@ -3000,6 +3001,23 @@ impl ConfigFile for MiseToml {
         Ok(self.wrappers.clone())
     }
 
+    fn completions(&self) -> IndexMap<String, mise_config::completions::CompletionDecl> {
+        if self.completions.is_empty() {
+            return Default::default();
+        }
+        // A declared command is one mise runs when a shell completes the tool. Safe mode
+        // loads project config without trust, so like project `[wrappers]` and `[skills]`
+        // only global and system config may declare one there.
+        if Settings::safe_mode() && !is_global_config(&self.path) {
+            debug!(
+                "ignoring [completions] in {}: safe mode (MISE_SAFE=1)",
+                display_path(&self.path)
+            );
+            return Default::default();
+        }
+        self.completions.clone()
+    }
+
     fn task_config(&self) -> &TaskConfig {
         &self.task_config
     }
@@ -3629,6 +3647,7 @@ impl Clone for MiseToml {
             daemon_providers: self.daemon_providers.clone(),
             daemon_groups: self.daemon_groups.clone(),
             wrappers: self.wrappers.clone(),
+            completions: self.completions.clone(),
             doc: Mutex::new(self.doc.lock().unwrap().clone()),
             hooks: self.hooks.clone(),
             tools: Mutex::new(self.tools.lock().unwrap().clone()),
@@ -3804,6 +3823,7 @@ impl MiseToml {
             daemon_providers: decl.daemon_providers,
             daemon_groups: decl.daemon_groups,
             wrappers: decl.wrappers,
+            completions: decl.completions,
             hooks: decl.hooks,
             declared_tools: declared_tool_names(&tools),
             tools: Mutex::new(tools),

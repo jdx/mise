@@ -150,6 +150,9 @@ os = ["linux", "macos"]
 test = { cmd = "your-tool --version", expected = "{{version}}" }
 url = "https://your-tool.dev"
 version_order = "semver"
+
+[completions]
+your-tool = "your-tool completion {shell}"
 ```
 
 | Key               | Required        | Meaning                                                                                              |
@@ -160,10 +163,11 @@ version_order = "semver"
 | `description`     | expected        | One line, shown by `mise search` and on the [registry page](/registry.html)                          |
 | `test`            | for new entries | The installation check; see [tool tests](#tool-testing)                                              |
 | `bins`            | often           | Executable names, used to create shims before the tool is installed; see [executables](#executables) |
+| `completions`     | no              | How the tool's commands print their shell completions; see [completions](#completions)               |
 | `aliases`         | no              | Other names that resolve to this entry                                                               |
 | `os`              | no              | Operating systems the tool supports (`linux`, `macos`, `windows`); mise skips the tool elsewhere     |
 | `url`             | no              | The project's homepage, when the link inferred from the backends is missing or wrong                 |
-| `deprecated`      | no              | Why the tool should not be used and what to use instead; mise warns when it installs the tool        |
+| `deprecated`      | no              | Why the tool should not be used and what to use instead; see [deprecated tools](#deprecated-tools)   |
 | `idiomatic_files` | no              | Version files the tool reads; see [idiomatic version files](#idiomatic-version-files)                |
 | `detect`          | no              | Files that make the interactive `mise edit` add the tool when they exist in the current directory    |
 | `overrides`       | no              | Tools whose executables this one shadows on `PATH`, as `npm` shadows the npm bundled with `node`     |
@@ -256,21 +260,73 @@ registry's file metadata. Leave `bins` out when that list is right. Set it when
 the shorthand needs a different set, such as commands that only a fallback
 backend provides.
 
+### Completions {#completions}
+
+Set `completions` when the tool can print its own shell completion script. Each
+key is one of the tool's commands, and the value is the command line that prints
+the script, in which `{shell}` stands for `bash`, `zsh`, `fish`, or
+`powershell`:
+
+<!-- schema: skip -->
+
+```toml
+[completions]
+uv = "uv generate-shell-completion {shell}"
+uvx = "uvx --generate-shell-completion {shell}"
+```
+
+When the command does not print a script for all four shells, list the ones it
+supports:
+
+<!-- schema: skip -->
+
+```toml
+[completions]
+bat = { run = "bat --completion {shell}", shells = ["bash", "zsh", "fish"] }
+```
+
+mise uses the entry as the default
+[`[completions]` declaration](/dev-tools/packslip-resources.html#registry-completions)
+for people who install the tool by its shorthand, and runs the command on their
+machine when their shell completes the tool. So the command line must start
+with one of the tool's own executables, takes no shell syntax (mise splits it
+into words and runs it without a shell), and should only print the script: no
+network access, no files written. Leave the key out for a tool that has no such
+command, or whose script only works after the tool has installed something else.
+
+Write the command line the latest release takes. Entries are not tied to a
+version range: with an older version that lacks the command, mise finds it has
+no script and hands the completion back to whatever the shell had before.
+
+[`mise test-tool`](#tool-testing) runs every command of the table for every shell
+it claims and fails unless each prints a completion script for that shell, so an
+entry cannot name a subcommand or a shell the tool does not have.
+
 ### Project URL {#project-url}
 
-The registry page links each tool name to a project URL inferred from the first
-backend that has one: the repository for `aqua`, `github` and similar backends,
-or the package page for `npm`, `cargo` and other package registries. `http` and
-`packslip` have no inferable URL. Set `url` when no backend gives a link or the
-link is wrong, such as for a tool published from a monorepo. It must be a
-homepage or repository, not a download URL. `mise tool` and
-`mise registry --json` show it too.
+The registry page and `mise search` link each tool to a project URL inferred
+from the first backend that has one: the repository for `aqua`, `github` and
+similar backends, the repository or the vendor's host for `packslip`, or the
+package page for `npm`, `cargo` and other package registries. `http`, `s3` and
+`aqua` packages named after a host (such as `aqua:oracle.com/sqlcl`) have no
+inferable URL. Set `url` when no backend gives a link or the link is wrong, such
+as for a tool published from a monorepo. It must be a homepage or repository,
+not a download URL. `mise tool` and `mise registry --json` show only `url`.
 
 ### Deprecated tools {#deprecated-tools}
 
 Set `deprecated` to the reason a tool should no longer be used and what to use
-instead, such as when upstream replaced its CLI. The entry keeps working, and
-mise shows the message as a warning whenever it installs the tool.
+instead, such as when upstream replaced its CLI or a maintained fork took over
+from an abandoned project. The entry keeps working. mise shows the message as a
+warning when it installs the tool, and for a tool your config already requests,
+in `mise doctor` and `mise outdated`. `mise tool <tool>` shows it as
+`Deprecated:`.
+
+<!-- schema: skip -->
+
+```toml
+deprecated = "jactionlint is an actively maintained fork of actionlint with upstream fixes merged. Run `mise use jactionlint` instead."
+```
 
 ## Minimum backend versions {#minimum-backend-versions}
 
@@ -522,6 +578,10 @@ contains `expected`.
 first, and <code v-pre>{{version}}</code> becomes the version it installed, not
 a wildcard. Use <code v-pre>{{version}}</code> when the command prints that
 version; otherwise pick another stable part of the output.
+
+When the entry has [`completions`](#completions), the test then runs each of
+those commands for each shell it lists, and fails on one that exits non-zero or
+prints something other than a completion script for that shell.
 
 If `cmd` needs other mise-managed tools on `PATH`, list them in `tools`. Only
 `mise test-tool` uses them; they do not change how the tool installs.

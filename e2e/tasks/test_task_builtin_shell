@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+
+# `shell = "mise"` runs a task's script with mise's built-in shell, so it needs no sh.
+
+mkdir -p src dist
+echo alpha >src/a.txt
+echo beta >src/b.txt
+echo stale >dist/stale.txt
+
+cat >mise.toml <<'EOF'
+[tasks.build]
+shell = "mise"
+run = "rm -rf dist && mkdir -p dist/sub && cp src/*.txt dist/sub && MSG=from-env mise run show"
+
+[tasks.show]
+shell = "mise"
+run = "echo msg=$MSG"
+
+[tasks.args]
+shell = "mise"
+run = "echo got"
+
+[tasks.unsupported]
+shell = "mise"
+run = "if true; then echo yes; fi"
+
+[tasks.fails]
+shell = "mise"
+run = "false && echo not-run || exit 7"
+
+[tasks.template]
+shell = "mise"
+usage = 'arg "<value>"'
+run = 'echo got {{ arg(name="value") }}'
+EOF
+
+# The commands it starts see the assignment: `mise run show` prints it.
+assert_contains "mise run build" "msg=from-env"
+# `rm -rf` removed the old file, `mkdir -p` made the nested directory and the glob copied both.
+assert_fail "test -e dist/stale.txt"
+assert "cat dist/sub/a.txt dist/sub/b.txt" "alpha
+beta"
+
+# Arguments are quoted for the shell and appended, as for `sh -c`.
+assert "mise run --quiet args -- 'a  b' 'src/*.txt'" "got a  b src/*.txt"
+assert "mise run --quiet args -- \"it's\"" "got it's"
+# So are the values of arg(): an operator in one stays text.
+assert "mise run --quiet template \"it's; echo injected\"" "got it's; echo injected"
+
+# Exit codes pass through, and `&&`/`||` short-circuit.
+assert_fail "mise run fails"
+assert 'mise run --quiet fails >/dev/null 2>&1; echo $?' "7"
+
+# Shell syntax the built-in shell lacks is an error, not a silent no-op.
+assert_fail "mise run unsupported" "built-in shell cannot run this script"
+
+# A whole project opts in with `[task_config]`, and `--shell` works for one run.
+cat >mise.toml <<'EOF'
+[task_config]
+shell = "mise"
+
+[tasks.project]
+run = "while true; do echo; done"
+
+[tasks.glob]
+run = "echo src/*.txt"
+EOF
+assert_fail "mise run project" "built-in shell cannot run this script"
+assert "mise run --quiet glob" "src/a.txt src/b.txt"
+
+cat >mise.toml <<'EOF'
+[tasks.glob]
+run = "echo src/*.txt"
+EOF
+assert "mise run --quiet --shell mise glob" "src/a.txt src/b.txt"
+
+# A file task can opt in too; the built-in shell reads the file. An executable one runs
+# directly unless `use_file_shell_for_executable_tasks` is set, as with any other shell.
+mkdir -p mise-tasks
+cat >mise-tasks/from-file <<'EOF'
+#MISE shell="mise"
+mkdir -p made-by-file && echo file-task-ran
+# The arguments go to the command above, not into this comment.
+EOF
+cat >mise-tasks/file-unsupported <<'EOF'
+#MISE shell="mise"
+if true; then echo yes; fi
+EOF
+chmod +x mise-tasks/from-file mise-tasks/file-unsupported
+export MISE_USE_FILE_SHELL_FOR_EXECUTABLE_TASKS=1
+assert_fail "mise run file-unsupported" "built-in shell cannot run this script"
+assert "mise run --quiet from-file" "file-task-ran"
+assert "test -d made-by-file && echo yes" "yes"
+# The file ends with a comment, and the arguments still go to its last command.
+assert "mise run --quiet from-file -- 'a b'" "file-task-ran a b"
+unset MISE_USE_FILE_SHELL_FOR_EXECUTABLE_TASKS
+
+# It is experimental.
+assert_fail "MISE_EXPERIMENTAL=0 mise run --shell mise glob" "the built-in task shell is experimental"

@@ -11,7 +11,7 @@ use serde::{Deserialize, Deserializer, de::Error as _};
 use super::shapes::{
     RustCacheDecl, SilentDecl, TaskAlias, TaskCacheDecl, TaskConfirmDecl, TaskDaemonsDecl,
     TaskDepends, TaskDependsPost, TaskLockDecl, TaskOutputDecl, TaskOutputsDecl, TaskRunDecl,
-    TaskSecretsDecl, TaskSourcesDecl, TaskTags, TaskWaitFor,
+    TaskSecretsDecl, TaskShardDecl, TaskSourcesDecl, TaskTags, TaskWaitFor,
 };
 use super::{
     G7_TEXT, RunEntry, Silent, TaskCacheConfig, TaskConfirm, TaskDaemons, TaskDep, TaskLock,
@@ -69,6 +69,10 @@ pub struct TaskDecl {
     #[serde(default)]
     #[schemars(schema_with = "super::schema::task_props_tools")]
     pub tools: IndexMap<String, TaskToolValue>,
+    /// run the task once per combination of these tool versions, e.g. `{ node = ["20", "22"] }`
+    #[serde(default)]
+    #[schemars(transform = crate::experimental::TASK_MATRIX.labels())]
+    pub matrix: IndexMap<String, Vec<String>>,
     /// do not display this task
     #[schemars(extend("default" = false))]
     pub hide: Option<bool>,
@@ -122,10 +126,13 @@ pub struct TaskDecl {
     #[serde(default, deserialize_with = "crate::de::deserialize_arr")]
     #[schemars(with = "TaskSourcesDecl")]
     pub sources: Vec<String>,
+    #[serde(default, deserialize_with = "crate::de::deserialize_arr")]
+    #[schemars(with = "TaskShardDecl")]
+    pub shard: Vec<String>,
     #[serde(default)]
     #[schemars(schema_with = "crate::schema::refs::task_watch")]
     pub watch: Option<TaskWatchOptions>,
-    /// specify a shell command to run the script with
+    /// specify a shell command to run the script with, or "mise" for the built-in shell
     #[serde(default)]
     pub shell: Option<String>,
     /// Specify usage (https://usage.jdx.dev/) specs for the task
@@ -134,6 +141,10 @@ pub struct TaskDecl {
     /// timeout for this task
     #[serde(default)]
     pub timeout: Option<String>,
+    /// how many times to run the task's commands again after they fail; a task that fails and then passes is reported as flaky
+    #[serde(default)]
+    #[schemars(transform = crate::experimental::TASK_RETRY.labels())]
+    pub retry: Option<u32>,
     #[serde(default)]
     #[schemars(with = "Option<TaskLockDecl>")]
     pub lock: Option<TaskLock>,
@@ -244,6 +255,8 @@ pub struct TaskTemplate {
     pub dir: Option<String>,
     #[serde(default, deserialize_with = "crate::de::deserialize_arr")]
     pub sources: Vec<String>,
+    #[serde(default, deserialize_with = "crate::de::deserialize_arr")]
+    pub shard: Vec<String>,
     #[serde(default)]
     pub watch: Option<TaskWatchOptions>,
     #[serde(default)]
@@ -261,9 +274,13 @@ pub struct TaskTemplate {
     #[serde(default)]
     pub tools: IndexMap<String, TaskToolValue>,
     #[serde(default)]
+    pub matrix: IndexMap<String, Vec<String>>,
+    #[serde(default)]
     pub usage: String,
     #[serde(default)]
     pub timeout: Option<String>,
+    #[serde(default)]
+    pub retry: Option<u32>,
     #[serde(default)]
     pub lock: Option<TaskLock>,
     #[serde(default)]

@@ -288,6 +288,19 @@ function util.sha512(record)
   return nil
 end
 
+-- Makes `dir`, a directory below `root`, the install directory. Its content moves by
+-- rename: copying it onto `root` would write through a symlink the archive put at one
+-- of the same names, to wherever that leads.
+local function promote(root, dir)
+  local parent, name = root:match("^(.*)/([^/]+)/*$")
+  local staging = parent .. "/." .. name .. ".promote"
+  run("test ! -L " .. shell_quote(dir))
+  run("rm -rf " .. shell_quote(staging))
+  run("mv " .. shell_quote(dir) .. " " .. shell_quote(staging))
+  run("rm -rf " .. shell_quote(root))
+  run("mv " .. shell_quote(staging) .. " " .. shell_quote(root))
+end
+
 function util.post_install(root)
   if not exists(root .. "/bin/mysql") then
     local handle = io.popen("find " .. shell_quote(root) .. " -mindepth 1 -maxdepth 1 -type d | head -1")
@@ -297,8 +310,7 @@ function util.post_install(root)
       error("Could not find extracted MySQL directory under " .. root)
     end
 
-    run("cp -R " .. shell_quote(extracted .. "/.") .. " " .. shell_quote(root))
-    run("rm -rf " .. shell_quote(extracted))
+    promote(root, extracted)
   end
 
   link_libaio_t64(root)

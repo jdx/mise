@@ -167,7 +167,8 @@ impl Version {
             "latest": clamp_latest(get_latest_version(duration::DAILY).await, &V),
             "os": *OS,
             "arch": *ARCH,
-            "build_time": BUILD_TIME.to_string(),
+            // Keeps the `2026-12-14 12:00:00 +00:00` form this has always printed.
+            "build_time": BUILD_TIME.strftime("%Y-%m-%d %H:%M:%S %:z").to_string(),
         });
         miseprintln!("{}", serde_json::to_string_pretty(&json)?);
         Ok(())

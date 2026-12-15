@@ -81,11 +81,11 @@ struct RefreshRejected {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedToken {
     access_token: String,
-    expires_at: chrono::DateTime<chrono::Utc>,
+    expires_at: jiff::Timestamp,
     #[serde(skip_serializing_if = "Option::is_none")]
     refresh_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    refresh_expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    refresh_expires_at: Option<jiff::Timestamp>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -540,7 +540,7 @@ async fn token_async(req: TokenRequest) -> Result<String> {
                 }
             }
         }
-        if !req.force_refresh && cached.expires_at > chrono::Utc::now() {
+        if !req.force_refresh && cached.expires_at > jiff::Timestamp::now() {
             return Ok(cached.access_token);
         }
     }
@@ -601,7 +601,8 @@ async fn create_device_code() -> Result<DeviceCodeResponse> {
 
 async fn poll_access_token(device: &DeviceCodeResponse) -> Result<TokenResponse> {
     let settings = Settings::get();
-    let deadline = chrono::Utc::now() + chrono::Duration::seconds(device.expires_in as i64);
+    let deadline =
+        jiff::Timestamp::now() + jiff::SignedDuration::from_secs(device.expires_in as i64);
     let mut interval = device.interval.max(1);
     let url = format!(
         "{}/oauth/access_token",
@@ -611,7 +612,7 @@ async fn poll_access_token(device: &DeviceCodeResponse) -> Result<TokenResponse>
     let client = crate::http::HTTP.reqwest()?;
 
     loop {
-        if chrono::Utc::now() >= deadline {
+        if jiff::Timestamp::now() >= deadline {
             bail!("GitHub device authorization expired");
         }
         tokio::time::sleep(Duration::from_secs(interval)).await;
@@ -657,7 +658,7 @@ async fn refresh_token(cached: &CachedToken) -> Result<Option<CachedToken>> {
     };
     if cached
         .refresh_expires_at
-        .is_some_and(|exp| exp <= chrono::Utc::now())
+        .is_some_and(|exp| exp <= jiff::Timestamp::now())
     {
         return Ok(None);
     }
@@ -703,15 +704,15 @@ fn token_response_to_cache(response: TokenResponse) -> Result<CachedToken> {
     let access_token = response
         .access_token
         .ok_or_else(|| eyre!("GitHub token response did not include access_token"))?;
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     Ok(CachedToken {
         access_token,
         expires_at: now
-            + chrono::Duration::seconds(response.expires_in.unwrap_or(DEFAULT_TOKEN_SECS)),
+            + jiff::SignedDuration::from_secs(response.expires_in.unwrap_or(DEFAULT_TOKEN_SECS)),
         refresh_token: response.refresh_token,
         refresh_expires_at: response
             .refresh_token_expires_in
-            .map(|secs| now + chrono::Duration::seconds(secs)),
+            .map(|secs| now + jiff::SignedDuration::from_secs(secs)),
     })
 }
 
@@ -865,7 +866,7 @@ fn open_browser(url: &url::Url) -> std::io::Result<()> {
 }
 
 fn reusable(token: &CachedToken) -> bool {
-    token.expires_at - chrono::Duration::seconds(REUSE_BUFFER_SECS) > chrono::Utc::now()
+    token.expires_at - jiff::SignedDuration::from_secs(REUSE_BUFFER_SECS) > jiff::Timestamp::now()
 }
 
 fn cache_key(host: &str, client_id: &str, scopes: &str) -> String {
@@ -1246,7 +1247,7 @@ async fn cache_token(cache_key: String, cached: CachedToken) -> Result<()> {
 }
 
 fn invalidate_cached_token(cache_key: &str, mut cached: CachedToken, cache: &mut TokenCache) {
-    cached.expires_at = chrono::Utc::now();
+    cached.expires_at = jiff::Timestamp::now();
     cache.tokens.insert(cache_key.to_string(), cached);
 }
 
@@ -1385,6 +1386,39 @@ pub mod test_support {
 mod tests {
     use super::*;
 
+    /// Caches written before mise moved to jiff hold chrono's RFC 3339 times,
+    /// with or without a fraction; they still read, and read back the same.
+    #[test]
+    fn reads_cached_token_times_written_by_older_mise() {
+        let cache: TokenCache = toml::from_str(
+            r#"
+[tokens.example]
+access_token = "token"
+expires_at = "2099-01-01T00:00:00.123456789Z"
+refresh_token = "refresh"
+refresh_expires_at = "2099-06-01T00:00:00Z"
+"#,
+        )
+        .unwrap();
+        let token = &cache.tokens["example"];
+        assert_eq!(
+            token.expires_at,
+            "2099-01-01T00:00:00.123456789Z"
+                .parse::<jiff::Timestamp>()
+                .unwrap()
+        );
+        assert_eq!(
+            token.refresh_expires_at,
+            Some("2099-06-01T00:00:00Z".parse().unwrap())
+        );
+        let again: TokenCache = toml::from_str(&toml::to_string(&cache).unwrap()).unwrap();
+        assert_eq!(again.tokens["example"].expires_at, token.expires_at);
+        assert_eq!(
+            again.tokens["example"].refresh_expires_at,
+            token.refresh_expires_at
+        );
+    }
+
     struct OAuthEnvGuard {
         _settings_lock: std::sync::MutexGuard<'static, ()>,
         _lock: std::sync::MutexGuard<'static, ()>,
@@ -1477,7 +1511,7 @@ mod tests {
 
         let token = |refresh: &str| CachedToken {
             access_token: "ghu".into(),
-            expires_at: chrono::Utc::now() + chrono::Duration::hours(8),
+            expires_at: jiff::Timestamp::now() + jiff::SignedDuration::from_hours(8),
             refresh_token: Some(refresh.into()),
             refresh_expires_at: None,
         };
@@ -1568,9 +1602,7 @@ mod tests {
         let _guard =
             OAuthEnvGuard::new(format!("http://127.0.0.1:{port}/login"), cache_path.clone());
 
-        let expires_at = chrono::DateTime::parse_from_rfc3339("2099-01-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let expires_at = "2099-01-01T00:00:00Z".parse::<jiff::Timestamp>().unwrap();
         let cache_key = cache_key("api.github.com", "Iv1.mock", "");
         std::fs::write(
             &cache_path,
@@ -1640,7 +1672,7 @@ refresh_expires_at = "2099-01-01T00:00:00Z"
         assert!(!message.contains("ghr-secret"));
         let cache = read_cache().unwrap();
         let cached = cache.tokens.get(&cache_key).unwrap();
-        assert!(cached.expires_at <= chrono::Utc::now());
+        assert!(cached.expires_at <= jiff::Timestamp::now());
     }
 
     #[tokio::test]
@@ -2351,9 +2383,7 @@ refresh_expires_at = "2099-01-01T00:00:00Z"
             cache_key,
             CachedToken {
                 access_token: "ghu-fresh".to_string(),
-                expires_at: chrono::DateTime::parse_from_rfc3339("2099-01-01T00:00:00Z")
-                    .unwrap()
-                    .with_timezone(&chrono::Utc),
+                expires_at: "2099-01-01T00:00:00Z".parse::<jiff::Timestamp>().unwrap(),
                 refresh_token: Some("ghr-fresh".to_string()),
                 refresh_expires_at: None,
             },

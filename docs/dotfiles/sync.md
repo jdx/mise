@@ -294,6 +294,13 @@ mise dot pull --keep-local-all
 `--keep-local-all` requires every file it keeps to be saved already, so run
 `mise dot save` first if you have unsaved edits.
 
+To list the conflicts from a script, print the plan as JSON. Each path held for
+a conflict has a `conflict` kind, such as `same-hunk`:
+
+```sh
+mise dot pull --dry-run --json | jq -r '.paths[] | select(.conflict) | .path'
+```
+
 To combine both sides, edit the live file using the conflict diff, save the
 merged file explicitly (which also covers files tracked with `--no-autosave`),
 and then keep the saved local version:

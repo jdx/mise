@@ -8,7 +8,7 @@ use crate::platform::{ARCH, OS};
 pub use mise_util::deprecation::VERSION_PLAIN;
 
 pub static VERSION: Lazy<String> = Lazy::new(|| {
-    let build_time = BUILD_TIME.format("%Y-%m-%d");
+    let build_time = BUILD_TIME.strftime("%Y-%m-%d");
     let v = &*VERSION_PLAIN;
     format!("{v} {os}-{arch} ({build_time})", os = *OS, arch = *ARCH)
 });

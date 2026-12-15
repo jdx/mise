@@ -144,9 +144,13 @@ export default {
       string,
       (slug: string, options: Record<string, string>) => string
     > = {
+      // Keep in sync with `backend_homepage_url` in `src/cli/search.rs`.
       aqua: (slug) => {
-        const repoName = slug.split("/").slice(0, 2).join("/");
-        return `https://github.com/${repoName}`;
+        const [owner, repo] = slug.split("/");
+        // a GitHub owner has no dot: this is a host, as in `oracle.com/sqlcl`
+        return repo && !owner.includes(".")
+          ? `https://github.com/${owner}/${repo}`
+          : "";
       },
       asdf: (slug) =>
         slug.startsWith("http") ? slug : `https://github.com/${slug}`,
@@ -154,13 +158,23 @@ export default {
         `https://anaconda.org/${options.channel ?? "conda-forge"}/${slug}`,
       cargo: (slug) => `https://crates.io/crates/${slug}`,
       core: (slug) => `https://mise.jdx.dev/lang/${slug}.html`,
+      forgejo: (slug) => `https://codeberg.org/${slug}`,
       dotnet: (slug) => `https://www.nuget.org/packages/${slug}`,
       gem: (slug) => `https://rubygems.org/gems/${slug}`,
       github: (slug) => `https://github.com/${slug}`,
       gitlab: (slug) => `https://gitlab.com/${slug}`,
       go: (slug) => `https://pkg.go.dev/${slug}`,
       npm: (slug) => `https://www.npmjs.com/package/${slug}`,
+      // the project name is a github.com repository or a vendor's host
+      packslip: (slug) => {
+        const parts = slug.split("/");
+        if (!parts[0].includes(".")) parts.unshift("github.com");
+        const [host, owner, repo] = parts;
+        if (host !== "github.com") return `https://${host}`;
+        return repo ? `https://github.com/${owner}/${repo}` : "";
+      },
       pipx: (slug) => `https://pypi.org/project/${slug}`,
+      spinel: (slug) => `https://github.com/${slug}`,
       spm: (slug, options) =>
         slug.startsWith("http")
           ? slug

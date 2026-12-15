@@ -170,7 +170,8 @@ writes anything or runs bootstrap, so you can decide each file. `--dry-run`
 shows the files it would write and those held for a decision.
 `--replace-history` discards unrelated local history while adopting. It does
 not resolve files that differ; add `--take-remote-all` to take the repository's
-version of each.
+version of each, and `--keep-local <path>` for each one to keep. Add `--json` to
+`--dry-run` to print the plan for a script.
 
 [Set up a machine](/bootstrap/setup.html#set-up-another-machine) walks through
 adopting a setup repository, including files that already exist. For

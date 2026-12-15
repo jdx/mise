@@ -10,3 +10,6 @@ full = "npm:@google/jules"
 
 [backends.options]
 allow_builds = ["@google/jules"]
+
+[completions]
+jules = "jules completion {shell}"

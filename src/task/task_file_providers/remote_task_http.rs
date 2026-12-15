@@ -44,8 +44,14 @@ pub(super) struct RemoteTaskHttp {
 }
 
 impl RemoteTaskHttp {
+    /// A file fetched for a config nobody trusted went without the netrc login
+    /// (`with_untrusted_url_scope`), and a server can answer that request with something
+    /// else than it gives the login, so the two are cached apart.
     fn get_cache_key(&self, file: &str) -> String {
-        hash::hash_sha256_to_str(file)
+        match mise_util::untrusted_hosts::current_tool_scope() {
+            Some(false) => hash::hash_sha256_to_str(&format!("anonymous:{file}")),
+            _ => hash::hash_sha256_to_str(file),
+        }
     }
 
     async fn download_file(&self, file: &str, destination: &PathBuf) -> Result<()> {

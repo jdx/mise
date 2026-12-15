@@ -30,6 +30,7 @@ use crate::{env, file};
 use mise_settings::Settings;
 
 mod cas;
+pub mod decode_limit;
 
 pub static HTTP: Lazy<Client> = Lazy::new(|| {
     Client::new_shared(
@@ -1154,17 +1155,49 @@ fn has_unusable_entity_tag(headers: &HeaderMap) -> bool {
         .is_some_and(|value| !value.starts_with("W/") && !is_entity_tag(value))
 }
 
+/// An HTTP date (`Last-Modified`, `Date`), parsed as RFC 2822, which the
+/// IMF-fixdate HTTP sends is.
+///
+/// `None` for a leap second (`23:59:60`): jiff reads it as `23:59:59`, which
+/// would make it equal to the second before it, so it is treated as a date that
+/// cannot be ordered rather than as one that can be ordered wrongly.
+pub fn parse_http_date(raw: &str) -> Option<jiff::Timestamp> {
+    let raw = raw.trim();
+    // jiff also takes whitespace around the colons (`23:59 :60`), so look at
+    // the date with it removed. A minute of 60 is rejected by jiff anyway.
+    // jiff accepts an RFC 2822 comment such as `(note:60)` only at the end, so
+    // the time field always comes before the first `(`. Looking only at that
+    // part also sidesteps escaped parentheses inside the comment.
+    let time_part = raw.split('(').next().unwrap_or_default();
+    let compact: String = time_part
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    let leap_second = compact.match_indices(":60").any(|(i, _)| {
+        !compact[i + 3..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
+    });
+    if leap_second {
+        return None;
+    }
+    jiff::fmt::rfc2822::DateTimeParser::new()
+        .parse_timestamp(raw)
+        .ok()
+}
+
 fn is_strong_last_modified(value: &str, response_date: &str) -> bool {
-    let Ok(last_modified) = chrono::DateTime::parse_from_rfc2822(value) else {
+    let Some(last_modified) = parse_http_date(value) else {
         return false;
     };
-    let Ok(response_date) = chrono::DateTime::parse_from_rfc2822(response_date) else {
+    let Some(response_date) = parse_http_date(response_date) else {
         return false;
     };
     // A date still ahead of this clock, sent in `If-Modified-Since`, gets a 304
     // for every file the server publishes until then.
-    last_modified <= chrono::Utc::now()
-        && response_date.signed_duration_since(last_modified) >= chrono::Duration::seconds(60)
+    last_modified <= jiff::Timestamp::now()
+        && response_date.duration_since(last_modified) >= jiff::SignedDuration::from_secs(60)
 }
 
 fn parse_content_range(value: &str) -> Option<ParsedContentRange> {
@@ -1388,8 +1421,11 @@ impl Client {
             .map_err(|err| eyre!("Could not initialize the HTTP client: {err}"))
     }
 
-    /// [`Client::reqwest`] with every `Content-Encoding` decoder off.
-    fn undecoded(&self) -> Result<&reqwest::Client> {
+    /// [`Client::reqwest`] with every `Content-Encoding` decoder off: a body
+    /// is the bytes the server sent. For a request that asks for `identity`,
+    /// and for a caller that bounds what a response decompresses to by what
+    /// was received (see [`decode_limit`]).
+    pub fn undecoded(&self) -> Result<&reqwest::Client> {
         // What kept that one from being built would keep this one from it too.
         self.reqwest()?;
         self.undecoded
@@ -4686,11 +4722,13 @@ fn display_github_rate_limit(resp: &Response) {
                 .get("x-ratelimit-reset")
                 .and_then(|h| h.to_str().ok())
                 .and_then(|s| s.parse::<i64>().ok())
-                .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+                .and_then(|ts| jiff::Timestamp::from_second(ts).ok())
             {
                 warn!(
                     "GitHub rate limit exceeded. Resets at {}",
-                    reset_time.with_timezone(&chrono::Local)
+                    reset_time
+                        .to_zoned_datetime(jiff::tz::TimeZone::system())
+                        .strftime("%Y-%m-%d %H:%M:%S %:z")
                 );
             }
             return;

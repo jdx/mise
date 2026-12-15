@@ -14,10 +14,6 @@ base64 = "0.23"
 blake3 = "1"
 bytesize = "2"
 calm_io = "0.1"
-chrono = { version = "0.4", default-features = false, features = [
-  "std",
-  "clock",
-] }
 console = "0.16"
 demand = "2"
 diffy = "0.5"
@@ -40,6 +36,7 @@ hex = "0.4"
 indexmap = { version = "2", features = ["serde"] }
 ipnet = { version = "2", features = ["serde"] }
 itertools = "0.15"
+jiff = "1"
 log = "0.4"
 mise-bootstrap = { path = "../mise-bootstrap", version = "0.1" }
 mise-settings = { path = "../mise-settings", version = "2026" }

@@ -1,3 +1,6 @@
 backends = ["aqua:gohugoio/hugo"]
 description = "The world’s fastest framework for building websites"
 version_order = "source"
+
+[completions]
+hugo = "hugo completion {shell}"

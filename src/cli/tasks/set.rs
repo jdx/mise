@@ -142,14 +142,14 @@ impl TasksSet {
         } else {
             Action::Updated
         };
-        let newly_trusted = if action == Action::Updated && !self.dry_run {
+        let trusted = if action == Action::Updated && !self.dry_run {
             write::write_config(&path, &after)?
         } else {
-            false
+            None
         };
         let mut report = Report::new(&self.task, action, Kind::Toml, &path)
             .with_table(new)?
-            .trusted(newly_trusted);
+            .trusted(trusted);
         report.dry_run = self.dry_run;
         if self.json {
             miseprintln!("{}", serde_json::to_string_pretty(&report)?);

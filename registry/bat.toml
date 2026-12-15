@@ -2,3 +2,6 @@ backends = ["aqua:sharkdp/bat", "cargo:bat"]
 description = "A cat(1) clone with wings"
 test = { cmd = "bat --version", expected = "bat {{version}}" }
 version_order = "semver"
+
+[completions]
+bat = { run = "bat --completion {shell}", shells = ["bash", "zsh", "fish"] }

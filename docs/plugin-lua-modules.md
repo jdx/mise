@@ -422,7 +422,10 @@ local digest = checksum.digest(archive, "sha512") -- for example, to record it
 picks the format from the file name: `.tar.gz`, `.tar.xz`, `.tar.bz2` or
 `.zip`. Any other name, including `.tgz`, raises an error. It does not download
 or verify the archive. It raises an error if a symlink below the destination
-then leads out of it.
+then leads out of it, or once the archive has unpacked to more than the
+[`extract_max_ratio`](/configuration/settings.html#extract_max_ratio) setting
+allows. Without `strip_components`, what a tar archive unpacked before that
+point stays in the destination.
 
 ```lua
 local archiver = require("archiver")

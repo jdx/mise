@@ -39,7 +39,7 @@ impl Asdf {
                     args[2] = format!("{}@{}", args[2], version);
                 }
                 let command = parse_forwarded_args::<Install>(&args)?;
-                prepare_forwarded_command(&args, true)?;
+                prepare_forwarded_command(&args, !command.is_dry_run())?;
                 Box::pin(command.run()).await
             }
             _ => Box::pin(Cli::run(&args)).await,

@@ -596,7 +596,30 @@ fn spelled_config_root(path: &Path) -> PathBuf {
             }
         })
     };
-    if parent == "mise-tasks" || parent == ".mise-tasks" {
+    // The directory above owns only what it reads from here, or what is not a config at all
+    // (a task or a script). Any other config is loaded by a mise started in its own directory,
+    // so trust for the directory above must not cover it.
+    let is_task_dir = parent == "mise-tasks"
+        || parent == ".mise-tasks"
+        || (parent == "tasks" && is_mise_dir(grandparent));
+    let is_mise_toml =
+        filename == "mise.toml" || (filename.starts_with("mise.") && filename.ends_with(".toml"));
+    let is_visible_toml = !filename.starts_with('.') && filename.ends_with(".toml");
+    // A name chosen with `override_config_filenames` is read from here whatever it looks like
+    let is_selected = env::MISE_OVERRIDE_CONFIG_FILENAMES.contains(filename);
+    let own_dir_config = if is_task_dir {
+        is_selected || is_mise_toml || (is_project_config && !is_visible_toml)
+    } else if parent == "conf.d" && is_mise_dir(grandparent) {
+        is_selected || (is_project_config && !is_visible_toml)
+    } else if parent == ".config" {
+        is_selected || (is_project_config && !(is_visible_toml && filename.starts_with("mise")))
+    } else {
+        // `.config/.mise` is not one of the config directories of the project above `.config`
+        parent == ".mise" && grandparent == ".config"
+    };
+    if own_dir_config {
+        parent_path()
+    } else if parent == "mise-tasks" || parent == ".mise-tasks" {
         grandparent_path()
     } else if (parent == "tasks" || parent == "conf.d") && is_mise_dir(grandparent) {
         if great_grandparent == ".config" {
@@ -626,6 +649,63 @@ mod tests {
 
     /// A template variable that is sometimes relative is a trap, so the path is
     /// absolutized even though it is not resolved.
+    #[test]
+    fn configs_the_directory_above_never_reads_keep_their_own_root() {
+        for dir in [
+            "mise-tasks",
+            ".mise-tasks",
+            "mise/tasks",
+            ".mise/tasks",
+            ".config/mise/tasks",
+        ] {
+            for name in [
+                "mise.toml",
+                "mise.local.toml",
+                ".mise.toml",
+                ".tool-versions",
+                ".nvmrc",
+            ] {
+                let path = Path::new("/p").join(dir).join(name);
+                assert_eq!(
+                    spelled_config_root(&path),
+                    path.parent().unwrap(),
+                    "{path:?}"
+                );
+            }
+            for name in ["build", "build.sh", "ci.toml"] {
+                let path = Path::new("/p").join(dir).join(name);
+                assert_eq!(spelled_config_root(&path), Path::new("/p"), "{path:?}");
+            }
+        }
+        for path in [
+            "/p/mise/conf.d/.mise.toml",
+            "/p/.mise/conf.d/.tool-versions",
+            "/p/.config/.mise.toml",
+            "/p/.config/.nvmrc",
+            "/p/.config/.mise/config.toml",
+        ] {
+            let path = Path::new(path);
+            assert_eq!(
+                spelled_config_root(path),
+                path.parent().unwrap(),
+                "{path:?}"
+            );
+        }
+        for path in [
+            "/p/mise/conf.d/mise.toml",
+            "/p/.config/mise.toml",
+            "/p/.config/mise.local.toml",
+            "/p/.config/mise/config.toml",
+            "/p/.config/mise/conf.d/ci.toml",
+        ] {
+            assert_eq!(
+                spelled_config_root(Path::new(path)),
+                Path::new("/p"),
+                "{path}"
+            );
+        }
+    }
+
     #[test]
     fn config_source_is_absolute() {
         let cwd = std::env::current_dir().unwrap();
