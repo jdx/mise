@@ -41,7 +41,14 @@ mise registry --json --hide-aliased |
 	while IFS=$'\t' read -r short bins; do
 		registry_file="$registry_tmpdir/registry/$short.toml"
 		if [[ -f $registry_file ]] && ! grep -q '^bins[[:space:]]*=' "$registry_file"; then
-			printf '\nbins = %s\n' "$bins" >>"$registry_file"
+			# Put the key before the file's first table. Appended, it lands inside
+			# whichever table ends the file (`[completions]`) and the archive is
+			# rejected as invalid.
+			{
+				printf 'bins = %s\n' "$bins"
+				cat "$registry_file"
+			} >"$registry_file.new"
+			mv "$registry_file.new" "$registry_file"
 		fi
 	done
 tar -C "$registry_tmpdir" -cf - registry | zstd -q -10 -c >"$registry_archive"
