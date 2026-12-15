@@ -204,7 +204,10 @@ pub(crate) async fn prepare_install(config: &Arc<Config>, tv: &ToolVersion) -> R
                 &previous,
                 &[(tv.ba().clone(), tv.clone())],
                 &platforms,
-                Retained::unselected(),
+                Retained {
+                    config: Some(config),
+                    ..Retained::unselected()
+                },
                 PlatformSelection::Default,
                 1,
                 &[],
@@ -819,6 +822,10 @@ pub struct Retained<'a> {
     /// revision 5 a package whose pins disagree keeps its old entries, since
     /// the conflict cannot be recorded apart from them.
     pub lockfile_version: Option<u32>,
+    /// The config the resolution runs under: its `[env]` picks the npm registry
+    /// a dependency graph is resolved against. `None` is the config of the
+    /// directory mise runs in, as `mise lock` resolves.
+    pub config: Option<&'a Arc<Config>>,
 }
 
 static NONE_WITHHELD: BTreeSet<String> = BTreeSet::new();
@@ -831,6 +838,7 @@ impl Retained<'static> {
             withheld: &NONE_WITHHELD,
             task_file_skipped: false,
             lockfile_version: None,
+            config: None,
         }
     }
 
@@ -841,6 +849,7 @@ impl Retained<'static> {
             withheld: &NONE_WITHHELD,
             task_file_skipped: false,
             lockfile_version: None,
+            config: None,
         }
     }
 }
@@ -1553,10 +1562,12 @@ pub async fn generate(
             !unpinnable.iter().any(|skipped| *skipped == short)
         })
         .collect_vec();
-    // `mise lock` resolves under the config of the directory it runs in.
-    let config = crate::config::Config::get().await?;
+    let aube_config = match retained.config {
+        Some(config) => config.clone(),
+        None => crate::config::Config::get().await?,
+    };
     Box::pin(populate_aube_locks(
-        &config,
+        &aube_config,
         &mut candidate,
         &aube_tools,
         Some(report.as_ref()),
@@ -2825,6 +2836,7 @@ mod tests {
                 withheld: &BTreeSet::from(["other".to_string()]),
                 task_file_skipped: false,
                 lockfile_version: None,
+                config: None,
             },
             PlatformSelection::Default,
             1,
@@ -4376,6 +4388,7 @@ mod tests {
                     withheld: &BTreeSet::new(),
                     task_file_skipped: false,
                     lockfile_version: None,
+                    config: None,
                 },
                 selection,
                 1,
