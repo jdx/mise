@@ -140,3 +140,19 @@ async fn github_tuf_retry_keeps_other_failures_as_verification_errors() {
 
     assert!(matches!(result, Err(AttestationError::Verification(_))));
 }
+
+#[test]
+fn error_chain_appends_causes_without_repeating_them() {
+    #[derive(Debug, Error)]
+    #[error("TUF repository load failed")]
+    struct Context(#[source] Repeats);
+    #[derive(Debug, Error)]
+    #[error("transport error: {0}")]
+    struct Repeats(#[source] std::io::Error);
+
+    let err = Context(Repeats(std::io::Error::other("GET http://mirror/ failed")));
+    assert_eq!(
+        model::error_chain(&err),
+        "TUF repository load failed: transport error: GET http://mirror/ failed"
+    );
+}
