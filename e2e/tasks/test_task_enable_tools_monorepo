@@ -1,18 +1,24 @@
 #!/usr/bin/env bash
 
 # A monorepo task's enable_tools can name a tool by a [tool_alias] of its own
-# config, which the root config does not have.
+# config hierarchy, which the root config does not have: one of its own
+# config file, or one a parent config in the hierarchy defines.
 export MISE_EXPERIMENTAL=1
 
-cat <<'EOF' >mise.toml
+cat <<'TOML' >mise.toml
 monorepo_root = true
 
 [monorepo]
-config_roots = ["projects/*"]
-EOF
+config_roots = ["projects/group/*"]
+TOML
 
-mkdir -p projects/app
-cat <<'EOF' >projects/app/mise.toml
+mkdir -p projects/group/app
+cat <<'TOML' >projects/group/mise.toml
+[tool_alias]
+parenttiny = "vfox:jdx/vfox-tiny"
+TOML
+
+cat <<'TOML' >projects/group/app/mise.toml
 [tool_alias]
 tinytool = "vfox:jdx/vfox-tiny"
 
@@ -20,17 +26,26 @@ tinytool = "vfox:jdx/vfox-tiny"
 "vfox:jdx/vfox-tiny" = "1"
 dummy = "1.0.0"
 
-[tasks.check]
+[tasks.own]
 enable_tools = ["tinytool"]
 run = '''
 command -v rtx-tiny >/dev/null && echo tiny-on-path || echo tiny-not-on-path
 command -v dummy >/dev/null && echo dummy-on-path || echo dummy-not-on-path
 '''
-EOF
 
-mise --cd projects/app install
+[tasks.parent]
+enable_tools = ["parenttiny"]
+run = '''
+command -v rtx-tiny >/dev/null && echo tiny-on-path || echo tiny-not-on-path
+command -v dummy >/dev/null && echo dummy-on-path || echo dummy-not-on-path
+'''
+TOML
 
-output="$(mise run //projects/app:check 2>&1)"
-assert_contains "echo \"$output\"" "tiny-on-path"
-assert_contains "echo \"$output\"" "dummy-not-on-path"
-assert_not_contains "echo \"$output\"" "matches none of the tools"
+mise --cd projects/group/app install
+
+for task in own parent; do
+  output="$(mise run "//projects/group/app:$task" 2>&1)"
+  assert_contains "echo \"$output\"" "tiny-on-path"
+  assert_contains "echo \"$output\"" "dummy-not-on-path"
+  assert_not_contains "echo \"$output\"" "matches none of the tools"
+done

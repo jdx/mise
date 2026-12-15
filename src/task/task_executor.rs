@@ -3921,7 +3921,14 @@ impl TaskExecutor {
             .context_builder
             .build_toolset_for_task(config, task, task_cf, &tools)
             .await?;
-        task_tool_scope::apply(config, task, task_cf, &tools, &mut toolset);
+        if task.enable_tools.is_some() {
+            let task_aliases = Box::pin(
+                self.context_builder
+                    .toolset_backend_aliases(config, task, task_cf),
+            )
+            .await?;
+            task_tool_scope::apply(config, task, &task_aliases, &tools, &mut toolset);
+        }
         trace!(
             "task {} ToolsetBuilder::build took {}ms",
             task.name,

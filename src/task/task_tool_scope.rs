@@ -2,30 +2,29 @@
 //! the toolset the task runs with, so they are neither on its `PATH` nor in its cache key.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+
+use indexmap::IndexMap;
 
 use crate::args::{BackendArg, ToolArg};
 use crate::config::Config;
-use crate::config::config_file::ConfigFile;
 use crate::task::Task;
 use crate::toolset::{Toolset, tool_enabled_for_backend_in};
 
 /// Leaves out of `ts` the tools `task`'s `enable_tools` does not name. The tools the run asks
 /// for by name stay: the task's own `tools` (a `matrix` cell's among them) and `--tool`, both
 /// in `tools`. Names match as `enable_tools` names do in settings, aliases included: those of
-/// the current config and those of `task_cf`, the task's own config file, which for a monorepo
-/// task the current config does not hold.
+/// the current config and `task_aliases`, those of the config hierarchy a monorepo task's
+/// toolset is built from, which the current config does not hold.
 pub(crate) fn apply(
     config: &Config,
     task: &Task,
-    task_cf: Option<&Arc<dyn ConfigFile>>,
+    task_aliases: &IndexMap<String, String>,
     tools: &[ToolArg],
     ts: &mut Toolset,
 ) {
     let Some(enable_tools) = &task.enable_tools else {
         return;
     };
-    let task_aliases = task_cf.map(|cf| cf.backend_aliases()).unwrap_or_default();
     let matches = |names: &BTreeSet<String>, ba: &BackendArg| {
         tool_enabled_for_backend_in(Some(config), Some(names), &BTreeSet::new(), ba)
             || names
