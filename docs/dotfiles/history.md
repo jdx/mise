@@ -846,7 +846,10 @@ mise dot --local undo 7                     # put the local-only files back
 Pass the checkpoint to `undo`: with no reference it reverses the newest
 operation that changed a file, which is an earlier one when the command changed
 no local-only file. A `mise dot save` the command runs is left to the capture,
-which saves every tracked file when the command finishes.
+which saves every file its configuration tracks when the command finishes. A
+save of a file the capture does not track, such as one declared only in a
+profile the capture was not started with, waits for the capture to finish
+instead.
 
 A local-only path may lie inside a tracked directory, such as
 `~/.config/app/state.json` inside a shared `~/.config/app`: the shared history
