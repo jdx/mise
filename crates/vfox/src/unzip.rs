@@ -4,7 +4,8 @@
 use std::path::Path;
 
 /// Extracts `zip` into `dest`, giving directories the archive has no mode for
-/// the permissions of any new directory.
+/// the permissions of any new directory. Nothing is written when the archive
+/// would unpack to more than `limit` bytes; see [`crate::extract`].
 ///
 /// `ZipArchive::extract` creates a missing parent directory as 0700 and only
 /// widens the ones that have an entry of their own, so without this other users
@@ -12,7 +13,18 @@ use std::path::Path;
 pub(crate) fn extract_zip<R: std::io::Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
     dest: &Path,
+    limit: u64,
 ) -> zip::result::ZipResult<()> {
+    // The zip crate fails an entry that unpacks to more than the size its
+    // central directory record declares, so those sizes bound what `extract`
+    // writes, even when several records share one member.
+    let mut declared = 0u64;
+    for i in 0..zip.len() {
+        declared = declared.saturating_add(zip.by_index_raw(i)?.size());
+        if declared > limit {
+            return Err(crate::extract::limit_error(limit).into());
+        }
+    }
     #[cfg(unix)]
     let dirs = new_dirs_without_mode(zip, dest)?;
     // Asked before extracting, while the archive has not yet made any existing
@@ -179,12 +191,46 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("out");
 
-        extract_zip(&mut zip, &dest).unwrap();
+        extract_zip(&mut zip, &dest, u64::MAX).unwrap();
 
         let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o7777;
         let reference = dir.path().join("reference");
         std::fs::create_dir(&reference).unwrap();
         assert_eq!(mode(&dest.join("share")), mode(&reference));
         assert_eq!(mode(&dest.join("share/doc")), mode(&reference));
+    }
+
+    /// A zip of `members` deflated files of `len` zeroes each.
+    fn zip_of_zeroes(members: usize, len: usize) -> zip::ZipArchive<Cursor<Vec<u8>>> {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for i in 0..members {
+            zip.start_file(format!("tool/padding-{i}"), options)
+                .unwrap();
+            zip.write_all(&vec![0; len]).unwrap();
+        }
+        zip::ZipArchive::new(zip.finish().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn nothing_is_written_when_the_members_add_up_to_more_than_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        // Each member fits; together they do not.
+        let mut zip = zip_of_zeroes(4, 1024);
+        let dest = dir.path().join("over");
+        let err = extract_zip(&mut zip, &dest, 4 * 1024 - 1).unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "unpacked size exceeds 4095 bytes, the limit set by the extract_max_ratio setting"
+            ),
+            "{err}"
+        );
+        assert!(!dest.exists());
+
+        let dest = dir.path().join("fits");
+        extract_zip(&mut zip, &dest, 4 * 1024).unwrap();
+        assert_eq!(dest.join("tool/padding-3").metadata().unwrap().len(), 1024);
     }
 }
