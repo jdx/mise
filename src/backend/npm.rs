@@ -6821,6 +6821,38 @@ pkg@1.2.0 '1.2.0'
     }
 
     #[test]
+    fn test_exact_request_keeps_the_cutoff_for_dependencies() {
+        let backend = create_npm_backend("fast-glob");
+        let before: Timestamp = "2026-12-05T00:00:00Z".parse().unwrap();
+        let tv_for = |request: &str, version: &str| {
+            let request =
+                ToolRequest::new(backend.ba().clone(), request, ToolSource::Argument).unwrap();
+            let mut tv = ToolVersion::new(request, version.to_string());
+            tv.before_date = Some(before);
+            tv
+        };
+
+        // An exact request has no install cutoff, but its dependencies keep
+        // the one the tool resolved under, and the tool itself is exempt.
+        let exact = tv_for("3.3.3", "3.3.3");
+        assert_eq!(backend.dependency_before_date(None, &exact), Some(before));
+        assert_eq!(
+            backend.exact_request_exemption(&exact).as_deref(),
+            Some("fast-glob@3.3.3")
+        );
+
+        // A range already carries the install cutoff and exempts nothing.
+        let range = tv_for("3.3", "3.3.3");
+        assert_eq!(backend.dependency_before_date(None, &range), None);
+        assert_eq!(backend.exact_request_exemption(&range), None);
+
+        // A disabled cutoff stays disabled.
+        let mut disabled = tv_for("3.3.3", "3.3.3");
+        disabled.before_date = None;
+        assert_eq!(backend.dependency_before_date(None, &disabled), None);
+    }
+
+    #[test]
     fn test_write_aube_embed_project_omits_allow_low_downloads_by_default() {
         let backend = create_npm_backend("bibtex-tidy");
         let tmp = tempfile::tempdir().unwrap();
