@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+
+# An archive a vfox plugin's PreInstall has mise download is unpacked within the
+# extract_max_ratio limit, like the archives mise unpacks itself: a small
+# download cannot be built to fill the disk.
+
+# 257 MiB of zeroes, 1 MiB over what any download may unpack to. The archive is
+# about 250 KiB, so 100 times its size is under that minimum.
+mkdir -p srv tool-1.0.0/bin
+printf '#!/bin/sh\necho bomb\n' >tool-1.0.0/bin/tool
+chmod +x tool-1.0.0/bin/tool
+dd if=/dev/zero of=tool-1.0.0/padding bs=1048576 count=257 2>/dev/null
+tar -czf srv/tool-1.0.0.tar.gz tool-1.0.0
+rm -rf tool-1.0.0
+start_http_server --dir srv
+
+PLUGIN_DIR="$PWD/vfox-bomb"
+mkdir -p "$PLUGIN_DIR/hooks"
+
+cat >"$PLUGIN_DIR/metadata.lua" <<'LUA'
+PLUGIN = {}
+PLUGIN.name = "bomb"
+PLUGIN.version = "0.1.0"
+PLUGIN.homepage = "https://example.com/bomb"
+PLUGIN.license = "MIT"
+PLUGIN.description = "downloads an archive that unpacks to far more than its size"
+LUA
+
+cat >"$PLUGIN_DIR/hooks/available.lua" <<'LUA'
+function PLUGIN:Available(ctx)
+	return { { version = "1.0.0" } }
+end
+LUA
+
+cat >"$PLUGIN_DIR/hooks/pre_install.lua" <<LUA
+function PLUGIN:PreInstall(ctx)
+	return { version = ctx.version, url = "http://127.0.0.1:$HTTP_PORT/tool-1.0.0.tar.gz" }
+end
+LUA
+
+cat >"$PLUGIN_DIR/hooks/env_keys.lua" <<'LUA'
+function PLUGIN:EnvKeys(ctx)
+	return { { key = "PATH", value = ctx.path .. "/bin" } }
+end
+LUA
+
+mise plugin link bomb "$PLUGIN_DIR"
+
+assert_fail_contains "mise install bomb@1.0.0" "unpacked size exceeds 268435456 bytes, the limit set by the extract_max_ratio setting"
+# Neither the install nor what was unpacked before the limit is left behind.
+assert_directory_not_exists "$MISE_DATA_DIR/installs/bomb/1.0.0"
+assert_empty "find '$MISE_DATA_DIR/installs' -name padding"
+
+# The setting reaches the plugin's archives: with no limit the same one installs.
+assert_succeed "MISE_EXTRACT_MAX_RATIO=0 mise install bomb@1.0.0"
+assert "mise x bomb@1.0.0 -- tool" "bomb"

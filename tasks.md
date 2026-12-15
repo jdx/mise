@@ -282,6 +282,12 @@ Run end-to-end tests
 
 Run performance tests
 
+## `test:registry-add-bins`
+
+- **Usage:** `test:registry-add-bins`
+
+Test how the published registry archive gets top-level bins
+
 ## `test:shuffle`
 
 - **Usage:** `test:shuffle`

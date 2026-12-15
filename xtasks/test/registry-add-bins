@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+#MISE description="Test how the published registry archive gets top-level bins"
+set -euo pipefail
+
+exec ./scripts/test-registry-add-bins.sh
