@@ -2923,7 +2923,8 @@ impl NPMBackend {
         let allow_builds = options.allow_builds()?;
         self.write_aube_embed_project(
             &install_path,
-            ctx.before_date,
+            self.dependency_before_date(ctx.before_date, tv),
+            self.exact_request_exemption(tv),
             options,
             &allow_builds,
             tv.resolved_from_lockfile(),
@@ -3078,7 +3079,8 @@ impl NPMBackend {
             .unwrap_or_else(|| AUBE_PROGRAM.into());
         self.write_aube_cli_project(
             &tv.install_path(),
-            ctx.before_date,
+            self.dependency_before_date(ctx.before_date, tv),
+            self.exact_request_exemption(tv),
             options,
             tv.resolved_from_lockfile(),
         )?;
@@ -3230,14 +3232,19 @@ impl NPMBackend {
         &self,
         install_path: &Path,
         before_date: Option<Timestamp>,
+        release_age_exempt: Option<String>,
         options: &NpmOptions,
         allow_builds: &AllowBuilds,
         resolved_from_lockfile: bool,
     ) -> Result<()> {
         // Validate the fallible options before writing anything, so a malformed
         // value fails without leaving a half-written project dir behind.
-        let mut aube_config =
-            self.aube_project_config(before_date, options, resolved_from_lockfile)?;
+        let mut aube_config = self.aube_project_config(
+            before_date,
+            release_age_exempt,
+            options,
+            resolved_from_lockfile,
+        )?;
         // mise reads and writes `aube-lock.yaml` here; a user's own
         // `defaultLockfile`/`defaultLockfileFormat` must not redirect it.
         aube_config.insert(
@@ -3370,7 +3377,14 @@ impl NPMBackend {
         let request_options = tv.request.options().literal();
         let options = NpmOptions::new(&request_options);
         let allow_builds = options.allow_builds()?;
-        self.write_aube_embed_project(temp.path(), tv.before_date, &options, &allow_builds, false)?;
+        self.write_aube_embed_project(
+            temp.path(),
+            tv.before_date,
+            self.exact_request_exemption(tv),
+            &options,
+            &allow_builds,
+            false,
+        )?;
         let requirement = self.package_requirement(tv)?;
         self.write_aube_root_dependency(temp.path(), &requirement)?;
         let mut install_options = aube::embed::InstallOptions::new(temp.path());
@@ -3412,14 +3426,19 @@ impl NPMBackend {
         &self,
         install_path: &Path,
         before_date: Option<Timestamp>,
+        release_age_exempt: Option<String>,
         options: &NpmOptions<'_>,
         resolved_from_lockfile: bool,
     ) -> Result<()> {
         let bin_dir = install_path.join("bin");
         crate::file::create_dir_all(install_path)?;
         crate::file::create_dir_all(&bin_dir)?;
-        let mut aube_config =
-            self.aube_project_config(before_date, options, resolved_from_lockfile)?;
+        let mut aube_config = self.aube_project_config(
+            before_date,
+            release_age_exempt,
+            options,
+            resolved_from_lockfile,
+        )?;
         aube_config.insert(
             "globalDir".to_string(),
             toml::Value::String(install_path.to_string_lossy().into_owned()),
@@ -3441,6 +3460,7 @@ impl NPMBackend {
     fn aube_project_config(
         &self,
         before_date: Option<Timestamp>,
+        release_age_exempt: Option<String>,
         options: &NpmOptions<'_>,
         resolved_from_lockfile: bool,
     ) -> Result<toml::Table> {
@@ -3465,7 +3485,7 @@ impl NPMBackend {
             );
         }
         // No cutoff means mise has the gate off for this install (a zero
-        // `minimum_release_age`, an excluded tool, or an exact-version request).
+        // `minimum_release_age` or an excluded tool).
         // Aube's own default is 24h, so say 0 explicitly rather than inherit it.
         let minutes = before_date.map_or(0, |before_date| {
             Self::build_aube_minimum_release_age(elapsed_seconds_ceil(before_date, process_now()))
@@ -3474,6 +3494,16 @@ impl NPMBackend {
             "minimumReleaseAge".to_string(),
             toml::Value::Integer(minutes.try_into()?),
         );
+        if minutes > 0
+            && let Some(exempt) = release_age_exempt
+        {
+            // The exact version the user asked for is theirs to choose, so only
+            // its dependencies are held to the cutoff.
+            config.insert(
+                "minimumReleaseAgeExclude".to_string(),
+                toml::Value::Array(vec![toml::Value::String(exempt)]),
+            );
+        }
         if !trust_policy_excludes.is_empty() {
             config.insert(
                 "trustPolicyExclude".to_string(),
@@ -3514,6 +3544,29 @@ impl NPMBackend {
             }
         }
         Ok(config)
+    }
+
+    /// `name@version` for the tool's own package when the request is that
+    /// exact version, which the release-age gate must not hold back.
+    fn exact_request_exemption(&self, tv: &ToolVersion) -> Option<String> {
+        match &tv.request {
+            ToolRequest::Version { version, .. }
+                if version != "latest" && *version == tv.version =>
+            {
+                Some(format!("{}@{}", self.package_key(), tv.version))
+            }
+            _ => None,
+        }
+    }
+
+    /// The cutoff for the tool's dependencies. An exact request has none for
+    /// the tool itself, but its unpinned dependencies still get the cutoff.
+    fn dependency_before_date(
+        &self,
+        before_date: Option<Timestamp>,
+        tv: &ToolVersion,
+    ) -> Option<Timestamp> {
+        before_date.or_else(|| self.exact_request_exemption(tv).and(tv.before_date))
     }
 
     fn build_aube_minimum_release_age(seconds: u64) -> u64 {
@@ -6215,7 +6268,7 @@ pkg@1.2.0 '1.2.0'
         let allow_builds = options.allow_builds().unwrap();
 
         backend
-            .write_aube_embed_project(&install_path, None, &options, &allow_builds, false)
+            .write_aube_embed_project(&install_path, None, None, &options, &allow_builds, false)
             .unwrap();
 
         let config: toml::Table = toml::from_str(
@@ -6470,7 +6523,7 @@ pkg@1.2.0 '1.2.0'
         let options = NpmOptions::new(&raw_options);
 
         backend
-            .write_aube_cli_project(&install_path, None, &options, true)
+            .write_aube_cli_project(&install_path, None, None, &options, true)
             .unwrap();
 
         let config: toml::Table = toml::from_str(
@@ -6510,7 +6563,7 @@ pkg@1.2.0 '1.2.0'
         let allow_builds = options.allow_builds().unwrap();
 
         backend
-            .write_aube_embed_project(&install_path, None, &options, &allow_builds, false)
+            .write_aube_embed_project(&install_path, None, None, &options, &allow_builds, false)
             .unwrap();
 
         // Only the requested package is exempt — not a wildcard, so a
@@ -6543,7 +6596,7 @@ pkg@1.2.0 '1.2.0'
 
         assert!(
             backend
-                .write_aube_embed_project(&install_path, None, &options, &allow_builds, false)
+                .write_aube_embed_project(&install_path, None, None, &options, &allow_builds, false)
                 .is_err()
         );
         // Options are validated up front, so the aborted call leaves no
@@ -6560,7 +6613,7 @@ pkg@1.2.0 '1.2.0'
         let options = NpmOptions::new(raw_options);
         let allow_builds = options.allow_builds().unwrap();
         backend
-            .write_aube_embed_project(&install_path, None, &options, &allow_builds, false)
+            .write_aube_embed_project(&install_path, None, None, &options, &allow_builds, false)
             .unwrap();
         toml::from_str(
             &std::fs::read_to_string(install_path.join(".config/aube/config.toml")).unwrap(),
@@ -6721,13 +6774,50 @@ pkg@1.2.0 '1.2.0'
         let request_options = ToolVersionOptions::default();
         let options = NpmOptions::new(&request_options);
         backend
-            .write_aube_embed_project(&install_path, None, &options, &AllowBuilds::None, false)
+            .write_aube_embed_project(
+                &install_path,
+                None,
+                None,
+                &options,
+                &AllowBuilds::None,
+                false,
+            )
             .unwrap();
         let config: toml::Table = toml::from_str(
             &std::fs::read_to_string(install_path.join(".config/aube/config.toml")).unwrap(),
         )
         .unwrap();
         assert_eq!(config["minimumReleaseAge"].as_integer(), Some(0));
+    }
+
+    #[test]
+    fn test_write_aube_embed_project_exempts_only_the_exact_root_from_release_age() {
+        let backend = create_npm_backend("fast-glob");
+        let temp = tempfile::tempdir().unwrap();
+        let install_path = temp.path().join("install");
+        crate::file::create_dir_all(&install_path).unwrap();
+        let request_options = ToolVersionOptions::default();
+        let options = NpmOptions::new(&request_options);
+        let before: Timestamp = "2026-12-05T00:00:00Z".parse().unwrap();
+        backend
+            .write_aube_embed_project(
+                &install_path,
+                Some(before),
+                Some("fast-glob@3.3.3".to_string()),
+                &options,
+                &AllowBuilds::None,
+                false,
+            )
+            .unwrap();
+        let config: toml::Table = toml::from_str(
+            &std::fs::read_to_string(install_path.join(".config/aube/config.toml")).unwrap(),
+        )
+        .unwrap();
+        assert!(config["minimumReleaseAge"].as_integer().unwrap() > 0);
+        assert_eq!(
+            config["minimumReleaseAgeExclude"].as_array().unwrap(),
+            &vec![toml::Value::String("fast-glob@3.3.3".into())]
+        );
     }
 
     #[test]
@@ -6741,7 +6831,7 @@ pkg@1.2.0 '1.2.0'
         let allow_builds = options.allow_builds().unwrap();
 
         backend
-            .write_aube_embed_project(&install_path, None, &options, &allow_builds, false)
+            .write_aube_embed_project(&install_path, None, None, &options, &allow_builds, false)
             .unwrap();
 
         let config: toml::Table = toml::from_str(
@@ -6766,7 +6856,7 @@ pkg@1.2.0 '1.2.0'
         let allow_builds = options.allow_builds().unwrap();
 
         backend
-            .write_aube_embed_project(&install_path, None, &options, &allow_builds, true)
+            .write_aube_embed_project(&install_path, None, None, &options, &allow_builds, true)
             .unwrap();
 
         let config: toml::Table = toml::from_str(
