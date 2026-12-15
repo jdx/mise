@@ -348,10 +348,14 @@ pub async fn exec(
             status.request,
             shell_words::join(command)
         );
-        let result = Command::new(program)
-            .args(args)
-            .current_dir(&status.request.path)
-            .status();
+        let mut cmd = Command::new(program);
+        cmd.args(args).current_dir(&status.request.path);
+        // the command runs in this repository, so git must not follow one
+        // that an inherited GIT_DIR names, as in a git hook
+        for var in GIT_LOCATION_VARS {
+            cmd.env_remove(var);
+        }
+        let result = cmd.status();
         let failed = match result {
             Ok(exit) => !exit.success(),
             Err(err) => {
@@ -1072,13 +1076,16 @@ fn is_bare_repo(path: &Path) -> bool {
 /// are cleared.
 fn bare_git(path: &Path) -> Command {
     let mut cmd = Command::new("git");
-    cmd.env_remove("GIT_DIR")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .args(["-c", "safe.bareRepository=all", "-C"])
-        .arg(path);
+    for var in GIT_LOCATION_VARS {
+        cmd.env_remove(var);
+    }
+    cmd.args(["-c", "safe.bareRepository=all", "-C"]).arg(path);
     cmd
 }
+
+/// The variables that tell git which repository to use, whatever its
+/// working directory or `-C` says.
+const GIT_LOCATION_VARS: [&str; 3] = ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"];
 
 fn bare_git_output(path: &Path, args: &[&str]) -> Result<String> {
     let mut cmd = bare_git(path);

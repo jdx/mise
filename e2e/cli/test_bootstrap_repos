@@ -373,6 +373,8 @@ assert_contains "mise bootstrap repos update --dry-run" "safe.bareRepository=all
 assert_contains "GIT_DIR=$SRC/.git mise bootstrap repos status" "current"
 assert_succeed "mise bootstrap repos update --yes"
 git config --global --unset safe.bareRepository
+# exec runs git in the declared repository, not one an inherited GIT_DIR names
+assert_contains "GIT_DIR=$SRC/.git mise bootstrap repos exec -- git rev-parse --absolute-git-dir" "$PWD/bare.git"
 
 # git's ownership check still refuses a bare repository another user owns
 assert_contains "GIT_CONFIG_NOSYSTEM=1 GIT_TEST_ASSUME_DIFFERENT_OWNER=1 mise bootstrap repos status" "safe.directory"
