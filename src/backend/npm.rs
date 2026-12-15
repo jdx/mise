@@ -2239,16 +2239,14 @@ impl NPMBackend {
         Ok(archive.to_string_lossy().into_owned())
     }
 
-    /// With a dependency graph, the install is a frozen one that fetches whatever the graph
-    /// names for the root package, not `archive`, the download the `checksum` option was
-    /// verified against. aube holds that fetch to the graph's integrity, so require the
-    /// integrity to describe `archive`.
-    fn ensure_aube_lock_installs_archive(
+    /// The integrity `lock` pins the tool's own package to, when the graph
+    /// resolves the root to `tv`'s version. A frozen install of the graph
+    /// fetches the package by it.
+    fn aube_lock_root_integrity<'a>(
         &self,
         tv: &ToolVersion,
-        lock: &crate::lockfile::AubeLock,
-        archive: &Path,
-    ) -> Result<()> {
+        lock: &'a crate::lockfile::AubeLock,
+    ) -> Option<&'a str> {
         let key = self.package_key();
         let root_version = lock
             .graph
@@ -2261,7 +2259,7 @@ impl NPMBackend {
             // a `(peer@version)` suffix follows the version when the package has peers
             .filter(|version| version.split('(').next() == Some(tv.version.as_str()));
         let packages = lock.graph.get("packages");
-        let integrity = root_version
+        root_version
             .and_then(|version| {
                 packages
                     .and_then(|p| p.get(format!("{key}@{version}")))
@@ -2269,7 +2267,49 @@ impl NPMBackend {
             })
             .and_then(|v| v.get("resolution"))
             .and_then(|v| v.get("integrity"))
-            .and_then(toml::Value::as_str);
+            .and_then(toml::Value::as_str)
+    }
+
+    /// The repository the provenance of the tool's own package shows, checked
+    /// against the integrity `lock` pins the package to, for `mise lock` to
+    /// record as an install of that graph would. `None` with provenance off,
+    /// for a source that is not a registry package (git or a tarball URL,
+    /// which an install does not verify either), for a graph that does not
+    /// resolve the root to `tv`'s version, which an install refuses, and for a
+    /// package that publishes no provenance.
+    pub(crate) async fn aube_lock_provenance(
+        &self,
+        tv: &ToolVersion,
+        lock: &crate::lockfile::AubeLock,
+    ) -> Result<Option<PackageProvenance>> {
+        let name = self.tool_name();
+        if !Self::provenance_enabled() || is_git_spec(&name) || is_tarball_spec(&name) {
+            return Ok(None);
+        }
+        let Some(integrity) = self.aube_lock_root_integrity(tv, lock) else {
+            return Ok(None);
+        };
+        let repository = crate::backend::npm_provenance::verify_package(
+            &name,
+            &tv.version,
+            Some(integrity),
+            None,
+        )
+        .await?;
+        Ok(repository.map(|repository| PackageProvenance { repository }))
+    }
+
+    /// With a dependency graph, the install is a frozen one that fetches whatever the graph
+    /// names for the root package, not `archive`, the download the `checksum` option was
+    /// verified against. aube holds that fetch to the graph's integrity, so require the
+    /// integrity to describe `archive`.
+    fn ensure_aube_lock_installs_archive(
+        &self,
+        tv: &ToolVersion,
+        lock: &crate::lockfile::AubeLock,
+        archive: &Path,
+    ) -> Result<()> {
+        let integrity = self.aube_lock_root_integrity(tv, lock);
         let verified = integrity.is_some_and(|integrity| {
             let mut hashes = integrity.split_whitespace().peekable();
             hashes.peek().is_some()
