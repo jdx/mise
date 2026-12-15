@@ -1653,7 +1653,9 @@ pub async fn populate_aube_locks(
         if let Some(report) = report {
             report.set_message(format!("{}@{} dependencies", ba.short, tv.version));
         }
-        let graph = npm.resolve_aube_lock(tv).await?;
+        let graph = npm
+            .resolve_aube_lock(&crate::config::Config::get().await?, tv)
+            .await?;
         lockfile.set_aube_lock(&ba.short, &tv.version, &backend_name, &options, graph)?;
     }
     Ok(())

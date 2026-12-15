@@ -1694,7 +1694,7 @@ impl Backend for NPMBackend {
             && (source_lockfile_version.is_some_and(|v| v >= 2)
                 || Self::aube_lock_creation_enabled(&ctx.config, &tv)?)
         {
-            tv.aube_lock = Some(self.resolve_aube_lock(&tv).await?);
+            tv.aube_lock = Some(self.resolve_aube_lock(&ctx.config, &tv).await?);
         }
         if let Some(lock) = &tv.aube_lock {
             let lock = if !ctx.locked && lock.load().is_err() {
@@ -3366,6 +3366,7 @@ impl NPMBackend {
 
     pub(crate) async fn resolve_aube_lock(
         &self,
+        config: &Arc<Config>,
         tv: &ToolVersion,
     ) -> Result<crate::lockfile::GraphRef<crate::lockfile::AubeLock>> {
         if is_tarball_spec(&self.tool_name()) {
@@ -3398,9 +3399,8 @@ impl NPMBackend {
             .with_prompt_decision_handler(Arc::new(AubePromptHandler {
                 yes: Settings::cli_yes(),
             }));
-        let config = Config::get().await?;
         aube::embed::scope_env(
-            npm_registry::scoped_env(&config).await?,
+            npm_registry::scoped_env(config).await?,
             aube::embed::install_with_overrides(
                 install_options,
                 Self::aube_embed_install_overrides(),
