@@ -681,8 +681,8 @@ pub fn prepare_atomic_write<P: AsRef<Path>, C: AsRef<[u8]>>(
 
 /// Writes a complete replacement beside `path`, then renames it into place without syncing
 /// either. A crash of this process never leaves a partial file, but a power loss can lose the
-/// write. For derived files written in bulk, which `sync_filesystem` then makes durable at
-/// once on Linux: syncing each one costs a journal commit per file.
+/// write. For derived files written in bulk, which [`sync_files`] then makes durable together
+/// on Linux: syncing each one as it is written costs a journal commit per file.
 pub fn write_atomic_unsynced<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> Result<()> {
     let path = path.as_ref();
     trace!("write_atomic_unsynced {}", display_path(path));
@@ -691,18 +691,94 @@ pub fn write_atomic_unsynced<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: 
         .wrap_err_with(|| format!("failed atomic write: {}", display_path(&prepared.target)))
 }
 
-/// Makes every write on the filesystem holding `path` durable, for a batch written with
-/// [`write_atomic_unsynced`]. Only Linux can flush one filesystem and wait for it: elsewhere
-/// `sync()` may return before the writes reach the disk, so a batch syncs each file instead.
+/// How many files [`sync_files`] syncs at once. The threads only wait, and the more syncs are in
+/// flight, the more of them share one journal commit and one device flush: 8000 files on an idle
+/// ext4 NVMe disk took 4.4s on 16 threads, 2.3s on 64 and 0.8s on 256.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn sync_filesystem<P: AsRef<Path>>(path: P) -> Result<()> {
-    let path = path.as_ref();
-    trace!("sync filesystem of {}", display_path(path));
-    let dir = File::open(path)
-        .wrap_err_with(|| format!("failed to open dir for sync: {}", display_path(path)))?;
-    nix::unistd::syncfs(&dir)
-        .wrap_err_with(|| format!("failed to sync filesystem of {}", display_path(path)))
+const SYNC_THREADS: usize = 256;
+
+/// Makes a batch of files written with [`write_atomic_unsynced`] durable: each file, then the
+/// directories that hold them.
+///
+/// **Writeback of every file is started before any of them is synced, and the syncs run
+/// [`SYNC_THREADS`] at a time.** Syncing new files one after another costs a journal commit
+/// apiece, since each sync allocates that file's blocks in a transaction of its own: about 10ms
+/// a file on ext4. Started together, the allocations share a transaction, and concurrent syncs
+/// share the commit and the device flush each one would otherwise wait for alone: about 0.1ms a
+/// file.
+///
+/// It syncs only these files. `syncfs` is a single call, but it waits for every dirty page on
+/// the filesystem, whoever wrote it, which is minutes beside a build.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn sync_files<P: AsRef<Path> + Sync>(paths: &[P]) -> Result<()> {
+    sync_files_on(SYNC_THREADS, paths)
 }
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn sync_files_on<P: AsRef<Path> + Sync>(threads: usize, paths: &[P]) -> Result<()> {
+    use std::sync::atomic::AtomicUsize;
+
+    if paths.is_empty() {
+        return Ok(());
+    }
+    trace!("sync {} files", paths.len());
+    for path in paths {
+        start_writeback(path.as_ref());
+    }
+    let next = AtomicUsize::new(0);
+    let sync_remaining = || -> Result<()> {
+        while let Some(path) = paths.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let path = path.as_ref();
+            File::open(path)
+                .and_then(|file| file.sync_all())
+                .wrap_err_with(|| format!("failed to sync {}", display_path(path)))?;
+        }
+        Ok(())
+    };
+    std::thread::scope(|scope| {
+        // a thread that cannot start leaves its share to the others
+        let workers: Vec<_> = (1..paths.len().min(threads))
+            .filter_map(|_| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, sync_remaining)
+                    .ok()
+            })
+            .collect();
+        let mut result = sync_remaining();
+        for worker in workers {
+            let synced = worker
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            result = result.and(synced);
+        }
+        result
+    })?;
+    let dirs: BTreeSet<&Path> = paths
+        .iter()
+        .filter_map(|path| path.as_ref().parent())
+        .collect();
+    for dir in dirs {
+        sync_dir(dir)?;
+    }
+    Ok(())
+}
+
+/// Asks the kernel to start writing `path`'s data without waiting for it. Only a hint, so a
+/// failure is ignored: the sync that follows is what makes the file durable.
+#[cfg(target_os = "linux")]
+fn start_writeback(path: &Path) {
+    let Ok(file) = File::open(path) else {
+        return;
+    };
+    // SAFETY: the descriptor is open for the whole call, which takes no pointers.
+    unsafe {
+        nix::libc::sync_file_range(file.as_raw_fd(), 0, 0, nix::libc::SYNC_FILE_RANGE_WRITE);
+    }
+}
+
+/// libc has no `sync_file_range` there; the syncs still share their commits.
+#[cfg(target_os = "android")]
+fn start_writeback(_path: &Path) {}
 
 fn prepare_replacement<C: AsRef<[u8]>>(path: &Path, contents: C) -> Result<PreparedAtomicWrite> {
     let target = atomic_write_target(path)?;

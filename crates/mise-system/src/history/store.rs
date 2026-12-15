@@ -1314,35 +1314,54 @@ fn write_json_if_changed<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     write_json_text(path, value, true, true).map(|_| ())
 }
 
+/// Whether what a store derives from its repository has to survive a crash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Durability {
+    /// The store under the state directory.
+    Durable,
+    /// A store in a temporary directory that is deleted with it, such as the
+    /// one an adoption previews in: nothing reads it after a crash, so an
+    /// index rebuild there syncs nothing.
+    Scratch,
+}
+
 /// The cache records an index rebuild writes, made durable together.
 ///
 /// **A rebuild over newly fetched history writes two records per commit,
-/// and syncing each one cost a journal commit apiece:** about 18ms on
-/// ext4, so 37ms a commit, against 1.5ms to read the commit itself. A pull
-/// that fetched thousands of checkpoints spent minutes here. Each record is
-/// still renamed into place whole, so a crash never leaves a torn one, and
-/// [`Self::finish`] syncs the batch before the index that names them is
-/// written. That needs `syncfs`, which only Linux has: elsewhere nothing
-/// flushes a batch, so each record is synced as it is written.
+/// and syncing each one as it was written cost a journal commit apiece:**
+/// about 18ms on ext4, so 37ms a commit, against 1.5ms to read the commit
+/// itself. A pull that fetched thousands of checkpoints spent minutes here.
+/// Each record is still renamed into place whole, so a crash never leaves a
+/// torn one, and [`Self::finish`] syncs the batch before it writes the index
+/// that names them.
+///
+/// **The batch syncs its own records, never the filesystem.** `syncfs` made
+/// a rebuild wait for every dirty page on the disk: over a minute beside a
+/// build, for a history of 22 checkpoints. `file::sync_files` starts
+/// writeback of every record and then syncs them many at a time, which
+/// shares the journal commits a sync per record would each pay for. It is
+/// Linux only: elsewhere each record is synced as it is written.
 pub(crate) struct CacheBatch<'a> {
     state_dir: &'a Path,
-    written: bool,
+    durability: Durability,
+    /// The records written and still to be synced.
+    unsynced: Vec<PathBuf>,
 }
 
 impl<'a> CacheBatch<'a> {
     const DEFERS_SYNC: bool = cfg!(any(target_os = "linux", target_os = "android"));
 
-    pub(crate) fn new(state_dir: &'a Path) -> Self {
+    pub(crate) fn new(state_dir: &'a Path, durability: Durability) -> Self {
         Self {
             state_dir,
-            written: false,
+            durability,
+            unsynced: vec![],
         }
     }
 
     pub(crate) fn write_meta(&mut self, checkpoint: &Checkpoint) -> Result<()> {
         let path = meta_cache_path_in(self.state_dir, &checkpoint.uuid);
-        self.written |= write_json_text(&path, checkpoint, true, !Self::DEFERS_SYNC)?;
-        Ok(())
+        self.write(path, checkpoint, true)
     }
 
     pub(crate) fn write_commit_meta(
@@ -1351,16 +1370,30 @@ impl<'a> CacheBatch<'a> {
         checkpoint: &Checkpoint,
     ) -> Result<()> {
         let path = commit_meta_cache_path_in(self.state_dir, commit);
-        let cache = commit_meta_cache(commit, checkpoint);
-        self.written |= write_json_text(&path, &cache, false, !Self::DEFERS_SYNC)?;
+        self.write(path, &commit_meta_cache(commit, checkpoint), false)
+    }
+
+    fn write<T: Serialize>(
+        &mut self,
+        path: PathBuf,
+        value: &T,
+        skip_unchanged: bool,
+    ) -> Result<()> {
+        let durable = self.durability == Durability::Durable;
+        let synced = durable && !Self::DEFERS_SYNC;
+        if write_json_text(&path, value, skip_unchanged, synced)? && durable && !synced {
+            self.unsynced.push(path);
+        }
         Ok(())
     }
 
-    pub(crate) fn finish(self) -> Result<()> {
+    /// Makes the records durable, then writes the index that names them: an
+    /// index on disk never names a record a power loss can still take.
+    pub(crate) fn finish(self, index: &Index) -> Result<()> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if self.written {
-            file::sync_filesystem(index_dir_in(self.state_dir))?;
-        }
+        file::sync_files(&self.unsynced)?;
+        let durable = self.durability == Durability::Durable;
+        write_json_text(&index_file_in(self.state_dir), index, false, durable)?;
         Ok(())
     }
 }
@@ -1410,9 +1443,9 @@ mod commit_cache_tests {
         let temp = tempfile::tempdir()?;
         ensure_store_dir_in(temp.path())?;
         let checkpoint = super::super::checkpoint::test_checkpoint("abc123", None);
-        let mut batch = CacheBatch::new(temp.path());
+        let mut batch = CacheBatch::new(temp.path(), Durability::Durable);
         batch.write_commit_meta("abc123", &checkpoint)?;
-        batch.finish()?;
+        batch.finish(&index_of(&[]))?;
         assert_eq!(
             read_commit_meta_cache_in(temp.path(), "abc123")?
                 .unwrap()
@@ -1433,6 +1466,87 @@ mod commit_cache_tests {
 
         std::fs::write(&path, [0xff])?;
         assert!(read_commit_meta_cache_in(temp.path(), "abc123")?.is_none());
+        Ok(())
+    }
+
+    fn index_of(checkpoints: &[&Checkpoint]) -> Index {
+        Index {
+            next_id: checkpoints.len() as u64 + 1,
+            entries: (1..)
+                .zip(checkpoints)
+                .map(|(id, checkpoint)| IndexEntry {
+                    id,
+                    uuid: checkpoint.uuid.clone(),
+                    commit: checkpoint.uuid.clone(),
+                    created_at: checkpoint.created_at.clone(),
+                    trigger: checkpoint.trigger,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn cache_batch_syncs_the_records_it_wrote_before_the_index() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        ensure_store_dir_in(temp.path())?;
+        let mut checkpoint = super::super::checkpoint::test_checkpoint("abc123", None);
+        let records = [
+            commit_meta_cache_path_in(temp.path(), "abc123"),
+            meta_cache_path_in(temp.path(), "abc123"),
+        ];
+
+        let mut batch = CacheBatch::new(temp.path(), Durability::Durable);
+        batch.write_commit_meta("abc123", &checkpoint)?;
+        batch.write_meta(&checkpoint)?;
+        // where the batch defers syncing, it has both records still to sync
+        let deferred: &[PathBuf] = if CacheBatch::DEFERS_SYNC {
+            &records
+        } else {
+            &[]
+        };
+        assert_eq!(batch.unsynced, deferred);
+        batch.finish(&index_of(&[&checkpoint]))?;
+        assert_eq!(load_index_in(temp.path())?.entries[0].uuid, "abc123");
+        assert_eq!(
+            read_meta_cache_in(temp.path(), "abc123")?.unwrap().uuid,
+            "abc123"
+        );
+        assert!(read_commit_meta_cache_in(temp.path(), "abc123")?.is_some());
+
+        // a record that already holds these bytes is not written, so not synced
+        let mut batch = CacheBatch::new(temp.path(), Durability::Durable);
+        batch.write_meta(&checkpoint)?;
+        assert!(batch.unsynced.is_empty());
+
+        // every deferred record is synced before the index is written: when
+        // one cannot be, the rebuild fails and the index names nothing new
+        if CacheBatch::DEFERS_SYNC {
+            checkpoint.description = "changed".into();
+            let mut batch = CacheBatch::new(temp.path(), Durability::Durable);
+            batch.write_meta(&checkpoint)?;
+            std::fs::remove_file(&records[1])?;
+            assert!(batch.finish(&index_of(&[])).is_err());
+            assert_eq!(load_index_in(temp.path())?.entries.len(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scratch_cache_batch_syncs_nothing() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        ensure_store_dir_in(temp.path())?;
+        let checkpoint = super::super::checkpoint::test_checkpoint("abc123", None);
+
+        let mut batch = CacheBatch::new(temp.path(), Durability::Scratch);
+        batch.write_commit_meta("abc123", &checkpoint)?;
+        batch.write_meta(&checkpoint)?;
+        assert!(batch.unsynced.is_empty());
+        // nothing is opened to be synced, so a record that has gone is no error
+        std::fs::remove_file(meta_cache_path_in(temp.path(), "abc123"))?;
+        batch.finish(&index_of(&[&checkpoint]))?;
+
+        assert_eq!(load_index_in(temp.path())?.entries[0].uuid, "abc123");
+        assert!(read_commit_meta_cache_in(temp.path(), "abc123")?.is_some());
         Ok(())
     }
 }
