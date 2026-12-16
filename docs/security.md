@@ -582,6 +582,11 @@ These are skipped without an error, so resolution commands keep working:
   directories.
 - Project [`[skills]`](/dev-tools/packslip-resources.html#declared-skills), so a
   repository cannot have mise download instructions for your coding agent.
+  `mise lock`, `mise lock --bump` included, still pins them in `mise.lock`, which
+  fetches a skill into mise's store without linking it, so a bot can keep skills
+  current. It leaves the entry of a `git::` source as it is, since git would
+  fetch that with your SSH agent and credential helpers, and so for a skill with
+  a patch that resolves outside the project.
 - Project [`[completions]`](/dev-tools/packslip-resources.html#declared-completions),
   so a repository cannot declare a completion command. A declaration from your
   global config or the registry still runs the executable of the tool version

@@ -492,9 +492,16 @@ pub trait ConfigFile: Debug + Send + Sync {
         None
     }
 
-    /// The skills this file's `[skills]` declares.
+    /// The skills this file's `[skills]` declares, which safe mode hides in
+    /// project config.
     fn skills_config(&self) -> indexmap::IndexMap<String, mise_config::skills::SkillDecl> {
         Default::default()
+    }
+    /// [`Self::skills_config`] as `mise lock` reads it. Locking a skill runs
+    /// nothing and links nothing an agent reads, so safe mode keeps project
+    /// skills here.
+    fn skills_to_lock(&self) -> indexmap::IndexMap<String, mise_config::skills::SkillDecl> {
+        self.skills_config()
     }
 
     fn dotfiles_config(&self) -> Option<mise_config::dotfiles::DotfilesTomlConfig> {
