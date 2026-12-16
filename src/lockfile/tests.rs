@@ -8166,21 +8166,41 @@ fn untrusted_lockfile_explains_only_the_graph_it_ignored() {
         vec![graphed, other_options, broken],
     );
 
-    lockfile.drop_what_needs_trust(Path::new("mise.lock"));
+    let dropped_from = temp.path().join("mise.lock");
+    lockfile.drop_what_needs_trust(&dropped_from);
 
     let reason = |version: &str, options: &BTreeMap<String, String>| {
-        ignored_graph_reason("pipx:ignored-graph-fixture", version, options, "uv")
+        ignored_graph_reason_in(
+            &dropped_from,
+            "pipx:ignored-graph-fixture",
+            version,
+            options,
+            "uv",
+        )
     };
     assert!(reason("1.0.0", &BTreeMap::new()).is_some_and(|reason| reason.contains("records one")));
     let extras = BTreeMap::from([("extras".to_string(), "cli".to_string())]);
     assert!(reason("1.0.0", &extras).is_none());
     assert!(reason("2.0.0", &BTreeMap::new()).is_none());
     assert!(
-        ignored_graph_reason(
+        ignored_graph_reason_in(
+            &dropped_from,
             "pipx:ignored-graph-fixture",
             "1.0.0",
             &BTreeMap::new(),
             "aube"
+        )
+        .is_none()
+    );
+    // An entry read from another lockfile, which has no graph of its own,
+    // keeps the advice to lock it.
+    assert!(
+        ignored_graph_reason_in(
+            &temp.path().join("sub").join("mise.lock"),
+            "pipx:ignored-graph-fixture",
+            "1.0.0",
+            &BTreeMap::new(),
+            "uv"
         )
         .is_none()
     );

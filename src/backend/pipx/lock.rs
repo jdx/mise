@@ -212,7 +212,7 @@ impl PIPXBackend {
     }
 
     /// Why `--locked` refuses a version whose required uv graph is missing.
-    pub(crate) fn missing_uv_graph_error(&self, tv: &ToolVersion) -> eyre::Report {
+    pub(crate) fn missing_uv_graph_error(&self, config: &Config, tv: &ToolVersion) -> eyre::Report {
         self.validate_lock_options(tv).err().unwrap_or_else(|| {
             let reason = self
                 .lockfile_options(
@@ -222,7 +222,8 @@ impl PIPXBackend {
                 .ok()
                 .and_then(|options| {
                     crate::lockfile::ignored_graph_reason(
-                        &self.ba.short,
+                        config,
+                        &tv.request,
                         &tv.version,
                         &options,
                         "uv",

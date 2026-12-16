@@ -1389,6 +1389,7 @@ impl Backend for NPMBackend {
     fn validate_locked_graph(&self, config: &Config, tv: &ToolVersion) -> Result<()> {
         let source_lockfile_version = self.aube_lockfile_version(config, tv)?;
         self.check_aube_graph_requirement(
+            config,
             tv,
             Self::resolved_package_manager(),
             source_lockfile_version,
@@ -1737,6 +1738,7 @@ impl Backend for NPMBackend {
         // still satisfy the graph requirements of the entry it will replace.
         let source_lockfile_version = self.aube_lockfile_version(&ctx.config, &tv)?;
         self.check_aube_graph_requirement(
+            &ctx.config,
             &tv,
             package_manager,
             source_lockfile_version,
@@ -2160,6 +2162,7 @@ impl NPMBackend {
     /// revision 2 lockfile needs the graph that revision records.
     fn check_aube_graph_requirement(
         &self,
+        config: &Config,
         tv: &ToolVersion,
         package_manager: NpmPackageManager,
         source_lockfile_version: Option<u32>,
@@ -2185,7 +2188,8 @@ impl NPMBackend {
                 .ok()
                 .and_then(|options| {
                     crate::lockfile::ignored_graph_reason(
-                        &self.ba.short,
+                        config,
+                        &tv.request,
                         &tv.version,
                         &options,
                         "aube",
