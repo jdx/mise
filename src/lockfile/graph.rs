@@ -835,10 +835,14 @@ impl SidecarWrites {
             };
             for version in versions.flatten() {
                 let dir = version.path();
-                if dir.is_symlink() || self.referenced.contains(&dir) {
+                // A directory another lockfile prepared in this run writes a
+                // graph to is not stale, and one queued for removal here must
+                // not receive another lockfile's new graph before the prune.
+                if dir.is_symlink() || self.is_taken(&dir) {
                     continue;
                 }
                 if dir.join("uv.lock").is_file() || dir.join("aube-lock.yaml").is_file() {
+                    self.claim(&dir);
                     self.remove.push(dir);
                 }
             }
@@ -1229,6 +1233,40 @@ mod tests {
                     .load()
                     .is_ok()
             );
+        }
+
+        // A stale graph one lockfile queues for removal is not reused by
+        // another lockfile in the same run, in either order, before the prune.
+        for outer_first in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let outer = temp.path().join("mise.lock");
+            let inner = temp.path().join(".mise/mise.lock");
+            std::fs::create_dir_all(inner.parent().unwrap()).unwrap();
+            let stale = sidecar_root(&outer).join("pypi-fixture/1.0.0");
+            std::fs::create_dir_all(&stale).unwrap();
+            std::fs::write(stale.join("uv.lock"), "stale").unwrap();
+            let mut fresh = Lockfile::default();
+            let mut tool = entry("pypi:fixture");
+            tool.uv = Some(uv().into());
+            fresh.tools.insert("pypi:fixture".into(), vec![tool]);
+            let empty = Lockfile::default();
+            let (first, second) = if outer_first {
+                let first = empty.prepare_write(&outer).unwrap().unwrap();
+                (first, fresh.prepare_write(&inner).unwrap().unwrap())
+            } else {
+                let second = fresh.prepare_write(&inner).unwrap().unwrap();
+                (empty.prepare_write(&outer).unwrap().unwrap(), second)
+            };
+            let cleanups = [
+                first.publish_deferred().unwrap(),
+                second.publish_deferred().unwrap(),
+            ];
+            for cleanup in cleanups {
+                cleanup.prune().unwrap();
+            }
+            let lock = Lockfile::read(&inner).unwrap();
+            let graph = lock.tools["pypi:fixture"][0].uv.as_ref().unwrap();
+            assert_eq!(graph.load().unwrap(), &uv(), "outer first: {outer_first}");
         }
     }
 
