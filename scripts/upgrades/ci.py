@@ -33,10 +33,10 @@ def apply(group):
         original[lock] = lock.read_bytes()
     try:
         for path, changes in by_file.items():
-            text = path.read_text()
+            text = original[path].decode()
             for start, end, value in sorted(changes, reverse=True):
                 text = text[:start] + value + text[end:]
-            path.write_text(text)
+            path.write_bytes(text.encode())
         if by_file and provider == "actions":
             actions.relock()
     except BaseException:
