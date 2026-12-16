@@ -626,8 +626,15 @@ enum AllowBuilds {
 /// blocked. Only bun's "none found" message counts as none, so an output bun
 /// words differently runs `bun pm trust --all`, which fails loudly if there is
 /// nothing to trust, rather than skipping scripts the user approved.
+///
+/// The message must open the output. A listing opens with a package path and
+/// quotes each blocked script's command, which a package controls, so the
+/// same words further down are not bun's answer.
 fn bun_has_untrusted_scripts(untrusted_output: &str) -> bool {
-    !untrusted_output.contains("Found 0 untrusted dependencies")
+    !untrusted_output
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(|line| line.starts_with("Found 0 untrusted dependencies"))
 }
 
 /// Point bun's dependency-script allowlist at `allow_builds`.
@@ -7095,6 +7102,11 @@ pkg@1.2.0 '1.2.0'
         assert!(!bun_has_untrusted_scripts(
             "Found 0 untrusted dependencies with scripts.\n\n\
              This means all packages with scripts are in \"trustedDependencies\" or none of your dependencies have scripts.\n"
+        ));
+        // A blocked script's command is quoted in the listing; its text must
+        // not read as bun's "none found" answer.
+        assert!(bun_has_untrusted_scripts(
+            "./node_modules/evil @1.0.0\n \u{bb} [postinstall]: echo 'Found 0 untrusted dependencies'\n"
         ));
         // Unrecognized output runs `bun pm trust --all` rather than skip it.
         assert!(bun_has_untrusted_scripts(""));
