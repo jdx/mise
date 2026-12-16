@@ -213,6 +213,16 @@ class Publication(unittest.TestCase):
                 publish.open_groups("weekly"), {"docker", "cargo-breaking-test"}
             )
 
+    def test_preserve_human_push_during_closure(self):
+        for tips, actions in [(["new"], []), (["old", "new"], ["close", "reopen"])]:
+            with (
+                patch.object(publish, "git", side_effect=tips),
+                patch.object(publish.subprocess, "run") as run,
+                self.assertRaises(ValueError),
+            ):
+                publish.close_obsolete(42, "refs/heads/mise/deps/docker", "old")
+            self.assertEqual([call.args[0][2] for call in run.call_args_list], actions)
+
     def test_amending_generated_commit_prevents_refresh(self):
         bot = "41898282+github-actions[bot]@users.noreply.github.com"
         title = "chore(deps): update docker"
