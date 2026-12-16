@@ -1418,6 +1418,65 @@ end
         Ok(())
     }
 
+    /// `brew` runs `post_install` away from the staged source, so a command
+    /// there such as `python -c "import pkg"` loads what was installed rather
+    /// than the uncompiled `./pkg` in the source tree.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn shim_runs_post_install_outside_the_build_tree() -> Result<()> {
+        let Some(ruby) = super::super::tap::test_ruby().await? else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("shim.rb");
+        let formula_rb = tmp.path().join("example.rb");
+        let buildpath = tmp.path().join("build");
+        let cellar = tmp.path().join("Cellar");
+        mise_util::file::create_dir_all(&buildpath)?;
+        mise_util::file::write(buildpath.join("source-only"), "")?;
+        mise_util::file::write(&shim, SHIM_RB)?;
+        mise_util::file::write(
+            &formula_rb,
+            r#"class Example < Formula
+  def install
+    (prefix/"install-sees-source").write(File.exist?("source-only").to_s)
+  end
+
+  def post_install
+    (prefix/"post-install-entries").write(Dir.children(".").join(","))
+    (prefix/"post-install-cwd").write(Dir.pwd)
+  end
+end
+"#,
+        )?;
+
+        let output = std::process::Command::new(ruby)
+            .arg(&shim)
+            .current_dir(&buildpath)
+            .env("MISE_BREW_PREFIX", tmp.path())
+            .env("MISE_BREW_CELLAR", &cellar)
+            .env("MISE_BREW_FORMULA_FILE", &formula_rb)
+            .env("MISE_BREW_NAME", "example")
+            .env("MISE_BREW_VERSION", "1.0.0")
+            .env("MISE_BREW_PKG_VERSION", "1.0.0")
+            .env("MISE_BREW_BUILDPATH", &buildpath)
+            .env("MISE_BREW_CACHE", tmp.path().join("cache"))
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let keg = cellar.join("example/1.0.0");
+        let read = |name: &str| mise_util::file::read_to_string(keg.join(name));
+        assert_eq!(read("install-sees-source")?, "true");
+        assert_eq!(read("post-install-entries")?, "");
+        // the scratch directory does not outlive the build
+        assert!(!std::path::Path::new(&read("post-install-cwd")?).exists());
+        Ok(())
+    }
+
     /// GitHub's codeload URLs (`.../tar.gz/refs/tags/v1.0.0`) name no
     /// extension; the tarball must still be unpacked rather than staged as an
     /// opaque file the build then cannot find its sources in.

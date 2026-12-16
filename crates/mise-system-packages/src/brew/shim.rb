@@ -17,7 +17,8 @@
 #   MISE_BREW_NAME          canonical formula name
 #   MISE_BREW_VERSION       upstream version ("2.12.3")
 #   MISE_BREW_PKG_VERSION   keg directory name ("2.12.3_1")
-#   MISE_BREW_BUILDPATH     staged source directory (also the cwd)
+#   MISE_BREW_BUILDPATH     staged source directory (also the cwd, except
+#                           during `post_install`)
 #   MISE_BREW_CACHE         download cache for resources/patches
 #   MISE_BREW_MAKE_JOBS     build parallelism
 #
@@ -1286,9 +1287,16 @@ def main
   ohai "#{MISE_BREW_NAME}: running install"
   formula.prefix.mkpath
   formula.install
-  $shim_in_post_install = true
-  formula.post_install
-  $shim_in_post_install = false
+  # `brew` runs `post_install` later, away from the staged source. Staying in
+  # the build tree would let it shadow the keg: `python -c "import pkg"` would
+  # load the uncompiled ./pkg rather than the installed one.
+  Dir.mktmpdir("mise-postinstall-") do |dir|
+    Dir.chdir(dir) do
+      $shim_in_post_install = true
+      formula.post_install
+      $shim_in_post_install = false
+    end
+  end
 
   if formula.prefix.children.empty?
     odie "install completed but the keg at #{formula.prefix} is empty"
