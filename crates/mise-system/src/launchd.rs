@@ -1101,14 +1101,6 @@ mod tests {
             .to_string();
             assert!(err.contains("must be an absolute path"), "{path:?}: {err}");
         }
-        // `~/x` expands to the absolute path listed beside it: one plist key
-        let home = expand_path_string("~");
-        let err = keep_alive_of(&format!(
-            "program = \"/bin/x\"\nkeep_alive_path_state = {{ \"~/active\" = true, \"{home}/active\" = false }}"
-        ))
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("name the same file"), "{err}");
         // an empty table writes nothing, so it does not conflict with `keep_alive`
         assert_eq!(
             keep_alive_of(
@@ -1121,6 +1113,22 @@ mod tests {
             .unwrap(),
             Some(Value::Boolean(true))
         );
+    }
+
+    /// `~/x` beside the absolute path it expands to would be one plist key.
+    /// Unix only: a Windows home is a drive-letter path, which launchd paths
+    /// never are.
+    #[cfg(unix)]
+    #[test]
+    fn keep_alive_path_state_refuses_paths_that_expand_alike() {
+        let mut paths = toml::Table::new();
+        paths.insert("~/active".into(), true.into());
+        paths.insert(format!("{}/active", expand_path_string("~")), false.into());
+        let mut config = toml::Table::new();
+        config.insert("program".into(), "/bin/x".into());
+        config.insert("keep_alive_path_state".into(), paths.into());
+        let err = keep_alive_of(&config.to_string()).unwrap_err().to_string();
+        assert!(err.contains("name the same file"), "{err}");
     }
 
     #[test]
