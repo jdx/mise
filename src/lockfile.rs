@@ -65,9 +65,10 @@ static PARSED_LOCKFILE_CACHE: Lazy<Mutex<ParsedLockfiles>> = Lazy::new(Default::
 /// The dependency graphs [`Lockfile::drop_what_needs_trust`] dropped, by tool,
 /// version, lock options and graph kind (`aube` or `uv`), with the lockfile
 /// that held each. An install that then finds no graph says why instead of
-/// asking for a `mise lock` that would write the same graph again.
+/// asking for a `mise lock` that would write the same graph again. A uv graph
+/// is kept unread, to be loaded only if an error asks about it.
 type IgnoredGraphKey = (String, String, BTreeMap<String, String>, &'static str);
-type IgnoredGraphs = HashMap<IgnoredGraphKey, PathBuf>;
+type IgnoredGraphs = HashMap<IgnoredGraphKey, (PathBuf, Option<GraphRef<UvLock>>)>;
 static IGNORED_GRAPHS: Lazy<Mutex<IgnoredGraphs>> = Lazy::new(Default::default);
 /// What [`read_all_lockfiles`] derives once per [`Config`]: the paths that key
 /// the shared cache, plus the monorepo/legacy discovery results the cache-miss
@@ -7825,10 +7826,10 @@ impl Lockfile {
                     return false;
                 }
                 // A uv graph lists the URL of every wheel, which `uv sync
-                // --frozen` downloads from as it is. Only a graph that loads
-                // is noted: trust would not make a broken one usable.
-                if entry.uv.take().is_some_and(|graph| graph.load().is_ok()) {
-                    note_ignored_graph(short, entry, "uv", path);
+                // --frozen` downloads from as it is. It is not read here: the
+                // sidecar is the project's, and only an error needs it.
+                if let Some(graph) = entry.uv.take() {
+                    note_ignored_graph(short, entry, "uv", path, Some(graph));
                 }
                 // The graph pins integrity hashes and the backend fetches from
                 // the user's registry, so it stays unless it names a place to
@@ -7838,7 +7839,7 @@ impl Lockfile {
                         Ok(lock) if aube_graph_names_only_registry(lock) => {}
                         Ok(_) => {
                             entry.aube = None;
-                            note_ignored_graph(short, entry, "aube", path);
+                            note_ignored_graph(short, entry, "aube", path, None);
                         }
                         Err(_) => entry.aube = None,
                     }
@@ -7865,7 +7866,13 @@ impl Lockfile {
     }
 }
 
-fn note_ignored_graph(short: &str, entry: &LockfileTool, graph: &'static str, lockfile: &Path) {
+fn note_ignored_graph(
+    short: &str,
+    entry: &LockfileTool,
+    graph: &'static str,
+    lockfile: &Path,
+    uv: Option<GraphRef<UvLock>>,
+) {
     IGNORED_GRAPHS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -7876,7 +7883,7 @@ fn note_ignored_graph(short: &str, entry: &LockfileTool, graph: &'static str, lo
                 entry.options.clone(),
                 graph,
             ),
-            lockfile.to_path_buf(),
+            (lockfile.to_path_buf(), uv),
         );
 }
 
@@ -7891,14 +7898,21 @@ pub(crate) fn ignored_graph_reason(
     options: &BTreeMap<String, String>,
     graph: &str,
 ) -> Option<String> {
-    let ignored = IGNORED_GRAPHS.lock().unwrap_or_else(|e| e.into_inner());
-    let (_, lockfile) = ignored
+    let (lockfile, uv) = IGNORED_GRAPHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .find(|((s, v, o, g), _)| s == short && v == version && o == options && *g == graph)?;
-    let lockfile = display_path(lockfile);
+        .find(|((s, v, o, g), _)| s == short && v == version && o == options && *g == graph)
+        .map(|(_, ignored)| ignored.clone())?;
+    // Trust would not make a graph that does not load usable, so that one
+    // keeps the repair advice.
+    if uv.is_some_and(|uv| uv.load().is_err()) {
+        return None;
+    }
+    let lockfile = display_path(&lockfile);
     Some(if Settings::safe_mode() {
         format!(
-            "{lockfile} records one, but safe mode ignores the {graph} dependency graph of a project lockfile; install it without safe mode to use the graph"
+            "{lockfile} records one, but safe mode ignores the {graph} dependency graph of a project lockfile; mise reads it only outside safe mode"
         )
     } else {
         format!(
