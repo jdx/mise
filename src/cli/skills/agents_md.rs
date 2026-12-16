@@ -47,8 +47,14 @@ pub(super) fn add_pointer(root: &Path) -> Result<Outcome> {
 }
 
 /// Appends [`POINTER`] to `target`, which `path` names, unless it is there.
-/// The file read is the file written.
+/// A read-only file that has it is fine; the file written is read again
+/// through the same handle.
 fn append(path: PathBuf, target: &Path) -> Result<Outcome> {
+    let has_marker = |content: &[u8]| content.windows(MARKER.len()).any(|w| w == MARKER);
+    let content = std::fs::read(target).wrap_err_with(|| format!("reading {}", path.display()))?;
+    if has_marker(&content) {
+        return Ok(Outcome::Present(path));
+    }
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .append(true)
@@ -57,7 +63,7 @@ fn append(path: PathBuf, target: &Path) -> Result<Outcome> {
     let mut content = vec![];
     file.read_to_end(&mut content)
         .wrap_err_with(|| format!("reading {}", path.display()))?;
-    if content.windows(MARKER.len()).any(|w| w == MARKER) {
+    if has_marker(&content) {
         return Ok(Outcome::Present(path));
     }
     // a blank line between the file's last line and the pointer
@@ -179,6 +185,17 @@ mod tests {
         add_pointer(dir.path()).unwrap();
         assert!(agents.symlink_metadata().unwrap().file_type().is_symlink());
         assert_eq!(read(&claude), format!("x\n\n{POINTER}\n"));
+    }
+
+    #[test]
+    fn a_read_only_file_that_has_it_is_fine() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("AGENTS.md");
+        std::fs::write(&path, format!("{POINTER}\n")).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).unwrap();
+        assert_eq!(add_pointer(dir.path()).unwrap(), Outcome::Present(path));
     }
 
     #[cfg(unix)]
