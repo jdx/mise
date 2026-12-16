@@ -129,10 +129,10 @@ jobs:
         uses: taiki-e/install-action@51cd0b8c0499559d9a4d75c0f5c67bec3a894ec8 # v2.75.28
         with:
           tool: cross
-      # cross builds with the host's default toolchain. The runner image's
-      # default lags behind the workspace rust-version, so move it to stable.
+      # cross builds with the host toolchain, which rust-toolchain.toml pins
+      # to the same release CI tests with.
       - name: Setup Rust toolchain
-        run: rustup update stable --no-self-update && rustup default stable
+        run: rustup toolchain install --no-self-update
       - name: Install llvm-tools (PGO)
         if: matrix.pgo
         run: rustup component add llvm-tools
@@ -179,7 +179,7 @@ jobs:
         with:
           tool: cross
       - name: Setup Rust toolchain
-        run: rustup update stable --no-self-update && rustup default stable
+        run: rustup toolchain install --no-self-update
       - name: build-tarball x86_64-unknown-freebsd
         timeout-minutes: 120
         run: scripts/build-tarball.sh x86_64-unknown-freebsd
@@ -220,10 +220,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Setup Rust toolchain
-        run: rustup toolchain install stable --profile minimal --target ${{matrix.target}}
+        run: rustup toolchain install --no-self-update && rustup target add ${{matrix.target}}
       - name: Install llvm-tools (PGO)
         if: matrix.pgo
-        run: rustup component add --toolchain stable llvm-tools
+        run: rustup component add llvm-tools
       - name: build-tarball ${{matrix.target}}
         uses: jdx/workflows/retry@292d647ab33822f4f2f10b6704310f979ef80fb4 # v1.3.2
         env:
@@ -231,10 +231,10 @@ jobs:
         with:
           timeout_minutes: 280
           max_attempts: 3
-          # Keep rustc, rust-std, and the profiling runtime on the same
-          # toolchain. A mismatched runner default makes PGO training fail
-          # before it can write any profile data.
-          command: rustup run stable scripts/build-tarball.sh ${{matrix.target}}
+          # rust-toolchain.toml keeps rustc, rust-std, and the profiling
+          # runtime on one toolchain whatever the runner's default is. A
+          # mismatch makes PGO training fail before it writes profile data.
+          command: scripts/build-tarball.sh ${{matrix.target}}
       # Signing settles who built the binary; notarization is what Gatekeeper
       # demands once an archive carries the quarantine bit, which is to say
       # whenever someone downloads it in a browser rather than with curl.

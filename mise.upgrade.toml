@@ -1,0 +1,13 @@
+#:schema ./schema/mise.json
+# Loaded only with MISE_ENV=upgrade, which scripts/upgrades/policy.py sets for
+# the rust group. mise 2026.12.10 and older reject [deps.*.upgrade], so this
+# stays out of mise.toml until min_version reaches a release that accepts it.
+#
+# Moves the Rust release pinned in rust-toolchain.toml, which CI and the
+# release builds use. Without --bump it stays on the pinned minor release:
+#
+#   MISE_ENV=upgrade mise deps upgrade rust --bump --dry-run --json
+[deps.rust.upgrade]
+files = ["rust-toolchain.toml"]
+plan = 'python3 -B "$MISE_DEPS_ROOT/scripts/upgrades/rust_toolchain.py" plan'
+apply = 'python3 -B "$MISE_DEPS_ROOT/scripts/upgrades/rust_toolchain.py" apply'

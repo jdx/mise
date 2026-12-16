@@ -112,7 +112,15 @@ def run(*args, directory=".", capture=False, env=None):
         env={
             **os.environ,
             "MISE_EXPERIMENTAL": "1",
-            **({"MISE_NO_CONFIG": "1"} if args[0] == "deps" else {}),
+            # Built-in providers need no project config. The rust provider
+            # is declared in mise.upgrade.toml.
+            **(
+                {"MISE_ENV": "upgrade"}
+                if args[:3] == ("deps", "upgrade", "rust")
+                else {"MISE_NO_CONFIG": "1"}
+                if args[0] == "deps"
+                else {}
+            ),
             **(env or {}),
         },
     ).stdout
@@ -254,6 +262,15 @@ def apply_images(group, names):
         run(*args, "--package", name)
     for path, before in perf.items():
         runner_baseline(path, before)
+
+
+def rust_groups():
+    # rust-toolchain.toml pins the compiler for CI and the release builds.
+    # A new Rust release gets its own PR so CI tries it before main does.
+    changes = json.loads(
+        run(*deps("rust"), "--bump", "--dry-run", "--json", capture=True)
+    )
+    return {"rust": []} if changes else {}
 
 
 def manifest_changes(provider):
@@ -477,6 +494,7 @@ def plan(scope, deferred=None):
         if scope == "ci":
             return result
     if scope in ("weekly", "all"):
+        result.update(rust_groups())
         result.update({key: [] for key in PROJECTS})
         result["npm-regular"] = []
         result.update(groups("npm", manifest_changes("npm")))
@@ -494,6 +512,8 @@ def apply(group, names):
         apply_actions(group, names)
     elif group.split("-")[0] == "docker":
         apply_images(group, names)
+    elif group == "rust":
+        run(*deps("rust"), "--bump")
     elif group in PROJECTS:
         tools(group)
     else:

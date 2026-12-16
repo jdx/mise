@@ -41,6 +41,7 @@ class Publication(unittest.TestCase):
             ("actions", ".github/workflows/actions.lock"),
             ("docker", "packaging/rpm/Dockerfile"),
             ("docker-perf-runner", ".github/workflows/perf-pr.yml"),
+            ("rust", "rust-toolchain.toml"),
         ]:
             self.assertTrue(publish.allowed(group, Path(path)))
         for group, path in [
@@ -54,6 +55,8 @@ class Publication(unittest.TestCase):
             ("actions", ".github/renovate.json"),
             ("docker", "test/fixtures/Dockerfile"),
             ("docker-perf-runner", ".github/workflows/release.yml"),
+            ("rust", ".github/workflows/release.yml"),
+            ("rust", "Cargo.toml"),
         ]:
             self.assertFalse(publish.allowed(group, Path(path)))
 

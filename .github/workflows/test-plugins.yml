@@ -41,6 +41,7 @@ jobs:
         uses: taiki-e/install-action@51cd0b8c0499559d9a4d75c0f5c67bec3a894ec8 # v2.75.28
         with:
           tool: cross
+      - run: rustup toolchain install --no-self-update
       # the cache is restore-only (save-if: false), so this step cannot poison it
       # jactionlint ignore=cache-poisoning
       - name: Rust Cache

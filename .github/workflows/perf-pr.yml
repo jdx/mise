@@ -33,6 +33,9 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   TAK_RUNNER: jdx-perf-v1-ubuntu24.04-x64-mise-rust1.97.1-img5263c143
+  # The image's default Rust (rust1.97.1 above), not rust-toolchain.toml's pin:
+  # a compiler change moves every count, so it arrives with a new image.
+  RUSTUP_TOOLCHAIN: 1.97.1
 
 jobs:
   authorize:

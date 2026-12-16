@@ -64,7 +64,7 @@ def prepare(group, names, destination):
             (destination / (group + ".patch")).write_bytes(patch)
         # CI groups are planned only when an edit exists. If the second
         # lookup can't reproduce it, wait for the next complete scan.
-        return bool(patch) or not group.startswith(("docker", "actions"))
+        return bool(patch) or not group.startswith(("docker", "actions", "rust"))
 
 
 def export(scope, destination):

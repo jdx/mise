@@ -78,6 +78,8 @@ def allowed(group, path):
         )
     if group.startswith("npm-"):
         return str(path) in ("package.json", "aube-lock.yaml")
+    if group == "rust":
+        return path == Path("rust-toolchain.toml")
     workflow = path.parent == Path(".github/workflows") and path.suffix == ".yml"
     if group == "docker-perf-runner":
         return path in (

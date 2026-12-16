@@ -52,6 +52,27 @@ When upgrading a group, pass `--no-narrow` to gh-actions-lock to preserve
 SHA references in workflows. Docker updates cover the images named in
 `images.py`. Fedora majors and the locally rebuilt copr image are manual.
 
+## Rust toolchain
+
+`rust-toolchain.toml` pins the Rust release that CI and the release builds
+use; it is not the MSRV in `Cargo.toml`. The weekly scope has a `rust` group
+that moves the pin to the newest release at least seven days old in its own
+PR, so new compiler warnings and Clippy lints show up there before main. The
+perf jobs keep their runner image's toolchain (`RUSTUP_TOOLCHAIN` in `perf.yml`
+and `perf-pr.yml`).
+
+The group runs `mise deps upgrade rust --bump` with `MISE_ENV=upgrade`, which
+loads the custom provider in `mise.upgrade.toml`. `scripts/upgrades/rust_toolchain.py`
+plans the change from `mise ls-remote rust` and rewrites the channel. Without
+`--bump` the provider stays on the pinned minor release. Released mise 2026.12.10
+and older cannot parse the provider, so it moves into `mise.toml` once
+`min_version` reaches a release that can.
+
+```sh
+MISE_ENV=upgrade mise deps upgrade rust --bump --dry-run --json
+mise run deps:updates --apply rust
+```
+
 ## Scheduled updates
 
 The dependency-updates workflow builds the checkout on main and generates

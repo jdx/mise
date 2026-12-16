@@ -98,10 +98,13 @@ if [ -L "$fslock" ] || [ ! -d "$fslock" ]; then
 fi
 "${SUDO[@]}" chmod 1777 "$fslock"
 
-# Track latest stable (not the Cargo.toml MSRV) so clippy/rustfmt match what
-# contributors run. On an existing stable this also syncs to the newest release.
+# Track latest stable (not the Cargo.toml MSRV) as the default outside the
+# checkout. On an existing stable this also syncs to the newest release.
 rustup toolchain install stable --profile minimal --no-self-update -c rustfmt,clippy
 rustup default stable
+# Inside the checkout cargo uses the release rust-toolchain.toml pins, the
+# one CI tests with, so clippy and rustfmt match CI.
+rustup toolchain install --no-self-update
 
 # Builds run checkout-controlled build scripts and task config; keep every
 # GitHub token name mise reads (src/github.rs) out of their environment.

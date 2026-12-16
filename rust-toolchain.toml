@@ -1,0 +1,8 @@
+# The Rust release that CI and the release builds compile with. The scheduled
+# dependency-updates workflow moves it with `mise deps upgrade rust --bump`
+# (see mise.upgrade.toml). This is not the MSRV: that is
+# `rust-version` in Cargo.toml, which `cargo msrv verify` checks.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

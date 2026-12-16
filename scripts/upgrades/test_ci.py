@@ -52,3 +52,20 @@ class CI(unittest.TestCase):
             path.write_text(before.replace(old, new, 1))
             policy.runner_baseline(path, before)
             self.assertEqual(path.read_text(), before.replace(old[:8], new[:8]))
+
+    @patch.object(policy, "run")
+    def test_rust_group_loads_the_upgrade_config(self, run):
+        run.return_value = '[{"name":"rust","from":"1.99.0","to":"1.100.1"}]'
+        self.assertEqual(policy.rust_groups(), {"rust": []})
+        self.assertEqual(run.call_args.args[:3], ("deps", "upgrade", "rust"))
+        run.return_value = "[]"
+        self.assertEqual(policy.rust_groups(), {})
+
+    @patch.object(policy.subprocess, "run")
+    def test_only_the_rust_provider_reads_project_config(self, run):
+        policy.run("deps", "upgrade", "rust", "--dry-run")
+        env = run.call_args.kwargs["env"]
+        self.assertEqual(env["MISE_ENV"], "upgrade")
+        self.assertNotIn("MISE_NO_CONFIG", env)
+        policy.run("deps", "upgrade", "cargo", "--dry-run")
+        self.assertEqual(run.call_args.kwargs["env"]["MISE_NO_CONFIG"], "1")
