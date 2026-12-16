@@ -135,3 +135,6 @@ echo 'dotnet = "lts"' >>dotnet_lts/mise.toml
   echo 'dotnet = ["8.0.100", "lts"]' >>mise.toml
   assert "mise status --json 2>/dev/null | jq -c '[.tools[] | select(.name == \"dotnet\") | [.request, .resolved]]'" '[["8.0.100",true],["lts",false]]'
 )
+
+# With no channel list cached, dotnet `lts` is not looked up at all offline.
+assert_contains "cd dotnet_lts && MISE_DEBUG=1 mise status 2>&1" "no .NET channel list is cached"
