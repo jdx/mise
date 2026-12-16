@@ -11638,6 +11638,14 @@
                     "type": "boolean",
                     "description": "accept an empty value; empty values are rejected by default",
                     "default": false
+                  },
+                  "fnox": {
+                    "type": "string",
+                    "description": "name of a fnox secret to fetch with `fnox get` when the environment variable is unset or\nempty; fnox runs only when a template needs the value"
+                  },
+                  "fnox_profile": {
+                    "type": "string",
+                    "description": "fnox profile for `fnox`; defaults to FNOX_PROFILE, then \"default\""
                   }
                 },
                 "required": ["env"],

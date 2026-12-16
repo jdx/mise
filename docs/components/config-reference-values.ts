@@ -674,6 +674,7 @@ export const values: Record<string, string> = {
     "secrets.<key>.env": '"GITHUB_TOKEN"',
     "secrets.<key>.description": '"Token for cloning private repositories"',
     "secrets.<key>.allow_empty": "true",
+    "secrets.<key>.fnox": '"GITHUB_TOKEN"',
     "groups.<key>.state": '"present"',
     "groups.<key>.gid": "1500",
     "groups.<key>.system": "true",
