@@ -1430,6 +1430,112 @@ end
         Ok(())
     }
 
+    /// On macOS only a Mach-O executable is a native command, whether thin or
+    /// any slice of a universal file. The formula answers `OS.mac?` itself, so
+    /// every header layout is read wherever the tests run.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn shim_reads_mach_o_headers_for_exec_bits() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(ruby) = super::super::tap::test_ruby().await? else {
+            return Ok(());
+        };
+        const EXECUTE: u32 = 2;
+        const DYLIB: u32 = 6;
+        // magic, cputype, cpusubtype, filetype
+        let thin = |magic: u32, filetype: u32, big_endian: bool| -> Vec<u8> {
+            [magic, 7, 3, filetype]
+                .iter()
+                .flat_map(|word| {
+                    if big_endian {
+                        word.to_be_bytes()
+                    } else {
+                        word.to_le_bytes()
+                    }
+                })
+                .collect()
+        };
+        // a universal file, whose header is big-endian, with one page per slice
+        let fat = |wide: bool, filetypes: &[u32]| -> Vec<u8> {
+            let magic: u32 = if wide { 0xcafe_babf } else { 0xcafe_babe };
+            let mut file = [magic, filetypes.len() as u32]
+                .map(u32::to_be_bytes)
+                .concat();
+            for index in 0..filetypes.len() {
+                let offset = 4096 * (index as u64 + 1);
+                file.extend([7_u32, 3].map(u32::to_be_bytes).concat());
+                if wide {
+                    file.extend([offset, 16].map(u64::to_be_bytes).concat());
+                    file.extend([12_u32, 0].map(u32::to_be_bytes).concat());
+                } else {
+                    file.extend([offset as u32, 16, 12].map(u32::to_be_bytes).concat());
+                }
+            }
+            for (index, filetype) in filetypes.iter().enumerate() {
+                file.resize(4096 * (index + 1), 0);
+                file.extend(thin(0xfeed_facf, *filetype, false));
+            }
+            file
+        };
+        // a Java class file shares the universal magic
+        let class = [0xcafe_babe_u32, 61, 0, 0].map(u32::to_be_bytes).concat();
+        let cases = [
+            ("thin64", thin(0xfeed_facf, EXECUTE, false), 0o755),
+            ("thin32", thin(0xfeed_face, EXECUTE, false), 0o755),
+            ("thin64-be", thin(0xfeed_facf, EXECUTE, true), 0o755),
+            ("thin32-be", thin(0xfeed_face, EXECUTE, true), 0o755),
+            ("dylib", thin(0xfeed_facf, DYLIB, false), 0o644),
+            ("fat", fat(false, &[DYLIB, EXECUTE]), 0o755),
+            ("fat64", fat(true, &[DYLIB, EXECUTE]), 0o755),
+            ("fat-dylib", fat(false, &[DYLIB, DYLIB]), 0o644),
+            ("class", class, 0o644),
+            ("truncated", vec![0xcf, 0xfa], 0o644),
+        ];
+
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("shim.rb");
+        let buildpath = tmp.path().join("build");
+        mise_util::file::create_dir_all(&buildpath)?;
+        mise_util::file::write(&shim, SHIM_RB)?;
+        for (name, bytes, _) in &cases {
+            std::fs::write(buildpath.join(name), bytes)?;
+        }
+        let formula_rb = tmp.path().join("example.rb");
+        mise_util::file::write(
+            &formula_rb,
+            r#"class Example < Formula
+  def install
+    def OS.mac? = true
+    bin.install Dir["*"]
+  end
+end
+"#,
+        )?;
+        let output = std::process::Command::new(&ruby)
+            .arg(&shim)
+            .current_dir(&buildpath)
+            .env("MISE_BREW_PREFIX", tmp.path())
+            .env("MISE_BREW_CELLAR", tmp.path().join("Cellar"))
+            .env("MISE_BREW_FORMULA_FILE", &formula_rb)
+            .env("MISE_BREW_NAME", "example")
+            .env("MISE_BREW_VERSION", "1.0.0")
+            .env("MISE_BREW_PKG_VERSION", "1.0.0")
+            .env("MISE_BREW_BUILDPATH", &buildpath)
+            .env("MISE_BREW_CACHE", tmp.path().join("cache"))
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let bin = tmp.path().join("Cellar/example/1.0.0/bin");
+        for (name, _, expected) in cases {
+            let mode = std::fs::metadata(bin.join(name))?.permissions().mode() & 0o777;
+            assert_eq!(mode, expected, "{name}");
+        }
+        Ok(())
+    }
+
     /// A tap formula's `post_install` can rewrite install names through
     /// Homebrew's vendored ruby-macho. mise has no equivalent, but it does not
     /// relocate source-built kegs either, so each call is skipped with a
