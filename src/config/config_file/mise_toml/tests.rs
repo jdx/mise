@@ -18,8 +18,8 @@ use super::deferred::{Deferred, scan_template, shield_version_expressions};
 use super::env_edit::load_env;
 use super::load::is_safe_config_body;
 use super::unlent_templates::{
-    PLATFORM_TABLES, drop_unverified_platform_urls, drops_unverified_url, flat_platform_option,
-    keep_lent_parts,
+    PLATFORM_TABLES, drop_unlent_templates, drop_unverified_platform_urls, drops_unverified_url,
+    flat_platform_option, keep_lent_parts,
 };
 use super::*;
 

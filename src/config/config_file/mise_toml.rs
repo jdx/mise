@@ -10,14 +10,14 @@ use std::{
     sync::Mutex,
 };
 use tera::Context as TeraContext;
-use toml_edit::{Array, DocumentMut, InlineTable, Item, Value, table, value};
+use toml_edit::DocumentMut;
 
 use crate::args::BackendArg;
 use crate::config::EnvResults;
 use crate::config::config_file::config_root;
 use crate::config::config_file::{
-    ConfigFile, TaskConfig, ToolConfig, ToolOptionTemplate, ensure_versions_are_not_templates,
-    trust_after_write, trust_check_before_write,
+    ConfigFile, TaskConfig, ToolConfig, ToolOptionTemplate, trust_after_write,
+    trust_check_before_write,
 };
 use crate::config::env_directive::EnvDirective;
 use crate::config::settings::SettingsPartial;
@@ -31,7 +31,6 @@ use crate::file::{create_dir_all, display_path};
 use crate::hooks::{Hook, HookDef, Hooks};
 use crate::oci::OciConfig;
 use crate::redactions::Redactions;
-use crate::registry::REGISTRY;
 use crate::task::{Task, TaskTemplate};
 use crate::toolset::{ToolRequest, ToolRequestSet, ToolSource, ToolVersionOptions};
 use crate::watch_files::WatchFile;
@@ -53,14 +52,7 @@ mod write_tools;
 pub(crate) use deferred::{render_option_for_backend, shield_raw_blocks};
 pub(crate) use template::{toml_document_has_template, toml_value_has_template};
 
-use edit::{get_key_with_decor_from, get_value_decor, set_value_decor, tool_keys_for};
 use template::tool_has_template;
-use unlent_templates::drop_unlent_templates;
-use write_tools::{
-    insert_core_options, is_tools_sorted, option_value_to_edit,
-    replace_tool_entries_preserving_position, restore_option_templates, scalars_for,
-    update_standard_tool_table, written_scalar_options,
-};
 
 const LEGACY_ENV_KEYS_DEPRECATED_WARN_AT: &str = "2026.4.17";
 const LEGACY_ENV_KEYS_DEPRECATED_REMOVE_AT: &str = "2027.4.0";
@@ -276,234 +268,11 @@ impl ConfigFile for MiseToml {
     }
 
     fn remove_tool(&self, fa: &BackendArg) -> eyre::Result<()> {
-        let mut tools = self.tools.lock().unwrap();
-        tools.shift_remove(fa);
-        let mut doc = self.doc_mut()?;
-        let doc = doc.get_mut().unwrap();
-        if let Some(tools) = doc.get_mut("tools")
-            && let Some(tools) = tools.as_table_like_mut()
-        {
-            // the tool may be written as an alias ("nodejs"), a qualified name ("core:node") or the
-            // fully-qualified backend rather than as fa.short; removing only the short name leaves
-            // the entry in the document and save() writes it straight back out
-            let keys = tool_keys_for(&*tools, fa);
-            for key in &keys {
-                tools.remove(key);
-            }
-            if tools.is_empty() {
-                doc.as_table_mut().remove("tools");
-            }
-        }
-        Ok(())
+        self.remove_tool_entry(fa)
     }
 
-    fn replace_versions(
-        &self,
-        ba: &BackendArg,
-        mut versions: Vec<ToolRequest>,
-    ) -> eyre::Result<()> {
-        trace!("replacing versions {ba:?} {versions:?}");
-        ensure_versions_are_not_templates(&self.path, ba, &versions)?;
-        // A request only has its options rendered, whether it inherited them from a config entry
-        // (`mise use`) or is a copy of one (`mise upgrade --bump`). Writing those back would
-        // replace `{{ env.TOKEN }}` with the token, so a value that a template renders to is
-        // written as that template.
-        let templates = self.templates_for_rewrite(ba);
-        let safe_mode = Settings::safe_mode();
-        // The registry's defaults for a tool are not the file's to record: they apply on their
-        // own, and writing them would pin today's registry choices (such as packslip's
-        // `workflow`) into the user's config. An option the file already spells out stays.
-        let written_keys: std::collections::HashSet<String> = self
-            .tools
-            .lock()
-            .unwrap()
-            .get(ba)
-            .into_iter()
-            .flat_map(|tools| tools.0.iter())
-            .filter_map(|tool| tool.options.as_ref())
-            .flat_map(|opts| opts.opts.keys().cloned())
-            .collect();
-        for tr in &mut versions {
-            // Options given on the command line or inline are explicit even when they match
-            // the registry default. The request's own registry lookup follows aliases.
-            let explicit = tr.explicit_options();
-            let defaults = tr.ba().registry_opts();
-            tr.options_mut().opts.retain(|k, v| {
-                written_keys.contains(k)
-                    || explicit.opts.contains_key(k)
-                    || defaults.opts.get(k) != Some(v)
-            });
-            restore_option_templates(tr, &templates);
-            if safe_mode {
-                drop_unlent_templates(tr, &templates, &explicit);
-            }
-        }
-        let mut tools = self.tools.lock().unwrap();
-        let is_tools_sorted = is_tools_sorted(&tools); // was it previously sorted (if so we'll keep it sorted)
-        let existing = tools.entry(ba.clone()).or_default();
-        let output_empty_opts = |opts: &ToolVersionOptions| {
-            if opts.os.as_ref().is_some_and(|o| !o.is_empty())
-                || opts.depends.as_ref().is_some_and(|d| !d.is_empty())
-                || !opts.install_env.is_empty()
-                || opts.lazy.is_some()
-                || !opts.lazy_bins.is_empty()
-            {
-                return false;
-            }
-            if let Some(reg_ba) = REGISTRY.get(ba.short.as_str()).and_then(|b| b.ba())
-                && reg_ba.opts.as_ref().is_some_and(|o| o == opts)
-            {
-                // in this case the options specified are the same as in the registry so output no options and rely on the defaults
-                return true;
-            }
-            opts.is_empty()
-        };
-        existing.0 = versions
-            .iter()
-            .map(|tr| MiseTomlTool::from(tr.clone()))
-            .collect();
-        if is_tools_sorted {
-            // Keep the parsed representation in sync with the document ordering. Sorting only the
-            // document leaves this map in insertion order, so a later replacement in the same
-            // `mise use` command can mistake an originally sorted table for an unsorted one.
-            tools.sort_keys();
-        }
-        trace!("done replacing versions");
-        let mut doc = self.doc_mut()?;
-        trace!("got doc");
-        let tools = doc
-            .get_mut()
-            .unwrap()
-            .entry("tools")
-            .or_insert_with(table)
-            .as_table_mut()
-            .unwrap();
-
-        // the entry may be written under any spelling of this tool — an alias like "nodejs", a
-        // qualified "core:node", or the fully-qualified backend — so collect every key in the
-        // document that refers to it. The first one is the entry the file appears to define, so it
-        // supplies the decorations; the last one is the effective entry after deserialization.
-        // The rest are duplicates and are dropped below.
-        let keys = tool_keys_for(&*tools, ba);
-        let existing = keys.first().cloned().unwrap_or_else(|| ba.short.clone());
-        let effective = keys.last().cloned().unwrap_or_else(|| ba.short.clone());
-        if keys.len() > 1 {
-            let dupes = keys.iter().map(|k| format!("`{k}`")).join(", ");
-            warn!(
-                "{}: {dupes} are the same tool; collapsing them into a single `{}` entry",
-                display_path(&self.path),
-                ba.short
-            );
-        }
-        // create a key from the short name preserving any decorations like prefix/suffix if the key already exists
-        let key = get_key_with_decor_from(tools, ba.short.as_str(), &existing);
-        // and the same for the value, so a comment after the version survives the replacement
-        let value_decor = get_value_decor(tools, &existing);
-        // keep the array as it was written so its layout — multi-line shape, trailing comma and any
-        // comments between the elements — can be reused when only the versions change. Read before
-        // the removal below, which drops the entry when it is stored under a long name.
-        let written_scalars = written_scalar_options(tools.get(&effective));
-        let existing_arr = tools
-            .get(&existing)
-            .and_then(|i| i.as_value())
-            .and_then(|v| v.as_array())
-            .cloned();
-
-        if versions.len() == 1
-            && let Some(mut table) = tools.get(&effective).and_then(Item::as_table).cloned()
-        {
-            if let Some(first_table) = tools.get(&existing).and_then(Item::as_table) {
-                let decor = first_table.decor().clone();
-                let position = first_table.position();
-                *table.decor_mut() = decor;
-                table.set_position(position);
-            }
-            let explicit_options = versions[0].explicit_options();
-            update_standard_tool_table(&mut table, &versions[0], Some(&explicit_options));
-            replace_tool_entries_preserving_position(tools, &keys, key, Item::Table(table));
-            if is_tools_sorted {
-                tools.sort_values();
-            }
-            return Ok(());
-        }
-
-        // drop the other spellings: they all deserialize to this one entry, so leaving one behind
-        // means the file has two keys for one tool and the later one silently wins on read-back.
-        // ba.short itself is kept so insert_formatted overwrites it in place instead of appending.
-        for k in &keys {
-            if k != &ba.short {
-                tools.remove(k);
-            }
-        }
-
-        if versions.len() == 1 {
-            let options = versions[0].options();
-            let mut item = if output_empty_opts(&options) {
-                value(versions[0].version())
-            } else {
-                let mut table = InlineTable::new();
-                table.insert("version", versions[0].version().into());
-                let scalars = scalars_for(&written_scalars, 0, 1, &versions[0].version(), false);
-                for (k, v) in &options.opts {
-                    table.insert(k, option_value_to_edit(k, v, scalars));
-                }
-                insert_core_options(&mut table, options);
-                Item::Value(Value::InlineTable(table))
-            };
-            set_value_decor(&mut item, &value_decor);
-            tools.insert_formatted(&key, item);
-        } else {
-            // Reuse the existing array when the version count is unchanged: swapping the values in
-            // place keeps the layout, including comments written between the elements. A comment
-            // after an element belongs to the decor of the element that follows it, so an array
-            // built from scratch always drops it. When the count changes there is no way to line
-            // the old decor up with the new elements, so build a fresh array as before.
-            let reused = existing_arr.filter(|a| a.len() == versions.len());
-            let reusing = reused.is_some();
-            let mut arr = reused.unwrap_or_else(Array::new);
-            let count = versions.len();
-            let names: Vec<String> = versions.iter().map(|tr| tr.version()).collect();
-            for (i, tr) in versions.into_iter().enumerate() {
-                let v = tr.version();
-                let val: Value = if output_empty_opts(&tr.options()) {
-                    v.to_string().into()
-                } else {
-                    let mut table = InlineTable::new();
-                    table.insert("version", v.to_string().into());
-                    let options = tr.options();
-                    let scalars = scalars_for(
-                        &written_scalars,
-                        i,
-                        count,
-                        &v,
-                        names.iter().filter(|n| **n == v).count() > 1,
-                    );
-                    for (k, v) in &options.opts {
-                        table.insert(k, option_value_to_edit(k, v, scalars));
-                    }
-                    insert_core_options(&mut table, options);
-                    table.into()
-                };
-                match reusing.then(|| arr.get_mut(i)).flatten() {
-                    Some(slot) => {
-                        let mut val = val;
-                        *val.decor_mut() = slot.decor().clone();
-                        *slot = val;
-                    }
-                    // `push` applies the default separators, exactly as before
-                    None => arr.push(val),
-                }
-            }
-            let mut item = Item::Value(Value::Array(arr));
-            set_value_decor(&mut item, &value_decor);
-            tools.insert_formatted(&key, item);
-        }
-
-        if is_tools_sorted {
-            tools.sort_values();
-        }
-
-        Ok(())
+    fn replace_versions(&self, ba: &BackendArg, versions: Vec<ToolRequest>) -> eyre::Result<()> {
+        self.write_tool_versions(ba, versions)
     }
 
     fn save(&self) -> eyre::Result<()> {
