@@ -136,7 +136,7 @@ impl Runner<'_> {
         };
         // A planner cannot smuggle an unselected change into apply.
         // Give it an independent copy, discarded even on success.
-        let temp = tempfile::tempdir()?;
+        let temp = super::super::private_tempdir()?;
         for path in &request.files {
             let copy = temp.path().join(path);
             std::fs::create_dir_all(copy.parent().expect("project file"))?;
