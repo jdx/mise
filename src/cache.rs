@@ -39,23 +39,37 @@ pub fn cache_dirs() -> Result<Vec<PathBuf>> {
 ///
 /// [`prune_task_cache`]: crate::task::task_cache::prune_task_cache
 pub fn prune_cache_root(root: &Path, opts: &PruneOptions) -> Result<PruneResults> {
-    prune_cache_root_with_task_cache(root, &crate::task::task_cache::task_cache_dir(), opts)
+    prune_cache_root_with(
+        root,
+        &crate::task::task_cache::task_cache_dir(),
+        &crate::backend::lock_scratch::root(),
+        opts,
+    )
 }
 
-fn prune_cache_root_with_task_cache(
+fn prune_cache_root_with(
     root: &Path,
     task_cache_dir: &Path,
+    lock_scratch_dir: &Path,
     opts: &PruneOptions,
 ) -> Result<PruneResults> {
     let walk_root = root.absolutize()?.to_path_buf();
     // `mise lock`'s scratch is in use for as long as the process that claimed it holds
     // its lock, which no file time shows, and later claims delete what dead processes
-    // left (see `lock_scratch::download_dir`).
+    // left (see `lock_scratch::download_dir`). So it is never pruned: not as part of a
+    // wider walk, and not when the walk starts in it (`mise cache prune lock-provenance`).
+    if walk_root.starts_with(lock_scratch_dir.absolutize()?) {
+        return Ok(PruneResults::default());
+    }
     let mut opts = opts.clone();
-    opts.exclude
-        .push(walk_root.join(crate::backend::lock_scratch::ROOT_NAME));
+    if let Some(scratch_paths) = paths_reaching(&walk_root, lock_scratch_dir)? {
+        if scratch_paths.contains(&walk_root) {
+            return Ok(PruneResults::default());
+        }
+        opts.exclude.extend(scratch_paths);
+    }
     let opts = &opts;
-    let Some(task_cache_paths) = task_cache_within(&walk_root, task_cache_dir)? else {
+    let Some(task_cache_paths) = paths_reaching(&walk_root, task_cache_dir)? else {
         return prune(&walk_root, opts);
     };
     let mut results = PruneResults::default();
@@ -69,21 +83,21 @@ fn prune_cache_root_with_task_cache(
     Ok(results)
 }
 
-/// The paths a walk of `root` meets the task cache at, or `None` when the task
-/// cache is not stored under `root`.
+/// The paths a walk of `root` meets `dir` (the task cache, the lock scratch) at, or
+/// `None` when `dir` is not stored under `root`.
 ///
-/// A root or a task cache reached through a link is the same cache under either
+/// A root or a `dir` reached through a link is the same folder under either
 /// spelling, so both the written path and the resolved one count.
-fn task_cache_within(root: &Path, task_cache_dir: &Path) -> Result<Option<Vec<PathBuf>>> {
+fn paths_reaching(root: &Path, dir: &Path) -> Result<Option<Vec<PathBuf>>> {
     let resolve = |path: &Path| {
         path.canonicalize()
             .or_else(|_| path.absolutize().map(|p| p.to_path_buf()))
     };
     let mut found = vec![];
-    let written = task_cache_dir.absolutize()?.to_path_buf();
+    let written = dir.absolutize()?.to_path_buf();
     if written.starts_with(root) {
         // A link on the way would be aged by its own access time and removed,
-        // taking the task cache out of reach, so it is left alone too.
+        // taking `dir` out of reach, so it is left alone too.
         found.extend(
             written
                 .ancestors()
@@ -98,8 +112,8 @@ fn task_cache_within(root: &Path, task_cache_dir: &Path) -> Result<Option<Vec<Pa
         );
         found.push(written);
     }
-    let (resolved_root, resolved_task) = (resolve(root)?, resolve(task_cache_dir)?);
-    if let Ok(relative) = resolved_task.strip_prefix(&resolved_root) {
+    let (resolved_root, resolved_dir) = (resolve(root)?, resolve(dir)?);
+    if let Ok(relative) = resolved_dir.strip_prefix(&resolved_root) {
         let through_root = root.join(relative);
         if !found.contains(&through_root) {
             found.push(through_root);
@@ -133,7 +147,7 @@ fn prune_dirs_with_task_cache(
     mut dirs: Vec<PathBuf>,
     task_cache_dir: &Path,
 ) -> Result<Vec<PathBuf>> {
-    if dirs.len() > 1 && task_cache_within(&dirs[0], task_cache_dir)?.is_some() {
+    if dirs.len() > 1 && paths_reaching(&dirs[0], task_cache_dir)?.is_some() {
         dirs.truncate(1);
     }
     Ok(dirs)
@@ -287,7 +301,7 @@ mod tests {
         };
 
         let results =
-            prune_cache_root_with_task_cache(root.path(), &task_cache_dir, &opts).unwrap();
+            prune_cache_root_with(root.path(), &task_cache_dir, &no_scratch(), &opts).unwrap();
 
         assert_eq!(results.count, 1);
         assert!(!other.exists());
@@ -318,11 +332,23 @@ mod tests {
             exclude: vec![],
         };
 
-        prune_cache_root_with_task_cache(root.path(), &root.path().join("no-task-cache"), &opts)
-            .unwrap();
+        let no_task_cache = root.path().join("no-task-cache");
+        let scratch_root = root.path().join(crate::backend::lock_scratch::ROOT_NAME);
+
+        // From inside the scratch, as `mise cache prune lock-provenance` walks it.
+        for walk_root in [scratch_root.clone(), scratch_root.join("p123")] {
+            prune_cache_root_with(&walk_root, &no_task_cache, &scratch_root, &opts).unwrap();
+            assert!(artifact.exists(), "prune deleted a lock-time download");
+        }
+        prune_cache_root_with(root.path(), &no_task_cache, &scratch_root, &opts).unwrap();
 
         assert!(!other.exists());
         assert!(artifact.exists(), "prune deleted a lock-time download");
+    }
+
+    /// A lock scratch folder that no test root holds.
+    fn no_scratch() -> PathBuf {
+        PathBuf::from("/nonexistent/lock-provenance")
     }
 
     #[cfg(unix)]
@@ -344,7 +370,7 @@ mod tests {
             exclude: vec![],
         };
 
-        prune_cache_root_with_task_cache(&alias, &task_cache_dir, &opts).unwrap();
+        prune_cache_root_with(&alias, &task_cache_dir, &no_scratch(), &opts).unwrap();
 
         assert!(archive.exists());
     }
@@ -372,11 +398,11 @@ mod tests {
         };
 
         assert!(
-            task_cache_within(root.path(), &task_cache_dir)
+            paths_reaching(root.path(), &task_cache_dir)
                 .unwrap()
                 .is_some()
         );
-        prune_cache_root_with_task_cache(root.path(), &task_cache_dir, &opts).unwrap();
+        prune_cache_root_with(root.path(), &task_cache_dir, &no_scratch(), &opts).unwrap();
 
         assert!(used.exists());
         assert!(!unused.exists());
@@ -435,7 +461,7 @@ mod tests {
             exclude: vec![],
         };
 
-        prune_cache_root_with_task_cache(root.path(), &task_cache_dir, &opts).unwrap();
+        prune_cache_root_with(root.path(), &task_cache_dir, &no_scratch(), &opts).unwrap();
 
         assert!(link.symlink_metadata().is_ok(), "prune removed the link");
         assert!(manifest.exists());

@@ -9,12 +9,12 @@ use eyre::Result;
 
 use crate::dirs;
 
-/// The name of the scratch root under `MISE_CACHE_DIR`. Cache pruning leaves it alone (see
-/// [`download_dir`]).
+/// The name of the scratch root under `MISE_CACHE_DIR`.
 pub(crate) const ROOT_NAME: &str = "lock-provenance";
 
 /// `MISE_CACHE_DIR/lock-provenance`, which holds the directories [`download_dir`] makes.
-fn root() -> PathBuf {
+/// Cache pruning leaves it alone (see [`download_dir`]).
+pub(crate) fn root() -> PathBuf {
     dirs::CACHE.join(ROOT_NAME)
 }
 
