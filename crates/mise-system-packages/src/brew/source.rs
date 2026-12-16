@@ -1302,7 +1302,8 @@ end
         let cellar = tmp.path().join("Cellar");
         mise_util::file::create_dir_all(&buildpath)?;
         mise_util::file::write(&shim, SHIM_RB)?;
-        let script = "#!/bin/sh\necho \"${GREETING:-none} $*\"\n";
+        // brackets show where each argument begins and ends
+        let script = "#!/bin/sh\nprintf '%s' \"${GREETING:-none}\"\nprintf '[%s]' \"$@\"\n";
         for name in ["tool", "plain", "moved"] {
             let path = buildpath.join(name);
             mise_util::file::write(&path, script)?;
@@ -1317,7 +1318,7 @@ end
         };
         let java = jdk.join(java_home).join("bin/java");
         mise_util::file::create_dir_all(java.parent().unwrap())?;
-        mise_util::file::write(&java, "#!/bin/sh\necho \"java $*\"\n")?;
+        mise_util::file::write(&java, "#!/bin/sh\nprintf 'java'\nprintf '[%s]' \"$@\"\n")?;
         mise_util::file::make_executable(&java)?;
         mise_util::file::create_dir_all(tmp.path().join("opt"))?;
         std::os::unix::fs::symlink(&jdk, tmp.path().join("opt/openjdk"))?;
@@ -1343,11 +1344,12 @@ end
         };
 
         let output = run(r#"    libexec.install "tool", "plain"
-    (libexec/"bin").install "moved"
+    (libexec/"b[i]n").install "moved"
+    (libexec/"b[i]n/.keep").write("kept")
     bin.write_exec_script libexec/"tool"
     (bin/"with-env").write_env_script libexec/"plain", GREETING: "hi"
     (bin/"with-args").write_env_script libexec/"plain", "--flag", GREETING: "hey"
-    (libexec/"bin").env_script_all_files libexec/"real", GREETING: "yo"
+    (libexec/"b[i]n").env_script_all_files libexec/"real", GREETING: "yo"
     bin.write_jar_script libexec/"app.jar", "jarred", "-Xmx1g", java_version: "21""#)?;
         assert!(
             output.status.success(),
@@ -1356,28 +1358,37 @@ end
         );
         let keg = cellar.join("example/1.0.0");
         let jar = keg.join("libexec/app.jar");
+        // a space, an empty argument, and a pattern that matches the cwd
+        let args = ["a b", "", "*"];
+        let passed = "[a b][][*]";
         for (wrapper, expected) in [
-            ("bin/tool", "none a b".to_string()),
-            ("bin/with-env", "hi a b".to_string()),
-            ("bin/with-args", "hey --flag a b".to_string()),
-            ("libexec/bin/moved", "yo a b".to_string()),
+            ("bin/tool", format!("none{passed}")),
+            ("bin/with-env", format!("hi{passed}")),
+            ("bin/with-args", format!("hey[--flag]{passed}")),
+            ("libexec/b[i]n/moved", format!("yo{passed}")),
             (
                 "bin/jarred",
-                format!("java -Xmx1g -jar {} a b", jar.display()),
+                format!("java[-Xmx1g][-jar][{}]{passed}", jar.display()),
             ),
         ] {
             let output = std::process::Command::new(keg.join(wrapper))
-                .args(["a", "b"])
+                .args(args)
+                .current_dir(&buildpath)
                 .env_remove("GREETING")
                 .env_remove("JAVA_HOME")
                 .output()?;
             assert_eq!(
-                String::from_utf8_lossy(&output.stdout).trim_end(),
+                String::from_utf8_lossy(&output.stdout),
                 expected,
                 "{wrapper}: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
         }
+        // like Homebrew, dotfiles stay where they are
+        assert_eq!(
+            mise_util::file::read_to_string(keg.join("libexec/b[i]n/.keep"))?,
+            "kept"
+        );
 
         let output = run(r#"    bin.write_imaginary_script "tool""#)?;
         let stderr = String::from_utf8_lossy(&output.stderr);

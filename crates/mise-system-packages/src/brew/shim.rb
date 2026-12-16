@@ -436,7 +436,12 @@ class Pathname
   # Moves every file here to `dst` and leaves an env script in its place.
   def env_script_all_files(dst, env)
     dst.mkpath
-    Pathname.glob("#{self}/*").reject(&:directory?).each do |file|
+    return unless directory?
+
+    # Homebrew globs `*`, which skips dotfiles. Listing instead keeps a `[` or
+    # `*` in the path from being read as a pattern.
+    files = children.reject { |file| file.directory? || file.basename.to_s.start_with?(".") }
+    files.sort.each do |file|
       moved = dst + file.basename
       raise Errno::EEXIST, moved.to_s if moved.exist?
 
