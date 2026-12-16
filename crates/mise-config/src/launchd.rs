@@ -8,12 +8,22 @@ use crate::schema::refs;
 // The doc comments on these types are their descriptions in schema/mise.json, which editors show
 // to users. Notes for Rust readers go in plain comments.
 
-// mise-system rejects `keep_alive` together with `keep_alive_on_failure` when it builds the agent.
+// mise-system rejects `keep_alive` together with `keep_alive_on_failure` or a non-empty
+// `keep_alive_path_state` when it builds the agent: `KeepAlive = true` leaves no room for
+// conditions.
 /// macOS LaunchAgent written to ~/Library/LaunchAgents/dev.mise.<name>.plist and loaded for the current user
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
 #[schemars(extend("not" = {
-    "required": ["keep_alive", "keep_alive_on_failure"],
-    "properties": {"keep_alive": {"const": true}, "keep_alive_on_failure": {"const": true}}
+    "anyOf": [
+        {
+            "required": ["keep_alive", "keep_alive_on_failure"],
+            "properties": {"keep_alive": {"const": true}, "keep_alive_on_failure": {"const": true}}
+        },
+        {
+            "required": ["keep_alive", "keep_alive_path_state"],
+            "properties": {"keep_alive": {"const": true}, "keep_alive_path_state": {"type": "object", "minProperties": 1}}
+        }
+    ]
 }))]
 pub struct LaunchdTomlConfig {
     /// program path for ProgramArguments[0]
@@ -33,6 +43,15 @@ pub struct LaunchdTomlConfig {
     /// write KeepAlive = { SuccessfulExit = false }, so launchd relaunches the job only after a failure; cannot be combined with keep_alive
     #[serde(default)]
     pub keep_alive_on_failure: bool,
+    /// write KeepAlive = { PathState = { ... } }, keyed by absolute path (`~` and `~/` are expanded): `true` keeps the job running while the path exists, `false` while it does not; cannot be combined with keep_alive
+    // Keys are paths and table keys are not rendered as templates, so the pattern has no
+    // template alternative, unlike `queue_directories`.
+    #[serde(default)]
+    #[schemars(extend(
+        "propertyNames" = {"minLength": 1, "pattern": "^(?:/|~$|~/)"},
+        "additionalProperties" = {"type": "boolean", "description": "true to keep the job running while this path exists, false while it does not"}
+    ))]
+    pub keep_alive_path_state: IndexMap<String, bool>,
     /// write StartInterval in seconds
     #[serde(default)]
     pub start_interval: Option<u64>,

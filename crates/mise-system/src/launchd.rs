@@ -28,6 +28,8 @@ pub struct LaunchdRequest {
     pub run_at_load: bool,
     pub keep_alive: bool,
     pub keep_alive_on_failure: bool,
+    /// `KeepAlive.PathState`: path, and whether the job runs while it exists.
+    pub keep_alive_path_state: IndexMap<String, bool>,
     pub start_interval: Option<u64>,
     pub throttle_interval: Option<u64>,
     pub nice: Option<i8>,
@@ -88,6 +90,18 @@ impl LaunchdRequest {
         }
         if config.keep_alive && config.keep_alive_on_failure {
             bail!("{job} cannot set both `keep_alive` and `keep_alive_on_failure`");
+        }
+        if config.keep_alive && !config.keep_alive_path_state.is_empty() {
+            bail!("{job} cannot set both `keep_alive` and `keep_alive_path_state`");
+        }
+        for path in config.keep_alive_path_state.keys() {
+            // a POSIX check on the string, as for `queue_directories` below
+            if !is_absolute_launchd_path(path) {
+                bail!(
+                    "{job} `keep_alive_path_state` path '{path}' must be an absolute path \
+                     (launchd requires absolute paths; `~` and `~/` are expanded)"
+                );
+            }
         }
         if config.nice.is_some_and(|nice| !(-20..=20).contains(&nice)) {
             bail!("{job} `nice` must be between -20 and 20");
@@ -165,6 +179,7 @@ impl LaunchdRequest {
             run_at_load: config.run_at_load,
             keep_alive: config.keep_alive,
             keep_alive_on_failure: config.keep_alive_on_failure,
+            keep_alive_path_state: config.keep_alive_path_state,
             start_interval: config.start_interval,
             throttle_interval: config.throttle_interval,
             nice: config.nice,
@@ -468,10 +483,22 @@ pub(crate) fn plist_dictionary(request: &LaunchdRequest, session_type: Option<&s
     }
     if request.keep_alive {
         dict.insert("KeepAlive".into(), Value::Boolean(true));
-    } else if request.keep_alive_on_failure {
+    } else {
+        // launchd keeps the job running while any of these conditions holds
         let mut keep_alive = Dictionary::new();
-        keep_alive.insert("SuccessfulExit".into(), Value::Boolean(false));
-        dict.insert("KeepAlive".into(), Value::Dictionary(keep_alive));
+        if request.keep_alive_on_failure {
+            keep_alive.insert("SuccessfulExit".into(), Value::Boolean(false));
+        }
+        if !request.keep_alive_path_state.is_empty() {
+            let mut paths = Dictionary::new();
+            for (path, exists) in &request.keep_alive_path_state {
+                paths.insert(expand_path_string(path), Value::Boolean(*exists));
+            }
+            keep_alive.insert("PathState".into(), Value::Dictionary(paths));
+        }
+        if !keep_alive.is_empty() {
+            dict.insert("KeepAlive".into(), Value::Dictionary(keep_alive));
+        }
     }
     if let Some(interval) = request.start_interval {
         dict.insert("StartInterval".into(), Value::Integer(interval.into()));
@@ -992,6 +1019,91 @@ mod tests {
         assert!(!dict.contains_key("LowPriorityIO"));
         assert!(!dict.contains_key("AbandonProcessGroup"));
         assert!(!dict.contains_key("StartOnMount"));
+        assert!(!dict.contains_key("KeepAlive"));
+    }
+
+    fn keep_alive_of(toml: &str) -> Result<Option<Value>> {
+        let config: LaunchdTomlConfig = toml::from_str(toml).unwrap();
+        let request = LaunchdRequest::from_toml("watch".into(), config)?;
+        Ok(plist_dictionary(&request, None).get("KeepAlive").cloned())
+    }
+
+    #[test]
+    fn keep_alive_path_state_writes_path_conditions() {
+        let keep_alive = keep_alive_of(
+            r#"
+            program = "/bin/x"
+            keep_alive_path_state = { "~/.local/state/watch/active" = true, "/tmp/stop" = false }
+            "#,
+        )
+        .unwrap()
+        .unwrap();
+        let mut paths = Dictionary::new();
+        paths.insert(
+            expand_path_string("~/.local/state/watch/active"),
+            Value::Boolean(true),
+        );
+        paths.insert("/tmp/stop".into(), Value::Boolean(false));
+        let mut expected = Dictionary::new();
+        expected.insert("PathState".into(), Value::Dictionary(paths));
+        assert_eq!(keep_alive, Value::Dictionary(expected));
+        assert!(
+            !expand_path_string("~/.local/state/watch/active").starts_with('~'),
+            "`~/` is expanded"
+        );
+    }
+
+    #[test]
+    fn keep_alive_path_state_combines_with_keep_alive_on_failure() {
+        let keep_alive = keep_alive_of(
+            r#"
+            program = "/bin/x"
+            keep_alive_on_failure = true
+            keep_alive_path_state = { "/tmp/active" = true }
+            "#,
+        )
+        .unwrap()
+        .unwrap();
+        let dict = keep_alive.as_dictionary().unwrap();
+        assert_eq!(dict.get("SuccessfulExit"), Some(&Value::Boolean(false)));
+        assert!(dict.get("PathState").unwrap().as_dictionary().is_some());
+    }
+
+    #[test]
+    fn keep_alive_path_state_is_validated() {
+        let err = keep_alive_of(
+            r#"
+            program = "/bin/x"
+            keep_alive = true
+            keep_alive_path_state = { "/tmp/active" = true }
+            "#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("cannot set both `keep_alive` and `keep_alive_path_state`"),
+            "{err}"
+        );
+        for path in ["", "active", "./active", "~user/active"] {
+            let err = keep_alive_of(&format!(
+                "program = \"/bin/x\"\nkeep_alive_path_state = {{ \"{path}\" = true }}"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("must be an absolute path"), "{path:?}: {err}");
+        }
+        // an empty table writes nothing, so it does not conflict with `keep_alive`
+        assert_eq!(
+            keep_alive_of(
+                r#"
+                program = "/bin/x"
+                keep_alive = true
+                keep_alive_path_state = {}
+                "#,
+            )
+            .unwrap(),
+            Some(Value::Boolean(true))
+        );
     }
 
     #[test]
@@ -1230,6 +1342,7 @@ mod tests {
             run_at_load: true,
             keep_alive: true,
             keep_alive_on_failure: false,
+            keep_alive_path_state: IndexMap::new(),
             start_interval: Some(60),
             throttle_interval: Some(300),
             nice: None,
@@ -1350,6 +1463,7 @@ mod tests {
             run_at_load: false,
             keep_alive: false,
             keep_alive_on_failure: false,
+            keep_alive_path_state: IndexMap::new(),
             start_interval: None,
             throttle_interval: None,
             nice: None,

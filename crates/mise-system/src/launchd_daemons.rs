@@ -113,6 +113,13 @@ impl LaunchdDaemonRequest {
                 .queue_directories
                 .iter()
                 .map(|dir| ("queue_directories", dir.as_str())),
+        )
+        .chain(
+            config
+                .job
+                .keep_alive_path_state
+                .keys()
+                .map(|path| ("keep_alive_path_state", path.as_str())),
         );
         for (field, value) in paths {
             if value.trim_start().starts_with('~') {
@@ -673,6 +680,8 @@ mod tests {
                stdout_path = "~/log""#,
             r#"program = "/bin/x"
                queue_directories = ["~/q"]"#,
+            r#"program = "/bin/x"
+               keep_alive_path_state = { "~/active" = true }"#,
         ] {
             let err = daemon(toml).unwrap_err().to_string();
             assert!(err.contains("must not start with `~`"), "{toml}: {err}");

@@ -10618,6 +10618,18 @@
                         "description": "write KeepAlive = { SuccessfulExit = false }, so launchd relaunches the job only after a failure; cannot be combined with keep_alive",
                         "default": false
                       },
+                      "keep_alive_path_state": {
+                        "type": "object",
+                        "description": "write KeepAlive = { PathState = { ... } }, keyed by absolute path (`~` and `~/` are expanded): `true` keeps the job running while the path exists, `false` while it does not; cannot be combined with keep_alive",
+                        "additionalProperties": {
+                          "type": "boolean",
+                          "description": "true to keep the job running while this path exists, false while it does not"
+                        },
+                        "propertyNames": {
+                          "minLength": 1,
+                          "pattern": "^(?:/|~$|~/)"
+                        }
+                      },
                       "start_interval": {
                         "type": "integer",
                         "description": "write StartInterval in seconds",
@@ -10760,15 +10772,31 @@
                     },
                     "required": ["program"],
                     "not": {
-                      "required": ["keep_alive", "keep_alive_on_failure"],
-                      "properties": {
-                        "keep_alive": {
-                          "const": true
+                      "anyOf": [
+                        {
+                          "required": ["keep_alive", "keep_alive_on_failure"],
+                          "properties": {
+                            "keep_alive": {
+                              "const": true
+                            },
+                            "keep_alive_on_failure": {
+                              "const": true
+                            }
+                          }
                         },
-                        "keep_alive_on_failure": {
-                          "const": true
+                        {
+                          "required": ["keep_alive", "keep_alive_path_state"],
+                          "properties": {
+                            "keep_alive": {
+                              "const": true
+                            },
+                            "keep_alive_path_state": {
+                              "type": "object",
+                              "minProperties": 1
+                            }
+                          }
                         }
-                      }
+                      ]
                     },
                     "additionalProperties": false
                   },
@@ -10830,6 +10858,18 @@
                         "description": "write KeepAlive = { SuccessfulExit = false }, so launchd relaunches the job only after a failure; cannot be combined with keep_alive",
                         "default": false
                       },
+                      "keep_alive_path_state": {
+                        "type": "object",
+                        "description": "write KeepAlive = { PathState = { ... } }, keyed by absolute path (`~` and `~/` are expanded): `true` keeps the job running while the path exists, `false` while it does not; cannot be combined with keep_alive",
+                        "additionalProperties": {
+                          "type": "boolean",
+                          "description": "true to keep the job running while this path exists, false while it does not"
+                        },
+                        "propertyNames": {
+                          "minLength": 1,
+                          "pattern": "^(?:/|~$|~/)"
+                        }
+                      },
                       "start_interval": {
                         "type": "integer",
                         "description": "write StartInterval in seconds",
@@ -10972,15 +11012,31 @@
                     },
                     "required": ["program"],
                     "not": {
-                      "required": ["keep_alive", "keep_alive_on_failure"],
-                      "properties": {
-                        "keep_alive": {
-                          "const": true
+                      "anyOf": [
+                        {
+                          "required": ["keep_alive", "keep_alive_on_failure"],
+                          "properties": {
+                            "keep_alive": {
+                              "const": true
+                            },
+                            "keep_alive_on_failure": {
+                              "const": true
+                            }
+                          }
                         },
-                        "keep_alive_on_failure": {
-                          "const": true
+                        {
+                          "required": ["keep_alive", "keep_alive_path_state"],
+                          "properties": {
+                            "keep_alive": {
+                              "const": true
+                            },
+                            "keep_alive_path_state": {
+                              "type": "object",
+                              "minProperties": 1
+                            }
+                          }
                         }
-                      }
+                      ]
                     },
                     "additionalProperties": false
                   },

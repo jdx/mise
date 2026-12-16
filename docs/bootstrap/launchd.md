@@ -136,10 +136,32 @@ but `~` in event properties is passed through unchanged.
 - `keep_alive = true` restarts the program after any exit.
 - `keep_alive_on_failure = true` restarts it only after it exits with an error.
   Set at most one of `keep_alive` and `keep_alive_on_failure`.
+- `keep_alive_path_state` keeps it running while a file exists (`true`) or
+  while it does not (`false`). It cannot be combined with `keep_alive`.
 - `throttle_interval` is the minimum number of seconds between launches
   (launchd's default is 10).
 - `kickstart = true` runs `launchctl kickstart` after loading, which starts the
   program if it is not already running.
+
+### Run while a file exists
+
+`keep_alive_path_state` writes launchd's `KeepAlive.PathState`. Each key is an
+absolute path, or one starting with `~/`; launchd checks that exact path, not
+the directory around it. Use it for a program that should run only while
+another process asks for it by creating a marker file:
+
+```toml
+[bootstrap.macos.launchd.agents.reply-watch]
+program = "~/.local/bin/reply-watch"
+args = ["run"]
+keep_alive_path_state = { "~/.local/state/reply-watch/active" = true }
+```
+
+launchd starts the watcher when the file appears and starts it again whenever it
+exits while the file is still there. Once the file is gone, the watcher stays
+stopped after it exits. With `keep_alive_on_failure = true` as well, the job is
+also restarted after a failure; launchd keeps it running while either condition
+holds. The paths are table keys, which mise does not render as templates.
 
 ## Set the agent's priority
 
@@ -279,6 +301,7 @@ Unloading stops the agent's running process.
 | `run_at_load`             | `RunAtLoad`                              | Start when loaded                                                                                                                   |
 | `keep_alive`              | `KeepAlive`                              | Restart after any exit                                                                                                              |
 | `keep_alive_on_failure`   | `KeepAlive = { SuccessfulExit = false }` | Restart after a failure; not with `keep_alive`                                                                                      |
+| `keep_alive_path_state`   | `KeepAlive = { PathState = { ... } }`    | Table of path to `true` (run while it exists) or `false`; not with `keep_alive`                                                     |
 | `start_interval`          | `StartInterval`                          | Seconds                                                                                                                             |
 | `start_calendar_interval` | `StartCalendarInterval`                  | Table or array of tables with `minute`, `hour`, `day`, `weekday`, `month`                                                           |
 | `queue_directories`       | `QueueDirectories`                       | Absolute paths or `~/` paths                                                                                                        |
@@ -388,9 +411,10 @@ accounts only on Linux, so on macOS create a service account beforehand, for
 example in a [hook](/bootstrap.html#hooks) that runs before packages.
 
 A daemon gets neither your environment nor your home directory. Its
-`program`, `working_directory`, `stdout_path`, `stderr_path`, and
-`queue_directories` must be absolute paths: mise does not expand `~` for a
-daemon, and rejects a value that starts with `~` or is relative.
+`program`, `working_directory`, `stdout_path`, `stderr_path`,
+`queue_directories`, and the paths in `keep_alive_path_state` must be absolute
+paths: mise does not expand `~` for a daemon, and rejects a value that starts
+with `~` or is relative.
 
 ### Wait for a file before loading {#requires-paths}
 
