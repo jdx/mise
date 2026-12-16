@@ -287,24 +287,65 @@ fn sidecar_root_in(lockfile: &Path, global_config_dir: &Path) -> PathBuf {
     let is_global = physical.as_deref().is_some_and(|physical| {
         dunce::canonicalize(absolute(global_config_dir)).is_ok_and(|global| global == physical)
     });
-    let mut root = match layout.file_name().and_then(|s| s.to_str()) {
-        _ if is_global => dir.join("locks"),
-        Some(".mise") => dir.join("locks"),
+    let layout = match layout.file_name().and_then(|s| s.to_str()) {
+        _ if is_global => LOCKS,
+        Some(".mise") => LOCKS,
         Some("mise")
             if layout
                 .parent()
                 .and_then(Path::file_name)
                 .is_some_and(|s| s == ".config") =>
         {
-            dir.join("locks")
+            LOCKS
         }
-        Some(".config") => dir.join("mise/locks"),
-        _ => dir.join(".mise/locks"),
+        Some(".config") => CONFIG_MISE_LOCKS,
+        _ => DOT_MISE_LOCKS,
     };
+    layout_root(lockfile, layout)
+}
+
+/// The sidecar directories, relative to the lockfile, that [`sidecar_root`]
+/// chooses between.
+const LOCKS: &str = "locks";
+const DOT_MISE_LOCKS: &str = ".mise/locks";
+const CONFIG_MISE_LOCKS: &str = "mise/locks";
+
+fn layout_root(lockfile: &Path, layout: &str) -> PathBuf {
+    let mut root = lockfile.parent().unwrap_or(Path::new(".")).join(layout);
     if lockfile.file_name().is_some_and(|s| s != "mise.lock") {
         root.push(lockfile.file_stem().unwrap_or_default());
     }
     root
+}
+
+/// Where a lockfile's sidecars go, given the directories its entries already
+/// record. [`sidecar_root`] picks a layout from how the config is loaded: the
+/// global config dir uses `locks/`, a project `.mise/locks/`. The same
+/// lockfile can be used both ways, such as a global config kept in a dotfiles
+/// repo that is locked there as a project. When every recorded graph is below
+/// another layout mise writes for this lockfile, that layout stays, so using
+/// the lockfile in the other mode does not move its graphs.
+pub(crate) fn recorded_sidecar_root<'a>(
+    lockfile: &Path,
+    recorded: impl IntoIterator<Item = &'a Path>,
+) -> PathBuf {
+    let root = sidecar_root(lockfile);
+    let recorded: Vec<&Path> = recorded.into_iter().collect();
+    if recorded.is_empty() {
+        return root;
+    }
+    let absolute_root = absolute(&root);
+    if recorded.iter().any(|dir| dir.starts_with(&absolute_root)) {
+        return root;
+    }
+    [LOCKS, DOT_MISE_LOCKS, CONFIG_MISE_LOCKS]
+        .into_iter()
+        .map(|layout| layout_root(lockfile, layout))
+        .find(|candidate| {
+            let candidate = absolute(candidate);
+            recorded.iter().all(|dir| dir.starts_with(&candidate))
+        })
+        .unwrap_or(root)
 }
 
 pub(crate) fn variant_suffix(
@@ -545,9 +586,20 @@ pub(super) struct SidecarWrites {
 }
 impl SidecarWrites {
     pub(super) fn new(lockfile: &Path) -> Self {
+        Self::with_root(lockfile, sidecar_root(lockfile))
+    }
+    /// For saving a lockfile whose entries record the sidecar directories
+    /// `recorded`; see [`recorded_sidecar_root`].
+    pub(super) fn keeping<'a>(
+        lockfile: &Path,
+        recorded: impl IntoIterator<Item = &'a Path>,
+    ) -> Self {
+        Self::with_root(lockfile, recorded_sidecar_root(lockfile, recorded))
+    }
+    fn with_root(lockfile: &Path, root: PathBuf) -> Self {
         Self {
             dir: absolute(lockfile.parent().unwrap_or(Path::new("."))),
-            root: absolute(&sidecar_root(lockfile)),
+            root: absolute(&root),
             ..Default::default()
         }
     }
@@ -813,6 +865,108 @@ mod tests {
         ] {
             assert_eq!(sidecar_root(Path::new(path)), PathBuf::from(expected));
         }
+    }
+
+    #[test]
+    fn recorded_sidecar_root_keeps_a_layout_the_entries_use() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        for (lockfile, recorded, expected) in [
+            // Written as the global config dir, used as a project.
+            ("mise.lock", vec!["locks/a/1", "locks/b/1"], "locks"),
+            // Written as a project, used as the global config dir.
+            ("mise.lock", vec![".mise/locks/a/1"], ".mise/locks"),
+            (
+                "mise.local.lock",
+                vec!["locks/mise.local/a/1"],
+                "locks/mise.local",
+            ),
+            // Any graph in the default layout keeps the default.
+            (
+                "mise.lock",
+                vec!["locks/a/1", ".mise/locks/b/1"],
+                ".mise/locks",
+            ),
+            // Graphs split between other layouts, or outside every layout.
+            (
+                "mise.lock",
+                vec!["locks/a/1", "mise/locks/b/1"],
+                ".mise/locks",
+            ),
+            ("mise.lock", vec!["elsewhere/a/1"], ".mise/locks"),
+            ("mise.lock", vec![], ".mise/locks"),
+        ] {
+            let recorded: Vec<PathBuf> = recorded.iter().map(|dir| project.join(dir)).collect();
+            assert_eq!(
+                recorded_sidecar_root(
+                    &project.join(lockfile),
+                    recorded.iter().map(PathBuf::as_path)
+                ),
+                project.join(expected),
+                "{lockfile} {recorded:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn saving_keeps_graphs_in_the_layout_the_lockfile_records() {
+        // A global config kept in a dotfiles repo is locked there as a
+        // project (`.mise/locks/`) and used from the global config dir
+        // (`locks/`). Saving in one mode must not move the graphs of the other.
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("dotfiles/dot_config/mise");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mise.lock");
+        let mut lock = Lockfile::default();
+        let mut tool = entry("pypi:fixture");
+        tool.uv = Some(uv().into());
+        lock.tools.insert("pypi:fixture".into(), vec![tool]);
+        lock.save(&path).unwrap();
+        assert_eq!(sidecar_root(&path), dir.join(".mise/locks"));
+        // Rewrite it into the layout the global config dir uses.
+        std::fs::rename(dir.join(".mise/locks"), dir.join("locks")).unwrap();
+        std::fs::remove_dir(dir.join(".mise")).unwrap();
+        let text = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("\".mise/locks/", "\"locks/");
+        std::fs::write(&path, &text).unwrap();
+
+        let mut lock = Lockfile::read(&path).unwrap();
+        assert!(lock.prepare_write(&path).unwrap().is_none());
+        lock.save(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert!(!dir.join(".mise").exists());
+
+        // A graph resolved again keeps its place, and a new one joins it.
+        let versions = lock.tools.get_mut("pypi:fixture").unwrap();
+        let mut resolved: GraphRef<UvLock> = uv().into();
+        resolved.keep_path_from(versions[0].uv.as_ref().unwrap());
+        versions[0].uv = Some(resolved);
+        let mut next = versions[0].clone();
+        next.version = "2.0.0".into();
+        next.uv = Some(uv().into());
+        versions.push(next);
+        lock.save(&path).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("\"locks/pypi-fixture/1.0.0\""), "{saved}");
+        assert!(saved.contains("\"locks/pypi-fixture/2.0.0\""), "{saved}");
+        assert!(!dir.join(".mise").exists());
+
+        // A bump that drops every recorded entry keeps the layout on disk.
+        let mut bumped = Lockfile::read(&path).unwrap();
+        let versions = bumped.tools.get_mut("pypi:fixture").unwrap();
+        let mut next = versions.remove(0);
+        next.version = "3.0.0".into();
+        next.uv = Some(uv().into());
+        *versions = vec![next];
+        bumped.save(&path).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("\"locks/pypi-fixture/3.0.0\""), "{saved}");
+        assert!(!dir.join(".mise").exists());
+        assert_eq!(
+            crate::lockfile::sidecar_dir_for(&path).unwrap(),
+            dir.join("locks")
+        );
     }
 
     #[cfg(unix)]

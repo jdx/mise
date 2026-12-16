@@ -1228,6 +1228,16 @@ pub struct SidecarRef {
 }
 
 impl Lockfile {
+    /// The directories the entries' dependency graphs are recorded in,
+    /// including those of graphs resolved again in place of a recorded one.
+    fn sidecar_dirs(&self) -> impl Iterator<Item = &Path> {
+        self.tools.values().flatten().flat_map(|entry| {
+            let uv = entry.uv.as_ref().and_then(|graph| graph.dir());
+            let aube = entry.aube.as_ref().and_then(|graph| graph.dir());
+            uv.into_iter().chain(aube)
+        })
+    }
+
     /// Sidecar directories the entries reference, in lockfile order. Legacy
     /// inline graphs have no directory yet and are not listed.
     pub fn sidecar_refs(&self) -> Vec<SidecarRef> {
@@ -1273,10 +1283,14 @@ pub fn sidecar_dir_for(lockfile: &Path) -> Result<PathBuf> {
     } else {
         lockfile.to_path_buf()
     };
-    Ok(if target.is_absolute() {
-        sidecar_root(&target)
+    let root = match Lockfile::read(&target) {
+        Ok(lockfile) => graph::recorded_sidecar_root(&target, lockfile.sidecar_dirs()),
+        Err(_) => sidecar_root(&target),
+    };
+    Ok(if root.is_absolute() {
+        root
     } else {
-        env::current_dir()?.join(sidecar_root(&target))
+        env::current_dir()?.join(root)
     })
 }
 
@@ -3330,7 +3344,11 @@ impl Lockfile {
 
         // Write tools section
         let mut tools = toml::Table::new();
-        let mut sidecars = graph::SidecarWrites::new(path);
+        // The lockfile on disk also says where its graphs are kept: a version
+        // bump drops the only entry that recorded the layout.
+        let on_disk = Lockfile::read(path).unwrap_or_default();
+        let mut sidecars =
+            graph::SidecarWrites::keeping(path, self.sidecar_dirs().chain(on_disk.sidecar_dirs()));
         for entry in self.tools.values().flatten() {
             if let Some(graph) = &entry.uv {
                 sidecars.reserve(graph);
