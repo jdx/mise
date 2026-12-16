@@ -271,6 +271,12 @@ Run all tests with coverage report
 
 Check that each workspace crate compiles on its own
 
+## `test:dependency-updates`
+
+- **Usage:** `test:dependency-updates`
+
+Test the repository's dependency update policy and publisher
+
 ## `test:e2e`
 
 - Depends: build
