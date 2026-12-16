@@ -934,14 +934,18 @@ impl Builder {
         for (i, (backend, tv)) in versions.iter().enumerate() {
             let install_path = crate::file::canonicalize_or_self(&tv.install_path());
             let in_image_tool_root = tool_in_image_path(mount_point, tv);
-            if tool_reuse[i].is_some() {
+            // The PATH an npm tool had in the cache image can't tell a bun
+            // install without `bin/` from an embedded aube install, so a tool
+            // installed here gets the backend's current rule instead.
+            let is_npm = backend.get_type() == BackendType::Npm;
+            if tool_reuse[i].is_some() && !(is_npm && install_path.is_dir()) {
                 let cached_entries = self
                     .opts
                     .reuse_from
                     .as_ref()
                     .map(|remote| cached_tool_path_entries(remote, &in_image_tool_root))
                     .unwrap_or_default();
-                let cached_entries = if backend.get_type() == BackendType::Npm {
+                let cached_entries = if is_npm {
                     npm_cached_path_entries(cached_entries, &in_image_tool_root)
                 } else {
                     cached_entries
@@ -1858,7 +1862,9 @@ fn sanitize_label(s: &str) -> String {
 /// Apply the npm backend's current PATH rule to an npm tool's entries from a
 /// cache image: `<install>/bin` alone whenever it is there. Images built by an
 /// older mise also list a bun install's `node_modules/.bin`, which holds every
-/// dependency's executables rather than the package's own.
+/// dependency's executables rather than the package's own. Used only when the
+/// tool isn't installed here, so a bun install that had no `bin/` keeps its
+/// cached entry: its PATH looks the same as an embedded aube install's.
 fn npm_cached_path_entries(entries: Vec<String>, tool_root: &str) -> Vec<String> {
     let bin_dir = format!("{tool_root}/bin");
     if entries.contains(&bin_dir) {
