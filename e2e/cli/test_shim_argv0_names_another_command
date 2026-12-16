@@ -17,16 +17,24 @@ chmod +x "$fallbackdir/argv0-tool"
 export MISE_NOT_FOUND_AUTO_INSTALL=0
 export PATH="$shimdir:$fallbackdir:$PATH"
 version="$(mise --version)"
+has_zsh=false
+command -v zsh >/dev/null 2>&1 && has_zsh=true
 
 # The shim itself still falls back to the command behind it.
 assert_contains "argv0-tool hello" "fallback ran with: hello"
+if $has_zsh; then
+  # The shim is still the shim when zsh runs it under its own name.
+  assert_contains "env ARGV0=argv0-tool zsh -fc 'argv0-tool hello'" "fallback ran with: hello"
+fi
+
+# Only Linux tells mise which file it was started from, so elsewhere argv[0] still decides.
+if [[ "$(uname -s)" != Linux ]]; then
+  exit 0
+fi
 
 # bash's `exec -a` sets argv[0] for one command.
 assert "bash -c 'exec -a argv0-tool \"$mise_bin\" --version'" "$version"
-
-if command -v zsh >/dev/null 2>&1; then
+if $has_zsh; then
   # Through `env`, as an AppImage hands it down: a zsh that sees `ARGV0=x zsh` uses it itself.
   assert "env ARGV0=argv0-tool zsh -fc 'mise --version'" "$version"
-  # The shim is still the shim when zsh runs it under its own name.
-  assert_contains "env ARGV0=argv0-tool zsh -fc 'argv0-tool hello'" "fallback ran with: hello"
 fi
