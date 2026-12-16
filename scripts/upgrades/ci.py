@@ -27,10 +27,19 @@ def apply(group):
     for key, path, span, replacement in edits(provider):
         if key == group:
             by_file[path].append((*span, replacement))
-    for path, changes in by_file.items():
-        text = path.read_text()
-        for start, end, value in sorted(changes, reverse=True):
-            text = text[:start] + value + text[end:]
-        path.write_text(text)
+    original = {path: path.read_bytes() for path in by_file}
     if by_file and provider == "actions":
-        actions.relock()
+        lock = actions.ROOT / ".github/workflows/actions.lock"
+        original[lock] = lock.read_bytes()
+    try:
+        for path, changes in by_file.items():
+            text = path.read_text()
+            for start, end, value in sorted(changes, reverse=True):
+                text = text[:start] + value + text[end:]
+            path.write_text(text)
+        if by_file and provider == "actions":
+            actions.relock()
+    except BaseException:
+        for path, contents in original.items():
+            path.write_bytes(contents)
+        raise

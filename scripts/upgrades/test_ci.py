@@ -2,7 +2,11 @@ from datetime import datetime, timezone
 import unittest
 from unittest.mock import patch
 
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 import actions
+import ci
 import images
 
 NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
@@ -19,6 +23,32 @@ def entry(tag, day="01", month="11"):
 
 
 class CI(unittest.TestCase):
+    def test_relock_failure_restores_workflow_and_lock(self):
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(actions, "ROOT", Path(directory)),
+        ):
+            workflows = actions.ROOT / ".github/workflows"
+            workflows.mkdir(parents=True)
+            workflow, lock = workflows / "ci.yml", workflows / "actions.lock"
+            workflow.write_bytes(b"old\r\n")
+            lock.write_text("before")
+
+            def fail():
+                lock.write_text("after")
+                raise ValueError("relock failed")
+
+            with (
+                patch.object(
+                    ci, "edits", return_value=[("actions", workflow, (0, 3), "new")]
+                ),
+                patch.object(actions, "relock", side_effect=fail),
+                self.assertRaises(ValueError),
+            ):
+                ci.apply("actions")
+            self.assertEqual(workflow.read_bytes(), b"old\r\n")
+            self.assertEqual(lock.read_text(), "before")
+
     def test_separate_action_major(self):
         def line(v):
             return f"  - uses: actions/checkout@{'a' * 40} # v{v}"
