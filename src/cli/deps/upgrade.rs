@@ -1,5 +1,6 @@
 mod age;
 mod bump;
+mod custom;
 mod inputs;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,8 +13,23 @@ use crate::config::{Config, Settings, SettingsExt};
 use crate::deps::{DepsCommand, DepsEngine};
 use crate::toolset::ToolsetBuilder;
 
-/// Refresh existing Cargo, npm and uv lockfiles and optionally bump requirements
+// A project file can be public within a private checkout. Preserve
+// that boundary when package managers and hooks work on copies.
+fn private_tempdir() -> Result<tempfile::TempDir> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?)
+    }
+    #[cfg(not(unix))]
+    Ok(tempfile::tempdir()?)
+}
+
+/// Refresh project dependencies using built-in or configured upgrade providers
 ///
+/// Configure additional providers with [deps.<name>.upgrade] in mise.toml.
 /// Looks for each manifest and lockfile together in the current directory.
 /// Cargo and uv run in the mise environment. The npm provider uses embedded
 /// aube for npm, pnpm, Bun, Yarn and aube lockfiles. No external JavaScript
@@ -33,7 +49,6 @@ use crate::toolset::ToolsetBuilder;
 )]
 pub(super) struct DepsUpgrade {
     /// Update only this provider
-    #[usage(choices("cargo", "npm", "uv"))]
     provider: Option<String>,
 
     /// Limit updates to releases older than a duration (7d) or published by a date (2026-01-01)
@@ -69,10 +84,12 @@ pub(super) struct DepsUpgrade {
 
 impl DepsUpgrade {
     pub(super) async fn run(self) -> Result<()> {
-        let mut locks = discover(
+        let mut upgrades = discover(
             self.provider.as_deref(),
             self.minimum_release_age.as_deref(),
-        )?;
+        )
+        .await?;
+        let locks = &mut upgrades.locks;
         if !self.age_exclude.is_empty() {
             if self.provider.as_deref() != Some("cargo") {
                 bail!("--age-exclude requires the cargo provider");
@@ -137,7 +154,7 @@ impl DepsUpgrade {
                 cmd.description.push_str(&format!(" -p {package}"));
             }
         }
-        update(&locks, self.dry_run).await
+        update(&upgrades, self.dry_run).await
     }
 }
 
@@ -374,12 +391,30 @@ fn aube_members(root: &Path) -> Result<Vec<PathBuf>> {
         .collect()
 }
 
+#[derive(Debug, Default)]
+pub(in crate::cli) struct Upgrades {
+    pub locks: Vec<ProjectLock>,
+    pub custom: Vec<custom::Provider>,
+}
+
+impl Upgrades {
+    pub(in crate::cli) fn is_empty(&self) -> bool {
+        self.locks.is_empty() && self.custom.is_empty()
+    }
+}
+
 /// Discover once, before the tool upgrade, so the PR's file list and the
 /// commands we run agree even if a tool install creates more files.
-pub(in crate::cli) fn discover(only: Option<&str>, age: Option<&str>) -> Result<Vec<ProjectLock>> {
+pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> Result<Upgrades> {
     Settings::get().ensure_experimental("project dependency upgrades")?;
     Settings::ensure_not_safe("project dependency upgrades")?;
     let cutoff = crate::install_before::resolve_cli_minimum_release_age(age)?;
+    // Only an explicit zero disables validation. An absolute deadline
+    // can pass while a combined upgrade installs tools. Embedded aube
+    // and uv still need the override to disable their own defaults.
+    let enforced = cutoff.filter(|_| {
+        !age.is_some_and(|value| crate::duration::parse_duration(value).is_ok_and(|d| d.is_zero()))
+    });
     let cwd = std::env::current_dir()?;
     let mut locks = Vec::new();
     // Match aube's lockfile precedence. Select one file for package.json
@@ -466,15 +501,11 @@ pub(in crate::cli) fn discover(only: Option<&str>, age: Option<&str>) -> Result<
                 format!("{provider} {}", args.join(" ")),
             )
         };
-        // Only an explicit zero disables Cargo validation. An absolute
-        // deadline can pass while a combined upgrade installs tools.
-        // Other providers need the zero override to disable their defaults.
-        let cutoff = cutoff.filter(|_| {
-            provider != "cargo"
-                || !age.is_some_and(|value| {
-                    crate::duration::parse_duration(value).is_ok_and(|d| d.is_zero())
-                })
-        });
+        let cutoff = if provider == "cargo" {
+            enforced
+        } else {
+            cutoff
+        };
         let mut lock = ProjectLock {
             age_exclude: BTreeSet::new(),
             cutoff,
@@ -498,21 +529,56 @@ pub(in crate::cli) fn discover(only: Option<&str>, age: Option<&str>) -> Result<
         }
         locks.push(lock);
     }
-    Ok(locks)
+    let custom = if matches!(only, Some("cargo" | "npm" | "uv")) {
+        Vec::new()
+    } else {
+        let config = Config::get().await?;
+        custom::discover(&config, &cwd, only, enforced).await?
+    };
+    if let Some(name) = only
+        && locks.is_empty()
+        && custom.is_empty()
+    {
+        bail!("unknown dependency upgrade provider {name:?}");
+    }
+    if only.is_none() {
+        locks.retain(|lock| {
+            lock.provider != "npm"
+                || !custom
+                    .iter()
+                    .any(|provider| provider.owns_javascript_project(lock))
+        });
+    }
+    let mut owned = BTreeSet::new();
+    for path in locks
+        .iter()
+        .flat_map(|lock| [&lock.manifest, &lock.lockfile])
+        .chain(custom.iter().flat_map(|provider| provider.files.iter()))
+    {
+        if !owned.insert(dunce::canonicalize(path)?) {
+            bail!("multiple upgrade providers use {}", path.display());
+        }
+    }
+    Ok(Upgrades { locks, custom })
 }
 
-pub(in crate::cli) async fn update(locks: &[ProjectLock], dry_run: bool) -> Result<()> {
-    if locks.is_empty() {
-        info!("no Cargo, npm or uv manifest and lockfile pairs in the current directory");
+pub(in crate::cli) async fn update(upgrades: &Upgrades, dry_run: bool) -> Result<()> {
+    if upgrades.is_empty() {
+        info!("no dependency upgrades in the current directory");
         return Ok(());
     }
     if dry_run {
-        for lock in locks {
+        for provider in &upgrades.custom {
+            miseprintln!("{}", provider.command.description);
+        }
+        for lock in &upgrades.locks {
             miseprintln!("{}", lock.command.description);
         }
         return Ok(());
     }
-    run_updates(locks, None).await.map(drop)
+    run_updates(&upgrades.locks, &upgrades.custom, None)
+        .await
+        .map(drop)
 }
 
 // Package resolution and verification can run code from newly resolved
@@ -552,6 +618,7 @@ pub(in crate::cli) fn github_token_vars() -> BTreeSet<String> {
 
 pub(in crate::cli) async fn run_updates(
     locks: &[ProjectLock],
+    custom: &[custom::Provider],
     pr: Option<(&Path, &BTreeSet<PathBuf>)>,
 ) -> Result<Option<(PathBuf, String)>> {
     let mut verified = None;
@@ -588,6 +655,13 @@ pub(in crate::cli) async fn run_updates(
             };
             inputs::check_cargo_config(root, &dunce::canonicalize(repo)?, tracked, &home)?;
         }
+    }
+    let mut refreshed = Vec::new();
+    for provider in custom {
+        refreshed.push(provider.refreshed(&config).await?);
+    }
+    for provider in &refreshed {
+        provider.run(&env, &remove)?;
     }
     for lock in locks {
         lock.check_files()?;

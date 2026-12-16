@@ -281,6 +281,9 @@ chmod +x bin/cargo
 echo old >Cargo.lock
 touch Cargo.toml
 cat >>mise.toml <<'EOF_TASK'
+[deps.hex.upgrade]
+files = ["mix.lock"]
+run = 'test -z "$GH_TOKEN$CUSTOM_OAUTH" && echo bumped >mix.lock'
 [tasks.no-token]
 env.GH_TOKEN = "from-task-config"
 env.CUSTOM_OAUTH = "from-task-config"
@@ -291,7 +294,8 @@ run = "mkdir -p .mise/conf.d && touch .mise/conf.d/verify.toml && git config tes
 run = "echo edit >>Cargo.lock"
 EOF_TASK
 touch verify.sh
-git add Cargo.toml bin/cargo mise.toml verify.sh
+echo start >mix.lock
+git add Cargo.toml bin/cargo mise.toml verify.sh mix.lock
 git commit -qm "add cargo"
 assert_fail_contains "mise upgrade --deps --pr" "Cargo.lock"
 git add Cargo.lock
@@ -313,18 +317,21 @@ printf '#!/bin/sh\nexit 1\n' >../project.git/hooks/pre-push
 chmod +x ../project.git/hooks/pre-push
 assert_contains "__MISE_DIFF=x MISE_GITHUB_OAUTH_EXPORT_ENV=CUSTOM_OAUTH CUSTOM_OAUTH=test-token GH_TOKEN=test-token mise upgrade --deps --pr --pr-verify no-token" "https://github.example/acme/app/pull/1"
 assert "git -C $REMOTE show mise/upgrade:Cargo.lock" "updated"
-assert "git -C $REMOTE diff --name-only mise/upgrade^ mise/upgrade" "Cargo.lock"
+assert "git -C $REMOTE diff --name-only mise/upgrade^ mise/upgrade" "Cargo.lock
+mix.lock"
+assert "git -C $REMOTE show mise/upgrade:mix.lock" "bumped"
+assert "cat mix.lock" "start"
 assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "Update project dependencies"
 published=$(git -C "$REMOTE" rev-parse mise/upgrade)
 assert_fail_contains "CHANGE_BRANCH=1 mise upgrade --deps --pr" "HEAD changed"
 assert "git branch --show-current" "another"
 git switch -q up-to-date
-git restore Cargo.lock
+git restore Cargo.lock mix.lock
 rm manager-output
 assert_fail_contains "MOVE_HEAD=1 mise upgrade --deps --pr" "HEAD changed"
 assert "git -C $REMOTE rev-parse mise/upgrade" "$published"
 assert "git log -1 --format=%s" "unrelated"
-git restore Cargo.lock
+git restore Cargo.lock mix.lock
 rm manager-output
 assert_fail_contains "mise upgrade --deps --pr --pr-verify edits-git" "Git configuration changed"
 assert_fail "test -e .mise/conf.d/verify.toml"

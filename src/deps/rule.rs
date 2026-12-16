@@ -11,6 +11,7 @@ use crate::config::Settings;
 use crate::config::env_directive::shell_expand_env;
 use crate::file::display_path;
 use crate::tera::{contains_template_syntax, get_tera};
+use mise_config::deps::DepsUpgradeDecl;
 
 #[derive(Debug, Clone)]
 pub(crate) struct DepsTemplateContext {
@@ -30,6 +31,9 @@ pub(super) use mise_config::deps::BUILTIN_PROVIDERS;
 /// Custom providers require explicit sources, outputs, and run.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct DepsProviderConfig {
+    /// Upgrade commands are separate from install and freshness checks.
+    #[serde(skip)]
+    pub upgrade: Option<DepsUpgradeDecl>,
     /// Whether to auto-run this provider before mise x/run (default: false)
     #[serde(default)]
     pub auto: bool,
@@ -54,6 +58,17 @@ pub struct DepsProviderConfig {
     /// Context retained for rendering env values after the toolset environment is known.
     #[serde(skip)]
     pub(crate) template_context: Option<DepsTemplateContext>,
+}
+
+fn upgrade_strings(
+    upgrade: &mut DepsUpgradeDecl,
+    mut visit: impl FnMut(&str, &mut String, bool) -> Result<()>,
+) -> Result<()> {
+    visit("upgrade.run", &mut upgrade.run, false)?;
+    for (i, file) in upgrade.files.iter_mut().enumerate() {
+        visit(&format!("upgrade.files[{i}]"), file, true)?;
+    }
+    Ok(())
 }
 
 impl DepsProviderConfig {
@@ -81,6 +96,48 @@ impl DepsProviderConfig {
         Ok(rendered)
     }
 
+    /// Render only the selected upgrade. Installation options can depend on
+    /// a different environment, and upgrades must not run during installation.
+    pub fn rendered_upgrade(
+        &self,
+        effective_env: &BTreeMap<String, String>,
+        removed: &std::collections::BTreeSet<String>,
+    ) -> Result<Option<DepsUpgradeDecl>> {
+        let Some(mut upgrade) = self.upgrade.clone() else {
+            return Ok(None);
+        };
+        if let Some(template) = &self.template_context {
+            let mut context = template.context.clone();
+            let mut vars: BTreeMap<String, String> = context
+                .get("env")
+                .and_then(|value| Deserialize::deserialize(value.clone()).ok())
+                .unwrap_or_default();
+            vars.extend(effective_env.clone());
+            vars.retain(|key, _| !removed.contains(key));
+            context.insert("env", &vars);
+            upgrade_strings(&mut upgrade, |field, input, shell_expand| {
+                if contains_template_syntax(input) {
+                    let mut tera = crate::tera::get_tera_for_deps_upgrade(
+                        template.config_path.parent(),
+                        vars.clone(),
+                    );
+                    *input = crate::tera::render_config_str(
+                        &mut tera,
+                        input,
+                        &context,
+                        &template.config_path,
+                    )
+                    .wrap_err_with(|| template_error_context(template, field))?;
+                }
+                if shell_expand && input.contains('$') && Settings::get().env_shell_expand {
+                    *input = expand_shell_vars(input, &vars, field, &template.config_path);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(Some(upgrade))
+    }
+
     pub(crate) fn validate_template_syntax(&self) -> Result<()> {
         let Some(template) = &self.template_context else {
             return Ok(());
@@ -93,6 +150,9 @@ impl DepsProviderConfig {
             }
             Ok(())
         };
+        if let Some(mut upgrade) = self.upgrade.clone() {
+            upgrade_strings(&mut upgrade, |field, input, _| validate(field, input))?;
+        }
         if let Some(run) = &self.run {
             validate("run", run)?;
         }
@@ -245,6 +305,7 @@ impl DepsConfig {
 impl DepsProviderConfig {
     fn from_decl(decl: DepsProviderDecl) -> Self {
         Self {
+            upgrade: decl.upgrade,
             auto: decl.auto,
             run: decl.run,
             sources: decl.sources,

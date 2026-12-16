@@ -38,7 +38,7 @@ impl PrOptions {
     /// current_dir and git spell the checkout root differently.
     fn project_files(&self, git: &GitRepo) -> Result<ProjectFiles> {
         let mut files = ProjectFiles::default();
-        if self.locks.is_empty() {
+        if self.upgrades.is_empty() {
             return Ok(files);
         }
         let root = canonical(&git.root);
@@ -51,7 +51,12 @@ impl PrOptions {
                 .wrap_err_with(|| format!("{} is outside the repository", display_path(path)))?
                 .to_owned())
         };
-        for lock in &self.locks {
+        for provider in &self.upgrades.custom {
+            for file in &provider.files {
+                files.locks.insert(relative(file)?);
+            }
+        }
+        for lock in &self.upgrades.locks {
             files.locks.insert(relative(&lock.lockfile)?);
             for manifest in lock.manifests(&root)? {
                 files.manifests.insert(relative(&manifest)?);
@@ -82,7 +87,7 @@ pub(super) struct PrOptions {
     pub scope: Option<ConfigScope>,
     /// Leave a lazy tool with nothing installed unresolved, as a bare upgrade does.
     pub defer_lazy: bool,
-    pub locks: Vec<deps_upgrade::ProjectLock>,
+    pub upgrades: deps_upgrade::Upgrades,
 }
 
 /// One tool whose resolved versions the upgrade changed.
@@ -312,12 +317,12 @@ where
 {
     Settings::get().ensure_experimental("mise upgrade --pr")?;
     #[cfg(target_os = "linux")]
-    if !opts.locks.is_empty() {
+    if !opts.upgrades.is_empty() {
         mise_util::sandbox::hide_environment_from_children()?;
     }
     let root =
         crate::git::Git::get_root().wrap_err("`mise upgrade --pr` runs in a git repository")?;
-    let git = GitRepo::new(root, !opts.locks.is_empty())?;
+    let git = GitRepo::new(root, !opts.upgrades.is_empty())?;
     let base = match opts.base.clone() {
         Some(base) => base,
         None => git.current_branch()?.ok_or_else(|| {
@@ -362,7 +367,7 @@ where
     known.extend(config_paths(&config, &git.root));
     let project = opts.project_files(&git)?;
     let mut submodules = BTreeMap::new();
-    if !opts.locks.is_empty() {
+    if !opts.upgrades.is_empty() {
         // Include ignored members in the check without passing the entire
         // workspace on the command line (which can exceed OS limits).
         let index = git.git(&["ls-files", "-z"])?;
@@ -425,7 +430,7 @@ where
                 .join("\n")
         );
     }
-    let git_configs = if opts.locks.is_empty() {
+    let git_configs = if opts.upgrades.is_empty() {
         BTreeSet::new()
     } else {
         git.config_files()?
@@ -678,11 +683,14 @@ where
         [],
     )?;
     let mut verified_cargo = None;
-    if !opts.locks.is_empty() {
+    if !opts.upgrades.is_empty() {
         let fragments = config_fragments(&git.root);
-        let update =
-            deps_upgrade::run_updates(&opts.locks, Some((&git.root, &start.project.manifests)))
-                .await;
+        let update = deps_upgrade::run_updates(
+            &opts.upgrades.locks,
+            &opts.upgrades.custom,
+            Some((&git.root, &start.project.manifests)),
+        )
+        .await;
         git.check_head(&start.head)?;
         let created = remove_new_fragments(&git.root, &fragments);
         verified_cargo = update?;
@@ -783,7 +791,7 @@ where
         &start.head.commit,
         &files,
         &message,
-        !opts.locks.is_empty() && opts.verify.is_some(),
+        !opts.upgrades.is_empty() && opts.verify.is_some(),
     )?;
 
     if let Some((path, contents)) = verified_cargo {
@@ -838,7 +846,7 @@ where
         verify
             .args(["run", "--force", "--task-cache", "off", task])
             .envs(crate::env::mise_env_for_child());
-        if !opts.locks.is_empty() {
+        if !opts.upgrades.is_empty() {
             // The child reloads config and task env after it starts. Mark the
             // names as inherited secrets so task preparation strips them again.
             let tokens = deps_upgrade::github_token_vars();
