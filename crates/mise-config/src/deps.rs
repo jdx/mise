@@ -30,12 +30,24 @@ pub const BUILTIN_PROVIDERS: &[&str] = &[
 
 /// Refresh the project's dependencies in a temporary copy of the listed files.
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct DepsUpgradeDecl {
-    /// Existing project-relative files to copy in and update on success.
-    pub files: Vec<String>,
-    /// Shell command to refresh the dependencies. Runs only during an upgrade.
-    pub run: String,
+#[serde(untagged, deny_unknown_fields)]
+pub enum DepsUpgradeDecl {
+    /// Refresh every dependency with a single command.
+    Run {
+        /// Existing project-relative text files.
+        files: Vec<String>,
+        /// Shell command to run during an upgrade.
+        run: String,
+    },
+    /// Have mise select individual updates from a proposed plan.
+    Scripts {
+        /// Existing project-relative text files.
+        files: Vec<String>,
+        /// Read a JSON request on stdin and print an array of proposed changes.
+        plan: String,
+        /// Read the selected changes on stdin and update the files.
+        apply: String,
+    },
 }
 
 /// Prepare provider configuration

@@ -510,6 +510,65 @@ skip a custom upgrade. Upgrade templates can use `vars`, `env` and `get_env`.
 Mise filters GitHub credentials from the template environment and disables
 `exec()` during discovery, including in dry runs.
 
+### Plan individual upgrades
+
+When an ecosystem supports package selection or release dates, replace
+`run` with two commands. Both run in the mise environment and receive
+a JSON request on standard input. Each starts with a fresh copy of the
+listed files. The project supplies the two scripts in this example.
+
+```toml
+[deps.hex.upgrade]
+files = ["mix.exs", "mix.lock"]
+plan = 'python3 "$MISE_DEPS_ROOT/scripts/hex.py" plan'
+apply = 'python3 "$MISE_DEPS_ROOT/scripts/hex.py" apply'
+```
+
+Run `mise deps upgrade hex --bump --package ecto --dry-run --json`
+to see selected changes. The planner receives a request like this one.
+
+```json
+{
+  "version": 1,
+  "provider": "hex",
+  "files": ["mix.exs", "mix.lock"],
+  "bump": true,
+  "packages": ["ecto"],
+  "cutoff": null,
+  "changes": []
+}
+```
+
+The planner should respect the current requirements unless `bump` is true.
+An empty `packages` list selects all packages. Print a JSON array to standard
+output and send diagnostics to standard error. Each file and package pair
+may appear once. Use strings for the current and proposed versions.
+
+```json
+[
+  {
+    "path": "mix.exs",
+    "name": "ecto",
+    "from": "~> 3.12",
+    "to": "~> 3.13",
+    "breaking": false,
+    "published_at": "2025-05-01T00:00:00Z"
+  }
+]
+```
+
+Mise filters by exact package name and the inclusive `cutoff` timestamp.
+When there is a cutoff, every selected proposal needs a `published_at`
+timestamp. `breaking` defaults to false. The provider decides version
+ordering and compatibility and must also enforce the cutoff on any
+transitive updates it makes.
+
+Without `--dry-run`, mise sends the same request to `apply` with only the
+selected proposals in `changes`. Apply those changes and refresh the
+lockfile. Exit nonzero on failure. Mise skips `apply` for an empty
+selection. A combined `mise upgrade --deps` requests a refresh with
+`bump` set to false, including in PR mode.
+
 ## Full-stack example {#example-full-stack-project}
 
 This example assumes a repository with npm and uv projects at its root, both

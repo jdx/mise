@@ -64,8 +64,18 @@ fn upgrade_strings(
     upgrade: &mut DepsUpgradeDecl,
     mut visit: impl FnMut(&str, &mut String, bool) -> Result<()>,
 ) -> Result<()> {
-    visit("upgrade.run", &mut upgrade.run, false)?;
-    for (i, file) in upgrade.files.iter_mut().enumerate() {
+    let paths = match upgrade {
+        DepsUpgradeDecl::Run { files, run } => {
+            visit("upgrade.run", run, false)?;
+            files
+        }
+        DepsUpgradeDecl::Scripts { files, plan, apply } => {
+            visit("upgrade.plan", plan, false)?;
+            visit("upgrade.apply", apply, false)?;
+            files
+        }
+    };
+    for (i, file) in paths.iter_mut().enumerate() {
         visit(&format!("upgrade.files[{i}]"), file, true)?;
     }
     Ok(())
