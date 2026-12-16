@@ -498,6 +498,11 @@ doesn't prevent commands from accessing other files or the network.
 The upgrade is separate from installation. It runs with `mise deps upgrade`
 and `mise upgrade --deps` at this project root, including in PR mode, where
 all listed files must be committed. `--dry-run` prints the command.
+If a custom `yarn`, `pnpm`, `bun` or `aube` upgrade lists both `package.json`
+and the detected lockfile, it takes precedence over automatic npm upgrades.
+Use `mise deps upgrade npm` to select embedded aube explicitly. Other
+providers must have disjoint file lists.
+
 A shell refresh cannot select packages, bump individual requirements or
 enforce a release cutoff. Mise rejects those options before running it.
 Use the `disable` list under `[deps]` in project or global configuration to

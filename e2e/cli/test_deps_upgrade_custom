@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
 export MISE_EXPERIMENTAL=1
 cat >mise.toml <<'TOML'
+[deps.yarn.upgrade]
+files = ["package.json", "yarn.lock"]
+run = "echo refreshed >yarn.lock"
+TOML
+echo '{}' >package.json
+echo old >yarn.lock
+mise deps upgrade
+assert "cat yarn.lock" "refreshed"
+assert_contains "mise deps upgrade npm --dry-run" "aube update"
+rm package.json yarn.lock
+cat >mise.toml <<'TOML'
 [env]
 PACKAGE = "demo"
 [vars]
@@ -17,6 +28,7 @@ cat >update <<'SH'
 set -eu
 test "$PACKAGE" = demo
 test -f mix.exs
+if [ -n "${RACE:-}" ]; then echo edited >"$MISE_DEPS_ROOT/mix.exs"; fi
 echo new >sub/mix.lock
 echo generated >unexpected
 if [ -n "${FAIL:-}" ]; then exit 1; fi
@@ -32,6 +44,10 @@ assert_fail_contains "mise deps upgrade hex --minimum-release-age 1d" "cannot en
 assert_fail "mise deps upgrade hex --bump"
 assert_fail "mise deps upgrade hex --package demo"
 assert_fail "FAIL=1 mise deps upgrade hex"
+assert_fail_contains "RACE=1 mise deps upgrade hex" "changed while upgrading"
+assert "cat mix.exs" "edited"
+assert "cat sub/mix.lock" "old"
+echo old >mix.exs
 assert_fail_contains "LINK=1 mise deps upgrade hex" "regular upgrade file"
 assert "cat sub/mix.lock" "old"
 mise deps upgrade hex

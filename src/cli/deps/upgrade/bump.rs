@@ -413,6 +413,11 @@ struct Edits<'a>(Vec<(&'a Path, &'a str, &'a str)>);
 
 impl<'a> Edits<'a> {
     fn apply(files: &'a BTreeMap<PathBuf, (String, String)>) -> Result<Self> {
+        // Even untouched inputs can invalidate the resolver's output.
+        // Preflight the entire snapshot before writing the first file.
+        for (path, (old, _)) in files {
+            check_unchanged(path, old)?;
+        }
         let mut edited = Self::default();
         for (path, (old, new)) in files {
             if old != new {
