@@ -12,7 +12,7 @@ use crate::config::config_file::config_trust_root;
 use crate::config::{self, Config};
 use crate::errors::Untrusted;
 use crate::file::display_path;
-use crate::toolset::{ResolveOptions, ToolRequest, ToolVersion, ToolsetBuilder};
+use crate::toolset::{ResolveOptions, ToolRequest, ToolVersion, ToolsetBuilder, resolve_sub_base};
 use crate::version::VERSION_PLAIN;
 use mise_config::env::EnvDirective;
 
@@ -295,48 +295,40 @@ fn sort_by_precedence(
 
 /// The version `tv` stands for, when something mise has confirms one.
 ///
-/// Offline, a request nothing answers comes back as itself or as the text it expands to:
-/// `latest`, a prefix such as `20` or `prefix:20.1.0`, an alias with nothing cached. That is not
-/// a version. An install or the lockfile confirms one; so does a request that names its source
-/// (`ref:`, `path:`, `system`) or a version that names itself, by the rule the resolver uses for
-/// prefer-offline commands (`1.7.1`). Otherwise the cached version list decides, read from the
-/// cache alone offline: the version is in it, or the backend picks one from it for the request.
+/// An offline resolve that looked nothing up hands back what it was given (`latest`, a prefix
+/// such as `20`, an uncached alias) and marks it unconfirmed; a lazy tool left for its first
+/// run is deferred the same way. Anything else the resolver produced stands. For the two, only
+/// the cached version list can still answer, read from the cache alone while offline: the
+/// backend picks the version for the request from it, with the request's own options.
+/// A `sub-N:` request is subtracted first, from the cached latest for `sub-N:latest`.
 async fn confirmed_version(
     config: &Arc<Config>,
     backend: &Arc<dyn Backend>,
     tv: &ToolVersion,
     installed: bool,
 ) -> Option<String> {
-    let v = &tv.version;
-    if installed || tv.resolved_from_lockfile() {
-        return Some(v.clone());
+    if installed || tv.resolved_from_lockfile() || !(tv.is_unconfirmed() || tv.is_deferred()) {
+        return Some(tv.version.clone());
     }
-    match &tv.request {
-        ToolRequest::Ref { .. } | ToolRequest::Path { .. } | ToolRequest::System { .. } => {
-            return Some(v.clone());
-        }
-        ToolRequest::Version { version, .. }
-            if version == v
-                && ((v.matches('.').count() >= 2 && backend.dotted_version_names_a_release(v))
-                    || backend.is_exact_version(v)) =>
-        {
-            return Some(v.clone());
-        }
-        _ => {}
-    }
-    let cached = backend
-        .list_remote_versions(config)
-        .await
-        .unwrap_or_default();
-    if cached.contains(v) {
-        return Some(v.clone());
-    }
-    if cached.is_empty() {
-        return None;
-    }
-    let query = (v != "latest").then(|| v.clone());
+    // `sub-1:latest` is subtracted from the cached latest first; what is left (`25`) is
+    // looked up like any other prefix.
+    let query = match &tv.request {
+        ToolRequest::Sub {
+            sub, orig_version, ..
+        } => resolve_sub_base(config, backend, sub, orig_version, tv.before_date, false)
+            .await
+            .ok()?,
+        _ => tv.version.clone(),
+    };
+    let query = (query != "latest").then_some(query);
     backend
-        .latest_version(config, query, tv.before_date)
+        .latest_version_with_selection_options(
+            config,
+            query,
+            &tv.request.options(),
+            tv.before_date,
+            false,
+        )
         .await
         .ok()
         .flatten()

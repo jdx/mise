@@ -142,17 +142,19 @@ mkdir -p unconfirmed
 echo '[tools]' >unconfirmed/mise.toml
 cat <<'EOF' >unconfirmed/mise.toml
 [tools]
-node = ["20", "prefix:20.1", "stable", "ref:main", "20.11.1"]
+node = ["20", "prefix:20.1", "stable", "exact", "ref:main", "20.11.1", "sub-1:latest"]
 shellcheck = "latest"
 
 [tool_alias.node.versions]
 stable = "prefix:20.1"
+exact = "20.11.1"
 EOF
 (
   cd unconfirmed || exit 1
-  # A source reference and an exact pin name what they install.
+  # A source reference and an exact pin name what they install, also through an
+  # alias.
   assert "mise status --json 2>/dev/null | jq -c '[.tools[] | select(.name != \"jq\") | [.request, .version, .resolved]]'" \
-    '[["20","20",false],["prefix:20.1","prefix:20.1",false],["stable","stable",false],["ref:main","ref:main",true],["20.11.1","20.11.1",true],["latest","latest",false]]'
+    '[["20","20",false],["prefix:20.1","prefix:20.1",false],["stable","stable",false],["exact","20.11.1",true],["ref:main","ref:main",true],["20.11.1","20.11.1",true],["sub-1:latest","sub-1:latest",false],["latest","latest",false]]'
   assert_contains "mise status 2>/dev/null" "node        20  not resolved offline"
   # Once the version list is cached, the backend picks from it.
   mise ls-remote node >/dev/null

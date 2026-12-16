@@ -98,6 +98,9 @@ pub struct ToolVersion {
     /// A lazy request left unresolved because nothing is installed: `version` is
     /// the request itself, not a release, so nothing may record or compare it as one.
     deferred: bool,
+    /// An offline resolve that looked nothing up handed back what it was given: `latest`, a
+    /// prefix such as `20`, a channel. `version` is then not a release anything confirmed.
+    unconfirmed: bool,
     pub lock_platforms: LockPlatforms,
     /// `lock_platforms` as mise.lock recorded it, before this run added to it
     lockfile_platforms: LockPlatforms,
@@ -246,6 +249,7 @@ impl ToolVersion {
             locked: false,
             resolved_from_lockfile: false,
             deferred: false,
+            unconfirmed: false,
             lock_platforms: Default::default(),
             lockfile_platforms: Default::default(),
             lock_unsupported_platforms: Default::default(),
@@ -663,6 +667,17 @@ impl ToolVersion {
     /// Whether this is a lazy request left unresolved, so `version` only echoes it.
     pub fn is_deferred(&self) -> bool {
         self.deferred
+    }
+
+    fn into_unconfirmed(mut self) -> Self {
+        self.unconfirmed = true;
+        self
+    }
+
+    /// Whether an offline resolve handed back its input without looking anything up, so
+    /// `version` names no release that anything confirmed.
+    pub fn is_unconfirmed(&self) -> bool {
+        self.unconfirmed
     }
 
     pub(crate) fn request_pinned_this_version(&self) -> bool {
@@ -1241,6 +1256,7 @@ impl ToolVersion {
         };
 
         let build = |v| Ok(Self::new(request.clone(), v));
+        let unconfirmed = |v| Ok(Self::new(request.clone(), v).into_unconfirmed());
 
         if v.matches('.').count() >= 2 {
             // Fully-qualified requests can return through several offline and
@@ -1293,7 +1309,7 @@ impl ToolVersion {
                 }
             }
             if opts.offline {
-                return build(v);
+                return unconfirmed(v);
             }
             if is_offline && backend.requires_concrete_channel_version(&v) {
                 let err = crate::errors::Error::RequiredChannelResolution {
@@ -1311,7 +1327,7 @@ impl ToolVersion {
         if let Some(plugin) = backend.plugin()
             && !plugin.is_installed()
         {
-            return build(v);
+            return unconfirmed(v);
         }
 
         if v == "latest" {
@@ -1362,7 +1378,7 @@ impl ToolVersion {
             // any installed pathname so it's safe. Global MISE_OFFLINE keeps
             // the original error to avoid surprising upgrade/outdated callers.
             if opts.offline {
-                return build(v);
+                return unconfirmed(v);
             }
             return Err(Self::no_versions_found(
                 config,
@@ -1489,9 +1505,18 @@ impl ToolVersion {
                 }
             }
         }
-        // When OFFLINE, skip ALL remote version fetching regardless of version format
+        // When OFFLINE, skip ALL remote version fetching regardless of version format. A version
+        // that names a release by the rule prefer-offline commands use below (`1.7.1`) is that
+        // release; anything else (`20`, a channel) is only the request handed back.
         if is_offline {
-            return build(v);
+            let names_itself = (v.matches('.').count() >= 2
+                && backend.dotted_version_names_a_release(&v))
+                || backend.is_exact_version(&v);
+            return if names_itself {
+                build(v)
+            } else {
+                unconfirmed(v)
+            };
         }
         // In prefer-offline mode (hook-env, activate, exec), skip remote version
         // fetching for fully-qualified versions (e.g. "2.3.2") that aren't installed.
@@ -1670,7 +1695,7 @@ impl ToolVersion {
             // (`get_versions_needed_by_tracked_configs`) over-protect by
             // keeping all installed versions of this backend.
             let version = request.version();
-            return Ok(Self::new(request, version));
+            return Ok(Self::new(request, version).into_unconfirmed());
         }
         let v = resolve_sub_base(
             config,
@@ -1711,7 +1736,7 @@ impl ToolVersion {
             return Ok(Self::from_installed(request, v.to_string()));
         }
         if opts.offline {
-            return Ok(Self::new(request, prefix.to_string()));
+            return Ok(Self::new(request, prefix.to_string()).into_unconfirmed());
         }
         let selection_opts = request.options();
         if let Some(v) = Box::pin(backend::resolve_from_versions_index(
