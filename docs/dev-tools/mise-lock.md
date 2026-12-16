@@ -169,6 +169,14 @@ The next lock-aware command moves existing subproject lockfiles into the root
 lockfile. Root entries win on conflicts, entries found only in a subproject are
 kept, and the migrated subproject lockfiles and their sidecars are removed.
 
+A checkout can leave some config roots out, for example with
+`git sparse-checkout`. mise cannot see what those projects request, so it
+removes nothing from the root lockfiles while a directory listed in
+`config_roots` is missing, or while a Git sparse checkout leaves out the config
+or task files of a project that `config_roots` matches. Versions that the
+checked-out projects no longer request stay too, until `mise lock` runs in a
+full checkout.
+
 While the setting is unset, mise keeps a lockfile next to each subproject's
 config. From mise 2026.12.0, monorepos that leave it unset and have `mise*.lock`
 files get a warning, and from 2027.6.0 the unset default is root lockfiles.

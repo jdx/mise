@@ -2782,6 +2782,22 @@ impl Lockfile {
         }
     }
 
+    /// Order `short`'s entries as `previous` had them, followed by the ones it
+    /// did not have. Restoring entries would otherwise move them, rewriting a
+    /// lockfile whose content did not change.
+    pub fn follow_entry_order(&mut self, previous: &Lockfile, short: &str) {
+        let key = crate::toolset::install_state::state_short(short);
+        let (Some(old), Some(entries)) = (previous.tools_for(short), self.tools.get_mut(&*key))
+        else {
+            return;
+        };
+        entries.sort_by_key(|entry| {
+            old.iter()
+                .position(|o| o.version == entry.version && o.options == entry.options)
+                .unwrap_or(old.len())
+        });
+    }
+
     /// Generation dropped the shared package records that the conda_deps of `platforms`, an
     /// entry's restored platforms, name along with them, so bring them back from `previous`.
     /// Only the missing ones: a record this run wrote for the same package file was resolved
