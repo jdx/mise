@@ -803,16 +803,25 @@ impl Builder {
         tv: &ToolVersion,
         mount_point: &str,
     ) -> Option<bool> {
-        let install_path = tv.install_path();
-        if !install_path.is_dir() {
+        // An incomplete install left on disk counts as not installed: the
+        // cached layer is better than packaging it.
+        if !backend.is_version_installed(&self.cfg, tv, true) {
             return Some(false);
         }
         let tool_root = tool_in_image_path(mount_point, tv);
-        let install_path = crate::file::canonicalize_or_self(&install_path);
+        let cached = cached_tool_path_entries(remote, &tool_root);
+        // In an image from before the fix, both directories may be a bun
+        // layer's, whose `node_modules/.bin` holds every dependency's
+        // executables. The same PATH from the install here (a `mise link`ed
+        // project, say) doesn't show that the files match, so rebuild.
+        if lists_both_npm_bin_dirs(&cached, &tool_root) && image_predates_npm_path_fix(remote) {
+            return None;
+        }
+        let install_path = crate::file::canonicalize_or_self(&tv.install_path());
         let local = self
             .in_image_bin_paths(backend, tv, &install_path, &tool_root)
             .await;
-        (cached_tool_path_entries(remote, &tool_root) == local).then_some(true)
+        (cached == local).then_some(true)
     }
 
     /// The backend's bin paths for a tool installed here, rebased from the host
@@ -1969,12 +1978,18 @@ fn mise_version_numbers(version: &str) -> Option<Vec<u64>> {
 /// `bin/` lists only `node_modules/.bin`, like an embedded aube layer, and
 /// keeps it.
 fn uninstalled_npm_path_entries(entries: Vec<String>, tool_root: &str) -> Vec<String> {
-    let bin_dir = format!("{tool_root}/bin");
-    if entries.contains(&bin_dir) && entries.contains(&format!("{tool_root}/node_modules/.bin")) {
-        vec![bin_dir]
+    if lists_both_npm_bin_dirs(&entries, tool_root) {
+        vec![format!("{tool_root}/bin")]
     } else {
         entries
     }
+}
+
+/// Whether an npm tool's PATH entries list both its `node_modules/.bin` and
+/// its `bin/`, the layout an older mise gave a bun global install.
+fn lists_both_npm_bin_dirs(entries: &[String], tool_root: &str) -> bool {
+    entries.contains(&format!("{tool_root}/bin"))
+        && entries.contains(&format!("{tool_root}/node_modules/.bin"))
 }
 
 /// Recover the PATH entries that described a reused tool in the cache image.

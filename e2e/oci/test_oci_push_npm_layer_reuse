@@ -93,3 +93,19 @@ assert_contains "mise oci push --from scratch --no-mise --cache-from $REGISTRY/e
   "2 tool layer(s) reused from previous image"
 v5_path="$(image_path "$REGISTRY/e2e/npm:v5")"
 assert_contains "echo $v5_path" "npm-argon2/0.44.0/node_modules/.bin"
+
+# A `mise link`ed project with both directories gives the same PATH as the
+# older bun layer, but its files differ, so that layer is rebuilt from it.
+linked="$HOME/linked-argon2"
+mkdir -p "$linked/bin" "$linked/node_modules/.bin"
+printf '#!/bin/sh\necho linked\n' >"$linked/bin/argon2-linked"
+chmod +x "$linked/bin/argon2-linked"
+assert_succeed "mise link npm:argon2@0.44.0 '$linked'"
+mise x crane@latest -- crane mutate --insecure \
+  --env "PATH=$argon2_root/node_modules/.bin:$argon2_root/bin:${v1_path#*npm-argon2/0.44.0/bin:}" \
+  --label dev.mise.version=2026.12.10 \
+  -t "$REGISTRY/e2e/npm:old-both" "$REGISTRY/e2e/npm:v1" >/dev/null
+assert_contains "mise oci push --from scratch --no-mise --cache-from $REGISTRY/e2e/npm:old-both $REGISTRY/e2e/npm:v6" \
+  "1 tool layer(s) reused from previous image"
+v6_path="$(image_path "$REGISTRY/e2e/npm:v6")"
+assert_contains "echo $v6_path" "npm-argon2/0.44.0/node_modules/.bin"
