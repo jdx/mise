@@ -62,7 +62,11 @@ async fn run(name: &str, phase: &str) -> Result<()> {
     vfox.set_url_rewriter(crate::http::apply_url_replacements);
     vfox.set_http_headers_resolver(crate::http::rewritten_request_netrc_headers);
     let plugin = vfox
-        .get_sdk(name)
+        .get_sdk(
+            dir.file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| eyre::eyre!("invalid plugin directory for {name}"))?,
+        )
         .wrap_err_with(|| format!("loading dependency upgrade plugin {name}"))?;
     let input = serde_json::from_reader(std::io::stdin().lock())?;
     match phase {
