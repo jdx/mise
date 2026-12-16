@@ -22,11 +22,13 @@ use base64::Engine as _;
 use miette::miette;
 
 use crate::backend::npm_registry;
-use crate::config::Settings;
+use crate::config::{Config, Settings};
 use crate::github::sigstore::{Attestation, verify_forge_attestation_sources_for_sha512};
 use crate::http::HTTP;
 
 pub(crate) struct NpmProvenanceVerifier {
+    /// The config the install runs under, whose `[env]` picks the registry.
+    config: Arc<Config>,
     package: String,
     /// The repository `mise.lock` pins the package to, if it does.
     pinned: Option<String>,
@@ -34,8 +36,9 @@ pub(crate) struct NpmProvenanceVerifier {
 }
 
 impl NpmProvenanceVerifier {
-    pub(crate) fn new(package: &str, pinned: Option<&str>) -> Arc<Self> {
+    pub(crate) fn new(config: &Arc<Config>, package: &str, pinned: Option<&str>) -> Arc<Self> {
         Arc::new(Self {
+            config: config.clone(),
             package: package.to_string(),
             pinned: pinned.map(str::to_string),
             verified: Mutex::new(None),
@@ -54,6 +57,7 @@ impl InstallProvenanceVerifier for NpmProvenanceVerifier {
         Box::pin(async move {
             for subject in packages.iter().filter(|s| s.name == self.package) {
                 let repository = verify_package(
+                    &self.config,
                     &subject.name,
                     &subject.version,
                     subject.integrity.as_deref(),
@@ -142,12 +146,13 @@ fn unverified(
 /// tool's package against the integrity of the graph it records, which an
 /// install of that graph then holds the tarball to.
 pub(crate) async fn verify_package(
+    config: &Arc<Config>,
     name: &str,
     version: &str,
     integrity: Option<&str>,
     pinned: Option<&str>,
 ) -> eyre::Result<Option<String>> {
-    let registry = npm_registry::package_registry(name);
+    let registry = npm_registry::package_registry(config, name).await?;
     let public = npm_registry::is_public_registry(&registry);
     // Another registry is asked only when it is listed as a mirror of the
     // public one, or when the lockfile pins a repository: that install fails
@@ -170,7 +175,7 @@ pub(crate) async fn verify_package(
     let fetched = if public {
         HTTP.get_text(&url).await
     } else {
-        npm_registry::get_text_for_package(name, &url).await
+        npm_registry::get_text_for_package(config, name, &url).await
     };
     let body = match fetched {
         Ok(body) => body,

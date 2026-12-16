@@ -204,7 +204,10 @@ pub(crate) async fn prepare_install(config: &Arc<Config>, tv: &ToolVersion) -> R
                 &previous,
                 &[(tv.ba().clone(), tv.clone())],
                 &platforms,
-                Retained::unselected(),
+                Retained {
+                    config: Some(config),
+                    ..Retained::unselected()
+                },
                 PlatformSelection::Default,
                 1,
                 &[],
@@ -819,6 +822,10 @@ pub struct Retained<'a> {
     /// revision 5 a package whose pins disagree keeps its old entries, since
     /// the conflict cannot be recorded apart from them.
     pub lockfile_version: Option<u32>,
+    /// The config the resolution runs under: its `[env]` picks the npm registry
+    /// a dependency graph is resolved against. `None` is the config of the
+    /// directory mise runs in, as `mise lock` resolves.
+    pub config: Option<&'a Arc<Config>>,
 }
 
 static NONE_WITHHELD: BTreeSet<String> = BTreeSet::new();
@@ -831,6 +838,7 @@ impl Retained<'static> {
             withheld: &NONE_WITHHELD,
             task_file_skipped: false,
             lockfile_version: None,
+            config: None,
         }
     }
 
@@ -841,6 +849,7 @@ impl Retained<'static> {
             withheld: &NONE_WITHHELD,
             task_file_skipped: false,
             lockfile_version: None,
+            config: None,
         }
     }
 }
@@ -1553,7 +1562,12 @@ pub async fn generate(
             !unpinnable.iter().any(|skipped| *skipped == short)
         })
         .collect_vec();
+    let aube_config = match retained.config {
+        Some(config) => config.clone(),
+        None => crate::config::Config::get().await?,
+    };
     Box::pin(populate_aube_locks(
+        &aube_config,
         &mut candidate,
         &aube_tools,
         Some(report.as_ref()),
@@ -1577,6 +1591,7 @@ pub fn tools_on_platforms(tools: &[Tool], platforms: &[Platform]) -> Vec<Tool> {
 }
 
 pub async fn populate_aube_locks(
+    config: &Arc<crate::config::Config>,
     lockfile: &mut Lockfile,
     tools: &[Tool],
     report: Option<&dyn crate::ui::progress_report::SingleReport>,
@@ -1653,7 +1668,7 @@ pub async fn populate_aube_locks(
         if let Some(report) = report {
             report.set_message(format!("{}@{} dependencies", ba.short, tv.version));
         }
-        let graph = npm.resolve_aube_lock(tv).await?;
+        let graph = npm.resolve_aube_lock(config, tv).await?;
         lockfile.set_aube_lock(&ba.short, &tv.version, &backend_name, &options, graph)?;
     }
     Ok(())
@@ -1666,7 +1681,11 @@ pub async fn populate_aube_locks(
 /// what an install of that graph fetches. An entry that already names a
 /// repository keeps it: an install verifies against that pin. Entries of a
 /// package whose pins disagree are left as they are, as locking leaves them.
-pub async fn record_npm_provenance(lockfile: &mut Lockfile, tools: &[Tool]) -> Result<()> {
+pub async fn record_npm_provenance(
+    config: &Arc<Config>,
+    lockfile: &mut Lockfile,
+    tools: &[Tool],
+) -> Result<()> {
     if lockfile.lockfile_version() < super::PACKAGE_PROVENANCE_LOCKFILE_VERSION
         || !crate::backend::npm::NPMBackend::uses_embedded_aube()
     {
@@ -1704,7 +1723,7 @@ pub async fn record_npm_provenance(lockfile: &mut Lockfile, tools: &[Tool]) -> R
         };
         let npm = crate::backend::npm::NPMBackend::from_arg(ba.clone());
         entry.provenance = npm
-            .aube_lock_provenance(tv, graph.load()?)
+            .aube_lock_provenance(config, tv, graph.load()?)
             .await
             .map_err(|e| e.wrap_err(format!("{short}@{}", tv.version)))?;
     }
@@ -2873,6 +2892,7 @@ mod tests {
                 withheld: &BTreeSet::from(["other".to_string()]),
                 task_file_skipped: false,
                 lockfile_version: None,
+                config: None,
             },
             PlatformSelection::Default,
             1,
@@ -4424,6 +4444,7 @@ mod tests {
                     withheld: &BTreeSet::new(),
                     task_file_skipped: false,
                     lockfile_version: None,
+                    config: None,
                 },
                 selection,
                 1,

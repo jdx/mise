@@ -183,7 +183,9 @@ async fn search_backend_registry(
     }
     // Results depend on which registry is configured, not just the query
     let registry = match backend_type {
-        BackendType::Npm => npm_registry::search_registry(query),
+        BackendType::Npm => npm_registry::search_registry(query)
+            .await
+            .unwrap_or_default(),
         BackendType::Dotnet => settings.dotnet.registry_url.clone(),
         _ => String::new(),
     };

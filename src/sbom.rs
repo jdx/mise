@@ -202,7 +202,7 @@ impl Bom {
         if backend.get_type() == BackendType::Core {
             asked.version = plain_core_version(&backend.tool_name(), &tv.version).to_string();
         }
-        let queries = audit::advisory_queries(backend, &asked).await;
+        let queries = audit::advisory_queries(config, backend, &asked).await;
         let mut release = tv.clone();
         release.strip_install_path_identity();
         let release_tag = match repository(&queries) {

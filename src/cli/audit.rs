@@ -167,10 +167,6 @@ impl Audit {
             .iter()
             .map(|(ba, request)| format!("{ba}@{}", request.version()))
             .collect::<IndexSet<_>>();
-        let items = items
-            .into_iter()
-            .map(|(backend, tv, _)| (backend, tv))
-            .collect();
         let report = audit::scan(items).await?;
         let format = match self.format {
             _ if self.json => AuditFormat::Json,

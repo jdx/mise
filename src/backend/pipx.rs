@@ -604,7 +604,11 @@ impl Backend for PIPXBackend {
     /// A package from another index than PyPI is not the PyPI package of the
     /// same name, so it has no known advisory source. A git install is looked
     /// up by its repository either way.
-    async fn advisory_queries(&self, tv: &ToolVersion) -> Vec<crate::audit::AdvisoryQuery> {
+    async fn advisory_queries(
+        &self,
+        _config: &Arc<Config>,
+        tv: &ToolVersion,
+    ) -> Vec<crate::audit::AdvisoryQuery> {
         let Ok(config) = Config::get().await else {
             return vec![];
         };

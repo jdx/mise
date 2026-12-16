@@ -20,7 +20,7 @@ use url::Url;
 use crate::args::BackendArg;
 use crate::backend::ABackend;
 use crate::backend::backend_type::BackendType;
-use crate::config::Settings;
+use crate::config::{Config, Settings};
 use crate::toolset::{ToolSource, ToolVersion};
 
 pub mod sarif;
@@ -428,24 +428,28 @@ fn display_name(backend: &ABackend) -> String {
 /// The OSV lookups for a resolved tool version, which also say what it is
 /// released as: `mise sbom` identifies tools by them. Empty for a version that
 /// is no release, or a tool with no advisory source.
-pub async fn advisory_queries(backend: &ABackend, tv: &ToolVersion) -> Vec<AdvisoryQuery> {
+pub async fn advisory_queries(
+    config: &Arc<Config>,
+    backend: &ABackend,
+    tv: &ToolVersion,
+) -> Vec<AdvisoryQuery> {
     // An installed version can be named by its install directory, such as
     // `4.17.15~aube~<digest>` for an npm package locked with its graph.
     // OSV knows the release.
     let mut release = tv.clone();
     release.strip_install_path_identity();
     if is_release(&release.version) {
-        backend.advisory_queries(&release).await
+        backend.advisory_queries(config, &release).await
     } else {
         vec![]
     }
 }
 
 /// Looks up every tool version in `items` in OSV, each with the backend it
-/// resolved to. A tool version listed twice is looked up once, unless its
+/// resolved to and the config that asks for it. A tool version listed twice is looked up once, unless its
 /// entries have different advisory sources (one from a GitHub Enterprise
 /// `api_url`, one from public GitHub).
-pub async fn scan(items: Vec<(ABackend, ToolVersion)>) -> Result<Report> {
+pub async fn scan(items: Vec<(ABackend, ToolVersion, Arc<Config>)>) -> Result<Report> {
     ensure!(
         !mise_util::network::offline(&Settings::get()),
         "checking for vulnerabilities needs OSV.dev, but offline mode is enabled"
@@ -455,9 +459,9 @@ pub async fn scan(items: Vec<(ABackend, ToolVersion)>) -> Result<Report> {
     // Each item's index in `planned`, or None when it is not looked up.
     let mut item_plan = vec![];
     let mut listed = HashMap::new();
-    for (backend, tv) in items {
+    for (backend, tv, config) in items {
         // The report keeps the version's name as it was given.
-        let queries = advisory_queries(&backend, &tv).await;
+        let queries = advisory_queries(&config, &backend, &tv).await;
         let source = tv.request.source().clone();
         let requested = tv.request.ba().clone();
         let requested_version = tv.request.version();

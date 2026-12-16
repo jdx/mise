@@ -1375,10 +1375,22 @@ impl Backend for NPMBackend {
 
     /// A package `.npmrc` routes to another registry is not the public npm
     /// package of the same name, so it has no known advisory source.
-    async fn advisory_queries(&self, tv: &ToolVersion) -> Vec<crate::audit::AdvisoryQuery> {
+    async fn advisory_queries(
+        &self,
+        config: &Arc<Config>,
+        tv: &ToolVersion,
+    ) -> Vec<crate::audit::AdvisoryQuery> {
         let name = self.tool_name();
-        if !npm_registry::is_public_registry(&npm_registry::package_registry(&name)) {
-            return vec![];
+        // `config` is the one asking for the version, whose `[env]` can name
+        // another registry than the current directory's in a monorepo.
+        match npm_registry::package_registry(config, &name).await {
+            Ok(registry) if npm_registry::is_public_registry(&registry) => {}
+            Ok(_) => return vec![],
+            // The name is not sent to OSV without knowing it is a public one.
+            Err(err) => {
+                warn!("not checking npm:{name}, its registry could not be read: {err:#}");
+                return vec![];
+            }
         }
         crate::audit::queries_for(&self.get_type(), &name, &tv.version)
     }
@@ -1453,7 +1465,7 @@ impl Backend for NPMBackend {
                 .collect::<BTreeMap<_, _>>();
             return Ok(Some(crate::hash::hash_to_str(&(env, npmrcs))));
         }
-        let registry = npm_registry::package_registry(&self.tool_name());
+        let registry = npm_registry::package_registry(config, &self.tool_name()).await?;
         Ok((!npm_registry::is_public_registry(&registry)).then_some(registry))
     }
 
@@ -1503,7 +1515,7 @@ impl Backend for NPMBackend {
         // for version metadata. User .npmrc and NPM_CONFIG_* registry/auth
         // settings still apply via aube-registry's config loader.
         timeout::run_with_timeout_async(
-            async || npm_registry::list_versions(&self.tool_name()).await,
+            async || npm_registry::list_versions(config, &self.tool_name()).await,
             Settings::get().fetch_remote_versions_timeout(),
         )
         .await
@@ -1613,7 +1625,7 @@ impl Backend for NPMBackend {
                             if Settings::get().npm.shell_out {
                                 return this.latest_dist_tag_npm_view(config).await;
                             }
-                            npm_registry::latest_dist_tag(&this.tool_name()).await
+                            npm_registry::latest_dist_tag(config, &this.tool_name()).await
                         },
                         |_| !may_be_stale || !fetched.load(std::sync::atomic::Ordering::Relaxed),
                     )
@@ -1689,7 +1701,7 @@ impl Backend for NPMBackend {
             && (source_lockfile_version.is_some_and(|v| v >= 2)
                 || Self::aube_lock_creation_enabled(&ctx.config, &tv)?)
         {
-            tv.aube_lock = Some(self.resolve_aube_lock(&tv).await?);
+            tv.aube_lock = Some(self.resolve_aube_lock(&ctx.config, &tv).await?);
         }
         if let Some(lock) = &tv.aube_lock {
             let lock = if !ctx.locked && lock.load().is_err() {
@@ -1820,7 +1832,7 @@ impl Backend for NPMBackend {
         match package_manager {
             NpmPackageManager::Auto => unreachable!("auto package manager should be resolved"),
             NpmPackageManager::Aube => {
-                let verifier = self.provenance_verifier(&tv);
+                let verifier = self.provenance_verifier(&ctx.config, &tv);
                 let install_path = tv.install_path();
                 let receipt = bound_node_receipt(&install_path);
                 if receipt.exists() {
@@ -2229,7 +2241,8 @@ impl NPMBackend {
         let archive = download_dir.join("package.tgz");
         ctx.pr
             .set_message(format!("download {}@{}", self.tool_name(), tv.version));
-        npm_registry::download_tarball(&self.tool_name(), &tv.version, &archive).await?;
+        npm_registry::download_tarball(&ctx.config, &self.tool_name(), &tv.version, &archive)
+            .await?;
         ctx.pr
             .set_message(format!("verify {}@{}", self.tool_name(), tv.version));
         crate::hash::ensure_checksum(&archive, digest, Some(ctx.pr.as_ref()), algorithm)?;
@@ -2279,6 +2292,7 @@ impl NPMBackend {
     /// package that publishes no provenance.
     pub(crate) async fn aube_lock_provenance(
         &self,
+        config: &Arc<Config>,
         tv: &ToolVersion,
         lock: &crate::lockfile::AubeLock,
     ) -> Result<Option<PackageProvenance>> {
@@ -2290,6 +2304,7 @@ impl NPMBackend {
             return Ok(None);
         };
         let repository = crate::backend::npm_provenance::verify_package(
+            config,
             &name,
             &tv.version,
             Some(integrity),
@@ -2917,9 +2932,14 @@ impl NPMBackend {
 
     /// The verifier for an install with provenance on, pinned to the
     /// repository the lockfile records for the tool.
-    fn provenance_verifier(&self, tv: &ToolVersion) -> Option<Arc<NpmProvenanceVerifier>> {
+    fn provenance_verifier(
+        &self,
+        config: &Arc<Config>,
+        tv: &ToolVersion,
+    ) -> Option<Arc<NpmProvenanceVerifier>> {
         Self::provenance_enabled().then(|| {
             NpmProvenanceVerifier::new(
+                config,
                 &self.tool_name(),
                 tv.npm_provenance.as_ref().map(|p| p.repository.as_str()),
             )
@@ -2997,9 +3017,12 @@ impl NPMBackend {
                 verifier,
             );
             install_options.runtime = self.aube_embed_runtime(ctx, bound_node).await;
-            let install = aube::embed::install_with_overrides(
-                install_options,
-                Self::aube_embed_install_overrides(),
+            let install = aube::embed::scope_env(
+                npm_registry::scoped_env(&ctx.config).await?,
+                aube::embed::install_with_overrides(
+                    install_options,
+                    Self::aube_embed_install_overrides(),
+                ),
             );
             tokio::pin!(install);
             let mut progress = AubeProgress::default();
@@ -3057,11 +3080,14 @@ impl NPMBackend {
         // the registry takes.
         ctx.pr.set_message("checking package".into());
         let package = package.to_string();
-        let install = aube::embed::add_with_overrides(
-            &install_path,
-            std::slice::from_ref(&package),
-            opts,
-            Self::aube_embed_install_overrides(),
+        let install = aube::embed::scope_env(
+            npm_registry::scoped_env(&ctx.config).await?,
+            aube::embed::add_with_overrides(
+                &install_path,
+                std::slice::from_ref(&package),
+                opts,
+                Self::aube_embed_install_overrides(),
+            ),
         );
         tokio::pin!(install);
         // Drain events alongside the install rather than after it: the
@@ -3396,6 +3422,7 @@ impl NPMBackend {
 
     pub(crate) async fn resolve_aube_lock(
         &self,
+        config: &Arc<Config>,
         tv: &ToolVersion,
     ) -> Result<crate::lockfile::GraphRef<crate::lockfile::AubeLock>> {
         if is_tarball_spec(&self.tool_name()) {
@@ -3435,9 +3462,15 @@ impl NPMBackend {
             .with_prompt_decision_handler(Arc::new(AubePromptHandler {
                 yes: Settings::cli_yes(),
             }));
-        aube::embed::install_with_overrides(install_options, Self::aube_embed_install_overrides())
-            .await
-            .map_err(|error| self.format_aube_install_error(error))?;
+        aube::embed::scope_env(
+            npm_registry::scoped_env(config).await?,
+            aube::embed::install_with_overrides(
+                install_options,
+                Self::aube_embed_install_overrides(),
+            ),
+        )
+        .await
+        .map_err(|error| self.format_aube_install_error(error))?;
         // aube resolved the git source by the URL of the request, and wrote it
         // into the graph and left it in the project. Both are committed beside
         // the lockfile, so they are kept without the URL's credentials; an

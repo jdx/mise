@@ -78,6 +78,8 @@ pub(super) struct FixedAdvisory {
 
 /// The tool versions a toolset resolves, in the order it lists them.
 struct Snapshot {
+    /// The config the versions were resolved from.
+    config: Arc<Config>,
     items: Vec<(ABackend, ToolVersion)>,
 }
 
@@ -94,6 +96,7 @@ impl Snapshot {
         let ts = builder.build(config).await?;
         let root = canonical(root);
         Ok(Self {
+            config: config.clone(),
             items: ts
                 .list_current_versions()
                 .into_iter()
@@ -1034,7 +1037,7 @@ async fn fixed_advisories(
                     .iter()
                     .any(|c| c.name == tool_name(tv) && keep(c, &tv.version))
             })
-            .cloned()
+            .map(|(backend, tv)| (backend.clone(), tv.clone(), snapshot.config.clone()))
             .collect_vec()
     };
     let old = pick(before, &|c, v| c.from.iter().any(|f| f == v));
