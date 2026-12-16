@@ -24,6 +24,14 @@ class Publication(unittest.TestCase):
         with self.assertRaises(ValueError):
             publish.branch_prs("mise/deps/docker", "other")
 
+    @patch.object(publish.subprocess, "check_output")
+    def test_empty_body_is_unmanaged(self, gh):
+        gh.return_value = json.dumps(
+            [{"isCrossRepository": False, "body": None, "headRefOid": "old"}]
+        )
+        with self.assertRaisesRegex(ValueError, "unmanaged"):
+            publish.branch_prs("mise/deps/docker", "old")
+
     def test_file_boundaries(self):
         for group, path in [
             ("cargo-jdx", "crates/vfox/Cargo.toml"),

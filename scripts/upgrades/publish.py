@@ -51,7 +51,7 @@ def branch_prs(branch, old):
     # --head can match a fork with the same branch name. Only a PR
     # from this repository represents the ref we would update.
     prs = [pr for pr in prs if not pr["isCrossRepository"]]
-    if any(MARKER not in pr["body"] or pr["headRefOid"] != old for pr in prs):
+    if any(MARKER not in (pr["body"] or "") or pr["headRefOid"] != old for pr in prs):
         raise ValueError(f"unmanaged or changed PR for {branch}")
     return prs
 
