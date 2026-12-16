@@ -92,6 +92,9 @@ struct ReusedLayer {
     digest: String,
     size: u64,
     diff_id: String,
+    /// The cached PATH was checked against the tool installed here when the
+    /// layer was chosen (npm tools only), so it is used as is.
+    path_checked_locally: bool,
 }
 
 /// Index a remote image's tool layers by their reuse cache key. Layers
@@ -126,6 +129,7 @@ fn build_reuse_index(remote: &registry::RemoteImage) -> IndexMap<ReuseKey, Reuse
                 digest: layer.digest.clone(),
                 size: layer.size,
                 diff_id: diff_id.clone(),
+                path_checked_locally: false,
             },
         );
     }
@@ -328,7 +332,10 @@ impl Builder {
                 (Some(reused), Some(remote)) if backend.get_type() == BackendType::Npm => self
                     .npm_layer_reusable(remote, backend.as_ref(), tv, &mount_point)
                     .await
-                    .then_some(reused),
+                    .map(|path_checked_locally| ReusedLayer {
+                        path_checked_locally,
+                        ..reused
+                    }),
                 (reused, _) => reused,
             };
             tool_reuse.push(reused);
@@ -785,23 +792,27 @@ impl Builder {
     /// PATH than the cache image lists, the layer is rebuilt from the local
     /// install, and its files and PATH come from the same layout. A tool that
     /// isn't installed here can only be reused as cached.
+    ///
+    /// `None` when the layer must be rebuilt; otherwise whether its PATH was
+    /// checked against a local install, which the PATH step relies on rather
+    /// than looking at the host again.
     async fn npm_layer_reusable(
         &self,
         remote: &registry::RemoteImage,
         backend: &dyn crate::backend::Backend,
         tv: &ToolVersion,
         mount_point: &str,
-    ) -> bool {
+    ) -> Option<bool> {
         let install_path = tv.install_path();
         if !install_path.is_dir() {
-            return true;
+            return Some(false);
         }
         let tool_root = tool_in_image_path(mount_point, tv);
         let install_path = crate::file::canonicalize_or_self(&install_path);
         let local = self
             .in_image_bin_paths(backend, tv, &install_path, &tool_root)
             .await;
-        cached_tool_path_entries(remote, &tool_root) == local
+        (cached_tool_path_entries(remote, &tool_root) == local).then_some(true)
     }
 
     /// The backend's bin paths for a tool installed here, rebased from the host
@@ -988,18 +999,18 @@ impl Builder {
         for (i, (backend, tv)) in versions.iter().enumerate() {
             let install_path = crate::file::canonicalize_or_self(&tv.install_path());
             let in_image_tool_root = tool_in_image_path(mount_point, tv);
-            if tool_reuse[i].is_some() {
+            if let Some(reused) = &tool_reuse[i] {
                 let cached_entries = self
                     .opts
                     .reuse_from
                     .as_ref()
                     .map(|remote| cached_tool_path_entries(remote, &in_image_tool_root))
                     .unwrap_or_default();
-                // A reused npm layer of a tool installed here has the PATH the
-                // backend gives (`npm_layer_reusable`); one that isn't installed
-                // here can only be judged by its cached PATH.
+                // A reused npm layer chosen against the tool installed here has
+                // the PATH the backend gives (`npm_layer_reusable`); one chosen
+                // without it can only be judged by its cached PATH.
                 let cached_entries = if backend.get_type() == BackendType::Npm
-                    && !tv.install_path().is_dir()
+                    && !reused.path_checked_locally
                     && self
                         .opts
                         .reuse_from
