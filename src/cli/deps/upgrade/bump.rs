@@ -1,0 +1,396 @@
+//! Plan edits against the original bytes. The lockfile resolver still owns
+//! dependency selection, including features, peers and workspace links.
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+use eyre::{Result, WrapErr, bail};
+use futures_util::{StreamExt, TryStreamExt, stream};
+use semver::{Version, VersionReq};
+use serde::Serialize;
+use serde_json::value::RawValue;
+use toml_edit::{Document, Item, TableLike};
+
+use super::{Config, ProjectLock};
+use crate::backend::{crates_io_versions, npm_package_versions};
+use crate::task::workspace::{WorkspaceProvider, cargo::CargoWorkspaceProvider};
+
+#[derive(Debug)]
+struct Requirement {
+    name: String,
+    current: String,
+    span: Range<usize>,
+}
+
+fn cargo_requirements(text: &str) -> Result<Vec<Requirement>> {
+    let doc = Document::parse(text)?;
+    let root = doc.as_table();
+    let mut requirements = vec![];
+    let mut aliases = BTreeMap::<String, BTreeSet<String>>::new();
+    let tables = std::iter::once(root as &dyn TableLike)
+        .chain(root.get("workspace").and_then(Item::as_table_like))
+        .chain(
+            root.get("target")
+                .and_then(Item::as_table_like)
+                .into_iter()
+                .flat_map(|t| t.iter().filter_map(|(_, v)| v.as_table_like())),
+        );
+    for table in tables {
+        for section in ["dependencies", "build-dependencies", "dev-dependencies"] {
+            let Some(deps) = table.get(section).and_then(Item::as_table_like) else {
+                continue;
+            };
+            for (alias, value) in deps.iter() {
+                if ["git", "path", "registry", "registry-index", "workspace"]
+                    .iter()
+                    .any(|key| value.get(key).is_some())
+                {
+                    continue;
+                }
+                let name = value.get("package").and_then(Item::as_str).unwrap_or(alias);
+                aliases.entry(name.into()).or_default().insert(alias.into());
+                let version = value.get("version").unwrap_or(value);
+                if let (Some(current), Some(span)) = (version.as_str(), version.span()) {
+                    requirements.push(Requirement {
+                        name: name.into(),
+                        current: current.into(),
+                        span,
+                    });
+                }
+            }
+        }
+    }
+    // Cargo forbids resolving two aliases to the same package version.
+    // Keep intentional parallel release lines such as tera and tera1.
+    requirements.retain(|dep| aliases[&dep.name].len() == 1);
+    Ok(requirements)
+}
+
+fn npm_requirements(text: &str) -> Result<Vec<Requirement>> {
+    let doc: BTreeMap<String, &RawValue> = serde_json::from_str(text)?;
+    let mut requirements = vec![];
+    for section in [
+        "dependencies",
+        "devDependencies",
+        "optionalDependencies",
+        "resolutions",
+        "overrides",
+    ] {
+        let Some(deps) = doc.get(section) else {
+            continue;
+        };
+        let values: BTreeMap<String, &RawValue> = serde_json::from_str(deps.get())?;
+        for (name, raw) in values {
+            let Ok(current) = serde_json::from_str::<String>(raw.get()) else {
+                continue;
+            };
+            // RawValue borrows the original JSON including its quotes.
+            let start = raw.get().as_ptr() as usize - text.as_ptr() as usize;
+            requirements.push(Requirement {
+                name,
+                current,
+                span: start..start + raw.get().len(),
+            });
+        }
+    }
+    Ok(requirements)
+}
+
+fn simple_range(range: &str) -> Option<(&str, Version, usize)> {
+    let numbers = range.strip_prefix(['=', '^', '~']).unwrap_or(range);
+    let prefix = &range[..range.len() - numbers.len()];
+    let parts = numbers.split('.').count();
+    let version = match parts {
+        1 => format!("{numbers}.0.0"),
+        2 => format!("{numbers}.0"),
+        3 => numbers.into(),
+        _ => return None,
+    };
+    let version = Version::parse(&version).ok()?;
+    (version.pre.is_empty() && version.build.is_empty()).then_some((prefix, version, parts))
+}
+
+fn bump(range: &str, target: &Version, cargo: bool) -> Option<(String, bool)> {
+    let (prefix, old, parts) = simple_range(range)?;
+    if target <= &old {
+        return None;
+    }
+    let compatible = VersionReq::parse(&format!("^{old}")).ok()?.matches(target);
+    let next = if cargo && prefix.is_empty() {
+        if VersionReq::parse(range).ok()?.matches(target) {
+            return None;
+        }
+        match (target.major, target.minor) {
+            (0, 0) => target.to_string(),
+            (0, m) => format!("0.{m}"),
+            (m, _) => m.to_string(),
+        }
+    } else {
+        let version = target
+            .to_string()
+            .split('.')
+            .take(parts)
+            .collect::<Vec<_>>()
+            .join(".");
+        format!("{prefix}{version}")
+    };
+    (next != range).then_some((next, !compatible))
+}
+
+#[derive(Serialize)]
+pub(super) struct Change {
+    path: PathBuf,
+    name: String,
+    from: String,
+    to: String,
+    breaking: bool,
+}
+
+impl std::fmt::Display for Change {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: {} {} -> {}",
+            self.path.display(),
+            self.name,
+            self.from,
+            self.to
+        )
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Plan {
+    pub changes: Vec<Change>,
+    files: BTreeMap<PathBuf, (String, String)>,
+}
+
+fn valid_name(name: &str, cargo: bool) -> bool {
+    let valid = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with(['.', '-'])
+            && s.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-') || !cargo && b == b'.'
+            })
+    };
+    if !cargo && let Some((scope, package)) = name.strip_prefix('@').and_then(|s| s.split_once('/'))
+    {
+        return valid(scope) && valid(package);
+    }
+    valid(name)
+}
+
+impl ProjectLock {
+    fn bump_manifests(&self) -> Result<BTreeSet<PathBuf>> {
+        let root = dunce::canonicalize(self.manifest.parent().unwrap())?;
+        let mut files = BTreeSet::from([self.manifest.clone()]);
+        if self.provider == "cargo" {
+            for project in CargoWorkspaceProvider.discover(&root)? {
+                files.insert(root.join(project.root).join("Cargo.toml"));
+            }
+        } else if aube::embed::is_workspace_project_root(&root) {
+            for dir in super::aube_members(&root)? {
+                files.insert(dir.join("package.json"));
+            }
+        }
+        for file in &files {
+            if !file.symlink_metadata()?.is_file() || !dunce::canonicalize(file)?.starts_with(&root)
+            {
+                bail!(
+                    "refusing to bump linked or external manifest {}",
+                    file.display()
+                )
+            }
+        }
+        Ok(files)
+    }
+
+    pub(super) async fn plan(&self, selected: &[String]) -> Result<Plan> {
+        let cargo = self.provider == "cargo";
+        let mut inputs = vec![];
+        let mut names = BTreeSet::new();
+        let mut members = BTreeSet::new();
+        for path in self.bump_manifests()? {
+            let text = std::fs::read_to_string(&path)?;
+            let mut deps = if cargo {
+                cargo_requirements(&text)?
+            } else {
+                #[derive(serde::Deserialize)]
+                struct Member {
+                    name: Option<String>,
+                }
+                members.extend(serde_json::from_str::<Member>(&text)?.name);
+                npm_requirements(&text)?
+            };
+            deps.retain(|dep| {
+                valid_name(&dep.name, cargo)
+                    && simple_range(&dep.current).is_some()
+                    && (selected.is_empty() || selected.contains(&dep.name))
+            });
+            names.extend(deps.iter().map(|d| d.name.clone()));
+            inputs.push((path, text, deps));
+        }
+        // A bare semver requirement may point to a local npm workspace.
+        // Never send those names to a registry or raise them independently.
+        names.retain(|name| !members.contains(name));
+        for (_, _, deps) in &mut inputs {
+            deps.retain(|dep| names.contains(&dep.name));
+        }
+        for name in selected {
+            if !names.contains(name) {
+                bail!("no supported requirement for {name}")
+            }
+        }
+        let config = Config::get().await?;
+        let targets: BTreeMap<_, _> = stream::iter(names)
+            .map(|name| {
+                let config = config.clone();
+                async move {
+                    let versions = if cargo {
+                        crates_io_versions(&name).await
+                    } else {
+                        npm_package_versions(&config, self.manifest.parent().unwrap(), &name).await
+                    }
+                    .wrap_err_with(|| format!("looking up {name}"))?;
+                    let target = versions
+                        .into_iter()
+                        .filter(|v| {
+                            self.cutoff.is_none_or(|cutoff| {
+                                cutoff >= jiff::Timestamp::now()
+                                    || self.age_exclude.contains(&name)
+                                    || v.created_at
+                                        .as_ref()
+                                        .and_then(|d| d.parse::<jiff::Timestamp>().ok())
+                                        .is_some_and(|d| d <= cutoff)
+                            })
+                        })
+                        .filter_map(|v| Version::parse(&v.version).ok())
+                        .filter(|v| v.pre.is_empty() && v.build.is_empty())
+                        .max();
+                    Ok::<_, eyre::Report>((name, target))
+                }
+            })
+            .buffer_unordered(8)
+            .try_collect()
+            .await?;
+        let mut plan = Plan::default();
+        for (path, text, mut deps) in inputs {
+            let mut result = text.clone();
+            deps.sort_by_key(|dep| std::cmp::Reverse(dep.span.start));
+            for dep in deps {
+                if let Some(target) = &targets[&dep.name]
+                    && let Some((to, breaking)) = bump(&dep.current, target, cargo)
+                {
+                    let quote = &text[dep.span.start..dep.span.start + 1];
+                    result.replace_range(dep.span, &format!("{quote}{to}{quote}"));
+                    plan.changes.push(Change {
+                        path: path.strip_prefix(self.manifest.parent().unwrap())?.into(),
+                        name: dep.name,
+                        from: dep.current,
+                        to,
+                        breaking,
+                    });
+                }
+            }
+            if result != text {
+                plan.files.insert(path, (text, result));
+            }
+        }
+        Ok(plan)
+    }
+}
+
+fn replace(path: &Path, expected: &str, next: &str) -> Result<()> {
+    if !path.symlink_metadata()?.is_file()
+        || dunce::canonicalize(path)? != path
+        || std::fs::read_to_string(path)? != expected
+    {
+        bail!("{} changed while upgrading dependencies", path.display())
+    }
+    crate::file::write_atomic(path, next)
+}
+
+#[derive(Default)]
+struct Edits<'a>(Vec<(&'a Path, &'a str, &'a str)>);
+
+impl Drop for Edits<'_> {
+    fn drop(&mut self) {
+        for (path, old, new) in self.0.drain(..).rev() {
+            if let Err(err) = replace(path, new, old) {
+                warn!("failed to restore {}: {err:#}", path.display());
+            }
+        }
+    }
+}
+
+impl Plan {
+    pub(super) async fn apply(&self, lock: &ProjectLock) -> Result<()> {
+        lock.check_files()?;
+        let isolated = lock.provider == "cargo"
+            && lock
+                .cutoff
+                .is_some_and(|cutoff| cutoff < jiff::Timestamp::now());
+        let original = if isolated {
+            None
+        } else {
+            Some(std::fs::read(&lock.lockfile)?)
+        };
+        let mut edited = Edits::default();
+        for (path, (old, new)) in &self.files {
+            replace(path, old, new)?;
+            edited.0.push((path, old, new));
+        }
+        let result = super::run_updates(std::slice::from_ref(lock), None).await;
+        if let Err(err) = result {
+            if let Some(original) = original {
+                if let Ok(meta) = lock.lockfile.symlink_metadata()
+                    && !meta.is_file()
+                {
+                    bail!("refusing to restore over {}", lock.lockfile.display());
+                }
+                if std::fs::read(&lock.lockfile).ok().as_ref() != Some(&original) {
+                    crate::file::write_atomic(&lock.lockfile, original)?;
+                }
+            }
+            return Err(err);
+        }
+        edited.0.clear();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn requirements_keep_their_shape() {
+        let v = Version::new(2, 3, 4);
+        assert_eq!(bump("2", &v, true), None);
+        assert_eq!(bump("1.2", &v, true), Some(("2".into(), true)));
+        assert_eq!(bump("~2.1.0", &v, false), Some(("~2.3.4".into(), false)));
+        assert_eq!(bump("1", &v, false), Some(("2".into(), true)));
+        assert_eq!(bump("workspace:*", &v, false), None);
+        assert_eq!(bump(">=1, <2", &v, true), None);
+        assert_eq!(
+            bump("0.1", &Version::new(0, 2, 4), true),
+            Some(("0.2".into(), true))
+        );
+    }
+    #[test]
+    fn preserves_parallel_cargo_release_lines() {
+        let text = "[dependencies]\ntera='2'\ntera1={package='tera', version='1'}";
+        assert!(cargo_requirements(text).unwrap().is_empty());
+    }
+
+    #[test]
+    fn selects_only_registry_dependencies() {
+        let text = "[workspace.dependencies]\na={package='real', version='1'}\nb={path='b',version='2'}\n[target.'cfg(unix)'.build-dependencies]\nc='3'";
+        let deps = cargo_requirements(text).unwrap();
+        assert_eq!(deps.len(), 2);
+        assert_eq!(deps[0].name, "real");
+        assert_eq!(&text[deps[0].span.clone()], "'1'");
+        let text = r#"{"version":"1","devDependencies":{"@org/pkg":"^1.0.0"}}"#;
+        let deps = npm_requirements(text).unwrap();
+        assert_eq!(&text[deps[0].span.clone()], r#""^1.0.0""#);
+    }
+}

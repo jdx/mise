@@ -1,4 +1,5 @@
 mod age;
+mod bump;
 mod inputs;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,7 +12,7 @@ use crate::config::{Config, Settings, SettingsExt};
 use crate::deps::{DepsCommand, DepsEngine};
 use crate::toolset::ToolsetBuilder;
 
-/// Refresh existing Cargo, npm and uv lockfiles within the project's version ranges
+/// Refresh existing Cargo, npm and uv lockfiles and optionally bump requirements
 ///
 /// Looks for each manifest and lockfile together in the current directory.
 /// Cargo and uv run in the mise environment. The npm provider uses embedded
@@ -31,7 +32,7 @@ use crate::toolset::ToolsetBuilder;
     example("mise deps upgrade uv", help = "Update only uv.lock")
 )]
 pub(super) struct DepsUpgrade {
-    /// Update only this provider's lockfile
+    /// Update only this provider
     #[usage(choices("cargo", "npm", "uv"))]
     provider: Option<String>,
 
@@ -42,6 +43,25 @@ pub(super) struct DepsUpgrade {
     #[usage(long)]
     minimum_release_age: Option<String>,
 
+    /// Raise simple Cargo or npm requirements to the latest stable release
+    ///
+    /// Requires an explicit provider. Keeps bare Cargo requirements that
+    /// already accept the new release. Skips path, git and complex ranges.
+    #[usage(long)]
+    bump: bool,
+
+    /// Select a direct dependency for --bump or a Cargo lockfile package (repeatable)
+    #[usage(long, value_name = "NAME")]
+    package: Vec<String>,
+
+    /// Exempt a crates.io package from --minimum-release-age (repeatable)
+    #[usage(long, value_name = "NAME")]
+    age_exclude: Vec<String>,
+
+    /// Print the proposed requirement changes as JSON with --bump --dry-run
+    #[usage(long)]
+    json: bool,
+
     /// List the commands without running them
     #[usage(long, short = 'n')]
     pub(super) dry_run: bool,
@@ -49,10 +69,68 @@ pub(super) struct DepsUpgrade {
 
 impl DepsUpgrade {
     pub(super) async fn run(self) -> Result<()> {
-        let locks = discover(
+        let mut locks = discover(
             self.provider.as_deref(),
             self.minimum_release_age.as_deref(),
         )?;
+        if !self.age_exclude.is_empty() {
+            if self.provider.as_deref() != Some("cargo") {
+                bail!("--age-exclude requires the cargo provider");
+            }
+            locks[0].age_exclude.extend(self.age_exclude);
+        }
+        if self.json && !(self.bump && self.dry_run) {
+            bail!("--json requires --bump --dry-run");
+        }
+        if self.bump {
+            if !matches!(self.provider.as_deref(), Some("cargo" | "npm")) {
+                bail!("--bump requires the cargo or npm provider")
+            }
+            let lock = &mut locks[0];
+            let plan = lock.plan(&self.package).await?;
+            if self.json {
+                miseprintln!("{}", serde_json::to_string(&plan.changes)?);
+                return Ok(());
+            }
+            for change in &plan.changes {
+                miseprintln!("{change}");
+            }
+            if plan.changes.is_empty() || self.dry_run {
+                return Ok(());
+            }
+            // Refresh only the parts that need to move to satisfy the new
+            // requirements. Keep ordinary lockfile maintenance separate.
+            let cmd = &mut lock.command;
+            if lock.provider == "cargo" {
+                cmd.args.push("--workspace".into());
+                cmd.description.push_str(" --workspace");
+            } else {
+                cmd.args[1] = "install".into();
+                cmd.args.retain(|arg| arg != "--no-save");
+                cmd.description = cmd
+                    .description
+                    .replace("aube update", "aube install")
+                    .replace(" --no-save", "");
+            }
+            return plan.apply(lock).await;
+        }
+        if !self.package.is_empty() {
+            if self.provider.as_deref() != Some("cargo") {
+                bail!("--package requires cargo or --bump");
+            }
+            let cmd = &mut locks[0].command;
+            for package in self.package {
+                if !package.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b'+')
+                }) || package.starts_with('-')
+                    || package.is_empty()
+                {
+                    bail!("invalid Cargo package spec {package:?}");
+                }
+                cmd.args.push(format!("--package={package}"));
+                cmd.description.push_str(&format!(" -p {package}"));
+            }
+        }
         update(&locks, self.dry_run).await
     }
 }
@@ -62,6 +140,7 @@ pub(in crate::cli) struct ProjectLock {
     provider: &'static str,
     manifest: PathBuf,
     pub lockfile: PathBuf,
+    age_exclude: BTreeSet<String>,
     cutoff: Option<jiff::Timestamp>,
     command: DepsCommand,
 }
@@ -161,6 +240,13 @@ impl ProjectLock {
                 })?;
                 cmd.env
                     .insert("AUBE_SHARED_WORKSPACE_LOCKFILE".into(), shared.to_string());
+                if !shared
+                    && cmd.args.get(1).is_some_and(|op| op == "install")
+                    && workspace == root
+                    && !members.is_empty()
+                {
+                    bail!("--bump at a workspace root requires a shared JavaScript lockfile");
+                }
                 if !shared {
                     return self.project_install(cmd, workspace, &project, &members);
                 }
@@ -384,6 +470,7 @@ pub(in crate::cli) fn discover(only: Option<&str>, age: Option<&str>) -> Result<
                 })
         });
         let mut lock = ProjectLock {
+            age_exclude: BTreeSet::new(),
             cutoff,
             provider,
             manifest,

@@ -68,6 +68,11 @@ uv lock --upgrade"
 assert "cat Cargo.lock" "cargo"
 assert_contains "cat aube-lock.yaml" "lockfileVersion"
 
+assert_contains "mise deps upgrade cargo --package phf --package phf_codegen --dry-run" "cargo update -p phf -p phf_codegen"
+assert_fail "mise deps upgrade uv --bump"
+assert_fail "mise deps upgrade --bump"
+assert_fail "mise deps upgrade npm --package foo"
+assert_fail "mise deps upgrade cargo --bump --json"
 mise deps upgrade uv --minimum-release-age 2020-06-01
 assert_contains "cat calls" "uv lock --upgrade --exclude-newer=2020-06-01"
 UV_EXCLUDE_NEWER=2018-01-01 mise deps upgrade uv --minimum-release-age 0s
@@ -232,3 +237,17 @@ assert_fail "test -e split/node_modules"
 mv Cargo.lock other
 ln -s other Cargo.lock
 assert_fail_contains "mise deps upgrade" "symlink"
+
+# Resolve a simple npm requirement and refresh the lock in the same operation.
+mkdir bump
+echo '{"name":"bump","version":"1.0.0","dependencies":{"mise-upgrade-fixture":"^1.0.0"}}' >bump/package.json
+echo "lockfileVersion: '9.0'" >bump/aube-lock.yaml
+cp bump/package.json before-bump
+echo "registry=$NPM_CONFIG_REGISTRY" >bump/.npmrc
+unset NPM_CONFIG_REGISTRY
+assert_contains "mise --cd bump deps upgrade npm --bump --minimum-release-age 2021-06-01 --dry-run --json" '"to":"^2.0.0"'
+assert_empty "cmp before-bump bump/package.json"
+mise --cd bump deps upgrade npm --bump --minimum-release-age 2021-06-01
+assert_contains "cat bump/package.json" '"mise-upgrade-fixture":"^2.0.0"'
+assert_contains "cat bump/aube-lock.yaml" "mise-upgrade-fixture@2.0.0"
+assert_fail "test -d bump/node_modules"
