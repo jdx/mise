@@ -839,8 +839,12 @@ mise-versions has no list yet, it lists the artifact for the next request, and
 
 mise asks only about an artifact with a sha256 checksum, an `https` URL on
 `github.com` or on a host the [aqua registry](https://github.com/aquaproj/aqua-registry)
-downloads from, and no login or extra headers. It never asks about a repository
-in [`versions_host_exclude`](/configuration/settings.html#versions_host_exclude),
+downloads from, and no login or headers of its own (such as the http backend's
+`headers` option). The GitHub token a release download sends does not count, so
+the URL of a private repository's asset is sent too, as its name is for
+mise-versions' GitHub mirror; mise-versions cannot download it. It never asks
+about a repository in
+[`versions_host_exclude`](/configuration/settings.html#versions_host_exclude),
 or with [`use_versions_host`](/configuration/settings.html#use_versions_host)
 off.
 

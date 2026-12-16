@@ -5567,6 +5567,73 @@ mod tests {
         format!("/files/{}-{nanos}-{n}/{file}", std::process::id())
     }
 
+    /// A public github.com release asset is downloaded with the forge
+    /// headers for its API URL, as every install sends them. Those do not keep
+    /// `mise lock` from asking mise-versions for its list; a login or headers
+    /// of an artifact's own do.
+    #[test]
+    fn test_a_public_release_asset_may_be_listed() {
+        use crate::lockfile::generate::may_ask_for_lists;
+        use crate::lockfile::{ArtifactInfo, DownloadHeaders, LoginUrl};
+
+        let backend = UnifiedGitBackend::from_arg(BackendArg::from("github:o/r"));
+        let asset = ReleaseAsset {
+            name: "t.tar.gz".to_string(),
+            url: "https://github.com/o/r/releases/download/v1/t.tar.gz".to_string(),
+            url_api: "https://api.github.com/repos/o/r/releases/assets/1".to_string(),
+            digest: None,
+            release_tag: None,
+        };
+        let (download_url, download_url_api, download_headers) = backend
+            .lock_download(&asset, DEFAULT_GITHUB_API_BASE_URL)
+            .unwrap();
+        assert!(download_headers.is_some());
+        let info = PlatformInfo {
+            url: Some(asset.url.clone()),
+            url_api: Some(asset.url_api.clone()),
+            checksum: Some(format!("sha256:{}", "0".repeat(64))),
+            download_url,
+            download_url_api,
+            download_headers: download_headers.clone(),
+            ..Default::default()
+        };
+        assert!(may_ask_for_lists(&info));
+
+        // An http backend's `headers` option: the artifact may need them.
+        let own_headers = PlatformInfo {
+            url_api: None,
+            ..info.clone()
+        };
+        assert!(!may_ask_for_lists(&own_headers));
+        let plugin = PlatformInfo {
+            download_headers: Some(DownloadHeaders::Plugin(Default::default())),
+            ..info.clone()
+        };
+        assert!(!may_ask_for_lists(&plugin));
+        let login = PlatformInfo {
+            download_url: Some(LoginUrl::new(
+                "https://ci:token@github.com/o/r/releases/download/v1/t.tar.gz",
+            )),
+            ..info.clone()
+        };
+        assert!(!may_ask_for_lists(&login));
+
+        // Additional artifacts follow the same rule.
+        let additional = |url_api: Option<&str>| PlatformInfo {
+            additional_artifacts: vec![ArtifactInfo {
+                url: "https://github.com/o/r/releases/download/v1/extra.tar.gz".to_string(),
+                url_api: url_api.map(str::to_string),
+                download_headers: download_headers.clone(),
+                ..Default::default()
+            }],
+            ..info.clone()
+        };
+        assert!(may_ask_for_lists(&additional(Some(
+            "https://api.github.com/repos/o/r/releases/assets/2"
+        ))));
+        assert!(!may_ask_for_lists(&additional(None)));
+    }
+
     /// `mise lock` checks a replaced weak pin, or completes a checksum, by
     /// downloading the file the install downloads: on a custom API the API
     /// URL, even with no login to add; on github.com the browser URL first.

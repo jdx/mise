@@ -497,13 +497,50 @@ async fn record_install_tree(
     }
 }
 
+/// Whether mise-versions may be asked to list `info`'s artifacts: none is
+/// downloaded with a login, or with headers that are its own, which a
+/// private artifact needs. A forge release asset is downloaded with the
+/// forge's headers for its API URL (`url_api`): the configured token, if
+/// any, which every install of a public release sends too, so those say
+/// nothing about the artifact. An http backend's `headers` option or a vfox
+/// plugin's headers do. Whether each URL may be sent at all is
+/// [`crate::versions_host::may_list_artifact`]'s call.
+pub(crate) fn may_ask_for_lists(info: &PlatformInfo) -> bool {
+    let public = |download_url: &Option<crate::lockfile::LoginUrl>,
+                  download_url_api: &Option<crate::lockfile::LoginUrl>,
+                  headers: &Option<DownloadHeaders>,
+                  url_api: Option<&str>| {
+        download_url.is_none()
+            && download_url_api.is_none()
+            && match headers {
+                None => true,
+                Some(DownloadHeaders::Client(_)) => url_api.is_some(),
+                Some(DownloadHeaders::Plugin(_)) => false,
+            }
+    };
+    public(
+        &info.download_url,
+        &info.download_url_api,
+        &info.download_headers,
+        info.url_api.as_deref(),
+    ) && info.additional_artifacts.iter().all(|a| {
+        public(
+            &a.download_url,
+            &a.download_url_api,
+            &a.download_headers,
+            a.url_api.as_deref(),
+        )
+    })
+}
+
 /// The tree digest of `info`'s artifacts on `target`, from the lists of their
 /// entries mise-versions has ([`crate::versions_host::archive_list`]), without
 /// downloading them: each is rebuilt under `dir` with the same entries holding
 /// placeholders ([`mise_archive_list::stand_in`]), unpacked into `dest` by the
 /// backend's own install code, and hashed as the contents the lists give.
-/// `None` when mise-versions does not have every list, or may not be asked:
-/// an artifact with no sha256, a login, headers, or a URL it may not be sent
+/// `None` when mise-versions does not have every list, or may not be asked
+/// ([`may_ask_for_lists`]): an artifact with no sha256, a login, headers of
+/// its own, or a URL it may not be sent
 /// ([`crate::versions_host::may_list_artifact`]).
 async fn listed_install_tree(
     backend: &dyn crate::backend::Backend,
@@ -513,17 +550,7 @@ async fn listed_install_tree(
     dir: &std::path::Path,
     dest: &std::path::Path,
 ) -> Option<String> {
-    let private = |download_url: &Option<crate::lockfile::LoginUrl>,
-                   headers: &Option<DownloadHeaders>| {
-        download_url.is_some() || headers.is_some()
-    };
-    if private(&info.download_url, &info.download_headers)
-        || info.download_url_api.is_some()
-        || info
-            .additional_artifacts
-            .iter()
-            .any(|a| private(&a.download_url, &a.download_headers) || a.download_url_api.is_some())
-    {
+    if !may_ask_for_lists(info) {
         return None;
     }
     let mut artifacts = vec![(info.url.as_deref()?, info.checksum.as_deref()?)];

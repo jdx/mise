@@ -5434,8 +5434,8 @@ With [`verify_installs`](#verify_installs), `mise lock` also asks the host for
 the list of entries in a platform's release artifact, to record its `tree`
 digest without downloading it. It sends the artifact's sha256 and URL, and only
 for an `https` URL on github.com or a host the aqua registry downloads from, with
-no login or extra headers, and not for a repository in
-[`versions_host_exclude`](#versions_host_exclude).
+no login or headers of its own (a GitHub token does not count), and not for a
+repository in [`versions_host_exclude`](#versions_host_exclude).
 
 Every request to the host sends the mise version and invoking shell in the
 User-Agent. When mise runs in CI, these requests also send an
