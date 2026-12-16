@@ -784,19 +784,31 @@ pub(crate) fn list_installed_excluded_by_settings() -> BackendList {
     }
     install_state::list_tools()
         .values()
-        .filter_map(|ist| {
+        .flat_map(|ist| {
             if ist.full.is_some() {
-                return arg_to_backend(ist.clone().into());
+                let current = arg_to_backend(ist.clone().into());
+                // A short name drops a disabled backend and resolves to a replacement,
+                // which can look for the bins elsewhere. List the recorded backend too.
+                let mut recorded = ist.clone();
+                recorded.explicit_backend = true;
+                let recorded = arg_to_backend(recorded.into()).filter(|recorded| {
+                    let kind = recorded.get_type();
+                    is_disabled_backend_type(&kind)
+                        && current.as_ref().is_none_or(|c| c.get_type() != kind)
+                });
+                return [current, recorded];
             }
             // Without manifest metadata an install is listed only through the seed of
             // `build_tools`: a core tool, or a registry tool with idiomatic files.
-            CORE_PLUGINS.get(&ist.short).cloned().or_else(|| {
+            let seeded = CORE_PLUGINS.get(&ist.short).cloned().or_else(|| {
                 REGISTRY
                     .get(ist.short.as_str())
                     .filter(|rt| !rt.idiomatic_files.is_empty() && rt.is_supported_os())
                     .and_then(|rt| arg_to_backend(rt.short.into()))
-            })
+            });
+            [seeded, None]
         })
+        .flatten()
         .filter(|backend| {
             !tool_enabled(
                 enable_tools.as_ref(),
