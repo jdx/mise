@@ -125,6 +125,13 @@ def npm_env():
 def node_update(current, breaking, directory, env):
     major = current.partition(".")[0]
     request = "node" if breaking else "node@" + major
+    candidate = newer_release("node", current, request, directory, env)
+    if candidate and (candidate.partition(".")[0] != major) == breaking:
+        return candidate
+    return None
+
+
+def newer_release(name, current, request, directory, env):
     candidate = run(
         "latest",
         request,
@@ -134,17 +141,12 @@ def node_update(current, breaking, directory, env):
         env=env,
         capture=True,
     ).strip()
-    if (
-        not candidate
-        or candidate == current
-        or (candidate.partition(".")[0] != major) != breaking
-    ):
+    if not candidate or candidate == current:
         return None
-    # The age cutoff may hide the existing pin. Use the Node backend's
-    # complete release order to avoid moving a fixture or major backwards.
+    # The cutoff may hide the current pin. Compare in backend release order.
     releases = run(
         "ls-remote",
-        "node",
+        name,
         "--minimum-release-age",
         "0s",
         directory=directory,
@@ -155,7 +157,9 @@ def node_update(current, breaking, directory, env):
     for release in releases:
         if release == candidate:
             return candidate if seen_current else None
-        if release == current or (current == major and release.startswith(major + ".")):
+        if release == current or (
+            name == "node" and "." not in current and release.startswith(current + ".")
+        ):
             seen_current = True
     return None
 
@@ -191,7 +195,12 @@ def tools(group):
             exact = ["node@" + target.partition(".")[0]]
     elif group == "benchmark-perf":
         target = node_update(pins["node"], False, directory, env)
-        exact = [name for name in names if name != "node"]
+        exact = [
+            name + "@" + version
+            for name in names
+            if name != "node"
+            and (version := newer_release(name, pins[name], name, directory, env))
+        ]
         if target:
             exact.append("node@" + target)
         options = ["--pin"]

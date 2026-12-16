@@ -142,12 +142,23 @@ class Policy(unittest.TestCase):
             self.assertEqual(policy.node_update(pin, breaking, ".", {}), expected)
             self.assertIn("0s", run.call_args.args)
 
+    @patch.object(policy, "run")
+    def test_age_never_downgrades_fixture(self, run):
+        run.side_effect = ["3.14.2", "3.14.2\n3.15.1"]
+        self.assertIsNone(policy.newer_release("python", "3.15.1", "python", ".", {}))
+        self.assertEqual(run.call_args.args[1], "python")
+
+    @patch.object(policy, "newer_release", side_effect=[None, "1.28.0"])
     @patch.object(policy, "node_update")
     @patch.object(policy, "run")
-    def test_perf_fixture_keeps_exact_pin_on_current_node_major(self, run, update):
+    def test_perf_fixture_keeps_exact_pin_on_current_node_major(
+        self, run, update, _release
+    ):
         update.return_value = "26.15.0"
         policy.tools("benchmark-perf")
         self.assertIn("node@26.15.0", run.call_args.args)
+        self.assertIn("go@1.28.0", run.call_args.args)
+        self.assertNotIn("python", run.call_args.args)
         self.assertIn("--pin", run.call_args.args)
         self.assertNotIn("node", run.call_args.args)
         run.reset_mock()

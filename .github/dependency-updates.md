@@ -1,6 +1,6 @@
 # Dependency updates in mise
 
-From the repository root, use a mise build with project dependency upgrades and Python 3.11 or newer. For a local build, run `mise run build` and export `UPGRADE_MISE="$PWD/target/debug/mise"`.
+From the repository root, use a mise build with project dependency upgrades and Python 3.11 or newer. Cargo updates require Cargo 1.97 or newer to enforce the release-age cutoff. For a local build, run `mise run build` and export `UPGRADE_MISE="$PWD/target/debug/mise"`.
 
 ```sh
 mise run deps:updates
