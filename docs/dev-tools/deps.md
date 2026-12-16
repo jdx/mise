@@ -422,10 +422,10 @@ the flag, each package manager keeps its own defaults.
   minimum release age in minutes, rounded up. Package manager exclusions
   still apply. Both resolvers may choose an older release if an existing
   pin is younger than the cutoff.
-- Cargo has no native cutoff. mise checks new registry entries, including
+- With Cargo 1.97 or newer, mise resolves into a temporary lockfile. It checks new registry entries, including
   transitive dependencies, against crates.io and asks Cargo to resolve again
   with an eligible version when necessary. If that fails, a new external
-  source is unverifiable or publication data is missing, mise restores the
+  source is unverifiable or publication data is missing, mise keeps the
   previous Cargo.lock and reports the error. Existing pins can stay in place.
 
 Run this at the workspace root. A member's old lockfile can still exist

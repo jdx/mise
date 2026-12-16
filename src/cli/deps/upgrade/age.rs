@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use eyre::{Result, WrapErr, bail, eyre};
 use jiff::Timestamp;
@@ -8,16 +8,19 @@ use super::{DepsCommand, ProjectLock};
 use crate::backend::{VersionInfo, crates_io_versions};
 
 impl ProjectLock {
-    pub(super) fn configure_age(&mut self) {
+    pub(super) fn configure_age(&self, cmd: &mut DepsCommand) {
         let Some(cutoff) = self.cutoff else {
             return;
         };
-        let cmd = &mut self.command;
         match self.provider {
             "uv" => cmd.args.push(format!("--exclude-newer={cutoff}")),
             "npm" => {
-                let seconds = Timestamp::now().as_second() - cutoff.as_second();
-                let minutes = (seconds.max(1) + 59) / 60;
+                // The tool upgrade and workspace probes may have taken a
+                // while. Convert the original deadline only when launching
+                // aube. An explicit zero age is a future cutoff.
+                let delta = Timestamp::now().as_nanosecond() - cutoff.as_nanosecond();
+                let minute = 60_000_000_000;
+                let minutes = (delta.max(0) + minute - 1) / minute;
                 cmd.env
                     .insert("AUBE_MINIMUM_RELEASE_AGE".into(), minutes.to_string());
                 cmd.env
@@ -25,8 +28,6 @@ impl ProjectLock {
             }
             _ => {}
         }
-        cmd.description
-            .push_str(&format!(" (release cutoff {cutoff})"));
     }
 
     pub(super) async fn update_cargo(
@@ -34,65 +35,116 @@ impl ProjectLock {
         cmd: &DepsCommand,
         cutoff: Timestamp,
         execute: impl Fn(&DepsCommand) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<String> {
+        self.resolve_cargo(cmd, cutoff, execute, crates_io_versions)
+            .await
+    }
+
+    async fn resolve_cargo(
+        &self,
+        cmd: &DepsCommand,
+        cutoff: Timestamp,
+        execute: impl Fn(&DepsCommand) -> Result<()>,
+        lookup: impl AsyncFn(&str) -> Result<Vec<VersionInfo>>,
+    ) -> Result<String> {
+        // Cargo 1.97+ can resolve against an independent lockfile. Never
+        // expose a candidate, even on cancellation or a hard interruption.
         let original = std::fs::read_to_string(&self.lockfile)?;
         let old = packages(&original)?;
-        let result = async {
-            execute(cmd)?;
-            let mut retried = BTreeSet::new();
-            loop {
-                let current = packages(&std::fs::read_to_string(&self.lockfile)?)?;
-                let mut retry = None;
-                for pkg in current.difference(&old) {
-                    if pkg.source != "registry+https://github.com/rust-lang/crates.io-index" {
-                        bail!(
-                            "cannot check release age of {} from {}",
-                            pkg.name,
-                            pkg.source
-                        );
-                    }
-                    if !pkg
-                        .name
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-                    {
-                        bail!("invalid crate name {:?}", pkg.name);
-                    }
-                    let releases = crates_io_versions(&pkg.name).await?;
-                    if let Some(version) = replacement(&releases, &pkg.version, cutoff)
-                        .wrap_err_with(|| format!("checking {} {}", pkg.name, pkg.version))?
-                    {
-                        retry = Some((pkg.clone(), version));
-                        break;
-                    }
+        let temp = tempfile::tempdir()?;
+        let candidate = temp.path().join("Cargo.lock");
+        std::fs::write(&candidate, &original)?;
+        let mut cmd = cmd.clone();
+        cmd.env.insert(
+            "CARGO_RESOLVER_LOCKFILE_PATH".into(),
+            candidate
+                .to_str()
+                .ok_or_else(|| eyre!("temporary path is not UTF-8"))?
+                .into(),
+        );
+        let mut cache = BTreeMap::new();
+        execute(&cmd)?;
+        let mut seen = BTreeSet::new();
+        loop {
+            if !candidate.symlink_metadata()?.is_file() {
+                bail!("invalid Cargo.lock candidate");
+            }
+            let contents = std::fs::read_to_string(&candidate)?;
+            let current = packages(&contents)?;
+            let mut blocked = None;
+            let mut advanced = false;
+            if !seen.insert(current.difference(&old).cloned().collect::<Vec<_>>()) {
+                bail!("could not satisfy release cutoff, Cargo repeated a previous resolution");
+            }
+            for pkg in current.difference(&old) {
+                if pkg.source != "registry+https://github.com/rust-lang/crates.io-index" {
+                    bail!(
+                        "cannot check release age of {} from {}",
+                        pkg.name,
+                        pkg.source
+                    );
                 }
-                let Some((pkg, version)) = retry else {
-                    return Ok(());
+                if !pkg
+                    .name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+                {
+                    bail!("invalid crate name {:?}", pkg.name);
+                }
+                let releases = match cache.entry(pkg.name.clone()) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(lookup(&pkg.name).await?)
+                    }
                 };
-                let spec = format!("{}@{}", pkg.name, pkg.version);
-                if !retried.insert(spec.clone()) {
-                    bail!("could not satisfy release cutoff for {spec}");
-                }
-                // A precise update can change other dependencies. Check the entire
-                // delta again, including transitives introduced by the retry.
+                let version = match replacement(releases, &pkg.version, cutoff)
+                    .wrap_err_with(|| format!("checking {} {}", pkg.name, pkg.version))
+                {
+                    Ok(None) => continue,
+                    Ok(Some(version)) => version,
+                    Err(err) => {
+                        blocked = Some(err);
+                        continue;
+                    }
+                };
+                // A young child can be pinned by another newly selected
+                // crate. Try the other candidates before giving up on it.
                 let mut precise = cmd.clone();
                 precise.args = vec![
                     "update".into(),
                     "-p".into(),
-                    spec,
+                    format!("{}@{}", pkg.name, pkg.version),
                     "--precise".into(),
                     version,
                 ];
                 precise.description = format!("cargo {}", precise.args.join(" "));
-                execute(&precise)?;
+                if let Err(err) = execute(&precise) {
+                    self.check_files()?;
+                    if contents != std::fs::read_to_string(&candidate)? {
+                        return Err(err);
+                    }
+                    blocked = Some(err);
+                    continue;
+                }
+                // A successful retry can move transitives. Recheck the
+                // complete new delta before accepting any resolution.
+                advanced = true;
+                break;
+            }
+            if !advanced {
+                if let Some(err) = blocked {
+                    return Err(err);
+                }
+                self.check_files()?;
+                if std::fs::read_to_string(&self.lockfile)? != original {
+                    bail!("Cargo.lock changed during release age validation");
+                }
+                if contents != original {
+                    crate::file::write_atomic(&self.lockfile, &contents)?;
+                }
+                return Ok(contents);
             }
         }
-        .await;
-        if result.is_err() {
-            self.check_files()?;
-            crate::file::write_atomic(&self.lockfile, original)?;
-        }
-        result
     }
 }
 
@@ -155,6 +207,81 @@ fn replacement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn retry_rechecks_transitives_and_restores_on_failure_or_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = ProjectLock {
+            manifest: dir.path().join("Cargo.toml"),
+            lockfile: dir.path().join("Cargo.lock"),
+            provider: "cargo",
+            cutoff: None,
+            command: DepsCommand {
+                inline: false,
+                program: "cargo".into(),
+                args: vec!["update".into()],
+                env: Default::default(),
+                cwd: None,
+                description: String::new(),
+            },
+        };
+        let original = "version=4\npackage=[]\n";
+        std::fs::write(&lock.manifest, "").unwrap();
+        std::fs::write(&lock.lockfile, original).unwrap();
+        let cutoff = "2026-01-01T00:00:00Z".parse().unwrap();
+        let calls = std::cell::Cell::new(0);
+        let execute = |cmd: &DepsCommand| {
+            let retry = cmd.args.len() > 1;
+            if retry {
+                assert_eq!(
+                    cmd.args,
+                    ["update", "-p", "demo@1.1.0", "--precise", "1.0.0"]
+                );
+            }
+            let mut data = String::new();
+            for (name, version) in if retry {
+                vec![("demo", "1.0.0"), ("other", "2.0.0")]
+            } else {
+                vec![("demo", "1.1.0")]
+            } {
+                data.push_str(&format!("[[package]]\nname='{name}'\nversion='{version}'\nsource='registry+https://github.com/rust-lang/crates.io-index'\n"));
+            }
+            std::fs::write(&cmd.env["CARGO_RESOLVER_LOCKFILE_PATH"], data)?;
+            Ok(())
+        };
+        let result = lock
+            .resolve_cargo(&lock.command, cutoff, execute, async |name: &str| {
+                if name == "other" {
+                    bail!("second lookup failed")
+                }
+                calls.set(calls.get() + 1);
+                Ok([("1.0.0", "2025"), ("1.1.0", "2027")]
+                    .map(|(version, year)| VersionInfo {
+                        version: version.into(),
+                        created_at: Some(format!("{year}-01-01T00:00:00Z")),
+                        ..Default::default()
+                    })
+                    .to_vec())
+            })
+            .await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("second lookup failed")
+        );
+        assert_eq!(calls.get(), 1);
+        assert_eq!(std::fs::read_to_string(&lock.lockfile).unwrap(), original);
+        {
+            let pending = lock.resolve_cargo(&lock.command, cutoff, execute, async |_| {
+                std::future::pending().await
+            });
+            tokio::pin!(pending);
+            assert!(futures_util::poll!(pending).is_pending());
+            assert_eq!(std::fs::read_to_string(&lock.lockfile).unwrap(), original);
+        }
+        assert_eq!(std::fs::read_to_string(&lock.lockfile).unwrap(), original);
+    }
 
     #[test]
     fn holds_back_only_young_cargo_releases_and_respects_zero_major() {

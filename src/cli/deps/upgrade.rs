@@ -102,6 +102,29 @@ impl ProjectLock {
         };
         let owner = match self.provider {
             "cargo" => {
+                if self
+                    .cutoff
+                    .is_some_and(|date| date < jiff::Timestamp::now())
+                {
+                    // Older Cargo silently ignores resolver.lockfile-path.
+                    let version = query(root, &["--version"])?;
+                    let supported = version
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|v| v.split_once('.'))
+                        .and_then(|(major, rest)| {
+                            Some((
+                                major.parse::<u32>().ok()?,
+                                rest.split('.').next()?.parse::<u32>().ok()?,
+                            ))
+                        })
+                        .is_some_and(|v| v >= (1, 97));
+                    if !supported {
+                        bail!(
+                            "--minimum-release-age requires Cargo 1.97 or newer for isolated lockfile resolution"
+                        );
+                    }
+                }
                 let mut manifest = PathBuf::from(query(
                     root,
                     &["locate-project", "--workspace", "--message-format", "plain"],
@@ -267,8 +290,7 @@ fn aube_members(root: &Path) -> Result<Vec<PathBuf>> {
 pub(in crate::cli) fn discover(only: Option<&str>, age: Option<&str>) -> Result<Vec<ProjectLock>> {
     Settings::get().ensure_experimental("project dependency upgrades")?;
     Settings::ensure_not_safe("project dependency upgrades")?;
-    let cutoff = crate::install_before::resolve_cli_minimum_release_age(age)?
-        .filter(|date| *date < jiff::Timestamp::now());
+    let cutoff = crate::install_before::resolve_cli_minimum_release_age(age)?;
     let cwd = std::env::current_dir()?;
     let mut locks = Vec::new();
     // Match aube's lockfile precedence. Select one file for package.json
@@ -370,7 +392,11 @@ pub(in crate::cli) fn discover(only: Option<&str>, age: Option<&str>) -> Result<
             },
         };
         lock.check_files()?;
-        lock.configure_age();
+        if let Some(cutoff) = cutoff {
+            lock.command
+                .description
+                .push_str(&format!(" (release cutoff {cutoff})"));
+        }
         locks.push(lock);
     }
     Ok(locks)
@@ -387,7 +413,7 @@ pub(in crate::cli) async fn update(locks: &[ProjectLock], dry_run: bool) -> Resu
         }
         return Ok(());
     }
-    run_updates(locks, None).await
+    run_updates(locks, None).await.map(drop)
 }
 
 // Package resolution and verification can run code from newly resolved
@@ -428,7 +454,8 @@ pub(in crate::cli) fn github_token_vars() -> BTreeSet<String> {
 pub(in crate::cli) async fn run_updates(
     locks: &[ProjectLock],
     pr: Option<(&Path, &BTreeSet<PathBuf>)>,
-) -> Result<()> {
+) -> Result<Option<(PathBuf, String)>> {
+    let mut verified = None;
     // A combined upgrade may just have changed the package managers themselves.
     let config = Config::reset().await?;
     let ts = ToolsetBuilder::new().build(&config).await?;
@@ -465,7 +492,8 @@ pub(in crate::cli) async fn run_updates(
     }
     for lock in locks {
         lock.check_files()?;
-        let cmd = lock.workspace_command(&env, &remove)?;
+        let mut cmd = lock.workspace_command(&env, &remove)?;
+        lock.configure_age(&mut cmd);
         let execute = |cmd: &DepsCommand| {
             lock.check_files()?;
             info!("running {}", cmd.description);
@@ -482,11 +510,13 @@ pub(in crate::cli) async fn run_updates(
         };
         if lock.provider == "cargo"
             && let Some(cutoff) = lock.cutoff
+            && cutoff < jiff::Timestamp::now()
         {
-            lock.update_cargo(&cmd, cutoff, execute).await?;
+            let contents = lock.update_cargo(&cmd, cutoff, execute).await?;
+            verified = Some((lock.lockfile.clone(), contents));
         } else {
             execute(&cmd)?;
         }
     }
-    Ok(())
+    Ok(verified)
 }

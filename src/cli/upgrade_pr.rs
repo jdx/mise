@@ -677,6 +677,7 @@ where
             .filter(|path| start.before.config.config_files.contains_key(path)),
         [],
     )?;
+    let mut verified_cargo = None;
     if !opts.locks.is_empty() {
         let fragments = config_fragments(&git.root);
         let update =
@@ -684,7 +685,7 @@ where
                 .await;
         git.check_head(&start.head)?;
         let created = remove_new_fragments(&git.root, &fragments);
-        update?;
+        verified_cargo = update?;
         if !created.is_empty() {
             bail!(
                 "dependency resolution created {}, so no pull request was opened",
@@ -784,6 +785,22 @@ where
         &message,
         !opts.locks.is_empty() && opts.verify.is_some(),
     )?;
+
+    if let Some((path, contents)) = verified_cargo {
+        // Check the immutable blob, including any changes a later resolver
+        // or Git clean filter might have introduced before staging.
+        let relative = path
+            .strip_prefix(&git.root)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let blob = git
+            .cmd()
+            .args(["cat-file", "blob", &format!("{commit}:{relative}")])
+            .output()?;
+        if !blob.status.success() || blob.stdout != contents.as_bytes() {
+            bail!("committed Cargo.lock differs from the release age check");
+        }
+    }
 
     if let Some(task) = &opts.verify {
         info!("verifying the upgrade with `mise run {task}`");
