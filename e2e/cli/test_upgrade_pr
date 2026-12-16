@@ -390,6 +390,17 @@ assert_fail_contains "mise upgrade --deps --pr" "gems/local/local.gemspec"
 assert_fail_contains "mise upgrade --deps --pr" "gems/shared"
 git add -f gems/shared gems/local/local.gemspec
 git commit -qm "track the path gem"
+ln -s .. gems/local/linked
+assert_fail_contains "mise upgrade --deps --pr" "symlink in dependency input"
+rm gems/local/linked
+echo 'linked-gems' >>../project.git/info/exclude
+ln -s gems linked-gems
+echo 'eval_gemfile "linked-gems/shared"' >>Gemfile
+git commit -qm "include through an ignored parent" -- Gemfile
+assert_fail_contains "mise upgrade --deps --pr" "symlink in dependency input"
+git checkout -q HEAD^ -- Gemfile
+git commit -qm "restore tracked includes"
+rm linked-gems
 mkdir -p packages/local
 echo 'packages/local/pyproject.toml' >>../project.git/info/exclude
 printf '[package]\nname = "local"\nversion = "1.0.0"\n' >packages/local/Cargo.toml
@@ -407,6 +418,7 @@ assert_fail_contains "mise upgrade --deps --pr" "linked/package.json"
 echo '{"name":"local","version":"1.0.0"}' >packages/local/package.json
 git add -f packages/local linked
 git commit -qm "track workspace member"
+assert_fail_contains "BUNDLE_APP_CONFIG=other mise upgrade --deps --pr" "unset BUNDLE_APP_CONFIG"
 assert_fail_contains "mise upgrade --deps --pr --pr-verify edits-member" "packages/local/pyproject.toml"
 assert_empty "git status --porcelain"
 assert_contains "mise upgrade --bump --deps --pr" "https://github.example/acme/app/pull/1"
