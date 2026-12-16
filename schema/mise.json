@@ -7538,10 +7538,10 @@
         "npm": {
           "type": "object",
           "$ref": "#/$defs/deps_provider",
+          "unevaluatedProperties": false,
           "properties": {
             "upgrade": false
-          },
-          "additionalProperties": false
+          }
         },
         "yarn": {
           "$ref": "#/$defs/deps_provider"
@@ -7570,10 +7570,10 @@
         "uv": {
           "type": "object",
           "$ref": "#/$defs/deps_provider",
+          "unevaluatedProperties": false,
           "properties": {
             "upgrade": false
-          },
-          "additionalProperties": false
+          }
         },
         "bundler": {
           "$ref": "#/$defs/deps_provider"
@@ -7593,10 +7593,10 @@
         "cargo": {
           "type": "object",
           "$ref": "#/$defs/deps_provider",
+          "unevaluatedProperties": false,
           "properties": {
             "upgrade": false
-          },
-          "additionalProperties": false
+          }
         }
       },
       "additionalProperties": {
