@@ -609,23 +609,51 @@
       "description": "Prepare provider configuration",
       "properties": {
         "upgrade": {
-          "type": "object",
           "description": "Optional provider for mise deps upgrade, independent of installation.",
-          "additionalProperties": false,
-          "properties": {
-            "files": {
-              "type": "array",
-              "description": "Existing project-relative files to copy in and update on success.",
-              "items": {
-                "type": "string"
-              }
+          "anyOf": [
+            {
+              "type": "object",
+              "description": "Refresh every dependency with a single command.",
+              "additionalProperties": false,
+              "properties": {
+                "files": {
+                  "type": "array",
+                  "description": "Existing project-relative text files.",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "run": {
+                  "type": "string",
+                  "description": "Shell command to run during an upgrade."
+                }
+              },
+              "required": ["files", "run"]
             },
-            "run": {
-              "type": "string",
-              "description": "Shell command to refresh the dependencies. Runs only during an upgrade."
+            {
+              "type": "object",
+              "description": "Have mise select individual updates from a proposed plan.",
+              "additionalProperties": false,
+              "properties": {
+                "files": {
+                  "type": "array",
+                  "description": "Existing project-relative text files.",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "plan": {
+                  "type": "string",
+                  "description": "Read a JSON request on stdin and print an array of proposed changes."
+                },
+                "apply": {
+                  "type": "string",
+                  "description": "Read the selected changes on stdin and update the files."
+                }
+              },
+              "required": ["files", "plan", "apply"]
             }
-          },
-          "required": ["files", "run"]
+          ]
         },
         "auto": {
           "type": "boolean",

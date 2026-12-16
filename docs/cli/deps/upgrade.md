@@ -27,13 +27,13 @@ make it unreadable by older clients such as npm 6.
 - **`--minimum-release-age <MINIMUM_RELEASE_AGE>`** — Limit updates to releases older than a duration (7d) or published by a date (2026-01-01)
 
   Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against crates.io and retries young releases with cargo update --precise.
-- **`--bump`** — Raise simple Cargo or npm requirements to the latest stable release
+- **`--bump`** — Raise requirements with Cargo, npm or a configured planner
 
   Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and complex ranges.
-- **`--package <NAME>`** — Select a direct dependency for --bump or a Cargo lockfile package (repeatable)
+- **`--package <NAME>`** — Select a package for a planner, --bump or a Cargo lockfile update (repeatable)
 - **`--age-exclude <NAME>`** — Exempt a crates.io package from --minimum-release-age (repeatable)
-- **`--json`** — Print the proposed requirement changes as JSON with --bump --dry-run
-- **`-n --dry-run`** — List the commands without running them
+- **`--json`** — Print proposed changes with --dry-run for a planner or --bump
+- **`-n --dry-run`** — Preview changes from planners and print other commands without running them
 - **`-h --help`** — Print help
 
 ## Examples

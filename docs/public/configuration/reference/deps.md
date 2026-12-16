@@ -21,8 +21,10 @@ configure deps providers.
 - `deps.npm.timeout` (`string`): Timeout for the run command (e.g., "30s", "5m", "1h").
 - `deps.yarn` (`table`): Prepare provider configuration.
 - `deps.yarn.upgrade` (`table`): Optional provider for mise deps upgrade, independent of installation.
-- `deps.yarn.upgrade.files` (`string[]`): Existing project-relative files to copy in and update on success.
-- `deps.yarn.upgrade.run` (`string`): Shell command to refresh the dependencies. Runs only during an upgrade.
+- `deps.yarn.upgrade.files` (`string[]`): Existing project-relative text files.
+- `deps.yarn.upgrade.run` (`string`): Shell command to run during an upgrade.
+- `deps.yarn.upgrade.plan` (`string`): Read a JSON request on stdin and print an array of proposed changes.
+- `deps.yarn.upgrade.apply` (`string`): Read the selected changes on stdin and update the files.
 - `deps.yarn.auto` (`boolean`): Auto-run before `mise x` and `mise run`. Default: `false`.
 - `deps.yarn.run` (`string`): Command to run when stale.
 - `deps.yarn.sources` (`string[]`): Files/patterns to check for changes.

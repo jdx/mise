@@ -119,3 +119,51 @@ files = ["../mix.lock"]
 run = "false"
 TOML
 assert_fail_contains "mise deps upgrade" "project-relative"
+
+# A planner emits candidates. Changes to its temporary files must never
+# become part of an update, even if the apply step succeeds.
+cat >mise.toml <<'TOML'
+[deps.hex.upgrade]
+files = ["mix.exs", "sub/mix.lock"]
+plan = 'sh "{{ config_root }}/plan"'
+apply = 'sh "$MISE_DEPS_ROOT/apply"'
+TOML
+cat >plan <<'SH'
+set -eu
+grep -q '"provider":"hex"' || exit 1
+echo unselected >mix.exs
+if [ -n "${BAD:-}" ]; then echo "$BAD"; exit; fi
+cat <<'JSON'
+[
+  {"name":"ecto","path":"mix.exs","from":"old","to":"next","published_at":"2025-01-01T00:00:00Z"},
+  {"name":"plug","path":"mix.exs","from":"1.2","to":"2.0","breaking":true,"published_at":"2026-01-01T00:00:00Z"}
+]
+JSON
+SH
+cat >apply <<'SH'
+set -eu
+input=$(cat)
+case "$input" in
+  *'"name":"plug"'*) exit 1 ;;
+  *'"name":"ecto"'*) echo applied >sub/mix.lock ;;
+  *) exit 2 ;;
+esac
+SH
+assert_contains "mise deps upgrade hex --dry-run" "plug 1.2 -> 2.0"
+assert_contains "mise deps upgrade hex --bump --dry-run --json" '"breaking":true'
+assert_not_contains "mise deps upgrade hex --dry-run --json --package plug" '"name":"ecto"'
+assert_not_contains "mise deps upgrade hex --dry-run --minimum-release-age 2025-06-01" "plug"
+assert_fail_contains "BAD=invalid mise deps upgrade hex --dry-run" "invalid upgrade plan"
+export BAD='[{"path":"other","name":"bad","from":"a","to":"b"}]'
+assert_fail_contains "mise deps upgrade hex" "undeclared file"
+export BAD='[{"path":"mix.exs","name":"bad","from":"a","to":"b"}]'
+assert_fail_contains "mise deps upgrade hex --minimum-release-age 7d" "published_at"
+unset BAD
+assert_fail "mise deps upgrade hex"
+assert "cat sub/mix.lock" "new"
+mise deps upgrade hex --bump --package ecto
+assert "cat sub/mix.lock" "applied"
+assert "cat mix.exs" "old"
+echo new >sub/mix.lock
+mise deps upgrade --minimum-release-age 2025-06-01
+assert "cat sub/mix.lock" "applied"

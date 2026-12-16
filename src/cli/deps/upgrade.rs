@@ -58,14 +58,14 @@ pub(super) struct DepsUpgrade {
     #[usage(long)]
     minimum_release_age: Option<String>,
 
-    /// Raise simple Cargo or npm requirements to the latest stable release
+    /// Raise requirements with Cargo, npm or a configured planner
     ///
     /// Requires an explicit provider. Keeps bare Cargo requirements that
     /// already accept the new release. Skips path, git and complex ranges.
     #[usage(long)]
     bump: bool,
 
-    /// Select a direct dependency for --bump or a Cargo lockfile package (repeatable)
+    /// Select a package for a planner, --bump or a Cargo lockfile update (repeatable)
     #[usage(long, value_name = "NAME")]
     package: Vec<String>,
 
@@ -73,11 +73,11 @@ pub(super) struct DepsUpgrade {
     #[usage(long, value_name = "NAME")]
     age_exclude: Vec<String>,
 
-    /// Print the proposed requirement changes as JSON with --bump --dry-run
+    /// Print proposed changes with --dry-run for a planner or --bump
     #[usage(long)]
     json: bool,
 
-    /// List the commands without running them
+    /// Preview changes from planners and print other commands without running them
     #[usage(long, short = 'n')]
     pub(super) dry_run: bool,
 }
@@ -95,6 +95,25 @@ impl DepsUpgrade {
                 bail!("--age-exclude requires the cargo provider");
             }
             locks[0].age_exclude.extend(self.age_exclude);
+        }
+        if self.provider.is_some()
+            && let Some(provider) = upgrades.custom.first_mut()
+        {
+            if provider.refresh().is_some() {
+                if self.json || self.bump || !self.package.is_empty() {
+                    bail!("upgrade.run does not support --json, --bump or --package");
+                }
+            } else {
+                if self.json && !self.dry_run {
+                    bail!("--json requires --dry-run");
+                }
+                provider.selection = custom::Selection {
+                    bump: self.bump,
+                    packages: self.package,
+                    json: self.json,
+                };
+            }
+            return update(&upgrades, self.dry_run).await;
         }
         if self.json && !(self.bump && self.dry_run) {
             bail!("--json requires --bump --dry-run");
@@ -568,8 +587,17 @@ pub(in crate::cli) async fn update(upgrades: &Upgrades, dry_run: bool) -> Result
         return Ok(());
     }
     if dry_run {
-        for provider in &upgrades.custom {
-            miseprintln!("{}", provider.command.description);
+        if !upgrades.custom.is_empty() {
+            let config = Config::get().await?;
+            let ts = ToolsetBuilder::new().build(&config).await?;
+            let (env, remove) = ts.env_with_path_and_removals(&config).await?;
+            for provider in &upgrades.custom {
+                if let Some(cmd) = provider.refresh() {
+                    miseprintln!("{}", cmd.description);
+                } else {
+                    provider.run(&env, &remove, true)?;
+                }
+            }
         }
         for lock in &upgrades.locks {
             miseprintln!("{}", lock.command.description);
@@ -661,7 +689,7 @@ pub(in crate::cli) async fn run_updates(
         refreshed.push(provider.refreshed(&config).await?);
     }
     for provider in &refreshed {
-        provider.run(&env, &remove)?;
+        provider.run(&env, &remove, false)?;
     }
     for lock in locks {
         lock.check_files()?;
