@@ -288,9 +288,10 @@ Source builds need the Xcode Command Line Tools on macOS, or gcc and make on
 Linux. Set [`command_line_tools = true`](/bootstrap/command-line-tools.html) in
 `[bootstrap.macos]` to have `mise bootstrap` install them first.
 mise implements the commonly used parts of Homebrew's formula language, such as
-configure, CMake, and Meson builds, resources, and patches. A formula that uses
-something else, such as `virtualenv_install_with_resources` or a VCS download,
-fails with a `formula uses ...` error instead of building it incorrectly.
+configure, CMake, and Meson builds, resources, patches, and wrapper scripts such
+as `write_exec_script`. A formula that uses something else, such as a patch on a
+resource or a VCS download, fails with a `formula uses ...` error instead of
+building it incorrectly.
 
 Some formulae ask a question while they build, such as a `y/N` confirmation.
 When mise runs in a terminal, a formula that reads stdin gets that terminal, and
