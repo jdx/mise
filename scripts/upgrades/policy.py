@@ -1,0 +1,242 @@
+"""Repository update policy. Only explicitly listed projects are maintained."""
+
+from collections import defaultdict
+from fnmatch import fnmatchcase
+from pathlib import Path
+import json
+import os
+import re
+import subprocess
+import sys
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[2]
+MISE = os.environ.get("UPGRADE_MISE", os.environ.get("MISE_BIN_PATH", "mise"))
+AGE = "7d"
+PROJECTS = {
+    "tools": ".",
+    "benchmark-large": "benchmarks/large-fixture",
+    "benchmark-sub": "benchmarks/large-fixture/sub",
+    "benchmark-perf": "benchmarks/perf-fixture",
+}
+# Families with coupled releases take precedence over separate breaking PRs.
+FAMILIES = {
+    "aube": ("aube", "aube-*"),
+    "usage": ("usage-*",),
+    "rattler": ("rattler", "rattler_*"),
+    "sigstore": ("sigstore-*",),
+    "notify": ("notify", "notify-debouncer-full"),
+    "phf": ("phf", "phf_codegen"),
+}
+OWNED = set(
+    """
+aqua-registry asset-picker aube aube-codes aube-linker aube-lockfile aube-manifest
+aube-registry aube-resolver aube-runtime aube-scripts aube-settings aube-store aube-util aube-workspace cible cible-core clap-sort clap_usage clonedir
+clonedir_lib clx communique deepmerge deepmerge-derive demand ensembler
+entrepot expr-lang fnox fnox-core gabarit garni hk jdx-csv-lint jdx-tar
+mise mise-cache mise-interactive-config mise-sigstore nd nd_lib osv-bloom
+osv-bloom-build pitchfork-cli pklr quick-bool rpkl-jdx rtx-cli
+sigstore-verification spinners-jdxcode tak-cli vfox wait-for-gh-rate-limit xx
+""".split()
+)
+
+
+def read(path):
+    return tomllib.loads((ROOT / path).read_text())
+
+
+def family(name):
+    for key, patterns in FAMILIES.items():
+        if any(fnmatchcase(name, pattern) for pattern in patterns):
+            return key
+    return "jdx" if name in OWNED else None
+
+
+def locked_crates():
+    for pkg in read("Cargo.lock")["package"]:
+        if pkg.get("source") == "registry+https://github.com/rust-lang/crates.io-index":
+            yield pkg["name"], pkg["version"]
+
+
+def deps(provider):
+    args = ["deps", "upgrade", provider, "--minimum-release-age", AGE]
+    if provider == "cargo":
+        for name in sorted(
+            {
+                name
+                for name, _ in locked_crates()
+                if name in OWNED or name.startswith("usage-")
+            }
+        ):
+            args.extend(["--age-exclude", name])
+    return args
+
+
+def run(*args, directory=".", capture=False, env=None):
+    return subprocess.run(
+        [MISE, *args],
+        cwd=ROOT / directory,
+        check=True,
+        text=True,
+        stdout=subprocess.PIPE if capture else sys.stderr,
+        env={
+            **os.environ,
+            "MISE_EXPERIMENTAL": "1",
+            **({"MISE_NO_CONFIG": "1"} if args[0] == "deps" else {}),
+            **(env or {}),
+        },
+    ).stdout
+
+
+def manifest_changes(provider):
+    return json.loads(
+        run(*deps(provider), "--bump", "--dry-run", "--json", capture=True)
+    )
+
+
+def groups(provider, changes):
+    by_name = defaultdict(list)
+    for change in changes:
+        by_name[change["name"]].append(change)
+    result = defaultdict(list)
+    for name, updates in sorted(by_name.items()):
+        key = family(name) if provider == "cargo" else None
+        if not key and any(update["breaking"] for update in updates):
+            key = "breaking-" + name.removeprefix("@").replace("/", "--")
+        result[f"{provider}-{key or 'regular'}"].append(name)
+    for key, packages in result.items():
+        if "-breaking-" in key and len(packages) > 1:
+            raise ValueError(f"conflicting branch names for {packages}")
+    return dict(result)
+
+
+def npm_env():
+    # Exempt exact versions already in the v9 lock. Otherwise aube's strict
+    # age filter can downgrade versions merged earlier in the week.
+    text = (ROOT / "aube-lock.yaml").read_text()
+    packages = text.split("\npackages:\n", 1)[1].split("\nsnapshots:\n", 1)[0]
+    pins = re.findall(r"^  '?((?:@[\w.-]+/)?[\w.-]+@\d+\.\d+\.\d+)'?:", packages, re.M)
+    return {"AUBE_MINIMUM_RELEASE_AGE_EXCLUDE": ",".join(pins)}
+
+
+def tools(group):
+    directory = PROJECTS[group]
+    pins = read(Path(directory) / "mise.toml")["tools"]
+    # The tool option minimum_release_age=0s takes precedence over the
+    # setting. An explicit CLI cutoff would override those exemptions.
+    env = {
+        "MISE_MINIMUM_RELEASE_AGE": AGE,
+        "MISE_LOCKFILE": str((ROOT / directory / "mise.lock").exists()).lower(),
+    }
+    if directory != ".":
+        env["MISE_IGNORED_CONFIG_PATHS"] = os.pathsep.join(
+            str(parent / "mise.toml")
+            for parent in (ROOT / directory).parents
+            if parent.is_relative_to(ROOT)
+        )
+    names = [name for name in pins if group != "tools" or name != "aube"]
+    exact = [
+        name for name in names if isinstance(pins[name], str) and pins[name] != "latest"
+    ]
+    if exact:
+        run(
+            "upgrade",
+            "--no-global",
+            "--no-prune",
+            "--bump",
+            *exact,
+            directory=directory,
+            env=env,
+        )
+    if env["MISE_LOCKFILE"] == "true":
+        run("lock", "--bump", *names, directory=directory, env=env)
+
+
+def packages(provider, key, names):
+    env = npm_env() if provider == "npm" else {}
+    if names:
+        run(
+            *deps(provider),
+            "--bump",
+            *(arg for name in names for arg in ("--package", name)),
+            env=env,
+        )
+    if provider == "npm":
+        if key == "regular":
+            run(*deps(provider), env=env)
+        return
+    if key.startswith("breaking-"):
+        return
+
+    def selected():
+        return {
+            (name, version)
+            for name, version in locked_crates()
+            if (family(name) or "regular") == key
+        }
+
+    before = selected()
+    if before:
+        # Cargo can rewire unrelated dependencies even when none of the
+        # requested versions moved. Keep the result of the manifest bump
+        # above and discard this resolver-only diff in that case.
+        path = ROOT / "Cargo.lock"
+        original = path.read_bytes()
+        run(
+            *deps(provider),
+            *(f"--package={name}@{version}" for name, version in sorted(before)),
+        )
+        if not selected() - before and path.read_bytes() != original:
+            path.write_bytes(original)
+    if key == "aube":
+        versions = {
+            v
+            for name, v in locked_crates()
+            if name in ("aube", "aube-registry", "aube-store")
+        }
+        if len(versions) != 1:
+            raise ValueError("the embedded aube crates resolved to different releases")
+        target = versions.pop()
+        if read("mise.lock")["tools"]["aube"][0]["version"] != target:
+            run("lock", "aube@" + target)
+            if read("mise.lock")["tools"]["aube"][0]["version"] != target:
+                raise ValueError("aube tool and embedded versions must agree")
+
+
+def plan(scope):
+    result = {}
+    if scope in ("weekly", "all"):
+        result.update({key: [] for key in PROJECTS})
+        result["npm-regular"] = []
+        result.update(groups("npm", manifest_changes("npm")))
+    cargo = {"cargo-" + (family(name) or "regular"): [] for name, _ in locked_crates()}
+    cargo.update(groups("cargo", manifest_changes("cargo")))
+    for key, names in sorted(cargo.items()):
+        immediate = key in ("cargo-aube", "cargo-usage", "cargo-jdx")
+        if scope == "all" or immediate == (scope == "daily"):
+            result[key] = names
+    return result
+
+
+def apply(group, names):
+    if group in PROJECTS:
+        tools(group)
+    else:
+        provider, key = group.split("-", 1)
+        packages(provider, key, names)
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--scope", choices=["weekly", "daily", "all"], default="all")
+    parser.add_argument("--apply", metavar="GROUP")
+    args = parser.parse_args()
+    jobs = plan(args.scope)
+    if not args.apply:
+        print(json.dumps(jobs, indent=2))
+    elif args.apply not in jobs:
+        parser.error(f"unknown or inactive update group {args.apply}")
+    else:
+        apply(args.apply, jobs[args.apply])
