@@ -2318,6 +2318,19 @@ impl Target {
         })
     }
 
+    /// Whether `mise lock` leaves this lockfile's skills as they are, as one
+    /// of them [shares a withheld entry](Self::shares_withheld).
+    fn leaves_shared(&self, config_files: &ConfigMap) -> bool {
+        let Some((name, why)) = self.shares_withheld(config_files) else {
+            return false;
+        };
+        warn!(
+            "not locking skills in {}: safe mode (MISE_SAFE=1) is on and skill {name} shares its entry with a skill held back because {why}; its entries stay as they are",
+            display_path(&self.lockfile)
+        );
+        true
+    }
+
     /// The declarations to lock, the same one in two projects only once.
     fn distinct(&self) -> impl Iterator<Item = &Declaration> {
         self.declarations
@@ -2500,11 +2513,7 @@ pub async fn lock_declared(
     for mut target in targets(config, config_files, lockfiles)? {
         locks.declares |= target.distinct().next().is_some();
         target.withhold(config_files, "locking");
-        if let Some((name, why)) = target.shares_withheld(config_files) {
-            warn!(
-                "not locking skills in {}: safe mode (MISE_SAFE=1) is on and skill {name} shares its entry with a skill held back because {why}; its entries stay as they are",
-                display_path(&target.lockfile)
-            );
+        if target.leaves_shared(config_files) {
             continue;
         }
         if !dry_run && Settings::get().skills.fetch {
@@ -2523,6 +2532,10 @@ pub async fn lock_declared(
                 failed.join(", ")
             );
             target.declarations = declarations;
+            // listing a group can add skills that share such an entry
+            if target.leaves_shared(config_files) {
+                continue;
+            }
             if shared {
                 target.check_group_pins()?;
                 if !bump {
