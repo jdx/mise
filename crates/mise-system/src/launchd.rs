@@ -104,8 +104,10 @@ impl LaunchdRequest {
                 );
             }
             // `~/x` and the absolute path it expands to would be one plist key,
-            // and the later value would silently replace the earlier one
-            if let Some(other) = expanded_paths.insert(expand_path_string(path), path) {
+            // and the later value would silently replace the earlier one;
+            // `/a/./b` and `/a//b` would be two keys for one file
+            let same_file = lexical_path_key(&expand_path_string(path));
+            if let Some(other) = expanded_paths.insert(same_file, path) {
                 bail!(
                     "{job} `keep_alive_path_state` paths '{other}' and '{path}' name the same \
                      file; list it once"
@@ -818,6 +820,17 @@ fn canonical_process_type(value: &str, job: &str) -> Result<String> {
     ))
 }
 
+/// The file an absolute POSIX path names, as far as its spelling tells:
+/// without empty and `.` components or a trailing `/`. `..` is kept, since
+/// what it leads to depends on symlinks along the way.
+fn lexical_path_key(path: &str) -> String {
+    let components: Vec<&str> = path
+        .split('/')
+        .filter(|component| !component.is_empty() && *component != ".")
+        .collect();
+    format!("/{}", components.join("/"))
+}
+
 fn expand_path_string(path: &str) -> String {
     // `~/` goes through `replace_path`, which uses the same home
     if path == "~" {
@@ -1102,6 +1115,28 @@ mod tests {
             .to_string();
             assert!(err.contains("must be an absolute path"), "{path:?}: {err}");
         }
+        // one file spelled two ways is two plist keys that launchd would both watch
+        for spellings in [
+            r#"{ "/tmp/active" = true, "/tmp/./active" = false }"#,
+            r#"{ "/tmp/active" = true, "/tmp//active/" = false }"#,
+        ] {
+            let err = keep_alive_of(&format!(
+                "program = \"/bin/x\"\nkeep_alive_path_state = {spellings}"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("name the same file"), "{spellings}: {err}");
+        }
+        // `..` is not folded: a symlink can make `/a/b/..` other than `/a`
+        assert!(
+            keep_alive_of(
+                r#"
+                program = "/bin/x"
+                keep_alive_path_state = { "/tmp/active" = true, "/tmp/x/../active" = false }
+                "#,
+            )
+            .is_ok()
+        );
         // an empty table writes nothing, so it does not conflict with `keep_alive`
         assert_eq!(
             keep_alive_of(

@@ -159,7 +159,12 @@ keep_alive_path_state = { "~/.local/state/reply-watch/active" = true }
 
 launchd starts the watcher when the file appears and starts it again whenever it
 exits while the file is still there. Once the file is gone, the watcher stays
-stopped after it exits. With `keep_alive_on_failure = true` as well, the job is
+stopped after it exits.
+
+launchd also starts any job with a `KeepAlive` condition once when it loads it,
+at apply and at login, whether or not the file exists. A program that should do
+nothing without its marker has to check for the file when it starts and exit if
+it is missing; launchd does not start it again until the file appears. With `keep_alive_on_failure = true` as well, the job is
 also restarted after a failure; launchd keeps it running while either condition
 holds. The paths are table keys, which mise does not render as templates,
 except in a copy made by a [`[bootstrap.repeat]`](/bootstrap/repeat.html) block,
