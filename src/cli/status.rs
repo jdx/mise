@@ -324,16 +324,10 @@ async fn confirmed_version(
         ToolRequest::Prefix { prefix, .. } => format!("prefix:{prefix}"),
         request => request.version(),
     };
-    // What the alias names may need no lookup: a release, a ref, a path. This is the case the
-    // resolver hands back unexpanded when the tool's plugin is not installed.
-    let names_source = matches!(
-        expanded.split_once(':'),
-        Some(("ref" | "tag" | "branch" | "rev" | "path", _))
-    ) || expanded == "system";
-    if names_source || names_a_release(backend, &expanded) {
-        return Some(expanded);
-    }
-    // A `sub-N:` is subtracted from the cached latest or base first, leaving a prefix (`25`).
+    // A `sub-N:` is subtracted from the cached latest or base first, leaving a prefix (`25`);
+    // a `prefix:` is looked up without it. What names what it installs needs no lookup: a ref,
+    // a path, or a plain version that names a release. The release rule is for plain versions
+    // only, since `prefix:20.11.1` has the dots of one.
     let query = match expanded.split_once(':') {
         Some((part, base)) if part.starts_with("sub-") => {
             let sub = &part["sub-".len()..];
@@ -342,6 +336,10 @@ async fn confirmed_version(
                 .ok()?
         }
         Some(("prefix", prefix)) => prefix.to_string(),
+        Some(("ref" | "tag" | "branch" | "rev" | "path", _)) => return Some(expanded),
+        _ if expanded == "system" || names_a_release(backend, &expanded) => {
+            return Some(expanded);
+        }
         _ => expanded,
     };
     let query = (query != "latest").then_some(query);

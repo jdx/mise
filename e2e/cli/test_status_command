@@ -142,7 +142,7 @@ mkdir -p unconfirmed
 echo '[tools]' >unconfirmed/mise.toml
 cat <<'EOF' >unconfirmed/mise.toml
 [tools]
-node = ["20", "prefix:20.1", "stable", "exact", "ref:main", "20.11.1", "sub-1:latest", "oldlatest"]
+node = ["20", "prefix:20.1", "stable", "exact", "ref:main", "20.11.1", "sub-1:latest", "oldlatest", "prefix:20.11.1", "sub-1:22.11.1"]
 shellcheck = "latest"
 # a plugin that is not installed: nothing can look a version up
 "vfox:version-fox/vfox-nodejs" = ["20", "20.11.1", "pinned", "head"]
@@ -159,9 +159,9 @@ EOF
 (
   cd unconfirmed || exit 1
   # A source reference and an exact pin name what they install, also through an
-  # alias.
+  # alias. A selector with the dots of a release (`prefix:20.11.1`) is not one.
   assert "mise status --json 2>/dev/null | jq -c '[.tools[] | select(.name != \"jq\") | [.request, .version, .resolved]]'" \
-    '[["20","20",false],["prefix:20.1","prefix:20.1",false],["stable","stable",false],["exact","20.11.1",true],["ref:main","ref:main",true],["20.11.1","20.11.1",true],["sub-1:latest","sub-1:latest",false],["oldlatest","oldlatest",false],["latest","latest",false],["20","20",false],["20.11.1","20.11.1",true],["pinned","20.11.1",true],["head","ref:main",true]]'
+    '[["20","20",false],["prefix:20.1","prefix:20.1",false],["stable","stable",false],["exact","20.11.1",true],["ref:main","ref:main",true],["20.11.1","20.11.1",true],["sub-1:latest","sub-1:latest",false],["oldlatest","oldlatest",false],["prefix:20.11.1","prefix:20.11.1",false],["sub-1:22.11.1","sub-1:22.11.1",false],["latest","latest",false],["20","20",false],["20.11.1","20.11.1",true],["pinned","20.11.1",true],["head","ref:main",true]]'
   assert_succeed "mise status 2>/dev/null | grep -Eq '^  node +20  not resolved offline'"
   # Once the version list is cached, the backend picks from it.
   mise ls-remote node >/dev/null
