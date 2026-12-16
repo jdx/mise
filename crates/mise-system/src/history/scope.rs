@@ -38,10 +38,13 @@ pub const ENV_VAR: &str = "__MISE_HISTORY_OPERATION";
 struct Writer {
     store: Store,
     tracked: TrackedSet,
+    /// Held from the marker on: see [`store::own_operation_in`]. Declared
+    /// before the lock so that it is let go first: an operation that still
+    /// says it runs after it released the lock could pass for the next one
+    /// to take it.
+    _owner: Option<store::OperationOwner>,
     /// Held for the operation's lifetime.
     _lock: fslock::LockFile,
-    /// Held from the marker on: see [`store::own_operation_in`].
-    _owner: Option<store::OperationOwner>,
     before: Option<(u64, String)>,
     /// Branch observed under the operation lock, before our own boundary.
     starting_head: Option<String>,
@@ -661,8 +664,8 @@ impl Writer {
         let mut writer = Self {
             store,
             tracked,
-            _lock: lock,
             _owner: owner,
+            _lock: lock,
             before: None,
             starting_head,
             pending,
@@ -1544,6 +1547,34 @@ mod tests {
         .unwrap();
         assert!(busy.downcast_ref::<OperationLockBusy>().is_some());
         drop(held);
+        Ok(())
+    }
+
+    #[test]
+    fn an_operation_says_it_runs_for_as_long_as_it_holds_the_lock() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let writer = Writer::begin(
+            temp.path(),
+            OperationKind::Bootstrap,
+            "bootstrap",
+            TrackedSet::default(),
+            std::time::Duration::ZERO,
+            false,
+        )?;
+        let uuid = writer.pending.checkpoint.uuid.clone();
+        assert_eq!(store::running_operation_in(temp.path()), Some(uuid));
+        drop(writer);
+        // A process another test is starting on another thread has a copy of
+        // every open file until it runs its program, so the lock can outlast
+        // the operation by an instant here.
+        let gone = (0..400).any(|_| {
+            let gone = store::running_operation_in(temp.path()).is_none();
+            if !gone {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            gone
+        });
+        assert!(gone);
         Ok(())
     }
 
