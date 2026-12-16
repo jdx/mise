@@ -13391,7 +13391,7 @@
                 },
                 {
                   "type": "object",
-                  "description": "Move a base port by the slot the provider's `port = \"auto\"` uses. With a fixed `port` there is no slot, and this is the base port.",
+                  "description": "Move a base port by the provider's slot: the one its `port = \"auto\"` uses, or with a fixed `port` the slot of its state directory, which is 0 unless that directory is in a linked Git worktree.",
                   "additionalProperties": false,
                   "properties": {
                     "auto": {

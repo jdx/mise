@@ -544,7 +544,7 @@ pub struct DaemonProviderPortAuto {
 #[schemars(transform = crate::schema::one_of)]
 pub enum DaemonProviderNamedPort {
     Fixed(#[schemars(range(min = 1, max = 65535))] u16),
-    /// Move a base port by the slot the provider's `port = "auto"` uses. With a fixed `port` there is no slot, and this is the base port.
+    /// Move a base port by the provider's slot: the one its `port = "auto"` uses, or with a fixed `port` the slot of its state directory, which is 0 unless that directory is in a linked Git worktree.
     Slot(DaemonProviderNamedPortAuto),
 }
 

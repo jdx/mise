@@ -52,27 +52,38 @@ pub(super) fn skills() -> Vec<Skill> {
 
 fn skills_in(root: &Path) -> Vec<Skill> {
     let dir = root.join(NAME);
-    if let Err(err) = write(&dir) {
-        warn!(
-            "could not write mise's own skill to {}: {err:#}",
-            file::display_path(&dir)
-        );
-        // A copy that is there is still the skill, if an older one. With
-        // nothing listed, a sync that prunes would remove the link to it, and
-        // no later write would put the link back.
-        if !dir.join("SKILL.md").is_file() {
-            return vec![];
+    let version = match write(&dir) {
+        Ok(()) => env!("CARGO_PKG_VERSION").to_string(),
+        Err(err) => {
+            warn!(
+                "could not write mise's own skill to {}: {err:#}",
+                file::display_path(&dir)
+            );
+            // A copy that is there is still the skill, if an older one. With
+            // nothing listed, a sync that prunes would remove the link to it,
+            // and no later write would put the link back.
+            if !dir.join("SKILL.md").is_file() {
+                return vec![];
+            }
+            // the version of the mise that wrote the copy, where its stamp says
+            stamped_version(&dir).unwrap_or_else(|| "unknown".to_string())
         }
-    }
+    };
     vec![Skill {
         name: NAME.to_string(),
         tool: NAME.to_string(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version,
         path: dir,
         local: false,
         dirs: vec![],
         excluded: vec![],
     }]
+}
+
+/// The version of the mise that wrote the copy in `dir`, from its stamp.
+fn stamped_version(dir: &Path) -> Option<String> {
+    let stamp = std::fs::read_to_string(dir.join(STAMP_FILE)).ok()?;
+    stamp.split_whitespace().next().map(str::to_string)
 }
 
 /// Whether `skill` is mise's own, not one a tool ships or a config declares.
@@ -390,7 +401,16 @@ mod tests {
         let dir = tmp.path().join(NAME);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("SKILL.md"), "what an older mise wrote").unwrap();
-        assert_eq!(skills_in(tmp.path()).len(), 1);
+        let versions = || -> Vec<String> {
+            skills_in(tmp.path())
+                .into_iter()
+                .map(|skill| skill.version)
+                .collect()
+        };
+        // it is not this mise's copy, so it does not carry this mise's version
+        assert_eq!(versions(), ["unknown"]);
+        std::fs::write(dir.join(STAMP_FILE), "2020.1.0 0\n").unwrap();
+        assert_eq!(versions(), ["2020.1.0"]);
     }
 
     #[test]
