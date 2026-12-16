@@ -1,7 +1,7 @@
 //! The line `mise skills sync --agents-md` adds to a project's `AGENTS.md`,
 //! for agents that read that file and load no skills.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use eyre::{Result, WrapErr, bail};
@@ -20,15 +20,43 @@ pub(super) enum Outcome {
 
 /// Adds [`POINTER`] to `AGENTS.md` in `root`, to `CLAUDE.md` when only that
 /// exists, or to a new `AGENTS.md` when neither does. A file that already
-/// names `mise status` is left as it is. A link is written through, so a
-/// `CLAUDE.md` linked to `AGENTS.md` gets the line once.
+/// names `mise status` is left as it is. A link within the project is written
+/// through, so a `CLAUDE.md` linked to `AGENTS.md` gets the line once; one
+/// that leads out of the project is refused.
 pub(super) fn add_pointer(root: &Path) -> Result<Outcome> {
-    let Some(path) = pick_file(root)? else {
-        let path = root.join("AGENTS.md");
-        crate::file::write(&path, format!("{POINTER}\n"))?;
-        return Ok(Outcome::Created(path));
-    };
-    let content = std::fs::read(&path).wrap_err_with(|| format!("reading {}", path.display()))?;
+    if let Some((path, target)) = pick_file(root)? {
+        return append(path, &target);
+    }
+    let path = root.join("AGENTS.md");
+    // only if it is still missing: a file that appeared since is appended to
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(mut file) => {
+            writeln!(file, "{POINTER}").wrap_err_with(|| format!("writing {}", path.display()))?;
+            Ok(Outcome::Created(path))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => match pick_file(root)? {
+            Some((path, target)) => append(path, &target),
+            None => bail!("{} appeared and went away while writing it", path.display()),
+        },
+        Err(err) => Err(err).wrap_err_with(|| format!("creating {}", path.display())),
+    }
+}
+
+/// Appends [`POINTER`] to `target`, which `path` names, unless it is there.
+/// The file read is the file written.
+fn append(path: PathBuf, target: &Path) -> Result<Outcome> {
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(target)
+        .wrap_err_with(|| format!("opening {}", path.display()))?;
+    let mut content = vec![];
+    file.read_to_end(&mut content)
+        .wrap_err_with(|| format!("reading {}", path.display()))?;
     if content.windows(MARKER.len()).any(|w| w == MARKER) {
         return Ok(Outcome::Present(path));
     }
@@ -39,16 +67,13 @@ pub(super) fn add_pointer(root: &Path) -> Result<Outcome> {
         [.., b'\n'] => "\n",
         _ => "\n\n",
     };
-    let mut file = std::fs::OpenOptions::new()
-        .append(true)
-        .open(&path)
-        .wrap_err_with(|| format!("opening {}", path.display()))?;
     writeln!(file, "{sep}{POINTER}").wrap_err_with(|| format!("writing {}", path.display()))?;
     Ok(Outcome::Added(path))
 }
 
-/// `AGENTS.md`, else `CLAUDE.md`, of those that exist.
-fn pick_file(root: &Path) -> Result<Option<PathBuf>> {
+/// `AGENTS.md`, else `CLAUDE.md`, of those that exist, with the file it is
+/// once links are followed.
+fn pick_file(root: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
     for name in ["AGENTS.md", "CLAUDE.md"] {
         let path = root.join(name);
         if path.symlink_metadata().is_err() {
@@ -59,7 +84,17 @@ fn pick_file(root: &Path) -> Result<Option<PathBuf>> {
         if !path.is_file() {
             bail!("{} is not a file", path.display());
         }
-        return Ok(Some(path));
+        // a link may lead to a file the project does not own, such as a
+        // shared guide or a dotfile, which only its owner should change
+        let target = path.canonicalize()?;
+        if !target.starts_with(root.canonicalize()?) {
+            bail!(
+                "{} links to {}, outside the project; add the line there by hand:\n{POINTER}",
+                path.display(),
+                target.display()
+            );
+        }
+        return Ok(Some((path, target)));
     }
     Ok(None)
 }
@@ -144,6 +179,19 @@ mod tests {
         add_pointer(dir.path()).unwrap();
         assert!(agents.symlink_metadata().unwrap().file_type().is_symlink());
         assert_eq!(read(&claude), format!("x\n\n{POINTER}\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_the_project_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        let shared = outside.path().join("shared.md");
+        std::fs::write(&shared, "x\n").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(&shared, dir.path().join("AGENTS.md")).unwrap();
+        let err = add_pointer(dir.path()).unwrap_err();
+        assert!(format!("{err}").contains("outside the project"), "{err}");
+        assert_eq!(read(&shared), "x\n");
     }
 
     #[cfg(unix)]
