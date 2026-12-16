@@ -4460,6 +4460,34 @@ fn checkout_root(lockfile_path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// A tool stub registered in the lockfile at `lockfile_path` that Git's sparse
+/// checkout left out, which unlike a deleted one is still in the project. The
+/// path is relative to the checkout.
+pub fn tool_stub_not_checked_out(lockfile_path: &Path) -> Option<PathBuf> {
+    let lockfile = Lockfile::read(lockfile_path).ok()?;
+    if lockfile.tool_stubs().is_empty() {
+        return None;
+    }
+    let dir = dunce::canonicalize(lockfile_path.parent()?).ok()?;
+    let lockfile_path = dir.join(lockfile_path.file_name()?);
+    let missing = lockfile
+        .tool_stubs()
+        .iter()
+        .map(|reference| tool_stub_path(&lockfile_path, reference))
+        .filter(|stub| !stub.is_file())
+        .collect_vec();
+    if missing.is_empty() {
+        return None;
+    }
+    let checkout = checkout_root(&lockfile_path)?;
+    let skipped = crate::config::sparse_checkout_skipped_files(&checkout);
+    missing.iter().find_map(|stub| {
+        let stub = stub.absolutize().ok()?;
+        let stub = stub.strip_prefix(&checkout).ok()?;
+        skipped.iter().find(|file| *file == stub).cloned()
+    })
+}
+
 /// A stub's path relative to its lockfile's directory, with `/` separators so
 /// the reference is the same on every platform.
 fn tool_stub_reference(lockfile_path: &Path, stub: &Path) -> Result<String> {

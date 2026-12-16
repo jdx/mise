@@ -1,3 +1,4 @@
+use itertools::Itertools;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
@@ -801,9 +802,9 @@ struct LockSetup<'a> {
     atomic: bool,
     effective_config_files: &'a ConfigMap,
     tasks: &'a BTreeMap<String, Task>,
-    /// A monorepo config root the checkout leaves out, whose tools may be in
-    /// the shared lockfiles.
-    missing_config_root: Option<PathBuf>,
+    /// A part of the monorepo the checkout leaves out, whose tools and skills
+    /// may be in the shared lockfiles.
+    not_checked_out: Option<String>,
 }
 
 impl LockSetup<'_> {
@@ -813,19 +814,64 @@ impl LockSetup<'_> {
         if let Some(skipped) = crate::config::safe_mode_skipped_task_source() {
             return Some(format!("safe mode skipped {skipped}"));
         }
-        let root = self.missing_config_root.as_ref()?;
-        let monorepo_root = self.config.monorepo_lockfile_root()?;
-        let shared_dir = crate::config::monorepo_lockfile_dir(&monorepo_root);
-        lockfile_path
-            .parent()
-            .is_some_and(|dir| lockfile::same_file_path(dir, &shared_dir))
-            .then(|| {
-                format!(
-                    "the monorepo config root {} is not checked out",
-                    root.display()
-                )
-            })
+        if let Some(missing) = &self.not_checked_out
+            && let Some(monorepo_root) = self.config.monorepo_lockfile_root()
+            && let Some(dir) = lockfile_path.parent()
+            && lockfile::same_file_path(dir, &crate::config::monorepo_lockfile_dir(&monorepo_root))
+        {
+            return Some(format!("{missing} is not checked out"));
+        }
+        let stub = lockfile::tool_stub_not_checked_out(lockfile_path)?;
+        Some(format!(
+            "the tool stub {} is not checked out",
+            stub.display()
+        ))
     }
+}
+
+/// The tools whose locked versions differ between `previous` and `result`.
+fn version_changes_between(
+    previous: &Lockfile,
+    result: &Lockfile,
+    lockfile_path: &Path,
+) -> Vec<LockChange> {
+    let versions = |lockfile: &Lockfile, short: &str| {
+        lockfile
+            .tools()
+            .get(short)
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.version.clone())
+            .unique()
+            .collect::<Vec<_>>()
+    };
+    let shorts: BTreeSet<&String> = previous
+        .tools()
+        .keys()
+        .chain(result.tools().keys())
+        .collect();
+    shorts
+        .into_iter()
+        .filter_map(|short| {
+            let old_versions = versions(previous, short);
+            let new_versions = versions(result, short);
+            let old: BTreeSet<&String> = old_versions.iter().collect();
+            if old == new_versions.iter().collect() {
+                return None;
+            }
+            let backend = [result, previous].into_iter().find_map(|lockfile| {
+                let entries = lockfile.tools().get(short)?;
+                entries.iter().find_map(|entry| entry.backend.clone())
+            });
+            Some(LockChange {
+                name: short.clone(),
+                backend,
+                lockfile: display_path(lockfile_path),
+                old_versions,
+                new_versions,
+            })
+        })
+        .collect()
 }
 
 /// Config and lockfile state read before any tool is resolved.
@@ -1088,12 +1134,16 @@ impl Lock {
             Err(err) => return Err(err),
         };
 
-        let missing_config_root = match &monorepo_union {
-            Some(_) => config.monorepo_root_not_checked_out().await,
+        let not_checked_out = match &monorepo_union {
+            Some(union) => {
+                config
+                    .monorepo_part_not_checked_out(&union.config_files)
+                    .await
+            }
             None => None,
         };
         let setup = LockSetup {
-            missing_config_root,
+            not_checked_out,
             installed,
             skip_tool_config_locked: installed.is_some() && !mode.allow_locked(),
             config: &config,
@@ -1114,6 +1164,7 @@ impl Lock {
                     &config,
                     effective_config_files,
                     &inputs.lockfile_targets,
+                    setup.not_checked_out.is_some(),
                 )?
             } else {
                 vec![]
@@ -1170,6 +1221,7 @@ impl Lock {
                     &config,
                     run.setup.effective_config_files,
                     &run.inputs.lockfile_targets,
+                    run.setup.not_checked_out.is_some(),
                     self.bump,
                     self.get_before_date()?,
                     self.dry_run,
@@ -1556,11 +1608,12 @@ impl Lock {
             lockfile_path,
             tools,
             configured_selectors,
-            ..
+            unseen,
         } = target;
         let lockfile = self.read_lockfile(run, lockfile_path)?;
         self.report_lockfile_format(lockfile_path, &lockfile, true)?;
-        if self.json {
+        // A target that keeps what it does not see changes no version here.
+        if self.json && !unseen {
             outcome
                 .changes
                 .extend(self.compute_version_changes(&lockfile, tools, lockfile_path));
@@ -1583,20 +1636,21 @@ impl Lock {
             lockfile_path,
             tools,
             configured_selectors,
-            ..
+            unseen,
         } = target;
         let atomic = run.setup.atomic;
         let _lock = Self::lock_unless_held(run, lockfile_path)?;
         let original_content = read_optional_file(lockfile_path)?;
         let mut lockfile = self.read_lockfile(run, lockfile_path)?;
-        if self.json {
+        if self.json && !unseen {
             outcome
                 .changes
                 .extend(self.compute_version_changes(&lockfile, tools, lockfile_path));
         }
         let pruned_tools =
             self.prune_stale_entries_if_needed(&mut lockfile, configured_selectors.as_ref());
-        let pruned_stubs = lockfile.retain_live_tool_stubs(lockfile_path);
+        // A stub that is not checked out looks like a deleted one.
+        let pruned_stubs = !unseen && lockfile.retain_live_tool_stubs(lockfile_path);
         let format_changed = if self.upgrade {
             if lockfile.tools().is_empty() || !run.setup.auto_prune {
                 self.prepare_lockfile_format(lockfile_path, &mut lockfile)
@@ -1759,9 +1813,11 @@ impl Lock {
         }
         self.report_lockfile_format(lockfile_path, &lockfile, true)?;
         if self.json {
-            outcome
-                .changes
-                .extend(self.compute_version_changes(&lockfile, tools, lockfile_path));
+            outcome.changes.extend(if unseen {
+                version_changes_between(&lockfile, &resolved, lockfile_path)
+            } else {
+                self.compute_version_changes(&lockfile, tools, lockfile_path)
+            });
         }
         if self.is_unfiltered_lock_run() {
             let stale_tools =
@@ -1885,8 +1941,10 @@ impl Lock {
         if !self.upgrade {
             self.report_lockfile_format(lockfile_path, &lockfile, false)?;
         }
-        let pruned_stubs = lockfile.retain_live_tool_stubs(lockfile_path);
-        if self.json {
+        // A stub that is not checked out looks like a deleted one.
+        let pruned_stubs = !unseen && lockfile.retain_live_tool_stubs(lockfile_path);
+        // What an unseen request keeps is only known once the tools are resolved.
+        if self.json && !unseen {
             outcome
                 .changes
                 .extend(self.compute_version_changes(&lockfile, tools, lockfile_path));
@@ -1939,6 +1997,11 @@ impl Lock {
             .map_err(|error| lockfile::write::in_lockfile(error, lockfile_path))?;
         let resolution_succeeded = resolution_errors.is_empty();
         outcome.resolution_errors.extend(resolution_errors);
+        if self.json && unseen {
+            outcome
+                .changes
+                .extend(version_changes_between(&previous, &lockfile, lockfile_path));
+        }
 
         let replaced = self.replaced_versions(
             &previous,

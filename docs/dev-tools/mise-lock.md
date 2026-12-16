@@ -172,10 +172,13 @@ kept, and the migrated subproject lockfiles and their sidecars are removed.
 A checkout can leave some config roots out, for example with
 `git sparse-checkout`. mise cannot see what those projects request, so it
 removes nothing from the root lockfiles while a directory listed in
-`config_roots` is missing, or while a Git sparse checkout leaves out the config
-or task files of a project that `config_roots` matches. Versions that the
-checked-out projects no longer request stay too, until `mise lock` runs in a
-full checkout.
+`config_roots` is missing, or while a Git sparse checkout leaves out config or
+task files of the monorepo root or of a project that `config_roots` matches,
+including those in `task_config.includes`. The same holds for any project
+lockfile whose tool stub a sparse checkout leaves out. A version that the same
+request moves off, as with `mise upgrade`, is still replaced. Other versions
+that nothing checked out requests stay until `mise lock` runs in a full
+checkout.
 
 While the setting is unset, mise keeps a lockfile next to each subproject's
 config. From mise 2026.12.0, monorepos that leave it unset and have `mise*.lock`
