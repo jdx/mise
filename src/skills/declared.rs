@@ -2318,6 +2318,33 @@ impl Target {
         })
     }
 
+    /// Leave out the skills of groups that a project also declares on its own,
+    /// in a withheld declaration: listing a group makes its skills anew from
+    /// the declarations it is given, which leave the withheld ones out, and
+    /// the project's own declaration still takes the name from its groups.
+    fn keep_withheld_own(&mut self, by_project: bool) {
+        let project = |path: &Path| by_project.then(|| config_root(path));
+        let own: HashSet<(&str, Option<PathBuf>)> = self
+            .withheld
+            .iter()
+            .filter(|d| d.member.is_none() && !d.is_group())
+            .map(|d| (d.name.as_str(), project(&d.config)))
+            .collect();
+        self.declarations.retain(|d| {
+            d.member.is_none() || !own.contains(&(d.name.as_str(), project(&d.config)))
+        });
+    }
+
+    /// Whether some declaration of this run or another project's writer of
+    /// the lockfile is withheld.
+    fn withholds_any(&self, config_files: &ConfigMap) -> bool {
+        !self.withheld.is_empty()
+            || self
+                .writers
+                .iter()
+                .any(|d| d.withheld(config_files).is_some())
+    }
+
     /// Whether `mise lock` leaves this lockfile's skills as they are, as one
     /// of them [shares a withheld entry](Self::shares_withheld).
     fn leaves_shared(&self, config_files: &ConfigMap) -> bool {
@@ -2532,6 +2559,7 @@ pub async fn lock_declared(
                 failed.join(", ")
             );
             target.declarations = declarations;
+            target.keep_withheld_own(shared);
             // listing a group can add skills that share such an entry
             if target.leaves_shared(config_files) {
                 continue;
@@ -2661,7 +2689,13 @@ pub fn check_declared(
             continue;
         }
         let lockfile = display_path(&target.lockfile);
+        // listing a group may find a skill that shares a withheld entry, which
+        // a lock in safe mode then leaves as it is
+        let unlisted_unknown = target.withholds_any(config_files);
         for declaration in target.distinct() {
+            if unlisted_unknown && declaration.is_group() && declaration.members().is_none() {
+                continue;
+            }
             // only what a locked install there would refuse, as for tools
             let enforced = declaration.in_locked_scope
                 || lockfile::locked_by_tool_config(

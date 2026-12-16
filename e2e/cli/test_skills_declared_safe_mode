@@ -84,3 +84,22 @@ patches = ["../outside.patch"]
 EOF
 assert_contains "MISE_SAFE=1 mise lock 2>&1" "resolves outside the project"
 assert_not_contains "cat mise.lock" "[[skills.patched]]"
+
+# a project's own declaration of a name takes it from its groups, also when
+# safe mode withholds it, so listing the group does not lock the group's copy
+cat >mise.toml <<EOF2
+[skills.mise]
+source = "github:jdx/mise"
+path = ".agents/skills/*"
+ref = "$sha"
+
+[skills.registry-submission]
+source = "git::file://$repo"
+path = "skills/pdf"
+ref = "main"
+EOF2
+rm mise.lock
+assert_contains "MISE_SAFE=1 mise lock 2>&1" "not locking skill registry-submission"
+assert_contains "cat mise.lock" "[[skills.mise]]"
+assert_contains "cat mise.lock" "[[skills.pr-description]]"
+assert_not_contains "cat mise.lock" "[[skills.registry-submission]]"
