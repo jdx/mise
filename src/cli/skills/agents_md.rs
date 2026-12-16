@@ -33,22 +33,24 @@ pub(super) fn add_pointer(root: &Path) -> Result<Outcome> {
         return append(path, &file);
     }
     let path = root.join(NAMES[0]);
-    // only if it is still missing: a file that appeared since is appended to
-    match std::fs::OpenOptions::new()
+    // only if it is still missing, and empty: the line goes in the way it
+    // goes into any guide, so what another program writes there meanwhile
+    // is kept, and a file that appeared since is appended to
+    let created = match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&path)
     {
-        Ok(mut file) => {
-            file.write_all(format!("{POINTER}\n").as_bytes())
-                .wrap_err_with(|| format!("writing {}", path.display()))?;
-            Ok(Outcome::Created(path))
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => match pick_file(root)? {
-            Some((path, file)) => append(path, &file),
-            None => bail!("{} appeared and went away while writing it", path.display()),
-        },
-        Err(err) => Err(err).wrap_err_with(|| format!("creating {}", path.display())),
+        Ok(_) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(err) => return Err(err).wrap_err_with(|| format!("creating {}", path.display())),
+    };
+    let Some((path, file)) = pick_file(root)? else {
+        bail!("{} appeared and went away while writing it", path.display());
+    };
+    match append(path, &file)? {
+        Outcome::Added(path) if created => Ok(Outcome::Created(path)),
+        outcome => Ok(outcome),
     }
 }
 
@@ -79,8 +81,11 @@ fn append(path: PathBuf, file: &Path) -> Result<Outcome> {
         return Ok(Outcome::Present(path));
     }
     // an editor that saved by replacing the file left this handle on the old
-    // one, which agents no longer read
-    if same_file::Handle::from_file(handle.try_clone()?)? != same_file::Handle::from_path(file)? {
+    // one, which agents no longer read. The open checks again that it is a
+    // regular file with one name, without waiting on a FIFO put there.
+    let current = open_guide(&path, file, std::fs::OpenOptions::new().read(true))?;
+    if same_file::Handle::from_file(handle.try_clone()?)? != same_file::Handle::from_file(current)?
+    {
         bail!(
             "{} changed while mise was adding the line; run it again",
             path.display()
