@@ -1299,7 +1299,9 @@ end
         let tmp = tempfile::tempdir()?;
         let shim = tmp.path().join("shim.rb");
         let buildpath = tmp.path().join("build");
-        let cellar = tmp.path().join("Cellar");
+        // the wrappers must take the paths literally
+        let prefix = tmp.path().join("pre $cash");
+        let cellar = prefix.join("Cellar");
         mise_util::file::create_dir_all(&buildpath)?;
         mise_util::file::write(&shim, SHIM_RB)?;
         // brackets show where each argument begins and ends
@@ -1320,8 +1322,8 @@ end
         mise_util::file::create_dir_all(java.parent().unwrap())?;
         mise_util::file::write(&java, "#!/bin/sh\nprintf 'java'\nprintf '[%s]' \"$@\"\n")?;
         mise_util::file::make_executable(&java)?;
-        mise_util::file::create_dir_all(tmp.path().join("opt"))?;
-        std::os::unix::fs::symlink(&jdk, tmp.path().join("opt/openjdk"))?;
+        mise_util::file::create_dir_all(prefix.join("opt"))?;
+        std::os::unix::fs::symlink(&jdk, prefix.join("opt/openjdk"))?;
 
         let formula_rb = tmp.path().join("example.rb");
         let run = |install: &str| -> Result<std::process::Output> {
@@ -1332,7 +1334,7 @@ end
             Ok(std::process::Command::new(&ruby)
                 .arg(&shim)
                 .current_dir(&buildpath)
-                .env("MISE_BREW_PREFIX", tmp.path())
+                .env("MISE_BREW_PREFIX", &prefix)
                 .env("MISE_BREW_CELLAR", &cellar)
                 .env("MISE_BREW_FORMULA_FILE", &formula_rb)
                 .env("MISE_BREW_NAME", "example")

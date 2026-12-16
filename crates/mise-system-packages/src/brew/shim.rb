@@ -418,8 +418,8 @@ class Pathname
       return
     end
     targets.each do |target|
-      target = Pathname.new(target.to_s)
-      (self + target.basename).write_bash_script(%(exec "#{target}" "$@"))
+      name = Pathname.new(target.to_s).basename
+      (self + name).write_bash_script(%(exec "#{bash_path(target)}" "$@"))
     end
   end
 
@@ -430,7 +430,7 @@ class Pathname
     raise ArgumentError, "#{env.inspect} is not a Hash" unless env.is_a?(Hash)
 
     exports = env.map { |key, value| "#{key}=\"#{value}\" " }.join
-    write_bash_script(%(#{exports}exec "#{target}" #{Array(args).join(" ")} "$@"))
+    write_bash_script(%(#{exports}exec "#{bash_path(target)}" #{Array(args).join(" ")} "$@"))
   end
 
   # Moves every file here to `dst` and leaves an env script in its place.
@@ -454,7 +454,7 @@ class Pathname
     java_home = Language::Java.overridable_java_home_env(java_version)[:JAVA_HOME]
     (self + script_name.to_s).write_bash_script(
       %(export JAVA_HOME="#{java_home}"\n) +
-        %(exec "${JAVA_HOME}/bin/java" #{java_opts} -jar "#{target_jar}" "$@"),
+        %(exec "${JAVA_HOME}/bin/java" #{java_opts} -jar "#{bash_path(target_jar)}" "$@"),
     )
   end
 
@@ -463,6 +463,13 @@ class Pathname
     chmod(0o755)
   end
   protected :write_bash_script
+
+  # For use between double quotes. A Pathname is a literal path, so a `$` in the
+  # prefix must not expand; a String is written as the formula wrote it.
+  def bash_path(path)
+    path.is_a?(Pathname) ? path.to_s.gsub(/[\\"$`]/) { |char| "\\#{char}" } : path.to_s
+  end
+  private :bash_path
 end
 
 # brew's Pathname#write creates missing parent directories. It has to be
@@ -895,7 +902,8 @@ module Language
     def self.java_home_env(version = nil) = { JAVA_HOME: java_home(version).to_s }
 
     def self.overridable_java_home_env(version = nil)
-      { JAVA_HOME: "${JAVA_HOME:-#{java_home(version)}}" }
+      home = java_home(version).to_s.gsub(/[\\"$`]/) { |char| "\\#{char}" }
+      { JAVA_HOME: "${JAVA_HOME:-#{home}}" }
     end
   end
 end
