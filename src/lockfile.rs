@@ -1285,6 +1285,16 @@ pub fn recorded_sidecar_dir(target: &Path) -> PathBuf {
     }
 }
 
+/// The directory holding the graphs of the lockfile at `source`, which a
+/// monorepo migration empties once they are merged into the root lockfile, or
+/// `None` when they are in a directory another lockfile uses by default.
+fn migrated_sidecar_dir(source: &Path) -> Option<PathBuf> {
+    match Lockfile::read(source) {
+        Ok(lockfile) => graph::owned_sidecar_root(source, lockfile.sidecar_dirs()),
+        Err(_) => Some(sidecar_root(source)),
+    }
+}
+
 /// Where mise keeps the sidecars of a lockfile. A symlinked lockfile keeps
 /// them beside its target, as [`Lockfile::read`] does.
 pub fn sidecar_dir_for(lockfile: &Path) -> Result<PathBuf> {
@@ -4844,10 +4854,10 @@ fn migrate_monorepo_lockfiles_inner(
             continue;
         }
         // Read before the source lockfile is removed.
-        let source_sidecars = recorded_sidecar_dir(source);
+        let source_sidecars = migrated_sidecar_dir(source);
         if generated_targets.is_some_and(|targets| targets.contains(target)) {
             fs::remove_file(source)?;
-            remove_migrated_sidecars(source, &source_sidecars, target)?;
+            remove_migrated_sidecars(source, source_sidecars.clone(), target)?;
             migrated += 1;
             continue;
         }
@@ -4901,7 +4911,7 @@ fn migrate_monorepo_lockfiles_inner(
         {
             return Err(err.into());
         }
-        remove_migrated_sidecars(source, &source_sidecars, target)?;
+        remove_migrated_sidecars(source, source_sidecars.clone(), target)?;
         migrated += 1;
     }
 
@@ -4916,8 +4926,13 @@ fn migrate_monorepo_lockfiles_inner(
 }
 
 /// Remove legacy graphs only after publication, retaining any dangling pointers.
-/// `root` is the directory the source lockfile recorded its graphs in.
-fn remove_migrated_sidecars(source: &Path, root: &Path, target: &Path) -> Result<()> {
+/// `root` is the directory holding the source lockfile's graphs, from
+/// [`migrated_sidecar_dir`]; `None` leaves them in place.
+fn remove_migrated_sidecars(source: &Path, root: Option<PathBuf>, target: &Path) -> Result<()> {
+    let Some(root) = root else {
+        return Ok(());
+    };
+    let root = root.as_path();
     if graph::absolute(root) == graph::absolute(&recorded_sidecar_dir(target)) {
         return Ok(());
     }

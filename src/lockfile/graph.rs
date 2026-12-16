@@ -322,20 +322,50 @@ fn layout_root(lockfile: &Path, layout: &str) -> PathBuf {
 /// record. [`sidecar_root`] picks a layout from how the config is loaded: the
 /// global config dir uses `locks/`, a project `.mise/locks/`. The same
 /// lockfile can be used both ways, such as a global config kept in a dotfiles
-/// repo that is locked there as a project. When every recorded graph is below
+/// repo that is locked there as a project. When the recorded graphs are in
 /// another layout mise writes for this lockfile, that layout stays, so using
-/// the lockfile in the other mode does not move its graphs. Graphs outside
-/// every layout, such as those merged from a monorepo subproject's lockfile,
-/// say nothing about this lockfile's layout and are moved into it.
+/// the lockfile in the other mode does not move its graphs. A layout that
+/// another lockfile uses by default is not kept.
 pub(crate) fn recorded_sidecar_root<'a>(
     lockfile: &Path,
     recorded: impl IntoIterator<Item = &'a Path>,
 ) -> PathBuf {
     let root = sidecar_root(lockfile);
+    match recorded_layout(lockfile, recorded) {
+        Some(layout) if layout != root && !kept_by_another(lockfile, &layout) => layout,
+        _ => root,
+    }
+}
+
+/// The directory holding the graphs `recorded` of `lockfile`, for removing
+/// the ones no entry references any more: [`recorded_sidecar_root`], or
+/// `None` when they are in a directory another lockfile uses by default, whose
+/// graphs cleanup must leave alone.
+pub(crate) fn owned_sidecar_root<'a>(
+    lockfile: &Path,
+    recorded: impl IntoIterator<Item = &'a Path>,
+) -> Option<PathBuf> {
+    let root = sidecar_root(lockfile);
+    match recorded_layout(lockfile, recorded) {
+        Some(layout) if layout != root && kept_by_another(lockfile, &layout) => None,
+        Some(layout) => Some(layout),
+        None => Some(root),
+    }
+}
+
+/// The layout directory of `lockfile` that holds the graphs `recorded`: its
+/// default when any graph is there, or else the one other layout holding all
+/// of them. Graphs outside every layout, such as those merged from a monorepo
+/// subproject's lockfile, say nothing about this lockfile's layout and are not
+/// counted. `None` when no graph counts or they are split between layouts.
+fn recorded_layout<'a>(
+    lockfile: &Path,
+    recorded: impl IntoIterator<Item = &'a Path>,
+) -> Option<PathBuf> {
+    let root = sidecar_root(lockfile);
     let layouts: Vec<(PathBuf, PathBuf)> = [LOCKS, DOT_MISE_LOCKS, CONFIG_MISE_LOCKS]
         .into_iter()
         .map(|layout| layout_root(lockfile, layout))
-        .filter(|candidate| *candidate == root || !kept_by_another(lockfile, candidate))
         .map(|candidate| (absolute(&candidate), candidate))
         .collect();
     let recorded: Vec<&Path> = recorded
@@ -343,13 +373,16 @@ pub(crate) fn recorded_sidecar_root<'a>(
         .filter(|dir| layouts.iter().any(|(abs, _)| dir.starts_with(abs)))
         .collect();
     let absolute_root = absolute(&root);
-    if recorded.is_empty() || recorded.iter().any(|dir| dir.starts_with(&absolute_root)) {
-        return root;
+    if recorded.is_empty() {
+        return None;
+    }
+    if recorded.iter().any(|dir| dir.starts_with(&absolute_root)) {
+        return Some(root);
     }
     layouts
         .into_iter()
         .find(|(abs, _)| recorded.iter().all(|dir| dir.starts_with(abs)))
-        .map_or(root, |(_, candidate)| candidate)
+        .map(|(_, candidate)| candidate)
 }
 
 /// Whether `candidate`, a sidecar directory of `lockfile` that is not its
@@ -860,7 +893,7 @@ mod tests {
         let source_graph = temp.path().join("apps/a/locks/pypi-fixture/1.0.0");
         assert!(source_graph.is_dir());
 
-        let source_root = crate::lockfile::recorded_sidecar_dir(&source);
+        let source_root = crate::lockfile::migrated_sidecar_dir(&source);
         let mut merged = Lockfile::read(&target).unwrap();
         merged.tools.extend(Lockfile::read(&source).unwrap().tools);
         // The merged graph beside the subproject does not change the layout.
@@ -871,7 +904,7 @@ mod tests {
         assert!(!temp.path().join(".mise").exists());
 
         std::fs::remove_file(&source).unwrap();
-        crate::lockfile::remove_migrated_sidecars(&source, &source_root, &target).unwrap();
+        crate::lockfile::remove_migrated_sidecars(&source, source_root, &target).unwrap();
         assert!(!source_graph.exists());
         assert!(!temp.path().join("apps/a/locks").exists());
     }
@@ -894,7 +927,7 @@ mod tests {
         Lockfile::read(&source).unwrap().save(&target).unwrap();
         crate::lockfile::remove_migrated_sidecars(
             &source,
-            &crate::lockfile::recorded_sidecar_dir(&source),
+            crate::lockfile::migrated_sidecar_dir(&source),
             &target,
         )
         .unwrap();
@@ -907,7 +940,7 @@ mod tests {
             .unwrap();
         crate::lockfile::remove_migrated_sidecars(
             &sibling,
-            &crate::lockfile::recorded_sidecar_dir(&sibling),
+            crate::lockfile::migrated_sidecar_dir(&sibling),
             &sibling_target,
         )
         .unwrap();
@@ -1004,6 +1037,10 @@ mod tests {
             recorded_sidecar_root(&lockfile, [recorded.as_path()]),
             dir.join(".mise/locks")
         );
+        assert_eq!(
+            owned_sidecar_root(&lockfile, [recorded.as_path()]),
+            Some(dir.join(".mise/locks"))
+        );
         std::fs::write(dir.join(".mise/mise.lock"), "").unwrap();
         assert_eq!(
             sidecar_root(&dir.join(".mise/mise.lock")),
@@ -1013,6 +1050,9 @@ mod tests {
             recorded_sidecar_root(&lockfile, [recorded.as_path()]),
             dir.join("locks")
         );
+        // Cleanup leaves the other lockfile's directory alone, and does not
+        // take this lockfile's default for where its graphs are.
+        assert_eq!(owned_sidecar_root(&lockfile, [recorded.as_path()]), None);
     }
 
     #[test]
@@ -1344,7 +1384,7 @@ mod tests {
             lock.save(&target).unwrap();
             crate::lockfile::remove_migrated_sidecars(
                 &path,
-                &crate::lockfile::recorded_sidecar_dir(&path),
+                crate::lockfile::migrated_sidecar_dir(&path),
                 &target,
             )
             .unwrap();
