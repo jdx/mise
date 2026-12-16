@@ -105,36 +105,33 @@ impl ProjectLock {
                 else {
                     return Ok(cmd);
                 };
-                let member =
-                    workspace == root || aube_members(workspace)?.contains(&root.canonicalize()?);
-                // `aube config get` merges file settings at the workspace
-                // root. The update command also applies environment overrides.
-                let shared = member
-                    && shared_workspace_lockfile(env, remove, || {
-                        query(
-                            workspace,
-                            &[
-                                aube::embed::CLI_TRAMPOLINE_ARG,
-                                "config",
-                                "get",
-                                "shared-workspace-lockfile",
-                            ],
-                        )
-                    })?;
-                // Aube chains an install after updating. In a per-project
-                // layout both steps must stay inside the selected project.
-                let flag = if shared {
-                    cmd.env
-                        .insert("AUBE_SHARED_WORKSPACE_LOCKFILE".into(), "true".into());
-                    "--recursive"
-                } else {
-                    "--ignore-workspace"
-                };
-                cmd.args.push(flag.into());
-                cmd.description.push_str(&format!(" {flag}"));
-                if !shared {
+                let members = aube_members(workspace)?;
+                let project = root.canonicalize()?;
+                if workspace != root && !members.contains(&project) {
+                    cmd.args.push("--ignore-workspace".into());
+                    cmd.description.push_str(" --ignore-workspace");
                     return Ok(cmd);
                 }
+                // `aube config get` merges file settings at the workspace
+                // root. The update command also applies environment overrides.
+                let shared = shared_workspace_lockfile(env, remove, || {
+                    query(
+                        workspace,
+                        &[
+                            aube::embed::CLI_TRAMPOLINE_ARG,
+                            "config",
+                            "get",
+                            "shared-workspace-lockfile",
+                        ],
+                    )
+                })?;
+                cmd.env
+                    .insert("AUBE_SHARED_WORKSPACE_LOCKFILE".into(), shared.to_string());
+                if !shared {
+                    return self.project_install(cmd, workspace, &project, &members);
+                }
+                cmd.args.push("--recursive".into());
+                cmd.description.push_str(" --recursive");
                 workspace.to_owned()
             }
             _ => unreachable!("only built-in package managers are discovered"),
@@ -146,6 +143,52 @@ impl ProjectLock {
                 owner.display()
             );
         }
+        Ok(cmd)
+    }
+
+    // Aube 2.12's update chains an unfiltered install (aubepkg/aube#2079).
+    // Resolve afresh with a filtered lockfile-only install so workspace:
+    // links remain visible without writing the other projects' lockfiles.
+    fn project_install(
+        &self,
+        mut cmd: DepsCommand,
+        workspace: &Path,
+        project: &Path,
+        members: &[PathBuf],
+    ) -> Result<DepsCommand> {
+        let base = workspace.canonicalize()?;
+        let mut args = vec![
+            "install".to_string(),
+            "--lockfile-only".into(),
+            "--no-frozen-lockfile".into(),
+            "--ignore-scripts".into(),
+            "--ignore-pnpmfile".into(),
+            "--fail-if-no-match".into(),
+        ];
+        // Aube path filters include descendants. Exclude any nested members
+        // explicitly, including all children when selecting the root.
+        for dir in std::iter::once(project).chain(
+            members
+                .iter()
+                .map(PathBuf::as_path)
+                .filter(|p| *p != project && p.starts_with(project)),
+        ) {
+            let path = dir
+                .strip_prefix(&base)?
+                .to_str()
+                .ok_or_else(|| eyre::eyre!("workspace path is not UTF-8"))?;
+            let exclude = if dir == project { "" } else { "!" };
+            let suffix = if path.is_empty() { "" } else { "/" };
+            args.push(format!("--filter={exclude}./{path}{suffix}"));
+        }
+        cmd.description = format!(
+            "aube {} (embedded, {})",
+            args.join(" "),
+            self.lockfile.display()
+        );
+        args.insert(0, aube::embed::CLI_TRAMPOLINE_ARG.to_owned());
+        cmd.args = args;
+        cmd.cwd = Some(workspace.to_owned());
         Ok(cmd)
     }
 

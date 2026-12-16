@@ -62,7 +62,7 @@ assert_contains "cat aube-lock.yaml" "lockfileVersion"
 echo '{"workspaces":["child","../siblings/*"]}' >package.json
 mkdir child
 echo '{"name":"child","version":"1.0.0"}' >child/package.json
-touch child/aube-lock.yaml
+echo "lockfileVersion: '9.0'" >child/aube-lock.yaml
 assert_fail_contains "mise --cd child deps upgrade npm" "workspace root"
 cp aube-lock.yaml parent-lock
 echo 'shared-workspace-lockfile=false' >.npmrc
@@ -178,6 +178,29 @@ assert "jq -r '.packages[\"packages/local/node_modules/mise-upgrade-fixture\"].v
 assert_empty "cmp root-manifest ws/package.json"
 assert_empty "cmp member-manifest ws/packages/local/package.json"
 assert_fail "test -e ws/packages/local/package-lock.json"
+
+# A per-project workspace keeps local links, even for nested packages.
+mkdir -p split/app/nested split/lib
+echo '{"name":"root","version":"1.0.0"}' >split/package.json
+echo '{"name":"app","version":"1.0.0","dependencies":{"lib":"workspace:*","mise-upgrade-fixture":">=1 <3"}}' >split/app/package.json
+echo '{"name":"lib","version":"1.0.0"}' >split/lib/package.json
+echo '{"name":"nested","version":"1.0.0"}' >split/app/nested/package.json
+printf 'packages: [app, app/nested, lib]\nsharedWorkspaceLockfile: false\n' >split/pnpm-workspace.yaml
+echo "lockfileVersion: '9.0'" >original
+for dir in split split/app split/app/nested split/lib; do
+  cp original "$dir/pnpm-lock.yaml"
+done
+mise --cd split/app deps upgrade npm
+assert_contains "cat split/app/pnpm-lock.yaml" "link:../lib"
+assert_contains "cat split/app/pnpm-lock.yaml" "mise-upgrade-fixture@2.0.0"
+for dir in split split/app/nested split/lib; do
+  assert_empty "cmp original $dir/pnpm-lock.yaml"
+done
+cp split/app/pnpm-lock.yaml member-lock
+mise --cd split deps upgrade npm
+assert_empty "cmp member-lock split/app/pnpm-lock.yaml"
+assert_empty "cmp original split/lib/pnpm-lock.yaml"
+assert_fail "test -e split/node_modules"
 
 # Never follow a lockfile symlink outside the checkout.
 mv Cargo.lock other
