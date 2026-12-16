@@ -18,17 +18,26 @@ use crate::toolset::env_cache::{CachedEnv, caller_values, compute_settings_hash,
 use crate::toolset::tool_request::ToolRequest;
 use crate::{dirs, env, file, github, parallel, uv};
 
-/// PATH with mise-managed install dirs filtered out. mise re-adds the current
-/// toolset's bin dirs below, so a stale `installs/<tool>/<ver>/bin` left on PATH
-/// (e.g. carried in from a frozen env snapshot) does not outrank the version that
-/// `mise x`/`run`/`env` selects for the whole process tree. Mirrors the hook-env
-/// reactivation filter from #10162. (#10345)
+/// PATH without the mise-managed install dirs that would sit ahead of the ones mise adds.
+/// mise re-adds the current toolset's bin dirs below, so a stale `installs/<tool>/<ver>/bin`
+/// left ahead of mise's shims (e.g. carried in from a frozen env snapshot) does not outrank
+/// the version that `mise x`/`run`/`env` selects for the whole process tree. Mirrors the
+/// hook-env reactivation filter from #10162. (#10345)
+///
+/// An install dir behind the shims, or on a PATH with none, already comes after every
+/// directory mise adds, so it keeps its place. That is where a package manager installing a
+/// tool puts the install's own `node_modules/.bin`, for the lifecycle scripts it runs: bun
+/// appends it, and a shim or `mise x` in such a script must not take it away. (#16946)
 fn pristine_path_without_install_dirs() -> Vec<PathBuf> {
     let install_dirs = crate::path_env::mise_install_dirs();
+    let ahead = crate::path_env::entries_ahead_of_mise(&env::PATH);
     env::PATH
         .iter()
-        .filter(|p| !crate::path_env::is_mise_install_path(p.as_path(), &install_dirs))
-        .cloned()
+        .enumerate()
+        .filter(|(i, p)| {
+            *i >= ahead || !crate::path_env::is_mise_install_path(p.as_path(), &install_dirs)
+        })
+        .map(|(_, p)| p.clone())
         .collect()
 }
 
