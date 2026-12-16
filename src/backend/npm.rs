@@ -1871,6 +1871,11 @@ impl Backend for NPMBackend {
                     .await?;
             }
             NpmPackageManager::Bun => {
+                // bun links the package's own executables here. Create it up
+                // front so `list_bin_paths` never falls back to the
+                // `node_modules/.bin` that holds every dependency's executables.
+                let bin_dir = tv.install_path().join("bin");
+                crate::file::create_dir_all(&bin_dir)?;
                 let mut cmd =
                     CmdLineRunner::new(self.spawn_program(&ctx.config, Some(&ctx.ts), "bun").await)
                         .arg("install")
@@ -1885,7 +1890,7 @@ impl Backend for NPMBackend {
                         .envs(ctx.ts.env_with_path_without_tools(&ctx.config).await?)
                         .env_values(tv.install_env())
                         .env("BUN_INSTALL_GLOBAL_DIR", tv.install_path())
-                        .env("BUN_INSTALL_BIN", tv.install_path().join("bin"))
+                        .env("BUN_INSTALL_BIN", &bin_dir)
                         .prepend_path(ctx.ts.list_paths(&ctx.config).await)?
                         .prepend_path(
                             self.dependency_toolset(&ctx.config)
@@ -3783,14 +3788,6 @@ impl NPMBackend {
             .collect()
     }
 
-    /// Directories to expose on PATH for an installed npm tool.
-    ///
-    /// Embedded-aube installs place bin shims in `node_modules/.bin` (the
-    /// shims resolve their target relative to that location, so they can't be
-    /// moved). Other package managers — bun/pnpm/npm global installs, and
-    /// legacy `aube add --global` installs — use `bin/`. Whichever exists is
-    /// returned; the bare install path is the last-resort fallback (some npm
-    /// global layouts drop executables at the root on Windows).
     /// Whether shim generation would find anything to link in this install. An
     /// unreadable directory counts as having executables, so it cannot cause a warning.
     fn install_has_executables(install_path: &Path) -> bool {
@@ -3799,20 +3796,43 @@ impl NPMBackend {
             .any(|dir| !matches!(crate::shims::list_executables_in_dir(dir), Ok(bins) if bins.is_empty()))
     }
 
+    /// Directories to expose on PATH for an installed npm tool. They must hold
+    /// the installed package's own executables and nothing else: mise makes a
+    /// shim for every executable in them.
+    ///
+    /// npm, bun, pnpm and `aube add --global` link the package's executables
+    /// into `<install>/bin`, so that directory wins whenever it exists. bun's
+    /// global install also leaves a `node_modules/.bin` with every
+    /// dependency's executables (and none of the package's own), so a bun
+    /// install never exposes it, even one without `bin/`.
+    ///
+    /// The embedded aube creates no `bin/`: its isolated layout links only the
+    /// root's direct dependencies, which is the tool itself, into
+    /// `node_modules/.bin`. Those shims resolve their target relative to that
+    /// location, so they can't be moved. The bare install path is the
+    /// last-resort fallback (npm global installs drop executables at the root
+    /// on Windows).
     fn bin_paths_for_install_path(install_path: &Path) -> Vec<std::path::PathBuf> {
-        let node_bin = install_path.join("node_modules").join(".bin");
         let bin_dir = install_path.join("bin");
-        let mut paths = Vec::new();
-        if node_bin.exists() {
-            paths.push(node_bin);
-        }
         if bin_dir.exists() {
-            paths.push(bin_dir);
+            return vec![bin_dir];
         }
-        if paths.is_empty() {
-            paths.push(install_path.to_path_buf());
+        if Self::is_bun_install(install_path) {
+            return vec![];
         }
-        paths
+        let node_bin = install_path.join("node_modules").join(".bin");
+        if node_bin.exists() {
+            return vec![node_bin];
+        }
+        vec![install_path.to_path_buf()]
+    }
+
+    /// `bun install --global` writes its lockfile into the global directory,
+    /// which mise points at the install path.
+    fn is_bun_install(install_path: &Path) -> bool {
+        ["bun.lock", "bun.lockb"]
+            .iter()
+            .any(|lockfile| install_path.join(lockfile).exists())
     }
 }
 
@@ -5993,21 +6013,44 @@ pkg@1.2.0 '1.2.0'
     }
 
     #[test]
-    fn test_bin_paths_prefers_node_modules_bin() {
-        // Embedded-aube installs put runnable shims in node_modules/.bin;
-        // that must come first on PATH.
+    fn test_bin_paths_uses_node_modules_bin_for_embedded_aube() {
+        // The embedded aube links the tool's executables into
+        // node_modules/.bin and creates no bin/.
         let tmp = tempfile::tempdir().unwrap();
         let install_path = tmp.path().join("npm-cowsay").join("1.6.0");
+        std::fs::create_dir_all(install_path.join("node_modules").join(".bin")).unwrap();
+        std::fs::write(install_path.join("aube-lock.yaml"), "").unwrap();
+
+        assert_eq!(
+            NPMBackend::bin_paths_for_install_path(&install_path),
+            vec![install_path.join("node_modules").join(".bin")]
+        );
+    }
+
+    #[test]
+    fn test_bin_paths_skip_dependency_bins_when_bin_dir_exists() {
+        // bun leaves every dependency's executables in node_modules/.bin and
+        // the package's own in bin/; only bin/ may be exposed.
+        let tmp = tempfile::tempdir().unwrap();
+        let install_path = tmp.path().join("npm-argon2").join("0.44.0");
         std::fs::create_dir_all(install_path.join("node_modules").join(".bin")).unwrap();
         std::fs::create_dir_all(install_path.join("bin")).unwrap();
 
         assert_eq!(
             NPMBackend::bin_paths_for_install_path(&install_path),
-            vec![
-                install_path.join("node_modules").join(".bin"),
-                install_path.join("bin"),
-            ]
+            vec![install_path.join("bin")]
         );
+    }
+
+    #[test]
+    fn test_bin_paths_skip_dependency_bins_for_bun_install_without_bin_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let install_path = tmp.path().join("npm-argon2").join("0.44.0");
+        std::fs::create_dir_all(install_path.join("node_modules").join(".bin")).unwrap();
+        std::fs::write(install_path.join("bun.lock"), "").unwrap();
+
+        assert!(NPMBackend::bin_paths_for_install_path(&install_path).is_empty());
+        assert!(!NPMBackend::install_has_executables(&install_path));
     }
 
     #[test]
