@@ -1,0 +1,355 @@
+//! Local inputs a package manager can read while updating a project lockfile.
+//! A Cargo workspace and its members may be siblings inside the same repository.
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use eyre::{Result, WrapErr, bail};
+use toml::Value;
+
+use super::ProjectLock;
+
+impl ProjectLock {
+    pub(in crate::cli) fn manifests(&self, repo: &Path) -> Result<Vec<PathBuf>> {
+        let root = dunce::canonicalize(self.manifest.parent().expect("absolute manifest path"))?;
+        let root = root.as_path();
+        let mut files = vec![self.manifest.clone()];
+        match self.provider {
+            "cargo" => {
+                for dir in root.ancestors().take_while(|d| d.starts_with(repo)) {
+                    if let Some(path) = cargo_config(&dir.join(".cargo")) {
+                        files.push(path);
+                    }
+                }
+                local_manifests(&mut files, repo, cargo_paths)?;
+            }
+            "uv" => {
+                files.extend(crate::task::workspace::uv::try_member_manifests(root)?);
+                // uv stops at the first uv.toml or [tool.uv] table.
+                for dir in root.ancestors() {
+                    let config = dir.join("uv.toml");
+                    if config.is_file() {
+                        files.push(config);
+                        break;
+                    }
+                    let project = dir.join("pyproject.toml");
+                    if project.is_file()
+                        && read(&project)?
+                            .get("tool")
+                            .and_then(|v| v.get("uv"))
+                            .is_some()
+                    {
+                        files.push(project);
+                        break;
+                    }
+                }
+                local_manifests(&mut files, repo, uv_paths)?;
+            }
+            "npm" => {
+                for name in ["aube-workspace.yaml", "pnpm-workspace.yaml"] {
+                    let path = root.join(name);
+                    if path.is_file() {
+                        files.push(path);
+                    }
+                }
+                let members = super::aube_members(root)?;
+                files.extend(members.into_iter().map(|dir| dir.join("package.json")));
+                local_manifests(&mut files, repo, node_paths)?;
+            }
+            _ => unreachable!("only built-in package managers are discovered"),
+        }
+        Ok(files)
+    }
+}
+
+fn read(path: &Path) -> Result<toml::Table> {
+    // Never echo the contents of a config file, which can include credentials.
+    std::fs::read_to_string(path)
+        .wrap_err_with(|| format!("reading {}", path.display()))?
+        .parse()
+        .map_err(|_| eyre::eyre!("failed to parse {}", path.display()))
+}
+
+fn cargo_config(dir: &Path) -> Option<PathBuf> {
+    ["config", "config.toml"]
+        .map(|name| dir.join(name))
+        .into_iter()
+        .find(|file| file.is_file())
+}
+
+/// Cargo also reads ancestor configs and CARGO_HOME, which may itself be inside the checkout.
+/// Reject local resolution overrides that would not accompany the commit.
+pub(super) fn check_cargo_config(
+    root: &Path,
+    repo: &Path,
+    tracked: &BTreeSet<PathBuf>,
+    home: &Path,
+) -> Result<()> {
+    let dirs = root
+        .ancestors()
+        .map(|dir| dir.join(".cargo"))
+        .chain([home.to_owned()]);
+    for path in dirs.filter_map(|dir| cargo_config(&dir)) {
+        if dunce::canonicalize(&path)?
+            .strip_prefix(repo)
+            .is_ok_and(|file| tracked.contains(file))
+        {
+            continue;
+        }
+        let config = read(&path)?;
+        if ["patch", "paths", "source", "include"]
+            .iter()
+            .any(|key| config.contains_key(*key))
+        {
+            bail!(
+                "Cargo resolution override outside the tracked project inputs: {}",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn local_manifests(
+    files: &mut Vec<PathBuf>,
+    repo: &Path,
+    visit: fn(&Path, &mut Vec<PathBuf>) -> Result<()>,
+) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    let mut index = 0;
+    while index < files.len() {
+        let path = &files[index];
+        index += 1;
+        let resolved =
+            dunce::canonicalize(path).wrap_err_with(|| format!("checking {}", path.display()))?;
+        if path.is_symlink() || !resolved.starts_with(repo) {
+            bail!(
+                "expected a regular project file inside the repository: {}",
+                path.display()
+            );
+        }
+        if !seen.insert(resolved.clone()) {
+            continue;
+        }
+        visit(&resolved, files)?;
+    }
+    Ok(())
+}
+
+fn values(value: Option<&Value>) -> impl Iterator<Item = &Value> {
+    value
+        .and_then(Value::as_table)
+        .into_iter()
+        .flat_map(|table| table.values())
+}
+
+fn cargo_paths(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    let dir = path.parent().expect("absolute path");
+    let doc = read(path)?;
+    let base = if path.ends_with("Cargo.toml") {
+        if let Some(workspace) = doc
+            .get("package")
+            .and_then(|package| package.get("workspace"))
+            .and_then(Value::as_str)
+        {
+            files.push(dir.join(workspace).join("Cargo.toml"));
+        }
+        dir
+    } else {
+        // A tracked configuration does not imply that the contents of a
+        // local registry or vendored source would be present in the PR.
+        if values(doc.get("source")).any(|source| {
+            source.get("directory").is_some() || source.get("local-registry").is_some()
+        }) {
+            bail!("unsupported local Cargo source in {}", path.display());
+        }
+        for entry in doc
+            .get("include")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let name = entry
+                .as_str()
+                .or_else(|| entry.get("path").and_then(Value::as_str))
+                .ok_or_else(|| eyre::eyre!("invalid Cargo include in {}", path.display()))?;
+            let included = dir.join(name);
+            if included.exists() || entry.get("optional").and_then(Value::as_bool) != Some(true) {
+                files.push(included);
+            }
+        }
+        // Cargo resolves paths relative to the parent of the config's
+        // directory, even for an included file outside .cargo.
+        let base = dir.parent().unwrap_or(dir);
+        for entry in doc
+            .get("paths")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            files.push(base.join(entry).join("Cargo.toml"));
+        }
+        base
+    };
+    let workspace = doc.get("workspace").and_then(Value::as_table);
+    if let Some(ws) = workspace {
+        let patterns = |key: &str| {
+            ws.get(key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+        };
+        let excludes = patterns("exclude")
+            .map(glob::Pattern::new)
+            .collect::<Result<Vec<_>, _>>()?;
+        for member in patterns("members") {
+            let pattern = format!(
+                "{}/{}",
+                glob::Pattern::escape(&dir.to_string_lossy()),
+                member
+            );
+            for member in glob::glob_with(
+                &pattern,
+                glob::MatchOptions {
+                    require_literal_separator: true,
+                    ..Default::default()
+                },
+            )? {
+                let member = member?;
+                let relative = member.strip_prefix(dir)?;
+                if !excludes.iter().any(|p| p.matches_path(relative))
+                    && member.join("Cargo.toml").is_file()
+                {
+                    files.push(member.join("Cargo.toml"));
+                }
+            }
+        }
+    }
+    let tables = std::iter::once(&doc)
+        .chain(workspace)
+        .chain(values(doc.get("target")).filter_map(Value::as_table));
+    let deps = tables
+        .flat_map(|t| {
+            ["dependencies", "build-dependencies", "dev-dependencies"]
+                .into_iter()
+                .flat_map(|key| values(t.get(key)))
+        })
+        .chain(values(doc.get("patch")).flat_map(|v| values(Some(v))))
+        .chain(values(doc.get("replace")));
+    for dep in deps {
+        if let Some(path) = dep.get("path").and_then(Value::as_str) {
+            files.push(base.join(path).join("Cargo.toml"));
+        }
+    }
+    Ok(())
+}
+
+fn node_paths(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    if !path.ends_with("package.json") {
+        return Ok(());
+    }
+    let dir = path.parent().expect("absolute path");
+    let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)
+        .wrap_err_with(|| format!("reading {}", path.display()))?;
+    for key in [
+        "dependencies",
+        "devDependencies",
+        "optionalDependencies",
+        "peerDependencies",
+    ] {
+        let Some(deps) = doc.get(key).and_then(serde_json::Value::as_object) else {
+            continue;
+        };
+        for spec in deps.values().filter_map(serde_json::Value::as_str) {
+            if let Some(local) = spec
+                .strip_prefix("file:")
+                .or_else(|| spec.strip_prefix("link:"))
+            {
+                let path = dir.join(local);
+                files.push(if path.is_file() {
+                    path
+                } else {
+                    path.join("package.json")
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn uv_paths(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    if !path.ends_with("pyproject.toml") && !path.ends_with("uv.toml") {
+        return Ok(()); // A local wheel or source archive.
+    }
+    let dir = path.parent().expect("absolute path");
+    let doc = read(path)?;
+    let uv = if path.ends_with("uv.toml") {
+        Some(&doc)
+    } else {
+        doc.get("tool")
+            .and_then(|v| v.get("uv"))
+            .and_then(Value::as_table)
+    };
+    for value in values(uv.and_then(|v| v.get("sources"))) {
+        let entries = value
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| std::slice::from_ref(value));
+        for source in entries {
+            if let Some(path) = source.get("path").and_then(Value::as_str) {
+                uv_local_source(dir.join(path), files);
+            }
+        }
+    }
+    // PEP 508 direct references can bypass [tool.uv.sources] entirely.
+    let project = doc.get("project");
+    let requirements = project
+        .and_then(|p| p.get("dependencies"))
+        .into_iter()
+        .chain(values(project.and_then(|p| p.get("optional-dependencies"))))
+        .chain(values(doc.get("dependency-groups")))
+        .chain(doc.get("build-system").and_then(|b| b.get("requires")))
+        .chain(
+            [
+                "dev-dependencies",
+                "constraint-dependencies",
+                "override-dependencies",
+                "build-constraint-dependencies",
+            ]
+            .into_iter()
+            .filter_map(|key| uv?.get(key)),
+        );
+    for requirement in requirements
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        if let Some((_, spec)) = requirement.split_once('@')
+            && let Some(reference) = spec.split_whitespace().next()
+            && reference
+                .get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+        {
+            let reference = reference.replace("${PROJECT_ROOT}", &dir.to_string_lossy());
+            let path = url::Url::parse(&reference)?
+                .to_file_path()
+                .map_err(|_| eyre::eyre!("invalid local uv dependency in {}", path.display()))?;
+            uv_local_source(path, files);
+        }
+    }
+    Ok(())
+}
+
+fn uv_local_source(path: PathBuf, files: &mut Vec<PathBuf>) {
+    if path.is_file() {
+        files.push(path);
+    } else {
+        files.extend(
+            ["pyproject.toml", "setup.py", "setup.cfg"]
+                .map(|name| path.join(name))
+                .into_iter()
+                .filter(|file| file.is_file()),
+        );
+    }
+}

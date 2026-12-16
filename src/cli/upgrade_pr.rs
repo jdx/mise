@@ -31,7 +31,35 @@ use crate::config::{Config, Settings};
 use crate::file::display_path;
 use crate::toolset::{ConfigScope, ToolVersion, ToolsetBuilder};
 
+use super::deps::upgrade as deps_upgrade;
+
 impl PrOptions {
+    /// Use the same repository-relative paths as git status, even when
+    /// current_dir and git spell the checkout root differently.
+    fn project_files(&self, git: &GitRepo) -> Result<ProjectFiles> {
+        let mut files = ProjectFiles::default();
+        if self.locks.is_empty() {
+            return Ok(files);
+        }
+        let root = canonical(&git.root);
+        let relative = |path: &Path| -> Result<PathBuf> {
+            if path.is_symlink() || !path.is_file() {
+                bail!("expected a regular file: {}", display_path(path));
+            }
+            Ok(canonical(path)
+                .strip_prefix(&root)
+                .wrap_err_with(|| format!("{} is outside the repository", display_path(path)))?
+                .to_owned())
+        };
+        for lock in &self.locks {
+            files.locks.insert(relative(&lock.lockfile)?);
+            for manifest in lock.manifests(&root)? {
+                files.manifests.insert(relative(&manifest)?);
+            }
+        }
+        Ok(files)
+    }
+
     fn scope(&self) -> ConfigScope {
         self.scope.unwrap_or(ConfigScope::LocalOnly)
     }
@@ -54,6 +82,7 @@ pub(super) struct PrOptions {
     pub scope: Option<ConfigScope>,
     /// Leave a lazy tool with nothing installed unresolved, as a bare upgrade does.
     pub defer_lazy: bool,
+    pub locks: Vec<deps_upgrade::ProjectLock>,
 }
 
 /// One tool whose resolved versions the upgrade changed.
@@ -163,7 +192,10 @@ struct Candidates {
 fn sidecar_dirs(paths: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
     paths
         .iter()
-        .filter(|p| p.extension().is_some_and(|e| e == "lock"))
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|name| is_lockfile_name(&name.to_string_lossy()))
+        })
         .filter_map(|p| crate::lockfile::sidecar_dir_for(p).ok())
         .map(|dir| canonical(&dir))
         .unique()
@@ -255,6 +287,20 @@ fn config_fragments(root: &Path) -> BTreeSet<PathBuf> {
         .collect()
 }
 
+fn remove_new_fragments(root: &Path, fragments: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
+    crate::config::clear_config_glob_cache();
+    let created = config_fragments(root)
+        .difference(fragments)
+        .cloned()
+        .collect_vec();
+    for path in &created {
+        if let Err(err) = std::fs::remove_file(path) {
+            warn!("could not remove {}: {err}", display_path(path));
+        }
+    }
+    created
+}
+
 fn tool_name(tv: &ToolVersion) -> String {
     crate::toolset::install_state::state_short(&tv.ba().short).into_owned()
 }
@@ -265,9 +311,13 @@ where
     F: std::future::Future<Output = Result<()>>,
 {
     Settings::get().ensure_experimental("mise upgrade --pr")?;
+    #[cfg(target_os = "linux")]
+    if !opts.locks.is_empty() {
+        mise_util::sandbox::hide_environment_from_children()?;
+    }
     let root =
         crate::git::Git::get_root().wrap_err("`mise upgrade --pr` runs in a git repository")?;
-    let git = GitRepo::new(root);
+    let git = GitRepo::new(root, !opts.locks.is_empty())?;
     let base = match opts.base.clone() {
         Some(base) => base,
         None => git.current_branch()?.ok_or_else(|| {
@@ -282,25 +332,14 @@ where
         bail!("the pull request branch and its base are both {branch}; pass another --pr-branch");
     }
     let repo = GithubRepo::from_remote_url(&git.remote_url(REMOTE)?)?;
-    // `git push origin` force-pushes to every push URL, so each has to be the
-    // repository the pull request is opened in.
-    for url in git.push_urls(REMOTE)? {
-        if !GithubRepo::from_remote_url(&url).is_ok_and(|pushed| pushed.same_repository(&repo)) {
-            bail!(
-                "the {REMOTE} remote pushes to {}, which is not {}/{} on {}, the repository it fetches from; `mise upgrade --pr` pushes only to the repository it opens the pull request in",
-                mise_util::redactions::redact_url_userinfo_in_arg(&url),
-                repo.owner,
-                repo.name,
-                repo.host
-            );
-        }
-    }
+    git.check_push_urls(&repo)?;
     if crate::github::resolve_token_for_api_url(&repo.api_url).is_none() {
         bail!(
             "`mise upgrade --pr` needs a GitHub token for {}; set GITHUB_TOKEN or see https://mise.jdx.dev/dev-tools/github-tokens.html",
             repo.host
         );
     }
+    let head = git.head()?;
     let status_before = git.changed_paths()?;
     let dirty = status_before
         .iter()
@@ -321,6 +360,54 @@ where
     let before = Snapshot::take(&config, &opts, &git.root).await?;
     let mut known = before.source_paths(&config);
     known.extend(config_paths(&config, &git.root));
+    let project = opts.project_files(&git)?;
+    let mut submodules = BTreeMap::new();
+    if !opts.locks.is_empty() {
+        // Include ignored members in the check without passing the entire
+        // workspace on the command line (which can exceed OS limits).
+        let index = git.git(&["ls-files", "-z"])?;
+        let tracked: HashSet<_> = index.split_terminator('\0').map(Path::new).collect();
+        // Git records a submodule as one gitlink. Its committed manifests
+        // are valid inputs, but a lockfile must be writable in this repo.
+        let nested = if project
+            .manifests
+            .iter()
+            .any(|p| p.ancestors().skip(1).any(|dir| tracked.contains(dir)))
+        {
+            git.git(&["ls-files", "--recurse-submodules", "-z"])?
+        } else {
+            String::new()
+        };
+        let nested: HashSet<_> = nested.split_terminator('\0').map(Path::new).collect();
+        let mut missing = Vec::new();
+        for path in project.manifests.iter().chain(&project.locks) {
+            let in_submodule = project.manifests.contains(path) && nested.contains(path.as_path());
+            if in_submodule && !tracked.contains(path.as_path()) {
+                for dir in path
+                    .ancestors()
+                    .skip(1)
+                    .filter(|p| !p.as_os_str().is_empty())
+                {
+                    let root = git.root.join(dir);
+                    if root.join(".git").exists() && !submodules.contains_key(&root) {
+                        let module = GitRepo::new(root.clone(), true)?;
+                        let head = module.head()?;
+                        submodules.insert(root, head);
+                    }
+                }
+            }
+            if !tracked.contains(path.as_path()) && !in_submodule {
+                missing.push(path.display());
+            }
+            known.insert(git.root.join(path));
+        }
+        if !missing.is_empty() {
+            bail!(
+                "commit these files before running `mise upgrade --deps --pr`:\n  {}",
+                missing.iter().join("\n  ")
+            );
+        }
+    }
     let candidates = Candidates::new(&known);
     // An untracked config or lockfile would be committed whole, with whatever
     // else it holds, so it has to be committed or ignored first.
@@ -338,7 +425,14 @@ where
                 .join("\n")
         );
     }
+    let git_configs = if opts.locks.is_empty() {
+        BTreeSet::new()
+    } else {
+        git.config_files()?
+    };
     let start = Start {
+        git_configs: SavedFiles::read(git_configs, [])?,
+        head,
         // Config, lockfiles and sidecars outside the commit, such as a parent
         // directory's or an ignored mise.local.toml, are put back from here.
         saved: SavedFiles::read(known.iter().cloned(), sidecar_dirs(&known))?,
@@ -351,21 +445,47 @@ where
         )?,
         before,
         known,
+        project,
     };
 
     let target = Target { branch, base };
     let result = publish(&opts, &git, &repo, &target, &start, run).await;
-    // The checkout is left as it was whether or not a pull request was opened.
-    // Each step is tried, and every failure reported.
-    let failures = [
-        git.restore(&status_before),
-        start.saved.restore(),
-        start.untracked.restore(),
-    ]
-    .into_iter()
-    .filter_map(Result::err)
-    .map(|err| format!("{err:#}"))
-    .collect_vec();
+    // A failed resolver must not leave a new push URL for the next git command.
+    let config_result = start.git_configs.restore();
+    // A failed config restore says nothing about which checkout is active.
+    // Always verify HEAD before writing back any files. If the read fails,
+    // report it alongside the original error and leave the checkout alone.
+    let head_result = git.check_head(&start.head);
+    let restore_git = config_result.is_ok() && head_result.is_ok();
+    // The initial status check used --ignore-submodules=none, so every
+    // initialized submodule started clean, including untracked files.
+    // Restore nested worktrees first; checking out a gitlink alone leaves
+    // files written by the resolver or the verification task behind.
+    let failures = submodules
+        .into_iter()
+        .rev()
+        .filter(|_| restore_git)
+        .map(|(root, head)| {
+            if !root.join(".git").exists() || canonical(&root) != root {
+                bail!("submodule checkout changed: {}", root.display());
+            }
+            let module = GitRepo::new(root, true)?;
+            module.check_head(&head)?;
+            if !module.changed_paths()?.is_empty() {
+                module.restore(&BTreeMap::new())?;
+            }
+            Ok(())
+        })
+        .collect_vec();
+    let failures = failures
+        .into_iter()
+        .chain(restore_git.then(|| git.restore(&status_before)))
+        .chain(head_result.is_ok().then(|| start.saved.restore()))
+        .chain(head_result.is_ok().then(|| start.untracked.restore()))
+        .chain([config_result, head_result])
+        .filter_map(Result::err)
+        .map(|err| format!("{err:#}"))
+        .collect_vec();
     if let Ok(Some(pr)) = &result {
         miseprintln!("{}", pr.html_url);
     }
@@ -382,12 +502,30 @@ where
     result.map(|_| ())
 }
 
+#[derive(Default, PartialEq, Eq)]
+struct ProjectFiles {
+    manifests: BTreeSet<PathBuf>,
+    locks: BTreeSet<PathBuf>,
+}
+
 /// What `run` records before the upgrade.
 struct Start {
+    git_configs: SavedFiles,
+    head: Head,
+    project: ProjectFiles,
     before: Snapshot,
     known: BTreeSet<PathBuf>,
     saved: SavedFiles,
     untracked: UntrackedFiles,
+}
+
+impl Start {
+    fn check_git_config(&self) -> Result<()> {
+        if !self.git_configs.changed().is_empty() {
+            bail!("Git configuration changed during the upgrade, so no pull request was opened");
+        }
+        Ok(())
+    }
 }
 
 /// An untracked file as it was: its bytes and permissions, or where it
@@ -527,15 +665,39 @@ where
     F: std::future::Future<Output = Result<()>>,
 {
     run.await?;
+    if !opts.locks.is_empty() {
+        let fragments = config_fragments(&git.root);
+        let update =
+            deps_upgrade::run_updates(&opts.locks, Some((&git.root, &start.project.manifests)))
+                .await;
+        git.check_head(&start.head)?;
+        let created = remove_new_fragments(&git.root, &fragments);
+        update?;
+        if !created.is_empty() {
+            bail!(
+                "dependency resolution created {}, so no pull request was opened",
+                created.iter().map(display_path).join(", ")
+            );
+        }
+    }
 
+    start.check_git_config()?;
     // A config file outside the repository, such as a parent directory's or
     // one it includes, cannot go into the pull request, which would then not
     // match what was upgraded. A lockfile outside it, such as the global one,
     // can be relocked by an install without any request changing.
     let root = canonical(&git.root);
-    let outside = start
-        .saved
-        .changed()
+    let changes = start.saved.changed();
+    if let Some(file) = changes.iter().find(|file| {
+        file.strip_prefix(&git.root)
+            .is_ok_and(|path| start.project.manifests.contains(path))
+    }) {
+        bail!(
+            "{} changed during a lockfile update, so no pull request was opened",
+            file.display()
+        );
+    }
+    let outside = changes
         .into_iter()
         .filter(|path| !canonical(path).starts_with(&root) && start.saved.has_file(path))
         .filter(|path| {
@@ -566,6 +728,9 @@ where
             .collect())
     };
     let files = changed_files()?;
+    if opts.project_files(git)? != start.project {
+        bail!("workspace membership changed during the upgrade, so no pull request was opened");
+    }
     if files.is_empty() {
         info!(
             "the upgrade changed no config or lockfile, so there is no pull request to open; without a lockfile, pass --bump to write new versions to the config"
@@ -578,11 +743,29 @@ where
     }
     let advisories = fixed_advisories(before, &after, &tools).await;
 
-    let title = opts.title.clone().unwrap_or_else(|| default_title(&tools));
+    let title = opts.title.clone().unwrap_or_else(|| {
+        let locks = files
+            .iter()
+            .filter(|file| start.project.locks.contains(*file))
+            .count();
+        if locks == 0 {
+            default_title(&tools)
+        } else if locks == files.len() {
+            "Update project dependencies".to_string()
+        } else {
+            "Upgrade tools and project dependencies".to_string()
+        }
+    });
     let body = pr_body(&tools, &advisories, &files);
     let message = commit_message(&title, &tools);
     // Committed before verification, so nothing the task writes can get in.
-    let commit = git.commit_paths(&files, &message)?;
+    git.check_head(&start.head)?;
+    let commit = git.commit_paths(
+        &start.head.commit,
+        &files,
+        &message,
+        !opts.locks.is_empty() && opts.verify.is_some(),
+    )?;
 
     if let Some(task) = &opts.verify {
         info!("verifying the upgrade with `mise run {task}`");
@@ -614,26 +797,32 @@ where
         let fragments = config_fragments(&git.root);
         // Forced, and without the artifact cache: outputs from before the
         // upgrade must not count as a pass.
-        let status = Command::new(&*crate::env::MISE_BIN)
+        let mut verify = Command::new(&*crate::env::MISE_BIN);
+        verify
             .args(["run", "--force", "--task-cache", "off", task])
-            .envs(crate::env::mise_env_for_child())
+            .envs(crate::env::mise_env_for_child());
+        if !opts.locks.is_empty() {
+            // The child reloads config and task env after it starts. Mark the
+            // names as inherited secrets so task preparation strips them again.
+            let tokens = deps_upgrade::github_token_vars();
+            let keys = crate::env::INHERITED_SECRET_KEYS
+                .iter()
+                .map(String::as_str)
+                .chain(tokens.iter().map(String::as_str))
+                .join(",");
+            verify.env(crate::env::SECRET_KEYS_MARKER, keys);
+            for key in tokens {
+                verify.env_remove(key);
+            }
+        }
+        let status = verify
             .status()
             .wrap_err_with(|| format!("running `mise run {task}`"))?;
         // A config fragment the task created, such as an ignored
         // `.mise/conf.d/local.toml`, is mise config too. It is removed again.
-        // mise caches what its config patterns match; reset, it looks again.
-        // A reset that fails, say on a fragment the task left invalid, is
-        // reported only after that fragment is removed.
-        let reloaded = Config::reset().await;
-        let created = config_fragments(&git.root)
-            .difference(&fragments)
-            .cloned()
-            .collect_vec();
-        for path in &created {
-            if let Err(err) = std::fs::remove_file(path) {
-                warn!("could not remove {}: {err}", display_path(path));
-            }
-        }
+        git.check_head(&start.head)?;
+        let created = remove_new_fragments(&git.root, &fragments);
+        start.check_git_config()?;
         if !status.success() {
             bail!("`mise run {task}` failed, so no pull request was opened");
         }
@@ -644,6 +833,11 @@ where
             );
         }
         // The pull request has to be what passed verification.
+        if opts.project_files(git)? != start.project {
+            bail!(
+                "workspace membership changed during verification, so no pull request was opened"
+            );
+        }
         let now = changed_files()?;
         let rewritten = now
             .iter()
@@ -665,9 +859,10 @@ where
                 rewritten.join(", ")
             );
         }
-        reloaded?;
+        Config::reset().await?;
     }
 
+    git.check_head(&start.head)?;
     git.push(repo, &commit, &target.branch)?;
     repo.open_or_update(&target.branch, &target.base, &title, &body)
         .await
@@ -1336,20 +1531,38 @@ impl GithubRepo {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct Head {
+    commit: String,
+    branch: Option<String>,
+}
+
 /// The git commands the pull request needs, run in the repository's root.
 struct GitRepo {
     root: PathBuf,
+    empty_hooks_dir: Option<tempfile::TempDir>,
 }
 
 impl GitRepo {
-    fn new(root: PathBuf) -> Self {
-        Self { root }
+    fn new(root: PathBuf, disable_hooks: bool) -> Result<Self> {
+        Ok(Self {
+            root,
+            empty_hooks_dir: disable_hooks.then(tempfile::tempdir).transpose()?,
+        })
     }
 
     fn cmd(&self) -> Command {
         let mut cmd = Command::new("git");
         crate::git::sanitize_git_command(&mut cmd);
-        cmd.arg("-C").arg(&self.root);
+        cmd.env("GIT_NO_REPLACE_OBJECTS", "1")
+            .arg("-C")
+            .arg(&self.root);
+        // Never let the publisher run a hook installed by a resolver.
+        if let Some(hooks) = &self.empty_hooks_dir {
+            let mut path = std::ffi::OsString::from("core.hooksPath=");
+            path.push(hooks.path());
+            cmd.arg("-c").arg(path);
+        }
         cmd
     }
 
@@ -1388,6 +1601,81 @@ impl GitRepo {
         self.read(cmd, None)
     }
 
+    /// Include active repository-local Git configuration fragments. A
+    /// system or user config outside the checkout is never ours to rewrite.
+    fn config_files(&self) -> Result<BTreeSet<PathBuf>> {
+        let mut files = BTreeSet::new();
+        for name in ["config", "config.worktree"] {
+            files.insert(
+                self.root
+                    .join(self.git(&["rev-parse", "--git-path", name])?),
+            );
+        }
+        let origins = self.git(&[
+            "config",
+            "--includes",
+            "--show-scope",
+            "--show-origin",
+            "-z",
+            "--list",
+        ])?;
+        // Linked worktrees have separate administrative and shared Git
+        // directories. Both may contain include files outside the checkout.
+        let mut roots = vec![canonical(&self.root)];
+        for path in &files {
+            if let Some(dir) = path.parent() {
+                roots.push(canonical(dir));
+            }
+        }
+        for (scope, origin, entry) in origins.split_terminator('\0').tuples() {
+            if matches!(scope, "local" | "worktree")
+                && let Some(file) = origin.strip_prefix("file:")
+                && let path = self.root.join(file)
+            {
+                let mut record = |file: &Path| {
+                    let resolved = canonical(file);
+                    if roots.iter().any(|root| resolved.starts_with(root)) {
+                        files.insert(file.to_owned());
+                    }
+                };
+                record(&path);
+                // Empty or absent includes have no origins of their own.
+                if let Some((key, value)) = entry.split_once('\n')
+                    && (key == "include.path"
+                        || (key.starts_with("includeif.") && key.ends_with(".path")))
+                    && !value.is_empty()
+                    && let Some(dir) = path.parent()
+                {
+                    record(&dir.join(value));
+                }
+            }
+        }
+        for path in &files {
+            if path.is_symlink() {
+                bail!("expected a regular Git config at {}", path.display());
+            }
+        }
+        Ok(files)
+    }
+
+    fn head(&self) -> Result<Head> {
+        Ok(Head {
+            commit: self.git(&["rev-parse", "--verify", "HEAD"])?,
+            branch: self.current_branch()?,
+        })
+    }
+
+    fn check_head(&self, expected: &Head) -> Result<()> {
+        if self.head()? != *expected {
+            bail!(
+                "HEAD changed during the upgrade in {} (started at {}); inspect the checkout before retrying",
+                self.root.display(),
+                expected.commit
+            );
+        }
+        Ok(())
+    }
+
     fn current_branch(&self) -> Result<Option<String>> {
         let branch = self.git(&["branch", "--show-current"])?;
         Ok((!branch.is_empty()).then_some(branch))
@@ -1412,7 +1700,13 @@ impl GitRepo {
     /// Tracked files that differ from HEAD (false) and untracked files git does
     /// not ignore (true), relative to the root.
     fn changed_paths(&self) -> Result<BTreeMap<PathBuf, bool>> {
-        let out = self.git(&["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
+        let out = self.git(&[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ])?;
         let mut paths = BTreeMap::new();
         let mut entries = out.split('\0');
         while let Some(entry) = entries.next() {
@@ -1431,7 +1725,13 @@ impl GitRepo {
 
     /// Commits `files` as they are in the working tree on top of HEAD, without
     /// moving HEAD, touching the index or running hooks, and returns the commit.
-    fn commit_paths(&self, files: &[PathBuf], message: &str) -> Result<String> {
+    fn commit_paths(
+        &self,
+        head: &str,
+        files: &[PathBuf],
+        message: &str,
+        verify_tree: bool,
+    ) -> Result<String> {
         let tmp = tempfile::tempdir()?;
         let index = tmp.path().join("index");
         let with_index = |args: &[&str]| {
@@ -1439,23 +1739,36 @@ impl GitRepo {
             cmd.env("GIT_INDEX_FILE", &index).args(args);
             cmd
         };
-        self.read(with_index(&["read-tree", "HEAD"]), None)?;
+        self.read(with_index(&["read-tree", head]), None)?;
         let mut add = with_index(&["add", "--all", "--"]);
         add.args(files);
         self.read(add, None)?;
+        if verify_tree {
+            // Compare against the private index, populated from the original
+            // tree plus only the PR paths. The checkout index may suppress
+            // changes via assume-unchanged, or stage just one end of a rename.
+            let changes = self.read(
+                with_index(&[
+                    "diff",
+                    "--name-only",
+                    "--no-renames",
+                    "--ignore-submodules=none",
+                    "-z",
+                    "--",
+                ]),
+                None,
+            )?;
+            if let Some(path) = changes.split_terminator('\0').next() {
+                bail!(
+                    "{path} changed outside the upgrade commit; refusing to verify a different tree"
+                );
+            }
+        }
         let tree = self.read(with_index(&["write-tree"]), None)?;
         let mut commit = self.cmd();
         // Unsigned: a signing prompt has no terminal here, and the commit is
         // replaced by the next run anyway.
-        commit.args([
-            "commit-tree",
-            "--no-gpg-sign",
-            &tree,
-            "-p",
-            "HEAD",
-            "-F",
-            "-",
-        ]);
+        commit.args(["commit-tree", "--no-gpg-sign", &tree, "-p", head, "-F", "-"]);
         if self.git(&["config", "user.email"]).is_err()
             && std::env::var_os("GITHUB_ACTIONS").is_some()
         {
@@ -1478,15 +1791,35 @@ impl GitRepo {
         self.read(commit, Some(message))
     }
 
+    fn check_push_urls(&self, repo: &GithubRepo) -> Result<()> {
+        // `git push origin` force-pushes to every push URL, so each has to be the
+        // repository the pull request is opened in.
+        for url in self.push_urls(REMOTE)? {
+            if !GithubRepo::from_remote_url(&url).is_ok_and(|pushed| pushed.same_repository(repo)) {
+                bail!(
+                    "the {REMOTE} remote pushes to {}, which is not {}/{} on {}, the repository it fetches from; `mise upgrade --pr` pushes only to the repository it opens the pull request in",
+                    mise_util::redactions::redact_url_userinfo_in_arg(&url),
+                    repo.owner,
+                    repo.name,
+                    repo.host
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Force-pushes `commit` to `branch`, which belongs to `mise upgrade --pr`.
     fn push(&self, repo: &GithubRepo, commit: &str, branch: &str) -> Result<()> {
-        let mut cmd = Command::new("git");
-        crate::git::sanitize_git_command(&mut cmd);
-        cmd.arg("-C").arg(&self.root);
-        // Lets git authenticate with mise's GitHub token when nothing else does.
-        // The helper answers only for github.com; an Enterprise Server push
-        // uses git's own credentials.
+        // A package manager or verification task may have changed the remote.
+        self.check_push_urls(repo)?;
+        let mut cmd = self.cmd();
+        // For dependency PRs, reset the helper list before selecting mise.
+        // A resolver could have changed user-level Git credential settings.
+        // GitHub Enterprise Server still uses its own Git authentication.
         if repo.host == "github.com" {
+            if self.empty_hooks_dir.is_some() {
+                cmd.args(["-c", "credential.helper="]);
+            }
             cmd.arg("-c")
                 .arg(crate::git::github_credential_config("github.com"));
         }

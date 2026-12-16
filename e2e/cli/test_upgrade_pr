@@ -122,7 +122,8 @@ PY
 
 mkdir project
 cd project || exit 1
-git init -q -b main
+# Put repository-local config and its includes outside the checkout.
+git init -q -b main --separate-git-dir="$PWD/../project.git"
 git config user.email test@example.com
 git config user.name Test
 ORIGIN="http://127.0.0.1:$HTTP_PORT/acme/app.git"
@@ -250,3 +251,260 @@ git commit -qam "already upgraded"
 lines_before=$(wc -l <"$API_LOG")
 assert_contains "mise upgrade --bump --pr 2>&1" "no config or lockfile"
 assert "wc -l <$API_LOG" "$lines_before"
+
+# A dependency-only update is enough for a PR. Only the tracked lockfiles
+# belong in it, even when a manager also writes an unrelated file.
+mkdir bin
+export PATH="$PWD/bin:$PATH"
+cat >bin/cargo <<'SH'
+#!/bin/sh
+[ -z "$GITHUB_TOKEN$MISE_GITHUB_TOKEN$GH_TOKEN$CUSTOM_OAUTH$__MISE_DIFF$__MISE_SESSION" ] || exit 1
+if [ "$1" = locate-project ]; then echo "$PWD/Cargo.toml"; exit; fi
+if [ -n "$MAKE_FRAGMENT" ]; then mkdir -p .mise/conf.d; touch .mise/conf.d/verify.toml; exit 1; fi
+if [ -n "$CHANGE_BRANCH" ]; then git switch -qc another; fi
+if [ -n "$RENAME_TEST" ]; then git mv verify.sh mise.docs.lock; fi
+if [ -n "$EDIT_TEST" ]; then echo '# changed' >>bin/cargo; fi
+if [ -n "$MOVE_HEAD" ]; then git commit --allow-empty -qm unrelated; fi
+echo updated >Cargo.lock
+echo unrelated >manager-output
+if [ -n "$EDIT_MODULE" ]; then
+  echo created >member/generated
+  echo changed >member/README
+  exit 1
+fi
+if [ -n "$FAIL_UPDATE" ]; then exit 1; fi
+if [ -n "$EDIT_INCLUDE" ]; then git config --file ../project.git/extra.conf remote.origin.pushurl "$PWD/../elsewhere.git"; fi
+if [ -n "$REDIRECT" ]; then git remote set-url --push origin "$PWD/../elsewhere.git"; fi
+if [ -n "$EDIT_MANIFEST" ]; then echo edit >>Cargo.toml; fi
+SH
+chmod +x bin/cargo
+echo old >Cargo.lock
+touch Cargo.toml
+cat >>mise.toml <<'EOF_TASK'
+[tasks.no-token]
+env.GH_TOKEN = "from-task-config"
+env.CUSTOM_OAUTH = "from-task-config"
+run = 'test -z "$GITHUB_TOKEN$MISE_GITHUB_TOKEN$GH_TOKEN$CUSTOM_OAUTH" && test "$__MISE_DIFF" != x'
+[tasks.edits-git]
+run = "mkdir -p .mise/conf.d && touch .mise/conf.d/verify.toml && git config test.upgrade changed"
+[tasks.edits-cargo]
+run = "echo edit >>Cargo.lock"
+EOF_TASK
+touch verify.sh
+git add Cargo.toml bin/cargo mise.toml verify.sh
+git commit -qm "add cargo"
+assert_fail_contains "mise upgrade --deps --pr" "Cargo.lock"
+git add Cargo.lock
+git commit -qm "track cargo lockfile"
+assert_fail_contains "FAIL_UPDATE=1 mise upgrade --deps --pr" "Cargo.lock"
+assert "cat Cargo.lock" "old"
+assert_fail_contains "EDIT_MANIFEST=1 mise upgrade --deps --pr" "Cargo.toml changed"
+assert_fail_contains "mise upgrade --deps --pr --pr-verify edits-cargo" "changed Cargo.lock"
+assert_empty "git status --porcelain"
+assert "wc -l <$API_LOG" "$lines_before"
+assert_fail_contains "MAKE_FRAGMENT=1 mise upgrade --deps --pr" "Cargo.lock"
+assert_fail "test -e .mise/conf.d/verify.toml"
+assert_fail_contains "RENAME_TEST=1 mise upgrade --deps --pr --pr-verify no-token" "verify.sh changed outside the upgrade commit"
+assert_fail_contains "EDIT_TEST=1 mise upgrade --deps --pr --pr-verify no-token" "bin/cargo changed outside the upgrade commit"
+assert_empty "git status --porcelain"
+# Publication must not execute a checkout hook with the GitHub token.
+mkdir -p ../project.git/hooks
+printf '#!/bin/sh\nexit 1\n' >../project.git/hooks/pre-push
+chmod +x ../project.git/hooks/pre-push
+assert_contains "__MISE_DIFF=x MISE_GITHUB_OAUTH_EXPORT_ENV=CUSTOM_OAUTH CUSTOM_OAUTH=test-token GH_TOKEN=test-token mise upgrade --deps --pr --pr-verify no-token" "https://github.example/acme/app/pull/1"
+assert "git -C $REMOTE show mise/upgrade:Cargo.lock" "updated"
+assert "git -C $REMOTE diff --name-only mise/upgrade^ mise/upgrade" "Cargo.lock"
+assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "Update project dependencies"
+published=$(git -C "$REMOTE" rev-parse mise/upgrade)
+assert_fail_contains "CHANGE_BRANCH=1 mise upgrade --deps --pr" "HEAD changed"
+assert "git branch --show-current" "another"
+git switch -q up-to-date
+git restore Cargo.lock
+rm manager-output
+assert_fail_contains "MOVE_HEAD=1 mise upgrade --deps --pr" "HEAD changed"
+assert "git -C $REMOTE rev-parse mise/upgrade" "$published"
+assert "git log -1 --format=%s" "unrelated"
+git restore Cargo.lock
+rm manager-output
+assert_fail_contains "mise upgrade --deps --pr --pr-verify edits-git" "Git configuration changed"
+assert_fail "test -e .mise/conf.d/verify.toml"
+assert_fail "git config --get test.upgrade"
+original_push=$(git remote get-url --push origin)
+git config include.path extra.conf
+assert_fail_contains "EDIT_INCLUDE=1 mise upgrade --deps --pr" "Git configuration changed"
+assert_fail "test -e ../project.git/extra.conf"
+git config --file ../project.git/extra.conf test.included yes
+assert_fail_contains "EDIT_INCLUDE=1 mise upgrade --deps --pr" "Git configuration changed"
+assert "git remote get-url --push origin" "$original_push"
+assert_fail_contains "REDIRECT=1 mise upgrade --deps --pr" "Git configuration changed"
+assert "git remote get-url --push origin" "$original_push"
+assert "cat Cargo.lock" "old"
+assert_empty "git status --porcelain"
+
+# A tool bump and a dependency refresh share a single commit.
+git checkout -q main -- mise.toml mise.lock
+cat >bin/uv <<'SH'
+#!/bin/sh
+[ -z "$GITHUB_TOKEN$MISE_GITHUB_TOKEN$GH_TOKEN$CUSTOM_OAUTH$__MISE_DIFF$__MISE_SESSION" ] || exit 1
+if [ "$1" = workspace ]; then pwd; exit; fi
+echo updated >uv.lock
+SH
+printf '#!/bin/sh\nexit 1\n' >bin/aube
+chmod +x bin/uv bin/aube
+printf '[tool.uv.workspace]\nmembers = ["packages/*"]\n' >pyproject.toml
+printf '[workspace]\nmembers = ["packages/*"]\n' >Cargo.toml
+echo '{"workspaces":["packages/*"]}' >package.json
+touch uv.lock
+printf "lockfileVersion: '9.0'\nimporters: {'.': {}}\n" >aube-lock.yaml
+cat >>mise.toml <<'EOF_TASK'
+[tasks.edits-member]
+run = "echo '# edit' >>packages/local/pyproject.toml"
+EOF_TASK
+git add mise.toml Cargo.toml
+git add bin/uv bin/aube pyproject.toml uv.lock package.json aube-lock.yaml
+git commit -qm "restore old tool version"
+mkdir -p packages/local
+echo 'packages/local/pyproject.toml' >>../project.git/info/exclude
+printf '[package]\nname = "local"\nversion = "1.0.0"\n' >packages/local/Cargo.toml
+echo '{"name":"local","version":"1.0.0"}' >packages/local/package.json
+printf '[project]\nname = "local"\nversion = "1.0"\n' >packages/local/pyproject.toml
+assert_fail_contains "mise upgrade --deps --pr" "packages/local/Cargo.toml"
+assert_fail_contains "mise upgrade --deps --pr" "packages/local/package.json"
+assert_fail_contains "mise upgrade --deps --pr" "packages/local/pyproject.toml"
+mkdir linked
+echo '{"name":"linked","version":"1.0.0"}' >linked/package.json
+echo '{"name":"local","version":"1.0.0","dependencies":{"linked":"file:../../linked"}}' >packages/local/package.json
+assert_fail_contains "mise upgrade --deps --pr" "linked/package.json"
+echo '{"name":"local","version":"1.0.0","dependencies":{"linked":"link:../../linked"}}' >packages/local/package.json
+assert_fail_contains "mise upgrade --deps --pr" "linked/package.json"
+echo '{"name":"local","version":"1.0.0"}' >packages/local/package.json
+git add -f packages/local linked
+git commit -qm "track workspace member"
+assert_fail_contains "mise upgrade --deps --pr --pr-verify edits-member" "packages/local/pyproject.toml"
+assert_empty "git status --porcelain"
+assert_contains "mise upgrade --bump --deps --pr" "https://github.example/acme/app/pull/1"
+assert_contains "git -C $REMOTE show mise/upgrade:mise.toml" 'dummy = "2.0.0"'
+assert_contains "git -C $REMOTE show mise/upgrade:mise.lock" 'version = "2.0.0"'
+assert "git -C $REMOTE show mise/upgrade:Cargo.lock" "updated"
+assert "git -C $REMOTE show mise/upgrade:uv.lock" "updated"
+assert_contains "git -C $REMOTE show mise/upgrade:aube-lock.yaml" "packages/local"
+assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "Upgrade tools and project dependencies"
+assert_empty "git status --porcelain"
+
+# A workspace can have a sibling member inside the same git repository.
+# Local path dependencies can introduce still more inputs outside the workspace.
+mkdir -p subproject ../cargo-home sibling lib nested
+printf '[workspace]\nmembers = ["../sibling"]\n' >subproject/Cargo.toml
+printf '[package]\nname="sibling"\nversion="0.1.0"\nworkspace="../subproject"\n[dependencies]\nlib={path="../lib"}\n' >sibling/Cargo.toml
+printf '[package]\nname="lib"\nversion="0.1.0"\n[dependencies]\nnested={path="../nested"}\n' >lib/Cargo.toml
+printf '[package]\nname="nested"\nversion="0.1.0"\n' >nested/Cargo.toml
+printf '[project]\nname="app"\nversion="0.1"\ndependencies=["lib"]\n[tool.uv.sources]\nlib={path="../lib"}\n' >subproject/pyproject.toml
+printf '[project]\nname="lib"\nversion="0.1"\ndependencies=["nested"]\n[tool.uv.sources]\nnested={path="../nested"}\n' >lib/pyproject.toml
+printf '[project]\nname="nested"\nversion="0.1"\n' >nested/pyproject.toml
+touch subproject/Cargo.lock subproject/uv.lock
+git add subproject sibling lib
+git commit -qm "add sibling and path dependencies"
+assert_fail_contains "mise --cd subproject upgrade --deps --pr" "nested/Cargo.toml"
+assert_fail_contains "mise --cd subproject upgrade --deps --pr" "nested/pyproject.toml"
+mkdir legacy
+echo 'legacy = {path="../legacy"}' >>lib/pyproject.toml
+touch legacy/setup.py legacy/setup.cfg
+git add lib/pyproject.toml
+git commit -qm "add a legacy uv source"
+assert_fail_contains "mise --cd subproject upgrade --deps --pr" "legacy/setup.py"
+assert_fail_contains "mise --cd subproject upgrade --deps --pr" "legacy/setup.cfg"
+mkdir direct
+touch direct/pyproject.toml
+printf '\n[project.optional-dependencies]\nextra=["direct @ file://%s/direct"]\n' "$PWD" >>lib/pyproject.toml
+git add lib/pyproject.toml
+git commit -qm "add direct local dependency"
+assert_fail_contains "mise --cd subproject upgrade --deps --pr" "direct/pyproject.toml"
+mkdir uv-override
+touch uv-override/pyproject.toml
+cat >>lib/pyproject.toml <<'UV'
+
+[tool.uv]
+override-dependencies = ["override @ file://${PROJECT_ROOT}/../uv-override"]
+UV
+git commit -qam "override a uv dependency"
+assert_fail_contains "mise --cd subproject upgrade --deps --pr" "uv-override/pyproject.toml"
+git add nested legacy direct uv-override
+git commit -qm "track nested manifests"
+echo '[patch.crates-io]' >../cargo-home/config.toml
+assert_fail_contains "CARGO_HOME=$PWD/../cargo-home mise --cd subproject upgrade --deps --pr" "Cargo resolution override"
+touch ../uv-config.toml
+assert_fail_contains "UV_CONFIG_FILE=$PWD/../uv-config.toml mise --cd subproject upgrade --deps --pr" "UV_CONFIG_FILE"
+mkdir -p ../other-home/.cargo
+cp ../cargo-home/config.toml ../other-home/.cargo/
+printf '\n[env]\nHOME = "%s/../other-home"\n' "$PWD" >>mise.toml
+git commit -qam "use a project-selected home"
+assert_fail_contains "env -u CARGO_HOME mise --cd subproject upgrade --deps --pr" "Cargo resolution override"
+git restore --source=HEAD^ mise.toml
+git commit -qam "restore home"
+mkdir local-cargo .cargo
+echo local-cargo/ >>../project.git/info/exclude
+cp ../cargo-home/config.toml local-cargo/
+assert_fail_contains "CARGO_HOME=$PWD/local-cargo mise --cd subproject upgrade --deps --pr" "Cargo resolution override"
+mkdir config override
+echo 'include = ["../config/extra.toml"]' >.cargo/config.toml
+echo 'paths = ["override"]' >config/extra.toml
+touch override/Cargo.toml
+git add .cargo/config.toml
+git commit -qm "include additional Cargo configuration"
+assert_fail_contains "mise --cd subproject upgrade --deps --pr" "config/extra.toml"
+assert_fail_contains "mise --cd subproject upgrade --deps --pr" "override/Cargo.toml"
+git add config/extra.toml override/Cargo.toml
+git commit -qm "track included Cargo configuration"
+mkdir otherws inherited
+echo '[package]' >inherited/Cargo.toml
+printf '[workspace.dependencies]\ninherited={path="../inherited"}\n' >otherws/Cargo.toml
+printf '[package]\nworkspace="../otherws"\n' >override/Cargo.toml
+git add override/Cargo.toml
+git commit -qm "inherit from another workspace"
+assert_fail_contains "mise --cd subproject upgrade --deps --pr" "otherws/Cargo.toml"
+assert_fail_contains "mise --cd subproject upgrade --deps --pr" "inherited/Cargo.toml"
+git add otherws inherited
+git commit -qm "track inherited manifests"
+printf '[source.vendored]\ndirectory = "vendor"\n' >>config/extra.toml
+git add config/extra.toml
+git commit -qm "use a local source"
+assert_fail_contains "mise --cd subproject upgrade --deps --pr" "local Cargo source"
+git restore --source=HEAD^ config/extra.toml
+git commit -qam "remove local source"
+
+git init -q -b main ../member
+echo '[package]' >../member/Cargo.toml
+echo original >../member/README
+git -C ../member add Cargo.toml README
+git -C ../member commit -qm "create member"
+git -c protocol.file.allow=always submodule add -q "$PWD/../member" subproject/member
+printf '[workspace]\nmembers = ["../sibling", "member"]\n' >subproject/Cargo.toml
+git add subproject/Cargo.toml
+git commit -qm "include a submodule in the workspace"
+assert_fail_contains "EDIT_MODULE=1 mise --cd subproject upgrade --deps --pr" "Cargo.lock"
+assert "cat subproject/member/README" "original"
+assert_fail "test -e subproject/member/generated"
+assert_empty "git status --porcelain"
+assert_contains "mise --cd subproject upgrade --deps --pr" "https://github.example/acme/app/pull/1"
+assert_contains "git -C $REMOTE show mise/upgrade:subproject/Cargo.lock" "updated"
+assert_contains "git -C $REMOTE show mise/upgrade:subproject/uv.lock" "updated"
+assert_empty "git status --porcelain"
+
+# uv inherits the nearest ancestor config when the project has no [tool.uv].
+mkdir python
+touch python/uv.lock python/pyproject.toml
+git add python
+git commit -qm "add standalone uv project"
+touch uv.toml
+assert_fail_contains "mise --cd python upgrade --deps --pr" "uv.toml"
+
+# The same PR path can update a native npm lockfile with embedded aube.
+mkdir web
+echo '{"name":"demo","version":"1.0.0"}' >web/package.json
+echo '{"name":"demo","version":"0.9.0","lockfileVersion":3,"packages":{"":{"name":"demo","version":"0.9.0"}}}' >web/package-lock.json
+git add web
+git commit -qm "add npm project"
+assert_contains "mise --cd web upgrade --deps --pr" "https://github.example/acme/app/pull/1"
+assert_contains "git -C $REMOTE show mise/upgrade:web/package-lock.json" '"version": "1.0.0"'
+assert "git -C $REMOTE diff --name-only mise/upgrade^ mise/upgrade" "web/package-lock.json"
+assert "git status --porcelain" "?? uv.toml"
