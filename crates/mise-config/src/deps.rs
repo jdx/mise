@@ -28,6 +28,35 @@ pub const BUILTIN_PROVIDERS: &[&str] = &[
     "git-submodule", // Git
 ];
 
+/// Refresh the project's dependencies in a temporary copy of the listed files.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum DepsUpgradeDecl {
+    /// Refresh every dependency with a single command.
+    Run {
+        /// Existing project-relative text files.
+        files: Vec<String>,
+        /// Shell command to run during an upgrade.
+        run: String,
+    },
+    /// Have mise select individual updates from a proposed plan.
+    Scripts {
+        /// Existing project-relative text files.
+        files: Vec<String>,
+        /// Read a JSON request on stdin and print an array of proposed changes.
+        plan: String,
+        /// Read the selected changes on stdin and update the files.
+        apply: String,
+    },
+    /// Use an installed vfox plugin to plan and apply upgrades.
+    Plugin {
+        /// Existing project-relative text files.
+        files: Vec<String>,
+        /// Installed plugin name. No plugin is installed automatically.
+        plugin: String,
+    },
+}
+
 /// Prepare provider configuration
 // Built-in providers have auto-detected sources/outputs and default run commands. Custom
 // providers require explicit sources, outputs, and run.
@@ -35,6 +64,8 @@ pub const BUILTIN_PROVIDERS: &[&str] = &[
 #[serde(deny_unknown_fields)]
 #[schemars(transform = crate::schema::unevaluated)]
 pub struct DepsProviderDecl {
+    /// Optional provider for mise deps upgrade, independent of installation.
+    pub upgrade: Option<DepsUpgradeDecl>,
     /// Auto-run before `mise x` and `mise run`
     #[serde(default)]
     pub auto: bool,
@@ -81,8 +112,25 @@ fn named_providers(schema: &mut schemars::Schema) {
         .get_mut("properties")
         .and_then(serde_json::Value::as_object_mut)
     {
-        for name in BUILTIN_PROVIDERS {
-            properties.insert((*name).into(), provider.clone());
+        for name in BUILTIN_PROVIDERS
+            .iter()
+            .copied()
+            .chain(["cargo", "github-actions", "docker"])
+        {
+            let mut schema = provider.clone();
+            // These names already have an upgrade implementation. Keep
+            // their install settings, including custom Cargo installers.
+            if matches!(
+                name,
+                "bundler" | "cargo" | "go" | "npm" | "uv" | "github-actions" | "docker"
+            ) {
+                schema["type"] = serde_json::json!("object");
+                // Install keys come from the reference above. Close the combined
+                // schema only after both sets of properties have been evaluated.
+                schema["unevaluatedProperties"] = serde_json::json!(false);
+                schema["properties"] = serde_json::json!({"upgrade": false});
+            }
+            properties.insert(name.into(), schema);
         }
     }
     schema.insert("additionalProperties".into(), provider);

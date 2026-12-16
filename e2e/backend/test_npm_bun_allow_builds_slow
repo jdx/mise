@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# `allow_builds` must decide which dependency scripts run when bun installs an
+# npm tool, in place of bun's built-in list of trusted packages.
+
+export MISE_NPM_PACKAGE_MANAGER=bun
+
+cat >mise.toml <<'TOML'
+[tools]
+node = "24"
+bun = "1.4.5"
+TOML
+assert_succeed "mise install"
+
+# Install node-pty with the given extra tool options. node-pty's install script
+# is `node-gyp rebuild`, so its native binding exists only if that script ran;
+# `binding` is set to its path, or empty.
+install_node_pty() {
+  cat >mise.toml <<TOML
+[tools]
+node = "24"
+bun = "1.4.5"
+"npm:node-pty" = { version = "1.0.0"$1 }
+TOML
+  assert_succeed "mise install --force npm:node-pty"
+  pkg_dir="$(find "$MISE_DATA_DIR/installs/npm-node-pty/1.0.0" -type d -name node-pty | head -1)"
+  assert_succeed "test -n \"$pkg_dir\""
+  binding="$(find "$pkg_dir" -path '*/build/Release/*.node' | head -1)"
+}
+
+# node-pty is on bun's default trusted list, but mise runs no dependency
+# script unless `allow_builds` approves it.
+install_node_pty ""
+assert_succeed "test -z \"$binding\""
+
+install_node_pty ', allow_builds = ["unrelated-package"]'
+assert_succeed "test -z \"$binding\""
+
+install_node_pty ', allow_builds = ["node-pty"]'
+assert_succeed "test -n \"$binding\""
+
+# With `true`, bun's default list runs node-pty's script during the install,
+# which leaves `bun pm trust --all` nothing to do. mise must not fail on that.
+install_node_pty ', allow_builds = true'
+assert_succeed "test -n \"$binding\""
+
+# core-js has a postinstall script and is not on bun's default trusted list, so
+# only `bun pm trust --all` can run it. bun records what it trusted.
+cat >mise.toml <<'TOML'
+[tools]
+node = "24"
+bun = "1.4.5"
+"npm:core-js" = { version = "3.40.0", allow_builds = true }
+TOML
+assert_succeed "mise install npm:core-js"
+assert_contains "jq -r '.trustedDependencies[]' '$MISE_DATA_DIR/installs/npm-core-js/3.40.0/package.json'" "core-js"

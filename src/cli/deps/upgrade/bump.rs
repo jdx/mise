@@ -1,0 +1,578 @@
+//! Plan edits against the original bytes. The lockfile resolver still owns
+//! dependency selection, including features, peers and workspace links.
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+use eyre::{Result, WrapErr, bail};
+use futures_util::{StreamExt, TryStreamExt, stream};
+use semver::{Version, VersionReq};
+use serde::Serialize;
+use serde_json::value::RawValue;
+use toml_edit::{Document, Item, TableLike};
+
+use super::ProjectLock;
+use crate::backend::{crates_io_versions, npm_package_versions};
+use crate::task::workspace::{WorkspaceProvider, cargo::CargoWorkspaceProvider};
+
+#[derive(Debug)]
+struct Requirement {
+    name: String,
+    current: String,
+    span: Range<usize>,
+}
+
+fn workspace_aliases(text: &str) -> Result<BTreeMap<String, String>> {
+    let doc = Document::parse(text)?;
+    let mut result = BTreeMap::new();
+    if let Some(deps) = doc
+        .get("workspace")
+        .and_then(|w| w.get("dependencies"))
+        .and_then(Item::as_table_like)
+    {
+        for (alias, spec) in deps.iter() {
+            let name = spec.get("package").and_then(Item::as_str).unwrap_or(alias);
+            result.insert(alias.to_owned(), name.to_owned());
+        }
+    }
+    Ok(result)
+}
+
+fn cargo_requirements(
+    text: &str,
+    workspace: &BTreeMap<String, String>,
+    excluded: &mut BTreeSet<String>,
+) -> Result<Vec<Requirement>> {
+    let doc = Document::parse(text)?;
+    let root = doc.as_table();
+    let mut requirements = vec![];
+    let mut aliases = BTreeMap::<String, BTreeSet<String>>::new();
+    let tables = std::iter::once(root as &dyn TableLike)
+        .chain(root.get("workspace").and_then(Item::as_table_like))
+        .chain(
+            root.get("target")
+                .and_then(Item::as_table_like)
+                .into_iter()
+                .flat_map(|t| t.iter().filter_map(|(_, v)| v.as_table_like())),
+        );
+    for table in tables {
+        for section in ["dependencies", "build-dependencies", "dev-dependencies"] {
+            let Some(deps) = table.get(section).and_then(Item::as_table_like) else {
+                continue;
+            };
+            for (alias, value) in deps.iter() {
+                if value.get("workspace").and_then(Item::as_bool) == Some(true) {
+                    if let Some(name) = workspace.get(alias) {
+                        aliases
+                            .entry(name.clone())
+                            .or_default()
+                            .insert(alias.into());
+                    }
+                    continue;
+                }
+                if ["git", "path", "registry", "registry-index"]
+                    .iter()
+                    .any(|key| value.get(key).is_some())
+                {
+                    continue;
+                }
+                let name = value.get("package").and_then(Item::as_str).unwrap_or(alias);
+                aliases.entry(name.into()).or_default().insert(alias.into());
+                let version = value.get("version").unwrap_or(value);
+                if let (Some(current), Some(span)) = (version.as_str(), version.span()) {
+                    requirements.push(Requirement {
+                        name: name.into(),
+                        current: current.into(),
+                        span,
+                    });
+                }
+            }
+        }
+    }
+    // Cargo forbids resolving two aliases to the same package version.
+    // Keep intentional parallel release lines such as tera and tera1.
+    // An inherited alias also protects the requirement in the root.
+    excluded.extend(
+        aliases
+            .into_iter()
+            .filter(|(_, keys)| keys.len() > 1)
+            .map(|(name, _)| name),
+    );
+    Ok(requirements)
+}
+
+fn npm_requirements(text: &str) -> Result<Vec<Requirement>> {
+    let doc: BTreeMap<String, &RawValue> = serde_json::from_str(text)?;
+    let mut requirements = vec![];
+    let mut sections: Vec<_> = [
+        "dependencies",
+        "devDependencies",
+        "optionalDependencies",
+        "resolutions",
+        "overrides",
+    ]
+    .into_iter()
+    .filter_map(|section| doc.get(section).copied())
+    .collect();
+    for manager in ["pnpm", "aube"] {
+        if let Some(config) = doc.get(manager)
+            && let Ok(options) = serde_json::from_str::<BTreeMap<String, &RawValue>>(config.get())
+            && let Some(overrides) = options.get("overrides")
+        {
+            sections.push(*overrides);
+        }
+    }
+    for deps in sections {
+        let values: BTreeMap<String, &RawValue> = serde_json::from_str(deps.get())?;
+        for (name, raw) in values {
+            let Ok(current) = serde_json::from_str::<String>(raw.get()) else {
+                continue;
+            };
+            // RawValue borrows the original JSON including its quotes.
+            let start = raw.get().as_ptr() as usize - text.as_ptr() as usize;
+            requirements.push(Requirement {
+                name,
+                current,
+                span: start..start + raw.get().len(),
+            });
+        }
+    }
+    Ok(requirements)
+}
+
+fn simple_range(range: &str) -> Option<(&str, Version, usize)> {
+    let numbers = range.strip_prefix(['=', '^', '~']).unwrap_or(range);
+    let prefix = &range[..range.len() - numbers.len()];
+    let parts = numbers.split('.').count();
+    let version = match parts {
+        1 => format!("{numbers}.0.0"),
+        2 => format!("{numbers}.0"),
+        3 => numbers.into(),
+        _ => return None,
+    };
+    let version = Version::parse(&version).ok()?;
+    (version.pre.is_empty() && version.build.is_empty()).then_some((prefix, version, parts))
+}
+
+fn bump(range: &str, target: &Version, cargo: bool) -> Option<(String, bool)> {
+    let (prefix, old, parts) = simple_range(range)?;
+    if target <= &old {
+        return None;
+    }
+    let compatible = VersionReq::parse(&format!("^{old}")).ok()?.matches(target);
+    let next = if cargo && prefix.is_empty() {
+        if VersionReq::parse(range).ok()?.matches(target) {
+            return None;
+        }
+        match (target.major, target.minor) {
+            (0, 0) => target.to_string(),
+            (0, m) => format!("0.{m}"),
+            (m, _) => m.to_string(),
+        }
+    } else {
+        let version = target
+            .to_string()
+            .split('.')
+            .take(parts)
+            .collect::<Vec<_>>()
+            .join(".");
+        format!("{prefix}{version}")
+    };
+    (next != range).then_some((next, !compatible))
+}
+
+#[derive(Serialize)]
+pub(super) struct Change {
+    path: PathBuf,
+    name: String,
+    from: String,
+    to: String,
+    breaking: bool,
+}
+
+impl std::fmt::Display for Change {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: {} {} -> {}",
+            self.path.display(),
+            self.name,
+            self.from,
+            self.to
+        )
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Plan {
+    pub changes: Vec<Change>,
+    files: BTreeMap<PathBuf, (String, String)>,
+}
+
+fn valid_name(name: &str, cargo: bool) -> bool {
+    let valid = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with(['.', '-'])
+            && s.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-') || !cargo && b == b'.'
+            })
+    };
+    if !cargo && let Some((scope, package)) = name.strip_prefix('@').and_then(|s| s.split_once('/'))
+    {
+        return valid(scope) && valid(package);
+    }
+    valid(name)
+}
+
+#[derive(serde::Deserialize)]
+struct Member {
+    name: Option<String>,
+}
+
+// A member with its own lockfile edits only its own manifest. Its
+// siblings are still local dependencies, including bare semver links.
+fn npm_registry_root<'a>(root: &'a Path, excluded: &mut BTreeSet<String>) -> Result<&'a Path> {
+    let Some(workspace) = root
+        .ancestors()
+        .find(|dir| aube::embed::is_workspace_project_root(dir))
+    else {
+        return Ok(root);
+    };
+    if workspace == root {
+        return Ok(root);
+    }
+    let mut dirs = super::aube_members(workspace)?;
+    if !dirs.contains(&root.canonicalize()?) {
+        return Ok(root);
+    }
+    if workspace.join("package.json").exists() {
+        dirs.push(workspace.to_owned());
+    }
+    for dir in dirs {
+        let path = dir.join("package.json");
+        if !path.symlink_metadata()?.is_file()
+            || !dunce::canonicalize(&path)?.starts_with(workspace)
+        {
+            bail!(
+                "refusing to read linked or external manifest {}",
+                path.display()
+            );
+        }
+        let member: Member = serde_json::from_slice(&std::fs::read(path)?)?;
+        excluded.extend(member.name);
+    }
+    Ok(workspace)
+}
+
+// Workspace providers can return the root as "." or use a Windows
+// verbatim path. Validate each file before collecting canonical edit paths.
+fn bump_manifests(root: &Path, cargo: bool) -> Result<BTreeSet<PathBuf>> {
+    let mut manifests = BTreeSet::new();
+    let mut add = |path: PathBuf| -> Result<()> {
+        if !path.symlink_metadata()?.is_file() {
+            bail!("refusing to bump linked manifest {}", path.display());
+        }
+        let canonical = dunce::canonicalize(&path)?;
+        if !canonical.starts_with(root) {
+            bail!("refusing to bump external manifest {}", path.display());
+        }
+        manifests.insert(canonical);
+        Ok(())
+    };
+    if cargo {
+        add(root.join("Cargo.toml"))?;
+        for project in CargoWorkspaceProvider.discover(root)? {
+            add(root.join(project.root).join("Cargo.toml"))?;
+        }
+    } else {
+        add(root.join("package.json"))?;
+        if aube::embed::is_workspace_project_root(root) {
+            for dir in super::aube_members(root)? {
+                add(dir.join("package.json"))?;
+            }
+        }
+    }
+    Ok(manifests)
+}
+
+impl ProjectLock {
+    pub(super) async fn plan(
+        &self,
+        selected: &[String],
+        env: &BTreeMap<String, String>,
+        removed: &BTreeSet<String>,
+    ) -> Result<Plan> {
+        let cargo = self.provider == "cargo";
+        let mut inputs = vec![];
+        let mut names = BTreeSet::new();
+        let mut excluded = BTreeSet::new();
+        let project = dunce::canonicalize(self.manifest.parent().unwrap())?;
+        let root = project.as_path();
+        let manifests = bump_manifests(root, cargo)?;
+        let (workspace, registry_root) = if cargo {
+            (
+                workspace_aliases(&std::fs::read_to_string(root.join("Cargo.toml"))?)?,
+                root,
+            )
+        } else {
+            (BTreeMap::new(), npm_registry_root(root, &mut excluded)?)
+        };
+        for path in manifests {
+            let text = std::fs::read_to_string(&path)?;
+            let mut deps = if cargo {
+                cargo_requirements(&text, &workspace, &mut excluded)?
+            } else {
+                excluded.extend(serde_json::from_str::<Member>(&text)?.name);
+                npm_requirements(&text)?
+            };
+            deps.retain(|dep| {
+                valid_name(&dep.name, cargo)
+                    && simple_range(&dep.current).is_some()
+                    && (selected.is_empty() || selected.contains(&dep.name))
+            });
+            names.extend(deps.iter().map(|d| d.name.clone()));
+            inputs.push((path, text, deps));
+        }
+        // Collect all exclusions before sending any name to a registry.
+        names.retain(|name| !excluded.contains(name));
+        for (_, _, deps) in &mut inputs {
+            deps.retain(|dep| names.contains(&dep.name));
+        }
+        for name in selected {
+            if !names.contains(name) {
+                bail!("no supported requirement for {name}")
+            }
+        }
+        let targets: BTreeMap<_, _> = stream::iter(names)
+            .map(|name| async move {
+                let versions = if cargo {
+                    crates_io_versions(&name).await
+                } else {
+                    npm_package_versions(env, removed, registry_root, &name).await
+                }
+                .wrap_err_with(|| format!("looking up {name}"))?;
+                let target = versions
+                    .into_iter()
+                    .filter(|v| {
+                        self.cutoff.is_none_or(|cutoff| {
+                            cutoff >= jiff::Timestamp::now()
+                                || self.age_exclude.contains(&name)
+                                || v.created_at
+                                    .as_ref()
+                                    .and_then(|d| d.parse::<jiff::Timestamp>().ok())
+                                    .is_some_and(|d| d <= cutoff)
+                        })
+                    })
+                    .filter_map(|v| Version::parse(&v.version).ok())
+                    .filter(|v| v.pre.is_empty() && v.build.is_empty())
+                    .max();
+                Ok::<_, eyre::Report>((name, target))
+            })
+            .buffer_unordered(8)
+            .try_collect()
+            .await?;
+        let mut plan = Plan::default();
+        for (path, text, mut deps) in inputs {
+            let mut result = text.clone();
+            deps.sort_by_key(|dep| std::cmp::Reverse(dep.span.start));
+            for dep in deps {
+                if let Some(target) = &targets[&dep.name]
+                    && let Some((to, breaking)) = bump(&dep.current, target, cargo)
+                {
+                    let quote = &text[dep.span.start..dep.span.start + 1];
+                    result.replace_range(dep.span, &format!("{quote}{to}{quote}"));
+                    plan.changes.push(Change {
+                        path: path.strip_prefix(root)?.into(),
+                        name: dep.name,
+                        from: dep.current,
+                        to,
+                        breaking,
+                    });
+                }
+            }
+            if result != text {
+                plan.files.insert(path, (text, result));
+            }
+        }
+        Ok(plan)
+    }
+}
+
+fn check_unchanged(path: &Path, expected: &str) -> Result<()> {
+    if !path.symlink_metadata()?.is_file()
+        || dunce::canonicalize(path)? != path
+        || std::fs::read_to_string(path)? != expected
+    {
+        bail!("{} changed while upgrading dependencies", path.display())
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Edits<'a>(Vec<(&'a Path, &'a str, &'a str)>);
+
+impl<'a> Edits<'a> {
+    fn apply(files: &'a BTreeMap<PathBuf, (String, String)>) -> Result<Self> {
+        // Even untouched inputs can invalidate the resolver's output.
+        // Preflight the entire snapshot before writing the first file.
+        for (path, (old, _)) in files {
+            check_unchanged(path, old)?;
+        }
+        let mut edited = Self::default();
+        for (path, (old, new)) in files {
+            if old != new {
+                check_unchanged(path, old)?;
+                // A failed directory sync can report an error after the rename.
+                edited.0.push((path, old, new));
+                crate::file::write_atomic(path, new)?;
+            }
+        }
+        Ok(edited)
+    }
+
+    fn commit(mut self) {
+        self.0.clear();
+    }
+}
+
+pub(super) fn commit(files: &BTreeMap<PathBuf, (String, String)>) -> Result<()> {
+    Edits::apply(files)?.commit();
+    Ok(())
+}
+
+impl Drop for Edits<'_> {
+    fn drop(&mut self) {
+        for (path, old, new) in self.0.drain(..).rev() {
+            if let Err(err) =
+                check_unchanged(path, new).and_then(|()| crate::file::write_atomic(path, old))
+            {
+                warn!("failed to restore {}: {err:#}", path.display());
+            }
+        }
+    }
+}
+
+impl Plan {
+    pub(super) async fn apply(&self, lock: &ProjectLock) -> Result<()> {
+        lock.check_files()?;
+        let isolated = lock.provider == "cargo" && lock.cutoff.is_some();
+        let original = if isolated {
+            None
+        } else {
+            Some(std::fs::read(&lock.lockfile)?)
+        };
+        let edited = Edits::apply(&self.files)?;
+        let result = super::run_updates(std::slice::from_ref(lock), &[], None).await;
+        if let Err(err) = result {
+            if let Some(original) = original {
+                if let Ok(meta) = lock.lockfile.symlink_metadata()
+                    && !meta.is_file()
+                {
+                    bail!("refusing to restore over {}", lock.lockfile.display());
+                }
+                if std::fs::read(&lock.lockfile).ok().as_ref() != Some(&original) {
+                    crate::file::write_atomic(&lock.lockfile, original)?;
+                }
+            }
+            return Err(err);
+        }
+        edited.commit();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn workspace_edit_paths_are_canonical_and_unique() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = dunce::canonicalize(temp.path())?;
+        let member = root.join("member");
+        std::fs::create_dir(&member)?;
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='root'\n[workspace]\nmembers=['member']",
+        )?;
+        std::fs::write(member.join("Cargo.toml"), "[package]\nname='member'")?;
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","workspaces":["member"]}"#,
+        )?;
+        std::fs::write(
+            member.join("package.json"),
+            r#"{"name":"member","version":"1.0.0"}"#,
+        )?;
+        std::fs::write(
+            root.join(".npmrc"),
+            "registry=https://registry.example.test/",
+        )?;
+        let mut excluded = BTreeSet::new();
+        assert_eq!(npm_registry_root(&member, &mut excluded)?, root);
+        assert!(excluded.contains("root"));
+        for (cargo, manifest) in [(true, "Cargo.toml"), (false, "package.json")] {
+            let paths = bump_manifests(&root, cargo)?;
+            assert_eq!(
+                paths,
+                BTreeSet::from([root.join(manifest), member.join(manifest)])
+            );
+            for path in paths {
+                assert!(path.strip_prefix(&root).is_ok());
+                assert_eq!(path.as_os_str(), dunce::canonicalize(&path)?.as_os_str());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn requirements_keep_their_shape() {
+        let v = Version::new(2, 3, 4);
+        assert_eq!(bump("2", &v, true), None);
+        assert_eq!(bump("1.2", &v, true), Some(("2".into(), true)));
+        assert_eq!(bump("~2.1.0", &v, false), Some(("~2.3.4".into(), false)));
+        assert_eq!(bump("1", &v, false), Some(("2".into(), true)));
+        assert_eq!(bump("workspace:*", &v, false), None);
+        assert_eq!(bump(">=1, <2", &v, true), None);
+        assert_eq!(
+            bump("0.1", &Version::new(0, 2, 4), true),
+            Some(("0.2".into(), true))
+        );
+    }
+    #[test]
+    fn preserves_parallel_cargo_release_lines() {
+        let text = "[dependencies]\ntera='2'\ntera1={package='tera', version='1'}";
+        let mut excluded = BTreeSet::new();
+        cargo_requirements(text, &BTreeMap::new(), &mut excluded).unwrap();
+        assert!(excluded.contains("tera"));
+
+        let workspace = workspace_aliases(
+            "[workspace.dependencies]\ncurrent = { package = 'tera', version = '2' }",
+        )
+        .unwrap();
+        let member = "[dependencies]\ncurrent.workspace=true\ntera1={package='tera', version='1'}";
+        excluded.clear();
+        cargo_requirements(member, &workspace, &mut excluded).unwrap();
+        assert!(excluded.contains("tera"));
+    }
+
+    #[test]
+    fn nested_overrides_keep_their_original_spans() {
+        let text = r#"{"pnpm":{"overrides":{"a":"^1","b":{"other":"2"}}},"aube":{"overrides":{"c":"~3"}}}"#;
+        let deps = npm_requirements(text).unwrap();
+        assert_eq!(deps.len(), 2);
+        assert_eq!(&text[deps[0].span.clone()], r#""^1""#);
+        assert_eq!(&text[deps[1].span.clone()], r#""~3""#);
+    }
+
+    #[test]
+    fn selects_only_registry_dependencies() {
+        let text = "[workspace.dependencies]\na={package='real', version='1'}\nb={path='b',version='2'}\n[target.'cfg(unix)'.build-dependencies]\nc='3'";
+        let deps = cargo_requirements(text, &BTreeMap::new(), &mut BTreeSet::new()).unwrap();
+        assert_eq!(deps.len(), 2);
+        assert_eq!(deps[0].name, "real");
+        assert_eq!(&text[deps[0].span.clone()], "'1'");
+        let text = r#"{"version":"1","devDependencies":{"@org/pkg":"^1.0.0"}}"#;
+        let deps = npm_requirements(text).unwrap();
+        assert_eq!(&text[deps[0].span.clone()], r#""^1.0.0""#);
+    }
+}

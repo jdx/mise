@@ -1,0 +1,136 @@
+//! Explicit CI providers. Scanning a repository and contacting registries
+//! is opt-in, separate from refreshing a project's package lockfiles.
+mod actions;
+mod docker;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use eyre::{Result, bail};
+use jiff::Timestamp;
+use serde::Serialize;
+
+use super::{DepsUpgrade, Settings, SettingsExt, bump};
+
+#[derive(Serialize)]
+struct Change {
+    path: PathBuf,
+    name: String,
+    from: String,
+    to: String,
+    breaking: bool,
+    deferred: bool,
+}
+
+#[derive(Default)]
+struct Plan {
+    changes: Vec<Change>,
+    edits: BTreeMap<PathBuf, (String, String)>,
+}
+
+impl Plan {
+    fn edit(&mut self, root: &Path, path: &Path, before: String, after: String) {
+        // The lock depends on unchanged workflows as well as edited ones.
+        self.edits.insert(root.join(path), (before, after));
+    }
+}
+
+fn workflow(path: &Path) -> bool {
+    path.parent() == Some(Path::new(".github/workflows"))
+        && matches!(
+            path.extension().and_then(|s| s.to_str()),
+            Some("yml" | "yaml")
+        )
+}
+
+fn files(root: &Path, actions: bool) -> impl Iterator<Item = Result<PathBuf>> + '_ {
+    ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || (!matches!(
+                    entry.file_name().to_str(),
+                    Some(".git" | ".claude" | ".codex" | "node_modules" | "vendor" | "target")
+                ) && !(entry.file_type().is_some_and(|ty| ty.is_dir())
+                    && entry.path().join(".git").exists()))
+        })
+        .build()
+        .filter_map(move |entry| match entry {
+            Ok(entry) if actions && entry.file_type()?.is_symlink() => {
+                let path = entry.path().strip_prefix(root).expect("walked below root");
+                if (path == Path::new(".github") || path == Path::new(".github/workflows"))
+                    || workflow(path)
+                    || matches!(
+                        path.file_name().and_then(|s| s.to_str()),
+                        Some("action.yml" | "action.yaml" | "actions.lock")
+                    )
+                    || entry.path().join("action.yml").is_file()
+                    || entry.path().join("action.yaml").is_file()
+                {
+                    Some(Err(eyre::eyre!(
+                        "refusing to follow symlink {}",
+                        path.display()
+                    )))
+                } else {
+                    None
+                }
+            }
+            Ok(entry) if entry.file_type()?.is_file() => Some(Ok(entry
+                .into_path()
+                .strip_prefix(root)
+                .expect("walked below root")
+                .to_owned())),
+            Ok(_) => None,
+            Err(err) => Some(Err(err.into())),
+        })
+}
+
+fn cutoff(opts: &DepsUpgrade) -> Result<Option<Timestamp>> {
+    if opts
+        .minimum_release_age
+        .as_deref()
+        .is_some_and(|age| crate::duration::parse_duration(age).is_ok_and(|d| d.is_zero()))
+    {
+        return Ok(None);
+    }
+    crate::install_before::resolve_cli_minimum_release_age(opts.minimum_release_age.as_deref())
+}
+
+pub(super) async fn run(opts: &DepsUpgrade) -> Result<()> {
+    Settings::get().ensure_experimental("project dependency upgrades")?;
+    Settings::ensure_not_safe("project dependency upgrades")?;
+    if opts.json && !opts.dry_run {
+        bail!("--json requires --dry-run")
+    }
+    let root = dunce::canonicalize(".")?;
+    let plan = if opts.provider.as_deref() == Some("docker") {
+        docker::plan(&root, opts).await?
+    } else {
+        actions::plan(&root, opts).await?
+    };
+    if opts.json {
+        miseprintln!("{}", serde_json::to_string(&plan.changes)?);
+        return Ok(());
+    }
+    for change in &plan.changes {
+        if change.deferred {
+            info!(
+                "{}: keeping {} pending an eligible release",
+                change.path.display(),
+                change.from
+            );
+            continue;
+        }
+        miseprintln!(
+            "{}: {} {} -> {}",
+            change.path.display(),
+            change.name,
+            change.from,
+            change.to
+        );
+    }
+    if !opts.dry_run {
+        bump::commit(&plan.edits)?;
+    }
+    Ok(())
+}

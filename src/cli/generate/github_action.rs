@@ -51,7 +51,7 @@ pub(super) struct GithubAction {
     /// Generate a scheduled workflow that opens a pull request upgrading the project's tools
     #[usage(long)]
     upgrade_pr: bool,
-    /// Include Cargo, npm and uv lockfile updates in the upgrade pull request
+    /// Include project dependency updates in the upgrade pull request
     ///
     /// The npm provider updates the first existing lockfile. It checks
     /// aube-lock.yaml, pnpm-lock.yaml, bun.lock, yarn.lock,

@@ -4862,9 +4862,9 @@ With --upgrade-pr, the task that verifies the upgrade, and no task by default.
             arg <NAME>
         }
         flag --upgrade-pr help="Generate a scheduled workflow that opens a pull request upgrading the project's tools"
-        flag --deps help="Include Cargo, npm and uv lockfile updates in the upgrade pull request" requires=--upgrade-pr {
+        flag --deps help="Include project dependency updates in the upgrade pull request" requires=--upgrade-pr {
             long_help #"""
-Include Cargo, npm and uv lockfile updates in the upgrade pull request
+Include project dependency updates in the upgrade pull request
 
 The npm provider updates the first existing lockfile. It checks aube-lock.yaml, pnpm-lock.yaml, bun.lock, yarn.lock, npm-shrinkwrap.json and package-lock.json, in that order.
 """#
@@ -6678,23 +6678,55 @@ such as `npm:lodash`.
         arg <PACKAGES>… help="Packages to remove, such as `npm:lodash`" var=#true
         example "mise deps remove npm:lodash" help="Remove lodash from package.json"
     }
-    cmd upgrade help="Refresh existing Cargo, npm and uv lockfiles within the project's version ranges" effect=write {
+    cmd upgrade help="Refresh project dependencies using built-in or configured upgrade providers" effect=write {
         long_help #"""
-Refresh existing Cargo, npm and uv lockfiles within the project's version ranges
+Refresh project dependencies using built-in or configured upgrade providers
 
+Select docker explicitly to pin Docker Hub and GHCR images in
+Dockerfiles and GitHub workflows. Add --bump for numeric Hub tags.
+Select github-actions explicitly to update workflow references with
+jactionlint. Existing actions.lock files also require gh-actions-lock.
+Configure additional providers with [deps.<name>.upgrade] in mise.toml.
 Looks for each manifest and lockfile together in the current directory.
-Cargo and uv run in the mise environment. The npm provider uses embedded
+Go updates go.mod and go.sum together, with workspace mode disabled.
+Bundler, Cargo, Go and uv run in the mise environment. The npm provider uses embedded
 aube for npm, pnpm, Bun, Yarn and aube lockfiles. No external JavaScript
 package manager is required. This does not install packages or upgrade tools.
 
 Aube writes npm v3 and pnpm v9 lockfiles. Updating an older lockfile can
 make it unreadable by older clients such as npm 6.
 """#
-        flag "-n --dry-run" help="List the commands without running them"
-        flag "-h --help" help="Print help" action=help builtin=#true
-        arg "[PROVIDER]" help="Update only this provider's lockfile" required=#false {
-            choices cargo npm uv
+        flag --minimum-release-age help="Limit updates to releases older than a duration (7d) or published by a date (2026-01-01)" {
+            long_help #"""
+Limit updates to releases older than a duration (7d) or published by a date (2026-01-01)
+
+Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against crates.io and retries young releases with cargo update --precise.
+"""#
+            arg <MINIMUM_RELEASE_AGE>
         }
+        flag --bump help="Raise requirements, advance Docker tags or allow major GitHub Actions updates" {
+            long_help #"""
+Raise requirements, advance Docker tags or allow major GitHub Actions updates
+
+Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and complex ranges.
+"""#
+        }
+        flag --package help="Select packages for Bundler, Cargo, Go, planners or --bump (repeatable)" var=#true {
+            arg <NAME>
+        }
+        flag --exclude-path help="Skip this project-relative file or directory with docker (repeatable)" var=#true {
+            arg <PATH>
+        }
+        flag --exclude-package help="Skip a named GitHub Action or Docker image (repeatable)" var=#true {
+            arg <NAME>
+        }
+        flag --age-exclude help="Exempt a crate, GitHub Actions repository or Docker image from --minimum-release-age (repeatable)" var=#true {
+            arg <NAME>
+        }
+        flag --json help="Print proposed changes with --dry-run for a planner or --bump"
+        flag "-n --dry-run" help="Preview changes from planners and print other commands without running them"
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg "[PROVIDER]" help="Update only this provider" required=#false
         example "mise deps upgrade" help="Update all supported lockfiles here"
         example "mise deps upgrade npm" help="Update the JavaScript lockfile with embedded aube"
         example "mise deps upgrade uv" help="Update only uv.lock"
@@ -7953,6 +7985,10 @@ reported.
 A `[skills]` entry with `dirs` is linked only into those directories, and
 --prune removes the links mise made for it in the others that sync links
 into. --dir takes every skill.
+
+An agent that loads no skills reads `AGENTS.md` instead. --agents-md adds
+one line there that tells it the project uses mise and to run `mise status`
+first.
 """#
         flag --dir help="The directory to link skills into" {
             arg <DIR>
@@ -7965,10 +8001,18 @@ Those are `skills.global_dirs`, or else what a project would use. They take the 
 """#
         }
         flag --prune help="Remove links mise made for skills that are no longer active"
+        flag --agents-md help="Also add a line about mise to the project's AGENTS.md" conflicts=--global {
+            long_help #"""
+Also add a line about mise to the project's AGENTS.md
+
+For agents that read `AGENTS.md` and load no skills. The line says the project uses mise for its tools, environment variables and tasks, and to run `mise status` before adding a version manager, an `.envrc`, or a Makefile target. It goes at the end of `AGENTS.md` in the project root, of `CLAUDE.md` when only that exists, or into a new `AGENTS.md` when neither does. A file that already mentions `mise status` is left alone, and nothing else in the file changes. A `CLAUDE.md` that links to `AGENTS.md` is written through, so the line appears once. Any other link, or a file with other hard links, is refused, and mise prints the line to add by hand.
+"""#
+        }
         flag "-h --help" help="Print help" action=help builtin=#true
         example "mise skills sync" help="Link skills into the project's skill directories (default .agents/skills)"
         example "mise skills sync --dir .agents/skills --prune" help="Link into .agents/skills and remove links for skills that are no longer active"
         example "mise skills sync --global" help="Link the skills of global tools and mise's own skill under your home directory"
+        example "mise skills sync --agents-md" help="Also add a line pointing agents at `mise status` to the project's AGENTS.md"
         complete dir type=dir
     }
     cmd upgrade help="Move declared skills to the newest commit their `ref` or `version` names" effect=write {
@@ -9429,11 +9473,11 @@ Skips tools defined in the global config (~/.config/mise/config.toml) and tools 
 """#
         conflicts "--global" "--local"
     }
-    flag --deps help="Also refresh Cargo, npm and uv lockfiles in the current directory (experimental)" {
+    flag --deps help="Also run dependency upgrade providers in the current directory (experimental)" {
         long_help #"""
-Also refresh Cargo, npm and uv lockfiles in the current directory (experimental)
+Also run dependency upgrade providers in the current directory (experimental)
 
-Implies --no-global. Runs `mise deps upgrade` after upgrading the tools. With --pr, include those lockfiles in the same pull request. With --dry-run, list the package manager commands without running them. --bump and --minimum-release-age apply only to tools. Project packages follow their manifest ranges and the package manager's own age policy.
+Implies --no-global. Runs `mise deps upgrade` after upgrading the tools. With --pr, include project updates (including go.mod) in the same PR. With --dry-run, list the package manager commands without running them. --bump applies only to tools. An explicit --minimum-release-age also applies to project packages within their manifest ranges.
 
 The npm provider updates the first existing lockfile. It checks aube-lock.yaml, pnpm-lock.yaml, bun.lock, yarn.lock, npm-shrinkwrap.json and package-lock.json, in that order.
 """#

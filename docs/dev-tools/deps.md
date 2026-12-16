@@ -379,15 +379,14 @@ the other providers, run the package manager directly, for example
 
 Run `mise deps upgrade` in the directory that owns the lockfiles. It finds
 each pair below, even without a `[deps]` entry, and runs the package manager
-in the mise environment. Install Cargo and uv first if you use them. Each manager
-chooses versions within the existing manifest ranges using its own release
-age policy.
+in the mise environment. Install Bundler, Cargo, Go and uv first if you use them. Each manager uses its own update and release age policy. Go can also update the manifest.
 
-| Provider | Manifest         | Lockfile                                 | Update              |
-| -------- | ---------------- | ---------------------------------------- | ------------------- |
-| `cargo`  | `Cargo.toml`     | `Cargo.lock`                             | `cargo update`      |
-| `npm`    | `package.json`   | First matching JavaScript lockfile below | Embedded aube       |
-| `uv`     | `pyproject.toml` | `uv.lock`                                | `uv lock --upgrade` |
+| Provider  | Manifest         | Lockfile                                 | Update                 |
+| --------- | ---------------- | ---------------------------------------- | ---------------------- |
+| `bundler` | `Gemfile`        | `Gemfile.lock`                           | `bundle lock --update` |
+| `cargo`   | `Cargo.toml`     | `Cargo.lock`                             | `cargo update`         |
+| `npm`     | `package.json`   | First matching JavaScript lockfile below | Embedded aube          |
+| `uv`      | `pyproject.toml` | `uv.lock`                                | `uv lock --upgrade`    |
 
 The `npm` provider uses the copy of aube bundled with mise. It updates the
 first existing lockfile in this order and leaves any others alone.
@@ -414,6 +413,80 @@ mise deps upgrade uv         # update only uv.lock
 mise deps upgrade            # update all detected lockfiles
 ```
 
+### Go modules
+
+Run `mise deps upgrade go` at the module root to update dependencies of
+packages and tests. Go can change **both** `go.mod` and `go.sum`, including
+the Go version and toolchain directives. Both files must already exist.
+Mise runs with `GOWORK=off` and clears `GOFLAGS` to keep updates in one module.
+For upgrades in pull requests, local `replace` directives must use relative paths
+to modules whose `go.mod` files are committed in the same repository.
+
+Select individual modules with `mise deps upgrade go --package github.com/google/uuid`.
+This uses `go get github.com/google/uuid@upgrade` and allows Go to adjust
+other modules as required. Repeat `--package` for multiple modules.
+
+Go cannot enforce a release cutoff. If a positive minimum release age
+applies, mise stops before refreshing any project dependencies. Select a
+different provider or explicitly disable the cutoff with
+`mise deps upgrade go --minimum-release-age 0s`.
+
+### Ruby gems
+
+Run `mise deps upgrade bundler` to refresh `Gemfile.lock` without installing
+gems or editing `Gemfile`. To update specific gems and their dependencies,
+use `mise deps upgrade bundler --package rake --package rack`.
+
+An explicit release cutoff requires Bundler with `bundle lock --cooldown`.
+Mise rounds the wait up to whole days. Bundler decides which sources the
+cooldown covers. The Gemfile and gemspecs are executable Ruby, so only run
+upgrades in projects you trust.
+
+For pull requests, commit the gemspecs for local path gems and their entries
+in `Gemfile.lock` first. Use relative paths and the default gemspec glob.
+Commit included Gemfiles and use literal relative paths with `eval_gemfile`.
+Avoid symlinks in those paths. Unset `BUNDLE_APP_CONFIG` so Bundler uses the
+project configuration.
+
+### Raise version requirements
+
+Use `--bump` with a single provider to change the manifest and refresh the
+lockfile together. Preview the changes first, especially major releases.
+
+```sh
+mise deps upgrade cargo --bump --dry-run --json
+mise deps upgrade cargo --bump --package phf --package phf_codegen
+mise deps upgrade npm --bump --package typescript --minimum-release-age 7d
+```
+
+mise checks workspace members and the root. A bare Cargo requirement stays
+as written when it accepts the latest stable release. Otherwise mise uses the
+compatible series, such as `2` or `0.5`. Exact npm pins stay exact. Simple
+`^` and `~` ranges keep their operator and precision. Compound ranges, git,
+path and workspace references stay untouched. mise skips packages with multiple
+Cargo aliases in one manifest. npm workspace-wide bumps need a shared lockfile.
+npm also checks simple overrides
+and resolutions. Use `--age-exclude NAME` for individual crates.io exceptions.
+Without `--bump`, `mise deps upgrade cargo --package serde` limits the lockfile
+refresh to that crate and required transitive changes.
+A plain `mise upgrade --deps --bump` still bumps only tool requirements.
+
+### Limit release age
+
+To give new releases a week to settle, run `mise deps upgrade --minimum-release-age 7d`.
+The same flag works with `mise upgrade --deps`, including in PR mode. Without
+the flag, each package manager keeps its own defaults.
+
+- uv receives an absolute `--exclude-newer` date. Embedded aube uses strict
+  minimum release age in minutes, rounded up. Package manager exclusions
+  still apply. Both resolvers may choose an older release if an existing
+  pin is younger than the cutoff.
+- With Cargo 1.97 or newer, mise resolves into a temporary lockfile. It checks new registry entries, including
+  transitive dependencies, against crates.io and asks Cargo to resolve again
+  with an eligible version when necessary. If that fails, a new external
+  source is unverifiable or publication data is missing, mise keeps the
+  previous Cargo.lock and reports the error. Existing pins can stay in place.
+
 Run this at the workspace root. A member's old lockfile can still exist
 even when the package manager would update the parent's lockfile. mise
 checks the workspace before each update and refuses that case. For uv,
@@ -434,6 +507,189 @@ after the project's test task passes:
 
 ```sh
 mise upgrade --bump --deps --pr --pr-verify test
+```
+
+### Docker images
+
+Run `mise deps upgrade docker` to pin or refresh digests for public Docker
+Hub and GitHub Container Registry images. This explicit provider looks for
+literal `FROM` images and `# syntax=` directives in Dockerfiles, together
+with job containers and services in GitHub workflows. It skips build stages,
+variables and other registries.
+
+```sh
+mise deps upgrade docker --dry-run --json
+mise deps upgrade docker --package alpine --bump --minimum-release-age 7d
+mise deps upgrade docker --exclude-path tests --exclude-package postgres:16
+```
+
+By default, mise keeps the tag. On Docker Hub, `--bump` can also advance
+numeric tags with the same number of components and date tags with the same
+codename. Ubuntu LTS tags stay on the LTS series. Repeat `--package` with
+an image name or `name:tag` to limit the scan. An image without a tag uses
+`latest` to resolve its digest.
+
+With a release cutoff, mise checks the Docker Hub tag push time or the
+GitHub package version creation time. Reading GitHub package versions
+can require a token with package read access. If mise cannot verify the
+date, the preview marks the update as `deferred` and keeps the current
+reference. Use `--age-exclude` to exempt a specific image.
+
+### GitHub Actions
+
+Use `mise deps upgrade github-actions` to update GitHub Actions, reusable
+workflows and composite actions. This explicit provider uses
+[jactionlint](https://github.com/jdx/jactionlint) to verify existing
+pins, choose releases and write commit SHAs with version comments.
+It honors the project's jactionlint update policy. If the repository
+tracks `.github/workflows/actions.lock`, mise also runs GitHub's standalone
+`gh-actions-lock` to refresh and verify it while preserving SHA pins.
+
+```sh
+mise use jactionlint gh-actions-lock
+mise deps upgrade github-actions --dry-run --json
+mise deps upgrade github-actions --bump --package actions/checkout --minimum-release-age 7d
+```
+
+Run from the repository root with Git and GitHub access. By default mise
+holds back changes between known major versions. Use `--bump` to include
+them. Repeat `--package` or `--exclude-package` with exact action names
+to narrow the update. `--age-exclude owner/repo` waives the cooldown
+for that repository. jactionlint takes release ages in whole days, so
+mise rounds up. Unverified references stop the upgrade. A preview
+runs the resolver in a temporary repository and leaves your files alone.
+
+### Upgrade another ecosystem
+
+A project can register its own upgrade command. For a Mix project whose
+dependency declarations are self-contained in `mix.exs`, add this to the
+project's `mise.toml` and run `mise deps upgrade hex` with Mix installed.
+
+```toml
+[deps.hex.upgrade]
+files = ["mix.exs", "mix.lock"]
+run = "mix deps.update --all"
+```
+
+Mise runs the command in the mise environment in a temporary directory
+containing copies of the listed files. List existing UTF-8 files relative
+to the project root, including any configuration the command reads.
+Symlinks are rejected. Only changes to those files are copied back after
+success. The shell variable `MISE_DEPS_ROOT` points to the real project
+directory for locating scripts. Use trusted code. The temporary directory
+doesn't prevent commands from accessing other files or the network.
+
+The upgrade is separate from installation. It runs with `mise deps upgrade`
+and `mise upgrade --deps` at this project root, including in PR mode, where
+all listed files must be committed. `--dry-run` prints the command.
+If a custom `yarn`, `pnpm`, `bun` or `aube` upgrade lists both `package.json`
+and the detected lockfile, it takes precedence over automatic npm upgrades.
+Use `mise deps upgrade npm` to select embedded aube explicitly. Other
+providers must have disjoint file lists.
+
+A shell refresh cannot select packages, bump individual requirements or
+enforce a release cutoff. Mise rejects those options before running it.
+Use the `disable` list under `[deps]` in project or global configuration to
+skip a custom upgrade. Upgrade templates can use `vars`, `env` and `get_env`.
+Mise filters GitHub credentials from the template environment and disables
+`exec()` during discovery, including in dry runs.
+
+### Plan individual upgrades
+
+When an ecosystem supports package selection or release dates, replace
+`run` with two commands. Both run in the mise environment and receive
+a JSON request on standard input. Each starts with a fresh copy of the
+listed files. The project supplies the two scripts in this example.
+
+```toml
+[deps.hex.upgrade]
+files = ["mix.exs", "mix.lock"]
+plan = 'python3 "$MISE_DEPS_ROOT/scripts/hex.py" plan'
+apply = 'python3 "$MISE_DEPS_ROOT/scripts/hex.py" apply'
+```
+
+Run `mise deps upgrade hex --bump --package ecto --dry-run --json`
+to see selected changes. The planner receives a request like this one.
+
+```json
+{
+  "version": 1,
+  "provider": "hex",
+  "files": ["mix.exs", "mix.lock"],
+  "bump": true,
+  "packages": ["ecto"],
+  "cutoff": null,
+  "changes": []
+}
+```
+
+The planner should respect the current requirements unless `bump` is true.
+An empty `packages` list selects all packages. Print a JSON array to standard
+output and send diagnostics to standard error. Each file and package pair
+may appear once. Use strings for the current and proposed versions.
+
+```json
+[
+  {
+    "path": "mix.exs",
+    "name": "ecto",
+    "from": "~> 3.12",
+    "to": "~> 3.13",
+    "breaking": false,
+    "published_at": "2025-05-01T00:00:00Z"
+  }
+]
+```
+
+Mise filters by exact package name and the inclusive `cutoff` timestamp.
+When there is a cutoff, every selected proposal needs a `published_at`
+timestamp. `breaking` defaults to false. The provider decides version
+ordering and compatibility and must also enforce the cutoff on any
+transitive updates it makes.
+
+Without `--dry-run`, mise sends the same request to `apply` with only the
+selected proposals in `changes`. Apply those changes and refresh the
+lockfile. Exit nonzero on failure. Mise skips `apply` for an empty
+selection. A combined `mise upgrade --deps` requests a refresh with
+`bump` set to false, including in PR mode.
+
+### Share a provider as a plugin
+
+An installed vfox plugin can provide the same two operations. Configure
+it by its local plugin name in the project. This example assumes you
+installed a plugin named `mix-updates` that implements both hooks.
+
+```toml
+[deps.hex.upgrade]
+files = ["mix.exs", "mix.lock"]
+plugin = "mix-updates"
+```
+
+Run `mise deps upgrade hex --dry-run --json` to inspect the proposals,
+then `mise deps upgrade hex --package ecto` to apply one. Mise never
+installs a plugin just because an upgrade mentions it.
+
+The plugin receives [the same request](#plan-individual-upgrades) as a Lua
+table. Each hook runs in its own process in a fresh copy of the project
+files. Return an array of changes from `hooks/deps_upgrade_plan.lua`.
+An empty table means there is nothing to upgrade.
+
+```lua
+function PLUGIN:DepsUpgradePlan(ctx)
+    -- Project-specific code reads files and checks the package registry.
+    return require("mix").plan(ctx.files, ctx.bump, ctx.cutoff)
+end
+```
+
+In `hooks/deps_upgrade_apply.lua`, write only the selected changes,
+resolve the lockfile and return `true`. Raise an error or return
+`false, message` to abort. The example assumes the plugin supplies
+its own `mix` module.
+
+```lua
+function PLUGIN:DepsUpgradeApply(ctx)
+    return require("mix").apply(ctx.changes, ctx.cutoff)
+end
 ```
 
 ## Full-stack example {#example-full-stack-project}

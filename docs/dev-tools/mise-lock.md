@@ -169,6 +169,18 @@ The next lock-aware command moves existing subproject lockfiles into the root
 lockfile. Root entries win on conflicts, entries found only in a subproject are
 kept, and the migrated subproject lockfiles and their sidecars are removed.
 
+A checkout can leave some config roots out, for example with
+`git sparse-checkout`. mise cannot see what those projects request, so it
+removes nothing from the root lockfiles while a directory listed in
+`config_roots` is missing, or while a Git sparse checkout leaves out config or
+task files of the monorepo root, of a project that `config_roots` matches, or of
+a directory between the two, including those in `task_config.includes`. The
+same holds for any project
+lockfile whose tool stub a sparse checkout leaves out. A version that the same
+request moves off, as with `mise upgrade`, is still replaced. Other versions
+that nothing checked out requests stay until `mise lock` runs in a full
+checkout.
+
 While the setting is unset, mise keeps a lockfile next to each subproject's
 config. From mise 2026.12.0, monorepos that leave it unset and have `mise*.lock`
 files get a warning, and from 2027.6.0 the unset default is root lockfiles.
@@ -328,17 +340,18 @@ uncommitted changes to tracked files, and refuses untracked config files and
 lockfiles, which it would otherwise commit whole.
 
 To include [project dependencies](/dev-tools/deps.html#upgrade), add
-`--deps`. After the tool upgrade, mise refreshes existing Cargo, npm and uv
+`--deps`. Go modules include both `go.mod` and `go.sum`. After the tool upgrade, mise refreshes existing Bundler, Cargo, npm and uv
 lockfiles in the current directory. The npm provider uses embedded aube for
 npm, pnpm, Bun, Yarn and aube lockfiles. Git must track the
 lockfiles, root and workspace member manifests, local Cargo, Node and uv
-dependency manifests, and project Cargo and uv config files. Cargo config
+dependency manifests, root gemspecs, and project Bundler, Cargo and uv config files. Cargo config
 includes must also be tracked. Remove local Cargo patches and source
 overrides outside these tracked inputs before updating. PR mode does not
 support Cargo directory sources or local registries. Unset `UV_CONFIG_FILE`
 so uv uses the project configuration.
-The pull request can contain just a package lockfile if all tools are current. Tool options
-such as `--bump` and `--minimum-release-age` apply only to tools.
+The pull request can contain just a package lockfile if all tools are current. An explicit
+`--minimum-release-age` also applies to [project updates](./deps.md#upgrade).
+`--bump` applies only to tools.
 
 When updating package lockfiles in PR mode, mise removes GitHub token
 variables from the package manager and verification task environments.

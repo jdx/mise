@@ -281,6 +281,9 @@ chmod +x bin/cargo
 echo old >Cargo.lock
 touch Cargo.toml
 cat >>mise.toml <<'EOF_TASK'
+[deps.hex.upgrade]
+files = ["mix.lock"]
+run = 'test -z "$GH_TOKEN$CUSTOM_OAUTH" && echo bumped >mix.lock'
 [tasks.no-token]
 env.GH_TOKEN = "from-task-config"
 env.CUSTOM_OAUTH = "from-task-config"
@@ -291,7 +294,8 @@ run = "mkdir -p .mise/conf.d && touch .mise/conf.d/verify.toml && git config tes
 run = "echo edit >>Cargo.lock"
 EOF_TASK
 touch verify.sh
-git add Cargo.toml bin/cargo mise.toml verify.sh
+echo start >mix.lock
+git add Cargo.toml bin/cargo mise.toml verify.sh mix.lock
 git commit -qm "add cargo"
 assert_fail_contains "mise upgrade --deps --pr" "Cargo.lock"
 git add Cargo.lock
@@ -313,18 +317,21 @@ printf '#!/bin/sh\nexit 1\n' >../project.git/hooks/pre-push
 chmod +x ../project.git/hooks/pre-push
 assert_contains "__MISE_DIFF=x MISE_GITHUB_OAUTH_EXPORT_ENV=CUSTOM_OAUTH CUSTOM_OAUTH=test-token GH_TOKEN=test-token mise upgrade --deps --pr --pr-verify no-token" "https://github.example/acme/app/pull/1"
 assert "git -C $REMOTE show mise/upgrade:Cargo.lock" "updated"
-assert "git -C $REMOTE diff --name-only mise/upgrade^ mise/upgrade" "Cargo.lock"
+assert "git -C $REMOTE diff --name-only mise/upgrade^ mise/upgrade" "Cargo.lock
+mix.lock"
+assert "git -C $REMOTE show mise/upgrade:mix.lock" "bumped"
+assert "cat mix.lock" "start"
 assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "Update project dependencies"
 published=$(git -C "$REMOTE" rev-parse mise/upgrade)
 assert_fail_contains "CHANGE_BRANCH=1 mise upgrade --deps --pr" "HEAD changed"
 assert "git branch --show-current" "another"
 git switch -q up-to-date
-git restore Cargo.lock
+git restore Cargo.lock mix.lock
 rm manager-output
 assert_fail_contains "MOVE_HEAD=1 mise upgrade --deps --pr" "HEAD changed"
 assert "git -C $REMOTE rev-parse mise/upgrade" "$published"
 assert "git log -1 --format=%s" "unrelated"
-git restore Cargo.lock
+git restore Cargo.lock mix.lock
 rm manager-output
 assert_fail_contains "mise upgrade --deps --pr --pr-verify edits-git" "Git configuration changed"
 assert_fail "test -e .mise/conf.d/verify.toml"
@@ -351,6 +358,36 @@ if [ -n "$EDIT_UV" ]; then echo '# edited' >>pyproject.toml; fi
 echo updated >uv.lock
 SH
 printf '#!/bin/sh\nexit 1\n' >bin/aube
+cat >bin/bundle <<'SH'
+#!/bin/sh
+[ -z "$GITHUB_TOKEN$MISE_GITHUB_TOKEN$GH_TOKEN" ] || exit 1
+echo updated >>"$BUNDLE_LOCKFILE"
+SH
+chmod +x bin/bundle
+echo 'gem "local", path: "gems/local" # see eval_gemfile below' >Gemfile
+printf 'PATH\n  remote: gems/local\n  specs:\n    local (1)\n' >Gemfile.lock
+echo 'eval_gemfile("gems/shared")' >>Gemfile
+mkdir -p gems/local
+echo 'gems/shared' >>../project.git/info/exclude
+touch gems/shared
+echo 'gems/local/local.gemspec' >>../project.git/info/exclude
+touch gems/local/local.gemspec
+git add bin/bundle Gemfile Gemfile.lock
+cat >bin/go <<'SH'
+#!/bin/sh
+[ -z "$GITHUB_TOKEN$MISE_GITHUB_TOKEN$GH_TOKEN" ] || exit 1
+mod=${2#-modfile=}
+echo updated >>"$mod"
+echo checksum >"${mod%.mod}.sum"
+SH
+chmod +x bin/go
+echo 'replace example.com/local => ./local-go' >go.mod
+echo 'replace example.com/self => .' >>go.mod
+touch go.sum
+mkdir local-go
+echo 'local-go/go.mod' >>../project.git/info/exclude
+echo 'module example.com/local' >local-go/go.mod
+git add bin/go go.mod go.sum
 chmod +x bin/uv bin/aube
 printf '[tool.uv.workspace]\nmembers = ["packages/*"]\n' >pyproject.toml
 printf '[workspace]\nmembers = ["packages/*"]\n' >Cargo.toml
@@ -364,6 +401,24 @@ EOF_TASK
 git add mise.toml Cargo.toml
 git add bin/uv bin/aube pyproject.toml uv.lock package.json aube-lock.yaml
 git commit -qm "restore old tool version"
+assert_fail_contains "mise upgrade --deps --pr" "gems/local/local.gemspec"
+assert_fail_contains "mise upgrade --deps --pr" "gems/shared"
+git add -f gems/shared gems/local/local.gemspec
+git commit -qm "track the path gem"
+ln -s .. gems/local/linked
+assert_fail_contains "mise upgrade --deps --pr" "symlink in dependency input"
+rm gems/local/linked
+echo 'linked-gems' >>../project.git/info/exclude
+ln -s gems linked-gems
+echo 'eval_gemfile "linked-gems/shared"' >>Gemfile
+git commit -qm "include through an ignored parent" -- Gemfile
+assert_fail_contains "mise upgrade --deps --pr" "symlink in dependency input"
+git checkout -q HEAD^ -- Gemfile
+git commit -qm "restore tracked includes"
+rm linked-gems
+assert_fail_contains "mise upgrade --deps --pr" "local-go/go.mod"
+git add -f local-go/go.mod
+git commit -qm "track local Go replacement"
 mkdir -p packages/local
 echo 'packages/local/pyproject.toml' >>../project.git/info/exclude
 printf '[package]\nname = "local"\nversion = "1.0.0"\n' >packages/local/Cargo.toml
@@ -381,12 +436,16 @@ assert_fail_contains "mise upgrade --deps --pr" "linked/package.json"
 echo '{"name":"local","version":"1.0.0"}' >packages/local/package.json
 git add -f packages/local linked
 git commit -qm "track workspace member"
+assert_fail_contains "BUNDLE_APP_CONFIG=other mise upgrade --deps --pr" "unset BUNDLE_APP_CONFIG"
 assert_fail_contains "mise upgrade --deps --pr --pr-verify edits-member" "packages/local/pyproject.toml"
 assert_empty "git status --porcelain"
 assert_contains "mise upgrade --bump --deps --pr" "https://github.example/acme/app/pull/1"
 assert_contains "git -C $REMOTE show mise/upgrade:mise.toml" 'dummy = "2.0.0"'
 assert_contains "git -C $REMOTE show mise/upgrade:mise.lock" 'version = "2.0.0"'
 assert "git -C $REMOTE show mise/upgrade:Cargo.lock" "updated"
+assert_contains "git -C $REMOTE show mise/upgrade:Gemfile.lock" "updated"
+assert_contains "git -C $REMOTE show mise/upgrade:go.mod" "updated"
+assert "git -C $REMOTE show mise/upgrade:go.sum" "checksum"
 assert "git -C $REMOTE show mise/upgrade:uv.lock" "updated"
 assert_contains "git -C $REMOTE show mise/upgrade:aube-lock.yaml" "packages/local"
 assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "Upgrade tools and project dependencies"

@@ -241,6 +241,40 @@ fn parse_go_mod(contents: &str) -> Result<GoMod> {
     })
 }
 
+/// Local replacement directories in the main module. Go ignores replace
+/// directives from dependencies, including other local modules.
+pub fn local_replacements(contents: &str) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for line in contents.lines() {
+        // Both individual and grouped replace directives use the same arrow.
+        let Some((_, target)) = strip_comment(line).split_once("=>") else {
+            continue;
+        };
+        let path = required_module_path(target.trim())
+            .ok_or_else(|| eyre::eyre!("invalid Go replacement target"))?;
+        // Like Go's modfile.IsDirectoryPath, recognize Windows paths
+        // even when preparing a PR on Unix. Drive-relative and rooted
+        // replacements are not portable between checkouts.
+        if path.starts_with(['/', '\\'])
+            || matches!(path.as_bytes(), [drive,b':',..] if drive.is_ascii_alphabetic())
+        {
+            bail!("use a relative path for Go replacement {path}");
+        }
+        if matches!(path.as_str(), "." | "..")
+            || path.starts_with("./")
+            || path.starts_with("../")
+            || path.starts_with(".\\")
+            || path.starts_with("..\\")
+        {
+            if !cfg!(windows) && path.contains('\\') {
+                bail!("use forward slashes for Go replacement {path}");
+            }
+            paths.push(PathBuf::from(path));
+        }
+    }
+    Ok(paths)
+}
+
 /// Returns the module path of a `require` entry such as `example.com/lib v1.2.3`.
 ///
 /// Edges are best effort: an entry that cannot be read adds no edge, and the
@@ -474,6 +508,37 @@ mod tests {
         write(
             &path.join(GO_MOD),
             &format!("module {module_path}\n\ngo 1.25\n"),
+        );
+    }
+
+    #[test]
+    fn local_replacements_reject_rooted_and_drive_relative_paths() {
+        for path in [
+            "/local",
+            r"\local",
+            "C:local",
+            r"D:\local",
+            r"\\server\local",
+        ] {
+            assert!(local_replacements(&format!("replace example.com/a => {path}")).is_err());
+        }
+    }
+
+    #[test]
+    fn local_replacements_include_quoted_and_grouped_paths() {
+        let paths = local_replacements(
+            r#"replace example.com/a => ./one // local
+replace (
+ example.com/b v1.0.0 => "../two modules" // local
+ example.com/c => example.com/new v1.2.3
+)
+// replace ignored => ./ignore
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            paths,
+            [PathBuf::from("./one"), PathBuf::from("../two modules")]
         );
     }
 

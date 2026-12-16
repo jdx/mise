@@ -183,13 +183,13 @@ pub(crate) struct Upgrade {
     #[usage(long, conflicts = ["global", "local"])]
     no_global: bool,
 
-    /// Also refresh Cargo, npm and uv lockfiles in the current directory (experimental)
+    /// Also run dependency upgrade providers in the current directory (experimental)
     ///
     /// Implies --no-global. Runs `mise deps upgrade` after upgrading the tools.
-    /// With --pr, include those lockfiles in the same pull request. With
+    /// With --pr, include project updates (including go.mod) in the same PR. With
     /// --dry-run, list the package manager commands without running them.
-    /// --bump and --minimum-release-age apply only to tools. Project packages
-    /// follow their manifest ranges and the package manager's own age policy.
+    /// --bump applies only to tools. An explicit --minimum-release-age also
+    /// applies to project packages within their manifest ranges.
     ///
     /// The npm provider updates the first existing lockfile. It checks
     /// aube-lock.yaml, pnpm-lock.yaml, bun.lock, yarn.lock,
@@ -466,11 +466,11 @@ impl Upgrade {
     }
 
     pub(crate) async fn run(mut self) -> Result<()> {
-        let locks = if self.deps {
+        let upgrades = if self.deps {
             self.no_global = true;
-            deps_upgrade::discover(None)?
+            deps_upgrade::discover(None, self.minimum_release_age.as_deref()).await?
         } else {
-            Vec::new()
+            Default::default()
         };
         if self.pr {
             // Only project config goes into the pull request, and the checkout
@@ -484,7 +484,7 @@ impl Upgrade {
                 title: self.pr_title.take(),
                 scope: Some(self.scope()),
                 defer_lazy: self.defers_missing_lazy(),
-                locks,
+                upgrades,
             };
             return super::upgrade_pr::run(opts, Box::pin(self.run_tools())).await;
         }
@@ -492,7 +492,7 @@ impl Upgrade {
         let dry_run = self.is_dry_run();
         Box::pin(self.run_tools()).await?;
         if deps {
-            deps_upgrade::update(&locks, dry_run).await?;
+            deps_upgrade::update(&upgrades, dry_run).await?;
         }
         Ok(())
     }

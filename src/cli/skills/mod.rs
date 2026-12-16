@@ -1,6 +1,7 @@
 use eyre::Result;
 
 mod add;
+mod agents_md;
 mod ls;
 mod sync;
 mod upgrade;

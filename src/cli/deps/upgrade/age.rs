@@ -1,0 +1,434 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use eyre::{Result, WrapErr, bail, eyre};
+use jiff::Timestamp;
+use serde::Deserialize;
+
+use super::{DepsCommand, ProjectLock};
+use crate::backend::{VersionInfo, crates_io_versions};
+
+impl ProjectLock {
+    pub(super) fn configure_age(&self, cmd: &mut DepsCommand) {
+        let Some(cutoff) = self.cutoff else {
+            return;
+        };
+        match self.provider {
+            "bundler" => {
+                // Match the clock used to resolve the cutoff. A small delay
+                // between discovery and execution must not turn 7d into 8d.
+                let seconds =
+                    crate::duration::elapsed_seconds_ceil(cutoff, crate::duration::process_now());
+                let days = seconds.div_ceil(86_400);
+                cmd.args.insert(1, format!("--cooldown={days}"));
+            }
+            "uv" => cmd.args.push(format!("--exclude-newer={cutoff}")),
+            "npm" => {
+                // The tool upgrade and workspace probes may have taken a
+                // while. Convert the original deadline only when launching
+                // aube. An explicit zero age is a future cutoff.
+                let delta = Timestamp::now().as_nanosecond() - cutoff.as_nanosecond();
+                let minute = 60_000_000_000;
+                let minutes = (delta.max(0) + minute - 1) / minute;
+                cmd.env
+                    .insert("AUBE_MINIMUM_RELEASE_AGE".into(), minutes.to_string());
+                cmd.env
+                    .insert("AUBE_MINIMUM_RELEASE_AGE_STRICT".into(), "true".into());
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) async fn update_cargo(
+        &self,
+        cmd: &DepsCommand,
+        cutoff: Timestamp,
+        execute: impl Fn(&DepsCommand) -> Result<()>,
+    ) -> Result<String> {
+        self.resolve_cargo(cmd, cutoff, execute, crates_io_versions)
+            .await
+    }
+
+    async fn resolve_cargo(
+        &self,
+        cmd: &DepsCommand,
+        cutoff: Timestamp,
+        execute: impl Fn(&DepsCommand) -> Result<()>,
+        lookup: impl AsyncFn(&str) -> Result<Vec<VersionInfo>>,
+    ) -> Result<String> {
+        // Cargo 1.97+ can resolve against an independent lockfile. Never
+        // expose a candidate, even on cancellation or a hard interruption.
+        let original = std::fs::read_to_string(&self.lockfile)?;
+        let old = packages(&original)?;
+        let temp = super::private_tempdir()?;
+        let candidate = temp.path().join("Cargo.lock");
+        std::fs::write(&candidate, &original)?;
+        let mut cmd = cmd.clone();
+        cmd.env.insert(
+            "CARGO_RESOLVER_LOCKFILE_PATH".into(),
+            candidate
+                .to_str()
+                .ok_or_else(|| eyre!("temporary path is not UTF-8"))?
+                .into(),
+        );
+        let mut cache = BTreeMap::new();
+        execute(&cmd)?;
+        let mut seen = BTreeSet::new();
+        loop {
+            if !candidate.symlink_metadata()?.is_file() {
+                bail!("invalid Cargo.lock candidate");
+            }
+            let contents = std::fs::read_to_string(&candidate)?;
+            let current = packages(&contents)?;
+            let mut blocked = None;
+            let mut advanced = false;
+            if !seen.insert(current.difference(&old).cloned().collect::<Vec<_>>()) {
+                bail!("could not satisfy release cutoff, Cargo repeated a previous resolution");
+            }
+            'packages: for pkg in current.difference(&old) {
+                if pkg.source != "registry+https://github.com/rust-lang/crates.io-index" {
+                    bail!(
+                        "cannot check release age of {} from {}",
+                        pkg.name,
+                        pkg.source
+                    );
+                }
+                if !pkg
+                    .name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+                {
+                    bail!("invalid crate name {:?}", pkg.name);
+                }
+                if self.age_exclude.contains(&pkg.name) {
+                    continue;
+                }
+                let releases = match cache.entry(pkg.name.clone()) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(lookup(&pkg.name).await?)
+                    }
+                };
+                // Retrying may keep a version that was already in the input.
+                // Downgrading below it can violate a parent's lower bound.
+                // The registry filters out yanked versions, so gather
+                // exact original identities directly from the input.
+                let locked = old
+                    .iter()
+                    .filter(|p| p.name == pkg.name && p.source == pkg.source)
+                    .map(|p| p.version.as_str());
+                let versions = match replacements(releases, &pkg.version, cutoff, locked)
+                    .wrap_err_with(|| format!("checking {} {}", pkg.name, pkg.version))
+                {
+                    Ok(None) => continue,
+                    Ok(Some(versions)) => versions,
+                    Err(err) => {
+                        blocked = Some(err);
+                        continue;
+                    }
+                };
+                // A young child can be pinned by another newly selected
+                // crate. Try the other candidates before giving up on it.
+                for version in versions {
+                    let mut precise = cmd.clone();
+                    precise.args = vec![
+                        "update".into(),
+                        "-p".into(),
+                        format!("{}@{}", pkg.name, pkg.version),
+                        "--precise".into(),
+                        version,
+                    ];
+                    precise.description = format!("cargo {}", precise.args.join(" "));
+                    if let Err(err) = execute(&precise) {
+                        self.check_files()?;
+                        if contents != std::fs::read_to_string(&candidate)? {
+                            return Err(err);
+                        }
+                        blocked = Some(err);
+                        continue;
+                    }
+                    // A successful retry can move transitives. Recheck the
+                    // complete new delta before accepting any resolution.
+                    advanced = true;
+                    break 'packages;
+                }
+            }
+            if !advanced {
+                if let Some(err) = blocked {
+                    return Err(err);
+                }
+                self.check_files()?;
+                if std::fs::read_to_string(&self.lockfile)? != original {
+                    bail!("Cargo.lock changed during release age validation");
+                }
+                if contents != original
+                    && let Err(error) = crate::file::write_atomic(&self.lockfile, &contents)
+                {
+                    // Directory sync can fail after rename. When the verified
+                    // result is already visible, keep its matching manifest.
+                    // A rollback write could clobber another writer's changes.
+                    if self.check_files().is_err()
+                        || std::fs::read_to_string(&self.lockfile).as_ref().ok() != Some(&contents)
+                    {
+                        return Err(error);
+                    }
+                    warn!("Cargo.lock was updated but its durability is uncertain: {error:#}");
+                }
+                return Ok(contents);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+struct Package {
+    name: String,
+    version: String,
+    #[serde(default)]
+    source: String,
+}
+
+fn packages(contents: &str) -> Result<BTreeSet<Package>> {
+    #[derive(Deserialize)]
+    struct Lock {
+        package: Vec<Package>,
+    }
+    let lock: Lock = toml::from_str(contents)?;
+    Ok(lock
+        .package
+        .into_iter()
+        .filter(|p| !p.source.is_empty())
+        .collect())
+}
+
+fn replacements<'a>(
+    releases: &'a [VersionInfo],
+    selected: &str,
+    cutoff: Timestamp,
+    locked: impl IntoIterator<Item = &'a str>,
+) -> Result<Option<Vec<String>>> {
+    let published = |r: &VersionInfo| r.created_at.as_ref()?.parse::<Timestamp>().ok();
+    let date = releases
+        .iter()
+        .find(|r| r.version == selected)
+        .and_then(published)
+        .ok_or_else(|| eyre!("no publication date for {selected}"))?;
+    if date <= cutoff {
+        return Ok(None);
+    }
+    // Apply Cargo's compatibility rules to crates.io releases only. Cargo
+    // still verifies the actual workspace requirements and feature graph.
+    let target = semver::Version::parse(selected)?;
+    let mut floor = target.clone();
+    floor.patch = 0;
+    if floor.major != 0 {
+        floor.minor = 0;
+    } else if floor.minor == 0 {
+        floor.patch = target.patch;
+    }
+    let compatible = semver::VersionReq::parse(&format!("^{floor}"))?;
+    // A locked crate may depend on a yanked version that Cargo has
+    // already discarded. If Cargo can't restore that graph with --precise,
+    // still try the best published alternative. Bound the retries to the
+    // original pins and one registry choice, regardless of crate history.
+    let compatible_version = |v: &str| {
+        let v = semver::Version::parse(v).ok()?;
+        (v < target && compatible.matches(&v)).then_some(v)
+    };
+    let available = releases
+        .iter()
+        .filter(|r| published(r).is_some_and(|date| date <= cutoff))
+        .filter_map(|r| compatible_version(&r.version))
+        .max();
+    let choices: BTreeSet<_> = locked
+        .into_iter()
+        .filter_map(compatible_version)
+        .chain(available)
+        .collect();
+    if choices.is_empty() {
+        bail!("no compatible release before {cutoff}");
+    }
+    Ok(Some(
+        choices.into_iter().rev().map(|v| v.to_string()).collect(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_lock(dir: &std::path::Path) -> ProjectLock {
+        ProjectLock {
+            manifest: dir.join("Cargo.toml"),
+            lockfile: dir.join("Cargo.lock"),
+            provider: "cargo",
+            age_exclude: BTreeSet::new(),
+            cutoff: None,
+            command: DepsCommand {
+                inline: false,
+                program: "cargo".into(),
+                args: vec!["update".into()],
+                env: Default::default(),
+                cwd: None,
+                description: String::new(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn tries_published_alternative_when_cargo_cannot_restore_yanked_dependencies() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = test_lock(dir.path());
+        let entry = |version: &str| {
+            format!(
+                "[[package]]\nname='demo'\nversion='{version}'\nsource='registry+https://github.com/rust-lang/crates.io-index'\n"
+            )
+        };
+        std::fs::write(&lock.manifest, "").unwrap();
+        std::fs::write(&lock.lockfile, entry("1.0.1")).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let execute = |cmd: &DepsCommand| {
+            let step = calls.get();
+            calls.set(step + 1);
+            let version = match step {
+                0 => "1.0.2",
+                1 => {
+                    assert_eq!(cmd.args.last().unwrap(), "1.0.1");
+                    bail!("yanked dependency unavailable");
+                }
+                2 => {
+                    assert_eq!(cmd.args.last().unwrap(), "1.0.0");
+                    "1.0.0"
+                }
+                _ => panic!("unexpected extra retry"),
+            };
+            std::fs::write(&cmd.env["CARGO_RESOLVER_LOCKFILE_PATH"], entry(version))?;
+            Ok(())
+        };
+        let cutoff = "2026-01-01T00:00:00Z".parse().unwrap();
+        lock.resolve_cargo(&lock.command, cutoff, execute, async |_| {
+            Ok([("1.0.0", "2025"), ("1.0.2", "2027")]
+                .map(|(version, year)| VersionInfo {
+                    version: version.into(),
+                    created_at: Some(format!("{year}-01-01T00:00:00Z")),
+                    ..Default::default()
+                })
+                .to_vec())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&lock.lockfile).unwrap(),
+            entry("1.0.0")
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_rechecks_transitives_and_restores_on_failure_or_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = test_lock(dir.path());
+        let original = "version=4\npackage=[]\n";
+        std::fs::write(&lock.manifest, "").unwrap();
+        std::fs::write(&lock.lockfile, original).unwrap();
+        let cutoff = "2026-01-01T00:00:00Z".parse().unwrap();
+        let calls = std::cell::Cell::new(0);
+        let execute = |cmd: &DepsCommand| {
+            let retry = cmd.args.len() > 1;
+            if retry {
+                assert_eq!(
+                    cmd.args,
+                    ["update", "-p", "demo@1.1.0", "--precise", "1.0.0"]
+                );
+            }
+            let mut data = String::new();
+            for (name, version) in if retry {
+                vec![("demo", "1.0.0"), ("other", "2.0.0")]
+            } else {
+                vec![("demo", "1.1.0")]
+            } {
+                data.push_str(&format!("[[package]]\nname='{name}'\nversion='{version}'\nsource='registry+https://github.com/rust-lang/crates.io-index'\n"));
+            }
+            std::fs::write(&cmd.env["CARGO_RESOLVER_LOCKFILE_PATH"], data)?;
+            Ok(())
+        };
+        let result = lock
+            .resolve_cargo(&lock.command, cutoff, execute, async |name: &str| {
+                if name == "other" {
+                    bail!("second lookup failed")
+                }
+                calls.set(calls.get() + 1);
+                Ok([("1.0.0", "2025"), ("1.1.0", "2027")]
+                    .map(|(version, year)| VersionInfo {
+                        version: version.into(),
+                        created_at: Some(format!("{year}-01-01T00:00:00Z")),
+                        ..Default::default()
+                    })
+                    .to_vec())
+            })
+            .await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("second lookup failed")
+        );
+        assert_eq!(calls.get(), 1);
+        assert_eq!(std::fs::read_to_string(&lock.lockfile).unwrap(), original);
+        {
+            let pending = lock.resolve_cargo(&lock.command, cutoff, execute, async |_| {
+                std::future::pending().await
+            });
+            tokio::pin!(pending);
+            assert!(futures_util::poll!(pending).is_pending());
+            assert_eq!(std::fs::read_to_string(&lock.lockfile).unwrap(), original);
+        }
+        assert_eq!(std::fs::read_to_string(&lock.lockfile).unwrap(), original);
+    }
+
+    #[test]
+    fn holds_back_only_young_cargo_releases_and_respects_zero_major() {
+        let cutoff = "2026-01-08T00:00:00Z".parse().unwrap();
+        let versions = [
+            ("0.1.8", 1),
+            ("0.2.0", 8),
+            ("0.2.1", 9),
+            ("0.2.2", 10),
+            ("0.3.0", 9),
+        ]
+        .map(|(version, day)| VersionInfo {
+            version: version.into(),
+            created_at: Some(format!("2026-01-{day:02}T00:00:00Z")),
+            ..Default::default()
+        });
+        assert_eq!(replacements(&versions, "0.2.0", cutoff, []).unwrap(), None);
+        assert_eq!(
+            replacements(&versions, "0.2.1", cutoff, [])
+                .unwrap()
+                .unwrap(),
+            ["0.2.0"]
+        );
+        assert_eq!(
+            replacements(&versions, "0.2.2", cutoff, ["0.2.1"])
+                .unwrap()
+                .unwrap(),
+            ["0.2.1", "0.2.0"]
+        );
+        let filtered: Vec<_> = versions
+            .into_iter()
+            .filter(|r| r.version != "0.2.1")
+            .collect();
+        assert_eq!(
+            replacements(&filtered, "0.2.2", cutoff, ["0.2.1"])
+                .unwrap()
+                .unwrap(),
+            ["0.2.1", "0.2.0"]
+        );
+        assert_eq!(
+            replacements(&filtered, "0.2.2", cutoff, [])
+                .unwrap()
+                .unwrap(),
+            ["0.2.0"]
+        );
+        assert!(replacements(&filtered, "0.3.0", cutoff, []).is_err());
+        assert!(replacements(&filtered, "1.0.0", cutoff, []).is_err());
+    }
+}

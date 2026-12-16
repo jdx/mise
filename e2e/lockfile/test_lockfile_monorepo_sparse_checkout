@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+
+export MISE_EXPERIMENTAL=1
+export MISE_LOCKFILE=1
+export MISE_LOCKFILE_MODE=generate
+
+rm -rf "$MISE_DATA_DIR/plugins/tiny"
+ln -s "$ROOT/test/data/plugins/tiny" "$MISE_DATA_DIR/plugins/tiny"
+
+# A skill for one project to declare.
+skills="$HOME/skills"
+git init -q -b main "$skills"
+mkdir -p "$skills/skills/pdf"
+printf -- '---\nname: pdf\n---\nbody\n' >"$skills/skills/pdf/SKILL.md"
+git -C "$skills" add -A
+GIT_COMMITTER_DATE="2020-01-01T00:00:00Z" git -C "$skills" -c user.name=mise -c user.email=mise@example.com commit -qm one
+
+# The monorepo sits below the repository root, so git has to be asked about it
+# rather than about the whole checkout.
+mkdir -p repo/mono
+cd repo/mono || exit 1
+git init -q ..
+
+write_project() {
+  mkdir -p "$1"
+  cat >"$1/mise.toml"
+}
+
+cat >mise.toml <<'EOT'
+monorepo_root = true
+
+[monorepo]
+lockfile = true
+config_roots = ["apps/listed", "packages/*"]
+EOT
+write_project apps/listed <<EOT
+[tools]
+tiny = "1.0.0"
+dummy = "1.0.0"
+
+[skills.pdf]
+source = "git::file://$skills"
+ref = "main"
+EOT
+# This project keeps its tasks outside the default directories.
+write_project packages/kept <<'EOT'
+[task_config]
+includes = ["ci/tasks"]
+
+[settings]
+idiomatic_version_file_enable_tools = ["dummy"]
+
+[tools]
+tiny = "2.1.0"
+EOT
+mkdir -p packages/kept/ci/tasks packages/kept/src apps/listed/bin tools/bin
+echo 1.1.0 >packages/kept/.dummy-version
+printf '#!/usr/bin/env bash\n#MISE tools={dummy="2.0.0"}\n' >packages/kept/ci/tasks/build
+chmod +x packages/kept/ci/tasks/build
+touch packages/kept/src/.keep
+# A stub in a project that gets left out, locked in the shared lockfile.
+printf '#!/usr/bin/env -S mise tool-stub\ntool = "tiny"\nversion = "1.1.0"\n' \
+  >apps/listed/bin/tiny
+# And one outside every project.
+printf '#!/usr/bin/env -S mise tool-stub\ntool = "tiny"\nversion = "1.0.1"\n' \
+  >tools/bin/tiny
+write_project packages/globbed <<'EOT'
+[tools]
+tiny = "3.1.0"
+EOT
+git add -A
+git -c user.name=mise -c user.email=mise@example.com commit -qm init
+
+touch mise.lock
+assert_succeed "mise install"
+assert_succeed "mise generate tool-stub apps/listed/bin/tiny --lock"
+assert_succeed "mise generate tool-stub tools/bin/tiny --lock"
+# Commit what it wrote, or sparse checkout keeps the directory for it.
+git add apps/listed/bin tools/bin
+git -c user.name=mise -c user.email=mise@example.com commit -qm stub
+assert_succeed "mise lock"
+assert_contains "cat mise.lock" '"apps/listed/bin/tiny",'
+assert_contains "cat mise.lock" '"tools/bin/tiny",'
+assert_contains "cat mise.lock" 'version = "1.1.0"'
+assert_contains "cat mise.lock" '[[skills.pdf]]'
+assert_contains "cat mise.lock" 'version = "2.0.0"'
+cp mise.lock mise.lock.full
+
+assert_kept() {
+  assert_succeed "mise install"
+  assert "diff mise.lock.full mise.lock"
+  assert_succeed "mise lock"
+  assert "diff mise.lock.full mise.lock"
+  assert_succeed "mise lock --check"
+  assert_not_contains "mise lock --dry-run 2>&1" "prune"
+  assert "mise lock --dry-run --json" "[]"
+  assert "mise lock --json" "[]"
+}
+
+echo "=== a listed config root that is not checked out keeps its entries ==="
+git -C .. sparse-checkout set --cone mono/tools mono/packages
+assert_fail "test -d apps/listed"
+assert_kept
+assert_contains "mise lock 2>&1" "monorepo config root apps/listed is not checked out"
+
+echo "=== so does one that only a glob matches ==="
+git -C .. sparse-checkout set --cone mono/tools mono/apps mono/packages/kept
+assert_fail "test -d packages/globbed"
+assert_kept
+assert_contains "mise lock 2>&1" "monorepo config root packages/globbed is not checked out"
+
+echo "=== and so does a task include outside the default directories ==="
+git -C .. sparse-checkout set --cone mono/tools mono/apps mono/packages/globbed mono/packages/kept/src
+assert_fail "test -d packages/kept/ci"
+assert "test -f packages/kept/mise.toml"
+assert_kept
+assert_contains "mise lock 2>&1" "task include packages/kept/ci/tasks is not checked out"
+
+echo "=== and a tool stub outside every project ==="
+git -C .. sparse-checkout set --cone mono/apps mono/packages
+assert_fail "test -d tools"
+assert_kept
+assert_contains "mise lock 2>&1" "tool stub mono/tools/bin/tiny is not checked out"
+
+echo "=== and a version file only its project's settings enable ==="
+git -C .. sparse-checkout set --no-cone '/*' '!/mono/packages/kept/.dummy-version'
+assert_fail "test -f packages/kept/.dummy-version"
+assert_kept
+assert_contains "mise lock 2>&1" "version file packages/kept/.dummy-version is not checked out"
+
+echo "=== whether or not lockfile_auto_prune is on, and in merge mode ==="
+git -C .. sparse-checkout set --cone mono/tools mono/apps mono/packages/kept
+assert_fail "test -d packages/globbed"
+MISE_LOCKFILE_AUTO_PRUNE=0 assert_kept
+MISE_LOCKFILE_MODE=merge assert_kept
+
+echo "=== the full checkout prunes what nothing requests any more ==="
+git -C .. sparse-checkout disable
+assert_kept
+git rm -qr packages/globbed
+assert_succeed "mise lock"
+assert_not_contains "cat mise.lock" 'version = "3.1.0"'
+assert_contains "cat mise.lock" 'version = "1.0.0"'
+assert_contains "cat mise.lock" 'version = "2.1.0"'
+
+echo "=== a removed project does not count as missing in a sparse checkout ==="
+git -c user.name=mise -c user.email=mise@example.com commit -qm remove-globbed
+git -C .. sparse-checkout set --cone mono/tools mono/apps mono/packages/kept
+rm apps/listed/bin/tiny tools/bin/tiny packages/kept/ci/tasks/build packages/kept/.dummy-version
+write_project apps/listed <<'EOT'
+[tools]
+tiny = "1.0.0"
+EOT
+assert_succeed "mise lock"
+assert_not_contains "cat mise.lock" '[[tools.dummy]]'
+assert_not_contains "cat mise.lock" '[[skills.pdf]]'
+assert_not_contains "cat mise.lock" 'tool-stubs'

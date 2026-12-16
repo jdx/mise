@@ -272,6 +272,20 @@ export const values: Record<string, string> = {
   "monorepo.projects.<key>.depends_remove": '["packages/legacy"]',
 
   // ---------------------------------------------------------------- project services
+  "deps.yarn.upgrade.files": '["package.json", "yarn.lock"]',
+  "deps.yarn.upgrade.plugin": '"mix-updates"',
+  "deps.yarn.upgrade.plan": '"python3 $MISE_DEPS_ROOT/scripts/yarn.py plan"',
+  "deps.yarn.upgrade.apply": '"python3 $MISE_DEPS_ROOT/scripts/yarn.py apply"',
+  "deps.yarn.upgrade.run": '"yarn upgrade"',
+  "deps.yarn.run": '"yarn install --immutable"',
+  "deps.yarn.sources": '["package.json", "yarn.lock"]',
+  "deps.yarn.outputs": '[".yarn/install-state.gz"]',
+  "deps.yarn.env": '{ NODE_ENV = "development" }',
+  "deps.yarn.env.<NAME>": '"development"',
+  "deps.yarn.dir": '"web"',
+  "deps.yarn.description": '"Install the web dependencies"',
+  "deps.yarn.depends": '["uv"]',
+  "deps.yarn.timeout": '"5m"',
   "deps.npm.run": '"npm ci"',
   "deps.npm.sources": '["package.json", "package-lock.json"]',
   "deps.npm.outputs": '["node_modules/.package-lock.json"]',
@@ -567,6 +581,9 @@ export const values: Record<string, string> = {
     "macos.launchd.agents.<key>.start_calendar_interval.month": "6",
     "macos.launchd.agents.<key>.start_on_mount": "true",
     "macos.launchd.agents.<key>.queue_directories": '["~/Queue"]',
+    "macos.launchd.agents.<key>.keep_alive_path_state":
+      '{ "~/.local/state/watch/active" = true }',
+    "macos.launchd.agents.<key>.keep_alive_path_state.<key>": "true",
     "macos.launchd.agents.<key>.environment":
       '{ PATH = "/usr/local/bin:/usr/bin" }',
     "macos.launchd.agents.<key>.environment.<key>": '"/usr/local/bin:/usr/bin"',
@@ -580,6 +597,9 @@ export const values: Record<string, string> = {
     "macos.launchd.daemons.<name>.program": '"/opt/runner/run.sh"',
     "macos.launchd.daemons.<name>.args": '["--once"]',
     "macos.launchd.daemons.<name>.queue_directories": '["/var/spool/runner"]',
+    "macos.launchd.daemons.<name>.keep_alive_path_state":
+      '{ "/opt/runner/.runner" = true }',
+    "macos.launchd.daemons.<name>.keep_alive_path_state.<key>": "true",
     "macos.launchd.daemons.<name>.environment": '{ HOME = "/opt/runner/home" }',
     "macos.launchd.daemons.<name>.environment.<key>": '"/opt/runner/home"',
     "macos.launchd.daemons.<name>.working_directory": '"/opt/runner"',

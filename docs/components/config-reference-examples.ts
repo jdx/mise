@@ -1074,6 +1074,23 @@ auto = true
 [deps.uv]
 auto = true
 `,
+  "deps.github-actions": toml`
+# Optional installation hook, independent of the built-in upgrade command
+[deps.github-actions]
+run = "jactionlint"
+sources = [".github/workflows/*.yml"]
+`,
+  "deps.docker": toml`
+# Optional installation hook, independent of the built-in upgrade command
+[deps.docker]
+run = "docker build -t local-app ."
+sources = ["Dockerfile"]
+`,
+  "deps.cargo": toml`
+[deps.cargo]
+run = "cargo fetch --locked"
+sources = ["Cargo.toml", "Cargo.lock"]
+`,
   "deps.npm": toml`
 # Run \`npm install\` automatically when package-lock.json changes
 [deps.npm]

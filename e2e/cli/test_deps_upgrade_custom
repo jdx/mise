@@ -1,0 +1,231 @@
+#!/usr/bin/env bash
+export MISE_EXPERIMENTAL=1
+# Template paths must reflect the new tool even when the old install is pruned.
+cat >mise.toml <<'TOML'
+[tools]
+dummy = "1.0.0"
+[deps.hex.upgrade]
+files = ["tool-path"]
+run = "echo '{{ env.PATH }}' >tool-path"
+TOML
+touch tool-path
+mise install dummy@1.0.0
+mise upgrade dummy --deps --bump --prune
+assert_contains "cat tool-path" "$(mise where dummy@2.0.0)"
+assert_not_contains "cat tool-path" "/1.0.0/bin"
+cat >mise.toml <<'TOML'
+[deps.yarn.upgrade]
+files = ["package.json", "yarn.lock"]
+run = "echo refreshed >yarn.lock"
+TOML
+echo '{}' >package.json
+echo old >yarn.lock
+mise deps upgrade
+assert "cat yarn.lock" "refreshed"
+assert_contains "mise deps upgrade npm --dry-run" "aube update"
+rm package.json yarn.lock
+cat >mise.toml <<'TOML'
+[env]
+PACKAGE = "demo"
+[vars]
+manifest = "mix.exs"
+[deps.hex.upgrade]
+files = ["{{ vars.manifest }}", "sub/mix.lock", "mix.exs"]
+run = 'sh "$MISE_DEPS_ROOT/update"'
+TOML
+mkdir sub
+echo old >mix.exs
+echo old >sub/mix.lock
+cat >update <<'SH'
+#!/bin/sh
+set -eu
+test "$PACKAGE" = demo
+ls -ld . | grep -q '^drwx------'
+test -f mix.exs
+if [ -n "${RACE:-}" ]; then echo edited >"$MISE_DEPS_ROOT/mix.exs"; fi
+echo new >sub/mix.lock
+echo generated >unexpected
+if [ -n "${FAIL:-}" ]; then exit 1; fi
+if [ -n "${LINK:-}" ]; then
+  rm mix.exs
+  ln -s sub/mix.lock mix.exs
+fi
+SH
+assert_contains "mise deps upgrade hex --dry-run" "MISE_DEPS_ROOT/update"
+assert_contains "mise upgrade --deps --dry-run" "MISE_DEPS_ROOT/update"
+assert_not_contains "mise deps install --list" "hex"
+assert_fail_contains "mise deps upgrade hex --minimum-release-age 1d" "cannot enforce"
+assert_fail "mise deps upgrade hex --bump"
+assert_fail "mise deps upgrade hex --package demo"
+assert_fail "FAIL=1 mise deps upgrade hex"
+assert_fail_contains "RACE=1 mise deps upgrade hex" "changed while upgrading"
+assert "cat mix.exs" "edited"
+assert "cat sub/mix.lock" "old"
+echo old >mix.exs
+assert_fail_contains "LINK=1 mise deps upgrade hex" "regular upgrade file"
+assert "cat sub/mix.lock" "old"
+mise deps upgrade hex
+assert "cat sub/mix.lock" "new"
+assert_fail "test -e unexpected"
+echo old >sub/mix.lock
+mise deps upgrade
+assert "cat sub/mix.lock" "new"
+(
+  cd sub
+  assert_fail_contains "mise deps upgrade hex" "unknown dependency upgrade provider"
+)
+printf '[deps]\ndisable = ["hex"]\n' >"$MISE_CONFIG_DIR/config.toml"
+assert_fail_contains "mise deps upgrade hex" "unknown dependency upgrade provider"
+rm "$MISE_CONFIG_DIR/config.toml"
+chmod +x update
+cat >mise.local.toml <<'TOML'
+[deps.hex.upgrade]
+files = ["update", "mix.exs", "sub/mix.lock"]
+run = "./update {{ get_env(name='GH_TOKEN', default='filtered') }}"
+TOML
+assert_contains "GH_TOKEN=sensitive mise deps upgrade hex --dry-run" "filtered"
+mise deps upgrade hex
+cat >mise.local.toml <<'TOML'
+[deps.hex.upgrade]
+files = ["mix.exs"]
+run = "{{ exec(command='echo should-not-run') }}"
+TOML
+assert_fail_contains "mise deps upgrade hex --dry-run" "upgrade.run"
+cat >mise.local.toml <<'TOML'
+[deps.hex]
+run = "true"
+TOML
+assert_fail_contains "mise deps upgrade hex" "unknown dependency upgrade provider"
+cat >mise.local.toml <<'TOML'
+[deps.hex.upgrade]
+run = 'sh "{{ config_root }}/update"'
+files = ["mix.exs", "sub/mix.lock"]
+TOML
+assert_contains "mise deps upgrade hex --dry-run" "$PWD/update"
+mise deps upgrade hex
+cat >mise.local.toml <<'TOML'
+[deps.hex.upgrade]
+files = ["mix.exs"]
+run = "{{ invalid"
+TOML
+assert_fail_contains "mise deps upgrade hex" "upgrade.run"
+rm mise.local.toml
+echo '[deps]' >>mise.toml
+echo 'disable = ["hex"]' >>mise.toml
+assert_fail_contains "mise deps upgrade hex" "unknown dependency upgrade provider"
+cat >mise.toml <<'TOML'
+[deps.hex.upgrade]
+files = ["../mix.lock"]
+run = "false"
+TOML
+assert_fail_contains "mise deps upgrade" "project-relative"
+
+# A planner emits candidates. Changes to its temporary files must never
+# become part of an update, even if the apply step succeeds.
+cat >mise.toml <<'TOML'
+[deps.hex.upgrade]
+files = ["mix.exs", "sub/mix.lock"]
+plan = 'sh "{{ config_root }}/plan"'
+apply = 'sh "$MISE_DEPS_ROOT/apply"'
+TOML
+cat >plan <<'SH'
+set -eu
+grep -q '"provider":"hex"' || exit 1
+echo unselected >mix.exs
+if [ -n "${BAD:-}" ]; then echo "$BAD"; exit; fi
+cat <<'JSON'
+[
+  {"name":"ecto","path":"mix.exs","from":"old","to":"next","published_at":"2025-01-01T00:00:00Z"},
+  {"name":"plug","path":"mix.exs","from":"1.2","to":"2.0","breaking":true,"published_at":"2026-01-01T00:00:00Z"}
+]
+JSON
+SH
+cat >apply <<'SH'
+set -eu
+input=$(cat)
+case "$input" in
+  *'"name":"plug"'*) exit 1 ;;
+  *'"name":"ecto"'*) echo applied >sub/mix.lock; echo applied-message ;;
+  *) exit 2 ;;
+esac
+SH
+assert_contains "mise deps upgrade hex --dry-run" "plug 1.2 -> 2.0"
+assert_contains "mise deps upgrade hex --bump --dry-run --json" '"breaking":true'
+assert_not_contains "mise deps upgrade hex --dry-run --json --package plug" '"name":"ecto"'
+assert_not_contains "mise deps upgrade hex --dry-run --minimum-release-age 2025-06-01" "plug"
+assert_fail_contains "BAD=invalid mise deps upgrade hex --dry-run" "invalid upgrade plan"
+assert_fail_contains "BAD='[] []' mise deps upgrade hex --dry-run" "invalid upgrade plan"
+export BAD='[{"path":"other","name":"bad","from":"a","to":"b"}]'
+assert_fail_contains "mise deps upgrade hex" "undeclared file"
+export BAD='[{"path":"mix.exs","name":"bad","from":"a","to":"b"}]'
+assert_fail_contains "mise deps upgrade hex --minimum-release-age 7d" "published_at"
+unset BAD
+assert_fail "mise deps upgrade hex"
+assert "cat sub/mix.lock" "new"
+assert_contains "mise deps upgrade hex --bump --package ecto" "applied-message"
+assert "cat sub/mix.lock" "applied"
+assert "cat mix.exs" "old"
+echo new >sub/mix.lock
+mise deps upgrade --minimum-release-age 2025-06-01
+assert "cat sub/mix.lock" "applied"
+
+# The installed plugin receives the same requests as the scripts above.
+cat >mise.toml <<'TOML'
+[vars]
+manager = "mix_test"
+[deps.hex.upgrade]
+files = ["mix.exs", "sub/mix.lock"]
+plugin = "{{ vars.manager }}"
+TOML
+assert_fail_contains "mise deps upgrade hex --dry-run" "mix_test"
+printf '[settings]\nsafe = true\n' >operator.toml
+assert_fail_contains "MISE_GLOBAL_CONFIG_FILE=$PWD/operator.toml mise __mise-deps-upgrade mix_test plan" "disabled in safe mode"
+plugin="$MISE_DATA_DIR/plugins/mix-test"
+mkdir -p "$plugin/hooks"
+cat >"$plugin/metadata.lua" <<'LUA'
+PLUGIN = {
+  name = "mix-test", version = "1.0.0", minRuntimeVersion = "0.3.0",
+  homepage = "https://example.com", license = "MIT", description = "Mix fixture"
+}
+LUA
+cat >"$plugin/hooks/deps_upgrade_plan.lua" <<'LUA'
+function PLUGIN:DepsUpgradePlan(ctx)
+  if os.getenv("SHOW_WARNING") then require("log").warn("skipped optional gem") end
+  io.stdout:write("plugin diagnostics\n")
+  assert(ctx.provider == "hex" and ctx.version == 1)
+  assert(ctx.files[1] == "mix.exs")
+  if os.getenv("EMPTY") then return {} end
+  if os.getenv("INVALID") then return {name = "bad"} end
+  return {
+    {path="mix.exs", name="ecto", from="old", to="next", published_at="2025-01-01T00:00:00Z"},
+    {path="mix.exs", name="plug", from="1.2", to="2.0", breaking=true, published_at="2026-01-01T00:00:00Z"}
+  }
+end
+LUA
+cat >"$plugin/hooks/deps_upgrade_apply.lua" <<'LUA'
+function PLUGIN:DepsUpgradeApply(ctx)
+  assert(#ctx.changes == 1 and ctx.changes[1].name == "ecto")
+  local f = assert(io.open("sub/mix.lock", "w"))
+  f:write("plugin")
+  f:close()
+  if os.getenv("REJECT") then return false, "apply rejected" end
+  return true
+end
+LUA
+assert_contains "mise deps upgrade hex --bump --dry-run --json" '"breaking":true'
+assert_contains "SHOW_WARNING=1 mise deps upgrade hex --dry-run 2>&1" "skipped optional gem"
+assert "EMPTY=1 mise deps upgrade hex --dry-run --json" "[]"
+assert_fail "INVALID=1 mise deps upgrade hex"
+assert_fail "REJECT=1 mise deps upgrade hex --package ecto"
+assert "cat sub/mix.lock" "applied"
+mise deps upgrade hex --minimum-release-age 2025-06-01
+assert "cat sub/mix.lock" "plugin"
+echo old >sub/mix.lock
+mise deps upgrade hex --package ecto --bump
+assert "cat sub/mix.lock" "plugin"
+cat >mise.toml <<'TOML'
+[deps.hex.upgrade]
+files = ["mix.exs"]
+plugin = "../mix-test"
+TOML
+assert_fail_contains "mise deps upgrade hex" "installed plugin name"

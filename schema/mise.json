@@ -608,6 +608,72 @@
       "type": "object",
       "description": "Prepare provider configuration",
       "properties": {
+        "upgrade": {
+          "description": "Optional provider for mise deps upgrade, independent of installation.",
+          "anyOf": [
+            {
+              "type": "object",
+              "description": "Refresh every dependency with a single command.",
+              "additionalProperties": false,
+              "properties": {
+                "files": {
+                  "type": "array",
+                  "description": "Existing project-relative text files.",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "run": {
+                  "type": "string",
+                  "description": "Shell command to run during an upgrade."
+                }
+              },
+              "required": ["files", "run"]
+            },
+            {
+              "type": "object",
+              "description": "Have mise select individual updates from a proposed plan.",
+              "additionalProperties": false,
+              "properties": {
+                "files": {
+                  "type": "array",
+                  "description": "Existing project-relative text files.",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "plan": {
+                  "type": "string",
+                  "description": "Read a JSON request on stdin and print an array of proposed changes."
+                },
+                "apply": {
+                  "type": "string",
+                  "description": "Read the selected changes on stdin and update the files."
+                }
+              },
+              "required": ["files", "plan", "apply"]
+            },
+            {
+              "type": "object",
+              "description": "Use an installed vfox plugin to plan and apply upgrades.",
+              "additionalProperties": false,
+              "properties": {
+                "files": {
+                  "type": "array",
+                  "description": "Existing project-relative text files.",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "plugin": {
+                  "type": "string",
+                  "description": "Installed plugin name. No plugin is installed automatically."
+                }
+              },
+              "required": ["files", "plugin"]
+            }
+          ]
+        },
         "auto": {
           "type": "boolean",
           "description": "Auto-run before `mise x` and `mise run`",
@@ -7517,7 +7583,12 @@
           }
         },
         "npm": {
-          "$ref": "#/$defs/deps_provider"
+          "type": "object",
+          "$ref": "#/$defs/deps_provider",
+          "unevaluatedProperties": false,
+          "properties": {
+            "upgrade": false
+          }
         },
         "yarn": {
           "$ref": "#/$defs/deps_provider"
@@ -7535,7 +7606,12 @@
           "$ref": "#/$defs/deps_provider"
         },
         "go": {
-          "$ref": "#/$defs/deps_provider"
+          "type": "object",
+          "$ref": "#/$defs/deps_provider",
+          "unevaluatedProperties": false,
+          "properties": {
+            "upgrade": false
+          }
         },
         "pip": {
           "$ref": "#/$defs/deps_provider"
@@ -7544,10 +7620,20 @@
           "$ref": "#/$defs/deps_provider"
         },
         "uv": {
-          "$ref": "#/$defs/deps_provider"
+          "type": "object",
+          "$ref": "#/$defs/deps_provider",
+          "unevaluatedProperties": false,
+          "properties": {
+            "upgrade": false
+          }
         },
         "bundler": {
-          "$ref": "#/$defs/deps_provider"
+          "type": "object",
+          "$ref": "#/$defs/deps_provider",
+          "unevaluatedProperties": false,
+          "properties": {
+            "upgrade": false
+          }
         },
         "composer": {
           "$ref": "#/$defs/deps_provider"
@@ -7560,6 +7646,30 @@
         },
         "git-submodule": {
           "$ref": "#/$defs/deps_provider"
+        },
+        "cargo": {
+          "type": "object",
+          "$ref": "#/$defs/deps_provider",
+          "unevaluatedProperties": false,
+          "properties": {
+            "upgrade": false
+          }
+        },
+        "github-actions": {
+          "type": "object",
+          "$ref": "#/$defs/deps_provider",
+          "unevaluatedProperties": false,
+          "properties": {
+            "upgrade": false
+          }
+        },
+        "docker": {
+          "type": "object",
+          "$ref": "#/$defs/deps_provider",
+          "unevaluatedProperties": false,
+          "properties": {
+            "upgrade": false
+          }
         }
       },
       "additionalProperties": {
@@ -10618,6 +10728,18 @@
                         "description": "write KeepAlive = { SuccessfulExit = false }, so launchd relaunches the job only after a failure; cannot be combined with keep_alive",
                         "default": false
                       },
+                      "keep_alive_path_state": {
+                        "type": "object",
+                        "description": "write KeepAlive = { PathState = { ... } }, keyed by absolute path (`~` and `~/` are expanded): `true` keeps the job running while the path exists, `false` while it does not; cannot be combined with keep_alive",
+                        "additionalProperties": {
+                          "type": "boolean",
+                          "description": "true to keep the job running while this path exists, false while it does not"
+                        },
+                        "propertyNames": {
+                          "minLength": 1,
+                          "pattern": "^(?:/|~$|~/)"
+                        }
+                      },
                       "start_interval": {
                         "type": "integer",
                         "description": "write StartInterval in seconds",
@@ -10760,15 +10882,31 @@
                     },
                     "required": ["program"],
                     "not": {
-                      "required": ["keep_alive", "keep_alive_on_failure"],
-                      "properties": {
-                        "keep_alive": {
-                          "const": true
+                      "anyOf": [
+                        {
+                          "required": ["keep_alive", "keep_alive_on_failure"],
+                          "properties": {
+                            "keep_alive": {
+                              "const": true
+                            },
+                            "keep_alive_on_failure": {
+                              "const": true
+                            }
+                          }
                         },
-                        "keep_alive_on_failure": {
-                          "const": true
+                        {
+                          "required": ["keep_alive", "keep_alive_path_state"],
+                          "properties": {
+                            "keep_alive": {
+                              "const": true
+                            },
+                            "keep_alive_path_state": {
+                              "type": "object",
+                              "minProperties": 1
+                            }
+                          }
                         }
-                      }
+                      ]
                     },
                     "additionalProperties": false
                   },
@@ -10830,6 +10968,18 @@
                         "description": "write KeepAlive = { SuccessfulExit = false }, so launchd relaunches the job only after a failure; cannot be combined with keep_alive",
                         "default": false
                       },
+                      "keep_alive_path_state": {
+                        "type": "object",
+                        "description": "write KeepAlive = { PathState = { ... } }, keyed by absolute path (`~` is not expanded for a daemon): `true` keeps the job running while the path exists, `false` while it does not; cannot be combined with keep_alive",
+                        "additionalProperties": {
+                          "type": "boolean",
+                          "description": "true to keep the job running while this path exists, false while it does not"
+                        },
+                        "propertyNames": {
+                          "minLength": 1,
+                          "pattern": "^/"
+                        }
+                      },
                       "start_interval": {
                         "type": "integer",
                         "description": "write StartInterval in seconds",
@@ -10888,11 +11038,11 @@
                       },
                       "queue_directories": {
                         "type": "array",
-                        "description": "write QueueDirectories (absolute paths; `~` and `~/` are expanded)",
+                        "description": "write QueueDirectories (absolute paths; `~` is not expanded for a daemon)",
                         "items": {
                           "type": "string",
                           "minLength": 1,
-                          "pattern": "^(?:/|~$|~/|\\{[{%])"
+                          "pattern": "^(?:/|\\{[{%])"
                         }
                       },
                       "launch_events": {
@@ -10972,15 +11122,31 @@
                     },
                     "required": ["program"],
                     "not": {
-                      "required": ["keep_alive", "keep_alive_on_failure"],
-                      "properties": {
-                        "keep_alive": {
-                          "const": true
+                      "anyOf": [
+                        {
+                          "required": ["keep_alive", "keep_alive_on_failure"],
+                          "properties": {
+                            "keep_alive": {
+                              "const": true
+                            },
+                            "keep_alive_on_failure": {
+                              "const": true
+                            }
+                          }
                         },
-                        "keep_alive_on_failure": {
-                          "const": true
+                        {
+                          "required": ["keep_alive", "keep_alive_path_state"],
+                          "properties": {
+                            "keep_alive": {
+                              "const": true
+                            },
+                            "keep_alive_path_state": {
+                              "type": "object",
+                              "minProperties": 1
+                            }
+                          }
                         }
-                      }
+                      ]
                     },
                     "additionalProperties": false
                   },

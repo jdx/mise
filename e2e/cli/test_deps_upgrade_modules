@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+export MISE_EXPERIMENTAL=1
+cat >mise.toml <<'TOML'
+[env]
+_.path = ["./bin"]
+TOML
+mkdir bin
+cat >bin/bundle <<'SH'
+#!/bin/sh
+set -eu
+test "$1" = lock
+test "$2" = "--lockfile=$BUNDLE_LOCKFILE"
+test "$BUNDLE_GEMFILE" = "$PWD/Gemfile"
+test "$BUNDLE_LOCKFILE" != "$PWD/Gemfile.lock"
+cmp Gemfile.lock "$BUNDLE_LOCKFILE"
+shift 2
+echo "$*" >"$BUNDLE_LOCKFILE"
+test -z "${FAIL:-}"
+SH
+chmod +x bin/bundle
+touch Gemfile
+echo old >Gemfile.lock
+assert_contains "mise deps upgrade bundler --package rake --dry-run" "bundle lock --update rake"
+assert_fail "mise deps upgrade bundler --package=-bad"
+assert_fail "FAIL=1 mise deps upgrade bundler"
+assert "cat Gemfile.lock" "old"
+BUNDLE_GEMFILE=/other/Gemfile BUNDLE_LOCKFILE=/other/lock mise deps upgrade bundler --package rake --package rack --minimum-release-age 7d
+assert "cat Gemfile.lock" "--cooldown=7 --update rake rack"
+mise deps upgrade
+assert "cat Gemfile.lock" "--update"
+
+cat >bin/go <<'SH'
+#!/bin/sh
+set -eu
+test "$GO111MODULE:$GOWORK:$GOFLAGS" = on:off:
+test "$1" = get
+mod=${2#-modfile=}
+test "$mod" != "$PWD/go.mod"
+sum=${mod%.mod}.sum
+cmp go.mod "$mod"
+cmp go.sum "$sum"
+shift 2
+echo "$*" >"$mod"
+echo refreshed >"$sum"
+test -z "${FAIL:-}"
+SH
+chmod +x bin/go
+echo before >go.mod
+echo original >go.sum
+echo untouched >Gemfile.lock
+assert_fail_contains "mise deps upgrade --minimum-release-age 7d" "go get cannot enforce"
+assert "cat Gemfile.lock" "untouched"
+assert_contains "mise deps upgrade go --dry-run" "go get -u -t ./..."
+assert_fail "mise deps upgrade go --package=-exec"
+assert_fail "mise deps upgrade go --package example.com/name@none"
+assert_fail "FAIL=1 mise deps upgrade go"
+assert "cat go.mod" "before"
+assert "cat go.sum" "original"
+GOWORK=/other/go.work GOFLAGS=-mod=vendor mise deps upgrade go --package example.org/one --package example.org/two --minimum-release-age 0s
+assert "cat go.mod" "example.org/one@upgrade example.org/two@upgrade"
+assert "cat go.sum" "refreshed"
+mise deps upgrade
+assert "cat go.mod" "-u -t ./..."

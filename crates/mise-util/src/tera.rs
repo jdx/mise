@@ -1911,17 +1911,37 @@ pub fn get_tera_for_oci(dir: Option<&Path>) -> TeraEngine {
 /// out would either give a read-only command side effects or make the preview
 /// disagree with what is written.
 pub fn get_tera_without_exec(dir: Option<&Path>) -> TeraEngine {
-    const MESSAGE: &str = "exec() is not available in [bootstrap] resource values";
+    renderer_without_exec(
+        dir,
+        "exec() is not available in [bootstrap] resource values",
+    )
+}
+
+/// Upgrade discovery can print commands before a pull request is prepared.
+/// Neither get_env nor child processes should have access to the original environment.
+pub fn get_tera_for_deps_upgrade(dir: Option<&Path>, env: EnvMap) -> TeraEngine {
+    let mut engine = renderer_without_exec(
+        dir,
+        "exec() is not available in dependency upgrade templates",
+    );
+    match &mut engine {
+        TeraEngine::V1(tera) => tera.register_function("get_env", tera1_get_env(env)),
+        TeraEngine::V2(tera) => tera.register_function("get_env", tera_get_env(env)),
+    }
+    engine
+}
+
+fn renderer_without_exec(dir: Option<&Path>, message: &'static str) -> TeraEngine {
     if use_tera_v1() {
         let mut tera = get_tera_v1(dir);
         tera.register_function("exec", move |_: &HashMap<String, JsonValue>| {
-            Err(tera1_err(MESSAGE))
+            Err(tera1_err(message))
         });
         TeraEngine::V1(Box::new(tera))
     } else {
         let mut tera = get_tera_v2(dir);
         tera.register_function("exec", move |_: Kwargs, _: &State| -> TeraResult<Value> {
-            Err(tera_err(MESSAGE))
+            Err(tera_err(message))
         });
         TeraEngine::V2(Box::new(tera))
     }

@@ -38,7 +38,7 @@ impl PrOptions {
     /// current_dir and git spell the checkout root differently.
     fn project_files(&self, git: &GitRepo) -> Result<ProjectFiles> {
         let mut files = ProjectFiles::default();
-        if self.locks.is_empty() {
+        if self.upgrades.is_empty() {
             return Ok(files);
         }
         let root = canonical(&git.root);
@@ -51,8 +51,15 @@ impl PrOptions {
                 .wrap_err_with(|| format!("{} is outside the repository", display_path(path)))?
                 .to_owned())
         };
-        for lock in &self.locks {
-            files.locks.insert(relative(&lock.lockfile)?);
+        for provider in &self.upgrades.custom {
+            for file in &provider.files {
+                files.locks.insert(relative(file)?);
+            }
+        }
+        for lock in &self.upgrades.locks {
+            for file in lock.outputs() {
+                files.locks.insert(relative(file)?);
+            }
             for manifest in lock.manifests(&root)? {
                 files.manifests.insert(relative(&manifest)?);
             }
@@ -82,7 +89,7 @@ pub(super) struct PrOptions {
     pub scope: Option<ConfigScope>,
     /// Leave a lazy tool with nothing installed unresolved, as a bare upgrade does.
     pub defer_lazy: bool,
-    pub locks: Vec<deps_upgrade::ProjectLock>,
+    pub upgrades: deps_upgrade::Upgrades,
 }
 
 /// One tool whose resolved versions the upgrade changed.
@@ -312,12 +319,12 @@ where
 {
     Settings::get().ensure_experimental("mise upgrade --pr")?;
     #[cfg(target_os = "linux")]
-    if !opts.locks.is_empty() {
+    if !opts.upgrades.is_empty() {
         mise_util::sandbox::hide_environment_from_children()?;
     }
     let root =
         crate::git::Git::get_root().wrap_err("`mise upgrade --pr` runs in a git repository")?;
-    let git = GitRepo::new(root, !opts.locks.is_empty())?;
+    let git = GitRepo::new(root, !opts.upgrades.is_empty())?;
     let base = match opts.base.clone() {
         Some(base) => base,
         None => git.current_branch()?.ok_or_else(|| {
@@ -362,7 +369,7 @@ where
     known.extend(config_paths(&config, &git.root));
     let project = opts.project_files(&git)?;
     let mut submodules = BTreeMap::new();
-    if !opts.locks.is_empty() {
+    if !opts.upgrades.is_empty() {
         // Include ignored members in the check without passing the entire
         // workspace on the command line (which can exceed OS limits).
         let index = git.git(&["ls-files", "-z"])?;
@@ -425,7 +432,7 @@ where
                 .join("\n")
         );
     }
-    let git_configs = if opts.locks.is_empty() {
+    let git_configs = if opts.upgrades.is_empty() {
         BTreeSet::new()
     } else {
         git.config_files()?
@@ -677,14 +684,18 @@ where
             .filter(|path| start.before.config.config_files.contains_key(path)),
         [],
     )?;
-    if !opts.locks.is_empty() {
+    let mut verified_cargo = None;
+    if !opts.upgrades.is_empty() {
         let fragments = config_fragments(&git.root);
-        let update =
-            deps_upgrade::run_updates(&opts.locks, Some((&git.root, &start.project.manifests)))
-                .await;
+        let update = deps_upgrade::run_updates(
+            &opts.upgrades.locks,
+            &opts.upgrades.custom,
+            Some((&git.root, &start.project.manifests)),
+        )
+        .await;
         git.check_head(&start.head)?;
         let created = remove_new_fragments(&git.root, &fragments);
-        update?;
+        verified_cargo = update?;
         if !created.is_empty() {
             bail!(
                 "dependency resolution created {}, so no pull request was opened",
@@ -782,8 +793,26 @@ where
         &start.head.commit,
         &files,
         &message,
-        !opts.locks.is_empty() && opts.verify.is_some(),
+        !opts.upgrades.is_empty() && opts.verify.is_some(),
     )?;
+
+    if let Some((path, contents)) = verified_cargo {
+        // Check the immutable blob, including any changes a later resolver
+        // or Git clean filter might have introduced before staging.
+        let path = canonical(&path);
+        let relative = path.strip_prefix(&root)?;
+        let mut object = std::ffi::OsString::from(format!("{commit}:"));
+        for (index, component) in relative.iter().enumerate() {
+            if index > 0 {
+                object.push("/");
+            }
+            object.push(component);
+        }
+        let blob = git.cmd().args(["cat-file", "blob"]).arg(object).output()?;
+        if !blob.status.success() || !matches_verified_lockfile(&blob.stdout, &contents) {
+            bail!("committed Cargo.lock differs from the release age check");
+        }
+    }
 
     if let Some(task) = &opts.verify {
         info!("verifying the upgrade with `mise run {task}`");
@@ -819,7 +848,7 @@ where
         verify
             .args(["run", "--force", "--task-cache", "off", task])
             .envs(crate::env::mise_env_for_child());
-        if !opts.locks.is_empty() {
+        if !opts.upgrades.is_empty() {
             // The child reloads config and task env after it starts. Mark the
             // names as inherited secrets so task preparation strips them again.
             let tokens = deps_upgrade::github_token_vars();
@@ -1891,9 +1920,34 @@ impl GitRepo {
     }
 }
 
+// Git can normalize a CRLF checkout to LF in the committed blob.
+// Keep every other byte significant, including the final newline.
+fn matches_verified_lockfile(blob: &[u8], verified: &str) -> bool {
+    blob == verified.as_bytes()
+        || std::str::from_utf8(blob)
+            .is_ok_and(|text| text.replace("\r\n", "\n") == verified.replace("\r\n", "\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verified_cargo_blob_allows_only_line_ending_conversion() {
+        let verified = "version = 4\r\npackage = []\r\n";
+        assert!(matches_verified_lockfile(
+            b"version = 4\npackage = []\n",
+            verified
+        ));
+        assert!(!matches_verified_lockfile(
+            b"version = 4\npackage = []",
+            verified
+        ));
+        assert!(!matches_verified_lockfile(
+            b"version = 3\npackage = []\n",
+            verified
+        ));
+    }
 
     fn repo(remote: &str) -> GithubRepo {
         GithubRepo::from_remote_url(remote).unwrap()

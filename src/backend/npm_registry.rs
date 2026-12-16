@@ -12,7 +12,7 @@
 //! authenticate mise-owned metadata queries. User-level `~/.npmrc` (or
 //! `NPM_CONFIG_USERCONFIG`) and `NPM_CONFIG_*` env vars still apply.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock as Lazy, Mutex};
 
@@ -45,6 +45,14 @@ static CONTEXTS: Lazy<Mutex<HashMap<String, Arc<RegistryContext>>>> = Lazy::new(
 pub(crate) async fn scoped_env(config: &Arc<Config>) -> Result<Vec<(String, String)>> {
     let configured = config.env().await?;
     let removed = &config.env_results().await?.env_remove;
+    Ok(registry_env(configured, removed))
+}
+
+fn registry_env(
+    configured: impl IntoIterator<Item = (String, String)>,
+    removed: &BTreeSet<String>,
+) -> Vec<(String, String)> {
+    let configured: Vec<_> = configured.into_iter().collect();
     // Windows names variables without regard to case, so `[env]`'s
     // `NPM_CONFIG_REGISTRY` must displace an inherited `npm_config_registry`.
     let same_name = |a: &str, b: &str| {
@@ -58,11 +66,11 @@ pub(crate) async fn scoped_env(config: &Arc<Config>) -> Result<Vec<(String, Stri
     let mut env: Vec<(String, String)> = crate::env::vars_safe()
         .filter(|(key, _)| {
             !removed.iter().any(|name| same_name(name, key))
-                && !configured.keys().any(|name| same_name(name, key))
+                && !configured.iter().any(|(name, _)| same_name(name, key))
         })
         .collect();
     env.extend(configured);
-    Ok(env)
+    env
 }
 
 /// The registry setup for `config`'s environment: the npm registry config and
@@ -79,8 +87,11 @@ pub(crate) async fn scoped_env(config: &Arc<Config>) -> Result<Vec<(String, Stri
 /// network on a miss. (Offline state is set from the CLI/env at startup, so
 /// resolving it once at client construction is sufficient.)
 async fn context(config: &Arc<Config>) -> Result<Arc<RegistryContext>> {
-    let env = scoped_env(config).await?;
-    let key = crate::hash::hash_to_str(&env);
+    context_in(scoped_env(config).await?, &meta_dir()).await
+}
+
+async fn context_in(env: Vec<(String, String)>, directory: &Path) -> Result<Arc<RegistryContext>> {
+    let key = crate::hash::hash_to_str(&(&env, directory));
     if let Some(found) = CONTEXTS.lock().unwrap().get(&key) {
         return Ok(found.clone());
     }
@@ -93,7 +104,7 @@ async fn context(config: &Arc<Config>) -> Result<Arc<RegistryContext>> {
     // the hot path.
     let _ = crate::file::create_dir_all(meta_dir());
     let built = aube::embed::scope_env(env, async {
-        let config = NpmConfig::load(&meta_dir());
+        let config = NpmConfig::load(directory);
         let client = RegistryClient::try_from_config(config.clone())
             .map(|client| client.with_network_mode(mode))
             .map_err(|err| {
@@ -168,12 +179,31 @@ fn all_versions_deprecated(packument: &aube_registry::Packument) -> bool {
 /// (e.g. `npm:@angular/cli@19`) depends on it. Anything unparseable keeps a
 /// stable position at the end.
 pub(crate) async fn list_versions(config: &Arc<Config>, name: &str) -> Result<Vec<VersionInfo>> {
-    let packument = fetch_packument(config, name).await?;
-    let all_versions_deprecated = all_versions_deprecated(&packument);
+    Ok(versions(&fetch_packument(config, name).await?))
+}
+
+/// Look up project requirements with the same .npmrc as embedded aube.
+/// Tool lookups keep using a neutral directory even during an upgrade.
+pub async fn project_versions(
+    env: &BTreeMap<String, String>,
+    removed: &BTreeSet<String>,
+    root: &Path,
+    name: &str,
+) -> Result<Vec<VersionInfo>> {
+    let packument = context_in(registry_env(env.clone(), removed), root)
+        .await?
+        .client()?
+        .fetch_packument_with_time_cached(name, &meta_dir())
+        .await?;
+    Ok(versions(&packument))
+}
+
+fn versions(packument: &aube_registry::Packument) -> Vec<VersionInfo> {
+    let all_versions_deprecated = all_versions_deprecated(packument);
     let versions = packument.versions.iter().filter_map(|(version, metadata)| {
         (all_versions_deprecated || metadata.deprecated.is_none()).then_some(version)
     });
-    Ok(sort_versions(versions)
+    sort_versions(versions)
         .into_iter()
         .map(|version| VersionInfo {
             version: version.clone(),
@@ -181,7 +211,7 @@ pub(crate) async fn list_versions(config: &Arc<Config>, name: &str) -> Result<Ve
             prerelease: Some(is_semver_prerelease(version)),
             ..Default::default()
         })
-        .collect())
+        .collect()
 }
 
 fn sort_versions<'a>(versions: impl Iterator<Item = &'a String>) -> Vec<&'a String> {

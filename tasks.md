@@ -19,6 +19,12 @@ Run all CI checks
 
 Clean build artifacts
 
+## `deps:updates`
+
+- **Usage:** `deps:updates`
+
+Preview dependency update groups or apply one with --apply GROUP
+
 ## `docs`
 
 - Depends: docs:setup
@@ -264,6 +270,12 @@ Run all tests with coverage report
 - **Usage:** `test:crates-standalone`
 
 Check that each workspace crate compiles on its own
+
+## `test:dependency-updates`
+
+- **Usage:** `test:dependency-updates`
+
+Test the repository's dependency update policy and publisher
 
 ## `test:e2e`
 

@@ -813,9 +813,10 @@ pub struct Retained<'a> {
     /// Tools (by short name) an install withholds from the lockfile: their
     /// entries at versions `tools` does not lock
     pub withheld: &'a BTreeSet<String>,
-    /// Safe mode skipped a task file, so `tools` lacks what its tasks request:
-    /// every tool keeps its entries at versions `tools` does not lock, as
-    /// `prune_stale_versions` does outside generate mode
+    /// `tools` lacks some requests, because safe mode skipped a task file or a
+    /// monorepo config root is not checked out: every tool keeps its entries
+    /// at versions `tools` does not lock. The same holds below wherever a task
+    /// file is said to be skipped
     pub task_file_skipped: bool,
     /// The revision the generated lockfile is written at, when it is not the
     /// one read (`mise lock --upgrade` raises it after generating). Below
@@ -1344,6 +1345,7 @@ pub async fn generate(
     // task makes. These too are checked with every kept entry below.
     for short in unlocked_or_skipped(previous, &retained) {
         candidate.restore_missing_versions(previous, &short, &excluded);
+        candidate.follow_entry_order(previous, &short);
     }
     if let Err(error) = update.finish(&candidate) {
         report.abandon();

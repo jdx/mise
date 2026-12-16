@@ -128,6 +128,11 @@ pub struct DepsCommand {
 }
 
 impl DepsCommand {
+    /// Use the configured inline shell without inheriting install-only options.
+    pub fn upgrade(run: &str, root: &Path) -> Result<Self> {
+        Self::from_string(run, root, &Default::default())
+    }
+
     /// Create a DepsCommand from a run string like "npm install"
     ///
     /// Wraps the command with `sh -c` (matching task execution behavior)

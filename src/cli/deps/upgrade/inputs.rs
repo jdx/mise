@@ -14,6 +14,40 @@ impl ProjectLock {
         let root = root.as_path();
         let mut files = vec![self.manifest.clone()];
         match self.provider {
+            // The module file is a writable output, tracked alongside go.sum.
+            "go" => {
+                let module = std::fs::read_to_string(&self.manifest)?;
+                let mut inputs = Vec::new();
+                for dir in crate::task::workspace::go::local_replacements(&module)? {
+                    let dir = root.join(dir);
+                    check_input_path(&dir, repo)?;
+                    // A self-replacement already participates as an output.
+                    if dunce::canonicalize(&dir)
+                        .wrap_err_with(|| format!("checking Go replacement {}", dir.display()))?
+                        != root
+                    {
+                        inputs.push(dir.join("go.mod"));
+                    }
+                }
+                return Ok(inputs);
+            }
+            "bundler" => {
+                local_manifests(&mut files, repo, |path, files| gemfiles(path, files, repo))?;
+                for entry in std::fs::read_dir(root)? {
+                    let path = entry?.path();
+                    if path.extension().is_some_and(|e| e == "gemspec") {
+                        files.push(path);
+                    }
+                }
+                for path in gem_paths(&std::fs::read_to_string(&self.lockfile)?)? {
+                    gemspecs(&root.join(path), repo, &mut files)?;
+                }
+                let config = root.join(".bundle/config");
+                if config.is_file() {
+                    check_input_path(&config, repo)?;
+                    files.push(config);
+                }
+            }
             "cargo" => {
                 for dir in root.ancestors().take_while(|d| d.starts_with(repo)) {
                     if let Some(path) = cargo_config(&dir.join(".cargo")) {
@@ -83,6 +117,108 @@ fn read(path: &Path) -> Result<toml::Table> {
         .wrap_err_with(|| format!("reading {}", path.display()))?
         .parse()
         .map_err(|_| eyre::eyre!("failed to parse {}", path.display()))
+}
+
+// Git must be able to recreate the name the resolver actually opens.
+// Checking only the canonical target would silently omit a parent symlink.
+fn check_input_path(path: &Path, repo: &Path) -> Result<()> {
+    path.strip_prefix(repo)?;
+    for part in path.ancestors().take_while(|p| *p != repo) {
+        if part.is_symlink() {
+            bail!("symlink in dependency input: {}", part.display());
+        }
+    }
+    Ok(())
+}
+
+// Follow literal includes without evaluating project Ruby during discovery.
+fn gemfiles(path: &Path, files: &mut Vec<PathBuf>, repo: &Path) -> Result<()> {
+    static INCLUDE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"^eval_gemfile\s*\(?\s*(?:'([^'\\]+)'|"([^"\\#]+)")\s*\)?\s*(?:#.*)?$"#)
+            .unwrap()
+    });
+    for line in std::fs::read_to_string(path)?.lines().map(str::trim) {
+        if !line
+            .strip_prefix("eval_gemfile")
+            .is_some_and(|rest| rest.starts_with('(') || rest.starts_with(char::is_whitespace))
+        {
+            continue;
+        }
+        let name = INCLUDE
+            .captures(line)
+            .and_then(|c| c.get(1).or_else(|| c.get(2)))
+            .map(|m| m.as_str())
+            .filter(|name| Path::new(name).is_relative())
+            .ok_or_else(|| {
+                eyre::eyre!(
+                    "expected eval_gemfile with a literal relative path in {}",
+                    path.display()
+                )
+            })?;
+        let included = path.parent().expect("absolute Gemfile path").join(name);
+        check_input_path(&included, repo)?;
+        files.push(included);
+    }
+    Ok(())
+}
+
+// Bundler records local sources in PATH sections. The Gemfile is Ruby,
+// so check the actual resolver input and output instead of parsing Ruby.
+pub(super) fn gem_paths(lock: &str) -> Result<BTreeSet<PathBuf>> {
+    let mut paths = BTreeSet::new();
+    let mut local = false;
+    for line in lock.lines() {
+        if !line.starts_with(' ') {
+            local = line == "PATH";
+        } else if local {
+            if let Some(path) = line.strip_prefix("  remote: ") {
+                let path = Path::new(path);
+                if path.is_absolute() || path.as_os_str().is_empty() {
+                    bail!(
+                        "expected a relative path to a local gem: {}",
+                        path.display()
+                    );
+                }
+                paths.insert(path.to_owned());
+            } else if line.starts_with("  glob:") {
+                bail!("custom gemspec globs are not supported in upgrade pull requests");
+            }
+        }
+    }
+    Ok(paths)
+}
+
+fn gemspecs(dir: &Path, repo: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    check_input_path(dir, repo)?;
+    let root =
+        dunce::canonicalize(dir).wrap_err_with(|| format!("local gem at {}", dir.display()))?;
+    if !root.starts_with(repo) {
+        bail!(
+            "expected a local gem directory inside the repository: {}",
+            dir.display()
+        );
+    }
+    let before = files.len();
+    // Bundler's default glob includes the source and its immediate children.
+    for entry in std::fs::read_dir(&root)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "gemspec") {
+            files.push(path);
+        } else if path.is_dir() {
+            check_input_path(&path, repo)?;
+            for child in std::fs::read_dir(path)? {
+                let path = child?.path();
+                if path.extension().is_some_and(|e| e == "gemspec") {
+                    files.push(path);
+                }
+            }
+        }
+    }
+    if files.len() == before {
+        bail!("no gemspec found for local gem at {}", dir.display());
+    }
+    Ok(())
 }
 
 fn cargo_config(dir: &Path) -> Option<PathBuf> {
