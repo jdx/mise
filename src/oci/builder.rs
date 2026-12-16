@@ -36,6 +36,12 @@ pub(crate) const ANNOTATION_LAYER_RELOCATION: &str = "dev.mise.layer.relocation"
 /// reuse key: a plugin update can change what the same version installs.
 /// Absent for tools that aren't installed by a plugin.
 pub(crate) const ANNOTATION_TOOL_PLUGIN: &str = "dev.mise.tool.plugin";
+/// Marks an npm tool layer whose PATH follows the rule that a bun install
+/// exposes only its `bin/`. Layers without it, from older mise versions, may
+/// list a bun install's `node_modules/.bin`, which holds every dependency's
+/// executables. A reused layer keeps it only if it had it.
+pub(crate) const ANNOTATION_NPM_PATH: &str = "dev.mise.npm.path";
+const NPM_PATH_BUN_BIN_ONLY: &str = "bun-bin-only";
 /// Marks a layer holding a vfox plugin's sources under `<mount>/plugins/`.
 pub(crate) const ANNOTATION_PLUGIN: &str = "dev.mise.plugin";
 
@@ -92,6 +98,11 @@ struct ReusedLayer {
     digest: String,
     size: u64,
     diff_id: String,
+    /// The cached PATH was checked against the tool installed here when the
+    /// layer was chosen (npm tools only), so it is used as is.
+    path_checked_locally: bool,
+    /// The layer carries `ANNOTATION_NPM_PATH`.
+    npm_path_marked: bool,
 }
 
 /// Index a remote image's tool layers by their reuse cache key. Layers
@@ -126,6 +137,9 @@ fn build_reuse_index(remote: &registry::RemoteImage) -> IndexMap<ReuseKey, Reuse
                 digest: layer.digest.clone(),
                 size: layer.size,
                 diff_id: diff_id.clone(),
+                path_checked_locally: false,
+                npm_path_marked: a.get(ANNOTATION_NPM_PATH).map(String::as_str)
+                    == Some(NPM_PATH_BUN_BIN_ONLY),
             },
         );
     }
@@ -312,22 +326,30 @@ impl Builder {
             .as_ref()
             .map(build_reuse_index)
             .unwrap_or_default();
-        let tool_reuse: Vec<Option<ReusedLayer>> = versions
-            .iter()
-            .zip(&plugins.tool_fingerprints)
-            .map(|((_, tv), plugin)| {
-                reuse_index
-                    .get(&ReuseKey {
-                        short: tv.ba().short.clone(),
-                        version: tv.version.clone(),
-                        prefix: tool_tar_prefix(&mount_point, tv),
-                        owner: owner_str.clone(),
-                        relocation: tool_layer_relocation_key(tv, &python_relocations),
-                        plugin: plugin.clone(),
-                    })
-                    .cloned()
-            })
-            .collect();
+        let mut tool_reuse: Vec<Option<ReusedLayer>> = Vec::with_capacity(versions.len());
+        for ((backend, tv), plugin) in versions.iter().zip(&plugins.tool_fingerprints) {
+            let reused = reuse_index
+                .get(&ReuseKey {
+                    short: tv.ba().short.clone(),
+                    version: tv.version.clone(),
+                    prefix: tool_tar_prefix(&mount_point, tv),
+                    owner: owner_str.clone(),
+                    relocation: tool_layer_relocation_key(tv, &python_relocations),
+                    plugin: plugin.clone(),
+                })
+                .cloned();
+            let reused = match (reused, &self.opts.reuse_from) {
+                (Some(reused), Some(remote)) if backend.get_type() == BackendType::Npm => self
+                    .npm_layer_reusable(remote, &reused, backend.as_ref(), tv, &mount_point)
+                    .await
+                    .map(|path_checked_locally| ReusedLayer {
+                        path_checked_locally,
+                        ..reused
+                    }),
+                (reused, _) => reused,
+            };
+            tool_reuse.push(reused);
+        }
 
         // Tool installs are host-native binaries. On non-linux hosts they'll
         // fail at runtime inside the linux container with `Exec format error`
@@ -379,6 +401,7 @@ impl Builder {
             prefix: String,
             relocation: String,
             plugin: String,
+            npm_path_marked: bool,
             layer: ToolLayer,
         }
         enum ToolLayer {
@@ -386,7 +409,7 @@ impl Builder {
             Reused(ReusedLayer),
         }
         let mut tool_layers: Vec<ToolLayerEntry> = Vec::new();
-        for (i, (_, tv)) in versions.iter().enumerate() {
+        for (i, (backend, tv)) in versions.iter().enumerate() {
             let tv_prefix = tool_tar_prefix(&mount_point, tv);
             let relocation_key = tool_layer_relocation_key(tv, &python_relocations);
             let layer = if let Some(reused) = &tool_reuse[i] {
@@ -459,12 +482,20 @@ impl Builder {
                 .wrap_err_with(|| format!("building layer for {}", tv.style()))?;
                 ToolLayer::Built(blob)
             };
+            // A built npm layer follows this mise's PATH rule; a reused one
+            // keeps the marker only if it had it.
+            let npm_path_marked = backend.get_type() == BackendType::Npm
+                && match &layer {
+                    ToolLayer::Built(_) => true,
+                    ToolLayer::Reused(reused) => reused.npm_path_marked,
+                };
             tool_layers.push(ToolLayerEntry {
                 short: tv.ba().short.clone(),
                 version: tv.version.clone(),
                 prefix: tv_prefix,
                 relocation: relocation_key,
                 plugin: plugins.tool_fingerprints[i].clone(),
+                npm_path_marked,
                 layer,
             });
         }
@@ -626,6 +657,12 @@ impl Builder {
             if !entry.plugin.is_empty() {
                 annotations.insert(ANNOTATION_TOOL_PLUGIN.to_string(), entry.plugin.clone());
             }
+            if entry.npm_path_marked {
+                annotations.insert(
+                    ANNOTATION_NPM_PATH.to_string(),
+                    NPM_PATH_BUN_BIN_ONLY.to_string(),
+                );
+            }
             let (media_type, digest, size, diff_id, reused) = match &entry.layer {
                 ToolLayer::Built(blob) => {
                     layout.write_blob_with_digest(&blob.digest, &blob.bytes)?;
@@ -771,6 +808,69 @@ impl Builder {
             manifest_digest,
             tool_layers: tool_layer_infos,
         })
+    }
+
+    /// Whether a cached npm tool layer may be reused. The reuse key records no
+    /// package manager, and an older mise exposed a bun install's
+    /// `node_modules/.bin`, which holds every dependency's executables. So when
+    /// the tool is installed here and the backend gives its install another
+    /// PATH than the cache image lists, the layer is rebuilt from the local
+    /// install, and its files and PATH come from the same layout. A tool that
+    /// isn't installed here can only be reused as cached.
+    ///
+    /// `None` when the layer must be rebuilt; otherwise whether its PATH was
+    /// checked against a local install, which the PATH step relies on rather
+    /// than looking at the host again.
+    async fn npm_layer_reusable(
+        &self,
+        remote: &registry::RemoteImage,
+        reused: &ReusedLayer,
+        backend: &dyn crate::backend::Backend,
+        tv: &ToolVersion,
+        mount_point: &str,
+    ) -> Option<bool> {
+        // An incomplete install left on disk counts as not installed: the
+        // cached layer is better than packaging it.
+        if !backend.is_version_installed(&self.cfg, tv, true) {
+            return Some(false);
+        }
+        let tool_root = tool_in_image_path(mount_point, tv);
+        let cached = cached_tool_path_entries(remote, &tool_root);
+        // In a layer from before the fix, both directories may be a bun
+        // install's, whose `node_modules/.bin` holds every dependency's
+        // executables. The same PATH from the install here (a `mise link`ed
+        // project, say) doesn't show that the files match, so rebuild.
+        if !reused.npm_path_marked && lists_both_npm_bin_dirs(&cached, &tool_root) {
+            return None;
+        }
+        let install_path = crate::file::canonicalize_or_self(&tv.install_path());
+        let local = self
+            .in_image_bin_paths(backend, tv, &install_path, &tool_root)
+            .await;
+        (cached == local).then_some(true)
+    }
+
+    /// The backend's bin paths for a tool installed here, rebased from the host
+    /// install path to the tool's in-image root. Paths outside the install
+    /// directory are dropped.
+    async fn in_image_bin_paths(
+        &self,
+        backend: &dyn crate::backend::Backend,
+        tv: &ToolVersion,
+        install_path: &std::path::Path,
+        in_image_tool_root: &str,
+    ) -> Vec<String> {
+        backend
+            .list_bin_paths(&self.cfg, tv)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|p| {
+                let p = crate::file::canonicalize_or_self(&p);
+                let rel = p.strip_prefix(install_path).ok()?;
+                Some(in_image_path_entry(in_image_tool_root, rel))
+            })
+            .collect()
     }
 
     async fn build_image_config(
@@ -934,38 +1034,36 @@ impl Builder {
         for (i, (backend, tv)) in versions.iter().enumerate() {
             let install_path = crate::file::canonicalize_or_self(&tv.install_path());
             let in_image_tool_root = tool_in_image_path(mount_point, tv);
-            if tool_reuse[i].is_some() {
+            if let Some(reused) = &tool_reuse[i] {
                 let cached_entries = self
                     .opts
                     .reuse_from
                     .as_ref()
                     .map(|remote| cached_tool_path_entries(remote, &in_image_tool_root))
                     .unwrap_or_default();
+                // A reused npm layer chosen against the tool installed here has
+                // the PATH the backend gives (`npm_layer_reusable`); one chosen
+                // without it can only be judged by its cached PATH.
+                let cached_entries = if backend.get_type() == BackendType::Npm
+                    && !reused.path_checked_locally
+                    && !reused.npm_path_marked
+                {
+                    uninstalled_npm_path_entries(cached_entries, &in_image_tool_root)
+                } else {
+                    cached_entries
+                };
                 if !cached_entries.is_empty() {
                     path_entries.extend(cached_entries);
                     continue;
                 }
             }
-            let bin_paths = backend
-                .list_bin_paths(&self.cfg, tv)
-                .await
-                .unwrap_or_default();
-            let mut had_one = false;
-            for p in bin_paths {
-                let p = crate::file::canonicalize_or_self(&p);
-                if let Ok(rel) = p.strip_prefix(&install_path) {
-                    let rel = rel.to_string_lossy();
-                    let entry = if rel.is_empty() {
-                        in_image_tool_root.clone()
-                    } else {
-                        format!("{in_image_tool_root}/{rel}")
-                    };
-                    path_entries.push(entry);
-                    had_one = true;
-                }
-            }
-            if !had_one {
+            let bin_paths = self
+                .in_image_bin_paths(backend.as_ref(), tv, &install_path, &in_image_tool_root)
+                .await;
+            if bin_paths.is_empty() {
                 path_entries.push(format!("{in_image_tool_root}/bin"));
+            } else {
+                path_entries.extend(bin_paths);
             }
         }
         let inherited_path = env_pairs.get("PATH").cloned().unwrap_or_else(|| {
@@ -1850,6 +1948,44 @@ fn sanitize_label(s: &str) -> String {
     s.replace([':', '/'], ".")
 }
 
+/// A path relative to a tool's install directory, as a PATH entry under its
+/// in-image root. The image is Linux, so components are joined with `/`
+/// whatever the host's separator.
+fn in_image_path_entry(in_image_tool_root: &str, rel: &std::path::Path) -> String {
+    rel.components()
+        .fold(in_image_tool_root.to_string(), |mut entry, component| {
+            entry.push('/');
+            entry.push_str(&component.as_os_str().to_string_lossy());
+            entry
+        })
+}
+
+/// The PATH entries of a reused npm layer without `ANNOTATION_NPM_PATH`,
+/// chosen while its tool wasn't installed here, so only its cached PATH says
+/// what it holds. Older mise versions listed a bun global install's
+/// `node_modules/.bin`, which holds every dependency's executables, next to
+/// its `bin/`. No other package manager mise installs with leaves both, so
+/// `bin/` alone is kept when both are listed. (A `mise link`ed project with
+/// both directories in such a layer loses `node_modules/.bin` this way;
+/// pushing from a host where it is installed keeps both.) A bun layer with no
+/// `bin/` lists only `node_modules/.bin`, like an embedded aube layer, and
+/// keeps it.
+fn uninstalled_npm_path_entries(entries: Vec<String>, tool_root: &str) -> Vec<String> {
+    remove_by!("2027.12.0", "oci-npm-path-before-bun-fix");
+    if lists_both_npm_bin_dirs(&entries, tool_root) {
+        vec![format!("{tool_root}/bin")]
+    } else {
+        entries
+    }
+}
+
+/// Whether an npm tool's PATH entries list both its `node_modules/.bin` and
+/// its `bin/`, the layout an older mise gave a bun global install.
+fn lists_both_npm_bin_dirs(entries: &[String], tool_root: &str) -> bool {
+    entries.contains(&format!("{tool_root}/bin"))
+        && entries.contains(&format!("{tool_root}/node_modules/.bin"))
+}
+
 /// Recover the PATH entries that described a reused tool in the cache image.
 /// A reused tool may not be installed locally, so asking its backend for bin
 /// paths can return nothing even though the remote layer has a non-standard
@@ -2362,6 +2498,36 @@ mod tests {
         assert_eq!(
             cached_tool_path_entries(&remote, "/mise/installs/deno/2.0.0"),
             vec!["/mise/installs/deno/2.0.0/bin"]
+        );
+    }
+
+    #[test]
+    fn uninstalled_npm_path_entries_drop_bun_dependency_bins() {
+        let root = "/mise/installs/npm-argon2/0.44.0";
+        let node_bin = format!("{root}/node_modules/.bin");
+        let bin = format!("{root}/bin");
+        assert_eq!(
+            uninstalled_npm_path_entries(vec![node_bin.clone(), bin.clone()], root),
+            vec![bin.clone()]
+        );
+        // embedded aube layers list only node_modules/.bin
+        assert_eq!(
+            uninstalled_npm_path_entries(vec![node_bin.clone()], root),
+            vec![node_bin]
+        );
+        assert_eq!(
+            uninstalled_npm_path_entries(vec![bin.clone()], root),
+            vec![bin]
+        );
+    }
+
+    #[test]
+    fn in_image_path_entries_use_forward_slashes() {
+        let root = "/mise/installs/npm-cowsay/1.6.0";
+        assert_eq!(in_image_path_entry(root, std::path::Path::new("")), root);
+        assert_eq!(
+            in_image_path_entry(root, &PathBuf::from("node_modules").join(".bin")),
+            format!("{root}/node_modules/.bin")
         );
     }
 

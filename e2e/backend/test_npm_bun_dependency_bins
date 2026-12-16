@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+
+# A bun global install links every dependency's executables into the
+# install's node_modules/.bin. mise must expose only the package's own
+# executables (bun puts those in bin/), so dependencies get no shims.
+# argon2 ships no executable, but depends on cross-env, node-gyp-build and
+# node-which, which do.
+
+export MISE_NPM_PACKAGE_MANAGER=bun
+
+assert_succeed "mise use bun@latest"
+assert_succeed "mise use npm:argon2@0.44.0"
+
+argon2_dir="$(mise where npm:argon2)"
+# bun did leave the dependency executables there...
+assert_succeed "test -e '$argon2_dir/node_modules/.bin/cross-env'"
+# ...but mise makes no shim for them and keeps them off PATH.
+assert_fail "test -e '$MISE_DATA_DIR/shims/cross-env'"
+assert_fail "test -e '$MISE_DATA_DIR/shims/node-gyp-build'"
+assert_not_contains "mise bin-paths npm:argon2" "node_modules"
+
+# A package's own executables still get shims.
+assert_succeed "mise use npm:cowsay@1.6.0"
+assert_succeed "test -e '$MISE_DATA_DIR/shims/cowsay'"
+assert_contains "mise which cowsay" "npm-cowsay/1.6.0/bin/cowsay"
+
+# `--no-save` keeps bun from writing its lockfile; the install must still be
+# recognized as bun's.
+assert_succeed "mise uninstall npm:argon2@0.44.0"
+cat >mise.toml <<'TOML'
+[tools]
+bun = "latest"
+"npm:argon2" = { version = "0.44.0", bun_args = "--no-save" }
+TOML
+assert_succeed "mise install"
+argon2_dir="$(mise where npm:argon2)"
+assert_fail "test -e '$argon2_dir/bun.lock'"
+assert_succeed "test -e '$argon2_dir/node_modules/.bin/cross-env'"
+assert_fail "test -e '$MISE_DATA_DIR/shims/cross-env'"
+assert_not_contains "mise bin-paths npm:argon2" "node_modules"
+
+# A bun install made before mise wrote its marker is recognized by bun.lock.
+assert_succeed "mise uninstall npm:argon2@0.44.0"
+cat >mise.toml <<'TOML'
+[tools]
+bun = "latest"
+"npm:argon2" = "0.44.0"
+TOML
+assert_succeed "mise install"
+argon2_dir="$(mise where npm:argon2)"
+rm "$argon2_dir/.mise-bun"
+assert_succeed "test -e '$argon2_dir/bun.lock'"
+assert_succeed "mise reshim"
+assert_fail "test -e '$MISE_DATA_DIR/shims/cross-env'"
+assert_not_contains "mise bin-paths npm:argon2" "node_modules"
