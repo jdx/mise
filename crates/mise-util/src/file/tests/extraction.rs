@@ -635,6 +635,33 @@ fn test_extract_archive_folds_appledouble_sidecars_when_stripping() {
     assert!(!dest_dir.join("._data.pak").exists());
 }
 
+/// Off macOS a valid sidecar is removed, so that an unpack leaves the same files there as on
+/// macOS, which folds it into its file.
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn test_extract_archive_removes_appledouble_sidecars() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive_path = dir.path().join("bundle.tar");
+    let dest_dir = dir.path().join("out");
+    let mut sidecar = vec![0x00, 0x05, 0x16, 0x07];
+    sidecar.extend(b"xattrs");
+    std::fs::write(&archive_path, appledouble_tar(&sidecar)).unwrap();
+
+    extract_archive(
+        &archive_path,
+        &dest_dir,
+        ExtractionFormat::Tar,
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        std::fs::read(dest_dir.join("pkg/data.pak")).unwrap(),
+        b"data"
+    );
+    assert!(!dest_dir.join("pkg/._data.pak").exists());
+}
+
 #[test]
 fn test_extract_archive_keeps_files_that_are_not_appledouble() {
     let dir = tempfile::tempdir().unwrap();

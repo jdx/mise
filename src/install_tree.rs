@@ -22,9 +22,10 @@
 //! the install directory and joined with `/`. Files at the top of the install
 //! directory whose name starts with `.mise` and that are not executable are
 //! mise's own records of the install, written after the digest is taken, and
-//! are left out; a directory or link named so (`.mise-bins`) is recorded. So is
-//! an AppleDouble sidecar (`._name` next to `name`) that unpacking on macOS
-//! merges into `name`, so that hosts agree.
+//! are left out; a directory or link named so (`.mise-bins`) is recorded.
+//! Every other file is recorded: unpacking removes the AppleDouble sidecars
+//! macOS folds into their files on every OS, so hosts agree without leaving any
+//! file out.
 //!
 //! The digest is written as `v1-sha256:<hex>`. A different record format would
 //! take another version, so that a digest one mise recorded is never compared
@@ -245,9 +246,6 @@ fn collect(dir: &Path, roots: &[&Path], root: &Path, records: &mut Vec<Record>) 
         if dir == root && is_mise_record(&entry.file_name(), &meta) {
             continue;
         }
-        if file_type.is_file() && is_merged_appledouble(&path)? {
-            continue;
-        }
         let name = path_bytes(relative);
         if file_type.is_symlink() {
             let target = std::fs::read_link(&path)?;
@@ -276,28 +274,6 @@ fn is_mise_record(name: &std::ffi::OsStr, meta: &std::fs::Metadata) -> bool {
     name.to_string_lossy().starts_with(".mise")
         && meta.file_type().is_file()
         && !is_executable(meta)
-}
-
-/// Whether `path` is an AppleDouble sidecar (`._name`, next to `name`) that
-/// unpacking a tar archive on macOS folds into `name` and removes, as
-/// `mise-util`'s `untar` does. Left out everywhere, so that a digest `mise lock`
-/// records on Linux matches a macOS install, and the other way round.
-fn is_merged_appledouble(path: &Path) -> Result<bool> {
-    const MAGIC: [u8; 4] = [0x00, 0x05, 0x16, 0x07];
-    let Some(name) = path.file_name().map(|n| n.to_string_lossy()) else {
-        return Ok(false);
-    };
-    let Some(described) = name.strip_prefix("._") else {
-        return Ok(false);
-    };
-    if matches!(described, "" | "." | "..")
-        || std::fs::symlink_metadata(path.with_file_name(described)).is_err()
-    {
-        return Ok(false);
-    }
-    let mut magic = [0u8; 4];
-    let read = std::io::Read::read_exact(&mut std::fs::File::open(path)?, &mut magic);
-    Ok(read.is_ok() && magic == MAGIC)
 }
 
 /// A link's target as recorded. One that points into the install is written as
@@ -413,11 +389,6 @@ mod tests {
         write(&dir.path().join(".mise-install.toml"), "x", 0o644);
         write(&dir.path().join(".mise.published-at"), "x", 0o644);
         assert_eq!(before, digest(dir.path()).unwrap());
-        // AppleDouble sidecars that macOS merges into their file.
-        let mut sidecar = vec![0x00, 0x05, 0x16, 0x07];
-        sidecar.extend(b"rest");
-        std::fs::write(dir.path().join("bin/._tool"), &sidecar).unwrap();
-        assert_eq!(before, digest(dir.path()).unwrap());
         // Only at the top, and only plain files: a `.mise` file the archive put
         // deeper counts, and so does an executable or a directory at the top,
         // which could reach PATH.
@@ -431,13 +402,14 @@ mod tests {
             write(&dir.path().join(path), "x", mode);
             assert_ne!(before, digest(dir.path()).unwrap(), "{path}");
         }
-        // A sidecar is only one with the magic, next to the file it describes.
-        for (path, contents) in [("bin/._tool", &b"plain"[..]), ("bin/._gone", &sidecar)] {
-            let dir = tempfile::tempdir().unwrap();
-            tree(dir.path());
-            std::fs::write(dir.path().join(path), contents).unwrap();
-            assert_ne!(before, digest(dir.path()).unwrap(), "{path}");
-        }
+        // Every other file counts, an AppleDouble sidecar planted next to a
+        // tool included: unpacking never leaves one.
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path());
+        let mut sidecar = vec![0x00, 0x05, 0x16, 0x07];
+        sidecar.extend(b"rest");
+        std::fs::write(dir.path().join("bin/._tool"), &sidecar).unwrap();
+        assert_ne!(before, digest(dir.path()).unwrap());
     }
 
     #[test]
