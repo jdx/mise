@@ -68,24 +68,11 @@ def updates():
                     )
                 offset += len(line)
     # The docs jobs pin the mise binary as a separate mise-action input.
-    release = (
-        subprocess.check_output(
-            ["gh", "api", "repos/jdx/mise/releases/latest", "--jq", ".tag_name"],
-            text=True,
-        )
-        .strip()
-        .removeprefix("v")
-    )
-    if not re.fullmatch(r"\d{4}\.\d+\.\d+", release):
-        raise ValueError("expected a stable mise release")
+    from policy import docs_release_changes
+
     path = ROOT / ".github/workflows/docs-impl.yml"
-    for match in re.finditer(
-        r"^          version: (\d{4}\.\d+\.\d+)(?=\r?$)",
-        path.read_bytes().decode(),
-        re.M,
-    ):
-        if match[1] != release:
-            yield "actions", path, match.span(1), release
+    for span, version in docs_release_changes(path.read_bytes().decode()):
+        yield "actions", path, span, version
 
 
 def relock():
