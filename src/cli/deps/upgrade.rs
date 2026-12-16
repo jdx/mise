@@ -102,10 +102,7 @@ impl ProjectLock {
         };
         let owner = match self.provider {
             "cargo" => {
-                if self
-                    .cutoff
-                    .is_some_and(|date| date < jiff::Timestamp::now())
-                {
+                if self.cutoff.is_some() {
                     // Older Cargo silently ignores resolver.lockfile-path.
                     let version = query(root, &["--version"])?;
                     let supported = version
@@ -377,6 +374,10 @@ pub(in crate::cli) fn discover(only: Option<&str>, age: Option<&str>) -> Result<
                 format!("{provider} {}", args.join(" ")),
             )
         };
+        // Decide once. The workspace probe and the updater must agree
+        // about requiring isolated Cargo resolution even across a deadline.
+        // Other providers need an explicit zero to override their own age.
+        let cutoff = cutoff.filter(|date| provider != "cargo" || *date < jiff::Timestamp::now());
         let mut lock = ProjectLock {
             cutoff,
             provider,
@@ -510,7 +511,6 @@ pub(in crate::cli) async fn run_updates(
         };
         if lock.provider == "cargo"
             && let Some(cutoff) = lock.cutoff
-            && cutoff < jiff::Timestamp::now()
         {
             let contents = lock.update_cargo(&cmd, cutoff, execute).await?;
             verified = Some((lock.lockfile.clone(), contents));
