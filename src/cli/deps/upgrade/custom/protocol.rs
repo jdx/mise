@@ -102,10 +102,11 @@ impl Runner<'_> {
         for key in self.remove {
             child = child.env_remove(key);
         }
+        child = child.current_dir(self.work).envs(self.env).envs(&cmd.env);
+        if !cmd.inline && self.remove.contains("GITHUB_TOKEN") {
+            child = child.env("MISE_DEPS_ANONYMOUS", "1");
+        }
         child
-            .current_dir(self.work)
-            .envs(self.env)
-            .envs(&cmd.env)
             .stdin(stdin)
             .stdout(stdout)
             .stderr(Stdio::inherit())
@@ -156,7 +157,7 @@ impl Runner<'_> {
         } else {
             // A Lua hook can launch other commands that inherit stdout.
             // Keep its return value separate from that diagnostic stream.
-            let result = tempfile::tempdir()?;
+            let result = super::super::private_tempdir()?;
             let path = result.path().join("plan.json");
             let mut hook = plan.clone();
             hook.env.insert(
