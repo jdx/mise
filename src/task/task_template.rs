@@ -27,6 +27,7 @@ impl Task {
     /// Merge semantics:
     /// - run, run_windows: Local overrides completely (if non-empty)
     /// - tools: Deep merge (local tools added/override template)
+    /// - enable_tools: Local overrides completely (if set)
     /// - matrix: Local overrides completely (if non-empty)
     /// - env: Deep merge (template first, then local overrides)
     /// - tags: Union (template first, then local)
@@ -77,6 +78,11 @@ impl Task {
             merged_tools.insert(tool.clone(), version.clone());
         }
         self.tools = merged_tools;
+
+        // enable_tools: local overrides completely if set
+        if self.enable_tools.is_none() {
+            self.enable_tools = template.enable_tools.clone();
+        }
 
         // matrix: only use template if local is empty
         if self.matrix.is_empty() {

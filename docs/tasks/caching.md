@@ -348,7 +348,11 @@ that is changed and then restored during the run is accepted too.
   only choose the version (`minimum_release_age`, `prerelease`,
   `version_order`), and `os`, `depends`, `bump`, `skills`, `auto_update`,
   uninstall hooks, and credentials such as `headers`, are left out. So are
-  options mise read back from an earlier install rather than from config.
+  options mise read back from an earlier install rather than from config. A task
+  that sets [`enable_tools`](/tasks/task-configuration.html#enable-tools) is
+  keyed on only the config's tools it names, plus its own `tools`, its matrix
+  tools, and tools given with `mise run --tool`, which are kept even when the
+  list is empty.
 - The cache keys of cached dependencies.
 - The operating system and architecture.
 - For a task that runs in the [derived sandbox](#cache-sandbox), a marker and

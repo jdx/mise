@@ -101,7 +101,9 @@ resolves to is a cache miss. Cells are told apart by the versions as written:
 release.
 
 The other tools in the task's toolset are part of the key too, as they are for
-any task. A tool that the `enable_tools` or `disable_tools` settings leave out
+any task; [`enable_tools`](/tasks/task-configuration.html#enable-tools) leaves
+out the ones the task does not use. The matrix tools are the task's own tools,
+so they are always included. A tool that the `enable_tools` or `disable_tools` settings leave out
 cannot be a matrix tool: mise stops with an error rather than run every cell
 without it.
 

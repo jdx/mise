@@ -69,6 +69,9 @@ pub struct TaskDecl {
     #[serde(default)]
     #[schemars(schema_with = "super::schema::task_props_tools")]
     pub tools: IndexMap<String, TaskToolValue>,
+    /// run the task with only these of the project's tools, on its `PATH` and in its cache key; the task's own `tools` are always included
+    #[serde(default)]
+    pub enable_tools: Option<Vec<String>>,
     /// run the task once per combination of these tool versions, e.g. `{ node = ["20", "22"] }`
     #[serde(default)]
     #[schemars(transform = crate::experimental::TASK_MATRIX.labels())]
@@ -273,6 +276,8 @@ pub struct TaskTemplate {
     pub silent: Option<Silent>,
     #[serde(default)]
     pub tools: IndexMap<String, TaskToolValue>,
+    #[serde(default)]
+    pub enable_tools: Option<Vec<String>>,
     #[serde(default)]
     pub matrix: IndexMap<String, Vec<String>>,
     #[serde(default)]
