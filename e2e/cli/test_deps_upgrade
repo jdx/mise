@@ -249,7 +249,10 @@ mkdir bump
 echo '{"name":"bump","version":"1.0.0","dependencies":{"mise-upgrade-fixture":"^1.0.0"}}' >bump/package.json
 echo "lockfileVersion: '9.0'" >bump/aube-lock.yaml
 cp bump/package.json before-bump
-echo "registry=$NPM_CONFIG_REGISTRY" >bump/.npmrc
+cat >bump/mise.toml <<TOML
+[env]
+NPM_CONFIG_REGISTRY = { value = "$NPM_CONFIG_REGISTRY", tools = true }
+TOML
 unset NPM_CONFIG_REGISTRY
 assert_contains "mise --cd bump deps upgrade npm --bump --minimum-release-age 2021-06-01 --dry-run --json" '"to":"^2.0.0"'
 assert_empty "cmp before-bump bump/package.json"
