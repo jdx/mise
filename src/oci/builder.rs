@@ -941,6 +941,11 @@ impl Builder {
                     .as_ref()
                     .map(|remote| cached_tool_path_entries(remote, &in_image_tool_root))
                     .unwrap_or_default();
+                let cached_entries = if backend.get_type() == BackendType::Npm {
+                    npm_cached_path_entries(cached_entries, &in_image_tool_root)
+                } else {
+                    cached_entries
+                };
                 if !cached_entries.is_empty() {
                     path_entries.extend(cached_entries);
                     continue;
@@ -1850,6 +1855,19 @@ fn sanitize_label(s: &str) -> String {
     s.replace([':', '/'], ".")
 }
 
+/// Apply the npm backend's current PATH rule to an npm tool's entries from a
+/// cache image: `<install>/bin` alone whenever it is there. Images built by an
+/// older mise also list a bun install's `node_modules/.bin`, which holds every
+/// dependency's executables rather than the package's own.
+fn npm_cached_path_entries(entries: Vec<String>, tool_root: &str) -> Vec<String> {
+    let bin_dir = format!("{tool_root}/bin");
+    if entries.contains(&bin_dir) {
+        vec![bin_dir]
+    } else {
+        entries
+    }
+}
+
 /// Recover the PATH entries that described a reused tool in the cache image.
 /// A reused tool may not be installed locally, so asking its backend for bin
 /// paths can return nothing even though the remote layer has a non-standard
@@ -2362,6 +2380,23 @@ mod tests {
         assert_eq!(
             cached_tool_path_entries(&remote, "/mise/installs/deno/2.0.0"),
             vec!["/mise/installs/deno/2.0.0/bin"]
+        );
+    }
+
+    #[test]
+    fn cached_npm_path_entries_drop_dependency_bins() {
+        let root = "/mise/installs/npm-argon2/0.44.0";
+        assert_eq!(
+            npm_cached_path_entries(
+                vec![format!("{root}/node_modules/.bin"), format!("{root}/bin")],
+                root
+            ),
+            vec![format!("{root}/bin")]
+        );
+        // embedded aube installs have no bin/ and keep node_modules/.bin
+        assert_eq!(
+            npm_cached_path_entries(vec![format!("{root}/node_modules/.bin")], root),
+            vec![format!("{root}/node_modules/.bin")]
         );
     }
 
