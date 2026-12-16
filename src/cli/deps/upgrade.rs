@@ -87,17 +87,6 @@ impl DepsUpgrade {
                 bail!("--bump requires the cargo or npm provider")
             }
             let lock = &mut locks[0];
-            let plan = lock.plan(&self.package).await?;
-            if self.json {
-                miseprintln!("{}", serde_json::to_string(&plan.changes)?);
-                return Ok(());
-            }
-            for change in &plan.changes {
-                miseprintln!("{change}");
-            }
-            if plan.changes.is_empty() || self.dry_run {
-                return Ok(());
-            }
             // Refresh only the parts that need to move to satisfy the new
             // requirements. Keep ordinary lockfile maintenance separate.
             let cmd = &mut lock.command;
@@ -111,6 +100,23 @@ impl DepsUpgrade {
                     .description
                     .replace("aube update", "aube install")
                     .replace(" --no-save", "");
+            }
+            // The preview must target a lockfile that the same manager
+            // can actually refresh. Check before any registry lookup.
+            let config = Config::get().await?;
+            let ts = ToolsetBuilder::new().build(&config).await?;
+            let (env, remove) = ts.env_with_path_and_removals(&config).await?;
+            lock.workspace_command(&env, &remove)?;
+            let plan = lock.plan(&self.package).await?;
+            if self.json {
+                miseprintln!("{}", serde_json::to_string(&plan.changes)?);
+                return Ok(());
+            }
+            for change in &plan.changes {
+                miseprintln!("{change}");
+            }
+            if plan.changes.is_empty() || self.dry_run {
+                return Ok(());
             }
             return plan.apply(lock).await;
         }
