@@ -46,6 +46,12 @@ printf '#!/usr/bin/env bash\n#MISE tools={tiny="1.0.1"}\n' >shared/deploy
 chmod +x shared/linked/check shared/deploy
 ln -s ../../shared/linked packages/b/linked
 ln -s ../../../shared/deploy packages/b/tasks/deploy
+# And a link inside a directory that is itself linked.
+mkdir -p shared/more
+printf '#!/usr/bin/env bash\n#MISE tools={tiny="1.1.0"}\n' >shared/nested
+chmod +x shared/nested
+ln -s ../nested shared/more/nested
+ln -s ../../../shared/more packages/b/tasks/more
 cat >packages/b/mise.toml <<'EOT'
 [task_config]
 includes = ["linked", "tasks"]
@@ -63,6 +69,7 @@ assert_contains "cat mise.lock" 'version = "1.0.0"'
 assert_contains "cat mise.lock" 'version = "2.0.0"'
 assert_contains "cat mise.lock" 'version = "1.0.0"'
 assert_contains "cat mise.lock" 'version = "1.0.1"'
+assert_contains "cat mise.lock" 'version = "1.1.0"'
 cp mise.lock mise.lock.full
 
 echo "=== a config the projects inherit, left out on its own ==="
@@ -91,6 +98,13 @@ assert_contains "mise lock 2>&1" "task include packages/b/linked is not checked 
 echo "=== and the target of a linked task file ==="
 git -C .. sparse-checkout set --no-cone '/*' '!/mono/shared/deploy'
 assert_fail "test -e packages/b/tasks/deploy"
+assert_succeed "mise lock"
+assert "diff mise.lock.full mise.lock"
+assert_contains "mise lock 2>&1" "task include packages/b/tasks is not checked out"
+
+echo "=== and one behind a linked directory ==="
+git -C .. sparse-checkout set --no-cone '/*' '!/mono/shared/nested'
+assert_fail "test -e packages/b/tasks/more/nested"
 assert_succeed "mise lock"
 assert "diff mise.lock.full mise.lock"
 assert_contains "mise lock 2>&1" "task include packages/b/tasks is not checked out"

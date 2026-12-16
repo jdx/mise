@@ -8100,13 +8100,21 @@ fn skipped_task_include(
 fn task_include_locations(path: &Path) -> Vec<PathBuf> {
     // far more than a task directory holds
     const MAX_ENTRIES: usize = 1000;
+    // Into linked directories too, as task loading goes.
     let linked_below = walkdir::WalkDir::new(path)
+        .follow_links(true)
         .min_depth(1)
         .into_iter()
         .take(MAX_ENTRIES)
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.path_is_symlink())
-        .map(|entry| follow_links(entry.path()));
+        .filter_map(|entry| match entry {
+            Ok(entry) => entry.path_is_symlink().then(|| entry.into_path()),
+            // A link whose target is not there cannot be followed.
+            Err(err) => err
+                .path()
+                .filter(|path| path.is_symlink())
+                .map(Path::to_path_buf),
+        })
+        .map(|link| follow_links(&link));
     [path.to_path_buf(), follow_links(path)]
         .into_iter()
         .chain(linked_below)
