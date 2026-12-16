@@ -57,12 +57,17 @@ pub(crate) static DISPLAYED_HINTS: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| {
 /// stay in its context. In CI nobody reads them in time, and a CI service such
 /// as Buildkite runs jobs in a pseudo-terminal, so the terminal checks alone let
 /// them through into every job's log.
+///
+/// CI is the `ci` setting, read from `CI` as a boolean, rather than
+/// `ci_info`'s detection: that counts `CI=0` as CI, and a vendor variable
+/// such as `GITHUB_ACTIONS` even when `CI` says otherwise, which would leave
+/// no way to ask for hints back.
 fn hints_allowed() -> bool {
     !(mise_util::testing::in_tests()
         || *mise_util::env::AI_AGENT
-        || *mise_util::env::IS_CI
         || !console::user_attended()
-        || !console::user_attended_stderr())
+        || !console::user_attended_stderr()
+        || Settings::get().ci)
 }
 
 /// Would `hint!` display this id? Unlike [`should_display_hint`], this does
