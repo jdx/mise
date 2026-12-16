@@ -6,9 +6,11 @@
 # for the whole process tree, not just the direct command.
 
 mise install dummy@1.0.0 dummy@2.0.0
+base_path="$PATH"
 
-# Simulate a frozen env that prepended another version's bin dir to PATH.
-export PATH="$MISE_DATA_DIR/installs/dummy/2.0.0/bin:$PATH"
+# Simulate a frozen env that prepended another version's bin dir to PATH, ahead
+# of the shims, where mise keeps an entry ahead of the directories it adds.
+export PATH="$MISE_DATA_DIR/installs/dummy/2.0.0/bin:$MISE_DATA_DIR/shims:$base_path"
 
 # The direct command was already remapped before this fix.
 assert_contains "mise x dummy@1.0.0 -- dummy" "1.0.0"
@@ -17,3 +19,18 @@ assert_contains "mise x dummy@1.0.0 -- dummy" "1.0.0"
 # the stale 2.0.0 dir still on the inherited PATH.
 assert_contains "mise x dummy@1.0.0 -- sh -c 'command -v dummy'" "installs/dummy/1.0.0"
 assert_not_contains "mise x dummy@1.0.0 -- sh -c 'command -v dummy'" "installs/dummy/2.0.0"
+
+# #16946: an install dir behind the shims, or on a PATH without them, comes after
+# every directory mise adds, so it keeps its place. bun appends the
+# node_modules/.bin of the package it is installing there, and a shim run by a
+# lifecycle script must leave it for the commands that script runs.
+pm_bin="$MISE_DATA_DIR/installs/pkg-abcdefgh/node_modules/.bin"
+mkdir -p "$pm_bin"
+printf '#!/bin/sh\necho pm-probe\n' >"$pm_bin/pm-probe"
+chmod +x "$pm_bin/pm-probe"
+
+export PATH="$MISE_DATA_DIR/shims:$base_path:$pm_bin"
+assert "mise x dummy@1.0.0 -- sh -c pm-probe" "pm-probe"
+
+export PATH="$base_path:$pm_bin"
+assert "mise x dummy@1.0.0 -- sh -c pm-probe" "pm-probe"
