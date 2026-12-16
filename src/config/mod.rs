@@ -461,17 +461,7 @@ impl Config {
     #[async_backtrace::framed]
     pub async fn load() -> Result<Arc<Self>> {
         backend::load_tools().await?;
-        let idiomatic_files = measure!("config::load idiomatic_files", {
-            load_idiomatic_filenames().await
-        });
-        let config_filenames = idiomatic_files
-            .keys()
-            .chain(DEFAULT_CONFIG_FILENAMES.iter())
-            .cloned()
-            .collect_vec();
-        let config_paths = measure!("config::load config_paths", {
-            load_config_paths(&config_filenames, false)
-        });
+        let (config_paths, idiomatic_files) = discover_config_paths().await;
         trace!("config_paths: {config_paths:?}");
         let config_files = measure!("config::load config_files", {
             load_all_config_files(&config_paths, &idiomatic_files).await?
@@ -3066,6 +3056,28 @@ pub async fn trust_config_filenames() -> Vec<String> {
         .chain(DEFAULT_CONFIG_FILENAMES.iter().cloned())
         .unique()
         .collect()
+}
+
+/// Every config path [`Config::load`] considers, idiomatic version files included, from the
+/// highest precedence down, with the idiomatic filenames it looked for. A file that is skipped,
+/// such as an untrusted one, is still in the list.
+pub async fn config_paths_in_load_order() -> Vec<PathBuf> {
+    discover_config_paths().await.0
+}
+
+async fn discover_config_paths() -> (Vec<PathBuf>, BTreeMap<String, Vec<String>>) {
+    let idiomatic_files = measure!("config::load idiomatic_files", {
+        load_idiomatic_filenames().await
+    });
+    let config_filenames = idiomatic_files
+        .keys()
+        .chain(DEFAULT_CONFIG_FILENAMES.iter())
+        .cloned()
+        .collect_vec();
+    let config_paths = measure!("config::load config_paths", {
+        load_config_paths(&config_filenames, false)
+    });
+    (config_paths, idiomatic_files)
 }
 
 async fn load_idiomatic_filenames() -> BTreeMap<String, Vec<String>> {

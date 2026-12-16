@@ -642,10 +642,10 @@ impl Commands {
     }
 }
 
-// Explicit cache commands choose their own scope, and previews must not
-// run the opportunistic all-cache sweep before the command.
+// Explicit cache commands choose their own scope, and previews and `status`, which only
+// reads, must not run the opportunistic all-cache sweep before the command.
 fn allows_cache_auto_prune(command: Option<&Commands>, dry_run_requested: bool) -> bool {
-    !dry_run_requested && !matches!(command, Some(Commands::Cache(_)))
+    !dry_run_requested && !matches!(command, Some(Commands::Cache(_) | Commands::Status(_)))
 }
 
 fn has_dry_run_flag(args: &[String], allow_short: bool) -> bool {
@@ -2292,6 +2292,7 @@ mod tests {
             vec!["mise", "cache", "prune", "node"],
             vec!["mise", "cache", "prune", "node", "--dry-run"],
             vec!["mise", "cache", "task", "build"],
+            vec!["mise", "status"],
         ] {
             let cli = parse_cli(&args).unwrap();
             assert!(

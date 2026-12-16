@@ -194,7 +194,7 @@ async fn report(config: &Arc<Config>) -> Result<Report> {
         loaded: false,
         untrusted: Some(untrusted_note(path, why)),
     }));
-    let config_files = sort_by_precedence(config_files);
+    let config_files = sort_by_precedence(config_files, config::config_paths_in_load_order().await);
 
     let mut env = EnvStatus::default();
     for cf in config.config_files.values().rev() {
@@ -203,7 +203,8 @@ async fn report(config: &Arc<Config>) -> Result<Report> {
         }
     }
 
-    let monorepo_root = config.monorepo_root();
+    // The root lockfiles go to, which is none when the monorepo keeps them per project.
+    let monorepo_root = config.monorepo_lockfile_root();
     // A skipped config's lockfile counts too: it is only a file that exists, and the project
     // still has it.
     let lockfiles = config_files
@@ -228,15 +229,14 @@ async fn report(config: &Arc<Config>) -> Result<Report> {
 
 /// Puts each skipped config where it would have loaded, keeping the loaded ones in their order.
 ///
-/// The skipped ones are not in `Config::config_files`, so their place comes from the list of
-/// every config path mise looks at, which runs from the highest precedence down. A loaded file
-/// that list does not name, such as an idiomatic version file, keeps the place of the file
-/// before it.
-fn sort_by_precedence(config_files: Vec<ConfigFileStatus>) -> Vec<ConfigFileStatus> {
-    let order: Vec<PathBuf> = config::load_config_paths(&config::DEFAULT_CONFIG_FILENAMES, false)
-        .into_iter()
-        .rev()
-        .collect();
+/// The skipped ones are not in `Config::config_files`, so their place comes from `load_order`,
+/// every config path mise looks at, idiomatic version files included, from the highest
+/// precedence down. A loaded file that list does not name keeps the place of the file before it.
+fn sort_by_precedence(
+    config_files: Vec<ConfigFileStatus>,
+    load_order: Vec<PathBuf>,
+) -> Vec<ConfigFileStatus> {
+    let order: Vec<PathBuf> = load_order.into_iter().rev().collect();
     let mut last = 0;
     let mut keyed = config_files
         .into_iter()

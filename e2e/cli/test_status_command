@@ -33,6 +33,10 @@ EOF
   mise trust -q child/mise.toml
   cd child || exit 1
   assert "mise status --json | jq -r '[.config_files[] | select(.global | not) | .loaded] | map(tostring) | join(\",\")'" "false,true"
+
+  # An idiomatic version file in the child loads between the two.
+  echo 20 >.node-version
+  assert "MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=node mise status --json | jq -r '[.config_files[] | select(.global | not) | .path | split(\"/\") | .[-1]] | join(\",\")'" "mise.toml,.node-version,mise.toml"
 )
 
 # An untrusted task file is skipped on its own: the trusted project's tasks
