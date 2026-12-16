@@ -42,31 +42,42 @@ pub fn prune_cache_root(root: &Path, opts: &PruneOptions) -> Result<PruneResults
     prune_cache_root_with(
         root,
         &crate::task::task_cache::task_cache_dir(),
-        &crate::backend::lock_scratch::root(),
+        &claimed_scratch_roots(),
         opts,
     )
+}
+
+/// The cache folders whose subfolders processes claim through a lock and later claims
+/// sweep once their process is gone: HTTP download staging and `mise lock`'s scratch.
+fn claimed_scratch_roots() -> Vec<PathBuf> {
+    vec![
+        crate::http::invocation_downloads_root(),
+        crate::backend::lock_scratch::root(),
+    ]
 }
 
 fn prune_cache_root_with(
     root: &Path,
     task_cache_dir: &Path,
-    lock_scratch_dir: &Path,
+    claimed_roots: &[PathBuf],
     opts: &PruneOptions,
 ) -> Result<PruneResults> {
     let walk_root = root.absolutize()?.to_path_buf();
-    // `mise lock`'s scratch is in use for as long as the process that claimed it holds
-    // its lock, which no file time shows, and later claims delete what dead processes
-    // left (see `lock_scratch::download_dir`). So it is never pruned: not as part of a
-    // wider walk, and not when the walk starts in it (`mise cache prune lock-provenance`).
-    if walk_root.starts_with(lock_scratch_dir.absolutize()?) {
-        return Ok(PruneResults::default());
-    }
+    // A claimed folder is in use for as long as the process that claimed it holds its
+    // lock, which no file time shows, and later claims delete what dead processes left
+    // (see `http::claimed_scratch`). So those roots are never pruned: not as part of a
+    // wider walk, and not when the walk starts in one (`mise cache prune lock-provenance`).
     let mut opts = opts.clone();
-    if let Some(scratch_paths) = paths_reaching(&walk_root, lock_scratch_dir)? {
-        if scratch_paths.contains(&walk_root) {
+    for claimed_root in claimed_roots {
+        if walk_root.starts_with(claimed_root.absolutize()?) {
             return Ok(PruneResults::default());
         }
-        opts.exclude.extend(scratch_paths);
+        if let Some(paths) = paths_reaching(&walk_root, claimed_root)? {
+            if paths.contains(&walk_root) {
+                return Ok(PruneResults::default());
+            }
+            opts.exclude.extend(paths);
+        }
     }
     let opts = &opts;
     let Some(task_cache_paths) = paths_reaching(&walk_root, task_cache_dir)? else {
@@ -300,8 +311,7 @@ mod tests {
             exclude: vec![],
         };
 
-        let results =
-            prune_cache_root_with(root.path(), &task_cache_dir, &no_scratch(), &opts).unwrap();
+        let results = prune_cache_root_with(root.path(), &task_cache_dir, &[], &opts).unwrap();
 
         assert_eq!(results.count, 1);
         assert!(!other.exists());
@@ -310,45 +320,58 @@ mod tests {
     }
 
     #[test]
-    fn prune_cache_root_leaves_the_lock_scratch_alone() {
+    fn prune_cache_root_leaves_claimed_scratch_alone() {
         let root = tempfile::tempdir().unwrap();
-        let scratch = root
-            .path()
-            .join(crate::backend::lock_scratch::ROOT_NAME)
-            .join("p123/.tmpabc");
-        fs::create_dir_all(&scratch).unwrap();
-        let artifact = scratch.join("artifact.tar.gz");
-        fs::write(&artifact, "stalled").unwrap();
+        let claimed_roots = [
+            root.path().join("invocation-downloads"),
+            root.path().join(crate::backend::lock_scratch::ROOT_NAME),
+        ];
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(60 * 24 * 60 * 60);
+        let stalled: Vec<PathBuf> = claimed_roots
+            .iter()
+            .map(|claimed_root| {
+                let dir = claimed_root.join("p123/.tmpabc");
+                fs::create_dir_all(&dir).unwrap();
+                let artifact = dir.join("artifact.tar.gz");
+                fs::write(&artifact, "stalled").unwrap();
+                file::set_times(&artifact, Some(long_ago), Some(long_ago)).unwrap();
+                artifact
+            })
+            .collect();
         let other = root.path().join("other");
         fs::write(&other, "x").unwrap();
-        let long_ago = std::time::SystemTime::now() - Duration::from_secs(60 * 24 * 60 * 60);
-        for path in [&artifact, &other] {
-            file::set_times(path, Some(long_ago), Some(long_ago)).unwrap();
-        }
+        file::set_times(&other, Some(long_ago), Some(long_ago)).unwrap();
         let opts = PruneOptions {
             dry_run: false,
             verbose: false,
             age: Duration::from_secs(24 * 60 * 60),
             exclude: vec![],
         };
-
         let no_task_cache = root.path().join("no-task-cache");
-        let scratch_root = root.path().join(crate::backend::lock_scratch::ROOT_NAME);
 
-        // From inside the scratch, as `mise cache prune lock-provenance` walks it.
-        for walk_root in [scratch_root.clone(), scratch_root.join("p123")] {
-            prune_cache_root_with(&walk_root, &no_task_cache, &scratch_root, &opts).unwrap();
-            assert!(artifact.exists(), "prune deleted a lock-time download");
+        // From inside each root, as `mise cache prune lock-provenance` walks it.
+        for claimed_root in &claimed_roots {
+            for walk_root in [claimed_root.clone(), claimed_root.join("p123")] {
+                prune_cache_root_with(&walk_root, &no_task_cache, &claimed_roots, &opts).unwrap();
+            }
         }
-        prune_cache_root_with(root.path(), &no_task_cache, &scratch_root, &opts).unwrap();
+        prune_cache_root_with(root.path(), &no_task_cache, &claimed_roots, &opts).unwrap();
 
         assert!(!other.exists());
-        assert!(artifact.exists(), "prune deleted a lock-time download");
+        for artifact in &stalled {
+            assert!(artifact.exists(), "prune deleted {}", artifact.display());
+        }
     }
 
-    /// A lock scratch folder that no test root holds.
-    fn no_scratch() -> PathBuf {
-        PathBuf::from("/nonexistent/lock-provenance")
+    #[test]
+    fn the_claimed_scratch_roots_are_the_ones_mise_claims_in() {
+        assert_eq!(
+            claimed_scratch_roots(),
+            [
+                dirs::CACHE.join("invocation-downloads"),
+                dirs::CACHE.join("lock-provenance"),
+            ]
+        );
     }
 
     #[cfg(unix)]
@@ -370,7 +393,7 @@ mod tests {
             exclude: vec![],
         };
 
-        prune_cache_root_with(&alias, &task_cache_dir, &no_scratch(), &opts).unwrap();
+        prune_cache_root_with(&alias, &task_cache_dir, &[], &opts).unwrap();
 
         assert!(archive.exists());
     }
@@ -402,7 +425,7 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        prune_cache_root_with(root.path(), &task_cache_dir, &no_scratch(), &opts).unwrap();
+        prune_cache_root_with(root.path(), &task_cache_dir, &[], &opts).unwrap();
 
         assert!(used.exists());
         assert!(!unused.exists());
@@ -461,7 +484,7 @@ mod tests {
             exclude: vec![],
         };
 
-        prune_cache_root_with(root.path(), &task_cache_dir, &no_scratch(), &opts).unwrap();
+        prune_cache_root_with(root.path(), &task_cache_dir, &[], &opts).unwrap();
 
         assert!(link.symlink_metadata().is_ok(), "prune removed the link");
         assert!(manifest.exists());

@@ -760,10 +760,18 @@ const UNLOCKED_SCRATCH_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// also deletes what dead processes left, so the sweep costs nothing for commands that
 /// download nothing.
 fn invocation_scratch() -> Result<PathBuf> {
+    scratch_in(
+        &mut INVOCATION_SCRATCH.lock().unwrap(),
+        &invocation_downloads_root(),
+    )
+}
+
+/// `MISE_CACHE_DIR/invocation-downloads`, where processes claim their download staging.
+/// Like any root of [`claimed_scratch`], it belongs outside cache pruning.
+pub fn invocation_downloads_root() -> PathBuf {
     // Not TEMP: a download under a deep TEMP passes MAX_PATH on Windows,
     // and a lockfile must not depend on where TEMP points.
-    let root = crate::dirs::CACHE.join("invocation-downloads");
-    scratch_in(&mut INVOCATION_SCRATCH.lock().unwrap(), &root)
+    crate::dirs::CACHE.join("invocation-downloads")
 }
 
 /// The staging folder `slot` holds under `root`, claimed again if something removed it.
