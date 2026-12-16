@@ -207,3 +207,17 @@ class Publication(unittest.TestCase):
             self.assertEqual(
                 publish.open_groups("weekly"), {"docker", "cargo-breaking-test"}
             )
+
+    def test_amending_generated_commit_prevents_refresh(self):
+        bot = "41898282+github-actions[bot]@users.noreply.github.com"
+        title = "chore(deps): update docker"
+        body = title + "\n\nMise-Update-Tree: abc"
+        for tree, committer, expected in [
+            ("abc", bot, True),
+            ("abc", "human", False),
+            ("def", bot, False),
+        ]:
+            with patch.object(
+                publish, "git", side_effect=[tree, bot + "\n" + committer, body]
+            ):
+                self.assertEqual(publish.managed_tip("old", title), expected)

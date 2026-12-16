@@ -203,6 +203,21 @@ def check_patch(group):
         check_actions_lock()
 
 
+def managed_tip(old, title):
+    # An amend --no-edit keeps the bot's subject and author. Record the
+    # exact tree we produced, and require the bot as committer as well.
+    email = "41898282+github-actions[bot]@users.noreply.github.com"
+    tree = git("rev-parse", old + "^{tree}")
+    return git("log", "-1", "--format=%ae%n%ce", old).splitlines() == [
+        email,
+        email,
+    ] and git("log", "-1", "--format=%B", old).splitlines() == [
+        title,
+        "",
+        "Mise-Update-Tree: " + tree,
+    ]
+
+
 def publish(group, patch, preview):
     if not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}", group):
         raise ValueError("invalid group")
@@ -222,12 +237,7 @@ def publish(group, patch, preview):
     title = "chore(deps): update " + group.replace("-", " ")
     if old:
         git("fetch", "--no-tags", "origin", ref)
-        if (
-            git("rev-parse", "FETCH_HEAD") != old
-            or git("log", "-1", "--format=%s", old) != title
-            or git("log", "-1", "--format=%ae", old)
-            != "41898282+github-actions[bot]@users.noreply.github.com"
-        ):
+        if git("rev-parse", "FETCH_HEAD") != old or not managed_tip(old, title):
             raise ValueError(f"refusing to overwrite {branch}")
         if prs and not obsolete and git("rev-parse", old + "^{tree}") == tree:
             return
@@ -253,6 +263,8 @@ def publish(group, patch, preview):
         "HEAD",
         "-m",
         title,
+        "-m",
+        "Mise-Update-Tree: " + tree,
     )
     git("push", f"--force-with-lease={ref}:{old}", "origin", f"{commit}:{ref}")
     if not prs:
