@@ -58,10 +58,13 @@ assert_succeed "mise lock --bump"
 second="$(g rev-parse HEAD)"
 assert_contains "cat mise.lock" "commit = \"$second\""
 
-# and through a change to its declaration, which safe mode does not prune
-sed -i.bak "s/ref = \"main\"/ref = \"$first\"/" mise.toml
+# and through a change to its declaration, which safe mode does not prune,
+# also while it writes another skill's entry
+sed -i.bak -e "s/ref = \"main\"/ref = \"$first\"/" \
+  -e "s/ref = \"v2026.12.2\"/ref = \"$sha\"/" mise.toml
 assert_contains "MISE_SAFE=1 mise lock 2>&1" "not locking skill pdf"
 assert_contains "cat mise.lock" "commit = \"$second\""
+assert_contains "cat mise.lock" "ref = \"$sha\""
 assert_succeed "mise lock"
 assert_contains "cat mise.lock" "commit = \"$first\""
 assert_not_contains "cat mise.lock" "commit = \"$second\""

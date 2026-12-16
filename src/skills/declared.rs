@@ -2507,7 +2507,8 @@ pub async fn lock_declared(
         }
         // what a withheld skill's old entries answer is not known, as its
         // declaration may have changed since, so nothing is pruned beside one
-        let stale = if prune && target.withheld.is_empty() {
+        let prune = prune && target.withheld.is_empty();
+        let stale = if prune {
             target.stale()?
         } else {
             BTreeSet::new()
@@ -2523,11 +2524,19 @@ pub async fn lock_declared(
                 .find_map(|d| d.withheld(config_files))
         };
         // a group's entry and its skills' stand at one commit, so one of them
-        // held back holds back the rest
-        let held_groups: HashSet<String> = target
-            .distinct()
+        // held back holds back the rest; a group is known by its label in the
+        // file that declares it, as two projects may use one label
+        let group_of = |d: &Declaration| match &d.member {
+            Some(member) => Some((d.config.clone(), member.group.clone())),
+            None => d.is_group().then(|| (d.config.clone(), d.name.clone())),
+        };
+        // every declaration, not one per entry, as the one `distinct` keeps
+        // for a shared entry may not be the group's
+        let held_groups: HashSet<(PathBuf, String)> = target
+            .declarations
+            .iter()
             .filter(|d| held(d).is_some())
-            .filter_map(|d| Some(d.member.as_ref()?.group.clone()))
+            .filter_map(group_of)
             .collect();
         let mut fetched = vec![];
         let mut bumped = vec![];
@@ -2543,14 +2552,14 @@ pub async fn lock_declared(
                 continue;
             }
             let name = &declaration.name;
-            let group = match &declaration.member {
-                Some(member) => Some(&member.group),
-                None => declaration.is_group().then_some(name),
-            };
             let why = held(declaration).or_else(|| {
-                group
-                    .filter(|group| held_groups.contains(*group))
-                    .map(|group| format!("a skill of {group} is held back"))
+                target
+                    .declarations
+                    .iter()
+                    .filter(|d| d.lock_key() == declaration.lock_key())
+                    .filter_map(group_of)
+                    .find(|group| held_groups.contains(group))
+                    .map(|(_, group)| format!("a skill of {group} is held back"))
             });
             if let Some(why) = why {
                 warn_withheld(name, &why, &target.lockfile);
