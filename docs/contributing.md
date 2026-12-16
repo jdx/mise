@@ -331,8 +331,8 @@ MISE_EXPERIMENTAL=1 mise run --on buildbox test:e2e '^test_version$' '^test_whic
 `build` and `test:e2e` declare the files they read as `sources`, so mise sends
 those, builds mise on the host, runs the selected tests there, and prints their
 output here. Each run starts in a new directory on the host, and nothing comes
-back. The host needs what a local run needs: a Rust toolchain and a C compiler,
-with `cargo` on the `PATH` of a non-interactive SSH session (rustup's
+back. The host needs what a local run needs: a Rust toolchain, a C compiler and
+CMake, with `cargo` on the `PATH` of a non-interactive SSH session (rustup's
 `~/.cargo/bin` is not on it by default; add it in the host's global mise config,
 `[env] _.path = ["~/.cargo/bin"]`), and the shells and tools the tests use. Your
 `GITHUB_TOKEN` is not sent, so tests that call the GitHub API use the host's.
