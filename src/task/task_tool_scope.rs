@@ -27,15 +27,20 @@ pub(crate) fn apply(
     };
     // Whether `name` selects `ba`: by the name `[tools]` gives it, or through an alias. An alias
     // of the task's hierarchy decides alone, as it is the one the task's own config sees; the
-    // current config's aliases apply only to names the hierarchy does not alias.
-    let selects = |name: &str, ba: &BackendArg| match task_aliases.get(name) {
-        Some(backend) => {
-            BackendArg::from(name).short == ba.short
-                || BackendArg::from(backend.as_str()).full_without_opts() == ba.full_without_opts()
-        }
-        None => {
-            let names = BTreeSet::from([BackendArg::from(name).short]);
-            tool_enabled_for_backend_in(Some(config), Some(&names), &BTreeSet::new(), ba)
+    // current config's aliases apply only to names the hierarchy does not alias. A name is
+    // looked up as the setting looks it up, by its short form (`core:node` as `node`).
+    let selects = |name: &str, ba: &BackendArg| {
+        let short = BackendArg::from(name).short;
+        match task_aliases.get(&short).or_else(|| task_aliases.get(name)) {
+            Some(backend) => {
+                short == ba.short
+                    || BackendArg::from(backend.as_str()).full_without_opts()
+                        == ba.full_without_opts()
+            }
+            None => {
+                let names = BTreeSet::from([short]);
+                tool_enabled_for_backend_in(Some(config), Some(&names), &BTreeSet::new(), ba)
+            }
         }
     };
     // A name the toolset does not have, such as `shellcheck` for a tool `[tools]` lists as
