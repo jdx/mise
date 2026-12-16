@@ -13,7 +13,7 @@ environment variables to set.
 - `env._.file.paths` (`string[]`): files to load; each may be a glob pattern.
 - `env._.file.tools` (`boolean`): load tools before resolving.
 - `env._.file.expand` (`boolean`): enable shell-style variable expansion for values loaded by env._.file. Default: `false`.
-- `env._.file.find_up` (`boolean`): search the config root and each parent directory for a relative env._.file path; the config root is the project directory, which for .mise/config.toml or .config/mise.toml is the directory that holds .mise or .config. An absolute path searches its own directory and each parent for its file name. Default: `false`.
+- `env._.file.find_up` (`boolean`): search the config root and each parent directory for a relative env._.file path. The config root is not always the directory of the config file: for .mise/config.toml or .config/mise.toml it is the directory that holds .mise or .config. An absolute path searches its own directory and each parent for its file name. Default: `false`.
 - `env._.file.redact` (`boolean`): redact the value from logs.
 - `env._.file.required` (`boolean | string`): no effect on a file or script: a path that does not exist is skipped whether or not this is set.
 - `env._.path` (`table | string | (string | table)[]`): directories to add to PATH, ahead of tool paths unless `position = "append"`.

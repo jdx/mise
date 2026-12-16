@@ -510,7 +510,7 @@ pub struct EnvToolsDecl(pub bool);
 #[schemars(extend("default" = false))]
 pub struct EnvFileExpandDecl(pub bool);
 
-/// search the config root and each parent directory for a relative env._.file path; the config root is the project directory, which for .mise/config.toml or .config/mise.toml is the directory that holds .mise or .config. An absolute path searches its own directory and each parent for its file name
+/// search the config root and each parent directory for a relative env._.file path. The config root is not always the directory of the config file: for .mise/config.toml or .config/mise.toml it is the directory that holds .mise or .config. An absolute path searches its own directory and each parent for its file name
 #[derive(JsonSchema)]
 #[schemars(extend("default" = false))]
 pub struct EnvFileFindUpDecl(pub bool);
