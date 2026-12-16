@@ -105,4 +105,5 @@ jobs:
         if: github.event_name == 'schedule' || inputs.publish
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
+          SCOPE: ${{ inputs.scope || (github.event.schedule == '21 13 * * 2' && 'all' || 'daily') }}
         run: python3 -B scripts/upgrades/publish.py "$RUNNER_TEMP/updates"

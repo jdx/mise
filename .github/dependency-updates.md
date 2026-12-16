@@ -70,3 +70,7 @@ and other days run daily groups. Manual runs default to preview. Enable
 the publish input to update the branches. Each push checks that main
 has stayed put and uses a lease for the previous bot commit. Human edits
 to an update branch stop automatic refreshes.
+
+When a group in the current scope no longer changes anything, the publisher
+closes its managed PR. Failed or deferred groups keep their PRs. A refused
+branch update fails the job after the other groups have been processed.

@@ -162,3 +162,48 @@ class Publication(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 publish.check_workflow("docker-perf-runner", path)
+
+    @patch.dict(os.environ, {"SCOPE": "all"})
+    @patch.object(
+        publish, "open_groups", return_value={"cargo-usage", "cargo-jdx", "cargo-aube"}
+    )
+    @patch.object(
+        publish, "publish", side_effect=[ValueError("human edit"), None, None]
+    )
+    def test_independent_updates_and_stale_prs(self, apply, _groups):
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / "failures.json").write_text('["cargo-usage"]')
+            (directory / "deferred.json").write_text('["cargo-aube"]')
+            (directory / "actions.patch").touch()
+            (directory / "docker.patch").touch()
+            with (
+                patch.object(publish.sys, "stderr"),
+                self.assertRaisesRegex(SystemExit, "cargo-usage, actions"),
+            ):
+                publish.process(directory, False)
+            self.assertEqual(
+                [c.args[0] for c in apply.call_args_list],
+                ["actions", "cargo-jdx", "docker"],
+            )
+            self.assertIsNone(apply.call_args_list[1].args[1])
+
+    def test_reconcile_only_completed_scopes(self):
+        import json
+
+        prs = [
+            {
+                "headRefName": "mise/deps/" + name,
+                "body": publish.MARKER,
+                "isCrossRepository": False,
+            }
+            for name in ("cargo-jdx", "cargo-breaking-test", "docker")
+        ]
+        with patch.object(
+            publish.subprocess, "check_output", return_value=json.dumps(prs)
+        ):
+            self.assertEqual(publish.open_groups("daily"), {"cargo-jdx"})
+            self.assertEqual(publish.open_groups("ci"), {"docker"})
+            self.assertEqual(
+                publish.open_groups("weekly"), {"docker", "cargo-breaking-test"}
+            )
