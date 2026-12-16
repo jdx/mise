@@ -148,6 +148,43 @@ def check_workflow(group, name):
         raise ValueError(f"unexpected workflow edit in {name}")
 
 
+def check_actions_lock():
+    # Resolve from the trusted base lock, never the proposed one. This
+    # also catches changed pins with a missing lockfile update.
+    lock = ".github/workflows/actions.lock"
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        for name in git(
+            "ls-files", "-z", "--", ".github/workflows", ".github/actions"
+        ).split("\0"):
+            if not name or not name.endswith((".yml", ".yaml")):
+                continue
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(
+                subprocess.check_output(["git", "cat-file", "blob", ":" + name])
+            )
+        target = root / lock
+        target.write_bytes(
+            subprocess.check_output(["git", "cat-file", "blob", "HEAD:" + lock])
+        )
+        proposed = subprocess.check_output(["git", "cat-file", "blob", ":" + lock])
+        env = os.environ.copy()
+        env.pop("GIT_INDEX_FILE", None)
+        env.pop("GH_TOKEN", None)
+        if token := env.pop("LOCK_READ_TOKEN", None):
+            env["GH_TOKEN"] = token
+        subprocess.run(["git", "init", "-q"], cwd=root, env=env, check=True)
+        subprocess.run(
+            ["gh-actions-lock", "--no-interactive", "--no-narrow"],
+            cwd=root,
+            env=env,
+            check=True,
+        )
+        if target.read_bytes() != proposed:
+            raise ValueError("actions.lock does not match the proposed workflow pins")
+
+
 def check_patch(group):
     paths = git("diff", "--cached", "--no-renames", "--name-only", "-z").split("\0")
     for name in filter(None, paths):
@@ -162,6 +199,8 @@ def check_patch(group):
         if not entry.startswith("100644 "):
             raise ValueError(f"unexpected mode for {name}")
     git("diff", "--cached", "--check")
+    if group == "actions" or group.startswith("actions-breaking-"):
+        check_actions_lock()
 
 
 def publish(group, patch, preview):
