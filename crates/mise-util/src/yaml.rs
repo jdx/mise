@@ -26,6 +26,21 @@ pub fn from_str<T: DeserializeOwned>(text: &str) -> Result<T, Error> {
     serde_saphyr::from_str_with_options(text, options())
 }
 
+/// Every document of a package manager lockfile, in order. Empty and null
+/// documents are skipped.
+///
+/// A large project's lockfile has more nodes and events than the parser's
+/// default budget allows, so those two limits are raised here and nowhere else.
+/// The alias, anchor and depth limits keep their defaults.
+pub fn from_lockfile_str<T: DeserializeOwned>(text: &str) -> Result<Vec<T>, Error> {
+    let mut options = options();
+    options.budget = serde_saphyr::budget! {
+        max_nodes: 5_000_000,
+        max_events: 10_000_000,
+    };
+    serde_saphyr::from_multiple_with_options(text, options)
+}
+
 pub fn to_string<T: Serialize>(value: &T) -> Result<String, serde_saphyr::ser::Error> {
     serde_saphyr::to_string(value)
 }
@@ -382,6 +397,20 @@ mod tests {
         // a field that asks for a string still gets the text
         let map: IndexMap<String, String> = from_str("a: .inf\n").unwrap();
         assert_eq!(map["a"], ".inf");
+    }
+
+    #[test]
+    fn reads_each_document_of_a_lockfile() {
+        let documents: Vec<Value> = from_lockfile_str("---\na: yes\n---\n---\nb: 2\n").unwrap();
+        assert_eq!(documents.len(), 2);
+        assert_eq!(documents[0].get("a"), Some(&Value::from("yes")));
+        assert_eq!(documents[1].get("b"), Some(&Value::from(2)));
+    }
+
+    #[test]
+    fn lockfiles_keep_the_depth_limit() {
+        let text = format!("{}{}", "[".repeat(100), "]".repeat(100));
+        assert!(from_lockfile_str::<Value>(&text).is_err());
     }
 
     #[test]

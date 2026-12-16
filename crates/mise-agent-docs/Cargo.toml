@@ -1,0 +1,24 @@
+[package]
+name = "mise-agent-docs"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Writes mise's documentation as plain Markdown into the built site"
+repository = "https://github.com/jdx/mise"
+# A tool of the docs build. The code that turns a page into Markdown is in
+# build/agent_docs of the mise crate, whose build script packs the same pages
+# into the binary; this crate includes it by path, so it cannot be packaged alone.
+publish = false
+
+[[bin]]
+name = "mise-agent-docs"
+path = "src/main.rs"
+
+[dependencies]
+regex = "1"
+toml = "1"
+
+# Used by the files under build/agent_docs, which this crate includes by path
+# and cargo-machete does not scan.
+[package.metadata.cargo-machete]
+ignored = ["regex", "toml"]

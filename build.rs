@@ -11,6 +11,8 @@ use aqua_registry::encode_package_rkyv;
 use aqua_registry::types::{AquaPackage, AquaPackageType, RegistryPackageRow, RegistryYaml};
 use eyre::{Result, eyre};
 
+#[path = "build/agent_docs/mod.rs"]
+mod agent_docs;
 #[path = "build/registry_url.rs"]
 mod registry_url;
 
@@ -25,9 +27,95 @@ fn main() -> Result<()> {
     link_without_pie();
     build_enclave_helper()?;
 
+    pack_builtin_skill()?;
+
     let aqua_registry = load_aqua_registry()?;
     codegen_registry(&aqua_registry.packages);
     codegen_aqua_standard_registry(&aqua_registry)?;
+    Ok(())
+}
+
+/// Packs mise's own skill for `src/skills/builtin.rs`: the files of
+/// `skills/mise/`, and under `docs/` every page of the documentation as
+/// Markdown (see `build/agent_docs/mod.rs`). The skill is in the binary so
+/// that what an agent reads describes the mise that is running.
+///
+/// The archive is each file's path and contents, both after their length as
+/// four little-endian bytes, compressed with gzip. `MISE_BUILTIN_SKILL_HASH`
+/// changes when any file does, which is how mise knows that a copy it wrote
+/// earlier is out of date.
+fn pack_builtin_skill() -> Result<()> {
+    let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
+    let skill = root.join("skills/mise");
+    println!("cargo:rerun-if-changed=build/agent_docs");
+    println!("cargo:rerun-if-changed=skills/mise");
+    println!("cargo:rerun-if-changed=settings.toml");
+    println!("cargo:rerun-if-changed=docs/public");
+
+    let mut files: Vec<(String, String)> = vec![];
+    let mut dirs = vec![skill.clone()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                let name = path
+                    .strip_prefix(&skill)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                files.push((name, fs::read_to_string(&path)?.replace("\r\n", "\n")));
+            }
+        }
+    }
+    files.sort();
+
+    let pages = agent_docs::render(&root, false)
+        .map_err(|err| eyre!("docs for mise's own skill: {err}"))?;
+    // Not an error: the task that writes the index again builds mise first.
+    if let Some(stale) = agent_docs::stale_index(&pages) {
+        println!("cargo:warning={stale}");
+    }
+    // Watch each page, by the file or directory it is in below docs/. Watching
+    // docs/ itself would rebuild mise after every build of the site, which
+    // writes below docs/.vitepress. A new file or directory directly below
+    // docs/ is not among these, and the index stands in for it: it lists a
+    // page of every one of them (a test in crates/mise-agent-docs holds it to
+    // that), so adding one changes docs/public/llms.txt, which is watched.
+    let watched: std::collections::BTreeSet<&str> = pages
+        .iter()
+        .filter_map(|page| page.path.split('/').next())
+        .collect();
+    for name in watched {
+        if root.join("docs").join(name).exists() {
+            println!("cargo:rerun-if-changed=docs/{name}");
+        }
+    }
+    files.extend(
+        pages
+            .into_iter()
+            .map(|page| (format!("docs/{}", page.path), page.text)),
+    );
+
+    let mut archive = vec![];
+    for (path, text) in &files {
+        for bytes in [path.as_bytes(), text.as_bytes()] {
+            archive.extend(u32::try_from(bytes.len())?.to_le_bytes());
+            archive.extend(bytes);
+        }
+    }
+    // FNV-1a
+    let hash = archive
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+    println!("cargo:rustc-env=MISE_BUILTIN_SKILL_HASH={hash:016x}");
+
+    let out = PathBuf::from(env::var("OUT_DIR")?).join("builtin_skill.gz");
+    let mut gz = flate2::write::GzEncoder::new(vec![], flate2::Compression::best());
+    std::io::Write::write_all(&mut gz, &archive)?;
+    fs::write(out, gz.finish()?)?;
     Ok(())
 }
 

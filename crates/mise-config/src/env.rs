@@ -330,12 +330,81 @@ pub enum AgeFormat {
     Raw,
 }
 
+/// The table an [`EnvList`] is read from, so that errors can name it.
+#[derive(Clone, Copy)]
+enum Section {
+    Env,
+    Vars,
+}
+
+impl Section {
+    /// The error for a table that reads as having neither a value nor `required`. That is a
+    /// table of someone's own keys, since `name.key = ..` is an option of the variable `name`,
+    /// or one whose `value`, `default` or `age` could not be read.
+    fn no_value(self, name: &str, table: Option<&toml::Table>) -> String {
+        let (noun, section, a_noun, options): (_, _, _, &[&str]) = match self {
+            Section::Env => (
+                "Environment variable",
+                "env",
+                "an environment variable",
+                &["value", "default", "required", "age", "redact", "tools"],
+            ),
+            Section::Vars => (
+                "Var",
+                "vars",
+                "a var",
+                &[
+                    "value", "default", "required", "age", "prompt", "redact", "tools",
+                ],
+            ),
+        };
+        let code = |key: &str| format!("`{key}`");
+        let unread = ["value", "default", "age"]
+            .into_iter()
+            .find(|key| table.is_some_and(|table| table.contains_key(*key)));
+        if let Some(key) = unread {
+            return format!(
+                "{noun} '{name}' has `{key}` set to something mise cannot read. `value` takes a string, integer or boolean, `default` a string or integer, and `age` an encrypted string or a table with `value`."
+            );
+        }
+        let unknown: Vec<String> = table
+            .into_iter()
+            .flat_map(|table| table.keys())
+            .filter(|key| !options.contains(&key.as_str()))
+            .map(|key| code(key))
+            .collect();
+        if unknown.is_empty() {
+            return format!(
+                "{noun} '{name}' has no value. Either provide a value or set required=true to indicate it must be defined elsewhere."
+            );
+        }
+        let options: Vec<String> = options.iter().map(|key| code(key)).collect();
+        format!(
+            "{noun} '{name}' has no value, and mise does not read these keys of its table: {}. A table under `[{section}]` is {a_noun} and may only hold its options: {}. Data that only your scripts read belongs under `[_]`.",
+            unknown.join(", "),
+            options.join(", "),
+        )
+    }
+}
+
 impl<'de> de::Deserialize<'de> for EnvList {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: de::Deserializer<'de>,
     {
-        struct EnvManVisitor;
+        EnvList::from_section(deserializer, Section::Env)
+    }
+}
+
+impl EnvList {
+    fn from_section<'de, D>(
+        deserializer: D,
+        section: Section,
+    ) -> std::result::Result<Self, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        struct EnvManVisitor(Section);
 
         impl<'de> Visitor<'de> for EnvManVisitor {
             type Value = EnvList;
@@ -783,6 +852,7 @@ impl<'de> de::Deserialize<'de> for EnvList {
                                     "Environment variable '{key}' cannot be {kind}. Set it to a string, integer or boolean, or to a table with `value`, `default`, `required` or `age`."
                                 )));
                             }
+                            let table = raw_value.as_table().cloned();
                             let val_result = raw_value.try_into::<Val>().map_err(|e| {
                                 // `Val` is untagged, whose own error only says no shape matched.
                                 let e = e.to_string();
@@ -854,10 +924,9 @@ impl<'de> de::Deserialize<'de> for EnvList {
                                 Val::OptionsOnly { options } => {
                                     // No value provided - this creates a required variable that must be defined elsewhere
                                     if !options.required.is_required() {
-                                        return Err(serde::de::Error::custom(format!(
-                                            "Environment variable '{}' has no value. Either provide a value or set required=true to indicate it must be defined elsewhere.",
-                                            key
-                                        )));
+                                        return Err(serde::de::Error::custom(
+                                            self.0.no_value(&key, table.as_ref()),
+                                        ));
                                     }
                                     // For required variables without a value, we create a Required directive
                                     EnvDirective::Required(key, options)
@@ -874,7 +943,7 @@ impl<'de> de::Deserialize<'de> for EnvList {
             }
         }
 
-        deserializer.deserialize_map(EnvManVisitor)
+        deserializer.deserialize_map(EnvManVisitor(section))
     }
 }
 
@@ -893,7 +962,7 @@ where
     if contains_mise(&value) {
         return Err(de::Error::custom("`vars.mise` is not supported"));
     }
-    EnvList::deserialize(value).map_err(de::Error::custom)
+    EnvList::from_section(value, Section::Vars).map_err(de::Error::custom)
 }
 
 pub fn deserialize_root_env<'de, D>(deserializer: D) -> std::result::Result<EnvList, D::Error>
@@ -977,5 +1046,128 @@ mod schema_tests {
             .map(|field| field.to_string())
             .collect();
         assert_eq!(declared, read);
+    }
+}
+
+#[cfg(test)]
+mod no_value_tests {
+    use super::*;
+
+    #[derive(Debug, Deserialize)]
+    struct Config {
+        #[serde(default, deserialize_with = "deserialize_root_env")]
+        env: EnvList,
+        #[serde(default, deserialize_with = "deserialize_vars")]
+        vars: EnvList,
+    }
+
+    fn error(toml: &str) -> String {
+        toml::from_str::<Config>(toml).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn a_var_table_of_unknown_keys_is_reported_with_the_keys() {
+        let err = error(
+            r#"
+            [vars.claude]
+            model = "x"
+            effort = "high"
+        "#,
+        );
+        assert!(
+            err.contains(
+                "Var 'claude' has no value, and mise does not read these keys of its table: "
+            ),
+            "{err}"
+        );
+        assert!(err.contains("`model`") && err.contains("`effort`"), "{err}");
+        assert!(
+            err.contains(
+                "A table under `[vars]` is a var and may only hold its options: `value`, `default`, `required`, `age`, `prompt`, `redact`, `tools`."
+            ),
+            "{err}"
+        );
+        assert!(err.contains("belongs under `[_]`"), "{err}");
+    }
+
+    #[test]
+    fn an_env_table_of_unknown_keys_is_reported_with_the_keys() {
+        let err = error(
+            r#"
+            [env.claude]
+            model = "x"
+            tools = true
+            prompt = "which?"
+        "#,
+        );
+        assert!(
+            err.contains("Environment variable 'claude' has no value"),
+            "{err}"
+        );
+        // `prompt` is an option of a var only, and `tools` is one of both
+        assert!(
+            err.contains("keys of its table: `model`, `prompt`.")
+                || err.contains("keys of its table: `prompt`, `model`."),
+            "{err}"
+        );
+        assert!(
+            err.contains(
+                "A table under `[env]` is an environment variable and may only hold its options: `value`, `default`, `required`, `age`, `redact`, `tools`."
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_table_of_options_alone_only_says_it_has_no_value() {
+        for (toml, noun) in [
+            ("vars.FOO = { redact = true }", "Var"),
+            (
+                "env.FOO = { tools = true, required = false }",
+                "Environment variable",
+            ),
+            ("env.FOO = {}", "Environment variable"),
+        ] {
+            let err = error(toml);
+            assert!(
+                err.contains(&format!("{noun} 'FOO' has no value. Either")),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_that_cannot_be_read_is_not_blamed_on_other_keys() {
+        for (toml, start) in [
+            (
+                r#"vars.FOO = { value = 1.5, model = "x" }"#,
+                "Var 'FOO' has `value` set to something",
+            ),
+            (
+                "env.FOO = { default = [1] }",
+                "Environment variable 'FOO' has `default` set to something",
+            ),
+            (
+                "env.FOO = { age = 5 }",
+                "Environment variable 'FOO' has `age` set to something",
+            ),
+        ] {
+            let err = error(toml);
+            assert!(err.contains(start), "{err}");
+            assert!(!err.contains("has no value"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_required_table_needs_no_value() {
+        let config: Config = toml::from_str(
+            r#"
+            env.FOO = { required = true }
+            vars.BAR = { required = "set BAR", prompt = "BAR?" }
+        "#,
+        )
+        .unwrap();
+        assert!(matches!(config.env.0[..], [EnvDirective::Required(..)]));
+        assert!(matches!(config.vars.0[..], [EnvDirective::Required(..)]));
     }
 }

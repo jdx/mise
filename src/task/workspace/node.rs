@@ -66,7 +66,7 @@ struct TurboTask {
     depends_on: Option<Vec<String>>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 struct PnpmLockfile {
     importers: BTreeMap<String, Value>,
@@ -552,13 +552,17 @@ fn pnpm_affected_projects(
     let (Some(before), Some(after)) = (before, after) else {
         return Ok(all_projects);
     };
-    let (Ok(before), Ok(after)) = (
-        yaml::from_str::<PnpmLockfile>(before),
-        yaml::from_str::<PnpmLockfile>(after),
-    ) else {
+    let (Some((before_env, before)), Some((after_env, after))) =
+        (read_pnpm_lockfile(before), read_pnpm_lockfile(after))
+    else {
         return Ok(all_projects);
     };
-    if before.importers.is_empty() || after.importers.is_empty() || before.other != after.other {
+    // A new pnpm version or config dependency can change how any project builds.
+    if before_env != after_env
+        || before.importers.is_empty()
+        || after.importers.is_empty()
+        || before.other != after.other
+    {
         return Ok(all_projects);
     }
 
@@ -614,6 +618,22 @@ fn pnpm_affected_projects(
     Ok(affected)
 }
 
+/// Splits `pnpm-lock.yaml` into pnpm's env lockfile, if it has one, and the
+/// project lockfile. pnpm 11 and later can write the env lockfile, which locks
+/// pnpm itself and the config dependencies, as a first YAML document. `None`
+/// when the file does not parse or has no project lockfile.
+fn read_pnpm_lockfile(content: &str) -> Option<(Option<PnpmLockfile>, PnpmLockfile)> {
+    let mut documents = yaml::from_lockfile_str::<PnpmLockfile>(content).ok()?;
+    let project = documents.pop()?;
+    let env = documents.pop();
+    // Only an env lockfile has these keys, so here no project lockfile followed it.
+    let env_only = project.importers.values().any(|importer| {
+        importer.get("configDependencies").is_some()
+            || importer.get("packageManagerDependencies").is_some()
+    });
+    (documents.is_empty() && !env_only).then_some((env, project))
+}
+
 fn node_project_ids(graph: &WorkspaceProjectGraph) -> BTreeSet<ProjectId> {
     graph
         .projects()
@@ -635,7 +655,36 @@ fn package_node<'a>(
     lockfile: &'a PnpmLockfile,
     key: &str,
 ) -> (Option<&'a Value>, Option<&'a Value>) {
-    (lockfile.packages.get(key), lockfile.snapshots.get(key))
+    (package_metadata(lockfile, key), lockfile.snapshots.get(key))
+}
+
+/// The `packages` entry behind a package or snapshot key. pnpm v9 appends the
+/// resolved peers to snapshot keys (`foo@1.0.0(react@18.0.0)`) but keeps the
+/// integrity hash and other metadata under `foo@1.0.0`. Older lockfiles keep the
+/// suffix in `packages` too, so the exact key comes first.
+fn package_metadata<'a>(lockfile: &'a PnpmLockfile, mut key: &str) -> Option<&'a Value> {
+    loop {
+        if let Some(metadata) = lockfile.packages.get(key) {
+            return Some(metadata);
+        }
+        key = strip_trailing_group(key)?;
+    }
+}
+
+/// `key` without its last parenthesized group, which may itself nest groups.
+fn strip_trailing_group(key: &str) -> Option<&str> {
+    let mut depth = 0_usize;
+    for (index, byte) in key.bytes().enumerate().rev() {
+        match byte {
+            b')' => depth += 1,
+            b'(' => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+        if depth == 0 {
+            return (byte == b'(').then(|| &key[..index]);
+        }
+    }
+    None
 }
 
 fn reachable_packages(
@@ -687,7 +736,9 @@ fn resolve_package_keys(
     version: &str,
     available: &BTreeSet<String>,
 ) -> Result<Vec<String>> {
-    if ["link:", "workspace:", "file:"]
+    // A linked directory's dependencies are not in this lockfile. A `file:`
+    // one has a snapshot like any other package, so it is followed below.
+    if ["link:", "workspace:"]
         .iter()
         .any(|prefix| version.starts_with(prefix))
     {
@@ -704,18 +755,18 @@ fn resolve_package_keys(
             format!("/{name}/{version}"),
         ]);
     }
+    // A key is a candidate itself or the candidate with its peers in parentheses.
+    // Both are looked up by range: a scan of every key for every dependency takes
+    // minutes on a large lockfile.
     let packages = candidates
         .into_iter()
         .flat_map(|candidate| {
-            available
-                .iter()
-                .filter(move |package| {
-                    *package == &candidate
-                        || package
-                            .strip_prefix(&candidate)
-                            .is_some_and(|suffix| suffix.starts_with('('))
-                })
-                .cloned()
+            let exact = available.get(&candidate);
+            let prefix = format!("{candidate}(");
+            let with_peers = available
+                .range(prefix.clone()..)
+                .take_while(move |package| package.starts_with(&prefix));
+            exact.into_iter().chain(with_peers).cloned()
         })
         .collect::<BTreeSet<_>>();
     if !packages.is_empty() {
@@ -1332,6 +1383,49 @@ snapshots:
     }
 
     #[test]
+    fn pnpm_lockfile_changes_include_metadata_of_peer_qualified_snapshots() {
+        let temp = tempdir().unwrap();
+        let graph = pnpm_graph(temp.path());
+        // pnpm v9 keeps `resolution` under `name@version`, while the importer and
+        // the snapshot carry the peer suffix. A local path may contain
+        // parentheses of its own, which are not part of that suffix.
+        let before = r#"
+lockfileVersion: '9.0'
+importers:
+  packages/app:
+    dependencies:
+      foo: {specifier: 1.0.0, version: 1.0.0(peer@1.0.0(other@1.0.0))(more@1.0.0)}
+  packages/lib:
+    dependencies:
+      bar: {specifier: 1.0.0, version: 1.0.0}
+packages:
+  foo@1.0.0:
+    resolution: {integrity: sha512-oldFoo}
+  bar@1.0.0:
+    resolution: {integrity: sha512-oldBar}
+  local@file:vendor/(group)/local:
+    resolution: {type: directory, directory: vendor/old}
+snapshots:
+  foo@1.0.0(peer@1.0.0(other@1.0.0))(more@1.0.0): {}
+  bar@1.0.0:
+    dependencies:
+      local: local@file:vendor/(group)/local(peer@1.0.0)
+  local@file:vendor/(group)/local(peer@1.0.0): {}
+"#;
+
+        for (old, new, project) in [
+            ("sha512-oldFoo", "sha512-newFoo", "app"),
+            ("vendor/old", "vendor/new", "lib"),
+        ] {
+            assert_eq!(
+                affected_from_pnpm_lockfile(&graph, before, &before.replace(old, new)),
+                BTreeSet::from([ProjectId::new("node", project).unwrap()]),
+                "{old}"
+            );
+        }
+    }
+
+    #[test]
     fn ambiguous_pnpm_lockfile_changes_fall_back_to_all_node_projects() {
         let temp = tempdir().unwrap();
         let graph = pnpm_graph(temp.path());
@@ -1357,6 +1451,100 @@ importers:
             affected_from_pnpm_lockfile(&graph, "not: [valid", before),
             graph.projects().map(|project| project.id.clone()).collect()
         );
+    }
+
+    #[test]
+    fn pnpm_lockfile_changes_follow_file_dependencies() {
+        let temp = tempdir().unwrap();
+        let graph = pnpm_graph(temp.path());
+        let before = r#"
+lockfileVersion: '9.0'
+importers:
+  packages/app:
+    dependencies:
+      local: {specifier: file:../../vendor/local, version: file:vendor/local}
+  packages/lib: {}
+packages:
+  local@file:vendor/local: {}
+  transitive@1.0.0: {}
+snapshots:
+  local@file:vendor/local:
+    dependencies:
+      transitive: 1.0.0
+  transitive@1.0.0: {}
+"#;
+        let after = before
+            .replace("transitive: 1.0.0", "transitive: 2.0.0")
+            .replace("transitive@1.0.0", "transitive@2.0.0");
+
+        assert_eq!(
+            affected_from_pnpm_lockfile(&graph, before, &after),
+            BTreeSet::from([ProjectId::new("node", "app").unwrap()])
+        );
+    }
+
+    #[test]
+    fn pnpm_env_document_selects_every_project_only_when_it_changes() {
+        let temp = tempdir().unwrap();
+        let graph = pnpm_graph(temp.path());
+        let env = r#"---
+lockfileVersion: '9.0'
+importers:
+  .:
+    configDependencies: {}
+    packageManagerDependencies:
+      pnpm: {specifier: 12.0.0, version: 12.0.0}
+packages:
+  pnpm@12.0.0: {}
+snapshots:
+  pnpm@12.0.0: {}
+"#;
+        let project = r#"
+lockfileVersion: '9.0'
+importers:
+  packages/app:
+    dependencies:
+      foo: {specifier: ^1.0.0, version: 1.0.0}
+  packages/lib: {}
+packages:
+  foo@1.0.0: {}
+snapshots:
+  foo@1.0.0: {}
+"#;
+        let updated = project
+            .replace("^1.0.0, version: 1.0.0", "^2.0.0, version: 2.0.0")
+            .replace("foo@1.0.0", "foo@2.0.0");
+        let documents = |env: &str, project: &str| format!("{env}\n---\n{project}");
+        let before = documents(env, project);
+        let after = documents(env, &updated);
+        let app = BTreeSet::from([ProjectId::new("node", "app").unwrap()]);
+        let all = graph
+            .projects()
+            .map(|project| project.id.clone())
+            .collect::<BTreeSet<_>>();
+
+        assert_eq!(affected_from_pnpm_lockfile(&graph, &before, &after), app);
+        // A CRLF checkout of the same documents.
+        assert_eq!(
+            affected_from_pnpm_lockfile(&graph, &before, &after.replace('\n', "\r\n")),
+            app
+        );
+        // The pnpm version changed, or the env document came or went.
+        let new_env = env.replace("12.0.0", "12.1.0");
+        for changed in [
+            documents(&new_env, project),
+            documents(&new_env, &updated),
+            updated.clone(),
+            env.to_string(),
+        ] {
+            assert_eq!(
+                affected_from_pnpm_lockfile(&graph, &before, &changed),
+                all,
+                "{changed}"
+            );
+        }
+        // Without a project lockfile there is nothing to attribute.
+        assert_eq!(affected_from_pnpm_lockfile(&graph, env, &new_env), all);
     }
 
     #[test]

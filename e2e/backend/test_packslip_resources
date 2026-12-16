@@ -287,8 +287,9 @@ fi
 cd ../project-1.0.0
 mv ../1.0.0/skill/SKILL.md ../1.0.0/skill/SKILL.md.gone
 assert_contains "mise skills ls 2>&1" "declares a skill probe that is not installed"
-assert_contains "mise skills ls 2>&1" "the active tools declare skills, but none are installed"
-assert "mise skills ls --json 2>/dev/null" "[]"
+# (without mise's own skill, which would otherwise be the one row listed)
+assert_contains "MISE_SKILLS_BUILTIN=0 mise skills ls 2>&1" "the active tools declare skills, but none are installed"
+assert "MISE_SKILLS_BUILTIN=0 mise skills ls --json 2>/dev/null" "[]"
 assert_contains "mise skills sync --dir ../skills 2>&1" "declares a skill probe that is not installed"
 # The setting that kept it off disk is the reason worth naming.
 assert_contains "env MISE_SKILLS_FETCH=0 mise skills ls 2>&1" "skills.fetch is off"

@@ -4,6 +4,7 @@ members = [
   "crates/mise-cache-core",
   "crates/mise-tls",
   "crates/mise-brew-relocation",
+  "crates/mise-agent-docs",
   "crates/mise-agent-env",
   "crates/mise-brew-metadata",
   "crates/mise-bootstrap",
@@ -41,13 +42,20 @@ include = [
   "/LICENSE",
   "/README.md",
   "/build.rs",
-  "/build/*.rs",
+  "/build/**/*.rs",
   "/completions/*",
+  # build.rs packs the docs into mise's own skill (build/agent_docs)
+  "/docs/**/*.md",
+  "!/docs/.vitepress/**",
+  "!/docs/node_modules/**",
+  "/docs/public/llms.txt",
   "/docs/public/apple-touch-icon.png",
   "/docs/public/android-chrome-512x512.png",
   "/minisign.pub",
   "/registry/*.toml",
   "/schema/mise.json",
+  "/settings.toml",
+  "/skills/**/*.md",
   "/zipsign.pub",
   "/src/**/*.rs",
   "/src/enclave/macos.swift",
@@ -328,6 +336,7 @@ aqua-registry = { path = "crates/aqua-registry" }
 built = { version = "0.9", features = ["jiff"] }
 cfg_aliases = "0.2"
 eyre = "0.6"
+flate2 = "1"
 phf_codegen = "0.14"
 regex = "1"
 semver = "1"

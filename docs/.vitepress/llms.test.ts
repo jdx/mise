@@ -1,148 +1,87 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { test } from "node:test";
-import { description } from "./llms.ts";
+import { description, index, markdownUrl } from "./llms.ts";
 
-function summary(markdown: string): string | undefined {
-  const dir = mkdtempSync(join(tmpdir(), "mise-llms-"));
-  try {
-    const file = join(dir, "guide.md");
-    writeFileSync(file, markdown);
-    return description(file);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-}
+test("the description is the whole frontmatter value", () => {
+  const long = `Install tools ${"and more tools ".repeat(30)}for a project.`;
+  assert.equal(
+    description(`---\ndescription: "${long}"\n---\n\n# Guide\n\nLead.\n`),
+    long,
+  );
+});
 
-test("skips fenced code before the lead paragraph", () => {
-  for (const [fence, indent, eol] of [
-    ["```", "", "\n"],
-    ["~~~", "", "\n"],
-    ["````", "  ", "\n"],
-    ["~~~~", "   ", "\r\n"],
+test("a description can be quoted either way, or not at all", () => {
+  for (const [written, expected] of [
+    [`"Use \\"mise.toml\\" for a project."`, `Use "mise.toml" for a project.`],
+    [`'It''s the project''s config.'`, "It's the project's config."],
+    ["Plain text: with a colon.", "Plain text: with a colon."],
   ]) {
     assert.equal(
-      summary(
-        `# Guide\n\n${indent}${fence}toml\n[tools]\nnode = "24"\n\n# Example heading\n${indent}${fence}\n\nInstall tools for your project.\n`.replaceAll(
-          "\n",
-          eol,
-        ),
+      description(
+        `---\r\noutline: [2, 3]\r\ndescription: ${written}\r\n---\r\n\r\n# Guide\r\n`,
       ),
-      "Install tools for your project.",
+      expected,
     );
   }
 });
 
-test("only a matching fence of sufficient length closes a code block", () => {
+test("a page without a description has none", () => {
+  assert.equal(description("# Guide\n\nLead paragraph.\n"), undefined);
+  assert.equal(description("---\noutline: 2\n---\n\n# Guide\n"), undefined);
+  // The word in the body is not frontmatter.
   assert.equal(
-    summary(
-      "# Guide\n\n````markdown\n```sh\nexample\n```\n~~~\nstill code\n`````\n\nThe actual summary.\n",
-    ),
-    "The actual summary.",
+    description("---\noutline: 2\n---\n\ndescription: not this\n"),
+    undefined,
   );
 });
 
-test("headings inside fenced code do not start a page summary", () => {
+test("a page's link is its Markdown file", () => {
+  assert.equal(markdownUrl("/demo"), "https://mise.jdx.dev/demo.md");
   assert.equal(
-    summary(
-      "```markdown\n# Fake heading\nFake summary.\n```\n\n# Guide\n\nReal summary.\n",
-    ),
-    "Real summary.",
+    markdownUrl("/dev-tools/"),
+    "https://mise.jdx.dev/dev-tools/index.md",
+  );
+  assert.equal(
+    markdownUrl("/dev-tools/backends/aqua"),
+    "https://mise.jdx.dev/dev-tools/backends/aqua.md",
   );
 });
 
-test("a code block ends a prose paragraph even without a blank line", () => {
-  assert.equal(
-    summary("# Guide\n\nInstall tools.\n```sh\nmise install\n```\n"),
-    "Install tools.",
+test("the index lists the CLI overview in place of every command page", () => {
+  const out = index(
+    [
+      {
+        text: "Tasks",
+        link: "/tasks/",
+        items: [{ text: "TOML tasks", link: "/tasks/toml-tasks" }],
+      },
+      { text: "Elsewhere", items: [{ text: "GitHub", link: "https://x.y" }] },
+      {
+        text: "CLI reference",
+        items: [
+          { text: "CLI overview", link: "/cli/" },
+          {
+            text: "mise tasks",
+            link: "/cli/tasks",
+            items: [{ text: "mise tasks add", link: "/cli/tasks/add" }],
+          },
+        ],
+      },
+    ],
+    { name: "mise", tagline: "One CLI" },
+    (link) => `About ${link}.`,
   );
-});
-
-test("a page containing only code has no prose summary", () => {
-  assert.equal(summary("# Guide\n\n```sh\nmise install\n```\n"), undefined);
-  assert.equal(summary("# Guide\n\n```sh\nmise install\n"), undefined);
-});
-
-test("GitHub alert markers are not part of the summary", () => {
-  for (const alert of ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION"]) {
-    assert.equal(
-      summary(
-        `# Guide\n\n> [!${alert}]\n> A useful warning.\n> More detail.\n`,
-      ),
-      "A useful warning. More detail.",
-    );
-  }
-});
-
-test("skips fenced code inside blockquotes before the lead paragraph", () => {
-  for (const fence of ["```", "~~~"]) {
-    for (const prefix of ["> ", "  > ", ">   "]) {
-      assert.equal(
-        summary(
-          `# Guide\n\n${prefix}${fence}sh\n${prefix}mise install\n${prefix}\n${prefix}# Example heading\n${prefix}${fence}\n\nInstall tools for your project.\n`,
-        ),
-        "Install tools for your project.",
-      );
-    }
-  }
-});
-
-test("skips an alert's fenced example before its warning text", () => {
   assert.equal(
-    summary(
-      "# Guide\n\n> [!WARNING]\n> ```sh\n> mise install\n> ```\n>\n> A useful warning.\n> More detail.\n",
-    ),
-    "A useful warning. More detail.",
+    out.slice(out.indexOf("## ")),
+    `## Tasks
+
+- [Tasks](https://mise.jdx.dev/tasks/index.md): About /tasks/.
+- [TOML tasks](https://mise.jdx.dev/tasks/toml-tasks.md): About /tasks/toml-tasks.
+
+## CLI reference
+
+- [CLI overview](https://mise.jdx.dev/cli/index.md): About /cli/. Each of the 2 commands and subcommands has a page it links to, such as [mise tasks](https://mise.jdx.dev/cli/tasks.md).
+`,
   );
-});
-
-test("a quoted fence inside an ordinary code block does not close it", () => {
-  for (const fence of ["```", "~~~"]) {
-    assert.equal(
-      summary(
-        `# Guide\n\n${fence}markdown\n> ${fence}\nFake summary.\n${fence}\n\nReal summary.\n`,
-      ),
-      "Real summary.",
-    );
-  }
-});
-
-test("an unclosed quoted fence ends with its blockquote", () => {
-  for (const fence of ["```", "~~~"]) {
-    assert.equal(
-      summary(`# Guide\n\n> ${fence}sh\n> mise install\nReal summary.\n`),
-      "Real summary.",
-    );
-  }
-});
-
-test("reprocesses an unquoted fence after an unclosed quoted example", () => {
-  for (const fence of ["```", "~~~"]) {
-    for (const separator of ["", "\n"]) {
-      assert.equal(
-        summary(
-          `# Guide\n\n> ${fence}sh\n> mise install\n${separator}${fence}\nnot a summary\n${fence}\n\nReal summary.\n`,
-        ),
-        "Real summary.",
-      );
-    }
-  }
-});
-
-test("a quoted fence ends a blockquote summary", () => {
-  assert.equal(
-    summary("# Guide\n\n> Install tools.\n> ```sh\n> mise install\n> ```\n"),
-    "Install tools.",
-  );
-});
-
-test("keeps prose, code identifiers, and blockquote summaries", () => {
-  assert.equal(
-    summary(
-      "---\r\ndescription: metadata\r\n---\r\n\r\n# Guide\r\n\r\n> Use `[bootstrap.packages]` to install **host packages**.\r\n> Keep snake_case intact.\r\n\r\nOther prose.\r\n",
-    ),
-    "Use [bootstrap.packages] to install host packages. Keep snake_case intact.",
-  );
+  assert.ok(out.startsWith("# mise\n\n> One CLI\n\n"));
 });

@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+
+# A monorepo task's enable_tools can name a tool by a [tool_alias] of its own
+# config hierarchy, which the root config does not have: one of its own
+# config file, or one a parent config in the hierarchy defines.
+export MISE_EXPERIMENTAL=1
+
+cat <<'TOML' >mise.toml
+monorepo_root = true
+
+[monorepo]
+config_roots = ["projects/group/*"]
+
+# The task's hierarchy gives this name another tool, and its alias wins.
+[tool_alias]
+pick = "dummy"
+TOML
+
+mkdir -p projects/group/app
+cat <<'TOML' >projects/group/mise.toml
+[tool_alias]
+parenttiny = "vfox:jdx/vfox-tiny"
+TOML
+
+cat <<'TOML' >projects/group/app/mise.toml
+[tool_alias]
+tinytool = "vfox:jdx/vfox-tiny"
+pick = "vfox:jdx/vfox-tiny"
+
+[tools]
+"vfox:jdx/vfox-tiny" = "1"
+dummy = "1.0.0"
+
+[tasks.own]
+enable_tools = ["tinytool"]
+run = '''
+printf 'tiny:%s\n' "$(command -v rtx-tiny >/dev/null && echo on-path || echo off-path)"
+printf 'dummy:%s\n' "$(command -v dummy >/dev/null && echo on-path || echo off-path)"
+'''
+
+[tasks.parent]
+enable_tools = ["parenttiny"]
+run = '''
+printf 'tiny:%s\n' "$(command -v rtx-tiny >/dev/null && echo on-path || echo off-path)"
+printf 'dummy:%s\n' "$(command -v dummy >/dev/null && echo on-path || echo off-path)"
+'''
+
+[tasks.pick]
+enable_tools = ["pick"]
+run = '''
+printf 'tiny:%s\n' "$(command -v rtx-tiny >/dev/null && echo on-path || echo off-path)"
+printf 'dummy:%s\n' "$(command -v dummy >/dev/null && echo on-path || echo off-path)"
+'''
+TOML
+
+mise --cd projects/group/app install
+
+# Assertions read the output from the environment: it holds quotes.
+export output
+for task in own parent pick; do
+  output="$(mise run "//projects/group/app:$task" 2>&1)"
+  assert_contains "printenv output" "tiny:on-path"
+  assert_contains "printenv output" "dummy:off-path"
+  assert_not_contains "printenv output" "matches none of the tools"
+done

@@ -803,6 +803,9 @@ pub async fn apply(
             return Ok(None);
         }
     }
+    // one of these may be the history watcher, which must not wait for the
+    // operation this apply is part of before it exits
+    let _stopping = (!dry_run).then(crate::history::watch::stop::announce);
     // A service whose restart waits for its `restart_when` check is applied
     // after the others, as soon as its check passes.
     let mut gated = vec![];
@@ -859,7 +862,7 @@ enum Restart {
 
 async fn apply_one(request: &UserServiceRequest, restart: Restart, dry_run: bool) -> Result<()> {
     if request.state == ServiceState::Absent {
-        remove_named(&request.name, dry_run).await?;
+        remove_installed(&request.name, dry_run).await?;
         return Ok(());
     }
     if cfg!(target_os = "linux") {
@@ -884,6 +887,12 @@ async fn apply_one(request: &UserServiceRequest, restart: Restart, dry_run: bool
 /// Remove the installed definition for `name`, declared or not. Returns
 /// whether one existed.
 pub async fn remove_named(name: &str, dry_run: bool) -> Result<bool> {
+    // the service may be the history watcher: see `apply`
+    let _stopping = (!dry_run).then(crate::history::watch::stop::announce);
+    remove_installed(name, dry_run).await
+}
+
+async fn remove_installed(name: &str, dry_run: bool) -> Result<bool> {
     if !valid_name(name) {
         bail!("user service name '{name}' must contain only letters, numbers, '.', '_', or '-'");
     }

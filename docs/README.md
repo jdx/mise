@@ -136,8 +136,9 @@ line. The test does not find messages that are missing from the page.
 - Write `mise` in lowercase, even at the start of a sentence, and use sentence
   case for headings.
 - Give every page a frontmatter `description`: one sentence of 50 to 160
-  characters that starts with a verb. The paragraph under the H1 becomes the
-  page's summary in `llms.txt`, so make it a complete statement on its own.
+  characters that starts with a verb. It is the page's summary in `llms.txt`
+  and in the index of mise's own skill, so make it a complete statement on its
+  own.
 - Say each fact once, where it belongs, and link to it from other pages.
 - Cut throat-clearing openers ("This page explains"), recap sections, history
   asides about what an option used to do, filler ("Note that", "simply"), and
@@ -150,8 +151,9 @@ line. The test does not find messages that are missing from the page.
 ## Generated content
 
 Never edit generated files: `docs/cli/`, `mise.usage.kdl`, `man/`,
-`schema/*.json`, and `docs/public/llms.txt`. Check for a generated-file comment
-before editing any reference page.
+`schema/*.json`, `docs/public/llms.txt`, and the `mise.toml` reference under
+`docs/public/configuration/`. Check for a generated-file comment before editing
+any reference page.
 
 Each CLI page in `docs/cli/` combines three sources:
 
@@ -171,10 +173,35 @@ in [AGENTS.md](https://github.com/jdx/mise/blob/main/AGENTS.md). The settings
 page renders `settings.toml` when the site builds. Review generated diffs and
 keep unrelated changes out of the patch.
 
-Rebuild the LLM index with `mise run render:llms` after changing page titles,
-introductory content, or the page list. It writes `docs/public/llms.txt` from the
-source pages; do not maintain that index by hand. Regenerate it after rebasing
-so it reflects the pages on the PR's base.
+Rebuild the LLM index with `mise run render:llms` after changing a page's title
+or `description`, or the page list. It writes `docs/public/llms.txt` from the
+sidebar and each page's `description`; do not maintain that index by hand.
+Regenerate it after rebasing so it reflects the pages on the PR's base. The same
+task writes the `mise.toml` reference as Markdown from `schema/mise.json`.
+
+## Pages as Markdown
+
+Every page is also published as Markdown, at its address with `.md` in place of
+`.html`, and packed into the `mise` skill that the binary carries (see
+[The mise skill](/agents.html#mise-skill)). `build/agent_docs/` writes both from
+the page's source: it drops frontmatter, scripts, and comments, turns `:::`
+containers into alerts, writes `<Settings>` out from `settings.toml`, and
+rewrites links to other pages as relative `.md` paths. A heading keeps the id
+that links to it use, as an `<a id>` line above it where a Markdown reader would
+make a different id from its text. An image beside a page is linked at its file
+in the repository, since the site serves it under a hashed name.
+
+It fails on a Vue component or a container it has no Markdown form for. When a
+page needs a new one, add its form to `build/agent_docs/page.rs` in the same
+change, then check the result:
+
+```sh
+cargo test -p mise-agent-docs
+cargo run -p mise-agent-docs -- /tmp/mise-docs
+```
+
+The second command writes every page to the directory you name, where you can
+read what an agent gets.
 
 ## Review a documentation change
 

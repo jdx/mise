@@ -700,15 +700,16 @@ mod tests {
         // another thread, so the held flock is a separate open file
         std::thread::scope(|s| {
             s.spawn(|| {
-                let started = Instant::now();
-                let mut runs: Vec<_> = (0..10)
+                let mut runs: Vec<_> = (0..100)
                     .map(|i| run("build", i, 1, RunStatus::Cancelled))
                     .collect();
                 // a run of another task, whose lock is free, comes after the held ones
-                runs.push(run("test", 20, 1, RunStatus::Cancelled));
-                // one budget for all ten, not 200ms each
+                runs.push(run("test", 200, 1, RunStatus::Cancelled));
+                let started = Instant::now();
                 history.record_cancelled(runs, Duration::from_millis(200));
-                assert!(started.elapsed() < Duration::from_secs(1));
+                // One budget for all hundred, not 200ms each, which would take 20s. The
+                // bound is far from both so that a loaded machine does not fail the test.
+                assert!(started.elapsed() < Duration::from_secs(10));
             });
         });
         assert!(history.runs(Some("build")).unwrap().is_empty());

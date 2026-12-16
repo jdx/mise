@@ -41,4 +41,9 @@ pub struct SecretOptionsTomlConfig {
     /// accept an empty value; empty values are rejected by default
     #[serde(default)]
     pub allow_empty: bool,
+    /// name of a fnox secret to fetch with `fnox get` when the environment variable is unset, or is
+    /// empty without `allow_empty`; fnox runs only when a template needs the value
+    pub fnox: Option<String>,
+    /// fnox profile for `fnox`; defaults to FNOX_PROFILE, then "default"
+    pub fnox_profile: Option<String>,
 }

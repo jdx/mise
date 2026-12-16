@@ -286,8 +286,10 @@ mise selects:
   last case is how a uv workspace root without a `[project]` table behaves: uv
   installs its `[dependency-groups]` into the environment every member shares,
   so a change to one of those packages selects every uv project. Declare a
-  group in the members that use it to have it select only them. Other
-  lockfiles count as ordinary files;
+  group in the members that use it to have it select only them. pnpm 11 and
+  later can write `pnpm-lock.yaml` as two YAML documents, the first locking
+  pnpm itself and the config dependencies: a change to that one selects every
+  Node project. Other lockfiles count as ordinary files;
 - every project that depends on a selected project, directly or through others.
 
 Then mise runs the matching tasks in those projects. Their dependencies run as
