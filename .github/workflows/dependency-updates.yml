@@ -4,10 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       scope:
-        description: Update groups to preview
+        description: Update groups
         type: choice
         options: [all, daily, weekly, ci]
         default: all
+      publish:
+        description: Publish pull requests for these groups
+        type: boolean
+        default: false
   schedule:
     # Tuesday includes the daily groups. Keep the run in the Chicago morning.
     - cron: "21 13 * * 2"
@@ -94,4 +98,11 @@ jobs:
           name: dependency-patches
           path: ${{ runner.temp }}/updates
       - name: Verify patches against main
+        if: github.event_name == 'workflow_dispatch' && !inputs.publish
         run: python3 -B scripts/upgrades/publish.py "$RUNNER_TEMP/updates" --preview
+
+      - name: Publish dependency pull requests
+        if: github.event_name == 'schedule' || inputs.publish
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: python3 -B scripts/upgrades/publish.py "$RUNNER_TEMP/updates"
