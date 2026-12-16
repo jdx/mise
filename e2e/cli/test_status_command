@@ -117,3 +117,14 @@ echo '[tools]' >linked/mise.toml
   assert_contains "mise status" "via_link  skipped, it is reached through a symlink"
   assert_contains "mise status" "Replace the link"
 )
+
+# A request that resolves only from a cache, such as dotnet `lts`, is still listed
+# when the cache is empty, since `mise status` never fetches.
+mkdir -p dotnet_lts
+echo '[tools]' >dotnet_lts/mise.toml
+echo 'dotnet = "lts"' >>dotnet_lts/mise.toml
+(
+  cd dotnet_lts || exit 1
+  assert_contains "mise status 2>/dev/null" "dotnet  lts  not resolved offline"
+  assert "mise status --json 2>/dev/null | jq -c '.tools[] | select(.name == \"dotnet\") | [.request, .resolved, .installed]'" '["lts",false,false]'
+)

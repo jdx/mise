@@ -11,7 +11,7 @@ use crate::config::config_file::config_trust_root;
 use crate::config::{self, Config};
 use crate::errors::Untrusted;
 use crate::file::display_path;
-use crate::toolset::{ResolveOptions, ToolsetBuilder};
+use crate::toolset::{ResolveOptions, ToolRequest, ToolsetBuilder};
 use crate::version::VERSION_PLAIN;
 use mise_config::env::EnvDirective;
 
@@ -79,6 +79,28 @@ struct ToolStatus {
     source: String,
     /// Whether the request comes from a global config file
     global: bool,
+    /// False when the request could not be resolved to a version from what is installed or
+    /// cached; `version` is then the request
+    resolved: bool,
+}
+
+impl ToolStatus {
+    fn new(request: &ToolRequest, version: Option<&String>) -> Self {
+        Self {
+            name: request.ba().short.clone(),
+            request: request.version(),
+            version: version.cloned().unwrap_or_else(|| request.version()),
+            installed: false,
+            source: request.source().to_string(),
+            // A version from `MISE_NODE_VERSION` or the command line has no file; it overrides
+            // the project, so it is shown with the project's tools.
+            global: request
+                .source()
+                .path()
+                .is_some_and(config::is_global_config),
+            resolved: version.is_some(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -134,24 +156,26 @@ async fn report(config: &Arc<Config>) -> Result<Report> {
         })
         .build(config)
         .await?;
-    let tools = ts
-        .list_current_versions()
-        .into_iter()
-        .map(|(backend, tv)| ToolStatus {
-            installed: backend.is_version_installed(config, &tv, true),
-            // A version from `MISE_NODE_VERSION` or the command line has no file; it overrides
-            // the project, so it is shown with the project's tools.
-            global: tv
-                .request
-                .source()
-                .path()
-                .is_some_and(config::is_global_config),
-            name: tv.ba().short.clone(),
-            request: tv.request.version(),
-            source: tv.request.source().to_string(),
-            version: tv.version.clone(),
-        })
-        .collect();
+    let mut tools = vec![];
+    for (backend, tvl) in ts.list_versions_by_plugin() {
+        let resolved = tvl
+            .os_supported_versions()
+            .map(|tv| ToolStatus {
+                installed: backend.is_version_installed(config, tv, true),
+                ..ToolStatus::new(&tv.request, Some(&tv.version))
+            })
+            .collect_vec();
+        if resolved.is_empty() {
+            // Offline, a request such as dotnet `lts` resolves only from a cache; without one
+            // it is still the project's, so it is listed as requested.
+            tools.extend(
+                tvl.os_supported_requests()
+                    .map(|tr| ToolStatus::new(tr, None)),
+            );
+        } else {
+            tools.extend(resolved);
+        }
+    }
 
     let (tasks, tasks_error) = match config.tasks().await {
         Ok(tasks) => (
@@ -360,7 +384,12 @@ fn print_report(report: &Report) -> Result<()> {
         } else {
             format!(" (requested {})", tool.request)
         };
-        let state = if tool.installed {
+        let state = if !tool.resolved {
+            format!(
+                "  {}",
+                style("not resolved offline; `mise install` resolves it").yellow()
+            )
+        } else if tool.installed {
             String::new()
         } else {
             format!("  {}", style("missing").yellow())
