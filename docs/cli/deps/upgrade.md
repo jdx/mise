@@ -17,7 +17,7 @@ Select github-actions explicitly to update workflow references with
 jactionlint. Existing actions.lock files also require gh-actions-lock.
 Configure additional providers with [deps.&lt;name>.upgrade] in mise.toml.
 Looks for each manifest and lockfile together in the current directory.
-Cargo and uv run in the mise environment. The npm provider uses embedded
+Bundler, Cargo and uv run in the mise environment. The npm provider uses embedded
 aube for npm, pnpm, Bun, Yarn and aube lockfiles. No external JavaScript
 package manager is required. This does not install packages or upgrade tools.
 
@@ -34,7 +34,7 @@ make it unreadable by older clients such as npm 6.
 - **`--bump`** — Raise requirements, advance Docker tags or allow major GitHub Actions updates
 
   Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and complex ranges.
-- **`--package <NAME>`** — Select a package for a planner, --bump or a Cargo lockfile update (repeatable)
+- **`--package <NAME>`** — Select packages for Bundler, Cargo, planners or --bump (repeatable)
 - **`--exclude-path <PATH>`** — Skip this project-relative file or directory with docker (repeatable)
 - **`--exclude-package <NAME>`** — Skip a named GitHub Action or Docker image (repeatable)
 - **`--age-exclude <NAME>`** — Exempt a crate, GitHub Actions repository or Docker image from --minimum-release-age (repeatable)

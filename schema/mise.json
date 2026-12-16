@@ -7623,7 +7623,12 @@
           }
         },
         "bundler": {
-          "$ref": "#/$defs/deps_provider"
+          "type": "object",
+          "$ref": "#/$defs/deps_provider",
+          "unevaluatedProperties": false,
+          "properties": {
+            "upgrade": false
+          }
         },
         "composer": {
           "$ref": "#/$defs/deps_provider"

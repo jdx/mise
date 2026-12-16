@@ -340,11 +340,11 @@ uncommitted changes to tracked files, and refuses untracked config files and
 lockfiles, which it would otherwise commit whole.
 
 To include [project dependencies](/dev-tools/deps.html#upgrade), add
-`--deps`. After the tool upgrade, mise refreshes existing Cargo, npm and uv
+`--deps`. After the tool upgrade, mise refreshes existing Bundler, Cargo, npm and uv
 lockfiles in the current directory. The npm provider uses embedded aube for
 npm, pnpm, Bun, Yarn and aube lockfiles. Git must track the
 lockfiles, root and workspace member manifests, local Cargo, Node and uv
-dependency manifests, and project Cargo and uv config files. Cargo config
+dependency manifests, root gemspecs, and project Bundler, Cargo and uv config files. Cargo config
 includes must also be tracked. Remove local Cargo patches and source
 overrides outside these tracked inputs before updating. PR mode does not
 support Cargo directory sources or local registries. Unset `UV_CONFIG_FILE`

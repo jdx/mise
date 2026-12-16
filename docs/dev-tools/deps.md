@@ -379,15 +379,16 @@ the other providers, run the package manager directly, for example
 
 Run `mise deps upgrade` in the directory that owns the lockfiles. It finds
 each pair below, even without a `[deps]` entry, and runs the package manager
-in the mise environment. Install Cargo and uv first if you use them. By default, each manager
+in the mise environment. Install Bundler, Cargo and uv first if you use them. By default, each manager
 chooses versions within the existing manifest ranges using its own release
 age policy.
 
-| Provider | Manifest         | Lockfile                                 | Update              |
-| -------- | ---------------- | ---------------------------------------- | ------------------- |
-| `cargo`  | `Cargo.toml`     | `Cargo.lock`                             | `cargo update`      |
-| `npm`    | `package.json`   | First matching JavaScript lockfile below | Embedded aube       |
-| `uv`     | `pyproject.toml` | `uv.lock`                                | `uv lock --upgrade` |
+| Provider  | Manifest         | Lockfile                                 | Update                 |
+| --------- | ---------------- | ---------------------------------------- | ---------------------- |
+| `bundler` | `Gemfile`        | `Gemfile.lock`                           | `bundle lock --update` |
+| `cargo`   | `Cargo.toml`     | `Cargo.lock`                             | `cargo update`         |
+| `npm`     | `package.json`   | First matching JavaScript lockfile below | Embedded aube          |
+| `uv`      | `pyproject.toml` | `uv.lock`                                | `uv lock --upgrade`    |
 
 The `npm` provider uses the copy of aube bundled with mise. It updates the
 first existing lockfile in this order and leaves any others alone.
@@ -413,6 +414,17 @@ mise deps upgrade npm        # update only the JavaScript lockfile
 mise deps upgrade uv         # update only uv.lock
 mise deps upgrade            # update all detected lockfiles
 ```
+
+### Ruby gems
+
+Run `mise deps upgrade bundler` to refresh `Gemfile.lock` without installing
+gems or editing `Gemfile`. To update specific gems and their dependencies,
+use `mise deps upgrade bundler --package rake --package rack`.
+
+An explicit release cutoff requires Bundler with `bundle lock --cooldown`.
+Mise rounds the wait up to whole days. Bundler decides which sources the
+cooldown covers. The Gemfile and gemspecs are executable Ruby, so only run
+upgrades in projects you trust.
 
 ### Raise version requirements
 
