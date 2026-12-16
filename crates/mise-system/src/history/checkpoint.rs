@@ -166,10 +166,21 @@ pub struct Store {
     repo: Option<HistoryRepo>,
     unavailable: Option<String>,
     machine: Machine,
+    durability: store::Durability,
 }
 
 impl Store {
     pub(crate) fn open_in(state_dir: &Path) -> Result<Self> {
+        Self::open_with(state_dir, store::Durability::Durable)
+    }
+
+    /// Opens a store in a temporary directory that is deleted with it. Its
+    /// index rebuilds sync nothing: no one reads this store after a crash.
+    pub(crate) fn open_scratch_in(state_dir: &Path) -> Result<Self> {
+        Self::open_with(state_dir, store::Durability::Scratch)
+    }
+
+    fn open_with(state_dir: &Path, durability: store::Durability) -> Result<Self> {
         store::ensure_store_dir_in(state_dir)?;
         let machine = store::machine();
         // A repository is created only under the store lock: a missing one
@@ -192,6 +203,7 @@ impl Store {
             repo,
             unavailable,
             machine,
+            durability,
         };
         super::purge::recover_interrupted(&store)?;
         super::convert::recover_interrupted(&store)?;
@@ -1345,7 +1357,7 @@ impl Store {
             }
         }
         let gix = repo.gix()?;
-        let mut caches = store::CacheBatch::new(&self.state_dir);
+        let mut caches = store::CacheBatch::new(&self.state_dir, self.durability);
         for (commit, annotation) in commits {
             // Annotation commits remain in Git ancestry, but are not new file
             // checkpoints and must not move `latest` in the history browser.
@@ -1369,7 +1381,6 @@ impl Store {
             let id = existing.by_uuid(&commit).map(|entry| entry.id);
             entries.push((id, checkpoint, commit));
         }
-        caches.finish()?;
         let mut next_id = existing.next_id.max(1);
         let mut index = Index {
             next_id,
@@ -1390,7 +1401,7 @@ impl Store {
             });
         }
         index.next_id = next_id.max(index.entries.iter().map(|e| e.id + 1).max().unwrap_or(1));
-        store::write_index_in(&self.state_dir, &index)?;
+        caches.finish(&index)?;
         Ok(index)
     }
 }

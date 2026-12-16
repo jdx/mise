@@ -81,12 +81,14 @@ struct HistoryReplacement {
 /// Snapshot only the state needed for planning while its writers are locked.
 /// All fetches, reconciliation, and preview status writes then target this
 /// private store, so cancellation never needs to roll back live bookkeeping.
+/// It is opened as a scratch store: it goes with its directory, so rebuilding
+/// its index waits for no disk.
 fn preview_store(store: &Store) -> Result<(tempfile::TempDir, Store)> {
     let _sync = run::lock(store)?;
     let _capture = store.lock()?;
     let temp = tempfile::tempdir()?;
     hstore::ensure_store_dir_in(temp.path())?;
-    let preview = Store::open_in(temp.path())?;
+    let preview = Store::open_scratch_in(temp.path())?;
     let source = store
         .repo()
         .ok_or_else(|| eyre::eyre!("preview requires git"))?;
@@ -102,7 +104,7 @@ fn preview_store(store: &Store) -> Result<(tempfile::TempDir, Store)> {
         .wrap_err("could not snapshot the local history repository for preview")?;
     run::write_status(temp.path(), &run::read_status(store.state_dir())?)?;
     // Reopen to rebuild the derived history index from the copied commits.
-    let preview = Store::open_in(temp.path())?;
+    let preview = Store::open_scratch_in(temp.path())?;
     Ok((temp, preview))
 }
 

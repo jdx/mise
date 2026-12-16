@@ -1364,35 +1364,72 @@ fn write_json_if_changed<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     write_json_text(path, value, true, true).map(|_| ())
 }
 
+/// Whether what a store derives from its repository has to survive a crash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Durability {
+    /// The store under the state directory.
+    Durable,
+    /// A store in a temporary directory that is deleted with it, such as the
+    /// one an adoption previews in: nothing reads it after a crash, so an
+    /// index rebuild there syncs nothing.
+    Scratch,
+}
+
 /// The cache records an index rebuild writes, made durable together.
 ///
 /// **A rebuild over newly fetched history writes two records per commit,
-/// and syncing each one cost a journal commit apiece:** about 18ms on
-/// ext4, so 37ms a commit, against 1.5ms to read the commit itself. A pull
-/// that fetched thousands of checkpoints spent minutes here. Each record is
-/// still renamed into place whole, so a crash never leaves a torn one, and
-/// [`Self::finish`] syncs the batch before the index that names them is
-/// written. That needs `syncfs`, which only Linux has: elsewhere nothing
-/// flushes a batch, so each record is synced as it is written.
+/// and syncing each one as it was written cost a journal commit apiece:**
+/// about 18ms on ext4, so 37ms a commit, against 1.5ms to read the commit
+/// itself. A pull that fetched thousands of checkpoints spent minutes here.
+/// Each record is still renamed into place whole, so a crash never leaves a
+/// torn one, and [`Self::finish`] syncs the batch before it writes the index
+/// that names them.
+///
+/// **The batch syncs its own records, never the filesystem.** `syncfs` made
+/// a rebuild wait for every dirty page on the disk: over a minute beside a
+/// build, for a history of 22 checkpoints. `file::sync_files` starts
+/// writeback of every record and then syncs them many at a time, which
+/// shares the journal commits a sync per record would each pay for. It is
+/// Linux only: elsewhere each record is synced as it is written.
+///
+/// **A batch that stops before `finish` leaves records nothing has synced,
+/// and the next rebuild reuses them without writing them.** So the batch
+/// puts a marker beside the index before its first unsynced write and
+/// removes it once its records are synced. A batch that finds the marker
+/// syncs every record in the cache, not only the ones it wrote. The marker
+/// itself is not synced: after a power loss, a record that reads back whole
+/// is on the disk.
 pub(crate) struct CacheBatch<'a> {
     state_dir: &'a Path,
-    written: bool,
+    durability: Durability,
+    /// The records written and still to be synced.
+    unsynced: Vec<PathBuf>,
+    /// Whether the marker is there: this batch wrote it, or an earlier one
+    /// left it.
+    marked: bool,
+    /// Whether an earlier batch stopped before it synced its records.
+    interrupted: bool,
 }
 
 impl<'a> CacheBatch<'a> {
     const DEFERS_SYNC: bool = cfg!(any(target_os = "linux", target_os = "android"));
 
-    pub(crate) fn new(state_dir: &'a Path) -> Self {
+    pub(crate) fn new(state_dir: &'a Path, durability: Durability) -> Self {
+        let interrupted = Self::DEFERS_SYNC
+            && durability == Durability::Durable
+            && unsynced_marker_in(state_dir).exists();
         Self {
             state_dir,
-            written: false,
+            durability,
+            unsynced: vec![],
+            marked: interrupted,
+            interrupted,
         }
     }
 
     pub(crate) fn write_meta(&mut self, checkpoint: &Checkpoint) -> Result<()> {
         let path = meta_cache_path_in(self.state_dir, &checkpoint.uuid);
-        self.written |= write_json_text(&path, checkpoint, true, !Self::DEFERS_SYNC)?;
-        Ok(())
+        self.write(path, checkpoint, true)
     }
 
     pub(crate) fn write_commit_meta(
@@ -1401,18 +1438,96 @@ impl<'a> CacheBatch<'a> {
         checkpoint: &Checkpoint,
     ) -> Result<()> {
         let path = commit_meta_cache_path_in(self.state_dir, commit);
-        let cache = commit_meta_cache(commit, checkpoint);
-        self.written |= write_json_text(&path, &cache, false, !Self::DEFERS_SYNC)?;
-        Ok(())
+        self.write(path, &commit_meta_cache(commit, checkpoint), false)
     }
 
-    pub(crate) fn finish(self) -> Result<()> {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        if self.written {
-            file::sync_filesystem(index_dir_in(self.state_dir))?;
+    fn write<T: Serialize>(
+        &mut self,
+        path: PathBuf,
+        value: &T,
+        skip_unchanged: bool,
+    ) -> Result<()> {
+        let durable = self.durability == Durability::Durable;
+        let deferred = durable && Self::DEFERS_SYNC;
+        let (state_dir, marked) = (self.state_dir, &mut self.marked);
+        let written =
+            write_json_text_after(&path, value, skip_unchanged, durable && !deferred, || {
+                if deferred && !*marked {
+                    file::create_dir_all(index_dir_in(state_dir))?;
+                    file::write(unsynced_marker_in(state_dir), "")?;
+                    *marked = true;
+                }
+                Ok(())
+            })?;
+        if written && deferred {
+            self.unsynced.push(path);
         }
         Ok(())
     }
+
+    /// The records to sync before the index may name them: the ones this
+    /// batch wrote, or every record there is when an earlier batch stopped
+    /// before it synced its own.
+    fn records_to_sync(&self) -> Result<Vec<PathBuf>> {
+        if !self.interrupted {
+            return Ok(self.unsynced.clone());
+        }
+        let mut records = vec![];
+        for dir in [
+            meta_cache_dir_in(self.state_dir),
+            commit_meta_cache_dir_in(self.state_dir),
+        ] {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(err).wrap_err_with(|| format!("reading {}", display_path(&dir)));
+                }
+            };
+            for entry in entries {
+                let entry = entry?;
+                if entry.file_type()?.is_file() {
+                    records.push(entry.path());
+                }
+            }
+        }
+        Ok(records)
+    }
+
+    /// Makes the records durable, then writes the index that names them: an
+    /// index on disk never names a record a power loss can still take.
+    pub(crate) fn finish(self, index: &Index) -> Result<()> {
+        sync_records(&self.records_to_sync()?)?;
+        if self.marked {
+            let marker = unsynced_marker_in(self.state_dir);
+            match std::fs::remove_file(&marker) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(err)
+                        .wrap_err_with(|| format!("removing {}", display_path(&marker)));
+                }
+                _ => {}
+            }
+        }
+        let durable = self.durability == Durability::Durable;
+        write_json_text(&index_file_in(self.state_dir), index, false, durable)?;
+        Ok(())
+    }
+}
+
+/// Present while a [`CacheBatch`] has written records it has not synced yet.
+fn unsynced_marker_in(state_dir: &Path) -> PathBuf {
+    index_dir_in(state_dir).join("unsynced")
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn sync_records(records: &[PathBuf]) -> Result<()> {
+    file::sync_files(records)
+}
+
+/// Nothing is deferred here: each record was synced as it was written.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn sync_records(_records: &[PathBuf]) -> Result<()> {
+    Ok(())
 }
 
 /// Writes `value` as JSON, saying whether the file was written.
@@ -1422,11 +1537,24 @@ fn write_json_text<T: Serialize>(
     skip_unchanged: bool,
     synced: bool,
 ) -> Result<bool> {
+    write_json_text_after(path, value, skip_unchanged, synced, || Ok(()))
+}
+
+/// [`write_json_text`], running `before_write` once the file is known to
+/// need writing and before it is touched.
+fn write_json_text_after<T: Serialize>(
+    path: &Path,
+    value: &T,
+    skip_unchanged: bool,
+    synced: bool,
+    before_write: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
     let mut text = serde_json::to_string_pretty(value)?;
     text.push('\n');
     let unchanged =
         skip_unchanged && std::fs::read(path).is_ok_and(|existing| existing == text.as_bytes());
     if !unchanged {
+        before_write()?;
         if let Some(parent) = path.parent() {
             file::create_dir_all(parent)?;
         }
@@ -1460,9 +1588,9 @@ mod commit_cache_tests {
         let temp = tempfile::tempdir()?;
         ensure_store_dir_in(temp.path())?;
         let checkpoint = super::super::checkpoint::test_checkpoint("abc123", None);
-        let mut batch = CacheBatch::new(temp.path());
+        let mut batch = CacheBatch::new(temp.path(), Durability::Durable);
         batch.write_commit_meta("abc123", &checkpoint)?;
-        batch.finish()?;
+        batch.finish(&index_of(&[]))?;
         assert_eq!(
             read_commit_meta_cache_in(temp.path(), "abc123")?
                 .unwrap()
@@ -1483,6 +1611,135 @@ mod commit_cache_tests {
 
         std::fs::write(&path, [0xff])?;
         assert!(read_commit_meta_cache_in(temp.path(), "abc123")?.is_none());
+        Ok(())
+    }
+
+    fn index_of(checkpoints: &[&Checkpoint]) -> Index {
+        Index {
+            next_id: checkpoints.len() as u64 + 1,
+            entries: (1..)
+                .zip(checkpoints)
+                .map(|(id, checkpoint)| IndexEntry {
+                    id,
+                    uuid: checkpoint.uuid.clone(),
+                    commit: checkpoint.uuid.clone(),
+                    created_at: checkpoint.created_at.clone(),
+                    trigger: checkpoint.trigger,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn cache_batch_syncs_the_records_it_wrote_before_the_index() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        ensure_store_dir_in(temp.path())?;
+        let mut checkpoint = super::super::checkpoint::test_checkpoint("abc123", None);
+        let records = [
+            commit_meta_cache_path_in(temp.path(), "abc123"),
+            meta_cache_path_in(temp.path(), "abc123"),
+        ];
+
+        let mut batch = CacheBatch::new(temp.path(), Durability::Durable);
+        batch.write_commit_meta("abc123", &checkpoint)?;
+        batch.write_meta(&checkpoint)?;
+        // where the batch defers syncing, it has both records still to sync
+        let deferred: &[PathBuf] = if CacheBatch::DEFERS_SYNC {
+            &records
+        } else {
+            &[]
+        };
+        assert_eq!(batch.unsynced, deferred);
+        batch.finish(&index_of(&[&checkpoint]))?;
+        assert_eq!(load_index_in(temp.path())?.entries[0].uuid, "abc123");
+        assert_eq!(
+            read_meta_cache_in(temp.path(), "abc123")?.unwrap().uuid,
+            "abc123"
+        );
+        assert!(read_commit_meta_cache_in(temp.path(), "abc123")?.is_some());
+
+        // a record that already holds these bytes is not written, so not synced
+        let mut batch = CacheBatch::new(temp.path(), Durability::Durable);
+        batch.write_meta(&checkpoint)?;
+        assert!(batch.unsynced.is_empty());
+
+        // every deferred record is synced before the index is written: when
+        // one cannot be, the rebuild fails and the index names nothing new
+        if CacheBatch::DEFERS_SYNC {
+            checkpoint.description = "changed".into();
+            let mut batch = CacheBatch::new(temp.path(), Durability::Durable);
+            batch.write_meta(&checkpoint)?;
+            std::fs::remove_file(&records[1])?;
+            assert!(batch.finish(&index_of(&[])).is_err());
+            assert_eq!(load_index_in(temp.path())?.entries.len(), 1);
+            // and the next rebuild still knows records were left unsynced
+            assert!(unsynced_marker_in(temp.path()).exists());
+        }
+        Ok(())
+    }
+
+    /// A rebuild that stops before `finish` leaves records only in the page
+    /// cache, and the next one finds them already written.
+    #[test]
+    fn cache_batch_syncs_records_an_interrupted_batch_left() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        ensure_store_dir_in(temp.path())?;
+        let checkpoint = super::super::checkpoint::test_checkpoint("abc123", None);
+        let mut records = vec![
+            commit_meta_cache_path_in(temp.path(), "abc123"),
+            meta_cache_path_in(temp.path(), "abc123"),
+        ];
+        records.sort();
+        let marker = unsynced_marker_in(temp.path());
+
+        let mut interrupted = CacheBatch::new(temp.path(), Durability::Durable);
+        interrupted.write_commit_meta("abc123", &checkpoint)?;
+        interrupted.write_meta(&checkpoint)?;
+        assert_eq!(marker.exists(), CacheBatch::DEFERS_SYNC);
+        drop(interrupted);
+
+        // the retry reads the commit record back and finds the other unchanged
+        let mut retry = CacheBatch::new(temp.path(), Durability::Durable);
+        assert!(read_commit_meta_cache_in(temp.path(), "abc123")?.is_some());
+        retry.write_meta(&checkpoint)?;
+        assert!(retry.unsynced.is_empty());
+        let mut to_sync = retry.records_to_sync()?;
+        to_sync.sort();
+        let left: &[PathBuf] = if CacheBatch::DEFERS_SYNC {
+            &records
+        } else {
+            &[]
+        };
+        assert_eq!(to_sync, left);
+        retry.finish(&index_of(&[&checkpoint]))?;
+        assert!(!marker.exists());
+        assert_eq!(load_index_in(temp.path())?.entries[0].uuid, "abc123");
+
+        // once a batch has finished, the next has nothing left over to sync
+        let mut next = CacheBatch::new(temp.path(), Durability::Durable);
+        next.write_meta(&checkpoint)?;
+        assert!(next.records_to_sync()?.is_empty());
+        assert!(!marker.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn scratch_cache_batch_syncs_nothing() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        ensure_store_dir_in(temp.path())?;
+        let checkpoint = super::super::checkpoint::test_checkpoint("abc123", None);
+
+        let mut batch = CacheBatch::new(temp.path(), Durability::Scratch);
+        batch.write_commit_meta("abc123", &checkpoint)?;
+        batch.write_meta(&checkpoint)?;
+        assert!(batch.unsynced.is_empty());
+        assert!(!unsynced_marker_in(temp.path()).exists());
+        // nothing is opened to be synced, so a record that has gone is no error
+        std::fs::remove_file(meta_cache_path_in(temp.path(), "abc123"))?;
+        batch.finish(&index_of(&[&checkpoint]))?;
+
+        assert_eq!(load_index_in(temp.path())?.entries[0].uuid, "abc123");
+        assert!(read_commit_meta_cache_in(temp.path(), "abc123")?.is_some());
         Ok(())
     }
 }
