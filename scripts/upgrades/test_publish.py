@@ -63,3 +63,21 @@ class Publication(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 publish.check_workflow("actions", ".github/workflows/test.yml")
+
+    def test_runner_key_tracks_the_verified_image(self):
+        def workflow(char):
+            return f"  TAK_RUNNER: env-img{char * 8}\n      image: ghcr.io/jdx/perf-runner:tag@sha256:{char * 64}"
+
+        path = ".github/workflows/perf.yml"
+        with patch.object(publish, "git", side_effect=[workflow("a"), workflow("b")]):
+            publish.check_workflow("docker", path)
+        with patch.object(
+            publish,
+            "git",
+            side_effect=[
+                workflow("a"),
+                workflow("b").replace("imgbbbbbbbb", "imgaaaaaaaa"),
+            ],
+        ):
+            with self.assertRaises(ValueError):
+                publish.check_workflow("docker", path)
