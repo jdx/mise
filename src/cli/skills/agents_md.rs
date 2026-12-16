@@ -40,7 +40,8 @@ pub(super) fn add_pointer(root: &Path) -> Result<Outcome> {
         .open(&path)
     {
         Ok(mut file) => {
-            writeln!(file, "{POINTER}").wrap_err_with(|| format!("writing {}", path.display()))?;
+            file.write_all(format!("{POINTER}\n").as_bytes())
+                .wrap_err_with(|| format!("writing {}", path.display()))?;
             Ok(Outcome::Created(path))
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => match pick_file(root)? {
@@ -92,7 +93,10 @@ fn append(path: PathBuf, file: &Path) -> Result<Outcome> {
         [.., b'\n'] => "\n",
         _ => "\n\n",
     };
-    writeln!(handle, "{sep}{POINTER}").wrap_err_with(|| format!("writing {}", path.display()))?;
+    // in one write, so the line is not left half written by a second one
+    handle
+        .write_all(format!("{sep}{POINTER}\n").as_bytes())
+        .wrap_err_with(|| format!("writing {}", path.display()))?;
     Ok(Outcome::Added(path))
 }
 
@@ -139,33 +143,89 @@ fn pick_file(root: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
 /// link. A link put in its place, or a hard link that gives it a name
 /// outside the project, is refused.
 fn open_guide(path: &Path, file: &Path, opts: &mut std::fs::OpenOptions) -> Result<std::fs::File> {
+    let opening = || format!("opening {} (a link is not followed)", path.display());
     #[cfg(unix)]
-    // a FIFO put in its place would block the open without O_NONBLOCK, which
-    // changes nothing for a regular file
-    std::os::unix::fs::OpenOptionsExt::custom_flags(
-        opts,
-        nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK,
-    );
+    let handle = {
+        // a FIFO put in its place would block the open without O_NONBLOCK,
+        // which changes nothing for a regular file
+        std::os::unix::fs::OpenOptionsExt::custom_flags(
+            opts,
+            nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK,
+        );
+        opts.open(file).wrap_err_with(opening)?
+    };
     #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::custom_flags(
-        opts,
-        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
-    );
-    let handle = opts
-        .open(file)
-        .wrap_err_with(|| format!("opening {} (a link is not followed)", path.display()))?;
+    let handle = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        };
+        // The entry itself first: a link is refused. Another reparse point,
+        // such as a OneDrive placeholder, is the file, so it is opened as
+        // usual and must still be the entry that was looked at.
+        let entry = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(file)
+            .wrap_err_with(opening)?;
+        if entry.metadata()?.file_type().is_symlink() {
+            bail!(
+                "{} is a link. Add the line by hand:\n{POINTER}",
+                file.display()
+            );
+        }
+        let handle = opts.open(file).wrap_err_with(opening)?;
+        if same_file::Handle::from_file(entry)?
+            != same_file::Handle::from_file(handle.try_clone()?)?
+        {
+            bail!(
+                "{} changed while mise was adding the line; run it again",
+                path.display()
+            );
+        }
+        handle
+    };
+    #[cfg(not(any(unix, windows)))]
+    let handle = opts.open(file).wrap_err_with(opening)?;
     let meta = handle.metadata()?;
     if !meta.is_file() {
         bail!("{} is not a regular file", file.display());
     }
-    #[cfg(unix)]
-    if std::os::unix::fs::MetadataExt::nlink(&meta) > 1 {
+    if link_count(&handle)? > 1 {
         bail!(
             "{} has other hard links, which may be outside the project. Add the line by hand:\n{POINTER}",
             file.display()
         );
     }
     Ok(handle)
+}
+
+/// How many names the open file has.
+#[cfg(unix)]
+fn link_count(handle: &std::fs::File) -> Result<u64> {
+    Ok(std::os::unix::fs::MetadataExt::nlink(&handle.metadata()?))
+}
+
+/// How many names the open file has.
+#[cfg(windows)]
+fn link_count(handle: &std::fs::File) -> Result<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // SAFETY: the handle is open for as long as `handle` lives, and `info` is
+    // written in full when the call succeeds
+    if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let info = unsafe { info.assume_init() };
+    Ok(u64::from(info.nNumberOfLinks))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn link_count(_handle: &std::fs::File) -> Result<u64> {
+    Ok(1)
 }
 
 #[cfg(test)]
@@ -300,7 +360,6 @@ mod tests {
         assert!(opened.is_err());
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_hard_link_is_refused() {
         let outside = tempfile::tempdir().unwrap();
