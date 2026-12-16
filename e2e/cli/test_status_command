@@ -136,5 +136,19 @@ echo 'dotnet = "lts"' >>dotnet_lts/mise.toml
   assert "mise status --json 2>/dev/null | jq -c '[.tools[] | select(.name == \"dotnet\") | [.request, .resolved]]'" '[["8.0.100",true],["lts",false]]'
 )
 
+# Offline, `latest` or a prefix with nothing installed or cached comes back as
+# itself, which is not a version.
+mkdir -p unconfirmed
+echo '[tools]' >unconfirmed/mise.toml
+echo 'node = "20"' >>unconfirmed/mise.toml
+echo 'shellcheck = "latest"' >>unconfirmed/mise.toml
+(
+  cd unconfirmed || exit 1
+  assert "mise status --json 2>/dev/null | jq -c '[.tools[] | select(.name != \"jq\") | [.request, .version, .resolved]]'" '[["20","20",false],["latest","latest",false]]'
+  assert_contains "mise status 2>/dev/null" "node        20  not resolved offline"
+)
+
 # With no channel list cached, dotnet `lts` is not looked up at all offline.
+echo '[tools]' >dotnet_lts/mise.toml
+echo 'dotnet = "lts"' >>dotnet_lts/mise.toml
 assert_contains "cd dotnet_lts && MISE_DEBUG=1 mise status 2>&1" "no .NET channel list is cached"

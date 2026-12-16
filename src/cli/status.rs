@@ -79,8 +79,8 @@ struct ToolStatus {
     source: String,
     /// Whether the request comes from a global config file
     global: bool,
-    /// False when the request could not be resolved to a version from what is installed or
-    /// cached; `version` is then the request
+    /// False when nothing installed, locked or cached confirms a version for the request;
+    /// `version` is then the request
     resolved: bool,
 }
 
@@ -171,12 +171,37 @@ async fn report(config: &Arc<Config>) -> Result<Report> {
                 Some(tv) => Some(tv.clone()),
                 None => tr.resolve(config, &opts).await.ok(),
             };
-            tools.push(match tv {
-                Some(tv) => ToolStatus {
-                    installed: backend.is_version_installed(config, &tv, true),
-                    ..ToolStatus::new(&tv.request, Some(&tv.version))
+            let Some(tv) = tv else {
+                tools.push(ToolStatus::new(tr, None));
+                continue;
+            };
+            let installed = backend.is_version_installed(config, &tv, true);
+            // Offline, a request nothing answers comes back as itself (`latest`, a prefix such
+            // as `20`, an alias with nothing cached), which is not a version. An install, the
+            // lockfile or the cached version list (offline, read from the cache alone) confirms
+            // one, and so does a version that names itself by the rule the resolver uses for
+            // prefer-offline commands, such as `1.7.1`.
+            let v = &tv.version;
+            let names_itself = (v.matches('.').count() >= 2
+                && backend.dotted_version_names_a_release(v))
+                || backend.is_exact_version(v);
+            let confirmed = installed
+                || names_itself
+                || tv.resolved_from_lockfile()
+                || backend
+                    .list_remote_versions(config)
+                    .await
+                    .is_ok_and(|versions| versions.contains(&tv.version));
+            let status = ToolStatus::new(&tv.request, Some(&tv.version));
+            tools.push(ToolStatus {
+                installed,
+                resolved: confirmed,
+                version: if confirmed {
+                    status.version
+                } else {
+                    status.request.clone()
                 },
-                None => ToolStatus::new(tr, None),
+                ..status
             });
         }
     }
