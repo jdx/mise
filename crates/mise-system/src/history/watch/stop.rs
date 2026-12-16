@@ -18,13 +18,12 @@
 //! The operation itself can be killed too, while a process it started still
 //! announces. The next one to take the operation lock recovers it before
 //! replacing its marker, and until then the marker and the notice both name
-//! the dead operation. The watcher therefore also asks that the operation
-//! named in the marker still holds its owner lock.
+//! the dead operation. The watcher therefore does not go by the marker: the
+//! notice has to name the operation whose process is running
+//! ([`store::running_operation_in`]).
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
-
-use mise_util::lock_file::LockFile;
 
 use crate::history::{scope, store};
 
@@ -123,14 +122,13 @@ fn names_running_operation(state_dir: &Path, operation: &str) -> bool {
 
 /// Whether the operation that holds the operation lock announced that it is
 /// stopping the watcher, and a process that announced it is still running.
-/// Only meaningful while the operation lock is held: the marker read here is
-/// the holder's, or that of an operation that died, which the holder is about
-/// to replace.
+/// An operation holds the operation lock for as long as its process runs, so
+/// the one that is running is the holder.
 pub(crate) fn announced_by_running_operation(state_dir: &Path) -> bool {
     let Ok(notice) = std::fs::read_to_string(notice_in(state_dir)) else {
         return false;
     };
-    if !names_running_operation(state_dir, notice.trim()) || !marker_owner_is_running(state_dir) {
+    if store::running_operation_in(state_dir).as_deref() != Some(notice.trim()) {
         return false;
     }
     let Ok(announcers) = open_announcers(state_dir) else {
@@ -147,28 +145,28 @@ pub(crate) fn announced_by_running_operation(state_dir: &Path) -> bool {
     }
 }
 
-/// Whether the operation that wrote the marker is still running, which makes
-/// it the holder of the operation lock: a later holder takes the owner lock
-/// only once the marker is its own.
-fn marker_owner_is_running(state_dir: &Path) -> bool {
-    matches!(
-        LockFile::at(&store::operation_owner_in(state_dir)).try_lock(),
-        Ok(None)
-    )
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::history::store::{OperationKind, OperationMarker};
 
-    /// A running operation: its marker and the owner lock it holds.
-    pub(crate) fn run_operation(state_dir: &Path, uuid: &str) -> fslock::LockFile {
+    /// A running operation: its marker, and the proof that it runs.
+    pub(crate) fn run_operation(state_dir: &Path, uuid: &str) -> store::OperationOwner {
         write_marker(state_dir, uuid);
-        LockFile::at(&store::operation_owner_in(state_dir))
-            .try_lock()
-            .unwrap()
-            .expect("no operation is running")
+        store::own_operation_in(state_dir, uuid).unwrap()
+    }
+
+    /// Whether `check` comes to hold. A lock dropped here can stay held for
+    /// an instant longer: a process another test is starting on another
+    /// thread has a copy of every open file until it runs its program.
+    fn settles(check: impl Fn() -> bool) -> bool {
+        for _ in 0..400 {
+            if check() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        false
     }
 
     /// The marker of an operation, written without the sync a real one gets:
@@ -195,7 +193,7 @@ pub(crate) mod tests {
         assert!(!announced_by_running_operation(dir.path()));
 
         // an operation that does not hold the lock announces nothing
-        let _operation = run_operation(dir.path(), "running");
+        let operation = run_operation(dir.path(), "running");
         assert!(!announced_by_running_operation(dir.path()));
         let other = announce_in(dir.path(), Some("other"));
         assert!(!notice_in(dir.path()).exists());
@@ -208,6 +206,12 @@ pub(crate) mod tests {
         drop(stopping);
         assert!(!announced_by_running_operation(dir.path()));
         assert!(!notice_in(dir.path()).exists());
+        // and so does the operation
+        let stopping = announce_in(dir.path(), Some("running"));
+        assert!(announced_by_running_operation(dir.path()));
+        drop(operation);
+        assert!(settles(|| !announced_by_running_operation(dir.path())));
+        drop(stopping);
     }
 
     #[test]
@@ -221,8 +225,7 @@ pub(crate) mod tests {
         assert!(notice_in(dir.path()).exists());
         assert!(announced_by_running_operation(dir.path()));
         drop(outer);
-        assert!(!notice_in(dir.path()).exists());
-        assert!(!announced_by_running_operation(dir.path()));
+        assert!(settles(|| !announced_by_running_operation(dir.path())));
     }
 
     #[test]
@@ -253,9 +256,12 @@ pub(crate) mod tests {
         // one before it replaces the marker: the marker and the notice still
         // name the dead operation, and somebody still announces.
         assert!(notice_in(dir.path()).exists());
+        assert!(settles(|| !announced_by_running_operation(dir.path())));
+        // nor once the next one has started, whichever of the two the marker
+        // still names
+        let _next = store::own_operation_in(dir.path(), "next").unwrap();
         assert!(!announced_by_running_operation(dir.path()));
-        // nor once the marker is the next operation's own
-        let _next = run_operation(dir.path(), "next");
+        write_marker(dir.path(), "next");
         assert!(!announced_by_running_operation(dir.path()));
     }
 
