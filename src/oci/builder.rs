@@ -773,6 +773,37 @@ impl Builder {
         })
     }
 
+    /// The backend's bin paths for a tool installed here, rebased from the host
+    /// install path to the tool's in-image root. Paths outside the install
+    /// directory are dropped.
+    async fn in_image_bin_paths(
+        &self,
+        backend: &dyn crate::backend::Backend,
+        tv: &ToolVersion,
+        install_path: &std::path::Path,
+        in_image_tool_root: &str,
+    ) -> Vec<String> {
+        backend
+            .list_bin_paths(&self.cfg, tv)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|p| {
+                let p = crate::file::canonicalize_or_self(&p);
+                let rel = p
+                    .strip_prefix(install_path)
+                    .ok()?
+                    .to_string_lossy()
+                    .into_owned();
+                Some(if rel.is_empty() {
+                    in_image_tool_root.to_string()
+                } else {
+                    format!("{in_image_tool_root}/{rel}")
+                })
+            })
+            .collect()
+    }
+
     async fn build_image_config(
         &self,
         versions: &[(Arc<dyn crate::backend::Backend>, ToolVersion)],
@@ -934,19 +965,23 @@ impl Builder {
         for (i, (backend, tv)) in versions.iter().enumerate() {
             let install_path = crate::file::canonicalize_or_self(&tv.install_path());
             let in_image_tool_root = tool_in_image_path(mount_point, tv);
-            // The PATH an npm tool had in the cache image can't tell a bun
-            // install without `bin/` from an embedded aube install, so a tool
-            // installed here gets the backend's current rule instead.
-            let is_npm = backend.get_type() == BackendType::Npm;
-            if tool_reuse[i].is_some() && !(is_npm && install_path.is_dir()) {
+            if tool_reuse[i].is_some() {
                 let cached_entries = self
                     .opts
                     .reuse_from
                     .as_ref()
                     .map(|remote| cached_tool_path_entries(remote, &in_image_tool_root))
                     .unwrap_or_default();
-                let cached_entries = if is_npm {
-                    npm_cached_path_entries(cached_entries, &in_image_tool_root)
+                let cached_entries = if backend.get_type() == BackendType::Npm {
+                    let local = self
+                        .in_image_bin_paths(
+                            backend.as_ref(),
+                            tv,
+                            &install_path,
+                            &in_image_tool_root,
+                        )
+                        .await;
+                    npm_cached_path_entries(cached_entries, &in_image_tool_root, &local)
                 } else {
                     cached_entries
                 };
@@ -955,26 +990,13 @@ impl Builder {
                     continue;
                 }
             }
-            let bin_paths = backend
-                .list_bin_paths(&self.cfg, tv)
-                .await
-                .unwrap_or_default();
-            let mut had_one = false;
-            for p in bin_paths {
-                let p = crate::file::canonicalize_or_self(&p);
-                if let Ok(rel) = p.strip_prefix(&install_path) {
-                    let rel = rel.to_string_lossy();
-                    let entry = if rel.is_empty() {
-                        in_image_tool_root.clone()
-                    } else {
-                        format!("{in_image_tool_root}/{rel}")
-                    };
-                    path_entries.push(entry);
-                    had_one = true;
-                }
-            }
-            if !had_one {
+            let bin_paths = self
+                .in_image_bin_paths(backend.as_ref(), tv, &install_path, &in_image_tool_root)
+                .await;
+            if bin_paths.is_empty() {
                 path_entries.push(format!("{in_image_tool_root}/bin"));
+            } else {
+                path_entries.extend(bin_paths);
             }
         }
         let inherited_path = env_pairs.get("PATH").cloned().unwrap_or_else(|| {
@@ -1859,15 +1881,22 @@ fn sanitize_label(s: &str) -> String {
     s.replace([':', '/'], ".")
 }
 
-/// Drop a bun install's `node_modules/.bin` from an npm tool's entries in a
-/// cache image. Images built by an older mise list it next to `<install>/bin`;
-/// it holds every dependency's executables rather than the package's own. Of
-/// the package managers mise installs with, only bun leaves both directories,
-/// so `bin/` alone is kept when both are listed. Used only when the tool isn't
-/// installed here (the backend decides otherwise), so a bun install that had no
-/// `bin/` keeps its cached entry: its PATH looks the same as an embedded aube
-/// install's, and the image records no package manager.
-fn npm_cached_path_entries(entries: Vec<String>, tool_root: &str) -> Vec<String> {
+/// Choose an npm tool's PATH entries in a reused layer. They must come from
+/// the cache image: the reuse key records no package manager, so the tool
+/// installed here may have another layout than the layer has.
+///
+/// `local` is what the npm backend exposes for the tool installed here. When
+/// it names only directories the cached PATH lists too, it is used, so the
+/// backend's current rule (a bun install exposes `bin/` alone) applies.
+/// Otherwise, a bun install's `node_modules/.bin` is dropped when it is listed
+/// next to `<install>/bin`: images built by an older mise list both, and it
+/// holds every dependency's executables rather than the package's own. A bun
+/// layer that had no `bin/` keeps its cached entry, since its PATH looks the
+/// same as an embedded aube layer's.
+fn npm_cached_path_entries(entries: Vec<String>, tool_root: &str, local: &[String]) -> Vec<String> {
+    if !local.is_empty() && local.iter().all(|entry| entries.contains(entry)) {
+        return local.to_vec();
+    }
     let bin_dir = format!("{tool_root}/bin");
     if entries.contains(&bin_dir) {
         vec![bin_dir]
@@ -2394,17 +2423,33 @@ mod tests {
     #[test]
     fn cached_npm_path_entries_drop_dependency_bins() {
         let root = "/mise/installs/npm-argon2/0.44.0";
+        let node_bin = format!("{root}/node_modules/.bin");
+        let bin = format!("{root}/bin");
+        let old_bun = vec![node_bin.clone(), bin.clone()];
+        // not installed here
         assert_eq!(
-            npm_cached_path_entries(
-                vec![format!("{root}/node_modules/.bin"), format!("{root}/bin")],
-                root
-            ),
-            vec![format!("{root}/bin")]
+            npm_cached_path_entries(old_bun.clone(), root, &[]),
+            vec![bin.clone()]
         );
-        // embedded aube installs have no bin/ and keep node_modules/.bin
+        // installed here with the same layout
         assert_eq!(
-            npm_cached_path_entries(vec![format!("{root}/node_modules/.bin")], root),
-            vec![format!("{root}/node_modules/.bin")]
+            npm_cached_path_entries(old_bun.clone(), root, std::slice::from_ref(&bin)),
+            vec![bin.clone()]
+        );
+        // an install with both directories (`mise link`) keeps both
+        assert_eq!(
+            npm_cached_path_entries(old_bun.clone(), root, &old_bun),
+            old_bun
+        );
+        // embedded aube layers have no bin/ and keep node_modules/.bin
+        assert_eq!(
+            npm_cached_path_entries(vec![node_bin.clone()], root, &[]),
+            vec![node_bin.clone()]
+        );
+        // a local bun install doesn't redirect PATH away from an aube layer
+        assert_eq!(
+            npm_cached_path_entries(vec![node_bin.clone()], root, std::slice::from_ref(&bin)),
+            vec![node_bin]
         );
     }
 
