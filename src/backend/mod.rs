@@ -25,6 +25,7 @@ use crate::install_before::{
     release_age_list_window, release_age_list_window_for_cutoff, resolve_before_date_for_tool,
 };
 use crate::install_context::InstallContext;
+use crate::install_tree::{self, InstalledTree};
 use crate::lockfile::{PlatformInfo, ProvenanceType};
 use crate::path_env::PathEnv;
 use crate::platform::Platform;
@@ -5094,6 +5095,109 @@ pub trait Backend: Debug + Send + Sync {
         Ok(())
     }
 
+    /// With install verification on, compare the installed files of `tv` with
+    /// the digest mise.lock records for this platform. Warns when they differ.
+    fn check_installed_tree(&self, ctx: &InstallContext, tv: &ToolVersion) -> InstalledTree {
+        if !install_tree::enabled(ctx.verify) {
+            return InstalledTree::NotChecked;
+        }
+        let target = PlatformTarget::from_current();
+        if !install_tree::supported_for(&target) {
+            return InstalledTree::NotVerified("not on Windows");
+        }
+        if tv.request.options().postinstall().is_some() {
+            return InstalledTree::NotVerified("it has a postinstall hook");
+        }
+        if !self.records_install_tree(tv) {
+            return InstalledTree::NotVerified("its backend is not covered");
+        }
+        let key = self.get_platform_key_for(tv);
+        let Some(recorded) = tv
+            .lock_platforms
+            .get(&key)
+            .and_then(|info| info.tree.as_deref())
+        else {
+            return InstalledTree::NotVerified("mise.lock records no tree digest; run `mise lock`");
+        };
+        match install_tree::compare(&tv.install_path(), recorded) {
+            Ok(install_tree::Comparison::Matches) => InstalledTree::Verified,
+            Ok(install_tree::Comparison::UnknownFormat) => {
+                InstalledTree::NotVerified("mise.lock records a tree digest this mise cannot check")
+            }
+            Ok(install_tree::Comparison::Differs(actual)) => {
+                warn!(
+                    "{}: the installed files differ from mise.lock (tree {recorded} for {key}, found {actual}); reinstalling",
+                    tv.style()
+                );
+                InstalledTree::Differs
+            }
+            Err(err) => {
+                warn!(
+                    "{}: cannot check the installed files against mise.lock, reinstalling: {err:#}",
+                    tv.style()
+                );
+                InstalledTree::Differs
+            }
+        }
+    }
+
+    /// With install verification on, record in the tool version's lock entry
+    /// the digest of what its install just unpacked, for mise.lock.
+    fn record_install_tree(&self, ctx: &InstallContext, tv: &mut ToolVersion) {
+        if !install_tree::enabled(ctx.verify)
+            || !Settings::get().lockfile_enabled()
+            || !install_tree::recordable(self, tv, &PlatformTarget::from_current())
+        {
+            return;
+        }
+        let digest = match install_tree::digest(&tv.install_path()) {
+            Ok(digest) => digest,
+            Err(err) => {
+                warn!("{}: cannot record its tree digest: {err:#}", tv.style());
+                return;
+            }
+        };
+        let key = self.get_platform_key_for(tv);
+        let style = tv.style();
+        let info = tv.lock_platforms.entry(key.clone()).or_default();
+        if let Some(recorded) = info.tree.as_deref()
+            && recorded != digest
+        {
+            let next = if ctx.locked {
+                "run `mise lock` to record it again"
+            } else {
+                "recording the new one"
+            };
+            warn!(
+                "{style}: mise.lock records tree {recorded} for {key}, but this install unpacked {digest}; {next}"
+            );
+        }
+        info.tree = Some(digest);
+    }
+
+    /// Whether `mise.lock` can record the digest of the files an install of
+    /// `tv` unpacks (`tree`, see [`crate::install_tree`]). Only for a backend
+    /// whose install does nothing to its files but unpack the artifacts the
+    /// lockfile records, and that unpacks them the same way for any platform in
+    /// [`Self::unpack_locked_artifacts`].
+    fn records_install_tree(&self, _tv: &ToolVersion) -> bool {
+        false
+    }
+
+    /// Unpack the artifacts `info` records into `dest` as an install of `tv` on
+    /// `target` lays them out, for `mise lock` to record their digest. Each
+    /// artifact must match the checksum `info` has for it. Only called when
+    /// [`Self::records_install_tree`] is true.
+    async fn unpack_locked_artifacts(
+        &self,
+        _tv: &ToolVersion,
+        _target: &PlatformTarget,
+        _info: &PlatformInfo,
+        _dest: &Path,
+    ) -> Result<()> {
+        bail!("{} cannot unpack its artifacts for mise lock", self.id())
+    }
+
     /// Confirm a newly installed version still satisfies its request after
     /// tool-level postinstall hooks have run.
     async fn verify_install(&self, _ctx: &InstallContext, _tv: &ToolVersion) -> Result<()> {
@@ -6527,6 +6631,17 @@ pub trait Backend: Debug + Send + Sync {
             .is_install_satisfied_or_false(&ctx.config, &tv, true)
             .await
             && !rolling_reinstall;
+        // With install verification on, an install whose files differ from the
+        // digest mise.lock records is replaced, as a forced install would be.
+        let tree_check = if install_satisfied && !ctx.force {
+            self.check_installed_tree(&ctx, &tv)
+        } else {
+            InstalledTree::NotChecked
+        };
+        install_tree::note(tv.to_string(), tree_check);
+        let tree_differs = tree_check == InstalledTree::Differs;
+        install_satisfied &= !tree_differs;
+        let force = ctx.force || tree_differs;
 
         // An identity-layout installation found in a read-only shared root, or a
         // variant standing in for a bare version, is used as it is; anything that
@@ -6540,7 +6655,7 @@ pub trait Backend: Debug + Send + Sync {
             .postinstall()
             .is_some_and(|(_, always)| always);
         if allocated.as_ref().is_some_and(|a| a.read_only)
-            && (ctx.force || rolling_reinstall || !install_satisfied || always_postinstall)
+            && (force || rolling_reinstall || !install_satisfied || always_postinstall)
         {
             let mut bare = tv.clone();
             bare.install_path = None;
@@ -6568,7 +6683,7 @@ pub trait Backend: Debug + Send + Sync {
         // If the install path resolved to a shared dir (but wasn't explicitly set via
         // --system/--shared), redirect forced or incompatible installs to the primary dir
         // to avoid modifying shared installs.
-        if (ctx.force || !install_satisfied)
+        if (force || !install_satisfied)
             && tv.install_path.is_none()
             && env::install_path_category(&tv.install_path()) != env::InstallPathCategory::Local
         {
@@ -6576,7 +6691,7 @@ pub trait Backend: Debug + Send + Sync {
             install_satisfied = false;
         }
 
-        let will_uninstall = (ctx.force
+        let will_uninstall = (force
             || (rolling_reinstall && !self.updates_rolling_version_in_place()))
             && self.is_version_installed(&ctx.config, &tv, true);
 
@@ -6616,7 +6731,7 @@ pub trait Backend: Debug + Send + Sync {
         }
 
         // Repair in place before anything below removes the working install.
-        if !ctx.force
+        if !force
             && !rolling_reinstall
             && !will_uninstall
             && self.is_version_installed(&ctx.config, &tv, true)
@@ -6688,7 +6803,7 @@ pub trait Backend: Debug + Send + Sync {
         let install_env = tv.install_env();
         let install =
             crate::toolset::with_safe_mode_tool_scope(self.ba(), self.install_version_(&ctx, tv));
-        let tv = match crate::env::with_install_env(install_env, install).await {
+        let mut tv = match crate::env::with_install_env(install_env, install).await {
             Ok(tv) => tv,
             Err(e) => {
                 self.cleanup_install_dirs_on_error(&old_tv);
@@ -6699,17 +6814,16 @@ pub trait Backend: Debug + Send + Sync {
                 return Err(e);
             }
         };
+        // What the install unpacked, before a postinstall hook changes it.
+        self.record_install_tree(&ctx, &mut tv);
 
         let install_path = tv.install_path();
         // Identity layout: the receipt (it marks the install complete), the version
         // link for the requesting tool and the unlocked selection. A failure after
         // the receipt is written withdraws the install, as below.
         if let Some(allocated) = &allocated
-            && let Err(err) = crate::install_layout::resolver::finish(
-                &tv,
-                allocated,
-                ctx.force || rolling_reinstall,
-            )
+            && let Err(err) =
+                crate::install_layout::resolver::finish(&tv, allocated, force || rolling_reinstall)
         {
             crate::install_layout::resolver::unpublish(&install_path);
             return Err(err);

@@ -79,6 +79,7 @@ impl InstallInto {
             dry_run: false,
             explicit_yes: Settings::cli_yes(),
             locked: false, // install-into doesn't support locked mode
+            verify: false,
             before_date,
             dependency_context: OnceCell::new(),
         };

@@ -182,7 +182,7 @@ const LOCKFILE_ENTRIES_CACHE_MIN_LEN: usize = 4096;
 /// changes what it returns. Each cache entry is also keyed by the build time,
 /// but Cargo does not rerun `build.rs` for an edit to this file alone, so a
 /// rebuilt dev binary can keep the build time of the one before it.
-const LOCKFILE_ENTRIES_CACHE_REVISION: u32 = 1;
+const LOCKFILE_ENTRIES_CACHE_REVISION: u32 = 2;
 
 /// What a lockfile's text says on its own: its revision, each tool's entries,
 /// and the sections [`Lockfile::read`] reads after them. Nothing here depends
@@ -428,6 +428,7 @@ struct CachedPlatform {
     repository_id: Option<String>,
     repository_owner_id: Option<String>,
     additional_artifacts: Vec<CachedArtifact>,
+    tree: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -606,6 +607,7 @@ impl From<&PlatformInfo> for CachedPlatform {
             repository_id,
             repository_owner_id,
             additional_artifacts,
+            tree,
         } = info;
         Self {
             install: install.clone(),
@@ -623,6 +625,7 @@ impl From<&PlatformInfo> for CachedPlatform {
             repository_id: repository_id.clone(),
             repository_owner_id: repository_owner_id.clone(),
             additional_artifacts: additional_artifacts.iter().map(Into::into).collect(),
+            tree: tree.clone(),
         }
     }
 }
@@ -645,6 +648,7 @@ impl From<CachedPlatform> for PlatformInfo {
             repository_id,
             repository_owner_id,
             additional_artifacts,
+            tree,
         } = cached;
         Self {
             install,
@@ -666,6 +670,7 @@ impl From<CachedPlatform> for PlatformInfo {
             repository_id,
             repository_owner_id,
             additional_artifacts: additional_artifacts.into_iter().map(Into::into).collect(),
+            tree,
         }
     }
 }
@@ -1520,6 +1525,18 @@ fn merge_platform_info(existing: &PlatformInfo, platform_info: PlatformInfo) -> 
         existing.checksum.as_deref(),
         platform_info.checksum.as_deref(),
     );
+    // The tree digest is of what these exact artifacts unpack to, so it stays
+    // only while none of them changed.
+    let keeps_tree = preserve_artifact_fields
+        && same_bytes
+        && !additional_artifacts_changed(
+            &existing.additional_artifacts,
+            &platform_info.additional_artifacts,
+        );
+    let tree = platform_info
+        .tree
+        .clone()
+        .or_else(|| keeps_tree.then(|| existing.tree.clone()).flatten());
     let (provenance, provenance_verified) = if preserve_artifact_fields && same_bytes {
         merge_provenance_state(
             platform_info.provenance.clone(),
@@ -1617,7 +1634,20 @@ fn merge_platform_info(existing: &PlatformInfo, platform_info: PlatformInfo) -> 
         } else {
             platform_info.additional_artifacts
         },
+        tree,
     }
+}
+
+/// Whether `new`, the additional artifacts resolved again, name other bytes
+/// than `existing`, the ones the lockfile has. An empty `new` resolved none,
+/// and the merge keeps the existing ones.
+fn additional_artifacts_changed(existing: &[ArtifactInfo], new: &[ArtifactInfo]) -> bool {
+    !new.is_empty()
+        && (new.len() != existing.len()
+            || existing.iter().zip(new).any(|(old, new)| {
+                old.url != new.url
+                    || checksum_changed(old.checksum.as_deref(), new.checksum.as_deref())
+            }))
 }
 
 fn merge_provenance_state(
@@ -1960,6 +1990,11 @@ pub struct PlatformInfo {
     /// Ordered release artifacts extracted into the primary artifact's install directory.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub additional_artifacts: Vec<ArtifactInfo>,
+    /// The digest of the files an install of these artifacts unpacks, before
+    /// any `postinstall` hook (see [`crate::install_tree`]). Recorded with
+    /// `verify_installs`, and checked against installed tools.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tree: Option<String>,
 }
 
 // Re-export CondaPackageInfo from conda backend for lockfile serialization
@@ -1991,6 +2026,7 @@ impl PlatformInfo {
             && self.repository_id.is_none()
             && self.repository_owner_id.is_none()
             && self.additional_artifacts.is_empty()
+            && self.tree.is_none()
     }
 
     /// Whether both describe the same persisted data. Ignores `size`, which is
@@ -2042,6 +2078,7 @@ impl PlatformInfo {
             repository_id: self.repository_id.clone(),
             repository_owner_id: self.repository_owner_id.clone(),
             additional_artifacts: Default::default(),
+            tree: None,
         }
     }
 
@@ -2197,6 +2234,18 @@ impl PlatformInfo {
             } else {
                 other.repository_owner_id.clone()
             },
+            // What the artifacts unpack to: the other side's only while they
+            // are the same bytes.
+            tree: self.tree.clone().or_else(|| {
+                (!artifact_changed
+                    && !checksum_changed(other.checksum.as_deref(), self.checksum.as_deref())
+                    && !additional_artifacts_changed(
+                        &other.additional_artifacts,
+                        &self.additional_artifacts,
+                    ))
+                .then(|| other.tree.clone())
+                .flatten()
+            }),
             additional_artifacts: if artifact_changed {
                 self.additional_artifacts.clone()
             } else {
@@ -2379,6 +2428,11 @@ impl TryFrom<toml::Value> for PlatformInfo {
                     Some(_) => bail!("additional_artifacts must be an array in lockfile"),
                     None => Vec::new(),
                 };
+                let tree = match t.remove("tree") {
+                    Some(toml::Value::String(s)) => Some(s),
+                    Some(_) => bail!("tree must be a string in lockfile"),
+                    None => None,
+                };
                 Ok(PlatformInfo {
                     download_headers: None,
                     download_url: None,
@@ -2399,6 +2453,7 @@ impl TryFrom<toml::Value> for PlatformInfo {
                     repository_id,
                     repository_owner_id,
                     additional_artifacts,
+                    tree,
                 })
             }
             _ => bail!("unsupported asset info format"),
@@ -2478,7 +2533,90 @@ impl From<PlatformInfo> for toml::Value {
             }
             table.insert("repository_ids".to_string(), ids.into());
         }
+        if let Some(tree) = platform_info.tree {
+            table.insert("tree".to_string(), tree.into());
+        }
         toml::Value::Table(table)
+    }
+}
+
+#[cfg(test)]
+mod tree_digest {
+    use super::*;
+
+    const TREE: &str = "v1-sha256:0123";
+
+    fn entry(url: &str, checksum: &str) -> PlatformInfo {
+        PlatformInfo {
+            url: Some(url.into()),
+            checksum: Some(checksum.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tree_survives_toml() {
+        let info = PlatformInfo {
+            tree: Some(TREE.into()),
+            ..entry("https://example.com/a.tar.gz", "sha256:aa")
+        };
+        let value: toml::Value = info.clone().into();
+        assert_eq!(value.get("tree").and_then(|v| v.as_str()), Some(TREE));
+        assert_eq!(PlatformInfo::try_from(value).unwrap(), info);
+        assert!(
+            !PlatformInfo {
+                tree: Some(TREE.into()),
+                ..Default::default()
+            }
+            .is_empty()
+        );
+        assert_eq!(info.without_artifact_data().tree, None);
+        let bad = toml::Value::Table(toml::toml! { tree = 1 });
+        assert!(PlatformInfo::try_from(bad).is_err());
+    }
+
+    /// The digest describes what the artifacts unpack to, so a merge keeps the
+    /// recorded one only while they are the same bytes.
+    #[test]
+    fn a_merge_keeps_the_tree_only_for_the_same_artifacts() {
+        let url = "https://example.com/a.tar.gz";
+        let existing = PlatformInfo {
+            tree: Some(TREE.into()),
+            ..entry(url, "sha256:aa")
+        };
+        let same = merge_platform_info(&existing, entry(url, "sha256:aa"));
+        assert_eq!(same.tree.as_deref(), Some(TREE));
+        let rebuilt = merge_platform_info(&existing, entry(url, "sha256:bb"));
+        assert_eq!(rebuilt.tree, None);
+        let moved = merge_platform_info(
+            &existing,
+            entry("https://example.com/b.tar.gz", "sha256:aa"),
+        );
+        assert_eq!(moved.tree, None);
+        let mut overlay = entry(url, "sha256:aa");
+        overlay.additional_artifacts.push(ArtifactInfo {
+            url: "https://example.com/extra.tar.gz".into(),
+            checksum: Some("sha256:cc".into()),
+            ..Default::default()
+        });
+        assert_eq!(merge_platform_info(&existing, overlay).tree, None);
+        let fresh = PlatformInfo {
+            tree: Some("v1-sha256:4567".into()),
+            ..entry(url, "sha256:aa")
+        };
+        assert_eq!(
+            merge_platform_info(&existing, fresh).tree.as_deref(),
+            Some("v1-sha256:4567")
+        );
+
+        assert_eq!(
+            entry(url, "sha256:aa")
+                .merge_with(&existing)
+                .tree
+                .as_deref(),
+            Some(TREE)
+        );
+        assert_eq!(entry(url, "sha256:bb").merge_with(&existing).tree, None);
     }
 }
 

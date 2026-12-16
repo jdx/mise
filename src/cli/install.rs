@@ -123,6 +123,14 @@ pub(crate) struct Install {
     #[usage(long, overrides = "jobs")]
     raw: bool,
 
+    /// Check installed tools' files against the digests in mise.lock
+    ///
+    /// A tool whose files differ is reinstalled from its checksum-verified
+    /// download. The same as the `verify_installs` setting, for this run.
+    /// Experimental: needs `experimental = true`.
+    #[usage(long, verbatim_doc_comment)]
+    verify: bool,
+
     /// Install into DIR instead of the mise data directory
     ///
     /// May require elevated permissions, depending on the path.
@@ -213,6 +221,7 @@ impl Install {
 
     #[async_backtrace::framed]
     pub async fn run(self) -> Result<()> {
+        crate::install_tree::ensure_available(self.verify)?;
         // Before anything lists versions, so cached lists are kept no longer
         // than this cutoff allows.
         if let Some(cutoff) = self.get_before_date()? {
@@ -239,6 +248,7 @@ impl Install {
             }
             None => self.install_missing_runtimes(config, task_requests).await?,
         };
+        crate::install_tree::report();
         self.hint_missing_system_packages().await;
         Ok(())
     }
@@ -613,6 +623,7 @@ impl Install {
         let install_dir = self.destination()?;
         Ok(InstallOptions {
             force: self.force,
+            verify: self.verify,
             jobs: self.jobs,
             raw: self.raw,
             missing_args_only: false,
@@ -772,8 +783,11 @@ impl Install {
                 )
             })
             .flatten();
+        // A version that is installed is checked against mise.lock when it is
+        // installed again, so with verification on every one goes through.
+        let verify = crate::install_tree::enabled(self.verify) && !opts.dry_run;
         let requests = measure!("fetching install runtimes", {
-            if self.force {
+            if self.force || verify {
                 install_candidates
             } else {
                 let mut missing = vec![];

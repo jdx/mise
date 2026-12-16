@@ -537,9 +537,43 @@ where
         .unwrap_or_else(|| eyre::eyre!("No matching release found for {version}")))
 }
 
+thread_local! {
+    /// The platform [`for_target`] lays files out for, in place of this machine's.
+    static UNPACK_TARGET: std::cell::RefCell<Option<PlatformTarget>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with the platform-specific option lookups and the `os()`/`arch()`
+/// of the templates the install helpers render answering for `target` instead
+/// of this machine.
+///
+/// `mise lock` records what an install on each platform unpacks
+/// ([`crate::install_tree`]). It runs the same unpacking code an install runs,
+/// on the artifacts it downloaded for `target`, inside this. `f` must not
+/// await: the target is kept for the current thread.
+pub(crate) fn for_target<T>(target: &PlatformTarget, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<PlatformTarget>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            UNPACK_TARGET.with(|current| *current.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(UNPACK_TARGET.with(|current| current.replace(Some(target.clone()))));
+    f()
+}
+
+/// The platform [`for_target`] is unpacking for, if any.
+fn unpack_target() -> Option<PlatformTarget> {
+    UNPACK_TARGET.with(|current| current.borrow().clone())
+}
+
 /// Returns all possible aliases for the current platform (os, arch),
 /// with the preferred spelling first (macos/x64, linux/x64, etc).
+/// Inside [`for_target`], those of its target.
 pub(crate) fn platform_aliases() -> Vec<(String, String)> {
+    if let Some(target) = unpack_target() {
+        return target_platform_aliases(&target);
+    }
     os_arch_aliases(std::env::consts::OS, std::env::consts::ARCH)
 }
 
@@ -837,7 +871,11 @@ pub(crate) fn list_available_platforms_with_key(
 }
 
 pub(crate) fn template_string(template: &str, tv: &ToolVersion) -> String {
-    // `os()`/`arch()` resolve to the current host platform.
+    // `os()`/`arch()` resolve to the current host platform, or to the one
+    // `for_target` unpacks for.
+    if let Some(target) = unpack_target() {
+        return template_string_for_target(template, tv, &target);
+    }
     render_template(template, &tv.version, crate::tera::get_tera(None))
 }
 

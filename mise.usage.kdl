@@ -5371,6 +5371,15 @@ monorepo root's config. Uses the active MISE_ENV.
 """#
     }
     flag --raw help="Connect install commands directly to the terminal; implies --jobs=1" overrides=--jobs
+    flag --verify help="Check installed tools' files against the digests in mise.lock" {
+        long_help #"""
+Check installed tools' files against the digests in mise.lock
+
+A tool whose files differ is reinstalled from its checksum-verified
+download. The same as the `verify_installs` setting, for this run.
+Experimental: needs `experimental = true`.
+"""#
+    }
     flag --shared help="Install into DIR instead of the mise data directory" conflicts=--system {
         long_help #"""
 Install into DIR instead of the mise data directory

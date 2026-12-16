@@ -1085,6 +1085,7 @@ impl Toolset {
             locked: config.invocation_locked_for_request(tr, opts.locked)
                 || (!opts.ignore_tool_config_locked
                     && tr.tool_config_locked(config, resolve_options.use_locked_version)),
+            verify: opts.verify,
             before_date,
             dependency_context: OnceCell::new(),
         };

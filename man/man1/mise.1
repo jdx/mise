@@ -7940,6 +7940,13 @@ monorepo root's config. Uses the active MISE_ENV.
 \fB\-\-raw\fR
 Connect install commands directly to the terminal; implies \-\-jobs=1
 .TP
+\fB\-\-verify\fR
+Check installed tools' files against the digests in mise.lock
+
+A tool whose files differ is reinstalled from its checksum\-verified
+download. The same as the `verify_installs` setting, for this run.
+Experimental: needs `experimental = true`.
+.TP
 \fB\-\-shared\fR \fI<DIR>\fR
 Install into DIR instead of the mise data directory
 

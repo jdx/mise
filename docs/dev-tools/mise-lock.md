@@ -776,14 +776,15 @@ and [PyPI](/dev-tools/backends/pypi.html) backend pages for installer limits.
 
 ::: warning
 `mise.lock` verifies what mise downloads, not what is already on disk. A
-restored CI cache or a shared extraction store is trusted as is.
+restored CI cache or a shared extraction store is trusted as is, unless
+[`verify_installs`](#verifying-installed-tools) checks the tools it covers.
 :::
 
-mise can't validate an installed tree against the lockfile. The checksum covers
-the downloaded artifact, and installs are mutable on purpose: tools update
-themselves and `postinstall` hooks change files. For tools compiled from source,
-such as Ruby, the lockfile doesn't vouch for the compiled output, and a tool
-that downloads its own source may record no checksum for it at all.
+The checksum covers the downloaded artifact, and installs are mutable on
+purpose: tools update themselves and `postinstall` hooks change files. For tools
+compiled from source, such as Ruby, the lockfile doesn't vouch for the compiled
+output, and a tool that downloads its own source may record no checksum for it
+at all.
 
 Downloads are different. mise keeps them in a cache and reuses one only when
 the server confirms it is unchanged, or when it hashes to a pinned checksum and
@@ -806,6 +807,62 @@ So treat a cache of installed files as trusted build input:
 - To check an install against the lockfile, run `mise install --locked` with an
   empty data directory. Every artifact is then downloaded and checked against
   the checksum the lockfile records, for the backends that record one.
+
+### Verifying installed tools <Badge type="warning" text="experimental" /> {#verifying-installed-tools}
+
+For tools whose install only unpacks a release artifact, mise can record what
+the install should contain and check installed tools against it. Turn on
+[`verify_installs`](/configuration/settings.html#verify_installs) in the
+project, so that `mise lock` records it and CI checks it:
+
+```toml
+[settings]
+experimental = true
+verify_installs = true
+```
+
+`mise lock` and `mise install` then record a `tree` digest next to each
+platform's `checksum`: a hash of every file, executable bit and symlink the
+install unpacks, taken before any `postinstall` hook runs. `mise lock` downloads
+and unpacks each platform's artifacts to compute it, so the Linux entry is
+recorded on a Mac too.
+
+```toml [mise.lock]
+[tools."github:BurntSushi/ripgrep"."platforms.linux-x64"]
+checksum = "sha256:4cf9f2741e6c465ffdb7c26f38056a59e2a2544b51f7cc128ef28337eeae4d8e"
+url = "https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-unknown-linux-musl.tar.gz"
+tree = "v1-sha256:b8867c977712509725b1d5670addd6f44fd20a97b7ae36f8afd83e69b2d78fe6"
+```
+
+<!-- cli: skip -->
+
+`mise install` hashes each tool that is already installed and compares it with
+the digest for its platform. A tool whose files differ, including one with a
+file added next to its executables, is reinstalled from its checksum-verified
+download, with a warning:
+
+```text
+mise WARN  github:BurntSushi/ripgrep@14.1.1: the installed files differ from mise.lock (tree v1-sha256:b886… for linux-x64, found v1-sha256:3f1a…); reinstalling
+```
+
+At the end, `mise install` says how many installed tools match and names each
+one it could not check. `mise install --verify` checks once without the setting.
+
+The digest covers the files as the install unpacked them; files mise keeps about
+the install at the top of its directory (named `.mise…`, except `.mise-bins`)
+are left out. Some tools are not covered and are reported as not verified:
+
+- Backends other than `github`. Release-archive backends such as `aqua`, `http`
+  and `packslip` are planned; package-manager backends such as `npm` and
+  `pipx` and source builds can't be checked this way.
+- Tools with a `postinstall` hook, since the hook changes the files.
+- Windows, and Windows entries in `mise.lock`.
+- Entries locked with the deprecated
+  [`lockfile_mode = "merge"`](/configuration/settings.html#lockfile_mode), which
+  records a digest only for the platform you install on.
+
+A digest is only as trustworthy as the `mise.lock` it comes from: take the
+lockfile from the commit being built, not from the cache.
 
 ## Provenance and verification {#provenance-and-security}
 

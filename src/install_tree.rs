@@ -1,0 +1,348 @@
+//! A digest of an installed tool's files.
+//!
+//! With [`verify_installs`](https://mise.jdx.dev/configuration/settings.html#verify_installs)
+//! on, `mise.lock` records it as `tree` next to each platform's `checksum`, and
+//! `mise install` checks installed tools against it. The checksum vouches for
+//! the downloaded artifact; this vouches for what unpacking it left on disk,
+//! so a tool restored from a CI cache can be checked without its download.
+//!
+//! The digest is the sha256 of a list of records, one per file and symlink
+//! under the install directory, sorted by path:
+//!
+//! - a file: `f`, its path, `x` when it is executable or `-`, the sha256 of its
+//!   contents;
+//! - a symlink: `l`, its path, its target, where an absolute target inside the
+//!   install directory is written relative to it after `@root/`;
+//! - anything else: `o` and its path.
+//!
+//! Fields end with a NUL byte and records with a newline. Paths are relative to
+//! the install directory and joined with `/`. Directories are not recorded: a
+//! directory with no files in it does not change the digest. Entries at the top
+//! of the install directory whose name starts with `.mise` are mise's own
+//! records of the install and are left out, except `.mise-bins`, whose links
+//! are put on PATH.
+//!
+//! The digest is written as `v1-sha256:<hex>`. A different record format would
+//! take another version, so that a digest one mise recorded is never compared
+//! with one another mise computed differently.
+
+use std::path::{Path, PathBuf};
+
+use eyre::{Result, WrapErr};
+use sha2::{Digest, Sha256};
+
+use crate::backend::MISE_BINS_DIR;
+use crate::backend::platform_target::PlatformTarget;
+use crate::config::Settings;
+
+/// What a digest this mise computes starts with.
+const PREFIX: &str = "v1-sha256:";
+
+/// Whether install verification is on: the setting, or `--verify` for this
+/// run. It is experimental: without `experimental = true` it is off, and
+/// `mise install` says so ([`ensure_available`]).
+pub fn enabled(verify_flag: bool) -> bool {
+    let settings = Settings::get();
+    (verify_flag || settings.verify_installs) && settings.experimental
+}
+
+/// Fail when install verification was asked for without `experimental = true`.
+pub fn ensure_available(verify_flag: bool) -> Result<()> {
+    if verify_flag || Settings::get().verify_installs {
+        Settings::get().ensure_experimental("install verification")?;
+    }
+    Ok(())
+}
+
+/// Whether this mise can record the digest of an install for `target`.
+///
+/// Not on Windows, and not for Windows targets: unpacking there has no
+/// executable bits and may copy what other platforms link, so a digest taken
+/// by `mise lock` elsewhere would not match an install made there.
+pub(crate) fn supported_for(target: &PlatformTarget) -> bool {
+    !cfg!(windows) && target.os_name() != "windows"
+}
+
+/// Whether `mise.lock` gets the digest of what `backend` installs for `tv` on
+/// `target`. Not for a tool with a `postinstall` hook: what the hook changes
+/// would differ from the digest on every check.
+pub(crate) fn recordable(
+    backend: &(impl crate::backend::Backend + ?Sized),
+    tv: &crate::toolset::ToolVersion,
+    target: &PlatformTarget,
+) -> bool {
+    supported_for(target)
+        && tv.request.options().postinstall().is_none()
+        && backend.records_install_tree(tv)
+}
+
+/// What install verification found for a version that is already installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstalledTree {
+    /// Verification is off, or the install is being replaced anyway.
+    NotChecked,
+    /// The files match the digest `mise.lock` records.
+    Verified,
+    /// Verification is on but cannot check this tool, for this reason.
+    NotVerified(&'static str),
+    /// The files differ from the digest, or cannot be read.
+    Differs,
+}
+
+/// What install verification found for each version this process checked,
+/// for [`report`].
+static CHECKED: std::sync::Mutex<Vec<(String, InstalledTree)>> = std::sync::Mutex::new(Vec::new());
+
+/// Remember what verification found for `tool`, an installed version.
+pub(crate) fn note(tool: String, found: InstalledTree) {
+    if found != InstalledTree::NotChecked {
+        CHECKED.lock().unwrap().push((tool, found));
+    }
+}
+
+/// Say what install verification found for the versions this run left as they
+/// were: how many match mise.lock, and each it could not check and why. The
+/// ones that differed were reinstalled with a warning of their own.
+pub fn report() {
+    let checked = std::mem::take(&mut *CHECKED.lock().unwrap());
+    let verified = checked
+        .iter()
+        .filter(|(_, found)| *found == InstalledTree::Verified)
+        .count();
+    if verified > 0 {
+        let tools = if verified == 1 {
+            "tool matches"
+        } else {
+            "tools match"
+        };
+        info!("{verified} installed {tools} mise.lock");
+    }
+    for (tool, found) in &checked {
+        if let InstalledTree::NotVerified(why) = found {
+            info!("{tool} is not verified: {why}");
+        }
+    }
+}
+
+/// How an install compares with the digest `mise.lock` records for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Comparison {
+    Matches,
+    /// The files differ; holds the digest they have now.
+    Differs(String),
+    /// The recorded digest is of a format this mise does not compute.
+    UnknownFormat,
+}
+
+/// Compare the install at `root` with `recorded`.
+pub(crate) fn compare(root: &Path, recorded: &str) -> Result<Comparison> {
+    if !recorded.starts_with(PREFIX) {
+        return Ok(Comparison::UnknownFormat);
+    }
+    let actual = digest(root)?;
+    Ok(if actual.eq_ignore_ascii_case(recorded) {
+        Comparison::Matches
+    } else {
+        Comparison::Differs(actual)
+    })
+}
+
+/// The digest of the files under `root`.
+pub(crate) fn digest(root: &Path) -> Result<String> {
+    let resolved = std::fs::canonicalize(root)
+        .wrap_err_with(|| format!("cannot read the install at {}", root.display()))?;
+    let mut records = Vec::new();
+    collect(&resolved, &[root, &resolved], &resolved, &mut records)
+        .wrap_err_with(|| format!("cannot hash the install at {}", root.display()))?;
+    records.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = Sha256::new();
+    for (path, record) in records {
+        hasher.update(&record[..1]);
+        hasher.update(b"\0");
+        hasher.update(&path);
+        hasher.update(b"\0");
+        hasher.update(&record[1..]);
+        hasher.update(b"\n");
+    }
+    Ok(format!("{PREFIX}{}", hex::encode(hasher.finalize())))
+}
+
+/// One record: its path, then its kind followed by its remaining fields.
+type Record = (Vec<u8>, Vec<u8>);
+
+fn collect(dir: &Path, roots: &[&Path], root: &Path, records: &mut Vec<Record>) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let relative = path.strip_prefix(root)?;
+        if dir == root && is_mise_record(&entry.file_name()) {
+            continue;
+        }
+        let name = path_bytes(relative);
+        let meta = std::fs::symlink_metadata(&path)?;
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            let target = std::fs::read_link(&path)?;
+            let mut record = b"l".to_vec();
+            record.extend(link_target(&target, roots));
+            records.push((name, record));
+        } else if file_type.is_dir() {
+            collect(&path, roots, root, records)?;
+        } else if file_type.is_file() {
+            let mut record = b"f".to_vec();
+            record.push(if is_executable(&meta) { b'x' } else { b'-' });
+            record.push(0);
+            record.extend(crate::hash::file_hash_sha256(&path, None)?.as_bytes());
+            records.push((name, record));
+        } else {
+            records.push((name, b"o".to_vec()));
+        }
+    }
+    Ok(())
+}
+
+/// mise's own records of an install at the top of its directory, which change
+/// after the files are unpacked. `.mise-bins` holds links on PATH, so it counts.
+fn is_mise_record(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    name.starts_with(".mise") && name != MISE_BINS_DIR
+}
+
+/// A link's target as recorded: one into the install, wherever that is, the
+/// same for every location.
+fn link_target(target: &Path, roots: &[&Path]) -> Vec<u8> {
+    if target.is_absolute()
+        && let Some(inside) = roots.iter().find_map(|root| target.strip_prefix(root).ok())
+    {
+        let mut bytes = b"@root/".to_vec();
+        bytes.extend(path_bytes(inside));
+        return bytes;
+    }
+    path_bytes(target)
+}
+
+#[cfg(unix)]
+fn path_bytes(path: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn path_bytes(path: &Path) -> Vec<u8> {
+    path.components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+        .into_bytes()
+}
+
+#[cfg(unix)]
+fn is_executable(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// A directory for unpacking artifacts in, removed when dropped.
+pub(crate) fn scratch_dir() -> Result<tempfile::TempDir> {
+    let parent: PathBuf = crate::dirs::CACHE.join("install-tree");
+    crate::file::create_dir_all(&parent)?;
+    Ok(tempfile::tempdir_in(parent)?)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn write(path: &Path, contents: &str, mode: u32) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn tree(root: &Path) {
+        write(&root.join("bin/tool"), "#!/bin/sh\n", 0o755);
+        write(&root.join("share/doc.txt"), "doc", 0o644);
+        symlink("tool", root.join("bin/alias")).unwrap();
+        std::fs::create_dir_all(root.join(".mise-bins")).unwrap();
+        symlink(root.join("bin/tool"), root.join(".mise-bins/tool")).unwrap();
+    }
+
+    #[test]
+    fn same_files_in_another_place_have_the_same_digest() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        tree(a.path());
+        tree(b.path());
+        let digest = digest(a.path()).unwrap();
+        assert!(digest.starts_with(PREFIX), "{digest}");
+        assert_eq!(digest, super::digest(b.path()).unwrap());
+    }
+
+    #[test]
+    fn mise_records_are_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path());
+        let before = digest(dir.path()).unwrap();
+        write(&dir.path().join(".mise-install.toml"), "x", 0o644);
+        write(&dir.path().join(".mise.published-at"), "x", 0o644);
+        assert_eq!(before, digest(dir.path()).unwrap());
+        // Only at the top: a `.mise` file the archive put deeper counts.
+        write(&dir.path().join("share/.mise-x"), "x", 0o644);
+        assert_ne!(before, digest(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn changes_change_the_digest() {
+        let changes: &[fn(&Path)] = &[
+            |root| write(&root.join("bin/tool"), "#!/bin/sh\necho pwned\n", 0o755),
+            |root| write(&root.join("share/doc.txt"), "doc", 0o755),
+            |root| write(&root.join("bin/sha256sum"), "#!/bin/sh\n", 0o755),
+            |root| {
+                std::fs::remove_file(root.join("bin/alias")).unwrap();
+                symlink("/usr/bin/env", root.join("bin/alias")).unwrap();
+            },
+            |root| symlink(root.join("share/doc.txt"), root.join(".mise-bins/doc")).unwrap(),
+            |root| std::fs::remove_file(root.join("share/doc.txt")).unwrap(),
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            tree(dir.path());
+            let before = digest(dir.path()).unwrap();
+            change(dir.path());
+            assert_ne!(before, digest(dir.path()).unwrap(), "change {i}");
+        }
+    }
+
+    #[test]
+    fn an_install_reached_through_a_link_is_hashed_where_it_points() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        tree(&real);
+        let link = dir.path().join("link");
+        symlink(&real, &link).unwrap();
+        assert_eq!(digest(&real).unwrap(), digest(&link).unwrap());
+    }
+
+    #[test]
+    fn compare_reports_unknown_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path());
+        let recorded = digest(dir.path()).unwrap();
+        assert_eq!(compare(dir.path(), &recorded).unwrap(), Comparison::Matches);
+        assert_eq!(
+            compare(dir.path(), "v2-sha256:00").unwrap(),
+            Comparison::UnknownFormat
+        );
+        write(&dir.path().join("bin/tool"), "changed", 0o755);
+        assert!(matches!(
+            compare(dir.path(), &recorded).unwrap(),
+            Comparison::Differs(_)
+        ));
+    }
+}

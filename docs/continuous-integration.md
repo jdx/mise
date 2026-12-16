@@ -117,6 +117,11 @@ holds up to [`download_cache_max_size`](/configuration/settings.html#download_ca
 [`download_cache`](/configuration/settings.html#download_cache) and
 [Restored caches and installed tools](/dev-tools/mise-lock.html#restored-caches).
 
+If you cache installs anyway, the experimental
+[`verify_installs`](/dev-tools/mise-lock.html#verifying-installed-tools)
+setting checks restored tools against digests `mise.lock` records and
+reinstalls any whose files differ. It covers the `github` backend so far.
+
 ## GitLab CI {#gitlab-ci}
 
 Both examples assume an amd64 runner (change the cache prefix for arm64), a

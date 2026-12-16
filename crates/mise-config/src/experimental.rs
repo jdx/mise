@@ -89,6 +89,7 @@ pub const OTHERS: &[(&str, &str)] = &[
     ("built-in task shell", "2027.12.0"),
     ("environment cache", "2027.6.0"),
     ("identity install layout", "2027.12.0"),
+    ("install verification", "2027.12.0"),
     ("project dependency upgrades", "2027.12.0"),
     ("remote task execution", "2027.12.0"),
     ("remote task sources", "2027.3.0"),
@@ -156,6 +157,11 @@ mod tests {
         ),
         ("daemon presets", "`mise daemons init`", "DAEMONS"),
         (
+            "install verification",
+            "the `verify_installs` setting and `mise install --verify`",
+            "install verification",
+        ),
+        (
             "loading task `{}` from a `git::` file",
             "one form of a task's `file`, which is not experimental otherwise",
             "remote task sources",
@@ -197,6 +203,7 @@ mod tests {
         ("oci.", "OCI"),
         ("otel.", "OpenTelemetry export"),
         ("task.cache", "TASK_CACHE"),
+        ("verify_installs", "install verification"),
     ];
 
     /// The names of the settings in `table`, below `prefix`, labelled experimental.

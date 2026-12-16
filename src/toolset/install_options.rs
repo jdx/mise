@@ -31,6 +31,9 @@ pub struct InstallOptions {
     pub global_hooks_only: bool,
     /// require lockfile URLs to be present; fail if not
     pub locked: bool,
+    /// `--verify`: check installed versions' files against the digest
+    /// mise.lock records, and reinstall the ones that differ.
+    pub verify: bool,
     /// Override the install directory (e.g. for --system or --shared)
     pub install_dir: Option<PathBuf>,
     /// Derive each tool's install directory from the scope of the config file that
@@ -72,6 +75,7 @@ impl Default for InstallOptions {
             dry_run: false,
             global_hooks_only: false,
             locked: Settings::get().locked,
+            verify: false,
             install_dir: None,
             scoped_install_dirs: false,
             yes: Settings::get().yes,
