@@ -8039,8 +8039,9 @@ fn config_root_of_skipped_file(
     })
 }
 
-/// The first task include of one of the `projects` that holds a `skipped` file.
-/// The include and the skipped files are relative to `monorepo_root`.
+/// The first task include that holds a `skipped` file, of those one of the
+/// `projects` loads or one of the `config_files` declares. The include and the
+/// skipped files are relative to `monorepo_root`.
 fn skipped_task_include(
     monorepo_root: &Path,
     projects: &[PathBuf],
@@ -8051,11 +8052,17 @@ fn skipped_task_include(
         require_literal_separator: true,
         ..Default::default()
     };
-    for project in projects {
-        let Ok((includes, resolve_dir, ..)) = task_include_patterns_for_dir(project, config_files)
-        else {
-            continue;
-        };
+    let loaded = projects.iter().filter_map(|project| {
+        let (includes, resolve_dir, ..) =
+            task_include_patterns_for_dir(project, config_files).ok()?;
+        Some((includes, resolve_dir))
+    });
+    // A `conf.d` folder or a directory above a project can declare its own,
+    // which a project's include list does not repeat.
+    let declared = config_files
+        .values()
+        .filter_map(|cf| Some((cf.task_config_includes().ok()??, cf.config_root())));
+    for (includes, resolve_dir) in loaded.chain(declared) {
         for include in includes.iter().filter(|i| !is_remote_task_include(i)) {
             let path = resolve_dir.join(file::replace_path(include));
             let Ok(path) = path.absolutize() else {

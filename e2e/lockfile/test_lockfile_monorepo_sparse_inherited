@@ -18,12 +18,24 @@ lockfile = true
 config_roots = ["packages/*"]
 EOT
 # Not a project itself: the projects below inherit it.
-mkdir -p packages/a packages/b
+mkdir -p packages/a/.config/mise/conf.d/extra/tasks packages/b
+# A folder fragment with tasks of its own, which the project's `includes` does
+# not cover.
+cat >packages/a/.config/mise/conf.d/extra/mise.toml <<'EOT'
+[task_config]
+includes = ["tasks"]
+EOT
+printf '#!/usr/bin/env bash\n#MISE tools={dummy="2.0.0"}\n' \
+  >packages/a/.config/mise/conf.d/extra/tasks/build
+chmod +x packages/a/.config/mise/conf.d/extra/tasks/build
 cat >packages/mise.toml <<'EOT'
 [tools]
 dummy = "1.0.0"
 EOT
 cat >packages/a/mise.toml <<'EOT'
+[task_config]
+includes = []
+
 [tools]
 tiny = "3"
 EOT
@@ -37,7 +49,8 @@ git -c user.name=mise -c user.email=mise@example.com commit -qm init
 touch mise.lock
 assert_succeed "mise install"
 assert_succeed "mise lock"
-assert_contains "cat mise.lock" '[[tools.dummy]]'
+assert_contains "cat mise.lock" 'version = "1.0.0"'
+assert_contains "cat mise.lock" 'version = "2.0.0"'
 cp mise.lock mise.lock.full
 
 echo "=== a config the projects inherit, left out on its own ==="
@@ -46,6 +59,14 @@ assert_fail "test -f packages/mise.toml"
 assert_succeed "mise lock"
 assert "diff mise.lock.full mise.lock"
 assert_contains "mise lock 2>&1" "config or task file in packages is not checked out"
+git -C .. sparse-checkout disable
+
+echo "=== a task include that only a conf.d folder declares ==="
+git -C .. sparse-checkout set --no-cone '/*' '!/mono/packages/a/.config/mise/conf.d/extra/tasks/'
+assert_fail "test -d packages/a/.config/mise/conf.d/extra/tasks"
+assert_succeed "mise lock"
+assert "diff mise.lock.full mise.lock"
+assert_contains "mise lock 2>&1" "task include packages/a/.config/mise/conf.d/extra/tasks is not checked out"
 git -C .. sparse-checkout disable
 
 echo "=== an upgrade in merge mode leaves no entry without a request ==="

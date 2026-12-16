@@ -2918,8 +2918,10 @@ impl Lockfile {
     /// Drop the entries that every request they had in `previous` has moved
     /// off. Left with no specifiers they would read as legacy entries, which
     /// lookups match by version prefix. An entry whose request was only unbound
-    /// stays.
+    /// stays, as do those of a package pinned to more than one repository, and
+    /// a repository that only dropped entries named stays pinned.
     pub fn remove_moved_entries(&mut self, previous: &Lockfile) {
+        let disagreeing = self.disagreeing_packages();
         for (short, entries) in &mut self.tools {
             let Some(previous) = previous.tools.get(short) else {
                 continue;
@@ -2928,6 +2930,10 @@ impl Lockfile {
                 .iter()
                 .map(|entry| {
                     entry.specifiers.is_empty()
+                        && !entry
+                            .backend
+                            .as_ref()
+                            .is_some_and(|backend| disagreeing.contains(backend))
                         && previous.iter().any(|old| {
                             old.version == entry.version
                                 && old.options == entry.options
@@ -2944,6 +2950,7 @@ impl Lockfile {
             let mut moved = moved.into_iter();
             entries.retain(|_| !moved.next().unwrap_or_default());
         }
+        self.keep_package_pins_of(previous);
     }
 
     pub fn read<P: AsRef<Path>>(path: P) -> Result<Self> {
