@@ -20,6 +20,7 @@ impl ProjectLock {
                 let mut inputs = Vec::new();
                 for dir in crate::task::workspace::go::local_replacements(&module)? {
                     let dir = root.join(dir);
+                    check_input_path(&dir, repo)?;
                     // A self-replacement already participates as an output.
                     if dunce::canonicalize(&dir)
                         .wrap_err_with(|| format!("checking Go replacement {}", dir.display()))?
