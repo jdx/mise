@@ -1763,10 +1763,17 @@ impl Lock {
             )
             .await
             .map_err(|error| lockfile::write::in_lockfile(error, lockfile_path))?;
+        // A merge that keeps what it does not see still drops the entries that
+        // a request moves off, which takes binding the requests first.
+        let mut written = resolved.clone();
+        if unseen && !run.setup.generate {
+            self.bind_requests(run, &mut written, &resolvable, target_platforms);
+            written.remove_moved_entries(&lockfile);
+        }
         if let Some(update) = update {
             // Check the result against what the run would write, with stale
             // tools and stale versions dropped.
-            let mut pruned = resolved.clone();
+            let mut pruned = written.clone();
             self.prune_stale_entries_if_needed(&mut pruned, configured_selectors.as_ref());
             if !unseen {
                 self.prune_stale_versions(&mut pruned, &resolvable)?;
@@ -1816,11 +1823,6 @@ impl Lock {
         self.report_lockfile_format(lockfile_path, &lockfile, true)?;
         if self.json {
             outcome.changes.extend(if unseen {
-                let mut written = resolved.clone();
-                if !run.setup.generate {
-                    self.bind_requests(run, &mut written, tools, target_platforms);
-                    written.remove_moved_entries(&lockfile);
-                }
                 version_changes_between(&lockfile, &written, lockfile_path)
             } else {
                 self.compute_version_changes(&lockfile, tools, lockfile_path)
