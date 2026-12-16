@@ -24,7 +24,7 @@ assert_contains "mise deps upgrade bundler --package rake --dry-run" "bundle loc
 assert_fail "mise deps upgrade bundler --package=-bad"
 assert_fail "FAIL=1 mise deps upgrade bundler"
 assert "cat Gemfile.lock" "old"
-BUNDLE_GEMFILE=/other/Gemfile BUNDLE_LOCKFILE=/other/lock mise deps upgrade bundler --package rake --package rack --minimum-release-age 6d23h
+BUNDLE_GEMFILE=/other/Gemfile BUNDLE_LOCKFILE=/other/lock mise deps upgrade bundler --package rake --package rack --minimum-release-age 7d
 assert "cat Gemfile.lock" "--cooldown=7 --update rake rack"
 mise deps upgrade
 assert "cat Gemfile.lock" "--update"

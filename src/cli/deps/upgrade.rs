@@ -397,7 +397,7 @@ impl ProjectLock {
         mut cmd: DepsCommand,
         execute: impl FnOnce(&DepsCommand) -> Result<()>,
     ) -> Result<()> {
-        let temp = tempfile::tempdir()?;
+        let temp = private_tempdir()?;
         let dir = dunce::canonicalize(temp.path())?;
         let mut files = BTreeMap::new();
         for path in std::iter::once(&self.lockfile) {
