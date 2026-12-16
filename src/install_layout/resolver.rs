@@ -266,7 +266,7 @@ pub(crate) fn identity_of(tv: &ToolVersion) -> Option<InstallIdentity> {
 /// An option value as an identity records it: [`redact_credentials`], after
 /// the value of an npm credential setting (`--//host/:_authToken=`, `--_auth=`,
 /// `--_password=`), which is not part of a URL, is masked.
-fn identity_option_value(value: &str) -> String {
+pub(crate) fn identity_option_value(value: &str) -> String {
     redact_credentials(&crate::lockfile::strip_lock_option_credentials(value))
 }
 

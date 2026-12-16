@@ -6,26 +6,33 @@
 //! the downloaded artifact; this vouches for what unpacking it left on disk,
 //! so a tool restored from a CI cache can be checked without its download.
 //!
-//! The digest is the sha256 of a list of records, one per file and symlink
-//! under the install directory, sorted by path:
+//! The digest is the sha256 of a list of records, one per file,
+//! directory and symlink under the install directory, sorted by path:
 //!
 //! - a file: `f`, its path, `x` when it is executable or `-`, the sha256 of its
 //!   contents;
 //! - a symlink: `l`, its path, its target, where an absolute target inside the
 //!   install directory is written relative to it after `@root/`;
+//! - a directory: `d` and its path, so that an empty directory counts too (an
+//!   empty `bin` changes which directory mise puts on PATH);
 //! - anything else: `o` and its path.
 //!
 //! Fields end with a NUL byte and records with a newline. Paths are relative to
-//! the install directory and joined with `/`. Directories are not recorded: a
-//! directory with no files in it does not change the digest. Entries at the top
-//! of the install directory whose name starts with `.mise` are mise's own
-//! records of the install and are left out, except `.mise-bins`, whose links
-//! are put on PATH.
+//! the install directory and joined with `/`. Entries at the top of the install
+//! directory whose name starts with `.mise` are mise's own records of the
+//! install and are left out, except `.mise-bins`, whose links are put on PATH.
 //!
 //! The digest is written as `v1-sha256:<hex>`. A different record format would
 //! take another version, so that a digest one mise recorded is never compared
 //! with one another mise computed differently.
+//!
+//! What an archive unpacks to also depends on the tool's options (`bin_path`,
+//! `filter_bins`, `rename_exe`, ...). When the tool has options, `mise.lock`
+//! records the digest followed by `;options=` and a fingerprint of them, and a
+//! digest recorded for other options is neither checked nor kept by
+//! `mise lock`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use eyre::{Result, WrapErr};
@@ -37,6 +44,54 @@ use crate::config::Settings;
 
 /// What a digest this mise computes starts with.
 const PREFIX: &str = "v1-sha256:";
+/// Between a digest and the fingerprint of the options it was taken with.
+const OPTIONS: &str = ";options=";
+
+/// A fingerprint of the options `tv` is installed with, which change what
+/// unpacking leaves on disk; `None` when it sets none. Options that only pick
+/// versions or order installs are left out, and credentials in values are
+/// redacted before hashing, as for an install's identity. Every platform's
+/// options take part, so an install and `mise lock` for another target agree.
+pub(crate) fn options_fingerprint(tv: &crate::toolset::ToolVersion) -> Option<String> {
+    let options: BTreeMap<String, String> = tv
+        .request
+        .options()
+        .opts_as_strings()
+        .into_iter()
+        .filter(|(key, _)| {
+            !crate::toolset::EPHEMERAL_OPT_KEYS.contains(&key.as_str())
+                && !crate::backend::static_helpers::LISTING_ONLY_OPT_KEYS.contains(&key.as_str())
+        })
+        .map(|(key, value)| {
+            let value = crate::install_layout::resolver::identity_option_value(&value);
+            (key, value)
+        })
+        .collect();
+    if options.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    for (key, value) in &options {
+        hasher.update(key.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(value.as_bytes());
+        hasher.update(b"\n");
+    }
+    Some(hex::encode(&hasher.finalize()[..8]))
+}
+
+/// What `mise.lock` records for `digest` taken with `options`.
+pub(crate) fn recorded_value(digest: &str, options: Option<&str>) -> String {
+    match options {
+        Some(options) => format!("{digest}{OPTIONS}{options}"),
+        None => digest.to_string(),
+    }
+}
+
+/// Whether `recorded` was taken with the options whose fingerprint is `options`.
+pub(crate) fn same_options(recorded: &str, options: Option<&str>) -> bool {
+    recorded.split_once(OPTIONS).map(|(_, o)| o) == options
+}
 
 /// Whether install verification is on: the setting, or `--verify` for this
 /// run. It is experimental: without `experimental = true` it is off, and
@@ -132,13 +187,20 @@ pub(crate) enum Comparison {
     Differs(String),
     /// The recorded digest is of a format this mise does not compute.
     UnknownFormat,
+    /// The recorded digest was taken with other tool options.
+    OtherOptions,
 }
 
-/// Compare the install at `root` with `recorded`.
-pub(crate) fn compare(root: &Path, recorded: &str) -> Result<Comparison> {
+/// Compare the install at `root`, made with the options whose fingerprint is
+/// `options`, with `recorded`.
+pub(crate) fn compare(root: &Path, recorded: &str, options: Option<&str>) -> Result<Comparison> {
     if !recorded.starts_with(PREFIX) {
         return Ok(Comparison::UnknownFormat);
     }
+    if !same_options(recorded, options) {
+        return Ok(Comparison::OtherOptions);
+    }
+    let recorded = recorded.split_once(OPTIONS).map_or(recorded, |(d, _)| d);
     let actual = digest(root)?;
     Ok(if actual.eq_ignore_ascii_case(recorded) {
         Comparison::Matches
@@ -188,6 +250,7 @@ fn collect(dir: &Path, roots: &[&Path], root: &Path, records: &mut Vec<Record>) 
             records.push((name, record));
         } else if file_type.is_dir() {
             collect(&path, roots, root, records)?;
+            records.push((name, b"d".to_vec()));
         } else if file_type.is_file() {
             let mut record = b"f".to_vec();
             record.push(if is_executable(&meta) { b'x' } else { b'-' });
@@ -309,6 +372,9 @@ mod tests {
             },
             |root| symlink(root.join("share/doc.txt"), root.join(".mise-bins/doc")).unwrap(),
             |root| std::fs::remove_file(root.join("share/doc.txt")).unwrap(),
+            // An empty directory counts: an empty `bin` at the top would
+            // change which directory goes on PATH.
+            |root| std::fs::create_dir(root.join("lib")).unwrap(),
         ];
         for (i, change) in changes.iter().enumerate() {
             let dir = tempfile::tempdir().unwrap();
@@ -330,18 +396,41 @@ mod tests {
     }
 
     #[test]
-    fn compare_reports_unknown_formats() {
+    fn compare_reports_unknown_formats_and_other_options() {
         let dir = tempfile::tempdir().unwrap();
         tree(dir.path());
         let recorded = digest(dir.path()).unwrap();
-        assert_eq!(compare(dir.path(), &recorded).unwrap(), Comparison::Matches);
         assert_eq!(
-            compare(dir.path(), "v2-sha256:00").unwrap(),
+            compare(dir.path(), &recorded, None).unwrap(),
+            Comparison::Matches
+        );
+        assert_eq!(
+            compare(dir.path(), "v2-sha256:00", None).unwrap(),
             Comparison::UnknownFormat
         );
+
+        // A digest taken with options matches only for the same options.
+        let with_options = recorded_value(&recorded, Some("0123456789abcdef"));
+        assert!(with_options.starts_with(&recorded));
+        assert_eq!(
+            compare(dir.path(), &with_options, Some("0123456789abcdef")).unwrap(),
+            Comparison::Matches
+        );
+        for (recorded, options) in [
+            (with_options.as_str(), None),
+            (with_options.as_str(), Some("fedcba9876543210")),
+            (recorded.as_str(), Some("0123456789abcdef")),
+        ] {
+            assert_eq!(
+                compare(dir.path(), recorded, options).unwrap(),
+                Comparison::OtherOptions,
+                "{recorded} with {options:?}"
+            );
+        }
+
         write(&dir.path().join("bin/tool"), "changed", 0o755);
         assert!(matches!(
-            compare(dir.path(), &recorded).unwrap(),
+            compare(dir.path(), &recorded, None).unwrap(),
             Comparison::Differs(_)
         ));
     }

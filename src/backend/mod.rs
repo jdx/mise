@@ -5119,11 +5119,15 @@ pub trait Backend: Debug + Send + Sync {
         else {
             return InstalledTree::NotVerified("mise.lock records no tree digest; run `mise lock`");
         };
-        match install_tree::compare(&tv.install_path(), recorded) {
+        let options = install_tree::options_fingerprint(tv);
+        match install_tree::compare(&tv.install_path(), recorded, options.as_deref()) {
             Ok(install_tree::Comparison::Matches) => InstalledTree::Verified,
             Ok(install_tree::Comparison::UnknownFormat) => {
                 InstalledTree::NotVerified("mise.lock records a tree digest this mise cannot check")
             }
+            Ok(install_tree::Comparison::OtherOptions) => InstalledTree::NotVerified(
+                "mise.lock records its tree digest for other tool options; run `mise lock`",
+            ),
             Ok(install_tree::Comparison::Differs(actual)) => {
                 warn!(
                     "{}: the installed files differ from mise.lock (tree {recorded} for {key}, found {actual}); reinstalling",
@@ -5150,8 +5154,9 @@ pub trait Backend: Debug + Send + Sync {
         {
             return;
         }
+        let options = install_tree::options_fingerprint(tv);
         let digest = match install_tree::digest(&tv.install_path()) {
-            Ok(digest) => digest,
+            Ok(digest) => install_tree::recorded_value(&digest, options.as_deref()),
             Err(err) => {
                 warn!("{}: cannot record its tree digest: {err:#}", tv.style());
                 return;
@@ -5160,7 +5165,10 @@ pub trait Backend: Debug + Send + Sync {
         let key = self.get_platform_key_for(tv);
         let style = tv.style();
         let info = tv.lock_platforms.entry(key.clone()).or_default();
+        // A digest recorded for other options is replaced without a warning:
+        // the options changed, not the files.
         if let Some(recorded) = info.tree.as_deref()
+            && install_tree::same_options(recorded, options.as_deref())
             && recorded != digest
         {
             let next = if ctx.locked {
@@ -6584,20 +6592,36 @@ pub trait Backend: Debug + Send + Sync {
             tv.install_path = Some(legacy);
         }
 
+        // What install verification found for a system install it has checked.
         #[cfg(unix)]
-        if tv.install_path_is_explicit
+        let tree_checked = if tv.install_path_is_explicit
             && env::install_path_category(&tv.install_path()) == env::InstallPathCategory::System
             && crate::system_install::needs_elevation(&tv.install_path())
-            && (ctx.force
+        {
+            let replace = ctx.force
                 || rolling_reinstall
                 || !self
                     .is_install_satisfied_or_false(&ctx.config, &tv, true)
-                    .await)
-        {
-            let mut ctx = ctx;
-            ctx.force |= rolling_reinstall;
-            return crate::system_install::install(self, ctx, tv).await;
-        }
+                    .await;
+            // A system install whose files differ is replaced through the
+            // elevated path too: this user cannot write there.
+            let found = if replace {
+                InstalledTree::NotChecked
+            } else {
+                self.check_installed_tree(&ctx, &tv)
+            };
+            if replace || found == InstalledTree::Differs {
+                install_tree::note(tv.to_string(), found);
+                let mut ctx = ctx;
+                ctx.force |= rolling_reinstall || found == InstalledTree::Differs;
+                return crate::system_install::install(self, ctx, tv).await;
+            }
+            Some(found)
+        } else {
+            None
+        };
+        #[cfg(not(unix))]
+        let tree_checked: Option<InstalledTree> = None;
 
         if let Some(plugin) = self.plugin() {
             plugin.is_installed_err()?;
@@ -6633,10 +6657,10 @@ pub trait Backend: Debug + Send + Sync {
             && !rolling_reinstall;
         // With install verification on, an install whose files differ from the
         // digest mise.lock records is replaced, as a forced install would be.
-        let tree_check = if install_satisfied && !ctx.force {
-            self.check_installed_tree(&ctx, &tv)
-        } else {
-            InstalledTree::NotChecked
+        let tree_check = match tree_checked {
+            Some(found) if install_satisfied => found,
+            _ if install_satisfied && !ctx.force => self.check_installed_tree(&ctx, &tv),
+            _ => InstalledTree::NotChecked,
         };
         install_tree::note(tv.to_string(), tree_check);
         let tree_differs = tree_check == InstalledTree::Differs;

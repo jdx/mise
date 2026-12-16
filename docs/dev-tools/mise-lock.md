@@ -822,8 +822,8 @@ verify_installs = true
 ```
 
 `mise lock` and `mise install` then record a `tree` digest next to each
-platform's `checksum`: a hash of every file, executable bit and symlink the
-install unpacks, taken before any `postinstall` hook runs. `mise lock` downloads
+platform's `checksum`: a hash of every file, directory, executable bit and
+symlink the install unpacks, taken before any `postinstall` hook runs. `mise lock` downloads
 and unpacks each platform's artifacts to compute it, so the Linux entry is
 recorded on a Mac too.
 
@@ -831,7 +831,7 @@ recorded on a Mac too.
 [tools."github:BurntSushi/ripgrep"."platforms.linux-x64"]
 checksum = "sha256:4cf9f2741e6c465ffdb7c26f38056a59e2a2544b51f7cc128ef28337eeae4d8e"
 url = "https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-unknown-linux-musl.tar.gz"
-tree = "v1-sha256:b8867c977712509725b1d5670addd6f44fd20a97b7ae36f8afd83e69b2d78fe6"
+tree = "v1-sha256:79316bc21d389bdf2a257d0077f189a303c0a648cbcc9bd0c80ec8ff03899444"
 ```
 
 <!-- cli: skip -->
@@ -850,7 +850,15 @@ one it could not check. `mise install --verify` checks once without the setting.
 
 The digest covers the files as the install unpacked them; files mise keeps about
 the install at the top of its directory (named `.mise…`, except `.mise-bins`)
-are left out. Some tools are not covered and are reported as not verified:
+are left out.
+
+What an artifact unpacks to also depends on the tool's options, such as
+`bin_path`, `filter_bins` or `rename_exe`. For a tool that sets options, the
+digest ends in `;options=` and a fingerprint of them. After you change the
+options, the tool is reported as not verified until `mise lock` records the
+digest again.
+
+Some tools are not covered and are reported as not verified:
 
 - Backends other than `github`. Release-archive backends such as `aqua`, `http`
   and `packslip` are planned; package-manager backends such as `npm` and

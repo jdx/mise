@@ -417,7 +417,11 @@ fn needs_install_tree(
     platform: &Platform,
     info: &PlatformInfo,
 ) -> bool {
-    info.tree.is_none()
+    let options = crate::install_tree::options_fingerprint(tv);
+    !info
+        .tree
+        .as_deref()
+        .is_some_and(|tree| crate::install_tree::same_options(tree, options.as_deref()))
         && info.url.is_some()
         && crate::install_tree::enabled(false)
         && crate::install_tree::recordable(backend, tv, &PlatformTarget::new(platform.clone()))
@@ -427,7 +431,7 @@ fn needs_install_tree(
 /// `tv` on `platform`, the digest of what an install there unpacks: download
 /// its artifacts, unpack them as that install would and hash the result. Not
 /// when `previous`, the entry the lockfile has, holds one for the same
-/// artifacts, which the merge keeps. A failure is reported and leaves the
+/// artifacts and tool options, which the merge keeps. A failure is reported and leaves the
 /// digest out: the entry is good without it, and the tool is then not
 /// verified on that platform.
 async fn record_install_tree(
@@ -443,8 +447,11 @@ async fn record_install_tree(
     if !needs_install_tree(backend.as_ref(), tv, platform, info) {
         return;
     }
+    let options = crate::install_tree::options_fingerprint(tv);
     if previous.is_some_and(|old| {
-        old.tree.is_some()
+        old.tree
+            .as_deref()
+            .is_some_and(|tree| crate::install_tree::same_options(tree, options.as_deref()))
             && old.url == info.url
             && !checksum_changed(old.checksum.as_deref(), info.checksum.as_deref())
             && !additional_artifacts_changed(&old.additional_artifacts, &info.additional_artifacts)
@@ -462,7 +469,12 @@ async fn record_install_tree(
     };
     // It downloads the tool's artifacts, as `complete_artifact_checksums` does.
     match crate::toolset::with_safe_mode_tool_scope(tool, unpacked).await {
-        Ok(digest) => info.tree = Some(digest),
+        Ok(digest) => {
+            info.tree = Some(crate::install_tree::recorded_value(
+                &digest,
+                options.as_deref(),
+            ))
+        }
         Err(err) => warn!(
             "{}: cannot record the tree digest for {}: {err:#}",
             tv.style(),
