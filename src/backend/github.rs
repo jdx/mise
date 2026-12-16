@@ -8556,6 +8556,11 @@ mod listed_tree_tests {
             Dir("tool-1.0.0"),
             Dir("tool-1.0.0/bin"),
             File("tool-1.0.0/bin/tool", b"#!/bin/sh\necho tool\n", 0o755),
+            // The digest records each execute bit, so the stand-ins must
+            // keep the owner's, the group's and everyone else's apart.
+            File("tool-1.0.0/bin/owner-only", b"#!/bin/sh\n", 0o700),
+            File("tool-1.0.0/bin/group-too", b"#!/bin/sh\n", 0o750),
+            File("tool-1.0.0/bin/not-the-owner", b"#!/bin/sh\n", 0o645),
             File("tool-1.0.0/README.md", b"read me", 0o644),
             Link("tool-1.0.0/bin/tl", "tool"),
         ]
