@@ -622,9 +622,13 @@ enum AllowBuilds {
     Packages(Vec<String>),
 }
 
-/// What `bun pm trust --all` prints, as an error, when no dependency has a
-/// blocked script left to run.
-const BUN_NOTHING_TO_TRUST: &str = "0 scripts ran";
+/// Whether `bun pm untrusted` reports any dependency whose scripts the install
+/// blocked. Only bun's "none found" message counts as none, so an output bun
+/// words differently runs `bun pm trust --all`, which fails loudly if there is
+/// nothing to trust, rather than skipping scripts the user approved.
+fn bun_has_untrusted_scripts(untrusted_output: &str) -> bool {
+    !untrusted_output.contains("Found 0 untrusted dependencies")
+}
 
 /// Point bun's dependency-script allowlist at `allow_builds`.
 ///
@@ -1949,22 +1953,17 @@ impl Backend for NPMBackend {
                     // Bun has no install flag that trusts every dependency, and
                     // the names are unknown until the install resolves them. Run
                     // the scripts the install blocked, as `bun pm trust` does.
-                    let nothing_to_trust = std::sync::atomic::AtomicBool::new(false);
-                    let result = bun_command()?
-                        .args(["pm", "--global", "trust", "--all"])
-                        // Raw mode would hand stderr to the terminal, unobserved.
-                        .never_raw()
-                        .with_stderr_observer(|line| {
-                            if line.contains(BUN_NOTHING_TO_TRUST) {
-                                nothing_to_trust.store(true, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        })
-                        .execute();
-                    // `bun pm trust --all` fails when no blocked script is left.
-                    if result.is_err()
-                        && !nothing_to_trust.load(std::sync::atomic::Ordering::Relaxed)
-                    {
-                        result?;
+                    // That command fails when no blocked script is left, so ask
+                    // first: `bun pm untrusted` only lists, and runs no script
+                    // whose output could be mistaken for bun's.
+                    let untrusted = bun_command()?
+                        .args(["pm", "untrusted", "--global"])
+                        .read()
+                        .await?;
+                    if bun_has_untrusted_scripts(&untrusted) {
+                        bun_command()?
+                            .args(["pm", "trust", "--all", "--global"])
+                            .execute()?;
                     }
                 }
             }
@@ -7084,6 +7083,21 @@ pkg@1.2.0 '1.2.0'
             bun_trusted_dependencies(Some(toml::Value::Boolean(true))),
             None
         );
+    }
+
+    #[test]
+    fn test_bun_has_untrusted_scripts_reads_bun_pm_untrusted() {
+        // Output of `bun pm untrusted --global` from bun 1.4.5.
+        assert!(bun_has_untrusted_scripts(
+            "./node_modules/argon2 @0.45.3\n \u{bb} [install]: cross-env ZERO_AR_DATE=1 node-gyp-build\n\n\
+             These dependencies had their lifecycle scripts blocked during install.\n"
+        ));
+        assert!(!bun_has_untrusted_scripts(
+            "Found 0 untrusted dependencies with scripts.\n\n\
+             This means all packages with scripts are in \"trustedDependencies\" or none of your dependencies have scripts.\n"
+        ));
+        // Unrecognized output runs `bun pm trust --all` rather than skip it.
+        assert!(bun_has_untrusted_scripts(""));
     }
 
     #[test]
