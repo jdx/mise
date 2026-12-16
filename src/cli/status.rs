@@ -194,7 +194,8 @@ async fn report(config: &Arc<Config>) -> Result<Report> {
         loaded: false,
         untrusted: Some(untrusted_note(path, why)),
     }));
-    let config_files = sort_by_precedence(config_files, config::config_paths_in_load_order().await);
+    let load_order = config::config_paths_in_load_order().await;
+    let config_files = sort_by_precedence(config_files, &load_order);
 
     let mut env = EnvStatus::default();
     for cf in config.config_files.values().rev() {
@@ -206,10 +207,10 @@ async fn report(config: &Arc<Config>) -> Result<Report> {
     // The root lockfiles go to, which is none when the monorepo keeps them per project.
     let monorepo_root = config.monorepo_lockfile_root();
     // A skipped config's lockfile counts too: it is only a file that exists, and the project
-    // still has it.
+    // still has it. A skipped task file is not a config and has no lockfile of its own.
     let lockfiles = config_files
         .iter()
-        .filter(|cf| !cf.global)
+        .filter(|cf| !cf.global && (cf.loaded || load_order.contains(&cf.path)))
         .map(|cf| crate::lockfile::lockfile_path_for_config(&cf.path, monorepo_root.as_deref()).0)
         .filter(|lockfile| lockfile.is_file())
         .unique()
@@ -234,14 +235,14 @@ async fn report(config: &Arc<Config>) -> Result<Report> {
 /// precedence down. A loaded file that list does not name keeps the place of the file before it.
 fn sort_by_precedence(
     config_files: Vec<ConfigFileStatus>,
-    load_order: Vec<PathBuf>,
+    load_order: &[PathBuf],
 ) -> Vec<ConfigFileStatus> {
-    let order: Vec<PathBuf> = load_order.into_iter().rev().collect();
+    let order = load_order.iter().rev().collect_vec();
     let mut last = 0;
     let mut keyed = config_files
         .into_iter()
         .map(|cf| {
-            let key = match order.iter().position(|p| *p == cf.path) {
+            let key = match order.iter().position(|p| **p == cf.path) {
                 Some(i) => i,
                 None if cf.loaded => last,
                 None => usize::MAX,
@@ -263,7 +264,8 @@ fn untrusted_note(path: &Path, why: &Untrusted) -> String {
             "not trusted: read it, then run `mise trust {}`",
             shell_words::quote(&display_path(config_trust_root(path)))
         ),
-        _ => why.remedy(path),
+        // as the warning for a skipped file words it
+        _ => format!("it {} {}", why.problem(), why.remedy(path)),
     }
 }
 

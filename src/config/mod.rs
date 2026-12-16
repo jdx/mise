@@ -5562,11 +5562,17 @@ pub fn skip_untrusted_configs_for_shim(warn: bool) {
 
 /// Records `path` as skipped when [`skip_untrusted_configs`] is active, and says whether it did.
 pub(crate) fn skip_untrusted_path(path: &Path) -> bool {
+    skip_untrusted_path_because(path, &Untrusted::NotTrusted)
+}
+
+/// [`skip_untrusted_path`] for a file refused for `why`, which the report of skipped files
+/// keeps: a link that no trust can approve needs other advice than `mise trust`.
+fn skip_untrusted_path_because(path: &Path, why: &Untrusted) -> bool {
     if !SKIP_UNTRUSTED_CONFIGS.load(Ordering::Relaxed) {
         return false;
     }
     debug!("skipping untrusted file: {}", display_path(path));
-    record_skipped_untrusted(path, &Untrusted::NotTrusted);
+    record_skipped_untrusted(path, why);
     true
 }
 
@@ -8969,13 +8975,12 @@ impl TaskIncludeFile {
     /// config ([`skip_untrusted_configs`]): then it is skipped like a config file, and the
     /// tasks of the trusted files still load.
     fn trust_check(&self) -> Result<bool> {
-        match trust_check_task_include(&self.path, self.require_trust) {
-            Ok(()) => Ok(true),
-            Err(err) if untrusted_reason(&err).is_some() && skip_untrusted_path(&self.path) => {
-                Ok(false)
-            }
-            Err(err) => Err(err),
-        }
+        let Err(err) = trust_check_task_include(&self.path, self.require_trust) else {
+            return Ok(true);
+        };
+        let skipped =
+            untrusted_reason(&err).is_some_and(|why| skip_untrusted_path_because(&self.path, why));
+        if skipped { Ok(false) } else { Err(err) }
     }
 }
 

@@ -61,6 +61,9 @@ chmod +x mixed/sub/mise-tasks/sub_task
   cd mixed/sub || exit 1
   assert_contains "mise status" "parent_task  From the parent"
   assert_contains "mise status" "sub_task  skipped, not trusted"
+  # A lockfile beside a task file is not the project's.
+  touch mise-tasks/mise.lock
+  assert "mise status --json | jq -r '.lockfiles | length'" "0"
   [[ ! -e ran ]] || fail "mise status ran a template from an untrusted task file"
 )
 
@@ -96,3 +99,19 @@ assert "mise status --json | jq -r '.env.names | join(\",\")'" "SECRET_TOKEN,NOD
 # A version from the environment overrides the project and is shown with it,
 # not folded into global config.
 assert "MISE_JQ_VERSION=1.7.1 mise status --json | jq -r '.tools[] | select(.name == \"jq\") | .global'" "false"
+
+# In paranoid mode a task file reached through a link inside the project is
+# refused for that reason, which no `mise trust` fixes; the report says so.
+mkdir -p "$HOME/outside" linked/mise-tasks
+printf '#!/usr/bin/env bash\necho hi\n' >"$HOME/outside/t.sh"
+chmod +x "$HOME/outside/t.sh"
+ln -s "$HOME/outside/t.sh" linked/mise-tasks/via_link
+echo '[tools]' >linked/mise.toml
+(
+  export MISE_TRUSTED_CONFIG_PATHS="" MISE_PARANOID=1
+  unset CI GITHUB_ACTIONS GITHUB_ACTION
+  cd linked || exit 1
+  mise trust -q
+  assert_contains "mise status" "via_link  skipped, it is reached through a symlink"
+  assert_contains "mise status" "Replace the link"
+)
