@@ -2335,14 +2335,27 @@ impl Target {
         });
     }
 
-    /// Whether some declaration of this run or another project's writer of
-    /// the lockfile is withheld.
-    fn withholds_any(&self, config_files: &ConfigMap) -> bool {
-        !self.withheld.is_empty()
-            || self
-                .writers
-                .iter()
-                .any(|d| d.withheld(config_files).is_some())
+    /// Whether listing `group` may find a skill whose entry a withheld
+    /// declaration, of this run or of another project, shares: one of the
+    /// same repository, `ref` and `version`, in the group's directory.
+    fn may_share_withheld(&self, group: &Declaration, config_files: &ConfigMap) -> bool {
+        let Some(dir) = group.group_dir() else {
+            return false;
+        };
+        let writers = self
+            .writers
+            .iter()
+            .filter(|d| d.withheld(config_files).is_some());
+        self.withheld.iter().chain(writers).any(|d| {
+            let path = d.path();
+            // only a directory's own children can be its skills
+            let parent = path.rsplit_once('/').map(|(parent, _)| parent);
+            d.decl.source == group.decl.source
+                && d.decl.git_ref == group.decl.git_ref
+                && d.decl.version == group.decl.version
+                && path != skills::ROOT_PATH
+                && parent.unwrap_or(skills::ROOT_PATH) == dir
+        })
     }
 
     /// Whether `mise lock` leaves this lockfile's skills as they are, as one
@@ -2689,11 +2702,13 @@ pub fn check_declared(
             continue;
         }
         let lockfile = display_path(&target.lockfile);
-        // listing a group may find a skill that shares a withheld entry, which
-        // a lock in safe mode then leaves as it is
-        let unlisted_unknown = target.withholds_any(config_files);
         for declaration in target.distinct() {
-            if unlisted_unknown && declaration.is_group() && declaration.members().is_none() {
+            // listing a group may find a skill that shares a withheld entry,
+            // which a lock in safe mode then leaves as it is
+            if declaration.is_group()
+                && declaration.members().is_none()
+                && target.may_share_withheld(declaration, config_files)
+            {
                 continue;
             }
             // only what a locked install there would refuse, as for tools

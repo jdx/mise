@@ -99,6 +99,8 @@ path = "skills/pdf"
 ref = "main"
 EOF2
 rm mise.lock
+# an unlisted group no withheld skill can share an entry with is still checked
+assert_fail "MISE_LOCKED=1 MISE_SAFE=1 mise lock --check" "skill mise is not locked"
 assert_contains "MISE_SAFE=1 mise lock 2>&1" "not locking skill registry-submission"
 assert_contains "cat mise.lock" "[[skills.mise]]"
 assert_contains "cat mise.lock" "[[skills.pr-description]]"
