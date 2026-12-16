@@ -209,14 +209,14 @@ def publish(group, patch, preview):
     branch = "mise/deps/" + group
     ref = "refs/heads/" + branch
     git("read-tree", "HEAD")
-    git("apply", "--cached", "--whitespace=error", "--", str(patch))
+    if patch is not None:
+        git("apply", "--cached", "--whitespace=error", "--", str(patch))
     check_patch(group)
     if preview:
         print(group, git("diff", "--cached", "--stat"))
         return
     tree = git("write-tree")
-    if tree == git("rev-parse", "HEAD^{tree}"):
-        return
+    obsolete = tree == git("rev-parse", "HEAD^{tree}")
     old = git("ls-remote", "origin", ref).split("\t")[0]
     prs = branch_prs(branch, old)
     title = "chore(deps): update " + group.replace("-", " ")
@@ -229,12 +229,19 @@ def publish(group, patch, preview):
             != "41898282+github-actions[bot]@users.noreply.github.com"
         ):
             raise ValueError(f"refusing to overwrite {branch}")
-        if prs and git("rev-parse", old + "^{tree}") == tree:
+        if prs and not obsolete and git("rev-parse", old + "^{tree}") == tree:
             return
     if git("ls-remote", "origin", "refs/heads/main").split("\t")[0] != git(
         "rev-parse", "HEAD"
     ):
         raise ValueError("main advanced during planning, rerun the upgrade")
+    if obsolete:
+        for pr in prs:
+            subprocess.run(
+                ["gh", "pr", "close", str(pr["number"]), "--repo", "jdx/mise"],
+                check=True,
+            )
+        return
     commit = git(
         "-c",
         "user.name=github-actions[bot]",
@@ -270,6 +277,71 @@ def publish(group, patch, preview):
         )
 
 
+def open_groups(scope):
+    # A vanished breaking update no longer appears in the plan. Only
+    # reconcile open bot PRs for the scope that actually ran. publish()
+    # verifies the ref, bot commit and current main again before closing.
+    prs = json.loads(
+        subprocess.check_output(
+            [
+                "gh",
+                "pr",
+                "list",
+                "--repo",
+                "jdx/mise",
+                "--base",
+                "main",
+                "--state",
+                "open",
+                "--limit",
+                "1000",
+                "--json",
+                "body,headRefName,isCrossRepository",
+            ]
+        )
+    )
+    groups = set()
+    for pr in prs:
+        branch = pr["headRefName"]
+        if (
+            pr["isCrossRepository"]
+            or MARKER not in pr["body"]
+            or not branch.startswith("mise/deps/")
+        ):
+            continue
+        group = branch.removeprefix("mise/deps/")
+        daily = group in ("cargo-aube", "cargo-jdx", "cargo-usage")
+        ci = group.split("-", 1)[0] in ("docker", "actions")
+        if (
+            scope == "all"
+            or (scope == "daily" and daily)
+            or (scope == "weekly" and not daily)
+            or (scope == "ci" and ci)
+        ):
+            groups.add(group)
+    return groups
+
+
+def process(directory, preview):
+    failures = json.loads((directory / "failures.json").read_text())
+    deferred = json.loads((directory / "deferred.json").read_text())
+    patches = {path.stem: path for path in directory.glob("*.patch")}
+    groups = set(patches)
+    if not preview:
+        groups |= open_groups(os.environ["SCOPE"]) - set(failures) - set(deferred)
+    for group in sorted(groups):
+        try:
+            patch = patches.get(group)
+            if patch is not None and patch.is_symlink():
+                raise ValueError("refusing linked artifact")
+            publish(group, patch, preview)
+        except (ValueError, subprocess.CalledProcessError, OSError) as error:
+            print(f"::error::Could not publish {group}: {error}", file=sys.stderr)
+            failures.append(group)
+    if failures:
+        sys.exit("Unresolved groups: " + ", ".join(failures))
+
+
 def main():
     import argparse
 
@@ -277,15 +349,9 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--preview", action="store_true")
     args = parser.parse_args()
-    failures = json.loads((args.directory / "failures.json").read_text())
     with TemporaryDirectory() as directory:
         os.environ["GIT_INDEX_FILE"] = str(Path(directory) / "index")
-        for patch in sorted(args.directory.glob("*.patch")):
-            if patch.is_symlink():
-                raise ValueError("refusing linked artifact")
-            publish(patch.stem, patch, args.preview)
-    if failures:
-        sys.exit("Unresolved groups: " + ", ".join(failures))
+        process(args.directory, args.preview)
 
 
 if __name__ == "__main__":

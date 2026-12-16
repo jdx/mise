@@ -53,7 +53,7 @@ def prepare(group, names, destination):
                 and "no compatible release before" in result.stderr
             ):
                 print(f"::notice::Deferring {group} until its dependency is old enough")
-                return
+                return False
             result.check_returncode()
         subprocess.run(["git", "add", "-A"], check=True, cwd=cwd)
         subprocess.run(["git", "diff", "--cached", "--check"], check=True, cwd=cwd)
@@ -62,15 +62,18 @@ def prepare(group, names, destination):
         )
         if patch:
             (destination / (group + ".patch")).write_bytes(patch)
+        return True
 
 
 def export(scope, destination):
     destination.mkdir(parents=True, exist_ok=True)
     failures = []
+    deferred = []
     for group, names in policy.plan(scope).items():
         print(f"::group::{group}", flush=True)
         try:
-            prepare(group, names, destination)
+            if not prepare(group, names, destination):
+                deferred.append(group)
         except subprocess.CalledProcessError:
             print(f"::error::Could not prepare {group}", flush=True)
             failures.append(group)
@@ -79,6 +82,7 @@ def export(scope, destination):
     # Keep the artifact present even on a no-op day. The publisher reports
     # failed groups after processing the independent successful patches.
     (destination / "failures.json").write_text(json.dumps(failures))
+    (destination / "deferred.json").write_text(json.dumps(deferred))
 
 
 if __name__ == "__main__":
