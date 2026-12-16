@@ -167,6 +167,13 @@ This project uses mise for its tools, environment variables and tasks. Run
 `mise status` before adding a version manager, an `.envrc`, or a Makefile target.
 ```
 
+[`mise skills sync --agents-md`](/cli/skills/sync.html) adds that line for
+you, at the end of `AGENTS.md`, of `CLAUDE.md` when only that exists, or in a
+new `AGENTS.md`. It writes nothing when the file already mentions
+`mise status`, and goes through a `CLAUDE.md` that links to `AGENTS.md`, so the
+line appears once. An agent that loads skills gets the same guidance from the
+[mise skill](#mise-skill) without it.
+
 ## The mise skill {#mise-skill}
 
 mise carries an agent skill named `mise` for the version that is running. Its

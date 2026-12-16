@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+
+# --agents-md adds one line about `mise status` for agents that load no
+# skills, and never a second one.
+# shellcheck disable=SC2016 # the backticks are part of the line
+line='This project uses mise for its tools, environment variables and tasks. Run `mise status` before adding a version manager, an `.envrc`, or a Makefile target.'
+
+# Neither file: a new AGENTS.md holding only the line.
+mkdir fresh
+cd fresh || exit 1
+touch mise.toml
+assert_contains "mise skills sync --agents-md" "fresh/AGENTS.md with a line"
+assert "cat AGENTS.md" "$line"
+assert_contains "mise skills sync --agents-md" "fresh/AGENTS.md already mentions"
+assert "grep -c 'mise status' AGENTS.md" "1"
+assert 'test -e CLAUDE.md; echo $?' "1"
+
+# An AGENTS.md of the project's own: the line goes at the end after a blank
+# line, and what was there stays as it was.
+cd .. || exit 1
+mkdir own
+cd own || exit 1
+touch mise.toml
+printf '# Guide\n\nUse tabs.' >AGENTS.md
+assert_contains "mise skills sync --agents-md" "to ~/workdir/own/AGENTS.md"
+assert "cat AGENTS.md" "# Guide
+
+Use tabs.
+
+$line"
+
+# Only CLAUDE.md: the line goes there, and no AGENTS.md appears.
+cd .. || exit 1
+mkdir claude-only
+cd claude-only || exit 1
+touch mise.toml
+echo '# Claude' >CLAUDE.md
+assert_contains "mise skills sync --agents-md" "claude-only/CLAUDE.md"
+assert "tail -1 CLAUDE.md" "$line"
+assert 'test -e AGENTS.md; echo $?' "1"
+
+# CLAUDE.md linked to AGENTS.md: the line is written once, and the link stays.
+cd .. || exit 1
+mkdir linked
+cd linked || exit 1
+touch mise.toml
+echo '# Guide' >AGENTS.md
+ln -s AGENTS.md CLAUDE.md
+mise skills sync --agents-md
+mise skills sync --agents-md
+assert "grep -c 'mise status' AGENTS.md" "1"
+assert 'test -L CLAUDE.md; echo $?' "0"
+
+# From a subdirectory, it is the project root's AGENTS.md.
+mkdir sub
+cd sub || exit 1
+assert_contains "mise skills sync --agents-md" "linked/AGENTS.md already mentions"
+assert 'test -e AGENTS.md; echo $?' "1"
+cd .. || exit 1
+
+# --global has no project to write into.
+assert_fail "mise skills sync --global --agents-md"
