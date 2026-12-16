@@ -128,6 +128,14 @@ class CI(unittest.TestCase):
         self.assertEqual(list(images.changes(text, NOW, deferred)), [])
         self.assertEqual(deferred, {"docker-perf-runner"})
 
+    @patch.object(images, "resolve", return_value=None)
+    def test_held_numeric_image_preserves_its_breaking_pr(self, _):
+        deferred = set()
+        self.assertEqual(
+            list(images.changes(f"FROM alpine:3.25@{OLD}", NOW, deferred)), []
+        )
+        self.assertEqual(deferred, {"docker", "docker-breaking-alpine"})
+
     @patch.object(images.subprocess, "check_output")
     @patch.object(images, "fetch", return_value={"token": "test"})
     @patch.object(images, "urlopen")

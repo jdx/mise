@@ -82,6 +82,25 @@ class Publication(unittest.TestCase):
             with self.assertRaises(ValueError):
                 publish.publish("npm-regular", file, True)
 
+    def test_mode_checks_the_literal_changed_path(self):
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {"GIT_INDEX_FILE": str(Path(tmp) / "index")}),
+        ):
+            publish.git("read-tree", "HEAD")
+            blob = publish.git("rev-parse", "HEAD:Cargo.toml").strip()
+            for name, mode in [("0aa", "100644"), ("?aa", "120000")]:
+                publish.git(
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    mode,
+                    blob,
+                    f"crates/{name}/Cargo.toml",
+                )
+            with self.assertRaisesRegex(ValueError, "unexpected mode"):
+                publish.check_patch("cargo-regular")
+
     def test_workflow_scope(self):
         line = "    - uses: actions/checkout@" + "a" * 40 + " # v7"
         changed = line.replace("a" * 40, "b" * 40)
