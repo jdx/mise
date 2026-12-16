@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# `mise activate fish | source` runs the first hook-env while stdin is the drained
+# activation pipe. Commands it runs, such as `tty` for GPG_TTY, need the terminal.
+# https://github.com/jdx/mise/issues/16911
+
+require_cmd fish
+require_cmd script
+
+# macOS's script(1) wants a terminal on its own stdin, which the harness does not have.
+if ! script -qec true /dev/null >/dev/null 2>&1; then
+  echo "skipping: script(1) cannot allocate a pty here" >&2
+  exit 0
+fi
+
+cat <<'EOF' >mise.toml
+[env]
+ACTIVATE_TTY = "{{exec(command='tty || true')}}"
+EOF
+
+cat <<'EOF' >activate.fish
+mise activate fish | source
+echo "ACTIVATE_TTY=$ACTIVATE_TTY"
+EOF
+
+output="$(timeout 30 script -qec "fish --no-config activate.fish" /dev/null)"
+assert_contains_text "$output" "ACTIVATE_TTY=/dev/"
+
+# Without a terminal on stderr there is nothing to hand over, and activation still runs.
+assert_contains "fish --no-config activate.fish </dev/null 2>/dev/null" "ACTIVATE_TTY=not a tty"

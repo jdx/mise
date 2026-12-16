@@ -106,7 +106,13 @@ impl Shell for Fish {
                 end;
             end;
 
-            __mise_env_eval --force
+            # `mise activate fish | source` leaves the drained pipe on stdin here, so hand
+            # commands run by `hook-env`, such as `tty`, the terminal from stderr instead.
+            if not isatty stdin; and isatty stderr;
+                __mise_env_eval --force <&2;
+            else;
+                __mise_env_eval --force;
+            end;
             set -g __mise_skip_first_prompt_pwd "$PWD"
         "#});
         }
