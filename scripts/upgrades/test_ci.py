@@ -87,3 +87,25 @@ class CI(unittest.TestCase):
         deferred = set()
         self.assertEqual(list(images.changes(text, NOW, deferred)), [])
         self.assertEqual(deferred, {"docker-perf-runner"})
+
+    @patch.object(images.subprocess, "check_output")
+    @patch.object(images, "fetch", return_value={"token": "test"})
+    @patch.object(images, "urlopen")
+    def test_only_mise_builders_skip_the_release_age(self, request, _token, metadata):
+        request.return_value.__enter__.return_value.headers = {
+            "Docker-Content-Digest": NEW
+        }
+        for tag in ("deb", "rpm", "alpine"):
+            self.assertEqual(
+                images.resolve("ghcr.io/jdx/mise", tag, OLD, NOW), (tag, NEW)
+            )
+        metadata.assert_not_called()
+        import json
+
+        metadata.return_value = json.dumps(
+            [{"name": NEW, "created_at": "2026-12-02T00:00:00Z"}]
+        )
+        self.assertIsNone(
+            images.resolve("ghcr.io/jdx/perf-runner", "jdx-perf-v1", OLD, NOW)
+        )
+        metadata.assert_called_once()
