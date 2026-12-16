@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+
+# A caller can start mise with an argv[0] that names another command. zsh does it for every
+# command it runs while `ARGV0` is exported, which an AppImage does with its own name. mise must
+# still run as mise, not as the shim argv[0] names: that shim's fallback was the AppImage, which
+# opened a login shell, which ran `mise activate zsh` again, without end (#16927).
+mise_bin="$(command -v mise)"
+shimdir="$MISE_DATA_DIR/shims"
+fallbackdir="$TMPDIR/fallback-bin"
+mkdir -p "$shimdir" "$fallbackdir"
+ln -s "$mise_bin" "$shimdir/argv0-tool"
+cat >"$fallbackdir/argv0-tool" <<'FALLBACK'
+#!/bin/sh
+echo "fallback ran with: $*"
+FALLBACK
+chmod +x "$fallbackdir/argv0-tool"
+export MISE_NOT_FOUND_AUTO_INSTALL=0
+export PATH="$shimdir:$fallbackdir:$PATH"
+version="$(mise --version)"
+
+# The shim itself still falls back to the command behind it.
+assert_contains "argv0-tool hello" "fallback ran with: hello"
+
+# bash's `exec -a` sets argv[0] for one command.
+assert "bash -c 'exec -a argv0-tool \"$mise_bin\" --version'" "$version"
+
+if command -v zsh >/dev/null 2>&1; then
+  # Through `env`, as an AppImage hands it down: a zsh that sees `ARGV0=x zsh` uses it itself.
+  assert "env ARGV0=argv0-tool zsh -fc 'mise --version'" "$version"
+  # The shim is still the shim when zsh runs it under its own name.
+  assert_contains "env ARGV0=argv0-tool zsh -fc 'argv0-tool hello'" "fallback ran with: hello"
+fi
