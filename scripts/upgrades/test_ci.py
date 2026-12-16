@@ -31,6 +31,12 @@ class CI(unittest.TestCase):
             actions.group(line(7), "  - run: echo unsafe")
 
     def test_release_age_and_series(self):
+        tags = [entry("26.04"), entry("26.10"), entry("27.04")]
+        self.assertEqual(images.select("ubuntu", "26.04", tags, NOW), ("26.04", NEW))
+        self.assertEqual(
+            images.select("ubuntu", "26.04", tags + [entry("28.04")], NOW),
+            ("28.04", NEW),
+        )
         candidates = [
             entry("3.24"),
             entry("3.25"),
@@ -68,7 +74,8 @@ class CI(unittest.TestCase):
 
     @patch.object(images, "resolve", return_value=("jdx-perf-v1", NEW))
     def test_perf_provenance_tracks_digest(self, _):
-        text = f"  image: ghcr.io/jdx/perf-runner:jdx-perf-v1@{OLD}\n    echo 'image: ghcr.io/jdx/perf-runner@{OLD}'\n"
+        text = f"  TAK_RUNNER: test-img{OLD[7:15]}\n  image: ghcr.io/jdx/perf-runner:jdx-perf-v1@{OLD}\n    echo 'image: ghcr.io/jdx/perf-runner@{OLD}'\n"
         changes = list(images.changes(text, NOW))
-        self.assertEqual(len(changes), 2)
-        self.assertTrue(all(v.endswith(NEW) for _, _, v in changes))
+        self.assertEqual(len(changes), 3)
+        self.assertEqual(sum(v.endswith(NEW) for _, _, v in changes), 2)
+        self.assertIn(NEW[7:15], [v for _, _, v in changes])

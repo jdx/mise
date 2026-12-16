@@ -49,6 +49,14 @@ def select(name, tag, entries, cutoff):
             or version < current
         ):
             continue
+        # Ubuntu's even-year April releases are LTS. An interim
+        # October release must not replace the LTS builder.
+        if (
+            name == "ubuntu"
+            and re.fullmatch(r"\d[02468]\.04", tag)
+            and not re.fullmatch(r"\d[02468]\.04", candidate)
+        ):
+            continue
         pushed = entry.get("tag_last_pushed")
         if not pushed or datetime.fromisoformat(pushed) > cutoff:
             continue
@@ -134,7 +142,14 @@ def changes(text, cutoff):
             key += "-breaking-" + name.replace("/", "-")
         yield key, match.span("ref"), ref
         if name == "ghcr.io/jdx/perf-runner" and digest:
-            # perf.yml and perf-pr.yml record the image in the baseline notes.
+            # Both the baseline note and the runner key identify the
+            # measurement environment. A new image needs a new baseline.
+            for runner in re.finditer(
+                r"^  TAK_RUNNER: [\w.-]+-img([0-9a-f]{8})$", text, re.M
+            ):
+                if runner[1] != digest[7:15]:
+                    raise ValueError("perf runner identity does not match its image")
+                yield key, runner.span(1), pin[7:15]
             for note in re.finditer(
                 r"echo 'image: ghcr.io/jdx/perf-runner@(" + digest + ")'", text
             ):
