@@ -127,9 +127,10 @@ git -C .. sparse-checkout set --no-cone '/*' '!/mono/packages/kept/.dummy-versio
 assert_fail "test -f packages/kept/.dummy-version"
 assert_kept
 assert_contains "mise lock 2>&1" "version file packages/kept/.dummy-version is not checked out"
-git -C .. sparse-checkout disable
 
 echo "=== whether or not lockfile_auto_prune is on, and in merge mode ==="
+git -C .. sparse-checkout set --cone mono/tools mono/apps mono/packages/kept
+assert_fail "test -d packages/globbed"
 MISE_LOCKFILE_AUTO_PRUNE=0 assert_kept
 MISE_LOCKFILE_MODE=merge assert_kept
 
