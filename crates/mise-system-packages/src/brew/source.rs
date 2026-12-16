@@ -1288,6 +1288,109 @@ end
         Ok(())
     }
 
+    /// The `Pathname` script writers leave runnable wrappers, and one the shim
+    /// lacks is reported as unsupported rather than as a `NoMethodError`.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn shim_writes_wrapper_scripts() -> Result<()> {
+        let Some(ruby) = super::super::tap::test_ruby().await? else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("shim.rb");
+        let buildpath = tmp.path().join("build");
+        let cellar = tmp.path().join("Cellar");
+        mise_util::file::create_dir_all(&buildpath)?;
+        mise_util::file::write(&shim, SHIM_RB)?;
+        let script = "#!/bin/sh\necho \"${GREETING:-none} $*\"\n";
+        for name in ["tool", "plain", "moved"] {
+            let path = buildpath.join(name);
+            mise_util::file::write(&path, script)?;
+            mise_util::file::make_executable(&path)?;
+        }
+        // a stand-in openjdk, linked under opt the way a poured keg is
+        let jdk = cellar.join("openjdk/21.0.1");
+        let java_home = if cfg!(target_os = "macos") {
+            "libexec/openjdk.jdk/Contents/Home"
+        } else {
+            "libexec"
+        };
+        let java = jdk.join(java_home).join("bin/java");
+        mise_util::file::create_dir_all(java.parent().unwrap())?;
+        mise_util::file::write(&java, "#!/bin/sh\necho \"java $*\"\n")?;
+        mise_util::file::make_executable(&java)?;
+        mise_util::file::create_dir_all(tmp.path().join("opt"))?;
+        std::os::unix::fs::symlink(&jdk, tmp.path().join("opt/openjdk"))?;
+
+        let formula_rb = tmp.path().join("example.rb");
+        let run = |install: &str| -> Result<std::process::Output> {
+            mise_util::file::write(
+                &formula_rb,
+                format!("class Example < Formula\n  def install\n{install}\n  end\nend\n"),
+            )?;
+            Ok(std::process::Command::new(&ruby)
+                .arg(&shim)
+                .current_dir(&buildpath)
+                .env("MISE_BREW_PREFIX", tmp.path())
+                .env("MISE_BREW_CELLAR", &cellar)
+                .env("MISE_BREW_FORMULA_FILE", &formula_rb)
+                .env("MISE_BREW_NAME", "example")
+                .env("MISE_BREW_VERSION", "1.0.0")
+                .env("MISE_BREW_PKG_VERSION", "1.0.0")
+                .env("MISE_BREW_BUILDPATH", &buildpath)
+                .env("MISE_BREW_CACHE", tmp.path().join("cache"))
+                .output()?)
+        };
+
+        let output = run(r#"    libexec.install "tool", "plain"
+    (libexec/"bin").install "moved"
+    bin.write_exec_script libexec/"tool"
+    (bin/"with-env").write_env_script libexec/"plain", GREETING: "hi"
+    (bin/"with-args").write_env_script libexec/"plain", "--flag", GREETING: "hey"
+    (libexec/"bin").env_script_all_files libexec/"real", GREETING: "yo"
+    bin.write_jar_script libexec/"app.jar", "jarred", "-Xmx1g", java_version: "21""#)?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let keg = cellar.join("example/1.0.0");
+        let jar = keg.join("libexec/app.jar");
+        for (wrapper, expected) in [
+            ("bin/tool", "none a b".to_string()),
+            ("bin/with-env", "hi a b".to_string()),
+            ("bin/with-args", "hey --flag a b".to_string()),
+            ("libexec/bin/moved", "yo a b".to_string()),
+            (
+                "bin/jarred",
+                format!("java -Xmx1g -jar {} a b", jar.display()),
+            ),
+        ] {
+            let output = std::process::Command::new(keg.join(wrapper))
+                .args(["a", "b"])
+                .env_remove("GREETING")
+                .env_remove("JAVA_HOME")
+                .output()?;
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim_end(),
+                expected,
+                "{wrapper}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let output = run(r#"    bin.write_imaginary_script "tool""#)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains(
+                "formula uses `Pathname#write_imaginary_script`, which mise's source-build shim does not support"
+            ),
+            "{stderr}"
+        );
+        Ok(())
+    }
+
     /// `bin.install` makes the installed file executable, as Homebrew does,
     /// but keeps it writable so a later `inreplace` works, even when the source was a plain download with mode 0644. Other
     /// directories keep the source's mode.
