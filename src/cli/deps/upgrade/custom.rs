@@ -109,6 +109,14 @@ fn check_file(path: &Path) -> Result<()> {
 }
 
 impl Provider {
+    // A custom JavaScript manager can explicitly own the same manifest
+    // and lockfile that automatic npm discovery would otherwise update.
+    pub(super) fn owns_javascript_project(&self, lock: &super::ProjectLock) -> bool {
+        matches!(self.name.as_str(), "yarn" | "pnpm" | "bun" | "aube")
+            && self.files.contains(&lock.manifest)
+            && self.files.contains(&lock.lockfile)
+    }
+
     pub(super) fn run(
         &self,
         env: &BTreeMap<String, String>,

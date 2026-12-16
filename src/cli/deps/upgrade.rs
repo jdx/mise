@@ -527,6 +527,14 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
     {
         bail!("unknown dependency upgrade provider {name:?}");
     }
+    if only.is_none() {
+        locks.retain(|lock| {
+            lock.provider != "npm"
+                || !custom
+                    .iter()
+                    .any(|provider| provider.owns_javascript_project(lock))
+        });
+    }
     let mut owned = BTreeSet::new();
     for path in locks
         .iter()
