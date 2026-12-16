@@ -229,8 +229,11 @@ disabled.
 
 Short names then skip those backends in their registry list, and installing an
 explicit identifier such as `asdf:owner/asdf-tool` fails. Versions already
-installed stay on disk and work again if you enable the backend. mise never
-uses the asdf backend on Windows, whatever this setting says.
+installed stay on disk, keep their shims, and work again if you enable the
+backend. To list the bins for those shims, reshim still runs the
+`list-bin-paths` script or hooks of an installed or `path:` asdf or vfox plugin
+tool. mise
+never uses the asdf backend on Windows, whatever this setting says.
 
 ### Allow only some backends {#enable-backends}
 

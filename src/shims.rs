@@ -698,24 +698,26 @@ fn plugin_launchers(
     }
     let excluded = &Settings::get().shims.exclude;
     let desired: HashSet<String> = desired.iter().map(|name| shim_name_key(name)).collect();
-    // A plugin of a tool that `enable_tools` or `disable_tools` excludes keeps its shims, as
+    // A plugin of a tool that a tool or backend filter excludes keeps its shims, as
     // other excluded tools do (see `get_desired_shims`).
+    // One name can list two backends, the recorded one and the replacement a backend filter
+    // resolves it to. Both are looked at, and the launchers written once.
     let plugins = backend::list()
         .into_iter()
-        .chain(backend::list_installed_excluded_by_tool_filters())
-        // A backend resolved earlier in this process can be cached in both lists, and two
-        // tasks writing the same plugin's shims would race.
-        .unique_by(|plugin| plugin.id().to_string());
-    for plugin in plugins {
-        let Some(plugin_shims) = plugin_shims_dir(&dirs::PLUGINS, plugin.id()) else {
+        .chain(backend::list_installed_excluded_by_settings())
+        .into_group_map_by(|plugin| plugin.id().to_string());
+    for (id, backends) in plugins {
+        let Some(plugin_shims) = plugin_shims_dir(&dirs::PLUGINS, &id) else {
             continue;
         };
         let Ok(files) = plugin_shims.read_dir() else {
             continue;
         };
         // Versions another backend installed under the same name are not the plugin's.
-        let installed = matches!(plugin.get_type(), BackendType::Asdf | BackendType::Vfox)
-            && has_installed_version(config, plugin.as_ref());
+        let installed = backends.iter().any(|backend| {
+            matches!(backend.get_type(), BackendType::Asdf | BackendType::Vfox)
+                && has_installed_version(config, backend.as_ref())
+        });
         for bin in files {
             let bin = bin?;
             let bin_name = bin.file_name().into_string().unwrap();
@@ -2127,11 +2129,11 @@ async fn get_desired_shims(
     let _mise_bin = mise_bin; // used on Windows only
     let mut shims = HashSet::new();
     let system_installs = Settings::get().system_installs_dir().to_path_buf();
-    // `enable_tools` and `disable_tools` narrow what this process uses, often only through an
-    // environment variable, but the shims directory serves every process. A tool they exclude
+    // `enable_tools`, `disable_tools`, `enable_backends` and `disable_backends` narrow what
+    // this process uses, but the shims directory serves every process. A tool they exclude
     // keeps its shims while it is installed, as another project's tools do (#14277, #16069).
     let mut installed = toolset.list_installed_versions(config).await?;
-    installed.extend(toolset.list_installed_versions_excluded_by_tool_filters()?);
+    installed.extend(toolset.list_installed_versions_excluded_by_settings()?);
     for (t, tv) in installed {
         // The listing names the user's copy of a version installed in both
         // directories, and the system shims still need its system copy.
@@ -2247,7 +2249,6 @@ async fn get_desired_shims(
             let Some(request) = request else { continue };
             if request.is_os_supported()
                 && (global_alias || !request.ignored_in_safe_mode())
-                && !crate::backend::is_disabled_backend_type(&request.ba().backend_type())
                 && let Ok(backend) = request.backend()
             {
                 let tv = ToolVersion::new(request.clone(), request.version());
@@ -2258,8 +2259,6 @@ async fn get_desired_shims(
     for (t, tv) in path_versions {
         if !matches!(tv.request, crate::toolset::ToolRequest::Path { .. })
             || !shim_scope_contains_request(scope, &tv.request)
-            // The current toolset is not filtered by `disable_backends`.
-            || crate::backend::is_disabled_backend_type(&tv.request.ba().backend_type())
         {
             continue;
         }
