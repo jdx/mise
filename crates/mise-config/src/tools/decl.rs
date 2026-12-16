@@ -182,7 +182,7 @@ pub struct ToolGithubOptions {
     pub github_attestations: Option<bool>,
     /// first version that must have a verified github artifact attestation, a complete semantic version
     pub attestations_since: Option<String>,
-    /// expected fulcio certificate identity for slsa provenance, tera templated
+    /// expected fulcio certificate identity for slsa provenance, tera templated; requires slsa_signer_issuer: slsa provenance is verified only when both are set
     pub slsa_signer_identity: Option<String>,
     /// expected oidc issuer for slsa provenance; requires slsa_signer_identity
     pub slsa_signer_issuer: Option<String>,

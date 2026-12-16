@@ -57,7 +57,12 @@ fn skills_in(root: &Path) -> Vec<Skill> {
             "could not write mise's own skill to {}: {err:#}",
             file::display_path(&dir)
         );
-        return vec![];
+        // A copy that is there is still the skill, if an older one. With
+        // nothing listed, a sync that prunes would remove the link to it, and
+        // no later write would put the link back.
+        if !dir.join("SKILL.md").is_file() {
+            return vec![];
+        }
     }
     vec![Skill {
         name: NAME.to_string(),
@@ -133,14 +138,54 @@ fn field(rest: &mut &[u8]) -> Result<String> {
     Ok(String::from_utf8(bytes.to_vec())?)
 }
 
-/// Make `dir` hold the skill as this mise has it. A directory this mise
-/// already wrote costs one read, of its stamp; otherwise every file is
-/// written, and a file an older mise wrote that this one no longer has is
-/// removed.
+/// What [`STAMP_FILE`] holds in a copy this mise wrote: [`STAMP`], then the
+/// size and path of every file.
+fn manifest(files: &[(String, String)]) -> String {
+    let mut manifest = format!("{STAMP}\n");
+    for (name, contents) in files {
+        manifest.push_str(&format!("{}\t{name}\n", contents.len()));
+    }
+    manifest
+}
+
+/// Whether `dir` is a whole copy of the skill as this mise has it: its stamp
+/// is this mise's, and every file the stamp lists is there at its size.
 ///
-/// The files are not synced one by one: that is a journal commit for each of
-/// a few hundred files, which took minutes on a busy disk. The stamp is
-/// written last and is synced, so a write that was interrupted is done again.
+/// The sizes are what makes the stamp safe to trust. The files are written
+/// without a sync, so after a power loss the stamp can be on disk while a file
+/// written before it is empty or missing.
+fn current(dir: &Path) -> bool {
+    let Ok(stamp) = std::fs::read_to_string(dir.join(STAMP_FILE)) else {
+        return false;
+    };
+    let mut lines = stamp.lines();
+    if lines.next() != Some(STAMP) {
+        return false;
+    }
+    let mut files = 0;
+    for line in lines {
+        let whole = line.split_once('\t').is_some_and(|(len, name)| {
+            std::fs::metadata(dir.join(name))
+                .is_ok_and(|file| file.is_file() && file.len().to_string() == len)
+        });
+        if !whole {
+            return false;
+        }
+        files += 1;
+    }
+    files > 0
+}
+
+/// Make `dir` hold the skill as this mise has it. A directory this mise
+/// already wrote costs a read of its stamp and a look at the size of each
+/// file; otherwise every file is written, and a file an older mise wrote that
+/// this one no longer has is removed.
+///
+/// The files are not synced, one by one or together: a sync of each is a
+/// journal commit for each of a few hundred files, and one of the whole
+/// filesystem waits for everything else being written to it. Both took minutes
+/// on a busy disk. The stamp is written last and is synced, and [`current`]
+/// checks the files against it, so a write that was interrupted is done again.
 ///
 /// Two versions of mise can share this directory, and each removes the files
 /// the other has that it lacks. A lock is held from the check of the stamp to
@@ -150,16 +195,15 @@ fn field(rest: &mut &[u8]) -> Result<String> {
 /// cache: `mise cache clear` removes the cache, and a second mise would then
 /// lock a new file while the first still held the one that was removed.
 fn write(dir: &Path) -> Result<()> {
-    let stamp = dir.join(STAMP_FILE);
-    let current = || std::fs::read_to_string(&stamp).is_ok_and(|on_disk| on_disk == STAMP);
-    if current() {
+    if current(dir) {
         return Ok(());
     }
     let _lock = LockFile::at(&dir.with_extension("lock")).lock()?;
     // another mise of this version may have written it while this one waited
-    if current() {
+    if current(dir) {
         return Ok(());
     }
+    let stamp = dir.join(STAMP_FILE);
     if stamp.exists() {
         file::remove_file(&stamp)?;
     }
@@ -185,7 +229,7 @@ fn write(dir: &Path) -> Result<()> {
             file::remove_file(path)?;
         }
     }
-    file::write_atomic(&stamp, STAMP)?;
+    file::write_atomic(&stamp, manifest(&files))?;
     Ok(())
 }
 
@@ -290,10 +334,12 @@ mod tests {
         );
         assert!(skill.path.join("docs/tasks/index.md").is_file());
 
-        // a copy this mise wrote is left as it is
-        std::fs::write(&skill_md, "edited").unwrap();
+        // a copy this mise wrote is left as it is: its files are not read again,
+        // only their sizes are
+        let edited = file("SKILL.md").replacen("name: mise", "name: MISE", 1);
+        std::fs::write(&skill_md, &edited).unwrap();
         refresh_in(tmp.path());
-        assert_eq!(std::fs::read_to_string(&skill_md).unwrap(), "edited");
+        assert_eq!(std::fs::read_to_string(&skill_md).unwrap(), edited);
 
         // what an older mise left: its stamp, a changed file and a page that is gone now
         std::fs::write(skill.path.join(STAMP_FILE), "2020.1.0 0").unwrap();
@@ -305,10 +351,7 @@ mod tests {
             file("SKILL.md")
         );
         assert!(!skill.path.join("docs/gone").exists());
-        assert_eq!(
-            std::fs::read_to_string(skill.path.join(STAMP_FILE)).unwrap(),
-            STAMP
-        );
+        assert!(current(&skill.path));
     }
 
     #[test]
@@ -322,13 +365,32 @@ mod tests {
         write(&dir).unwrap();
         let skill = std::fs::read_to_string(dir.join("SKILL.md")).unwrap();
         assert!(skill.starts_with("---\nname: mise\n"), "{skill}");
-        assert_eq!(
-            std::fs::read_to_string(dir.join(STAMP_FILE)).unwrap(),
-            STAMP
-        );
+        assert!(current(&dir));
+        // what a power loss leaves: the stamp, and a file that never reached the disk
+        std::fs::write(dir.join("docs/index.md"), "").unwrap();
+        assert!(!current(&dir));
+        write(&dir).unwrap();
+        assert!(std::fs::metadata(dir.join("docs/index.md")).unwrap().len() > 0);
+        std::fs::remove_file(dir.join("docs/index.md")).unwrap();
+        assert!(!current(&dir));
+        // a stamp that lists no file is one an unfinished mise wrote
+        std::fs::write(dir.join(STAMP_FILE), STAMP).unwrap();
+        assert!(!current(&dir));
         // the lock is beside the skill: inside it, the cleanup would remove it
         assert!(tmp.path().join("mise.lock").is_file());
         assert!(!dir.join("mise.lock").exists());
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_brought_up_to_date_is_still_listed() {
+        let tmp = tempfile::tempdir().unwrap();
+        // the lock cannot be opened: a directory is in its place
+        std::fs::create_dir_all(tmp.path().join("mise.lock")).unwrap();
+        assert!(skills_in(tmp.path()).is_empty());
+        let dir = tmp.path().join(NAME);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), "what an older mise wrote").unwrap();
+        assert_eq!(skills_in(tmp.path()).len(), 1);
     }
 
     #[test]

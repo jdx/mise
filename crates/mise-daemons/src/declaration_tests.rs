@@ -10,8 +10,8 @@ use indexmap::IndexMap;
 use mise_config::daemons::{
     DaemonCommandDecl, DaemonCommandNamedPortAuto, DaemonContainerDecl, DaemonContainerPortTable,
     DaemonContainerRuntime, DaemonNamedPortAuto, DaemonPortAuto, DaemonPresetDecl,
-    DaemonProjectDecl, DaemonProviderDecl, DaemonProviderPortAuto, DaemonProviderRefDecl,
-    DaemonProxyTls, DaemonTaskDecl,
+    DaemonProjectDecl, DaemonProviderDecl, DaemonProviderNamedPortAuto, DaemonProviderPortAuto,
+    DaemonProviderRefDecl, DaemonProxyTls, DaemonTaskDecl,
 };
 use mise_config::de::struct_fields;
 use mise_config::schema::{property_enum, type_enum};
@@ -66,6 +66,7 @@ fn port_table_keys() -> BTreeSet<&'static str> {
     keys.extend(fields::<DaemonCommandNamedPortAuto>());
     keys.extend(fields::<DaemonContainerPortTable>());
     keys.extend(fields::<DaemonProviderPortAuto>());
+    keys.extend(fields::<DaemonProviderNamedPortAuto>());
     keys
 }
 

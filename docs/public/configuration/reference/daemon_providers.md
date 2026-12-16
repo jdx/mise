@@ -15,10 +15,10 @@ Shared servers owned by the user. Only allowed in global configuration.
 - `daemon_providers.<name>.port.base` (`integer`): Port the slot is counted from. Defaults to the preset's port. The server never gets this port itself: its slot is at least 1.
 - `daemon_providers.<name>.port.stride` (`integer`): Distance between consecutive slots. Defaults to 1.
 - `daemon_providers.<name>.ports` (`table`): Overrides for the preset's additional named ports.
-- `daemon_providers.<name>.ports.<key>` (`integer | table`): Port for this named port of the preset: a fixed port, or an allocation that gives each linked git worktree its own.
-- `daemon_providers.<name>.ports.<key>.auto` (`true`): Enable per-worktree allocation of this named port.
-- `daemon_providers.<name>.ports.<key>.base` (`integer`): Port used by the primary checkout. Defaults to the preset's default for this port; independent of the daemon's own `port`.
-- `daemon_providers.<name>.ports.<key>.stride` (`integer`): Distance between consecutive worktree slots. Defaults to 1.
+- `daemon_providers.<name>.ports.<key>` (`integer | table`): Port for this named port of the preset, the same in every checkout: a fixed port, or a base port moved by the provider's slot.
+- `daemon_providers.<name>.ports.<key>.auto` (`true`): Derive this named port from the provider's slot.
+- `daemon_providers.<name>.ports.<key>.base` (`integer`): Port the slot is counted from. Defaults to the preset's default for this port; independent of the provider's own `port`.
+- `daemon_providers.<name>.ports.<key>.stride` (`integer`): Distance between consecutive slots. Defaults to 1.
 - `daemon_providers.<name>.options` (`table`): Preset options, such as `database`.
 - `daemon_providers.<name>.data_dir` (`string`): Persistent server data directory; a relative path resolves inside the provider's state directory. Defaults to `$MISE_STATE_DIR/daemon-providers/<name>/data`.
 - `daemon_providers.<name>.tool` (`string`): Tool to install the server from, in place of the preset's default.

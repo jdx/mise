@@ -1165,7 +1165,17 @@
             "required": ["default"],
             "properties": {
               "default": {
-                "$ref": "#/$defs/env_default"
+                "description": "fallback value, used when the process environment, another config file and a saved answer all leave the variable unset or empty",
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "description": "fallback value, used when the process environment, another config file and a saved answer all leave the variable unset or empty"
+                  },
+                  {
+                    "type": "integer",
+                    "description": "fallback value, used when the process environment, another config file and a saved answer all leave the variable unset or empty"
+                  }
+                ]
               },
               "prompt": {
                 "type": "string",
@@ -2303,7 +2313,7 @@
         },
         "slsa_signer_identity": {
           "type": "string",
-          "description": "expected fulcio certificate identity for slsa provenance, tera templated"
+          "description": "expected fulcio certificate identity for slsa provenance, tera templated; requires slsa_signer_issuer: slsa provenance is verified only when both are set"
         },
         "slsa_signer_issuer": {
           "type": "string",

@@ -538,6 +538,30 @@ pub struct DaemonProviderPortAuto {
     pub stride: Option<u16>,
 }
 
+/// Port for this named port of the preset, the same in every checkout: a fixed port, or a base port moved by the provider's slot.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(transform = crate::schema::one_of)]
+pub enum DaemonProviderNamedPort {
+    Fixed(#[schemars(range(min = 1, max = 65535))] u16),
+    /// Move a base port by the slot the provider's `port = "auto"` uses. With a fixed `port` there is no slot, and this is the base port.
+    Slot(DaemonProviderNamedPortAuto),
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonProviderNamedPortAuto {
+    /// Derive this named port from the provider's slot.
+    #[schemars(schema_with = "always_true")]
+    pub auto: bool,
+    /// Port the slot is counted from. Defaults to the preset's default for this port; independent of the provider's own `port`.
+    #[schemars(range(min = 1, max = 65535))]
+    pub base: Option<u16>,
+    /// Distance between consecutive slots. Defaults to 1.
+    #[schemars(range(min = 1, max = 65535))]
+    pub stride: Option<u16>,
+}
+
 // One `[daemon_providers]` entry: a shared server owned by the user.
 /// A PostgreSQL, CockroachDB or NATS server that every checkout shares, with a separate database or NATS account for each.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -550,7 +574,7 @@ pub struct DaemonProviderDecl {
     pub version: String,
     pub port: Option<DaemonProviderPort>,
     /// Overrides for the preset's additional named ports.
-    pub ports: Option<std::collections::BTreeMap<String, DaemonPortNumber>>,
+    pub ports: Option<std::collections::BTreeMap<String, DaemonProviderNamedPort>>,
     /// Preset options, such as `database`.
     #[serde(default)]
     #[schemars(schema_with = "any_table")]

@@ -14,7 +14,7 @@ variables to set for use in config templates.
 - `vars.<name>.value` (`string | integer | true`): value of variable.
 - `vars.<name>.tools` (`boolean`): load tools before resolving.
 - `vars.<name>.redact` (`boolean`): redact the value from logs.
-- `vars.<name>.default` (`string | integer`): fallback value to use when the environment variable is unset or empty.
+- `vars.<name>.default` (`string | integer`): fallback value, used when the process environment, another config file and a saved answer all leave the variable unset or empty.
 - `vars.<name>.prompt` (`string`): question to ask once, on a machine with no saved answer, when a command is run with a prompt flag such as mise bootstrap --prompt-vars.
 - `vars.<name>.required` (`true | string`): fail unless the process environment, another config file, or a saved answer supplies a value: true, or help text shown in the error.
 - `vars.<name>.age` (`string | table`, experimental): age-encrypted value (simplified format); or [experimental] age-encrypted value (complex format).

@@ -72,7 +72,7 @@ dev tools to use.
 - `tools.<github:…>.api_url` (`string`): api base url, for github enterprise or self-hosted instances.
 - `tools.<github:…>.github_attestations` (`boolean | string | integer`): verify github artifact attestations when available. Choices: `0`, `1`.
 - `tools.<github:…>.attestations_since` (`string`): first version that must have a verified github artifact attestation, a complete semantic version.
-- `tools.<github:…>.slsa_signer_identity` (`string`): expected fulcio certificate identity for slsa provenance, tera templated.
+- `tools.<github:…>.slsa_signer_identity` (`string`): expected fulcio certificate identity for slsa provenance, tera templated; requires slsa_signer_issuer: slsa provenance is verified only when both are set.
 - `tools.<github:…>.slsa_signer_issuer` (`string`): expected oidc issuer for slsa provenance; requires slsa_signer_identity.
 - `tools.<gitlab:…>` (`(string | table)[] | string | table`): a tool installed with the gitlab backend.
 - `tools.<gitlab:…>.platforms` (`table`): per-platform option overrides keyed by `<os>-<arch>`, such as linux-x64 or macos-arm64; or per-platform option overrides. Same keys as `tools.<github:…>.platforms`.

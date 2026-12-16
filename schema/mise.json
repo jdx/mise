@@ -5830,7 +5830,7 @@
         },
         "slsa_signer_identity": {
           "type": "string",
-          "description": "expected fulcio certificate identity for slsa provenance, tera templated"
+          "description": "expected fulcio certificate identity for slsa provenance, tera templated; requires slsa_signer_issuer: slsa provenance is verified only when both are set"
         },
         "slsa_signer_issuer": {
           "type": "string",
@@ -7069,7 +7069,17 @@
             "required": ["default"],
             "properties": {
               "default": {
-                "$ref": "#/$defs/env_default"
+                "description": "fallback value, used when the process environment, another config file and a saved answer all leave the variable unset or empty",
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "description": "fallback value, used when the process environment, another config file and a saved answer all leave the variable unset or empty"
+                  },
+                  {
+                    "type": "integer",
+                    "description": "fallback value, used when the process environment, another config file and a saved answer all leave the variable unset or empty"
+                  }
+                ]
               },
               "prompt": {
                 "type": "string",
@@ -13372,7 +13382,7 @@
             "type": "object",
             "description": "Overrides for the preset's additional named ports.",
             "additionalProperties": {
-              "description": "Port for this named port of the preset: a fixed port, or an allocation that gives each linked git worktree its own.",
+              "description": "Port for this named port of the preset, the same in every checkout: a fixed port, or a base port moved by the provider's slot.",
               "oneOf": [
                 {
                   "type": "integer",
@@ -13381,22 +13391,22 @@
                 },
                 {
                   "type": "object",
-                  "description": "Offset a base port by the same worktree slot the daemon's `port = \"auto\"` uses.",
+                  "description": "Move a base port by the slot the provider's `port = \"auto\"` uses. With a fixed `port` there is no slot, and this is the base port.",
                   "additionalProperties": false,
                   "properties": {
                     "auto": {
-                      "description": "Enable per-worktree allocation of this named port.",
+                      "description": "Derive this named port from the provider's slot.",
                       "const": true
                     },
                     "base": {
                       "type": "integer",
-                      "description": "Port used by the primary checkout. Defaults to the preset's default for this port; independent of the daemon's own `port`.",
+                      "description": "Port the slot is counted from. Defaults to the preset's default for this port; independent of the provider's own `port`.",
                       "minimum": 1,
                       "maximum": 65535
                     },
                     "stride": {
                       "type": "integer",
-                      "description": "Distance between consecutive worktree slots. Defaults to 1.",
+                      "description": "Distance between consecutive slots. Defaults to 1.",
                       "minimum": 1,
                       "maximum": 65535
                     }

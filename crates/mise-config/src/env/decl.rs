@@ -345,8 +345,7 @@ pub struct VarsValueTable {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = crate::schema::unevaluated)]
 pub struct VarsDefaultTable {
-    #[schemars(schema_with = "refs::env_default")]
-    pub default: (),
+    pub default: VarsDefaultDecl,
     /// question to ask once, on a machine with no saved answer, when a command is run with a prompt flag such as mise bootstrap --prompt-vars
     pub prompt: Option<String>,
     #[serde(default)]
@@ -355,6 +354,19 @@ pub struct VarsDefaultTable {
     #[serde(default)]
     #[schemars(schema_with = "refs::env_redact")]
     pub redact: Option<()>,
+}
+
+// A var's `default` gives way to more than an `[env]` one does: a saved answer and another
+// config file's value both come before it.
+/// fallback value, used when the process environment, another config file and a saved answer all leave the variable unset or empty
+#[derive(JsonSchema)]
+#[serde(untagged)]
+#[schemars(transform = crate::schema::one_of)]
+pub enum VarsDefaultDecl {
+    /// fallback value, used when the process environment, another config file and a saved answer all leave the variable unset or empty
+    Text(String),
+    /// fallback value, used when the process environment, another config file and a saved answer all leave the variable unset or empty
+    Integer(i64),
 }
 
 #[derive(JsonSchema)]
