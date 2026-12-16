@@ -93,12 +93,14 @@ cp mise.lock.before mise.lock
 declare_skill "$sha"
 rm mise.lock.before
 
-# Neither safe mode nor experimental being off reads as the skill being removed.
+# Experimental being off does not read as the skill being removed.
 cp mise.lock mise.lock.before
-assert_succeed "MISE_SAFE=1 mise lock"
 assert_succeed "MISE_EXPERIMENTAL=0 mise lock"
 assert "diff mise.lock mise.lock.before"
-rm mise.lock.before
+# Safe mode still locks a project's skills, so the entry follows the declaration.
+assert_succeed "MISE_SAFE=1 mise lock"
+assert_contains "cat mise.lock" "ref = \"$sha\""
+mv mise.lock.before mise.lock
 
 # An install moves the entry along with the declaration.
 assert_succeed "mise install"

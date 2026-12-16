@@ -3226,6 +3226,10 @@ impl ConfigFile for MiseToml {
         self.skills.clone()
     }
 
+    fn skills_to_lock(&self) -> IndexMap<String, mise_config::skills::SkillDecl> {
+        self.skills.clone()
+    }
+
     fn dotfiles_config(&self) -> Option<DotfilesTomlConfig> {
         self.dotfiles
             .as_ref()

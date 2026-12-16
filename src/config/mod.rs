@@ -10199,6 +10199,24 @@ fn safe_mode_task_include_bounds(
     Some(bounds)
 }
 
+/// Whether safe mode keeps `path`, a file that the config file `config` names relative to
+/// its root, from being read because it resolves outside the project, as for a task file
+/// (see [`safe_mode_task_include_bounds`]). Always `false` outside safe mode and for
+/// global config.
+pub(crate) fn safe_mode_outside_project(
+    path: &Path,
+    config: &Path,
+    config_files: &ConfigMap,
+) -> bool {
+    let root = config_file::config_root::config_root(config);
+    let Some(bounds) = safe_mode_task_include_bounds(&root, is_global_config(config), config_files)
+    else {
+        return false;
+    };
+    let resolved = file::desymlink_path(path);
+    !bounds.iter().any(|bound| resolved.starts_with(bound))
+}
+
 /// The resolved directory that bounds the task includes of the config whose root is `dir`
 /// in safe mode. That is `dir` itself while it resolves inside the project that holds it by
 /// name, and the project otherwise: a `conf.d` folder that links outside the checkout keeps
