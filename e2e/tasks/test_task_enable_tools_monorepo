@@ -10,6 +10,10 @@ monorepo_root = true
 
 [monorepo]
 config_roots = ["projects/group/*"]
+
+# The task's hierarchy gives this name another tool, and its alias wins.
+[tool_alias]
+pick = "dummy"
 TOML
 
 mkdir -p projects/group/app
@@ -21,6 +25,7 @@ TOML
 cat <<'TOML' >projects/group/app/mise.toml
 [tool_alias]
 tinytool = "vfox:jdx/vfox-tiny"
+pick = "vfox:jdx/vfox-tiny"
 
 [tools]
 "vfox:jdx/vfox-tiny" = "1"
@@ -39,11 +44,18 @@ run = '''
 command -v rtx-tiny >/dev/null && echo tiny-on-path || echo tiny-not-on-path
 command -v dummy >/dev/null && echo dummy-on-path || echo dummy-not-on-path
 '''
+
+[tasks.pick]
+enable_tools = ["pick"]
+run = '''
+command -v rtx-tiny >/dev/null && echo tiny-on-path || echo tiny-not-on-path
+command -v dummy >/dev/null && echo dummy-on-path || echo dummy-not-on-path
+'''
 TOML
 
 mise --cd projects/group/app install
 
-for task in own parent; do
+for task in own parent pick; do
   output="$(mise run "//projects/group/app:$task" 2>&1)"
   assert_contains "echo \"$output\"" "tiny-on-path"
   assert_contains "echo \"$output\"" "dummy-not-on-path"

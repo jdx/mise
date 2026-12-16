@@ -93,3 +93,17 @@ enable_tools = ["tiny", "nope"]
 run = "rtx-tiny"
 EOF
 assert_contains "mise run typo 2>&1" "enable_tools names nope, which matches none of the tools it could run with"
+
+# So is a tool whose config is only for another platform.
+cat <<'EOF' >>mise.toml
+
+[tools]
+"vfox:jdx/vfox-tiny" = { version = "1", os = ["windows"] }
+
+[tasks.elsewhere]
+enable_tools = ["vfox:jdx/vfox-tiny"]
+run = "echo ran-elsewhere"
+EOF
+output="$(mise run elsewhere 2>&1)"
+assert_contains "echo \"$output\"" "ran-elsewhere"
+assert_contains "echo \"$output\"" "enable_tools names vfox:jdx/vfox-tiny, which matches none of the tools it could run with"

@@ -25,22 +25,28 @@ pub(crate) fn apply(
     let Some(enable_tools) = &task.enable_tools else {
         return;
     };
-    let matches = |names: &BTreeSet<String>, ba: &BackendArg| {
-        tool_enabled_for_backend_in(Some(config), Some(names), &BTreeSet::new(), ba)
-            || names
-                .iter()
-                .filter_map(|name| task_aliases.get(name))
-                .any(|backend| {
-                    BackendArg::from(backend.as_str()).full_without_opts() == ba.full_without_opts()
-                })
+    // Whether `name` selects `ba`: by the name `[tools]` gives it, or through an alias. An alias
+    // of the task's hierarchy decides alone, as it is the one the task's own config sees; the
+    // current config's aliases apply only to names the hierarchy does not alias.
+    let selects = |name: &str, ba: &BackendArg| match task_aliases.get(name) {
+        Some(backend) => {
+            BackendArg::from(name).short == ba.short
+                || BackendArg::from(backend.as_str()).full_without_opts() == ba.full_without_opts()
+        }
+        None => {
+            let names = BTreeSet::from([BackendArg::from(name).short]);
+            tool_enabled_for_backend_in(Some(config), Some(&names), &BTreeSet::new(), ba)
+        }
     };
     // A name the toolset does not have, such as `shellcheck` for a tool `[tools]` lists as
     // `aqua:koalaman/shellcheck`, would leave the tool out without a word. The toolset is
-    // what the settings and the platform left of the config's tools, so the message names
-    // those causes too.
+    // what the settings left of the config's tools, and a tool whose requests are all for
+    // other platforms is in it but not on the PATH, so the message names those causes too.
     for name in enable_tools {
-        let names = BTreeSet::from([BackendArg::from(name.as_str()).short]);
-        if !ts.versions.keys().any(|ba| matches(&names, ba)) {
+        let found = ts.versions.iter().any(|(ba, tvl)| {
+            selects(name, ba) && tvl.requests.iter().any(|request| request.is_os_supported())
+        });
+        if !found {
             warn_once!(
                 "task {}: enable_tools names {name}, which matches none of the tools it could \
                  run with: check that [tools] lists it under that name, and that the \
@@ -49,10 +55,13 @@ pub(crate) fn apply(
             );
         }
     }
-    let names = enable_tools
+    // The tools the run names itself are kept as the current config names them.
+    let own = tools
         .iter()
-        .map(|name| BackendArg::from(name.as_str()).short)
-        .chain(tools.iter().map(|tool| tool.ba.short.clone()))
+        .map(|tool| tool.ba.short.clone())
         .collect::<BTreeSet<_>>();
-    ts.retain_tools(|ba| matches(&names, ba));
+    ts.retain_tools(|ba| {
+        enable_tools.iter().any(|name| selects(name, ba))
+            || tool_enabled_for_backend_in(Some(config), Some(&own), &BTreeSet::new(), ba)
+    });
 }
