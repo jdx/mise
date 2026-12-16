@@ -33,7 +33,7 @@ OWNED = set(
 aqua-registry asset-picker aube aube-codes aube-linker aube-lockfile aube-manifest
 aube-registry aube-resolver aube-runtime aube-scripts aube-settings aube-store aube-util aube-workspace cible cible-core clap-sort clap_usage clonedir
 clonedir_lib clx communique deepmerge deepmerge-derive demand ensembler
-entrepot expr-lang fnox fnox-core gabarit garni hk jdx-csv-lint jdx-tar
+entrepot expr-lang fnox fnox-client fnox-core gabarit garni hk jdx-csv-lint jdx-tar
 mise mise-cache mise-interactive-config mise-sigstore nd nd_lib osv-bloom
 osv-bloom-build pitchfork-cli pklr quick-bool rpkl-jdx rtx-cli
 sigstore-verification spinners-jdxcode tak-cli vfox wait-for-gh-rate-limit xx
@@ -197,10 +197,19 @@ def packages(provider, key, names):
         if len(versions) != 1:
             raise ValueError("the embedded aube crates resolved to different releases")
         target = versions.pop()
-        if read("mise.lock")["tools"]["aube"][0]["version"] != target:
-            run("lock", "aube@" + target)
-            if read("mise.lock")["tools"]["aube"][0]["version"] != target:
-                raise ValueError("aube tool and embedded versions must agree")
+
+        def synced():
+            return any(
+                entry["version"] == target and "latest" in entry.get("specifiers", [])
+                for entry in read("mise.lock")["tools"]["aube"]
+            )
+
+        if not synced():
+            # Resolve the configured request. Locking aube@VERSION loses the
+            # latest binding, even when the recorded version is correct.
+            run("lock", "--bump", "aube")
+            if not synced():
+                raise ValueError("aube@latest must resolve to the embedded version")
 
 
 def plan(scope):

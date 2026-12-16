@@ -51,6 +51,8 @@ class Policy(unittest.TestCase):
         weekly = policy.plan("weekly")
         daily = policy.plan("daily")
         self.assertIn("cargo-aube", daily)
+        self.assertEqual(policy.family("fnox-client"), "jdx")
+        self.assertIn("fnox-client", policy.deps("cargo"))
         self.assertIn("cargo-usage", daily)
         self.assertIn("cargo-regular", weekly)
         self.assertIn("npm-regular", weekly)
@@ -65,18 +67,18 @@ class Policy(unittest.TestCase):
         self.assertTrue(
             any(arg.startswith("--package=aube-registry@") for arg in first.args)
         )
+        target = next(v for n, v in policy.locked_crates() if n == "aube")
         original = policy.read
         with patch.object(
             policy,
             "read",
-            side_effect=lambda name: {"tools": {"aube": [{"version": "0"}]}}
+            side_effect=lambda name: {"tools": {"aube": [{"version": target}]}}
             if name == "mise.lock"
             else original(name),
         ):
             with self.assertRaises(ValueError):
                 policy.packages("cargo", "aube", [])
-            self.assertEqual(run.call_args.args[0], "lock")
-            self.assertIn("--package=" + run.call_args.args[1], first.args)
+            self.assertEqual(run.call_args.args, ("lock", "--bump", "aube"))
 
     @patch.object(policy, "run")
     def test_nested_configs_are_isolated(self, run):

@@ -19,6 +19,12 @@ Run all CI checks
 
 Clean build artifacts
 
+## `deps:updates`
+
+- **Usage:** `deps:updates`
+
+Preview dependency update groups or apply one with --apply GROUP
+
 ## `docs`
 
 - Depends: docs:setup
