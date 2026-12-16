@@ -80,15 +80,16 @@ class Policy(unittest.TestCase):
                 policy.packages("cargo", "aube", [])
             self.assertEqual(run.call_args.args, ("lock", "--bump", "aube"))
 
+    @patch.object(policy, "node_update", return_value="99.1.0")
     @patch.object(policy, "run")
-    def test_nested_configs_are_isolated(self, run):
+    def test_nested_configs_are_isolated(self, run, _next):
         policy.tools("benchmark-sub-breaking-node")
         env = run.call_args.kwargs["env"]
         self.assertIn(
             "benchmarks/large-fixture/mise.toml", env["MISE_IGNORED_CONFIG_PATHS"]
         )
         self.assertEqual(env["MISE_LOCKFILE"], "false")
-        self.assertIn("node", run.call_args.args)
+        self.assertIn("node@99", run.call_args.args)
         self.assertNotIn("jq", run.call_args.args)
 
     def test_discard_unrelated_resolver_churn(self):
@@ -113,8 +114,9 @@ class Policy(unittest.TestCase):
                     path.read_text(), before if "churn" in after else after
                 )
 
+    @patch.object(policy, "node_update", return_value="99.1.0")
     @patch.object(policy, "run")
-    def test_node_major_is_separate(self, run):
+    def test_node_major_is_separate(self, run, _next):
         policy.tools("tools")
         self.assertEqual([c.args[0] for c in run.call_args_list], ["lock"])
         self.assertIn("node", run.call_args.args)
@@ -122,23 +124,37 @@ class Policy(unittest.TestCase):
         policy.tools("tools-breaking-node")
         self.assertEqual(
             run.call_args_list[0].args,
-            ("upgrade", "--no-global", "--no-prune", "--bump", "node"),
+            ("upgrade", "--no-global", "--no-prune", "--bump", "node@99"),
         )
 
     @patch.object(policy, "run")
-    def test_perf_fixture_keeps_exact_pin_on_current_node_major(self, run):
-        major = policy.read("benchmarks/perf-fixture/mise.toml")["tools"][
-            "node"
-        ].partition(".")[0]
+    def test_node_release_order_includes_pins_hidden_by_age(self, run):
+        releases = "24.1.0\n26.1.0\n26.2.0\n26.10.0\n28.0.0"
+        for pin, breaking, candidate, expected in [
+            ("26.2.0", False, "26.10.0", "26.10.0"),
+            ("26.2.0", False, "26.1.0", None),
+            ("26.2.0", True, "24.1.0", None),
+            ("26", True, "24.1.0", None),
+            ("26.2.0", True, "28.0.0", "28.0.0"),
+            ("26.9.0", False, "26.10.0", None),
+        ]:
+            run.side_effect = [candidate, releases]
+            self.assertEqual(policy.node_update(pin, breaking, ".", {}), expected)
+            self.assertIn("0s", run.call_args.args)
+
+    @patch.object(policy, "node_update")
+    @patch.object(policy, "run")
+    def test_perf_fixture_keeps_exact_pin_on_current_node_major(self, run, update):
+        update.return_value = "26.15.0"
         policy.tools("benchmark-perf")
-        self.assertIn("node@" + major, run.call_args.args)
+        self.assertIn("node@26.15.0", run.call_args.args)
         self.assertIn("--pin", run.call_args.args)
         self.assertNotIn("node", run.call_args.args)
         run.reset_mock()
-        run.return_value = major + ".999.0"
+        update.return_value = None
         policy.tools("benchmark-perf-breaking-node")
-        self.assertEqual(run.call_count, 1)
-        run.return_value = "99.1.0"
+        run.assert_not_called()
+        update.return_value = "99.1.0"
         policy.tools("benchmark-perf-breaking-node")
         self.assertIn("node@99.1.0", run.call_args.args)
         self.assertIn("--pin", run.call_args.args)
