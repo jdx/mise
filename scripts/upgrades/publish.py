@@ -218,6 +218,21 @@ def managed_tip(old, title):
     ]
 
 
+def close_obsolete(number, ref, old):
+    # GitHub has no conditional close. Compare immediately beforehand,
+    # then compensate if a maintainer pushed while the API call ran.
+    def tip():
+        return git("ls-remote", "origin", ref).split("\t")[0]
+
+    args = [str(number), "--repo", "jdx/mise"]
+    if tip() != old:
+        raise ValueError(f"refusing to close updated PR #{number}")
+    subprocess.run(["gh", "pr", "close", *args], check=True)
+    if tip() != old:
+        subprocess.run(["gh", "pr", "reopen", *args], check=True)
+        raise ValueError(f"branch changed while closing PR #{number}, reopened")
+
+
 def publish(group, patch, preview):
     if not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}", group):
         raise ValueError("invalid group")
@@ -247,10 +262,7 @@ def publish(group, patch, preview):
         raise ValueError("main advanced during planning, rerun the upgrade")
     if obsolete:
         for pr in prs:
-            subprocess.run(
-                ["gh", "pr", "close", str(pr["number"]), "--repo", "jdx/mise"],
-                check=True,
-            )
+            close_obsolete(pr["number"], ref, old)
         return
     commit = git(
         "-c",
