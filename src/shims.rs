@@ -32,6 +32,8 @@ const NATIVE_SHIM_VERSION_PREFIX: &str = include_str!("assets/native-shim-versio
 const GENERATED_WINDOWS_CMD_SHIM_HEADER: &str = "@echo off\r\nrem mise generated shim\r\n";
 #[cfg(any(windows, test))]
 const GENERATED_WINDOWS_BASH_SHIM_HEADER: &str = "#!/bin/bash\n# mise generated shim\n";
+/// The version `.version` records as having written the shims.
+const SHIM_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SHIM_SCRIPT_INSPECTION_LIMIT: u64 = 16 * 1024;
 const WRAPPER_STAGING_PREFIX: &str = ".mise-wrappers-stage-";
 
@@ -565,11 +567,10 @@ pub async fn reshim_for(
     // rebuild from scratch whenever it changes. The marker is written by
     // whichever binary runs reshim, so after an update the new binary stamps
     // the new version. See discussion #10022.
-    let shim_version = env!("CARGO_PKG_VERSION");
     let shim_version_changed = cfg!(windows) && {
         let version_file = shims_dir.join(".version");
         let prev = fs::read_to_string(&version_file).ok();
-        shim_version_stale(prev.as_deref(), shim_version, &shim_mode)
+        shim_version_stale(prev.as_deref(), SHIM_VERSION, &shim_mode)
     };
     let full_rebuild = force || shim_mode_changed || shim_version_changed;
     #[cfg(unix)]
@@ -619,13 +620,13 @@ pub async fn reshim_for(
         )
     };
     let staging = stage_shim_farm(
+        config,
         &shims_dir,
         &mise_bin,
         scope,
         &shims_to_stage,
         &desired,
         &shim_mode,
-        shim_version,
     )
     .await?;
     publish_staged_shim_farm(
@@ -646,13 +647,13 @@ pub async fn reshim_for(
 }
 
 async fn stage_shim_farm(
+    config: &Arc<Config>,
     shims_dir: &Path,
     mise_bin: &Path,
     scope: ShimScope,
     to_stage: &BTreeSet<String>,
     desired: &HashSet<String>,
     shim_mode: &str,
-    shim_version: &str,
 ) -> Result<tempfile::TempDir> {
     let staging = tempfile::Builder::new()
         .prefix(".mise-shims-stage-")
@@ -663,11 +664,11 @@ async fn stage_shim_farm(
                 display_path(shims_dir)
             )
         })?;
-    write_shim_metadata(staging.path(), shim_mode, shim_version)?;
+    write_shim_metadata(staging.path(), shim_mode, SHIM_VERSION)?;
     for shim in to_stage {
         add_shim(mise_bin, &staging.path().join(shim), shim)?;
     }
-    add_plugin_shims(staging.path(), scope, desired).await?;
+    add_plugin_shims(config, staging.path(), scope, desired).await?;
     Ok(staging)
 }
 
@@ -686,7 +687,11 @@ fn write_shim_metadata(shims_dir: &Path, shim_mode: &str, shim_version: &str) ->
 ///
 /// A plugin keeps them while no version of it is installed, unless the name is in `desired`
 /// because another tool provides it: that name gets an ordinary mise shim instead.
-fn plugin_launchers(scope: ShimScope, desired: &HashSet<String>) -> Result<Vec<(String, PathBuf)>> {
+fn plugin_launchers(
+    config: &Arc<Config>,
+    scope: ShimScope,
+    desired: &HashSet<String>,
+) -> Result<Vec<(String, PathBuf)>> {
     let mut launchers = Vec::new();
     if !matches!(scope, ShimScope::User | ShimScope::Both) {
         return Ok(launchers);
@@ -710,7 +715,7 @@ fn plugin_launchers(scope: ShimScope, desired: &HashSet<String>) -> Result<Vec<(
         };
         // Versions another backend installed under the same name are not the plugin's.
         let installed = matches!(plugin.get_type(), BackendType::Asdf | BackendType::Vfox)
-            && !plugin.list_installed_versions().is_empty();
+            && has_installed_version(config, plugin.as_ref());
         for bin in files {
             let bin = bin?;
             let bin_name = bin.file_name().into_string().unwrap();
@@ -727,13 +732,29 @@ fn plugin_launchers(scope: ShimScope, desired: &HashSet<String>) -> Result<Vec<(
     Ok(launchers)
 }
 
+/// Whether any version listed for `backend` is really there. The listing keeps a `mise link`
+/// whose target is gone, so that it can still be seen and uninstalled.
+fn has_installed_version(config: &Arc<Config>, backend: &dyn Backend) -> bool {
+    backend.list_installed_versions().iter().any(|v| {
+        crate::toolset::ToolRequest::new(backend.ba().clone(), v, ToolSource::Unknown).is_ok_and(
+            |request| {
+                let version = request.version();
+                let mut tv = ToolVersion::new(request, version);
+                tv.install_path = crate::install_layout::resolver::physical_dir(backend.ba(), v);
+                backend.is_version_installed(config, &tv, true)
+            },
+        )
+    })
+}
+
 async fn add_plugin_shims(
+    config: &Arc<Config>,
     shims_dir: &Path,
     scope: ShimScope,
     desired: &HashSet<String>,
 ) -> Result<()> {
     let mut jset = JoinSet::new();
-    for (bin_name, target) in plugin_launchers(scope, desired)? {
+    for (bin_name, target) in plugin_launchers(config, scope, desired)? {
         let symlink_path = shims_dir.join(bin_name);
         jset.spawn(async move { make_shim(&target, &symlink_path).await });
     }
@@ -1925,7 +1946,7 @@ pub async fn get_shim_diffs(
     );
     let (mut actual_shims, desired_shims) = (actual_shims?, desired_shims?);
     // A plugin launcher that reshim would no longer publish is not the shim its name needs.
-    let launchers: HashSet<String> = plugin_launchers(scope, &desired_shims)?
+    let launchers: HashSet<String> = plugin_launchers(config, scope, &desired_shims)?
         .into_iter()
         .map(|(name, _)| shim_name_key(&name))
         .collect();
