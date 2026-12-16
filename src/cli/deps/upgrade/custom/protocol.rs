@@ -148,9 +148,24 @@ impl Runner<'_> {
         };
         // A background process may inherit stdout. Wait only for the
         // planner's exit, without waiting for descendants to close a pipe.
-        let mut output = tempfile::tempfile()?;
-        planner.invoke(plan, &request, output.try_clone()?.into())?;
-        output.rewind()?;
+        let output = if plan.inline {
+            let mut output = tempfile::tempfile()?;
+            planner.invoke(plan, &request, output.try_clone()?.into())?;
+            output.rewind()?;
+            output
+        } else {
+            // A Lua hook can launch other commands that inherit stdout.
+            // Keep its return value separate from that diagnostic stream.
+            let result = tempfile::tempdir()?;
+            let path = result.path().join("plan.json");
+            let mut hook = plan.clone();
+            hook.env.insert(
+                "MISE_DEPS_PLAN_OUTPUT".into(),
+                path.to_string_lossy().into_owned(),
+            );
+            planner.invoke(&hook, &request, Stdio::null())?;
+            std::fs::File::open(path)?
+        };
         let changes = serde_json::from_reader(output)
             .wrap_err_with(|| format!("invalid upgrade plan from {}", provider.name))?;
         request.select(changes)?;
