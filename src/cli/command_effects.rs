@@ -221,6 +221,7 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("deps add", Write),
     ("deps install", Write),
     ("deps remove", Destructive),
+    ("deps upgrade", Write),
     ("direnv", Read),
     ("direnv activate", Read),
     // Writing the file *is* the command — `File::create` under MISE_TMP_DIR.

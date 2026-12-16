@@ -4862,6 +4862,13 @@ With --upgrade-pr, the task that verifies the upgrade, and no task by default.
             arg <NAME>
         }
         flag --upgrade-pr help="Generate a scheduled workflow that opens a pull request upgrading the project's tools"
+        flag --deps help="Include Cargo, npm and uv lockfile updates in the upgrade pull request" requires=--upgrade-pr {
+            long_help #"""
+Include Cargo, npm and uv lockfile updates in the upgrade pull request
+
+The npm provider updates the first existing lockfile. It checks aube-lock.yaml, pnpm-lock.yaml, bun.lock, yarn.lock, npm-shrinkwrap.json and package-lock.json, in that order.
+"""#
+        }
         flag "-h --help" help="Print help" action=help builtin=#true
         example "mise generate github-action" help="Print a workflow that runs the ci task"
         example "mise generate github-action --write" help="Save it as .github/workflows/ci.yml"
@@ -6670,6 +6677,27 @@ such as `npm:lodash`.
         flag "-h --help" help="Print help" action=help builtin=#true
         arg <PACKAGES>… help="Packages to remove, such as `npm:lodash`" var=#true
         example "mise deps remove npm:lodash" help="Remove lodash from package.json"
+    }
+    cmd upgrade help="Refresh existing Cargo, npm and uv lockfiles within the project's version ranges" effect=write {
+        long_help #"""
+Refresh existing Cargo, npm and uv lockfiles within the project's version ranges
+
+Looks for each manifest and lockfile together in the current directory.
+Cargo and uv run in the mise environment. The npm provider uses embedded
+aube for npm, pnpm, Bun, Yarn and aube lockfiles. No external JavaScript
+package manager is required. This does not install packages or upgrade tools.
+
+Aube writes npm v3 and pnpm v9 lockfiles. Updating an older lockfile can
+make it unreadable by older clients such as npm 6.
+"""#
+        flag "-n --dry-run" help="List the commands without running them"
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg "[PROVIDER]" help="Update only this provider's lockfile" required=#false {
+            choices cargo npm uv
+        }
+        example "mise deps upgrade" help="Update all supported lockfiles here"
+        example "mise deps upgrade npm" help="Update the JavaScript lockfile with embedded aube"
+        example "mise deps upgrade uv" help="Update only uv.lock"
     }
     example "mise deps" help="Run every provider that is out of date"
     example "mise deps install npm --explain" help="Show why the npm provider would or would not run"
@@ -9400,6 +9428,16 @@ Only upgrade tools defined in project config files
 Skips tools defined in the global config (~/.config/mise/config.toml) and tools set through `MISE_<TOOL>_VERSION` environment variables.
 """#
         conflicts "--global" "--local"
+    }
+    flag --deps help="Also refresh Cargo, npm and uv lockfiles in the current directory (experimental)" {
+        long_help #"""
+Also refresh Cargo, npm and uv lockfiles in the current directory (experimental)
+
+Implies --no-global. Runs `mise deps upgrade` after upgrading the tools. With --pr, include those lockfiles in the same pull request. With --dry-run, list the package manager commands without running them. --bump and --minimum-release-age apply only to tools. Project packages follow their manifest ranges and the package manager's own age policy.
+
+The npm provider updates the first existing lockfile. It checks aube-lock.yaml, pnpm-lock.yaml, bun.lock, yarn.lock, npm-shrinkwrap.json and package-lock.json, in that order.
+"""#
+        conflicts "--global" "--inactive" "--vulnerable" "--dry-run-code"
     }
     flag --minimum-release-age help="Only upgrade to versions released before this date or older than this duration" {
         alias "--before" hide=#true

@@ -89,6 +89,7 @@ pub const OTHERS: &[(&str, &str)] = &[
     ("built-in task shell", "2027.12.0"),
     ("environment cache", "2027.6.0"),
     ("identity install layout", "2027.12.0"),
+    ("project dependency upgrades", "2027.12.0"),
     ("remote task execution", "2027.12.0"),
     ("remote task sources", "2027.3.0"),
     ("task plan", "2027.12.0"),
@@ -166,6 +167,11 @@ mod tests {
         ),
         ("mise oci push", "the `mise oci push` command", "OCI"),
         ("mise oci run", "the `mise oci run` command", "OCI"),
+        (
+            "project dependency upgrades",
+            "`mise deps upgrade` and `mise upgrade --deps`",
+            "project dependency upgrades",
+        ),
         (
             "mise tasks plan",
             "the `mise tasks plan` command",

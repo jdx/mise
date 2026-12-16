@@ -38,6 +38,8 @@ use indexmap::IndexMap;
 use itertools::Itertools;
 use jiff::Timestamp;
 
+use super::deps::upgrade as deps_upgrade;
+
 const MAX_OUT_OF_RANGE_UPDATES: usize = 5;
 
 #[derive(Debug, Clone)]
@@ -180,6 +182,20 @@ pub(crate) struct Upgrade {
     /// tools set through `MISE_<TOOL>_VERSION` environment variables.
     #[usage(long, conflicts = ["global", "local"])]
     no_global: bool,
+
+    /// Also refresh Cargo, npm and uv lockfiles in the current directory (experimental)
+    ///
+    /// Implies --no-global. Runs `mise deps upgrade` after upgrading the tools.
+    /// With --pr, include those lockfiles in the same pull request. With
+    /// --dry-run, list the package manager commands without running them.
+    /// --bump and --minimum-release-age apply only to tools. Project packages
+    /// follow their manifest ranges and the package manager's own age policy.
+    ///
+    /// The npm provider updates the first existing lockfile. It checks
+    /// aube-lock.yaml, pnpm-lock.yaml, bun.lock, yarn.lock,
+    /// npm-shrinkwrap.json and package-lock.json, in that order.
+    #[usage(long, conflicts = ["global", "inactive", "vulnerable", "dry_run_code"])]
+    deps: bool,
 
     /// Only upgrade to versions released before this date or older than this duration
     ///
@@ -450,8 +466,13 @@ impl Upgrade {
     }
 
     pub(crate) async fn run(mut self) -> Result<()> {
+        let locks = if self.deps {
+            self.no_global = true;
+            deps_upgrade::discover(None)?
+        } else {
+            Vec::new()
+        };
         if self.pr {
-            self.pr = false;
             // Only project config goes into the pull request, and the checkout
             // goes back to the versions it had, so those stay installed.
             self.no_global = true;
@@ -463,9 +484,20 @@ impl Upgrade {
                 title: self.pr_title.take(),
                 scope: Some(self.scope()),
                 defer_lazy: self.defers_missing_lazy(),
+                locks,
             };
-            return super::upgrade_pr::run(opts, Box::pin(self.run())).await;
+            return super::upgrade_pr::run(opts, Box::pin(self.run_tools())).await;
         }
+        let deps = self.deps;
+        let dry_run = self.is_dry_run();
+        Box::pin(self.run_tools()).await?;
+        if deps {
+            deps_upgrade::update(&locks, dry_run).await?;
+        }
+        Ok(())
+    }
+
+    async fn run_tools(mut self) -> Result<()> {
         if self.local {
             deprecated_at!(
                 "2027.1.0",

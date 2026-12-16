@@ -246,7 +246,9 @@ mise skills ls --json
 ```
 
 The list also has `mise`, [mise's own skill](/agents.html#mise-skill), which
-is built into the binary and belongs to no tool.
+is built into the binary and belongs to no tool. mise's releases
+[declare that skill too](/agents.html#mise-skill-packslip), so where mise is
+installed as a tool, the release's copy is listed in its place.
 
 Link them where your agent reads skills:
 
@@ -898,6 +900,14 @@ where they are;
 holds back installs and leaves upgrades to move them, given a lockfile to record
 the move in.
 
+`mise lock --bump` moves skills in `mise.lock` the same way, without linking
+them, which is how Renovate's lock file maintenance upgrades them. Renovate runs
+mise in [safe mode](/security.html#safe-mode), where `mise lock` still pins a
+project's skills from GitHub. `[skills]` is experimental, and safe mode does not
+apply a project's `[settings]`, so Renovate's environment needs
+`MISE_EXPERIMENTAL=1`, such as through `customEnvVariables` in a self-hosted
+Renovate.
+
 [`minimum_release_age`](/security.html#minimum-release-age), 24 hours by
 default, holds back new releases for `version`, by their publish date, and new
 commits of a branch or of the default branch. A release named in full is taken
@@ -916,9 +926,9 @@ a skill. Symbolic links and submodules are left out, downloaded files are not
 marked executable, and a skill directory may hold at most 1024 entries, with
 fewer than 1000 in any one directory. A
 private repository is read with your [GitHub token](/dev-tools/github-tokens.html).
-[Safe mode](/security.html#safe-mode) ignores a project's `[skills]`, and the
-`config` category of [paranoid mode](/paranoid.html#config) requires `ref` to be
-a full commit SHA.
+[Safe mode](/security.html#safe-mode) ignores a project's `[skills]`, except
+that `mise lock` still pins those from GitHub, and the `config` category of
+[paranoid mode](/paranoid.html#config) requires `ref` to be a full commit SHA.
 
 ## When mise runs a publisher's command {#resource-selection-and-command-execution}
 

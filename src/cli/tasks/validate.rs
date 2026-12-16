@@ -974,7 +974,8 @@ impl TasksValidate {
         }
 
         // Check if task has no run entries and no file
-        // Allow tasks with dependencies but no run entries (meta/group tasks)
+        // Allow tasks with dependencies but no run entries (meta/group tasks), and tasks whose
+        // only job is to start daemons
         // Check both platforms' commands, not just this one's: an empty `run_windows` beside a
         // `run` skips the task on Windows, and a `run_windows` alone skips it everywhere else
         if task.run.is_empty()
@@ -982,6 +983,7 @@ impl TasksValidate {
             && task.file.is_none()
             && task.depends.is_empty()
             && task.depends_post.is_empty()
+            && !crate::daemons::tasks::declares_daemons(task)
         {
             issues.push(ValidationIssue {
                 task: task.name.clone(),
@@ -989,7 +991,8 @@ impl TasksValidate {
                 category: "no-execution".to_string(),
                 message: "Task has no executable content".to_string(),
                 details: Some(
-                    "Task must have either 'run', 'run_windows', 'file', or 'depends' defined"
+                    "Task must have either 'run', 'run_windows', 'file', 'depends', or 'daemons' \
+                     defined"
                         .to_string(),
                 ),
             });

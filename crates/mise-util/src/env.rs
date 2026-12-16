@@ -1180,7 +1180,58 @@ fn apply_launcher_args(args: Vec<String>) -> Vec<String> {
 /// positions are preserved and a malformed argv yields a normal "unknown command"
 /// error instead of crashing.
 pub fn args_safe() -> Vec<String> {
-    apply_launcher_args(args_os().map(|a| a.to_string_lossy().to_string()).collect())
+    let args = apply_launcher_args(args_os().map(|a| a.to_string_lossy().to_string()).collect());
+    with_executed_name(args, executed_file().as_deref())
+}
+
+/// `args` with `argv[0]` replaced by `executed`, the file the kernel ran, when that file is mise
+/// and `argv[0]` names something else.
+///
+/// `argv[0]` is whatever the caller passed, and mise takes the shim to run from it. zsh passes an
+/// exported `ARGV0` as the `argv[0]` of every command it starts, and an AppImage exports its own
+/// name there. In a shell started from inside one, `mise activate zsh` reached mise as
+/// `open-pencil activate zsh`: mise ran as the `open-pencil` shim and started the AppImage again,
+/// which started another shell, without end (#16927).
+///
+/// A shim is a file named after its command, so the file the kernel ran is trusted only when it is
+/// mise itself. `exec -a node mise` still runs mise, and a shim whose caller passes another
+/// `argv[0]` still runs as the shim its caller looked up.
+fn with_executed_name(mut args: Vec<String>, executed: Option<&Path>) -> Vec<String> {
+    let Some(executed) = executed else {
+        return args;
+    };
+    let executed_is_mise = executed
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(is_mise_binary);
+    if let Some(argv0) = args.first_mut()
+        && executed_is_mise
+        && !is_mise_binary(filename(argv0))
+    {
+        *argv0 = executed.to_string_lossy().into_owned();
+    }
+    args
+}
+
+/// The path this process was started from, as its caller passed it to `execve`: for a shim, the
+/// shim, not the mise binary it links to. None where the platform does not keep it.
+fn executed_file() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        use nix::libc;
+        use std::os::unix::ffi::OsStrExt;
+        // SAFETY: getauxval only reads the auxiliary vector. AT_EXECFN, when present, points at a
+        // NUL-terminated string the kernel put on the initial stack, which outlives `main`.
+        let ptr = unsafe { libc::getauxval(libc::AT_EXECFN) } as *const libc::c_char;
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: as above, a NUL-terminated string that is never freed or written to.
+        let bytes = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_bytes();
+        Some(PathBuf::from(OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
 }
 
 /// `args` for handing on to another program, with those that end this process's command line
@@ -1834,6 +1885,44 @@ mod tests {
         assert_eq!(
             restore_given_args(shell.clone(), &[os(b"en"), os(b"echo \xff"), os(b".")]),
             shell
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mise_started_under_another_argv0_runs_as_mise() {
+        use super::with_executed_name;
+        use std::path::Path;
+        let args = |argv: &[&str]| argv.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        // zsh with `ARGV0=open-pencil` exported by an AppImage runs `mise activate zsh` like this
+        assert_eq!(
+            with_executed_name(
+                args(&["open-pencil", "activate", "zsh"]),
+                Some(Path::new("/usr/sbin/mise"))
+            ),
+            args(&["/usr/sbin/mise", "activate", "zsh"])
+        );
+        // a shim is a file named after its command, whatever argv[0] says
+        for (argv0, executed) in [
+            ("go", "/home/me/.local/share/mise/shims/go"),
+            ("node", "/home/me/.local/share/mise/shims/go"),
+            ("node", "/dev/fd/3"),
+            ("mise", "/home/me/.local/share/mise/shims/go"),
+            ("/usr/bin/mise", "/usr/bin/mise"),
+        ] {
+            assert_eq!(
+                with_executed_name(args(&[argv0, "-v"]), Some(Path::new(executed))),
+                args(&[argv0, "-v"]),
+                "{argv0} run as {executed}"
+            );
+        }
+        assert_eq!(
+            with_executed_name(args(&["go", "-v"]), None),
+            args(&["go", "-v"])
+        );
+        assert_eq!(
+            with_executed_name(vec![], Some(Path::new("/usr/bin/mise"))),
+            Vec::<String>::new()
         );
     }
 

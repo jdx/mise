@@ -327,7 +327,34 @@ default) and `--pr-title` its title. The command needs a working tree with no
 uncommitted changes to tracked files, and refuses untracked config files and
 lockfiles, which it would otherwise commit whole.
 
-To run it every week, generate a workflow:
+To include [project dependencies](/dev-tools/deps.html#upgrade), add
+`--deps`. After the tool upgrade, mise refreshes existing Cargo, npm and uv
+lockfiles in the current directory. The npm provider uses embedded aube for
+npm, pnpm, Bun, Yarn and aube lockfiles. Git must track the
+lockfiles, root and workspace member manifests, local Cargo, Node and uv
+dependency manifests, and project Cargo and uv config files. Cargo config
+includes must also be tracked. Remove local Cargo patches and source
+overrides outside these tracked inputs before updating. PR mode does not
+support Cargo directory sources or local registries. Unset `UV_CONFIG_FILE`
+so uv uses the project configuration.
+The pull request can contain just a package lockfile if all tools are current. Tool options
+such as `--bump` and `--minimum-release-age` apply only to tools.
+
+When updating package lockfiles in PR mode, mise removes GitHub token
+variables from the package manager and verification task environments.
+Use a separate read credential for private dependencies. Run this only in
+trusted projects. Package managers can execute dependency code, and the
+processes still share a runner with mise and any configured Git credentials.
+Use a dedicated checkout. The publisher disables Git hooks. If a resolver
+changes a tracked file outside the proposed commit, mise refuses to run
+verification on that checkout. If a task moves Git HEAD, mise stops and leaves
+the changed checkout for you to inspect.
+
+To run it every week, generate a workflow. Add `--deps` to the generator
+command to include project dependencies too. This also disables credential
+persistence in `actions/checkout`. On github.com, mise authenticates the
+push with its Git credential helper. On GitHub Enterprise Server, configure
+Git authentication separately.
 
 ```sh
 mise generate github-action --upgrade-pr --task test --write
@@ -343,9 +370,7 @@ on:
   schedule:
     - cron: "0 6 * * 1"
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}
@@ -353,11 +378,14 @@ concurrency:
 
 jobs:
   mise-upgrade:
+    permissions:
+      contents: write
+      pull-requests: write
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
       - run: |
           mise upgrade --bump --pr --pr-verify test
         env:

@@ -259,6 +259,37 @@ impl Declaration {
         self.decl.local_dir().is_none()
     }
 
+    /// Whether the skill is declared on its own, neither a group nor one of a
+    /// group's skills, so that it takes its name from the project's groups.
+    fn is_standalone(&self) -> bool {
+        self.member.is_none() && !self.is_group()
+    }
+
+    /// Why safe mode keeps `mise lock` from fetching this skill, which it
+    /// otherwise locks from project config: fetching one runs nothing, but git
+    /// reaches a `git::` source with the operator's SSH agent and credential
+    /// helpers, at a host the project chose, and a patch outside the project is
+    /// the operator's file, not the project's.
+    fn withheld(&self, config_files: &ConfigMap) -> Option<String> {
+        if !Settings::safe_mode() || is_global_config(&self.config) || !self.is_remote() {
+            return None;
+        }
+        if self.decl.git_url().is_some() {
+            return Some("git would fetch its `git::` source with your credentials".into());
+        }
+        self.patch_files()
+            .into_iter()
+            .find(|patch| {
+                crate::config::safe_mode_outside_project(patch, &self.config, config_files)
+            })
+            .map(|patch| {
+                format!(
+                    "its patch {} resolves outside the project",
+                    display_path(&patch)
+                )
+            })
+    }
+
     fn path(&self) -> String {
         self.decl.path_for(&self.name)
     }
@@ -965,14 +996,25 @@ fn tree_digest_without(dir: &Path, skip: fn(&str) -> bool) -> Result<String> {
     Ok(format!("blake3:{}", hasher.finalize().to_hex()))
 }
 
+/// What a run reads `[skills]` for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    /// To fetch, link or list the skills, which safe mode keeps from project
+    /// config.
+    Use,
+    /// To lock them, which safe mode allows (see [`Declaration::withheld`]).
+    Lock,
+}
+
 /// The [`entries`] of `[skills]` this run may use.
 fn collect(
     config: &Config,
     config_files: &ConfigMap,
+    reading: Reading,
     by_project: bool,
     keep: impl Fn(&Path) -> bool,
 ) -> Result<Vec<Declaration>> {
-    let declarations = entries(config, config_files, by_project, true, keep)?;
+    let declarations = entries(config, config_files, reading, by_project, true, keep)?;
     if Settings::get().paranoid.config() {
         let unpinned = declarations.iter().filter(|d| d.is_remote()).find(|d| {
             !d.decl
@@ -992,11 +1034,16 @@ fn collect(
 /// Every declaration that writes the lockfile at `path`. Global and project
 /// ones are weighed apart, as each links its own skill of a name, even where
 /// the global config's root is a project's.
-fn writers_of(config: &Config, files: &ConfigMap, path: &Path) -> Result<Vec<Declaration>> {
-    let mut writers = entries(config, files, true, false, |p| {
+fn writers_of(
+    config: &Config,
+    files: &ConfigMap,
+    reading: Reading,
+    path: &Path,
+) -> Result<Vec<Declaration>> {
+    let mut writers = entries(config, files, reading, true, false, |p| {
         !is_global_config(p) && writes(config, p, path)
     })?;
-    writers.extend(entries(config, files, true, false, |p| {
+    writers.extend(entries(config, files, reading, true, false, |p| {
         is_global_config(p) && writes(config, p, path)
     })?);
     Ok(writers)
@@ -1019,6 +1066,7 @@ fn expand_writers(config: &Config, writers: Vec<Declaration>) -> Result<Vec<Decl
 fn entries(
     config: &Config,
     config_files: &ConfigMap,
+    reading: Reading,
     by_project: bool,
     strict: bool,
     keep: impl Fn(&Path) -> bool,
@@ -1029,7 +1077,11 @@ fn entries(
             continue;
         }
         let project = by_project.then(|| config_root(path));
-        for (name, decl) in cf.skills_config() {
+        let skills = match reading {
+            Reading::Use => cf.skills_config(),
+            Reading::Lock => cf.skills_to_lock(),
+        };
+        for (name, decl) in skills {
             entries
                 .entry((name, project.clone()))
                 .or_insert((path, decl));
@@ -1052,11 +1104,17 @@ fn entries(
 }
 
 fn declarations(config: &Config, scope: SkillsScope) -> Result<Vec<Declaration>> {
-    collect(config, &config.config_files, false, |path| match scope {
-        SkillsScope::Active => true,
-        SkillsScope::Project => !is_global_config(path),
-        SkillsScope::Global => is_global_config(path),
-    })
+    collect(
+        config,
+        &config.config_files,
+        Reading::Use,
+        false,
+        |path| match scope {
+            SkillsScope::Active => true,
+            SkillsScope::Project => !is_global_config(path),
+            SkillsScope::Global => is_global_config(path),
+        },
+    )
 }
 
 /// Every declaration `scope` has a link for. A project and the global config
@@ -1070,9 +1128,13 @@ fn every_declaration(
     if scope == SkillsScope::Global {
         return declarations(config, scope);
     }
-    let mut wanted = collect(config, &config.config_files, monorepo, |path| {
-        !is_global_config(path)
-    })?;
+    let mut wanted = collect(
+        config,
+        &config.config_files,
+        Reading::Use,
+        monorepo,
+        |path| !is_global_config(path),
+    )?;
     if scope == SkillsScope::Active {
         wanted.extend(declarations(config, SkillsScope::Global)?);
     }
@@ -1839,7 +1901,7 @@ async fn check_shared_changes(
         return Ok(());
     }
     let files = config.monorepo_lockfile_union().await?.config_files;
-    let mut writers = writers_of(config, &files, path)?;
+    let mut writers = writers_of(config, &files, Reading::Use, path)?;
     if settle_unlisted(config, &mut writers, declaration, pin, cutoff).await {
         writers = expand_writers(config, writers)?;
     }
@@ -1968,7 +2030,7 @@ async fn upgrade_group(
         // a project that discovery passes over would not get its copy
         config.readable_monorepo_config_roots()?;
         let files = config.monorepo_lockfile_union().await?.config_files;
-        writers = writers_of(config, &files, path)?;
+        writers = writers_of(config, &files, Reading::Use, path)?;
         // groups already moved in this run stand where `all` has them, which in
         // a dry run the lockfile does not
         for other in writers.iter_mut().filter(|d| d.is_group()) {
@@ -2144,6 +2206,9 @@ struct Target {
     /// Every declaration that writes the lockfile, which for a monorepo's may
     /// be more than the run locks.
     writers: Vec<Declaration>,
+    /// The declarations of this run that safe mode does not let it fetch (see
+    /// [`Declaration::withheld`]), whose entries stay as they are.
+    withheld: Vec<Declaration>,
 }
 
 impl Target {
@@ -2169,8 +2234,9 @@ impl Target {
     /// The declarations as they stand: of this run for the files it selects,
     /// which may have moved their groups on, and of the other writers.
     fn current(&self) -> impl Iterator<Item = &Declaration> {
-        let selected: HashSet<&PathBuf> = self.declarations.iter().map(|d| &d.config).collect();
-        self.declarations.iter().chain(
+        let own = || self.declarations.iter().chain(&self.withheld);
+        let selected: HashSet<&PathBuf> = own().map(|d| &d.config).collect();
+        own().chain(
             self.writers
                 .iter()
                 .filter(move |d| !selected.contains(&d.config)),
@@ -2225,6 +2291,87 @@ impl Target {
         Ok(())
     }
 
+    /// Set apart the declarations safe mode keeps this run from fetching (see
+    /// [`Declaration::withheld`]), saying so for each with `doing`.
+    fn withhold(&mut self, config_files: &ConfigMap, doing: &str) {
+        let (withheld, declarations) = std::mem::take(&mut self.declarations)
+            .into_iter()
+            .partition(|d| d.withheld(config_files).is_some());
+        self.declarations = declarations;
+        self.withheld = withheld;
+        for declaration in self.withheld.iter().unique_by(|d| d.lock_key()) {
+            let why = declaration.withheld(config_files).unwrap_or_default();
+            warn!(
+                "not {doing} skill {} in {}: safe mode (MISE_SAFE=1) is on and {why}",
+                declaration.name,
+                display_path(&self.lockfile)
+            );
+        }
+    }
+
+    /// A skill of this run whose lock entry a withheld declaration of another
+    /// project shares, with why that one is withheld. The entry would be
+    /// written without that project's copy made, and a group's entry and its
+    /// skills' stand at one commit, so no entry of the lockfile is safe to move.
+    fn shares_withheld(&self, config_files: &ConfigMap) -> Option<(&str, String)> {
+        self.declarations.iter().find_map(|declaration| {
+            self.withheld
+                .iter()
+                .filter(|d| d.lock_key() == declaration.lock_key())
+                .chain(self.altered_alike(declaration))
+                .find_map(|d| d.withheld(config_files))
+                .map(|why| (declaration.name.as_str(), why))
+        })
+    }
+
+    /// Whether listing `group` may find a skill whose entry a withheld
+    /// declaration, of this run or of another project, shares: one of the
+    /// same repository, `ref` and `version`, in the group's directory under
+    /// the name the group would give it, unless the group's project declares
+    /// that name on its own, which takes it from the project's groups.
+    fn may_share_withheld(
+        &self,
+        group: &Declaration,
+        config_files: &ConfigMap,
+        by_project: bool,
+    ) -> bool {
+        let Some(dir) = group.group_dir() else {
+            return false;
+        };
+        let project = |path: &Path| by_project.then(|| config_root(path));
+        let writers = self
+            .writers
+            .iter()
+            .filter(|d| d.withheld(config_files).is_some());
+        self.withheld.iter().chain(writers).any(|d| {
+            let path = d.path();
+            // only a directory's own children can be its skills
+            let (parent, name) = path.rsplit_once('/').unwrap_or((skills::ROOT_PATH, &path));
+            let own = self.current().any(|o| {
+                o.is_standalone() && o.name == name && project(&o.config) == project(&group.config)
+            });
+            !own && d.decl.source == group.decl.source
+                && d.decl.git_ref == group.decl.git_ref
+                && d.decl.version == group.decl.version
+                && path != skills::ROOT_PATH
+                && parent == dir
+                && d.name == name
+        })
+    }
+
+    /// Whether `mise lock` leaves this lockfile's skills as they are, as one
+    /// of them [shares a withheld entry](Self::shares_withheld).
+    fn leaves_shared(&self, config_files: &ConfigMap) -> bool {
+        let Some((name, why)) = self.shares_withheld(config_files) else {
+            return false;
+        };
+        warn!(
+            "not locking skills in {}: safe mode (MISE_SAFE=1) is on and skill {name} shares its entry with a skill held back because {why}; its entries stay as they are",
+            display_path(&self.lockfile)
+        );
+        true
+    }
+
     /// The declarations to lock, the same one in two projects only once.
     fn distinct(&self) -> impl Iterator<Item = &Declaration> {
         self.declarations
@@ -2268,22 +2415,23 @@ fn targets(
     config_files: &ConfigMap,
     lockfiles: &LockTargets,
 ) -> Result<Vec<Target>> {
-    // Safe mode and a missing `experimental` hide declarations, which must not
-    // read as their removal.
+    // Safe mode does not hide project declarations from a lock, as it does from
+    // an install (see `Declaration::withheld`). A missing `experimental` hides
+    // them all, which must not read as their removal.
     let settings = Settings::get();
-    if !settings.lockfile_enabled() || Settings::safe_mode() {
+    if !settings.lockfile_enabled() {
         return Ok(vec![]);
     }
     let mut targets = vec![];
     for (lockfile, config_paths) in lockfiles {
         let shared = is_shared(config, lockfile);
-        let declarations = collect(config, config_files, shared, |path| {
+        let declarations = collect(config, config_files, Reading::Lock, shared, |path| {
             config_paths.iter().any(|p| p == path)
         })?;
         // only read to tell which pins are still wanted, never fetched, so
         // what a run may not use does not fail it
         let writers = if shared {
-            writers_of(config, config_files, lockfile)?
+            writers_of(config, config_files, Reading::Lock, lockfile)?
         } else {
             vec![]
         };
@@ -2296,6 +2444,7 @@ fn targets(
             lockfile: lockfile.clone(),
             declarations,
             writers,
+            withheld: vec![],
         });
     }
     Ok(targets)
@@ -2404,22 +2553,35 @@ pub async fn lock_declared(
     let mut locks = SkillLocks::default();
     for mut target in targets(config, config_files, lockfiles)? {
         locks.declares |= target.distinct().next().is_some();
+        target.withhold(config_files, "locking");
+        if target.leaves_shared(config_files) {
+            continue;
+        }
         if !dry_run && Settings::get().skills.fetch {
             let shared = is_shared(config, &target.lockfile);
-            let (declarations, failed) = group::settle(
-                config,
-                std::mem::take(&mut target.declarations),
-                bump,
-                cutoff,
-                shared,
-            )
-            .await?;
+            // a project's own declaration of a name takes it from its groups,
+            // withheld or not, so listing them sees the withheld ones too
+            let (own, withheld): (Vec<_>, Vec<_>) = std::mem::take(&mut target.withheld)
+                .into_iter()
+                .partition(Declaration::is_standalone);
+            target.withheld = withheld;
+            let mut given = std::mem::take(&mut target.declarations);
+            given.extend(own);
+            let (declarations, failed) = group::settle(config, given, bump, cutoff, shared).await?;
             ensure!(
                 failed.is_empty(),
                 "could not lock skills {}",
                 failed.join(", ")
             );
+            let (own, declarations): (Vec<_>, Vec<_>) = declarations
+                .into_iter()
+                .partition(|d| d.is_standalone() && d.withheld(config_files).is_some());
             target.declarations = declarations;
+            target.withheld.extend(own);
+            // listing a group can add skills that share such an entry
+            if target.leaves_shared(config_files) {
+                continue;
+            }
             if shared {
                 target.check_group_pins()?;
                 if !bump {
@@ -2427,6 +2589,9 @@ pub async fn lock_declared(
                 }
             }
         }
+        // what a withheld skill's old entries answer is not known, as its
+        // declaration may have changed since, so nothing is pruned beside one
+        let prune = prune && target.withheld.is_empty();
         let stale = if prune {
             target.stale()?
         } else {
@@ -2531,7 +2696,33 @@ pub fn check_declared(
     lockfiles: &LockTargets,
 ) -> Result<Vec<String>> {
     let mut problems = vec![];
-    for target in targets(config, config_files, lockfiles)? {
+    for mut target in targets(config, config_files, lockfiles)? {
+        // as `mise lock` leaves them, which it cannot be asked to change
+        target.withhold(config_files, "checking");
+        if let Some((name, why)) = target.shares_withheld(config_files) {
+            warn!(
+                "not checking skills in {}: safe mode (MISE_SAFE=1) is on and skill {name} shares its entry with a skill held back because {why}",
+                display_path(&target.lockfile)
+            );
+            continue;
+        }
+        // listing a group may find a skill that shares a withheld entry, and
+        // a lock in safe mode then leaves every skill of the lockfile as it is
+        let shared = is_shared(config, &target.lockfile);
+        // every group, as two projects may declare the same one, and only one
+        // of them may declare a name of it on its own
+        if let Some(group) = target.declarations.iter().find(|d| {
+            d.is_group()
+                && d.members().is_none()
+                && target.may_share_withheld(d, config_files, shared)
+        }) {
+            warn!(
+                "not checking skills in {}: safe mode (MISE_SAFE=1) is on and skills {} may share an entry with a skill held back",
+                display_path(&target.lockfile),
+                group.name
+            );
+            continue;
+        }
         let lockfile = display_path(&target.lockfile);
         for declaration in target.distinct() {
             // only what a locked install there would refuse, as for tools
@@ -2547,7 +2738,7 @@ pub fn check_declared(
                 ));
             }
         }
-        if Settings::get().lockfile_auto_prune {
+        if Settings::get().lockfile_auto_prune && target.withheld.is_empty() {
             for name in target.stale()? {
                 problems.push(format!(
                     "{lockfile} locks skill {name}, which is no longer declared that way"

@@ -211,6 +211,27 @@ declares or an active tool ships is used in place of the built-in one. Set
 [`skills.builtin`](/configuration/settings.html#skills.builtin) to `false` to
 leave the built-in skill out.
 
+### The skill in mise's releases {#mise-skill-packslip}
+
+mise's [packslip](/dev-tools/backends/packslip.html) declares the same skill, as
+a separate signed archive named `mise.skill.tar.gz` on the GitHub release.
+Anything that reads the packslip can link the skill without running the binary
+it came with.
+
+That includes mise installing mise:
+
+```toml [mise.toml]
+[tools]
+"packslip:github.com/jdx/mise" = "latest"
+```
+
+Where that tool is active, `mise skills ls` lists one `mise` skill, the
+installed release's, under that tool. It describes that version, which need not
+be the mise you are running. `skills.builtin = false` does not leave it out,
+since it is the tool's. [`skills = false`](/dev-tools/packslip-resources.html#leave-out-a-tools-skills)
+on the tool does, and the built-in skill is listed again. It is also what you
+get with a release that has no `mise.skill.tar.gz`.
+
 ## Read the docs as Markdown {#docs-as-markdown}
 
 An agent without the skill can read the same pages from the site. Every page

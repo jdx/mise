@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+
+# Safe mode ignores a project's `[skills]`, but `mise lock` still pins the ones
+# it can fetch without the operator's credentials, so a bot that runs mise in
+# safe mode, as Renovate does, keeps them current.
+sha=0fcd81954543cce79e4777fda01ad3d32872efcf
+
+repo="$HOME/remote/repo.git"
+work="$HOME/work"
+git init -q -b main "$work"
+g() {
+  GIT_COMMITTER_DATE=2020-01-01T00:00:00Z \
+    git -C "$work" -c user.name=t -c user.email=t@example.com "$@"
+}
+skill() {
+  mkdir -p "$work/skills/$1"
+  printf -- '---\nname: %s\n---\n%s\n' "$1" "$2" >"$work/skills/$1/SKILL.md"
+  g add -A
+  g commit -qm "$2"
+}
+skill pdf one
+git clone -q --bare "$work" "$repo"
+
+mkdir project
+cd project || exit 1
+git init -q .
+cat >mise.toml <<EOF
+[skills.registry-submission]
+source = "github:jdx/mise"
+path = ".agents/skills/registry-submission"
+ref = "v2026.12.2"
+
+[skills.pdf]
+source = "git::file://$repo"
+ref = "main"
+EOF
+
+# a skill from GitHub is locked, one git would fetch is not
+assert_contains "MISE_SAFE=1 mise lock 2>&1" "not locking skill pdf"
+assert_contains "cat mise.lock" "[[skills.registry-submission]]"
+assert_contains "cat mise.lock" "commit = \"$sha\""
+assert_not_contains "cat mise.lock" "[[skills.pdf]]"
+
+# an install still ignores them
+assert_succeed "MISE_SAFE=1 mise install"
+assert_fail "test -e .agents/skills/registry-submission"
+
+# the entry of a withheld skill stays as it is, through a bump too
+assert_succeed "mise lock"
+first="$(g rev-parse HEAD)"
+assert_contains "cat mise.lock" "commit = \"$first\""
+skill pdf two
+g push -q "$repo" main
+assert_contains "MISE_SAFE=1 mise lock --bump 2>&1" "not locking skill pdf"
+assert_contains "cat mise.lock" "commit = \"$first\""
+assert_contains "cat mise.lock" "commit = \"$sha\""
+assert_succeed "mise lock --bump"
+second="$(g rev-parse HEAD)"
+assert_contains "cat mise.lock" "commit = \"$second\""
+
+# and through a change to its declaration, which safe mode does not prune,
+# also while it writes another skill's entry
+sed -i.bak -e "s/ref = \"main\"/ref = \"$first\"/" \
+  -e "s/ref = \"v2026.12.2\"/ref = \"$sha\"/" mise.toml
+assert_contains "MISE_SAFE=1 mise lock 2>&1" "not locking skill pdf"
+assert_contains "cat mise.lock" "commit = \"$second\""
+assert_contains "cat mise.lock" "ref = \"$sha\""
+# which `--check` does not report, as a lock in safe mode cannot change it
+assert_contains "MISE_SAFE=1 mise lock --check 2>&1" "not checking skill pdf"
+assert_fail "mise lock --check" "no longer declared that way"
+assert_succeed "mise lock"
+assert_contains "cat mise.lock" "commit = \"$first\""
+assert_not_contains "cat mise.lock" "commit = \"$second\""
+
+# a patch outside the project is the operator's file, not the project's
+printf '' >../outside.patch
+cat >>mise.toml <<EOF
+
+[skills.patched]
+source = "github:jdx/mise"
+path = ".agents/skills/registry-submission"
+ref = "v2026.12.2"
+patches = ["../outside.patch"]
+EOF
+assert_contains "MISE_SAFE=1 mise lock 2>&1" "resolves outside the project"
+assert_not_contains "cat mise.lock" "[[skills.patched]]"
+
+# a project's own declaration of a name takes it from its groups, also when
+# safe mode withholds it, so listing the group does not lock the group's copy
+cat >mise.toml <<EOF2
+[skills.mise]
+source = "github:jdx/mise"
+path = ".agents/skills/*"
+ref = "$sha"
+
+[skills.registry-submission]
+source = "git::file://$repo"
+path = "skills/pdf"
+ref = "main"
+EOF2
+rm mise.lock
+# an unlisted group no withheld skill can share an entry with is still checked
+assert_fail "MISE_LOCKED=1 MISE_SAFE=1 mise lock --check" "skill mise is not locked"
+assert_contains "MISE_SAFE=1 mise lock 2>&1" "not locking skill registry-submission"
+assert_contains "cat mise.lock" "[[skills.mise]]"
+assert_contains "cat mise.lock" "[[skills.pr-description]]"
+assert_not_contains "cat mise.lock" "[[skills.registry-submission]]"
+
+# nor does one in the group's directory that the project declares on its own,
+# with a patch outside the project: the group is still checked and locked
+cat >mise.toml <<EOF2
+[skills.mise]
+source = "github:jdx/mise"
+path = ".agents/skills/*"
+ref = "$sha"
+
+[skills.registry-submission]
+source = "github:jdx/mise"
+path = ".agents/skills/registry-submission"
+ref = "$sha"
+patches = ["../outside.patch"]
+EOF2
+rm mise.lock
+assert_fail "MISE_LOCKED=1 MISE_SAFE=1 mise lock --check" "skill mise is not locked"
+assert_contains "MISE_SAFE=1 mise lock 2>&1" "resolves outside the project"
+assert_contains "cat mise.lock" "[[skills.mise]]"
+assert_not_contains "cat mise.lock" "[[skills.registry-submission]]"
+
+# two groups that hold the same skills, which withheld declarations of their
+# own take: listing the groups still sees those names, so they do not clash
+cat >mise.toml <<EOF2
+[skills.one]
+source = "github:jdx/mise"
+path = ".agents/skills/*"
+ref = "$sha"
+
+[skills.two]
+source = "github:jdx/mise"
+path = ".agents/skills/*"
+ref = "v2026.12.2"
+EOF2
+for name in entire-search pr-description registry-submission update-aube; do
+  printf '\n[skills.%s]\nsource = "git::file://%s"\npath = "skills/pdf"\nref = "main"\n' \
+    "$name" "$repo" >>mise.toml
+done
+rm mise.lock
+assert_succeed "mise lock --dry-run"
+assert_contains "MISE_SAFE=1 mise lock 2>&1" "not locking skill update-aube"
+assert_contains "cat mise.lock" "[[skills.one]]"
+assert_contains "cat mise.lock" "[[skills.two]]"
+assert_not_contains "cat mise.lock" "[[skills.pr-description]]"

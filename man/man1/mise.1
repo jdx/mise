@@ -860,6 +860,9 @@ Install project dependencies
 \fBdeps remove\fR
 Remove packages from the project's dependencies
 .TP
+\fBdeps upgrade\fR
+Refresh existing Cargo, npm and uv lockfiles within the project's version ranges
+.TP
 \fBprune\fR
 Delete tool versions that nothing uses
 .TP
@@ -7411,6 +7414,11 @@ Name of the workflow and its file [default: ci, or mise\-upgrade with \-\-upgrad
 \fB\-\-upgrade\-pr\fR
 Generate a scheduled workflow that opens a pull request upgrading the project's tools
 .TP
+\fB\-\-deps\fR
+Include Cargo, npm and uv lockfile updates in the upgrade pull request
+
+The npm provider updates the first existing lockfile. It checks aube\-lock.yaml, pnpm\-lock.yaml, bun.lock, yarn.lock, npm\-shrinkwrap.json and package\-lock.json, in that order.
+.TP
 \fB\-h, \-\-help\fR
 Print help
 \fBExamples:\fR
@@ -9831,6 +9839,51 @@ Remove lodash from package.json
 .PP
 .RS 4
 mise deps remove npm:lodash
+.RE
+.SH "MISE DEPS UPGRADE"
+Refresh existing Cargo, npm and uv lockfiles within the project's version ranges
+
+Looks for each manifest and lockfile together in the current directory.
+Cargo and uv run in the mise environment. The npm provider uses embedded
+aube for npm, pnpm, Bun, Yarn and aube lockfiles. No external JavaScript
+package manager is required. This does not install packages or upgrade tools.
+
+Aube writes npm v3 and pnpm v9 lockfiles. Updating an older lockfile can
+make it unreadable by older clients such as npm 6.
+.PP
+\fBUsage:\fR mise deps upgrade [OPTIONS] [<PROVIDER>]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-n, \-\-dry\-run\fR
+List the commands without running them
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBArguments:\fR
+.PP
+.TP
+\fB<PROVIDER>\fR
+Update only this provider's lockfile
+\fBExamples:\fR
+.PP
+Update all supported lockfiles here
+.PP
+.RS 4
+mise deps upgrade
+.RE
+.PP
+Update the JavaScript lockfile with embedded aube
+.PP
+.RS 4
+mise deps upgrade npm
+.RE
+.PP
+Update only uv.lock
+.PP
+.RS 4
+mise deps upgrade uv
 .RE
 .SH "MISE PRUNE"
 Delete tool versions that nothing uses
@@ -13321,6 +13374,13 @@ Removed in mise 2027.7.0.
 Only upgrade tools defined in project config files
 
 Skips tools defined in the global config (~/.config/mise/config.toml) and tools set through `MISE_<TOOL>_VERSION` environment variables.
+.TP
+\fB\-\-deps\fR
+Also refresh Cargo, npm and uv lockfiles in the current directory (experimental)
+
+Implies \-\-no\-global. Runs `mise deps upgrade` after upgrading the tools. With \-\-pr, include those lockfiles in the same pull request. With \-\-dry\-run, list the package manager commands without running them. \-\-bump and \-\-minimum\-release\-age apply only to tools. Project packages follow their manifest ranges and the package manager's own age policy.
+
+The npm provider updates the first existing lockfile. It checks aube\-lock.yaml, pnpm\-lock.yaml, bun.lock, yarn.lock, npm\-shrinkwrap.json and package\-lock.json, in that order.
 .TP
 \fB\-\-minimum\-release\-age\fR \fI<MINIMUM_RELEASE_AGE>\fR
 Only upgrade to versions released before this date or older than this duration

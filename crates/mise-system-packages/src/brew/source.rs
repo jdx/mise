@@ -1288,6 +1288,219 @@ end
         Ok(())
     }
 
+    /// The `Pathname` script writers leave runnable wrappers, and one the shim
+    /// lacks is reported as unsupported rather than as a `NoMethodError`.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn shim_writes_wrapper_scripts() -> Result<()> {
+        let Some(ruby) = super::super::tap::test_ruby().await? else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("shim.rb");
+        let buildpath = tmp.path().join("build");
+        // the wrappers must take the paths literally
+        let prefix = tmp.path().join("pre $cash}x's");
+        let cellar = prefix.join("Cellar");
+        mise_util::file::create_dir_all(&buildpath)?;
+        mise_util::file::write(&shim, SHIM_RB)?;
+        // brackets show where each argument begins and ends
+        let script = "#!/bin/sh\nprintf '%s' \"${GREETING:-none}\"\nprintf '[%s]' \"$@\"\n";
+        for name in ["tool", "plain", "moved"] {
+            let path = buildpath.join(name);
+            mise_util::file::write(&path, script)?;
+            mise_util::file::make_executable(&path)?;
+        }
+        let show = buildpath.join("show-java-home");
+        mise_util::file::write(&show, "#!/bin/sh\nprintf '%s' \"$JAVA_HOME\"\n")?;
+        mise_util::file::make_executable(&show)?;
+        // a stand-in openjdk, linked under opt the way a poured keg is
+        let jdk = cellar.join("openjdk/21.0.1");
+        let java_home = if cfg!(target_os = "macos") {
+            "libexec/openjdk.jdk/Contents/Home"
+        } else {
+            "libexec"
+        };
+        let java = jdk.join(java_home).join("bin/java");
+        mise_util::file::create_dir_all(java.parent().unwrap())?;
+        mise_util::file::write(&java, "#!/bin/sh\nprintf 'java'\nprintf '[%s]' \"$@\"\n")?;
+        mise_util::file::make_executable(&java)?;
+        mise_util::file::create_dir_all(prefix.join("opt"))?;
+        std::os::unix::fs::symlink(&jdk, prefix.join("opt/openjdk"))?;
+
+        let formula_rb = tmp.path().join("example.rb");
+        let run = |install: &str| -> Result<std::process::Output> {
+            mise_util::file::write(
+                &formula_rb,
+                format!("class Example < Formula\n  def install\n{install}\n  end\nend\n"),
+            )?;
+            Ok(std::process::Command::new(&ruby)
+                .arg(&shim)
+                .current_dir(&buildpath)
+                .env("MISE_BREW_PREFIX", &prefix)
+                .env("MISE_BREW_CELLAR", &cellar)
+                .env("MISE_BREW_FORMULA_FILE", &formula_rb)
+                .env("MISE_BREW_NAME", "example")
+                .env("MISE_BREW_VERSION", "1.0.0")
+                .env("MISE_BREW_PKG_VERSION", "1.0.0")
+                .env("MISE_BREW_BUILDPATH", &buildpath)
+                .env("MISE_BREW_CACHE", tmp.path().join("cache"))
+                .output()?)
+        };
+
+        let output = run(r#"    libexec.install "tool", "plain", "show-java-home"
+    (libexec/"b[i]n").install "moved"
+    (libexec/"b[i]n/.keep").write("kept")
+    bin.write_exec_script libexec/"tool"
+    (bin/"with-env").write_env_script libexec/"plain", GREETING: "hi"
+    (bin/"with-args").write_env_script libexec/"plain", "--flag", GREETING: "hey"
+    (libexec/"b[i]n").env_script_all_files libexec/"real", GREETING: "yo"
+    bin.write_jar_script libexec/"app.jar", "jarred", "-Xmx1g", java_version: "21"
+    (bin/"literal-home").write_env_script libexec/"show-java-home", Language::Java.java_home_env("21")
+    (bin/"default-home").write_env_script libexec/"show-java-home", Language::Java.overridable_java_home_env("21")"#)?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let keg = cellar.join("example/1.0.0");
+        let jar = keg.join("libexec/app.jar");
+        // a space, an empty argument, and a pattern that matches the cwd
+        let args = ["a b", "", "*"];
+        let passed = "[a b][][*]";
+        for (wrapper, expected) in [
+            ("bin/tool", format!("none{passed}")),
+            ("bin/with-env", format!("hi{passed}")),
+            ("bin/with-args", format!("hey[--flag]{passed}")),
+            ("libexec/b[i]n/moved", format!("yo{passed}")),
+            (
+                "bin/jarred",
+                format!("java[-Xmx1g][-jar][{}]{passed}", jar.display()),
+            ),
+        ] {
+            let output = std::process::Command::new(keg.join(wrapper))
+                .args(args)
+                .current_dir(&buildpath)
+                .env_remove("GREETING")
+                .env_remove("JAVA_HOME")
+                .output()?;
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                expected,
+                "{wrapper}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let home = prefix.join("opt/openjdk").join(java_home);
+        let home = home.to_string_lossy();
+        for (wrapper, set, expected) in [
+            ("bin/literal-home", Some("/elsewhere"), home.as_ref()),
+            ("bin/default-home", None, home.as_ref()),
+            ("bin/default-home", Some("/elsewhere"), "/elsewhere"),
+        ] {
+            let mut command = std::process::Command::new(keg.join(wrapper));
+            command.env_remove("JAVA_HOME");
+            if let Some(value) = set {
+                command.env("JAVA_HOME", value);
+            }
+            let output = command.output()?;
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                expected,
+                "{wrapper}"
+            );
+        }
+        // like Homebrew, dotfiles stay where they are
+        assert_eq!(
+            mise_util::file::read_to_string(keg.join("libexec/b[i]n/.keep"))?,
+            "kept"
+        );
+
+        let output = run(r#"    bin.write_imaginary_script "tool""#)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains(
+                "formula uses `Pathname#write_imaginary_script`, which mise's source-build shim does not support"
+            ),
+            "{stderr}"
+        );
+        Ok(())
+    }
+
+    /// The JDK the formula depends on at run time wins over other installed
+    /// ones, and a jar launcher is not written without a matching one.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn shim_java_home_follows_runtime_dependencies() -> Result<()> {
+        let Some(ruby) = super::super::tap::test_ruby().await? else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("shim.rb");
+        let formula_rb = tmp.path().join("example.rb");
+        let buildpath = tmp.path().join("build");
+        mise_util::file::create_dir_all(&buildpath)?;
+        mise_util::file::write(&shim, SHIM_RB)?;
+        mise_util::file::create_dir_all(tmp.path().join("opt"))?;
+        for (name, version) in [("openjdk", "21.0.2"), ("openjdk@21", "21.0.1")] {
+            let keg = tmp.path().join("Cellar").join(name).join(version);
+            mise_util::file::create_dir_all(&keg)?;
+            std::os::unix::fs::symlink(&keg, tmp.path().join("opt").join(name))?;
+        }
+        let run = |body: &str| -> Result<std::process::Output> {
+            mise_util::file::write(
+                &formula_rb,
+                format!("class Example < Formula\n{body}\nend\n"),
+            )?;
+            Ok(std::process::Command::new(&ruby)
+                .arg(&shim)
+                .current_dir(&buildpath)
+                .env("MISE_BREW_PREFIX", tmp.path())
+                .env("MISE_BREW_CELLAR", tmp.path().join("Cellar"))
+                .env("MISE_BREW_FORMULA_FILE", &formula_rb)
+                .env("MISE_BREW_NAME", "example")
+                .env("MISE_BREW_VERSION", "1.0.0")
+                .env("MISE_BREW_PKG_VERSION", "1.0.0")
+                .env("MISE_BREW_BUILDPATH", &buildpath)
+                .env("MISE_BREW_CACHE", tmp.path().join("cache"))
+                .output()?)
+        };
+
+        for (depends_on, expected) in [
+            (r#"depends_on "openjdk@21""#, "opt/openjdk@21/"),
+            (r#"depends_on "openjdk@21" => :build"#, "opt/openjdk/"),
+            (r#"depends_on "openjdk@21" => :optional"#, "opt/openjdk/"),
+            (
+                r#"depends_on "openjdk@21" => :recommended"#,
+                "opt/openjdk@21/",
+            ),
+        ] {
+            let output = run(&format!(
+                "  {depends_on}\n  def install\n    (prefix/\"home\").write(Language::Java.java_home(\"21\").to_s)\n  end"
+            ))?;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let home =
+                mise_util::file::read_to_string(tmp.path().join("Cellar/example/1.0.0/home"))?;
+            assert!(home.contains(expected), "{depends_on}: {home}");
+        }
+
+        let output = run(
+            "  def install\n    bin.write_jar_script libexec/\"app.jar\", \"app\", java_version: \"17\"\n  end",
+        )?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("no installed openjdk matches Java 17"),
+            "{stderr}"
+        );
+        Ok(())
+    }
+
     /// `bin.install` makes the installed file executable, as Homebrew does,
     /// but keeps it writable so a later `inreplace` works, even when the source was a plain download with mode 0644. Other
     /// directories keep the source's mode.
@@ -1338,6 +1551,208 @@ end
         assert_eq!(mode("sbin/admin")?, 0o755);
         assert_eq!(mode("share/example/data")?, 0o644);
         assert_eq!(mode("share/example/bin/nested")?, 0o644);
+        Ok(())
+    }
+
+    /// Once `install` has run, scripts and native binaries in `bin` and `sbin`
+    /// are executable and other files are not, however they got there, as
+    /// Homebrew's cleaner leaves them. `skip_clean` paths, other directories and
+    /// files written by `post_install` keep their mode.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn shim_cleans_exec_dir_modes_after_install() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(ruby) = super::super::tap::test_ruby().await? else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("shim.rb");
+        let buildpath = tmp.path().join("build");
+        mise_util::file::create_dir_all(&buildpath)?;
+        mise_util::file::write(&shim, SHIM_RB)?;
+        // ELF on Linux, a universal Mach-O on macOS
+        std::fs::write(buildpath.join("native"), std::fs::read("/bin/ls")?)?;
+        mise_util::file::write(buildpath.join("data"), "plain text\n")?;
+        mise_util::file::write(buildpath.join("kept"), "plain text\n")?;
+        for (name, mode) in [("native", 0o644), ("data", 0o755), ("kept", 0o600)] {
+            std::fs::set_permissions(buildpath.join(name), std::fs::Permissions::from_mode(mode))?;
+        }
+        let formula_rb = tmp.path().join("example.rb");
+        mise_util::file::write(
+            &formula_rb,
+            r##"class Example < Formula
+  skip_clean "bin/raw"
+
+  def install
+    (bin/"tool").write <<~SH
+      #!/bin/sh
+      echo tool
+    SH
+    (sbin/"admin").write "#!/bin/sh\n"
+    (bin/"sub/helper").write "#!/usr/bin/env bash\n"
+    (bin/"sub/locked").write "#!/bin/sh\n"
+    (bin/"sub/locked").chmod 0111
+    bin.install "native", "data"
+    (bin/"raw").write "#!/bin/sh\n"
+    (libexec/"script").write "#!/bin/sh\n"
+    libexec.install "kept"
+    bin.install_symlink libexec/"kept"
+  end
+
+  def post_install
+    (bin/"late").write "#!/bin/sh\n"
+  end
+end
+"##,
+        )?;
+        let output = std::process::Command::new(&ruby)
+            .arg(&shim)
+            .current_dir(&buildpath)
+            .env("MISE_BREW_PREFIX", tmp.path())
+            .env("MISE_BREW_CELLAR", tmp.path().join("Cellar"))
+            .env("MISE_BREW_FORMULA_FILE", &formula_rb)
+            .env("MISE_BREW_NAME", "example")
+            .env("MISE_BREW_VERSION", "1.0.0")
+            .env("MISE_BREW_PKG_VERSION", "1.0.0")
+            .env("MISE_BREW_BUILDPATH", &buildpath)
+            .env("MISE_BREW_CACHE", tmp.path().join("cache"))
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let keg = tmp.path().join("Cellar/example/1.0.0");
+        let mode = |p: &str| -> Result<u32> {
+            Ok(std::fs::metadata(keg.join(p))?.permissions().mode() & 0o777)
+        };
+        for (path, expected) in [
+            ("bin/tool", 0o755),
+            ("sbin/admin", 0o755),
+            ("bin/sub/helper", 0o755),
+            ("bin/sub/locked", 0o755),
+            ("bin/native", 0o755),
+            ("bin/data", 0o644),
+            // a symlink's target is outside bin and is left alone
+            ("libexec/kept", 0o600),
+        ] {
+            assert_eq!(mode(path)?, expected, "{path}");
+        }
+        for path in ["bin/raw", "bin/late", "libexec/script"] {
+            assert_eq!(mode(path)? & 0o111, 0, "{path}");
+        }
+        let tool = std::process::Command::new(keg.join("bin/tool")).output()?;
+        assert_eq!(String::from_utf8_lossy(&tool.stdout), "tool\n");
+        Ok(())
+    }
+
+    /// On macOS only a Mach-O executable is a native command, whether thin or
+    /// any slice of a universal file. The formula answers `OS.mac?` itself, so
+    /// every header layout is read wherever the tests run.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn shim_reads_mach_o_headers_for_exec_bits() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(ruby) = super::super::tap::test_ruby().await? else {
+            return Ok(());
+        };
+        const EXECUTE: u32 = 2;
+        const DYLIB: u32 = 6;
+        // magic, cputype, cpusubtype, filetype
+        let thin = |magic: u32, filetype: u32, big_endian: bool| -> Vec<u8> {
+            [magic, 7, 3, filetype]
+                .iter()
+                .flat_map(|word| {
+                    if big_endian {
+                        word.to_be_bytes()
+                    } else {
+                        word.to_le_bytes()
+                    }
+                })
+                .collect()
+        };
+        // a universal file, whose header is big-endian, with one page per slice
+        let fat = |wide: bool, filetypes: &[u32]| -> Vec<u8> {
+            let magic: u32 = if wide { 0xcafe_babf } else { 0xcafe_babe };
+            let mut file = [magic, filetypes.len() as u32]
+                .map(u32::to_be_bytes)
+                .concat();
+            for index in 0..filetypes.len() {
+                let offset = 4096 * (index as u64 + 1);
+                file.extend([7_u32, 3].map(u32::to_be_bytes).concat());
+                if wide {
+                    file.extend([offset, 16].map(u64::to_be_bytes).concat());
+                    file.extend([12_u32, 0].map(u32::to_be_bytes).concat());
+                } else {
+                    file.extend([offset as u32, 16, 12].map(u32::to_be_bytes).concat());
+                }
+            }
+            for (index, filetype) in filetypes.iter().enumerate() {
+                file.resize(4096 * (index + 1), 0);
+                file.extend(thin(0xfeed_facf, *filetype, false));
+            }
+            file
+        };
+        // a Java class file shares the universal magic
+        let class = [0xcafe_babe_u32, 61, 0, 0].map(u32::to_be_bytes).concat();
+        // a corrupt header, pointing at a slice past the end of the file
+        let mut outside = fat(true, &[EXECUTE]);
+        outside[16..24].copy_from_slice(&u64::MAX.to_be_bytes());
+        let cases = [
+            ("outside", outside, 0o644),
+            ("thin64", thin(0xfeed_facf, EXECUTE, false), 0o755),
+            ("thin32", thin(0xfeed_face, EXECUTE, false), 0o755),
+            ("thin64-be", thin(0xfeed_facf, EXECUTE, true), 0o755),
+            ("thin32-be", thin(0xfeed_face, EXECUTE, true), 0o755),
+            ("dylib", thin(0xfeed_facf, DYLIB, false), 0o644),
+            ("fat", fat(false, &[DYLIB, EXECUTE]), 0o755),
+            ("fat64", fat(true, &[DYLIB, EXECUTE]), 0o755),
+            ("fat-dylib", fat(false, &[DYLIB, DYLIB]), 0o644),
+            ("class", class, 0o644),
+            ("truncated", vec![0xcf, 0xfa], 0o644),
+        ];
+
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("shim.rb");
+        let buildpath = tmp.path().join("build");
+        mise_util::file::create_dir_all(&buildpath)?;
+        mise_util::file::write(&shim, SHIM_RB)?;
+        for (name, bytes, _) in &cases {
+            std::fs::write(buildpath.join(name), bytes)?;
+        }
+        let formula_rb = tmp.path().join("example.rb");
+        mise_util::file::write(
+            &formula_rb,
+            r#"class Example < Formula
+  def install
+    def OS.mac? = true
+    bin.install Dir["*"]
+  end
+end
+"#,
+        )?;
+        let output = std::process::Command::new(&ruby)
+            .arg(&shim)
+            .current_dir(&buildpath)
+            .env("MISE_BREW_PREFIX", tmp.path())
+            .env("MISE_BREW_CELLAR", tmp.path().join("Cellar"))
+            .env("MISE_BREW_FORMULA_FILE", &formula_rb)
+            .env("MISE_BREW_NAME", "example")
+            .env("MISE_BREW_VERSION", "1.0.0")
+            .env("MISE_BREW_PKG_VERSION", "1.0.0")
+            .env("MISE_BREW_BUILDPATH", &buildpath)
+            .env("MISE_BREW_CACHE", tmp.path().join("cache"))
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let bin = tmp.path().join("Cellar/example/1.0.0/bin");
+        for (name, _, expected) in cases {
+            let mode = std::fs::metadata(bin.join(name))?.permissions().mode() & 0o777;
+            assert_eq!(mode, expected, "{name}");
+        }
         Ok(())
     }
 
