@@ -162,3 +162,77 @@ class Publication(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 publish.check_workflow("docker-perf-runner", path)
+
+    @patch.dict(os.environ, {"SCOPE": "all"})
+    @patch.object(
+        publish, "open_groups", return_value={"cargo-usage", "cargo-jdx", "cargo-aube"}
+    )
+    @patch.object(
+        publish, "publish", side_effect=[ValueError("human edit"), None, None]
+    )
+    def test_independent_updates_and_stale_prs(self, apply, _groups):
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / "failures.json").write_text('["cargo-usage"]')
+            (directory / "deferred.json").write_text('["cargo-aube"]')
+            (directory / "actions.patch").touch()
+            (directory / "docker.patch").touch()
+            with (
+                patch.object(publish.sys, "stderr"),
+                self.assertRaisesRegex(SystemExit, "cargo-usage, actions"),
+            ):
+                publish.process(directory, False)
+            self.assertEqual(
+                [c.args[0] for c in apply.call_args_list],
+                ["actions", "cargo-jdx", "docker"],
+            )
+            self.assertIsNone(apply.call_args_list[1].args[1])
+
+    def test_reconcile_only_completed_scopes(self):
+        prs = [
+            {
+                "headRefName": "mise/deps/" + name,
+                "body": publish.MARKER,
+                "isCrossRepository": False,
+            }
+            for name in ("cargo-jdx", "cargo-breaking-test", "docker")
+        ]
+        prs.append(
+            {
+                "headRefName": "mise/deps/unmanaged",
+                "body": None,
+                "isCrossRepository": False,
+            }
+        )
+        with patch.object(
+            publish.subprocess, "check_output", return_value=json.dumps(prs)
+        ):
+            self.assertEqual(publish.open_groups("daily"), {"cargo-jdx"})
+            self.assertEqual(publish.open_groups("ci"), {"docker"})
+            self.assertEqual(
+                publish.open_groups("weekly"), {"docker", "cargo-breaking-test"}
+            )
+
+    def test_preserve_human_push_during_closure(self):
+        for tips, actions in [(["new"], []), (["old", "new"], ["close", "reopen"])]:
+            with (
+                patch.object(publish, "git", side_effect=tips),
+                patch.object(publish.subprocess, "run") as run,
+                self.assertRaises(ValueError),
+            ):
+                publish.close_obsolete(42, "refs/heads/mise/deps/docker", "old")
+            self.assertEqual([call.args[0][2] for call in run.call_args_list], actions)
+
+    def test_amending_generated_commit_prevents_refresh(self):
+        bot = "41898282+github-actions[bot]@users.noreply.github.com"
+        title = "chore(deps): update docker"
+        body = title + "\n\nMise-Update-Tree: abc"
+        for tree, committer, expected in [
+            ("abc", bot, True),
+            ("abc", "human", False),
+            ("def", bot, False),
+        ]:
+            with patch.object(
+                publish, "git", side_effect=[tree, bot + "\n" + committer, body]
+            ):
+                self.assertEqual(publish.managed_tip("old", title), expected)

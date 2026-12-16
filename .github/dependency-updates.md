@@ -63,4 +63,14 @@ pull request and workflow write permissions.
 Run the workflow manually on main with the all scope. Check the patch stats
 and download the dependency-patches artifact to inspect the changes. A preview
 requests a short-lived token to verify installation permissions and publishes
-nothing. Fix any groups listed in `failures.json` before enabling the switch.
+nothing. Fix any groups listed in `failures.json` and rerun the affected scope.
+
+Scheduled runs publish one PR per changed group. Tuesday runs all groups
+and other days run daily groups. Manual runs default to preview. Enable
+the publish input to update the branches. Each push checks that main
+has stayed put and uses a lease for the previous bot commit. Human edits
+to an update branch stop automatic refreshes.
+
+When a group in the current scope no longer changes anything, the publisher
+closes its managed PR. Failed or deferred groups keep their PRs. A refused
+branch update fails the job after the other groups have been processed.
