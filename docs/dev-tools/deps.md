@@ -406,6 +406,15 @@ commands in order and stops on the first failure. Earlier changes stay in
 the working tree. Run `mise deps` afterwards to install the updated packages
 with your configured providers.
 
+To update project tools and packages together, use `mise upgrade --deps`.
+Add `--bump` to also update tool requests in `mise.toml`. To put the changes
+in [one GitHub pull request](/dev-tools/mise-lock.html#upgrade-pull-requests)
+after the project's test task passes:
+
+```sh
+mise upgrade --bump --deps --pr --pr-verify test
+```
+
 ## Full-stack example {#example-full-stack-project}
 
 This example assumes a repository with npm and uv projects at its root, both

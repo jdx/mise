@@ -13317,6 +13317,11 @@ Only upgrade tools defined in project config files
 
 Skips tools defined in the global config (~/.config/mise/config.toml) and tools set through `MISE_<TOOL>_VERSION` environment variables.
 .TP
+\fB\-\-deps\fR
+Also refresh Cargo, aube and uv lockfiles in the current directory (experimental)
+
+Implies \-\-no\-global. Runs `mise deps upgrade` after upgrading the tools. With \-\-pr, include those lockfiles in the same pull request. With \-\-dry\-run, list the package manager commands without running them. \-\-bump and \-\-minimum\-release\-age apply only to tools. Project packages follow their manifest ranges and the package manager's own age policy.
+.TP
 \fB\-\-minimum\-release\-age\fR \fI<MINIMUM_RELEASE_AGE>\fR
 Only upgrade to versions released before this date or older than this duration
 

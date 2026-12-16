@@ -1,5 +1,7 @@
+mod inputs;
+
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use eyre::{Result, WrapErr, bail};
@@ -38,7 +40,7 @@ impl DepsUpgrade {
 
 #[derive(Debug)]
 pub(in crate::cli) struct ProjectLock {
-    pub manifest: PathBuf,
+    manifest: PathBuf,
     pub lockfile: PathBuf,
     command: DepsCommand,
 }
@@ -217,10 +219,51 @@ pub(in crate::cli) async fn update(locks: &[ProjectLock], dry_run: bool) -> Resu
         }
         return Ok(());
     }
+    run_updates(locks, None).await
+}
+
+// Package resolution and verification can run code from newly resolved
+// dependencies. Keep the PR token out of those child environments.
+pub(in crate::cli) const GITHUB_TOKEN_VARS: &[&str] = &[
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "GITHUB_API_TOKEN",
+    "MISE_GITHUB_TOKEN",
+    "MISE_GITHUB_ENTERPRISE_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+];
+
+pub(in crate::cli) async fn run_updates(
+    locks: &[ProjectLock],
+    pr_root: Option<&Path>,
+) -> Result<()> {
     // A combined upgrade may just have changed the package managers themselves.
     let config = Config::reset().await?;
     let ts = ToolsetBuilder::new().build(&config).await?;
-    let (env, remove) = ts.env_with_path_and_removals(&config).await?;
+    let (mut env, mut remove) = ts.env_with_path_and_removals(&config).await?;
+    // Exclude both the inherited values and overrides from the mise environment.
+    if let Some(repo) = pr_root {
+        for &key in GITHUB_TOKEN_VARS {
+            env.remove(key);
+            remove.insert(key.to_string());
+        }
+        if let Some(cargo) = locks.iter().find(|l| l.command.program == "cargo") {
+            let root = cargo.manifest.parent().expect("absolute manifest path");
+            let home = env
+                .get("CARGO_HOME")
+                .cloned()
+                .or_else(|| {
+                    std::env::var("CARGO_HOME")
+                        .ok()
+                        .filter(|_| !remove.contains("CARGO_HOME"))
+                })
+                .filter(|s| !s.is_empty())
+                .map(|dir| root.join(dir))
+                .unwrap_or_else(|| crate::dirs::HOME.join(".cargo"));
+            inputs::check_cargo_config(root, &dunce::canonicalize(repo)?, &home)?;
+        }
+    }
     for lock in locks {
         lock.check_files()?;
         lock.check_workspace(&env, &remove)?;

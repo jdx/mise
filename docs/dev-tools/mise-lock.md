@@ -327,6 +327,21 @@ default) and `--pr-title` its title. The command needs a working tree with no
 uncommitted changes to tracked files, and refuses untracked config files and
 lockfiles, which it would otherwise commit whole.
 
+To include [project dependencies](/dev-tools/deps.html#upgrade), add
+`--deps`. This refreshes existing `Cargo.lock`, `aube-lock.yaml` and `uv.lock`
+files in the current directory after the tool upgrade. Git must track the
+lockfiles, root and workspace member manifests, local Cargo and uv path
+dependency manifests, and project Cargo and uv config files. Remove local
+Cargo patches and source overrides outside the repository before updating.
+The pull request can contain just a package lockfile if all tools are current. Tool options
+such as `--bump` and `--minimum-release-age` apply only to tools.
+
+When updating package lockfiles in PR mode, mise removes GitHub token
+variables from the package manager and verification task environments.
+Use a separate read credential for private dependencies. Run this only in
+trusted projects. Package managers can execute dependency code, and the
+processes still share a runner with mise and any configured Git credentials.
+
 To run it every week, generate a workflow:
 
 ```sh

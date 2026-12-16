@@ -250,3 +250,109 @@ git commit -qam "already upgraded"
 lines_before=$(wc -l <"$API_LOG")
 assert_contains "mise upgrade --bump --pr 2>&1" "no config or lockfile"
 assert "wc -l <$API_LOG" "$lines_before"
+
+# A dependency-only update is enough for a PR. Only the tracked lockfiles
+# belong in it, even when a manager also writes an unrelated file.
+mkdir bin
+export PATH="$PWD/bin:$PATH"
+cat >bin/cargo <<'SH'
+#!/bin/sh
+[ -z "$GITHUB_TOKEN$MISE_GITHUB_TOKEN$GH_TOKEN" ] || exit 1
+if [ "$1" = locate-project ]; then echo "$PWD/Cargo.toml"; exit; fi
+echo updated >Cargo.lock
+echo unrelated >manager-output
+if [ -n "$FAIL_UPDATE" ]; then exit 1; fi
+if [ -n "$EDIT_MANIFEST" ]; then echo edit >>Cargo.toml; fi
+SH
+chmod +x bin/cargo
+echo old >Cargo.lock
+touch Cargo.toml
+cat >>mise.toml <<'EOF_TASK'
+[tasks.no-token]
+run = 'test -z "$GITHUB_TOKEN$MISE_GITHUB_TOKEN$GH_TOKEN"'
+[tasks.edits-cargo]
+run = "echo edit >>Cargo.lock"
+EOF_TASK
+git add Cargo.toml bin/cargo mise.toml
+git commit -qm "add cargo"
+assert_fail_contains "mise upgrade --deps --pr" "Cargo.lock"
+git add Cargo.lock
+git commit -qm "track cargo lockfile"
+assert_fail_contains "FAIL_UPDATE=1 mise upgrade --deps --pr" "Cargo.lock"
+assert "cat Cargo.lock" "old"
+assert_fail_contains "EDIT_MANIFEST=1 mise upgrade --deps --pr" "Cargo.toml changed"
+assert_fail_contains "mise upgrade --deps --pr --pr-verify edits-cargo" "changed Cargo.lock"
+assert "git status --porcelain" ""
+assert "wc -l <$API_LOG" "$lines_before"
+assert_contains "GH_TOKEN=test-token mise upgrade --deps --pr --pr-verify no-token" "https://github.example/acme/app/pull/1"
+assert "git -C $REMOTE show mise/upgrade:Cargo.lock" "updated"
+assert "git -C $REMOTE diff --name-only mise/upgrade^ mise/upgrade" "Cargo.lock"
+assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "Update project dependencies"
+assert "cat Cargo.lock" "old"
+assert "git status --porcelain" ""
+
+# A tool bump and a dependency refresh share a single commit.
+git checkout -q main -- mise.toml mise.lock
+cat >bin/uv <<'SH'
+#!/bin/sh
+[ -z "$GITHUB_TOKEN$MISE_GITHUB_TOKEN$GH_TOKEN" ] || exit 1
+if [ "$1" = workspace ]; then pwd; exit; fi
+echo updated >uv.lock
+SH
+printf '#!/bin/sh\necho updated >aube-lock.yaml\n' >bin/aube
+chmod +x bin/uv bin/aube
+printf '[tool.uv.workspace]\nmembers = ["packages/*"]\n' >pyproject.toml
+printf '[workspace]\nmembers = ["packages/*"]\n' >Cargo.toml
+echo '{"workspaces":["packages/*"]}' >package.json
+touch uv.lock aube-lock.yaml
+cat >>mise.toml <<'EOF_TASK'
+[tasks.edits-member]
+run = "echo '# edit' >>packages/local/pyproject.toml"
+EOF_TASK
+git add mise.toml Cargo.toml
+git add bin/uv bin/aube pyproject.toml uv.lock package.json aube-lock.yaml
+git commit -qm "restore old tool version"
+mkdir -p packages/local
+echo 'packages/local/pyproject.toml' >>.git/info/exclude
+printf '[package]\nname = "local"\nversion = "1.0.0"\n' >packages/local/Cargo.toml
+echo '{"name":"local","version":"1.0.0"}' >packages/local/package.json
+printf '[project]\nname = "local"\nversion = "1.0"\n' >packages/local/pyproject.toml
+assert_fail_contains "mise upgrade --deps --pr" "packages/local/Cargo.toml"
+assert_fail_contains "mise upgrade --deps --pr" "packages/local/package.json"
+assert_fail_contains "mise upgrade --deps --pr" "packages/local/pyproject.toml"
+git add -f packages/local
+git commit -qm "track workspace member"
+assert_fail_contains "mise upgrade --deps --pr --pr-verify edits-member" "packages/local/pyproject.toml"
+assert "git status --porcelain" ""
+assert_contains "mise upgrade --bump --deps --pr" "https://github.example/acme/app/pull/1"
+assert_contains "git -C $REMOTE show mise/upgrade:mise.toml" 'dummy = "2.0.0"'
+assert_contains "git -C $REMOTE show mise/upgrade:mise.lock" 'version = "2.0.0"'
+assert "git -C $REMOTE show mise/upgrade:Cargo.lock" "updated"
+assert "git -C $REMOTE show mise/upgrade:uv.lock" "updated"
+assert "git -C $REMOTE show mise/upgrade:aube-lock.yaml" "updated"
+assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "Upgrade tools and project dependencies"
+assert "git status --porcelain" ""
+
+# A workspace can have a sibling member inside the same git repository.
+# Local path dependencies can introduce still more inputs outside the workspace.
+mkdir -p subproject ../cargo-home sibling lib nested
+printf '[workspace]\nmembers = ["../sibling"]\n' >subproject/Cargo.toml
+printf '[package]\nname="sibling"\nversion="0.1.0"\nworkspace="../subproject"\n[dependencies]\nlib={path="../lib"}\n' >sibling/Cargo.toml
+printf '[package]\nname="lib"\nversion="0.1.0"\n[dependencies]\nnested={path="../nested"}\n' >lib/Cargo.toml
+printf '[package]\nname="nested"\nversion="0.1.0"\n' >nested/Cargo.toml
+printf '[project]\nname="app"\nversion="0.1"\ndependencies=["lib"]\n[tool.uv.sources]\nlib={path="../lib"}\n' >subproject/pyproject.toml
+printf '[project]\nname="lib"\nversion="0.1"\ndependencies=["nested"]\n[tool.uv.sources]\nnested={path="../nested"}\n' >lib/pyproject.toml
+printf '[project]\nname="nested"\nversion="0.1"\n' >nested/pyproject.toml
+touch subproject/Cargo.lock subproject/uv.lock
+git add subproject sibling lib
+git commit -qm "add sibling and path dependencies"
+assert_fail_contains "mise --cd subproject upgrade --deps --pr" "nested/Cargo.toml"
+assert_fail_contains "mise --cd subproject upgrade --deps --pr" "nested/pyproject.toml"
+git add nested
+git commit -qm "track nested manifests"
+echo '[patch.crates-io]' >../cargo-home/config.toml
+assert_fail_contains "CARGO_HOME=$PWD/../cargo-home mise --cd subproject upgrade --deps --pr" "Cargo resolution override"
+assert_contains "mise --cd subproject upgrade --deps --pr" "https://github.example/acme/app/pull/1"
+assert_contains "git -C $REMOTE show mise/upgrade:subproject/Cargo.lock" "updated"
+assert_contains "git -C $REMOTE show mise/upgrade:subproject/uv.lock" "updated"
+assert "git status --porcelain" ""

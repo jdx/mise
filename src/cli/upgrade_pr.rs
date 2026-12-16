@@ -31,7 +31,35 @@ use crate::config::{Config, Settings};
 use crate::file::display_path;
 use crate::toolset::{ConfigScope, ToolVersion, ToolsetBuilder};
 
+use super::deps::upgrade as deps_upgrade;
+
 impl PrOptions {
+    /// Use the same repository-relative paths as git status, even when
+    /// current_dir and git spell the checkout root differently.
+    fn project_files(&self, git: &GitRepo) -> Result<ProjectFiles> {
+        let mut files = ProjectFiles::default();
+        if self.locks.is_empty() {
+            return Ok(files);
+        }
+        let root = canonical(&git.root);
+        let relative = |path: &Path| -> Result<PathBuf> {
+            if path.is_symlink() || !path.is_file() {
+                bail!("expected a regular file: {}", display_path(path));
+            }
+            Ok(canonical(path)
+                .strip_prefix(&root)
+                .wrap_err_with(|| format!("{} is outside the repository", display_path(path)))?
+                .to_owned())
+        };
+        for lock in &self.locks {
+            files.locks.insert(relative(&lock.lockfile)?);
+            for manifest in lock.manifests(&root)? {
+                files.manifests.insert(relative(&manifest)?);
+            }
+        }
+        Ok(files)
+    }
+
     fn scope(&self) -> ConfigScope {
         self.scope.unwrap_or(ConfigScope::LocalOnly)
     }
@@ -54,6 +82,7 @@ pub(super) struct PrOptions {
     pub scope: Option<ConfigScope>,
     /// Leave a lazy tool with nothing installed unresolved, as a bare upgrade does.
     pub defer_lazy: bool,
+    pub locks: Vec<deps_upgrade::ProjectLock>,
 }
 
 /// One tool whose resolved versions the upgrade changed.
@@ -163,7 +192,10 @@ struct Candidates {
 fn sidecar_dirs(paths: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
     paths
         .iter()
-        .filter(|p| p.extension().is_some_and(|e| e == "lock"))
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|name| is_lockfile_name(&name.to_string_lossy()))
+        })
         .filter_map(|p| crate::lockfile::sidecar_dir_for(p).ok())
         .map(|dir| canonical(&dir))
         .unique()
@@ -321,6 +353,26 @@ where
     let before = Snapshot::take(&config, &opts, &git.root).await?;
     let mut known = before.source_paths(&config);
     known.extend(config_paths(&config, &git.root));
+    let project = opts.project_files(&git)?;
+    if !opts.locks.is_empty() {
+        // Include ignored members in the check without passing the entire
+        // workspace on the command line (which can exceed OS limits).
+        let index = git.git(&["ls-files", "-z"])?;
+        let tracked: HashSet<_> = index.split_terminator('\0').map(Path::new).collect();
+        let mut missing = Vec::new();
+        for path in project.manifests.iter().chain(&project.locks) {
+            if !tracked.contains(path.as_path()) {
+                missing.push(path.display());
+            }
+            known.insert(git.root.join(path));
+        }
+        if !missing.is_empty() {
+            bail!(
+                "commit these files before running `mise upgrade --deps --pr`:\n  {}",
+                missing.iter().join("\n  ")
+            );
+        }
+    }
     let candidates = Candidates::new(&known);
     // An untracked config or lockfile would be committed whole, with whatever
     // else it holds, so it has to be committed or ignored first.
@@ -351,6 +403,7 @@ where
         )?,
         before,
         known,
+        project,
     };
 
     let target = Target { branch, base };
@@ -382,8 +435,15 @@ where
     result.map(|_| ())
 }
 
+#[derive(Default, PartialEq, Eq)]
+struct ProjectFiles {
+    manifests: BTreeSet<PathBuf>,
+    locks: BTreeSet<PathBuf>,
+}
+
 /// What `run` records before the upgrade.
 struct Start {
+    project: ProjectFiles,
     before: Snapshot,
     known: BTreeSet<PathBuf>,
     saved: SavedFiles,
@@ -527,6 +587,9 @@ where
     F: std::future::Future<Output = Result<()>>,
 {
     run.await?;
+    if !opts.locks.is_empty() {
+        deps_upgrade::run_updates(&opts.locks, Some(&git.root)).await?;
+    }
 
     // A config file outside the repository, such as a parent directory's or
     // one it includes, cannot go into the pull request, which would then not
@@ -566,6 +629,15 @@ where
             .collect())
     };
     let files = changed_files()?;
+    if let Some(file) = files.iter().find(|f| start.project.manifests.contains(*f)) {
+        bail!(
+            "{} changed during a lockfile update, so no pull request was opened",
+            file.display()
+        );
+    }
+    if opts.project_files(git)? != start.project {
+        bail!("workspace membership changed during the upgrade, so no pull request was opened");
+    }
     if files.is_empty() {
         info!(
             "the upgrade changed no config or lockfile, so there is no pull request to open; without a lockfile, pass --bump to write new versions to the config"
@@ -578,7 +650,19 @@ where
     }
     let advisories = fixed_advisories(before, &after, &tools).await;
 
-    let title = opts.title.clone().unwrap_or_else(|| default_title(&tools));
+    let title = opts.title.clone().unwrap_or_else(|| {
+        let locks = files
+            .iter()
+            .filter(|file| start.project.locks.contains(*file))
+            .count();
+        if locks == 0 {
+            default_title(&tools)
+        } else if locks == files.len() {
+            "Update project dependencies".to_string()
+        } else {
+            "Upgrade tools and project dependencies".to_string()
+        }
+    });
     let body = pr_body(&tools, &advisories, &files);
     let message = commit_message(&title, &tools);
     // Committed before verification, so nothing the task writes can get in.
@@ -614,9 +698,16 @@ where
         let fragments = config_fragments(&git.root);
         // Forced, and without the artifact cache: outputs from before the
         // upgrade must not count as a pass.
-        let status = Command::new(&*crate::env::MISE_BIN)
+        let mut verify = Command::new(&*crate::env::MISE_BIN);
+        verify
             .args(["run", "--force", "--task-cache", "off", task])
-            .envs(crate::env::mise_env_for_child())
+            .envs(crate::env::mise_env_for_child());
+        if !opts.locks.is_empty() {
+            for key in deps_upgrade::GITHUB_TOKEN_VARS {
+                verify.env_remove(key);
+            }
+        }
+        let status = verify
             .status()
             .wrap_err_with(|| format!("running `mise run {task}`"))?;
         // A config fragment the task created, such as an ignored
@@ -644,6 +735,11 @@ where
             );
         }
         // The pull request has to be what passed verification.
+        if opts.project_files(git)? != start.project {
+            bail!(
+                "workspace membership changed during verification, so no pull request was opened"
+            );
+        }
         let now = changed_files()?;
         let rewritten = now
             .iter()
