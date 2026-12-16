@@ -1134,6 +1134,9 @@ pub trait SettingsExt: Sized {
     /// Initialize a Git credential subprocess without reading project settings.
     fn init_git_credential() -> Result<()>;
 
+    /// Load operator settings for hooks running in a temporary project copy.
+    fn init_upgrade_hook() -> Result<()>;
+
     /// Select process-wide query isolation before parsing can trigger lazy settings or miserc reads.
     fn select_package_query_sources();
 
@@ -1361,6 +1364,13 @@ impl SettingsExt for Settings {
             Self::load_sources_from(None, SettingsLoadPolicy::ENVIRONMENT_ONLY).ok()?;
         normalize_verbosity(&mut settings);
         Some(settings.log_level())
+    }
+
+    fn init_upgrade_hook() -> Result<()> {
+        super::miserc::init_global_only();
+        let settings = Self::load_sources_from(None, SettingsLoadPolicy::GLOBAL_HIERARCHY)?;
+        mise_settings::store(Arc::new(settings));
+        Ok(())
     }
 
     fn init_git_credential() -> Result<()> {
