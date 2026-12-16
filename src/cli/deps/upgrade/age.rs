@@ -91,6 +91,9 @@ impl ProjectLock {
                 {
                     bail!("invalid crate name {:?}", pkg.name);
                 }
+                if self.age_exclude.contains(&pkg.name) {
+                    continue;
+                }
                 let releases = match cache.entry(pkg.name.clone()) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
@@ -149,8 +152,18 @@ impl ProjectLock {
                 if std::fs::read_to_string(&self.lockfile)? != original {
                     bail!("Cargo.lock changed during release age validation");
                 }
-                if contents != original {
-                    crate::file::write_atomic(&self.lockfile, &contents)?;
+                if contents != original
+                    && let Err(error) = crate::file::write_atomic(&self.lockfile, &contents)
+                {
+                    // Directory sync can fail after rename. When the verified
+                    // result is already visible, keep its matching manifest.
+                    // A rollback write could clobber another writer's changes.
+                    if self.check_files().is_err()
+                        || std::fs::read_to_string(&self.lockfile).as_ref().ok() != Some(&contents)
+                    {
+                        return Err(error);
+                    }
+                    warn!("Cargo.lock was updated but its durability is uncertain: {error:#}");
                 }
                 return Ok(contents);
             }
@@ -240,6 +253,7 @@ mod tests {
             manifest: dir.join("Cargo.toml"),
             lockfile: dir.join("Cargo.lock"),
             provider: "cargo",
+            age_exclude: BTreeSet::new(),
             cutoff: None,
             command: DepsCommand {
                 inline: false,

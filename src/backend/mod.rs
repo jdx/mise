@@ -79,6 +79,7 @@ pub mod mise_bins;
 pub(crate) mod npm;
 pub(crate) mod npm_provenance;
 pub(crate) mod npm_registry;
+pub use npm_registry::project_versions as npm_package_versions;
 pub(crate) mod options;
 pub mod packslip;
 pub mod pipx;

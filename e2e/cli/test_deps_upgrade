@@ -53,6 +53,7 @@ mkdir parent
 touch parent/Cargo.toml
 assert_fail_contains "WORKSPACE=$PWD/parent mise deps upgrade uv" "workspace root"
 assert_fail_contains "WORKSPACE=$PWD/parent mise deps upgrade cargo" "workspace root"
+assert_fail_contains "WORKSPACE=$PWD/parent mise deps upgrade cargo --bump --dry-run --json" "workspace root"
 assert_fail "test -f calls"
 UV_FROZEN=1 UV_LOCKED=1 UV_PROJECT=parent UV_WORKING_DIR=parent mise deps upgrade uv
 assert "cat calls" "uv lock --upgrade"
@@ -68,6 +69,11 @@ uv lock --upgrade"
 assert "cat Cargo.lock" "cargo"
 assert_contains "cat aube-lock.yaml" "lockfileVersion"
 
+assert_contains "mise deps upgrade cargo --package phf --package phf_codegen --dry-run" "cargo update -p phf -p phf_codegen"
+assert_fail "mise deps upgrade uv --bump"
+assert_fail "mise deps upgrade --bump"
+assert_fail "mise deps upgrade npm --package foo"
+assert_fail "mise deps upgrade cargo --bump --json"
 mise deps upgrade uv --minimum-release-age 2020-06-01
 assert_contains "cat calls" "uv lock --upgrade --exclude-newer=2020-06-01"
 UV_EXCLUDE_NEWER=2018-01-01 mise deps upgrade uv --minimum-release-age 0s
@@ -228,7 +234,29 @@ assert_empty "cmp member-lock split/app/pnpm-lock.yaml"
 assert_empty "cmp original split/lib/pnpm-lock.yaml"
 assert_fail "test -e split/node_modules"
 
+# Even a plain semver link to a sibling must not be looked up on npm.
+echo '{"name":"app","version":"1.0.0","dependencies":{"lib":"^1.0.0"}}' >split/app/package.json
+assert "mise --cd split/app deps upgrade npm --bump --dry-run --json" "[]"
+assert_fail_contains "mise --cd split deps upgrade npm --bump --dry-run --json" "requires a shared JavaScript lockfile"
+
 # Never follow a lockfile symlink outside the checkout.
 mv Cargo.lock other
 ln -s other Cargo.lock
 assert_fail_contains "mise deps upgrade" "symlink"
+
+# Resolve a simple npm requirement and refresh the lock in the same operation.
+mkdir bump
+echo '{"name":"bump","version":"1.0.0","dependencies":{"mise-upgrade-fixture":"^1.0.0"}}' >bump/package.json
+echo "lockfileVersion: '9.0'" >bump/aube-lock.yaml
+cp bump/package.json before-bump
+cat >bump/mise.toml <<TOML
+[env]
+NPM_CONFIG_REGISTRY = { value = "$NPM_CONFIG_REGISTRY", tools = true }
+TOML
+unset NPM_CONFIG_REGISTRY
+assert_contains "mise --cd bump deps upgrade npm --bump --minimum-release-age 2021-06-01 --dry-run --json" '"to":"^2.0.0"'
+assert_empty "cmp before-bump bump/package.json"
+mise --cd bump deps upgrade npm --bump --minimum-release-age 2021-06-01
+assert_contains "cat bump/package.json" '"mise-upgrade-fixture":"^2.0.0"'
+assert_contains "cat bump/aube-lock.yaml" "mise-upgrade-fixture@2.0.0"
+assert_fail "test -d bump/node_modules"
