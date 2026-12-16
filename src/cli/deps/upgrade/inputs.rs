@@ -53,6 +53,7 @@ impl ProjectLock {
                 }
                 let members = super::aube_members(root)?;
                 files.extend(members.into_iter().map(|dir| dir.join("package.json")));
+                local_manifests(&mut files, repo, node_paths)?;
             }
             _ => unreachable!("only built-in package managers are discovered"),
         }
@@ -145,8 +146,22 @@ fn cargo_paths(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     let dir = path.parent().expect("absolute path");
     let doc = read(path)?;
     let base = if path.ends_with("Cargo.toml") {
+        if let Some(workspace) = doc
+            .get("package")
+            .and_then(|package| package.get("workspace"))
+            .and_then(Value::as_str)
+        {
+            files.push(dir.join(workspace).join("Cargo.toml"));
+        }
         dir
     } else {
+        // A tracked configuration does not imply that the contents of a
+        // local registry or vendored source would be present in the PR.
+        if values(doc.get("source")).any(|source| {
+            source.get("directory").is_some() || source.get("local-registry").is_some()
+        }) {
+            bail!("unsupported local Cargo source in {}", path.display());
+        }
         for entry in doc
             .get("include")
             .and_then(Value::as_array)
@@ -162,6 +177,8 @@ fn cargo_paths(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
                 files.push(included);
             }
         }
+        // Cargo resolves paths relative to the parent of the config's
+        // directory, even for an included file outside .cargo.
         let base = dir.parent().unwrap_or(dir);
         for entry in doc
             .get("paths")
@@ -228,6 +245,39 @@ fn cargo_paths(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+fn node_paths(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    if !path.ends_with("package.json") {
+        return Ok(());
+    }
+    let dir = path.parent().expect("absolute path");
+    let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)
+        .wrap_err_with(|| format!("reading {}", path.display()))?;
+    for key in [
+        "dependencies",
+        "devDependencies",
+        "optionalDependencies",
+        "peerDependencies",
+    ] {
+        let Some(deps) = doc.get(key).and_then(serde_json::Value::as_object) else {
+            continue;
+        };
+        for spec in deps.values().filter_map(serde_json::Value::as_str) {
+            if let Some(local) = spec
+                .strip_prefix("file:")
+                .or_else(|| spec.strip_prefix("link:"))
+            {
+                let path = dir.join(local);
+                files.push(if path.is_file() {
+                    path
+                } else {
+                    path.join("package.json")
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn uv_paths(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     if !path.ends_with("pyproject.toml") {
         return Ok(()); // A local wheel or source archive.
@@ -248,8 +298,13 @@ fn uv_paths(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
                 let path = dir.join(path);
                 if path.is_file() {
                     files.push(path);
-                } else if path.join("pyproject.toml").is_file() {
-                    files.push(path.join("pyproject.toml"));
+                } else {
+                    files.extend(
+                        ["pyproject.toml", "setup.py", "setup.cfg"]
+                            .map(|name| path.join(name))
+                            .into_iter()
+                            .filter(|file| file.is_file()),
+                    );
                 }
             }
         }

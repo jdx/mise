@@ -330,10 +330,11 @@ lockfiles, which it would otherwise commit whole.
 To include [project dependencies](/dev-tools/deps.html#upgrade), add
 `--deps`. This refreshes existing `Cargo.lock`, `aube-lock.yaml` and `uv.lock`
 files in the current directory after the tool upgrade. Git must track the
-lockfiles, root and workspace member manifests, local Cargo and uv path
+lockfiles, root and workspace member manifests, local Cargo, Node and uv
 dependency manifests, and project Cargo and uv config files. Cargo config
 includes must also be tracked. Remove local Cargo patches and source
-overrides outside these tracked inputs before updating.
+overrides outside these tracked inputs before updating. PR mode does not
+support Cargo directory sources or local registries.
 The pull request can contain just a package lockfile if all tools are current. Tool options
 such as `--bump` and `--minimum-release-age` apply only to tools.
 
@@ -342,6 +343,8 @@ variables from the package manager and verification task environments.
 Use a separate read credential for private dependencies. Run this only in
 trusted projects. Package managers can execute dependency code, and the
 processes still share a runner with mise and any configured Git credentials.
+Use a dedicated checkout. If a task moves Git HEAD, mise stops and leaves
+the changed checkout for you to inspect.
 
 To run it every week, generate a workflow:
 

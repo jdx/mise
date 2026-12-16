@@ -224,7 +224,7 @@ pub(in crate::cli) async fn update(locks: &[ProjectLock], dry_run: bool) -> Resu
 
 // Package resolution and verification can run code from newly resolved
 // dependencies. Keep the PR token out of those child environments.
-pub(in crate::cli) const GITHUB_TOKEN_VARS: &[&str] = &[
+const GITHUB_TOKEN_VARS: &[&str] = &[
     "GITHUB_TOKEN",
     "GH_TOKEN",
     "GITHUB_API_TOKEN",
@@ -233,6 +233,26 @@ pub(in crate::cli) const GITHUB_TOKEN_VARS: &[&str] = &[
     "GH_ENTERPRISE_TOKEN",
     "GITHUB_ENTERPRISE_TOKEN",
 ];
+
+pub(in crate::cli) fn github_token_vars() -> BTreeSet<String> {
+    let mut keys: BTreeSet<_> = GITHUB_TOKEN_VARS.iter().map(|s| s.to_string()).collect();
+    let settings = Settings::get();
+    let export = settings.github.oauth_export_env.trim();
+    if !export.is_empty() {
+        keys.insert(export.to_owned());
+    }
+    // A shell activated before the export name changed can carry an older binding.
+    if std::env::var_os(crate::github::oauth::EXPORT_MARKER_ENV).is_some() {
+        for (name, value) in std::env::vars_os() {
+            if let (Some(key), Some(token)) = (name.to_str(), value.to_str())
+                && crate::github::oauth::exported_token_api_host(key, token).is_some()
+            {
+                keys.insert(key.to_owned());
+            }
+        }
+    }
+    keys
+}
 
 pub(in crate::cli) async fn run_updates(
     locks: &[ProjectLock],
@@ -244,9 +264,9 @@ pub(in crate::cli) async fn run_updates(
     let (mut env, mut remove) = ts.env_with_path_and_removals(&config).await?;
     // Exclude both the inherited values and overrides from the mise environment.
     if let Some((repo, tracked)) = pr {
-        for &key in GITHUB_TOKEN_VARS {
-            env.remove(key);
-            remove.insert(key.to_string());
+        for key in github_token_vars() {
+            env.remove(&key);
+            remove.insert(key);
         }
         if let Some(cargo) = locks.iter().find(|l| l.command.program == "cargo") {
             let root = cargo.manifest.parent().expect("absolute manifest path");

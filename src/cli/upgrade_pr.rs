@@ -325,6 +325,7 @@ where
             repo.host
         );
     }
+    let head = git.git(&["rev-parse", "--verify", "HEAD"])?;
     let status_before = git.changed_paths()?;
     let dirty = status_before
         .iter()
@@ -346,6 +347,7 @@ where
     let mut known = before.source_paths(&config);
     known.extend(config_paths(&config, &git.root));
     let project = opts.project_files(&git)?;
+    let mut submodules = BTreeMap::new();
     if !opts.locks.is_empty() {
         // Include ignored members in the check without passing the entire
         // workspace on the command line (which can exceed OS limits).
@@ -366,6 +368,20 @@ where
         let mut missing = Vec::new();
         for path in project.manifests.iter().chain(&project.locks) {
             let in_submodule = project.manifests.contains(path) && nested.contains(path.as_path());
+            if in_submodule && !tracked.contains(path.as_path()) {
+                for dir in path
+                    .ancestors()
+                    .skip(1)
+                    .filter(|p| !p.as_os_str().is_empty())
+                {
+                    let root = git.root.join(dir);
+                    if root.join(".git").exists() && !submodules.contains_key(&root) {
+                        let module = GitRepo::new(root.clone());
+                        let head = module.git(&["rev-parse", "--verify", "HEAD"])?;
+                        submodules.insert(root, head);
+                    }
+                }
+            }
             if !tracked.contains(path.as_path()) && !in_submodule {
                 missing.push(path.display());
             }
@@ -395,7 +411,19 @@ where
                 .join("\n")
         );
     }
+    let mut git_configs = Vec::new();
+    if !opts.locks.is_empty() {
+        for name in ["config", "config.worktree"] {
+            let path = git.root.join(git.git(&["rev-parse", "--git-path", name])?);
+            if path.is_symlink() {
+                bail!("expected a regular Git config at {}", path.display());
+            }
+            git_configs.push(path);
+        }
+    }
     let start = Start {
+        git_configs: SavedFiles::read(git_configs, [])?,
+        head,
         // Config, lockfiles and sidecars outside the commit, such as a parent
         // directory's or an ignored mise.local.toml, are put back from here.
         saved: SavedFiles::read(known.iter().cloned(), sidecar_dirs(&known))?,
@@ -413,17 +441,41 @@ where
 
     let target = Target { branch, base };
     let result = publish(&opts, &git, &repo, &target, &start, run).await;
+    // A failed resolver must not leave a new push URL for the next git command.
+    start.git_configs.restore()?;
+    // Do not reset or overwrite a different checkout if a subprocess switched it.
+    git.check_head(&start.head)?;
     // The checkout is left as it was whether or not a pull request was opened.
     // Each step is tried, and every failure reported.
-    let failures = [
-        git.restore(&status_before),
-        start.saved.restore(),
-        start.untracked.restore(),
-    ]
-    .into_iter()
-    .filter_map(Result::err)
-    .map(|err| format!("{err:#}"))
-    .collect_vec();
+    // The initial status check used --ignore-submodules=none, so every
+    // initialized submodule started clean, including untracked files.
+    // Restore nested worktrees first; checking out a gitlink alone leaves
+    // files written by the resolver or the verification task behind.
+    let failures = submodules
+        .into_iter()
+        .rev()
+        .map(|(root, head)| {
+            if !root.join(".git").exists() || canonical(&root) != root {
+                bail!("submodule checkout changed: {}", root.display());
+            }
+            let module = GitRepo::new(root);
+            module.check_head(&head)?;
+            if !module.changed_paths()?.is_empty() {
+                module.restore(&BTreeMap::new())?;
+            }
+            Ok(())
+        })
+        .collect_vec();
+    let failures = failures
+        .into_iter()
+        .chain([
+            git.restore(&status_before),
+            start.saved.restore(),
+            start.untracked.restore(),
+        ])
+        .filter_map(Result::err)
+        .map(|err| format!("{err:#}"))
+        .collect_vec();
     if let Ok(Some(pr)) = &result {
         miseprintln!("{}", pr.html_url);
     }
@@ -448,11 +500,22 @@ struct ProjectFiles {
 
 /// What `run` records before the upgrade.
 struct Start {
+    git_configs: SavedFiles,
+    head: String,
     project: ProjectFiles,
     before: Snapshot,
     known: BTreeSet<PathBuf>,
     saved: SavedFiles,
     untracked: UntrackedFiles,
+}
+
+impl Start {
+    fn check_git_config(&self) -> Result<()> {
+        if !self.git_configs.changed().is_empty() {
+            bail!("Git configuration changed during the upgrade, so no pull request was opened");
+        }
+        Ok(())
+    }
 }
 
 /// An untracked file as it was: its bytes and permissions, or where it
@@ -596,6 +659,7 @@ where
         deps_upgrade::run_updates(&opts.locks, Some((&git.root, &start.project.manifests))).await?;
     }
 
+    start.check_git_config()?;
     // A config file outside the repository, such as a parent directory's or
     // one it includes, cannot go into the pull request, which would then not
     // match what was upgraded. A lockfile outside it, such as the global one,
@@ -673,7 +737,8 @@ where
     let body = pr_body(&tools, &advisories, &files);
     let message = commit_message(&title, &tools);
     // Committed before verification, so nothing the task writes can get in.
-    let commit = git.commit_paths(&files, &message)?;
+    git.check_head(&start.head)?;
+    let commit = git.commit_paths(&start.head, &files, &message)?;
 
     if let Some(task) = &opts.verify {
         info!("verifying the upgrade with `mise run {task}`");
@@ -712,19 +777,21 @@ where
         if !opts.locks.is_empty() {
             // The child reloads config and task env after it starts. Mark the
             // names as inherited secrets so task preparation strips them again.
+            let tokens = deps_upgrade::github_token_vars();
             let keys = crate::env::INHERITED_SECRET_KEYS
                 .iter()
                 .map(String::as_str)
-                .chain(deps_upgrade::GITHUB_TOKEN_VARS.iter().copied())
+                .chain(tokens.iter().map(String::as_str))
                 .join(",");
             verify.env(crate::env::SECRET_KEYS_MARKER, keys);
-            for key in deps_upgrade::GITHUB_TOKEN_VARS {
+            for key in tokens {
                 verify.env_remove(key);
             }
         }
         let status = verify
             .status()
             .wrap_err_with(|| format!("running `mise run {task}`"))?;
+        start.check_git_config()?;
         // A config fragment the task created, such as an ignored
         // `.mise/conf.d/local.toml`, is mise config too. It is removed again.
         // mise caches what its config patterns match; reset, it looks again.
@@ -779,6 +846,7 @@ where
         reloaded?;
     }
 
+    git.check_head(&start.head)?;
     git.push(repo, &commit, &target.branch)?;
     repo.open_or_update(&target.branch, &target.base, &title, &body)
         .await
@@ -1460,7 +1528,9 @@ impl GitRepo {
     fn cmd(&self) -> Command {
         let mut cmd = Command::new("git");
         crate::git::sanitize_git_command(&mut cmd);
-        cmd.arg("-C").arg(&self.root);
+        cmd.env("GIT_NO_REPLACE_OBJECTS", "1")
+            .arg("-C")
+            .arg(&self.root);
         cmd
     }
 
@@ -1497,6 +1567,16 @@ impl GitRepo {
         let mut cmd = self.cmd();
         cmd.args(args);
         self.read(cmd, None)
+    }
+
+    fn check_head(&self, expected: &str) -> Result<()> {
+        if self.git(&["rev-parse", "--verify", "HEAD"])? != expected {
+            bail!(
+                "HEAD changed during the upgrade in {} (started at {expected}); inspect the checkout before retrying",
+                self.root.display()
+            );
+        }
+        Ok(())
     }
 
     fn current_branch(&self) -> Result<Option<String>> {
@@ -1548,7 +1628,7 @@ impl GitRepo {
 
     /// Commits `files` as they are in the working tree on top of HEAD, without
     /// moving HEAD, touching the index or running hooks, and returns the commit.
-    fn commit_paths(&self, files: &[PathBuf], message: &str) -> Result<String> {
+    fn commit_paths(&self, head: &str, files: &[PathBuf], message: &str) -> Result<String> {
         let tmp = tempfile::tempdir()?;
         let index = tmp.path().join("index");
         let with_index = |args: &[&str]| {
@@ -1556,7 +1636,7 @@ impl GitRepo {
             cmd.env("GIT_INDEX_FILE", &index).args(args);
             cmd
         };
-        self.read(with_index(&["read-tree", "HEAD"]), None)?;
+        self.read(with_index(&["read-tree", head]), None)?;
         let mut add = with_index(&["add", "--all", "--"]);
         add.args(files);
         self.read(add, None)?;
@@ -1564,15 +1644,7 @@ impl GitRepo {
         let mut commit = self.cmd();
         // Unsigned: a signing prompt has no terminal here, and the commit is
         // replaced by the next run anyway.
-        commit.args([
-            "commit-tree",
-            "--no-gpg-sign",
-            &tree,
-            "-p",
-            "HEAD",
-            "-F",
-            "-",
-        ]);
+        commit.args(["commit-tree", "--no-gpg-sign", &tree, "-p", head, "-F", "-"]);
         if self.git(&["config", "user.email"]).is_err()
             && std::env::var_os("GITHUB_ACTIONS").is_some()
         {
@@ -1618,7 +1690,9 @@ impl GitRepo {
         self.check_push_urls(repo)?;
         let mut cmd = Command::new("git");
         crate::git::sanitize_git_command(&mut cmd);
-        cmd.arg("-C").arg(&self.root);
+        cmd.env("GIT_NO_REPLACE_OBJECTS", "1")
+            .arg("-C")
+            .arg(&self.root);
         // Lets git authenticate with mise's GitHub token when nothing else does.
         // The helper answers only for github.com; an Enterprise Server push
         // uses git's own credentials.
