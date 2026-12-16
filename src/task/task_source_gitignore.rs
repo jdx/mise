@@ -201,6 +201,10 @@ impl GitIgnored {
             return false;
         };
         if is_dir {
+            // A submodule is one index entry at the directory's own path.
+            if self.index.entry_by_path(key.as_ref()).is_some() {
+                return true;
+            }
             let mut prefix = key;
             prefix.push(b'/');
             self.index
@@ -397,6 +401,9 @@ mod tests {
         let ignored = GitIgnored::discover(root).unwrap();
         assert!(!ignored.is_ignored(&sub.join("src.js"), false));
         assert!(ignored.is_ignored(&root.join("vendor/other.js"), false));
+        // Git tracks the submodule, so it does not ignore its directory
+        // either, and a walk that skips ignored directories still enters it.
+        assert!(!ignored.is_ignored(&sub, true));
     }
 
     #[cfg(unix)]
