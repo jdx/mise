@@ -458,11 +458,12 @@ class Pathname
 
   def write_jar_script(target_jar, script_name, java_opts = "", java_version: nil)
     # a launcher with no default JDK would only fail once it is run
-    if Language::Java.java_home(java_version).nil?
+    home = Language::Java.java_home(java_version)
+    if home.nil?
       wanted = " matches Java #{java_version}" if java_version
       raise "write_jar_script: no installed openjdk#{wanted}; the formula must depend on one"
     end
-    java_home = Language::Java.overridable_java_home_env(java_version)[:JAVA_HOME]
+    java_home = Language::Java.overridable_java_home_env(java_version, home)[:JAVA_HOME]
     (self + script_name.to_s).write_bash_script(
       %(export JAVA_HOME="#{java_home}"\n) +
         %(exec "${JAVA_HOME}/bin/java" #{java_opts} -jar "#{bash_value(target_jar)}" "$@"),
@@ -921,10 +922,10 @@ module Language
 
     def self.java_home_env(version = nil) = { JAVA_HOME: MiseLiteralPath.new(java_home(version).to_s) }
 
-    def self.overridable_java_home_env(version = nil)
+    def self.overridable_java_home_env(version = nil, home = java_home(version))
       # Inside `"${JAVA_HOME:-...}"` a `}` ends the expansion and a `'` opens a
       # quote, and macOS's bash 3.2 keeps the backslash of `\}`, so print both.
-      home = mise_bash_escape(java_home(version))
+      home = mise_bash_escape(home)
         .gsub(/[}']/) { |char| format("$(printf \\\\%03o)", char.ord) }
       { JAVA_HOME: "${JAVA_HOME:-#{home}}" }
     end
