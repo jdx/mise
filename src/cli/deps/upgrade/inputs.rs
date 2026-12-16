@@ -20,7 +20,9 @@ impl ProjectLock {
                         files.push(path);
                     }
                 }
-                local_manifests(&mut files, repo, cargo_paths)?;
+                local_manifests(&mut files, repo, |path, files| {
+                    cargo_paths(path, repo, files)
+                })?;
             }
             "uv" => {
                 files.extend(crate::task::workspace::uv::try_member_manifests(root)?);
@@ -126,7 +128,7 @@ pub(super) fn check_cargo_config(
 fn local_manifests(
     files: &mut Vec<PathBuf>,
     repo: &Path,
-    visit: fn(&Path, &mut Vec<PathBuf>) -> Result<()>,
+    visit: impl Fn(&Path, &mut Vec<PathBuf>) -> Result<()>,
 ) -> Result<()> {
     let mut seen = BTreeSet::new();
     let mut index = 0;
@@ -156,7 +158,7 @@ fn values(value: Option<&Value>) -> impl Iterator<Item = &Value> {
         .flat_map(|table| table.values())
 }
 
-fn cargo_paths(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+fn cargo_paths(path: &Path, repo: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     let dir = path.parent().expect("absolute path");
     let doc = read(path)?;
     let base = if path.ends_with("Cargo.toml") {
@@ -166,6 +168,17 @@ fn cargo_paths(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
             .and_then(Value::as_str)
         {
             files.push(dir.join(workspace).join("Cargo.toml"));
+        } else if !doc.contains_key("workspace") {
+            // Path dependencies can inherit from a different workspace
+            // without an explicit package.workspace. Follow its manifest
+            // through the same tracked-input walk as an explicit parent.
+            for ancestor in dir.ancestors().skip(1).take_while(|p| p.starts_with(repo)) {
+                let parent = ancestor.join("Cargo.toml");
+                if parent.is_file() && read(&parent)?.contains_key("workspace") {
+                    files.push(parent);
+                    break;
+                }
+            }
         }
         dir
     } else {
@@ -261,33 +274,48 @@ fn cargo_paths(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
 }
 
 fn node_paths(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
-    if !path.ends_with("package.json") {
-        return Ok(());
-    }
+    use serde_json::Value as Json;
     let dir = path.parent().expect("absolute path");
-    let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)
-        .wrap_err_with(|| format!("reading {}", path.display()))?;
-    for key in [
-        "dependencies",
-        "devDependencies",
-        "optionalDependencies",
-        "peerDependencies",
-    ] {
-        let Some(deps) = doc.get(key).and_then(serde_json::Value::as_object) else {
-            continue;
-        };
-        for spec in deps.values().filter_map(serde_json::Value::as_str) {
-            if let Some(local) = spec
-                .strip_prefix("file:")
-                .or_else(|| spec.strip_prefix("link:"))
-            {
-                let path = dir.join(local);
-                files.push(if path.is_file() {
-                    path
-                } else {
-                    path.join("package.json")
-                });
-            }
+    let doc: Json = if path.ends_with("package.json") {
+        serde_json::from_slice(&std::fs::read(path)?)
+            .wrap_err_with(|| format!("reading {}", path.display()))?
+    } else if path.ends_with("pnpm-workspace.yaml") || path.ends_with("aube-workspace.yaml") {
+        mise_util::yaml::from_str(&std::fs::read_to_string(path)?)
+            .map_err(|_| eyre::eyre!("failed to parse {}", path.display()))?
+    } else {
+        return Ok(());
+    };
+    // npm overrides can be nested by parent package. Only walk dependency
+    // sections so unrelated strings (scripts, documentation, etc.) stay inert.
+    let mut specs = [
+        "/dependencies",
+        "/devDependencies",
+        "/optionalDependencies",
+        "/peerDependencies",
+        "/overrides",
+        "/resolutions",
+        "/pnpm/overrides",
+        "/aube/overrides",
+        "/catalog",
+        "/catalogs",
+    ]
+    .into_iter()
+    .filter_map(|key| doc.pointer(key))
+    .collect::<Vec<_>>();
+    while let Some(spec) = specs.pop() {
+        if let Some(nested) = spec.as_object() {
+            specs.extend(nested.values());
+        } else if let Some(spec) = spec.as_str()
+            && let Some(local) = ["file:", "link:", "portal:", "exec:"]
+                .into_iter()
+                .find_map(|prefix| spec.strip_prefix(prefix))
+        {
+            let path = dir.join(local);
+            files.push(if path.is_file() {
+                path
+            } else {
+                path.join("package.json")
+            });
         }
     }
     Ok(())

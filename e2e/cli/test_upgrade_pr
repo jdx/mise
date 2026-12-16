@@ -466,6 +466,17 @@ assert_fail_contains "mise --cd subproject upgrade --deps --pr" "otherws/Cargo.t
 assert_fail_contains "mise --cd subproject upgrade --deps --pr" "inherited/Cargo.toml"
 git add otherws inherited
 git commit -qm "track inherited manifests"
+mkdir -p separate/member separate/base
+printf '[dependencies]\nmember={path="../separate/member"}\n' >>override/Cargo.toml
+printf '[package]\nname="member"\nversion="1.0.0"\n[dependencies]\nbase.workspace=true\n' >separate/member/Cargo.toml
+printf '[workspace]\nmembers=["member"]\n[workspace.dependencies]\nbase={path="base"}\n' >separate/Cargo.toml
+touch separate/base/Cargo.toml
+git add override separate/member
+git commit -qm "use a path dependency with an implicit workspace"
+assert_fail_contains "mise --cd subproject upgrade --deps --pr" "separate/Cargo.toml"
+assert_fail_contains "mise --cd subproject upgrade --deps --pr" "separate/base/Cargo.toml"
+git add separate
+git commit -qm "track the implicit workspace"
 printf '[source.vendored]\ndirectory = "vendor"\n' >>config/extra.toml
 git add config/extra.toml
 git commit -qm "use a local source"
@@ -558,3 +569,25 @@ assert_contains "mise --cd split/app upgrade --deps --pr" "https://github.exampl
 assert_contains "git -C $REMOTE show mise/upgrade:split/app/pnpm-lock.yaml" "link:../lib"
 assert "git -C $REMOTE diff --name-only mise/upgrade^ mise/upgrade" "split/app/pnpm-lock.yaml"
 assert "git status --porcelain" "?? uv.toml"
+
+# Local overrides and portals can affect resolution outside workspace globs.
+mkdir -p overrides/{nested,resolution,pnpm,portal,catalog}
+cat >overrides/package.json <<'JSON'
+{
+  "name": "overrides",
+  "dependencies": {"peer": "portal:portal"},
+  "overrides": {"parent": {"child": "file:nested"}},
+  "resolutions": {"pkg": "link:resolution"},
+  "pnpm": {"overrides": {"lib": "file:pnpm"}}
+}
+JSON
+printf 'packages: []\ncatalog:\n  extra: file:catalog\n' >overrides/pnpm-workspace.yaml
+echo "lockfileVersion: '9.0'" >overrides/pnpm-lock.yaml
+git add overrides
+git commit -qm "use local Node overrides"
+for dep in nested resolution pnpm portal catalog; do
+  echo '{}' >"overrides/$dep/package.json"
+done
+for dep in nested resolution pnpm portal catalog; do
+  assert_fail_contains "mise --cd overrides upgrade --deps --pr" "overrides/$dep/package.json"
+done
