@@ -5,7 +5,8 @@
 # read, instead of only saying that the variable has no value.
 # https://github.com/jdx/mise/discussions/13269
 
-cat <<EOF >mise.toml # schema: invalid
+# schema: invalid
+cat <<EOF >mise.toml
 [vars.claude]
 model = "x"
 effort = "high"
@@ -14,7 +15,8 @@ EOF
 assert_fail_contains "mise vars" "Var 'claude' has no value, and mise does not read these keys of its table: \`model\`, \`effort\`."
 assert_fail_contains "mise vars" 'A table under `[vars]` is a var and may only hold its options: `value`, `default`, `required`, `age`, `prompt`, `redact`, `tools`. Data that only your scripts read belongs under `[_]`.'
 
-cat <<EOF >mise.toml # schema: invalid
+# schema: invalid
+cat <<EOF >mise.toml
 [env.claude]
 model = "x"
 effort = "high"
