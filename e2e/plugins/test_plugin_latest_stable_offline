@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+
+# An asdf plugin's bin/latest-stable can reach the network on its own, so offline
+# mode, and `mise status`, which always runs offline, must not run it. They use
+# the answer it gave earlier, or the cached version list.
+mkdir -p "$PWD/stabley/bin"
+cat >"$PWD/stabley/bin/list-all" <<'SCRIPT'
+#!/usr/bin/env bash
+echo 1.0.0 2.0.0 3.0.0
+SCRIPT
+cat >"$PWD/stabley/bin/latest-stable" <<SCRIPT
+#!/usr/bin/env bash
+touch "$PWD/stabley/ran"
+echo 2.0.0
+SCRIPT
+chmod +x "$PWD/stabley/bin/list-all" "$PWD/stabley/bin/latest-stable"
+mise plugins link -f stabley "$PWD/stabley"
+cat >mise.toml <<'TOML'
+[tools]
+stabley = "latest"
+TOML
+
+MISE_OFFLINE=1 mise latest stabley >/dev/null 2>&1 || true
+[[ ! -e stabley/ran ]] || fail "offline mode ran bin/latest-stable"
+mise status >/dev/null 2>&1 || true
+[[ ! -e stabley/ran ]] || fail "mise status ran bin/latest-stable"
+
+# Online it runs, and its answer is cached for offline use.
+assert "mise latest stabley" "2.0.0"
+[[ -e stabley/ran ]] || fail "bin/latest-stable did not run online"
+rm stabley/ran
+assert "MISE_OFFLINE=1 mise latest stabley" "2.0.0"
+[[ ! -e stabley/ran ]] || fail "offline mode ran bin/latest-stable with a cached answer"
