@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+
+# mise's release ships its own skill as a separate asset, because the docs in
+# it are generated and a `repo:` skill holds only committed files. This
+# publishes a release the way .github/workflows/release.yml does, signed with a
+# throwaway key and served from here, and installs it: the skill comes from the
+# asset, and takes the place of the one built into the mise that is running.
+
+packslip() {
+  mise x packslip@1.12.0 -- packslip "$@"
+}
+
+site="$PWD/site"
+mkdir -p "$site/v1.0.0" "$site/.well-known" tool shipped
+
+# The skill as the release job archives it: the directory the binary writes.
+builtin=$(mise skills ls --json | jq -r '.[] | select(.name == "mise") | .path')
+assert_contains "cat $builtin/SKILL.md" "name: mise"
+# Marked, so that it can be told from the built-in copy it was made from.
+cp -R "$builtin" shipped/mise
+echo "shipped by tool 1.0.0" >>shipped/mise/SKILL.md
+tar -C shipped --exclude=.mise-version -czf "$site/v1.0.0/mise.skill.tar.gz" mise
+
+printf '#!/usr/bin/env sh\necho tool\n' >tool/tool
+chmod +x tool/tool
+tar -C tool -czf "$site/v1.0.0/tool.tar.gz" tool
+
+packslip keygen --out release.key
+packslip create \
+  --project tool.example.test \
+  --version 1.0.0 \
+  --bin tool \
+  --url-base https://tool.example.test/v1.0.0 \
+  --resource "skill/mise=asset:$site/v1.0.0/mise.skill.tar.gz" \
+  --key release.key \
+  --no-log \
+  --out "$site/v1.0.0" \
+  "$site/v1.0.0/tool.tar.gz:any"
+packslip releases \
+  --project tool.example.test \
+  --sequence 1 \
+  --latest 1.0.0 \
+  --release "https://tool.example.test/v1.0.0/packslip.sigstore.json=$site/v1.0.0/packslip.sigstore.json" \
+  --key release.key \
+  --no-log \
+  --out "$site/.well-known/packslip.json"
+
+start_http_server --dir "$site"
+
+mkdir project
+cat >project/mise.toml <<EOF
+[settings]
+url_replacements = { "https://tool.example.test" = "http://127.0.0.1:$HTTP_PORT" }
+
+[tools]
+"packslip:tool.example.test" = { version = "1.0.0", pubkey = "$PWD/release.pub", allow_unlogged = true }
+EOF
+cd project || exit 1
+mise install
+
+skill="$(mise where packslip:tool.example.test@1.0.0)/.mise-packslip/skills/mise"
+assert_contains "cat $skill/SKILL.md" "shipped by tool 1.0.0"
+assert_succeed "test -f $skill/docs/configuration/reference.md"
+
+# The tool's skill and the built-in one share a name: one row, the tool's.
+assert "mise skills ls --json | jq -r '[.[] | select(.name == \"mise\")] | length'" "1"
+assert "mise skills ls --json | jq -r '.[] | select(.name == \"mise\") | .tool'" "packslip:tool.example.test"
+assert "mise skills ls --json | jq -r '.[] | select(.name == \"mise\") | .path'" "$skill"
+# It is the tool's, so leaving the built-in one out does not leave it out.
+assert_contains "MISE_SKILLS_BUILTIN=0 mise skills ls" "packslip:tool.example.test"
+mise skills sync --dir ../linked
+assert_contains "cat ../linked/mise/SKILL.md" "shipped by tool 1.0.0"
+# With the tool's skills left out, the built-in one takes the name back.
+sed -i.bak 's/allow_unlogged = true }/allow_unlogged = true, skills = false }/' mise.toml
+assert "mise skills ls --json | jq -r '.[] | select(.name == \"mise\") | .path'" "$builtin"
+
+# Where the tool is not active, the built-in skill is the one listed.
+cd .. || exit 1
+assert "mise skills ls --json | jq -r '.[] | select(.name == \"mise\") | .path'" "$builtin"

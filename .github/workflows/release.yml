@@ -769,11 +769,23 @@ jobs:
             grep -Fq -- 'install' <<< "$completion"
           done
           bash -n mise.bash
-      - name: Publish the CLI specification and completions
+      # A packslip `repo:` skill holds only committed files, and the docs in
+      # mise's skill are generated at build time, so it ships as its own
+      # asset: the directory the release's own binary writes. The name must
+      # not start with `mise-`, which is how the artifacts are picked below.
+      - name: Archive the agent skill
+        run: |
+          set -o pipefail
+          skill=$(MISE_DATA_DIR="$RUNNER_TEMP/mise-skill" bin/mise/bin/mise skills ls --json |
+            jq -r '.[] | select(.name == "mise") | .path')
+          test -f "$skill/SKILL.md"
+          test -f "$skill/docs/configuration/reference.md"
+          tar -C "$(dirname "$skill")" --exclude=.mise-version -czf mise.skill.tar.gz mise
+      - name: Publish the CLI specification, completions, and agent skill
         env:
           GH_TOKEN: ${{ secrets.MISE_GH_TOKEN }}
           GH_REPO: ${{ github.repository }}
-        run: gh release upload "$GITHUB_REF_NAME" mise.usage.kdl mise.bash mise.zsh mise.fish mise.powershell --clobber
+        run: gh release upload "$GITHUB_REF_NAME" mise.usage.kdl mise.bash mise.zsh mise.fish mise.powershell mise.skill.tar.gz --clobber
       # `out: .` keeps the bundle beside mise.usage.kdl. The action defaults to
       # writing it under packslip/, and an artifact holding files at two
       # depths keeps the directory, which the flat `sha256sum ./*` below
@@ -795,6 +807,7 @@ jobs:
             completion/zsh=asset:mise.zsh
             completion/fish=asset:mise.fish
             completion/powershell=asset:mise.powershell
+            skill/mise=asset:mise.skill.tar.gz
           attest: "false"
           out: "."
           token: ${{ secrets.MISE_GH_TOKEN }}
@@ -810,6 +823,7 @@ jobs:
             mise.zsh
             mise.fish
             mise.powershell
+            mise.skill.tar.gz
             packslip.sigstore.json
           if-no-files-found: error
           retention-days: 1
@@ -949,12 +963,35 @@ jobs:
             grep -Fq -- 'install' <<< "$completion"
           done
           bash -n mise.bash
-      - name: Publish the CLI specification and completions
+      # As in the packslip job, except that the tag being finished may be
+      # from before mise carried a skill, or before it had `mise skills` at
+      # all: then none is declared.
+      - name: Archive the agent skill
+        id: skill
+        run: |
+          set -o pipefail
+          skill=
+          if grep -q '^cmd skills ' mise.usage.kdl; then
+            skill=$(MISE_DATA_DIR="$RUNNER_TEMP/mise-skill" bin/mise/bin/mise skills ls --json |
+              jq -r '.[] | select(.name == "mise") | .path')
+          fi
+          if [[ -n $skill ]]; then
+            test -f "$skill/SKILL.md"
+            test -f "$skill/docs/configuration/reference.md"
+            tar -C "$(dirname "$skill")" --exclude=.mise-version -czf mise.skill.tar.gz mise
+            echo "resource=skill/mise=asset:mise.skill.tar.gz" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Publish the CLI specification, completions, and agent skill
         env:
           GH_TOKEN: ${{ secrets.MISE_GH_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.finish-draft-resolve.outputs.tag }}
-        run: gh release upload "$TAG" mise.usage.kdl mise.bash mise.zsh mise.fish mise.powershell --clobber
+        run: |
+          files=(mise.usage.kdl mise.bash mise.zsh mise.fish mise.powershell)
+          if [[ -f mise.skill.tar.gz ]]; then
+            files+=(mise.skill.tar.gz)
+          fi
+          gh release upload "$TAG" "${files[@]}" --clobber
       - uses: jdx/packslip@512beebdbf8d4ecd2e60b4b4376909abcb49c609 # v1.12.0
         with:
           artifacts: release-assets/mise-*
@@ -969,6 +1006,7 @@ jobs:
             completion/zsh=asset:mise.zsh
             completion/fish=asset:mise.fish
             completion/powershell=asset:mise.powershell
+            ${{ steps.skill.outputs.resource }}
           attest: "false"
           out: "."
           token: ${{ secrets.MISE_GH_TOKEN }}
@@ -982,6 +1020,7 @@ jobs:
             mise.zsh
             mise.fish
             mise.powershell
+            mise.skill.tar.gz
             packslip.sigstore.json
           if-no-files-found: error
           retention-days: 1
