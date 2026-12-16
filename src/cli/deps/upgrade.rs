@@ -37,7 +37,7 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 /// jactionlint. Existing actions.lock files also require gh-actions-lock.
 /// Configure additional providers with [deps.<name>.upgrade] in mise.toml.
 /// Looks for each manifest and lockfile together in the current directory.
-/// Cargo and uv run in the mise environment. The npm provider uses embedded
+/// Bundler, Cargo and uv run in the mise environment. The npm provider uses embedded
 /// aube for npm, pnpm, Bun, Yarn and aube lockfiles. No external JavaScript
 /// package manager is required. This does not install packages or upgrade tools.
 ///
@@ -71,7 +71,7 @@ pub(super) struct DepsUpgrade {
     #[usage(long)]
     bump: bool,
 
-    /// Select a package for a planner, --bump or a Cargo lockfile update (repeatable)
+    /// Select packages for Bundler, Cargo, planners or --bump (repeatable)
     #[usage(long, value_name = "NAME")]
     package: Vec<String>,
 
@@ -180,11 +180,24 @@ impl DepsUpgrade {
             return plan.apply(lock).await;
         }
         if !self.package.is_empty() {
-            if self.provider.as_deref() != Some("cargo") {
-                bail!("--package requires cargo or --bump");
+            if !matches!(self.provider.as_deref(), Some("cargo" | "bundler")) {
+                bail!("--package requires cargo, bundler or --bump");
             }
             let cmd = &mut locks[0].command;
             for package in self.package {
+                if self.provider.as_deref() == Some("bundler") {
+                    if package.is_empty()
+                        || package.starts_with('-')
+                        || !package
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                    {
+                        bail!("invalid gem name {package:?}");
+                    }
+                    cmd.description.push_str(&format!(" {package}"));
+                    cmd.args.push(package);
+                    continue;
+                }
                 if !package.bytes().all(|b| {
                     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b'+')
                 }) || package.starts_with('-')
@@ -245,6 +258,7 @@ impl ProjectLock {
                 .to_owned())
         };
         let owner = match self.provider {
+            "bundler" => return Ok(cmd),
             "cargo" => {
                 if self.cutoff.is_some() {
                     // Older Cargo silently ignores resolver.lockfile-path.
@@ -377,6 +391,39 @@ impl ProjectLock {
         Ok(cmd)
     }
 
+    // Run the manager against copies, keeping partial writes out of the checkout.
+    fn refresh_isolated(
+        &self,
+        mut cmd: DepsCommand,
+        execute: impl FnOnce(&DepsCommand) -> Result<()>,
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = dunce::canonicalize(temp.path())?;
+        let mut files = BTreeMap::new();
+        for path in std::iter::once(&self.lockfile) {
+            let original = std::fs::read_to_string(path)?;
+            let copy = dir.join(path.file_name().unwrap());
+            std::fs::write(&copy, &original)?;
+            files.insert(dunce::canonicalize(path)?, (original, copy));
+        }
+        let output = dir.join("Gemfile.lock");
+        cmd.env.insert(
+            "BUNDLE_LOCKFILE".into(),
+            output.to_string_lossy().into_owned(),
+        );
+        cmd.args
+            .insert(1, format!("--lockfile={}", output.display()));
+        execute(&cmd)?;
+        let mut edits = BTreeMap::new();
+        for (path, (original, copy)) in files {
+            if !copy.symlink_metadata()?.is_file() {
+                bail!("expected a regular file at {}", copy.display());
+            }
+            edits.insert(path, (original, std::fs::read_to_string(copy)?));
+        }
+        bump::commit(&edits)
+    }
+
     // An earlier command (including a tool install) can replace either file
     // between discovery and execution. Never follow a replacement symlink.
     fn check_files(&self) -> Result<()> {
@@ -485,6 +532,12 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
         "--ignore-pnpmfile",
     ][..];
     for (provider, args, manifest, lockfile) in [
+        (
+            "bundler",
+            &["lock", "--update"][..],
+            "Gemfile",
+            "Gemfile.lock",
+        ),
         ("cargo", &["update"][..], "Cargo.toml", "Cargo.lock"),
         (
             "npm",
@@ -524,7 +577,13 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
             }
         }
         let mut args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        let (program, description) = if provider == "npm" {
+        let (program, description) = if provider == "bundler" {
+            env.insert(
+                "BUNDLE_GEMFILE".into(),
+                manifest.to_string_lossy().into_owned(),
+            );
+            ("bundle".into(), format!("bundle {}", args.join(" ")))
+        } else if provider == "npm" {
             // Run aube in the current mise binary with the same child
             // environment as the other providers.
             env.insert("AUBE_DEFAULT_LOCKFILE".into(), lock_name.into());
@@ -571,7 +630,7 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
         }
         locks.push(lock);
     }
-    let custom = if matches!(only, Some("cargo" | "npm" | "uv")) {
+    let custom = if matches!(only, Some("bundler" | "cargo" | "npm" | "uv")) {
         Vec::new()
     } else {
         let config = Config::get().await?;
@@ -732,7 +791,9 @@ pub(in crate::cli) async fn run_updates(
             )?;
             lock.check_files()
         };
-        if lock.provider == "cargo"
+        if lock.provider == "bundler" {
+            lock.refresh_isolated(cmd, execute)?;
+        } else if lock.provider == "cargo"
             && let Some(cutoff) = lock.cutoff
         {
             let contents = lock.update_cargo(&cmd, cutoff, execute).await?;

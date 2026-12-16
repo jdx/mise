@@ -7412,7 +7412,7 @@ Name of the workflow and its file [default: ci, or mise\-upgrade with \-\-upgrad
 Generate a scheduled workflow that opens a pull request upgrading the project's tools
 .TP
 \fB\-\-deps\fR
-Include Cargo, npm and uv lockfile updates in the upgrade pull request
+Include project dependency updates in the upgrade pull request
 
 The npm provider updates the first existing lockfile. It checks aube\-lock.yaml, pnpm\-lock.yaml, bun.lock, yarn.lock, npm\-shrinkwrap.json and package\-lock.json, in that order.
 .TP
@@ -9846,7 +9846,7 @@ Select github\-actions explicitly to update workflow references with
 jactionlint. Existing actions.lock files also require gh\-actions\-lock.
 Configure additional providers with [deps.<name>.upgrade] in mise.toml.
 Looks for each manifest and lockfile together in the current directory.
-Cargo and uv run in the mise environment. The npm provider uses embedded
+Bundler, Cargo and uv run in the mise environment. The npm provider uses embedded
 aube for npm, pnpm, Bun, Yarn and aube lockfiles. No external JavaScript
 package manager is required. This does not install packages or upgrade tools.
 
@@ -9869,7 +9869,7 @@ Raise requirements, advance Docker tags or allow major GitHub Actions updates
 Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and complex ranges.
 .TP
 \fB\-\-package\fR \fI<NAME>\fR
-Select a package for a planner, \-\-bump or a Cargo lockfile update (repeatable)
+Select packages for Bundler, Cargo, planners or \-\-bump (repeatable)
 .TP
 \fB\-\-exclude\-path\fR \fI<PATH>\fR
 Skip this project\-relative file or directory with docker (repeatable)

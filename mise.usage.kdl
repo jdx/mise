@@ -4862,9 +4862,9 @@ With --upgrade-pr, the task that verifies the upgrade, and no task by default.
             arg <NAME>
         }
         flag --upgrade-pr help="Generate a scheduled workflow that opens a pull request upgrading the project's tools"
-        flag --deps help="Include Cargo, npm and uv lockfile updates in the upgrade pull request" requires=--upgrade-pr {
+        flag --deps help="Include project dependency updates in the upgrade pull request" requires=--upgrade-pr {
             long_help #"""
-Include Cargo, npm and uv lockfile updates in the upgrade pull request
+Include project dependency updates in the upgrade pull request
 
 The npm provider updates the first existing lockfile. It checks aube-lock.yaml, pnpm-lock.yaml, bun.lock, yarn.lock, npm-shrinkwrap.json and package-lock.json, in that order.
 """#
@@ -6688,7 +6688,7 @@ Select github-actions explicitly to update workflow references with
 jactionlint. Existing actions.lock files also require gh-actions-lock.
 Configure additional providers with [deps.<name>.upgrade] in mise.toml.
 Looks for each manifest and lockfile together in the current directory.
-Cargo and uv run in the mise environment. The npm provider uses embedded
+Bundler, Cargo and uv run in the mise environment. The npm provider uses embedded
 aube for npm, pnpm, Bun, Yarn and aube lockfiles. No external JavaScript
 package manager is required. This does not install packages or upgrade tools.
 
@@ -6710,7 +6710,7 @@ Raise requirements, advance Docker tags or allow major GitHub Actions updates
 Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and complex ranges.
 """#
         }
-        flag --package help="Select a package for a planner, --bump or a Cargo lockfile update (repeatable)" var=#true {
+        flag --package help="Select packages for Bundler, Cargo, planners or --bump (repeatable)" var=#true {
             arg <NAME>
         }
         flag --exclude-path help="Skip this project-relative file or directory with docker (repeatable)" var=#true {

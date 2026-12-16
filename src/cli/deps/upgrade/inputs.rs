@@ -14,6 +14,18 @@ impl ProjectLock {
         let root = root.as_path();
         let mut files = vec![self.manifest.clone()];
         match self.provider {
+            "bundler" => {
+                for entry in std::fs::read_dir(root)? {
+                    let path = entry?.path();
+                    if path.extension().is_some_and(|e| e == "gemspec") {
+                        files.push(path);
+                    }
+                }
+                let config = root.join(".bundle/config");
+                if config.is_file() {
+                    files.push(config);
+                }
+            }
             "cargo" => {
                 for dir in root.ancestors().take_while(|d| d.starts_with(repo)) {
                     if let Some(path) = cargo_config(&dir.join(".cargo")) {

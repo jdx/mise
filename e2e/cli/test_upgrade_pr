@@ -358,6 +358,14 @@ if [ -n "$EDIT_UV" ]; then echo '# edited' >>pyproject.toml; fi
 echo updated >uv.lock
 SH
 printf '#!/bin/sh\nexit 1\n' >bin/aube
+cat >bin/bundle <<'SH'
+#!/bin/sh
+[ -z "$GITHUB_TOKEN$MISE_GITHUB_TOKEN$GH_TOKEN" ] || exit 1
+echo updated >"$BUNDLE_LOCKFILE"
+SH
+chmod +x bin/bundle
+touch Gemfile Gemfile.lock
+git add bin/bundle Gemfile Gemfile.lock
 chmod +x bin/uv bin/aube
 printf '[tool.uv.workspace]\nmembers = ["packages/*"]\n' >pyproject.toml
 printf '[workspace]\nmembers = ["packages/*"]\n' >Cargo.toml
@@ -394,6 +402,7 @@ assert_contains "mise upgrade --bump --deps --pr" "https://github.example/acme/a
 assert_contains "git -C $REMOTE show mise/upgrade:mise.toml" 'dummy = "2.0.0"'
 assert_contains "git -C $REMOTE show mise/upgrade:mise.lock" 'version = "2.0.0"'
 assert "git -C $REMOTE show mise/upgrade:Cargo.lock" "updated"
+assert "git -C $REMOTE show mise/upgrade:Gemfile.lock" "updated"
 assert "git -C $REMOTE show mise/upgrade:uv.lock" "updated"
 assert_contains "git -C $REMOTE show mise/upgrade:aube-lock.yaml" "packages/local"
 assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "Upgrade tools and project dependencies"

@@ -44,7 +44,7 @@ configure deps providers.
 - `deps.pip` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
 - `deps.poetry` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
 - `deps.uv` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
-- `deps.bundler` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
+- `deps.bundler` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.composer` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
 - `deps.dart` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
 - `deps.flutter` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
