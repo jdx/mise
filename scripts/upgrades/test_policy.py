@@ -4,6 +4,22 @@ import policy
 
 
 class Policy(unittest.TestCase):
+    @patch("policy.subprocess.check_output")
+    def test_documentation_pin_never_moves_to_an_older_release(self, api):
+        pin = "          version: 2026.12.9\r\n"
+        api.side_effect = [
+            '{"tag_name":"v2026.12.8","published_at":"2026-12-13T00:00:00Z"}',
+            '{"tag_name":"v2026.12.9","published_at":"2026-12-15T00:00:00Z"}',
+        ]
+        self.assertEqual(list(policy.docs_release_changes(pin)), [])
+        api.side_effect = [
+            '{"tag_name":"v2026.12.10","published_at":"2026-12-16T00:00:00Z"}',
+            '{"tag_name":"v2026.12.9","published_at":"2026-12-15T00:00:00Z"}',
+        ]
+        self.assertEqual(
+            list(policy.docs_release_changes(pin)), [((19, 28), "2026.12.10")]
+        )
+
     def test_coupled_and_independent_updates(self):
         changes = [
             {"name": name, "breaking": True}

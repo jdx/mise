@@ -55,6 +55,33 @@ def family(name):
     return "jdx" if name in OWNED else None
 
 
+def docs_release_changes(text):
+    def release(ref):
+        data = json.loads(
+            subprocess.check_output(
+                ["gh", "api", "repos/jdx/mise/releases/" + ref],
+                text=True,
+            )
+        )
+        return data["tag_name"].removeprefix("v"), data["published_at"]
+
+    version, published = release("latest")
+    if not re.fullmatch(r"\d{4}\.\d+\.\d+", version) or not published:
+        raise ValueError("expected a stable mise release")
+    pins = {}
+    for match in re.finditer(
+        r"^          version: (\d{4}\.\d+\.\d+)(?=\r?$)", text, re.M
+    ):
+        current = match[1]
+        if current == version:
+            continue
+        if current not in pins:
+            # GitHub can designate an older release as latest.
+            pins[current] = release("tags/v" + current)[1]
+        if pins[current] and pins[current] < published:
+            yield match.span(1), version
+
+
 def locked_crates():
     for pkg in read("Cargo.lock")["package"]:
         if pkg.get("source") == "registry+https://github.com/rust-lang/crates.io-index":
