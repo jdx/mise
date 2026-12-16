@@ -6600,36 +6600,20 @@ pub trait Backend: Debug + Send + Sync {
             tv.install_path = Some(legacy);
         }
 
-        // What install verification found for a system install it has checked.
         #[cfg(unix)]
-        let tree_checked = if tv.install_path_is_explicit
+        if tv.install_path_is_explicit
             && env::install_path_category(&tv.install_path()) == env::InstallPathCategory::System
             && crate::system_install::needs_elevation(&tv.install_path())
-        {
-            let replace = ctx.force
+            && (ctx.force
                 || rolling_reinstall
                 || !self
                     .is_install_satisfied_or_false(&ctx.config, &tv, true)
-                    .await;
-            // A system install whose files differ is replaced through the
-            // elevated path too: this user cannot write there.
-            let found = if replace {
-                InstalledTree::NotChecked
-            } else {
-                self.check_installed_tree(&ctx, &tv)
-            };
-            if replace || found == InstalledTree::Differs {
-                install_tree::note(tv.to_string(), found);
-                let mut ctx = ctx;
-                ctx.force |= rolling_reinstall || found == InstalledTree::Differs;
-                return crate::system_install::install(self, ctx, tv).await;
-            }
-            Some(found)
-        } else {
-            None
-        };
-        #[cfg(not(unix))]
-        let tree_checked: Option<InstalledTree> = None;
+                    .await)
+        {
+            let mut ctx = ctx;
+            ctx.force |= rolling_reinstall;
+            return crate::system_install::install(self, ctx, tv).await;
+        }
 
         if let Some(plugin) = self.plugin() {
             plugin.is_installed_err()?;
@@ -6665,13 +6649,32 @@ pub trait Backend: Debug + Send + Sync {
             && !rolling_reinstall;
         // With install verification on, an install whose files differ from the
         // digest mise.lock records is replaced, as a forced install would be.
-        let tree_check = match tree_checked {
-            Some(found) if install_satisfied => found,
-            _ if install_satisfied && !ctx.force => self.check_installed_tree(&ctx, &tv),
-            _ => InstalledTree::NotChecked,
+        // It is checked under the locks, so it is the install another mise may
+        // have just finished.
+        let tree_check = if install_satisfied && !ctx.force {
+            self.check_installed_tree(&ctx, &tv)
+        } else {
+            InstalledTree::NotChecked
         };
         install_tree::note(tv.to_string(), tree_check);
         let tree_differs = tree_check == InstalledTree::Differs;
+        // A system install that this user cannot replace, because it cannot
+        // write the install or the directory it is in (where removing it takes
+        // sudo), is replaced through the elevated path, which stages the new
+        // files before anything is removed and takes these locks itself.
+        #[cfg(unix)]
+        if tree_differs
+            && tv.install_path_is_explicit
+            && env::install_path_category(&tv.install_path()) == env::InstallPathCategory::System
+            && (crate::system_install::needs_elevation(&tv.install_path())
+                || crate::tool_purgatory::needs_sudo_to_remove(&tv.install_path()))
+        {
+            drop(_state_lock);
+            drop(_identity_lock);
+            let mut ctx = ctx;
+            ctx.force = true;
+            return crate::system_install::install(self, ctx, tv).await;
+        }
         install_satisfied &= !tree_differs;
         let force = ctx.force || tree_differs;
 
@@ -6733,8 +6736,11 @@ pub trait Backend: Debug + Send + Sync {
             if let Err(err) = crate::install_layout::resolver::note_reuse(&tv) {
                 warn!("could not record the use of {}: {err:#}", tv.style());
             }
+            // Nothing was installed. With install verification on, every
+            // installed version comes through here, and is not to be reported
+            // (or passed to hooks) as installed.
+            tv.install_satisfied = Some(true);
             if let Some((script, true)) = tv.request.options().postinstall() {
-                tv.install_satisfied = Some(true);
                 ctx.pr
                     .set_message("running custom postinstall hook".to_string());
                 self.run_postinstall_hook(&ctx, &tv, script).await?;

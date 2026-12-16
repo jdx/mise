@@ -3334,12 +3334,9 @@ pub fn untar(
         let tar = open_tar(format, archive)?;
         create_dir_all(dest).wrap_err_with(err)?;
         let copy_limit = extract_limit(archive)?;
-        let saw_appledouble =
-            unpack_tar(tar, dest, opts.preserve_mtime, true, copy_limit).wrap_err_with(err)?;
-        // Before stripping, which unwraps a top-level directory away from its `._<dir>` sidecar.
-        if saw_appledouble {
-            merge_appledouble_files(dest).wrap_err_with(err)?;
-        }
+        // AppleDouble sidecars are dealt with in there, before stripping, which unwraps a
+        // top-level directory away from its `._<dir>` sidecar.
+        unpack_tar(tar, dest, opts.preserve_mtime, true, copy_limit).wrap_err_with(err)?;
         strip_archive_path_components(dest, opts.strip_components).wrap_err_with(|| {
             format!(
                 "failed to strip path components from tar archive: {}",
@@ -3351,8 +3348,8 @@ pub fn untar(
 
 /// Unpacks the tar stream `tar` into `dest` one entry at a time, so that a failure names the
 /// entry, and so that a hard link the filesystem refuses can be written as a copy of its
-/// target, as Android requires of unprivileged apps such as Termux. Returns whether the
-/// archive holds an AppleDouble sidecar.
+/// target, as Android requires of unprivileged apps such as Termux. AppleDouble sidecars are
+/// folded in or removed (`merge_appledouble_files`). Returns whether the archive holds one.
 ///
 /// Without `try_hard_links`, every hard link is written as a copy, which lets tests run that
 /// fallback on a filesystem that allows links.
@@ -3419,6 +3416,11 @@ fn unpack_tar<R: Read>(
                     )
                 })?,
         );
+    }
+    // While every directory is still writable: finishing gives directories their archived
+    // modes, and a sidecar in a read-only one could no longer be removed.
+    if saw_appledouble {
+        merge_appledouble_files(dest)?;
     }
     unpacker.finish()?;
     Ok(saw_appledouble)

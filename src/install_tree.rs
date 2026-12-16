@@ -9,8 +9,9 @@
 //! The digest is the sha256 of a list of records, one per file,
 //! directory and symlink under the install directory, sorted by path:
 //!
-//! - a file: `f`, its path, `x` when it is executable or `-`, the sha256 of its
-//!   contents;
+//! - a file: `f`, its path, three characters that say whether its owner, its
+//!   group and everyone else may execute it (`x`) or not (`-`), the sha256 of
+//!   its contents;
 //! - a symlink: `l`, its path, its target; an absolute target inside the
 //!   install directory is resolved and written relative to the link, as
 //!   publishing a system install writes it, and any other is kept as it is;
@@ -257,7 +258,7 @@ fn collect(dir: &Path, roots: &[&Path], root: &Path, records: &mut Vec<Record>) 
             records.push((name, b"d".to_vec()));
         } else if file_type.is_file() {
             let mut record = b"f".to_vec();
-            record.push(if is_executable(&meta) { b'x' } else { b'-' });
+            record.extend(execute_bits(&meta));
             record.push(0);
             record.extend(crate::hash::file_hash_sha256(&path, None)?.as_bytes());
             records.push((name, record));
@@ -326,6 +327,25 @@ fn is_executable(meta: &std::fs::Metadata) -> bool {
 #[cfg(not(unix))]
 fn is_executable(_meta: &std::fs::Metadata) -> bool {
     false
+}
+
+/// Who may execute a file: its owner, its group and everyone else, each `x` or
+/// `-`. Each bit counts, not only whether any is set: a restore that keeps one
+/// but drops the owner's leaves a binary its owner cannot run. Unpacking sets
+/// these bits from the archive, or all three, never through the umask, so
+/// every host records the same.
+fn execute_bits(meta: &std::fs::Metadata) -> [u8; 3] {
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode()
+    };
+    #[cfg(not(unix))]
+    let mode = {
+        let _ = meta;
+        0
+    };
+    [0o100, 0o010, 0o001].map(|bit| if mode & bit != 0 { b'x' } else { b'-' })
 }
 
 /// A directory for unpacking artifacts in, removed when dropped.
@@ -401,6 +421,9 @@ mod tests {
         let changes: &[fn(&Path)] = &[
             |root| write(&root.join("bin/tool"), "#!/bin/sh\necho pwned\n", 0o755),
             |root| write(&root.join("share/doc.txt"), "doc", 0o755),
+            // Each execute bit counts: here the owner's is gone.
+            |root| write(&root.join("bin/tool"), "#!/bin/sh\n", 0o655),
+            |root| write(&root.join("bin/tool"), "#!/bin/sh\n", 0o754),
             |root| write(&root.join("bin/sha256sum"), "#!/bin/sh\n", 0o755),
             |root| {
                 std::fs::remove_file(root.join("bin/alias")).unwrap();
