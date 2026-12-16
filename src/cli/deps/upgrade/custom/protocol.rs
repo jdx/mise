@@ -1,10 +1,11 @@
 //! The provider owns ecosystem-specific resolution. Mise decides which
 //! proposed changes reach apply. A file-backed stdin avoids a pipe deadlock
 //! with commands which emit diagnostics before reading the request.
+use crate::cmd::CmdLineRunner;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Seek;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use eyre::{Result, WrapErr, bail};
 use jiff::Timestamp;
@@ -89,40 +90,27 @@ pub(super) struct Runner<'a> {
     pub remove: &'a BTreeSet<String>,
 }
 
-fn command(cmd: &DepsCommand) -> Command {
-    #[cfg(windows)]
-    if cmd.inline
-        && let Some((body, flags)) = cmd.args.split_last()
-        && let Some(command) = crate::path::cmd_verbatim_command(&cmd.program, flags, body)
-    {
-        return command;
-    }
-    let mut command = Command::new(&cmd.program);
-    command.args(&cmd.args);
-    command
-}
-
 impl Runner<'_> {
-    fn invoke(&self, cmd: &DepsCommand, input: &Request<'_>) -> Result<Vec<u8>> {
+    fn invoke(&self, cmd: &DepsCommand, input: &Request<'_>, stdout: Stdio) -> Result<()> {
         let mut stdin = tempfile::tempfile()?;
         serde_json::to_writer(&mut stdin, input)?;
         stdin.rewind()?;
-        let mut child = command(cmd);
-        for key in self.remove {
-            child.env_remove(key);
+        let mut child = CmdLineRunner::new(&cmd.program).never_raw();
+        if let Some((body, flags)) = cmd.args.split_last() {
+            child = child.cmd_body_args(flags, body);
         }
-        let output = child
+        for key in self.remove {
+            child = child.env_remove(key);
+        }
+        child
             .current_dir(self.work)
             .envs(self.env)
             .envs(&cmd.env)
             .stdin(stdin)
+            .stdout(stdout)
             .stderr(Stdio::inherit())
-            .output()
-            .wrap_err_with(|| format!("running {}", cmd.description))?;
-        if !output.status.success() {
-            bail!("{} failed with {}", cmd.description, output.status);
-        }
-        Ok(output.stdout)
+            .execute()
+            .wrap_err_with(|| format!("running {}", cmd.description))
     }
 
     pub(super) fn run(
@@ -158,8 +146,12 @@ impl Runner<'_> {
             work: temp.path(),
             ..*self
         };
-        let output = planner.invoke(plan, &request)?;
-        let changes = serde_json::from_slice(&output)
+        // A background process may inherit stdout. Wait only for the
+        // planner's exit, without waiting for descendants to close a pipe.
+        let mut output = tempfile::tempfile()?;
+        planner.invoke(plan, &request, output.try_clone()?.into())?;
+        output.rewind()?;
+        let changes = serde_json::from_reader(output)
             .wrap_err_with(|| format!("invalid upgrade plan from {}", provider.name))?;
         request.select(changes)?;
         if options.json {
@@ -178,7 +170,7 @@ impl Runner<'_> {
         if dry_run || request.changes.is_empty() {
             return Ok(false);
         }
-        self.invoke(apply, &request)?;
+        self.invoke(apply, &request, Stdio::inherit())?;
         Ok(true)
     }
 }
