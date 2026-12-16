@@ -196,6 +196,8 @@ struct Candidates {
 }
 
 /// The dependency graph sidecar directories of the lockfiles among `paths`.
+/// One reached through a symlink, which can lead out of the checkout, is left
+/// out: mise writes no graphs there, so there is nothing to commit or restore.
 fn sidecar_dirs(paths: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
     paths
         .iter()
@@ -203,7 +205,7 @@ fn sidecar_dirs(paths: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
             p.file_name()
                 .is_some_and(|name| is_lockfile_name(&name.to_string_lossy()))
         })
-        .filter_map(|p| crate::lockfile::sidecar_dir_for(p).ok())
+        .filter_map(|p| crate::lockfile::contained_sidecar_dir_for(p).ok().flatten())
         .map(|dir| canonical(&dir))
         .unique()
         .collect()
@@ -2141,6 +2143,27 @@ mod tests {
         let removed = tmp.path().join("locks/npm-cowsay/1.6.0/aube-lock.yaml");
         assert!(!Candidates::new(&known, &[]).contains(&removed));
         assert!(Candidates::new(&known, std::slice::from_ref(&before)).contains(&removed));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_dirs_leave_out_a_linked_directory() {
+        // `.mise` links out of the checkout. mise writes no graphs through it,
+        // so the upgrade neither commits nor snapshots and restores its target.
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(outside.join("locks")).unwrap();
+        let lockfile = project.join("mise.lock");
+        std::fs::write(&lockfile, "").unwrap();
+        let known = BTreeSet::from([lockfile]);
+        assert_eq!(
+            sidecar_dirs(&known),
+            vec![canonical(&project).join(".mise/locks")]
+        );
+        std::os::unix::fs::symlink(&outside, project.join(".mise")).unwrap();
+        assert_eq!(sidecar_dirs(&known), Vec::<PathBuf>::new());
     }
 
     #[cfg(unix)]

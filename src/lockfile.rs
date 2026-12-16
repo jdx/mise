@@ -1298,17 +1298,31 @@ fn migrated_sidecar_dir(source: &Path) -> Option<PathBuf> {
 /// Where mise keeps the sidecars of a lockfile. A symlinked lockfile keeps
 /// them beside its target, as [`Lockfile::read`] does.
 pub fn sidecar_dir_for(lockfile: &Path) -> Result<PathBuf> {
+    Ok(sidecar_dir_and_link(lockfile)?.0)
+}
+
+/// [`sidecar_dir_for`], or `None` when the directory is reached through a
+/// symlink below the lockfile's directory. mise neither reads nor writes
+/// graphs through such a link, so nothing there belongs to the lockfile.
+pub fn contained_sidecar_dir_for(lockfile: &Path) -> Result<Option<PathBuf>> {
+    let (root, linked) = sidecar_dir_and_link(lockfile)?;
+    Ok((!linked).then_some(root))
+}
+
+fn sidecar_dir_and_link(lockfile: &Path) -> Result<(PathBuf, bool)> {
     let target = if lockfile.is_symlink() {
         fs::canonicalize(lockfile)?
     } else {
         lockfile.to_path_buf()
     };
     let root = recorded_sidecar_dir(&target);
-    Ok(if root.is_absolute() {
+    let linked = symlink_below(target.parent().unwrap_or(Path::new(".")), &root).is_some();
+    let root = if root.is_absolute() {
         root
     } else {
         env::current_dir()?.join(root)
-    })
+    };
+    Ok((root, linked))
 }
 
 impl Default for Lockfile {

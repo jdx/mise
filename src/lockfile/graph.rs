@@ -325,19 +325,16 @@ fn layout_root(lockfile: &Path, layout: &str) -> PathBuf {
 /// repo that is locked there as a project. When the recorded graphs are in
 /// another layout mise writes for this lockfile, that layout stays, so using
 /// the lockfile in the other mode does not move its graphs. A layout that
-/// another lockfile uses by default is not kept, and neither is one reached
-/// through a symlink, which mise neither reads nor writes graphs through.
+/// another lockfile uses by default is not kept.
 pub(crate) fn recorded_sidecar_root<'a>(
     lockfile: &Path,
     recorded: impl IntoIterator<Item = &'a Path>,
 ) -> PathBuf {
     let root = sidecar_root(lockfile);
-    let dir = lockfile.parent().unwrap_or(Path::new("."));
     // Graphs in a directory another lockfile uses by default are moved, so
     // they say nothing about which layout to keep.
     recorded_layout(lockfile, recorded, |layout| {
-        *layout == root
-            || (!kept_by_another(lockfile, layout) && symlink_below(dir, layout).is_none())
+        *layout == root || !kept_by_another(lockfile, layout)
     })
     .unwrap_or(root)
 }
@@ -1142,30 +1139,6 @@ mod tests {
         assert_eq!(
             recorded_sidecar_root(&lockfile, [recorded.as_path(), kept.as_path()]),
             dir.join("mise/locks")
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn recorded_layout_is_not_kept_through_a_symlink() {
-        // `.config/mise/mise.lock` records graphs in `.mise/locks/`, but
-        // `.mise` links out of the directory. Graphs are never read or written
-        // through such a link, so the default `locks/` is used instead.
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("project/.config/mise");
-        let outside = tmp.path().join("outside");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::create_dir_all(outside.join("locks")).unwrap();
-        let lockfile = dir.join("mise.lock");
-        let recorded = dir.join(".mise/locks/a/1");
-        assert_eq!(
-            recorded_sidecar_root(&lockfile, [recorded.as_path()]),
-            dir.join(".mise/locks")
-        );
-        std::os::unix::fs::symlink(&outside, dir.join(".mise")).unwrap();
-        assert_eq!(
-            recorded_sidecar_root(&lockfile, [recorded.as_path()]),
-            dir.join("locks")
         );
     }
 
