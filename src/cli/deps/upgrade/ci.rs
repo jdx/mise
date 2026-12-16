@@ -43,7 +43,7 @@ fn workflow(path: &Path) -> bool {
         )
 }
 
-fn files(root: &Path) -> impl Iterator<Item = Result<PathBuf>> + '_ {
+fn files(root: &Path, actions: bool) -> impl Iterator<Item = Result<PathBuf>> + '_ {
     ignore::WalkBuilder::new(root)
         .hidden(false)
         .filter_entry(|entry| {
@@ -56,7 +56,7 @@ fn files(root: &Path) -> impl Iterator<Item = Result<PathBuf>> + '_ {
         })
         .build()
         .filter_map(move |entry| match entry {
-            Ok(entry) if entry.file_type()?.is_symlink() => {
+            Ok(entry) if actions && entry.file_type()?.is_symlink() => {
                 let path = entry.path().strip_prefix(root).expect("walked below root");
                 if (path == Path::new(".github") || path == Path::new(".github/workflows"))
                     || workflow(path)

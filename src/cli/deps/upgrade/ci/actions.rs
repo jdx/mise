@@ -90,7 +90,7 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         cmd
     };
     let mut inputs = Vec::new();
-    for path in files(root) {
+    for path in files(root, true) {
         let path = path?;
         let config = matches!(
             path.to_str(),
