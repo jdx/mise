@@ -998,12 +998,18 @@ impl Builder {
                 // A reused npm layer of a tool installed here has the PATH the
                 // backend gives (`npm_layer_reusable`); one that isn't installed
                 // here can only be judged by its cached PATH.
-                let cached_entries =
-                    if backend.get_type() == BackendType::Npm && !tv.install_path().is_dir() {
-                        uninstalled_npm_path_entries(cached_entries, &in_image_tool_root)
-                    } else {
-                        cached_entries
-                    };
+                let cached_entries = if backend.get_type() == BackendType::Npm
+                    && !tv.install_path().is_dir()
+                    && self
+                        .opts
+                        .reuse_from
+                        .as_ref()
+                        .is_some_and(image_predates_npm_path_fix)
+                {
+                    uninstalled_npm_path_entries(cached_entries, &in_image_tool_root)
+                } else {
+                    cached_entries
+                };
                 if !cached_entries.is_empty() {
                     path_entries.extend(cached_entries);
                     continue;
@@ -1912,14 +1918,34 @@ fn in_image_path_entry(in_image_tool_root: &str, rel: &std::path::Path) -> Strin
         })
 }
 
-/// The PATH entries of a reused npm layer whose tool isn't installed here, so
-/// only its cached PATH says what it holds. An older mise listed a bun global
-/// install's `node_modules/.bin`, which holds every dependency's executables,
-/// next to its `bin/`. No other package manager mise installs with leaves both,
-/// so `bin/` alone is kept when both are listed. (A `mise link`ed project with
-/// both directories loses `node_modules/.bin` this way; pushing from a host
-/// where it is installed keeps both.) A bun layer with no `bin/` lists only
-/// `node_modules/.bin`, like an embedded aube layer, and keeps it.
+/// The first mise release that stopped putting a bun install's
+/// `node_modules/.bin` on PATH.
+const NPM_PATH_FIX_VERSION: &str = "2026.12.11";
+
+/// Whether the cache image was built by a mise that put a bun install's
+/// `node_modules/.bin` on PATH, going by its `dev.mise.version` label. An
+/// image without the label counts as older.
+fn image_predates_npm_path_fix(remote: &registry::RemoteImage) -> bool {
+    remove_by!("2027.12.0", "oci-npm-path-before-bun-fix");
+    remote
+        .config
+        .get("config")
+        .and_then(|config| config.get("Labels"))
+        .and_then(|labels| labels.get("dev.mise.version"))
+        .and_then(|version| version.as_str())
+        .is_none_or(|version| crate::version::version_lt(version, NPM_PATH_FIX_VERSION))
+}
+
+/// The PATH entries of a reused npm layer whose tool isn't installed here, in
+/// an image built before `NPM_PATH_FIX_VERSION`, so only its cached PATH says
+/// what it holds. Those versions listed a bun global install's
+/// `node_modules/.bin`, which holds every dependency's executables, next to
+/// its `bin/`. No other package manager mise installs with leaves both, so
+/// `bin/` alone is kept when both are listed. (A `mise link`ed project with
+/// both directories in such an image loses `node_modules/.bin` this way;
+/// pushing from a host where it is installed keeps both.) A bun layer with no
+/// `bin/` lists only `node_modules/.bin`, like an embedded aube layer, and
+/// keeps it.
 fn uninstalled_npm_path_entries(entries: Vec<String>, tool_root: &str) -> Vec<String> {
     let bin_dir = format!("{tool_root}/bin");
     if entries.contains(&bin_dir) && entries.contains(&format!("{tool_root}/node_modules/.bin")) {
@@ -2472,6 +2498,31 @@ mod tests {
             in_image_path_entry(root, &PathBuf::from("node_modules").join(".bin")),
             format!("{root}/node_modules/.bin")
         );
+    }
+
+    #[test]
+    fn images_before_the_npm_path_fix_are_recognized() {
+        let remote = |labels: serde_json::Value| registry::RemoteImage {
+            manifest: ImageManifest {
+                schema_version: 2,
+                media_type: manifest::MEDIA_TYPE_OCI_MANIFEST.to_string(),
+                config: layer(&[], "sha256:cfg"),
+                layers: vec![],
+                annotations: Default::default(),
+            },
+            diff_ids: vec![],
+            config: serde_json::json!({"config": {"Labels": labels}}),
+        };
+        assert!(image_predates_npm_path_fix(&remote(
+            serde_json::json!({"dev.mise.version": "2026.12.10"})
+        )));
+        assert!(image_predates_npm_path_fix(&remote(serde_json::json!({}))));
+        assert!(!image_predates_npm_path_fix(&remote(
+            serde_json::json!({"dev.mise.version": NPM_PATH_FIX_VERSION})
+        )));
+        assert!(!image_predates_npm_path_fix(&remote(
+            serde_json::json!({"dev.mise.version": "2027.1.0"})
+        )));
     }
 
     #[test]

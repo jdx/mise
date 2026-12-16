@@ -62,6 +62,7 @@ argon2_bin="$(echo "$v1_path" | tr ':' '\n' | grep 'npm-argon2/0.44.0/bin$')"
 argon2_root="${argon2_bin%/bin}"
 mise x crane@latest -- crane mutate --insecure \
   --env "PATH=$argon2_root/node_modules/.bin:$v1_path" \
+  --label dev.mise.version=2026.12.10 \
   -t "$REGISTRY/e2e/npm:old" "$REGISTRY/e2e/npm:v1" >/dev/null
 old_path="$(image_path "$REGISTRY/e2e/npm:old")"
 assert_contains "echo $old_path" "node_modules"
@@ -81,3 +82,14 @@ assert_contains "mise oci push --from scratch --no-mise --cache-from $REGISTRY/e
 v4_path="$(image_path "$REGISTRY/e2e/npm:v4")"
 assert_not_contains "echo $v4_path" "node_modules"
 assert_contains "echo $v4_path" "npm-argon2/0.44.0/bin"
+
+# An image built after the fix that lists both directories (a `mise link`ed
+# project's layout) keeps both.
+mise x crane@latest -- crane mutate --insecure \
+  --env "PATH=$argon2_root/node_modules/.bin:$v1_path" \
+  --label dev.mise.version=2026.12.11 \
+  -t "$REGISTRY/e2e/npm:linked" "$REGISTRY/e2e/npm:v1" >/dev/null
+assert_contains "mise oci push --from scratch --no-mise --cache-from $REGISTRY/e2e/npm:linked $REGISTRY/e2e/npm:v5" \
+  "2 tool layer(s) reused from previous image"
+v5_path="$(image_path "$REGISTRY/e2e/npm:v5")"
+assert_contains "echo $v5_path" "npm-argon2/0.44.0/node_modules/.bin"
