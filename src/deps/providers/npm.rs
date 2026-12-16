@@ -7,7 +7,7 @@ use crate::deps::{DepsCommand, DepsProvider, DepsProviderApplicability};
 
 use super::ProviderBase;
 
-/// Deps provider for npm
+/// Deps provider for npm (package-lock.json)
 #[derive(Debug)]
 pub(crate) struct NpmDepsProvider {
     base: ProviderBase,
@@ -19,16 +19,6 @@ impl NpmDepsProvider {
             base: ProviderBase::new("npm", project_root, config),
         }
     }
-
-    fn lockfile(&self) -> PathBuf {
-        let root = self.base.config_root();
-        let shrinkwrap = root.join("npm-shrinkwrap.json");
-        if shrinkwrap.is_file() {
-            shrinkwrap
-        } else {
-            root.join("package-lock.json")
-        }
-    }
 }
 
 impl DepsProvider for NpmDepsProvider {
@@ -37,9 +27,10 @@ impl DepsProvider for NpmDepsProvider {
     }
 
     fn sources(&self) -> Vec<PathBuf> {
+        let root = self.base.config_root();
         self.base.sources(vec![
-            self.lockfile(),
-            self.base.config_root().join("package.json"),
+            root.join("package-lock.json"),
+            root.join("package.json"),
         ])
     }
 
@@ -54,7 +45,7 @@ impl DepsProvider for NpmDepsProvider {
     }
 
     fn applicability(&self) -> DepsProviderApplicability {
-        DepsProviderApplicability::require_file(&self.lockfile())
+        DepsProviderApplicability::require_file(&self.base.config_root().join("package-lock.json"))
     }
 
     fn add_command(&self, packages: &[&str], dev: bool) -> Result<DepsCommand> {

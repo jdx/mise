@@ -6679,6 +6679,9 @@ Looks for each manifest and lockfile together in the current directory.
 Cargo and uv run in the mise environment. The npm provider uses embedded
 aube for npm, pnpm, Bun, Yarn and aube lockfiles. No external JavaScript
 package manager is required. This does not install packages or upgrade tools.
+
+Aube writes npm v3 and pnpm v9 lockfiles. Updating an older lockfile can
+make it unreadable by older clients such as npm 6.
 """#
         flag "-n --dry-run" help="List the commands without running them"
         flag "-h --help" help="Print help" action=help builtin=#true

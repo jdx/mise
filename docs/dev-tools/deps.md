@@ -72,7 +72,7 @@ command:
 
 | Provider        | Sources                                                                                                           | Tracked output                   | Default command                                                  |
 | --------------- | ----------------------------------------------------------------------------------------------------------------- | -------------------------------- | ---------------------------------------------------------------- |
-| `npm`           | `package.json`, `npm-shrinkwrap.json` or `package-lock.json`                                                      | `node_modules/`                  | `npm install`                                                    |
+| `npm`           | `package.json`, `package-lock.json`                                                                               | `node_modules/`                  | `npm install`                                                    |
 | `yarn`          | `package.json`, `yarn.lock`                                                                                       | `node_modules/`                  | `yarn install`                                                   |
 | `pnpm`          | `package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`, workspace members' `package.json`                        | `node_modules/`                  | `pnpm install`                                                   |
 | `bun`           | `package.json`, `bun.lock` or `bun.lockb`                                                                         | `node_modules/`                  | `bun install`                                                    |
@@ -399,10 +399,13 @@ first existing lockfile in this order and leaves any others alone.
 5. `npm-shrinkwrap.json`
 6. `package-lock.json`
 
-At a workspace root, the update includes dependencies of both the root and
-its members. It disables lifecycle scripts and pnpmfile hooks and leaves
+A shared workspace lockfile includes dependencies of the root and its members.
+With `shared-workspace-lockfile=false`, run the command in each project that
+owns a lockfile. The update disables lifecycle scripts and pnpmfile hooks and leaves
 `package.json` and `node_modules` alone. Aube writes npm lockfile version 3
-and pnpm lockfile version 9, so older files can change format.
+and pnpm lockfile version 9, so older files can change format. Check that
+your clients support the new format before committing it. For example, npm 6
+cannot install from an npm v3 lockfile.
 
 ```sh
 mise deps upgrade --dry-run  # preview matching updates

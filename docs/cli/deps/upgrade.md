@@ -16,6 +16,9 @@ Cargo and uv run in the mise environment. The npm provider uses embedded
 aube for npm, pnpm, Bun, Yarn and aube lockfiles. No external JavaScript
 package manager is required. This does not install packages or upgrade tools.
 
+Aube writes npm v3 and pnpm v9 lockfiles. Updating an older lockfile can
+make it unreadable by older clients such as npm 6.
+
 ## Arguments
 - **`[PROVIDER]`** — Update only this provider's lockfile
 

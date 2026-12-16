@@ -14,6 +14,9 @@ use crate::toolset::ToolsetBuilder;
 /// Cargo and uv run in the mise environment. The npm provider uses embedded
 /// aube for npm, pnpm, Bun, Yarn and aube lockfiles. No external JavaScript
 /// package manager is required. This does not install packages or upgrade tools.
+///
+/// Aube writes npm v3 and pnpm v9 lockfiles. Updating an older lockfile can
+/// make it unreadable by older clients such as npm 6.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
@@ -52,20 +55,20 @@ pub(in crate::cli) struct ProjectLock {
 impl ProjectLock {
     // A workspace member may still have a standalone lockfile. Running the
     // manager there would update a different file, outside the PR snapshot.
-    fn check_workspace(
+    fn workspace_command(
         &self,
         env: &BTreeMap<String, String>,
         remove: &BTreeSet<String>,
-    ) -> Result<()> {
+    ) -> Result<DepsCommand> {
         let root = self.manifest.parent().expect("absolute manifest path");
-        let cmd = &self.command;
-        let query = |args: &[&str]| -> Result<PathBuf> {
+        let mut cmd = self.command.clone();
+        let query = |dir: &Path, args: &[&str]| -> Result<String> {
             let mut probe = Command::new(&cmd.program);
             for key in remove {
                 probe.env_remove(key);
             }
             let output = probe
-                .current_dir(root)
+                .current_dir(dir)
                 .envs(env)
                 .envs(&cmd.env)
                 .args(args)
@@ -79,17 +82,20 @@ impl ProjectLock {
                     String::from_utf8_lossy(&output.stderr).trim()
                 );
             }
-            let path = String::from_utf8(output.stdout)?;
-            Ok(PathBuf::from(path.trim_end_matches(['\r', '\n'])))
+            Ok(String::from_utf8(output.stdout)?
+                .trim_end_matches(['\r', '\n'])
+                .to_owned())
         };
         let owner = match self.provider {
             "cargo" => {
-                let mut manifest =
-                    query(&["locate-project", "--workspace", "--message-format", "plain"])?;
+                let mut manifest = PathBuf::from(query(
+                    root,
+                    &["locate-project", "--workspace", "--message-format", "plain"],
+                )?);
                 manifest.pop();
                 manifest
             }
-            "uv" => query(&["workspace", "dir"])?,
+            "uv" => PathBuf::from(query(root, &["workspace", "dir"])?),
             "npm" => {
                 // An ancestor workspace only owns projects selected by its
                 // member globs. A nonmember has its own independent lockfile.
@@ -97,10 +103,37 @@ impl ProjectLock {
                     .ancestors()
                     .find(|dir| aube::embed::is_workspace_project_root(dir))
                 else {
-                    return Ok(());
+                    return Ok(cmd);
                 };
-                if workspace == root || !aube_members(workspace)?.contains(&root.canonicalize()?) {
-                    return Ok(());
+                let member =
+                    workspace == root || aube_members(workspace)?.contains(&root.canonicalize()?);
+                // `aube config get` merges file settings at the workspace
+                // root. The update command also applies environment overrides.
+                let shared = member
+                    && shared_workspace_lockfile(env, remove, || {
+                        query(
+                            workspace,
+                            &[
+                                aube::embed::CLI_TRAMPOLINE_ARG,
+                                "config",
+                                "get",
+                                "shared-workspace-lockfile",
+                            ],
+                        )
+                    })?;
+                // Aube chains an install after updating. In a per-project
+                // layout both steps must stay inside the selected project.
+                let flag = if shared {
+                    cmd.env
+                        .insert("AUBE_SHARED_WORKSPACE_LOCKFILE".into(), "true".into());
+                    "--recursive"
+                } else {
+                    "--ignore-workspace"
+                };
+                cmd.args.push(flag.into());
+                cmd.description.push_str(&format!(" {flag}"));
+                if !shared {
+                    return Ok(cmd);
                 }
                 workspace.to_owned()
             }
@@ -113,7 +146,7 @@ impl ProjectLock {
                 owner.display()
             );
         }
-        Ok(())
+        Ok(cmd)
     }
 
     // An earlier command (including a tool install) can replace either file
@@ -132,6 +165,34 @@ impl ProjectLock {
         }
         Ok(())
     }
+}
+
+fn shared_workspace_lockfile(
+    env: &BTreeMap<String, String>,
+    remove: &BTreeSet<String>,
+    from_files: impl FnOnce() -> Result<String>,
+) -> Result<bool> {
+    let parse = |s: &str| match s.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    };
+    // Match the alias priority of aube-settings in the child environment.
+    let setting = [
+        "AUBE_SHARED_WORKSPACE_LOCKFILE",
+        "NPM_CONFIG_SHARED_WORKSPACE_LOCKFILE",
+        "npm_config_shared_workspace_lockfile",
+    ]
+    .iter()
+    .find_map(|&key| {
+        env.get(key)
+            .cloned()
+            .or_else(|| std::env::var(key).ok().filter(|_| !remove.contains(key)))
+    });
+    if let Some(value) = setting.as_deref().and_then(parse) {
+        return Ok(value);
+    }
+    Ok(parse(&from_files()?).unwrap_or(true))
 }
 
 fn aube_members(root: &Path) -> Result<Vec<PathBuf>> {
@@ -222,11 +283,6 @@ pub(in crate::cli) fn discover(only: Option<&str>) -> Result<Vec<ProjectLock>> {
             env.insert("AUBE_DEFAULT_LOCKFILE".into(), lock_name.into());
             env.insert("AUBE_LOCKFILE_DIR".into(), ".".into());
             env.insert("AUBE_GIT_BRANCH_LOCKFILE".into(), "false".into());
-            if aube::embed::is_workspace_project_root(&cwd) {
-                // Update members in the selected root lockfile only.
-                env.insert("AUBE_SHARED_WORKSPACE_LOCKFILE".into(), "true".into());
-                args.push("--recursive".into());
-            }
             let description = format!("aube {} (embedded, {lock_name})", args.join(" "));
             args.insert(0, aube::embed::CLI_TRAMPOLINE_ARG.to_string());
             let exe = std::env::current_exe()?
@@ -275,10 +331,9 @@ pub(in crate::cli) async fn update(locks: &[ProjectLock], dry_run: bool) -> Resu
     let (env, remove) = ts.env_with_path_and_removals(&config).await?;
     for lock in locks {
         lock.check_files()?;
-        lock.check_workspace(&env, &remove)?;
-        let cmd = &lock.command;
+        let cmd = lock.workspace_command(&env, &remove)?;
         info!("running {}", cmd.description);
-        DepsEngine::execute_command(cmd, &env, &remove, None, None, None).wrap_err_with(|| {
+        DepsEngine::execute_command(&cmd, &env, &remove, None, None, None).wrap_err_with(|| {
             format!(
                 "updating {} with {}",
                 lock.lockfile.display(),

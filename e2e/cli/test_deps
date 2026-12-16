@@ -28,16 +28,9 @@ assert_contains "mise deps --list" "status: active"
 assert_contains "mise deps --list" "package-lock.json"
 assert_contains "mise deps --list" "node_modules"
 
-# npm gives shrinkwrap precedence even when both lockfiles exist.
-cp package-lock.json npm-shrinkwrap.json
-assert_contains "mise deps --list" "npm-shrinkwrap.json"
-assert_not_contains "mise deps --list" "package-lock.json"
-rm package-lock.json
-assert_contains "mise deps --list" "status: active"
-
 # Explicitly configured providers remain visible when their applicability file
 # is missing, but explain why they cannot run.
-rm npm-shrinkwrap.json
+rm package-lock.json
 assert_contains "mise deps --list" "status: inactive (missing package-lock.json)"
 assert_fail "mise deps npm --explain" "is inactive: missing package-lock.json"
 assert_fail "mise deps npm" "is inactive: missing package-lock.json"

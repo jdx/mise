@@ -61,13 +61,25 @@ assert_contains "cat aube-lock.yaml" "lockfileVersion"
 
 echo '{"workspaces":["child","../siblings/*"]}' >package.json
 mkdir child
-touch child/package.json child/aube-lock.yaml
+echo '{"name":"child","version":"1.0.0"}' >child/package.json
+touch child/aube-lock.yaml
 assert_fail_contains "mise --cd child deps upgrade npm" "workspace root"
+cp aube-lock.yaml parent-lock
+echo 'shared-workspace-lockfile=false' >.npmrc
+assert_fail_contains "AUBE_SHARED_WORKSPACE_LOCKFILE=true mise --cd child deps upgrade npm" "workspace root"
+mise --cd child deps upgrade npm
+assert_contains "cat child/aube-lock.yaml" "lockfileVersion"
+assert_empty "cmp parent-lock aube-lock.yaml"
+rm .npmrc
+assert_fail_contains "mise --cd child deps upgrade npm" "workspace root"
+npm_config_shared_workspace_lockfile=false mise --cd child deps upgrade npm
+assert_empty "cmp parent-lock aube-lock.yaml"
 mkdir standalone
 echo '{"name":"standalone"}' >standalone/package.json
 touch standalone/aube-lock.yaml
 mise --cd standalone deps upgrade npm
 assert_contains "cat standalone/aube-lock.yaml" "lockfileVersion"
+assert_empty "cmp parent-lock aube-lock.yaml"
 
 # A competing lockfile must not redirect an upgrade. Embedded aube uses
 # the npm format in place and never calls either package manager on PATH.
@@ -160,7 +172,7 @@ cat >ws/package-lock.json <<'JSON'
   }
 }
 JSON
-AUBE_SHARED_WORKSPACE_LOCKFILE=false mise --cd ws deps upgrade npm
+mise --cd ws deps upgrade npm
 assert "jq -r '.packages[\"node_modules/mise-upgrade-dep\"].version' ws/package-lock.json" "2.0.0"
 assert "jq -r '.packages[\"packages/local/node_modules/mise-upgrade-fixture\"].version' ws/package-lock.json" "2.0.0"
 assert_empty "cmp root-manifest ws/package.json"
