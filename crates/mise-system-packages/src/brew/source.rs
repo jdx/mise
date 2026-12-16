@@ -1300,7 +1300,7 @@ end
         let shim = tmp.path().join("shim.rb");
         let buildpath = tmp.path().join("build");
         // the wrappers must take the paths literally
-        let prefix = tmp.path().join("pre $cash}x");
+        let prefix = tmp.path().join("pre $cash}x's");
         let cellar = prefix.join("Cellar");
         mise_util::file::create_dir_all(&buildpath)?;
         mise_util::file::write(&shim, SHIM_RB)?;

@@ -325,7 +325,7 @@ end
 class MiseLiteralPath < String; end
 
 # Escapes `text` for use between double quotes in bash.
-def mise_bash_escape(text, special = /[\\"$`]/) = text.to_s.gsub(special) { |char| "\\#{char}" }
+def mise_bash_escape(text) = text.to_s.gsub(/[\\"$`]/) { |char| "\\#{char}" }
 
 # Pathname extensions mirroring brew's
 class Pathname
@@ -911,8 +911,10 @@ module Language
     def self.java_home_env(version = nil) = { JAVA_HOME: MiseLiteralPath.new(java_home(version).to_s) }
 
     def self.overridable_java_home_env(version = nil)
-      # a bare `}` would end the expansion early
-      home = mise_bash_escape(java_home(version), /[\\"$`}]/)
+      # Inside `"${JAVA_HOME:-...}"` a `}` ends the expansion and a `'` opens a
+      # quote, and macOS's bash 3.2 keeps the backslash of `\}`, so print both.
+      home = mise_bash_escape(java_home(version))
+        .gsub(/[}']/) { |char| format("$(printf \\\\%03o)", char.ord) }
       { JAVA_HOME: "${JAVA_HOME:-#{home}}" }
     end
   end
