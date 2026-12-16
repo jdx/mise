@@ -2337,11 +2337,20 @@ impl Target {
 
     /// Whether listing `group` may find a skill whose entry a withheld
     /// declaration, of this run or of another project, shares: one of the
-    /// same repository, `ref` and `version`, in the group's directory.
-    fn may_share_withheld(&self, group: &Declaration, config_files: &ConfigMap) -> bool {
+    /// same repository, `ref` and `version`, in the group's directory under
+    /// the name the group would give it. A project's own declaration of the
+    /// name takes it from the project's groups (see
+    /// [`Self::keep_withheld_own`]), so shares nothing with them.
+    fn may_share_withheld(
+        &self,
+        group: &Declaration,
+        config_files: &ConfigMap,
+        by_project: bool,
+    ) -> bool {
         let Some(dir) = group.group_dir() else {
             return false;
         };
+        let project = |path: &Path| by_project.then(|| config_root(path));
         let writers = self
             .writers
             .iter()
@@ -2349,12 +2358,15 @@ impl Target {
         self.withheld.iter().chain(writers).any(|d| {
             let path = d.path();
             // only a directory's own children can be its skills
-            let parent = path.rsplit_once('/').map(|(parent, _)| parent);
-            d.decl.source == group.decl.source
+            let (parent, name) = path.rsplit_once('/').unwrap_or((skills::ROOT_PATH, &path));
+            let own =
+                d.member.is_none() && !d.is_group() && project(&d.config) == project(&group.config);
+            !own && d.decl.source == group.decl.source
                 && d.decl.git_ref == group.decl.git_ref
                 && d.decl.version == group.decl.version
                 && path != skills::ROOT_PATH
-                && parent.unwrap_or(skills::ROOT_PATH) == dir
+                && parent == dir
+                && d.name == name
         })
     }
 
@@ -2701,16 +2713,23 @@ pub fn check_declared(
             );
             continue;
         }
+        // listing a group may find a skill that shares a withheld entry, and
+        // a lock in safe mode then leaves every skill of the lockfile as it is
+        let shared = is_shared(config, &target.lockfile);
+        if let Some(group) = target.distinct().find(|d| {
+            d.is_group()
+                && d.members().is_none()
+                && target.may_share_withheld(d, config_files, shared)
+        }) {
+            warn!(
+                "not checking skills in {}: safe mode (MISE_SAFE=1) is on and skills {} may share an entry with a skill held back",
+                display_path(&target.lockfile),
+                group.name
+            );
+            continue;
+        }
         let lockfile = display_path(&target.lockfile);
         for declaration in target.distinct() {
-            // listing a group may find a skill that shares a withheld entry,
-            // which a lock in safe mode then leaves as it is
-            if declaration.is_group()
-                && declaration.members().is_none()
-                && target.may_share_withheld(declaration, config_files)
-            {
-                continue;
-            }
             // only what a locked install there would refuse, as for tools
             let enforced = declaration.in_locked_scope
                 || lockfile::locked_by_tool_config(

@@ -105,3 +105,23 @@ assert_contains "MISE_SAFE=1 mise lock 2>&1" "not locking skill registry-submiss
 assert_contains "cat mise.lock" "[[skills.mise]]"
 assert_contains "cat mise.lock" "[[skills.pr-description]]"
 assert_not_contains "cat mise.lock" "[[skills.registry-submission]]"
+
+# nor does one in the group's directory that the project declares on its own,
+# with a patch outside the project: the group is still checked and locked
+cat >mise.toml <<EOF2
+[skills.mise]
+source = "github:jdx/mise"
+path = ".agents/skills/*"
+ref = "$sha"
+
+[skills.registry-submission]
+source = "github:jdx/mise"
+path = ".agents/skills/registry-submission"
+ref = "$sha"
+patches = ["../outside.patch"]
+EOF2
+rm mise.lock
+assert_fail "MISE_LOCKED=1 MISE_SAFE=1 mise lock --check" "skill mise is not locked"
+assert_contains "MISE_SAFE=1 mise lock 2>&1" "resolves outside the project"
+assert_contains "cat mise.lock" "[[skills.mise]]"
+assert_not_contains "cat mise.lock" "[[skills.registry-submission]]"
