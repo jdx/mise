@@ -154,6 +154,7 @@ assert_contains "mise deps upgrade hex --bump --dry-run --json" '"breaking":true
 assert_not_contains "mise deps upgrade hex --dry-run --json --package plug" '"name":"ecto"'
 assert_not_contains "mise deps upgrade hex --dry-run --minimum-release-age 2025-06-01" "plug"
 assert_fail_contains "BAD=invalid mise deps upgrade hex --dry-run" "invalid upgrade plan"
+assert_fail_contains "BAD='[] []' mise deps upgrade hex --dry-run" "invalid upgrade plan"
 export BAD='[{"path":"other","name":"bad","from":"a","to":"b"}]'
 assert_fail_contains "mise deps upgrade hex" "undeclared file"
 export BAD='[{"path":"mix.exs","name":"bad","from":"a","to":"b"}]'
