@@ -29,6 +29,7 @@
 require "digest/sha2"
 require "etc"
 require "fileutils"
+require "find"
 # IO#wait_readable, which formulae use to time out a prompt
 require "io/wait"
 require "open-uri"
@@ -341,9 +342,9 @@ class Pathname
     raise "cannot install #{src}: does not exist" unless src.exist? || src.symlink?
     dest.dirname.mkpath
     FileUtils.mv src.to_s, dest.to_s
-    # Homebrew makes what a formula puts in its own bin or sbin executable, whatever
+    # So the rest of `install` can run what it put in its own bin or sbin, whatever
     # mode a download left it with. Owner write stays so a later inreplace or
-    # write in the same install still works.
+    # write still works. MiseCleaner sets the final mode.
     keg = MISE_BREW_CELLAR + MISE_BREW_NAME + MISE_BREW_PKG_VERSION
     exec_dirs = [keg + "bin", keg + "sbin"].map { |dir| dir.cleanpath.to_s }
     dest.chmod(0o755) if dest.file? && !dest.symlink? && exec_dirs.include?(dest.dirname.cleanpath.to_s)
@@ -418,6 +419,65 @@ module MisePathnameWrite
   end
 end
 Pathname.prepend(MisePathnameWrite)
+
+# The permission pass of brew's Cleaner (Library/Homebrew/cleaner.rb and
+# extend/os/*/cleaner.rb) over bin and sbin: scripts and native executables
+# become executable, whatever created them, and other files lose the bit. brew
+# uses 0555 and 0444; owner write stays here.
+module MiseCleaner
+  # thin Mach-O magic => the unpack format for its header fields
+  MACH_O_FORMATS = {
+    "\xFE\xED\xFA\xCE".b => "N", "\xFE\xED\xFA\xCF".b => "N",
+    "\xCE\xFA\xED\xFE".b => "V", "\xCF\xFA\xED\xFE".b => "V",
+  }.freeze
+  # universal magic => [bytes per slice entry, unpack format of its file offset]
+  FAT_LAYOUTS = { "\xCA\xFE\xBA\xBE".b => [20, "N"], "\xCA\xFE\xBA\xBF".b => [32, "Q>"] }.freeze
+
+  def self.clean(formula)
+    [formula.bin, formula.sbin].each do |dir|
+      next unless dir.directory?
+      dir.find do |path|
+        Find.prune if formula.class.skip_clean_paths.include?(path.relative_path_from(formula.prefix).to_s)
+        next if path.symlink? || !path.file?
+        # reading the header needs a bit the file may not have; its mode is replaced anyway
+        path.chmod(0o644) unless path.readable?
+        path.chmod(executable?(path) ? 0o755 : 0o644)
+      end
+    end
+  end
+
+  def self.executable?(path)
+    path.open("rb") do |file|
+      head = file.read(1024).to_s
+      next true if /\A#!\s*\S+/.match?(head)
+      OS.mac? ? mach_o_executable?(file, head) : elf?(head)
+    end
+  end
+
+  # an ELF file for System V or Linux
+  def self.elf?(head) = head.start_with?("\x7FELF".b) && [0, 3].include?(head.getbyte(7))
+
+  # MH_EXECUTE, in a thin binary or in any slice of a universal one
+  def self.mach_o_executable?(file, head)
+    offsets = [0]
+    entry_size, format = FAT_LAYOUTS[head.byteslice(0, 4)]
+    if entry_size
+      count = head.byteslice(4, 4).to_s.unpack1("N")
+      # Java class files share the magic, with their version (45 or more) here
+      return false if count.nil? || count > 30
+      offsets = (0...count).filter_map { |i| head.byteslice(16 + i * entry_size, 8).to_s.unpack1(format) }
+    end
+    offsets.any? do |offset|
+      # a corrupt header can point anywhere, further than `seek` accepts
+      next false if offset >= file.size
+      file.seek(offset)
+      header = file.read(16).to_s
+      order = MACH_O_FORMATS[header.byteslice(0, 4)]
+      order && header.byteslice(12, 4).to_s.unpack1(order) == 2
+    end
+  end
+  private_class_method :executable?, :elf?, :mach_o_executable?
+end
 
 class BuildOptions
   # the options the config asks for, without their leading dashes
@@ -927,7 +987,8 @@ class Formula
     def declared_dependency_names = (@declared_dependency_names ||= [])
     def uses_from_macos(*, **); end
     def keg_only(*); end
-    def skip_clean(*); end
+    def skip_clean(*paths) = skip_clean_paths.concat(paths.flatten)
+    def skip_clean_paths = (@skip_clean_paths ||= [])
     def link_overwrite(*); end
     def conflicts_with(*, **); end
     def fails_with(*, &) = nil
@@ -1287,6 +1348,7 @@ def main
   ohai "#{MISE_BREW_NAME}: running install"
   formula.prefix.mkpath
   formula.install
+  MiseCleaner.clean(formula)
   # `brew` runs `post_install` later, away from the staged source. Staying in
   # the build tree would let it shadow the keg: `python -c "import pkg"` would
   # load the uncompiled ./pkg rather than the installed one.
