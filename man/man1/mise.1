@@ -861,7 +861,7 @@ Install project dependencies
 Remove packages from the project's dependencies
 .TP
 \fBdeps upgrade\fR
-Refresh existing Cargo, npm and uv lockfiles and optionally bump requirements
+Refresh project dependencies using built\-in or configured upgrade providers
 .TP
 \fBprune\fR
 Delete tool versions that nothing uses
@@ -9841,8 +9841,9 @@ Remove lodash from package.json
 mise deps remove npm:lodash
 .RE
 .SH "MISE DEPS UPGRADE"
-Refresh existing Cargo, npm and uv lockfiles and optionally bump requirements
+Refresh project dependencies using built\-in or configured upgrade providers
 
+Configure additional providers with [deps.<name>.upgrade] in mise.toml.
 Looks for each manifest and lockfile together in the current directory.
 Cargo and uv run in the mise environment. The npm provider uses embedded
 aube for npm, pnpm, Bun, Yarn and aube lockfiles. No external JavaScript
@@ -13410,7 +13411,7 @@ Only upgrade tools defined in project config files
 Skips tools defined in the global config (~/.config/mise/config.toml) and tools set through `MISE_<TOOL>_VERSION` environment variables.
 .TP
 \fB\-\-deps\fR
-Also refresh Cargo, npm and uv lockfiles in the current directory (experimental)
+Also run dependency upgrade providers in the current directory (experimental)
 
 Implies \-\-no\-global. Runs `mise deps upgrade` after upgrading the tools. With \-\-pr, include those lockfiles in the same pull request. With \-\-dry\-run, list the package manager commands without running them. \-\-bump applies only to tools. An explicit \-\-minimum\-release\-age also applies to project packages within their manifest ranges.
 

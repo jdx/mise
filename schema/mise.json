@@ -608,6 +608,25 @@
       "type": "object",
       "description": "Prepare provider configuration",
       "properties": {
+        "upgrade": {
+          "type": "object",
+          "description": "Optional provider for mise deps upgrade, independent of installation.",
+          "additionalProperties": false,
+          "properties": {
+            "files": {
+              "type": "array",
+              "description": "Existing project-relative files to copy in and update on success.",
+              "items": {
+                "type": "string"
+              }
+            },
+            "run": {
+              "type": "string",
+              "description": "Shell command to refresh the dependencies. Runs only during an upgrade."
+            }
+          },
+          "required": ["files", "run"]
+        },
         "auto": {
           "type": "boolean",
           "description": "Auto-run before `mise x` and `mise run`",

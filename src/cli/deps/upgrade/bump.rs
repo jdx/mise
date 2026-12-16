@@ -411,6 +411,30 @@ fn check_unchanged(path: &Path, expected: &str) -> Result<()> {
 #[derive(Default)]
 struct Edits<'a>(Vec<(&'a Path, &'a str, &'a str)>);
 
+impl<'a> Edits<'a> {
+    fn apply(files: &'a BTreeMap<PathBuf, (String, String)>) -> Result<Self> {
+        let mut edited = Self::default();
+        for (path, (old, new)) in files {
+            if old != new {
+                check_unchanged(path, old)?;
+                // A failed directory sync can report an error after the rename.
+                edited.0.push((path, old, new));
+                crate::file::write_atomic(path, new)?;
+            }
+        }
+        Ok(edited)
+    }
+
+    fn commit(mut self) {
+        self.0.clear();
+    }
+}
+
+pub(super) fn commit(files: &BTreeMap<PathBuf, (String, String)>) -> Result<()> {
+    Edits::apply(files)?.commit();
+    Ok(())
+}
+
 impl Drop for Edits<'_> {
     fn drop(&mut self) {
         for (path, old, new) in self.0.drain(..).rev() {
@@ -432,14 +456,8 @@ impl Plan {
         } else {
             Some(std::fs::read(&lock.lockfile)?)
         };
-        let mut edited = Edits::default();
-        for (path, (old, new)) in &self.files {
-            check_unchanged(path, old)?;
-            // A failed directory sync can report an error after the rename.
-            edited.0.push((path, old, new));
-            crate::file::write_atomic(path, new)?;
-        }
-        let result = super::run_updates(std::slice::from_ref(lock), None).await;
+        let edited = Edits::apply(&self.files)?;
+        let result = super::run_updates(std::slice::from_ref(lock), &[], None).await;
         if let Err(err) = result {
             if let Some(original) = original {
                 if let Ok(meta) = lock.lockfile.symlink_metadata()
@@ -453,7 +471,7 @@ impl Plan {
             }
             return Err(err);
         }
-        edited.0.clear();
+        edited.commit();
         Ok(())
     }
 }

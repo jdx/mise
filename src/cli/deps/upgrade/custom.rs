@@ -1,0 +1,130 @@
+//! Project-defined upgrades operate on copies. Only the declared files
+//! participate in a PR, even if a package manager also creates a cache.
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
+
+use eyre::{Result, WrapErr, bail};
+use jiff::Timestamp;
+
+use super::{Config, DepsCommand, DepsEngine, bump};
+
+#[derive(Debug)]
+pub(in crate::cli) struct Provider {
+    root: PathBuf,
+    pub files: Vec<PathBuf>,
+    pub(super) command: DepsCommand,
+}
+
+pub(super) fn discover(
+    config: &Config,
+    cwd: &Path,
+    only: Option<&str>,
+    cutoff: Option<Timestamp>,
+) -> Result<Vec<Provider>> {
+    let root = dunce::canonicalize(cwd)?;
+    let mut definitions = BTreeMap::new();
+    let mut disabled = BTreeSet::new();
+    for file in config.config_files.values() {
+        let Some(project) = file.project_root() else {
+            continue;
+        };
+        if dunce::canonicalize(project)? != root {
+            continue;
+        }
+        let Some(deps) = file.deps_config()? else {
+            continue;
+        };
+        disabled.extend(deps.disable);
+        for (name, decl) in deps.providers {
+            if let Some(upgrade) = decl.upgrade {
+                definitions.entry(name).or_insert(upgrade);
+            }
+        }
+    }
+    let mut providers = Vec::new();
+    for (name, decl) in definitions {
+        if disabled.contains(&name) || only.is_some_and(|id| id != name) {
+            continue;
+        }
+        if matches!(name.as_str(), "cargo" | "npm" | "uv") {
+            bail!("cannot override the built-in {name} upgrade provider");
+        }
+        if cutoff.is_some() {
+            bail!("{name} upgrade.run cannot enforce --minimum-release-age");
+        }
+        if decl.files.is_empty() {
+            bail!("deps.{name}.upgrade.files must list at least one project file");
+        }
+        let mut files = Vec::new();
+        for file in decl.files {
+            let relative = Path::new(&file);
+            if !relative.components().all(|part| match part {
+                Component::Normal(name) => !name.eq_ignore_ascii_case(".git"),
+                _ => false,
+            }) {
+                bail!("expected a project-relative upgrade file: {file}");
+            }
+            let path = root.join(relative);
+            check_file(&path)?;
+            files.push(path);
+        }
+        providers.push(Provider {
+            root: root.clone(),
+            files,
+            command: DepsCommand::upgrade(&decl.run, &root)?,
+        });
+    }
+    Ok(providers)
+}
+
+fn check_file(path: &Path) -> Result<()> {
+    if !path
+        .symlink_metadata()
+        .wrap_err_with(|| format!("checking {}", path.display()))?
+        .is_file()
+        || dunce::canonicalize(path)? != path
+    {
+        bail!(
+            "expected a regular upgrade file without symlinks: {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+impl Provider {
+    pub(super) fn run(
+        &self,
+        env: &BTreeMap<String, String>,
+        remove: &BTreeSet<String>,
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let work = dunce::canonicalize(temp.path())?;
+        let mut edits = BTreeMap::new();
+        for path in &self.files {
+            check_file(path)?;
+            let before = std::fs::read_to_string(path)
+                .wrap_err_with(|| format!("reading {}", path.display()))?;
+            let copy = work.join(path.strip_prefix(&self.root)?);
+            std::fs::create_dir_all(copy.parent().expect("project file"))?;
+            std::fs::write(copy, &before)?;
+            edits.insert(path.clone(), (before, String::new()));
+        }
+        let mut cmd = self.command.clone();
+        cmd.cwd = Some(work.clone());
+        cmd.env.insert(
+            "MISE_DEPS_ROOT".into(),
+            self.root
+                .to_str()
+                .ok_or_else(|| eyre::eyre!("project path is not UTF-8"))?
+                .into(),
+        );
+        DepsEngine::execute_command(&cmd, env, remove, None, None, None)?;
+        for (path, (_, after)) in &mut edits {
+            let copy = work.join(path.strip_prefix(&self.root)?);
+            check_file(&copy)?;
+            *after = std::fs::read_to_string(copy)?;
+        }
+        bump::commit(&edits)
+    }
+}
