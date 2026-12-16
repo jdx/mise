@@ -642,7 +642,17 @@ pub(super) struct SidecarWrites {
     pub dir: PathBuf,
     pub root: PathBuf,
     pub remove: Vec<PathBuf>,
+    /// The lockfile being written, which owns the paths it claims.
+    lockfile: PathBuf,
 }
+
+/// The sidecar directories each lockfile prepared in this process uses. A
+/// run that writes several lockfiles prepares them all before publishing any,
+/// so one sharing a sidecar directory with another cannot see the other's
+/// pending graphs on disk.
+static CLAIMED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, PathBuf>>> =
+    std::sync::LazyLock::new(Default::default);
+
 impl SidecarWrites {
     /// For saving a lockfile whose entries record the sidecar directories
     /// `recorded`; see [`recorded_sidecar_root`].
@@ -656,8 +666,27 @@ impl SidecarWrites {
         Self {
             dir: absolute(lockfile.parent().unwrap_or(Path::new("."))),
             root: absolute(&root),
+            lockfile: absolute(lockfile),
             ..Default::default()
         }
+    }
+    /// Whether a new graph must not be written to `dir`: an entry of this
+    /// lockfile, a lockfile sharing the directory, or another lockfile
+    /// prepared in this run uses it.
+    fn is_taken(&self, dir: &Path) -> bool {
+        self.referenced.contains(dir)
+            || CLAIMED
+                .lock()
+                .unwrap()
+                .get(dir)
+                .is_some_and(|owner| *owner != self.lockfile)
+    }
+    fn claim(&self, dir: &Path) {
+        CLAIMED
+            .lock()
+            .unwrap()
+            .entry(dir.to_path_buf())
+            .or_insert_with(|| self.lockfile.clone());
     }
     /// Whether the sidecar root is reached through a symlink, such as a
     /// committed `.mise` or `.mise/locks` link. Such a root is not part of
@@ -724,13 +753,18 @@ impl SidecarWrites {
         } else {
             let parent = self.root.join(crate::backend::tool_directory_name(short));
             let plain = parent.join(version);
-            if !options.is_empty() || self.referenced.contains(&plain) {
-                parent.join(format!("{version}~{}", variant_suffix(backend, options)))
-            } else {
+            if options.is_empty() && !self.is_taken(&plain) {
                 plain
+            } else {
+                let variant = format!("{version}~{}", variant_suffix(backend, options));
+                std::iter::once(parent.join(&variant))
+                    .chain((2..).map(|n| parent.join(format!("{variant}-{n}"))))
+                    .find(|dir| !self.is_taken(dir))
+                    .expect("an unbounded sequence of paths has a free one")
             }
         };
         self.referenced.insert(dir.clone());
+        self.claim(&dir);
         if let GraphRef::Sidecar {
             dir: source,
             digest,
@@ -1140,6 +1174,62 @@ mod tests {
         let outer = Lockfile::read(&outer).unwrap();
         let graph = outer.tools["pypi:fixture"][0].uv.as_ref().unwrap();
         assert_eq!(graph.load().unwrap(), &uv());
+    }
+
+    #[test]
+    fn new_graphs_never_take_a_path_another_lockfile_uses() {
+        let temp = tempfile::tempdir().unwrap();
+        let outer = temp.path().join("mise.lock");
+        let inner = temp.path().join(".mise/mise.lock");
+        std::fs::create_dir_all(inner.parent().unwrap()).unwrap();
+        let options = BTreeMap::from([("extras".to_string(), "x".to_string())]);
+        let lock_with = |name: &str| {
+            let mut uv = uv();
+            uv.project = toml::toml! { [project] name = name };
+            let mut lock = Lockfile::default();
+            let mut tool = entry("pypi:fixture");
+            tool.options = options.clone();
+            tool.uv = Some(uv.into());
+            lock.tools.insert("pypi:fixture".into(), vec![tool]);
+            lock
+        };
+        let pointer = |path: &Path| {
+            Lockfile::read(path).unwrap().tools["pypi:fixture"][0]
+                .uv
+                .as_ref()
+                .unwrap()
+                .dir()
+                .unwrap()
+                .to_path_buf()
+        };
+
+        // A neighbour on disk owns the variant path of a tool with options.
+        lock_with("outer").save(&outer).unwrap();
+        lock_with("inner").save(&inner).unwrap();
+        assert_ne!(pointer(&outer), pointer(&inner));
+
+        // Two lockfiles prepared before either is published.
+        let temp = tempfile::tempdir().unwrap();
+        let outer = temp.path().join("mise.lock");
+        let inner = temp.path().join(".mise/mise.lock");
+        std::fs::create_dir_all(inner.parent().unwrap()).unwrap();
+        let (a, b) = (lock_with("outer"), lock_with("inner"));
+        let first = a.prepare_write(&outer).unwrap().unwrap();
+        let second = b.prepare_write(&inner).unwrap().unwrap();
+        first.publish().unwrap();
+        second.publish().unwrap();
+        assert_ne!(pointer(&outer), pointer(&inner));
+        for path in [&outer, &inner] {
+            let lock = Lockfile::read(path).unwrap();
+            assert!(
+                lock.tools["pypi:fixture"][0]
+                    .uv
+                    .as_ref()
+                    .unwrap()
+                    .load()
+                    .is_ok()
+            );
+        }
     }
 
     #[test]
