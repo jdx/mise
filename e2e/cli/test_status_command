@@ -198,10 +198,19 @@ EOF
   assert "mise status --json 2>/dev/null | jq -r '.tools[] | select(.name == \"node\") | .version | split(\".\")[0]'" "20
 22"
 )
-# With node's list cached, the range picks the newest release it covers.
+# With node's list cached, the range picks the newest release it covers, under a
+# release-date cutoff too.
 (
   cd package_range || exit 1
   assert "mise status --json 2>/dev/null | jq -r '.tools[] | select(.name == \"node\") | [(.version | split(\".\")[0]), .resolved] | @tsv'" "20	true"
+  assert "MISE_INSTALL_BEFORE=2024-01-01 mise status --json 2>/dev/null | jq -r '.tools[] | select(.name == \"node\") | .version'" "20.10.0"
+)
+# mise reads ranges only from package.json: one in mise.toml matches nothing.
+mkdir -p toml_range
+echo 'tools.node = ">=20.0.0 <21"' >toml_range/mise.toml
+(
+  cd toml_range || exit 1
+  assert "mise status --json 2>/dev/null | jq -c '[.tools[] | select(.name == \"node\") | [.version, .resolved]]'" '[[">=20.0.0 <21",false]]'
 )
 
 # With no channel list cached, dotnet `lts` is not looked up at all offline.

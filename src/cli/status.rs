@@ -5,17 +5,18 @@ use std::sync::Arc;
 use console::style;
 use eyre::Result;
 use itertools::Itertools;
-use jiff::Timestamp;
 use serde::Serialize;
 
 use crate::backend::{Backend, VersionInfo};
 use crate::config::config_file::config_trust_root;
+use crate::config::config_file::idiomatic_version::package_json;
 use crate::config::{self, Config};
 use crate::errors::Untrusted;
 use crate::file::display_path;
 use crate::semver::{is_npm_semver_range_query, npm_semver_range_filter};
 use crate::toolset::{
-    ResolveOptions, ToolRequest, ToolVersion, ToolsetBuilder, names_a_release, resolve_sub_base,
+    ResolveOptions, ToolRequest, ToolSource, ToolVersion, ToolsetBuilder, names_a_release,
+    resolve_sub_base,
 };
 use crate::version::VERSION_PLAIN;
 use mise_config::env::EnvDirective;
@@ -297,31 +298,47 @@ fn sort_by_precedence(
     keyed.into_iter().map(|(_, cf)| cf).collect()
 }
 
-/// An npm range, which only `package.json` may give, picks the newest cached release it covers,
-/// as the resolver does online.
+/// An npm range picks the newest cached release it covers, as the resolver does online: only
+/// for a request from `package.json`, the one source whose ranges mise reads (it warns about a
+/// range anywhere else and matches nothing), and with the release-age cutoff applied to both
+/// the listed and the published date.
 async fn cached_range_match(
     config: &Arc<Config>,
     backend: &Arc<dyn Backend>,
+    tv: &ToolVersion,
     range: &str,
-    before_date: Option<Timestamp>,
 ) -> Option<String> {
-    let versions: Vec<String> = match before_date {
-        Some(before) => VersionInfo::filter_by_date(
-            backend
+    if !matches!(
+        tv.request.source(),
+        ToolSource::IdiomaticVersionFile(path) if package_json::is_package_json(path)
+    ) {
+        return None;
+    }
+    let mut matches = match tv.before_date {
+        Some(before) => {
+            let listed = backend
                 .list_remote_versions_with_info_with_refresh(config, false)
                 .await
-                .ok()?,
-            before,
-        )
-        .into_iter()
-        .map(|v| v.version)
-        .collect(),
-        None => backend
-            .list_remote_versions_with_refresh(config, false)
-            .await
-            .ok()?,
+                .ok()?;
+            let versions = VersionInfo::filter_by_date(listed.clone(), before)
+                .into_iter()
+                .map(|v| v.version)
+                .collect_vec();
+            let mut matches = npm_semver_range_filter(&versions, range)?;
+            backend
+                .drop_matches_published_after_cutoff(config, &mut matches, &listed, before, range)
+                .await;
+            matches
+        }
+        None => {
+            let versions = backend
+                .list_remote_versions_with_refresh(config, false)
+                .await
+                .ok()?;
+            npm_semver_range_filter(&versions, range)?
+        }
     };
-    npm_semver_range_filter(&versions, range)?.pop()
+    matches.pop()
 }
 
 /// The version `tv` stands for, when something mise has confirms one.
@@ -367,7 +384,7 @@ async fn confirmed_version(
         Some(("prefix", prefix)) => prefix.to_string(),
         Some(("ref" | "tag" | "branch" | "rev" | "path", _)) => return Some(expanded),
         _ if is_npm_semver_range_query(&expanded) => {
-            return cached_range_match(config, backend, &expanded, tv.before_date).await;
+            return cached_range_match(config, backend, tv, &expanded).await;
         }
         _ if expanded == "system" || names_a_release(backend, &expanded) => {
             return Some(expanded);
