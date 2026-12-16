@@ -665,20 +665,58 @@ impl CacheEntry {
 ///
 /// File times cannot tell this: a download that stalls, or an artifact waiting
 /// while its provenance is checked, goes unread and unwritten for as long as
-/// that takes, and is still in use. A held lock file is kept too, so the folder
-/// stays marked as in use.
+/// that takes, and is still in use. A lock file is kept for as long as its
+/// folder exists, held or not: a process that creates folders in that folder
+/// takes the lock first (see [`reserve`]), and a new file under the same name
+/// would not be the one it locked.
 fn held_by_a_live_process(entry: &CacheEntry) -> bool {
-    let lock_path = if entry.is_dir() {
-        let Some(name) = entry.path.file_name() else {
-            return false;
-        };
-        let mut lock_name = name.to_os_string();
+    if !entry.is_dir() && is_lock_file(&entry.path) {
+        let folder = entry.path.with_extension("");
+        if folder
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_dir())
+        {
+            return true;
+        }
+    }
+    matches!(reserve(entry), Reservation::Busy)
+}
+
+fn is_lock_file(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "lock")
+}
+
+/// The lock that goes with `entry`: `<name>.lock` beside a folder, or the entry
+/// itself when it is a lock file.
+fn lock_path_of(entry: &CacheEntry) -> Option<PathBuf> {
+    if entry.is_dir() {
+        let mut lock_name = entry.path.file_name()?.to_os_string();
         lock_name.push(".lock");
-        entry.path.with_file_name(lock_name)
-    } else if entry.path.extension().is_some_and(|ext| ext == "lock") {
-        entry.path.clone()
+        Some(entry.path.with_file_name(lock_name))
+    } else if is_lock_file(&entry.path) {
+        Some(entry.path.clone())
     } else {
-        return false;
+        None
+    }
+}
+
+enum Reservation {
+    /// Nobody holds the lock. The lock taken, if there is one, is released on
+    /// drop.
+    Free { _lock: Option<std::fs::File> },
+    /// A process holds the lock: the entry is in use.
+    Busy,
+}
+
+/// Takes the lock that goes with `entry`, without waiting.
+///
+/// Prune holds it from the recheck of a folder to its removal. A process that
+/// creates scratch folders in a folder takes the same lock while it does, so it
+/// either finishes first, and the recheck sees what it made, or waits until the
+/// folder is gone and creates it again.
+fn reserve(entry: &CacheEntry) -> Reservation {
+    let Some(lock_path) = lock_path_of(entry) else {
+        return Reservation::Free { _lock: None };
     };
     // Only a regular file: opening a link would follow it out of the cache, and
     // opening a missing path would create it.
@@ -686,16 +724,19 @@ fn held_by_a_live_process(entry: &CacheEntry) -> bool {
         .symlink_metadata()
         .is_ok_and(|metadata| metadata.is_file())
     {
-        return false;
+        return Reservation::Free { _lock: None };
     }
     // Read-only, through std rather than `fslock`: `fslock` opens for writing
     // and truncates, which would make the lock file look freshly written on
-    // every pass and keep it forever. Both take the same OS lock (`flock`,
-    // `LockFileEx`), so they see each other's.
+    // every pass. Both take the same OS lock (`flock`, `LockFileEx`), so they
+    // see each other's.
     match std::fs::File::open(&lock_path) {
-        // Taking it means nobody held it; it is released again on drop.
-        Ok(file) => !matches!(file.try_lock(), Ok(())),
-        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+        Ok(file) => match file.try_lock() {
+            Ok(()) => Reservation::Free { _lock: Some(file) },
+            Err(_) => Reservation::Busy,
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Reservation::Free { _lock: None },
+        Err(_) => Reservation::Busy,
     }
 }
 
@@ -833,7 +874,7 @@ fn prune_dir(dir: &Path, descended: bool, opts: &PruneOptions) -> Result<DirPrun
     // one by one instead; their names are never reused, so nothing new is lost.
     let mut holds_scratch = false;
     for entry in entries {
-        if !entry.is_dir() && entry.path.extension().is_some_and(|ext| ext == "lock") {
+        if !entry.is_dir() && is_lock_file(&entry.path) {
             holds_scratch = true;
         }
         if opts.exclude.contains(&entry.path) || held_by_a_live_process(&entry) {
@@ -886,6 +927,15 @@ fn prune_dir(dir: &Path, descended: bool, opts: &PruneOptions) -> Result<DirPrun
     }
     for (entry, holds) in evictable {
         if entry.is_dir() {
+            // Held until the removal is done, so no scratch folder is created
+            // in the directory after the recheck below has looked.
+            let Reservation::Free {
+                _lock: _reservation,
+            } = reserve(&entry)
+            else {
+                all_stale = false;
+                continue;
+            };
             // Classified once already, and classified again here: a cache
             // writer may have published into the subtree since, and what is
             // about to be deleted is the whole of it rather than the entries
@@ -1462,16 +1512,53 @@ mod tests {
         assert!(lock_path.exists(), "prune deleted a held lock");
 
         drop(lock);
-        for path in [&artifact, &scratch, &lock_path, &root] {
-            backdate(path);
-        }
+        let backdate_all = || {
+            for path in [&artifact, &scratch, &lock_path, &root] {
+                if path.symlink_metadata().is_ok() {
+                    backdate(path);
+                }
+            }
+        };
+        backdate_all();
         prune(cache.path(), &stale_prune_options()).unwrap();
         assert!(!scratch.exists(), "an abandoned scratch folder was kept");
-        assert!(!lock_path.exists(), "an abandoned scratch lock was kept");
-        // Emptied rather than taken whole: a new folder may be claimed in it
-        // at any moment. Once empty and old, it goes like any other directory.
+        // A lock file goes once its folder is gone, and the folder that held
+        // them is emptied rather than taken whole, since a new scratch folder
+        // may be claimed in it at any moment. Each goes on a later pass.
         assert!(root.is_dir());
+        backdate_all();
+        prune(cache.path(), &stale_prune_options()).unwrap();
+        assert!(!lock_path.exists(), "an abandoned scratch lock was kept");
+        backdate_all();
+        prune(cache.path(), &stale_prune_options()).unwrap();
+        assert!(!root.exists(), "an empty, stale scratch root was kept");
+    }
+
+    /// A process making a scratch folder holds the lock beside the folder it
+    /// makes it in, and prune holds that lock from its last look at the folder
+    /// to its removal. So a stale, empty scratch root is not removed while a
+    /// folder is being made in it, which prune's look could not have seen.
+    #[test]
+    fn a_scratch_root_is_not_removed_while_a_folder_is_made_in_it() {
+        let cache = tempfile::tempdir().unwrap();
+        let root = cache.path().join("lock-provenance");
+        fs::create_dir_all(&root).unwrap();
+        let root_lock_path = cache.path().join("lock-provenance.lock");
+        let mut claiming = fslock::LockFile::open(&root_lock_path).unwrap();
+        assert!(claiming.try_lock().unwrap());
         backdate(&root);
+        backdate(&root_lock_path);
+
+        prune(cache.path(), &stale_prune_options()).unwrap();
+        assert!(
+            root.is_dir(),
+            "prune removed a root a folder is being made in"
+        );
+        assert!(root_lock_path.exists(), "prune removed a held lock");
+
+        drop(claiming);
+        backdate(&root);
+        backdate(&root_lock_path);
         prune(cache.path(), &stale_prune_options()).unwrap();
         assert!(!root.exists(), "an empty, stale scratch root was kept");
     }

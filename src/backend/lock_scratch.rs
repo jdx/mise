@@ -62,6 +62,20 @@ impl LockScratch {
     }
 
     fn try_claim(root: &Path) -> Result<Self> {
+        // `<root>.lock`, held while the folder is made. Cache pruning takes it from its
+        // last look at `root` to the removal of `root`, so a folder made here is either
+        // seen by that look or made after `root` is gone and created again.
+        let mut root_lock_name = root
+            .file_name()
+            .ok_or_else(|| eyre::eyre!("no folder name in {}", root.display()))?
+            .to_os_string();
+        root_lock_name.push(".lock");
+        let root_lock_path = root.with_file_name(root_lock_name);
+        if let Some(parent) = root.parent() {
+            crate::file::create_dir_all(parent)?;
+        }
+        let mut root_lock = fslock::LockFile::open(&root_lock_path)?;
+        root_lock.lock()?;
         crate::file::create_dir_all(root)?;
         let lock_path = tempfile::Builder::new()
             .prefix(".tmp")
@@ -195,8 +209,16 @@ mod tests {
 
     #[test]
     fn the_scratch_is_held_while_in_use_and_removed_with_its_lock_on_drop() {
-        let root = tempfile::tempdir().unwrap();
-        let scratch = LockScratch::claim(root.path()).unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let root = cache.path().join("lock-provenance");
+        let scratch = LockScratch::claim(&root).unwrap();
+        // The lock beside the root is only held while a folder is being made.
+        let root_lock = std::fs::File::open(cache.path().join("lock-provenance.lock")).unwrap();
+        assert!(
+            root_lock.try_lock().is_ok(),
+            "the root lock outlived the claim"
+        );
+        drop(root_lock);
         let dir = scratch.path().to_path_buf();
         let lock_path = scratch.lock_path.clone();
         assert!(dir.is_dir());
