@@ -25,6 +25,17 @@ MISE_OFFLINE=1 mise latest stabley >/dev/null 2>&1 || true
 mise status >/dev/null 2>&1 || true
 [[ ! -e stabley/ran ]] || fail "mise status ran bin/latest-stable"
 
+# The same for a `sub-N:` request whose base is an alias for `latest`.
+cat >mise.toml <<'TOML'
+[tools]
+stabley = "sub-1:stable"
+
+[tool_alias.stabley.versions]
+stable = "latest"
+TOML
+mise status >/dev/null 2>&1 || true
+[[ ! -e stabley/ran ]] || fail "mise status ran bin/latest-stable for sub-1:stable"
+
 # Online it runs, and its answer is cached for offline use.
 assert "mise latest stabley" "2.0.0"
 [[ -e stabley/ran ]] || fail "bin/latest-stable did not run online"
