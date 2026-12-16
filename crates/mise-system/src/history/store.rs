@@ -72,6 +72,13 @@ pub(crate) fn operation_lock_in(state_dir: &Path) -> PathBuf {
     store_dir_in(state_dir).join("operation")
 }
 
+/// Locked by the operation the marker names for as long as it runs. The
+/// operation lock says that some operation is running; this says the marker
+/// is that operation's own, and not one a later holder is still recovering.
+pub(crate) fn operation_owner_in(state_dir: &Path) -> PathBuf {
+    store_dir_in(state_dir).join("operation.owner")
+}
+
 /// The lock serializing captures and index writes.
 pub(crate) fn store_lock_path_in(state_dir: &Path) -> PathBuf {
     store_dir_in(state_dir).join("store")

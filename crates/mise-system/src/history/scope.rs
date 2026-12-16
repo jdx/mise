@@ -40,6 +40,8 @@ struct Writer {
     tracked: TrackedSet,
     /// Held for the operation's lifetime.
     _lock: fslock::LockFile,
+    /// Held from the marker on: see [`store::operation_owner_in`].
+    _owner: Option<fslock::LockFile>,
     before: Option<(u64, String)>,
     /// Branch observed under the operation lock, before our own boundary.
     starting_head: Option<String>,
@@ -599,6 +601,14 @@ impl Writer {
                 command: command.clone(),
             },
         )?;
+        // After the marker, so the lock is never held under the marker of an
+        // operation this one recovered. Whoever else takes it only probes it,
+        // so the wait is momentary; without it the operation still runs, and
+        // a watcher it stops waits for it.
+        let owner = LockFile::at(&store::operation_owner_in(state_dir))
+            .lock()
+            .inspect_err(|err| debug!("history: could not take the operation owner lock: {err:#}"))
+            .ok();
         let operation = Operation {
             id: uuid.clone(),
             kind,
@@ -655,6 +665,7 @@ impl Writer {
             store,
             tracked,
             _lock: lock,
+            _owner: owner,
             before: None,
             starting_head,
             pending,

@@ -2271,7 +2271,7 @@ mod tests {
             .try_lock()
             .unwrap()
             .expect("the operation lock is free");
-        stop::tests::write_marker(dir.path(), "running");
+        let _owner = stop::tests::run_operation(dir.path(), "running");
         let stopping = stop::announce_in(dir.path(), Some("running"));
         let tracked = TrackedSet::default();
         assert_eq!(
