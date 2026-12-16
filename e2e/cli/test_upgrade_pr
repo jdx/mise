@@ -347,6 +347,7 @@ cat >bin/uv <<'SH'
 #!/bin/sh
 [ -z "$GITHUB_TOKEN$MISE_GITHUB_TOKEN$GH_TOKEN$CUSTOM_OAUTH$__MISE_DIFF$__MISE_SESSION" ] || exit 1
 if [ "$1" = workspace ]; then pwd; exit; fi
+if [ -n "$EDIT_UV" ]; then echo '# edited' >>pyproject.toml; fi
 echo updated >uv.lock
 SH
 printf '#!/bin/sh\nexit 1\n' >bin/aube
@@ -481,6 +482,14 @@ git -c protocol.file.allow=always submodule add -q "$PWD/../member" subproject/m
 printf '[workspace]\nmembers = ["../sibling", "member"]\n' >subproject/Cargo.toml
 git add subproject/Cargo.toml
 git commit -qm "include a submodule in the workspace"
+rm ../project.git/hooks/pre-push
+git config diff.ignoreSubmodules all
+echo dirty >subproject/member/README
+assert_contains "mise upgrade --bump --pr" "https://github.example/acme/app/pull/1"
+assert_fail_contains "mise --cd subproject upgrade --deps --pr" "subproject/member"
+assert "cat subproject/member/README" "dirty"
+git -C subproject/member restore README
+git config --unset diff.ignoreSubmodules
 assert_fail_contains "EDIT_MODULE=1 mise --cd subproject upgrade --deps --pr" "Cargo.lock"
 assert "cat subproject/member/README" "original"
 assert_fail "test -e subproject/member/generated"
@@ -488,6 +497,29 @@ assert_empty "git status --porcelain"
 assert_contains "mise --cd subproject upgrade --deps --pr" "https://github.example/acme/app/pull/1"
 assert_contains "git -C $REMOTE show mise/upgrade:subproject/Cargo.lock" "updated"
 assert_contains "git -C $REMOTE show mise/upgrade:subproject/uv.lock" "updated"
+assert_empty "git status --porcelain"
+
+# Cargo only expands globs in members. An exclude is a literal directory.
+mkdir -p nested-ws/crates/group/member nested-ws/crates/excluded/child
+printf '[workspace]\nmembers = ["crates/*/*"]\nexclude = ["crates/*", "crates/excluded"]\n' >nested-ws/Cargo.toml
+touch nested-ws/Cargo.lock
+git add nested-ws
+git commit -qm "add nested Cargo members"
+touch nested-ws/crates/group/member/Cargo.toml nested-ws/crates/excluded/child/Cargo.toml
+assert_fail_contains "mise --cd nested-ws upgrade --deps --pr" "crates/group/member/Cargo.toml"
+assert_not_contains "mise --cd nested-ws upgrade --deps --pr 2>&1 || true" "crates/excluded/child/Cargo.toml"
+rm nested-ws/crates/{group/member,excluded/child}/Cargo.toml
+
+# A custom config can be a project manifest. Allow only the tool phase to edit it.
+mkdir shared
+printf '[tools]\ndummy = "1.0.0"\n' >shared/pyproject.toml
+touch shared/uv.lock
+git add shared
+git commit -qm "use pyproject as the mise config"
+shared_cmd="MISE_OVERRIDE_CONFIG_FILENAMES=pyproject.toml mise --cd shared upgrade --bump --deps --pr"
+assert_contains "$shared_cmd" "https://github.example/acme/app/pull/1"
+assert_contains "git -C $REMOTE show mise/upgrade:shared/pyproject.toml" 'dummy = "2.0.0"'
+assert_fail_contains "EDIT_UV=1 $shared_cmd" "pyproject.toml changed"
 assert_empty "git status --porcelain"
 
 # uv inherits the nearest ancestor config when the project has no [tool.uv].

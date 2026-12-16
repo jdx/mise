@@ -665,6 +665,18 @@ where
     F: std::future::Future<Output = Result<()>>,
 {
     run.await?;
+    // A project manifest can itself be a mise config (for example, a
+    // custom pyproject.toml). Keep the tool bump but reject subsequent
+    // edits by the resolver. Cleanup still uses the pre-upgrade snapshot.
+    let shared = SavedFiles::read(
+        start
+            .project
+            .manifests
+            .iter()
+            .map(|p| git.root.join(p))
+            .filter(|path| start.before.config.config_files.contains_key(path)),
+        [],
+    )?;
     if !opts.locks.is_empty() {
         let fragments = config_fragments(&git.root);
         let update =
@@ -688,9 +700,15 @@ where
     // can be relocked by an install without any request changing.
     let root = canonical(&git.root);
     let changes = start.saved.changed();
-    if let Some(file) = changes.iter().find(|file| {
-        file.strip_prefix(&git.root)
-            .is_ok_and(|path| start.project.manifests.contains(path))
+    if let Some(file) = shared.changed().into_iter().next().or_else(|| {
+        changes
+            .iter()
+            .find(|file| {
+                file.strip_prefix(&git.root)
+                    .is_ok_and(|path| start.project.manifests.contains(path))
+                    && !shared.has_file(file)
+            })
+            .cloned()
     }) {
         bail!(
             "{} changed during a lockfile update, so no pull request was opened",
@@ -1540,14 +1558,16 @@ struct Head {
 /// The git commands the pull request needs, run in the repository's root.
 struct GitRepo {
     root: PathBuf,
+    project_deps: bool,
     empty_hooks_dir: Option<tempfile::TempDir>,
 }
 
 impl GitRepo {
-    fn new(root: PathBuf, disable_hooks: bool) -> Result<Self> {
+    fn new(root: PathBuf, project_deps: bool) -> Result<Self> {
         Ok(Self {
             root,
-            empty_hooks_dir: disable_hooks.then(tempfile::tempdir).transpose()?,
+            project_deps,
+            empty_hooks_dir: project_deps.then(tempfile::tempdir).transpose()?,
         })
     }
 
@@ -1700,13 +1720,11 @@ impl GitRepo {
     /// Tracked files that differ from HEAD (false) and untracked files git does
     /// not ignore (true), relative to the root.
     fn changed_paths(&self) -> Result<BTreeMap<PathBuf, bool>> {
-        let out = self.git(&[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--ignore-submodules=none",
-        ])?;
+        let mut args = vec!["status", "--porcelain=v1", "-z", "--untracked-files=all"];
+        if self.project_deps {
+            args.push("--ignore-submodules=none");
+        }
+        let out = self.git(&args)?;
         let mut paths = BTreeMap::new();
         let mut entries = out.split('\0');
         while let Some(entry) = entries.next() {

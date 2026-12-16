@@ -200,14 +200,14 @@ fn cargo_paths(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
                 .flatten()
                 .filter_map(Value::as_str)
         };
-        let excludes = patterns("exclude")
-            .map(glob::Pattern::new)
-            .collect::<Result<Vec<_>, _>>()?;
-        for member in patterns("members") {
+        // Cargo treats excludes as literal directory prefixes. Explicit
+        // members take precedence over excludes applied to glob expansions.
+        let excludes = patterns("exclude").map(Path::new).collect::<Vec<_>>();
+        for requested in patterns("members") {
             let pattern = format!(
                 "{}/{}",
                 glob::Pattern::escape(&dir.to_string_lossy()),
-                member
+                requested
             );
             for member in glob::glob_with(
                 &pattern,
@@ -218,7 +218,8 @@ fn cargo_paths(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
             )? {
                 let member = member?;
                 let relative = member.strip_prefix(dir)?;
-                if !excludes.iter().any(|p| p.matches_path(relative))
+                if (relative == Path::new(requested)
+                    || !excludes.iter().any(|p| relative.starts_with(p)))
                     && member.join("Cargo.toml").is_file()
                 {
                     files.push(member.join("Cargo.toml"));
