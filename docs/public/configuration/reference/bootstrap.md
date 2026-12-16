@@ -513,8 +513,8 @@ is `success` or `failure`.
 - `bootstrap.secrets.<key>.env` (`string`): environment variable that provides this secret's value.
 - `bootstrap.secrets.<key>.description` (`string`): human-readable description shown in status output and prompts.
 - `bootstrap.secrets.<key>.allow_empty` (`boolean`): accept an empty value; empty values are rejected by default. Default: `false`.
-- `bootstrap.secrets.<key>.fnox` (`string`): name of a fnox secret to fetch with `fnox get` when the environment variable is unset or
-empty; fnox runs only when a template needs the value.
+- `bootstrap.secrets.<key>.fnox` (`string`): name of a fnox secret to fetch with `fnox get` when the environment variable is unset, or is
+empty without `allow_empty`; fnox runs only when a template needs the value.
 - `bootstrap.secrets.<key>.fnox_profile` (`string`): fnox profile for `fnox`; defaults to FNOX_PROFILE, then "default".
 - `bootstrap.groups` (`table`): Linux groups that bootstrap creates or removes, keyed by group name.
 - `bootstrap.groups.<key>` (`table`): local Linux or macOS group that bootstrap creates, updates, or removes.
