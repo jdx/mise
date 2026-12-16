@@ -46,8 +46,9 @@ class Policy(unittest.TestCase):
             {"npm-breaking-types--node": ["@types/node"]},
         )
 
+    @patch("ci.plan", return_value={})
     @patch.object(policy, "manifest_changes", return_value=[])
-    def test_weekly_and_daily_partition_the_groups(self, _):
+    def test_weekly_and_daily_partition_the_groups(self, _, _ci):
         weekly = policy.plan("weekly")
         daily = policy.plan("daily")
         self.assertIn("cargo-aube", daily)

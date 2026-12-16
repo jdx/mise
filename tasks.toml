@@ -253,5 +253,6 @@ run = 'cargo flamegraph'
 
 ["deps:updates"]
 raw_args = true
+tools = { gh-actions-lock = "0.5.1" }
 description = "Preview dependency update groups or apply one with --apply GROUP"
 run = "python3 -B scripts/upgrades/policy.py"
