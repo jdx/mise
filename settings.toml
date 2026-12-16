@@ -538,8 +538,9 @@ type = "String"
 default = []
 description = "Backends mise ignores when resolving and installing tools, such as `asdf` or `pypi`."
 docs = """
-Tools already installed with a disabled backend stay on disk and work again once
-you re-enable it. A vfox backend plugin can be disabled by its plugin name.
+Tools already installed with a disabled backend stay on disk, keep their shims,
+and work again once you re-enable it. A vfox backend plugin can be disabled by
+its plugin name.
 """
 env = "MISE_DISABLE_BACKENDS"
 parse_env = "list_by_comma"

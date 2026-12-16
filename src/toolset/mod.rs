@@ -383,11 +383,11 @@ impl Toolset {
         self.installed_versions_of(self.list_backends_for_installed_version_listing())
     }
 
-    /// The installed versions of tools that `enable_tools` or `disable_tools` excludes, which
+    /// The installed versions of tools that the tool or backend filter settings exclude, which
     /// [`Self::list_installed_versions`] leaves out. Only shim rebuilding wants them: the shims
     /// directory is shared with every process, filtered or not.
-    pub(crate) fn list_installed_versions_excluded_by_tool_filters(&self) -> Result<Vec<TVTuple>> {
-        self.installed_versions_of(backend::list_installed_excluded_by_tool_filters())
+    pub(crate) fn list_installed_versions_excluded_by_settings(&self) -> Result<Vec<TVTuple>> {
+        self.installed_versions_of(backend::list_installed_excluded_by_settings())
     }
 
     fn installed_versions_of(&self, backends: backend::BackendList) -> Result<Vec<TVTuple>> {
@@ -415,13 +415,18 @@ impl Toolset {
                 // very installation: with the identity layout the same version name can
                 // be an installation the configuration no longer asks for (another
                 // backend or options).
-                let same_installation = |tv: &ToolVersion| {
-                    crate::install_layout::resolver::physical_dir(b.ba(), &v)
-                        .is_none_or(|dir| tv.install_path() == dir)
+                let same_installation = |p: &Arc<dyn Backend>, tv: &ToolVersion| {
+                    // A configured replacement for a disabled backend can look for the
+                    // bins elsewhere, so it does not stand for the recorded install.
+                    let replaced = p.get_type() != b.get_type()
+                        && backend::is_disabled_backend_type(&b.get_type());
+                    !replaced
+                        && crate::install_layout::resolver::physical_dir(b.ba(), &v)
+                            .is_none_or(|dir| tv.install_path() == dir)
                 };
                 if let Some((p, tv)) =
                     current_versions.get(&(b.ba().installs_path().to_path_buf(), v.clone()))
-                    && same_installation(tv)
+                    && same_installation(p, tv)
                 {
                     versions.push((p.clone(), tv.clone()));
                 } else {
