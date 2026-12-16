@@ -3,8 +3,10 @@ export MISE_EXPERIMENTAL=1
 cat >mise.toml <<'TOML'
 [env]
 PACKAGE = "demo"
+[vars]
+manifest = "mix.exs"
 [deps.hex.upgrade]
-files = ["mix.exs", "sub/mix.lock"]
+files = ["{{ vars.manifest }}", "sub/mix.lock", "mix.exs"]
 run = 'sh "$MISE_DEPS_ROOT/update"'
 TOML
 mkdir sub
@@ -41,6 +43,25 @@ assert "cat sub/mix.lock" "new"
   cd sub
   assert_fail_contains "mise deps upgrade hex" "unknown dependency upgrade provider"
 )
+cat >mise.local.toml <<'TOML'
+[deps.hex]
+run = "true"
+TOML
+assert_fail_contains "mise deps upgrade hex" "unknown dependency upgrade provider"
+cat >mise.local.toml <<'TOML'
+[deps.hex.upgrade]
+run = 'sh "{{ config_root }}/update"'
+files = ["mix.exs", "sub/mix.lock"]
+TOML
+assert_contains "mise deps upgrade hex --dry-run" "$PWD/update"
+mise deps upgrade hex
+cat >mise.local.toml <<'TOML'
+[deps.hex.upgrade]
+files = ["mix.exs"]
+run = "{{ invalid"
+TOML
+assert_fail_contains "mise deps upgrade hex" "upgrade.run"
+rm mise.local.toml
 echo '[deps]' >>mise.toml
 echo 'disable = ["hex"]' >>mise.toml
 assert_fail_contains "mise deps upgrade hex" "unknown dependency upgrade provider"

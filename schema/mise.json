@@ -7536,7 +7536,12 @@
           }
         },
         "npm": {
-          "$ref": "#/$defs/deps_provider"
+          "type": "object",
+          "$ref": "#/$defs/deps_provider",
+          "properties": {
+            "upgrade": false
+          },
+          "additionalProperties": false
         },
         "yarn": {
           "$ref": "#/$defs/deps_provider"
@@ -7563,7 +7568,12 @@
           "$ref": "#/$defs/deps_provider"
         },
         "uv": {
-          "$ref": "#/$defs/deps_provider"
+          "type": "object",
+          "$ref": "#/$defs/deps_provider",
+          "properties": {
+            "upgrade": false
+          },
+          "additionalProperties": false
         },
         "bundler": {
           "$ref": "#/$defs/deps_provider"
@@ -7579,6 +7589,14 @@
         },
         "git-submodule": {
           "$ref": "#/$defs/deps_provider"
+        },
+        "cargo": {
+          "type": "object",
+          "$ref": "#/$defs/deps_provider",
+          "properties": {
+            "upgrade": false
+          },
+          "additionalProperties": false
         }
       },
       "additionalProperties": {

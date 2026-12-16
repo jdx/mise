@@ -15,8 +15,8 @@ pub(in crate::cli) struct Provider {
     pub(super) command: DepsCommand,
 }
 
-pub(super) fn discover(
-    config: &Config,
+pub(super) async fn discover(
+    config: &std::sync::Arc<Config>,
     cwd: &Path,
     only: Option<&str>,
     cutoff: Option<Timestamp>,
@@ -36,16 +36,27 @@ pub(super) fn discover(
         };
         disabled.extend(deps.disable);
         for (name, decl) in deps.providers {
-            if let Some(upgrade) = decl.upgrade {
-                definitions.entry(name).or_insert(upgrade);
-            }
+            // A higher-priority install-only definition also shadows
+            // a lower-priority upgrade with the same provider ID.
+            definitions.entry(name).or_insert(decl);
         }
     }
+    definitions.retain(|name, decl| {
+        decl.upgrade.is_some() && !disabled.contains(name) && only.is_none_or(|id| id == name)
+    });
     let mut providers = Vec::new();
-    for (name, decl) in definitions {
-        if disabled.contains(&name) || only.is_some_and(|id| id != name) {
+    if definitions.is_empty() {
+        return Ok(providers);
+    }
+    let tools = super::ToolsetBuilder::new().build(config).await?;
+    let (env, mut removed) = tools.env_with_path_and_removals(config).await?;
+    // Discovery can precede PR preparation. Never expand a GitHub
+    // credential into a command (including its printed dry run).
+    removed.extend(super::github_token_vars());
+    for (name, provider) in definitions {
+        let Some(decl) = provider.rendered_upgrade(&env, &removed)? else {
             continue;
-        }
+        };
         if matches!(name.as_str(), "cargo" | "npm" | "uv") {
             bail!("cannot override the built-in {name} upgrade provider");
         }
@@ -66,7 +77,9 @@ pub(super) fn discover(
             }
             let path = root.join(relative);
             check_file(&path)?;
-            files.push(path);
+            if !files.contains(&path) {
+                files.push(path);
+            }
         }
         providers.push(Provider {
             root: root.clone(),

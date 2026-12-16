@@ -519,7 +519,7 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
         Vec::new()
     } else {
         let config = Config::get().await?;
-        custom::discover(&config, &cwd, only, enforced)?
+        custom::discover(&config, &cwd, only, enforced).await?
     };
     if let Some(name) = only
         && locks.is_empty()

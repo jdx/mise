@@ -9,9 +9,6 @@ configure deps providers.
 
 - `deps.disable` (`string[]`): Disable specific deps providers.
 - `deps.npm` (`table`): Prepare provider configuration.
-- `deps.npm.upgrade` (`table`): Optional provider for mise deps upgrade, independent of installation.
-- `deps.npm.upgrade.files` (`string[]`): Existing project-relative files to copy in and update on success.
-- `deps.npm.upgrade.run` (`string`): Shell command to refresh the dependencies. Runs only during an upgrade.
 - `deps.npm.auto` (`boolean`): Auto-run before `mise x` and `mise run`. Default: `false`.
 - `deps.npm.run` (`string`): Command to run when stale.
 - `deps.npm.sources` (`string[]`): Files/patterns to check for changes.
@@ -22,21 +19,35 @@ configure deps providers.
 - `deps.npm.description` (`string`): Description shown in output.
 - `deps.npm.depends` (`string[]`): Other deps providers that must complete before this one runs.
 - `deps.npm.timeout` (`string`): Timeout for the run command (e.g., "30s", "5m", "1h").
-- `deps.yarn` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
-- `deps.pnpm` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
-- `deps.bun` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
-- `deps.aube` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
-- `deps.deno` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
-- `deps.go` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
-- `deps.pip` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
-- `deps.poetry` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
+- `deps.yarn` (`table`): Prepare provider configuration.
+- `deps.yarn.upgrade` (`table`): Optional provider for mise deps upgrade, independent of installation.
+- `deps.yarn.upgrade.files` (`string[]`): Existing project-relative files to copy in and update on success.
+- `deps.yarn.upgrade.run` (`string`): Shell command to refresh the dependencies. Runs only during an upgrade.
+- `deps.yarn.auto` (`boolean`): Auto-run before `mise x` and `mise run`. Default: `false`.
+- `deps.yarn.run` (`string`): Command to run when stale.
+- `deps.yarn.sources` (`string[]`): Files/patterns to check for changes.
+- `deps.yarn.outputs` (`string[]`): Files/directories that should be newer than sources.
+- `deps.yarn.env` (`table`): Environment variables to set.
+- `deps.yarn.env.<NAME>` (`string`): value of this environment variable.
+- `deps.yarn.dir` (`string`): Working directory for the command.
+- `deps.yarn.description` (`string`): Description shown in output.
+- `deps.yarn.depends` (`string[]`): Other deps providers that must complete before this one runs.
+- `deps.yarn.timeout` (`string`): Timeout for the run command (e.g., "30s", "5m", "1h").
+- `deps.pnpm` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
+- `deps.bun` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
+- `deps.aube` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
+- `deps.deno` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
+- `deps.go` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
+- `deps.pip` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
+- `deps.poetry` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
 - `deps.uv` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
-- `deps.bundler` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
-- `deps.composer` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
-- `deps.dart` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
-- `deps.flutter` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
-- `deps.git-submodule` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
-- `deps.<key>` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
+- `deps.bundler` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
+- `deps.composer` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
+- `deps.dart` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
+- `deps.flutter` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
+- `deps.git-submodule` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
+- `deps.cargo` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
+- `deps.<key>` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
 
 ## Examples
 
@@ -187,6 +198,14 @@ auto = true
 ```toml
 # Run this provider before `mise exec` and `mise run` when it is stale
 [deps.git-submodule]
+auto = true
+```
+
+### `deps.cargo`
+
+```toml
+# Run this provider before `mise exec` and `mise run` when it is stale
+[deps.cargo]
 auto = true
 ```
 
