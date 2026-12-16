@@ -1,0 +1,230 @@
+"""Publish one dependency patch using a private index in a clean main checkout."""
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+from policy import PROJECTS
+
+MARKER = "<!-- mise-dependency-upgrade -->"
+
+
+def git(*args, **kwargs):
+    return subprocess.check_output(
+        [
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "credential.helper=",
+            "-c",
+            "credential.helper=!gh auth git-credential",
+            *args,
+        ],
+        text=True,
+        **kwargs,
+    ).removesuffix("\n")
+
+
+def allowed(group, path):
+    if group in PROJECTS:
+        root = Path(PROJECTS[group])
+        if path in (root / "mise.lock", root / "mise.toml"):
+            return True
+        # npm tool sidecars are two levels below the locks directory.
+        locks = root / ".mise/locks"
+        return (
+            path.is_relative_to(locks)
+            and len(path.relative_to(locks).parts) == 3
+            and path.name in ("package.json", "aube-lock.yaml")
+        )
+    if group.startswith("cargo-"):
+        return (
+            path in (Path("Cargo.toml"), Path("Cargo.lock"))
+            or path.match("crates/*/Cargo.toml")
+            and len(path.parts) == 3
+            or group == "cargo-aube"
+            and path == Path("mise.lock")
+        )
+    if group.startswith("npm-"):
+        return str(path) in ("package.json", "aube-lock.yaml")
+    workflow = path.parent == Path(".github/workflows") and path.suffix == ".yml"
+    if group == "docker" or group.startswith("docker-breaking-"):
+        return (
+            workflow
+            or path
+            in (
+                Path("Dockerfile"),
+                Path(".oss-scanner/Dockerfile"),
+                Path("docs/.vitepress/showreel-capture/Dockerfile"),
+            )
+            or len(path.parts) == 3
+            and path.match("packaging/*/Dockerfile")
+        )
+    if group == "actions" or group.startswith("actions-breaking-"):
+        return (
+            workflow
+            or str(path) == ".github/workflows/actions.lock"
+            or len(path.parts) == 4
+            and path.match(".github/actions/*/action.yml")
+        )
+    return False
+
+
+def check_workflow(group, name):
+    # Resolver output is data. Only the expected pins may move in a
+    # workflow, even if a compromised tool writes another job or step.
+    def normalize(text):
+        if group.startswith("actions"):
+            text = re.sub(
+                r"^(\s*(?:- )?uses: [\w./-]+@)[a-f0-9]{40} +# v?[0-9.]+$",
+                r"\1PIN",
+                text,
+                flags=re.M,
+            )
+            if name == ".github/workflows/docs-impl.yml":
+                text = re.sub(
+                    r"^          version: \d{4}\.\d+\.\d+$",
+                    "          version: PIN",
+                    text,
+                    flags=re.M,
+                )
+            return text
+        return re.sub(
+            r"(ghcr.io/jdx/(?:perf-runner|mise)(?::[\w.-]+)?@sha256:)[0-9a-f]{64}",
+            r"\1PIN",
+            text,
+        )
+
+    if normalize(git("show", "HEAD:" + name)) != normalize(git("show", ":" + name)):
+        raise ValueError(f"unexpected workflow edit in {name}")
+
+
+def check_patch(group):
+    paths = git("diff", "--cached", "--no-renames", "--name-only", "-z").split("\0")
+    for name in filter(None, paths):
+        path = Path(name)
+        if not allowed(group, path):
+            raise ValueError(f"unexpected path for {group}: {path}")
+        if path.suffix == ".yml":
+            check_workflow(group, name)
+        entry = git("ls-files", "-s", "--", name)
+        if not entry and group in PROJECTS and ".mise/locks/" in name:
+            continue
+        if not entry.startswith("100644 "):
+            raise ValueError(f"unexpected mode for {name}")
+    git("diff", "--cached", "--check")
+
+
+def publish(group, patch, preview):
+    if not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}", group):
+        raise ValueError("invalid group")
+    branch = "mise/deps/" + group
+    ref = "refs/heads/" + branch
+    git("read-tree", "HEAD")
+    git("apply", "--cached", "--whitespace=error", "--", str(patch))
+    check_patch(group)
+    if preview:
+        print(group, git("diff", "--cached", "--stat"))
+        return
+    tree = git("write-tree")
+    if tree == git("rev-parse", "HEAD^{tree}"):
+        return
+    old = git("ls-remote", "origin", ref).split("\t")[0]
+    prs = json.loads(
+        subprocess.check_output(
+            [
+                "gh",
+                "pr",
+                "list",
+                "--repo",
+                "jdx/mise",
+                "--head",
+                branch,
+                "--base",
+                "main",
+                "--json",
+                "number,body,headRefOid,isCrossRepository",
+            ]
+        )
+    )
+    if any(
+        pr["isCrossRepository"] or MARKER not in pr["body"] or pr["headRefOid"] != old
+        for pr in prs
+    ):
+        raise ValueError(f"unmanaged or changed PR for {branch}")
+    title = "chore(deps): update " + group.replace("-", " ")
+    if old:
+        git("fetch", "--no-tags", "origin", ref)
+        if (
+            git("rev-parse", "FETCH_HEAD") != old
+            or git("log", "-1", "--format=%s", old) != title
+            or git("log", "-1", "--format=%ae", old)
+            != "41898282+github-actions[bot]@users.noreply.github.com"
+        ):
+            raise ValueError(f"refusing to overwrite {branch}")
+        if prs and git("rev-parse", old + "^{tree}") == tree:
+            return
+    if git("ls-remote", "origin", "refs/heads/main").split("\t")[0] != git(
+        "rev-parse", "HEAD"
+    ):
+        raise ValueError("main advanced during planning, rerun the upgrade")
+    commit = git(
+        "-c",
+        "user.name=github-actions[bot]",
+        "-c",
+        "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+        "commit-tree",
+        tree,
+        "-p",
+        "HEAD",
+        "-m",
+        title,
+    )
+    git("push", f"--force-with-lease={ref}:{old}", "origin", f"{commit}:{ref}")
+    if not prs:
+        body = f"{MARKER}\n\nScheduled dependency refresh for `{group}`. Review the diff and CI before merging.\n\nTo reproduce from main, run `mise run deps:updates --apply {group}`."
+        subprocess.run(
+            [
+                "gh",
+                "pr",
+                "create",
+                "--repo",
+                "jdx/mise",
+                "--base",
+                "main",
+                "--head",
+                branch,
+                "--title",
+                title,
+                "--body",
+                body,
+            ],
+            check=True,
+        )
+
+
+def main():
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--preview", action="store_true")
+    args = parser.parse_args()
+    failures = json.loads((args.directory / "failures.json").read_text())
+    with TemporaryDirectory() as directory:
+        os.environ["GIT_INDEX_FILE"] = str(Path(directory) / "index")
+        for patch in sorted(args.directory.glob("*.patch")):
+            if patch.is_symlink():
+                raise ValueError("refusing linked artifact")
+            publish(patch.stem, patch, args.preview)
+    if failures:
+        sys.exit("Unresolved groups: " + ", ".join(failures))
+
+
+if __name__ == "__main__":
+    main()
