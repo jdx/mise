@@ -7606,7 +7606,12 @@
           "$ref": "#/$defs/deps_provider"
         },
         "go": {
-          "$ref": "#/$defs/deps_provider"
+          "type": "object",
+          "$ref": "#/$defs/deps_provider",
+          "unevaluatedProperties": false,
+          "properties": {
+            "upgrade": false
+          }
         },
         "pip": {
           "$ref": "#/$defs/deps_provider"

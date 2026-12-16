@@ -373,6 +373,21 @@ touch gems/shared
 echo 'gems/local/local.gemspec' >>../project.git/info/exclude
 touch gems/local/local.gemspec
 git add bin/bundle Gemfile Gemfile.lock
+cat >bin/go <<'SH'
+#!/bin/sh
+[ -z "$GITHUB_TOKEN$MISE_GITHUB_TOKEN$GH_TOKEN" ] || exit 1
+mod=${2#-modfile=}
+echo updated >>"$mod"
+echo checksum >"${mod%.mod}.sum"
+SH
+chmod +x bin/go
+echo 'replace example.com/local => ./local-go' >go.mod
+echo 'replace example.com/self => .' >>go.mod
+touch go.sum
+mkdir local-go
+echo 'local-go/go.mod' >>../project.git/info/exclude
+echo 'module example.com/local' >local-go/go.mod
+git add bin/go go.mod go.sum
 chmod +x bin/uv bin/aube
 printf '[tool.uv.workspace]\nmembers = ["packages/*"]\n' >pyproject.toml
 printf '[workspace]\nmembers = ["packages/*"]\n' >Cargo.toml
@@ -401,6 +416,9 @@ assert_fail_contains "mise upgrade --deps --pr" "symlink in dependency input"
 git checkout -q HEAD^ -- Gemfile
 git commit -qm "restore tracked includes"
 rm linked-gems
+assert_fail_contains "mise upgrade --deps --pr" "local-go/go.mod"
+git add -f local-go/go.mod
+git commit -qm "track local Go replacement"
 mkdir -p packages/local
 echo 'packages/local/pyproject.toml' >>../project.git/info/exclude
 printf '[package]\nname = "local"\nversion = "1.0.0"\n' >packages/local/Cargo.toml
@@ -426,6 +444,8 @@ assert_contains "git -C $REMOTE show mise/upgrade:mise.toml" 'dummy = "2.0.0"'
 assert_contains "git -C $REMOTE show mise/upgrade:mise.lock" 'version = "2.0.0"'
 assert "git -C $REMOTE show mise/upgrade:Cargo.lock" "updated"
 assert_contains "git -C $REMOTE show mise/upgrade:Gemfile.lock" "updated"
+assert_contains "git -C $REMOTE show mise/upgrade:go.mod" "updated"
+assert "git -C $REMOTE show mise/upgrade:go.sum" "checksum"
 assert "git -C $REMOTE show mise/upgrade:uv.lock" "updated"
 assert_contains "git -C $REMOTE show mise/upgrade:aube-lock.yaml" "packages/local"
 assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "Upgrade tools and project dependencies"

@@ -80,7 +80,7 @@ pub(super) async fn discover(
         };
         if matches!(
             name.as_str(),
-            "bundler" | "cargo" | "npm" | "uv" | "github-actions" | "docker"
+            "bundler" | "cargo" | "go" | "npm" | "uv" | "github-actions" | "docker"
         ) {
             bail!("cannot override the built-in {name} upgrade provider");
         }

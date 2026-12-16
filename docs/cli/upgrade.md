@@ -63,7 +63,7 @@ because later commands never prompt for a password; pass `--prune` or run
   Skips tools defined in the global config (~/.config/mise/config.toml) and tools set through `MISE_<TOOL>_VERSION` environment variables.
 - **`--deps`** — Also run dependency upgrade providers in the current directory (experimental)
 
-  Implies --no-global. Runs `mise deps upgrade` after upgrading the tools. With --pr, include those lockfiles in the same pull request. With --dry-run, list the package manager commands without running them. --bump applies only to tools. An explicit --minimum-release-age also applies to project packages within their manifest ranges.
+  Implies --no-global. Runs `mise deps upgrade` after upgrading the tools. With --pr, include project updates (including go.mod) in the same PR. With --dry-run, list the package manager commands without running them. --bump applies only to tools. An explicit --minimum-release-age also applies to project packages within their manifest ranges.
 
   The npm provider updates the first existing lockfile. It checks aube-lock.yaml, pnpm-lock.yaml, bun.lock, yarn.lock, npm-shrinkwrap.json and package-lock.json, in that order.
 - **`--minimum-release-age <MINIMUM_RELEASE_AGE>`** — Only upgrade to versions released before this date or older than this duration

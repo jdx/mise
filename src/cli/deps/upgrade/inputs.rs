@@ -14,6 +14,23 @@ impl ProjectLock {
         let root = root.as_path();
         let mut files = vec![self.manifest.clone()];
         match self.provider {
+            // The module file is a writable output, tracked alongside go.sum.
+            "go" => {
+                let module = std::fs::read_to_string(&self.manifest)?;
+                let mut inputs = Vec::new();
+                for dir in crate::task::workspace::go::local_replacements(&module)? {
+                    let dir = root.join(dir);
+                    check_input_path(&dir, repo)?;
+                    // A self-replacement already participates as an output.
+                    if dunce::canonicalize(&dir)
+                        .wrap_err_with(|| format!("checking Go replacement {}", dir.display()))?
+                        != root
+                    {
+                        inputs.push(dir.join("go.mod"));
+                    }
+                }
+                return Ok(inputs);
+            }
             "bundler" => {
                 local_manifests(&mut files, repo, |path, files| gemfiles(path, files, repo))?;
                 for entry in std::fs::read_dir(root)? {

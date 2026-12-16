@@ -379,9 +379,7 @@ the other providers, run the package manager directly, for example
 
 Run `mise deps upgrade` in the directory that owns the lockfiles. It finds
 each pair below, even without a `[deps]` entry, and runs the package manager
-in the mise environment. Install Bundler, Cargo and uv first if you use them. By default, each manager
-chooses versions within the existing manifest ranges using its own release
-age policy.
+in the mise environment. Install Bundler, Cargo, Go and uv first if you use them. Each manager uses its own update and release age policy. Go can also update the manifest.
 
 | Provider  | Manifest         | Lockfile                                 | Update                 |
 | --------- | ---------------- | ---------------------------------------- | ---------------------- |
@@ -414,6 +412,24 @@ mise deps upgrade npm        # update only the JavaScript lockfile
 mise deps upgrade uv         # update only uv.lock
 mise deps upgrade            # update all detected lockfiles
 ```
+
+### Go modules
+
+Run `mise deps upgrade go` at the module root to update dependencies of
+packages and tests. Go can change **both** `go.mod` and `go.sum`, including
+the Go version and toolchain directives. Both files must already exist.
+Mise runs with `GOWORK=off` and clears `GOFLAGS` to keep updates in one module.
+For upgrades in pull requests, local `replace` directives must use relative paths
+to modules whose `go.mod` files are committed in the same repository.
+
+Select individual modules with `mise deps upgrade go --package github.com/google/uuid`.
+This uses `go get github.com/google/uuid@upgrade` and allows Go to adjust
+other modules as required. Repeat `--package` for multiple modules.
+
+Go cannot enforce a release cutoff. If a positive minimum release age
+applies, mise stops before refreshing any project dependencies. Select a
+different provider or explicitly disable the cutoff with
+`mise deps upgrade go --minimum-release-age 0s`.
 
 ### Ruby gems
 

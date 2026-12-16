@@ -6688,7 +6688,8 @@ Select github-actions explicitly to update workflow references with
 jactionlint. Existing actions.lock files also require gh-actions-lock.
 Configure additional providers with [deps.<name>.upgrade] in mise.toml.
 Looks for each manifest and lockfile together in the current directory.
-Bundler, Cargo and uv run in the mise environment. The npm provider uses embedded
+Go updates go.mod and go.sum together, with workspace mode disabled.
+Bundler, Cargo, Go and uv run in the mise environment. The npm provider uses embedded
 aube for npm, pnpm, Bun, Yarn and aube lockfiles. No external JavaScript
 package manager is required. This does not install packages or upgrade tools.
 
@@ -6710,7 +6711,7 @@ Raise requirements, advance Docker tags or allow major GitHub Actions updates
 Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and complex ranges.
 """#
         }
-        flag --package help="Select packages for Bundler, Cargo, planners or --bump (repeatable)" var=#true {
+        flag --package help="Select packages for Bundler, Cargo, Go, planners or --bump (repeatable)" var=#true {
             arg <NAME>
         }
         flag --exclude-path help="Skip this project-relative file or directory with docker (repeatable)" var=#true {
@@ -9476,7 +9477,7 @@ Skips tools defined in the global config (~/.config/mise/config.toml) and tools 
         long_help #"""
 Also run dependency upgrade providers in the current directory (experimental)
 
-Implies --no-global. Runs `mise deps upgrade` after upgrading the tools. With --pr, include those lockfiles in the same pull request. With --dry-run, list the package manager commands without running them. --bump applies only to tools. An explicit --minimum-release-age also applies to project packages within their manifest ranges.
+Implies --no-global. Runs `mise deps upgrade` after upgrading the tools. With --pr, include project updates (including go.mod) in the same PR. With --dry-run, list the package manager commands without running them. --bump applies only to tools. An explicit --minimum-release-age also applies to project packages within their manifest ranges.
 
 The npm provider updates the first existing lockfile. It checks aube-lock.yaml, pnpm-lock.yaml, bun.lock, yarn.lock, npm-shrinkwrap.json and package-lock.json, in that order.
 """#
