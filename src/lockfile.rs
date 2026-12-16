@@ -3366,6 +3366,7 @@ impl Lockfile {
         let on_disk = Lockfile::read(path).unwrap_or_default();
         let mut sidecars =
             graph::SidecarWrites::keeping(path, self.sidecar_dirs().chain(on_disk.sidecar_dirs()));
+        sidecars.reserve_neighbours(path);
         for entry in self.tools.values().flatten() {
             if let Some(graph) = &entry.uv {
                 sidecars.reserve(graph);
@@ -4942,6 +4943,7 @@ fn remove_migrated_sidecars(source: &Path, root: Option<PathBuf>, target: &Path)
     if cleanup.root_is_linked() {
         return Ok(());
     }
+    cleanup.reserve_neighbours(source);
     for entry in published.tools.values().flatten() {
         if let Some(graph) = &entry.uv {
             cleanup.reserve(graph);

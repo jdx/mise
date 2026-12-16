@@ -660,6 +660,44 @@ impl SidecarWrites {
     pub(super) fn root_is_linked(&self) -> bool {
         symlink_below(&self.dir, &self.root).is_some()
     }
+    /// Reserve the graphs of the other lockfiles of the same name that may
+    /// keep sidecars in this root, such as `.mise/mise.lock` beside
+    /// `mise.lock`, which both use `.mise/locks/`. Cleanup then removes only
+    /// what no lockfile sharing the directory references, and a new graph is
+    /// not written over one of theirs.
+    pub(super) fn reserve_neighbours(&mut self, lockfile: &Path) {
+        let this = absolute(lockfile);
+        let Some(name) = lockfile.file_name() else {
+            return;
+        };
+        // The `locks` directory, above the subdirectory of a lockfile not
+        // named `mise.lock`.
+        let locks = if name == "mise.lock" {
+            Some(self.root.as_path())
+        } else {
+            self.root.parent()
+        };
+        // A lockfile beside `locks/`, or one directory up for `.mise/locks/`
+        // and `mise/locks/`.
+        let neighbours = locks
+            .and_then(Path::parent)
+            .into_iter()
+            .flat_map(|dir| [Some(dir), dir.parent()])
+            .flatten()
+            .map(|dir| dir.join(name))
+            .filter(|other| *other != this && other.is_file())
+            .collect::<Vec<_>>();
+        for other in neighbours {
+            let Ok(other) = super::Lockfile::read(&other) else {
+                continue;
+            };
+            for dir in other.sidecar_dirs() {
+                if dir.starts_with(&self.root) {
+                    self.referenced.insert(dir.to_path_buf());
+                }
+            }
+        }
+    }
     pub(super) fn reserve<T: NativeGraph>(&mut self, graph: &GraphRef<T>) {
         if let Some(dir) = graph.dir().filter(|dir| dir.starts_with(&self.root)) {
             self.referenced.insert(dir.to_path_buf());
@@ -1053,6 +1091,44 @@ mod tests {
         // Cleanup leaves the other lockfile's directory alone, and does not
         // take this lockfile's default for where its graphs are.
         assert_eq!(owned_sidecar_root(&lockfile, [recorded.as_path()]), None);
+    }
+
+    #[test]
+    fn saving_keeps_graphs_of_a_lockfile_sharing_the_directory() {
+        // `mise.lock` and `.mise/mise.lock` both keep sidecars in
+        // `.mise/locks/`. Saving one must neither remove nor overwrite the
+        // graphs the other references.
+        let temp = tempfile::tempdir().unwrap();
+        let outer = temp.path().join("mise.lock");
+        let inner = temp.path().join(".mise/mise.lock");
+        std::fs::create_dir_all(inner.parent().unwrap()).unwrap();
+        assert_eq!(sidecar_root(&outer), sidecar_root(&inner));
+        let mut lock = Lockfile::default();
+        let mut tool = entry("pypi:fixture");
+        tool.uv = Some(uv().into());
+        lock.tools.insert("pypi:fixture".into(), vec![tool]);
+        lock.save(&outer).unwrap();
+        let graph = sidecar_root(&outer).join("pypi-fixture/1.0.0/uv.lock");
+        let bytes = std::fs::read(&graph).unwrap();
+
+        // A lockfile with no graphs still cleans up.
+        Lockfile::default().save(&inner).unwrap();
+        assert_eq!(std::fs::read(&graph).unwrap(), bytes);
+
+        // The same tool and version resolved differently gets its own place.
+        let mut other = Lockfile::default();
+        let mut tool = entry("pypi:fixture");
+        let mut changed = uv();
+        changed.project = toml::toml! { [project] name = "changed" };
+        tool.uv = Some(changed.into());
+        other.tools.insert("pypi:fixture".into(), vec![tool]);
+        other.save(&inner).unwrap();
+        assert_eq!(std::fs::read(&graph).unwrap(), bytes);
+        let saved = std::fs::read_to_string(&inner).unwrap();
+        assert!(saved.contains("pypi-fixture/1.0.0~"), "{saved}");
+        let outer = Lockfile::read(&outer).unwrap();
+        let graph = outer.tools["pypi:fixture"][0].uv.as_ref().unwrap();
+        assert_eq!(graph.load().unwrap(), &uv());
     }
 
     #[test]
