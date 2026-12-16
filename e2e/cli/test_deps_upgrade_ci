@@ -63,3 +63,16 @@ assert_contains "cat .github/workflows/ci.yaml" "# v1.3"
 assert "cat .github/workflows/actions.lock" "relocked"
 $upgrade --bump
 assert_contains "cat .github/workflows/ci.yaml" "# v6"
+
+ln -s .github/workflows/ci.yaml action.yml
+mkdir ignored
+echo 'FROM alpine:3.20' >ignored/Dockerfile
+cat >Dockerfile <<'DOCKER'
+FROM ${BASE} AS build
+FROM build
+FROM scratch
+FROM ignored.example.invalid/alpine:latest
+DOCKER
+assert "mise deps upgrade docker --dry-run --json --exclude-path ./ignored" "[]"
+assert "mise deps upgrade docker --dry-run --json --exclude-package alpine" "[]"
+assert_fail_contains "mise deps upgrade github-actions --exclude-path tests" "requires docker"

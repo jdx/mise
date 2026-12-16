@@ -51,6 +51,7 @@ fn changed(path: &Path, old: &str, new: &str) -> Result<Change> {
         from: before[3].to_owned(),
         to: after[3].to_owned(),
         breaking,
+        deferred: false,
     })
 }
 
@@ -89,7 +90,7 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         cmd
     };
     let mut inputs = Vec::new();
-    for path in files(root) {
+    for path in files(root, true) {
         let path = path?;
         let config = matches!(
             path.to_str(),
