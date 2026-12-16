@@ -7901,7 +7901,9 @@ pub(crate) fn ignored_graph_reason(
             "{lockfile} records one, but safe mode ignores the {graph} dependency graph of a project lockfile; install it without safe mode to use the graph"
         )
     } else {
-        format!("{lockfile} records one, but its config is not trusted; run `mise trust` to use it")
+        format!(
+            "{lockfile} records one, but no trusted config owns that lockfile, so mise ignores the graph; see `mise trust`"
+        )
     })
 }
 
