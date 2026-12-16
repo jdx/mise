@@ -335,6 +335,7 @@ pub(crate) fn recorded_sidecar_root<'a>(
     let layouts: Vec<(PathBuf, PathBuf)> = [LOCKS, DOT_MISE_LOCKS, CONFIG_MISE_LOCKS]
         .into_iter()
         .map(|layout| layout_root(lockfile, layout))
+        .filter(|candidate| *candidate == root || !kept_by_another(lockfile, candidate))
         .map(|candidate| (absolute(&candidate), candidate))
         .collect();
     let recorded: Vec<&Path> = recorded
@@ -349,6 +350,23 @@ pub(crate) fn recorded_sidecar_root<'a>(
         .into_iter()
         .find(|(abs, _)| recorded.iter().all(|dir| dir.starts_with(abs)))
         .map_or(root, |(_, candidate)| candidate)
+}
+
+/// Whether `candidate`, a sidecar directory of `lockfile` that is not its
+/// default, is where another lockfile of the same name keeps its sidecars by
+/// default, such as `.mise/locks/` for `.mise/mise.lock` beside the global
+/// `mise.lock`. Keeping a layout must not make two lockfiles share a directory
+/// that only one of them would use otherwise.
+fn kept_by_another(lockfile: &Path, candidate: &Path) -> bool {
+    let dir = lockfile.parent().unwrap_or(Path::new("."));
+    let Some(name) = lockfile.file_name() else {
+        return false;
+    };
+    [DOT_MISE_LOCKS, CONFIG_MISE_LOCKS]
+        .into_iter()
+        .filter(|layout| layout_root(lockfile, layout) == candidate)
+        .filter_map(|layout| dir.join(layout).parent().map(|other| other.join(name)))
+        .any(|other| other.is_file() && sidecar_root(&other) == candidate)
 }
 
 pub(crate) fn variant_suffix(
@@ -969,6 +987,32 @@ mod tests {
                 "{lockfile} {recorded:?}"
             );
         }
+    }
+
+    #[test]
+    fn recorded_layout_is_not_kept_where_another_lockfile_keeps_its_graphs() {
+        // `.config/mise/mise.lock` uses `locks/`. Its graphs recorded in
+        // `.mise/locks/` stay there, unless `.config/mise/.mise/mise.lock`
+        // exists, whose own default that directory is.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("project/.config/mise");
+        let lockfile = dir.join("mise.lock");
+        let recorded = dir.join(".mise/locks/a/1");
+        std::fs::create_dir_all(dir.join(".mise")).unwrap();
+        assert_eq!(sidecar_root(&lockfile), dir.join("locks"));
+        assert_eq!(
+            recorded_sidecar_root(&lockfile, [recorded.as_path()]),
+            dir.join(".mise/locks")
+        );
+        std::fs::write(dir.join(".mise/mise.lock"), "").unwrap();
+        assert_eq!(
+            sidecar_root(&dir.join(".mise/mise.lock")),
+            dir.join(".mise/locks")
+        );
+        assert_eq!(
+            recorded_sidecar_root(&lockfile, [recorded.as_path()]),
+            dir.join("locks")
+        );
     }
 
     #[test]
