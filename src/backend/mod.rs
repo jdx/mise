@@ -64,6 +64,7 @@ pub mod asset_matcher;
 pub mod aube_host;
 pub mod backend_type;
 pub(crate) mod cargo;
+pub use cargo::crates_io_versions;
 pub(crate) mod conda;
 pub(crate) mod dotnet;
 mod elf_glibc;

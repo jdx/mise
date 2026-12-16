@@ -414,6 +414,20 @@ mise deps upgrade uv         # update only uv.lock
 mise deps upgrade            # update all detected lockfiles
 ```
 
+To give new releases a week to settle, run `mise deps upgrade --minimum-release-age 7d`.
+The same flag works with `mise upgrade --deps`, including in PR mode. Without
+the flag, each package manager keeps its own defaults.
+
+- uv receives an absolute `--exclude-newer` date. Embedded aube uses strict
+  minimum release age in minutes, rounded up. Package manager exclusions
+  still apply. Both resolvers may choose an older release if an existing
+  pin is younger than the cutoff.
+- With Cargo 1.97 or newer, mise resolves into a temporary lockfile. It checks new registry entries, including
+  transitive dependencies, against crates.io and asks Cargo to resolve again
+  with an eligible version when necessary. If that fails, a new external
+  source is unverifiable or publication data is missing, mise keeps the
+  previous Cargo.lock and reports the error. Existing pins can stay in place.
+
 Run this at the workspace root. A member's old lockfile can still exist
 even when the package manager would update the parent's lockfile. mise
 checks the workspace before each update and refuses that case. For uv,

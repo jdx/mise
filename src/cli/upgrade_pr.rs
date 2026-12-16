@@ -677,6 +677,7 @@ where
             .filter(|path| start.before.config.config_files.contains_key(path)),
         [],
     )?;
+    let mut verified_cargo = None;
     if !opts.locks.is_empty() {
         let fragments = config_fragments(&git.root);
         let update =
@@ -684,7 +685,7 @@ where
                 .await;
         git.check_head(&start.head)?;
         let created = remove_new_fragments(&git.root, &fragments);
-        update?;
+        verified_cargo = update?;
         if !created.is_empty() {
             bail!(
                 "dependency resolution created {}, so no pull request was opened",
@@ -784,6 +785,24 @@ where
         &message,
         !opts.locks.is_empty() && opts.verify.is_some(),
     )?;
+
+    if let Some((path, contents)) = verified_cargo {
+        // Check the immutable blob, including any changes a later resolver
+        // or Git clean filter might have introduced before staging.
+        let path = canonical(&path);
+        let relative = path.strip_prefix(&root)?;
+        let mut object = std::ffi::OsString::from(format!("{commit}:"));
+        for (index, component) in relative.iter().enumerate() {
+            if index > 0 {
+                object.push("/");
+            }
+            object.push(component);
+        }
+        let blob = git.cmd().args(["cat-file", "blob"]).arg(object).output()?;
+        if !blob.status.success() || !matches_verified_lockfile(&blob.stdout, &contents) {
+            bail!("committed Cargo.lock differs from the release age check");
+        }
+    }
 
     if let Some(task) = &opts.verify {
         info!("verifying the upgrade with `mise run {task}`");
@@ -1891,9 +1910,34 @@ impl GitRepo {
     }
 }
 
+// Git can normalize a CRLF checkout to LF in the committed blob.
+// Keep every other byte significant, including the final newline.
+fn matches_verified_lockfile(blob: &[u8], verified: &str) -> bool {
+    blob == verified.as_bytes()
+        || std::str::from_utf8(blob)
+            .is_ok_and(|text| text.replace("\r\n", "\n") == verified.replace("\r\n", "\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verified_cargo_blob_allows_only_line_ending_conversion() {
+        let verified = "version = 4\r\npackage = []\r\n";
+        assert!(matches_verified_lockfile(
+            b"version = 4\npackage = []\n",
+            verified
+        ));
+        assert!(!matches_verified_lockfile(
+            b"version = 4\npackage = []",
+            verified
+        ));
+        assert!(!matches_verified_lockfile(
+            b"version = 3\npackage = []\n",
+            verified
+        ));
+    }
 
     fn repo(remote: &str) -> GithubRepo {
         GithubRepo::from_remote_url(remote).unwrap()

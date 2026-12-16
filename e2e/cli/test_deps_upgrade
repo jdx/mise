@@ -14,12 +14,13 @@ if [ "${0##*/}" = uv ]; then
   [ "$UV_WORKING_DIR:$UV_PROJECT:$UV_FROZEN:$UV_LOCKED" = ".:.:false:false" ] || exit 1
 fi
 case "$*" in
+  "--version") echo "cargo 1.97.0"; exit ;;
   "locate-project --workspace --message-format plain") echo "${WORKSPACE:-$PWD}/Cargo.toml"; exit ;;
   "workspace dir") echo "${WORKSPACE:-$PWD}"; exit ;;
 esac
 echo "${0##*/} $*" >>calls
 case "${0##*/}" in
-  cargo) echo cargo >Cargo.lock ;;
+  cargo) echo cargo >"${CARGO_RESOLVER_LOCKFILE_PATH:-Cargo.lock}" ;;
   aube) exit 1 ;; # mise must use embedded aube
   uv) echo uv >uv.lock ;;
 esac
@@ -67,6 +68,19 @@ uv lock --upgrade"
 assert "cat Cargo.lock" "cargo"
 assert_contains "cat aube-lock.yaml" "lockfileVersion"
 
+mise deps upgrade uv --minimum-release-age 2020-06-01
+assert_contains "cat calls" "uv lock --upgrade --exclude-newer=2020-06-01"
+UV_EXCLUDE_NEWER=2018-01-01 mise deps upgrade uv --minimum-release-age 0s
+assert_contains "cat calls" "uv lock --upgrade --exclude-newer=2099-01-01"
+echo 'package=[]' >Cargo.lock
+assert_fail "mise deps upgrade cargo --minimum-release-age 7d"
+assert "cat Cargo.lock" "package=[]"
+# Even a future date requires isolated resolution. Zero explicitly disables it.
+assert_fail "mise deps upgrade cargo --minimum-release-age 2098-01-01"
+assert "cat Cargo.lock" "package=[]"
+mise deps upgrade cargo --minimum-release-age 0s
+assert "cat Cargo.lock" "cargo"
+
 echo '{"workspaces":["child","../siblings/*"]}' >package.json
 mkdir child
 echo '{"name":"child","version":"1.0.0"}' >child/package.json
@@ -112,6 +126,10 @@ cat >js/package-lock.json <<'JSON'
 }
 JSON
 cp js/package-lock.json old-lock
+mise --cd js deps upgrade npm --minimum-release-age 2020-06-01
+assert_contains "cat js/package-lock.json" '"version": "1.0.0"'
+assert_fail "grep -F '2.0.0' js/package-lock.json"
+cp old-lock js/package-lock.json
 assert_contains "mise --cd js deps upgrade --dry-run" "embedded, package-lock.json"
 assert_empty "cmp old-lock js/package-lock.json"
 AUBE_DEFAULT_LOCKFILE=aube-lock.yaml mise --cd js deps upgrade
