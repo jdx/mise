@@ -306,6 +306,12 @@ def refresh(provider, key, names):
 
 def plan(scope):
     result = {}
+    if scope in ("ci", "all", "weekly"):
+        import ci
+
+        result.update(ci.plan())
+        if scope == "ci":
+            return result
     if scope in ("weekly", "all"):
         result.update({key: [] for key in PROJECTS})
         result["npm-regular"] = []
@@ -320,7 +326,11 @@ def plan(scope):
 
 
 def apply(group, names):
-    if group in PROJECTS:
+    if group.split("-")[0] in ("actions", "docker"):
+        import ci
+
+        ci.apply(group)
+    elif group in PROJECTS:
         tools(group)
     else:
         provider, key = group.split("-", 1)
@@ -331,7 +341,9 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--scope", choices=["weekly", "daily", "all"], default="all")
+    parser.add_argument(
+        "--scope", choices=["weekly", "daily", "ci", "all"], default="all"
+    )
     parser.add_argument("--apply", metavar="GROUP")
     args = parser.parse_args()
     jobs = plan(args.scope)

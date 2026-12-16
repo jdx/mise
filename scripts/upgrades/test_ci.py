@@ -1,0 +1,74 @@
+from datetime import datetime, timezone
+import unittest
+from unittest.mock import patch
+
+import actions
+import images
+
+NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
+OLD = "sha256:" + "a" * 64
+NEW = "sha256:" + "b" * 64
+
+
+def entry(tag, day="01", month="11"):
+    return {
+        "name": tag,
+        "digest": NEW,
+        "tag_last_pushed": f"2026-{month}-{day}T00:00:00Z",
+    }
+
+
+class CI(unittest.TestCase):
+    def test_separate_action_major(self):
+        def line(v):
+            return f"  - uses: actions/checkout@{'a' * 40} # v{v}"
+
+        self.assertEqual(
+            actions.group(line(6), line("7.0.0")), "actions-breaking-actions-checkout"
+        )
+        self.assertEqual(actions.group(line(7), line("7.0.1")), "actions")
+        with self.assertRaises(ValueError):
+            actions.group(line(7), "  - run: echo unsafe")
+
+    def test_release_age_and_series(self):
+        candidates = [
+            entry("3.24"),
+            entry("3.25"),
+            entry("3.26", "02", "12"),
+            entry("3.30.0"),
+            entry("edge"),
+        ]
+        self.assertEqual(
+            images.select("alpine", "3.24", candidates, NOW), ("3.25", NEW)
+        )
+        self.assertEqual(
+            images.select("fedora", "45", [entry("45"), entry("46")], NOW), ("45", NEW)
+        )
+        self.assertIsNone(
+            images.select("rust", "latest", [entry("latest", "03", "12")], NOW)
+        )
+        self.assertEqual(
+            images.select(
+                "ubuntu",
+                "resolute-20261101",
+                [entry("resolute-20261112"), entry("other-20261124")],
+                NOW,
+            ),
+            ("resolute-20261112", NEW),
+        )
+
+    @patch.object(images, "resolve", return_value=("4.0", NEW))
+    def test_only_real_images(self, resolve):
+        text = f"FROM --platform=$BUILDPLATFORM alpine:3.25@{OLD} AS builder\nFROM builder\nFROM scratch\n  image: ghcr.io/jdx/mise:copr\n"
+        [(key, (start, end), ref)] = images.changes(text, NOW)
+        self.assertEqual(key, "docker-breaking-alpine")
+        self.assertEqual(text[start:end], f"alpine:3.25@{OLD}")
+        self.assertEqual(ref, f"alpine:4.0@{NEW}")
+        resolve.assert_called_once()
+
+    @patch.object(images, "resolve", return_value=("jdx-perf-v1", NEW))
+    def test_perf_provenance_tracks_digest(self, _):
+        text = f"  image: ghcr.io/jdx/perf-runner:jdx-perf-v1@{OLD}\n    echo 'image: ghcr.io/jdx/perf-runner@{OLD}'\n"
+        changes = list(images.changes(text, NOW))
+        self.assertEqual(len(changes), 2)
+        self.assertTrue(all(v.endswith(NEW) for _, _, v in changes))
