@@ -272,7 +272,7 @@ jobs:
       - uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1.10.0
         with:
           backend: ${{ inputs.trusted && 'local' || 'github' }}
-          cache-generation: build-ubuntu-v1
+          cache-generation: build-ubuntu-v2
           empty-volume-fallback: false
       # mise is not installed yet, so call mbx directly: a plain `cargo` here
       # would bypass it.
@@ -386,7 +386,7 @@ jobs:
       - uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1.10.0
         with:
           backend: ${{ inputs.trusted && !(github.event_name == 'push' && github.ref == 'refs/heads/main') && 'local' || 'github' }}
-          cache-generation: unit-macos-v1
+          cache-generation: unit-macos-v2
           empty-volume-fallback: false
       # The self-hosted Macs have these installed as part of their host setup.
       - name: Install test tools
