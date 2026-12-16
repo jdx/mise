@@ -8142,3 +8142,46 @@ fn removing_moved_entries_keeps_those_of_a_disagreeing_package() {
 
     assert_eq!(candidate.tools_for("npm:split").unwrap().len(), 2);
 }
+
+#[test]
+fn untrusted_lockfile_explains_only_the_graph_it_ignored() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut graphed = basic_tool("1.0.0", "pipx:ignored-graph-fixture");
+    graphed.uv = Some(UvLock::default().into());
+    let mut other_options = basic_tool("1.0.0", "pipx:ignored-graph-fixture");
+    other_options
+        .options
+        .insert("extras".to_string(), "cli".to_string());
+    // A sidecar that is not there does not load: trust would not fix it.
+    let mut broken = basic_tool("2.0.0", "pipx:ignored-graph-fixture");
+    broken.uv = Some(GraphRef::Sidecar {
+        dir: temp.path().join("missing"),
+        base: temp.path().to_path_buf(),
+        digest: "0".repeat(64),
+        cell: std::sync::OnceLock::new(),
+    });
+    let mut lockfile = Lockfile::default();
+    lockfile.tools.insert(
+        "pipx:ignored-graph-fixture".to_string(),
+        vec![graphed, other_options, broken],
+    );
+
+    lockfile.drop_what_needs_trust(Path::new("mise.lock"));
+
+    let reason = |version: &str, options: &BTreeMap<String, String>| {
+        ignored_graph_reason("pipx:ignored-graph-fixture", version, options, "uv")
+    };
+    assert!(reason("1.0.0", &BTreeMap::new()).is_some_and(|reason| reason.contains("records one")));
+    let extras = BTreeMap::from([("extras".to_string(), "cli".to_string())]);
+    assert!(reason("1.0.0", &extras).is_none());
+    assert!(reason("2.0.0", &BTreeMap::new()).is_none());
+    assert!(
+        ignored_graph_reason(
+            "pipx:ignored-graph-fixture",
+            "1.0.0",
+            &BTreeMap::new(),
+            "aube"
+        )
+        .is_none()
+    );
+}

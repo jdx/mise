@@ -63,10 +63,11 @@ type FileStamp = (Option<std::time::SystemTime>, u64);
 /// a lockfile that covers every platform costs more than the lookups it serves.
 static PARSED_LOCKFILE_CACHE: Lazy<Mutex<ParsedLockfiles>> = Lazy::new(Default::default);
 /// The dependency graphs [`Lockfile::drop_what_needs_trust`] dropped, by tool,
-/// version and graph kind (`aube` or `uv`), with the lockfile that held each.
-/// An install that then finds no graph says why instead of asking for a
-/// `mise lock` that would write the same graph again.
-type IgnoredGraphs = HashMap<(String, String, &'static str), PathBuf>;
+/// version, lock options and graph kind (`aube` or `uv`), with the lockfile
+/// that held each. An install that then finds no graph says why instead of
+/// asking for a `mise lock` that would write the same graph again.
+type IgnoredGraphKey = (String, String, BTreeMap<String, String>, &'static str);
+type IgnoredGraphs = HashMap<IgnoredGraphKey, PathBuf>;
 static IGNORED_GRAPHS: Lazy<Mutex<IgnoredGraphs>> = Lazy::new(Default::default);
 /// What [`read_all_lockfiles`] derives once per [`Config`]: the paths that key
 /// the shared cache, plus the monorepo/legacy discovery results the cache-miss
@@ -7824,18 +7825,23 @@ impl Lockfile {
                     return false;
                 }
                 // A uv graph lists the URL of every wheel, which `uv sync
-                // --frozen` downloads from as it is.
-                if entry.uv.take().is_some() {
-                    note_ignored_graph(short, &entry.version, "uv", path);
+                // --frozen` downloads from as it is. Only a graph that loads
+                // is noted: trust would not make a broken one usable.
+                if entry.uv.take().is_some_and(|graph| graph.load().is_ok()) {
+                    note_ignored_graph(short, entry, "uv", path);
                 }
                 // The graph pins integrity hashes and the backend fetches from
                 // the user's registry, so it stays unless it names a place to
                 // download from, which only a trusted lockfile may do.
-                if entry.aube.as_ref().is_some_and(|graph| {
-                    !graph.load().is_ok_and(aube_graph_names_only_registry)
-                }) {
-                    entry.aube = None;
-                    note_ignored_graph(short, &entry.version, "aube", path);
+                if let Some(graph) = &entry.aube {
+                    match graph.load() {
+                        Ok(lock) if aube_graph_names_only_registry(lock) => {}
+                        Ok(_) => {
+                            entry.aube = None;
+                            note_ignored_graph(short, entry, "aube", path);
+                        }
+                        Err(_) => entry.aube = None,
+                    }
                 }
                 for info in entry.platforms.values_mut() {
                     info.url = None;
@@ -7859,25 +7865,36 @@ impl Lockfile {
     }
 }
 
-fn note_ignored_graph(short: &str, version: &str, graph: &'static str, lockfile: &Path) {
+fn note_ignored_graph(short: &str, entry: &LockfileTool, graph: &'static str, lockfile: &Path) {
     IGNORED_GRAPHS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(
-            (short.to_string(), version.to_string(), graph),
+            (
+                short.to_string(),
+                entry.version.clone(),
+                entry.options.clone(),
+                graph,
+            ),
             lockfile.to_path_buf(),
         );
 }
 
-/// Why `short@version` has no `graph` (`aube` or `uv`) dependency graph to
-/// install from, when a lockfile records one that mise ignored because the
-/// lockfile is not trusted ([`Lockfile::drop_what_needs_trust`]). It ends
-/// with what to do, for an error that names the tool first.
-pub(crate) fn ignored_graph_reason(short: &str, version: &str, graph: &str) -> Option<String> {
+/// Why `short@version` with lock `options` has no `graph` (`aube` or `uv`)
+/// dependency graph to install from, when a lockfile records one that mise
+/// ignored because the lockfile is not trusted
+/// ([`Lockfile::drop_what_needs_trust`]). It ends with what to do, for an
+/// error that names the tool first.
+pub(crate) fn ignored_graph_reason(
+    short: &str,
+    version: &str,
+    options: &BTreeMap<String, String>,
+    graph: &str,
+) -> Option<String> {
     let ignored = IGNORED_GRAPHS.lock().unwrap_or_else(|e| e.into_inner());
     let (_, lockfile) = ignored
         .iter()
-        .find(|((s, v, g), _)| s == short && v == version && *g == graph)?;
+        .find(|((s, v, o, g), _)| s == short && v == version && o == options && *g == graph)?;
     let lockfile = display_path(lockfile);
     Some(if Settings::safe_mode() {
         format!(
