@@ -1074,6 +1074,12 @@ auto = true
 [deps.uv]
 auto = true
 `,
+  "deps.github-actions": toml`
+# Optional installation hook, independent of the built-in upgrade command
+[deps.github-actions]
+run = "jactionlint"
+sources = [".github/workflows/*.yml"]
+`,
   "deps.cargo": toml`
 [deps.cargo]
 run = "cargo fetch --locked"

@@ -112,11 +112,15 @@ fn named_providers(schema: &mut schemars::Schema) {
         .get_mut("properties")
         .and_then(serde_json::Value::as_object_mut)
     {
-        for name in BUILTIN_PROVIDERS.iter().copied().chain(["cargo"]) {
+        for name in BUILTIN_PROVIDERS
+            .iter()
+            .copied()
+            .chain(["cargo", "github-actions"])
+        {
             let mut schema = provider.clone();
             // These names already have an upgrade implementation. Keep
             // their install settings, including custom Cargo installers.
-            if matches!(name, "cargo" | "npm" | "uv") {
+            if matches!(name, "cargo" | "npm" | "uv" | "github-actions") {
                 schema["type"] = serde_json::json!("object");
                 // Install keys come from the reference above. Close the combined
                 // schema only after both sets of properties have been evaluated.

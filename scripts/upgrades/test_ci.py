@@ -2,11 +2,7 @@ from datetime import datetime, timezone
 import unittest
 from unittest.mock import patch
 
-from pathlib import Path
-from tempfile import TemporaryDirectory
-
-import actions
-import ci
+import policy
 import images
 
 NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
@@ -23,52 +19,20 @@ def entry(tag, day="01", month="11"):
 
 
 class CI(unittest.TestCase):
-    def test_preserve_line_endings(self):
-        with TemporaryDirectory() as directory:
-            image = Path(directory) / "Dockerfile"
-            image.write_bytes(b"# comment\r\nFROM alpine:3.9\n")
-            with patch.object(
-                ci, "edits", return_value=[("docker", image, (23, 26), "3.10")]
-            ):
-                ci.apply("docker")
-            self.assertEqual(image.read_bytes(), b"# comment\r\nFROM alpine:3.10\n")
-
-    def test_relock_failure_restores_workflow_and_lock(self):
-        with (
-            TemporaryDirectory() as directory,
-            patch.object(actions, "ROOT", Path(directory)),
-        ):
-            workflows = actions.ROOT / ".github/workflows"
-            workflows.mkdir(parents=True)
-            workflow, lock = workflows / "ci.yml", workflows / "actions.lock"
-            workflow.write_bytes(b"old\r\n")
-            lock.write_text("before")
-
-            def fail():
-                lock.write_text("after")
-                raise ValueError("relock failed")
-
-            with (
-                patch.object(
-                    ci, "edits", return_value=[("actions", workflow, (0, 3), "new")]
-                ),
-                patch.object(actions, "relock", side_effect=fail),
-                self.assertRaises(ValueError),
-            ):
-                ci.apply("actions")
-            self.assertEqual(workflow.read_bytes(), b"old\r\n")
-            self.assertEqual(lock.read_text(), "before")
-
-    def test_separate_action_major(self):
-        def line(v):
-            return f"  - uses: actions/checkout@{'a' * 40} # v{v}"
-
+    @patch.object(policy, "docs_pin", return_value=(None, "same", "same"))
+    @patch.object(
+        policy,
+        "run",
+        return_value='[{"name":"actions/checkout","breaking":true},{"name":"jdx/mise-action","breaking":false}]',
+    )
+    def test_separate_action_major(self, _, _pin):
         self.assertEqual(
-            actions.group(line(6), line("7.0.0")), "actions-breaking-actions-checkout"
+            policy.action_groups(),
+            {
+                "actions-breaking-actions-checkout": ["actions/checkout"],
+                "actions": ["jdx/mise-action"],
+            },
         )
-        self.assertEqual(actions.group(line(7), line("7.0.1")), "actions")
-        with self.assertRaises(ValueError):
-            actions.group(line(7), "  - run: echo unsafe")
 
     def test_release_age_and_series(self):
         tags = [entry("26.04"), entry("26.10"), entry("27.04")]

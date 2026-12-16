@@ -118,6 +118,61 @@ def run(*args, directory=".", capture=False, env=None):
     ).stdout
 
 
+def action_updates():
+    # These two actions are intentionally held. jdx workflows may update
+    # immediately under the shared project policy.
+    return [
+        *deps("github-actions"),
+        "--exclude-package",
+        "taiki-e/install-action",
+        "--exclude-package",
+        "jdx/workflows/.github/workflows/link-discussions.yml",
+        "--age-exclude",
+        "jdx/workflows",
+        "--age-exclude",
+        "jdx/renovate-config",
+    ]
+
+
+def docs_pin():
+    path = ROOT / ".github/workflows/docs-impl.yml"
+    text = path.read_bytes().decode()
+    after = text
+    for (start, end), version in reversed(list(docs_release_changes(text))):
+        after = after[:start] + version + after[end:]
+    return path, text, after
+
+
+def action_groups():
+    changes = json.loads(
+        run(*action_updates(), "--bump", "--dry-run", "--json", capture=True)
+    )
+    _, before, after = docs_pin()
+    groups = {"actions": []} if before != after else {}
+    for name in sorted({change["name"] for change in changes}):
+        key = "actions"
+        if any(change["breaking"] for change in changes if change["name"] == name):
+            key += "-breaking-" + name.replace("/", "-").lower()
+        groups.setdefault(key, []).append(name)
+    return groups
+
+
+def apply_actions(group, names):
+    if names:
+        args = action_updates()
+        if group != "actions":
+            args.append("--bump")
+        for name in names:
+            args.extend(["--package", name])
+        run(*args)
+    if group == "actions":
+        # This version input is specific to mise's own docs jobs.
+        path, before, after = docs_pin()
+        if before != after:
+            path.write_bytes(after.encode())
+    subprocess.run(["jactionlint"], cwd=ROOT, check=True, stdout=sys.stderr)
+
+
 def manifest_changes(provider):
     return json.loads(
         run(*deps(provider), "--bump", "--dry-run", "--json", capture=True)
@@ -336,6 +391,7 @@ def plan(scope, deferred=None):
     if scope in ("ci", "all", "weekly"):
         import ci
 
+        result.update(action_groups())
         result.update(ci.plan(deferred))
         if scope == "ci":
             return result
@@ -353,7 +409,9 @@ def plan(scope, deferred=None):
 
 
 def apply(group, names):
-    if group.split("-")[0] in ("actions", "docker"):
+    if group.split("-")[0] == "actions":
+        apply_actions(group, names)
+    elif group.split("-")[0] == "docker":
         import ci
 
         ci.apply(group)
