@@ -2505,11 +2505,30 @@ pub async fn lock_declared(
                 }
             }
         }
-        let stale = if prune {
+        // what a withheld skill's old entries answer is not known, as its
+        // declaration may have changed since, so nothing is pruned beside one
+        let stale = if prune && target.withheld.is_empty() {
             target.stale()?
         } else {
             BTreeSet::new()
         };
+        // the entry of a skill that another project's withheld copy shares,
+        // which would be written without that copy made
+        let held = |declaration: &Declaration| {
+            target
+                .withheld
+                .iter()
+                .filter(|d| d.lock_key() == declaration.lock_key())
+                .chain(target.altered_alike(declaration))
+                .find_map(|d| d.withheld(config_files))
+        };
+        // a group's entry and its skills' stand at one commit, so one of them
+        // held back holds back the rest
+        let held_groups: HashSet<String> = target
+            .distinct()
+            .filter(|d| held(d).is_some())
+            .filter_map(|d| Some(d.member.as_ref()?.group.clone()))
+            .collect();
         let mut fetched = vec![];
         let mut bumped = vec![];
         for declaration in target.distinct() {
@@ -2524,15 +2543,16 @@ pub async fn lock_declared(
                 continue;
             }
             let name = &declaration.name;
-            // the entry is another project's too, and would be written without
-            // that project's copy made
-            if let Some(why) = target
-                .withheld
-                .iter()
-                .filter(|d| d.lock_key() == declaration.lock_key())
-                .chain(target.altered_alike(declaration))
-                .find_map(|d| d.withheld(config_files))
-            {
+            let group = match &declaration.member {
+                Some(member) => Some(&member.group),
+                None => declaration.is_group().then_some(name),
+            };
+            let why = held(declaration).or_else(|| {
+                group
+                    .filter(|group| held_groups.contains(*group))
+                    .map(|group| format!("a skill of {group} is held back"))
+            });
+            if let Some(why) = why {
                 warn_withheld(name, &why, &target.lockfile);
                 continue;
             }

@@ -55,7 +55,16 @@ assert_contains "MISE_SAFE=1 mise lock --bump 2>&1" "not locking skill pdf"
 assert_contains "cat mise.lock" "commit = \"$first\""
 assert_contains "cat mise.lock" "commit = \"$sha\""
 assert_succeed "mise lock --bump"
-assert_contains "cat mise.lock" "commit = \"$(g rev-parse HEAD)\""
+second="$(g rev-parse HEAD)"
+assert_contains "cat mise.lock" "commit = \"$second\""
+
+# and through a change to its declaration, which safe mode does not prune
+sed -i.bak "s/ref = \"main\"/ref = \"$first\"/" mise.toml
+assert_contains "MISE_SAFE=1 mise lock 2>&1" "not locking skill pdf"
+assert_contains "cat mise.lock" "commit = \"$second\""
+assert_succeed "mise lock"
+assert_contains "cat mise.lock" "commit = \"$first\""
+assert_not_contains "cat mise.lock" "commit = \"$second\""
 
 # a patch outside the project is the operator's file, not the project's
 printf '' >../outside.patch
