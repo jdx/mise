@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::args::{BackendArg, ToolArg};
 use crate::backend::Backend;
+use crate::backend::backend_type::BackendType;
 use crate::config::{Config, ConfigMap, Settings, SettingsExt, load_command_wrappers};
 use crate::file::{GENERATED_SHELL_SHIM_HEADER, display_path, is_generated_shell_shim};
 use crate::lock_file::LockFile;
@@ -707,7 +708,9 @@ fn plugin_launchers(scope: ShimScope, desired: &HashSet<String>) -> Result<Vec<(
         let Ok(files) = plugin_shims.read_dir() else {
             continue;
         };
-        let installed = !plugin.list_installed_versions().is_empty();
+        // Versions another backend installed under the same name are not the plugin's.
+        let installed = matches!(plugin.get_type(), BackendType::Asdf | BackendType::Vfox)
+            && !plugin.list_installed_versions().is_empty();
         for bin in files {
             let bin = bin?;
             let bin_name = bin.file_name().into_string().unwrap();
