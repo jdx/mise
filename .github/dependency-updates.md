@@ -51,3 +51,16 @@ jactionlint resolves releases and checks existing SHA pins. Leave
 When upgrading a group, pass `--no-narrow` to gh-actions-lock to preserve
 SHA references in workflows. Docker updates cover the images named in
 `images.py`. Fedora majors and the locally rebuilt copr image are manual.
+
+## Scheduled updates
+
+The dependency-updates workflow builds the checkout on main and generates
+each patch in a fresh clone with read-only credentials. The publisher applies
+the patches to a temporary index in a separate job. It checks the paths and
+workflow edits before using the existing GitHub App. The App needs contents,
+pull request and workflow write permissions.
+
+Run the workflow manually on main with the all scope. Check the patch stats
+and download the dependency-patches artifact to inspect the changes. A preview
+requests a short-lived token to verify installation permissions and publishes
+nothing. Fix any groups listed in `failures.json` before enabling the switch.

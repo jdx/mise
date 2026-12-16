@@ -128,12 +128,17 @@ def changes(text, cutoff, deferred=None):
         if (name, tag) == ("ghcr.io/jdx/mise", "copr"):
             continue
         key = "docker-perf-runner" if name == "ghcr.io/jdx/perf-runner" else "docker"
+        breaking = key + "-breaking-" + name.replace("/", "-")
         updated = resolve(name, tag or "latest", digest, cutoff)
         if not updated:
             # An unknown publication date is not evidence that a previously
             # reported update is obsolete. Preserve its open PR.
             if deferred is not None:
                 deferred.add(key)
+                # Until we have an eligible tag we cannot tell which
+                # kind of PR an earlier resolution produced.
+                if tag and (current := series(name, tag)) and not current[0]:
+                    deferred.add(breaking)
             continue
         new, pin = updated
         if not re.fullmatch(DIGEST, pin or ""):
@@ -147,7 +152,7 @@ def changes(text, cutoff, deferred=None):
             and not series(name, tag)[0]
             and tag.split(".")[0] != new.split(".")[0]
         ):
-            key += "-breaking-" + name.replace("/", "-")
+            key = breaking
         yield key, match.span("ref"), ref
         if name == "ghcr.io/jdx/perf-runner" and digest:
             # Both the baseline note and the runner key identify the
