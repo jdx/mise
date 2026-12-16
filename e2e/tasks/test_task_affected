@@ -225,6 +225,45 @@ assert_contains "echo \"$output\"" "lockfile change: pnpm-lock.yaml"
 assert_contains "echo \"$output\"" "depends on affected project: node:lib"
 assert "sort affected.log" $'app\nlib'
 
+# pnpm 11 and later can put a document that locks pnpm itself in front of the
+# project lockfile. Changes are still attributed while that document is the same.
+env_lock() {
+  cat <<EOF
+---
+lockfileVersion: '9.0'
+importers:
+  .:
+    configDependencies: {}
+    packageManagerDependencies:
+      pnpm: {specifier: $1, version: $1}
+packages:
+  pnpm@$1: {}
+snapshots:
+  pnpm@$1: {}
+
+---
+EOF
+}
+project_lock=$(cat pnpm-lock.yaml)
+{
+  env_lock 12.28.0
+  echo "$project_lock"
+} >pnpm-lock.yaml
+git add pnpm-lock.yaml
+git commit -qm add-env-document
+sed -i 's/2\.0\.0/4.0.0/g' pnpm-lock.yaml
+: >affected.log
+mise run --affected --affected-base HEAD --jobs 1 build
+assert "sort affected.log" $'app\nlib'
+{
+  env_lock 12.29.0
+  echo "$project_lock"
+} >pnpm-lock.yaml
+: >affected.log
+mise run --affected --affected-base HEAD --jobs 1 build
+assert "sort affected.log" $'app\nlib\nother'
+git reset -q --hard HEAD~1
+
 # Untracked files count by default and under --affected-untracked, but not under
 # --affected-committed. Ignored files never count.
 echo notes >packages/other/notes.txt
