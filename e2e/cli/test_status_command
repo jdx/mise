@@ -21,6 +21,18 @@ EOF
   assert_not_contains "mise status" "FROM_UNTRUSTED"
   assert "mise status --json | jq -r '.config_files[] | select(.loaded | not) | .untrusted != null'" "true"
   [[ ! -e ran ]] || fail "mise status ran a template from an untrusted config"
+
+  # The project's lockfile is reported even though its config was skipped.
+  touch mise.lock
+  assert "mise status --json | jq -r '.lockfiles[]' | xargs -n1 basename" "mise.lock"
+
+  # A skipped config keeps its place in precedence order: the parent before
+  # the trusted child.
+  mkdir child
+  echo '[tools]' >child/mise.toml
+  mise trust -q child/mise.toml
+  cd child || exit 1
+  assert "mise status --json | jq -r '[.config_files[] | select(.global | not) | .loaded] | map(tostring) | join(\",\")'" "false,true"
 )
 
 cat >mise.toml <<'EOF'

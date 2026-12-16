@@ -141,6 +141,7 @@ async fn report(config: &Arc<Config>) -> Result<Report> {
         loaded: false,
         untrusted: Some(untrusted_note(path, why)),
     }));
+    let config_files = sort_by_precedence(config_files);
 
     // Like `hook-env`: what is installed or cached decides, and nothing is fetched.
     let ts = ToolsetBuilder::new()
@@ -196,12 +197,12 @@ async fn report(config: &Arc<Config>) -> Result<Report> {
     }
 
     let monorepo_root = config.monorepo_root();
-    let lockfiles = config
-        .config_files
-        .keys()
-        .rev()
-        .filter(|path| !config::is_global_config(path))
-        .map(|path| crate::lockfile::lockfile_path_for_config(path, monorepo_root.as_deref()).0)
+    // A skipped config's lockfile counts too: it is only a file that exists, and the project
+    // still has it.
+    let lockfiles = config_files
+        .iter()
+        .filter(|cf| !cf.global)
+        .map(|cf| crate::lockfile::lockfile_path_for_config(&cf.path, monorepo_root.as_deref()).0)
         .filter(|lockfile| lockfile.is_file())
         .unique()
         .collect();
@@ -216,6 +217,37 @@ async fn report(config: &Arc<Config>) -> Result<Report> {
         env,
         lockfiles,
     })
+}
+
+/// Puts each skipped config where it would have loaded, keeping the loaded ones in their order.
+///
+/// The skipped ones are not in `Config::config_files`, so their place comes from the list of
+/// every config path mise looks at, which runs from the highest precedence down. A loaded file
+/// that list does not name, such as an idiomatic version file, keeps the place of the file
+/// before it.
+fn sort_by_precedence(config_files: Vec<ConfigFileStatus>) -> Vec<ConfigFileStatus> {
+    let order: Vec<PathBuf> = config::load_config_paths(&config::DEFAULT_CONFIG_FILENAMES, false)
+        .into_iter()
+        .rev()
+        .collect();
+    let mut last = 0;
+    let mut keyed = config_files
+        .into_iter()
+        .map(|cf| {
+            let key = match order.iter().position(|p| *p == cf.path) {
+                Some(i) => i,
+                None if cf.loaded => last,
+                None => usize::MAX,
+            };
+            if cf.loaded {
+                last = key;
+            }
+            (key, cf)
+        })
+        .collect_vec();
+    // stable, so files with the same place keep their order
+    keyed.sort_by_key(|(key, _)| *key);
+    keyed.into_iter().map(|(_, cf)| cf).collect()
 }
 
 fn untrusted_note(path: &Path, why: &Untrusted) -> String {
@@ -367,7 +399,7 @@ fn print_report(report: &Report) -> Result<()> {
         }
     }
 
-    if project_configs > 0 {
+    if report.config_files.iter().any(|c| !c.global) {
         heading("Lockfile")?;
         if report.lockfiles.is_empty() {
             miseprintln!("  none (`mise lock` writes one)");
