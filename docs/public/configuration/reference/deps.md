@@ -50,6 +50,7 @@ configure deps providers.
 - `deps.flutter` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
 - `deps.git-submodule` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
 - `deps.cargo` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
+- `deps.github-actions` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.<key>` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
 
 ## Examples
@@ -210,6 +211,15 @@ auto = true
 [deps.cargo]
 run = "cargo fetch --locked"
 sources = ["Cargo.toml", "Cargo.lock"]
+```
+
+### `deps.github-actions`
+
+```toml
+# Optional installation hook, independent of the built-in upgrade command
+[deps.github-actions]
+run = "jactionlint"
+sources = [".github/workflows/*.yml"]
 ```
 
 ### `deps.<key>`

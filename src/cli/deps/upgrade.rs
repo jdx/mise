@@ -1,5 +1,6 @@
 mod age;
 mod bump;
+mod ci;
 mod custom;
 pub(in crate::cli) use custom::try_upgrade_hook;
 mod inputs;
@@ -30,6 +31,8 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 
 /// Refresh project dependencies using built-in or configured upgrade providers
 ///
+/// Select github-actions explicitly to update workflow references with
+/// jactionlint. Existing actions.lock files also require gh-actions-lock.
 /// Configure additional providers with [deps.<name>.upgrade] in mise.toml.
 /// Looks for each manifest and lockfile together in the current directory.
 /// Cargo and uv run in the mise environment. The npm provider uses embedded
@@ -59,7 +62,7 @@ pub(super) struct DepsUpgrade {
     #[usage(long)]
     minimum_release_age: Option<String>,
 
-    /// Raise requirements with Cargo, npm or a configured planner
+    /// Raise requirements or allow major GitHub Actions updates
     ///
     /// Requires an explicit provider. Keeps bare Cargo requirements that
     /// already accept the new release. Skips path, git and complex ranges.
@@ -70,7 +73,11 @@ pub(super) struct DepsUpgrade {
     #[usage(long, value_name = "NAME")]
     package: Vec<String>,
 
-    /// Exempt a crates.io package from --minimum-release-age (repeatable)
+    /// Skip a named GitHub Action (repeatable)
+    #[usage(long, value_name = "NAME")]
+    exclude_package: Vec<String>,
+
+    /// Exempt a crate or GitHub Actions repository from --minimum-release-age (repeatable)
     #[usage(long, value_name = "NAME")]
     age_exclude: Vec<String>,
 
@@ -85,6 +92,12 @@ pub(super) struct DepsUpgrade {
 
 impl DepsUpgrade {
     pub(super) async fn run(self) -> Result<()> {
+        if self.provider.as_deref() == Some("github-actions") {
+            return ci::run(&self).await;
+        }
+        if !self.exclude_package.is_empty() {
+            bail!("--exclude-package requires github-actions");
+        }
         let mut upgrades = discover(
             self.provider.as_deref(),
             self.minimum_release_age.as_deref(),
