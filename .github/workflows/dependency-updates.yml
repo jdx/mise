@@ -62,12 +62,21 @@ jobs:
     if: github.repository == 'jdx/mise' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      LOCK_READ_TOKEN: ${{ github.token }}
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          install_args: gh-actions-lock@0.5.1
+      - name: Locate lockfile writer
+        run: |
+          writer=$(mise x gh-actions-lock@0.5.1 -- which gh-actions-lock)
+          dirname "$writer" >> "$GITHUB_PATH"
       - name: Verify installation permissions
         id: app
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0

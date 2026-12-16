@@ -101,6 +101,39 @@ class Publication(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unexpected mode"):
                 publish.check_patch("cargo-regular")
 
+    def test_actions_lock_compared_with_independent_resolution(self):
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict(
+                os.environ,
+                {
+                    "GIT_INDEX_FILE": str(Path(tmp) / "index"),
+                    "GH_TOKEN": "writer",
+                    "LOCK_READ_TOKEN": "reader",
+                },
+            ),
+        ):
+            publish.git("read-tree", "HEAD")
+            lock = ".github/workflows/actions.lock"
+            blob = publish.git("rev-parse", "HEAD:Cargo.toml")
+            publish.git("update-index", "--cacheinfo", "100644", blob, lock)
+            run = publish.subprocess.run
+
+            def resolve(args, **kwargs):
+                if args[0] != "gh-actions-lock":
+                    return run(args, **kwargs)
+                self.assertEqual(kwargs["env"]["GH_TOKEN"], "reader")
+                self.assertEqual(
+                    (kwargs["cwd"] / lock).read_bytes(),
+                    publish.git("show", "HEAD:" + lock).encode() + b"\n",
+                )
+
+            with patch.object(publish.subprocess, "run", side_effect=resolve):
+                with self.assertRaisesRegex(ValueError, "actions.lock does not match"):
+                    publish.check_patch("actions")
+                publish.git("read-tree", "HEAD")
+                publish.check_actions_lock()
+
     def test_workflow_scope(self):
         line = "    - uses: actions/checkout@" + "a" * 40 + " # v7"
         changed = line.replace("a" * 40, "b" * 40)
