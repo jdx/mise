@@ -2782,6 +2782,22 @@ impl Lockfile {
         }
     }
 
+    /// Order `short`'s entries as `previous` had them, followed by the ones it
+    /// did not have. Restoring entries would otherwise move them, rewriting a
+    /// lockfile whose content did not change.
+    pub fn follow_entry_order(&mut self, previous: &Lockfile, short: &str) {
+        let key = crate::toolset::install_state::state_short(short);
+        let (Some(old), Some(entries)) = (previous.tools_for(short), self.tools.get_mut(&*key))
+        else {
+            return;
+        };
+        entries.sort_by_key(|entry| {
+            old.iter()
+                .position(|o| o.version == entry.version && o.options == entry.options)
+                .unwrap_or(old.len())
+        });
+    }
+
     /// Generation dropped the shared package records that the conda_deps of `platforms`, an
     /// entry's restored platforms, name along with them, so bring them back from `previous`.
     /// Only the missing ones: a record this run wrote for the same package file was resolved
@@ -2897,6 +2913,44 @@ impl Lockfile {
         }
         tools[target_idx].specifiers.insert(specifier.to_string());
         true
+    }
+
+    /// Drop the entries that every request they had in `previous` has moved
+    /// off. Left with no specifiers they would read as legacy entries, which
+    /// lookups match by version prefix. An entry whose request was only unbound
+    /// stays, as do those of a package pinned to more than one repository, and
+    /// a repository that only dropped entries named stays pinned.
+    pub fn remove_moved_entries(&mut self, previous: &Lockfile) {
+        let disagreeing = self.disagreeing_packages();
+        for (short, entries) in &mut self.tools {
+            let Some(previous) = previous.tools.get(short) else {
+                continue;
+            };
+            let moved = entries
+                .iter()
+                .map(|entry| {
+                    entry.specifiers.is_empty()
+                        && !entry
+                            .backend
+                            .as_ref()
+                            .is_some_and(|backend| disagreeing.contains(backend))
+                        && previous.iter().any(|old| {
+                            old.version == entry.version
+                                && old.options == entry.options
+                                && !old.specifiers.is_empty()
+                                && old.specifiers.iter().all(|specifier| {
+                                    entries.iter().any(|other| {
+                                        other.options == entry.options
+                                            && other.specifiers.contains(specifier)
+                                    })
+                                })
+                        })
+                })
+                .collect_vec();
+            let mut moved = moved.into_iter();
+            entries.retain(|_| !moved.next().unwrap_or_default());
+        }
+        self.keep_package_pins_of(previous);
     }
 
     pub fn read<P: AsRef<Path>>(path: P) -> Result<Self> {
@@ -4442,6 +4496,34 @@ fn checkout_root(lockfile_path: &Path) -> Option<PathBuf> {
     dir.ancestors()
         .find(|dir| dir.join(".git").exists())
         .map(Path::to_path_buf)
+}
+
+/// A tool stub registered in the lockfile at `lockfile_path` that Git's sparse
+/// checkout left out, which unlike a deleted one is still in the project. The
+/// path is relative to the checkout.
+pub fn tool_stub_not_checked_out(lockfile_path: &Path) -> Option<PathBuf> {
+    let lockfile = Lockfile::read(lockfile_path).ok()?;
+    if lockfile.tool_stubs().is_empty() {
+        return None;
+    }
+    let dir = dunce::canonicalize(lockfile_path.parent()?).ok()?;
+    let lockfile_path = dir.join(lockfile_path.file_name()?);
+    let missing = lockfile
+        .tool_stubs()
+        .iter()
+        .map(|reference| tool_stub_path(&lockfile_path, reference))
+        .filter(|stub| !stub.is_file())
+        .collect_vec();
+    if missing.is_empty() {
+        return None;
+    }
+    let checkout = checkout_root(&lockfile_path)?;
+    let skipped = crate::config::sparse_checkout_skipped_files(&checkout);
+    missing.iter().find_map(|stub| {
+        let stub = stub.absolutize().ok()?;
+        let stub = stub.strip_prefix(&checkout).ok()?;
+        skipped.iter().find(|file| *file == stub).cloned()
+    })
 }
 
 /// A stub's path relative to its lockfile's directory, with `/` separators so

@@ -1300,6 +1300,96 @@ impl Config {
             })
     }
 
+    /// A part of the monorepo this checkout leaves out, so the tools it pins are
+    /// unknown, phrased for a message: a directory listed in
+    /// `[monorepo].config_roots` that is not there or, in a Git sparse checkout,
+    /// config or task files of the monorepo root or of a matching project.
+    /// `config_files` are those of every project that is checked out.
+    pub async fn monorepo_part_not_checked_out(&self, config_files: &ConfigMap) -> Option<String> {
+        let monorepo = find_monorepo_config(&self.config_files)?;
+        let patterns = monorepo
+            .monorepo
+            .config_roots?
+            .iter()
+            .filter(|pattern| !escapes_config_root(pattern) && !pattern.contains("**"))
+            .map(|pattern| {
+                // `./apps/web/` names the same directory as `apps/web`.
+                Path::new(pattern)
+                    .components()
+                    .filter(|component| !matches!(component, Component::CurDir))
+                    .collect::<PathBuf>()
+            })
+            .collect_vec();
+        // Only a listed directory is known to be missing without asking Git.
+        if let Some(missing) = patterns.iter().find(|pattern| {
+            !pattern.to_string_lossy().contains('*') && !monorepo.root.join(pattern).is_dir()
+        }) {
+            return Some(format!("the monorepo config root {}", missing.display()));
+        }
+        let skipped = sparse_checkout_skipped_files(&monorepo.root);
+        if skipped.is_empty() {
+            return None;
+        }
+        let idiomatic_filenames = load_idiomatic_filenames().await;
+        let filenames = DEFAULT_CONFIG_FILENAMES
+            .iter()
+            .chain(idiomatic_filenames.keys())
+            .cloned()
+            .chain(
+                default_task_includes()
+                    .into_iter()
+                    .map(|dir| format!("{dir}/**/*")),
+            )
+            .collect_vec();
+        if let Some(dir) = config_root_of_skipped_file(&patterns, &filenames, &skipped) {
+            return Some(if dir.as_os_str().is_empty() {
+                "a config or task file of the monorepo root".to_string()
+            } else {
+                format!("the monorepo config root {}", dir.display())
+            });
+        }
+        let projects = std::iter::once(monorepo.root.clone())
+            .chain(self.monorepo_config_root_dirs(None).unwrap_or_default())
+            .collect_vec();
+        // Projects inherit the configs of the directories between them and the
+        // monorepo root, whether or not `config_roots` names those.
+        let inherited = projects
+            .iter()
+            .flat_map(|project| {
+                project
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|dir| *dir != monorepo.root && dir.starts_with(&monorepo.root))
+            })
+            .filter_map(|dir| dir.strip_prefix(&monorepo.root).ok())
+            .map(|dir| PathBuf::from(glob::Pattern::escape(&dir.to_string_lossy())))
+            .collect_vec();
+        if let Some(dir) = config_root_of_skipped_file(&inherited, &filenames, &skipped) {
+            return Some(format!("a config or task file in {}", dir.display()));
+        }
+        for project in &projects {
+            // A project's settings can turn on version files that those of the
+            // current directory do not.
+            if let Ok(dir) = project.strip_prefix(&monorepo.root)
+                && let Ok(names) = idiomatic_filenames_for_root(project, &idiomatic_filenames).await
+                && let Some(file) = skipped.iter().find(|file| {
+                    // Version files apply from the project's directory up.
+                    dir.ancestors().any(|dir| {
+                        file.strip_prefix(dir)
+                            .ok()
+                            .and_then(Path::to_str)
+                            .is_some_and(|name| names.contains_key(name))
+                    })
+                })
+            {
+                return Some(format!("the version file {}", file.display()));
+            }
+        }
+        // `task_config.includes` can keep task files anywhere.
+        skipped_task_include(&monorepo.root, &projects, config_files, &skipped)
+            .map(|include| format!("the task include {}", include.display()))
+    }
+
     pub(crate) fn monorepo_config_root_dirs_for_lockfiles(&self) -> Result<Vec<PathBuf>> {
         self.monorepo_config_root_dirs(None)
     }
@@ -7900,6 +7990,175 @@ fn expand_config_roots_inner(
     expand_config_roots_inner_for("monorepo", root, patterns, ctx, filenames, false)
 }
 
+/// The files under `dir` that Git's sparse checkout left out, relative to it.
+/// Empty outside a sparse checkout.
+pub(crate) fn sparse_checkout_skipped_files(dir: &Path) -> Vec<PathBuf> {
+    if !dir.ancestors().any(|dir| dir.join(".git").exists()) {
+        return vec![];
+    }
+    let git = |args: &[&str]| {
+        let mut command = std::process::Command::new("git");
+        command.arg("-C").arg(dir).args(args);
+        mise_util::git::sanitize_git_command(&mut command);
+        match command.output() {
+            Ok(output) if output.status.success() => {
+                Some(String::from_utf8_lossy(&output.stdout).into_owned())
+            }
+            Ok(_) => None,
+            Err(err) => {
+                debug!("failed to run git in {}: {err}", display_path(dir));
+                None
+            }
+        }
+    };
+    // Listing a large index costs more than asking whether there is any point.
+    if git(&["config", "--bool", "core.sparseCheckout"]).is_none_or(|v| v.trim() != "true") {
+        return vec![];
+    }
+    git(&["ls-files", "-t", "-z"])
+        .unwrap_or_default()
+        .split_terminator('\0')
+        .filter_map(|line| line.strip_prefix("S "))
+        .map(PathBuf::from)
+        // A file marked skip-worktree by hand can still be there to read.
+        .filter(|path| !dir.join(path).exists())
+        .collect()
+}
+
+/// The first directory, either the monorepo root (an empty path) or one matching
+/// a `config_roots` pattern in `patterns`, that holds a `skipped` file named like
+/// one of `filenames`. All paths are relative to the monorepo root.
+fn config_root_of_skipped_file(
+    patterns: &[PathBuf],
+    filenames: &[String],
+    skipped: &[PathBuf],
+) -> Option<PathBuf> {
+    let options = glob::MatchOptions {
+        require_literal_separator: true,
+        ..Default::default()
+    };
+    let compile = |pattern: &str| glob::Pattern::new(pattern).ok();
+    let patterns = patterns
+        .iter()
+        .filter_map(|pattern| compile(&pattern.to_string_lossy()))
+        .collect_vec();
+    let filenames = filenames.iter().filter_map(|f| compile(f)).collect_vec();
+    skipped.iter().find_map(|path| {
+        path.ancestors()
+            .skip(1)
+            .find(|root| {
+                (root.as_os_str().is_empty()
+                    || patterns.iter().any(|p| p.matches_path_with(root, options)))
+                    && path.strip_prefix(root).is_ok_and(|file| {
+                        filenames.iter().any(|f| f.matches_path_with(file, options))
+                    })
+            })
+            .map(Path::to_path_buf)
+    })
+}
+
+/// The first task include that holds a `skipped` file, of those one of the
+/// `projects` loads or one of the `config_files` declares. The include and the
+/// skipped files are relative to `monorepo_root`.
+fn skipped_task_include(
+    monorepo_root: &Path,
+    projects: &[PathBuf],
+    config_files: &ConfigMap,
+    skipped: &[PathBuf],
+) -> Option<PathBuf> {
+    let options = glob::MatchOptions {
+        require_literal_separator: true,
+        ..Default::default()
+    };
+    let loaded = projects.iter().filter_map(|project| {
+        let (includes, resolve_dir, ..) =
+            task_include_patterns_for_dir(project, config_files).ok()?;
+        Some((includes, resolve_dir))
+    });
+    // A `conf.d` folder or a directory above a project can declare its own,
+    // which a project's include list does not repeat.
+    let declared = config_files
+        .values()
+        .filter_map(|cf| Some((cf.task_config_includes().ok()??, cf.config_root())));
+    let real_root = follow_links(monorepo_root);
+    for (includes, resolve_dir) in loaded.chain(declared) {
+        for include in includes.iter().filter(|i| !is_remote_task_include(i)) {
+            let path = resolve_dir.join(file::replace_path(include));
+            let Ok(path) = path.absolutize() else {
+                continue;
+            };
+            let spelled = || path.strip_prefix(monorepo_root).unwrap_or(&path).into();
+            // A glob loads from whatever it matches, and as a pattern also
+            // matches what the checkout left out.
+            let is_glob = is_glob_pattern(include);
+            let matches = if is_glob {
+                expand_task_include(&resolve_dir, include)
+            } else {
+                vec![]
+            };
+            let bases = std::iter::once((path.as_ref(), is_glob))
+                .chain(matches.iter().map(|found| (found.as_path(), false)));
+            for (base, is_pattern) in bases {
+                // What was not looked through may link to a skipped file.
+                let Some(locations) = task_include_locations(base, TASK_DIR_ENTRY_LIMIT) else {
+                    return Some(spelled());
+                };
+                for location in locations {
+                    // Git lists the skipped files relative to the root.
+                    let Ok(location) = location
+                        .strip_prefix(monorepo_root)
+                        .or_else(|_| location.strip_prefix(&real_root))
+                    else {
+                        continue;
+                    };
+                    let glob = is_pattern
+                        .then(|| glob::Pattern::new(&location.to_string_lossy()).ok())
+                        .flatten();
+                    let holds = |file: &PathBuf| match &glob {
+                        Some(glob) => file
+                            .ancestors()
+                            .any(|part| glob.matches_path_with(part, options)),
+                        None => file.starts_with(location),
+                    };
+                    if skipped.iter().any(holds) {
+                        return Some(spelled());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The places the task include at `path` reads from: `path` itself, where the
+/// links in it lead, and where the links below it lead. `None` if there are
+/// more than `limit` entries below it, too many to know.
+fn task_include_locations(path: &Path, limit: usize) -> Option<Vec<PathBuf>> {
+    let mut locations = vec![path.to_path_buf(), follow_links(path)];
+    // Into linked directories too and past hidden entries, as task loading
+    // goes: a `.git` alone could use up the limit.
+    let walk = walkdir::WalkDir::new(path)
+        .follow_links(true)
+        .min_depth(1)
+        .into_iter()
+        .filter_entry(|entry| !task_walk_skips_entry(entry.path(), false, &[], None));
+    for (visited, entry) in walk.enumerate() {
+        if visited >= limit {
+            return None;
+        }
+        let link = match entry {
+            Ok(entry) => entry.path_is_symlink().then(|| entry.into_path()),
+            // A link whose target is not there cannot be followed.
+            Err(err) => err
+                .path()
+                .filter(|path| path.is_symlink())
+                .map(Path::to_path_buf),
+        };
+        locations.extend(link.map(|link| follow_links(&link)));
+    }
+    Some(locations.into_iter().unique().collect())
+}
+
 /// Expands bootstrap root patterns using the normal mise config filenames.
 fn expand_bootstrap_config_roots(root: &Path, patterns: &[String]) -> Result<Vec<PathBuf>> {
     expand_config_roots_inner_for(
@@ -11498,6 +11757,59 @@ mod follow_links_tests {
         );
         symlink("loop", root.join("repo/loop")).unwrap();
         assert!(follow_links(&root.join("repo/loop/c")).starts_with(root.join("repo")));
+    }
+}
+
+#[cfg(test)]
+mod sparse_checkout_tests {
+    use super::*;
+
+    /// Git lists files with `/`, and the patterns are paths, which Windows
+    /// writes with `\`.
+    #[test]
+    fn config_roots_match_the_paths_git_lists() {
+        let patterns = [["apps", "web"], ["packages", "*"]].map(PathBuf::from_iter);
+        let filenames = ["mise.toml", ".config/mise/config.toml"].map(String::from);
+        for (skipped, root) in [
+            ("apps/web/mise.toml", Some("apps/web")),
+            ("packages/a/.config/mise/config.toml", Some("packages/a")),
+            ("mise.toml", Some("")),
+            ("apps/other/mise.toml", None),
+            ("packages/a/src/mise.toml", None),
+        ] {
+            let skipped = [PathBuf::from(skipped)];
+            assert_eq!(
+                config_root_of_skipped_file(&patterns, &filenames, &skipped),
+                root.map(PathBuf::from),
+                "{skipped:?}"
+            );
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod task_include_location_tests {
+    use super::*;
+
+    #[test]
+    fn a_walk_that_runs_out_is_not_a_complete_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let tasks = dir.path().join("tasks");
+        std::fs::create_dir_all(&tasks).unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(tasks.join(name), "").unwrap();
+        }
+        let target = dir.path().join("omitted");
+        std::os::unix::fs::symlink(&target, tasks.join("link")).unwrap();
+        // Task loading does not look here, so it does not count.
+        std::fs::create_dir_all(tasks.join(".git/objects")).unwrap();
+
+        assert_eq!(task_include_locations(&tasks, 3), None);
+        assert!(
+            task_include_locations(&tasks, 4)
+                .unwrap()
+                .contains(&follow_links(&target))
+        );
     }
 }
 

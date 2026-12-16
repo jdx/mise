@@ -8092,3 +8092,53 @@ fn removing_a_pinned_alias_keeps_the_pin_for_an_unpinned_one() {
         Some("github.com/two/aliases")
     );
 }
+
+#[test]
+fn removing_a_moved_entry_keeps_its_package_pin() {
+    let requested = |mut tool: LockfileTool| {
+        tool.specifiers.insert("latest".to_string());
+        tool
+    };
+    let mut previous = Lockfile::default();
+    previous.tools.insert(
+        "npm:moved".to_string(),
+        vec![
+            requested(pinned_tool("1.0.0", "npm:moved", "github.com/moved/pkg")),
+            basic_tool("2.0.0", "npm:moved"),
+        ],
+    );
+    // `latest` has moved to 2.0.0.
+    let mut candidate = previous.clone();
+    let entries = candidate.tools.get_mut("npm:moved").unwrap();
+    entries[0].specifiers.clear();
+    entries[1].specifiers.insert("latest".to_string());
+
+    candidate.remove_moved_entries(&previous);
+
+    assert_eq!(candidate.tools_for("npm:moved").unwrap().len(), 1);
+    assert_eq!(
+        candidate
+            .package_pin(Some("npm:moved"))
+            .map(|p| p.repository.as_str()),
+        Some("github.com/moved/pkg")
+    );
+}
+
+#[test]
+fn removing_moved_entries_keeps_those_of_a_disagreeing_package() {
+    let mut old = pinned_tool("1.0.0", "npm:split", "github.com/one/pkg");
+    old.specifiers.insert("latest".to_string());
+    let new = pinned_tool("2.0.0", "npm:split", "github.com/two/pkg");
+    let mut previous = Lockfile::default();
+    previous
+        .tools
+        .insert("npm:split".to_string(), vec![old, new]);
+    let mut candidate = previous.clone();
+    let entries = candidate.tools.get_mut("npm:split").unwrap();
+    entries[0].specifiers.clear();
+    entries[1].specifiers.insert("latest".to_string());
+
+    candidate.remove_moved_entries(&previous);
+
+    assert_eq!(candidate.tools_for("npm:split").unwrap().len(), 2);
+}
