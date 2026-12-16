@@ -55,7 +55,24 @@ dir = "{{config_root}}"
 # happened to answer. Ignoring the repository config keeps its development tools
 # out of the fixture so editing this file does not change a benchmark's input.
 env = { MISE_OFFLINE = "1", MISE_IGNORED_CONFIG_PATHS = "{{config_root}}/mise.toml", MISE_PERF_LARGE = "{{config_root}}/target/perf-large" }
-run = ["mbx build --release", "tak run"]
+run = [{ task = "perf:build" }, "tak run"]
+
+# The release build the perf tasks measure, with the machine's default Rust
+# rather than the release rust-toolchain.toml pins for CI. On the perf runner
+# that is the image's compiler, which TAK_RUNNER names; a new compiler moves
+# every count. It lives in this file, not in a script or in perf-pr.yml: that
+# workflow runs from main and builds the base commit with the pull request's
+# mise.toml.
+[tasks."perf:build"]
+hide = true
+dir = "{{config_root}}"
+run = '''
+if [ -z "${RUSTUP_TOOLCHAIN:-}" ] && command -v rustup >/dev/null; then
+  RUSTUP_TOOLCHAIN=$(cd / && rustup default 2>/dev/null | cut -d' ' -f1) || true
+  [ -z "$RUSTUP_TOOLCHAIN" ] || export RUSTUP_TOOLCHAIN
+fi
+mbx build --release
+'''
 
 # Same measurement, appended to refs/notes/tak for this commit. Run by the
 # `perf` workflow on every push to main; the notes are the history. Safe to run
@@ -63,7 +80,7 @@ run = ["mbx build --release", "tak run"]
 [tasks."perf:record"]
 dir = "{{config_root}}"
 env = { MISE_OFFLINE = "1", MISE_IGNORED_CONFIG_PATHS = "{{config_root}}/mise.toml", MISE_PERF_LARGE = "{{config_root}}/target/perf-large" }
-run = ["mbx build --release", "tak run --record"]
+run = [{ task = "perf:build" }, "tak run --record"]
 
 # End-to-end task artifact cache phases. The harness generates an isolated
 # large fixture so benchmark inputs never need to be checked into the repo.

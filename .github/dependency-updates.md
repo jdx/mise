@@ -58,8 +58,9 @@ SHA references in workflows. Docker updates cover the images named in
 use; it is not the MSRV in `Cargo.toml`. The weekly scope has a `rust` group
 that moves the pin to the newest release at least seven days old in its own
 PR, so new compiler warnings and Clippy lints show up there before main. The
-perf jobs keep their runner image's toolchain (`RUSTUP_TOOLCHAIN` in `perf.yml`
-and `perf-pr.yml`).
+perf builds keep the machine's default toolchain, which on the perf runner is
+the image's: the hidden `perf:build` task in `mise.toml` sets
+`RUSTUP_TOOLCHAIN`, as do `perf.yml` and `perf-pr.yml`.
 
 The group runs `mise deps upgrade rust --bump` with `MISE_ENV=upgrade`, which
 loads the custom provider in `mise.upgrade.toml`. `scripts/upgrades/rust_toolchain.py`
