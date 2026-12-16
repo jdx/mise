@@ -50,6 +50,7 @@ regex!(ATTR, r#"(:?)([a-z]+)(?:="([^"]*)")?"#);
 regex!(LINK, r#"\]\(<?([^()\s<>]+)>?((?:\s+"[^"]*")?)\)"#);
 regex!(LINK_DEFINITION, r"^(\[[^\]]+\]:[ \t]+)(\S+)(.*)$");
 regex!(HTML_LINK, r#"\b(href|src)="([^"]+)""#);
+regex!(AUTOLINK, r"<(https://mise\.jdx\.dev[^<>\s]*)>");
 regex!(MEMBER_LIST, r"(?s)const\s+(\w+)\s*=\s*\[(.*?)\n\]");
 
 /// A `:::` container that is open.
@@ -584,9 +585,26 @@ fn inline(ctx: &Context, path: &str, line: &str) -> String {
                     })
                     .into_owned();
             }
+            if text.contains("<https://") {
+                text = AUTOLINK
+                    .replace_all(&text, |c: &Captures| autolink(ctx, path, &c[1]))
+                    .into_owned();
+            }
             text
         })
         .collect()
+}
+
+/// `<url>` for a URL of the site. One that names a page is a link to that
+/// page like any other; only a URL with a scheme can be written in angle
+/// brackets, so a relative path is a link with the path as its text.
+fn autolink(ctx: &Context, path: &str, url: &str) -> String {
+    let target = ctx.links.rewrite(path, url);
+    if target.contains("://") {
+        format!("<{target}>")
+    } else {
+        format!("[{target}]({target})")
+    }
 }
 
 /// What a component on a line of its own shows, in the syntax of a docs page.
@@ -816,6 +834,18 @@ type = "Url"
         assert_eq!(
             page(source),
             "## Tools\n\nNew (experimental) and `{{ x }}`, <code>{{ y }}</code>, `<Tab>` and `[a](/faq.html)`.\n\nSee [`[tasks]`](tasks/index.md \"Tasks\"), [home](index.md), [x](tasks/index.md#a) and [gone](https://mise.jdx.dev/gone.html).\n\n[ref]: lang/node.md\n"
+        );
+    }
+
+    #[test]
+    fn an_autolink_to_a_page_is_a_link_to_its_markdown() {
+        assert_eq!(
+            md(
+                "cli/token.md",
+                "See <https://mise.jdx.dev/faq.html#a>, <https://mise.jdx.dev/schema/mise.json>, <https://example.com/faq.html> and `<https://mise.jdx.dev/faq.html>`.\n"
+            )
+            .unwrap(),
+            "See [../faq.md#a](../faq.md#a), <https://mise.jdx.dev/schema/mise.json>, <https://example.com/faq.html> and `<https://mise.jdx.dev/faq.html>`.\n"
         );
     }
 
