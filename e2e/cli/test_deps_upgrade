@@ -53,6 +53,7 @@ mkdir parent
 touch parent/Cargo.toml
 assert_fail_contains "WORKSPACE=$PWD/parent mise deps upgrade uv" "workspace root"
 assert_fail_contains "WORKSPACE=$PWD/parent mise deps upgrade cargo" "workspace root"
+assert_fail_contains "WORKSPACE=$PWD/parent mise deps upgrade cargo --bump --dry-run --json" "workspace root"
 assert_fail "test -f calls"
 UV_FROZEN=1 UV_LOCKED=1 UV_PROJECT=parent UV_WORKING_DIR=parent mise deps upgrade uv
 assert "cat calls" "uv lock --upgrade"
@@ -236,6 +237,7 @@ assert_fail "test -e split/node_modules"
 # Even a plain semver link to a sibling must not be looked up on npm.
 echo '{"name":"app","version":"1.0.0","dependencies":{"lib":"^1.0.0"}}' >split/app/package.json
 assert "mise --cd split/app deps upgrade npm --bump --dry-run --json" "[]"
+assert_fail_contains "mise --cd split deps upgrade npm --bump --dry-run --json" "requires a shared JavaScript lockfile"
 
 # Never follow a lockfile symlink outside the checkout.
 mv Cargo.lock other

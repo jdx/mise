@@ -104,16 +104,25 @@ fn cargo_requirements(
 fn npm_requirements(text: &str) -> Result<Vec<Requirement>> {
     let doc: BTreeMap<String, &RawValue> = serde_json::from_str(text)?;
     let mut requirements = vec![];
-    for section in [
+    let mut sections: Vec<_> = [
         "dependencies",
         "devDependencies",
         "optionalDependencies",
         "resolutions",
         "overrides",
-    ] {
-        let Some(deps) = doc.get(section) else {
-            continue;
-        };
+    ]
+    .into_iter()
+    .filter_map(|section| doc.get(section).copied())
+    .collect();
+    for manager in ["pnpm", "aube"] {
+        if let Some(config) = doc.get(manager)
+            && let Ok(options) = serde_json::from_str::<BTreeMap<String, &RawValue>>(config.get())
+            && let Some(overrides) = options.get("overrides")
+        {
+            sections.push(*overrides);
+        }
+    }
+    for deps in sections {
         let values: BTreeMap<String, &RawValue> = serde_json::from_str(deps.get())?;
         for (name, raw) in values {
             let Ok(current) = serde_json::from_str::<String>(raw.get()) else {
@@ -520,6 +529,15 @@ mod tests {
         excluded.clear();
         cargo_requirements(member, &workspace, &mut excluded).unwrap();
         assert!(excluded.contains("tera"));
+    }
+
+    #[test]
+    fn nested_overrides_keep_their_original_spans() {
+        let text = r#"{"pnpm":{"overrides":{"a":"^1","b":{"other":"2"}}},"aube":{"overrides":{"c":"~3"}}}"#;
+        let deps = npm_requirements(text).unwrap();
+        assert_eq!(deps.len(), 2);
+        assert_eq!(&text[deps[0].span.clone()], r#""^1""#);
+        assert_eq!(&text[deps[1].span.clone()], r#""~3""#);
     }
 
     #[test]
