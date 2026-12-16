@@ -1,4 +1,4 @@
-//! State shared by the `postinstall` hooks of tool installs.
+//! Running a tool's `postinstall` hook, and the state its runs share.
 
 use std::path::Path;
 use std::sync::{
@@ -7,10 +7,17 @@ use std::sync::{
 };
 use tokio::sync::Mutex as TokioMutex;
 
-use crate::config::Config;
+use super::Backend;
+use super::path_entries::retain_path_entries;
+use crate::cmd::CmdLineRunner;
+use crate::config::config_file::config_root;
+use crate::config::{Config, Settings, SettingsExt, global_config_path};
 use crate::env;
+use crate::install_context::InstallContext;
+use crate::path_env::PathEnv;
+use crate::tera::{contains_template_syntax, get_tera, render_str};
 use crate::toolset::{ToolVersion, install_state};
-use eyre::Result;
+use eyre::{Result, eyre};
 use indexmap::IndexMap;
 
 /// Whether this mise was started by a postinstall hook, which is told the
@@ -44,7 +51,7 @@ pub(crate) fn is_active_postinstall_install(tv: &ToolVersion, install_path: &Pat
 
 /// The token a tool-level postinstall hook receives; see
 /// [`install_state::PostinstallToken`].
-pub(super) const POSTINSTALL_TOKEN_ENV: &str = "MISE_TOOL_INSTALL_TOKEN";
+const POSTINSTALL_TOKEN_ENV: &str = "MISE_TOOL_INSTALL_TOKEN";
 
 /// The config `[env]` a tool's `postinstall` hook runs with.
 ///
@@ -69,9 +76,7 @@ static POSTINSTALL_ENV: LazyLock<TokioMutex<Option<SharedHookEnv>>> =
     LazyLock::new(Default::default);
 static POSTINSTALL_ENV_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-pub(super) async fn postinstall_config_env(
-    config: &Arc<Config>,
-) -> Result<IndexMap<String, String>> {
+async fn postinstall_config_env(config: &Arc<Config>) -> Result<IndexMap<String, String>> {
     let mut shared = POSTINSTALL_ENV.lock().await;
     let generation = POSTINSTALL_ENV_GENERATION.load(Ordering::SeqCst);
     if let Some(shared) = shared.as_ref()
@@ -92,4 +97,170 @@ pub(super) async fn postinstall_config_env(
 /// config it was resolved from is gone.
 pub(super) fn invalidate_postinstall_env() {
     POSTINSTALL_ENV_GENERATION.fetch_add(1, Ordering::SeqCst);
+}
+
+/// The default [`Backend::run_postinstall_hook`]: runs a tool's `postinstall` script
+/// against the version just installed.
+pub(super) async fn run_postinstall_hook<B: Backend + ?Sized>(
+    backend: &B,
+    ctx: &InstallContext,
+    tv: &ToolVersion,
+    script: &str,
+) -> eyre::Result<()> {
+    // Resolve the hook against the exact version just installed (locked) rather
+    // than the request's runtime symlink: for a fuzzy request (e.g. `version = "3"`)
+    // the runtime symlink (installs/python/3) still points at the previous version
+    // until all installs finish and symlinks are rebuilt. Without this, both the
+    // hook's env (exec_env, e.g. a backend deriving PYTHONHOME/JAVA_HOME from
+    // runtime_path()) and its PATH (list_bin_paths, e.g. `pip`) would resolve to a
+    // stale install (#10347).
+    let tv_exact = tv.clone().with_locked();
+
+    // Get pre-tools environment variables from config
+    let mut env_vars = backend.exec_env(&ctx.config, &ctx.ts, &tv_exact).await?;
+
+    // Add pre-tools environment variables from config (#6418).
+    //
+    // This asked for the already-resolved env (`env_maybe`), which during an
+    // install is populated only if some earlier step in the same process
+    // happened to resolve it. asdf plugins do, to run their own scripts, so
+    // the promise held for `dummy` in the e2e test and for nothing else:
+    // every other backend reached here with an empty config env.
+    //
+    // `postinstall_config_env` rather than `Config::env`: hooks run one after
+    // another within an install batch and an `[env]` value can read a file an
+    // earlier hook just wrote, so the process-wide memo would hand every later
+    // hook the first one's snapshot.
+    //
+    // Best-effort: a `[env]` that cannot resolve is reported by the command
+    // that needs it, and should not be what fails an otherwise good install.
+    match postinstall_config_env(&ctx.config).await {
+        Ok(config_env) => {
+            for (k, v) in config_env {
+                env_vars.entry(k).or_insert(v);
+            }
+        }
+        Err(err) => debug!("postinstall: skipping config env: {err:#}"),
+    }
+    let mut install_env_removals = Vec::new();
+    for (key, value) in tv.install_env() {
+        match value.into_string() {
+            Some(value) => {
+                env_vars.insert(key, value);
+            }
+            None => {
+                env_vars.remove(&key);
+                install_env_removals.push(key);
+            }
+        }
+    }
+    let dependencies = ctx.dependency_context(&tv_exact.request).await?;
+
+    // Surface `tools = true` `[env]` *value* directives (e.g. `CLOUDSDK_PYTHON =
+    // "{{ tools.python.path }}/bin/python3"`) for the tool-level `postinstall`
+    // hook, resolved against this tool's already-installed dependencies. The
+    // config env added above is resolved without tools (`NonToolsOnly`), so it
+    // omits these; the install dependency context is fully resolved (offline) so
+    // `{{ tools.<dep>.path }}` maps to a real install path — `ctx.ts` is the raw,
+    // unresolved install toolset during a combined install. PATH stays owned by
+    // `path_env` below. Best-effort: a `tools = true` value evaluation error
+    // leaves the tool-less env untouched.
+    //
+    // Gated on the tool declaring dependencies. Only a `tools = true` value that
+    // can reference a dependency (installed first, by depends ordering) is
+    // meaningful at this tool's install time. Tools with NO dependencies keep the
+    // prior contract — `tools = true` env stays unavailable in `postinstall`
+    // (#6418, e2e/config/test_hooks_postinstall_env) — since a *static*
+    // `tools = true` value (no `{{ tools.* }}` reference) would otherwise leak in.
+    // (#10282, follow-up to #10432)
+    if !dependencies.declarations.is_empty() {
+        let base = env_vars.clone();
+        let tool_vals = dependencies.toolset.tool_val_env(&ctx.config, &base).await;
+        match tool_vals {
+            Ok(vals) => {
+                for (k, v) in vals {
+                    // PATH is owned by path_env; exclude any casing on Windows.
+                    if !env::is_path_key(&k) {
+                        env_vars.insert(k, v);
+                    }
+                }
+            }
+            Err(e) => debug!("postinstall: skipping tools=true value directives: {e:#}"),
+        }
+    }
+
+    // Use the backend's list_bin_paths to get the correct binary directories
+    // instead of hardcoding install_path/bin, which may not match the actual
+    // binary location for backends like aqua.
+    let mut bin_paths = backend.list_bin_paths(&ctx.config, &tv_exact).await?;
+    retain_path_entries(&tv_exact, &mut bin_paths);
+    let mut path_env = PathEnv::new();
+    for p in bin_paths {
+        path_env.add(p);
+    }
+    for p in &dependencies.paths {
+        path_env.add(p.clone());
+    }
+    for p in env::PATH.iter() {
+        path_env.add(p.clone());
+    }
+
+    // Render tera template variables (e.g. {{tools.ripgrep.path}})
+    let rendered_script = if contains_template_syntax(script) {
+        let tera_ctx = ctx.ts.tera_ctx(&ctx.config).await?;
+        let dir = tv.request.source().path().and_then(|p| p.parent());
+        let mut tera = get_tera(dir);
+        render_str(&mut tera, script, tera_ctx)?
+    } else {
+        script.to_string()
+    };
+
+    let shell = Settings::get().default_inline_shell()?;
+    let (program, shell_args) = shell.split_first().ok_or_else(|| {
+        eyre!(
+            "default inline shell is empty; check unix_default_inline_shell_args / windows_default_inline_shell_args"
+        )
+    })?;
+
+    let token = install_state::PostinstallToken::start(tv.ba(), &tv.state_key())?;
+    let mut runner = CmdLineRunner::new(program)
+        .env(&*env::PATH_KEY, path_env.join())
+        .env("MISE_TOOL_INSTALL_PATH", tv.install_path())
+        .env("MISE_TOOL_NAME", tv.ba().short.clone())
+        .env(env::MISE_TOOL_VERSION_ENV_VAR, tv.version.clone())
+        .with_pr(ctx.pr.as_ref())
+        .cmd_body_args(shell_args, &rendered_script)
+        .envs(env_vars);
+    for key in install_env_removals {
+        runner = runner.env_remove(key);
+    }
+    // After `install_env`, which must not be able to replace or remove it.
+    runner = runner.env(POSTINSTALL_TOKEN_ENV, &token.token);
+
+    // Keep the declaring config and active project distinct. MISE_CONFIG_FILE is also a
+    // legacy alias for the global config, so pin the actual global path for nested mise calls.
+    if let Some(source_path) = tv.request.source().path() {
+        let config_root = config_root::config_root(source_path);
+        let project_root = ctx.config.project_root.as_ref().unwrap_or(&config_root);
+        runner = runner
+            .env("MISE_CONFIG_FILE", source_path)
+            .env("MISE_GLOBAL_CONFIG_FILE", global_config_path())
+            .env("MISE_CONFIG_ROOT", &config_root)
+            .env("MISE_PROJECT_ROOT", project_root);
+    }
+
+    let result = runner
+        .optimize_inline(
+            &rendered_script,
+            &[],
+            Settings::get().implicit_inline_shell(),
+        )
+        .execute();
+    // Whether or not it succeeded: it may have changed a file or command
+    // output that an `[env]` value reads, and the hooks after it are entitled
+    // to see that.
+    invalidate_postinstall_env();
+    drop(token);
+    result?;
+    Ok(())
 }
