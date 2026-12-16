@@ -62,6 +62,12 @@ type FileStamp = (Option<std::time::SystemTime>, u64);
 /// each config's own view read the same files into separate caches, and parsing
 /// a lockfile that covers every platform costs more than the lookups it serves.
 static PARSED_LOCKFILE_CACHE: Lazy<Mutex<ParsedLockfiles>> = Lazy::new(Default::default);
+/// The dependency graphs [`Lockfile::drop_what_needs_trust`] dropped, by tool,
+/// version and graph kind (`aube` or `uv`), with the lockfile that held each.
+/// An install that then finds no graph says why instead of asking for a
+/// `mise lock` that would write the same graph again.
+type IgnoredGraphs = HashMap<(String, String, &'static str), PathBuf>;
+static IGNORED_GRAPHS: Lazy<Mutex<IgnoredGraphs>> = Lazy::new(Default::default);
 /// What [`read_all_lockfiles`] derives once per [`Config`]: the paths that key
 /// the shared cache, plus the monorepo/legacy discovery results the cache-miss
 /// path needs, so a miss doesn't repeat that discovery.
@@ -7817,16 +7823,19 @@ impl Lockfile {
                     );
                     return false;
                 }
-                entry.uv = None;
+                // A uv graph lists the URL of every wheel, which `uv sync
+                // --frozen` downloads from as it is.
+                if entry.uv.take().is_some() {
+                    note_ignored_graph(short, &entry.version, "uv", path);
+                }
                 // The graph pins integrity hashes and the backend fetches from
                 // the user's registry, so it stays unless it names a place to
                 // download from, which only a trusted lockfile may do.
-                if !entry
-                    .aube
-                    .as_ref()
-                    .is_some_and(|graph| graph.load().is_ok_and(aube_graph_names_only_registry))
-                {
+                if entry.aube.as_ref().is_some_and(|graph| {
+                    !graph.load().is_ok_and(aube_graph_names_only_registry)
+                }) {
                     entry.aube = None;
+                    note_ignored_graph(short, &entry.version, "aube", path);
                 }
                 for info in entry.platforms.values_mut() {
                     info.url = None;
@@ -7848,6 +7857,35 @@ impl Lockfile {
         self.tools.retain(|_, entries| !entries.is_empty());
         self.conda_packages.clear();
     }
+}
+
+fn note_ignored_graph(short: &str, version: &str, graph: &'static str, lockfile: &Path) {
+    IGNORED_GRAPHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            (short.to_string(), version.to_string(), graph),
+            lockfile.to_path_buf(),
+        );
+}
+
+/// Why `short@version` has no `graph` (`aube` or `uv`) dependency graph to
+/// install from, when a lockfile records one that mise ignored because the
+/// lockfile is not trusted ([`Lockfile::drop_what_needs_trust`]). It ends
+/// with what to do, for an error that names the tool first.
+pub(crate) fn ignored_graph_reason(short: &str, version: &str, graph: &str) -> Option<String> {
+    let ignored = IGNORED_GRAPHS.lock().unwrap_or_else(|e| e.into_inner());
+    let (_, lockfile) = ignored
+        .iter()
+        .find(|((s, v, g), _)| s == short && v == version && *g == graph)?;
+    let lockfile = display_path(lockfile);
+    Some(if Settings::safe_mode() {
+        format!(
+            "{lockfile} records one, but safe mode ignores the {graph} dependency graph of a project lockfile; install it without safe mode to use the graph"
+        )
+    } else {
+        format!("{lockfile} records one, but its config is not trusted; run `mise trust` to use it")
+    })
 }
 
 /// Whether an aube dependency graph resolves every package from the registry

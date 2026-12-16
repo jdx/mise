@@ -2180,6 +2180,14 @@ impl NPMBackend {
             && tv.aube_lock.is_none()
             && source_lockfile_version.is_some_and(|v| v >= 2)
         {
+            if let Some(reason) =
+                crate::lockfile::ignored_graph_reason(&self.ba.short, &tv.version, "aube")
+            {
+                eyre::bail!(
+                    "npm:{} has no embedded-aube dependency graph mise can use: {reason}",
+                    self.display_tool_name()
+                );
+            }
             eyre::bail!(
                 "npm:{} has no embedded-aube dependency graph in the revision 2 lockfile; run `mise lock` to repair it or disable locked mode",
                 self.display_tool_name()

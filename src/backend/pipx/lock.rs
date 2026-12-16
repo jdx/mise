@@ -214,10 +214,16 @@ impl PIPXBackend {
     /// Why `--locked` refuses a version whose required uv graph is missing.
     pub(crate) fn missing_uv_graph_error(&self, tv: &ToolVersion) -> eyre::Report {
         self.validate_lock_options(tv).err().unwrap_or_else(|| {
-            eyre::eyre!(
-                "{} has no uv dependency graph; run `mise lock`",
-                self.ba.short
-            )
+            match crate::lockfile::ignored_graph_reason(&self.ba.short, &tv.version, "uv") {
+                Some(reason) => eyre::eyre!(
+                    "{} has no uv dependency graph mise can use: {reason}",
+                    self.ba.short
+                ),
+                None => eyre::eyre!(
+                    "{} has no uv dependency graph; run `mise lock`",
+                    self.ba.short
+                ),
+            }
         })
     }
 
