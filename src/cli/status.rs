@@ -7,11 +7,12 @@ use eyre::Result;
 use itertools::Itertools;
 use serde::Serialize;
 
+use crate::backend::Backend;
 use crate::config::config_file::config_trust_root;
 use crate::config::{self, Config};
 use crate::errors::Untrusted;
 use crate::file::display_path;
-use crate::toolset::{ResolveOptions, ToolRequest, ToolsetBuilder};
+use crate::toolset::{ResolveOptions, ToolRequest, ToolVersion, ToolsetBuilder};
 use crate::version::VERSION_PLAIN;
 use mise_config::env::EnvDirective;
 
@@ -176,31 +177,12 @@ async fn report(config: &Arc<Config>) -> Result<Report> {
                 continue;
             };
             let installed = backend.is_version_installed(config, &tv, true);
-            // Offline, a request nothing answers comes back as itself (`latest`, a prefix such
-            // as `20`, an alias with nothing cached), which is not a version. An install, the
-            // lockfile or the cached version list (offline, read from the cache alone) confirms
-            // one, and so does a version that names itself by the rule the resolver uses for
-            // prefer-offline commands, such as `1.7.1`.
-            let v = &tv.version;
-            let names_itself = (v.matches('.').count() >= 2
-                && backend.dotted_version_names_a_release(v))
-                || backend.is_exact_version(v);
-            let confirmed = installed
-                || names_itself
-                || tv.resolved_from_lockfile()
-                || backend
-                    .list_remote_versions(config)
-                    .await
-                    .is_ok_and(|versions| versions.contains(&tv.version));
+            let confirmed = confirmed_version(config, &backend, &tv, installed).await;
             let status = ToolStatus::new(&tv.request, Some(&tv.version));
             tools.push(ToolStatus {
                 installed,
-                resolved: confirmed,
-                version: if confirmed {
-                    status.version
-                } else {
-                    status.request.clone()
-                },
+                resolved: confirmed.is_some(),
+                version: confirmed.unwrap_or_else(|| status.request.clone()),
                 ..status
             });
         }
@@ -309,6 +291,55 @@ fn sort_by_precedence(
     // stable, so files with the same place keep their order
     keyed.sort_by_key(|(key, _)| *key);
     keyed.into_iter().map(|(_, cf)| cf).collect()
+}
+
+/// The version `tv` stands for, when something mise has confirms one.
+///
+/// Offline, a request nothing answers comes back as itself or as the text it expands to:
+/// `latest`, a prefix such as `20` or `prefix:20.1.0`, an alias with nothing cached. That is not
+/// a version. An install or the lockfile confirms one; so does a request that names its source
+/// (`ref:`, `path:`, `system`) or a version that names itself, by the rule the resolver uses for
+/// prefer-offline commands (`1.7.1`). Otherwise the cached version list decides, read from the
+/// cache alone offline: the version is in it, or the backend picks one from it for the request.
+async fn confirmed_version(
+    config: &Arc<Config>,
+    backend: &Arc<dyn Backend>,
+    tv: &ToolVersion,
+    installed: bool,
+) -> Option<String> {
+    let v = &tv.version;
+    if installed || tv.resolved_from_lockfile() {
+        return Some(v.clone());
+    }
+    match &tv.request {
+        ToolRequest::Ref { .. } | ToolRequest::Path { .. } | ToolRequest::System { .. } => {
+            return Some(v.clone());
+        }
+        ToolRequest::Version { version, .. }
+            if version == v
+                && ((v.matches('.').count() >= 2 && backend.dotted_version_names_a_release(v))
+                    || backend.is_exact_version(v)) =>
+        {
+            return Some(v.clone());
+        }
+        _ => {}
+    }
+    let cached = backend
+        .list_remote_versions(config)
+        .await
+        .unwrap_or_default();
+    if cached.contains(v) {
+        return Some(v.clone());
+    }
+    if cached.is_empty() {
+        return None;
+    }
+    let query = (v != "latest").then(|| v.clone());
+    backend
+        .latest_version(config, query, tv.before_date)
+        .await
+        .ok()
+        .flatten()
 }
 
 fn untrusted_note(path: &Path, why: &Untrusted) -> String {

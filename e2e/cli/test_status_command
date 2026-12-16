@@ -140,12 +140,24 @@ echo 'dotnet = "lts"' >>dotnet_lts/mise.toml
 # itself, which is not a version.
 mkdir -p unconfirmed
 echo '[tools]' >unconfirmed/mise.toml
-echo 'node = "20"' >>unconfirmed/mise.toml
-echo 'shellcheck = "latest"' >>unconfirmed/mise.toml
+cat <<'EOF' >unconfirmed/mise.toml
+[tools]
+node = ["20", "prefix:20.1", "stable", "ref:main", "20.11.1"]
+shellcheck = "latest"
+
+[tool_alias.node.versions]
+stable = "prefix:20.1"
+EOF
 (
   cd unconfirmed || exit 1
-  assert "mise status --json 2>/dev/null | jq -c '[.tools[] | select(.name != \"jq\") | [.request, .version, .resolved]]'" '[["20","20",false],["latest","latest",false]]'
+  # A source reference and an exact pin name what they install.
+  assert "mise status --json 2>/dev/null | jq -c '[.tools[] | select(.name != \"jq\") | [.request, .version, .resolved]]'" \
+    '[["20","20",false],["prefix:20.1","prefix:20.1",false],["stable","stable",false],["ref:main","ref:main",true],["20.11.1","20.11.1",true],["latest","latest",false]]'
   assert_contains "mise status 2>/dev/null" "node        20  not resolved offline"
+  # Once the version list is cached, the backend picks from it.
+  mise ls-remote node >/dev/null
+  assert "mise status --json 2>/dev/null | jq -c '[.tools[] | select(.name == \"node\") | .resolved] | all'" "true"
+  assert "mise status --json 2>/dev/null | jq -r '.tools[] | select(.request == \"stable\") | .version'" "20.1.0"
 )
 
 # With no channel list cached, dotnet `lts` is not looked up at all offline.
