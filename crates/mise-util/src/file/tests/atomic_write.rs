@@ -141,3 +141,42 @@ fn write_atomic_accepts_forty_symlinks() {
 
     assert_eq!(fs::read_to_string(target).unwrap(), "new");
 }
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn sync_files_syncs_a_batch_written_unsynced() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths: Vec<_> = (0..5)
+        .map(|index| {
+            let dir = tmp
+                .path()
+                .join(if index % 2 == 0 { "meta" } else { "commits" });
+            fs::create_dir_all(&dir).unwrap();
+            dir.join(format!("{index}.json"))
+        })
+        .collect();
+    for path in &paths {
+        write_atomic_unsynced(path, "record").unwrap();
+    }
+
+    // fewer threads than files, so each thread takes more than one
+    sync_files_on(2, &paths).unwrap();
+
+    for path in &paths {
+        assert_eq!(fs::read_to_string(path).unwrap(), "record");
+    }
+    sync_files::<PathBuf>(&[]).unwrap();
+}
+
+/// Every file is opened and synced: a batch naming one that is gone fails, and says which.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn sync_files_fails_on_a_file_it_cannot_sync() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = [tmp.path().join("kept.json"), tmp.path().join("gone.json")];
+    write_atomic_unsynced(&paths[0], "record").unwrap();
+
+    let err = sync_files(&paths).unwrap_err();
+
+    assert!(format!("{err:#}").contains("gone.json"), "{err:#}");
+}

@@ -11657,7 +11657,7 @@
                   },
                   "fnox": {
                     "type": "string",
-                    "description": "name of a fnox secret to fetch with `fnox get` when the environment variable is unset or\nempty; fnox runs only when a template needs the value"
+                    "description": "name of a fnox secret to fetch with `fnox get` when the environment variable is unset, or is\nempty without `allow_empty`; fnox runs only when a template needs the value"
                   },
                   "fnox_profile": {
                     "type": "string",

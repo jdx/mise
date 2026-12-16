@@ -20,6 +20,7 @@ task templates that can be extended by tasks via extends.
 - `task_templates.<name>.env` (`table`): environment variables. Same keys as `env`, in [`env`](https://mise.jdx.dev/configuration/reference/env.md).
 - `task_templates.<name>.vars` (`table`): variables to set. Same keys as `vars`, in [`vars`](https://mise.jdx.dev/configuration/reference/vars.md).
 - `task_templates.<name>.tools` (`table`): tools to install/activate before running this task. Same keys as `tasks.<name>.tools`, in [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md).
+- `task_templates.<name>.enable_tools` (`string[]`): run the task with only these of the project's tools, on its `PATH` and in its cache key; the task's own `tools` are always included.
 - `task_templates.<name>.matrix` (`table`, experimental): run the task once per combination of these tool versions, e.g. `{ node = ["20", "22"] }`.
 - `task_templates.<name>.matrix.<key>` (`string[]`)
 - `task_templates.<name>.outputs` (`string[] | string | table`): files or directories this task creates; compared with `sources` to skip the task when it is up to date.
