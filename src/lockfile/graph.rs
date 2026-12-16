@@ -325,16 +325,19 @@ fn layout_root(lockfile: &Path, layout: &str) -> PathBuf {
 /// repo that is locked there as a project. When the recorded graphs are in
 /// another layout mise writes for this lockfile, that layout stays, so using
 /// the lockfile in the other mode does not move its graphs. A layout that
-/// another lockfile uses by default is not kept.
+/// another lockfile uses by default is not kept, and neither is one reached
+/// through a symlink, which mise neither reads nor writes graphs through.
 pub(crate) fn recorded_sidecar_root<'a>(
     lockfile: &Path,
     recorded: impl IntoIterator<Item = &'a Path>,
 ) -> PathBuf {
     let root = sidecar_root(lockfile);
+    let dir = lockfile.parent().unwrap_or(Path::new("."));
     // Graphs in a directory another lockfile uses by default are moved, so
     // they say nothing about which layout to keep.
     recorded_layout(lockfile, recorded, |layout| {
-        *layout == root || !kept_by_another(lockfile, layout)
+        *layout == root
+            || (!kept_by_another(lockfile, layout) && symlink_below(dir, layout).is_none())
     })
     .unwrap_or(root)
 }
@@ -644,6 +647,10 @@ pub(super) struct SidecarWrites {
     pub remove: Vec<PathBuf>,
     /// The lockfile being written, which owns the paths it claims.
     lockfile: PathBuf,
+    /// The resolved paths of the graphs reserved, wherever they are recorded.
+    /// A graph recorded through a symlink, such as a linked `.mise/locks`
+    /// leading into `locks/`, can be the same directory as one in the root.
+    physical: std::collections::BTreeSet<PathBuf>,
 }
 
 /// The sidecar directories each lockfile prepared in this process uses. A
@@ -675,6 +682,7 @@ impl SidecarWrites {
     /// prepared in this run uses it.
     fn is_taken(&self, dir: &Path) -> bool {
         self.referenced.contains(dir)
+            || dunce::canonicalize(dir).is_ok_and(|dir| self.physical.contains(&dir))
             || CLAIMED
                 .lock()
                 .unwrap()
@@ -726,15 +734,21 @@ impl SidecarWrites {
                 continue;
             };
             for dir in other.sidecar_dirs() {
-                if dir.starts_with(&self.root) {
-                    self.referenced.insert(dir.to_path_buf());
-                }
+                self.reserve_dir(dir);
             }
         }
     }
     pub(super) fn reserve<T: NativeGraph>(&mut self, graph: &GraphRef<T>) {
-        if let Some(dir) = graph.dir().filter(|dir| dir.starts_with(&self.root)) {
+        if let Some(dir) = graph.dir() {
+            self.reserve_dir(dir);
+        }
+    }
+    fn reserve_dir(&mut self, dir: &Path) {
+        if dir.starts_with(&self.root) {
             self.referenced.insert(dir.to_path_buf());
+        }
+        if let Ok(physical) = dunce::canonicalize(dir) {
+            self.physical.insert(physical);
         }
     }
     pub(super) fn prepare<T: NativeGraph>(
@@ -1140,6 +1154,53 @@ mod tests {
             recorded_sidecar_root(&lockfile, [recorded.as_path(), kept.as_path()]),
             dir.join("mise/locks")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recorded_layout_is_not_kept_through_a_symlink() {
+        // `.config/mise/mise.lock` records graphs in `.mise/locks/`, but
+        // `.mise` links out of the directory. Graphs are never read or written
+        // through such a link, so the default `locks/` is used instead.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("project/.config/mise");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(outside.join("locks")).unwrap();
+        let lockfile = dir.join("mise.lock");
+        let recorded = dir.join(".mise/locks/a/1");
+        assert_eq!(
+            recorded_sidecar_root(&lockfile, [recorded.as_path()]),
+            dir.join(".mise/locks")
+        );
+        std::os::unix::fs::symlink(&outside, dir.join(".mise")).unwrap();
+        assert_eq!(
+            recorded_sidecar_root(&lockfile, [recorded.as_path()]),
+            dir.join("locks")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_keeps_a_graph_recorded_through_a_link_into_the_root() {
+        // `.mise/locks` links to `locks/`, so the graph recorded under
+        // `.mise/locks/a/1` is `locks/a/1`. The linked layout is not kept, and
+        // cleanup in `locks/` must not remove that graph as unreferenced.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("project/.config/mise");
+        let lockfile = dir.join("mise.lock");
+        for graph in ["locks/a/1", "locks/b/1"] {
+            std::fs::create_dir_all(dir.join(graph)).unwrap();
+            std::fs::write(dir.join(graph).join("uv.lock"), "").unwrap();
+        }
+        std::fs::create_dir_all(dir.join(".mise")).unwrap();
+        std::os::unix::fs::symlink("../locks", dir.join(".mise/locks")).unwrap();
+        let recorded = dir.join(".mise/locks/a/1");
+        let mut writes = SidecarWrites::keeping(&lockfile, [recorded.as_path()]);
+        assert_eq!(writes.root, dir.join("locks"));
+        writes.reserve_dir(&recorded);
+        writes.collect_garbage();
+        assert_eq!(writes.remove, vec![dir.join("locks/b/1")]);
     }
 
     #[test]
