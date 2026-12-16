@@ -233,6 +233,10 @@ assert_empty "cmp member-lock split/app/pnpm-lock.yaml"
 assert_empty "cmp original split/lib/pnpm-lock.yaml"
 assert_fail "test -e split/node_modules"
 
+# Even a plain semver link to a sibling must not be looked up on npm.
+echo '{"name":"app","version":"1.0.0","dependencies":{"lib":"^1.0.0"}}' >split/app/package.json
+assert "mise --cd split/app deps upgrade npm --bump --dry-run --json" "[]"
+
 # Never follow a lockfile symlink outside the checkout.
 mv Cargo.lock other
 ln -s other Cargo.lock
