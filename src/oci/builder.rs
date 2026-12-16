@@ -312,34 +312,27 @@ impl Builder {
             .as_ref()
             .map(build_reuse_index)
             .unwrap_or_default();
-        let tool_reuse: Vec<Option<ReusedLayer>> = versions
-            .iter()
-            .zip(&plugins.tool_fingerprints)
-            .map(|((backend, tv), plugin)| {
-                let reused = reuse_index
-                    .get(&ReuseKey {
-                        short: tv.ba().short.clone(),
-                        version: tv.version.clone(),
-                        prefix: tool_tar_prefix(&mount_point, tv),
-                        owner: owner_str.clone(),
-                        relocation: tool_layer_relocation_key(tv, &python_relocations),
-                        plugin: plugin.clone(),
-                    })
-                    .cloned()?;
-                // An npm layer whose cached PATH lists both `node_modules/.bin`
-                // and `bin/` may be a bun install from an older mise, whose
-                // `node_modules/.bin` holds every dependency's executables. The
-                // image records no package manager, so when the tool is installed
-                // here the layer is rebuilt from it, and its PATH comes from the
-                // backend along with its files.
-                let ambiguous = backend.get_type() == BackendType::Npm
-                    && tv.install_path().is_dir()
-                    && self.opts.reuse_from.as_ref().is_some_and(|remote| {
-                        cached_npm_path_is_ambiguous(remote, &tool_in_image_path(&mount_point, tv))
-                    });
-                (!ambiguous).then_some(reused)
-            })
-            .collect();
+        let mut tool_reuse: Vec<Option<ReusedLayer>> = Vec::with_capacity(versions.len());
+        for ((backend, tv), plugin) in versions.iter().zip(&plugins.tool_fingerprints) {
+            let reused = reuse_index
+                .get(&ReuseKey {
+                    short: tv.ba().short.clone(),
+                    version: tv.version.clone(),
+                    prefix: tool_tar_prefix(&mount_point, tv),
+                    owner: owner_str.clone(),
+                    relocation: tool_layer_relocation_key(tv, &python_relocations),
+                    plugin: plugin.clone(),
+                })
+                .cloned();
+            let reused = match (reused, &self.opts.reuse_from) {
+                (Some(reused), Some(remote)) if backend.get_type() == BackendType::Npm => self
+                    .npm_layer_reusable(remote, backend.as_ref(), tv, &mount_point)
+                    .await
+                    .then_some(reused),
+                (reused, _) => reused,
+            };
+            tool_reuse.push(reused);
+        }
 
         // Tool installs are host-native binaries. On non-linux hosts they'll
         // fail at runtime inside the linux container with `Exec format error`
@@ -783,6 +776,32 @@ impl Builder {
             manifest_digest,
             tool_layers: tool_layer_infos,
         })
+    }
+
+    /// Whether a cached npm tool layer may be reused. The reuse key records no
+    /// package manager, and an older mise exposed a bun install's
+    /// `node_modules/.bin`, which holds every dependency's executables. So when
+    /// the tool is installed here and the backend gives its install another
+    /// PATH than the cache image lists, the layer is rebuilt from the local
+    /// install, and its files and PATH come from the same layout. A tool that
+    /// isn't installed here can only be reused as cached.
+    async fn npm_layer_reusable(
+        &self,
+        remote: &registry::RemoteImage,
+        backend: &dyn crate::backend::Backend,
+        tv: &ToolVersion,
+        mount_point: &str,
+    ) -> bool {
+        let install_path = tv.install_path();
+        if !install_path.is_dir() {
+            return true;
+        }
+        let tool_root = tool_in_image_path(mount_point, tv);
+        let install_path = crate::file::canonicalize_or_self(&install_path);
+        let local = self
+            .in_image_bin_paths(backend, tv, &install_path, &tool_root)
+            .await;
+        cached_tool_path_entries(remote, &tool_root) == local
     }
 
     /// The backend's bin paths for a tool installed here, rebased from the host
@@ -1880,15 +1899,6 @@ fn sanitize_label(s: &str) -> String {
     s.replace([':', '/'], ".")
 }
 
-/// Whether a reused npm layer's cached PATH lists both `node_modules/.bin`
-/// and `bin/`, the layout a bun global install had before mise stopped
-/// exposing its `node_modules/.bin`. A `mise link`ed project can have it too.
-fn cached_npm_path_is_ambiguous(remote: &registry::RemoteImage, tool_root: &str) -> bool {
-    let entries = cached_tool_path_entries(remote, tool_root);
-    entries.contains(&format!("{tool_root}/node_modules/.bin"))
-        && entries.contains(&format!("{tool_root}/bin"))
-}
-
 /// Recover the PATH entries that described a reused tool in the cache image.
 /// A reused tool may not be installed locally, so asking its backend for bin
 /// paths can return nothing even though the remote layer has a non-standard
@@ -2402,35 +2412,6 @@ mod tests {
             cached_tool_path_entries(&remote, "/mise/installs/deno/2.0.0"),
             vec!["/mise/installs/deno/2.0.0/bin"]
         );
-    }
-
-    #[test]
-    fn cached_npm_path_with_both_dirs_is_ambiguous() {
-        let remote = |path: &str| registry::RemoteImage {
-            manifest: ImageManifest {
-                schema_version: 2,
-                media_type: manifest::MEDIA_TYPE_OCI_MANIFEST.to_string(),
-                config: layer(&[], "sha256:cfg"),
-                layers: vec![],
-                annotations: Default::default(),
-            },
-            diff_ids: vec![],
-            config: serde_json::json!({"config": {"Env": [format!("PATH={path}")]}}),
-        };
-        let root = "/mise/installs/npm-argon2/0.44.0";
-        assert!(cached_npm_path_is_ambiguous(
-            &remote(&format!("{root}/node_modules/.bin:{root}/bin:/usr/bin")),
-            root
-        ));
-        // embedded aube layers list only node_modules/.bin
-        assert!(!cached_npm_path_is_ambiguous(
-            &remote(&format!("{root}/node_modules/.bin:/usr/bin")),
-            root
-        ));
-        assert!(!cached_npm_path_is_ambiguous(
-            &remote(&format!("{root}/bin:/usr/bin")),
-            root
-        ));
     }
 
     #[test]

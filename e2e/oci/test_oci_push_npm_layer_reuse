@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# `mise oci push` must not keep a bun install's node_modules/.bin, which holds
+# every dependency's executables, on PATH when it reuses an npm tool layer from
+# an image an older mise built. When the tool is installed here and its PATH
+# differs from the cached one, the layer is rebuilt from the local install.
+
+export MISE_EXPERIMENTAL=1
+export SOURCE_DATE_EPOCH=1700000000
+export MISE_NPM_PACKAGE_MANAGER=bun
+
+mise install crane@latest >/dev/null 2>&1
+
+find_available_port() {
+  python3 -c "import socket; s=socket.socket(); s.bind(('127.0.0.1',0)); print(s.getsockname()[1]); s.close()"
+}
+
+REGISTRY_PID=""
+cleanup() {
+  if [[ -n ${REGISTRY_PID:-} ]]; then
+    kill "$REGISTRY_PID" 2>/dev/null || true
+    wait "$REGISTRY_PID" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+
+PORT="$(find_available_port)"
+REGISTRY="127.0.0.1:$PORT"
+mise x crane@latest -- crane registry serve --address "$REGISTRY" >/dev/null 2>&1 &
+REGISTRY_PID=$!
+for _ in $(seq 1 50); do
+  if curl -fsS "http://$REGISTRY/v2/" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.2
+done
+assert_succeed "curl -fsS http://$REGISTRY/v2/"
+
+cat >mise.toml <<EOF
+[tools]
+bun = "latest"
+"npm:argon2" = "0.44.0"
+EOF
+mise install >/dev/null 2>&1
+
+image_path() {
+  mise x crane@latest -- crane config --insecure "$1" |
+    jq -r '.config.Env[] | select(startswith("PATH=")) | sub("^PATH="; "")'
+}
+
+mise oci push --from scratch --no-mise "$REGISTRY/e2e/npm:v1" >push1.log 2>&1
+assert_contains "cat push1.log" "pushed sha256:"
+v1_path="$(image_path "$REGISTRY/e2e/npm:v1")"
+assert_contains "echo $v1_path" "npm-argon2/0.44.0/bin"
+assert_not_contains "echo $v1_path" "node_modules"
+
+# The same layout is reused.
+assert_contains "mise oci push --from scratch --no-mise --cache-from $REGISTRY/e2e/npm:v1 $REGISTRY/e2e/npm:v2" \
+  "2 tool layer(s) reused from previous image"
+
+# An image an older mise built listed the bun install's node_modules/.bin too.
+argon2_bin="$(echo "$v1_path" | tr ':' '\n' | grep 'npm-argon2/0.44.0/bin$')"
+argon2_root="${argon2_bin%/bin}"
+mise x crane@latest -- crane mutate --insecure \
+  --env "PATH=$argon2_root/node_modules/.bin:$v1_path" \
+  -t "$REGISTRY/e2e/npm:old" "$REGISTRY/e2e/npm:v1" >/dev/null
+old_path="$(image_path "$REGISTRY/e2e/npm:old")"
+assert_contains "echo $old_path" "node_modules"
+
+# Its argon2 layer is rebuilt from the local install; bun's is still reused.
+assert_contains "mise oci push --from scratch --no-mise --cache-from $REGISTRY/e2e/npm:old $REGISTRY/e2e/npm:v3" \
+  "1 tool layer(s) reused from previous image"
+v3_path="$(image_path "$REGISTRY/e2e/npm:v3")"
+assert_not_contains "echo $v3_path" "node_modules"
+assert_contains "echo $v3_path" "npm-argon2/0.44.0/bin"
