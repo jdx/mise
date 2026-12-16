@@ -108,7 +108,10 @@ fn gemfiles(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
             .unwrap()
     });
     for line in std::fs::read_to_string(path)?.lines().map(str::trim) {
-        if line.starts_with('#') || !line.contains("eval_gemfile") {
+        if !line
+            .strip_prefix("eval_gemfile")
+            .is_some_and(|rest| rest.starts_with('(') || rest.starts_with(char::is_whitespace))
+        {
             continue;
         }
         let name = INCLUDE

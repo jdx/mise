@@ -364,7 +364,7 @@ cat >bin/bundle <<'SH'
 echo updated >>"$BUNDLE_LOCKFILE"
 SH
 chmod +x bin/bundle
-echo 'gem "local", path: "gems/local"' >Gemfile
+echo 'gem "local", path: "gems/local" # see eval_gemfile below' >Gemfile
 printf 'PATH\n  remote: gems/local\n  specs:\n    local (1)\n' >Gemfile.lock
 echo 'eval_gemfile("gems/shared")' >>Gemfile
 mkdir -p gems/local
