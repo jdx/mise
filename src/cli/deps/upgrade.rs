@@ -31,6 +31,8 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 
 /// Refresh project dependencies using built-in or configured upgrade providers
 ///
+/// Select docker explicitly to pin Docker Hub and GHCR images in
+/// Dockerfiles and GitHub workflows. Add --bump for numeric Hub tags.
 /// Select github-actions explicitly to update workflow references with
 /// jactionlint. Existing actions.lock files also require gh-actions-lock.
 /// Configure additional providers with [deps.<name>.upgrade] in mise.toml.
@@ -62,7 +64,7 @@ pub(super) struct DepsUpgrade {
     #[usage(long)]
     minimum_release_age: Option<String>,
 
-    /// Raise requirements or allow major GitHub Actions updates
+    /// Raise requirements, advance Docker tags or allow major GitHub Actions updates
     ///
     /// Requires an explicit provider. Keeps bare Cargo requirements that
     /// already accept the new release. Skips path, git and complex ranges.
@@ -73,11 +75,15 @@ pub(super) struct DepsUpgrade {
     #[usage(long, value_name = "NAME")]
     package: Vec<String>,
 
-    /// Skip a named GitHub Action (repeatable)
+    /// Skip this project-relative file or directory with docker (repeatable)
+    #[usage(long, value_name = "PATH")]
+    exclude_path: Vec<PathBuf>,
+
+    /// Skip a named GitHub Action or Docker image (repeatable)
     #[usage(long, value_name = "NAME")]
     exclude_package: Vec<String>,
 
-    /// Exempt a crate or GitHub Actions repository from --minimum-release-age (repeatable)
+    /// Exempt a crate, GitHub Actions repository or Docker image from --minimum-release-age (repeatable)
     #[usage(long, value_name = "NAME")]
     age_exclude: Vec<String>,
 
@@ -92,11 +98,14 @@ pub(super) struct DepsUpgrade {
 
 impl DepsUpgrade {
     pub(super) async fn run(self) -> Result<()> {
-        if self.provider.as_deref() == Some("github-actions") {
+        if self.provider.as_deref() != Some("docker") && !self.exclude_path.is_empty() {
+            bail!("--exclude-path requires docker");
+        }
+        if matches!(self.provider.as_deref(), Some("github-actions" | "docker")) {
             return ci::run(&self).await;
         }
         if !self.exclude_package.is_empty() {
-            bail!("--exclude-package requires github-actions");
+            bail!("--exclude-package requires github-actions or docker");
         }
         let mut upgrades = discover(
             self.provider.as_deref(),

@@ -51,6 +51,7 @@ configure deps providers.
 - `deps.git-submodule` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
 - `deps.cargo` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.github-actions` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
+- `deps.docker` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.<key>` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
 
 ## Examples
@@ -220,6 +221,15 @@ sources = ["Cargo.toml", "Cargo.lock"]
 [deps.github-actions]
 run = "jactionlint"
 sources = [".github/workflows/*.yml"]
+```
+
+### `deps.docker`
+
+```toml
+# Optional installation hook, independent of the built-in upgrade command
+[deps.docker]
+run = "docker build -t local-app ."
+sources = ["Dockerfile"]
 ```
 
 ### `deps.<key>`

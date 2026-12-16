@@ -7652,6 +7652,14 @@
           "properties": {
             "upgrade": false
           }
+        },
+        "docker": {
+          "type": "object",
+          "$ref": "#/$defs/deps_provider",
+          "unevaluatedProperties": false,
+          "properties": {
+            "upgrade": false
+          }
         }
       },
       "additionalProperties": {

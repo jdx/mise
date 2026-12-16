@@ -78,7 +78,10 @@ pub(super) async fn discover(
         let Some(decl) = provider.rendered_upgrade(&env, &removed)? else {
             continue;
         };
-        if matches!(name.as_str(), "cargo" | "npm" | "uv" | "github-actions") {
+        if matches!(
+            name.as_str(),
+            "cargo" | "npm" | "uv" | "github-actions" | "docker"
+        ) {
             bail!("cannot override the built-in {name} upgrade provider");
         }
         let command = |script: &str| DepsCommand::upgrade(script, &root);

@@ -9843,6 +9843,8 @@ mise deps remove npm:lodash
 .SH "MISE DEPS UPGRADE"
 Refresh project dependencies using built\-in or configured upgrade providers
 
+Select docker explicitly to pin Docker Hub and GHCR images in
+Dockerfiles and GitHub workflows. Add \-\-bump for numeric Hub tags.
 Select github\-actions explicitly to update workflow references with
 jactionlint. Existing actions.lock files also require gh\-actions\-lock.
 Configure additional providers with [deps.<name>.upgrade] in mise.toml.
@@ -9865,18 +9867,21 @@ Limit updates to releases older than a duration (7d) or published by a date (202
 Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against crates.io and retries young releases with cargo update \-\-precise.
 .TP
 \fB\-\-bump\fR
-Raise requirements or allow major GitHub Actions updates
+Raise requirements, advance Docker tags or allow major GitHub Actions updates
 
 Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and complex ranges.
 .TP
 \fB\-\-package\fR \fI<NAME>\fR
 Select a package for a planner, \-\-bump or a Cargo lockfile update (repeatable)
 .TP
+\fB\-\-exclude\-path\fR \fI<PATH>\fR
+Skip this project\-relative file or directory with docker (repeatable)
+.TP
 \fB\-\-exclude\-package\fR \fI<NAME>\fR
-Skip a named GitHub Action (repeatable)
+Skip a named GitHub Action or Docker image (repeatable)
 .TP
 \fB\-\-age\-exclude\fR \fI<NAME>\fR
-Exempt a crate or GitHub Actions repository from \-\-minimum\-release\-age (repeatable)
+Exempt a crate, GitHub Actions repository or Docker image from \-\-minimum\-release\-age (repeatable)
 .TP
 \fB\-\-json\fR
 Print proposed changes with \-\-dry\-run for a planner or \-\-bump

@@ -51,6 +51,7 @@ fn changed(path: &Path, old: &str, new: &str) -> Result<Change> {
         from: before[3].to_owned(),
         to: after[3].to_owned(),
         breaking,
+        deferred: false,
     })
 }
 

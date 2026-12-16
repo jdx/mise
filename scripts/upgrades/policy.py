@@ -173,6 +173,89 @@ def apply_actions(group, names):
     subprocess.run(["jactionlint"], cwd=ROOT, check=True, stdout=sys.stderr)
 
 
+PERF = "ghcr.io/jdx/perf-runner"
+
+
+def image_updates():
+    return [
+        *deps("docker"),
+        "--exclude-path",
+        "test",
+        "--exclude-path",
+        "tests",
+        "--exclude-path",
+        "examples",
+        "--exclude-package",
+        "ghcr.io/jdx/mise:copr",
+        "--age-exclude",
+        "ghcr.io/jdx/mise",
+    ]
+
+
+def image_groups(deferred):
+    # Fedora stays on its current major until we test the release builders.
+    updates = []
+    for args in (["--bump", "--exclude-package", "fedora"], ["--package", "fedora"]):
+        updates.extend(
+            json.loads(
+                run(*image_updates(), *args, "--dry-run", "--json", capture=True)
+            )
+        )
+    groups = defaultdict(set)
+    major = {change["name"] for change in updates if change["breaking"]}
+    for change in updates:
+        name = change["name"]
+        key = "docker-perf-runner" if name == PERF else "docker"
+        breaking = "docker-breaking-" + name.replace("/", "-")
+        if change["deferred"]:
+            if deferred is not None:
+                deferred.add(key)
+                if name != PERF:
+                    deferred.add(breaking)
+        elif name in major:
+            groups[breaking].add(name)
+        else:
+            groups[key].add(name)
+    return {key: sorted(names) for key, names in groups.items()}
+
+
+def runner_baseline(path, before):
+    text = path.read_bytes().decode()
+    digest = r"sha256:([a-f0-9]{64})"
+    pattern = re.escape(PERF) + r":[\w.-]+@" + digest
+    old = re.search(pattern, before)
+    new = re.search(pattern, text)
+    if not old or not new or old[1] == new[1]:
+        return
+    if "  TAK_RUNNER:" in text:
+        text, count = re.subn(
+            r"^(  TAK_RUNNER: [\w.-]+-img)" + old[1][:8] + r"(?=\r?$)",
+            lambda m: m[1] + new[1][:8],
+            text,
+            flags=re.M,
+        )
+        if not count:
+            raise ValueError("perf runner identity does not match its image")
+    path.write_bytes(
+        text.replace(PERF + "@sha256:" + old[1], PERF + "@sha256:" + new[1]).encode()
+    )
+
+
+def apply_images(group, names):
+    perf = {}
+    if group == "docker-perf-runner":
+        for filename in ("perf.yml", "perf-pr.yml"):
+            path = ROOT / ".github/workflows" / filename
+            perf[path] = path.read_bytes().decode()
+    for name in names:
+        args = image_updates()
+        if name != "fedora":
+            args.append("--bump")
+        run(*args, "--package", name)
+    for path, before in perf.items():
+        runner_baseline(path, before)
+
+
 def manifest_changes(provider):
     return json.loads(
         run(*deps(provider), "--bump", "--dry-run", "--json", capture=True)
@@ -389,10 +472,8 @@ def refresh(provider, key, names):
 def plan(scope, deferred=None):
     result = {}
     if scope in ("ci", "all", "weekly"):
-        import ci
-
         result.update(action_groups())
-        result.update(ci.plan(deferred))
+        result.update(image_groups(deferred))
         if scope == "ci":
             return result
     if scope in ("weekly", "all"):
@@ -412,9 +493,7 @@ def apply(group, names):
     if group.split("-")[0] == "actions":
         apply_actions(group, names)
     elif group.split("-")[0] == "docker":
-        import ci
-
-        ci.apply(group)
+        apply_images(group, names)
     elif group in PROJECTS:
         tools(group)
     else:
