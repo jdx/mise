@@ -20,6 +20,7 @@ PROJECTS = {
     "benchmark-large-breaking-node": "benchmarks/large-fixture",
     "benchmark-sub-breaking-node": "benchmarks/large-fixture/sub",
     "benchmark-perf": "benchmarks/perf-fixture",
+    "benchmark-perf-breaking-node": "benchmarks/perf-fixture",
 }
 # Families with coupled releases take precedence over separate breaking PRs.
 FAMILIES = {
@@ -139,11 +140,24 @@ def tools(group):
     names = [name for name in pins if group != "tools" or name != "aube"]
     # Keep the configured Node major during routine lock refreshes.
     # Only the separate Node group may change this requirement.
+    options = []
     if group.endswith("-breaking-node"):
         names = ["node"]
         exact = names
+        if group == "benchmark-perf-breaking-node":
+            latest = run(
+                "latest", "node", directory=directory, env=env, capture=True
+            ).strip()
+            if latest.partition(".")[0] == pins["node"].partition(".")[0]:
+                return
+            exact = ["node@" + latest]
+            options = ["--pin"]
     elif group == "benchmark-perf":
-        exact = names
+        # Keep the exact benchmark pin, but ask the backend to resolve
+        # only the major line in use. A new major gets a different PR.
+        major = pins["node"].partition(".")[0]
+        exact = ["node@" + major, *(name for name in names if name != "node")]
+        options = ["--pin"]
     else:
         exact = [
             name
@@ -156,6 +170,7 @@ def tools(group):
             "--no-global",
             "--no-prune",
             "--bump",
+            *options,
             *exact,
             directory=directory,
             env=env,
