@@ -623,7 +623,7 @@ fn pnpm_affected_projects(
 /// pnpm itself and the config dependencies, as a first YAML document. `None`
 /// when the file does not parse or has no project lockfile.
 fn read_pnpm_lockfile(content: &str) -> Option<(Option<PnpmLockfile>, PnpmLockfile)> {
-    let mut documents = yaml::from_str_multiple::<PnpmLockfile>(content).ok()?;
+    let mut documents = yaml::from_lockfile_str::<PnpmLockfile>(content).ok()?;
     let project = documents.pop()?;
     let env = documents.pop();
     // Only an env lockfile has these keys, so here no project lockfile followed it.
@@ -755,18 +755,18 @@ fn resolve_package_keys(
             format!("/{name}/{version}"),
         ]);
     }
+    // A key is a candidate itself or the candidate with its peers in parentheses.
+    // Both are looked up by range: a scan of every key for every dependency takes
+    // minutes on a large lockfile.
     let packages = candidates
         .into_iter()
         .flat_map(|candidate| {
-            available
-                .iter()
-                .filter(move |package| {
-                    *package == &candidate
-                        || package
-                            .strip_prefix(&candidate)
-                            .is_some_and(|suffix| suffix.starts_with('('))
-                })
-                .cloned()
+            let exact = available.get(&candidate);
+            let prefix = format!("{candidate}(");
+            let with_peers = available
+                .range(prefix.clone()..)
+                .take_while(move |package| package.starts_with(&prefix));
+            exact.into_iter().chain(with_peers).cloned()
         })
         .collect::<BTreeSet<_>>();
     if !packages.is_empty() {
