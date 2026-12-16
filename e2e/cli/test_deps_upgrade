@@ -77,11 +77,26 @@ assert_contains "cat standalone/aube-lock.yaml" "lockfileVersion"
 
 # A competing lockfile must not redirect an upgrade. Embedded aube uses
 # the npm format in place and never calls either package manager on PATH.
+# The registry's latest tag is outside the declared range. Both the direct
+# dependency and its transitive dependency should move from 1 to 2.
+source "$ROOT/e2e/fixtures/npm/start.sh"
+echo 3.0.0 >"$FAKE_NPM_REGISTRY_DIR/latest"
 mkdir js
 cp bin/aube bin/npm
-echo '{"name":"demo","version":"1.0.0","scripts":{"preinstall":"touch ran","postinstall":"touch ran"}}' >js/package.json
+echo '{"name":"demo","version":"1.0.0","dependencies":{"mise-upgrade-fixture":">=1 <3"},"scripts":{"preinstall":"touch ran","postinstall":"touch ran"}}' >js/package.json
 cp js/package.json manifest
-echo '{"name":"demo","version":"0.9.0","lockfileVersion":2,"packages":{"":{"name":"demo","version":"0.9.0"}}}' >js/package-lock.json
+cat >js/package-lock.json <<'JSON'
+{
+  "name": "demo",
+  "version": "0.9.0",
+  "lockfileVersion": 2,
+  "packages": {
+    "": {"name": "demo", "version": "0.9.0", "dependencies": {"mise-upgrade-fixture": ">=1 <3"}},
+    "node_modules/mise-upgrade-fixture": {"version": "1.0.0", "dependencies": {"mise-upgrade-dep": "1.0.0"}},
+    "node_modules/mise-upgrade-dep": {"version": "1.0.0"}
+  }
+}
+JSON
 cp js/package-lock.json old-lock
 assert_contains "mise --cd js deps upgrade --dry-run" "embedded, package-lock.json"
 assert_empty "cmp old-lock js/package-lock.json"
@@ -92,7 +107,14 @@ assert_fail "test -e js/aube-lock.yaml"
 assert_fail "test -e js/node_modules"
 assert_fail "test -e js/ran"
 assert_empty "cmp manifest js/package.json"
+assert_fake_npm_registry_used mise mise-upgrade-fixture mise-upgrade-dep
+for package in mise-upgrade-fixture mise-upgrade-dep; do
+  assert "jq -r '.packages[\"node_modules/$package\"].version' js/package-lock.json" "2.0.0"
+done
 cp js/package-lock.json updated-lock
+mise --cd js deps upgrade npm
+assert_empty "cmp updated-lock js/package-lock.json"
+assert_empty "cmp manifest js/package.json"
 cp old-lock js/npm-shrinkwrap.json
 touch js/aube-lock.yaml
 assert_contains "mise --cd js deps upgrade --dry-run" "embedded, aube-lock.yaml"
