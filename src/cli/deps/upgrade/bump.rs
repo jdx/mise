@@ -222,19 +222,19 @@ struct Member {
 
 // A member with its own lockfile edits only its own manifest. Its
 // siblings are still local dependencies, including bare semver links.
-fn sibling_names(root: &Path, excluded: &mut BTreeSet<String>) -> Result<()> {
+fn npm_registry_root<'a>(root: &'a Path, excluded: &mut BTreeSet<String>) -> Result<&'a Path> {
     let Some(workspace) = root
         .ancestors()
         .find(|dir| aube::embed::is_workspace_project_root(dir))
     else {
-        return Ok(());
+        return Ok(root);
     };
     if workspace == root {
-        return Ok(());
+        return Ok(root);
     }
     let mut dirs = super::aube_members(workspace)?;
     if !dirs.contains(&root.canonicalize()?) {
-        return Ok(());
+        return Ok(root);
     }
     if workspace.join("package.json").exists() {
         dirs.push(workspace.to_owned());
@@ -252,7 +252,7 @@ fn sibling_names(root: &Path, excluded: &mut BTreeSet<String>) -> Result<()> {
         let member: Member = serde_json::from_slice(&std::fs::read(path)?)?;
         excluded.extend(member.name);
     }
-    Ok(())
+    Ok(workspace)
 }
 
 // Workspace providers can return the root as "." or use a Windows
@@ -295,11 +295,13 @@ impl ProjectLock {
         let project = dunce::canonicalize(self.manifest.parent().unwrap())?;
         let root = project.as_path();
         let manifests = bump_manifests(root, cargo)?;
-        let workspace = if cargo {
-            workspace_aliases(&std::fs::read_to_string(root.join("Cargo.toml"))?)?
+        let (workspace, registry_root) = if cargo {
+            (
+                workspace_aliases(&std::fs::read_to_string(root.join("Cargo.toml"))?)?,
+                root,
+            )
         } else {
-            sibling_names(root, &mut excluded)?;
-            BTreeMap::new()
+            (BTreeMap::new(), npm_registry_root(root, &mut excluded)?)
         };
         for path in manifests {
             let text = std::fs::read_to_string(&path)?;
@@ -335,7 +337,7 @@ impl ProjectLock {
                     let versions = if cargo {
                         crates_io_versions(&name).await
                     } else {
-                        npm_package_versions(&config, root, &name).await
+                        npm_package_versions(&config, registry_root, &name).await
                     }
                     .wrap_err_with(|| format!("looking up {name}"))?;
                     let target = versions
@@ -386,14 +388,14 @@ impl ProjectLock {
     }
 }
 
-fn replace(path: &Path, expected: &str, next: &str) -> Result<()> {
+fn check_unchanged(path: &Path, expected: &str) -> Result<()> {
     if !path.symlink_metadata()?.is_file()
         || dunce::canonicalize(path)? != path
         || std::fs::read_to_string(path)? != expected
     {
         bail!("{} changed while upgrading dependencies", path.display())
     }
-    crate::file::write_atomic(path, next)
+    Ok(())
 }
 
 #[derive(Default)]
@@ -402,7 +404,9 @@ struct Edits<'a>(Vec<(&'a Path, &'a str, &'a str)>);
 impl Drop for Edits<'_> {
     fn drop(&mut self) {
         for (path, old, new) in self.0.drain(..).rev() {
-            if let Err(err) = replace(path, new, old) {
+            if let Err(err) =
+                check_unchanged(path, new).and_then(|()| crate::file::write_atomic(path, old))
+            {
                 warn!("failed to restore {}: {err:#}", path.display());
             }
         }
@@ -420,8 +424,10 @@ impl Plan {
         };
         let mut edited = Edits::default();
         for (path, (old, new)) in &self.files {
-            replace(path, old, new)?;
+            check_unchanged(path, old)?;
+            // A failed directory sync can report an error after the rename.
             edited.0.push((path, old, new));
+            crate::file::write_atomic(path, new)?;
         }
         let result = super::run_updates(std::slice::from_ref(lock), None).await;
         if let Err(err) = result {
@@ -464,6 +470,13 @@ mod tests {
             member.join("package.json"),
             r#"{"name":"member","version":"1.0.0"}"#,
         )?;
+        std::fs::write(
+            root.join(".npmrc"),
+            "registry=https://registry.example.test/",
+        )?;
+        let mut excluded = BTreeSet::new();
+        assert_eq!(npm_registry_root(&member, &mut excluded)?, root);
+        assert!(excluded.contains("root"));
         for (cargo, manifest) in [(true, "Cargo.toml"), (false, "package.json")] {
             let paths = bump_manifests(&root, cargo)?;
             assert_eq!(
