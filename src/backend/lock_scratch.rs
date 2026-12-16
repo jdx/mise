@@ -24,15 +24,79 @@ fn root() -> PathBuf {
 /// at once: for a few large tools that is gigabytes, which filled it (#16968).
 ///
 /// Deliberately not `MISE_DOWNLOADS_DIR` either, though that is where install puts the same
-/// artifact. This copy is verified and thrown away, never reused, and `TempDir` cleanup is
+/// artifact. This copy is verified and thrown away, never reused, and cleanup on drop is
 /// best-effort: a crash or a failed delete strands a randomly named directory. At the root of
 /// the persistent downloads directory nothing would ever collect it — not `mise cache clear`,
 /// not the per-tool download cleanup. Under a named directory in the cache, ordinary cache
-/// clearing sweeps it up.
-pub(crate) fn download_dir() -> Result<tempfile::TempDir> {
-    let scratch = root();
-    crate::file::create_dir_all(&scratch)?;
-    Ok(tempfile::tempdir_in(&scratch)?)
+/// pruning sweeps it up once its process is gone (see [`LockScratch`]).
+pub(crate) fn download_dir() -> Result<LockScratch> {
+    LockScratch::claim(&root())
+}
+
+/// A lock-time scratch directory `<name>`, held through a lock on `<name>.lock` beside it.
+///
+/// Cache pruning leaves a directory alone while its lock is held, however old its files
+/// look: a stalled download or a long provenance check reads and writes nothing for as long
+/// as it takes. The OS drops the lock when the process ends, however it ends, so a directory
+/// a crash left behind ages and is pruned like any other cache entry. The directory and its
+/// lock file are deleted on drop.
+pub(crate) struct LockScratch {
+    dir: PathBuf,
+    lock_path: PathBuf,
+    lock: Option<fslock::LockFile>,
+}
+
+impl LockScratch {
+    fn claim(root: &Path) -> Result<Self> {
+        crate::file::create_dir_all(root)?;
+        let lock_path = tempfile::Builder::new()
+            .prefix(".tmp")
+            .suffix(".lock")
+            .tempfile_in(root)?
+            .into_temp_path()
+            .keep()?;
+        let mut lock = fslock::LockFile::open(&lock_path)?;
+        eyre::ensure!(
+            lock.try_lock()?,
+            "could not lock {}",
+            crate::file::display_path(&lock_path)
+        );
+        // The lock is held before the directory exists, so pruning never sees it unheld.
+        let dir = lock_path.with_extension("");
+        std::fs::create_dir(&dir)?;
+        Ok(Self {
+            dir,
+            lock_path,
+            lock: Some(lock),
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for LockScratch {
+    fn drop(&mut self) {
+        let removed = match std::fs::remove_dir_all(&self.dir) {
+            Ok(()) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+            Err(err) => {
+                debug!(
+                    "failed to remove {}: {err}",
+                    crate::file::display_path(&self.dir)
+                );
+                false
+            }
+        };
+        // Windows cannot delete a file another handle has open, so unlock first.
+        drop(self.lock.take());
+        // A directory that could not be removed keeps its now unheld lock file, and the
+        // two are pruned together once they are old enough.
+        if removed {
+            let _ = std::fs::remove_file(&self.lock_path);
+        }
+    }
 }
 
 /// A note about the scratch directory's length, appended when lock-time verification fails.
@@ -96,6 +160,24 @@ mod tests {
             dir.path().display(),
             expected.display()
         );
+    }
+
+    #[test]
+    fn the_scratch_is_held_while_in_use_and_removed_with_its_lock_on_drop() {
+        let root = tempfile::tempdir().unwrap();
+        let scratch = LockScratch::claim(root.path()).unwrap();
+        let dir = scratch.path().to_path_buf();
+        let lock_path = scratch.lock_path.clone();
+        assert!(dir.is_dir());
+        // What cache pruning checks: another handle cannot take the lock.
+        let other = std::fs::File::open(&lock_path).unwrap();
+        assert!(other.try_lock().is_err(), "the scratch lock is not held");
+        drop(other);
+
+        drop(scratch);
+
+        assert!(!dir.exists(), "the scratch directory was left behind");
+        assert!(!lock_path.exists(), "the scratch lock file was left behind");
     }
 
     #[test]

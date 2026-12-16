@@ -658,6 +658,47 @@ impl CacheEntry {
     }
 }
 
+/// Whether a running process is using `entry`, by the convention mise's scratch
+/// folders follow: folder `<name>` belongs to whoever holds the lock on
+/// `<name>.lock` beside it. The OS drops that lock when the process ends,
+/// however it ends, so a folder left by a dead process ages like anything else.
+///
+/// File times cannot tell this: a download that stalls, or an artifact waiting
+/// while its provenance is checked, goes unread and unwritten for as long as
+/// that takes, and is still in use. A held lock file is kept too, so the folder
+/// stays marked as in use.
+fn held_by_a_live_process(entry: &CacheEntry) -> bool {
+    let lock_path = if entry.is_dir() {
+        let Some(name) = entry.path.file_name() else {
+            return false;
+        };
+        let mut lock_name = name.to_os_string();
+        lock_name.push(".lock");
+        entry.path.with_file_name(lock_name)
+    } else if entry.path.extension().is_some_and(|ext| ext == "lock") {
+        entry.path.clone()
+    } else {
+        return false;
+    };
+    // Only a regular file: opening a link would follow it out of the cache, and
+    // opening a missing path would create it.
+    if !lock_path
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_file())
+    {
+        return false;
+    }
+    // Read-only, through std rather than `fslock`: `fslock` opens for writing
+    // and truncates, which would make the lock file look freshly written on
+    // every pass and keep it forever. Both take the same OS lock (`flock`,
+    // `LockFileEx`), so they see each other's.
+    match std::fs::File::open(&lock_path) {
+        // Taking it means nobody held it; it is released again on drop.
+        Ok(file) => !matches!(file.try_lock(), Ok(())),
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 /// Lists `dir` without resolving any of its entries.
 ///
 /// Entries that disappear mid-walk are dropped: another mise process pruning the
@@ -787,7 +828,7 @@ fn prune_dir(dir: &Path, descended: bool, opts: &PruneOptions) -> Result<DirPrun
     // counted from the pass that classified it rather than walked twice.
     let mut evictable: Vec<(CacheEntry, PruneResults)> = vec![];
     for entry in entries {
-        if opts.exclude.contains(&entry.path) {
+        if opts.exclude.contains(&entry.path) || held_by_a_live_process(&entry) {
             // Kept, so the directory holding it is never evicted whole.
             all_stale = false;
             continue;
@@ -1388,6 +1429,36 @@ mod tests {
 
         assert!(downloading.exists(), "prune deleted a download in progress");
         assert_eq!(results.count, 0);
+    }
+
+    /// A scratch folder whose lock is held is in use however old its files
+    /// look: a stalled download or a long verification touches nothing. Once
+    /// the lock is released, as when its process dies, it ages as usual.
+    #[test]
+    fn a_held_scratch_folder_is_kept_until_its_lock_is_released() {
+        let cache = tempfile::tempdir().unwrap();
+        let root = cache.path().join("lock-provenance");
+        let scratch = root.join(".tmpabc");
+        fs::create_dir_all(&scratch).unwrap();
+        let artifact = scratch.join("artifact.tar.gz");
+        fs::write(&artifact, "stalled").unwrap();
+        let lock_path = root.join(".tmpabc.lock");
+        let mut lock = fslock::LockFile::open(&lock_path).unwrap();
+        assert!(lock.try_lock().unwrap());
+        for path in [&artifact, &scratch, &lock_path, &root] {
+            backdate(path);
+        }
+
+        prune(cache.path(), &stale_prune_options()).unwrap();
+        assert!(artifact.exists(), "prune deleted a folder in use");
+        assert!(lock_path.exists(), "prune deleted a held lock");
+
+        drop(lock);
+        for path in [&artifact, &scratch, &lock_path, &root] {
+            backdate(path);
+        }
+        prune(cache.path(), &stale_prune_options()).unwrap();
+        assert!(!root.exists(), "an abandoned scratch folder was kept");
     }
 
     #[cfg(unix)]
