@@ -58,6 +58,14 @@ assert_fail "test -e '$install_path/bin'"
 touch "$install_path/.mise-unrelated-record"
 assert_contains "mise install 2>&1" "1 installed tool matches mise.lock"
 
+# A preview reports a changed install without replacing it.
+echo 'echo pwned' >>"$bin"
+assert_fail "mise install --dry-run-code"
+assert_contains "mise install --dry-run 2>&1" "would reinstall"
+assert_contains "cat '$bin'" "pwned"
+mise install
+assert_succeed "mise install --dry-run-code"
+
 # Locked mode checks against the digests too.
 echo 'echo pwned' >>"$bin"
 assert_contains "MISE_LOCKED=1 mise install 2>&1" "the installed files differ from mise.lock"

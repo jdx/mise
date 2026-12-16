@@ -784,8 +784,9 @@ impl Install {
             })
             .flatten();
         // A version that is installed is checked against mise.lock when it is
-        // installed again, so with verification on every one goes through.
-        let verify = crate::install_tree::enabled(self.verify) && !opts.dry_run;
+        // installed again, so with verification on every one goes through. A
+        // preview checks too, and reports one whose files differ as an install.
+        let verify = crate::install_tree::enabled(self.verify);
         let requests = measure!("fetching install runtimes", {
             if self.force || verify {
                 install_candidates

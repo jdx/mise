@@ -5119,6 +5119,11 @@ pub trait Backend: Debug + Send + Sync {
         else {
             return InstalledTree::NotVerified("mise.lock records no tree digest; run `mise lock`");
         };
+        let next = if ctx.dry_run {
+            "would reinstall"
+        } else {
+            "reinstalling"
+        };
         let options = install_tree::options_fingerprint(tv);
         match install_tree::compare(&tv.install_path(), recorded, options.as_deref()) {
             Ok(install_tree::Comparison::Matches) => InstalledTree::Verified,
@@ -5130,14 +5135,14 @@ pub trait Backend: Debug + Send + Sync {
             ),
             Ok(install_tree::Comparison::Differs(actual)) => {
                 warn!(
-                    "{}: the installed files differ from mise.lock (tree {recorded} for {key}, found {actual}); reinstalling",
+                    "{}: the installed files differ from mise.lock (tree {recorded} for {key}, found {actual}); {next}",
                     tv.style()
                 );
                 InstalledTree::Differs
             }
             Err(err) => {
                 warn!(
-                    "{}: cannot check the installed files against mise.lock, reinstalling: {err:#}",
+                    "{}: cannot check the installed files against mise.lock, {next}: {err:#}",
                     tv.style()
                 );
                 InstalledTree::Differs
@@ -6560,7 +6565,8 @@ pub trait Backend: Debug + Send + Sync {
                 && self
                     .is_install_satisfied_or_false(&ctx.config, &tv, true)
                     .await
-                && !rolling_reinstall;
+                && !rolling_reinstall
+                && self.check_installed_tree(&ctx, &tv) != InstalledTree::Differs;
             tv.install_satisfied = Some(satisfied);
             if satisfied {
                 ctx.pr
