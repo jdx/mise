@@ -75,6 +75,7 @@ pub(crate) mod github;
 pub(crate) mod go;
 pub(crate) mod http;
 pub(crate) mod jq;
+pub(crate) mod lock_scratch;
 pub mod mise_bins;
 pub(crate) mod npm;
 pub(crate) mod npm_provenance;
