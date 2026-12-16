@@ -648,6 +648,31 @@ packages:
           - goos: windows
             format: zip
   - type: github_release
+    repo_owner: Autotouch-AI
+    repo_name: autotouch-go
+    description: Official Go SDK and CLI for the Autotouch AI REST API
+    link: https://www.autotouch.ai
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 0.1.0")
+        no_asset: true
+      - version_constraint: "true"
+        asset: autotouch_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        files:
+          - name: autotouch
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
+        supported_envs:
+          - darwin/arm64
+          - linux/amd64
+          - windows
+  - type: github_release
     repo_owner: AvitalTamir
     repo_name: cyphernetes
     description: A Kubernetes Query Language
@@ -4770,6 +4795,24 @@ packages:
           algorithm: sha256
         supported_envs:
           - darwin
+  - type: github_release
+    repo_owner: Hamuz-git
+    repo_name: Orb
+    description: One command for all your package managers — open source (GPL-3.0), built with AI assistance
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: "true"
+        asset: orb_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        files:
+          - name: orb
+        overrides:
+          - goos: windows
+            format: zip
   - type: http
     repo_owner: IBM-Cloud
     repo_name: ibm-cloud-cli-release
@@ -23467,47 +23510,115 @@ packages:
   - type: github_release
     repo_owner: birdayz
     repo_name: kaf
-    description: Modern CLI for Apache Kafka, written in Go
-    asset: kaf_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
-    format: tar.gz
-    replacements:
-      amd64: x86_64
-      darwin: Darwin
-      linux: Linux
-      windows: Windows
-    checksum:
-      type: github_release
-      asset: checksums.txt
-      algorithm: sha256
-    version_constraint: semver(">= 0.2.6")
+    description: CLI and terminal UI for Apache Kafka and Redpanda. No JVM required
+    version_constraint: "false"
     version_overrides:
-      - version_constraint: semver(">= 0.2.5")
-        asset: kaf_.{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
-        checksum:
-          enabled: false
-      - version_constraint: semver(">= 0.2.4")
-        asset: kaf_{{.OS}}_{{.Arch}}.{{.Format}}
-      - version_constraint: semver(">= 0.1.44")
-      - version_constraint: semver(">= 0.1.43")
-        supported_envs:
-          - darwin
-          - linux
-          - amd64
+      - version_constraint: Version == "v0.1.16"
+        no_asset: true
+      - version_constraint: Version == "v0.1.43"
+        asset: kaf_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
         rosetta2: true
-      - version_constraint: semver(">= 0.1.6")
-        supported_envs:
-          - darwin
-          - amd64
-        rosetta2: true
-      - version_constraint: semver("< 0.1.6")
+        windows_arm_emulation: true
         replacements:
           amd64: x86_64
           darwin: Darwin
           linux: Linux
+          windows: Windows
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+      - version_constraint: Version == "v0.2.4"
+        asset: kaf_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          darwin: Darwin
+          linux: Linux
+          windows: Windows
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+      - version_constraint: Version == "v0.2.5"
+        asset: kaf_.{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          darwin: Darwin
+          linux: Linux
+          windows: Windows
+        checksum:
+          # The checksum file lists "kaf_ 0.2.5_..." but the assets are named "kaf_.0.2.5_..."
+          enabled: false
+      - version_constraint: semver("<= 0.1.5")
+        asset: kaf_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        rosetta2: true
+        replacements:
+          amd64: x86_64
+          darwin: Darwin
+          linux: Linux
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
         supported_envs:
           - linux/amd64
           - darwin
+      - version_constraint: semver("<= 0.1.42")
+        asset: kaf_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
         rosetta2: true
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+          darwin: Darwin
+          linux: Linux
+          windows: Windows
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+        supported_envs:
+          - darwin
+          - windows
+          - amd64
+      - version_constraint: semver("<= 0.2.14")
+        asset: kaf_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          darwin: Darwin
+          linux: Linux
+          windows: Windows
+        checksum:
+          type: github_release
+          asset: checksums.txt
+          algorithm: sha256
+      - version_constraint: "true"
+        asset: kaf_{{.Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+        format: tar.gz
+        windows_arm_emulation: true
+        checksum:
+          type: github_release
+          asset: SHA256SUMS
+          algorithm: sha256
+          cosign:
+            opts:
+              - --certificate-identity-regexp
+              - "^https://github\\.com/birdayz/kaf/\\.github/workflows/.+\\.ya?ml@refs/tags/\\Q{{.Version}}\\E$"
+              - --certificate-oidc-issuer
+              - https://token.actions.githubusercontent.com
+            bundle:
+              type: github_release
+              asset: SHA256SUMS.sigstore.json
+        overrides:
+          - goos: darwin
+            asset: kaf_{{.Version}}_{{.OS}}_universal.{{.Format}}
+          - goos: windows
+            format: zip
   - type: github_release
     repo_owner: bitnami
     repo_name: charts-syncer
@@ -44224,6 +44335,78 @@ packages:
         supported_envs:
           - linux
           - darwin
+  - type: github_release
+    repo_owner: fission-systems
+    repo_name: Fission
+    description: Agent-first binary analysis and decompilation CLI
+    version_filter: not (Version startsWith "assets-")
+    files:
+      - name: fission_cli
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("<= 0.2.3")
+        asset: fission-{{.OS}}-{{.Arch}}.{{.Format}}
+        format: tar.gz
+        windows_arm_emulation: true
+        replacements:
+          amd64: x64
+          darwin: macos
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
+        overrides:
+          - goos: darwin
+            replacements:
+              amd64: amd64
+          - goos: windows
+            format: zip
+        supported_envs:
+          - linux/amd64
+          - darwin/arm64
+          - windows/amd64
+      - version_constraint: semver("< 0.4.0")
+        asset: fission-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        files:
+          - name: fission_cli
+            src: "{{.AssetWithoutExt}}/bin/fission_cli"
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-gnu
+          windows: pc-windows-msvc
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
+      - version_constraint: "true"
+        asset: fission-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        files:
+          - name: fission_cli
+            src: "{{.AssetWithoutExt}}/bin/fission_cli"
+        windows_arm_emulation: true
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-gnu
+          windows: pc-windows-msvc
+        checksum:
+          type: github_release
+          asset: "{{.Asset}}.sha256"
+          algorithm: sha256
+        overrides:
+          - goos: windows
+            format: zip
+        github_artifact_attestations:
+          signer_workflow: fission-systems/Fission/.github/workflows/release-tag.yml
   - type: github_release
     repo_owner: fission
     repo_name: fission
@@ -68017,7 +68200,7 @@ packages:
           - darwin
           - windows
           - amd64
-      - version_constraint: "true"
+      - version_constraint: semver("< 1.0.0-rc.0")
         asset: virtctl-{{.Version}}-{{.OS}}-{{.Arch}}
         format: raw
         rosetta2: true
@@ -68026,6 +68209,10 @@ packages:
           - darwin
           - windows
           - amd64
+      - version_constraint: "true"
+        asset: virtctl-{{.Version}}-{{.OS}}-{{.Arch}}
+        format: raw
+        windows_arm_emulation: true
   - type: github_release
     repo_owner: kubewarden
     repo_name: kwctl
@@ -80230,6 +80417,19 @@ packages:
         overrides:
           - goos: windows
             asset: codex-{{.Arch}}-{{.OS}}.exe.{{.Format}}
+      - version_constraint: semver("< 0.155.0")
+        asset: codex-package-{{.Arch}}-{{.OS}}.{{.Format}}
+        format: tar.gz
+        windows_arm_emulation: true
+        files:
+          - name: codex
+            src: bin/codex
+        replacements:
+          amd64: x86_64
+          arm64: aarch64
+          darwin: apple-darwin
+          linux: unknown-linux-musl
+          windows: pc-windows-msvc
       - version_constraint: "true"
         asset: codex-package-{{.Arch}}-{{.OS}}.{{.Format}}
         format: tar.gz
@@ -80243,6 +80443,17 @@ packages:
           darwin: apple-darwin
           linux: unknown-linux-musl
           windows: pc-windows-msvc
+        overrides:
+          - goos: linux
+            cosign:
+              bundle:
+                type: github_release
+                asset: "{{.Asset}}.sigstore"
+              opts:
+                - --certificate-identity
+                - https://github.com/openai/codex/.github/workflows/rust-release.yml@refs/tags/{{.Version}}
+                - --certificate-oidc-issuer
+                - https://token.actions.githubusercontent.com
   - type: github_release
     repo_owner: openai
     repo_name: tart
@@ -84704,6 +84915,24 @@ packages:
       - name: plum
         src: "{{.AssetWithoutExt}}/plum"
     version_overrides:
+      - version_constraint: semver("< 2.5.0")
+        asset: plum-{{trimV .Version}}-{{.OS}}-universal.{{.Format}}
+        format: tar.gz
+        replacements:
+          amd64: x86_64
+          darwin: macos
+        checksum:
+          type: github_release
+          asset: SHA256SUMS
+          algorithm: sha256
+        overrides:
+          - goos: linux
+            asset: plum-{{trimV .Version}}-{{.OS}}-{{.Arch}}.{{.Format}}
+          - goos: windows
+            format: zip
+            asset: plum-{{trimV .Version}}-{{.OS}}-{{.Arch}}.{{.Format}}
+        github_artifact_attestations:
+          signer_workflow: plumlang/plumlang/.github/workflows/release.yml
       - version_constraint: "true"
         asset: plum-{{trimV .Version}}-{{.OS}}-universal.{{.Format}}
         format: tar.gz
@@ -84714,6 +84943,15 @@ packages:
           type: github_release
           asset: SHA256SUMS
           algorithm: sha256
+          cosign:
+            bundle:
+              type: github_release
+              asset: SHA256SUMS.sigstore.json
+            opts:
+              - --certificate-identity
+              - https://github.com/plumlang/plumlang/.github/workflows/release.yml@refs/tags/{{.Version}}
+              - --certificate-oidc-issuer
+              - https://token.actions.githubusercontent.com
         overrides:
           - goos: linux
             asset: plum-{{trimV .Version}}-{{.OS}}-{{.Arch}}.{{.Format}}
