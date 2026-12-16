@@ -4485,7 +4485,7 @@ impl UnifiedGitBackend {
         let provenance_path = provenance_dir.path().join("provenance");
 
         ctx.pr
-            .set_message(format!("download {}", provenance_asset.name));
+            .set_message(format!("fetch {}", provenance_asset.name));
         if let Err(e) = HTTP
             .download_file(
                 &provenance_asset.browser_download_url,

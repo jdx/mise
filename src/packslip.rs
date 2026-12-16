@@ -393,7 +393,7 @@ pub(crate) async fn fetch_files(
                         warn!("{}: asset {name} has no download URL", tv.style());
                         continue;
                     };
-                    pr.set_message(format!("download {name}"));
+                    pr.set_message(format!("fetch {name}"));
                     file::create_dir_all(dest.parent().unwrap_or(&base))?;
                     // The tool is installed by now and the asset is an extra:
                     // one that cannot be fetched is reported, not fatal. One
@@ -545,7 +545,7 @@ pub(crate) async fn fetch_files(
                     );
                     continue;
                 };
-                pr.set_message(format!("download {rel}"));
+                pr.set_message(format!("fetch {rel}"));
                 file::create_dir_all(dest.parent().unwrap_or(&base))?;
                 if let Err(err) = HTTP
                     .download_file_with_headers(&url, &dest, &headers, Some(pr))
@@ -873,7 +873,7 @@ async fn fetch_repo_dir_entries(
                         url_path(&path)
                     )
                 };
-                pr.set_message(format!("download {path}"));
+                pr.set_message(format!("fetch {path}"));
                 HTTP.download_file_with_headers(
                     &file_url,
                     &dest.join(&name),
