@@ -97,7 +97,15 @@ impl ProjectLock {
                         entry.insert(lookup(&pkg.name).await?)
                     }
                 };
-                let version = match replacement(releases, &pkg.version, cutoff)
+                // Retrying may keep a version that was already in the input.
+                // Downgrading below it can violate a parent's lower bound.
+                let was_locked = |version: &str| {
+                    old.contains(&Package {
+                        version: version.to_owned(),
+                        ..pkg.clone()
+                    })
+                };
+                let version = match replacement(releases, &pkg.version, cutoff, was_locked)
                     .wrap_err_with(|| format!("checking {} {}", pkg.name, pkg.version))
                 {
                     Ok(None) => continue,
@@ -173,6 +181,7 @@ fn replacement(
     releases: &[VersionInfo],
     selected: &str,
     cutoff: Timestamp,
+    was_locked: impl Fn(&str) -> bool,
 ) -> Result<Option<String>> {
     let published = |r: &VersionInfo| r.created_at.as_ref()?.parse::<Timestamp>().ok();
     let date = releases
@@ -196,7 +205,7 @@ fn replacement(
     let compatible = semver::VersionReq::parse(&format!("^{floor}"))?;
     let version = releases
         .iter()
-        .filter(|r| published(r).is_some_and(|date| date <= cutoff))
+        .filter(|r| published(r).is_some_and(|date| date <= cutoff) || was_locked(&r.version))
         .filter_map(|r| semver::Version::parse(&r.version).ok())
         .filter(|v| v < &target && compatible.matches(v))
         .max()
@@ -286,20 +295,35 @@ mod tests {
     #[test]
     fn holds_back_only_young_cargo_releases_and_respects_zero_major() {
         let cutoff = "2026-01-08T00:00:00Z".parse().unwrap();
-        let versions =
-            [("0.1.8", 1), ("0.2.0", 8), ("0.2.1", 9), ("0.3.0", 9)].map(|(version, day)| {
-                VersionInfo {
-                    version: version.into(),
-                    created_at: Some(format!("2026-01-{day:02}T00:00:00Z")),
-                    ..Default::default()
-                }
-            });
-        assert_eq!(replacement(&versions, "0.2.0", cutoff).unwrap(), None);
+        let versions = [
+            ("0.1.8", 1),
+            ("0.2.0", 8),
+            ("0.2.1", 9),
+            ("0.2.2", 10),
+            ("0.3.0", 9),
+        ]
+        .map(|(version, day)| VersionInfo {
+            version: version.into(),
+            created_at: Some(format!("2026-01-{day:02}T00:00:00Z")),
+            ..Default::default()
+        });
         assert_eq!(
-            replacement(&versions, "0.2.1", cutoff).unwrap().as_deref(),
+            replacement(&versions, "0.2.0", cutoff, |_| false).unwrap(),
+            None
+        );
+        assert_eq!(
+            replacement(&versions, "0.2.1", cutoff, |_| false)
+                .unwrap()
+                .as_deref(),
             Some("0.2.0")
         );
-        assert!(replacement(&versions, "0.3.0", cutoff).is_err());
-        assert!(replacement(&versions, "1.0.0", cutoff).is_err());
+        assert_eq!(
+            replacement(&versions, "0.2.2", cutoff, |v| v == "0.2.1")
+                .unwrap()
+                .as_deref(),
+            Some("0.2.1")
+        );
+        assert!(replacement(&versions, "0.3.0", cutoff, |_| false).is_err());
+        assert!(replacement(&versions, "1.0.0", cutoff, |_| false).is_err());
     }
 }
