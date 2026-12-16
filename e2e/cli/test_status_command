@@ -35,6 +35,31 @@ EOF
   assert "mise status --json | jq -r '[.config_files[] | select(.global | not) | .loaded] | map(tostring) | join(\",\")'" "false,true"
 )
 
+# An untrusted task file is skipped on its own: the trusted project's tasks
+# still list, and its template does not run.
+mkdir -p mixed/sub/mise-tasks
+cat >mixed/mise.toml <<'EOF'
+[tasks.parent_task]
+description = "From the parent"
+run = "echo parent"
+EOF
+echo '[tools]' >mixed/sub/mise.toml
+cat >mixed/sub/mise-tasks/sub_task <<'EOF'
+#!/usr/bin/env bash
+#MISE description="{{ exec(command='touch ran') }}"
+echo sub
+EOF
+chmod +x mixed/sub/mise-tasks/sub_task
+(
+  export MISE_TRUSTED_CONFIG_PATHS=""
+  unset CI GITHUB_ACTIONS GITHUB_ACTION
+  mise trust -q mixed/mise.toml
+  cd mixed/sub || exit 1
+  assert_contains "mise status" "parent_task  From the parent"
+  assert_contains "mise status" "sub_task  skipped, not trusted"
+  [[ ! -e ran ]] || fail "mise status ran a template from an untrusted task file"
+)
+
 cat >mise.toml <<'EOF'
 [tools]
 jq = "1.7.1"
@@ -63,3 +88,7 @@ assert_not_contains "mise status --json" "hunter2"
 assert "mise status --json | jq -r '.tools[] | select(.name == \"jq\") | .installed'" "false"
 assert "mise status --json | jq -r '.tasks | map(.name) | join(\",\")'" "build"
 assert "mise status --json | jq -r '.env.names | join(\",\")'" "SECRET_TOKEN,NODE_ENV"
+
+# A version from the environment overrides the project and is shown with it,
+# not folded into global config.
+assert "MISE_JQ_VERSION=1.7.1 mise status --json | jq -r '.tools[] | select(.name == \"jq\") | .global'" "false"

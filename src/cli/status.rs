@@ -7,6 +7,7 @@ use eyre::Result;
 use itertools::Itertools;
 use serde::Serialize;
 
+use crate::config::config_file::config_trust_root;
 use crate::config::{self, Config};
 use crate::errors::Untrusted;
 use crate::file::display_path;
@@ -24,8 +25,9 @@ use mise_config::env::EnvDirective;
 ///
 /// `mise status` only reads. An untrusted config is listed, never loaded, and
 /// nothing asks to trust it, so the summary is safe to run in a checkout you
-/// have not read. Versions resolve from what is installed and cached, without
-/// the network. Environment variables are listed by name, with the files and
+/// have not read. It runs as if `--offline` were given: versions resolve from
+/// what is installed and cached, and a remote task include is skipped with a
+/// warning. Environment variables are listed by name, with the files and
 /// scripts that set more; `mise env` prints the values. A trusted config loads
 /// as it does for any mise command, templates and `[env]` included.
 #[derive(Debug, usage_rs::Args)]
@@ -75,7 +77,7 @@ struct ToolStatus {
     version: String,
     installed: bool,
     source: String,
-    /// Whether the request comes from global config rather than the project
+    /// Whether the request comes from a global config file
     global: bool,
 }
 
@@ -110,6 +112,8 @@ impl Status {
         // Reading is not consent: an untrusted config is reported, never loaded or prompted for.
         config::config_file::require_strict_trust();
         config::skip_untrusted_configs();
+        // A remote include would be fetched; it is skipped with a warning naming it.
+        config::skip_remote_task_includes();
         let config = Config::get().await?;
         let report = report(&config).await?;
         if self.json {
@@ -122,27 +126,6 @@ impl Status {
 }
 
 async fn report(config: &Arc<Config>) -> Result<Report> {
-    let skipped = config::skipped_untrusted_configs_with_reasons();
-    // Lowest precedence first, as `mise config ls` prints them.
-    let mut config_files = config
-        .config_files
-        .keys()
-        .rev()
-        .map(|path| ConfigFileStatus {
-            path: path.clone(),
-            global: config::is_global_config(path),
-            loaded: true,
-            untrusted: None,
-        })
-        .collect_vec();
-    config_files.extend(skipped.iter().map(|(path, why)| ConfigFileStatus {
-        path: path.clone(),
-        global: config::is_global_config(path),
-        loaded: false,
-        untrusted: Some(untrusted_note(path, why)),
-    }));
-    let config_files = sort_by_precedence(config_files);
-
     // Like `hook-env`: what is installed or cached decides, and nothing is fetched.
     let ts = ToolsetBuilder::new()
         .with_resolve_options(ResolveOptions {
@@ -156,11 +139,13 @@ async fn report(config: &Arc<Config>) -> Result<Report> {
         .into_iter()
         .map(|(backend, tv)| ToolStatus {
             installed: backend.is_version_installed(config, &tv, true),
+            // A version from `MISE_NODE_VERSION` or the command line has no file; it overrides
+            // the project, so it is shown with the project's tools.
             global: tv
                 .request
                 .source()
                 .path()
-                .is_none_or(config::is_global_config),
+                .is_some_and(config::is_global_config),
             name: tv.ba().short.clone(),
             request: tv.request.version(),
             source: tv.request.source().to_string(),
@@ -188,6 +173,28 @@ async fn report(config: &Arc<Config>) -> Result<Report> {
         ),
         Err(err) => (vec![], Some(format!("{err:#}"))),
     };
+
+    // After loading tasks, which records the untrusted task files it skipped.
+    let skipped = config::skipped_untrusted_configs_with_reasons();
+    // Lowest precedence first, as `mise config ls` prints them.
+    let mut config_files = config
+        .config_files
+        .keys()
+        .rev()
+        .map(|path| ConfigFileStatus {
+            path: path.clone(),
+            global: config::is_global_config(path),
+            loaded: true,
+            untrusted: None,
+        })
+        .collect_vec();
+    config_files.extend(skipped.iter().map(|(path, why)| ConfigFileStatus {
+        path: path.clone(),
+        global: config::is_global_config(path),
+        loaded: false,
+        untrusted: Some(untrusted_note(path, why)),
+    }));
+    let config_files = sort_by_precedence(config_files);
 
     let mut env = EnvStatus::default();
     for cf in config.config_files.values().rev() {
@@ -254,7 +261,7 @@ fn untrusted_note(path: &Path, why: &Untrusted) -> String {
     match why {
         Untrusted::NotTrusted => format!(
             "not trusted: read it, then run `mise trust {}`",
-            shell_words::quote(&display_path(path))
+            shell_words::quote(&display_path(config_trust_root(path)))
         ),
         _ => why.remedy(path),
     }

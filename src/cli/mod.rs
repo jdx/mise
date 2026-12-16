@@ -1310,7 +1310,12 @@ impl Cli {
         );
         // Validate --cd path BEFORE Settings processes it and changes the directory
         validate_cd_path(&cli.cd)?;
-        let command_local = command_local_settings(&cli_settings)?;
+        let mut command_local = command_local_settings(&cli_settings)?;
+        // `mise status` promises a summary without the network, from startup on: the registry
+        // refresh and version aliases read this, not only the toolset it resolves.
+        if matches!(&cli.command, Some(Commands::Status(_))) {
+            command_local.offline = Some(true);
+        }
         measure!("add_cli_matches", {
             Settings::add_cli_matches(cli.settings_layer(command_local))
         });

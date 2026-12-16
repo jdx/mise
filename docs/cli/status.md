@@ -19,8 +19,9 @@ and the one to point a coding agent at.
 
 `mise status` only reads. An untrusted config is listed, never loaded, and
 nothing asks to trust it, so the summary is safe to run in a checkout you
-have not read. Versions resolve from what is installed and cached, without
-the network. Environment variables are listed by name, with the files and
+have not read. It runs as if `--offline` were given: versions resolve from
+what is installed and cached, and a remote task include is skipped with a
+warning. Environment variables are listed by name, with the files and
 scripts that set more; `mise env` prints the values. A trusted config loads
 as it does for any mise command, templates and `[env]` included.
 

@@ -8953,8 +8953,17 @@ impl TaskIncludeFile {
         task_include_needs_trust(&self.path, self.require_trust)
     }
 
-    fn trust_check(&self) -> Result<()> {
-        trust_check_task_include(&self.path, self.require_trust)
+    /// Whether the file may load. An untrusted one fails, unless this command skips untrusted
+    /// config ([`skip_untrusted_configs`]): then it is skipped like a config file, and the
+    /// tasks of the trusted files still load.
+    fn trust_check(&self) -> Result<bool> {
+        match trust_check_task_include(&self.path, self.require_trust) {
+            Ok(()) => Ok(true),
+            Err(err) if untrusted_reason(&err).is_some() && skip_untrusted_path(&self.path) => {
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -9145,7 +9154,9 @@ async fn load_tasks_includes(
     } = select_task_include_files(root, excludes, bounds, require_trust)?;
     let mut tasks = vec![];
     for toml_file in toml_files {
-        toml_file.trust_check()?;
+        if !toml_file.trust_check()? {
+            continue;
+        }
         tasks.extend(
             load_task_file(
                 config,
@@ -9168,7 +9179,9 @@ async fn load_tasks_includes(
         let root = root.clone();
         let config_root = config_root.clone();
         let config = config.clone();
-        script.trust_check()?;
+        if !script.trust_check()? {
+            continue;
+        }
         let path = script.path;
         let mut task =
             Task::from_path_unrendered_with_cf(&path, &root, &config_root, monorepo_cf.cloned())?;
