@@ -1300,7 +1300,7 @@ end
         let shim = tmp.path().join("shim.rb");
         let buildpath = tmp.path().join("build");
         // the wrappers must take the paths literally
-        let prefix = tmp.path().join("pre $cash");
+        let prefix = tmp.path().join("pre $cash}x");
         let cellar = prefix.join("Cellar");
         mise_util::file::create_dir_all(&buildpath)?;
         mise_util::file::write(&shim, SHIM_RB)?;
@@ -1311,6 +1311,9 @@ end
             mise_util::file::write(&path, script)?;
             mise_util::file::make_executable(&path)?;
         }
+        let show = buildpath.join("show-java-home");
+        mise_util::file::write(&show, "#!/bin/sh\nprintf '%s' \"$JAVA_HOME\"\n")?;
+        mise_util::file::make_executable(&show)?;
         // a stand-in openjdk, linked under opt the way a poured keg is
         let jdk = cellar.join("openjdk/21.0.1");
         let java_home = if cfg!(target_os = "macos") {
@@ -1345,14 +1348,16 @@ end
                 .output()?)
         };
 
-        let output = run(r#"    libexec.install "tool", "plain"
+        let output = run(r#"    libexec.install "tool", "plain", "show-java-home"
     (libexec/"b[i]n").install "moved"
     (libexec/"b[i]n/.keep").write("kept")
     bin.write_exec_script libexec/"tool"
     (bin/"with-env").write_env_script libexec/"plain", GREETING: "hi"
     (bin/"with-args").write_env_script libexec/"plain", "--flag", GREETING: "hey"
     (libexec/"b[i]n").env_script_all_files libexec/"real", GREETING: "yo"
-    bin.write_jar_script libexec/"app.jar", "jarred", "-Xmx1g", java_version: "21""#)?;
+    bin.write_jar_script libexec/"app.jar", "jarred", "-Xmx1g", java_version: "21"
+    (bin/"literal-home").write_env_script libexec/"show-java-home", Language::Java.java_home_env("21")
+    (bin/"default-home").write_env_script libexec/"show-java-home", Language::Java.overridable_java_home_env("21")"#)?;
         assert!(
             output.status.success(),
             "{}",
@@ -1384,6 +1389,25 @@ end
                 expected,
                 "{wrapper}: {}",
                 String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let home = prefix.join("opt/openjdk").join(java_home);
+        let home = home.to_string_lossy();
+        for (wrapper, set, expected) in [
+            ("bin/literal-home", Some("/elsewhere"), home.as_ref()),
+            ("bin/default-home", None, home.as_ref()),
+            ("bin/default-home", Some("/elsewhere"), "/elsewhere"),
+        ] {
+            let mut command = std::process::Command::new(keg.join(wrapper));
+            command.env_remove("JAVA_HOME");
+            if let Some(value) = set {
+                command.env("JAVA_HOME", value);
+            }
+            let output = command.output()?;
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                expected,
+                "{wrapper}"
             );
         }
         // like Homebrew, dotfiles stay where they are
