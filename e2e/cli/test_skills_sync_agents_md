@@ -68,5 +68,5 @@ echo '# Shared' >shared/AGENTS.md
 cd outside-link || exit 1
 touch mise.toml
 ln -s ../shared/AGENTS.md AGENTS.md
-assert_fail_contains "mise skills sync --agents-md" "outside the project"
+assert_fail_contains "mise skills sync --agents-md" "Add it by hand"
 assert "cat ../shared/AGENTS.md" "# Shared"

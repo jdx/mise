@@ -81,8 +81,9 @@ pub(super) struct SkillsSync {
     /// of `CLAUDE.md` when only that exists, or into a new `AGENTS.md` when
     /// neither does. A file that already mentions `mise status` is left alone,
     /// and nothing else in the file changes. A `CLAUDE.md` that links to
-    /// `AGENTS.md` is written through, so the line appears once; a link that
-    /// leads out of the project is refused.
+    /// `AGENTS.md` is written through, so the line appears once. Any other
+    /// link, or a file with other hard links, is refused, and mise prints the
+    /// line to add by hand.
     #[usage(long, conflicts = "global")]
     agents_md: bool,
 }
