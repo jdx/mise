@@ -964,13 +964,17 @@ jobs:
           done
           bash -n mise.bash
       # As in the packslip job, except that the tag being finished may be
-      # from before mise carried a skill: then none is declared.
+      # from before mise carried a skill, or before it had `mise skills` at
+      # all: then none is declared.
       - name: Archive the agent skill
         id: skill
         run: |
           set -o pipefail
-          skill=$(MISE_DATA_DIR="$RUNNER_TEMP/mise-skill" bin/mise/bin/mise skills ls --json |
-            jq -r '.[] | select(.name == "mise") | .path')
+          skill=
+          if grep -q '^cmd skills ' mise.usage.kdl; then
+            skill=$(MISE_DATA_DIR="$RUNNER_TEMP/mise-skill" bin/mise/bin/mise skills ls --json |
+              jq -r '.[] | select(.name == "mise") | .path')
+          fi
           if [[ -n $skill ]]; then
             test -f "$skill/SKILL.md"
             test -f "$skill/docs/configuration/reference.md"
