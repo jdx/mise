@@ -391,6 +391,12 @@ impl Backend for AsdfBackend {
         if !self.plugin.has_list_alias_script() {
             return Ok(BTreeMap::new());
         }
+        // Like bin/latest-stable, the script can reach the network on its own; offline, only
+        // aliases it listed before count.
+        if Settings::get().offline() {
+            let cached = self.alias_cache.get_cached().unwrap_or_default();
+            return Ok(cached.into_iter().collect());
+        }
         let aliases = self
             .alias_cache
             .get_or_try_init(|| self.plugin.fetch_aliases())

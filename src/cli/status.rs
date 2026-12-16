@@ -262,7 +262,8 @@ fn untrusted_note(path: &Path, why: &Untrusted) -> String {
     match why {
         Untrusted::NotTrusted => format!(
             "not trusted: read it, then run `mise trust {}`",
-            shell_words::quote(&display_path(config_trust_root(path)))
+            // the real path: a quoted `~` would not expand
+            shell_words::quote(&config_trust_root(path).to_string_lossy())
         ),
         // as the warning for a skipped file words it
         _ => format!("it {} {}", why.problem(), why.remedy(path)),

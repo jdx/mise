@@ -16,6 +16,8 @@ EOF
   export MISE_TRUSTED_CONFIG_PATHS=""
   unset CI GITHUB_ACTIONS GITHUB_ACTION
   assert_contains "mise status </dev/null" "skipped, not trusted"
+  # The command names the real path: a quoted `~` would not expand.
+  assert_contains "mise status" "run \`mise trust $PWD\`"
   assert_contains "mise status" "Untrusted config was skipped"
   assert_not_contains "mise status" "untrusted_task"
   assert_not_contains "mise status" "FROM_UNTRUSTED"
