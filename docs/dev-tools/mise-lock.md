@@ -848,9 +848,10 @@ mise WARN  github:BurntSushi/ripgrep@14.1.1: the installed files differ from mis
 At the end, `mise install` says how many installed tools match and names each
 one it could not check. `mise install --verify` checks once without the setting.
 
-The digest covers the files as the install unpacked them; files mise keeps about
-the install at the top of its directory (named `.mise…`, except `.mise-bins`)
-are left out.
+The digest covers the files as the install unpacked them. The files mise writes
+about the install at the top of its directory afterwards (`.mise-install.toml`,
+`.mise.published-at` and `.mise.checksum`) are left out; any other file counts,
+whatever its name.
 
 What an artifact unpacks to also depends on the tool's options, such as
 `bin_path`, `filter_bins` or `rename_exe`. For a tool that sets options, the

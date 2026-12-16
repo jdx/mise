@@ -20,10 +20,11 @@
 //! - anything else: `o` and its path.
 //!
 //! Fields end with a NUL byte and records with a newline. Paths are relative to
-//! the install directory and joined with `/`. Files at the top of the install
-//! directory whose name starts with `.mise` and that are not executable are
-//! mise's own records of the install, written after the digest is taken, and
-//! are left out; a directory or link named so (`.mise-bins`) is recorded.
+//! the install directory and joined with `/`. The files mise writes at the top
+//! of the install directory as its records of the install (`.mise-install.toml`,
+//! `.mise.published-at`, `.mise.checksum`), after the digest is taken, are left
+//! out when they are plain, non-executable files. Anything else is recorded,
+//! whatever its name: `.mise-bins`, or a `.mise-env` an artifact brings.
 //! Every other file is recorded: unpacking removes the AppleDouble sidecars
 //! macOS folds into their files on every OS, so hosts agree without leaving any
 //! file out.
@@ -269,10 +270,18 @@ fn collect(dir: &Path, roots: &[&Path], root: &Path, records: &mut Vec<Record>) 
     Ok(())
 }
 
-/// mise's own records of an install at the top of its directory, which change
-/// after the files are unpacked. `.mise-bins` holds links on PATH, so it counts.
+/// mise's own records of an install at the top of its directory, which it
+/// writes after the files are unpacked. Each is named, rather than every
+/// `.mise*` file, so that one an artifact brings still counts; `.mise-bins`
+/// holds links on PATH, so it counts too.
+const MISE_RECORDS: [&str; 3] = [
+    crate::install_layout::record::RECEIPT_FILE,
+    crate::backend::release_dates::MARKER,
+    crate::toolset::install_state::CHECKSUM_FILE,
+];
+
 fn is_mise_record(name: &std::ffi::OsStr, meta: &std::fs::Metadata) -> bool {
-    name.to_string_lossy().starts_with(".mise")
+    MISE_RECORDS.iter().any(|record| name == *record)
         && meta.file_type().is_file()
         && !is_executable(meta)
 }
@@ -390,14 +399,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         tree(dir.path());
         let before = digest(dir.path()).unwrap();
-        write(&dir.path().join(".mise-install.toml"), "x", 0o644);
-        write(&dir.path().join(".mise.published-at"), "x", 0o644);
+        for record in MISE_RECORDS {
+            write(&dir.path().join(record), "x", 0o644);
+        }
         assert_eq!(before, digest(dir.path()).unwrap());
         // Only at the top, and only plain files: a `.mise` file the archive put
         // deeper counts, and so does an executable or a directory at the top,
         // which could reach PATH.
         for (path, mode) in [
             ("share/.mise-x", 0o644),
+            // A `.mise` file an artifact brings, which the tool may read.
+            (".mise-env", 0o644),
+            (".mise-install.toml.bak", 0o644),
             (".mise-run", 0o755),
             (".mise-extra/bin/tool", 0o755),
         ] {

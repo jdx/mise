@@ -1786,10 +1786,13 @@ pub(crate) fn clear_incomplete_marker_best_effort(ba: &BackendArg, v: &str) {
     }
 }
 
+/// The file in a version's install directory that holds its artifact
+/// checksum, to track changes in rolling releases (like "nightly").
+pub(crate) const CHECKSUM_FILE: &str = ".mise.checksum";
+
 /// Path to the checksum file for a specific tool version.
-/// Used to track changes in rolling releases (like "nightly").
 fn checksum_file_path(install_path: &Path) -> PathBuf {
-    install_path.join(".mise.checksum")
+    install_path.join(CHECKSUM_FILE)
 }
 
 /// Store the checksum for a tool version (used for rolling release tracking)

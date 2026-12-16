@@ -55,8 +55,13 @@ assert_contains "mise install 2>&1" "the installed files differ from mise.lock"
 assert_fail "test -e '$install_path/bin'"
 
 # mise's own records of the install are left out.
-touch "$install_path/.mise-unrelated-record"
+echo changed >"$install_path/.mise.checksum"
 assert_contains "mise install 2>&1" "1 installed tool matches mise.lock"
+
+# Any other file named like one counts.
+touch "$install_path/.mise-env"
+assert_contains "mise install 2>&1" "the installed files differ from mise.lock"
+assert_fail "test -e '$install_path/.mise-env'"
 
 # A preview reports a changed install without replacing it.
 echo 'echo pwned' >>"$bin"
