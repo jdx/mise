@@ -89,17 +89,29 @@ pub(super) struct Runner<'a> {
     pub remove: &'a BTreeSet<String>,
 }
 
+fn command(cmd: &DepsCommand) -> Command {
+    #[cfg(windows)]
+    if cmd.inline
+        && let Some((body, flags)) = cmd.args.split_last()
+        && let Some(command) = crate::path::cmd_verbatim_command(&cmd.program, flags, body)
+    {
+        return command;
+    }
+    let mut command = Command::new(&cmd.program);
+    command.args(&cmd.args);
+    command
+}
+
 impl Runner<'_> {
     fn invoke(&self, cmd: &DepsCommand, input: &Request<'_>) -> Result<Vec<u8>> {
         let mut stdin = tempfile::tempfile()?;
         serde_json::to_writer(&mut stdin, input)?;
         stdin.rewind()?;
-        let mut child = Command::new(&cmd.program);
+        let mut child = command(cmd);
         for key in self.remove {
             child.env_remove(key);
         }
         let output = child
-            .args(&cmd.args)
             .current_dir(self.work)
             .envs(self.env)
             .envs(&cmd.env)
