@@ -40,7 +40,7 @@ configure deps providers.
 - `deps.bun` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
 - `deps.aube` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
 - `deps.deno` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
-- `deps.go` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
+- `deps.go` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.pip` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
 - `deps.poetry` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
 - `deps.uv` (`table`): Prepare provider configuration. Same keys as `deps.npm`.

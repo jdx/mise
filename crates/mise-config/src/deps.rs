@@ -122,7 +122,7 @@ fn named_providers(schema: &mut schemars::Schema) {
             // their install settings, including custom Cargo installers.
             if matches!(
                 name,
-                "bundler" | "cargo" | "npm" | "uv" | "github-actions" | "docker"
+                "bundler" | "cargo" | "go" | "npm" | "uv" | "github-actions" | "docker"
             ) {
                 schema["type"] = serde_json::json!("object");
                 // Install keys come from the reference above. Close the combined

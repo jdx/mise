@@ -186,7 +186,7 @@ pub(crate) struct Upgrade {
     /// Also run dependency upgrade providers in the current directory (experimental)
     ///
     /// Implies --no-global. Runs `mise deps upgrade` after upgrading the tools.
-    /// With --pr, include those lockfiles in the same pull request. With
+    /// With --pr, include project updates (including go.mod) in the same PR. With
     /// --dry-run, list the package manager commands without running them.
     /// --bump applies only to tools. An explicit --minimum-release-age also
     /// applies to project packages within their manifest ranges.

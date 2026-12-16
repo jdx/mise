@@ -340,7 +340,7 @@ uncommitted changes to tracked files, and refuses untracked config files and
 lockfiles, which it would otherwise commit whole.
 
 To include [project dependencies](/dev-tools/deps.html#upgrade), add
-`--deps`. After the tool upgrade, mise refreshes existing Bundler, Cargo, npm and uv
+`--deps`. Go modules include both `go.mod` and `go.sum`. After the tool upgrade, mise refreshes existing Bundler, Cargo, npm and uv
 lockfiles in the current directory. The npm provider uses embedded aube for
 npm, pnpm, Bun, Yarn and aube lockfiles. Git must track the
 lockfiles, root and workspace member manifests, local Cargo, Node and uv
