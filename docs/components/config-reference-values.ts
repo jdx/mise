@@ -194,6 +194,7 @@ export const values: Record<string, string> = {
   "tasks.<name>.wait_for": '["lint"]',
   "tasks.<name>.outputs": '["dist/**/*"]',
   "tasks.<name>.shard": '["tests/**/*.test.ts"]',
+  "tasks.<name>.enable_tools": '["shellcheck"]',
   "tasks.<name>.daemons": '["postgres"]',
   "tasks.<name>.secrets": '["DEPLOY_KEY"]',
   "tasks.<name>.deny_net": "true",
@@ -513,6 +514,9 @@ export const values: Record<string, string> = {
     "repos.<key>.filter": '"blob:none"',
     "repos.<key>.depth": "1",
     "repos.<key>.submodules": "true",
+    "repos.<key>.bare": "true",
+    "repos.<key>.config":
+      '["remote.origin.fetch=+refs/heads/*:refs/remotes/origin/*"]',
     "settings.macos.dock.apps":
       '["/Applications/Safari.app", "~/Applications/Zed.app"]',
     "settings.macos.dock.autohide_delay": "0",
@@ -670,6 +674,7 @@ export const values: Record<string, string> = {
     "secrets.<key>.env": '"GITHUB_TOKEN"',
     "secrets.<key>.description": '"Token for cloning private repositories"',
     "secrets.<key>.allow_empty": "true",
+    "secrets.<key>.fnox": '"GITHUB_TOKEN"',
     "groups.<key>.state": '"present"',
     "groups.<key>.gid": "1500",
     "groups.<key>.system": "true",

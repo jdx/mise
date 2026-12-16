@@ -72,7 +72,7 @@ pub enum EnvFileItem {
 }
 
 // `env._.source`
-/// bash scripts to run, taking the variables they export
+/// bash scripts to run, taking the variables they export; a table reads `path` or `paths`, `tools` and `redact`, and its `expand`, `find_up` and `required` have no effect
 #[derive(JsonSchema)]
 #[serde(untagged)]
 #[schemars(transform = crate::schema::one_of)]
@@ -345,8 +345,7 @@ pub struct VarsValueTable {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = crate::schema::unevaluated)]
 pub struct VarsDefaultTable {
-    #[schemars(schema_with = "refs::env_default")]
-    pub default: (),
+    pub default: VarsDefaultDecl,
     /// question to ask once, on a machine with no saved answer, when a command is run with a prompt flag such as mise bootstrap --prompt-vars
     pub prompt: Option<String>,
     #[serde(default)]
@@ -355,6 +354,19 @@ pub struct VarsDefaultTable {
     #[serde(default)]
     #[schemars(schema_with = "refs::env_redact")]
     pub redact: Option<()>,
+}
+
+// A var's `default` gives way to more than an `[env]` one does: a saved answer and another
+// config file's value both come before it.
+/// fallback value, used when the process environment, another config file and a saved answer all leave the variable unset or empty
+#[derive(JsonSchema)]
+#[serde(untagged)]
+#[schemars(transform = crate::schema::one_of)]
+pub enum VarsDefaultDecl {
+    /// fallback value, used when the process environment, another config file and a saved answer all leave the variable unset or empty
+    Text(String),
+    /// fallback value, used when the process environment, another config file and a saved answer all leave the variable unset or empty
+    Integer(i64),
 }
 
 #[derive(JsonSchema)]
@@ -369,7 +381,7 @@ pub struct VarsRequiredTable {
     #[serde(default)]
     #[schemars(schema_with = "refs::env_redact")]
     pub redact: Option<()>,
-    /// fail unless the process environment, a higher-precedence config file, or a saved answer supplies a value: true, or help text shown in the error
+    /// fail unless the process environment, another config file, or a saved answer supplies a value: true, or help text shown in the error
     #[schemars(schema_with = "required_true_or_text")]
     pub required: (),
 }
@@ -465,6 +477,7 @@ pub struct EnvDirectiveDecl {
     #[serde(default)]
     #[schemars(schema_with = "refs::env_redact")]
     pub redact: Option<()>,
+    /// no effect on a file or script: a path that does not exist is skipped whether or not this is set
     #[serde(default)]
     #[schemars(schema_with = "refs::env_required")]
     pub required: Option<()>,
@@ -497,7 +510,7 @@ pub struct EnvToolsDecl(pub bool);
 #[schemars(extend("default" = false))]
 pub struct EnvFileExpandDecl(pub bool);
 
-/// search the config file's directory and each parent directory for a relative env._.file path. An absolute path searches its own directory and each parent for its file name
+/// search the config root and each parent directory for a relative env._.file path. The config root is not always the directory of the config file: for .mise/config.toml or .config/mise.toml it is the directory that holds .mise or .config. An absolute path searches its own directory and each parent for its file name
 #[derive(JsonSchema)]
 #[schemars(extend("default" = false))]
 pub struct EnvFileFindUpDecl(pub bool);
@@ -515,12 +528,12 @@ pub enum EnvPathPositionDecl {
 #[derive(JsonSchema)]
 pub struct EnvRedactDecl(pub bool);
 
-/// require this environment variable to be defined before mise runs or in a later config file. Can be a boolean or a help string. A variable that carries its own `value` cannot also be `required = true`.
+/// require this environment variable to be defined before mise runs or in another config file. Can be a boolean or a help string. A variable that carries its own `value` cannot also be `required = true`.
 #[derive(JsonSchema)]
 #[serde(untagged)]
 #[schemars(transform = crate::schema::one_of)]
 pub enum EnvRequiredDecl {
-    /// require this environment variable to be defined before mise runs or in a later config file
+    /// require this environment variable to be defined before mise runs or in another config file
     Flag(bool),
     /// require this environment variable with user help text on how to set it
     Help(String),

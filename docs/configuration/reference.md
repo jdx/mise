@@ -3,11 +3,6 @@ description: "Look up every key mise reads from mise.toml, with its type, descri
 aside: false
 sidebar: false
 pageClass: config-reference-page
-head:
-  - - link
-    - rel: alternate
-      type: text/markdown
-      href: /configuration/reference.md
 ---
 
 # mise.toml reference

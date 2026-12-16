@@ -276,7 +276,7 @@ pub struct TaskCacheDecl {
     /// store and restore task outputs from the local mise cache
     #[schemars(extend("default" = false))]
     pub enabled: Option<bool>,
-    /// report project files read or written outside declared cache sources and outputs
+    /// report project files read or written outside declared cache sources and outputs. Needs Linux and strace: elsewhere mise warns and runs the task without auditing. A task that is raw or interactive, or that receives secrets, is not audited either
     #[schemars(extend("default" = false))]
     pub audit: Option<bool>,
     /// run the task in a sandbox that allows reading its sources and writing its outputs, and blocks the network and undeclared environment variables (enforced on Linux)
@@ -299,7 +299,7 @@ pub struct TaskConfigCacheDecl {
     /// store and restore eligible task outputs from the local mise cache
     #[schemars(extend("default" = false))]
     pub enabled: Option<bool>,
-    /// report project files read or written outside declared cache sources and outputs
+    /// report project files read or written outside declared cache sources and outputs. Needs Linux and strace: elsewhere mise warns and runs the task without auditing. A task that is raw or interactive, or that receives secrets, is not audited either
     #[schemars(extend("default" = false))]
     pub audit: Option<bool>,
     /// run eligible tasks in a sandbox that allows reading their sources and writing their outputs, and blocks the network and undeclared environment variables (enforced on Linux)

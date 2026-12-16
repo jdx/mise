@@ -171,7 +171,8 @@ which is every E2E test except the `*_slow` ones. `mise run ci` runs
 [`hk.pkl`](https://github.com/jdx/mise/blob/main/hk.pkl) configures oxfmt,
 markdownlint, taplo, tombi, ShellCheck, shfmt, stylua, lua-language-server,
 jactionlint, `cargo fmt`, `cargo check`, JSON schema validation, and a check
-that `docs/public/llms.txt` matches the docs.
+that `docs/public/llms.txt` and the Markdown `mise.toml` reference match the
+docs and the schema.
 
 ```sh
 mise run lint               # check every file
@@ -555,8 +556,8 @@ to another page needs an `anchorRedirects` entry in
 [Move or rename a page](https://github.com/jdx/mise/blob/main/docs/README.md#move-or-rename-a-page)
 section covers headings and labels.
 
-Run `mise run render:llms` after you change a page title, a page's lead, or the
-page list, and again after you rebase. It builds mise and renders the CLI pages
+Run `mise run render:llms` after you change a page title, a page's
+`description`, or the page list, and again after you rebase. It builds mise and renders the CLI pages
 first; when only Markdown pages changed,
 `mise exec node -- node docs/.vitepress/llms.ts` writes just the index.
 `mise run lint` fails when the index is out of date, and `mise run lint-fix`

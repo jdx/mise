@@ -176,6 +176,13 @@ impl Toolset {
         tvl.requests.push(tvr);
     }
 
+    /// Keeps only the tools `keep` accepts, as if the others had never been requested.
+    pub(crate) fn retain_tools(&mut self, keep: impl Fn(&BackendArg) -> bool) {
+        self.versions.retain(|ba, _| keep(ba));
+        self.pre_env_requests.retain(|ba, _| keep(ba));
+        self.tera_ctx = OnceCell::new();
+    }
+
     pub(crate) fn merge(&mut self, other: Toolset) {
         let mut versions = other.versions;
         for (plugin, tvl) in self.versions.clone() {

@@ -573,7 +573,7 @@
       ]
     },
     "daemon_proxy": {
-      "description": "Hostname label the reverse proxy routes to this daemon, false to opt out, or true to use the daemon's name. Only a daemon with a port is routed. The hostname is <proxy>.<worktree>.<project>.<tld> in a linked git worktree and <proxy>.<project>.<tld> in the primary checkout.",
+      "description": "Hostname label the reverse proxy routes to this daemon, false to opt out, or true to use the daemon's name. Only a daemon with a port is routed. The hostname is `<proxy>.<worktree>.<project>.<tld>` in a linked git worktree and `<proxy>.<project>.<tld>` in the primary checkout.",
       "oneOf": [
         {
           "type": "string",
@@ -886,7 +886,7 @@
               }
             },
             "source": {
-              "description": "bash scripts to run, taking the variables they export",
+              "description": "bash scripts to run, taking the variables they export; a table reads `path` or `paths`, `tools` and `redact`, and its `expand`, `find_up` and `required` have no effect",
               "oneOf": [
                 {
                   "$ref": "#/$defs/env_directive"
@@ -1086,6 +1086,7 @@
           "$ref": "#/$defs/env_redact"
         },
         "required": {
+          "description": "no effect on a file or script: a path that does not exist is skipped whether or not this is set",
           "$ref": "#/$defs/env_required"
         }
       },
@@ -1117,7 +1118,7 @@
     },
     "env_file_find_up": {
       "type": "boolean",
-      "description": "search the config file's directory and each parent directory for a relative env._.file path. An absolute path searches its own directory and each parent for its file name",
+      "description": "search the config root and each parent directory for a relative env._.file path. The config root is not always the directory of the config file: for .mise/config.toml or .config/mise.toml it is the directory that holds .mise or .config. An absolute path searches its own directory and each parent for its file name",
       "default": false
     },
     "env_path": {
@@ -1150,11 +1151,11 @@
       "description": "redact the value from logs"
     },
     "env_required": {
-      "description": "require this environment variable to be defined before mise runs or in a later config file. Can be a boolean or a help string. A variable that carries its own `value` cannot also be `required = true`.",
+      "description": "require this environment variable to be defined before mise runs or in another config file. Can be a boolean or a help string. A variable that carries its own `value` cannot also be `required = true`.",
       "oneOf": [
         {
           "type": "boolean",
-          "description": "require this environment variable to be defined before mise runs or in a later config file"
+          "description": "require this environment variable to be defined before mise runs or in another config file"
         },
         {
           "type": "string",
@@ -3299,6 +3300,11 @@
               "description": "Link the active tools' agent skills into the project after `mise install`, `mise use`, and `mise upgrade`.",
               "type": "boolean"
             },
+            "builtin": {
+              "default": true,
+              "description": "Offer mise's own agent skill, which holds this version's documentation and tells an agent how to read and change config and tasks.",
+              "type": "boolean"
+            },
             "dir": {
               "description": "Where `mise skills sync` links skills: a path under the project root, or under the home directory with `--global`.",
               "type": "string"
@@ -4011,7 +4017,7 @@
             },
             "audit": {
               "type": "boolean",
-              "description": "report project files read or written outside declared cache sources and outputs",
+              "description": "report project files read or written outside declared cache sources and outputs. Needs Linux and strace: elsewhere mise warns and runs the task without auditing. A task that is raw or interactive, or that receives secrets, is not audited either",
               "default": false
             },
             "sandbox": {
@@ -4427,6 +4433,13 @@
             }
           }
         },
+        "enable_tools": {
+          "type": "array",
+          "description": "run the task with only these of the project's tools, on its `PATH` and in its cache key; the task's own `tools` are always included",
+          "items": {
+            "type": "string"
+          }
+        },
         "matrix": {
           "type": "object",
           "description": "[experimental] run the task once per combination of these tool versions, e.g. `{ node = [\"20\", \"22\"] }`",
@@ -4481,7 +4494,7 @@
             },
             "audit": {
               "type": "boolean",
-              "description": "report project files read or written outside declared cache sources and outputs",
+              "description": "report project files read or written outside declared cache sources and outputs. Needs Linux and strace: elsewhere mise warns and runs the task without auditing. A task that is raw or interactive, or that receives secrets, is not audited either",
               "default": false
             },
             "sandbox": {
@@ -5824,7 +5837,7 @@
         },
         "slsa_signer_identity": {
           "type": "string",
-          "description": "expected fulcio certificate identity for slsa provenance, tera templated"
+          "description": "expected fulcio certificate identity for slsa provenance, tera templated; requires slsa_signer_issuer: slsa provenance is verified only when both are set"
         },
         "slsa_signer_issuer": {
           "type": "string",
@@ -6530,8 +6543,8 @@
                 "description": "index url, without credentials"
               },
               "explicit": {
-                "description": "only use this index for packages pinned to it in sources",
-                "$ref": "#/$defs/tool_bool"
+                "type": "boolean",
+                "description": "only use this index for packages pinned to it in sources"
               },
               "exclude-newer": {
                 "type": "boolean",
@@ -6986,7 +6999,7 @@
               ]
             },
             "source": {
-              "description": "bash scripts to run, taking the variables they export",
+              "description": "bash scripts to run, taking the variables they export; a table reads `path` or `paths`, `tools` and `redact`, and its `expand`, `find_up` and `required` have no effect",
               "oneOf": [
                 {
                   "$ref": "#/$defs/env_directive"
@@ -7063,7 +7076,17 @@
             "required": ["default"],
             "properties": {
               "default": {
-                "$ref": "#/$defs/env_default"
+                "description": "fallback value, used when the process environment, another config file and a saved answer all leave the variable unset or empty",
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "description": "fallback value, used when the process environment, another config file and a saved answer all leave the variable unset or empty"
+                  },
+                  {
+                    "type": "integer",
+                    "description": "fallback value, used when the process environment, another config file and a saved answer all leave the variable unset or empty"
+                  }
+                ]
               },
               "prompt": {
                 "type": "string",
@@ -7093,7 +7116,7 @@
                 "$ref": "#/$defs/env_redact"
               },
               "required": {
-                "description": "fail unless the process environment, a higher-precedence config file, or a saved answer supplies a value: true, or help text shown in the error",
+                "description": "fail unless the process environment, another config file, or a saved answer supplies a value: true, or help text shown in the error",
                 "oneOf": [
                   {
                     "const": true
@@ -10354,12 +10377,57 @@
                 "type": "boolean",
                 "description": "clone with `--recurse-submodules`; applies to the first clone only"
               },
+              "bare": {
+                "type": "boolean",
+                "description": "clone with `--bare`, so the path is the repository itself with no working tree; `update` runs `git fetch` in it. Cannot be combined with `ref` or `submodules`"
+              },
+              "config": {
+                "description": "git config for the new repository as `key=value`, or a list of them, passed to `git clone --config`; applies to the first clone only",
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^[^=]*[^=\\s][^=]*="
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[^=]*[^=\\s][^=]*="
+                    }
+                  }
+                ]
+              },
               "optional": {
                 "type": "boolean",
                 "description": "when git cannot clone or update this repository, warn and go on with the run instead of stopping it"
               }
             },
             "required": ["url"],
+            "if": {
+              "properties": {
+                "bare": {
+                  "const": true
+                }
+              },
+              "required": ["bare"]
+            },
+            "then": {
+              "not": {
+                "anyOf": [
+                  {
+                    "required": ["ref"]
+                  },
+                  {
+                    "properties": {
+                      "submodules": {
+                        "const": true
+                      }
+                    },
+                    "required": ["submodules"]
+                  }
+                ]
+              }
+            },
             "additionalProperties": false
           }
         },
@@ -11586,6 +11654,14 @@
                     "type": "boolean",
                     "description": "accept an empty value; empty values are rejected by default",
                     "default": false
+                  },
+                  "fnox": {
+                    "type": "string",
+                    "description": "name of a fnox secret to fetch with `fnox get` when the environment variable is unset or\nempty; fnox runs only when a template needs the value"
+                  },
+                  "fnox_profile": {
+                    "type": "string",
+                    "description": "fnox profile for `fnox`; defaults to FNOX_PROFILE, then \"default\""
                   }
                 },
                 "required": ["env"],
@@ -12158,6 +12234,7 @@
                 "description": "a Git section, such as user",
                 "patternProperties": {
                   "^[A-Za-z][A-Za-z0-9-]*$": {
+                    "description": "a Git variable's value, such as user.email, or a subsection, such as url.\"git@github.com:\"",
                     "anyOf": [
                       {
                         "$ref": "#/$defs/bootstrap_git_value"
@@ -12779,7 +12856,7 @@
               },
               "ports": {
                 "type": "object",
-                "description": "More named ports, each exported as <NAME>_<PORT>_PORT and moved by the same worktree slot as `port`.",
+                "description": "More named ports, each exported as `<NAME>_<PORT>_PORT` and moved by the same worktree slot as `port`.",
                 "additionalProperties": {
                   "description": "Port for this named port of the daemon: a fixed port, or an allocation that gives each linked git worktree its own.",
                   "oneOf": [
@@ -12832,7 +12909,7 @@
               },
               "url": {
                 "type": "string",
-                "description": "URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as <NAME>_URL and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later."
+                "description": "URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as `<NAME>_URL` and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later."
               },
               "main_checkout": {
                 "type": "boolean",
@@ -12913,7 +12990,7 @@
               },
               "ports": {
                 "type": "object",
-                "description": "More named ports, each exported as <NAME>_<PORT>_PORT and moved by the same worktree slot as `port`.",
+                "description": "More named ports, each exported as `<NAME>_<PORT>_PORT` and moved by the same worktree slot as `port`.",
                 "additionalProperties": {
                   "description": "Port for this named port of the daemon: a fixed port, or an allocation that gives each linked git worktree its own.",
                   "oneOf": [
@@ -12966,7 +13043,7 @@
               },
               "url": {
                 "type": "string",
-                "description": "URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as <NAME>_URL and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later."
+                "description": "URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as `<NAME>_URL` and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later."
               },
               "main_checkout": {
                 "type": "boolean",
@@ -13148,7 +13225,7 @@
               },
               "ports": {
                 "type": "object",
-                "description": "More published ports by name, each exported as <NAME>_<PORT>_PORT.",
+                "description": "More published ports by name, each exported as `<NAME>_<PORT>_PORT`.",
                 "additionalProperties": {
                   "description": "A port the container listens on, published on 127.0.0.1 only. An integer publishes the same port number on the host; a table sets the container port and either a fixed host port or a per-worktree one.",
                   "oneOf": [
@@ -13237,7 +13314,7 @@
               },
               "url": {
                 "type": "string",
-                "description": "URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as <NAME>_URL and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later."
+                "description": "URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as `<NAME>_URL` and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later."
               },
               "main_checkout": {
                 "type": "boolean",
@@ -13324,13 +13401,48 @@
             "description": "Version request for the preset's tool."
           },
           "port": {
-            "$ref": "#/$defs/daemon_port"
+            "description": "The server's port, the same in every checkout: a fixed port, or \"auto\" (the default) for the preset's default port moved by a slot derived from the provider's state directory, `$MISE_STATE_DIR/daemon-providers/<name>`, so it is never the preset's default port itself.",
+            "oneOf": [
+              {
+                "type": "integer",
+                "maximum": 65535,
+                "minimum": 1
+              },
+              {
+                "type": "string",
+                "description": "Move the preset's default port by the provider's slot.",
+                "const": "auto"
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "auto": {
+                    "description": "Derive the port from the provider's slot.",
+                    "const": true
+                  },
+                  "base": {
+                    "type": "integer",
+                    "description": "Port the slot is counted from. Defaults to the preset's port. The server never gets this port itself: its slot is at least 1.",
+                    "minimum": 1,
+                    "maximum": 65535
+                  },
+                  "stride": {
+                    "type": "integer",
+                    "description": "Distance between consecutive slots. Defaults to 1.",
+                    "minimum": 1,
+                    "maximum": 65535
+                  }
+                },
+                "required": ["auto"]
+              }
+            ]
           },
           "ports": {
             "type": "object",
             "description": "Overrides for the preset's additional named ports.",
             "additionalProperties": {
-              "description": "Port for this named port of the preset: a fixed port, or an allocation that gives each linked git worktree its own.",
+              "description": "Port for this named port of the preset, the same in every checkout: a fixed port, or a base port moved by the provider's slot.",
               "oneOf": [
                 {
                   "type": "integer",
@@ -13339,22 +13451,22 @@
                 },
                 {
                   "type": "object",
-                  "description": "Offset a base port by the same worktree slot the daemon's `port = \"auto\"` uses.",
+                  "description": "Move a base port by the provider's slot: the one its `port = \"auto\"` uses, or with a fixed `port` the slot of its state directory, which is 0 unless that directory is in a linked Git worktree.",
                   "additionalProperties": false,
                   "properties": {
                     "auto": {
-                      "description": "Enable per-worktree allocation of this named port.",
+                      "description": "Derive this named port from the provider's slot.",
                       "const": true
                     },
                     "base": {
                       "type": "integer",
-                      "description": "Port used by the primary checkout. Defaults to the preset's default for this port; independent of the daemon's own `port`.",
+                      "description": "Port the slot is counted from. Defaults to the preset's default for this port; independent of the provider's own `port`.",
                       "minimum": 1,
                       "maximum": 65535
                     },
                     "stride": {
                       "type": "integer",
-                      "description": "Distance between consecutive worktree slots. Defaults to 1.",
+                      "description": "Distance between consecutive slots. Defaults to 1.",
                       "minimum": 1,
                       "maximum": 65535
                     }
@@ -13370,7 +13482,7 @@
           },
           "data_dir": {
             "type": "string",
-            "description": "Persistent server data directory; a relative path resolves inside the provider's state directory. Defaults to $MISE_STATE_DIR/daemon-providers/<name>/data.",
+            "description": "Persistent server data directory; a relative path resolves inside the provider's state directory. Defaults to `$MISE_STATE_DIR/daemon-providers/<name>/data`.",
             "minLength": 1
           },
           "tool": {

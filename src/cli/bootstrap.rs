@@ -6705,9 +6705,7 @@ impl BootstrapSecretsStatus {
     async fn run(self) -> Result<()> {
         let config = Config::get().await?;
         let statuses = system::secrets::statuses(&config)?;
-        let unavailable = statuses
-            .iter()
-            .any(|status| status.state != system::secrets::SecretState::Available);
+        let unavailable = statuses.iter().any(|status| !status.state.is_usable());
         if self.json {
             miseprintln!("{}", serde_json::to_string_pretty(&statuses)?);
         } else if statuses.is_empty() {
@@ -6876,7 +6874,7 @@ impl BootstrapStatus {
                 &status.name,
                 status.state.to_string(),
                 &status.env,
-                status.state != system::secrets::SecretState::Available,
+                !status.state.is_usable(),
             );
         }
         report.json.insert("secrets".to_string(), json!(statuses));

@@ -40,6 +40,13 @@ slow-timeout = { period = "1s", terminate-after = 3 }
 filter = 'test(errors::docs_reference::quoted_messages_are_in_the_source) | test(backend::asset_matcher::tests::test_checksum_list_parsing_does_not_copy_the_list) | test(backend::version_list::tests::test_expressions_bound_json_nested_in_the_body)'
 slow-timeout = { period = "500ms", terminate-after = 4 }
 
+# These turn every docs page into Markdown, about 4 MB of text, in a build that
+# is not optimized, so their cost grows with the docs. They take about 0.5s on
+# an idle machine.
+[[profile.default.overrides]]
+filter = 'package(mise-agent-docs) & test(/^tests::/)'
+slow-timeout = { period = "500ms", terminate-after = 4 }
+
 # This test writes and runs twelve wrapper scripts, one per combination of
 # hostile install directory and executable name. Most of its time is the first
 # launch of each newly written executable, which macOS checks before it runs, so

@@ -11363,7 +11363,9 @@ An agent skill is a directory holding `SKILL.md` and whatever it references,
 in the Agent Skills format. A tool installed with the `packslip:` backend may
 ship one, and mise knows which version of each tool is active here, so it can
 hand an agent the skill for exactly that version. `[skills]` in `mise.toml`
-declares others, from GitHub repositories.
+declares others, from GitHub repositories. mise also provides one of its own,
+named `mise`, that describes the version that is running; see
+https://mise.jdx.dev/agents.html#mise\-skill
 
 `mise skills add` writes such an entry from a GitHub URL.
 
@@ -11476,7 +11478,8 @@ List the skills of the active tools and of `[skills]`
 Each line is a skill of a tool that is installed and active in the current
 directory, or one `[skills]` declares that `mise install` has fetched, with
 the version or commit it belongs to and the directory holding its
-`SKILL.md`.
+`SKILL.md`. mise's own skill, `mise`, is listed too unless the
+`skills.builtin` setting is off.
 .PP
 \fBUsage:\fR mise skills ls [OPTIONS]
 .PP
@@ -11490,13 +11493,14 @@ Output in JSON format
 Print help
 \fBExamples:\fR
 .PP
-List the skills of the active tools
+List the skills of the active tools, and mise's own
 .PP
 .RS 4
 mise skills ls
-Skill         Tool                        Version  Path
-hk\-configure  packslip:github.com/jdx/hk  2.5.0    ~/.local/share/mise/installs/packslip\-github\-com\-jdx\-hk/2.5.0/skills/hk\-configure
-hk\-debug      packslip:github.com/jdx/hk  2.5.0    ~/.local/share/mise/installs/packslip\-github\-com\-jdx\-hk/2.5.0/skills/hk\-debug
+Skill         Tool                        Version    Path
+hk\-configure  packslip:github.com/jdx/hk  2.5.0      ~/.local/share/mise/installs/packslip\-github\-com\-jdx\-hk/2.5.0/skills/hk\-configure
+hk\-debug      packslip:github.com/jdx/hk  2.5.0      ~/.local/share/mise/installs/packslip\-github\-com\-jdx\-hk/2.5.0/skills/hk\-debug
+mise          mise                        2026.12.9  ~/.local/share/mise/builtin\-skills/mise
 .RE
 .SH "MISE SKILLS SYNC"
 Link skills where an agent looks for them
@@ -11533,7 +11537,7 @@ The directory to link skills into
 \fB\-g, \-\-global\fR
 Link into the skill directories under your home directory instead of the project's
 
-Those are `skills.global_dirs`, or else what a project would use.
+Those are `skills.global_dirs`, or else what a project would use. They take the skills of the tools the global config selects and mise's own skill, `mise`.
 .TP
 \fB\-\-prune\fR
 Remove links mise made for skills that are no longer active
@@ -11552,6 +11556,12 @@ Link into .agents/skills and remove links for skills that are no longer active
 .PP
 .RS 4
 mise skills sync \-\-dir .agents/skills \-\-prune
+.RE
+.PP
+Link the skills of global tools and mise's own skill under your home directory
+.PP
+.RS 4
+mise skills sync \-\-global
 .RE
 .SH "MISE SKILLS UPGRADE"
 Move declared skills to the newest commit their `ref` or `version` names

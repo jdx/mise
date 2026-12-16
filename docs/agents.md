@@ -102,6 +102,66 @@ hook writes to a file instead of running `hook-env` itself. If the agent offers
 neither, the fallback is [shims on `PATH`](/ide-integration.html#adding-shims-to-path-default-shell)
 in the login profile, with the limits described above.
 
+## The mise skill {#mise-skill}
+
+mise carries an agent skill named `mise` for the version that is running. Its
+`SKILL.md` tells an agent to ask mise for the merged configuration instead of
+parsing `mise.toml`, and lists the rules that are easy to guess wrong, such as
+that a `[vars]` value is never a table of your own keys and that an unknown
+section only warns. Next to it, `docs/` holds every page of this documentation
+as Markdown, with an index and the
+[`mise.toml` reference](/configuration/reference.html) as one file for each
+section, so the agent can look up a key, a setting, or a command without a
+network. The skill is compiled into the binary, so it matches your mise however
+you installed it:
+
+```sh
+mise skills ls
+```
+
+```text
+Skill  Tool  Version    Path
+mise   mise  2026.12.9  ~/.local/share/mise/builtin-skills/mise
+```
+
+Link it under your home directory, where an agent finds it in every project:
+
+```sh
+mise skills sync --global
+```
+
+This links the skill into `~/.agents/skills`, into `~/.claude/skills` when only
+that exists, or into the directories you
+[chose](/dev-tools/packslip-resources.html#choose-a-skill-directory). To put it
+in one project instead, name the directory: `mise skills sync --dir .agents/skills`.
+A plain `mise skills sync` links only the skills of the project's own tools, as
+it does for the skills of global tools. With
+[`skills.auto_sync`](/configuration/settings.html#skills.auto_sync) on, mise
+makes the home directory's link after the next install.
+
+The link points at a directory mise rewrites in place, so it survives an
+upgrade of mise. mise brings the files up to date the next time it lists skills
+or installs a tool.
+
+A skill named `mise` that [`[skills]`](/dev-tools/packslip-resources.html#declared-skills)
+declares or an active tool ships is used in place of the built-in one. Set
+[`skills.builtin`](/configuration/settings.html#skills.builtin) to `false` to
+leave the built-in skill out.
+
+## Read the docs as Markdown {#docs-as-markdown}
+
+An agent without the skill can read the same pages from the site. Every page
+has a Markdown copy at its own address with `.md` in place of `.html`, such as
+<https://mise.jdx.dev/configuration.md>, and a section's first page is its
+`index.md`, such as <https://mise.jdx.dev/tasks/index.md>. The copies have no
+scripts to run: settings and the `mise.toml` reference are written out in full.
+
+- <https://mise.jdx.dev/llms.txt> lists the pages with a one-line description
+  of each. The command pages are linked from the CLI overview it lists.
+- <https://mise.jdx.dev/llms-full.txt> is every page in one file, about 4 MB.
+
+The site describes the newest release. The skill describes the mise you have.
+
 ## Provision a sandbox {#sandbox-provisioning}
 
 Review the checkout and its mise configuration before running provisioning

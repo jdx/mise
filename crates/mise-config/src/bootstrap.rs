@@ -158,7 +158,10 @@ fn plugin_settings(generator: &mut schemars::SchemaGenerator) -> schemars::Schem
                     "type": "object",
                     "description": "a Git section, such as user",
                     "patternProperties": {
-                        "^[A-Za-z][A-Za-z0-9-]*$": {"anyOf": [git_value, subsection]}
+                        "^[A-Za-z][A-Za-z0-9-]*$": {
+                            "description": "a Git variable's value, such as user.email, or a subsection, such as url.\"git@github.com:\"",
+                            "anyOf": [git_value, subsection]
+                        }
                     },
                     "additionalProperties": subsection
                 }

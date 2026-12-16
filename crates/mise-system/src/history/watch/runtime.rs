@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 use super::noise::{self, NoisyPath, NoisyRecord};
 use super::plan::{Anchor, Mode, PathKind, WatchPlan};
 use super::schedule::{self, Adjustment, Limits, PersistedSchedule, Schedule};
+use super::stop;
 use crate::history::checkpoint::{Draft, Outcome, Store};
 use crate::history::describe_command;
 use crate::history::health::{self, Health, ThrottledPath};
@@ -1186,16 +1187,7 @@ async fn finish(capture: &mut Capture, tracked: &TrackedSet, restart: Restart) -
         Restart::Held => capture.schedule.held_paths(now),
         Restart::Final => vec![],
     };
-    capture.retry_at = None;
-    let mut outcome = capture.attempt(tracked, "shutdown", &held);
-    for _ in 0..SHUTDOWN_RETRIES {
-        if outcome != Attempt::Deferred {
-            break;
-        }
-        tokio::time::sleep(SHUTDOWN_RETRY_EVERY).await;
-        capture.retry_at = None;
-        outcome = capture.attempt(tracked, "shutdown", &held);
-    }
+    let (outcome, stopped_by_operation) = shutdown_attempt(capture, tracked, &held).await;
     if outcome == Attempt::Done {
         match restart {
             Restart::Final => capture.schedule.clear_pending(now),
@@ -1209,10 +1201,17 @@ async fn finish(capture: &mut Capture, tracked: &TrackedSet, restart: Restart) -
     } else {
         let pending =
             capture.schedule.held_paths(now).len() + capture.schedule.due_paths(now).len();
+        let message = if stopped_by_operation {
+            format!(
+                "the running history operation is stopping this watcher; not waiting for it, with {pending} pending path(s) left for the next save"
+            )
+        } else {
+            format!("stopping with {pending} pending path(s) unsaved; the next start saves them")
+        };
         capture.out.emit(
             "unsaved",
-            &format!("stopping with {pending} pending path(s) unsaved; the next start saves them"),
-            json!({ "pending": pending }),
+            &message,
+            json!({ "pending": pending, "stopped_by_operation": stopped_by_operation }),
         );
     }
     capture.persist_schedule();
@@ -1222,6 +1221,32 @@ async fn finish(capture: &mut Capture, tracked: &TrackedSet, restart: Restart) -
     capture.out.emit("stopped", "stopping", json!({}));
     capture.write_health();
     outcome
+}
+
+/// The capture [`finish`] makes, waiting a moment for a running history
+/// operation to release the lock. Also returns whether it gave up at once
+/// because that operation is the one stopping this watcher: it holds the lock
+/// until the watcher has exited, so waiting for it only delays the stop, past
+/// the service manager's stop timeout where that is short.
+async fn shutdown_attempt(
+    capture: &mut Capture,
+    tracked: &TrackedSet,
+    held: &[PathBuf],
+) -> (Attempt, bool) {
+    capture.retry_at = None;
+    let mut outcome = capture.attempt(tracked, "shutdown", held);
+    for _ in 0..SHUTDOWN_RETRIES {
+        if outcome != Attempt::Deferred {
+            break;
+        }
+        if stop::announced_by_running_operation(capture.store.state_dir()) {
+            return (outcome, true);
+        }
+        tokio::time::sleep(SHUTDOWN_RETRY_EVERY).await;
+        capture.retry_at = None;
+        outcome = capture.attempt(tracked, "shutdown", held);
+    }
+    (outcome, false)
 }
 
 fn describe(paths: &[PathBuf]) -> String {
@@ -2226,6 +2251,40 @@ mod tests {
                 Some("previous success")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn shutdown_does_not_wait_for_the_operation_that_stops_the_watcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in(dir.path()).unwrap();
+        let mut capture = Capture::new(
+            store,
+            Output { json: false },
+            Limits {
+                base: Duration::from_secs(2),
+                max: Duration::from_secs(86400),
+            },
+        );
+        // an operation holds the lock and is stopping the watcher's service,
+        // so it does not finish before the watcher has exited
+        let operation = LockFile::at(&store::operation_lock_in(dir.path()))
+            .try_lock()
+            .unwrap()
+            .expect("the operation lock is free");
+        let _owner = stop::tests::run_operation(dir.path(), "running");
+        let stopping = stop::announce_in(dir.path(), Some("running"));
+        let tracked = TrackedSet::default();
+        assert_eq!(
+            shutdown_attempt(&mut capture, &tracked, &[]).await,
+            (Attempt::Deferred, true)
+        );
+        // once the operation has let go, the final capture runs as usual
+        drop(stopping);
+        drop(operation);
+        assert_eq!(
+            shutdown_attempt(&mut capture, &tracked, &[]).await,
+            (Attempt::Done, false)
+        );
     }
 
     #[test]

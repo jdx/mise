@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+
+# A task's enable_tools narrows the config's tools on its PATH and in its
+# artifact cache key; its own tools always stay.
+
+# The file that defines a task is part of its key, so the tools live in
+# another one.
+printf 'tiny 1\ndummy 1.0.0\n' >.tool-versions
+
+cat <<'EOF' >mise.toml
+[settings]
+experimental = true
+
+[task_config.cache]
+enabled = true
+
+[tasks.scoped]
+enable_tools = ["tiny"]
+run = '''
+rtx-tiny
+printf 'dummy:%s\n' "$(command -v dummy >/dev/null && echo on-path || echo off-path)"
+printf 'ran\n' >> scoped.txt
+'''
+sources = ["input.txt"]
+outputs = []
+
+[tasks.unscoped]
+run = '''
+printf 'dummy:%s\n' "$(command -v dummy >/dev/null && echo on-path || echo off-path)"
+printf 'ran\n' >> unscoped.txt
+'''
+sources = ["input.txt"]
+outputs = []
+
+[tasks.own]
+enable_tools = []
+tools = { dummy = "2.0.0" }
+run = '''
+printf 'tiny:%s\n' "$(command -v rtx-tiny >/dev/null && echo on-path || echo off-path)"
+dummy
+'''
+
+[tasks.tpl]
+extends = "only-tiny"
+run = '''
+printf 'dummy:%s\n' "$(command -v dummy >/dev/null && echo on-path || echo off-path)"
+'''
+
+[task_templates.only-tiny]
+enable_tools = ["tiny"]
+EOF
+
+# Assertions read the output from the environment: it holds quotes.
+export output
+printf 'one\n' >input.txt
+mise install
+
+assert "mise run --task-cache-explain-json --dry-run scoped | head -1 | jq -r .tool_count" "1"
+assert "mise run --task-cache-explain-json --dry-run unscoped | head -1 | jq -r .tool_count" "2"
+
+output="$(mise run scoped 2>&1)"
+assert_contains "printenv output" "rtx-tiny: v1.1.0"
+assert_contains "printenv output" "dummy:off-path"
+assert_contains "mise run unscoped 2>&1" "dummy:on-path"
+
+# The task's own tools are on its PATH even with an empty enable_tools, at the
+# version the task gives, and the config's other tools are not.
+output="$(mise run own 2>&1)"
+assert_contains "printenv output" "tiny:off-path"
+assert_contains "printenv output" "2.0.0"
+
+# A template can set it.
+assert_contains "mise run tpl 2>&1" "dummy:off-path"
+
+# A new version of a tool the task leaves out keeps its cached result; a task
+# that uses every tool runs again.
+printf 'tiny 1\ndummy 2.0.0\n' >.tool-versions
+mise install
+rm -rf "$MISE_STATE_DIR/task-artifacts" "$MISE_STATE_DIR/task-sources"
+mise run scoped
+mise run unscoped
+assert "wc -l < scoped.txt | tr -d ' '" "1"
+assert "wc -l < unscoped.txt | tr -d ' '" "2"
+
+# A new version of a tool the task names is a cache miss.
+printf 'tiny 2\ndummy 2.0.0\n' >.tool-versions
+mise install
+rm -rf "$MISE_STATE_DIR/task-artifacts" "$MISE_STATE_DIR/task-sources"
+mise run scoped
+assert "wc -l < scoped.txt | tr -d ' '" "2"
+
+# A name that is not one of the config's tools is reported.
+cat <<'EOF' >>mise.toml
+
+[tasks.typo]
+enable_tools = ["tiny", "nope"]
+run = "rtx-tiny"
+EOF
+assert_contains "mise run typo 2>&1" "enable_tools names nope, which matches none of the tools it could run with"
+
+# So is a tool whose config is only for another platform.
+cat <<'EOF' >>mise.toml
+
+[tools]
+"vfox:jdx/vfox-tiny" = { version = "1", os = ["windows"] }
+
+[tasks.elsewhere]
+enable_tools = ["vfox:jdx/vfox-tiny"]
+run = "echo ran-elsewhere"
+EOF
+output="$(mise run elsewhere 2>&1)"
+assert_contains "printenv output" "ran-elsewhere"
+assert_contains "printenv output" "enable_tools names vfox:jdx/vfox-tiny, which matches none of the tools it could run with"

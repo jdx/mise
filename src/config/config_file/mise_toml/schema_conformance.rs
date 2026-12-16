@@ -8,9 +8,9 @@
 //!
 //! The corpus is:
 //!
-//! - every fenced `toml` block in `docs/**/*.md`, except blocks whose
-//!   VitePress title names a file that is not a mise config (such as
-//!   ```` ```toml [mise.lock] ````),
+//! - every fenced `toml` block in `docs/**/*.md` and `skills/**/*.md`, except
+//!   blocks whose VitePress title names a file that is not a mise config (such
+//!   as ```` ```toml [mise.lock] ````),
 //! - every mise config an e2e test writes with a heredoc (`cat >mise.toml
 //!   <<'EOF'`; unquoted heredocs only when the shell has nothing to expand),
 //! - the configs in [`INVALID`].
@@ -118,13 +118,17 @@ fn schema_matches_parser() {
     let schema: serde_json::Value = serde_json::from_str(&schema).unwrap();
     let validator = jsonschema::draft202012::new(&schema).unwrap();
 
-    let mut corpus = docs_corpus(root);
+    let mut corpus = markdown_corpus(root, "docs");
     let docs = corpus.len();
     corpus.extend(e2e_corpus(root));
     let e2e = corpus.len() - docs;
+    // what mise's own skill tells an agent to write
+    let skills = markdown_corpus(root, "skills");
     // guards against the extraction silently finding nothing
     assert!(docs > 300, "found only {docs} configs in docs/");
     assert!(e2e > 1000, "found only {e2e} configs in e2e/");
+    assert!(!skills.is_empty(), "found no configs in skills/");
+    corpus.extend(skills);
     corpus.extend(INVALID.iter().map(|(name, body)| Document {
         origin: format!("INVALID {name:?}"),
         body: body.to_string(),
@@ -401,12 +405,18 @@ fn expectation(lines: &[&str], start: usize) -> Option<Expect> {
     }
 }
 
-fn docs_corpus(root: &Path) -> Vec<Document> {
+/// The configs the markdown files under `dir` show.
+fn markdown_corpus(root: &Path, dir: &str) -> Vec<Document> {
     let mut corpus = vec![];
-    let walk = walkdir::WalkDir::new(root.join("docs"))
+    let walk = walkdir::WalkDir::new(root.join(dir))
         .sort_by_file_name()
         .into_iter()
-        .filter_entry(|e| e.file_name() != "node_modules" && e.file_name() != ".vitepress");
+        .filter_entry(|e| {
+            !matches!(
+                e.file_name().to_str(),
+                Some("node_modules" | ".vitepress" | "public")
+            )
+        });
     for entry in walk {
         let entry = entry.unwrap();
         if entry.path().extension().is_none_or(|ext| ext != "md") {

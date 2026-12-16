@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# A bootstrap command that restarts or removes the history watcher's service
+# does not make the watcher wait for that command. With tracked files the
+# command records a history operation, and holds the operation lock while the
+# service manager waits for the watcher to exit. The watcher used to wait ten
+# seconds for that lock before its final save, so the stop took ten seconds,
+# or ended with the watcher killed where the manager's stop timeout is
+# shorter (Omarchy sets two seconds), leaving a failed unit behind.
+#
+# A fake `systemctl` stands in for the user manager. `restart` runs the unit's
+# `ExecStart`, and `stop` signals that process and waits for it to exit, as
+# systemd does, killing it and recording the unit as failed after a timeout.
+# shellcheck disable=SC2016
+
+if [[ "$(uname)" != "Linux" ]]; then
+  exit 0
+fi
+require_cmd git
+
+mkdir -p fakebin runtime/systemd/private fake-systemd/pid fake-systemd/enabled fake-systemd/failed
+export XDG_RUNTIME_DIR="$PWD/runtime"
+export PATH="$PWD/fakebin:$PATH"
+STATE="$PWD/fake-systemd"
+UNITS="$HOME/.config/systemd/user"
+UNIT=dev.mise.mise-history.service
+# Shorter than the ten seconds the watcher used to wait, and long enough for
+# a loaded runner to deliver a signal and let a process exit.
+STOP_TIMEOUT=8
+
+cat <<SH >fakebin/systemctl
+#!/usr/bin/env bash
+[[ \$1 == --user ]] && shift
+echo "\$*" >>"$STATE/log"
+
+# a process that exited and has not been reaped yet is not running
+running() {
+  [[ -r /proc/\$1/stat ]] && [[ "\$(cut -d' ' -f3 "/proc/\$1/stat")" != Z ]]
+}
+
+active() {
+  [[ -e "$STATE/pid/\$1" ]] && running "\$(cat "$STATE/pid/\$1")"
+}
+
+stop() {
+  active "\$1" || return 0
+  local pid deadline
+  pid="\$(cat "$STATE/pid/\$1")"
+  kill -TERM "\$pid"
+  deadline=\$((SECONDS + $STOP_TIMEOUT))
+  while running "\$pid"; do
+    if ((SECONDS >= deadline)); then
+      kill -KILL "\$pid"
+      touch "$STATE/failed/\$1"
+      break
+    fi
+    sleep 0.1
+  done
+  rm -f "$STATE/pid/\$1"
+}
+
+start() {
+  local exec_start
+  exec_start="\$(sed -n 's/^ExecStart=//p' "$UNITS/\$1")"
+  # the user manager starts a unit with its own environment, not the caller's
+  # shellcheck disable=SC2086
+  env -u __MISE_HISTORY_OPERATION \$exec_start --json >>"$STATE/watch.log" 2>&1 </dev/null &
+  echo \$! >"$STATE/pid/\$1"
+}
+
+case "\$1" in
+is-active)
+  active "\$3"
+  exit \$?
+  ;;
+is-enabled)
+  if [[ -e "$STATE/enabled/\$2" ]]; then
+    echo enabled
+  else
+    echo disabled
+    exit 1
+  fi
+  ;;
+enable) touch "$STATE/enabled/\$2" ;;
+disable) rm -f "$STATE/enabled/\$2" ;;
+restart)
+  stop "\$2"
+  start "\$2"
+  ;;
+stop) stop "\$2" ;;
+esac
+exit 0
+SH
+chmod +x fakebin/systemctl
+
+cleanup() {
+  if [[ -e "$STATE/pid/$UNIT" ]]; then
+    kill -KILL "$(cat "$STATE/pid/$UNIT")" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+
+wait_until() {
+  local deadline=$((SECONDS + ${2:-30}))
+  while ((SECONDS < deadline)); do
+    if eval "$1" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  echo "timed out waiting for: $1" >&2
+  cat "$STATE/watch.log" >&2 || true
+  return 1
+}
+
+started() {
+  grep -c '"event":"started"' "$STATE/watch.log" 2>/dev/null || true
+}
+
+# with a tracked file every bootstrap command below records an operation
+mkdir -p ~/.config/hypr "$MISE_CONFIG_DIR"
+echo 'monitor=DP-1' >~/.config/hypr/monitors.lua
+assert_succeed "mise bootstrap dotfiles track ~/.config/hypr"
+cat <<'EOF' >>"$MISE_CONFIG_DIR/config.toml"
+
+[bootstrap.services.mise-history]
+builtin = "history-watch"
+EOF
+assert_succeed "mise bootstrap services apply --yes"
+assert_succeed "test -f $UNITS/$UNIT"
+wait_until '[[ $(started) -ge 1 ]]' || fail "the watcher did not start"
+
+# a changed definition restarts the running watcher
+cat <<'EOF' >>"$MISE_CONFIG_DIR/config.toml"
+enabled = false
+EOF
+assert_succeed "mise bootstrap services apply --yes"
+assert_fail "test -e $STATE/failed/$UNIT"
+wait_until '[[ $(started) -ge 2 ]]' || fail "the watcher did not restart"
+
+# and removing the service stops it
+assert_contains "mise bootstrap services remove mise-history 2>&1" "removed its systemd user unit"
+assert_fail "test -e $STATE/failed/$UNIT"
+assert_fail "test -e $UNITS/$UNIT"
+assert_contains "cat $STATE/log" "stop $UNIT"
+assert "grep -c '\"event\":\"stopped\"' $STATE/watch.log" "2"
+# both times the watcher found the lock held by the command stopping it, and
+# said so instead of trying again
+assert "grep -c '\"stopped_by_operation\":true' $STATE/watch.log" "2"
+assert "grep -c '\"reason\":\"shutdown\"' $STATE/watch.log" "2"

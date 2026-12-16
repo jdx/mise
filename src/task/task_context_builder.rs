@@ -63,6 +63,8 @@ pub struct TaskContextBuilder {
     /// task's own env preparation and the secrets source env both consume it, so a
     /// `_.source`/module script (a credential refresher, say) is not executed twice.
     hierarchy_env_cache: RwLock<IndexMap<String, Arc<tokio::sync::OnceCell<EnvResults>>>>,
+    /// [`Self::toolset_backend_aliases`], by the directory the hierarchy is loaded from.
+    backend_aliases_cache: RwLock<IndexMap<PathBuf, Arc<IndexMap<String, String>>>>,
 }
 
 impl Clone for TaskContextBuilder {
@@ -75,6 +77,7 @@ impl Clone for TaskContextBuilder {
             ),
             env_resolution_cache: RwLock::new(self.env_resolution_cache.read().unwrap().clone()),
             hierarchy_env_cache: RwLock::new(self.hierarchy_env_cache.read().unwrap().clone()),
+            backend_aliases_cache: RwLock::new(self.backend_aliases_cache.read().unwrap().clone()),
         }
     }
 }
@@ -86,6 +89,7 @@ impl TaskContextBuilder {
             tool_request_set_cache: RwLock::new(IndexMap::new()),
             env_resolution_cache: RwLock::new(IndexMap::new()),
             hierarchy_env_cache: RwLock::new(IndexMap::new()),
+            backend_aliases_cache: RwLock::new(IndexMap::new()),
         }
     }
 
@@ -136,22 +140,8 @@ impl TaskContextBuilder {
         task_cf: Option<&Arc<dyn ConfigFile>>,
         tools: &[ToolArg],
     ) -> Result<Toolset> {
-        // Only use task-specific config file context for monorepo tasks
-        // (tasks with self.cf set, not just those with a config_source), and for imported
-        // package scripts outside the current project: a package with no config of its own
-        // may still pick its tools with idiomatic version files.
         let task_cf = task_cf.filter(|_| task.cf.is_some());
-        let package_outside_project = task.package_root.as_deref().filter(|dir| {
-            config
-                .project_root
-                .as_deref()
-                .is_none_or(|root| canonicalize_path(root) != canonicalize_path(dir))
-        });
-        let hierarchy = match task_cf {
-            Some(task_cf) => Some((task_cf.get_path(), Self::hierarchy_dir(task, task_cf))),
-            None => package_outside_project.map(|dir| (dir, dir)),
-        };
-        if let Some((config_path, task_dir)) = hierarchy {
+        if let Some((config_path, task_dir)) = Self::toolset_hierarchy(config, task, task_cf) {
             let config_path = canonicalize_path(config_path);
             let cache_key = (config_path.clone(), canonicalize_path(task_dir));
 
@@ -232,6 +222,66 @@ impl TaskContextBuilder {
                 .build(config)
                 .await
         }
+    }
+
+    /// The config file and directory whose config hierarchy a task's toolset is built from, or
+    /// `None` for one built from the current config. `task_cf` is the task's config file, set
+    /// only for a monorepo task.
+    ///
+    /// Only use task-specific config file context for monorepo tasks
+    /// (tasks with self.cf set, not just those with a config_source), and for imported
+    /// package scripts outside the current project: a package with no config of its own
+    /// may still pick its tools with idiomatic version files.
+    fn toolset_hierarchy<'a>(
+        config: &Config,
+        task: &'a Task,
+        task_cf: Option<&'a Arc<dyn ConfigFile>>,
+    ) -> Option<(&'a Path, &'a Path)> {
+        let package_outside_project = task.package_root.as_deref().filter(|dir| {
+            config
+                .project_root
+                .as_deref()
+                .is_none_or(|root| canonicalize_path(root) != canonicalize_path(dir))
+        });
+        match task_cf {
+            Some(task_cf) => Some((task_cf.get_path(), Self::hierarchy_dir(task, task_cf))),
+            None => package_outside_project.map(|dir| (dir, dir)),
+        }
+    }
+
+    /// The backend each `[tool_alias]` of the config hierarchy a task's toolset is built from
+    /// stands for, by alias name; empty for a toolset built from the current config, whose
+    /// aliases `Config` holds. A monorepo task can name its tools by these.
+    pub(crate) async fn toolset_backend_aliases(
+        &self,
+        config: &Arc<Config>,
+        task: &Task,
+        task_cf: Option<&Arc<dyn ConfigFile>>,
+    ) -> Result<Arc<IndexMap<String, String>>> {
+        let task_cf = task_cf.filter(|_| task.cf.is_some());
+        let Some((_, task_dir)) = Self::toolset_hierarchy(config, task, task_cf) else {
+            return Ok(Default::default());
+        };
+        let key = canonicalize_path(task_dir);
+        if let Some(aliases) = self.backend_aliases_cache.read().unwrap().get(&key) {
+            return Ok(Arc::clone(aliases));
+        }
+        let (config_paths, idiomatic_filenames) =
+            crate::config::load_config_hierarchy_from_dir(task_dir).await?;
+        let files =
+            crate::config::load_config_files_from_paths(&config_paths, &idiomatic_filenames)
+                .await?;
+        // Lowest precedence first, so a closer config's alias wins.
+        let mut aliases = IndexMap::new();
+        for (_, cf) in files.iter().rev() {
+            aliases.extend(cf.backend_aliases());
+        }
+        let aliases = Arc::new(aliases);
+        self.backend_aliases_cache
+            .write()
+            .unwrap()
+            .insert(key, Arc::clone(&aliases));
+        Ok(aliases)
     }
 
     /// The directory a monorepo task's own config hierarchy is loaded from: its config's
@@ -447,6 +497,7 @@ impl TaskContextBuilder {
             && task.inherited_env.0.is_empty()
             && task.overlay_env.is_empty()
             && task.tools.is_empty()
+            && task.enable_tools.is_none()
         {
             let cache = self
                 .env_resolution_cache
@@ -610,6 +661,7 @@ impl TaskContextBuilder {
             && task.inherited_env.0.is_empty()
             && task.overlay_env.is_empty()
             && task.tools.is_empty()
+            && task.enable_tools.is_none()
         {
             let mut cache = self
                 .env_resolution_cache

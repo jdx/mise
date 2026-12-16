@@ -1,8 +1,8 @@
 //! Checks that the `mise` commands the docs show exist.
 //!
 //! Every `mise ...` command in a shell block, a block with no language or an
-//! inline code span under `docs/` and in `README.md` is walked against mise's own usage spec: each
-//! subcommand has to be one mise has, and each flag one that command accepts.
+//! inline code span under `docs/` and `skills/` and in `README.md` is walked against mise's own
+//! usage spec: each subcommand has to be one mise has, and each flag one that command accepts.
 //! Values are not checked, so a placeholder such as `<tool>` is fine.
 //!
 //! A command is read where `mise` starts it: at the start of a line or after
@@ -60,6 +60,8 @@ const WRAPPER_VALUES: &[&str] = &[
 const PRINTED: &[&str] = &[
     "mise node@20.0.0 is prunable:",
     "mise node@20.0.0 [dryrun] remove",
+    // the row of mise's own skill in `mise skills ls`
+    "mise mise 2026.12.9",
 ];
 
 /// What mise prints after its own name in log lines, which console blocks show.
@@ -106,6 +108,11 @@ fn docs_show_commands_that_exist() {
     let shown = corpus(root);
     // guards against the extraction silently finding nothing
     assert!(shown.len() > 5000, "found only {} commands", shown.len());
+    let in_skills = shown
+        .iter()
+        .filter(|cmd| cmd.origin.starts_with("skills"))
+        .count();
+    assert!(in_skills > 30, "found only {in_skills} commands in skills/");
 
     let printed = |cmd: &Shown| {
         let text = cmd.text();
@@ -136,14 +143,23 @@ fn docs_show_commands_that_exist() {
 fn corpus(root: &Path) -> Vec<Shown> {
     let mut shown = vec![];
     let mut files = vec![root.join("README.md")];
-    let walk = walkdir::WalkDir::new(root.join("docs"))
-        .sort_by_file_name()
-        .into_iter()
-        .filter_entry(|e| e.file_name() != "node_modules" && e.file_name() != ".vitepress");
-    for entry in walk {
-        let entry = entry.unwrap();
-        if entry.path().extension().is_some_and(|ext| ext == "md") {
-            files.push(entry.into_path());
+    // `skills/` is what mise hands an agent as its own skill, so a command
+    // there is one an agent will run
+    for dir in ["docs", "skills"] {
+        let walk = walkdir::WalkDir::new(root.join(dir))
+            .sort_by_file_name()
+            .into_iter()
+            .filter_entry(|e| {
+                !matches!(
+                    e.file_name().to_str(),
+                    Some("node_modules" | ".vitepress" | "public")
+                )
+            });
+        for entry in walk {
+            let entry = entry.unwrap();
+            if entry.path().extension().is_some_and(|ext| ext == "md") {
+                files.push(entry.into_path());
+            }
         }
     }
     for file in files {

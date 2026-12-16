@@ -40,6 +40,10 @@ use crate::skills::{PlannedSync, Skill, SkillsScope, SkillsTarget};
         r###"mise skills sync --dir .agents/skills --prune"###,
         help = r###"Link into .agents/skills and remove links for skills that are no longer active"###
     ),
+    example(
+        r###"mise skills sync --global"###,
+        help = r###"Link the skills of global tools and mise's own skill under your home directory"###
+    ),
     effect = "write"
 )]
 pub(super) struct SkillsSync {
@@ -49,7 +53,9 @@ pub(super) struct SkillsSync {
 
     /// Link into the skill directories under your home directory instead of the project's
     ///
-    /// Those are `skills.global_dirs`, or else what a project would use.
+    /// Those are `skills.global_dirs`, or else what a project would use. They
+    /// take the skills of the tools the global config selects and mise's own
+    /// skill, `mise`.
     #[usage(long, short, conflicts = "dir")]
     global: bool,
 

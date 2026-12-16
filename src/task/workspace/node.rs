@@ -635,7 +635,36 @@ fn package_node<'a>(
     lockfile: &'a PnpmLockfile,
     key: &str,
 ) -> (Option<&'a Value>, Option<&'a Value>) {
-    (lockfile.packages.get(key), lockfile.snapshots.get(key))
+    (package_metadata(lockfile, key), lockfile.snapshots.get(key))
+}
+
+/// The `packages` entry behind a package or snapshot key. pnpm v9 appends the
+/// resolved peers to snapshot keys (`foo@1.0.0(react@18.0.0)`) but keeps the
+/// integrity hash and other metadata under `foo@1.0.0`. Older lockfiles keep the
+/// suffix in `packages` too, so the exact key comes first.
+fn package_metadata<'a>(lockfile: &'a PnpmLockfile, mut key: &str) -> Option<&'a Value> {
+    loop {
+        if let Some(metadata) = lockfile.packages.get(key) {
+            return Some(metadata);
+        }
+        key = strip_trailing_group(key)?;
+    }
+}
+
+/// `key` without its last parenthesized group, which may itself nest groups.
+fn strip_trailing_group(key: &str) -> Option<&str> {
+    let mut depth = 0_usize;
+    for (index, byte) in key.bytes().enumerate().rev() {
+        match byte {
+            b')' => depth += 1,
+            b'(' => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+        if depth == 0 {
+            return (byte == b'(').then(|| &key[..index]);
+        }
+    }
+    None
 }
 
 fn reachable_packages(
@@ -1329,6 +1358,49 @@ snapshots:
             affected_from_pnpm_lockfile(&graph, before, &after),
             BTreeSet::from([ProjectId::new("node", "app").unwrap()])
         );
+    }
+
+    #[test]
+    fn pnpm_lockfile_changes_include_metadata_of_peer_qualified_snapshots() {
+        let temp = tempdir().unwrap();
+        let graph = pnpm_graph(temp.path());
+        // pnpm v9 keeps `resolution` under `name@version`, while the importer and
+        // the snapshot carry the peer suffix. A local path may contain
+        // parentheses of its own, which are not part of that suffix.
+        let before = r#"
+lockfileVersion: '9.0'
+importers:
+  packages/app:
+    dependencies:
+      foo: {specifier: 1.0.0, version: 1.0.0(peer@1.0.0(other@1.0.0))(more@1.0.0)}
+  packages/lib:
+    dependencies:
+      bar: {specifier: 1.0.0, version: 1.0.0}
+packages:
+  foo@1.0.0:
+    resolution: {integrity: sha512-oldFoo}
+  bar@1.0.0:
+    resolution: {integrity: sha512-oldBar}
+  local@file:vendor/(group)/local:
+    resolution: {type: directory, directory: vendor/old}
+snapshots:
+  foo@1.0.0(peer@1.0.0(other@1.0.0))(more@1.0.0): {}
+  bar@1.0.0:
+    dependencies:
+      local: local@file:vendor/(group)/local(peer@1.0.0)
+  local@file:vendor/(group)/local(peer@1.0.0): {}
+"#;
+
+        for (old, new, project) in [
+            ("sha512-oldFoo", "sha512-newFoo", "app"),
+            ("vendor/old", "vendor/new", "lib"),
+        ] {
+            assert_eq!(
+                affected_from_pnpm_lockfile(&graph, before, &before.replace(old, new)),
+                BTreeSet::from([ProjectId::new("node", project).unwrap()]),
+                "{old}"
+            );
+        }
     }
 
     #[test]
