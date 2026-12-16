@@ -7,15 +7,17 @@ import actions
 import images
 
 
-def edits(provider):
+def edits(provider, deferred=None):
     if provider == "actions":
         return actions.updates()
-    return images.updates(datetime.now(timezone.utc) - timedelta(days=7))
+    return images.updates(datetime.now(timezone.utc) - timedelta(days=7), deferred)
 
 
-def plan():
+def plan(deferred=None):
     return {
-        key: [] for provider in ("actions", "docker") for key, *_ in edits(provider)
+        key: []
+        for provider in ("actions", "docker")
+        for key, *_ in edits(provider, deferred)
     }
 
 

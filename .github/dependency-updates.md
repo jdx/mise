@@ -38,7 +38,8 @@ The weekly scope includes CI. Preview just these updates with
 `mise run deps:updates --scope ci`. Use the repository's jactionlint,
 `gh-actions-lock@0.5.1` and an authenticated GitHub CLI. The perf runner's
 publication time requires package read access. An unknown date holds that
-image back.
+image back. The separate `docker-perf-runner` group changes the image,
+baseline note and runner identifier together.
 
 jactionlint resolves releases and checks existing SHA pins. Leave
 `taiki-e/install-action` and the untagged link-discussions commit alone.

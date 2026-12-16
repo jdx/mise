@@ -304,12 +304,12 @@ def refresh(provider, key, names):
                 raise ValueError("aube@latest must resolve to the embedded version")
 
 
-def plan(scope):
+def plan(scope, deferred=None):
     result = {}
     if scope in ("ci", "all", "weekly"):
         import ci
 
-        result.update(ci.plan())
+        result.update(ci.plan(deferred))
         if scope == "ci":
             return result
     if scope in ("weekly", "all"):

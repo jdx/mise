@@ -77,5 +77,13 @@ class CI(unittest.TestCase):
         text = f"  TAK_RUNNER: test-img{OLD[7:15]}\n  image: ghcr.io/jdx/perf-runner:jdx-perf-v1@{OLD}\n    echo 'image: ghcr.io/jdx/perf-runner@{OLD}'\n"
         changes = list(images.changes(text, NOW))
         self.assertEqual(len(changes), 3)
+        self.assertEqual({key for key, _, _ in changes}, {"docker-perf-runner"})
         self.assertEqual(sum(v.endswith(NEW) for _, _, v in changes), 2)
         self.assertIn(NEW[7:15], [v for _, _, v in changes])
+
+    @patch.object(images, "resolve", return_value=None)
+    def test_held_image_is_deferred(self, _):
+        text = f"  image: ghcr.io/jdx/perf-runner:jdx-perf-v1@{OLD}\n"
+        deferred = set()
+        self.assertEqual(list(images.changes(text, NOW, deferred)), [])
+        self.assertEqual(deferred, {"docker-perf-runner"})
