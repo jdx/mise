@@ -125,6 +125,24 @@ class Policy(unittest.TestCase):
             ("upgrade", "--no-global", "--no-prune", "--bump", "node"),
         )
 
+    @patch.object(policy, "run")
+    def test_perf_fixture_keeps_exact_pin_on_current_node_major(self, run):
+        major = policy.read("benchmarks/perf-fixture/mise.toml")["tools"][
+            "node"
+        ].partition(".")[0]
+        policy.tools("benchmark-perf")
+        self.assertIn("node@" + major, run.call_args.args)
+        self.assertIn("--pin", run.call_args.args)
+        self.assertNotIn("node", run.call_args.args)
+        run.reset_mock()
+        run.return_value = major + ".999.0"
+        policy.tools("benchmark-perf-breaking-node")
+        self.assertEqual(run.call_count, 1)
+        run.return_value = "99.1.0"
+        policy.tools("benchmark-perf-breaking-node")
+        self.assertIn("node@99.1.0", run.call_args.args)
+        self.assertIn("--pin", run.call_args.args)
+
     def test_restore_aube_group_on_tool_mismatch(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory
