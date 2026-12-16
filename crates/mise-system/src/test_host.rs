@@ -146,6 +146,14 @@ struct TestConfig {
     config_files: ConfigMap,
 }
 
+/// A config of one file at `path` with `body`, for tests of code that reads a whole config.
+pub(crate) fn config_with_file(path: &Path, body: &str) -> Arc<dyn BootstrapConfig> {
+    let file: Arc<dyn ConfigFileView> = Arc::new(DeclaredFile::parse(body, path).unwrap());
+    let mut config_files = ConfigMap::default();
+    config_files.insert(path.to_path_buf(), file);
+    Arc::new(TestConfig { config_files })
+}
+
 static EMPTY_CONTEXT: LazyLock<tera::Context> = LazyLock::new(tera::Context::new);
 static NO_VARS: LazyLock<IndexSet<String>> = LazyLock::new(IndexSet::new);
 

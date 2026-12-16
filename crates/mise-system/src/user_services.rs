@@ -323,16 +323,25 @@ pub fn requests_from_config(config: &Config) -> Result<Vec<UserServiceRequest>> 
     if requests.is_empty() {
         return Ok(requests);
     }
-    let units = crate::systemd_from_config(config);
-    let agents = crate::launchd_from_config(config);
+    // Names as declared, not the requests built from them: an entry that fails
+    // validation is skipped with a warning, but its unit or plist may already be
+    // installed, and a service of the same name must not take it over.
+    let mut units = std::collections::HashSet::new();
+    let mut agents = std::collections::HashSet::new();
+    for cf in config.config_files().values() {
+        if let Some(sys) = cf.bootstrap_config() {
+            units.extend(sys.linux.systemd.units.into_keys());
+            agents.extend(sys.macos.launchd.agents.into_keys());
+        }
+    }
     for request in &requests {
-        if units.iter().any(|unit| unit.name == request.name) {
+        if units.contains(&request.name) {
             bail!(
                 "user service '{}' is also declared in [bootstrap.linux.systemd.units]; declare it once",
                 request.name
             );
         }
-        if agents.iter().any(|agent| agent.name == request.name) {
+        if agents.contains(&request.name) {
             bail!(
                 "user service '{}' is also declared in [bootstrap.macos.launchd.agents]; declare it once",
                 request.name
@@ -915,6 +924,33 @@ async fn remove_installed(name: &str, dry_run: bool) -> Result<bool> {
 mod tests {
     use super::*;
     use crate::services_common::ServiceScope;
+
+    /// A launchd agent that fails validation is skipped, but its plist may be
+    /// installed: a user service of the same name must still be refused.
+    #[test]
+    fn a_service_cannot_take_the_name_of_an_invalid_agent() {
+        let config = crate::test_host::config_with_file(
+            Path::new("/project/mise.toml"),
+            r#"
+            [bootstrap.services.watch]
+            scope = "user"
+            command = "/bin/watch"
+
+            [bootstrap.macos.launchd.agents.watch]
+            program = "/bin/watch"
+            keep_alive = true
+            keep_alive_path_state = { "/tmp/active" = true }
+            "#,
+        );
+        assert!(crate::launchd_from_config(config.as_ref()).is_empty());
+        let err = requests_from_config(config.as_ref())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("also declared in [bootstrap.macos.launchd.agents]"),
+            "{err}"
+        );
+    }
 
     fn user_config(command: &str) -> ServiceTomlConfig {
         ServiceTomlConfig {

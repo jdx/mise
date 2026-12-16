@@ -161,7 +161,9 @@ launchd starts the watcher when the file appears and starts it again whenever it
 exits while the file is still there. Once the file is gone, the watcher stays
 stopped after it exits. With `keep_alive_on_failure = true` as well, the job is
 also restarted after a failure; launchd keeps it running while either condition
-holds. The paths are table keys, which mise does not render as templates.
+holds. The paths are table keys, which mise does not render as templates,
+except in a copy made by a [`[bootstrap.repeat]`](/bootstrap/repeat.html) block,
+which renders every key.
 
 ## Set the agent's priority
 

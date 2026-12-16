@@ -819,8 +819,9 @@ fn canonical_process_type(value: &str, job: &str) -> Result<String> {
 }
 
 fn expand_path_string(path: &str) -> String {
+    // `~/` goes through `replace_path`, which uses the same home
     if path == "~" {
-        return mise_util::dirs::HOME.to_string_lossy().to_string();
+        return mise_util::dirs::TILDE_HOME.to_string_lossy().to_string();
     }
     mise_util::file::replace_path(PathBuf::from(path).as_path())
         .to_string_lossy()
