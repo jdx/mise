@@ -72,6 +72,6 @@ FROM build
 FROM scratch
 FROM ignored.example.invalid/alpine:latest
 DOCKER
-assert "mise deps upgrade docker --dry-run --json --exclude-path ignored" "[]"
+assert "mise deps upgrade docker --dry-run --json --exclude-path ./ignored" "[]"
 assert "mise deps upgrade docker --dry-run --json --exclude-package alpine" "[]"
 assert_fail_contains "mise deps upgrade github-actions --exclude-path tests" "requires docker"
