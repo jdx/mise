@@ -273,6 +273,8 @@ export const values: Record<string, string> = {
 
   // ---------------------------------------------------------------- project services
   "deps.yarn.upgrade.files": '["package.json", "yarn.lock"]',
+  "deps.yarn.upgrade.plan": '"python3 $MISE_DEPS_ROOT/scripts/yarn.py plan"',
+  "deps.yarn.upgrade.apply": '"python3 $MISE_DEPS_ROOT/scripts/yarn.py apply"',
   "deps.yarn.upgrade.run": '"yarn upgrade"',
   "deps.yarn.run": '"yarn install --immutable"',
   "deps.yarn.sources": '["package.json", "yarn.lock"]',

@@ -9863,21 +9863,21 @@ Limit updates to releases older than a duration (7d) or published by a date (202
 Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against crates.io and retries young releases with cargo update \-\-precise.
 .TP
 \fB\-\-bump\fR
-Raise simple Cargo or npm requirements to the latest stable release
+Raise requirements with Cargo, npm or a configured planner
 
 Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and complex ranges.
 .TP
 \fB\-\-package\fR \fI<NAME>\fR
-Select a direct dependency for \-\-bump or a Cargo lockfile package (repeatable)
+Select a package for a planner, \-\-bump or a Cargo lockfile update (repeatable)
 .TP
 \fB\-\-age\-exclude\fR \fI<NAME>\fR
 Exempt a crates.io package from \-\-minimum\-release\-age (repeatable)
 .TP
 \fB\-\-json\fR
-Print the proposed requirement changes as JSON with \-\-bump \-\-dry\-run
+Print proposed changes with \-\-dry\-run for a planner or \-\-bump
 .TP
 \fB\-n, \-\-dry\-run\fR
-List the commands without running them
+Preview changes from planners and print other commands without running them
 .TP
 \fB\-h, \-\-help\fR
 Print help

@@ -1,5 +1,9 @@
 //! Project-defined upgrades operate on copies. Only the declared files
 //! participate in a PR, even if a package manager also creates a cache.
+mod protocol;
+
+use mise_config::deps::DepsUpgradeDecl;
+pub(super) use protocol::Selection;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
@@ -14,7 +18,17 @@ pub(in crate::cli) struct Provider {
     pub files: Vec<PathBuf>,
     name: String,
     cutoff: Option<Timestamp>,
-    pub(super) command: DepsCommand,
+    action: Action,
+    pub(super) selection: Selection,
+}
+
+#[derive(Debug)]
+enum Action {
+    Refresh(DepsCommand),
+    Structured {
+        plan: DepsCommand,
+        apply: DepsCommand,
+    },
 }
 
 pub(super) async fn discover(
@@ -65,14 +79,27 @@ pub(super) async fn discover(
         if matches!(name.as_str(), "cargo" | "npm" | "uv") {
             bail!("cannot override the built-in {name} upgrade provider");
         }
-        if cutoff.is_some() {
-            bail!("{name} upgrade.run cannot enforce --minimum-release-age");
-        }
-        if decl.files.is_empty() {
+        let command = |script: &str| DepsCommand::upgrade(script, &root);
+        let (paths, action) = match decl {
+            DepsUpgradeDecl::Run { files, run } => {
+                if cutoff.is_some() {
+                    bail!("{name} upgrade.run cannot enforce --minimum-release-age");
+                }
+                (files, Action::Refresh(command(&run)?))
+            }
+            DepsUpgradeDecl::Scripts { files, plan, apply } => (
+                files,
+                Action::Structured {
+                    plan: command(&plan)?,
+                    apply: command(&apply)?,
+                },
+            ),
+        };
+        if paths.is_empty() {
             bail!("deps.{name}.upgrade.files must list at least one project file");
         }
         let mut files = Vec::new();
-        for file in decl.files {
+        for file in paths {
             let relative = Path::new(&file);
             if !relative.components().all(|part| match part {
                 Component::Normal(name) => !name.eq_ignore_ascii_case(".git"),
@@ -94,7 +121,8 @@ pub(super) async fn discover(
             files,
             name,
             cutoff,
-            command: DepsCommand::upgrade(&decl.run, &root)?,
+            action,
+            selection: Selection::default(),
         });
     }
     Ok(providers)
@@ -133,7 +161,10 @@ impl Provider {
         if self.files != next.files {
             bail!("upgrade inputs changed for {}", self.name);
         }
-        Ok(next)
+        Ok(Self {
+            selection: self.selection.clone(),
+            ..next
+        })
     }
 
     // A custom JavaScript manager can explicitly own the same manifest
@@ -145,10 +176,18 @@ impl Provider {
                 .all(|path| dunce::canonicalize(path).is_ok_and(|path| self.files.contains(&path)))
     }
 
+    pub(super) fn refresh(&self) -> Option<&DepsCommand> {
+        match &self.action {
+            Action::Refresh(cmd) => Some(cmd),
+            Action::Structured { .. } => None,
+        }
+    }
+
     pub(super) fn run(
         &self,
         env: &BTreeMap<String, String>,
         remove: &BTreeSet<String>,
+        dry_run: bool,
     ) -> Result<()> {
         let temp = super::private_tempdir()?;
         let work = dunce::canonicalize(temp.path())?;
@@ -163,16 +202,31 @@ impl Provider {
             std::fs::set_permissions(&copy, path.metadata()?.permissions())?;
             edits.insert(path.clone(), (before, String::new()));
         }
-        let mut cmd = self.command.clone();
-        cmd.cwd = Some(work.clone());
-        cmd.env.insert(
+        let mut env = env.clone();
+        env.insert(
             "MISE_DEPS_ROOT".into(),
             self.root
                 .to_str()
                 .ok_or_else(|| eyre::eyre!("project path is not UTF-8"))?
                 .into(),
         );
-        DepsEngine::execute_command(&cmd, env, remove, None, None, None)?;
+        match &self.action {
+            Action::Refresh(command) => {
+                let mut cmd = command.clone();
+                cmd.cwd = Some(work.clone());
+                DepsEngine::execute_command(&cmd, &env, remove, None, None, None)?;
+            }
+            Action::Structured { plan, apply } => {
+                let runner = protocol::Runner {
+                    work: &work,
+                    env: &env,
+                    remove,
+                };
+                if !runner.run(self, plan, apply, dry_run)? {
+                    return Ok(());
+                }
+            }
+        }
         for (path, (_, after)) in &mut edits {
             let copy = work.join(path.strip_prefix(&self.root)?);
             check_file(&work, &copy)?;
