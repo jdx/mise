@@ -228,6 +228,8 @@ is `success` or `failure`.
 - `bootstrap.macos.launchd.agents.<key>.run_at_load` (`boolean`): write RunAtLoad. Default: `false`.
 - `bootstrap.macos.launchd.agents.<key>.keep_alive` (`boolean`): write KeepAlive. Default: `false`.
 - `bootstrap.macos.launchd.agents.<key>.keep_alive_on_failure` (`boolean`): write KeepAlive = { SuccessfulExit = false }, so launchd relaunches the job only after a failure; cannot be combined with keep_alive. Default: `false`.
+- `bootstrap.macos.launchd.agents.<key>.keep_alive_path_state` (`table`): write KeepAlive = { PathState = { ... } }, keyed by absolute path (`~` and `~/` are expanded): `true` keeps the job running while the path exists, `false` while it does not; cannot be combined with keep_alive.
+- `bootstrap.macos.launchd.agents.<key>.keep_alive_path_state.<key>` (`boolean`): true to keep the job running while this path exists, false while it does not.
 - `bootstrap.macos.launchd.agents.<key>.start_interval` (`integer`): write StartInterval in seconds.
 - `bootstrap.macos.launchd.agents.<key>.throttle_interval` (`integer`): write ThrottleInterval in seconds.
 - `bootstrap.macos.launchd.agents.<key>.nice` (`integer`): write Nice, the niceness of the process, from -20 to 20.
@@ -274,6 +276,8 @@ is `success` or `failure`.
 - `bootstrap.macos.launchd.daemons.<name>.run_at_load` (`boolean`): write RunAtLoad. Default: `false`.
 - `bootstrap.macos.launchd.daemons.<name>.keep_alive` (`boolean`): write KeepAlive. Default: `false`.
 - `bootstrap.macos.launchd.daemons.<name>.keep_alive_on_failure` (`boolean`): write KeepAlive = { SuccessfulExit = false }, so launchd relaunches the job only after a failure; cannot be combined with keep_alive. Default: `false`.
+- `bootstrap.macos.launchd.daemons.<name>.keep_alive_path_state` (`table`): write KeepAlive = { PathState = { ... } }, keyed by absolute path (`~` is not expanded for a daemon): `true` keeps the job running while the path exists, `false` while it does not; cannot be combined with keep_alive.
+- `bootstrap.macos.launchd.daemons.<name>.keep_alive_path_state.<key>` (`boolean`): true to keep the job running while this path exists, false while it does not.
 - `bootstrap.macos.launchd.daemons.<name>.start_interval` (`integer`): write StartInterval in seconds.
 - `bootstrap.macos.launchd.daemons.<name>.throttle_interval` (`integer`): write ThrottleInterval in seconds.
 - `bootstrap.macos.launchd.daemons.<name>.nice` (`integer`): write Nice, the niceness of the process, from -20 to 20.
@@ -282,7 +286,7 @@ is `success` or `failure`.
 - `bootstrap.macos.launchd.daemons.<name>.abandon_process_group` (`boolean`): write AbandonProcessGroup, so processes the job started in the background keep running after it exits instead of being killed with its process group. Default: `false`.
 - `bootstrap.macos.launchd.daemons.<name>.start_calendar_interval` (`table | table[]`): write one or more StartCalendarInterval schedules. Same keys as `bootstrap.macos.launchd.agents.<key>.start_calendar_interval`.
 - `bootstrap.macos.launchd.daemons.<name>.start_on_mount` (`boolean`): write StartOnMount, so launchd starts the job every time a filesystem is mounted. Default: `false`.
-- `bootstrap.macos.launchd.daemons.<name>.queue_directories` (`string[]`): write QueueDirectories (absolute paths; `~` and `~/` are expanded).
+- `bootstrap.macos.launchd.daemons.<name>.queue_directories` (`string[]`): write QueueDirectories (absolute paths; `~` is not expanded for a daemon).
 - `bootstrap.macos.launchd.daemons.<name>.launch_events` (`table`): write LaunchEvents, keyed by event stream, then event name, with launchd's case-sensitive property names.
 - `bootstrap.macos.launchd.daemons.<name>.launch_events.<key>` (`table`)
 - `bootstrap.macos.launchd.daemons.<name>.launch_events.<key>.<key>` (`table`)
