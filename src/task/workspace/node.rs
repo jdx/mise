@@ -707,7 +707,9 @@ fn resolve_package_keys(
     version: &str,
     available: &BTreeSet<String>,
 ) -> Result<Vec<String>> {
-    if ["link:", "workspace:", "file:"]
+    // A linked directory's dependencies are not in this lockfile. A `file:`
+    // one has a snapshot like any other package, so it is followed below.
+    if ["link:", "workspace:"]
         .iter()
         .any(|prefix| version.starts_with(prefix))
     {
@@ -1376,6 +1378,36 @@ importers:
         assert_eq!(
             affected_from_pnpm_lockfile(&graph, "not: [valid", before),
             graph.projects().map(|project| project.id.clone()).collect()
+        );
+    }
+
+    #[test]
+    fn pnpm_lockfile_changes_follow_file_dependencies() {
+        let temp = tempdir().unwrap();
+        let graph = pnpm_graph(temp.path());
+        let before = r#"
+lockfileVersion: '9.0'
+importers:
+  packages/app:
+    dependencies:
+      local: {specifier: file:../../vendor/local, version: file:vendor/local}
+  packages/lib: {}
+packages:
+  local@file:vendor/local: {}
+  transitive@1.0.0: {}
+snapshots:
+  local@file:vendor/local:
+    dependencies:
+      transitive: 1.0.0
+  transitive@1.0.0: {}
+"#;
+        let after = before
+            .replace("transitive: 1.0.0", "transitive: 2.0.0")
+            .replace("transitive@1.0.0", "transitive@2.0.0");
+
+        assert_eq!(
+            affected_from_pnpm_lockfile(&graph, before, &after),
+            BTreeSet::from([ProjectId::new("node", "app").unwrap()])
         );
     }
 
