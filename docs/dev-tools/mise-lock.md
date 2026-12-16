@@ -852,7 +852,7 @@ off.
 [tools."github:BurntSushi/ripgrep"."platforms.linux-x64"]
 checksum = "sha256:4cf9f2741e6c465ffdb7c26f38056a59e2a2544b51f7cc128ef28337eeae4d8e"
 url = "https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-unknown-linux-musl.tar.gz"
-tree = "v1-sha256:79316bc21d389bdf2a257d0077f189a303c0a648cbcc9bd0c80ec8ff03899444"
+tree = "v1-sha256:a5146671af4f3bf736d28174a8282fec0b798a61e36f0fae3c2d69e134eb4717"
 ```
 
 <!-- cli: skip -->
