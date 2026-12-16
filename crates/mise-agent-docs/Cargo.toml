@@ -17,3 +17,8 @@ path = "src/main.rs"
 [dependencies]
 regex = "1"
 toml = "1"
+
+# Used by the files under build/agent_docs, which this crate includes by path
+# and cargo-machete does not scan.
+[package.metadata.cargo-machete]
+ignored = ["regex", "toml"]
