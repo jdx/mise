@@ -295,19 +295,47 @@ fn uv_paths(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
             .unwrap_or_else(|| std::slice::from_ref(value));
         for source in entries {
             if let Some(path) = source.get("path").and_then(Value::as_str) {
-                let path = dir.join(path);
-                if path.is_file() {
-                    files.push(path);
-                } else {
-                    files.extend(
-                        ["pyproject.toml", "setup.py", "setup.cfg"]
-                            .map(|name| path.join(name))
-                            .into_iter()
-                            .filter(|file| file.is_file()),
-                    );
-                }
+                uv_local_source(dir.join(path), files);
             }
         }
     }
+    // PEP 508 direct references can bypass [tool.uv.sources] entirely.
+    let project = doc.get("project");
+    let requirements = project
+        .and_then(|p| p.get("dependencies"))
+        .into_iter()
+        .chain(values(project.and_then(|p| p.get("optional-dependencies"))))
+        .chain(values(doc.get("dependency-groups")))
+        .chain(doc.get("build-system").and_then(|b| b.get("requires")));
+    for requirement in requirements
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        if let Some((_, spec)) = requirement.split_once('@')
+            && let Some(reference) = spec.split_whitespace().next()
+            && reference
+                .get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+        {
+            let path = url::Url::parse(reference)?
+                .to_file_path()
+                .map_err(|_| eyre::eyre!("invalid local uv dependency in {}", path.display()))?;
+            uv_local_source(path, files);
+        }
+    }
     Ok(())
+}
+
+fn uv_local_source(path: PathBuf, files: &mut Vec<PathBuf>) {
+    if path.is_file() {
+        files.push(path);
+    } else {
+        files.extend(
+            ["pyproject.toml", "setup.py", "setup.cfg"]
+                .map(|name| path.join(name))
+                .into_iter()
+                .filter(|file| file.is_file()),
+        );
+    }
 }

@@ -257,8 +257,9 @@ mkdir bin
 export PATH="$PWD/bin:$PATH"
 cat >bin/cargo <<'SH'
 #!/bin/sh
-[ -z "$GITHUB_TOKEN$MISE_GITHUB_TOKEN$GH_TOKEN$CUSTOM_OAUTH" ] || exit 1
+[ -z "$GITHUB_TOKEN$MISE_GITHUB_TOKEN$GH_TOKEN$CUSTOM_OAUTH$__MISE_DIFF$__MISE_SESSION" ] || exit 1
 if [ "$1" = locate-project ]; then echo "$PWD/Cargo.toml"; exit; fi
+if [ -n "$EDIT_TEST" ]; then echo '# changed' >>bin/cargo; fi
 if [ -n "$MOVE_HEAD" ]; then git commit --allow-empty -qm unrelated; fi
 echo updated >Cargo.lock
 echo unrelated >manager-output
@@ -268,6 +269,7 @@ if [ -n "$EDIT_MODULE" ]; then
   exit 1
 fi
 if [ -n "$FAIL_UPDATE" ]; then exit 1; fi
+if [ -n "$EDIT_INCLUDE" ]; then git config --file .git/extra.conf remote.origin.pushurl "$PWD/../elsewhere.git"; fi
 if [ -n "$REDIRECT" ]; then git remote set-url --push origin "$PWD/../elsewhere.git"; fi
 if [ -n "$EDIT_MANIFEST" ]; then echo edit >>Cargo.toml; fi
 SH
@@ -278,7 +280,9 @@ cat >>mise.toml <<'EOF_TASK'
 [tasks.no-token]
 env.GH_TOKEN = "from-task-config"
 env.CUSTOM_OAUTH = "from-task-config"
-run = 'test -z "$GITHUB_TOKEN$MISE_GITHUB_TOKEN$GH_TOKEN$CUSTOM_OAUTH"'
+run = 'test -z "$GITHUB_TOKEN$MISE_GITHUB_TOKEN$GH_TOKEN$CUSTOM_OAUTH" && test "$__MISE_DIFF" != x'
+[tasks.edits-git]
+run = "mkdir -p .mise/conf.d && touch .mise/conf.d/verify.toml && git config test.upgrade changed"
 [tasks.edits-cargo]
 run = "echo edit >>Cargo.lock"
 EOF_TASK
@@ -293,7 +297,13 @@ assert_fail_contains "EDIT_MANIFEST=1 mise upgrade --deps --pr" "Cargo.toml chan
 assert_fail_contains "mise upgrade --deps --pr --pr-verify edits-cargo" "changed Cargo.lock"
 assert_empty "git status --porcelain"
 assert "wc -l <$API_LOG" "$lines_before"
-assert_contains "MISE_GITHUB_OAUTH_EXPORT_ENV=CUSTOM_OAUTH CUSTOM_OAUTH=test-token GH_TOKEN=test-token mise upgrade --deps --pr --pr-verify no-token" "https://github.example/acme/app/pull/1"
+assert_fail_contains "EDIT_TEST=1 mise upgrade --deps --pr --pr-verify no-token" "bin/cargo changed outside the upgrade commit"
+assert_empty "git status --porcelain"
+# Publication must not execute a checkout hook with the GitHub token.
+mkdir -p .git/hooks
+printf '#!/bin/sh\nexit 1\n' >.git/hooks/pre-push
+chmod +x .git/hooks/pre-push
+assert_contains "__MISE_DIFF=x MISE_GITHUB_OAUTH_EXPORT_ENV=CUSTOM_OAUTH CUSTOM_OAUTH=test-token GH_TOKEN=test-token mise upgrade --deps --pr --pr-verify no-token" "https://github.example/acme/app/pull/1"
 assert "git -C $REMOTE show mise/upgrade:Cargo.lock" "updated"
 assert "git -C $REMOTE diff --name-only mise/upgrade^ mise/upgrade" "Cargo.lock"
 assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "Update project dependencies"
@@ -303,7 +313,14 @@ assert "git -C $REMOTE rev-parse mise/upgrade" "$published"
 assert "git log -1 --format=%s" "unrelated"
 git restore Cargo.lock
 rm manager-output
+assert_fail_contains "mise upgrade --deps --pr --pr-verify edits-git" "Git configuration changed"
+assert_fail "test -e .mise/conf.d/verify.toml"
+assert_fail "git config --get test.upgrade"
 original_push=$(git remote get-url --push origin)
+git config include.path extra.conf
+git config --file .git/extra.conf test.included yes
+assert_fail_contains "EDIT_INCLUDE=1 mise upgrade --deps --pr" "Git configuration changed"
+assert "git remote get-url --push origin" "$original_push"
 assert_fail_contains "REDIRECT=1 mise upgrade --deps --pr" "Git configuration changed"
 assert "git remote get-url --push origin" "$original_push"
 assert "cat Cargo.lock" "old"
@@ -313,7 +330,7 @@ assert_empty "git status --porcelain"
 git checkout -q main -- mise.toml mise.lock
 cat >bin/uv <<'SH'
 #!/bin/sh
-[ -z "$GITHUB_TOKEN$MISE_GITHUB_TOKEN$GH_TOKEN$CUSTOM_OAUTH" ] || exit 1
+[ -z "$GITHUB_TOKEN$MISE_GITHUB_TOKEN$GH_TOKEN$CUSTOM_OAUTH$__MISE_DIFF$__MISE_SESSION" ] || exit 1
 if [ "$1" = workspace ]; then pwd; exit; fi
 echo updated >uv.lock
 SH
@@ -380,10 +397,25 @@ git add lib/pyproject.toml
 git commit -qm "add a legacy uv source"
 assert_fail_contains "mise --cd subproject upgrade --deps --pr" "legacy/setup.py"
 assert_fail_contains "mise --cd subproject upgrade --deps --pr" "legacy/setup.cfg"
-git add nested legacy
+mkdir direct
+touch direct/pyproject.toml
+printf '\n[project.optional-dependencies]\nextra=["direct @ file://%s/direct"]\n' "$PWD" >>lib/pyproject.toml
+git add lib/pyproject.toml
+git commit -qm "add direct local dependency"
+assert_fail_contains "mise --cd subproject upgrade --deps --pr" "direct/pyproject.toml"
+git add nested legacy direct
 git commit -qm "track nested manifests"
 echo '[patch.crates-io]' >../cargo-home/config.toml
 assert_fail_contains "CARGO_HOME=$PWD/../cargo-home mise --cd subproject upgrade --deps --pr" "Cargo resolution override"
+touch ../uv-config.toml
+assert_fail_contains "UV_CONFIG_FILE=$PWD/../uv-config.toml mise --cd subproject upgrade --deps --pr" "UV_CONFIG_FILE"
+mkdir -p ../other-home/.cargo
+cp ../cargo-home/config.toml ../other-home/.cargo/
+printf '\n[env]\nHOME = "%s/../other-home"\n' "$PWD" >>mise.toml
+git commit -qam "use a project-selected home"
+assert_fail_contains "env -u CARGO_HOME mise --cd subproject upgrade --deps --pr" "Cargo resolution override"
+git restore --source=HEAD^ mise.toml
+git commit -qam "restore home"
 mkdir local-cargo .cargo
 echo local-cargo/ >>.git/info/exclude
 cp ../cargo-home/config.toml local-cargo/

@@ -303,7 +303,7 @@ where
     }
     let root =
         crate::git::Git::get_root().wrap_err("`mise upgrade --pr` runs in a git repository")?;
-    let git = GitRepo::new(root);
+    let git = GitRepo::new(root, !opts.locks.is_empty())?;
     let base = match opts.base.clone() {
         Some(base) => base,
         None => git.current_branch()?.ok_or_else(|| {
@@ -376,7 +376,7 @@ where
                 {
                     let root = git.root.join(dir);
                     if root.join(".git").exists() && !submodules.contains_key(&root) {
-                        let module = GitRepo::new(root.clone());
+                        let module = GitRepo::new(root.clone(), true)?;
                         let head = module.git(&["rev-parse", "--verify", "HEAD"])?;
                         submodules.insert(root, head);
                     }
@@ -411,16 +411,11 @@ where
                 .join("\n")
         );
     }
-    let mut git_configs = Vec::new();
-    if !opts.locks.is_empty() {
-        for name in ["config", "config.worktree"] {
-            let path = git.root.join(git.git(&["rev-parse", "--git-path", name])?);
-            if path.is_symlink() {
-                bail!("expected a regular Git config at {}", path.display());
-            }
-            git_configs.push(path);
-        }
-    }
+    let git_configs = if opts.locks.is_empty() {
+        BTreeSet::new()
+    } else {
+        git.config_files()?
+    };
     let start = Start {
         git_configs: SavedFiles::read(git_configs, [])?,
         head,
@@ -442,11 +437,15 @@ where
     let target = Target { branch, base };
     let result = publish(&opts, &git, &repo, &target, &start, run).await;
     // A failed resolver must not leave a new push URL for the next git command.
-    start.git_configs.restore()?;
-    // Do not reset or overwrite a different checkout if a subprocess switched it.
-    git.check_head(&start.head)?;
-    // The checkout is left as it was whether or not a pull request was opened.
-    // Each step is tried, and every failure reported.
+    let config_result = start.git_configs.restore();
+    // Don't invoke git with a broken config, or reset a different checkout.
+    // Report independent restoration errors alongside the publication result.
+    let head_result = if config_result.is_ok() {
+        git.check_head(&start.head)
+    } else {
+        Ok(())
+    };
+    let restore_git = config_result.is_ok() && head_result.is_ok();
     // The initial status check used --ignore-submodules=none, so every
     // initialized submodule started clean, including untracked files.
     // Restore nested worktrees first; checking out a gitlink alone leaves
@@ -454,11 +453,12 @@ where
     let failures = submodules
         .into_iter()
         .rev()
+        .filter(|_| restore_git)
         .map(|(root, head)| {
             if !root.join(".git").exists() || canonical(&root) != root {
                 bail!("submodule checkout changed: {}", root.display());
             }
-            let module = GitRepo::new(root);
+            let module = GitRepo::new(root, true)?;
             module.check_head(&head)?;
             if !module.changed_paths()?.is_empty() {
                 module.restore(&BTreeMap::new())?;
@@ -468,11 +468,10 @@ where
         .collect_vec();
     let failures = failures
         .into_iter()
-        .chain([
-            git.restore(&status_before),
-            start.saved.restore(),
-            start.untracked.restore(),
-        ])
+        .chain(restore_git.then(|| git.restore(&status_before)))
+        .chain(head_result.is_ok().then(|| start.saved.restore()))
+        .chain(head_result.is_ok().then(|| start.untracked.restore()))
+        .chain([config_result, head_result])
         .filter_map(Result::err)
         .map(|err| format!("{err:#}"))
         .collect_vec();
@@ -741,6 +740,19 @@ where
     let commit = git.commit_paths(&start.head, &files, &message)?;
 
     if let Some(task) = &opts.verify {
+        // A resolver must not be able to replace a tracked test script or
+        // other verification input without including the change in the PR.
+        if !opts.locks.is_empty()
+            && let Some((path, _)) = git
+                .changed_paths()?
+                .into_iter()
+                .find(|(path, untracked)| !untracked && !files.contains(path))
+        {
+            bail!(
+                "{} changed outside the upgrade commit; refusing to verify a different tree",
+                path.display()
+            );
+        }
         info!("verifying the upgrade with `mise run {task}`");
         let committed = files
             .iter()
@@ -791,7 +803,6 @@ where
         let status = verify
             .status()
             .wrap_err_with(|| format!("running `mise run {task}`"))?;
-        start.check_git_config()?;
         // A config fragment the task created, such as an ignored
         // `.mise/conf.d/local.toml`, is mise config too. It is removed again.
         // mise caches what its config patterns match; reset, it looks again.
@@ -807,6 +818,7 @@ where
                 warn!("could not remove {}: {err}", display_path(path));
             }
         }
+        start.check_git_config()?;
         if !status.success() {
             bail!("`mise run {task}` failed, so no pull request was opened");
         }
@@ -1518,11 +1530,15 @@ impl GithubRepo {
 /// The git commands the pull request needs, run in the repository's root.
 struct GitRepo {
     root: PathBuf,
+    hooks: Option<tempfile::TempDir>,
 }
 
 impl GitRepo {
-    fn new(root: PathBuf) -> Self {
-        Self { root }
+    fn new(root: PathBuf, disable_hooks: bool) -> Result<Self> {
+        Ok(Self {
+            root,
+            hooks: disable_hooks.then(tempfile::tempdir).transpose()?,
+        })
     }
 
     fn cmd(&self) -> Command {
@@ -1531,6 +1547,12 @@ impl GitRepo {
         cmd.env("GIT_NO_REPLACE_OBJECTS", "1")
             .arg("-C")
             .arg(&self.root);
+        // Never let the publisher run a hook installed by a resolver.
+        if let Some(hooks) = &self.hooks {
+            let mut path = std::ffi::OsString::from("core.hooksPath=");
+            path.push(hooks.path());
+            cmd.arg("-c").arg(path);
+        }
         cmd
     }
 
@@ -1567,6 +1589,43 @@ impl GitRepo {
         let mut cmd = self.cmd();
         cmd.args(args);
         self.read(cmd, None)
+    }
+
+    /// Include active repository-local Git configuration fragments. A
+    /// system or user config outside the checkout is never ours to rewrite.
+    fn config_files(&self) -> Result<BTreeSet<PathBuf>> {
+        let mut files = BTreeSet::new();
+        for name in ["config", "config.worktree"] {
+            files.insert(
+                self.root
+                    .join(self.git(&["rev-parse", "--git-path", name])?),
+            );
+        }
+        let origins = self.git(&[
+            "config",
+            "--includes",
+            "--show-scope",
+            "--show-origin",
+            "--name-only",
+            "-z",
+            "--list",
+        ])?;
+        let root = canonical(&self.root);
+        for (scope, origin, _) in origins.split_terminator('\0').tuples() {
+            if matches!(scope, "local" | "worktree")
+                && let Some(file) = origin.strip_prefix("file:")
+                && let path = self.root.join(file)
+                && canonical(&path).starts_with(&root)
+            {
+                files.insert(path);
+            }
+        }
+        for path in &files {
+            if path.is_symlink() {
+                bail!("expected a regular Git config at {}", path.display());
+            }
+        }
+        Ok(files)
     }
 
     fn check_head(&self, expected: &str) -> Result<()> {
@@ -1688,11 +1747,7 @@ impl GitRepo {
     fn push(&self, repo: &GithubRepo, commit: &str, branch: &str) -> Result<()> {
         // A package manager or verification task may have changed the remote.
         self.check_push_urls(repo)?;
-        let mut cmd = Command::new("git");
-        crate::git::sanitize_git_command(&mut cmd);
-        cmd.env("GIT_NO_REPLACE_OBJECTS", "1")
-            .arg("-C")
-            .arg(&self.root);
+        let mut cmd = self.cmd();
         // Lets git authenticate with mise's GitHub token when nothing else does.
         // The helper answers only for github.com; an Enterprise Server push
         // uses git's own credentials.

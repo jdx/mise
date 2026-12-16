@@ -232,6 +232,9 @@ const GITHUB_TOKEN_VARS: &[&str] = &[
     "MISE_GITHUB_ENTERPRISE_TOKEN",
     "GH_ENTERPRISE_TOKEN",
     "GITHUB_ENTERPRISE_TOKEN",
+    // Activation can save a token's old value when project env replaces it.
+    "__MISE_DIFF",
+    "__MISE_SESSION",
 ];
 
 pub(in crate::cli) fn github_token_vars() -> BTreeSet<String> {
@@ -268,19 +271,28 @@ pub(in crate::cli) async fn run_updates(
             env.remove(&key);
             remove.insert(key);
         }
+        // Match the effective child environment, including project [env].
+        let child_var = |name: &str| {
+            env.get(name)
+                .map(std::ffi::OsString::from)
+                .or_else(|| std::env::var_os(name).filter(|_| !remove.contains(name)))
+                .filter(|s| !s.is_empty())
+        };
+        if locks.iter().any(|l| l.command.program == "uv") && child_var("UV_CONFIG_FILE").is_some()
+        {
+            bail!("unset UV_CONFIG_FILE before updating uv.lock in a pull request");
+        }
         if let Some(cargo) = locks.iter().find(|l| l.command.program == "cargo") {
             let root = cargo.manifest.parent().expect("absolute manifest path");
-            let home = env
-                .get("CARGO_HOME")
-                .cloned()
-                .or_else(|| {
-                    std::env::var("CARGO_HOME")
-                        .ok()
-                        .filter(|_| !remove.contains("CARGO_HOME"))
-                })
-                .filter(|s| !s.is_empty())
-                .map(|dir| root.join(dir))
-                .unwrap_or_else(|| crate::dirs::HOME.join(".cargo"));
+            let home = if let Some(dir) = child_var("CARGO_HOME") {
+                root.join(dir)
+            } else {
+                let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+                child_var(name)
+                    .map(|dir| root.join(dir))
+                    .unwrap_or_else(|| crate::dirs::HOME.to_path_buf())
+                    .join(".cargo")
+            };
             inputs::check_cargo_config(root, &dunce::canonicalize(repo)?, tracked, &home)?;
         }
     }
