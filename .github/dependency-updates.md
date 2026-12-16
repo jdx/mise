@@ -1,0 +1,33 @@
+# Dependency updates in mise
+
+From the repository root, use a mise build with project dependency upgrades and Python 3.11 or newer. Use Cargo 1.97 or newer for previews and applies. Planning can check Cargo releases against the age cutoff even when you select a non-Cargo group. For a local build, run `mise run build` and export `UPGRADE_MISE="$PWD/target/debug/mise"`.
+
+```sh
+mise run deps:updates
+mise run deps:updates --scope daily
+mise run deps:updates --apply cargo-usage
+mise run deps:updates --apply npm-regular
+python3 -m unittest discover -s scripts/upgrades
+```
+
+The default command lists groups and proposed direct package requirements.
+Tool groups always show an empty list. Applying one can change tool pins in
+`mise.toml`, including the benchmark fixtures. Any empty group can still
+refresh locks. Use `--apply` in a clean
+checkout to write one group. Inspect the diff and run the project's checks
+before merging. The task does not commit, push or merge.
+
+- The daily scope covers aube, usage and the other jdx crates. The aube group
+  also keeps the development tool in sync with the embedded crates.
+- The weekly scope covers the remaining Cargo families, npm and tool projects.
+  Releases wait seven days unless the repository has a specific exemption.
+  npm keeps exact versions already in the lockfile eligible.
+- Breaking requirement changes get separate groups. Coupled families such as
+  rattler, notify and phf move together. Cargo can move other packages if the
+  selected packages require it.
+- Regular tool refreshes keep Node major requests in place. Review a new
+  major separately with the corresponding `-breaking-node` group.
+- Tool groups are explicit. The benchmark fixtures have their own baselines,
+  so review each separately. The nested benchmark must not update its parent.
+  The docs and vfox task files declare no tools. Vendor trees, test inputs and
+  generated npm sidecars are never independent projects.

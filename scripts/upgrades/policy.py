@@ -1,0 +1,343 @@
+"""Repository update policy. Only explicitly listed projects are maintained."""
+
+from collections import defaultdict
+from fnmatch import fnmatchcase
+from pathlib import Path
+import json
+import os
+import re
+import subprocess
+import sys
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[2]
+MISE = os.environ.get("UPGRADE_MISE", os.environ.get("MISE_BIN_PATH", "mise"))
+AGE = "7d"
+PROJECTS = {
+    "tools": ".",
+    "benchmark-large": "benchmarks/large-fixture",
+    "tools-breaking-node": ".",
+    "benchmark-large-breaking-node": "benchmarks/large-fixture",
+    "benchmark-sub-breaking-node": "benchmarks/large-fixture/sub",
+    "benchmark-perf": "benchmarks/perf-fixture",
+    "benchmark-perf-breaking-node": "benchmarks/perf-fixture",
+}
+# Families with coupled releases take precedence over separate breaking PRs.
+FAMILIES = {
+    "aube": ("aube", "aube-*"),
+    "usage": ("usage-*",),
+    "rattler": ("rattler", "rattler_*"),
+    "sigstore": ("sigstore-*",),
+    "notify": ("notify", "notify-debouncer-full"),
+    "phf": ("phf", "phf_codegen"),
+}
+OWNED = set(
+    """
+aqua-registry asset-picker aube aube-codes aube-linker aube-lockfile aube-manifest
+aube-registry aube-resolver aube-runtime aube-scripts aube-settings aube-store aube-util aube-workspace cible cible-core clap-sort clap_usage clonedir
+clonedir_lib clx communique deepmerge deepmerge-derive demand ensembler
+entrepot expr-lang fnox fnox-client fnox-core gabarit garni hk jdx-csv-lint jdx-tar
+mise mise-cache mise-interactive-config mise-sigstore nd nd_lib osv-bloom
+osv-bloom-build pitchfork-cli pklr quick-bool rpkl-jdx rtx-cli
+sigstore-verification spinners-jdxcode tak-cli vfox wait-for-gh-rate-limit xx
+""".split()
+)
+
+
+def read(path):
+    return tomllib.loads((ROOT / path).read_text())
+
+
+def family(name):
+    for key, patterns in FAMILIES.items():
+        if any(fnmatchcase(name, pattern) for pattern in patterns):
+            return key
+    return "jdx" if name in OWNED else None
+
+
+def locked_crates():
+    for pkg in read("Cargo.lock")["package"]:
+        if pkg.get("source") == "registry+https://github.com/rust-lang/crates.io-index":
+            yield pkg["name"], pkg["version"]
+
+
+def deps(provider):
+    args = ["deps", "upgrade", provider, "--minimum-release-age", AGE]
+    if provider == "cargo":
+        for name in sorted(
+            {
+                name
+                for name, _ in locked_crates()
+                if name in OWNED or name.startswith("usage-")
+            }
+        ):
+            args.extend(["--age-exclude", name])
+    return args
+
+
+def run(*args, directory=".", capture=False, env=None):
+    return subprocess.run(
+        [MISE, *args],
+        cwd=ROOT / directory,
+        check=True,
+        text=True,
+        stdout=subprocess.PIPE if capture else sys.stderr,
+        env={
+            **os.environ,
+            "MISE_EXPERIMENTAL": "1",
+            **({"MISE_NO_CONFIG": "1"} if args[0] == "deps" else {}),
+            **(env or {}),
+        },
+    ).stdout
+
+
+def manifest_changes(provider):
+    return json.loads(
+        run(*deps(provider), "--bump", "--dry-run", "--json", capture=True)
+    )
+
+
+def groups(provider, changes):
+    by_name = defaultdict(list)
+    for change in changes:
+        by_name[change["name"]].append(change)
+    result = defaultdict(list)
+    for name, updates in sorted(by_name.items()):
+        key = family(name) if provider == "cargo" else None
+        if not key and any(update["breaking"] for update in updates):
+            key = "breaking-" + name.removeprefix("@").replace("/", "--")
+        result[f"{provider}-{key or 'regular'}"].append(name)
+    for key, packages in result.items():
+        if "-breaking-" in key and len(packages) > 1:
+            raise ValueError(f"conflicting branch names for {packages}")
+    return dict(result)
+
+
+def npm_env():
+    # Exempt exact versions already in the v9 lock. Otherwise aube's strict
+    # age filter can downgrade versions merged earlier in the week.
+    text = (ROOT / "aube-lock.yaml").read_text()
+    packages = text.split("\npackages:\n", 1)[1].split("\nsnapshots:\n", 1)[0]
+    pins = re.findall(r"^  '?((?:@[\w.-]+/)?[\w.-]+@\d+\.\d+\.\d+)'?:", packages, re.M)
+    return {"AUBE_MINIMUM_RELEASE_AGE_EXCLUDE": ",".join(pins)}
+
+
+def node_update(current, breaking, directory, env):
+    major = current.partition(".")[0]
+    request = "node" if breaking else "node@" + major
+    candidate = newer_release("node", current, request, directory, env)
+    if candidate and (candidate.partition(".")[0] != major) == breaking:
+        return candidate
+    return None
+
+
+def newer_release(name, current, request, directory, env):
+    candidate = run(
+        "latest",
+        request,
+        "--minimum-release-age",
+        AGE,
+        directory=directory,
+        env=env,
+        capture=True,
+    ).strip()
+    if not candidate or candidate == current:
+        return None
+    # The cutoff may hide the current pin. Compare in backend release order.
+    releases = run(
+        "ls-remote",
+        name,
+        "--minimum-release-age",
+        "0s",
+        directory=directory,
+        env=env,
+        capture=True,
+    ).splitlines()
+    seen_current = False
+    for release in releases:
+        if release == candidate:
+            return candidate if seen_current else None
+        if release == current or (
+            name == "node" and "." not in current and release.startswith(current + ".")
+        ):
+            seen_current = True
+    return None
+
+
+def tools(group):
+    directory = PROJECTS[group]
+    pins = read(Path(directory) / "mise.toml")["tools"]
+    # The tool option minimum_release_age=0s takes precedence over the
+    # setting. An explicit CLI cutoff would override those exemptions.
+    env = {
+        "MISE_MINIMUM_RELEASE_AGE": AGE,
+        "MISE_LOCKFILE": str((ROOT / directory / "mise.lock").exists()).lower(),
+    }
+    if directory != ".":
+        env["MISE_IGNORED_CONFIG_PATHS"] = os.pathsep.join(
+            str(parent / "mise.toml")
+            for parent in (ROOT / directory).parents
+            if parent.is_relative_to(ROOT)
+        )
+    names = [name for name in pins if group != "tools" or name != "aube"]
+    # Keep the configured Node major during routine lock refreshes.
+    # Only the separate Node group may change this requirement.
+    options = []
+    if group.endswith("-breaking-node"):
+        target = node_update(pins["node"], True, directory, env)
+        if not target:
+            return
+        names = ["node"]
+        if group == "benchmark-perf-breaking-node":
+            exact = ["node@" + target]
+            options = ["--pin"]
+        else:
+            exact = ["node@" + target.partition(".")[0]]
+    elif group == "benchmark-perf":
+        target = node_update(pins["node"], False, directory, env)
+        exact = [
+            name + "@" + version
+            for name in names
+            if name != "node"
+            and (version := newer_release(name, pins[name], name, directory, env))
+        ]
+        if target:
+            exact.append("node@" + target)
+        options = ["--pin"]
+    else:
+        exact = [
+            name
+            for name in ("jouet", "oxfmt")
+            if name in pins and pins[name] != "latest"
+        ]
+    if exact:
+        run(
+            "upgrade",
+            "--no-global",
+            "--no-prune",
+            "--bump",
+            *options,
+            *exact,
+            directory=directory,
+            env=env,
+        )
+    if env["MISE_LOCKFILE"] == "true":
+        run("lock", "--bump", *names, directory=directory, env=env)
+
+
+def packages(provider, key, names):
+    if provider != "cargo" or key != "aube":
+        return refresh(provider, key, names)
+    # The embedded crates and development tool form a single update.
+    files = [ROOT / name for name in ("Cargo.toml", "Cargo.lock", "mise.lock")]
+    originals = {path: path.read_bytes() for path in files}
+    try:
+        refresh(provider, key, names)
+    except (ValueError, subprocess.CalledProcessError, OSError):
+        for path, data in originals.items():
+            if not path.is_symlink() and (
+                not path.exists() or path.read_bytes() != data
+            ):
+                path.write_bytes(data)
+        raise
+
+
+def refresh(provider, key, names):
+    env = npm_env() if provider == "npm" else {}
+    if names:
+        run(
+            *deps(provider),
+            "--bump",
+            *(arg for name in names for arg in ("--package", name)),
+            env=env,
+        )
+    if provider == "npm":
+        if key == "regular":
+            run(*deps(provider), env=env)
+        return
+    if key.startswith("breaking-"):
+        return
+
+    def selected():
+        return {
+            (name, version)
+            for name, version in locked_crates()
+            if (family(name) or "regular") == key
+        }
+
+    before = selected()
+    if before:
+        # Cargo can rewire unrelated dependencies even when none of the
+        # requested versions moved. Keep the result of the manifest bump
+        # above and discard this resolver-only diff in that case.
+        path = ROOT / "Cargo.lock"
+        original = path.read_bytes()
+        run(
+            *deps(provider),
+            *(f"--package={name}@{version}" for name, version in sorted(before)),
+        )
+        # Merging two versions onto an already locked release is also
+        # a change, even though the resulting set has no new entries.
+        if selected() == before and path.read_bytes() != original:
+            path.write_bytes(original)
+    if key == "aube":
+        versions = {
+            v
+            for name, v in locked_crates()
+            if name in ("aube", "aube-registry", "aube-store")
+        }
+        if len(versions) != 1:
+            raise ValueError("the embedded aube crates resolved to different releases")
+        target = versions.pop()
+
+        def synced():
+            return any(
+                entry["version"] == target and "latest" in entry.get("specifiers", [])
+                for entry in read("mise.lock")["tools"]["aube"]
+            )
+
+        if not synced():
+            # Resolve the configured request. Locking aube@VERSION loses the
+            # latest binding, even when the recorded version is correct.
+            run("lock", "--bump", "aube")
+            if not synced():
+                raise ValueError("aube@latest must resolve to the embedded version")
+
+
+def plan(scope):
+    result = {}
+    if scope in ("weekly", "all"):
+        result.update({key: [] for key in PROJECTS})
+        result["npm-regular"] = []
+        result.update(groups("npm", manifest_changes("npm")))
+    cargo = {"cargo-" + (family(name) or "regular"): [] for name, _ in locked_crates()}
+    cargo.update(groups("cargo", manifest_changes("cargo")))
+    for key, names in sorted(cargo.items()):
+        immediate = key in ("cargo-aube", "cargo-usage", "cargo-jdx")
+        if scope == "all" or immediate == (scope == "daily"):
+            result[key] = names
+    return result
+
+
+def apply(group, names):
+    if group in PROJECTS:
+        tools(group)
+    else:
+        provider, key = group.split("-", 1)
+        packages(provider, key, names)
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--scope", choices=["weekly", "daily", "all"], default="all")
+    parser.add_argument("--apply", metavar="GROUP")
+    args = parser.parse_args()
+    jobs = plan(args.scope)
+    if not args.apply:
+        print(json.dumps(jobs, indent=2))
+    elif args.apply not in jobs:
+        parser.error(f"unknown or inactive update group {args.apply}")
+    else:
+        apply(args.apply, jobs[args.apply])
