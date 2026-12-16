@@ -361,10 +361,17 @@ printf '#!/bin/sh\nexit 1\n' >bin/aube
 cat >bin/bundle <<'SH'
 #!/bin/sh
 [ -z "$GITHUB_TOKEN$MISE_GITHUB_TOKEN$GH_TOKEN" ] || exit 1
-echo updated >"$BUNDLE_LOCKFILE"
+echo updated >>"$BUNDLE_LOCKFILE"
 SH
 chmod +x bin/bundle
-touch Gemfile Gemfile.lock
+echo 'gem "local", path: "gems/local"' >Gemfile
+printf 'PATH\n  remote: gems/local\n  specs:\n    local (1)\n' >Gemfile.lock
+echo 'eval_gemfile("gems/shared")' >>Gemfile
+mkdir -p gems/local
+echo 'gems/shared' >>../project.git/info/exclude
+touch gems/shared
+echo 'gems/local/local.gemspec' >>../project.git/info/exclude
+touch gems/local/local.gemspec
 git add bin/bundle Gemfile Gemfile.lock
 chmod +x bin/uv bin/aube
 printf '[tool.uv.workspace]\nmembers = ["packages/*"]\n' >pyproject.toml
@@ -379,6 +386,10 @@ EOF_TASK
 git add mise.toml Cargo.toml
 git add bin/uv bin/aube pyproject.toml uv.lock package.json aube-lock.yaml
 git commit -qm "restore old tool version"
+assert_fail_contains "mise upgrade --deps --pr" "gems/local/local.gemspec"
+assert_fail_contains "mise upgrade --deps --pr" "gems/shared"
+git add -f gems/shared gems/local/local.gemspec
+git commit -qm "track the path gem"
 mkdir -p packages/local
 echo 'packages/local/pyproject.toml' >>../project.git/info/exclude
 printf '[package]\nname = "local"\nversion = "1.0.0"\n' >packages/local/Cargo.toml
@@ -402,7 +413,7 @@ assert_contains "mise upgrade --bump --deps --pr" "https://github.example/acme/a
 assert_contains "git -C $REMOTE show mise/upgrade:mise.toml" 'dummy = "2.0.0"'
 assert_contains "git -C $REMOTE show mise/upgrade:mise.lock" 'version = "2.0.0"'
 assert "git -C $REMOTE show mise/upgrade:Cargo.lock" "updated"
-assert "git -C $REMOTE show mise/upgrade:Gemfile.lock" "updated"
+assert_contains "git -C $REMOTE show mise/upgrade:Gemfile.lock" "updated"
 assert "git -C $REMOTE show mise/upgrade:uv.lock" "updated"
 assert_contains "git -C $REMOTE show mise/upgrade:aube-lock.yaml" "packages/local"
 assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "Upgrade tools and project dependencies"

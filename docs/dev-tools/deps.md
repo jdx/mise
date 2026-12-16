@@ -426,6 +426,10 @@ Mise rounds the wait up to whole days. Bundler decides which sources the
 cooldown covers. The Gemfile and gemspecs are executable Ruby, so only run
 upgrades in projects you trust.
 
+For pull requests, commit the gemspecs for local path gems and their entries
+in `Gemfile.lock` first. Use relative paths and the default gemspec glob.
+Commit included Gemfiles and use literal relative paths with `eval_gemfile`.
+
 ### Raise version requirements
 
 Use `--bump` with a single provider to change the manifest and refresh the

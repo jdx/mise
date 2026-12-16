@@ -396,6 +396,7 @@ impl ProjectLock {
         &self,
         mut cmd: DepsCommand,
         execute: impl FnOnce(&DepsCommand) -> Result<()>,
+        for_pr: bool,
     ) -> Result<()> {
         let temp = private_tempdir()?;
         let dir = dunce::canonicalize(temp.path())?;
@@ -419,7 +420,16 @@ impl ProjectLock {
             if !copy.symlink_metadata()?.is_file() {
                 bail!("expected a regular file at {}", copy.display());
             }
-            edits.insert(path, (original, std::fs::read_to_string(copy)?));
+            let updated = std::fs::read_to_string(copy)?;
+            if for_pr
+                && self.provider == "bundler"
+                && !inputs::gem_paths(&updated)?.is_subset(&inputs::gem_paths(&original)?)
+            {
+                bail!(
+                    "commit the new local gem paths in Gemfile.lock before opening an upgrade PR"
+                );
+            }
+            edits.insert(path, (original, updated));
         }
         bump::commit(&edits)
     }
@@ -792,7 +802,7 @@ pub(in crate::cli) async fn run_updates(
             lock.check_files()
         };
         if lock.provider == "bundler" {
-            lock.refresh_isolated(cmd, execute)?;
+            lock.refresh_isolated(cmd, execute, pr.is_some())?;
         } else if lock.provider == "cargo"
             && let Some(cutoff) = lock.cutoff
         {

@@ -15,11 +15,15 @@ impl ProjectLock {
         let mut files = vec![self.manifest.clone()];
         match self.provider {
             "bundler" => {
+                local_manifests(&mut files, repo, gemfiles)?;
                 for entry in std::fs::read_dir(root)? {
                     let path = entry?.path();
                     if path.extension().is_some_and(|e| e == "gemspec") {
                         files.push(path);
                     }
+                }
+                for path in gem_paths(&std::fs::read_to_string(&self.lockfile)?)? {
+                    gemspecs(&root.join(path), repo, &mut files)?;
                 }
                 let config = root.join(".bundle/config");
                 if config.is_file() {
@@ -95,6 +99,89 @@ fn read(path: &Path) -> Result<toml::Table> {
         .wrap_err_with(|| format!("reading {}", path.display()))?
         .parse()
         .map_err(|_| eyre::eyre!("failed to parse {}", path.display()))
+}
+
+// Follow literal includes without evaluating project Ruby during discovery.
+fn gemfiles(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    static INCLUDE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"^eval_gemfile\s*\(?\s*(?:'([^'\\]+)'|"([^"\\#]+)")\s*\)?\s*(?:#.*)?$"#)
+            .unwrap()
+    });
+    for line in std::fs::read_to_string(path)?.lines().map(str::trim) {
+        if line.starts_with('#') || !line.contains("eval_gemfile") {
+            continue;
+        }
+        let name = INCLUDE
+            .captures(line)
+            .and_then(|c| c.get(1).or_else(|| c.get(2)))
+            .map(|m| m.as_str())
+            .filter(|name| Path::new(name).is_relative())
+            .ok_or_else(|| {
+                eyre::eyre!(
+                    "expected eval_gemfile with a literal relative path in {}",
+                    path.display()
+                )
+            })?;
+        files.push(path.parent().expect("absolute Gemfile path").join(name));
+    }
+    Ok(())
+}
+
+// Bundler records local sources in PATH sections. The Gemfile is Ruby,
+// so check the actual resolver input and output instead of parsing Ruby.
+pub(super) fn gem_paths(lock: &str) -> Result<BTreeSet<PathBuf>> {
+    let mut paths = BTreeSet::new();
+    let mut local = false;
+    for line in lock.lines() {
+        if !line.starts_with(' ') {
+            local = line == "PATH";
+        } else if local {
+            if let Some(path) = line.strip_prefix("  remote: ") {
+                let path = Path::new(path);
+                if path.is_absolute() || path.as_os_str().is_empty() {
+                    bail!(
+                        "expected a relative path to a local gem: {}",
+                        path.display()
+                    );
+                }
+                paths.insert(path.to_owned());
+            } else if line.starts_with("  glob:") {
+                bail!("custom gemspec globs are not supported in upgrade pull requests");
+            }
+        }
+    }
+    Ok(paths)
+}
+
+fn gemspecs(dir: &Path, repo: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    let root =
+        dunce::canonicalize(dir).wrap_err_with(|| format!("local gem at {}", dir.display()))?;
+    if !root.starts_with(repo) || dir.is_symlink() {
+        bail!(
+            "expected a local gem directory inside the repository: {}",
+            dir.display()
+        );
+    }
+    let before = files.len();
+    // Bundler's default glob includes the source and its immediate children.
+    for entry in std::fs::read_dir(&root)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "gemspec") {
+            files.push(path);
+        } else if entry.file_type()?.is_dir() {
+            for child in std::fs::read_dir(path)? {
+                let path = child?.path();
+                if path.extension().is_some_and(|e| e == "gemspec") {
+                    files.push(path);
+                }
+            }
+        }
+    }
+    if files.len() == before {
+        bail!("no gemspec found for local gem at {}", dir.display());
+    }
+    Ok(())
 }
 
 fn cargo_config(dir: &Path) -> Option<PathBuf> {

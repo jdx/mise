@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Exercise Bundler's real lockfile reader without contacting a gem registry.
+export MISE_EXPERIMENTAL=1
+mise use ruby@4
+mkdir -p repo/gems repo/quick/Marshal.4.8
+cat >Gemfile <<'RUBY'
+source "file://#{Dir.pwd}/repo"
+gem "first"
+gem "second"
+RUBY
+cat >index.rb <<'RUBY'
+require "rubygems/package"
+require "zlib"
+ARGV.each do |name|
+  spec = Gem::Specification.new do |s|
+    s.name = name
+    s.version = ENV.fetch("VERSION")
+    s.summary = name
+    s.authors = ["fixture"]
+  end
+  File.rename(Gem::Package.build(spec), "repo/gems/#{spec.file_name}")
+end
+# A local RubyGems index with no dependency on rubygems-generate_index.
+versions = Dir["repo/gems/*.gem"].sort.map do |file|
+  spec = Gem::Package.new(file).spec
+  File.binwrite("repo/quick/Marshal.4.8/#{spec.full_name}.gemspec.rz", Zlib.deflate(Marshal.dump(spec)))
+  [spec.name, spec.version, spec.platform.to_s]
+end
+{"specs" => versions, "prerelease_specs" => []}.each do |name, data|
+  Zlib::GzipWriter.open("repo/#{name}.4.8.gz") { |io| io.write(Marshal.dump(data)) }
+end
+RUBY
+VERSION=1 mise x -- ruby index.rb first second
+mise x -- bundle lock
+VERSION=2 mise x -- ruby index.rb first second
+mise deps upgrade bundler --package first
+assert_contains "cat Gemfile.lock" "first (2)"
+assert_contains "cat Gemfile.lock" "second (1)"
+mise deps upgrade bundler
+assert_contains "cat Gemfile.lock" "second (2)"
