@@ -1,0 +1,118 @@
+import unittest
+from unittest.mock import patch
+import policy
+
+
+class Policy(unittest.TestCase):
+    def test_coupled_and_independent_updates(self):
+        changes = [
+            {"name": name, "breaking": True}
+            for name in (
+                "rattler_solve",
+                "rattler",
+                "aube-store",
+                "usage-rs",
+                "notify",
+                "notify-debouncer-full",
+                "phf_codegen",
+                "sigstore-crypto",
+                "independent",
+            )
+        ]
+        changes.append({"name": "compatible", "breaking": False})
+        self.assertEqual(
+            policy.groups("cargo", changes),
+            {
+                "cargo-aube": ["aube-store"],
+                "cargo-rattler": ["rattler", "rattler_solve"],
+                "cargo-usage": ["usage-rs"],
+                "cargo-notify": ["notify", "notify-debouncer-full"],
+                "cargo-phf": ["phf_codegen"],
+                "cargo-sigstore": ["sigstore-crypto"],
+                "cargo-breaking-independent": ["independent"],
+                "cargo-regular": ["compatible"],
+            },
+        )
+
+    def test_breaking_wins_across_members(self):
+        self.assertEqual(
+            policy.groups(
+                "npm",
+                [
+                    {"name": "@types/node", "breaking": True},
+                    {"name": "@types/node", "breaking": False},
+                ],
+            ),
+            {"npm-breaking-types--node": ["@types/node"]},
+        )
+
+    @patch.object(policy, "manifest_changes", return_value=[])
+    def test_weekly_and_daily_partition_the_groups(self, _):
+        weekly = policy.plan("weekly")
+        daily = policy.plan("daily")
+        self.assertIn("cargo-aube", daily)
+        self.assertIn("cargo-usage", daily)
+        self.assertIn("cargo-regular", weekly)
+        self.assertIn("npm-regular", weekly)
+        self.assertFalse(daily.keys() & weekly.keys())
+        self.assertEqual(daily | weekly, policy.plan("all"))
+
+    @patch.object(policy, "run")
+    def test_aube_tool_and_embedded_move_together(self, run):
+        policy.packages("cargo", "aube", [])
+        first = run.call_args_list[0]
+        self.assertTrue(any(arg.startswith("--package=aube@") for arg in first.args))
+        self.assertTrue(
+            any(arg.startswith("--package=aube-registry@") for arg in first.args)
+        )
+        original = policy.read
+        with patch.object(
+            policy,
+            "read",
+            side_effect=lambda name: {"tools": {"aube": [{"version": "0"}]}}
+            if name == "mise.lock"
+            else original(name),
+        ):
+            with self.assertRaises(ValueError):
+                policy.packages("cargo", "aube", [])
+            self.assertEqual(run.call_args.args[0], "lock")
+            self.assertIn("--package=" + run.call_args.args[1], first.args)
+
+    @patch.object(policy, "run")
+    def test_nested_configs_are_isolated(self, run):
+        policy.tools("benchmark-sub")
+        env = run.call_args.kwargs["env"]
+        self.assertIn(
+            "benchmarks/large-fixture/mise.toml", env["MISE_IGNORED_CONFIG_PATHS"]
+        )
+        self.assertEqual(env["MISE_LOCKFILE"], "false")
+        self.assertIn("node", run.call_args.args)
+        self.assertNotIn("jq", run.call_args.args)
+
+    def test_discard_unrelated_resolver_churn(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as tmp, patch.object(policy, "ROOT", Path(tmp)):
+            path = Path(tmp) / "Cargo.lock"
+            source = "registry+https://github.com/rust-lang/crates.io-index"
+            before = (
+                f'[[package]]\nname="usage-lib"\nversion="1.0.0"\nsource="{source}"\n'
+            )
+            path.write_text(before)
+            for after in (before + "# only churn", before.replace("1.0.0", "2.0.0")):
+                with patch.object(
+                    policy,
+                    "run",
+                    side_effect=lambda *args, **kwargs: path.write_text(after),
+                ):
+                    policy.packages("cargo", "usage", [])
+                self.assertEqual(
+                    path.read_text(), before if "churn" in after else after
+                )
+
+    def test_existing_npm_pins_are_exact(self):
+        pins = policy.npm_env()["AUBE_MINIMUM_RELEASE_AGE_EXCLUDE"].split(",")
+        self.assertGreater(len(pins), 0)
+        for pin in pins:
+            self.assertRegex(pin, r"@\d+\.\d+\.\d+$")
