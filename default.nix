@@ -2,7 +2,7 @@
 
 rustPlatform.buildRustPackage {
   pname = "mise";
-  version = "2026.12.9";
+  version = "2026.12.10";
 
   src = lib.cleanSource ./.;
 
