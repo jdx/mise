@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+export MISE_EXPERIMENTAL=1
+mkdir -p .github/workflows bin
+cat >mise.toml <<'TOML'
+[env]
+_.path = ["./bin"]
+TOML
+cat >.github/workflows/ci.yaml <<'YAML'
+jobs:
+  test:
+    steps:
+      - uses: actions/checkout@v5
+      - uses: owner/test@v1.2
+YAML
+echo old >.github/workflows/actions.lock
+cat >bin/jactionlint <<'SH'
+#!/bin/sh
+set -eu
+test "$1" = update
+test ! -e .github/workflows/actions.lock
+case "$*" in
+  *--min-age=7*) ;;
+  *) exit 2 ;;
+esac
+if [ -n "${UNVERIFIED:-}" ];then
+    echo '[{"kind":"update-unverified","message":"no matching release"}]'
+    exit
+fi
+sed 's/@v5$/@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v6/; s/@v1.2$/@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb # v1.3/' .github/workflows/ci.yaml >tmp
+mv tmp .github/workflows/ci.yaml
+echo '[]'
+SH
+cat >bin/gh-actions-lock <<'SH'
+#!/bin/sh
+set -eu
+if [ -n "${FAIL:-}" ];then exit 3;fi
+if [ -n "${EDIT_OTHER:-}" ]; then echo saved >"$EDIT_OTHER";fi
+case "$*" in
+  "--no-interactive --no-narrow") echo relocked >.github/workflows/actions.lock ;;
+  --verify-local) grep -q relocked .github/workflows/actions.lock ;;
+  *) exit 2 ;;
+esac
+SH
+chmod +x bin/*
+upgrade="mise deps upgrade github-actions --minimum-release-age 7d"
+ln -s ci.yaml .github/workflows/linked.yml
+assert_fail_contains "$upgrade --dry-run" "refusing to follow symlink"
+rm .github/workflows/linked.yml
+assert_contains "$upgrade --bump --dry-run --json" '"breaking":true'
+assert_not_contains "$upgrade --dry-run --json" "checkout"
+assert_not_contains "$upgrade --bump --dry-run --json --package owner/test" "checkout"
+assert "$upgrade --dry-run --json --exclude-package owner/test" "[]"
+assert_fail_contains "UNVERIFIED=1 $upgrade" "no matching release"
+assert_fail_contains "FAIL=1 $upgrade" "gh-actions-lock"
+echo other >.github/workflows/other.yml
+assert_fail_contains "EDIT_OTHER=$PWD/.github/workflows/other.yml $upgrade" "changed while upgrading"
+assert "cat .github/workflows/other.yml" "saved"
+assert "cat .github/workflows/actions.lock" "old"
+assert_contains "cat .github/workflows/ci.yaml" "test@v1.2"
+$upgrade
+assert_contains "cat .github/workflows/ci.yaml" "checkout@v5"
+assert_contains "cat .github/workflows/ci.yaml" "# v1.3"
+assert "cat .github/workflows/actions.lock" "relocked"
+$upgrade --bump
+assert_contains "cat .github/workflows/ci.yaml" "# v6"

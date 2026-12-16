@@ -11,6 +11,8 @@ description: "Refresh project dependencies using built-in or configured upgrade 
 
 Refresh project dependencies using built-in or configured upgrade providers
 
+Select github-actions explicitly to update workflow references with
+jactionlint. Existing actions.lock files also require gh-actions-lock.
 Configure additional providers with [deps.&lt;name>.upgrade] in mise.toml.
 Looks for each manifest and lockfile together in the current directory.
 Cargo and uv run in the mise environment. The npm provider uses embedded
@@ -27,11 +29,12 @@ make it unreadable by older clients such as npm 6.
 - **`--minimum-release-age <MINIMUM_RELEASE_AGE>`** — Limit updates to releases older than a duration (7d) or published by a date (2026-01-01)
 
   Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against crates.io and retries young releases with cargo update --precise.
-- **`--bump`** — Raise requirements with Cargo, npm or a configured planner
+- **`--bump`** — Raise requirements or allow major GitHub Actions updates
 
   Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and complex ranges.
 - **`--package <NAME>`** — Select a package for a planner, --bump or a Cargo lockfile update (repeatable)
-- **`--age-exclude <NAME>`** — Exempt a crates.io package from --minimum-release-age (repeatable)
+- **`--exclude-package <NAME>`** — Skip a named GitHub Action (repeatable)
+- **`--age-exclude <NAME>`** — Exempt a crate or GitHub Actions repository from --minimum-release-age (repeatable)
 - **`--json`** — Print proposed changes with --dry-run for a planner or --bump
 - **`-n --dry-run`** — Preview changes from planners and print other commands without running them
 - **`-h --help`** — Print help

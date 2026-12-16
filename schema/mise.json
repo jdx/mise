@@ -7644,6 +7644,14 @@
           "properties": {
             "upgrade": false
           }
+        },
+        "github-actions": {
+          "type": "object",
+          "$ref": "#/$defs/deps_provider",
+          "unevaluatedProperties": false,
+          "properties": {
+            "upgrade": false
+          }
         }
       },
       "additionalProperties": {
