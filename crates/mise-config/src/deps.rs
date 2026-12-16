@@ -93,8 +93,15 @@ fn named_providers(schema: &mut schemars::Schema) {
         .get_mut("properties")
         .and_then(serde_json::Value::as_object_mut)
     {
-        for name in BUILTIN_PROVIDERS {
-            properties.insert((*name).into(), provider.clone());
+        for name in BUILTIN_PROVIDERS.iter().copied().chain(["cargo"]) {
+            let mut schema = provider.clone();
+            // These names already have an upgrade implementation. Keep
+            // their install settings, including custom Cargo installers.
+            if matches!(name, "cargo" | "npm" | "uv") {
+                schema["type"] = serde_json::json!("object");
+                schema["properties"] = serde_json::json!({"upgrade": false});
+            }
+            properties.insert(name.into(), schema);
         }
     }
     schema.insert("additionalProperties".into(), provider);

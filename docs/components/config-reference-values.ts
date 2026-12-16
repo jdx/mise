@@ -272,6 +272,17 @@ export const values: Record<string, string> = {
   "monorepo.projects.<key>.depends_remove": '["packages/legacy"]',
 
   // ---------------------------------------------------------------- project services
+  "deps.yarn.upgrade.files": '["package.json", "yarn.lock"]',
+  "deps.yarn.upgrade.run": '"yarn upgrade"',
+  "deps.yarn.run": '"yarn install --immutable"',
+  "deps.yarn.sources": '["package.json", "yarn.lock"]',
+  "deps.yarn.outputs": '[".yarn/install-state.gz"]',
+  "deps.yarn.env": '{ NODE_ENV = "development" }',
+  "deps.yarn.env.<NAME>": '"development"',
+  "deps.yarn.dir": '"web"',
+  "deps.yarn.description": '"Install the web dependencies"',
+  "deps.yarn.depends": '["uv"]',
+  "deps.yarn.timeout": '"5m"',
   "deps.npm.run": '"npm ci"',
   "deps.npm.sources": '["package.json", "package-lock.json"]',
   "deps.npm.outputs": '["node_modules/.package-lock.json"]',
