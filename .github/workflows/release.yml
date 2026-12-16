@@ -132,7 +132,7 @@ jobs:
       # cross builds with the host toolchain, which rust-toolchain.toml pins
       # to the same release CI tests with.
       - name: Setup Rust toolchain
-        run: rustup toolchain install --no-self-update
+        uses: $/.github/actions/rust-toolchain
       - name: Install llvm-tools (PGO)
         if: matrix.pgo
         run: rustup component add llvm-tools
@@ -179,7 +179,7 @@ jobs:
         with:
           tool: cross
       - name: Setup Rust toolchain
-        run: rustup toolchain install --no-self-update
+        uses: $/.github/actions/rust-toolchain
       - name: build-tarball x86_64-unknown-freebsd
         timeout-minutes: 120
         run: scripts/build-tarball.sh x86_64-unknown-freebsd
@@ -220,7 +220,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Setup Rust toolchain
-        run: rustup toolchain install --no-self-update && rustup target add ${{matrix.target}}
+        uses: $/.github/actions/rust-toolchain
+      - run: rustup target add ${{matrix.target}}
       - name: Install llvm-tools (PGO)
         if: matrix.pgo
         run: rustup component add llvm-tools

@@ -348,7 +348,7 @@ jobs:
 
       # docs:build ends with crates/mise-agent-docs, which writes the Markdown
       # copy of every page into the site.
-      - run: rustup toolchain install --no-self-update
+      - uses: $/.github/actions/rust-toolchain
       # Built once, then uploaded.
       - run: mise run docs:build
       - run: mise run --skip-deps docs:release

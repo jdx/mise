@@ -72,7 +72,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - run: rustup toolchain install --no-self-update && rustup target add ${{matrix.target}}
+      - uses: $/.github/actions/rust-toolchain
+      - run: rustup target add ${{matrix.target}}
       - run: scripts/build-tarball.ps1 ${{matrix.target}}
         env:
           OS: windows

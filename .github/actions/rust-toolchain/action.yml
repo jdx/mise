@@ -1,0 +1,42 @@
+name: "Install the pinned Rust toolchain"
+description: "Install the Rust release rust-toolchain.toml pins, one job at a time per host"
+
+# Runners on one self-hosted host share RUSTUP_HOME, and rustup does not lock
+# its own installs. Two jobs installing the same toolchain at once collide
+# ("detected conflict") and leave it half-installed, so take a host-wide lock.
+# A toolchain an interrupted install left broken is removed and installed again.
+runs:
+  using: "composite"
+  steps:
+    - if: runner.os != 'Windows'
+      shell: bash
+      run: |
+        lock="${RUSTUP_HOME:-$HOME/.rustup}/mise-toolchain-install.lock"
+        mkdir -p "$(dirname "$lock")"
+        # perl ships on Linux and macOS runners; macOS has no flock(1). The
+        # kernel drops the lock if the job dies.
+        perl -MFcntl=:flock -e '
+          open my $fh, ">", shift or die "open lock: $!";
+          flock $fh, LOCK_EX or die "lock: $!";
+          system("rustup", "toolchain", "install", "--no-self-update") == 0 and exit 0;
+          my ($channel) = `cat rust-toolchain.toml` =~ /^channel\s*=\s*"([^"]+)"/m or die "no channel";
+          system("rustup", "toolchain", "uninstall", $channel);
+          exit(system("rustup", "toolchain", "install", "--no-self-update") == 0 ? 0 : 1);
+        ' "$lock"
+    - if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $mutex = [System.Threading.Mutex]::new($false, 'Global\mise-rust-toolchain-install')
+        # An abandoned mutex (its holder died) is still acquired.
+        try { [void]$mutex.WaitOne() } catch [System.Threading.AbandonedMutexException] {}
+        try {
+          rustup toolchain install --no-self-update
+          if ($LASTEXITCODE -ne 0) {
+            $channel = (Select-String -LiteralPath rust-toolchain.toml -Pattern '^channel\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+            rustup toolchain uninstall $channel
+            rustup toolchain install --no-self-update
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+        } finally {
+          $mutex.ReleaseMutex()
+        }

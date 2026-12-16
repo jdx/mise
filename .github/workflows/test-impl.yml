@@ -262,7 +262,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             ~/.cargo/.global-cache
-      - run: rustup toolchain install --no-self-update
+      - uses: $/.github/actions/rust-toolchain
       # Trusted runs reuse the objects on the volume and upload nothing to
       # GitHub's cache, which this repository already fills. That is why the
       # empty-volume fallback is off: with it, a push to main that starts on an
@@ -308,7 +308,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - run: rustup toolchain install --no-self-update
+      - uses: $/.github/actions/rust-toolchain
       # The self-hosted runner keeps its Cargo state and mbx store between jobs, so there is
       # nothing to restore, and saving would upload gigabytes from a home connection.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -400,7 +400,7 @@ jobs:
         run: |
           brew update
           brew install fd tmux
-      - run: rustup toolchain install --no-self-update
+      - uses: $/.github/actions/rust-toolchain
       - run: |
           mbx build --all-features --ignore-rust-version
           echo "$PWD/target/debug" >> "$GITHUB_PATH"
@@ -453,7 +453,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - run: rustup toolchain install --no-self-update
+      - uses: $/.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: lint
@@ -668,7 +668,7 @@ jobs:
       - uses: taiki-e/install-action@51cd0b8c0499559d9a4d75c0f5c67bec3a894ec8 # v2.75.28
         with:
           tool: cross
-      - run: rustup toolchain install --no-self-update
+      - uses: $/.github/actions/rust-toolchain
       - run: cross check --target x86_64-unknown-freebsd --ignore-rust-version --no-default-features --features rustls-native-roots,self_update,vfox/vendored-lua
 
   bootstrap-linux-host:
@@ -709,7 +709,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - run: rustup toolchain install --no-self-update
+      - uses: $/.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: ${{ needs.classify-changes.outputs.windows-self-hosted != 'true' }}
         with:
@@ -744,7 +744,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - run: rustup toolchain install --no-self-update
+      - uses: $/.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: ${{ needs.classify-changes.outputs.windows-self-hosted != 'true' }}
         with:
