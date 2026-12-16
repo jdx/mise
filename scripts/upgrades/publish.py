@@ -156,7 +156,7 @@ def check_patch(group):
             raise ValueError(f"unexpected path for {group}: {path}")
         if path.suffix == ".yml":
             check_workflow(group, name)
-        entry = git("ls-files", "-s", "--", name)
+        entry = git("--literal-pathspecs", "ls-files", "-s", "--", name)
         if not entry and group in PROJECTS and ".mise/locks/" in name:
             continue
         if not entry.startswith("100644 "):
