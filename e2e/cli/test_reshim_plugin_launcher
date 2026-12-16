@@ -13,6 +13,9 @@ printf '#!/usr/bin/env bash\necho "plugin launcher"\n' >"$plugin/shims/shared"
 printf '#!/usr/bin/env bash\necho only\n' >"$plugin/shims/plugonly"
 chmod +x "$plugin/bin/list-all" "$plugin/shims/shared" "$plugin/shims/plugonly"
 
+# A file whose name is not UTF-8 is passed over. Not every filesystem allows one.
+touch "$plugin/shims/$(printf 'bad\377')" 2>/dev/null || true
+
 # Tool versions made by hand so the test needs no network.
 for tool in plug othertool; do
   mkdir -p "$MISE_DATA_DIR/installs/$tool/1.0.0/bin"

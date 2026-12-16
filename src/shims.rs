@@ -715,7 +715,9 @@ fn plugin_launchers(scope: ShimScope, desired: &HashSet<String>) -> Result<Vec<(
         });
         for bin in files {
             let bin = bin?;
-            let bin_name = bin.file_name().into_string().unwrap();
+            let Ok(bin_name) = bin.file_name().into_string() else {
+                continue;
+            };
             // Plugins publish straight into the shim farm without going through
             // get_desired_shims, so an excluded name would reappear on reshim.
             if shim_name_excluded(excluded, &bin_name)
