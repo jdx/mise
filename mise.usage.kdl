@@ -4862,6 +4862,13 @@ With --upgrade-pr, the task that verifies the upgrade, and no task by default.
             arg <NAME>
         }
         flag --upgrade-pr help="Generate a scheduled workflow that opens a pull request upgrading the project's tools"
+        flag --deps help="Include Cargo, npm and uv lockfile updates in the upgrade pull request" requires=--upgrade-pr {
+            long_help #"""
+Include Cargo, npm and uv lockfile updates in the upgrade pull request
+
+The npm provider updates the first existing lockfile. It checks aube-lock.yaml, pnpm-lock.yaml, bun.lock, yarn.lock, npm-shrinkwrap.json and package-lock.json, in that order.
+"""#
+        }
         flag "-h --help" help="Print help" action=help builtin=#true
         example "mise generate github-action" help="Print a workflow that runs the ci task"
         example "mise generate github-action --write" help="Save it as .github/workflows/ci.yml"

@@ -7411,6 +7411,11 @@ Name of the workflow and its file [default: ci, or mise\-upgrade with \-\-upgrad
 \fB\-\-upgrade\-pr\fR
 Generate a scheduled workflow that opens a pull request upgrading the project's tools
 .TP
+\fB\-\-deps\fR
+Include Cargo, npm and uv lockfile updates in the upgrade pull request
+
+The npm provider updates the first existing lockfile. It checks aube\-lock.yaml, pnpm\-lock.yaml, bun.lock, yarn.lock, npm\-shrinkwrap.json and package\-lock.json, in that order.
+.TP
 \fB\-h, \-\-help\fR
 Print help
 \fBExamples:\fR
