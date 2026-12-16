@@ -30,7 +30,7 @@ pass before the pull request is opened or updated. See
 - **`-w --write`** — Write the workflow to `.github/workflows/<NAME>.yml` instead of printing it
 - **`--name <NAME>`** — Name of the workflow and its file [default: ci, or mise-upgrade with --upgrade-pr]
 - **`--upgrade-pr`** — Generate a scheduled workflow that opens a pull request upgrading the project's tools
-- **`--deps`** — Include Cargo, aube and uv lockfile updates in the upgrade pull request
+- **`--deps`** — Include Cargo, aube, npm and uv lockfile updates in the upgrade pull request
 - **`-h --help`** — Print help
 
 ## Examples

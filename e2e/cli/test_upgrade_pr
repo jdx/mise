@@ -334,12 +334,13 @@ cat >bin/uv <<'SH'
 if [ "$1" = workspace ]; then pwd; exit; fi
 echo updated >uv.lock
 SH
-printf '#!/bin/sh\necho updated >aube-lock.yaml\n' >bin/aube
+printf '#!/bin/sh\nexit 1\n' >bin/aube
 chmod +x bin/uv bin/aube
 printf '[tool.uv.workspace]\nmembers = ["packages/*"]\n' >pyproject.toml
 printf '[workspace]\nmembers = ["packages/*"]\n' >Cargo.toml
 echo '{"workspaces":["packages/*"]}' >package.json
-touch uv.lock aube-lock.yaml
+touch uv.lock
+printf "lockfileVersion: '9.0'\nimporters: {'.': {}}\n" >aube-lock.yaml
 cat >>mise.toml <<'EOF_TASK'
 [tasks.edits-member]
 run = "echo '# edit' >>packages/local/pyproject.toml"
@@ -371,7 +372,7 @@ assert_contains "git -C $REMOTE show mise/upgrade:mise.toml" 'dummy = "2.0.0"'
 assert_contains "git -C $REMOTE show mise/upgrade:mise.lock" 'version = "2.0.0"'
 assert "git -C $REMOTE show mise/upgrade:Cargo.lock" "updated"
 assert "git -C $REMOTE show mise/upgrade:uv.lock" "updated"
-assert "git -C $REMOTE show mise/upgrade:aube-lock.yaml" "updated"
+assert_contains "git -C $REMOTE show mise/upgrade:aube-lock.yaml" "packages/local"
 assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "Upgrade tools and project dependencies"
 assert_empty "git status --porcelain"
 
@@ -472,3 +473,14 @@ git add python
 git commit -qm "add standalone uv project"
 touch uv.toml
 assert_fail_contains "mise --cd python upgrade --deps --pr" "uv.toml"
+
+# The same PR path can update a native npm lockfile with embedded aube.
+mkdir web
+echo '{"name":"demo","version":"1.0.0"}' >web/package.json
+echo '{"name":"demo","version":"0.9.0","lockfileVersion":3,"packages":{"":{"name":"demo","version":"0.9.0"}}}' >web/package-lock.json
+git add web
+git commit -qm "add npm project"
+assert_contains "mise --cd web upgrade --deps --pr" "https://github.example/acme/app/pull/1"
+assert_contains "git -C $REMOTE show mise/upgrade:web/package-lock.json" '"version": "1.0.0"'
+assert "git -C $REMOTE diff --name-only mise/upgrade^ mise/upgrade" "web/package-lock.json"
+assert "git status --porcelain" "?? uv.toml"

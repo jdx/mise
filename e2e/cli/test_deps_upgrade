@@ -20,13 +20,14 @@ esac
 echo "${0##*/} $*" >>calls
 case "${0##*/}" in
   cargo) echo cargo >Cargo.lock ;;
-  aube) echo aube >aube-lock.yaml ;;
+  aube) exit 1 ;; # mise must use embedded aube
   uv) echo uv >uv.lock ;;
 esac
 SH
   chmod +x "bin/$manager"
 done
-touch Cargo.toml package.json pyproject.toml
+touch Cargo.toml pyproject.toml
+echo '{"name":"demo","version":"1.0.0"}' >package.json
 assert_fail_contains "mise deps upgrade cargo" "Cargo.lock"
 assert_fail "mise deps upgrade unknown"
 mise deps upgrade
@@ -38,7 +39,7 @@ assert_fail_contains "MISE_SAFE=1 mise upgrade --deps" "safe mode"
 assert_fail "mise upgrade --deps --vulnerable"
 assert_fail "mise upgrade --deps --global"
 expected="cargo update
-aube update --lockfile-only --no-save --no-frozen-lockfile
+aube update --lockfile-only --no-save --no-frozen-lockfile --ignore-scripts --ignore-pnpmfile (embedded, aube-lock.yaml)
 uv lock --upgrade"
 assert "mise deps upgrade --dry-run" "$expected"
 assert "mise deps --dry-run upgrade" "$expected"
@@ -55,12 +56,14 @@ assert "cat calls" "uv lock --upgrade"
 assert "cat uv.lock" "uv"
 : >calls
 mise deps upgrade
-assert "cat calls" "$expected"
+assert "cat calls" "cargo update
+uv lock --upgrade"
 : >calls
 mise upgrade --deps
-assert "cat calls" "$expected"
+assert "cat calls" "cargo update
+uv lock --upgrade"
 assert "cat Cargo.lock" "cargo"
-assert "cat aube-lock.yaml" "aube"
+assert_contains "cat aube-lock.yaml" "lockfileVersion"
 
 echo '{"workspaces":["child","../siblings/*"]}' >package.json
 mkdir child
@@ -70,7 +73,33 @@ mkdir standalone
 echo '{"name":"standalone"}' >standalone/package.json
 touch standalone/aube-lock.yaml
 mise --cd standalone deps upgrade aube
-assert "cat standalone/aube-lock.yaml" "aube"
+assert_contains "cat standalone/aube-lock.yaml" "lockfileVersion"
+
+# A competing lockfile must not redirect an upgrade. Embedded aube uses
+# the npm format in place and never calls either package manager on PATH.
+mkdir js
+cp bin/aube bin/npm
+echo '{"name":"demo","version":"1.0.0","scripts":{"preinstall":"touch ran","postinstall":"touch ran"}}' >js/package.json
+cp js/package.json manifest
+echo '{"name":"demo","version":"0.9.0","lockfileVersion":2,"packages":{"":{"name":"demo","version":"0.9.0"}}}' >js/package-lock.json
+cp js/package-lock.json old-lock
+assert_contains "mise --cd js deps upgrade --dry-run" "embedded, package-lock.json"
+assert_empty "cmp old-lock js/package-lock.json"
+AUBE_DEFAULT_LOCKFILE=aube-lock.yaml mise --cd js deps upgrade
+assert_contains "cat js/package-lock.json" '"version": "1.0.0"'
+assert_contains "cat js/package-lock.json" '"lockfileVersion": 3'
+assert_fail "test -e js/aube-lock.yaml"
+assert_fail "test -e js/node_modules"
+assert_fail "test -e js/ran"
+assert_empty "cmp manifest js/package.json"
+cp js/package-lock.json updated-lock
+cp old-lock js/npm-shrinkwrap.json
+touch js/aube-lock.yaml
+assert_contains "mise --cd js deps upgrade --dry-run" "embedded, aube-lock.yaml"
+mise --cd js deps upgrade npm
+assert_contains "cat js/npm-shrinkwrap.json" '"version": "1.0.0"'
+assert_empty "cmp updated-lock js/package-lock.json"
+assert_fail "test -s js/aube-lock.yaml"
 
 # Never follow a lockfile symlink outside the checkout.
 mv Cargo.lock other

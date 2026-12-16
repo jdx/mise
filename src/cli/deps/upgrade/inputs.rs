@@ -13,7 +13,7 @@ impl ProjectLock {
         let root = dunce::canonicalize(self.manifest.parent().expect("absolute manifest path"))?;
         let root = root.as_path();
         let mut files = vec![self.manifest.clone()];
-        match self.command.program.as_str() {
+        match self.provider {
             "cargo" => {
                 for dir in root.ancestors().take_while(|d| d.starts_with(repo)) {
                     if let Some(path) = cargo_config(&dir.join(".cargo")) {
@@ -44,7 +44,7 @@ impl ProjectLock {
                     }
                 }
             }
-            "aube" => {
+            "aube" | "npm" => {
                 for name in ["aube-workspace.yaml", "pnpm-workspace.yaml"] {
                     let path = root.join(name);
                     if path.is_file() {

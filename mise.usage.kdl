@@ -4862,7 +4862,7 @@ With --upgrade-pr, the task that verifies the upgrade, and no task by default.
             arg <NAME>
         }
         flag --upgrade-pr help="Generate a scheduled workflow that opens a pull request upgrading the project's tools"
-        flag --deps help="Include Cargo, aube and uv lockfile updates in the upgrade pull request" requires=--upgrade-pr
+        flag --deps help="Include Cargo, aube, npm and uv lockfile updates in the upgrade pull request" requires=--upgrade-pr
         flag "-h --help" help="Print help" action=help builtin=#true
         example "mise generate github-action" help="Print a workflow that runs the ci task"
         example "mise generate github-action --write" help="Save it as .github/workflows/ci.yml"
@@ -6672,20 +6672,22 @@ such as `npm:lodash`.
         arg <PACKAGES>… help="Packages to remove, such as `npm:lodash`" var=#true
         example "mise deps remove npm:lodash" help="Remove lodash from package.json"
     }
-    cmd upgrade help="Refresh existing Cargo, aube and uv lockfiles within the project's version ranges" effect=write {
+    cmd upgrade help="Refresh existing Cargo, aube, npm and uv lockfiles within the project's version ranges" effect=write {
         long_help #"""
-Refresh existing Cargo, aube and uv lockfiles within the project's version ranges
+Refresh existing Cargo, aube, npm and uv lockfiles within the project's version ranges
 
 Looks for each manifest and lockfile together in the current directory.
-Runs the native package managers in the mise environment. This does not
-require [deps] entries, run install providers, or update mise tools.
+Runs Cargo and uv in the mise environment. Existing aube and npm lockfiles
+use mise's embedded aube, so no external JavaScript package manager is
+required. This does not run install providers or update mise tools.
 """#
         flag "-n --dry-run" help="List the commands without running them"
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[PROVIDER]" help="Update only this package manager's lockfile" required=#false {
-            choices cargo aube uv
+            choices cargo aube npm uv
         }
         example "mise deps upgrade" help="Update all supported lockfiles here"
+        example "mise deps upgrade npm" help="Update the npm lockfile with embedded aube"
         example "mise deps upgrade uv" help="Update only uv.lock"
     }
     example "mise deps" help="Run every provider that is out of date"
@@ -9395,9 +9397,9 @@ Skips tools defined in the global config (~/.config/mise/config.toml) and tools 
 """#
         conflicts "--global" "--local"
     }
-    flag --deps help="Also refresh Cargo, aube and uv lockfiles in the current directory (experimental)" {
+    flag --deps help="Also refresh Cargo, aube, npm and uv lockfiles in the current directory (experimental)" {
         long_help #"""
-Also refresh Cargo, aube and uv lockfiles in the current directory (experimental)
+Also refresh Cargo, aube, npm and uv lockfiles in the current directory (experimental)
 
 Implies --no-global. Runs `mise deps upgrade` after upgrading the tools. With --pr, include those lockfiles in the same pull request. With --dry-run, list the package manager commands without running them. --bump and --minimum-release-age apply only to tools. Project packages follow their manifest ranges and the package manager's own age policy.
 """#

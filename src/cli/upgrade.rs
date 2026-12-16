@@ -183,7 +183,7 @@ pub(crate) struct Upgrade {
     #[usage(long, conflicts = ["global", "local"])]
     no_global: bool,
 
-    /// Also refresh Cargo, aube and uv lockfiles in the current directory (experimental)
+    /// Also refresh Cargo, aube, npm and uv lockfiles in the current directory (experimental)
     ///
     /// Implies --no-global. Runs `mise deps upgrade` after upgrading the tools.
     /// With --pr, include those lockfiles in the same pull request. With

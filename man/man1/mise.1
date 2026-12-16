@@ -861,7 +861,7 @@ Install project dependencies
 Remove packages from the project's dependencies
 .TP
 \fBdeps upgrade\fR
-Refresh existing Cargo, aube and uv lockfiles within the project's version ranges
+Refresh existing Cargo, aube, npm and uv lockfiles within the project's version ranges
 .TP
 \fBprune\fR
 Delete tool versions that nothing uses
@@ -7412,7 +7412,7 @@ Name of the workflow and its file [default: ci, or mise\-upgrade with \-\-upgrad
 Generate a scheduled workflow that opens a pull request upgrading the project's tools
 .TP
 \fB\-\-deps\fR
-Include Cargo, aube and uv lockfile updates in the upgrade pull request
+Include Cargo, aube, npm and uv lockfile updates in the upgrade pull request
 .TP
 \fB\-h, \-\-help\fR
 Print help
@@ -9836,11 +9836,12 @@ Remove lodash from package.json
 mise deps remove npm:lodash
 .RE
 .SH "MISE DEPS UPGRADE"
-Refresh existing Cargo, aube and uv lockfiles within the project's version ranges
+Refresh existing Cargo, aube, npm and uv lockfiles within the project's version ranges
 
 Looks for each manifest and lockfile together in the current directory.
-Runs the native package managers in the mise environment. This does not
-require [deps] entries, run install providers, or update mise tools.
+Runs Cargo and uv in the mise environment. Existing aube and npm lockfiles
+use mise's embedded aube, so no external JavaScript package manager is
+required. This does not run install providers or update mise tools.
 .PP
 \fBUsage:\fR mise deps upgrade [OPTIONS] [<PROVIDER>]
 .PP
@@ -9863,6 +9864,12 @@ Update all supported lockfiles here
 .PP
 .RS 4
 mise deps upgrade
+.RE
+.PP
+Update the npm lockfile with embedded aube
+.PP
+.RS 4
+mise deps upgrade npm
 .RE
 .PP
 Update only uv.lock
@@ -13321,7 +13328,7 @@ Only upgrade tools defined in project config files
 Skips tools defined in the global config (~/.config/mise/config.toml) and tools set through `MISE_<TOOL>_VERSION` environment variables.
 .TP
 \fB\-\-deps\fR
-Also refresh Cargo, aube and uv lockfiles in the current directory (experimental)
+Also refresh Cargo, aube, npm and uv lockfiles in the current directory (experimental)
 
 Implies \-\-no\-global. Runs `mise deps upgrade` after upgrading the tools. With \-\-pr, include those lockfiles in the same pull request. With \-\-dry\-run, list the package manager commands without running them. \-\-bump and \-\-minimum\-release\-age apply only to tools. Project packages follow their manifest ranges and the package manager's own age policy.
 .TP

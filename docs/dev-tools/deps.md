@@ -379,20 +379,30 @@ the other providers, run the package manager directly, for example
 
 Run `mise deps upgrade` in the directory that owns the lockfiles. It finds
 each pair below, even without a `[deps]` entry, and runs the package manager
-in the mise environment. Install the package managers first. Each manager
+in the mise environment. Install Cargo and uv first if you use them. Each manager
 chooses versions within the existing manifest ranges using its own release
 age policy.
 
-| Files                               | Command                                                      |
-| ----------------------------------- | ------------------------------------------------------------ |
-| `Cargo.toml` and `Cargo.lock`       | `cargo update`                                               |
-| `package.json` and `aube-lock.yaml` | `aube update --lockfile-only --no-save --no-frozen-lockfile` |
-| `pyproject.toml` and `uv.lock`      | `uv lock --upgrade`                                          |
+| Files                                                           | Command              |
+| --------------------------------------------------------------- | -------------------- |
+| `Cargo.toml` and `Cargo.lock`                                   | `cargo update`       |
+| `package.json` and `aube-lock.yaml`                             | Embedded aube update |
+| `package.json` and `npm-shrinkwrap.json` or `package-lock.json` | Embedded aube update |
+| `pyproject.toml` and `uv.lock`                                  | `uv lock --upgrade`  |
+
+mise includes aube. For aube and npm lockfiles it runs a lockfile-only
+update with scripts and pnpmfile hooks disabled. It leaves `package.json`
+and `node_modules` alone. Aube writes npm lockfile version 3, so updating
+an older npm lockfile also upgrades its format. A shrinkwrap takes precedence over
+`package-lock.json`. If an aube, pnpm, Bun or Yarn lockfile is also present,
+automatic discovery skips npm. Use `mise deps upgrade npm` to select it
+explicitly.
 
 ```sh
 mise deps upgrade --dry-run  # list the commands without running them
+mise deps upgrade npm        # update only the npm lockfile
 mise deps upgrade uv         # update only uv.lock
-mise deps upgrade            # update all three when present
+mise deps upgrade            # update all detected lockfiles
 ```
 
 Run this at the workspace root. A member's old lockfile can still exist
@@ -403,8 +413,10 @@ this requires `uv workspace dir`. An explicit upgrade overrides `UV_FROZEN`,
 
 The command skips missing pairs unless you name that manager. It runs the
 commands in order and stops on the first failure. Earlier changes stay in
-the working tree. Run `mise deps` afterwards to install the updated packages
-with your configured providers.
+the working tree. The update does not run install providers or record install
+state. Wait for the upgrade to finish before running `mise deps`, and check
+that the provider directory and any uv environment overrides target the
+same project.
 
 To update project tools and packages together, use `mise upgrade --deps`.
 Add `--bump` to also update tool requests in `mise.toml`. To put the changes

@@ -328,8 +328,9 @@ uncommitted changes to tracked files, and refuses untracked config files and
 lockfiles, which it would otherwise commit whole.
 
 To include [project dependencies](/dev-tools/deps.html#upgrade), add
-`--deps`. This refreshes existing `Cargo.lock`, `aube-lock.yaml` and `uv.lock`
-files in the current directory after the tool upgrade. Git must track the
+`--deps`. After the tool upgrade, mise refreshes existing Cargo, aube, npm
+and uv lockfiles in the current directory. It uses embedded aube for
+`aube-lock.yaml`, `npm-shrinkwrap.json` and `package-lock.json`. Git must track the
 lockfiles, root and workspace member manifests, local Cargo, Node and uv
 dependency manifests, and project Cargo and uv config files. Cargo config
 includes must also be tracked. Remove local Cargo patches and source

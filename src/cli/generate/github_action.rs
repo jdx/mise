@@ -51,7 +51,7 @@ pub(super) struct GithubAction {
     /// Generate a scheduled workflow that opens a pull request upgrading the project's tools
     #[usage(long)]
     upgrade_pr: bool,
-    /// Include Cargo, aube and uv lockfile updates in the upgrade pull request
+    /// Include Cargo, aube, npm and uv lockfile updates in the upgrade pull request
     #[usage(long, requires = "upgrade_pr")]
     deps: bool,
 }

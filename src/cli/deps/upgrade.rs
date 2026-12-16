@@ -10,20 +10,25 @@ use crate::config::{Config, Settings, SettingsExt};
 use crate::deps::{DepsCommand, DepsEngine};
 use crate::toolset::ToolsetBuilder;
 
-/// Refresh existing Cargo, aube and uv lockfiles within the project's version ranges
+/// Refresh existing Cargo, aube, npm and uv lockfiles within the project's version ranges
 ///
 /// Looks for each manifest and lockfile together in the current directory.
-/// Runs the native package managers in the mise environment. This does not
-/// require [deps] entries, run install providers, or update mise tools.
+/// Runs Cargo and uv in the mise environment. Existing aube and npm lockfiles
+/// use mise's embedded aube, so no external JavaScript package manager is
+/// required. This does not run install providers or update mise tools.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
     example("mise deps upgrade", help = "Update all supported lockfiles here"),
+    example(
+        "mise deps upgrade npm",
+        help = "Update the npm lockfile with embedded aube"
+    ),
     example("mise deps upgrade uv", help = "Update only uv.lock")
 )]
 pub(super) struct DepsUpgrade {
     /// Update only this package manager's lockfile
-    #[usage(choices("cargo", "aube", "uv"))]
+    #[usage(choices("cargo", "aube", "npm", "uv"))]
     provider: Option<String>,
 
     /// List the commands without running them
@@ -40,6 +45,7 @@ impl DepsUpgrade {
 
 #[derive(Debug)]
 pub(in crate::cli) struct ProjectLock {
+    provider: &'static str,
     manifest: PathBuf,
     pub lockfile: PathBuf,
     command: DepsCommand,
@@ -78,7 +84,7 @@ impl ProjectLock {
             let path = String::from_utf8(output.stdout)?;
             Ok(PathBuf::from(path.trim_end_matches(['\r', '\n'])))
         };
-        let owner = match cmd.program.as_str() {
+        let owner = match self.provider {
             "cargo" => {
                 let mut manifest =
                     query(&["locate-project", "--workspace", "--message-format", "plain"])?;
@@ -86,7 +92,7 @@ impl ProjectLock {
                 manifest
             }
             "uv" => query(&["workspace", "dir"])?,
-            "aube" => {
+            "aube" | "npm" => {
                 // An ancestor workspace only owns projects selected by its
                 // member globs. A nonmember has its own independent lockfile.
                 let Some(workspace) = root
@@ -105,7 +111,7 @@ impl ProjectLock {
         if dunce::canonicalize(&owner)? != dunce::canonicalize(root)? {
             bail!(
                 "{} would update a different lockfile; run `mise deps upgrade` at the workspace root {}",
-                cmd.program,
+                self.provider,
                 owner.display()
             );
         }
@@ -130,7 +136,7 @@ impl ProjectLock {
     }
 }
 
-fn aube_members(root: &std::path::Path) -> Result<Vec<PathBuf>> {
+fn aube_members(root: &Path) -> Result<Vec<PathBuf>> {
     // Match aube's CLI, including parent-relative workspace patterns.
     // Its default discovery returns lexical paths, even for symlinked members.
     aube::embed::discover_workspace_packages(root, Default::default())
@@ -147,30 +153,51 @@ pub(in crate::cli) fn discover(only: Option<&str>) -> Result<Vec<ProjectLock>> {
     Settings::ensure_not_safe("project dependency upgrades")?;
     let cwd = std::env::current_dir()?;
     let mut locks = Vec::new();
-    for (program, args, manifest, lockfile) in [
+    let npm_lock = if cwd.join("npm-shrinkwrap.json").exists() {
+        "npm-shrinkwrap.json"
+    } else {
+        "package-lock.json"
+    };
+    let aube_args = &[
+        "update",
+        "--lockfile-only",
+        "--no-save",
+        "--no-frozen-lockfile",
+        "--ignore-scripts",
+        "--ignore-pnpmfile",
+    ][..];
+    for (provider, args, manifest, lockfile) in [
         ("cargo", &["update"][..], "Cargo.toml", "Cargo.lock"),
-        (
-            "aube",
-            &[
-                "update",
-                "--lockfile-only",
-                "--no-save",
-                "--no-frozen-lockfile",
-            ],
-            "package.json",
-            "aube-lock.yaml",
-        ),
+        ("aube", aube_args, "package.json", "aube-lock.yaml"),
+        ("npm", aube_args, "package.json", npm_lock),
         ("uv", &["lock", "--upgrade"], "pyproject.toml", "uv.lock"),
     ] {
-        if only.is_some_and(|name| name != program) {
+        if only.is_some_and(|name| name != provider) {
             continue;
         }
+        // Follow aube's precedence for mixed trees. The explicit npm
+        // selector can still refresh an npm lockfile during a migration.
+        if provider == "npm"
+            && only.is_none()
+            && [
+                "aube-lock.yaml",
+                "pnpm-lock.yaml",
+                "bun.lock",
+                "bun.lockb",
+                "yarn.lock",
+            ]
+            .iter()
+            .any(|name| cwd.join(name).exists())
+        {
+            continue;
+        }
+        let lock_name = lockfile;
         let manifest = cwd.join(manifest);
         let lockfile = cwd.join(lockfile);
         if !manifest.is_file() || !lockfile.is_file() {
             if only.is_some() {
                 bail!(
-                    "{program} needs {} and {}",
+                    "{provider} needs {} and {}",
                     manifest.display(),
                     lockfile.display()
                 );
@@ -180,7 +207,7 @@ pub(in crate::cli) fn discover(only: Option<&str>) -> Result<Vec<ProjectLock>> {
         // Keep uv on the selected project even if the calling shell or CI
         // points elsewhere. Older uv releases lack --no-frozen/--no-locked.
         let mut env = BTreeMap::new();
-        if program == "uv" {
+        if provider == "uv" {
             for (key, value) in [
                 ("UV_PROJECT", "."),
                 ("UV_WORKING_DIR", "."),
@@ -190,13 +217,35 @@ pub(in crate::cli) fn discover(only: Option<&str>) -> Result<Vec<ProjectLock>> {
                 env.insert(key.to_string(), value.to_string());
             }
         }
+        let mut args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let (program, description) = if matches!(provider, "aube" | "npm") {
+            // The CLI trampoline runs the linked aube update implementation
+            // with the same child environment and PR token filtering as Cargo
+            // and uv. Pin its output to the file the PR will snapshot.
+            env.insert("AUBE_DEFAULT_LOCKFILE".into(), lock_name.into());
+            env.insert("AUBE_LOCKFILE_DIR".into(), ".".into());
+            env.insert("AUBE_GIT_BRANCH_LOCKFILE".into(), "false".into());
+            let description = format!("aube {} (embedded, {lock_name})", args.join(" "));
+            args.insert(0, aube::embed::CLI_TRAMPOLINE_ARG.to_string());
+            let exe = std::env::current_exe()?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| eyre::eyre!("mise executable path is not UTF-8"))?;
+            (exe, description)
+        } else {
+            (
+                provider.to_owned(),
+                format!("{provider} {}", args.join(" ")),
+            )
+        };
         let lock = ProjectLock {
+            provider,
             manifest,
             lockfile,
             command: DepsCommand {
-                program: program.to_owned(),
-                args: args.iter().map(|s| s.to_string()).collect(),
-                description: format!("{program} {}", args.join(" ")),
+                program,
+                args,
+                description,
                 cwd: Some(cwd.clone()),
                 inline: false,
                 env,
@@ -210,7 +259,7 @@ pub(in crate::cli) fn discover(only: Option<&str>) -> Result<Vec<ProjectLock>> {
 
 pub(in crate::cli) async fn update(locks: &[ProjectLock], dry_run: bool) -> Result<()> {
     if locks.is_empty() {
-        info!("no Cargo, aube or uv manifest and lockfile pairs in the current directory");
+        info!("no Cargo, aube, npm or uv manifest and lockfile pairs in the current directory");
         return Ok(());
     }
     if dry_run {
@@ -278,11 +327,10 @@ pub(in crate::cli) async fn run_updates(
                 .or_else(|| std::env::var_os(name).filter(|_| !remove.contains(name)))
                 .filter(|s| !s.is_empty())
         };
-        if locks.iter().any(|l| l.command.program == "uv") && child_var("UV_CONFIG_FILE").is_some()
-        {
+        if locks.iter().any(|l| l.provider == "uv") && child_var("UV_CONFIG_FILE").is_some() {
             bail!("unset UV_CONFIG_FILE before updating uv.lock in a pull request");
         }
-        if let Some(cargo) = locks.iter().find(|l| l.command.program == "cargo") {
+        if let Some(cargo) = locks.iter().find(|l| l.provider == "cargo") {
             let root = cargo.manifest.parent().expect("absolute manifest path");
             let home = if let Some(dir) = child_var("CARGO_HOME") {
                 root.join(dir)
