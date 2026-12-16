@@ -255,46 +255,53 @@ fn sibling_names(root: &Path, excluded: &mut BTreeSet<String>) -> Result<()> {
     Ok(())
 }
 
-impl ProjectLock {
-    fn bump_manifests(&self) -> Result<BTreeSet<PathBuf>> {
-        let root = dunce::canonicalize(self.manifest.parent().unwrap())?;
-        let mut files = BTreeSet::from([self.manifest.clone()]);
-        if self.provider == "cargo" {
-            for project in CargoWorkspaceProvider.discover(&root)? {
-                files.insert(root.join(project.root).join("Cargo.toml"));
-            }
-        } else if aube::embed::is_workspace_project_root(&root) {
-            for dir in super::aube_members(&root)? {
-                files.insert(dir.join("package.json"));
+// Workspace providers can return the root as "." or use a Windows
+// verbatim path. Validate each file before collecting canonical edit paths.
+fn bump_manifests(root: &Path, cargo: bool) -> Result<BTreeSet<PathBuf>> {
+    let mut manifests = BTreeSet::new();
+    let mut add = |path: PathBuf| -> Result<()> {
+        if !path.symlink_metadata()?.is_file() {
+            bail!("refusing to bump linked manifest {}", path.display());
+        }
+        let canonical = dunce::canonicalize(&path)?;
+        if !canonical.starts_with(root) {
+            bail!("refusing to bump external manifest {}", path.display());
+        }
+        manifests.insert(canonical);
+        Ok(())
+    };
+    if cargo {
+        add(root.join("Cargo.toml"))?;
+        for project in CargoWorkspaceProvider.discover(root)? {
+            add(root.join(project.root).join("Cargo.toml"))?;
+        }
+    } else {
+        add(root.join("package.json"))?;
+        if aube::embed::is_workspace_project_root(root) {
+            for dir in super::aube_members(root)? {
+                add(dir.join("package.json"))?;
             }
         }
-        for file in &files {
-            if !file.symlink_metadata()?.is_file() || !dunce::canonicalize(file)?.starts_with(&root)
-            {
-                bail!(
-                    "refusing to bump linked or external manifest {}",
-                    file.display()
-                )
-            }
-        }
-        Ok(files)
     }
+    Ok(manifests)
+}
 
+impl ProjectLock {
     pub(super) async fn plan(&self, selected: &[String]) -> Result<Plan> {
         let cargo = self.provider == "cargo";
         let mut inputs = vec![];
         let mut names = BTreeSet::new();
         let mut excluded = BTreeSet::new();
+        let project = dunce::canonicalize(self.manifest.parent().unwrap())?;
+        let root = project.as_path();
+        let manifests = bump_manifests(root, cargo)?;
         let workspace = if cargo {
-            workspace_aliases(&std::fs::read_to_string(&self.manifest)?)?
+            workspace_aliases(&std::fs::read_to_string(root.join("Cargo.toml"))?)?
         } else {
-            sibling_names(
-                &dunce::canonicalize(self.manifest.parent().unwrap())?,
-                &mut excluded,
-            )?;
+            sibling_names(root, &mut excluded)?;
             BTreeMap::new()
         };
-        for path in self.bump_manifests()? {
+        for path in manifests {
             let text = std::fs::read_to_string(&path)?;
             let mut deps = if cargo {
                 cargo_requirements(&text, &workspace, &mut excluded)?
@@ -328,7 +335,7 @@ impl ProjectLock {
                     let versions = if cargo {
                         crates_io_versions(&name).await
                     } else {
-                        npm_package_versions(&config, self.manifest.parent().unwrap(), &name).await
+                        npm_package_versions(&config, root, &name).await
                     }
                     .wrap_err_with(|| format!("looking up {name}"))?;
                     let target = versions
@@ -363,7 +370,7 @@ impl ProjectLock {
                     let quote = &text[dep.span.start..dep.span.start + 1];
                     result.replace_range(dep.span, &format!("{quote}{to}{quote}"));
                     plan.changes.push(Change {
-                        path: path.strip_prefix(self.manifest.parent().unwrap())?.into(),
+                        path: path.strip_prefix(root)?.into(),
                         name: dep.name,
                         from: dep.current,
                         to,
@@ -438,6 +445,39 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn workspace_edit_paths_are_canonical_and_unique() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = dunce::canonicalize(temp.path())?;
+        let member = root.join("member");
+        std::fs::create_dir(&member)?;
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='root'\n[workspace]\nmembers=['member']",
+        )?;
+        std::fs::write(member.join("Cargo.toml"), "[package]\nname='member'")?;
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","workspaces":["member"]}"#,
+        )?;
+        std::fs::write(
+            member.join("package.json"),
+            r#"{"name":"member","version":"1.0.0"}"#,
+        )?;
+        for (cargo, manifest) in [(true, "Cargo.toml"), (false, "package.json")] {
+            let paths = bump_manifests(&root, cargo)?;
+            assert_eq!(
+                paths,
+                BTreeSet::from([root.join(manifest), member.join(manifest)])
+            );
+            for path in paths {
+                assert!(path.strip_prefix(&root).is_ok());
+                assert_eq!(path.as_os_str(), dunce::canonicalize(&path)?.as_os_str());
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn requirements_keep_their_shape() {
         let v = Version::new(2, 3, 4);
