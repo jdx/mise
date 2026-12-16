@@ -704,13 +704,20 @@ fn fnox_value(declaration: &SecretDeclaration) -> Result<String> {
     if !output.status.success() {
         bail!("`fnox get {}` failed with {}", fnox.key, output.status);
     }
-    let mut value = String::from_utf8(output.stdout)
-        .map_err(|_| eyre::eyre!("`fnox get {}` printed non-Unicode data", fnox.key))?;
+    fnox_output(&fnox.key, output.stdout)
+}
+
+/// The value `fnox get` printed: fnox adds one line feed to it, so any carriage
+/// return is the secret's own. No output at all means fnox had no value to
+/// print (`if_missing = "warn"` or `"ignore"`), which is not an empty secret.
+fn fnox_output(key: &str, stdout: Vec<u8>) -> Result<String> {
+    if stdout.is_empty() {
+        bail!("`fnox get {key}` found no value");
+    }
+    let mut value = String::from_utf8(stdout)
+        .map_err(|_| eyre::eyre!("`fnox get {key}` printed non-Unicode data"))?;
     if value.ends_with('\n') {
         value.pop();
-        if value.ends_with('\r') {
-            value.pop();
-        }
     }
     Ok(value)
 }
@@ -1135,6 +1142,15 @@ mod tests {
                 .is_err()
         );
         Ok(())
+    }
+
+    #[test]
+    fn reads_fnox_output() {
+        let read = |out: &str| fnox_output("KEY", out.as_bytes().to_vec());
+        assert_eq!(read("token\n").unwrap(), "token");
+        assert_eq!(read("token\r\n").unwrap(), "token\r");
+        assert_eq!(read("\n").unwrap(), "");
+        assert!(read("").is_err());
     }
 
     #[test]
