@@ -48,6 +48,20 @@ pub(crate) struct LockScratch {
 
 impl LockScratch {
     fn claim(root: &Path) -> Result<Self> {
+        // Cache pruning may remove `root` once it is empty and old, between its creation
+        // and the lock file's, or an abandoned folder may still sit under the name a new
+        // lock file was given. Both are a race with a sweep, which a fresh name settles.
+        const ATTEMPTS: usize = 3;
+        for attempt in 1.. {
+            match Self::try_claim(root) {
+                Err(err) if attempt < ATTEMPTS && is_a_lost_race(&err) => continue,
+                result => return result,
+            }
+        }
+        unreachable!()
+    }
+
+    fn try_claim(root: &Path) -> Result<Self> {
         crate::file::create_dir_all(root)?;
         let lock_path = tempfile::Builder::new()
             .prefix(".tmp")
@@ -63,7 +77,11 @@ impl LockScratch {
         );
         // The lock is held before the directory exists, so pruning never sees it unheld.
         let dir = lock_path.with_extension("");
-        std::fs::create_dir(&dir)?;
+        if let Err(err) = std::fs::create_dir(&dir) {
+            drop(lock);
+            let _ = std::fs::remove_file(&lock_path);
+            return Err(err.into());
+        }
         Ok(Self {
             dir,
             lock_path,
@@ -97,6 +115,19 @@ impl Drop for LockScratch {
             let _ = std::fs::remove_file(&self.lock_path);
         }
     }
+}
+
+/// Whether `err` is a sweep removing `root` under a claim, or leaving a folder where the
+/// claim's new name points.
+fn is_a_lost_race(err: &eyre::Report) -> bool {
+    err.chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|err| {
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::AlreadyExists
+            )
+        })
 }
 
 /// A note about the scratch directory's length, appended when lock-time verification fails.

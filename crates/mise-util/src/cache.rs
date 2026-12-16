@@ -827,7 +827,15 @@ fn prune_dir(dir: &Path, descended: bool, opts: &PruneOptions) -> Result<DirPrun
     // Each evictable entry carries what it holds, so a directory taken whole is
     // counted from the pass that classified it rather than walked twice.
     let mut evictable: Vec<(CacheEntry, PruneResults)> = vec![];
+    // A directory that holds scratch folders (see [`held_by_a_live_process`]) is
+    // never taken whole, even when all of it is stale: a process may claim a new
+    // folder in it between the check below and the removal. Its stale entries go
+    // one by one instead; their names are never reused, so nothing new is lost.
+    let mut holds_scratch = false;
     for entry in entries {
+        if !entry.is_dir() && entry.path.extension().is_some_and(|ext| ext == "lock") {
+            holds_scratch = true;
+        }
         if opts.exclude.contains(&entry.path) || held_by_a_live_process(&entry) {
             // Kept, so the directory holding it is never evicted whole.
             all_stale = false;
@@ -865,7 +873,7 @@ fn prune_dir(dir: &Path, descended: bool, opts: &PruneOptions) -> Result<DirPrun
         all_stale = metadata.modified()?.elapsed().unwrap_or_default() > opts.age
             || metadata.accessed()?.elapsed().unwrap_or_default() > opts.age;
     }
-    if all_stale && descended {
+    if all_stale && descended && !holds_scratch {
         // Everything under this directory is prunable, so the caller evicts it
         // in one piece. Removing the files one by one is what leaves a cache
         // entry standing but hollow — a directory tree with nothing in it —
@@ -911,7 +919,7 @@ fn prune_dir(dir: &Path, descended: bool, opts: &PruneOptions) -> Result<DirPrun
     Ok(DirPrune {
         removed,
         held,
-        all_stale,
+        all_stale: all_stale && !holds_scratch,
     })
 }
 
@@ -1458,7 +1466,14 @@ mod tests {
             backdate(path);
         }
         prune(cache.path(), &stale_prune_options()).unwrap();
-        assert!(!root.exists(), "an abandoned scratch folder was kept");
+        assert!(!scratch.exists(), "an abandoned scratch folder was kept");
+        assert!(!lock_path.exists(), "an abandoned scratch lock was kept");
+        // Emptied rather than taken whole: a new folder may be claimed in it
+        // at any moment. Once empty and old, it goes like any other directory.
+        assert!(root.is_dir());
+        backdate(&root);
+        prune(cache.path(), &stale_prune_options()).unwrap();
+        assert!(!root.exists(), "an empty, stale scratch root was kept");
     }
 
     #[cfg(unix)]
