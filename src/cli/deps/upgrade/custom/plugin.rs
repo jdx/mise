@@ -59,16 +59,6 @@ async fn run(name: &str, phase: &str) -> Result<()> {
     }
     let mut vfox = vfox::Vfox::new();
     vfox.plugin_dir = dir.parent().expect("installed plugin directory").to_owned();
-    // Resolve credentials by API host, as for normal vfox plugins. In PR
-    // mode the runner also disables lookups from credential stores.
-    let anonymous = std::env::var_os("MISE_DEPS_ANONYMOUS").is_some();
-    vfox.github_token_resolver = Some(std::sync::Arc::new(move |host: &str| {
-        if anonymous {
-            None
-        } else {
-            crate::github::resolve_token(host).map(|(token, _)| token)
-        }
-    }));
     vfox.set_url_rewriter(crate::http::apply_url_replacements);
     vfox.set_http_headers_resolver(crate::http::rewritten_request_netrc_headers);
     let plugin = vfox
@@ -78,6 +68,16 @@ async fn run(name: &str, phase: &str) -> Result<()> {
                 .ok_or_else(|| eyre::eyre!("invalid plugin directory for {name}"))?,
         )
         .wrap_err_with(|| format!("loading dependency upgrade plugin {name}"))?;
+    // Resolve credentials by API host, as for normal vfox plugins. In PR
+    // mode the runner also disables lookups from credential stores.
+    let anonymous = std::env::var_os("MISE_DEPS_ANONYMOUS").is_some();
+    plugin.set_github_token_resolver(std::sync::Arc::new(move |host: &str| {
+        if anonymous {
+            None
+        } else {
+            crate::github::resolve_token(host).map(|(token, _)| token)
+        }
+    }))?;
     let input = serde_json::from_reader(std::io::stdin().lock())?;
     match phase {
         "plan" => {
