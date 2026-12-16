@@ -17,16 +17,18 @@ impl ProjectLock {
             // The module file is a writable output, tracked alongside go.sum.
             "go" => {
                 let module = std::fs::read_to_string(&self.manifest)?;
-                return crate::task::workspace::go::local_replacements(&module)?
-                    .into_iter()
-                    .map(|dir| {
-                        let path = root.join(dir).join("go.mod");
-                        if !path.is_file() {
-                            bail!("missing local Go replacement {}", path.display());
-                        }
-                        Ok(path)
-                    })
-                    .collect();
+                let mut inputs = Vec::new();
+                for dir in crate::task::workspace::go::local_replacements(&module)? {
+                    let dir = root.join(dir);
+                    // A self-replacement already participates as an output.
+                    if dunce::canonicalize(&dir)
+                        .wrap_err_with(|| format!("checking Go replacement {}", dir.display()))?
+                        != root
+                    {
+                        inputs.push(dir.join("go.mod"));
+                    }
+                }
+                return Ok(inputs);
             }
             "bundler" => {
                 local_manifests(&mut files, repo, |path, files| gemfiles(path, files, repo))?;
