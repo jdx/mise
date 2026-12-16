@@ -3856,6 +3856,8 @@ impl NPMBackend {
         if bun_install_marker(install_path).exists() {
             return true;
         }
+        // Bun installs made before mise wrote `.mise-bun` have only the lockfile.
+        remove_by!("2027.12.0", "npm-bun-install-without-marker");
         ["bun.lock", "bun.lockb"]
             .iter()
             .any(|lockfile| install_path.join(lockfile).exists())

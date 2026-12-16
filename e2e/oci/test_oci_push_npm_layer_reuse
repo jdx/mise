@@ -72,3 +72,12 @@ assert_contains "mise oci push --from scratch --no-mise --cache-from $REGISTRY/e
 v3_path="$(image_path "$REGISTRY/e2e/npm:v3")"
 assert_not_contains "echo $v3_path" "node_modules"
 assert_contains "echo $v3_path" "npm-argon2/0.44.0/bin"
+
+# Without a local install the layer is reused, and only bin/ of the two cached
+# entries stays on PATH.
+assert_succeed "mise uninstall npm:argon2@0.44.0"
+assert_contains "mise oci push --from scratch --no-mise --cache-from $REGISTRY/e2e/npm:old $REGISTRY/e2e/npm:v4" \
+  "2 tool layer(s) reused from previous image"
+v4_path="$(image_path "$REGISTRY/e2e/npm:v4")"
+assert_not_contains "echo $v4_path" "node_modules"
+assert_contains "echo $v4_path" "npm-argon2/0.44.0/bin"

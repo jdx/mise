@@ -1003,6 +1003,15 @@ impl Builder {
                     .as_ref()
                     .map(|remote| cached_tool_path_entries(remote, &in_image_tool_root))
                     .unwrap_or_default();
+                // A reused npm layer of a tool installed here has the PATH the
+                // backend gives (`npm_layer_reusable`); one that isn't installed
+                // here can only be judged by its cached PATH.
+                let cached_entries =
+                    if backend.get_type() == BackendType::Npm && !tv.install_path().is_dir() {
+                        uninstalled_npm_path_entries(cached_entries, &in_image_tool_root)
+                    } else {
+                        cached_entries
+                    };
                 if !cached_entries.is_empty() {
                     path_entries.extend(cached_entries);
                     continue;
@@ -1899,6 +1908,23 @@ fn sanitize_label(s: &str) -> String {
     s.replace([':', '/'], ".")
 }
 
+/// The PATH entries of a reused npm layer whose tool isn't installed here, so
+/// only its cached PATH says what it holds. An older mise listed a bun global
+/// install's `node_modules/.bin`, which holds every dependency's executables,
+/// next to its `bin/`. No other package manager mise installs with leaves both,
+/// so `bin/` alone is kept when both are listed. (A `mise link`ed project with
+/// both directories loses `node_modules/.bin` this way; pushing from a host
+/// where it is installed keeps both.) A bun layer with no `bin/` lists only
+/// `node_modules/.bin`, like an embedded aube layer, and keeps it.
+fn uninstalled_npm_path_entries(entries: Vec<String>, tool_root: &str) -> Vec<String> {
+    let bin_dir = format!("{tool_root}/bin");
+    if entries.contains(&bin_dir) && entries.contains(&format!("{tool_root}/node_modules/.bin")) {
+        vec![bin_dir]
+    } else {
+        entries
+    }
+}
+
 /// Recover the PATH entries that described a reused tool in the cache image.
 /// A reused tool may not be installed locally, so asking its backend for bin
 /// paths can return nothing even though the remote layer has a non-standard
@@ -2411,6 +2437,26 @@ mod tests {
         assert_eq!(
             cached_tool_path_entries(&remote, "/mise/installs/deno/2.0.0"),
             vec!["/mise/installs/deno/2.0.0/bin"]
+        );
+    }
+
+    #[test]
+    fn uninstalled_npm_path_entries_drop_bun_dependency_bins() {
+        let root = "/mise/installs/npm-argon2/0.44.0";
+        let node_bin = format!("{root}/node_modules/.bin");
+        let bin = format!("{root}/bin");
+        assert_eq!(
+            uninstalled_npm_path_entries(vec![node_bin.clone(), bin.clone()], root),
+            vec![bin.clone()]
+        );
+        // embedded aube layers list only node_modules/.bin
+        assert_eq!(
+            uninstalled_npm_path_entries(vec![node_bin.clone()], root),
+            vec![node_bin]
+        );
+        assert_eq!(
+            uninstalled_npm_path_entries(vec![bin.clone()], root),
+            vec![bin]
         );
     }
 
