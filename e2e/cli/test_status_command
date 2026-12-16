@@ -138,8 +138,20 @@ echo 'dotnet = "lts"' >>dotnet_lts/mise.toml
 
 # Offline, `latest` or a prefix with nothing installed or cached comes back as
 # itself, which is not a version.
+# An npm range from package.json has the dots of a release but is not one.
+mkdir -p package_range
+cat <<'EOF' >package_range/mise.toml
+[settings]
+idiomatic_version_file_enable_tools = ["node"]
+EOF
+echo '{"devEngines": {"runtime": {"name": "node", "version": ">=20.0.0 <21"}}}' >package_range/package.json
+(
+  cd package_range || exit 1
+  assert "mise status --json 2>/dev/null | jq -c '[.tools[] | select(.name == \"node\") | [.request, .version, .resolved]]'" \
+    '[[">=20.0.0 <21",">=20.0.0 <21",false]]'
+)
+
 mkdir -p unconfirmed
-echo '[tools]' >unconfirmed/mise.toml
 cat <<'EOF' >unconfirmed/mise.toml
 [tools]
 node = ["20", "prefix:20.1", "stable", "exact", "ref:main", "20.11.1", "sub-1:latest", "oldlatest", "prefix:20.11.1", "sub-1:22.11.1"]
@@ -185,6 +197,11 @@ EOF
   cd prefix_alias || exit 1
   assert "mise status --json 2>/dev/null | jq -r '.tools[] | select(.name == \"node\") | .version | split(\".\")[0]'" "20
 22"
+)
+# With node's list cached, the range picks the newest release it covers.
+(
+  cd package_range || exit 1
+  assert "mise status --json 2>/dev/null | jq -r '.tools[] | select(.name == \"node\") | [(.version | split(\".\")[0]), .resolved] | @tsv'" "20	true"
 )
 
 # With no channel list cached, dotnet `lts` is not looked up at all offline.

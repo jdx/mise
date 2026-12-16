@@ -1803,10 +1803,12 @@ impl ToolVersion {
 
 /// Whether `v` names one release by itself, by the rule prefer-offline commands use to install
 /// a version as written (`1.7.1`, or what the backend calls exact), rather than standing for a
-/// lookup (`20`, `latest`, a channel).
+/// lookup (`20`, `latest`, a channel, or an npm range from `package.json` such as `>=20.0.0`,
+/// which has the dots of a release).
 pub fn names_a_release(backend: &ABackend, v: &str) -> bool {
-    (v.matches('.').count() >= 2 && backend.dotted_version_names_a_release(v))
-        || backend.is_exact_version(v)
+    !crate::semver::is_npm_semver_range_query(v)
+        && ((v.matches('.').count() >= 2 && backend.dotted_version_names_a_release(v))
+            || backend.is_exact_version(v))
 }
 
 /// Resolve the base of a `sub-N:<base>` request and subtract from it.

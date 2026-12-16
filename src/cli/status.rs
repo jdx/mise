@@ -5,13 +5,15 @@ use std::sync::Arc;
 use console::style;
 use eyre::Result;
 use itertools::Itertools;
+use jiff::Timestamp;
 use serde::Serialize;
 
-use crate::backend::Backend;
+use crate::backend::{Backend, VersionInfo};
 use crate::config::config_file::config_trust_root;
 use crate::config::{self, Config};
 use crate::errors::Untrusted;
 use crate::file::display_path;
+use crate::semver::{is_npm_semver_range_query, npm_semver_range_filter};
 use crate::toolset::{
     ResolveOptions, ToolRequest, ToolVersion, ToolsetBuilder, names_a_release, resolve_sub_base,
 };
@@ -295,6 +297,33 @@ fn sort_by_precedence(
     keyed.into_iter().map(|(_, cf)| cf).collect()
 }
 
+/// An npm range, which only `package.json` may give, picks the newest cached release it covers,
+/// as the resolver does online.
+async fn cached_range_match(
+    config: &Arc<Config>,
+    backend: &Arc<dyn Backend>,
+    range: &str,
+    before_date: Option<Timestamp>,
+) -> Option<String> {
+    let versions: Vec<String> = match before_date {
+        Some(before) => VersionInfo::filter_by_date(
+            backend
+                .list_remote_versions_with_info_with_refresh(config, false)
+                .await
+                .ok()?,
+            before,
+        )
+        .into_iter()
+        .map(|v| v.version)
+        .collect(),
+        None => backend
+            .list_remote_versions_with_refresh(config, false)
+            .await
+            .ok()?,
+    };
+    npm_semver_range_filter(&versions, range)?.pop()
+}
+
 /// The version `tv` stands for, when something mise has confirms one.
 ///
 /// An offline resolve that looked nothing up hands back what it was given (`latest`, a prefix
@@ -337,6 +366,9 @@ async fn confirmed_version(
         }
         Some(("prefix", prefix)) => prefix.to_string(),
         Some(("ref" | "tag" | "branch" | "rev" | "path", _)) => return Some(expanded),
+        _ if is_npm_semver_range_query(&expanded) => {
+            return cached_range_match(config, backend, &expanded, tv.before_date).await;
+        }
         _ if expanded == "system" || names_a_release(backend, &expanded) => {
             return Some(expanded);
         }
