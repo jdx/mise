@@ -145,7 +145,7 @@ set -eu
 input=$(cat)
 case "$input" in
   *'"name":"plug"'*) exit 1 ;;
-  *'"name":"ecto"'*) echo applied >sub/mix.lock ;;
+  *'"name":"ecto"'*) echo applied >sub/mix.lock; echo applied-message ;;
   *) exit 2 ;;
 esac
 SH
@@ -161,7 +161,7 @@ assert_fail_contains "mise deps upgrade hex --minimum-release-age 7d" "published
 unset BAD
 assert_fail "mise deps upgrade hex"
 assert "cat sub/mix.lock" "new"
-mise deps upgrade hex --bump --package ecto
+assert_contains "mise deps upgrade hex --bump --package ecto" "applied-message"
 assert "cat sub/mix.lock" "applied"
 assert "cat mix.exs" "old"
 echo new >sub/mix.lock
