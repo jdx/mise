@@ -246,7 +246,9 @@ mise skills ls --json
 ```
 
 The list also has `mise`, [mise's own skill](/agents.html#mise-skill), which
-is built into the binary and belongs to no tool.
+is built into the binary and belongs to no tool. mise's releases
+[declare that skill too](/agents.html#mise-skill-packslip), so where mise is
+installed as a tool, the release's copy is listed in its place.
 
 Link them where your agent reads skills:
 
