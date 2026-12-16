@@ -182,5 +182,5 @@ def updates(cutoff, deferred=None):
         }:
             continue
         path = ROOT / filename
-        for key, span, ref in changes(path.read_text(), cutoff, deferred):
+        for key, span, ref in changes(path.read_bytes().decode(), cutoff, deferred):
             yield key, path, span, ref

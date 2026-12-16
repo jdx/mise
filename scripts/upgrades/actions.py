@@ -54,16 +54,17 @@ def updates():
                 raise ValueError(result["message"])
         for path in sorted((temp / ".github").rglob("*.yml")):
             source = ROOT / path.relative_to(temp)
-            old = source.read_text().splitlines(keepends=True)
-            new = path.read_text().splitlines(keepends=True)
+            old = source.read_bytes().decode().splitlines(keepends=True)
+            new = path.read_bytes().decode().splitlines(keepends=True)
             offset = 0
             for line, changed in zip(old, new, strict=True):
-                if changed != line:
+                if changed.rstrip("\r\n") != line.rstrip("\r\n"):
+                    ending = line[len(line.rstrip("\r\n")) :]
                     yield (
                         group(line, changed),
                         source,
                         (offset, offset + len(line)),
-                        changed,
+                        changed.rstrip("\r\n") + ending,
                     )
                 offset += len(line)
     # The docs jobs pin the mise binary as a separate mise-action input.
@@ -79,7 +80,9 @@ def updates():
         raise ValueError("expected a stable mise release")
     path = ROOT / ".github/workflows/docs-impl.yml"
     for match in re.finditer(
-        r"^          version: (\d{4}\.\d+\.\d+)$", path.read_text(), re.M
+        r"^          version: (\d{4}\.\d+\.\d+)(?=\r?$)",
+        path.read_bytes().decode(),
+        re.M,
     ):
         if match[1] != release:
             yield "actions", path, match.span(1), release
