@@ -94,12 +94,21 @@ impl LaunchdRequest {
         if config.keep_alive && !config.keep_alive_path_state.is_empty() {
             bail!("{job} cannot set both `keep_alive` and `keep_alive_path_state`");
         }
+        let mut expanded_paths: IndexMap<String, &str> = IndexMap::new();
         for path in config.keep_alive_path_state.keys() {
             // a POSIX check on the string, as for `queue_directories` below
             if !is_absolute_launchd_path(path) {
                 bail!(
                     "{job} `keep_alive_path_state` path '{path}' must be an absolute path \
                      (launchd requires absolute paths; `~` and `~/` are expanded)"
+                );
+            }
+            // `~/x` and the absolute path it expands to would be one plist key,
+            // and the later value would silently replace the earlier one
+            if let Some(other) = expanded_paths.insert(expand_path_string(path), path) {
+                bail!(
+                    "{job} `keep_alive_path_state` paths '{other}' and '{path}' name the same \
+                     file; list it once"
                 );
             }
         }
@@ -1092,6 +1101,14 @@ mod tests {
             .to_string();
             assert!(err.contains("must be an absolute path"), "{path:?}: {err}");
         }
+        // `~/x` expands to the absolute path listed beside it: one plist key
+        let home = expand_path_string("~");
+        let err = keep_alive_of(&format!(
+            "program = \"/bin/x\"\nkeep_alive_path_state = {{ \"~/active\" = true, \"{home}/active\" = false }}"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("name the same file"), "{err}");
         // an empty table writes nothing, so it does not conflict with `keep_alive`
         assert_eq!(
             keep_alive_of(

@@ -10860,14 +10860,14 @@
                       },
                       "keep_alive_path_state": {
                         "type": "object",
-                        "description": "write KeepAlive = { PathState = { ... } }, keyed by absolute path (`~` and `~/` are expanded): `true` keeps the job running while the path exists, `false` while it does not; cannot be combined with keep_alive",
+                        "description": "write KeepAlive = { PathState = { ... } }, keyed by absolute path (`~` is not expanded for a daemon): `true` keeps the job running while the path exists, `false` while it does not; cannot be combined with keep_alive",
                         "additionalProperties": {
                           "type": "boolean",
                           "description": "true to keep the job running while this path exists, false while it does not"
                         },
                         "propertyNames": {
                           "minLength": 1,
-                          "pattern": "^(?:/|~$|~/)"
+                          "pattern": "^/"
                         }
                       },
                       "start_interval": {
@@ -10928,11 +10928,11 @@
                       },
                       "queue_directories": {
                         "type": "array",
-                        "description": "write QueueDirectories (absolute paths; `~` and `~/` are expanded)",
+                        "description": "write QueueDirectories (absolute paths; `~` is not expanded for a daemon)",
                         "items": {
                           "type": "string",
                           "minLength": 1,
-                          "pattern": "^(?:/|~$|~/|\\{[{%])"
+                          "pattern": "^(?:/|\\{[{%])"
                         }
                       },
                       "launch_events": {

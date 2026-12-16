@@ -599,6 +599,18 @@ TOML
   assert_fail "$TOMBI_LINT mise-bad-launchd-path-state.toml"
 done
 
+# A daemon does not expand `~`, so its path keys must be absolute
+for daemon_paths in \
+  'keep_alive_path_state = { "~/active" = true }' \
+  'queue_directories = ["~/queue"]'; do
+  cat >"$HOME/workdir/mise-bad-launchd-path-state.toml" <<TOML
+[bootstrap.macos.launchd.daemons.invalid]
+program = "/bin/echo"
+$daemon_paths
+TOML
+  assert_fail "$TOMBI_LINT mise-bad-launchd-path-state.toml"
+done
+
 # Verify that a negative launchd throttle interval is rejected, matching the
 # runtime type (u64)
 cat >"$HOME/workdir/mise-bad-launchd-throttle.toml" <<TOML

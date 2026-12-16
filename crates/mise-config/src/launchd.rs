@@ -119,6 +119,7 @@ pub struct LaunchdTomlConfig {
 // The job keys are the agent's, flattened in. `Templated` cannot see unknown keys through
 // `flatten`, so mise-system reports them itself; see `daemon_ignored_fields`.
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
+#[schemars(transform = daemon_paths_are_absolute)]
 pub struct LaunchdDaemonTomlConfig {
     /// write UserName, the account the daemon runs as; root when unset
     #[serde(default)]
@@ -136,6 +137,24 @@ pub struct LaunchdDaemonTomlConfig {
     pub requires_paths: Vec<String>,
     #[serde(flatten)]
     pub job: LaunchdTomlConfig,
+}
+
+/// A daemon does not run as the user who applies it, so mise-system refuses the `~` an agent's
+/// paths may start with. The flattened agent keys describe and allow `~`; this restates the
+/// path keys for a daemon.
+fn daemon_paths_are_absolute(schema: &mut schemars::Schema) {
+    let Some(properties) = schema.get_mut("properties").and_then(|p| p.as_object_mut()) else {
+        return;
+    };
+    if let Some(queue) = properties.get_mut("queue_directories") {
+        queue["description"] =
+            "write QueueDirectories (absolute paths; `~` is not expanded for a daemon)".into();
+        queue["items"]["pattern"] = r"^(?:/|\{[{%])".into();
+    }
+    if let Some(path_state) = properties.get_mut("keep_alive_path_state") {
+        path_state["description"] = "write KeepAlive = { PathState = { ... } }, keyed by absolute path (`~` is not expanded for a daemon): `true` keeps the job running while the path exists, `false` while it does not; cannot be combined with keep_alive".into();
+        path_state["propertyNames"]["pattern"] = "^/".into();
+    }
 }
 
 impl LaunchdDaemonTomlConfig {
