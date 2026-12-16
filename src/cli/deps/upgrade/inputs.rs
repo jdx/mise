@@ -45,14 +45,28 @@ impl ProjectLock {
                 local_manifests(&mut files, repo, uv_paths)?;
             }
             "npm" => {
-                for name in ["aube-workspace.yaml", "pnpm-workspace.yaml"] {
-                    let path = root.join(name);
-                    if path.is_file() {
-                        files.push(path);
+                // A per-project lockfile can still use the workspace's
+                // catalogs and resolve sibling packages through workspace:.
+                if let Some(workspace) = root
+                    .ancestors()
+                    .find(|dir| aube::embed::is_workspace_project_root(dir))
+                {
+                    let members = super::aube_members(workspace)?;
+                    if workspace == root || members.contains(&root.canonicalize()?) {
+                        for name in [
+                            "package.json",
+                            "aube-workspace.yaml",
+                            "pnpm-workspace.yaml",
+                            ".config/aube/config.toml",
+                        ] {
+                            let path = workspace.join(name);
+                            if path.is_file() {
+                                files.push(path);
+                            }
+                        }
+                        files.extend(members.into_iter().map(|dir| dir.join("package.json")));
                     }
                 }
-                let members = super::aube_members(root)?;
-                files.extend(members.into_iter().map(|dir| dir.join("package.json")));
                 local_manifests(&mut files, repo, node_paths)?;
             }
             _ => unreachable!("only built-in package managers are discovered"),

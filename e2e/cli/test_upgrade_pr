@@ -540,3 +540,21 @@ assert_contains "mise --cd web upgrade --deps --pr" "https://github.example/acme
 assert_contains "git -C $REMOTE show mise/upgrade:web/package-lock.json" '"version": "1.0.0"'
 assert "git -C $REMOTE diff --name-only mise/upgrade^ mise/upgrade" "web/package-lock.json"
 assert "git status --porcelain" "?? uv.toml"
+
+# A per-project lockfile can depend on a sibling package in its workspace.
+mkdir -p split/app split/lib
+echo '{"name":"root","version":"1.0.0"}' >split/package.json
+echo '{"name":"app","version":"1.0.0","dependencies":{"lib":"workspace:*"}}' >split/app/package.json
+printf 'packages: [app, lib]\nsharedWorkspaceLockfile: false\n' >split/pnpm-workspace.yaml
+echo "lockfileVersion: '9.0'" >split/app/pnpm-lock.yaml
+cp split/app/pnpm-lock.yaml split/pnpm-lock.yaml
+git add split
+git commit -qm "add per-project pnpm lockfiles"
+echo '{"name":"lib","version":"1.0.0"}' >split/lib/package.json
+assert_fail_contains "mise --cd split/app upgrade --deps --pr" "split/lib/package.json"
+git add split/lib/package.json
+git commit -qm "track the sibling dependency"
+assert_contains "mise --cd split/app upgrade --deps --pr" "https://github.example/acme/app/pull/1"
+assert_contains "git -C $REMOTE show mise/upgrade:split/app/pnpm-lock.yaml" "link:../lib"
+assert "git -C $REMOTE diff --name-only mise/upgrade^ mise/upgrade" "split/app/pnpm-lock.yaml"
+assert "git status --porcelain" "?? uv.toml"
