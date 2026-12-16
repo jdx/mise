@@ -8070,29 +8070,41 @@ fn skipped_task_include(
                 continue;
             };
             let spelled = || path.strip_prefix(monorepo_root).unwrap_or(&path).into();
-            // What was not looked through may link to a skipped file.
-            let Some(locations) = task_include_locations(&path, TASK_DIR_ENTRY_LIMIT) else {
-                return Some(spelled());
+            // A glob loads from whatever it matches, and as a pattern also
+            // matches what the checkout left out.
+            let is_glob = is_glob_pattern(include);
+            let matches = if is_glob {
+                expand_task_include(&resolve_dir, include)
+            } else {
+                vec![]
             };
-            for location in locations {
-                // Git lists the skipped files relative to the root.
-                let Ok(location) = location
-                    .strip_prefix(monorepo_root)
-                    .or_else(|_| location.strip_prefix(&real_root))
-                else {
-                    continue;
-                };
-                let glob = is_glob_pattern(include)
-                    .then(|| glob::Pattern::new(&location.to_string_lossy()).ok())
-                    .flatten();
-                let holds = |file: &PathBuf| match &glob {
-                    Some(glob) => file
-                        .ancestors()
-                        .any(|part| glob.matches_path_with(part, options)),
-                    None => file.starts_with(location),
-                };
-                if skipped.iter().any(holds) {
+            let bases = std::iter::once((path.as_ref(), is_glob))
+                .chain(matches.iter().map(|found| (found.as_path(), false)));
+            for (base, is_pattern) in bases {
+                // What was not looked through may link to a skipped file.
+                let Some(locations) = task_include_locations(base, TASK_DIR_ENTRY_LIMIT) else {
                     return Some(spelled());
+                };
+                for location in locations {
+                    // Git lists the skipped files relative to the root.
+                    let Ok(location) = location
+                        .strip_prefix(monorepo_root)
+                        .or_else(|_| location.strip_prefix(&real_root))
+                    else {
+                        continue;
+                    };
+                    let glob = is_pattern
+                        .then(|| glob::Pattern::new(&location.to_string_lossy()).ok())
+                        .flatten();
+                    let holds = |file: &PathBuf| match &glob {
+                        Some(glob) => file
+                            .ancestors()
+                            .any(|part| glob.matches_path_with(part, options)),
+                        None => file.starts_with(location),
+                    };
+                    if skipped.iter().any(holds) {
+                        return Some(spelled());
+                    }
                 }
             }
         }
@@ -8105,9 +8117,14 @@ fn skipped_task_include(
 /// more than `limit` entries below it, too many to know.
 fn task_include_locations(path: &Path, limit: usize) -> Option<Vec<PathBuf>> {
     let mut locations = vec![path.to_path_buf(), follow_links(path)];
-    // Into linked directories too, as task loading goes.
-    let walk = walkdir::WalkDir::new(path).follow_links(true).min_depth(1);
-    for (visited, entry) in walk.into_iter().enumerate() {
+    // Into linked directories too and past hidden entries, as task loading
+    // goes: a `.git` alone could use up the limit.
+    let walk = walkdir::WalkDir::new(path)
+        .follow_links(true)
+        .min_depth(1)
+        .into_iter()
+        .filter_entry(|entry| !task_walk_skips_entry(entry.path(), false, &[], None));
+    for (visited, entry) in walk.enumerate() {
         if visited >= limit {
             return None;
         }
@@ -11754,6 +11771,8 @@ mod task_include_location_tests {
         }
         let target = dir.path().join("omitted");
         std::os::unix::fs::symlink(&target, tasks.join("link")).unwrap();
+        // Task loading does not look here, so it does not count.
+        std::fs::create_dir_all(tasks.join(".git/objects")).unwrap();
 
         assert_eq!(task_include_locations(&tasks, 3), None);
         assert!(
