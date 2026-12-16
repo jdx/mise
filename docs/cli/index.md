@@ -156,6 +156,7 @@ Choose a command family below. Its page lists the available subcommands.
 
 - [`mise audit`](/cli/audit.html) — Check tool versions for known vulnerabilities
 - [`mise lsp`](/cli/lsp.html) — Run the language server for mise config files over stdin/stdout
+- [`mise status`](/cli/status.html) — Summarize what mise sets up here
 
 ## Configuration
 

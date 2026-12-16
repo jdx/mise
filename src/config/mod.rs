@@ -461,17 +461,7 @@ impl Config {
     #[async_backtrace::framed]
     pub async fn load() -> Result<Arc<Self>> {
         backend::load_tools().await?;
-        let idiomatic_files = measure!("config::load idiomatic_files", {
-            load_idiomatic_filenames().await
-        });
-        let config_filenames = idiomatic_files
-            .keys()
-            .chain(DEFAULT_CONFIG_FILENAMES.iter())
-            .cloned()
-            .collect_vec();
-        let config_paths = measure!("config::load config_paths", {
-            load_config_paths(&config_filenames, false)
-        });
+        let (config_paths, idiomatic_files) = discover_config_paths().await;
         trace!("config_paths: {config_paths:?}");
         let config_files = measure!("config::load config_files", {
             load_all_config_files(&config_paths, &idiomatic_files).await?
@@ -3068,6 +3058,28 @@ pub async fn trust_config_filenames() -> Vec<String> {
         .collect()
 }
 
+/// Every config path [`Config::load`] considers, idiomatic version files included, from the
+/// highest precedence down, with the idiomatic filenames it looked for. A file that is skipped,
+/// such as an untrusted one, is still in the list.
+pub async fn config_paths_in_load_order() -> Vec<PathBuf> {
+    discover_config_paths().await.0
+}
+
+async fn discover_config_paths() -> (Vec<PathBuf>, BTreeMap<String, Vec<String>>) {
+    let idiomatic_files = measure!("config::load idiomatic_files", {
+        load_idiomatic_filenames().await
+    });
+    let config_filenames = idiomatic_files
+        .keys()
+        .chain(DEFAULT_CONFIG_FILENAMES.iter())
+        .cloned()
+        .collect_vec();
+    let config_paths = measure!("config::load config_paths", {
+        load_config_paths(&config_filenames, false)
+    });
+    (config_paths, idiomatic_files)
+}
+
 async fn load_idiomatic_filenames() -> BTreeMap<String, Vec<String>> {
     let settings = Settings::get();
     let enable_tools = settings.idiomatic_version_file_enable_tools.clone();
@@ -5555,11 +5567,17 @@ pub fn skip_untrusted_configs_for_shim(warn: bool) {
 
 /// Records `path` as skipped when [`skip_untrusted_configs`] is active, and says whether it did.
 pub(crate) fn skip_untrusted_path(path: &Path) -> bool {
+    skip_untrusted_path_because(path, &Untrusted::NotTrusted)
+}
+
+/// [`skip_untrusted_path`] for a file refused for `why`, which the report of skipped files
+/// keeps: a link that no trust can approve needs other advice than `mise trust`.
+fn skip_untrusted_path_because(path: &Path, why: &Untrusted) -> bool {
     if !SKIP_UNTRUSTED_CONFIGS.load(Ordering::Relaxed) {
         return false;
     }
     debug!("skipping untrusted file: {}", display_path(path));
-    record_skipped_untrusted(path, &Untrusted::NotTrusted);
+    record_skipped_untrusted(path, why);
     true
 }
 
@@ -8958,8 +8976,16 @@ impl TaskIncludeFile {
         task_include_needs_trust(&self.path, self.require_trust)
     }
 
-    fn trust_check(&self) -> Result<()> {
-        trust_check_task_include(&self.path, self.require_trust)
+    /// Whether the file may load. An untrusted one fails, unless this command skips untrusted
+    /// config ([`skip_untrusted_configs`]): then it is skipped like a config file, and the
+    /// tasks of the trusted files still load.
+    fn trust_check(&self) -> Result<bool> {
+        let Err(err) = trust_check_task_include(&self.path, self.require_trust) else {
+            return Ok(true);
+        };
+        let skipped =
+            untrusted_reason(&err).is_some_and(|why| skip_untrusted_path_because(&self.path, why));
+        if skipped { Ok(false) } else { Err(err) }
     }
 }
 
@@ -9150,7 +9176,9 @@ async fn load_tasks_includes(
     } = select_task_include_files(root, excludes, bounds, require_trust)?;
     let mut tasks = vec![];
     for toml_file in toml_files {
-        toml_file.trust_check()?;
+        if !toml_file.trust_check()? {
+            continue;
+        }
         tasks.extend(
             load_task_file(
                 config,
@@ -9173,7 +9201,9 @@ async fn load_tasks_includes(
         let root = root.clone();
         let config_root = config_root.clone();
         let config = config.clone();
-        script.trust_check()?;
+        if !script.trust_check()? {
+            continue;
+        }
         let path = script.path;
         let mut task =
             Task::from_path_unrendered_with_cf(&path, &root, &config_root, monorepo_cf.cloned())?;

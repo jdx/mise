@@ -7736,6 +7736,29 @@ See https://mise.jdx.dev/bootstrap/github-relay.html
     example "mise ssh devbox --github-relay-read-only --github-relay-all-repos" help="Open a shell that can read every repository your credentials can read"
     example "mise ssh devbox -i ~/.ssh/devbox -p 2222 -o ServerAliveInterval=30 -- uname -a" help="Run a command over plain SSH with an identity file, port, and option"
 }
+cmd status help="Summarize what mise sets up here" effect=read {
+    long_help #"""
+Summarize what mise sets up here
+
+Prints the config files that apply, the tools they select and whether each
+is installed, the tasks, the names of the environment variables `[env]`
+declares, the lockfiles, and any config left unloaded because it is not
+trusted. It is the first command to run in a project you have not seen,
+and the one to point a coding agent at.
+
+`mise status` only reads. An untrusted config is listed, never loaded, and
+nothing asks to trust it, so the summary is safe to run in a checkout you
+have not read. It runs as if `--offline` were given: versions resolve from
+what is installed and cached, and a remote task include is skipped with a
+warning. Environment variables are listed by name, with the files and
+scripts that set more; `mise env` prints the values. A trusted config loads
+as it does for any mise command, templates and `[env]` included.
+"""#
+    flag "-J --json" help="Output in JSON format"
+    flag "-h --help" help="Print help" action=help builtin=#true
+    example "mise status" help="Summarize the project in the current directory"
+    example "mise status --json" help="The same summary as JSON, for scripts and agents"
+}
 cmd shell-alias help="Manage shell aliases" effect=read {
     long_help #"""
 Manage shell aliases

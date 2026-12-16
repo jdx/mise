@@ -74,3 +74,6 @@ cat >mise.toml <<EOF
 EOF
 assert_contains "mise ls --current" "1.1.0-pre"
 assert_contains "mise ls --current" "1.0.0"
+# `mise status`, offline, picks each entry's version from the cached list with
+# that entry's own options.
+assert "mise status --json 2>/dev/null | jq -c '[.tools[] | select(.name == \"github:acme/tool\") | [.request, .version]]'" '[["latest","1.1.0-pre"],["1","1.0.0"]]'

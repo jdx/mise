@@ -233,15 +233,13 @@ impl Backend for DotnetPlugin {
                 .build()
         });
         // Offline, an expired cache still answers: the channel list changes a few times
-        // a year, and refusing here would break `latest --installed dotnet@lts`.
+        // a year, and refusing here would break `latest --installed dotnet@lts`. Without a
+        // cache there is nothing to answer from, and the fetch is not tried.
         let stale;
-        let offline_cache = if Settings::get().offline() {
-            CHANNELS.get_cached().ok()
-        } else {
-            None
-        };
-        let channels = if let Some(channels) = offline_cache {
-            stale = channels;
+        let channels = if Settings::get().offline() {
+            stale = CHANNELS.get_cached().map_err(|_| {
+                eyre::eyre!("offline mode is enabled and no .NET channel list is cached")
+            })?;
             &stale
         } else {
             CHANNELS

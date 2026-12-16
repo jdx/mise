@@ -938,6 +938,9 @@ Set a tool version for the current shell session
 \fBssh\fR
 Open an SSH session, optionally borrowing read\-only GitHub access
 .TP
+\fBstatus\fR
+Summarize what mise sets up here
+.TP
 \fBshell\-alias\fR
 Manage shell aliases
 .TP
@@ -11281,6 +11284,46 @@ Run a command over plain SSH with an identity file, port, and option
 .PP
 .RS 4
 mise ssh devbox \-i ~/.ssh/devbox \-p 2222 \-o ServerAliveInterval=30 \-\- uname \-a
+.RE
+.SH "MISE STATUS"
+Summarize what mise sets up here
+
+Prints the config files that apply, the tools they select and whether each
+is installed, the tasks, the names of the environment variables `[env]`
+declares, the lockfiles, and any config left unloaded because it is not
+trusted. It is the first command to run in a project you have not seen,
+and the one to point a coding agent at.
+
+`mise status` only reads. An untrusted config is listed, never loaded, and
+nothing asks to trust it, so the summary is safe to run in a checkout you
+have not read. It runs as if `\-\-offline` were given: versions resolve from
+what is installed and cached, and a remote task include is skipped with a
+warning. Environment variables are listed by name, with the files and
+scripts that set more; `mise env` prints the values. A trusted config loads
+as it does for any mise command, templates and `[env]` included.
+.PP
+\fBUsage:\fR mise status [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-J, \-\-json\fR
+Output in JSON format
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBExamples:\fR
+.PP
+Summarize the project in the current directory
+.PP
+.RS 4
+mise status
+.RE
+.PP
+The same summary as JSON, for scripts and agents
+.PP
+.RS 4
+mise status \-\-json
 .RE
 .SH "MISE SHELL-ALIAS"
 Manage shell aliases
