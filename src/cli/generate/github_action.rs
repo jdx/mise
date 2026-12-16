@@ -51,6 +51,9 @@ pub(super) struct GithubAction {
     /// Generate a scheduled workflow that opens a pull request upgrading the project's tools
     #[usage(long)]
     upgrade_pr: bool,
+    /// Include Cargo, aube and uv lockfile updates in the upgrade pull request
+    #[usage(long, requires = "upgrade_pr")]
+    deps: bool,
 }
 
 impl GithubAction {
@@ -116,6 +119,14 @@ jobs:
     /// scalar, so a task name YAML would read otherwise (`test: unit`) stays text.
     fn generate_upgrade_pr(&self) -> String {
         let name = self.name();
+        // mise authenticates the push to github.com with its Git credential
+        // helper. Avoid leaving a write credential in the checkout for resolvers.
+        let checkout = if self.deps {
+            "\n        with:\n          persist-credentials: false"
+        } else {
+            ""
+        };
+        let deps = if self.deps { " --deps" } else { "" };
         let verify = self
             .task
             .as_ref()
@@ -129,9 +140,7 @@ on:
   schedule:
     - cron: "0 6 * * 1"
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {{}}
 
 concurrency:
   group: ${{{{ github.workflow }}}}
@@ -139,13 +148,16 @@ concurrency:
 
 jobs:
   {name}:
+    permissions:
+      contents: write
+      pull-requests: write
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1{checkout}
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
       - run: |
-          mise upgrade --bump --pr{verify}
+          mise upgrade --bump{deps} --pr{verify}
         env:
           MISE_EXPERIMENTAL: 1
           GITHUB_TOKEN: ${{{{ secrets.GITHUB_TOKEN }}}}

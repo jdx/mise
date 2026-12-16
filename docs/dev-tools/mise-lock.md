@@ -346,7 +346,11 @@ processes still share a runner with mise and any configured Git credentials.
 Use a dedicated checkout. If a task moves Git HEAD, mise stops and leaves
 the changed checkout for you to inspect.
 
-To run it every week, generate a workflow:
+To run it every week, generate a workflow. Add `--deps` to the generator
+command to include project dependencies too. This also disables credential
+persistence in `actions/checkout`. On github.com, mise authenticates the
+push with its Git credential helper. On GitHub Enterprise Server, configure
+Git authentication separately.
 
 ```sh
 mise generate github-action --upgrade-pr --task test --write
@@ -362,9 +366,7 @@ on:
   schedule:
     - cron: "0 6 * * 1"
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}
@@ -372,11 +374,14 @@ concurrency:
 
 jobs:
   mise-upgrade:
+    permissions:
+      contents: write
+      pull-requests: write
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
       - run: |
           mise upgrade --bump --pr --pr-verify test
         env:
