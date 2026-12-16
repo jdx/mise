@@ -3564,13 +3564,13 @@ fn is_appledouble_name(path: &Path) -> bool {
 
 /// The AppleDouble sidecars under `dir`, each with the file it describes: files named
 /// `._<name>` next to an existing `<name>` that start with the AppleDouble magic number. A
-/// file that is not valid AppleDouble, or that has no file to describe, is not one.
+/// file that is not valid AppleDouble, or that has no file to describe, is not one. A
+/// directory that cannot be listed is passed over rather than failing the unpack.
 fn appledouble_sidecars(dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
     // AppleDouble magic number, big endian.
     const MAGIC: [u8; 4] = [0x00, 0x05, 0x16, 0x07];
     let mut sidecars = vec![];
-    for entry in WalkDir::new(dir) {
-        let entry = entry?;
+    for entry in WalkDir::new(dir).into_iter().filter_map(|entry| entry.ok()) {
         if !entry.file_type().is_file() || !is_appledouble_name(entry.path()) {
             continue;
         }
@@ -3609,7 +3609,8 @@ fn merge_appledouble_files(dir: &Path) -> Result<()> {
 
 /// Folds each AppleDouble sidecar under `dir` into the file it describes and removes it, as
 /// macOS `tar` does. Left as plain files, the sidecars are extra files inside a signed bundle,
-/// which invalidates its seal so that macOS kills the binary on launch.
+/// which invalidates its seal so that macOS kills the binary on launch. A sidecar that cannot
+/// be folded in is removed all the same, so that an unpack leaves the same files on every OS.
 #[cfg(target_os = "macos")]
 fn merge_appledouble_files(dir: &Path) -> Result<()> {
     use std::ffi::CString;
@@ -3631,7 +3632,6 @@ fn merge_appledouble_files(dir: &Path) -> Result<()> {
                 display_path(&target),
                 std::io::Error::last_os_error()
             );
-            continue;
         }
         if let Err(e) = remove_file(&sidecar) {
             warn!("failed to remove {}: {e:#}", display_path(&sidecar));
