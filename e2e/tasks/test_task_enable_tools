@@ -18,7 +18,7 @@ enabled = true
 enable_tools = ["tiny"]
 run = '''
 rtx-tiny
-command -v dummy >/dev/null && echo dummy-on-path || echo dummy-not-on-path
+printf 'dummy:%s\n' "$(command -v dummy >/dev/null && echo on-path || echo off-path)"
 printf 'ran\n' >> scoped.txt
 '''
 sources = ["input.txt"]
@@ -26,7 +26,7 @@ outputs = []
 
 [tasks.unscoped]
 run = '''
-command -v dummy >/dev/null && echo dummy-on-path || echo dummy-not-on-path
+printf 'dummy:%s\n' "$(command -v dummy >/dev/null && echo on-path || echo off-path)"
 printf 'ran\n' >> unscoped.txt
 '''
 sources = ["input.txt"]
@@ -36,18 +36,22 @@ outputs = []
 enable_tools = []
 tools = { dummy = "2.0.0" }
 run = '''
-command -v rtx-tiny >/dev/null && echo tiny-on-path || echo tiny-not-on-path
+printf 'tiny:%s\n' "$(command -v rtx-tiny >/dev/null && echo on-path || echo off-path)"
 dummy
 '''
 
 [tasks.tpl]
 extends = "only-tiny"
-run = "command -v dummy >/dev/null && echo dummy-on-path || echo dummy-not-on-path"
+run = '''
+printf 'dummy:%s\n' "$(command -v dummy >/dev/null && echo on-path || echo off-path)"
+'''
 
 [task_templates.only-tiny]
 enable_tools = ["tiny"]
 EOF
 
+# Assertions read the output from the environment: it holds quotes.
+export output
 printf 'one\n' >input.txt
 mise install
 
@@ -55,18 +59,18 @@ assert "mise run --task-cache-explain-json --dry-run scoped | head -1 | jq -r .t
 assert "mise run --task-cache-explain-json --dry-run unscoped | head -1 | jq -r .tool_count" "2"
 
 output="$(mise run scoped 2>&1)"
-assert_contains "echo \"$output\"" "rtx-tiny: v1.1.0"
-assert_contains "echo \"$output\"" "dummy-not-on-path"
-assert_contains "mise run unscoped 2>&1" "dummy-on-path"
+assert_contains "printenv output" "rtx-tiny: v1.1.0"
+assert_contains "printenv output" "dummy:off-path"
+assert_contains "mise run unscoped 2>&1" "dummy:on-path"
 
 # The task's own tools are on its PATH even with an empty enable_tools, at the
 # version the task gives, and the config's other tools are not.
 output="$(mise run own 2>&1)"
-assert_contains "echo \"$output\"" "tiny-not-on-path"
-assert_contains "echo \"$output\"" "2.0.0"
+assert_contains "printenv output" "tiny:off-path"
+assert_contains "printenv output" "2.0.0"
 
 # A template can set it.
-assert_contains "mise run tpl 2>&1" "dummy-not-on-path"
+assert_contains "mise run tpl 2>&1" "dummy:off-path"
 
 # A new version of a tool the task leaves out keeps its cached result; a task
 # that uses every tool runs again.
@@ -105,5 +109,5 @@ enable_tools = ["vfox:jdx/vfox-tiny"]
 run = "echo ran-elsewhere"
 EOF
 output="$(mise run elsewhere 2>&1)"
-assert_contains "echo \"$output\"" "ran-elsewhere"
-assert_contains "echo \"$output\"" "enable_tools names vfox:jdx/vfox-tiny, which matches none of the tools it could run with"
+assert_contains "printenv output" "ran-elsewhere"
+assert_contains "printenv output" "enable_tools names vfox:jdx/vfox-tiny, which matches none of the tools it could run with"

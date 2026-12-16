@@ -34,30 +34,32 @@ dummy = "1.0.0"
 [tasks.own]
 enable_tools = ["tinytool"]
 run = '''
-command -v rtx-tiny >/dev/null && echo tiny-on-path || echo tiny-not-on-path
-command -v dummy >/dev/null && echo dummy-on-path || echo dummy-not-on-path
+printf 'tiny:%s\n' "$(command -v rtx-tiny >/dev/null && echo on-path || echo off-path)"
+printf 'dummy:%s\n' "$(command -v dummy >/dev/null && echo on-path || echo off-path)"
 '''
 
 [tasks.parent]
 enable_tools = ["parenttiny"]
 run = '''
-command -v rtx-tiny >/dev/null && echo tiny-on-path || echo tiny-not-on-path
-command -v dummy >/dev/null && echo dummy-on-path || echo dummy-not-on-path
+printf 'tiny:%s\n' "$(command -v rtx-tiny >/dev/null && echo on-path || echo off-path)"
+printf 'dummy:%s\n' "$(command -v dummy >/dev/null && echo on-path || echo off-path)"
 '''
 
 [tasks.pick]
 enable_tools = ["pick"]
 run = '''
-command -v rtx-tiny >/dev/null && echo tiny-on-path || echo tiny-not-on-path
-command -v dummy >/dev/null && echo dummy-on-path || echo dummy-not-on-path
+printf 'tiny:%s\n' "$(command -v rtx-tiny >/dev/null && echo on-path || echo off-path)"
+printf 'dummy:%s\n' "$(command -v dummy >/dev/null && echo on-path || echo off-path)"
 '''
 TOML
 
 mise --cd projects/group/app install
 
+# Assertions read the output from the environment: it holds quotes.
+export output
 for task in own parent pick; do
   output="$(mise run "//projects/group/app:$task" 2>&1)"
-  assert_contains "echo \"$output\"" "tiny-on-path"
-  assert_contains "echo \"$output\"" "dummy-not-on-path"
-  assert_not_contains "echo \"$output\"" "matches none of the tools"
+  assert_contains "printenv output" "tiny:on-path"
+  assert_contains "printenv output" "dummy:off-path"
+  assert_not_contains "printenv output" "matches none of the tools"
 done
