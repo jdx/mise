@@ -129,11 +129,13 @@ impl ProjectLock {
 }
 
 fn aube_members(root: &std::path::Path) -> Result<Vec<PathBuf>> {
-    aube::embed::discover_workspace_packages(
-        root,
-        aube::embed::WorkspaceDiscoveryOptions::confined_to_root(),
-    )
-    .map_err(|err| eyre::eyre!("discovering aube workspace members: {err}"))
+    // Match aube's CLI, including parent-relative workspace patterns.
+    // Its default discovery returns lexical paths, even for symlinked members.
+    aube::embed::discover_workspace_packages(root, Default::default())
+        .map_err(|err| eyre::eyre!("discovering aube workspace members: {err}"))?
+        .into_iter()
+        .map(|path| Ok(path.canonicalize()?))
+        .collect()
 }
 
 /// Discover once, before the tool upgrade, so the PR's file list and the

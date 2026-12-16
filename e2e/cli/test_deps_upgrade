@@ -55,7 +55,7 @@ assert "cat calls" "$expected"
 assert "cat Cargo.lock" "cargo"
 assert "cat aube-lock.yaml" "aube"
 
-echo '{"workspaces":["child"]}' >package.json
+echo '{"workspaces":["child","../siblings/*"]}' >package.json
 mkdir child
 touch child/package.json child/aube-lock.yaml
 assert_fail_contains "mise --cd child deps upgrade aube" "workspace root"
