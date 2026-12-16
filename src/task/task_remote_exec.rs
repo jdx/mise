@@ -554,6 +554,14 @@ impl RemoteExec {
                     files.insert(path, file.to_path_buf());
                 }
             }
+            // The dependency graphs the lockfile pins npm and pipx tools with live
+            // beside it (`.mise/locks/<tool>/<version>/`); without them the host
+            // refuses to install those tools.
+            for file in lockfile_sidecars(&lockfile)? {
+                if let Some(path) = workspace_path(&self.root, &file) {
+                    files.insert(path, file);
+                }
+            }
         }
         // What the task's direct dependencies produced, as it is in the working tree now:
         // built on the host, restored from the cache, or left by an earlier run.
@@ -703,6 +711,26 @@ async fn sources(
             );
         }
         files.insert(path, source);
+    }
+    Ok(files)
+}
+
+/// The files of the dependency sidecar directories that `lockfile` refers to.
+fn lockfile_sidecars(lockfile: &Path) -> Result<Vec<PathBuf>> {
+    if !lockfile.is_file() {
+        return Ok(vec![]);
+    }
+    let mut files = vec![];
+    for sidecar in crate::lockfile::Lockfile::read(lockfile)?.sidecar_refs() {
+        if !sidecar.dir.is_dir() {
+            continue;
+        }
+        for entry in walkdir::WalkDir::new(&sidecar.dir).sort_by_file_name() {
+            let entry = entry?;
+            if entry.file_type().is_file() {
+                files.push(entry.into_path());
+            }
+        }
     }
     Ok(files)
 }
@@ -1237,5 +1265,46 @@ mod tests {
         assert_eq!(paths("away"), Vec::<String>::new());
         assert_eq!(paths("dangling"), Vec::<String>::new());
         assert_eq!(paths("through"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_dependency_graphs_a_lockfile_pins_are_sent_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sidecar = root.join(".mise/locks/npm-cowsay/1.6.0");
+        fs::create_dir_all(&sidecar).unwrap();
+        fs::write(sidecar.join("package.json"), "{}").unwrap();
+        fs::write(sidecar.join("aube-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+        // a graph the lockfile no longer names stays here
+        fs::create_dir_all(root.join(".mise/locks/npm-cowsay/1.5.0")).unwrap();
+        fs::write(root.join(".mise/locks/npm-cowsay/1.5.0/package.json"), "{}").unwrap();
+        let lockfile = root.join("mise.lock");
+        fs::write(
+            &lockfile,
+            r#"[[tools."npm:cowsay"]]
+version = "1.6.0"
+aube = { path = ".mise/locks/npm-cowsay/1.6.0", digest = "sha256:7d22722d8ec96308dd1e63a35aab503a54ef7bd80d114b024f9ec53419fb13a3" }
+backend = "npm:cowsay"
+"#,
+        )
+        .unwrap();
+
+        let paths = lockfile_sidecars(&lockfile)
+            .unwrap()
+            .iter()
+            .filter_map(|file| workspace_path(root, file))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            paths,
+            [
+                ".mise/locks/npm-cowsay/1.6.0/aube-lock.yaml",
+                ".mise/locks/npm-cowsay/1.6.0/package.json",
+            ]
+        );
+        assert!(
+            lockfile_sidecars(&root.join("missing.lock"))
+                .unwrap()
+                .is_empty()
+        );
     }
 }

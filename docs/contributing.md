@@ -318,6 +318,25 @@ path.
 
 Do not run files under `e2e/` directly or make them executable.
 
+#### On another machine {#e2e-tests-on-another-machine}
+
+To keep a build and a test run off a busy machine, run them on a Linux host you
+can reach with `ssh`, with the experimental
+[`mise run --on`](/tasks/remote-execution.html):
+
+```sh
+MISE_EXPERIMENTAL=1 mise run --on buildbox test:e2e '^test_version$' '^test_which$'
+```
+
+`build` and `test:e2e` declare the files they read as `sources`, so mise sends
+those, builds mise on the host, runs the selected tests there, and prints their
+output here. Each run starts in a new directory on the host, and nothing comes
+back. The host needs what a local run needs: a Rust toolchain and a C compiler,
+with `cargo` on the `PATH` of a non-interactive SSH session (rustup's
+`~/.cargo/bin` is not on it by default; add it in the host's global mise config,
+`[env] _.path = ["~/.cargo/bin"]`), and the shells and tools the tests use. Your
+`GITHUB_TOKEN` is not sent, so tests that call the GitHub API use the host's.
+
 ### Writing an E2E test {#writing-an-e2e-test}
 
 Create `e2e/<area>/test_<name>`, such as `e2e/env/test_env_greeting`. The
