@@ -15,7 +15,7 @@ impl ProjectLock {
         let mut files = vec![self.manifest.clone()];
         match self.provider {
             "bundler" => {
-                local_manifests(&mut files, repo, gemfiles)?;
+                local_manifests(&mut files, repo, |path, files| gemfiles(path, files, repo))?;
                 for entry in std::fs::read_dir(root)? {
                     let path = entry?.path();
                     if path.extension().is_some_and(|e| e == "gemspec") {
@@ -27,6 +27,7 @@ impl ProjectLock {
                 }
                 let config = root.join(".bundle/config");
                 if config.is_file() {
+                    check_input_path(&config, repo)?;
                     files.push(config);
                 }
             }
@@ -101,8 +102,20 @@ fn read(path: &Path) -> Result<toml::Table> {
         .map_err(|_| eyre::eyre!("failed to parse {}", path.display()))
 }
 
+// Git must be able to recreate the name the resolver actually opens.
+// Checking only the canonical target would silently omit a parent symlink.
+fn check_input_path(path: &Path, repo: &Path) -> Result<()> {
+    path.strip_prefix(repo)?;
+    for part in path.ancestors().take_while(|p| *p != repo) {
+        if part.is_symlink() {
+            bail!("symlink in dependency input: {}", part.display());
+        }
+    }
+    Ok(())
+}
+
 // Follow literal includes without evaluating project Ruby during discovery.
-fn gemfiles(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+fn gemfiles(path: &Path, files: &mut Vec<PathBuf>, repo: &Path) -> Result<()> {
     static INCLUDE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"^eval_gemfile\s*\(?\s*(?:'([^'\\]+)'|"([^"\\#]+)")\s*\)?\s*(?:#.*)?$"#)
             .unwrap()
@@ -125,7 +138,9 @@ fn gemfiles(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
                     path.display()
                 )
             })?;
-        files.push(path.parent().expect("absolute Gemfile path").join(name));
+        let included = path.parent().expect("absolute Gemfile path").join(name);
+        check_input_path(&included, repo)?;
+        files.push(included);
     }
     Ok(())
 }
@@ -157,9 +172,10 @@ pub(super) fn gem_paths(lock: &str) -> Result<BTreeSet<PathBuf>> {
 }
 
 fn gemspecs(dir: &Path, repo: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    check_input_path(dir, repo)?;
     let root =
         dunce::canonicalize(dir).wrap_err_with(|| format!("local gem at {}", dir.display()))?;
-    if !root.starts_with(repo) || dir.is_symlink() {
+    if !root.starts_with(repo) {
         bail!(
             "expected a local gem directory inside the repository: {}",
             dir.display()
@@ -172,7 +188,8 @@ fn gemspecs(dir: &Path, repo: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
         let path = entry.path();
         if path.extension().is_some_and(|e| e == "gemspec") {
             files.push(path);
-        } else if entry.file_type()?.is_dir() {
+        } else if path.is_dir() {
+            check_input_path(&path, repo)?;
             for child in std::fs::read_dir(path)? {
                 let path = child?.path();
                 if path.extension().is_some_and(|e| e == "gemspec") {

@@ -759,6 +759,10 @@ pub(in crate::cli) async fn run_updates(
                 .or_else(|| std::env::var_os(name).filter(|_| !remove.contains(name)))
                 .filter(|s| !s.is_empty())
         };
+        if locks.iter().any(|l| l.provider == "bundler") && child_var("BUNDLE_APP_CONFIG").is_some()
+        {
+            bail!("unset BUNDLE_APP_CONFIG before updating Gemfile.lock in a pull request");
+        }
         if locks.iter().any(|l| l.provider == "uv") && child_var("UV_CONFIG_FILE").is_some() {
             bail!("unset UV_CONFIG_FILE before updating uv.lock in a pull request");
         }

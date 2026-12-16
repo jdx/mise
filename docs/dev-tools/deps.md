@@ -429,6 +429,8 @@ upgrades in projects you trust.
 For pull requests, commit the gemspecs for local path gems and their entries
 in `Gemfile.lock` first. Use relative paths and the default gemspec glob.
 Commit included Gemfiles and use literal relative paths with `eval_gemfile`.
+Avoid symlinks in those paths. Unset `BUNDLE_APP_CONFIG` so Bundler uses the
+project configuration.
 
 ### Raise version requirements
 
