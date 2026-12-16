@@ -107,7 +107,7 @@ impl DepsUpgrade {
             let ts = ToolsetBuilder::new().build(&config).await?;
             let (env, remove) = ts.env_with_path_and_removals(&config).await?;
             lock.workspace_command(&env, &remove)?;
-            let plan = lock.plan(&self.package).await?;
+            let plan = lock.plan(&self.package, &env, &remove).await?;
             if self.json {
                 miseprintln!("{}", serde_json::to_string(&plan.changes)?);
                 return Ok(());

@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::value::RawValue;
 use toml_edit::{Document, Item, TableLike};
 
-use super::{Config, ProjectLock};
+use super::ProjectLock;
 use crate::backend::{crates_io_versions, npm_package_versions};
 use crate::task::workspace::{WorkspaceProvider, cargo::CargoWorkspaceProvider};
 
@@ -296,7 +296,12 @@ fn bump_manifests(root: &Path, cargo: bool) -> Result<BTreeSet<PathBuf>> {
 }
 
 impl ProjectLock {
-    pub(super) async fn plan(&self, selected: &[String]) -> Result<Plan> {
+    pub(super) async fn plan(
+        &self,
+        selected: &[String],
+        env: &BTreeMap<String, String>,
+        removed: &BTreeSet<String>,
+    ) -> Result<Plan> {
         let cargo = self.provider == "cargo";
         let mut inputs = vec![];
         let mut names = BTreeSet::new();
@@ -338,34 +343,30 @@ impl ProjectLock {
                 bail!("no supported requirement for {name}")
             }
         }
-        let config = Config::get().await?;
         let targets: BTreeMap<_, _> = stream::iter(names)
-            .map(|name| {
-                let config = config.clone();
-                async move {
-                    let versions = if cargo {
-                        crates_io_versions(&name).await
-                    } else {
-                        npm_package_versions(&config, registry_root, &name).await
-                    }
-                    .wrap_err_with(|| format!("looking up {name}"))?;
-                    let target = versions
-                        .into_iter()
-                        .filter(|v| {
-                            self.cutoff.is_none_or(|cutoff| {
-                                cutoff >= jiff::Timestamp::now()
-                                    || self.age_exclude.contains(&name)
-                                    || v.created_at
-                                        .as_ref()
-                                        .and_then(|d| d.parse::<jiff::Timestamp>().ok())
-                                        .is_some_and(|d| d <= cutoff)
-                            })
-                        })
-                        .filter_map(|v| Version::parse(&v.version).ok())
-                        .filter(|v| v.pre.is_empty() && v.build.is_empty())
-                        .max();
-                    Ok::<_, eyre::Report>((name, target))
+            .map(|name| async move {
+                let versions = if cargo {
+                    crates_io_versions(&name).await
+                } else {
+                    npm_package_versions(env, removed, registry_root, &name).await
                 }
+                .wrap_err_with(|| format!("looking up {name}"))?;
+                let target = versions
+                    .into_iter()
+                    .filter(|v| {
+                        self.cutoff.is_none_or(|cutoff| {
+                            cutoff >= jiff::Timestamp::now()
+                                || self.age_exclude.contains(&name)
+                                || v.created_at
+                                    .as_ref()
+                                    .and_then(|d| d.parse::<jiff::Timestamp>().ok())
+                                    .is_some_and(|d| d <= cutoff)
+                        })
+                    })
+                    .filter_map(|v| Version::parse(&v.version).ok())
+                    .filter(|v| v.pre.is_empty() && v.build.is_empty())
+                    .max();
+                Ok::<_, eyre::Report>((name, target))
             })
             .buffer_unordered(8)
             .try_collect()

@@ -152,8 +152,19 @@ impl ProjectLock {
                 if std::fs::read_to_string(&self.lockfile)? != original {
                     bail!("Cargo.lock changed during release age validation");
                 }
-                if contents != original {
-                    crate::file::write_atomic(&self.lockfile, &contents)?;
+                if contents != original
+                    && let Err(error) = crate::file::write_atomic(&self.lockfile, &contents)
+                {
+                    // Directory sync can fail after rename. Restore only
+                    // our own output, leaving concurrent edits untouched.
+                    if self.check_files().is_ok()
+                        && std::fs::read_to_string(&self.lockfile)
+                            .as_ref()
+                            .is_ok_and(|s| s == &contents)
+                    {
+                        crate::file::write_atomic(&self.lockfile, &original)?;
+                    }
+                    return Err(error);
                 }
                 return Ok(contents);
             }
