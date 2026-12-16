@@ -9399,6 +9399,16 @@ Skips tools defined in the global config (~/.config/mise/config.toml) and tools 
 """#
         conflicts "--global" "--local"
     }
+    flag --deps help="Also refresh Cargo, npm and uv lockfiles in the current directory (experimental)" {
+        long_help #"""
+Also refresh Cargo, npm and uv lockfiles in the current directory (experimental)
+
+Implies --no-global. Runs `mise deps upgrade` after upgrading the tools. With --pr, include those lockfiles in the same pull request. With --dry-run, list the package manager commands without running them. --bump and --minimum-release-age apply only to tools. Project packages follow their manifest ranges and the package manager's own age policy.
+
+The npm provider updates the first existing lockfile. It checks aube-lock.yaml, pnpm-lock.yaml, bun.lock, yarn.lock, npm-shrinkwrap.json and package-lock.json, in that order.
+"""#
+        conflicts "--global" "--inactive" "--vulnerable" "--dry-run-code"
+    }
     flag --minimum-release-age help="Only upgrade to versions released before this date or older than this duration" {
         alias "--before" hide=#true
         long_help #"""

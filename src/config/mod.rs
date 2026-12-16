@@ -375,7 +375,7 @@ impl Config {
                 // been retargeted since the last load.
                 file::clear_desymlink_cache();
                 config_file::clear_ignore_walks();
-                GLOB_RESULTS.lock().unwrap().clear();
+                clear_config_glob_cache();
                 crate::lockfile::invalidate_caches();
                 MONOREPO_LOCKFILE_DIRS.lock().unwrap().clear();
                 crate::task::reset();
@@ -3524,6 +3524,11 @@ pub fn register_reset_hook(hook: fn()) {
 }
 
 static GLOB_RESULTS: Lazy<Mutex<GlobResults>> = Lazy::new(Default::default);
+
+/// Discover files created by a child process without loading their contents.
+pub fn clear_config_glob_cache() {
+    GLOB_RESULTS.lock().unwrap().clear();
+}
 
 pub(crate) fn glob(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
     let mut results = GLOB_RESULTS.lock().unwrap();

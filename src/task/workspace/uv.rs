@@ -379,8 +379,13 @@ fn owning_project(task_root: &Path, workspace_dir: &Path) -> Option<(PathBuf, St
 /// Returns an empty list when the root has no `[tool.uv.workspace]` table or the
 /// workspace metadata cannot be read.
 pub fn member_manifests(workspace_root: &Path) -> Vec<PathBuf> {
-    let context = WorkspaceDiscoveryContext::new();
-    member_manifests_with_context(workspace_root, &context).unwrap_or_default()
+    try_member_manifests(workspace_root).unwrap_or_default()
+}
+
+/// Like `member_manifests`, but surface discovery errors when the caller
+/// needs the complete set of inputs to uv.lock.
+pub fn try_member_manifests(workspace_root: &Path) -> Result<Vec<PathBuf>> {
+    member_manifests_with_context(workspace_root, &WorkspaceDiscoveryContext::new())
 }
 
 fn member_manifests_with_context(

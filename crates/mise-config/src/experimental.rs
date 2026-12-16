@@ -169,7 +169,7 @@ mod tests {
         ("mise oci run", "the `mise oci run` command", "OCI"),
         (
             "project dependency upgrades",
-            "the `mise deps upgrade` command",
+            "`mise deps upgrade` and `mise upgrade --deps`",
             "project dependency upgrades",
         ),
         (

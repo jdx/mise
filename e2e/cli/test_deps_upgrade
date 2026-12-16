@@ -37,11 +37,15 @@ assert_fail "test -f calls"
 touch Cargo.lock aube-lock.yaml uv.lock
 assert_fail_contains "MISE_EXPERIMENTAL=0 mise deps upgrade" "experimental"
 assert_fail_contains "MISE_SAFE=1 mise deps upgrade" "safe mode"
+assert_fail_contains "MISE_SAFE=1 mise upgrade --deps" "safe mode"
+assert_fail "mise upgrade --deps --vulnerable"
+assert_fail "mise upgrade --deps --global"
 expected="cargo update
 aube update --lockfile-only --no-save --no-frozen-lockfile --ignore-scripts --ignore-pnpmfile (embedded, aube-lock.yaml)
 uv lock --upgrade"
 assert "mise deps upgrade --dry-run" "$expected"
 assert "mise deps --dry-run upgrade" "$expected"
+assert_contains "mise upgrade --deps --dry-run" "uv lock --upgrade"
 assert_fail "test -f calls"
 
 mkdir parent
@@ -54,6 +58,10 @@ assert "cat calls" "uv lock --upgrade"
 assert "cat uv.lock" "uv"
 : >calls
 mise deps upgrade
+assert "cat calls" "cargo update
+uv lock --upgrade"
+: >calls
+mise upgrade --deps
 assert "cat calls" "cargo update
 uv lock --upgrade"
 assert "cat Cargo.lock" "cargo"
