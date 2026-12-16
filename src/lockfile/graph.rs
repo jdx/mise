@@ -331,10 +331,12 @@ pub(crate) fn recorded_sidecar_root<'a>(
     recorded: impl IntoIterator<Item = &'a Path>,
 ) -> PathBuf {
     let root = sidecar_root(lockfile);
-    match recorded_layout(lockfile, recorded) {
-        Some(layout) if layout != root && !kept_by_another(lockfile, &layout) => layout,
-        _ => root,
-    }
+    // Graphs in a directory another lockfile uses by default are moved, so
+    // they say nothing about which layout to keep.
+    recorded_layout(lockfile, recorded, |layout| {
+        *layout == root || !kept_by_another(lockfile, layout)
+    })
+    .unwrap_or(root)
 }
 
 /// The directory holding the graphs `recorded` of `lockfile`, for removing
@@ -346,7 +348,7 @@ pub(crate) fn owned_sidecar_root<'a>(
     recorded: impl IntoIterator<Item = &'a Path>,
 ) -> Option<PathBuf> {
     let root = sidecar_root(lockfile);
-    match recorded_layout(lockfile, recorded) {
+    match recorded_layout(lockfile, recorded, |_| true) {
         Some(layout) if layout != root && kept_by_another(lockfile, &layout) => None,
         Some(layout) => Some(layout),
         None => Some(root),
@@ -357,15 +359,18 @@ pub(crate) fn owned_sidecar_root<'a>(
 /// default when any graph is there, or else the one other layout holding all
 /// of them. Graphs outside every layout, such as those merged from a monorepo
 /// subproject's lockfile, say nothing about this lockfile's layout and are not
-/// counted. `None` when no graph counts or they are split between layouts.
+/// counted, and neither are those in a layout `consider` rejects. `None` when
+/// no graph counts or they are split between layouts.
 fn recorded_layout<'a>(
     lockfile: &Path,
     recorded: impl IntoIterator<Item = &'a Path>,
+    consider: impl Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
     let root = sidecar_root(lockfile);
     let layouts: Vec<(PathBuf, PathBuf)> = [LOCKS, DOT_MISE_LOCKS, CONFIG_MISE_LOCKS]
         .into_iter()
         .map(|layout| layout_root(lockfile, layout))
+        .filter(|layout| consider(layout))
         .map(|candidate| (absolute(&candidate), candidate))
         .collect();
     let recorded: Vec<&Path> = recorded
@@ -1091,6 +1096,12 @@ mod tests {
         // Cleanup leaves the other lockfile's directory alone, and does not
         // take this lockfile's default for where its graphs are.
         assert_eq!(owned_sidecar_root(&lockfile, [recorded.as_path()]), None);
+        // Graphs there do not outvote those in the layout that is kept.
+        let kept = dir.join("mise/locks/b/1");
+        assert_eq!(
+            recorded_sidecar_root(&lockfile, [recorded.as_path(), kept.as_path()]),
+            dir.join("mise/locks")
+        );
     }
 
     #[test]
