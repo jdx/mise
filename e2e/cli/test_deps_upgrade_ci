@@ -64,6 +64,7 @@ assert "cat .github/workflows/actions.lock" "relocked"
 $upgrade --bump
 assert_contains "cat .github/workflows/ci.yaml" "# v6"
 
+ln -s .github/workflows/ci.yaml action.yml
 mkdir ignored
 echo 'FROM alpine:3.20' >ignored/Dockerfile
 cat >Dockerfile <<'DOCKER'

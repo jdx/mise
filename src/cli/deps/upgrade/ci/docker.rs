@@ -64,7 +64,13 @@ fn eligible(tag: &Tag, deadline: Option<Timestamp>) -> bool {
 
 type Resolution = Option<(String, String)>;
 
-async fn hub(name: &str, tag: &str, bump: bool, deadline: Option<Timestamp>) -> Result<Resolution> {
+async fn hub(
+    name: &str,
+    tag: &str,
+    pinned: Option<&str>,
+    bump: bool,
+    deadline: Option<Timestamp>,
+) -> Result<Resolution> {
     let repo = name.strip_prefix("docker.io/").unwrap_or(name);
     let repo = if repo.contains('/') {
         repo.to_owned()
@@ -73,7 +79,9 @@ async fn hub(name: &str, tag: &str, bump: bool, deadline: Option<Timestamp>) -> 
     };
     let base = format!("https://hub.docker.com/v2/repositories/{repo}/tags/");
     let exact: Tag = HTTP.json(format!("{base}{tag}")).await?;
-    let mut best = eligible(&exact, deadline).then_some(exact);
+    // A young tag already pinned to this digest requires no change.
+    let unchanged = pinned.is_some() && exact.digest.as_deref() == pinned;
+    let mut best = (unchanged || eligible(&exact, deadline)).then_some(exact);
     if bump && let Some((prefix, _)) = series(tag) {
         for page in 1.. {
             // Follow pagination on the same host. Do not fetch a URL supplied by a tag listing.
@@ -190,7 +198,7 @@ impl Reference {
         if let Some(repo) = self.name.strip_prefix("ghcr.io/") {
             ghcr(repo, tag, self.digest.as_deref(), cutoff).await
         } else {
-            hub(&self.name, tag, bump, cutoff).await
+            hub(&self.name, tag, self.digest.as_deref(), bump, cutoff).await
         }
     }
 }
@@ -273,21 +281,23 @@ fn dockerfile_images(text: &str) -> Vec<Image<'_>> {
     ).unwrap()
     });
     static HEREDOC: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)<<(-)?[ \t]*(?:"([^"]+)"|'([^']+)'|\\?([^\s;|&<>]+))"#).unwrap()
+        // Consume quoted strings and here-strings before looking for redirection.
+        Regex::new(r#""(?:\\.|[^"\\])*"|'[^']*'|\\.|<<<+|<<(-)?[ \t]*(?:"([^"]+)"|'([^']+)'|\\?([^\s;|&<>]+))"#).unwrap()
     });
     let mut stages = BTreeSet::new();
     let mut results = Vec::new();
     let mut offset = 0;
-    let mut continued = false;
     let mut escape = '\\';
-    let mut heredocs = std::collections::VecDeque::<(&str, bool)>::new();
+    let mut heredocs = std::collections::VecDeque::<(String, bool)>::new();
     let mut directives = true;
+    let mut instruction = String::new();
+    let mut offsets = Vec::new();
     for line in text.split_inclusive('\n') {
         let start = offset;
         offset += line.len();
         let line = line.trim_end_matches(['\n', '\r']);
-        if let Some(&(end, tabs)) = heredocs.front() {
-            if (if tabs {
+        if let Some((end, tabs)) = heredocs.front() {
+            if (if *tabs {
                 line.trim_start_matches('\t')
             } else {
                 line
@@ -313,37 +323,47 @@ fn dockerfile_images(text: &str) -> Vec<Image<'_>> {
             if content.is_empty() {
                 continue;
             }
-            let was_continued = continued;
-            continued = content.ends_with(escape);
-            if was_continued
-                || content.split_whitespace().next().is_some_and(|s| {
-                    matches!(
-                        s.to_ascii_uppercase().as_str(),
-                        "RUN" | "COPY" | "ADD" | "ONBUILD"
-                    )
-                })
+        }
+        // Parse the logical instruction, retaining physical offsets for edits.
+        offsets.push((instruction.len(), start));
+        if let Some(prefix) = line.trim_end().strip_suffix(escape) {
+            instruction.push_str(prefix);
+            continue;
+        }
+        instruction.push_str(line);
+        if let Some(caps) = FROM.captures(&instruction) {
+            let raw = caps.get(1).unwrap();
+            if !raw.as_str().eq_ignore_ascii_case("scratch")
+                && !stages.contains(&raw.as_str().to_ascii_lowercase())
+                && let Some(&(pos, base)) =
+                    offsets.iter().rev().find(|(pos, _)| *pos <= raw.start())
             {
-                for m in HEREDOC.captures_iter(content) {
-                    if let Some(marker) = m.get(2).or_else(|| m.get(3)).or_else(|| m.get(4)) {
-                        heredocs.push_back((marker.as_str(), m.get(1).is_some()));
-                    }
+                let begin = base + (raw.start() - pos);
+                // Never write through a line continuation within the image itself.
+                if let Some(value) = text.get(begin..begin + raw.len())
+                    && value == raw.as_str()
+                    && let Some(found) = image(value, begin)
+                {
+                    results.push(found);
                 }
-                continue;
+            }
+            if let Some(stage) = caps.get(2) {
+                stages.insert(stage.as_str().to_ascii_lowercase());
+            }
+        } else if instruction.split_whitespace().next().is_some_and(|s| {
+            matches!(
+                s.to_ascii_uppercase().as_str(),
+                "RUN" | "COPY" | "ADD" | "ONBUILD"
+            )
+        }) {
+            for m in HEREDOC.captures_iter(&instruction) {
+                if let Some(marker) = m.get(2).or_else(|| m.get(3)).or_else(|| m.get(4)) {
+                    heredocs.push_back((marker.as_str().to_owned(), m.get(1).is_some()));
+                }
             }
         }
-        let Some(caps) = FROM.captures(line) else {
-            continue;
-        };
-        let raw = caps.get(1).unwrap();
-        if !raw.as_str().eq_ignore_ascii_case("scratch")
-            && !stages.contains(&raw.as_str().to_ascii_lowercase())
-            && let Some(found) = image(raw.as_str(), start + raw.start())
-        {
-            results.push(found);
-        }
-        if let Some(stage) = caps.get(2) {
-            stages.insert(stage.as_str().to_ascii_lowercase());
-        }
+        instruction.clear();
+        offsets.clear();
     }
     results
 }
@@ -352,7 +372,7 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     let mut plan = Plan::default();
     let mut cache = BTreeMap::<Reference, Resolution>::new();
     let cutoff = cutoff(opts)?;
-    let mut paths = files(root).collect::<Result<Vec<_>>>()?;
+    let mut paths = files(root, false).collect::<Result<Vec<_>>>()?;
     paths.sort();
     for path in paths {
         if opts
@@ -477,6 +497,18 @@ mod tests {
                 .map(|i| &input[i.span.clone()])
                 .collect::<Vec<_>>(),
             ["alpine:edge"]
+        );
+    }
+
+    #[test]
+    fn reads_continued_stages_and_skips_quoted_operators() {
+        let text = "RUN echo \"<<EOF\"\nRUN cat <<<word\nFROM ubuntu:24.04 \\\n AS alpine\nFROM alpine\nFROM \\\n debian:stable\n";
+        assert_eq!(
+            dockerfile_images(text)
+                .iter()
+                .map(|i| &text[i.span.clone()])
+                .collect::<Vec<_>>(),
+            ["ubuntu:24.04", "debian:stable"]
         );
     }
 
