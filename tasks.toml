@@ -252,5 +252,6 @@ env = { CARGO_PROFILE_RELEASE_DEBUG = "true" }
 run = 'cargo flamegraph'
 
 ["deps:updates"]
+raw_args = true
 description = "Preview dependency update groups or apply one with --apply GROUP"
 run = "python3 -B scripts/upgrades/policy.py"
