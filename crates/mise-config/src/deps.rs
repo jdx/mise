@@ -99,6 +99,9 @@ fn named_providers(schema: &mut schemars::Schema) {
             // their install settings, including custom Cargo installers.
             if matches!(name, "cargo" | "npm" | "uv") {
                 schema["type"] = serde_json::json!("object");
+                // Install keys come from the reference above. Close the combined
+                // schema only after both sets of properties have been evaluated.
+                schema["unevaluatedProperties"] = serde_json::json!(false);
                 schema["properties"] = serde_json::json!({"upgrade": false});
             }
             properties.insert(name.into(), schema);
