@@ -309,6 +309,8 @@ fn dockerfile_images(text: &str) -> Vec<Image<'_>> {
         }
         let content = line.trim();
         if let Some(comment) = content.strip_prefix('#') {
+            // Directives and ordinary comments never continue onto the
+            // next line, even when their last character is the escape.
             if !directives {
                 continue;
             }
@@ -317,12 +319,16 @@ fn dockerfile_images(text: &str) -> Vec<Image<'_>> {
                 && value.trim() == "\x60"
             {
                 escape = '\x60';
+            } else if let Some(raw) = FROM.captures(line).and_then(|caps| caps.get(1))
+                && let Some(found) = image(raw.as_str(), start + raw.start())
+            {
+                results.push(found);
             }
-        } else {
-            directives = false;
-            if content.is_empty() {
-                continue;
-            }
+            continue;
+        }
+        directives = false;
+        if content.is_empty() {
+            continue;
         }
         // Parse the logical instruction, retaining physical offsets for edits.
         offsets.push((instruction.len(), start));
@@ -497,6 +503,18 @@ mod tests {
                 .map(|i| &input[i.span.clone()])
                 .collect::<Vec<_>>(),
             ["alpine:edge"]
+        );
+    }
+
+    #[test]
+    fn escape_directive_does_not_consume_the_first_stage() {
+        let text = "# syntax=docker/dockerfile:1\n# escape=\x60\n# comment \x60\nFROM ubuntu:24.04 AS alpine\nFROM alpine\nFROM \x60\n  debian:stable\n";
+        assert_eq!(
+            dockerfile_images(text)
+                .iter()
+                .map(|i| &text[i.span.clone()])
+                .collect::<Vec<_>>(),
+            ["docker/dockerfile:1", "ubuntu:24.04", "debian:stable"]
         );
     }
 
