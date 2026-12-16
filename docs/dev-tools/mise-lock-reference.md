@@ -377,9 +377,10 @@ without extra symlinks.
 Below the lockfile's directory, mise does not follow symlinks to sidecars. A
 sidecar file that is a link, or that sits in a linked directory, counts as
 unreadable, writing a sidecar through such a link fails, and a linked `.mise`
-or `.mise/locks` directory is never cleaned up. A checkout therefore cannot make
-`mise lock` copy one of your files into the repository or delete directories
-outside it.
+or `.mise/locks` directory is never cleaned up. A recorded directory that is
+reached through such a link is not kept either: mise uses the directory from the
+table. A checkout therefore cannot make `mise lock` copy one of your files into
+the repository or delete directories outside it.
 
 ### Listing sidecars
 
