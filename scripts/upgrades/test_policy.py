@@ -63,7 +63,7 @@ class Policy(unittest.TestCase):
         )
 
     @patch("policy.action_groups", return_value={})
-    @patch("ci.plan", return_value={})
+    @patch("policy.image_groups", return_value={})
     @patch.object(policy, "manifest_changes", return_value=[])
     def test_weekly_and_daily_partition_the_groups(self, _, _ci, _actions):
         weekly = policy.plan("weekly")

@@ -475,6 +475,32 @@ after the project's test task passes:
 mise upgrade --bump --deps --pr --pr-verify test
 ```
 
+### Docker images
+
+Run `mise deps upgrade docker` to pin or refresh digests for public Docker
+Hub and GitHub Container Registry images. This explicit provider looks for
+literal `FROM` images and `# syntax=` directives in Dockerfiles, together
+with job containers and services in GitHub workflows. It skips build stages,
+variables and other registries.
+
+```sh
+mise deps upgrade docker --dry-run --json
+mise deps upgrade docker --package alpine --bump --minimum-release-age 7d
+mise deps upgrade docker --exclude-path tests --exclude-package postgres:16
+```
+
+By default, mise keeps the tag. On Docker Hub, `--bump` can also advance
+numeric tags with the same number of components and date tags with the same
+codename. Ubuntu LTS tags stay on the LTS series. Repeat `--package` with
+an image name or `name:tag` to limit the scan. An image without a tag uses
+`latest` to resolve its digest.
+
+With a release cutoff, mise checks the Docker Hub tag push time or the
+GitHub package version creation time. Reading GitHub package versions
+can require a token with package read access. If mise cannot verify the
+date, the preview marks the update as `deferred` and keeps the current
+reference. Use `--age-exclude` to exempt a specific image.
+
 ### GitHub Actions
 
 Use `mise deps upgrade github-actions` to update GitHub Actions, reusable

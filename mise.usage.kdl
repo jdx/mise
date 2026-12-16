@@ -6682,6 +6682,8 @@ such as `npm:lodash`.
         long_help #"""
 Refresh project dependencies using built-in or configured upgrade providers
 
+Select docker explicitly to pin Docker Hub and GHCR images in
+Dockerfiles and GitHub workflows. Add --bump for numeric Hub tags.
 Select github-actions explicitly to update workflow references with
 jactionlint. Existing actions.lock files also require gh-actions-lock.
 Configure additional providers with [deps.<name>.upgrade] in mise.toml.
@@ -6701,9 +6703,9 @@ Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against 
 """#
             arg <MINIMUM_RELEASE_AGE>
         }
-        flag --bump help="Raise requirements or allow major GitHub Actions updates" {
+        flag --bump help="Raise requirements, advance Docker tags or allow major GitHub Actions updates" {
             long_help #"""
-Raise requirements or allow major GitHub Actions updates
+Raise requirements, advance Docker tags or allow major GitHub Actions updates
 
 Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and complex ranges.
 """#
@@ -6711,10 +6713,13 @@ Requires an explicit provider. Keeps bare Cargo requirements that already accept
         flag --package help="Select a package for a planner, --bump or a Cargo lockfile update (repeatable)" var=#true {
             arg <NAME>
         }
-        flag --exclude-package help="Skip a named GitHub Action (repeatable)" var=#true {
+        flag --exclude-path help="Skip this project-relative file or directory with docker (repeatable)" var=#true {
+            arg <PATH>
+        }
+        flag --exclude-package help="Skip a named GitHub Action or Docker image (repeatable)" var=#true {
             arg <NAME>
         }
-        flag --age-exclude help="Exempt a crate or GitHub Actions repository from --minimum-release-age (repeatable)" var=#true {
+        flag --age-exclude help="Exempt a crate, GitHub Actions repository or Docker image from --minimum-release-age (repeatable)" var=#true {
             arg <NAME>
         }
         flag --json help="Print proposed changes with --dry-run for a planner or --bump"

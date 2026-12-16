@@ -11,6 +11,8 @@ description: "Refresh project dependencies using built-in or configured upgrade 
 
 Refresh project dependencies using built-in or configured upgrade providers
 
+Select docker explicitly to pin Docker Hub and GHCR images in
+Dockerfiles and GitHub workflows. Add --bump for numeric Hub tags.
 Select github-actions explicitly to update workflow references with
 jactionlint. Existing actions.lock files also require gh-actions-lock.
 Configure additional providers with [deps.&lt;name>.upgrade] in mise.toml.
@@ -29,12 +31,13 @@ make it unreadable by older clients such as npm 6.
 - **`--minimum-release-age <MINIMUM_RELEASE_AGE>`** — Limit updates to releases older than a duration (7d) or published by a date (2026-01-01)
 
   Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against crates.io and retries young releases with cargo update --precise.
-- **`--bump`** — Raise requirements or allow major GitHub Actions updates
+- **`--bump`** — Raise requirements, advance Docker tags or allow major GitHub Actions updates
 
   Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and complex ranges.
 - **`--package <NAME>`** — Select a package for a planner, --bump or a Cargo lockfile update (repeatable)
-- **`--exclude-package <NAME>`** — Skip a named GitHub Action (repeatable)
-- **`--age-exclude <NAME>`** — Exempt a crate or GitHub Actions repository from --minimum-release-age (repeatable)
+- **`--exclude-path <PATH>`** — Skip this project-relative file or directory with docker (repeatable)
+- **`--exclude-package <NAME>`** — Skip a named GitHub Action or Docker image (repeatable)
+- **`--age-exclude <NAME>`** — Exempt a crate, GitHub Actions repository or Docker image from --minimum-release-age (repeatable)
 - **`--json`** — Print proposed changes with --dry-run for a planner or --bump
 - **`-n --dry-run`** — Preview changes from planners and print other commands without running them
 - **`-h --help`** — Print help

@@ -1,6 +1,7 @@
 //! Explicit CI providers. Scanning a repository and contacting registries
 //! is opt-in, separate from refreshing a project's package lockfiles.
 mod actions;
+mod docker;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,7 @@ struct Change {
     from: String,
     to: String,
     breaking: bool,
+    deferred: bool,
 }
 
 #[derive(Default)]
@@ -101,12 +103,24 @@ pub(super) async fn run(opts: &DepsUpgrade) -> Result<()> {
         bail!("--json requires --dry-run")
     }
     let root = dunce::canonicalize(".")?;
-    let plan = actions::plan(&root, opts).await?;
+    let plan = if opts.provider.as_deref() == Some("docker") {
+        docker::plan(&root, opts).await?
+    } else {
+        actions::plan(&root, opts).await?
+    };
     if opts.json {
         miseprintln!("{}", serde_json::to_string(&plan.changes)?);
         return Ok(());
     }
     for change in &plan.changes {
+        if change.deferred {
+            info!(
+                "{}: keeping {} pending an eligible release",
+                change.path.display(),
+                change.from
+            );
+            continue;
+        }
         miseprintln!(
             "{}: {} {} -> {}",
             change.path.display(),
