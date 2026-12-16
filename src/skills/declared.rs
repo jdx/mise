@@ -2285,6 +2285,39 @@ impl Target {
         Ok(())
     }
 
+    /// Set apart the declarations safe mode keeps this run from fetching (see
+    /// [`Declaration::withheld`]), saying so for each with `doing`.
+    fn withhold(&mut self, config_files: &ConfigMap, doing: &str) {
+        let (withheld, declarations) = std::mem::take(&mut self.declarations)
+            .into_iter()
+            .partition(|d| d.withheld(config_files).is_some());
+        self.declarations = declarations;
+        self.withheld = withheld;
+        for declaration in self.withheld.iter().unique_by(|d| d.lock_key()) {
+            let why = declaration.withheld(config_files).unwrap_or_default();
+            warn!(
+                "not {doing} skill {} in {}: safe mode (MISE_SAFE=1) is on and {why}",
+                declaration.name,
+                display_path(&self.lockfile)
+            );
+        }
+    }
+
+    /// A skill of this run whose lock entry a withheld declaration of another
+    /// project shares, with why that one is withheld. The entry would be
+    /// written without that project's copy made, and a group's entry and its
+    /// skills' stand at one commit, so no entry of the lockfile is safe to move.
+    fn shares_withheld(&self, config_files: &ConfigMap) -> Option<(&str, String)> {
+        self.declarations.iter().find_map(|declaration| {
+            self.withheld
+                .iter()
+                .filter(|d| d.lock_key() == declaration.lock_key())
+                .chain(self.altered_alike(declaration))
+                .find_map(|d| d.withheld(config_files))
+                .map(|why| (declaration.name.as_str(), why))
+        })
+    }
+
     /// The declarations to lock, the same one in two projects only once.
     fn distinct(&self) -> impl Iterator<Item = &Declaration> {
         self.declarations
@@ -2450,13 +2483,6 @@ impl SkillLocks {
     }
 }
 
-fn warn_withheld(name: &str, why: &str, lockfile: &Path) {
-    warn!(
-        "not locking skill {name} in {}: safe mode (MISE_SAFE=1) is on and {why}; its entry stays as it is",
-        display_path(lockfile)
-    );
-}
-
 /// Fetch what locking the declared skills of each target takes: the ones with
 /// no entry, or all of them with `bump`. Nothing is written until
 /// [`SkillLocks::write`], so a skill that cannot be fetched leaves every
@@ -2473,14 +2499,13 @@ pub async fn lock_declared(
     let mut locks = SkillLocks::default();
     for mut target in targets(config, config_files, lockfiles)? {
         locks.declares |= target.distinct().next().is_some();
-        let (withheld, declarations) = std::mem::take(&mut target.declarations)
-            .into_iter()
-            .partition(|d| d.withheld(config_files).is_some());
-        target.declarations = declarations;
-        target.withheld = withheld;
-        for declaration in target.withheld.iter().unique_by(|d| d.lock_key()) {
-            let why = declaration.withheld(config_files).unwrap_or_default();
-            warn_withheld(&declaration.name, &why, &target.lockfile);
+        target.withhold(config_files, "locking");
+        if let Some((name, why)) = target.shares_withheld(config_files) {
+            warn!(
+                "not locking skills in {}: safe mode (MISE_SAFE=1) is on and skill {name} shares its entry with a skill held back because {why}; its entries stay as they are",
+                display_path(&target.lockfile)
+            );
+            continue;
         }
         if !dry_run && Settings::get().skills.fetch {
             let shared = is_shared(config, &target.lockfile);
@@ -2513,31 +2538,6 @@ pub async fn lock_declared(
         } else {
             BTreeSet::new()
         };
-        // the entry of a skill that another project's withheld copy shares,
-        // which would be written without that copy made
-        let held = |declaration: &Declaration| {
-            target
-                .withheld
-                .iter()
-                .filter(|d| d.lock_key() == declaration.lock_key())
-                .chain(target.altered_alike(declaration))
-                .find_map(|d| d.withheld(config_files))
-        };
-        // a group's entry and its skills' stand at one commit, so one of them
-        // held back holds back the rest; a group is known by its label in the
-        // file that declares it, as two projects may use one label
-        let group_of = |d: &Declaration| match &d.member {
-            Some(member) => Some((d.config.clone(), member.group.clone())),
-            None => d.is_group().then(|| (d.config.clone(), d.name.clone())),
-        };
-        // every declaration, not one per entry, as the one `distinct` keeps
-        // for a shared entry may not be the group's
-        let held_groups: HashSet<(PathBuf, String)> = target
-            .declarations
-            .iter()
-            .filter(|d| held(d).is_some())
-            .filter_map(group_of)
-            .collect();
         let mut fetched = vec![];
         let mut bumped = vec![];
         for declaration in target.distinct() {
@@ -2552,19 +2552,6 @@ pub async fn lock_declared(
                 continue;
             }
             let name = &declaration.name;
-            let why = held(declaration).or_else(|| {
-                target
-                    .declarations
-                    .iter()
-                    .filter(|d| d.lock_key() == declaration.lock_key())
-                    .filter_map(group_of)
-                    .find(|group| held_groups.contains(group))
-                    .map(|(_, group)| format!("a skill of {group} is held back"))
-            });
-            if let Some(why) = why {
-                warn_withheld(name, &why, &target.lockfile);
-                continue;
-            }
             if !Settings::get().skills.fetch {
                 warn!("skills.fetch is off, so skill {name} is not locked");
                 continue;
@@ -2650,7 +2637,16 @@ pub fn check_declared(
     lockfiles: &LockTargets,
 ) -> Result<Vec<String>> {
     let mut problems = vec![];
-    for target in targets(config, config_files, lockfiles)? {
+    for mut target in targets(config, config_files, lockfiles)? {
+        // as `mise lock` leaves them, which it cannot be asked to change
+        target.withhold(config_files, "checking");
+        if let Some((name, why)) = target.shares_withheld(config_files) {
+            warn!(
+                "not checking skills in {}: safe mode (MISE_SAFE=1) is on and skill {name} shares its entry with a skill held back because {why}",
+                display_path(&target.lockfile)
+            );
+            continue;
+        }
         let lockfile = display_path(&target.lockfile);
         for declaration in target.distinct() {
             // only what a locked install there would refuse, as for tools
@@ -2666,7 +2662,7 @@ pub fn check_declared(
                 ));
             }
         }
-        if Settings::get().lockfile_auto_prune {
+        if Settings::get().lockfile_auto_prune && target.withheld.is_empty() {
             for name in target.stale()? {
                 problems.push(format!(
                     "{lockfile} locks skill {name}, which is no longer declared that way"

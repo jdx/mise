@@ -586,8 +586,10 @@ These are skipped without an error, so resolution commands keep working:
   fetches a skill into mise's store without linking it, so a bot can keep skills
   current. It leaves the entry of a `git::` source as it is, since git would
   fetch that with your SSH agent and credential helpers, and so for a skill with
-  a patch that resolves outside the project, and while it leaves one, it removes
-  no skill from that `mise.lock`.
+  a patch that resolves outside the project. While it leaves one, it removes no
+  skill from that `mise.lock`, and when another project's skill shares the entry
+  it leaves, it changes no skill there. `mise lock --check` does not report
+  what these rules leave.
 - Project [`[completions]`](/dev-tools/packslip-resources.html#declared-completions),
   so a repository cannot declare a completion command. A declaration from your
   global config or the registry still runs the executable of the tool version
