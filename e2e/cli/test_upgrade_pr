@@ -262,6 +262,7 @@ if [ "$1" = locate-project ]; then echo "$PWD/Cargo.toml"; exit; fi
 echo updated >Cargo.lock
 echo unrelated >manager-output
 if [ -n "$FAIL_UPDATE" ]; then exit 1; fi
+if [ -n "$REDIRECT" ]; then git remote set-url --push origin "$PWD/../elsewhere.git"; fi
 if [ -n "$EDIT_MANIFEST" ]; then echo edit >>Cargo.toml; fi
 SH
 chmod +x bin/cargo
@@ -269,6 +270,7 @@ echo old >Cargo.lock
 touch Cargo.toml
 cat >>mise.toml <<'EOF_TASK'
 [tasks.no-token]
+env.GH_TOKEN = "from-task-config"
 run = 'test -z "$GITHUB_TOKEN$MISE_GITHUB_TOKEN$GH_TOKEN"'
 [tasks.edits-cargo]
 run = "echo edit >>Cargo.lock"
@@ -288,6 +290,8 @@ assert_contains "GH_TOKEN=test-token mise upgrade --deps --pr --pr-verify no-tok
 assert "git -C $REMOTE show mise/upgrade:Cargo.lock" "updated"
 assert "git -C $REMOTE diff --name-only mise/upgrade^ mise/upgrade" "Cargo.lock"
 assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "Update project dependencies"
+assert_fail_contains "REDIRECT=1 mise upgrade --deps --pr" "elsewhere.git"
+git config --unset-all remote.origin.pushurl
 assert "cat Cargo.lock" "old"
 assert "git status --porcelain" ""
 
@@ -352,7 +356,35 @@ git add nested
 git commit -qm "track nested manifests"
 echo '[patch.crates-io]' >../cargo-home/config.toml
 assert_fail_contains "CARGO_HOME=$PWD/../cargo-home mise --cd subproject upgrade --deps --pr" "Cargo resolution override"
+mkdir local-cargo .cargo
+echo local-cargo/ >>.git/info/exclude
+cp ../cargo-home/config.toml local-cargo/
+assert_fail_contains "CARGO_HOME=$PWD/local-cargo mise --cd subproject upgrade --deps --pr" "Cargo resolution override"
+echo 'include = ["extra.toml"]' >.cargo/config.toml
+echo '[net]' >.cargo/extra.toml
+git add .cargo/config.toml
+git commit -qm "include additional Cargo configuration"
+assert_fail_contains "mise --cd subproject upgrade --deps --pr" ".cargo/extra.toml"
+git add .cargo/extra.toml
+git commit -qm "track included Cargo configuration"
+
+git init -q -b main ../member
+echo '[package]' >../member/Cargo.toml
+git -C ../member add Cargo.toml
+git -C ../member commit -qm "create member"
+git -c protocol.file.allow=always submodule add -q "$PWD/../member" subproject/member
+printf '[workspace]\nmembers = ["../sibling", "member"]\n' >subproject/Cargo.toml
+git add subproject/Cargo.toml
+git commit -qm "include a submodule in the workspace"
 assert_contains "mise --cd subproject upgrade --deps --pr" "https://github.example/acme/app/pull/1"
 assert_contains "git -C $REMOTE show mise/upgrade:subproject/Cargo.lock" "updated"
 assert_contains "git -C $REMOTE show mise/upgrade:subproject/uv.lock" "updated"
 assert "git status --porcelain" ""
+
+# uv inherits the nearest ancestor config when the project has no [tool.uv].
+mkdir python
+touch python/uv.lock python/pyproject.toml
+git add python
+git commit -qm "add standalone uv project"
+touch uv.toml
+assert_fail_contains "mise --cd python upgrade --deps --pr" "uv.toml"

@@ -331,8 +331,9 @@ To include [project dependencies](/dev-tools/deps.html#upgrade), add
 `--deps`. This refreshes existing `Cargo.lock`, `aube-lock.yaml` and `uv.lock`
 files in the current directory after the tool upgrade. Git must track the
 lockfiles, root and workspace member manifests, local Cargo and uv path
-dependency manifests, and project Cargo and uv config files. Remove local
-Cargo patches and source overrides outside the repository before updating.
+dependency manifests, and project Cargo and uv config files. Cargo config
+includes must also be tracked. Remove local Cargo patches and source
+overrides outside these tracked inputs before updating.
 The pull request can contain just a package lockfile if all tools are current. Tool options
 such as `--bump` and `--minimum-release-age` apply only to tools.
 

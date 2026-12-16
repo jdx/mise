@@ -236,14 +236,14 @@ pub(in crate::cli) const GITHUB_TOKEN_VARS: &[&str] = &[
 
 pub(in crate::cli) async fn run_updates(
     locks: &[ProjectLock],
-    pr_root: Option<&Path>,
+    pr: Option<(&Path, &BTreeSet<PathBuf>)>,
 ) -> Result<()> {
     // A combined upgrade may just have changed the package managers themselves.
     let config = Config::reset().await?;
     let ts = ToolsetBuilder::new().build(&config).await?;
     let (mut env, mut remove) = ts.env_with_path_and_removals(&config).await?;
     // Exclude both the inherited values and overrides from the mise environment.
-    if let Some(repo) = pr_root {
+    if let Some((repo, tracked)) = pr {
         for &key in GITHUB_TOKEN_VARS {
             env.remove(key);
             remove.insert(key.to_string());
@@ -261,7 +261,7 @@ pub(in crate::cli) async fn run_updates(
                 .filter(|s| !s.is_empty())
                 .map(|dir| root.join(dir))
                 .unwrap_or_else(|| crate::dirs::HOME.join(".cargo"));
-            inputs::check_cargo_config(root, &dunce::canonicalize(repo)?, &home)?;
+            inputs::check_cargo_config(root, &dunce::canonicalize(repo)?, tracked, &home)?;
         }
     }
     for lock in locks {

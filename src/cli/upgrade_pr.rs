@@ -297,6 +297,10 @@ where
     F: std::future::Future<Output = Result<()>>,
 {
     Settings::get().ensure_experimental("mise upgrade --pr")?;
+    #[cfg(target_os = "linux")]
+    if !opts.locks.is_empty() {
+        mise_util::sandbox::hide_environment_from_children()?;
+    }
     let root =
         crate::git::Git::get_root().wrap_err("`mise upgrade --pr` runs in a git repository")?;
     let git = GitRepo::new(root);
@@ -314,19 +318,7 @@ where
         bail!("the pull request branch and its base are both {branch}; pass another --pr-branch");
     }
     let repo = GithubRepo::from_remote_url(&git.remote_url(REMOTE)?)?;
-    // `git push origin` force-pushes to every push URL, so each has to be the
-    // repository the pull request is opened in.
-    for url in git.push_urls(REMOTE)? {
-        if !GithubRepo::from_remote_url(&url).is_ok_and(|pushed| pushed.same_repository(&repo)) {
-            bail!(
-                "the {REMOTE} remote pushes to {}, which is not {}/{} on {}, the repository it fetches from; `mise upgrade --pr` pushes only to the repository it opens the pull request in",
-                mise_util::redactions::redact_url_userinfo_in_arg(&url),
-                repo.owner,
-                repo.name,
-                repo.host
-            );
-        }
-    }
+    git.check_push_urls(&repo)?;
     if crate::github::resolve_token_for_api_url(&repo.api_url).is_none() {
         bail!(
             "`mise upgrade --pr` needs a GitHub token for {}; set GITHUB_TOKEN or see https://mise.jdx.dev/dev-tools/github-tokens.html",
@@ -359,9 +351,22 @@ where
         // workspace on the command line (which can exceed OS limits).
         let index = git.git(&["ls-files", "-z"])?;
         let tracked: HashSet<_> = index.split_terminator('\0').map(Path::new).collect();
+        // Git records a submodule as one gitlink. Its committed manifests
+        // are valid inputs, but a lockfile must be writable in this repo.
+        let nested = if project
+            .manifests
+            .iter()
+            .any(|p| p.ancestors().skip(1).any(|dir| tracked.contains(dir)))
+        {
+            git.git(&["ls-files", "--recurse-submodules", "-z"])?
+        } else {
+            String::new()
+        };
+        let nested: HashSet<_> = nested.split_terminator('\0').map(Path::new).collect();
         let mut missing = Vec::new();
         for path in project.manifests.iter().chain(&project.locks) {
-            if !tracked.contains(path.as_path()) {
+            let in_submodule = project.manifests.contains(path) && nested.contains(path.as_path());
+            if !tracked.contains(path.as_path()) && !in_submodule {
                 missing.push(path.display());
             }
             known.insert(git.root.join(path));
@@ -588,7 +593,7 @@ where
 {
     run.await?;
     if !opts.locks.is_empty() {
-        deps_upgrade::run_updates(&opts.locks, Some(&git.root)).await?;
+        deps_upgrade::run_updates(&opts.locks, Some((&git.root, &start.project.manifests))).await?;
     }
 
     // A config file outside the repository, such as a parent directory's or
@@ -596,9 +601,17 @@ where
     // match what was upgraded. A lockfile outside it, such as the global one,
     // can be relocked by an install without any request changing.
     let root = canonical(&git.root);
-    let outside = start
-        .saved
-        .changed()
+    let changes = start.saved.changed();
+    if let Some(file) = changes.iter().find(|file| {
+        file.strip_prefix(&git.root)
+            .is_ok_and(|path| start.project.manifests.contains(path))
+    }) {
+        bail!(
+            "{} changed during a lockfile update, so no pull request was opened",
+            file.display()
+        );
+    }
+    let outside = changes
         .into_iter()
         .filter(|path| !canonical(path).starts_with(&root) && start.saved.has_file(path))
         .filter(|path| {
@@ -629,12 +642,6 @@ where
             .collect())
     };
     let files = changed_files()?;
-    if let Some(file) = files.iter().find(|f| start.project.manifests.contains(*f)) {
-        bail!(
-            "{} changed during a lockfile update, so no pull request was opened",
-            file.display()
-        );
-    }
     if opts.project_files(git)? != start.project {
         bail!("workspace membership changed during the upgrade, so no pull request was opened");
     }
@@ -703,6 +710,14 @@ where
             .args(["run", "--force", "--task-cache", "off", task])
             .envs(crate::env::mise_env_for_child());
         if !opts.locks.is_empty() {
+            // The child reloads config and task env after it starts. Mark the
+            // names as inherited secrets so task preparation strips them again.
+            let keys = crate::env::INHERITED_SECRET_KEYS
+                .iter()
+                .map(String::as_str)
+                .chain(deps_upgrade::GITHUB_TOKEN_VARS.iter().copied())
+                .join(",");
+            verify.env(crate::env::SECRET_KEYS_MARKER, keys);
             for key in deps_upgrade::GITHUB_TOKEN_VARS {
                 verify.env_remove(key);
             }
@@ -1508,7 +1523,13 @@ impl GitRepo {
     /// Tracked files that differ from HEAD (false) and untracked files git does
     /// not ignore (true), relative to the root.
     fn changed_paths(&self) -> Result<BTreeMap<PathBuf, bool>> {
-        let out = self.git(&["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
+        let out = self.git(&[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ])?;
         let mut paths = BTreeMap::new();
         let mut entries = out.split('\0');
         while let Some(entry) = entries.next() {
@@ -1574,8 +1595,27 @@ impl GitRepo {
         self.read(commit, Some(message))
     }
 
+    fn check_push_urls(&self, repo: &GithubRepo) -> Result<()> {
+        // `git push origin` force-pushes to every push URL, so each has to be the
+        // repository the pull request is opened in.
+        for url in self.push_urls(REMOTE)? {
+            if !GithubRepo::from_remote_url(&url).is_ok_and(|pushed| pushed.same_repository(repo)) {
+                bail!(
+                    "the {REMOTE} remote pushes to {}, which is not {}/{} on {}, the repository it fetches from; `mise upgrade --pr` pushes only to the repository it opens the pull request in",
+                    mise_util::redactions::redact_url_userinfo_in_arg(&url),
+                    repo.owner,
+                    repo.name,
+                    repo.host
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Force-pushes `commit` to `branch`, which belongs to `mise upgrade --pr`.
     fn push(&self, repo: &GithubRepo, commit: &str, branch: &str) -> Result<()> {
+        // A package manager or verification task may have changed the remote.
+        self.check_push_urls(repo)?;
         let mut cmd = Command::new("git");
         crate::git::sanitize_git_command(&mut cmd);
         cmd.arg("-C").arg(&self.root);
