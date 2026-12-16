@@ -1924,7 +1924,7 @@ const NPM_PATH_FIX_VERSION: &str = "2026.12.11";
 
 /// Whether the cache image was built by a mise that put a bun install's
 /// `node_modules/.bin` on PATH, going by its `dev.mise.version` label. An
-/// image without the label counts as older.
+/// image without a readable label counts as older.
 fn image_predates_npm_path_fix(remote: &registry::RemoteImage) -> bool {
     remove_by!("2027.12.0", "oci-npm-path-before-bun-fix");
     remote
@@ -1933,7 +1933,18 @@ fn image_predates_npm_path_fix(remote: &registry::RemoteImage) -> bool {
         .and_then(|config| config.get("Labels"))
         .and_then(|labels| labels.get("dev.mise.version"))
         .and_then(|version| version.as_str())
-        .is_none_or(|version| crate::version::version_lt(version, NPM_PATH_FIX_VERSION))
+        .and_then(mise_version_numbers)
+        .is_none_or(|version| version < mise_version_numbers(NPM_PATH_FIX_VERSION).unwrap())
+}
+
+/// The dot-separated numbers that start a mise version label such as
+/// `2026.12.10` or `2026.12.10-DEBUG`, or `None` for anything else. The label
+/// comes from a registry, so it isn't trusted to be well formed.
+fn mise_version_numbers(version: &str) -> Option<Vec<u64>> {
+    let end = version
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(version.len());
+    version[..end].split('.').map(|n| n.parse().ok()).collect()
 }
 
 /// The PATH entries of a reused npm layer whose tool isn't installed here, in
@@ -2522,6 +2533,19 @@ mod tests {
         )));
         assert!(!image_predates_npm_path_fix(&remote(
             serde_json::json!({"dev.mise.version": "2027.1.0"})
+        )));
+        // debug builds label images with a suffix
+        assert!(image_predates_npm_path_fix(&remote(
+            serde_json::json!({"dev.mise.version": "2026.12.10-DEBUG"})
+        )));
+        assert!(!image_predates_npm_path_fix(&remote(
+            serde_json::json!({"dev.mise.version": "2026.12.11-DEBUG"})
+        )));
+        assert!(image_predates_npm_path_fix(&remote(
+            serde_json::json!({"dev.mise.version": "not a version"})
+        )));
+        assert!(image_predates_npm_path_fix(&remote(
+            serde_json::json!({"dev.mise.version": 2027})
         )));
     }
 
