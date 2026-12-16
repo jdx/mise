@@ -4,7 +4,6 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use eyre::{Result, WrapErr, bail};
-use jiff::Timestamp;
 use regex::Regex;
 use serde::Deserialize;
 use std::sync::LazyLock;
@@ -69,7 +68,7 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     paths.retain(|dir| {
         !crate::file::is_mise_shims_dir(dir) && !crate::file::is_command_wrapper_dir(dir)
     });
-    let temp = tempfile::tempdir()?;
+    let temp = super::super::private_tempdir()?;
     let work = temp.path();
     let command = |name: &str| {
         let program = crate::file::which_spawnable_in(name, &paths).unwrap_or_else(|| name.into());
@@ -124,7 +123,7 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     }
     let mut update = command("jactionlint");
     update.args(["update", "--apply", "--freeze", "--format=json"]);
-    let now = Timestamp::now();
+    let now = crate::duration::process_now();
     if let Some(deadline) = cutoff(opts)? {
         let day = 86_400_000_000_000_i128;
         let age = (now.as_nanosecond() - deadline.as_nanosecond()).max(0);

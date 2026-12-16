@@ -20,8 +20,16 @@ def apply(group):
     for key, path, span, replacement in edits(provider):
         if key == group:
             by_file[path].append((*span, replacement))
-    for path, changes in by_file.items():
-        text = path.read_bytes().decode()
-        for start, end, value in sorted(changes, reverse=True):
-            text = text[:start] + value + text[end:]
-        path.write_bytes(text.encode())
+    original = {path: path.read_bytes() for path in by_file}
+    written = []
+    try:
+        for path, changes in by_file.items():
+            text = original[path].decode()
+            for start, end, value in sorted(changes, reverse=True):
+                text = text[:start] + value + text[end:]
+            written.append(path)
+            path.write_bytes(text.encode())
+    except BaseException:
+        for path in reversed(written):
+            path.write_bytes(original[path])
+        raise

@@ -54,6 +54,25 @@ fn files(root: &Path) -> impl Iterator<Item = Result<PathBuf>> + '_ {
         })
         .build()
         .filter_map(move |entry| match entry {
+            Ok(entry) if entry.file_type()?.is_symlink() => {
+                let path = entry.path().strip_prefix(root).expect("walked below root");
+                if (path == Path::new(".github") || path == Path::new(".github/workflows"))
+                    || workflow(path)
+                    || matches!(
+                        path.file_name().and_then(|s| s.to_str()),
+                        Some("action.yml" | "action.yaml" | "actions.lock")
+                    )
+                    || entry.path().join("action.yml").is_file()
+                    || entry.path().join("action.yaml").is_file()
+                {
+                    Some(Err(eyre::eyre!(
+                        "refusing to follow symlink {}",
+                        path.display()
+                    )))
+                } else {
+                    None
+                }
+            }
             Ok(entry) if entry.file_type()?.is_file() => Some(Ok(entry
                 .into_path()
                 .strip_prefix(root)
