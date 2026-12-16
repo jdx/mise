@@ -874,7 +874,15 @@ fn prune_dir(dir: &Path, descended: bool, opts: &PruneOptions) -> Result<DirPrun
     // one by one instead; their names are never reused, so nothing new is lost.
     let mut holds_scratch = false;
     for entry in entries {
-        if !entry.is_dir() && is_lock_file(&entry.path) {
+        // A scratch folder is a folder with its lock file beside it. A lock file
+        // alone is not one: package trees carry `yarn.lock`, `Cargo.lock` and
+        // the like, and must still go whole.
+        if entry.is_dir()
+            && lock_path_of(&entry).is_some_and(|lock| {
+                lock.symlink_metadata()
+                    .is_ok_and(|metadata| metadata.is_file())
+            })
+        {
             holds_scratch = true;
         }
         if opts.exclude.contains(&entry.path) || held_by_a_live_process(&entry) {
@@ -1409,6 +1417,32 @@ mod tests {
         assert!(
             !cache.path().join("side-effects").exists(),
             "a hollow directory tree was left behind"
+        );
+    }
+
+    /// A package manager's lockfile is not a scratch lock: a stale tree that
+    /// holds one still goes whole rather than being hollowed out.
+    #[test]
+    fn a_stale_tree_with_a_package_lockfile_goes_as_one() {
+        let cache = tempfile::tempdir().unwrap();
+        let entry = cache.path().join("side-effects/pkg@1.0.0");
+        fs::create_dir_all(entry.join("node_modules")).unwrap();
+        for path in [
+            "yarn.lock",
+            "Cargo.lock",
+            "package.json",
+            "node_modules/x.js",
+        ] {
+            let path = entry.join(path);
+            fs::write(&path, "x").unwrap();
+            backdate(&path);
+        }
+
+        prune(cache.path(), &stale_prune_options()).unwrap();
+
+        assert!(
+            !cache.path().join("side-effects").exists(),
+            "a tree holding a package lockfile was hollowed out"
         );
     }
 
