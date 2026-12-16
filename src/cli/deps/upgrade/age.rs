@@ -76,7 +76,7 @@ impl ProjectLock {
             if !seen.insert(current.difference(&old).cloned().collect::<Vec<_>>()) {
                 bail!("could not satisfy release cutoff, Cargo repeated a previous resolution");
             }
-            for pkg in current.difference(&old) {
+            'packages: for pkg in current.difference(&old) {
                 if pkg.source != "registry+https://github.com/rust-lang/crates.io-index" {
                     bail!(
                         "cannot check release age of {} from {}",
@@ -105,11 +105,11 @@ impl ProjectLock {
                     .iter()
                     .filter(|p| p.name == pkg.name && p.source == pkg.source)
                     .map(|p| p.version.as_str());
-                let version = match replacement(releases, &pkg.version, cutoff, locked)
+                let versions = match replacements(releases, &pkg.version, cutoff, locked)
                     .wrap_err_with(|| format!("checking {} {}", pkg.name, pkg.version))
                 {
                     Ok(None) => continue,
-                    Ok(Some(version)) => version,
+                    Ok(Some(versions)) => versions,
                     Err(err) => {
                         blocked = Some(err);
                         continue;
@@ -117,27 +117,29 @@ impl ProjectLock {
                 };
                 // A young child can be pinned by another newly selected
                 // crate. Try the other candidates before giving up on it.
-                let mut precise = cmd.clone();
-                precise.args = vec![
-                    "update".into(),
-                    "-p".into(),
-                    format!("{}@{}", pkg.name, pkg.version),
-                    "--precise".into(),
-                    version,
-                ];
-                precise.description = format!("cargo {}", precise.args.join(" "));
-                if let Err(err) = execute(&precise) {
-                    self.check_files()?;
-                    if contents != std::fs::read_to_string(&candidate)? {
-                        return Err(err);
+                for version in versions {
+                    let mut precise = cmd.clone();
+                    precise.args = vec![
+                        "update".into(),
+                        "-p".into(),
+                        format!("{}@{}", pkg.name, pkg.version),
+                        "--precise".into(),
+                        version,
+                    ];
+                    precise.description = format!("cargo {}", precise.args.join(" "));
+                    if let Err(err) = execute(&precise) {
+                        self.check_files()?;
+                        if contents != std::fs::read_to_string(&candidate)? {
+                            return Err(err);
+                        }
+                        blocked = Some(err);
+                        continue;
                     }
-                    blocked = Some(err);
-                    continue;
+                    // A successful retry can move transitives. Recheck the
+                    // complete new delta before accepting any resolution.
+                    advanced = true;
+                    break 'packages;
                 }
-                // A successful retry can move transitives. Recheck the
-                // complete new delta before accepting any resolution.
-                advanced = true;
-                break;
             }
             if !advanced {
                 if let Some(err) = blocked {
@@ -177,12 +179,12 @@ fn packages(contents: &str) -> Result<BTreeSet<Package>> {
         .collect())
 }
 
-fn replacement<'a>(
+fn replacements<'a>(
     releases: &'a [VersionInfo],
     selected: &str,
     cutoff: Timestamp,
     locked: impl IntoIterator<Item = &'a str>,
-) -> Result<Option<String>> {
+) -> Result<Option<Vec<String>>> {
     let published = |r: &VersionInfo| r.created_at.as_ref()?.parse::<Timestamp>().ok();
     let date = releases
         .iter()
@@ -203,28 +205,40 @@ fn replacement<'a>(
         floor.patch = target.patch;
     }
     let compatible = semver::VersionReq::parse(&format!("^{floor}"))?;
-    let version = releases
+    // A locked crate may depend on a yanked version that Cargo has
+    // already discarded. If Cargo can't restore that graph with --precise,
+    // still try the best published alternative. Bound the retries to the
+    // original pins and one registry choice, regardless of crate history.
+    let compatible_version = |v: &str| {
+        let v = semver::Version::parse(v).ok()?;
+        (v < target && compatible.matches(&v)).then_some(v)
+    };
+    let available = releases
         .iter()
         .filter(|r| published(r).is_some_and(|date| date <= cutoff))
-        .map(|r| r.version.as_str())
-        .chain(locked)
-        .filter_map(|v| semver::Version::parse(v).ok())
-        .filter(|v| v < &target && compatible.matches(v))
-        .max()
-        .ok_or_else(|| eyre!("no compatible release before {cutoff}"))?;
-    Ok(Some(version.to_string()))
+        .filter_map(|r| compatible_version(&r.version))
+        .max();
+    let choices: BTreeSet<_> = locked
+        .into_iter()
+        .filter_map(compatible_version)
+        .chain(available)
+        .collect();
+    if choices.is_empty() {
+        bail!("no compatible release before {cutoff}");
+    }
+    Ok(Some(
+        choices.into_iter().rev().map(|v| v.to_string()).collect(),
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn retry_rechecks_transitives_and_restores_on_failure_or_cancellation() {
-        let dir = tempfile::tempdir().unwrap();
-        let lock = ProjectLock {
-            manifest: dir.path().join("Cargo.toml"),
-            lockfile: dir.path().join("Cargo.lock"),
+    fn test_lock(dir: &std::path::Path) -> ProjectLock {
+        ProjectLock {
+            manifest: dir.join("Cargo.toml"),
+            lockfile: dir.join("Cargo.lock"),
             provider: "cargo",
             cutoff: None,
             command: DepsCommand {
@@ -235,7 +249,61 @@ mod tests {
                 cwd: None,
                 description: String::new(),
             },
+        }
+    }
+
+    #[tokio::test]
+    async fn tries_published_alternative_when_cargo_cannot_restore_yanked_dependencies() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = test_lock(dir.path());
+        let entry = |version: &str| {
+            format!(
+                "[[package]]\nname='demo'\nversion='{version}'\nsource='registry+https://github.com/rust-lang/crates.io-index'\n"
+            )
         };
+        std::fs::write(&lock.manifest, "").unwrap();
+        std::fs::write(&lock.lockfile, entry("1.0.1")).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let execute = |cmd: &DepsCommand| {
+            let step = calls.get();
+            calls.set(step + 1);
+            let version = match step {
+                0 => "1.0.2",
+                1 => {
+                    assert_eq!(cmd.args.last().unwrap(), "1.0.1");
+                    bail!("yanked dependency unavailable");
+                }
+                2 => {
+                    assert_eq!(cmd.args.last().unwrap(), "1.0.0");
+                    "1.0.0"
+                }
+                _ => panic!("unexpected extra retry"),
+            };
+            std::fs::write(&cmd.env["CARGO_RESOLVER_LOCKFILE_PATH"], entry(version))?;
+            Ok(())
+        };
+        let cutoff = "2026-01-01T00:00:00Z".parse().unwrap();
+        lock.resolve_cargo(&lock.command, cutoff, execute, async |_| {
+            Ok([("1.0.0", "2025"), ("1.0.2", "2027")]
+                .map(|(version, year)| VersionInfo {
+                    version: version.into(),
+                    created_at: Some(format!("{year}-01-01T00:00:00Z")),
+                    ..Default::default()
+                })
+                .to_vec())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&lock.lockfile).unwrap(),
+            entry("1.0.0")
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_rechecks_transitives_and_restores_on_failure_or_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = test_lock(dir.path());
         let original = "version=4\npackage=[]\n";
         std::fs::write(&lock.manifest, "").unwrap();
         std::fs::write(&lock.lockfile, original).unwrap();
@@ -309,36 +377,36 @@ mod tests {
             created_at: Some(format!("2026-01-{day:02}T00:00:00Z")),
             ..Default::default()
         });
-        assert_eq!(replacement(&versions, "0.2.0", cutoff, []).unwrap(), None);
+        assert_eq!(replacements(&versions, "0.2.0", cutoff, []).unwrap(), None);
         assert_eq!(
-            replacement(&versions, "0.2.1", cutoff, [])
+            replacements(&versions, "0.2.1", cutoff, [])
                 .unwrap()
-                .as_deref(),
-            Some("0.2.0")
+                .unwrap(),
+            ["0.2.0"]
         );
         assert_eq!(
-            replacement(&versions, "0.2.2", cutoff, ["0.2.1"])
+            replacements(&versions, "0.2.2", cutoff, ["0.2.1"])
                 .unwrap()
-                .as_deref(),
-            Some("0.2.1")
+                .unwrap(),
+            ["0.2.1", "0.2.0"]
         );
         let filtered: Vec<_> = versions
             .into_iter()
             .filter(|r| r.version != "0.2.1")
             .collect();
         assert_eq!(
-            replacement(&filtered, "0.2.2", cutoff, ["0.2.1"])
+            replacements(&filtered, "0.2.2", cutoff, ["0.2.1"])
                 .unwrap()
-                .as_deref(),
-            Some("0.2.1")
+                .unwrap(),
+            ["0.2.1", "0.2.0"]
         );
         assert_eq!(
-            replacement(&filtered, "0.2.2", cutoff, [])
+            replacements(&filtered, "0.2.2", cutoff, [])
                 .unwrap()
-                .as_deref(),
-            Some("0.2.0")
+                .unwrap(),
+            ["0.2.0"]
         );
-        assert!(replacement(&filtered, "0.3.0", cutoff, []).is_err());
-        assert!(replacement(&filtered, "1.0.0", cutoff, []).is_err());
+        assert!(replacements(&filtered, "0.3.0", cutoff, []).is_err());
+        assert!(replacements(&filtered, "1.0.0", cutoff, []).is_err());
     }
 }
