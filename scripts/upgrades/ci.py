@@ -21,7 +21,7 @@ def apply(group):
         if key == group:
             by_file[path].append((*span, replacement))
     for path, changes in by_file.items():
-        text = path.read_text()
+        text = path.read_bytes().decode()
         for start, end, value in sorted(changes, reverse=True):
             text = text[:start] + value + text[end:]
-        path.write_text(text)
+        path.write_bytes(text.encode())

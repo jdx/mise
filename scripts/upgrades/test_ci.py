@@ -1,7 +1,10 @@
 from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import ci
 import policy
 import images
 
@@ -19,6 +22,16 @@ def entry(tag, day="01", month="11"):
 
 
 class CI(unittest.TestCase):
+    def test_preserve_line_endings(self):
+        with TemporaryDirectory() as directory:
+            image = Path(directory) / "Dockerfile"
+            image.write_bytes(b"# comment\r\nFROM alpine:3.9\n")
+            with patch.object(
+                ci, "edits", return_value=[("docker", image, (23, 26), "3.10")]
+            ):
+                ci.apply("docker")
+            self.assertEqual(image.read_bytes(), b"# comment\r\nFROM alpine:3.10\n")
+
     @patch.object(policy, "docs_pin", return_value=(None, "same", "same"))
     @patch.object(
         policy,

@@ -34,6 +34,7 @@ cat >bin/gh-actions-lock <<'SH'
 #!/bin/sh
 set -eu
 if [ -n "${FAIL:-}" ];then exit 3;fi
+if [ -n "${EDIT_OTHER:-}" ]; then echo saved >"$EDIT_OTHER";fi
 case "$*" in
   "--no-interactive --no-narrow") echo relocked >.github/workflows/actions.lock ;;
   --verify-local) grep -q relocked .github/workflows/actions.lock ;;
@@ -48,6 +49,9 @@ assert_not_contains "$upgrade --bump --dry-run --json --package owner/test" "che
 assert "$upgrade --dry-run --json --exclude-package owner/test" "[]"
 assert_fail_contains "UNVERIFIED=1 $upgrade" "no matching release"
 assert_fail_contains "FAIL=1 $upgrade" "gh-actions-lock"
+echo other >.github/workflows/other.yml
+assert_fail_contains "EDIT_OTHER=$PWD/.github/workflows/other.yml $upgrade" "changed while upgrading"
+assert "cat .github/workflows/other.yml" "saved"
 assert "cat .github/workflows/actions.lock" "old"
 assert_contains "cat .github/workflows/ci.yaml" "test@v1.2"
 $upgrade

@@ -162,6 +162,7 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         let copy = work.join(&path);
         let updated = std::fs::read_to_string(&copy)?;
         if updated == before {
+            plan.edit(root, &path, before, updated);
             continue;
         }
         let mut result = String::new();

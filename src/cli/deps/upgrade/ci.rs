@@ -28,9 +28,8 @@ struct Plan {
 
 impl Plan {
     fn edit(&mut self, root: &Path, path: &Path, before: String, after: String) {
-        if before != after {
-            self.edits.insert(root.join(path), (before, after));
-        }
+        // The lock depends on unchanged workflows as well as edited ones.
+        self.edits.insert(root.join(path), (before, after));
     }
 }
 
