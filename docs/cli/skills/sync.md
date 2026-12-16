@@ -32,12 +32,19 @@ A `[skills]` entry with `dirs` is linked only into those directories, and
 --prune removes the links mise made for it in the others that sync links
 into. --dir takes every skill.
 
+An agent that loads no skills reads `AGENTS.md` instead. --agents-md adds
+one line there that tells it the project uses mise and to run `mise status`
+first.
+
 ## Flags
 - **`--dir <DIR>`** — The directory to link skills into
 - **`-g --global`** — Link into the skill directories under your home directory instead of the project's
 
   Those are `skills.global_dirs`, or else what a project would use. They take the skills of the tools the global config selects and mise's own skill, `mise`.
 - **`--prune`** — Remove links mise made for skills that are no longer active
+- **`--agents-md`** — Also add a line about mise to the project's AGENTS.md
+
+  For agents that read `AGENTS.md` and load no skills. The line says the project uses mise for its tools, environment variables and tasks, and to run `mise status` before adding a version manager, an `.envrc`, or a Makefile target. It goes at the end of `AGENTS.md` in the project root, of `CLAUDE.md` when only that exists, or into a new `AGENTS.md` when neither does. A file that already mentions `mise status` is left alone, and nothing else in the file changes. A `CLAUDE.md` that links to `AGENTS.md` is written through, so the line appears once. Any other link, or a file with other hard links, is refused, and mise prints the line to add by hand.
 - **`-h --help`** — Print help
 
 ## Examples
@@ -58,6 +65,12 @@ Link the skills of global tools and mise's own skill under your home directory
 
 ```
 mise skills sync --global
+```
+
+Also add a line pointing agents at `mise status` to the project's AGENTS.md
+
+```
+mise skills sync --agents-md
 ```
 
 <!-- generated reference navigation -->
