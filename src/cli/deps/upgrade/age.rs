@@ -51,7 +51,7 @@ impl ProjectLock {
         // expose a candidate, even on cancellation or a hard interruption.
         let original = std::fs::read_to_string(&self.lockfile)?;
         let old = packages(&original)?;
-        let temp = tempfile::tempdir()?;
+        let temp = super::private_tempdir()?;
         let candidate = temp.path().join("Cargo.lock");
         std::fs::write(&candidate, &original)?;
         let mut cmd = cmd.clone();

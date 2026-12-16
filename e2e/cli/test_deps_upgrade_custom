@@ -40,6 +40,7 @@ cat >update <<'SH'
 #!/bin/sh
 set -eu
 test "$PACKAGE" = demo
+ls -ld . | grep -q '^drwx------'
 test -f mix.exs
 if [ -n "${RACE:-}" ]; then echo edited >"$MISE_DEPS_ROOT/mix.exs"; fi
 echo new >sub/mix.lock

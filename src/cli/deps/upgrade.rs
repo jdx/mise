@@ -13,6 +13,20 @@ use crate::config::{Config, Settings, SettingsExt};
 use crate::deps::{DepsCommand, DepsEngine};
 use crate::toolset::ToolsetBuilder;
 
+// A project file can be public within a private checkout. Preserve
+// that boundary when package managers and hooks work on copies.
+fn private_tempdir() -> Result<tempfile::TempDir> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?)
+    }
+    #[cfg(not(unix))]
+    Ok(tempfile::tempdir()?)
+}
+
 /// Refresh project dependencies using built-in or configured upgrade providers
 ///
 /// Configure additional providers with [deps.<name>.upgrade] in mise.toml.

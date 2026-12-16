@@ -140,8 +140,9 @@ impl Provider {
     // and lockfile that automatic npm discovery would otherwise update.
     pub(super) fn owns_javascript_project(&self, lock: &super::ProjectLock) -> bool {
         matches!(self.name.as_str(), "yarn" | "pnpm" | "bun" | "aube")
-            && self.files.contains(&lock.manifest)
-            && self.files.contains(&lock.lockfile)
+            && [&lock.manifest, &lock.lockfile]
+                .into_iter()
+                .all(|path| dunce::canonicalize(path).is_ok_and(|path| self.files.contains(&path)))
     }
 
     pub(super) fn run(
@@ -149,7 +150,7 @@ impl Provider {
         env: &BTreeMap<String, String>,
         remove: &BTreeSet<String>,
     ) -> Result<()> {
-        let temp = tempfile::tempdir()?;
+        let temp = super::private_tempdir()?;
         let work = dunce::canonicalize(temp.path())?;
         let mut edits = BTreeMap::new();
         for path in &self.files {
