@@ -47,11 +47,22 @@ image_path() {
     jq -r '.config.Env[] | select(startswith("PATH=")) | sub("^PATH="; "")'
 }
 
+# Make a tag look like an older mise pushed it: its layers lose the
+# dev.mise.npm.path marker that npm layers built with the fix carry.
+strip_npm_marker() {
+  mise x crane@latest -- crane manifest --insecure "$REGISTRY/e2e/npm:$1" |
+    jq -c 'del(.layers[].annotations."dev.mise.npm.path")' >"$1.manifest.json"
+  curl -fsS -X PUT -H "Content-Type: $(jq -r .mediaType "$1.manifest.json")" \
+    --data-binary "@$1.manifest.json" "http://$REGISTRY/v2/e2e/npm/manifests/$1"
+}
+
 mise oci push --from scratch --no-mise "$REGISTRY/e2e/npm:v1" >push1.log 2>&1
 assert_contains "cat push1.log" "pushed sha256:"
 v1_path="$(image_path "$REGISTRY/e2e/npm:v1")"
 assert_contains "echo $v1_path" "npm-argon2/0.44.0/bin"
 assert_not_contains "echo $v1_path" "node_modules"
+v1_manifest="$(mise x crane@latest -- crane manifest --insecure "$REGISTRY/e2e/npm:v1")"
+assert_contains "echo '$v1_manifest'" '"dev.mise.npm.path":"bun-bin-only"'
 
 # The same layout is reused.
 assert_contains "mise oci push --from scratch --no-mise --cache-from $REGISTRY/e2e/npm:v1 $REGISTRY/e2e/npm:v2" \
@@ -62,8 +73,8 @@ argon2_bin="$(echo "$v1_path" | tr ':' '\n' | grep 'npm-argon2/0.44.0/bin$')"
 argon2_root="${argon2_bin%/bin}"
 mise x crane@latest -- crane mutate --insecure \
   --env "PATH=$argon2_root/node_modules/.bin:$v1_path" \
-  --label dev.mise.version=2026.12.10 \
   -t "$REGISTRY/e2e/npm:old" "$REGISTRY/e2e/npm:v1" >/dev/null
+strip_npm_marker old
 old_path="$(image_path "$REGISTRY/e2e/npm:old")"
 assert_contains "echo $old_path" "node_modules"
 
@@ -83,11 +94,10 @@ v4_path="$(image_path "$REGISTRY/e2e/npm:v4")"
 assert_not_contains "echo $v4_path" "node_modules"
 assert_contains "echo $v4_path" "npm-argon2/0.44.0/bin"
 
-# An image built after the fix that lists both directories (a `mise link`ed
+# A layer built with the fix whose PATH lists both directories (a `mise link`ed
 # project's layout) keeps both.
 mise x crane@latest -- crane mutate --insecure \
   --env "PATH=$argon2_root/node_modules/.bin:$v1_path" \
-  --label dev.mise.version=2026.12.11 \
   -t "$REGISTRY/e2e/npm:linked" "$REGISTRY/e2e/npm:v1" >/dev/null
 assert_contains "mise oci push --from scratch --no-mise --cache-from $REGISTRY/e2e/npm:linked $REGISTRY/e2e/npm:v5" \
   "2 tool layer(s) reused from previous image"
@@ -103,8 +113,8 @@ chmod +x "$linked/bin/argon2-linked"
 assert_succeed "mise link npm:argon2@0.44.0 '$linked'"
 mise x crane@latest -- crane mutate --insecure \
   --env "PATH=$argon2_root/node_modules/.bin:$argon2_root/bin:${v1_path#*npm-argon2/0.44.0/bin:}" \
-  --label dev.mise.version=2026.12.10 \
   -t "$REGISTRY/e2e/npm:old-both" "$REGISTRY/e2e/npm:v1" >/dev/null
+strip_npm_marker old-both
 assert_contains "mise oci push --from scratch --no-mise --cache-from $REGISTRY/e2e/npm:old-both $REGISTRY/e2e/npm:v6" \
   "1 tool layer(s) reused from previous image"
 v6_path="$(image_path "$REGISTRY/e2e/npm:v6")"

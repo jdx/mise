@@ -36,6 +36,12 @@ pub(crate) const ANNOTATION_LAYER_RELOCATION: &str = "dev.mise.layer.relocation"
 /// reuse key: a plugin update can change what the same version installs.
 /// Absent for tools that aren't installed by a plugin.
 pub(crate) const ANNOTATION_TOOL_PLUGIN: &str = "dev.mise.tool.plugin";
+/// Marks an npm tool layer whose PATH follows the rule that a bun install
+/// exposes only its `bin/`. Layers without it, from older mise versions, may
+/// list a bun install's `node_modules/.bin`, which holds every dependency's
+/// executables. A reused layer keeps it only if it had it.
+pub(crate) const ANNOTATION_NPM_PATH: &str = "dev.mise.npm.path";
+const NPM_PATH_BUN_BIN_ONLY: &str = "bun-bin-only";
 /// Marks a layer holding a vfox plugin's sources under `<mount>/plugins/`.
 pub(crate) const ANNOTATION_PLUGIN: &str = "dev.mise.plugin";
 
@@ -95,6 +101,8 @@ struct ReusedLayer {
     /// The cached PATH was checked against the tool installed here when the
     /// layer was chosen (npm tools only), so it is used as is.
     path_checked_locally: bool,
+    /// The layer carries `ANNOTATION_NPM_PATH`.
+    npm_path_marked: bool,
 }
 
 /// Index a remote image's tool layers by their reuse cache key. Layers
@@ -130,6 +138,8 @@ fn build_reuse_index(remote: &registry::RemoteImage) -> IndexMap<ReuseKey, Reuse
                 size: layer.size,
                 diff_id: diff_id.clone(),
                 path_checked_locally: false,
+                npm_path_marked: a.get(ANNOTATION_NPM_PATH).map(String::as_str)
+                    == Some(NPM_PATH_BUN_BIN_ONLY),
             },
         );
     }
@@ -330,7 +340,7 @@ impl Builder {
                 .cloned();
             let reused = match (reused, &self.opts.reuse_from) {
                 (Some(reused), Some(remote)) if backend.get_type() == BackendType::Npm => self
-                    .npm_layer_reusable(remote, backend.as_ref(), tv, &mount_point)
+                    .npm_layer_reusable(remote, &reused, backend.as_ref(), tv, &mount_point)
                     .await
                     .map(|path_checked_locally| ReusedLayer {
                         path_checked_locally,
@@ -391,6 +401,7 @@ impl Builder {
             prefix: String,
             relocation: String,
             plugin: String,
+            npm_path_marked: bool,
             layer: ToolLayer,
         }
         enum ToolLayer {
@@ -398,7 +409,7 @@ impl Builder {
             Reused(ReusedLayer),
         }
         let mut tool_layers: Vec<ToolLayerEntry> = Vec::new();
-        for (i, (_, tv)) in versions.iter().enumerate() {
+        for (i, (backend, tv)) in versions.iter().enumerate() {
             let tv_prefix = tool_tar_prefix(&mount_point, tv);
             let relocation_key = tool_layer_relocation_key(tv, &python_relocations);
             let layer = if let Some(reused) = &tool_reuse[i] {
@@ -471,12 +482,20 @@ impl Builder {
                 .wrap_err_with(|| format!("building layer for {}", tv.style()))?;
                 ToolLayer::Built(blob)
             };
+            // A built npm layer follows this mise's PATH rule; a reused one
+            // keeps the marker only if it had it.
+            let npm_path_marked = backend.get_type() == BackendType::Npm
+                && match &layer {
+                    ToolLayer::Built(_) => true,
+                    ToolLayer::Reused(reused) => reused.npm_path_marked,
+                };
             tool_layers.push(ToolLayerEntry {
                 short: tv.ba().short.clone(),
                 version: tv.version.clone(),
                 prefix: tv_prefix,
                 relocation: relocation_key,
                 plugin: plugins.tool_fingerprints[i].clone(),
+                npm_path_marked,
                 layer,
             });
         }
@@ -637,6 +656,12 @@ impl Builder {
             );
             if !entry.plugin.is_empty() {
                 annotations.insert(ANNOTATION_TOOL_PLUGIN.to_string(), entry.plugin.clone());
+            }
+            if entry.npm_path_marked {
+                annotations.insert(
+                    ANNOTATION_NPM_PATH.to_string(),
+                    NPM_PATH_BUN_BIN_ONLY.to_string(),
+                );
             }
             let (media_type, digest, size, diff_id, reused) = match &entry.layer {
                 ToolLayer::Built(blob) => {
@@ -799,6 +824,7 @@ impl Builder {
     async fn npm_layer_reusable(
         &self,
         remote: &registry::RemoteImage,
+        reused: &ReusedLayer,
         backend: &dyn crate::backend::Backend,
         tv: &ToolVersion,
         mount_point: &str,
@@ -810,11 +836,11 @@ impl Builder {
         }
         let tool_root = tool_in_image_path(mount_point, tv);
         let cached = cached_tool_path_entries(remote, &tool_root);
-        // In an image from before the fix, both directories may be a bun
-        // layer's, whose `node_modules/.bin` holds every dependency's
+        // In a layer from before the fix, both directories may be a bun
+        // install's, whose `node_modules/.bin` holds every dependency's
         // executables. The same PATH from the install here (a `mise link`ed
         // project, say) doesn't show that the files match, so rebuild.
-        if lists_both_npm_bin_dirs(&cached, &tool_root) && image_predates_npm_path_fix(remote) {
+        if !reused.npm_path_marked && lists_both_npm_bin_dirs(&cached, &tool_root) {
             return None;
         }
         let install_path = crate::file::canonicalize_or_self(&tv.install_path());
@@ -1020,11 +1046,7 @@ impl Builder {
                 // without it can only be judged by its cached PATH.
                 let cached_entries = if backend.get_type() == BackendType::Npm
                     && !reused.path_checked_locally
-                    && self
-                        .opts
-                        .reuse_from
-                        .as_ref()
-                        .is_some_and(image_predates_npm_path_fix)
+                    && !reused.npm_path_marked
                 {
                     uninstalled_npm_path_entries(cached_entries, &in_image_tool_root)
                 } else {
@@ -1938,46 +1960,18 @@ fn in_image_path_entry(in_image_tool_root: &str, rel: &std::path::Path) -> Strin
         })
 }
 
-/// The first mise release that stopped putting a bun install's
-/// `node_modules/.bin` on PATH.
-const NPM_PATH_FIX_VERSION: &str = "2026.12.11";
-
-/// Whether the cache image was built by a mise that put a bun install's
-/// `node_modules/.bin` on PATH, going by its `dev.mise.version` label. An
-/// image without a readable label counts as older.
-fn image_predates_npm_path_fix(remote: &registry::RemoteImage) -> bool {
-    remove_by!("2027.12.0", "oci-npm-path-before-bun-fix");
-    remote
-        .config
-        .get("config")
-        .and_then(|config| config.get("Labels"))
-        .and_then(|labels| labels.get("dev.mise.version"))
-        .and_then(|version| version.as_str())
-        .and_then(mise_version_numbers)
-        .is_none_or(|version| version < mise_version_numbers(NPM_PATH_FIX_VERSION).unwrap())
-}
-
-/// The dot-separated numbers that start a mise version label such as
-/// `2026.12.10` or `2026.12.10-DEBUG`, or `None` for anything else. The label
-/// comes from a registry, so it isn't trusted to be well formed.
-fn mise_version_numbers(version: &str) -> Option<Vec<u64>> {
-    let end = version
-        .find(|c: char| !c.is_ascii_digit() && c != '.')
-        .unwrap_or(version.len());
-    version[..end].split('.').map(|n| n.parse().ok()).collect()
-}
-
-/// The PATH entries of a reused npm layer whose tool isn't installed here, in
-/// an image built before `NPM_PATH_FIX_VERSION`, so only its cached PATH says
-/// what it holds. Those versions listed a bun global install's
+/// The PATH entries of a reused npm layer without `ANNOTATION_NPM_PATH`,
+/// chosen while its tool wasn't installed here, so only its cached PATH says
+/// what it holds. Older mise versions listed a bun global install's
 /// `node_modules/.bin`, which holds every dependency's executables, next to
 /// its `bin/`. No other package manager mise installs with leaves both, so
 /// `bin/` alone is kept when both are listed. (A `mise link`ed project with
-/// both directories in such an image loses `node_modules/.bin` this way;
+/// both directories in such a layer loses `node_modules/.bin` this way;
 /// pushing from a host where it is installed keeps both.) A bun layer with no
 /// `bin/` lists only `node_modules/.bin`, like an embedded aube layer, and
 /// keeps it.
 fn uninstalled_npm_path_entries(entries: Vec<String>, tool_root: &str) -> Vec<String> {
+    remove_by!("2027.12.0", "oci-npm-path-before-bun-fix");
     if lists_both_npm_bin_dirs(&entries, tool_root) {
         vec![format!("{tool_root}/bin")]
     } else {
@@ -2535,44 +2529,6 @@ mod tests {
             in_image_path_entry(root, &PathBuf::from("node_modules").join(".bin")),
             format!("{root}/node_modules/.bin")
         );
-    }
-
-    #[test]
-    fn images_before_the_npm_path_fix_are_recognized() {
-        let remote = |labels: serde_json::Value| registry::RemoteImage {
-            manifest: ImageManifest {
-                schema_version: 2,
-                media_type: manifest::MEDIA_TYPE_OCI_MANIFEST.to_string(),
-                config: layer(&[], "sha256:cfg"),
-                layers: vec![],
-                annotations: Default::default(),
-            },
-            diff_ids: vec![],
-            config: serde_json::json!({"config": {"Labels": labels}}),
-        };
-        assert!(image_predates_npm_path_fix(&remote(
-            serde_json::json!({"dev.mise.version": "2026.12.10"})
-        )));
-        assert!(image_predates_npm_path_fix(&remote(serde_json::json!({}))));
-        assert!(!image_predates_npm_path_fix(&remote(
-            serde_json::json!({"dev.mise.version": NPM_PATH_FIX_VERSION})
-        )));
-        assert!(!image_predates_npm_path_fix(&remote(
-            serde_json::json!({"dev.mise.version": "2027.1.0"})
-        )));
-        // debug builds label images with a suffix
-        assert!(image_predates_npm_path_fix(&remote(
-            serde_json::json!({"dev.mise.version": "2026.12.10-DEBUG"})
-        )));
-        assert!(!image_predates_npm_path_fix(&remote(
-            serde_json::json!({"dev.mise.version": "2026.12.11-DEBUG"})
-        )));
-        assert!(image_predates_npm_path_fix(&remote(
-            serde_json::json!({"dev.mise.version": "not a version"})
-        )));
-        assert!(image_predates_npm_path_fix(&remote(
-            serde_json::json!({"dev.mise.version": 2027})
-        )));
     }
 
     #[test]
