@@ -69,6 +69,10 @@ fn upgrade_strings(
             visit("upgrade.run", run, false)?;
             files
         }
+        DepsUpgradeDecl::Plugin { files, plugin } => {
+            visit("upgrade.plugin", plugin, true)?;
+            files
+        }
         DepsUpgradeDecl::Scripts { files, plan, apply } => {
             visit("upgrade.plan", plan, false)?;
             visit("upgrade.apply", apply, false)?;

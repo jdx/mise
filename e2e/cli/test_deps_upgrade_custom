@@ -168,3 +168,64 @@ assert "cat mix.exs" "old"
 echo new >sub/mix.lock
 mise deps upgrade --minimum-release-age 2025-06-01
 assert "cat sub/mix.lock" "applied"
+
+# The installed plugin receives the same requests as the scripts above.
+cat >mise.toml <<'TOML'
+[vars]
+manager = "mix_test"
+[deps.hex.upgrade]
+files = ["mix.exs", "sub/mix.lock"]
+plugin = "{{ vars.manager }}"
+TOML
+assert_fail_contains "mise deps upgrade hex --dry-run" "mix_test"
+printf '[settings]\nsafe = true\n' >operator.toml
+assert_fail_contains "MISE_GLOBAL_CONFIG_FILE=$PWD/operator.toml mise __mise-deps-upgrade mix_test plan" "disabled in safe mode"
+plugin="$MISE_DATA_DIR/plugins/mix-test"
+mkdir -p "$plugin/hooks"
+cat >"$plugin/metadata.lua" <<'LUA'
+PLUGIN = {
+  name = "mix-test", version = "1.0.0", minRuntimeVersion = "0.3.0",
+  homepage = "https://example.com", license = "MIT", description = "Mix fixture"
+}
+LUA
+cat >"$plugin/hooks/deps_upgrade_plan.lua" <<'LUA'
+function PLUGIN:DepsUpgradePlan(ctx)
+  if os.getenv("SHOW_WARNING") then require("log").warn("skipped optional gem") end
+  io.stdout:write("plugin diagnostics\n")
+  assert(ctx.provider == "hex" and ctx.version == 1)
+  assert(ctx.files[1] == "mix.exs")
+  if os.getenv("EMPTY") then return {} end
+  if os.getenv("INVALID") then return {name = "bad"} end
+  return {
+    {path="mix.exs", name="ecto", from="old", to="next", published_at="2025-01-01T00:00:00Z"},
+    {path="mix.exs", name="plug", from="1.2", to="2.0", breaking=true, published_at="2026-01-01T00:00:00Z"}
+  }
+end
+LUA
+cat >"$plugin/hooks/deps_upgrade_apply.lua" <<'LUA'
+function PLUGIN:DepsUpgradeApply(ctx)
+  assert(#ctx.changes == 1 and ctx.changes[1].name == "ecto")
+  local f = assert(io.open("sub/mix.lock", "w"))
+  f:write("plugin")
+  f:close()
+  if os.getenv("REJECT") then return false, "apply rejected" end
+  return true
+end
+LUA
+assert_contains "mise deps upgrade hex --bump --dry-run --json" '"breaking":true'
+assert_contains "SHOW_WARNING=1 mise deps upgrade hex --dry-run 2>&1" "skipped optional gem"
+assert "EMPTY=1 mise deps upgrade hex --dry-run --json" "[]"
+assert_fail "INVALID=1 mise deps upgrade hex"
+assert_fail "REJECT=1 mise deps upgrade hex --package ecto"
+assert "cat sub/mix.lock" "applied"
+mise deps upgrade hex --minimum-release-age 2025-06-01
+assert "cat sub/mix.lock" "plugin"
+echo old >sub/mix.lock
+mise deps upgrade hex --package ecto --bump
+assert "cat sub/mix.lock" "plugin"
+cat >mise.toml <<'TOML'
+[deps.hex.upgrade]
+files = ["mix.exs"]
+plugin = "../mix-test"
+TOML
+assert_fail_contains "mise deps upgrade hex" "installed plugin name"

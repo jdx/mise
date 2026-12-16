@@ -48,6 +48,13 @@ pub enum DepsUpgradeDecl {
         /// Read the selected changes on stdin and update the files.
         apply: String,
     },
+    /// Use an installed vfox plugin to plan and apply upgrades.
+    Plugin {
+        /// Existing project-relative text files.
+        files: Vec<String>,
+        /// Installed plugin name. No plugin is installed automatically.
+        plugin: String,
+    },
 }
 
 /// Prepare provider configuration

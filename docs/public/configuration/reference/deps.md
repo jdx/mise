@@ -25,6 +25,7 @@ configure deps providers.
 - `deps.yarn.upgrade.run` (`string`): Shell command to run during an upgrade.
 - `deps.yarn.upgrade.plan` (`string`): Read a JSON request on stdin and print an array of proposed changes.
 - `deps.yarn.upgrade.apply` (`string`): Read the selected changes on stdin and update the files.
+- `deps.yarn.upgrade.plugin` (`string`): Installed plugin name. No plugin is installed automatically.
 - `deps.yarn.auto` (`boolean`): Auto-run before `mise x` and `mise run`. Default: `false`.
 - `deps.yarn.run` (`string`): Command to run when stale.
 - `deps.yarn.sources` (`string[]`): Files/patterns to check for changes.
