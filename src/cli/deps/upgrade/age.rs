@@ -99,13 +99,13 @@ impl ProjectLock {
                 };
                 // Retrying may keep a version that was already in the input.
                 // Downgrading below it can violate a parent's lower bound.
-                let was_locked = |version: &str| {
-                    old.contains(&Package {
-                        version: version.to_owned(),
-                        ..pkg.clone()
-                    })
-                };
-                let version = match replacement(releases, &pkg.version, cutoff, was_locked)
+                // The registry filters out yanked versions, so gather
+                // exact original identities directly from the input.
+                let locked = old
+                    .iter()
+                    .filter(|p| p.name == pkg.name && p.source == pkg.source)
+                    .map(|p| p.version.as_str());
+                let version = match replacement(releases, &pkg.version, cutoff, locked)
                     .wrap_err_with(|| format!("checking {} {}", pkg.name, pkg.version))
                 {
                     Ok(None) => continue,
@@ -177,11 +177,11 @@ fn packages(contents: &str) -> Result<BTreeSet<Package>> {
         .collect())
 }
 
-fn replacement(
-    releases: &[VersionInfo],
+fn replacement<'a>(
+    releases: &'a [VersionInfo],
     selected: &str,
     cutoff: Timestamp,
-    was_locked: impl Fn(&str) -> bool,
+    locked: impl IntoIterator<Item = &'a str>,
 ) -> Result<Option<String>> {
     let published = |r: &VersionInfo| r.created_at.as_ref()?.parse::<Timestamp>().ok();
     let date = releases
@@ -205,8 +205,10 @@ fn replacement(
     let compatible = semver::VersionReq::parse(&format!("^{floor}"))?;
     let version = releases
         .iter()
-        .filter(|r| published(r).is_some_and(|date| date <= cutoff) || was_locked(&r.version))
-        .filter_map(|r| semver::Version::parse(&r.version).ok())
+        .filter(|r| published(r).is_some_and(|date| date <= cutoff))
+        .map(|r| r.version.as_str())
+        .chain(locked)
+        .filter_map(|v| semver::Version::parse(v).ok())
         .filter(|v| v < &target && compatible.matches(v))
         .max()
         .ok_or_else(|| eyre!("no compatible release before {cutoff}"))?;
@@ -307,23 +309,36 @@ mod tests {
             created_at: Some(format!("2026-01-{day:02}T00:00:00Z")),
             ..Default::default()
         });
+        assert_eq!(replacement(&versions, "0.2.0", cutoff, []).unwrap(), None);
         assert_eq!(
-            replacement(&versions, "0.2.0", cutoff, |_| false).unwrap(),
-            None
-        );
-        assert_eq!(
-            replacement(&versions, "0.2.1", cutoff, |_| false)
+            replacement(&versions, "0.2.1", cutoff, [])
                 .unwrap()
                 .as_deref(),
             Some("0.2.0")
         );
         assert_eq!(
-            replacement(&versions, "0.2.2", cutoff, |v| v == "0.2.1")
+            replacement(&versions, "0.2.2", cutoff, ["0.2.1"])
                 .unwrap()
                 .as_deref(),
             Some("0.2.1")
         );
-        assert!(replacement(&versions, "0.3.0", cutoff, |_| false).is_err());
-        assert!(replacement(&versions, "1.0.0", cutoff, |_| false).is_err());
+        let filtered: Vec<_> = versions
+            .into_iter()
+            .filter(|r| r.version != "0.2.1")
+            .collect();
+        assert_eq!(
+            replacement(&filtered, "0.2.2", cutoff, ["0.2.1"])
+                .unwrap()
+                .as_deref(),
+            Some("0.2.1")
+        );
+        assert_eq!(
+            replacement(&filtered, "0.2.2", cutoff, [])
+                .unwrap()
+                .as_deref(),
+            Some("0.2.0")
+        );
+        assert!(replacement(&filtered, "0.3.0", cutoff, []).is_err());
+        assert!(replacement(&filtered, "1.0.0", cutoff, []).is_err());
     }
 }
