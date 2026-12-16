@@ -383,11 +383,11 @@ impl Toolset {
         self.installed_versions_of(self.list_backends_for_installed_version_listing())
     }
 
-    /// The installed versions of tools that `enable_tools` or `disable_tools` excludes, which
+    /// The installed versions of tools that the tool or backend filter settings exclude, which
     /// [`Self::list_installed_versions`] leaves out. Only shim rebuilding wants them: the shims
     /// directory is shared with every process, filtered or not.
-    pub(crate) fn list_installed_versions_excluded_by_tool_filters(&self) -> Result<Vec<TVTuple>> {
-        self.installed_versions_of(backend::list_installed_excluded_by_tool_filters())
+    pub(crate) fn list_installed_versions_excluded_by_settings(&self) -> Result<Vec<TVTuple>> {
+        self.installed_versions_of(backend::list_installed_excluded_by_settings())
     }
 
     fn installed_versions_of(&self, backends: backend::BackendList) -> Result<Vec<TVTuple>> {

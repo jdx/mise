@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
-# enable_tools and disable_tools narrow what one command uses, often only through an environment
-# variable, but the shims directory serves every process. A filtered `mise install` or
+# The tool and backend filter settings narrow what one command uses, often only through an
+# environment variable, but the shims directory serves every process. A filtered `mise install` or
 # `mise reshim` must keep the shims of the installed tools it was told to ignore (#16069).
 
 shimdir="$MISE_DATA_DIR/shims"
@@ -40,6 +40,15 @@ assert "readlink $shimdir/dummy" "$(which mise)"
 MISE_DISABLE_TOOLS=dummy mise reshim --force
 assert "readlink $shimdir/dummy" "$(which mise)"
 
+# The backend filters narrow one command's view too, often from the global config
+# (https://github.com/jdx/mise/discussions/16956).
+MISE_DISABLE_BACKENDS=github mise install
+assert "readlink $shimdir/othertool" "$(which mise)"
+MISE_DISABLE_BACKENDS=github mise reshim --force
+assert "readlink $shimdir/othertool" "$(which mise)"
+MISE_ENABLE_BACKENDS=core,asdf mise reshim --force
+assert "readlink $shimdir/othertool" "$(which mise)"
+
 # A core tool installed without manifest metadata keeps its shims too.
 core_install="$MISE_DATA_DIR/installs/node/20.0.0"
 mkdir -p "$core_install/bin"
@@ -54,3 +63,6 @@ assert "readlink $shimdir/node" "$(which mise)"
 mise uninstall dummy@1.0.0
 MISE_DISABLE_TOOLS=dummy mise reshim
 assert_fail "test -e $shimdir/dummy"
+rm -rf "$other_install"
+MISE_DISABLE_BACKENDS=github mise reshim
+assert_fail "test -e $shimdir/othertool"

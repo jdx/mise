@@ -766,15 +766,20 @@ pub fn list() -> BackendList {
         .unwrap_or_default()
 }
 
-/// Installed tools that [`list`] leaves out because `enable_tools` or `disable_tools` excludes
-/// them. Those settings narrow what one mise process uses, often only through an environment
-/// variable, while the shims directory serves every process; reshim lists these tools so a
-/// filtered command does not delete their shims. Tools of a disabled backend type stay out.
-pub(crate) fn list_installed_excluded_by_tool_filters() -> BackendList {
+/// Installed tools that [`list`] leaves out because `enable_tools`, `disable_tools`,
+/// `enable_backends` or `disable_backends` excludes them. Those settings narrow what one mise
+/// process uses, often only through an environment variable or a config file, while the shims
+/// directory serves every process; reshim lists these tools so that such a command does not
+/// delete their shims.
+pub(crate) fn list_installed_excluded_by_settings() -> BackendList {
     let settings = Settings::get();
     let enable_tools = settings.enable_tools();
     let disable_tools = settings.disable_tools();
-    if enable_tools.is_none() && disable_tools.is_empty() {
+    if enable_tools.is_none()
+        && disable_tools.is_empty()
+        && settings.disable_backends.is_empty()
+        && settings.enable_backends.is_empty()
+    {
         return vec![];
     }
     install_state::list_tools()
@@ -797,7 +802,7 @@ pub(crate) fn list_installed_excluded_by_tool_filters() -> BackendList {
                 enable_tools.as_ref(),
                 &disable_tools,
                 &backend.id().to_string(),
-            ) && !is_disabled_backend_type(&backend.get_type())
+            ) || is_disabled_backend_type(&backend.get_type())
         })
         .collect()
 }
