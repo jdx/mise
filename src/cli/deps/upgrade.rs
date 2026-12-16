@@ -374,10 +374,15 @@ pub(in crate::cli) fn discover(only: Option<&str>, age: Option<&str>) -> Result<
                 format!("{provider} {}", args.join(" ")),
             )
         };
-        // Decide once. The workspace probe and the updater must agree
-        // about requiring isolated Cargo resolution even across a deadline.
-        // Other providers need an explicit zero to override their own age.
-        let cutoff = cutoff.filter(|date| provider != "cargo" || *date < jiff::Timestamp::now());
+        // Only an explicit zero disables Cargo validation. An absolute
+        // deadline can pass while a combined upgrade installs tools.
+        // Other providers need the zero override to disable their defaults.
+        let cutoff = cutoff.filter(|_| {
+            provider != "cargo"
+                || !age.is_some_and(|value| {
+                    crate::duration::parse_duration(value).is_ok_and(|d| d.is_zero())
+                })
+        });
         let mut lock = ProjectLock {
             cutoff,
             provider,

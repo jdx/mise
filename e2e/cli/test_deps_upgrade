@@ -75,7 +75,11 @@ assert_contains "cat calls" "uv lock --upgrade --exclude-newer=2099-01-01"
 echo 'package=[]' >Cargo.lock
 assert_fail "mise deps upgrade cargo --minimum-release-age 7d"
 assert "cat Cargo.lock" "package=[]"
-echo cargo >Cargo.lock
+# Even a future date requires isolated resolution. Zero explicitly disables it.
+assert_fail "mise deps upgrade cargo --minimum-release-age 2098-01-01"
+assert "cat Cargo.lock" "package=[]"
+mise deps upgrade cargo --minimum-release-age 0s
+assert "cat Cargo.lock" "cargo"
 
 echo '{"workspaces":["child","../siblings/*"]}' >package.json
 mkdir child
