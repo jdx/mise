@@ -72,7 +72,7 @@ command:
 
 | Provider        | Sources                                                                                                           | Tracked output                   | Default command                                                  |
 | --------------- | ----------------------------------------------------------------------------------------------------------------- | -------------------------------- | ---------------------------------------------------------------- |
-| `npm`           | `package.json`, `package-lock.json`                                                                               | `node_modules/`                  | `npm install`                                                    |
+| `npm`           | `package.json`, `npm-shrinkwrap.json` or `package-lock.json`                                                      | `node_modules/`                  | `npm install`                                                    |
 | `yarn`          | `package.json`, `yarn.lock`                                                                                       | `node_modules/`                  | `yarn install`                                                   |
 | `pnpm`          | `package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`, workspace members' `package.json`                        | `node_modules/`                  | `pnpm install`                                                   |
 | `bun`           | `package.json`, `bun.lock` or `bun.lockb`                                                                         | `node_modules/`                  | `bun install`                                                    |
@@ -374,6 +374,55 @@ These commands support `npm`, `yarn`, `pnpm`, `bun`, `deno`, `aube`, `dart`, and
 a `[deps]` entry, but they use the provider's `dir` when one is configured. For
 the other providers, run the package manager directly, for example
 `mise exec -- uv add httpx`.
+
+## Upgrade project dependencies {#upgrade}
+
+Run `mise deps upgrade` in the directory that owns the lockfiles. It finds
+each pair below, even without a `[deps]` entry, and runs the package manager
+in the mise environment. Install Cargo and uv first if you use them. Each manager
+chooses versions within the existing manifest ranges using its own release
+age policy.
+
+| Provider | Manifest         | Lockfile                                 | Update              |
+| -------- | ---------------- | ---------------------------------------- | ------------------- |
+| `cargo`  | `Cargo.toml`     | `Cargo.lock`                             | `cargo update`      |
+| `npm`    | `package.json`   | First matching JavaScript lockfile below | Embedded aube       |
+| `uv`     | `pyproject.toml` | `uv.lock`                                | `uv lock --upgrade` |
+
+The `npm` provider uses the copy of aube bundled with mise. It updates the
+first existing lockfile in this order and leaves any others alone.
+
+1. `aube-lock.yaml`
+2. `pnpm-lock.yaml`
+3. `bun.lock` (text format only)
+4. `yarn.lock` (Classic or Berry)
+5. `npm-shrinkwrap.json`
+6. `package-lock.json`
+
+At a workspace root, the update includes dependencies of both the root and
+its members. It disables lifecycle scripts and pnpmfile hooks and leaves
+`package.json` and `node_modules` alone. Aube writes npm lockfile version 3
+and pnpm lockfile version 9, so older files can change format.
+
+```sh
+mise deps upgrade --dry-run  # preview matching updates
+mise deps upgrade npm        # update only the JavaScript lockfile
+mise deps upgrade uv         # update only uv.lock
+mise deps upgrade            # update all detected lockfiles
+```
+
+Run this at the workspace root. A member's old lockfile can still exist
+even when the package manager would update the parent's lockfile. mise
+checks the workspace before each update and refuses that case. For uv,
+this requires `uv workspace dir`. An explicit upgrade overrides `UV_FROZEN`,
+`UV_LOCKED`, `UV_PROJECT` and `UV_WORKING_DIR` for the uv commands.
+
+The command skips missing pairs unless you name that manager. It runs the
+commands in order and stops on the first failure. Earlier changes stay in
+the working tree. The update does not run install providers or record install
+state. Wait for the upgrade to finish before running `mise deps`, and check
+that the provider directory and any uv environment overrides target the
+same project.
 
 ## Full-stack example {#example-full-stack-project}
 

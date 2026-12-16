@@ -609,6 +609,9 @@ export const commands: { [key: string]: Command } = {
       remove: {
         hide: false,
       },
+      upgrade: {
+        hide: false,
+      },
     },
   },
   direnv: {
