@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+
+# Run the managers on the project's PATH, even with no [deps] providers.
+export MISE_EXPERIMENTAL=1
+cat >mise.toml <<'TOML'
+[env]
+_.path = ["./bin"]
+TOML
+mkdir bin
+for manager in cargo aube uv; do
+  cat >"bin/$manager" <<'SH'
+#!/bin/sh
+if [ "${0##*/}" = uv ]; then
+  [ "$UV_WORKING_DIR:$UV_PROJECT:$UV_FROZEN:$UV_LOCKED" = ".:.:false:false" ] || exit 1
+fi
+case "$*" in
+  "locate-project --workspace --message-format plain") echo "${WORKSPACE:-$PWD}/Cargo.toml"; exit ;;
+  "workspace dir") echo "${WORKSPACE:-$PWD}"; exit ;;
+esac
+echo "${0##*/} $*" >>calls
+case "${0##*/}" in
+  cargo) echo cargo >Cargo.lock ;;
+  aube) echo aube >aube-lock.yaml ;;
+  uv) echo uv >uv.lock ;;
+esac
+SH
+  chmod +x "bin/$manager"
+done
+touch Cargo.toml package.json pyproject.toml
+assert_fail_contains "mise deps upgrade cargo" "Cargo.lock"
+assert_fail "mise deps upgrade unknown"
+mise deps upgrade
+assert_fail "test -f calls"
+touch Cargo.lock aube-lock.yaml uv.lock
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise deps upgrade" "experimental"
+assert_fail_contains "MISE_SAFE=1 mise deps upgrade" "safe mode"
+expected="cargo update
+aube update --lockfile-only --no-save --no-frozen-lockfile
+uv lock --upgrade"
+assert "mise deps upgrade --dry-run" "$expected"
+assert "mise deps --dry-run upgrade" "$expected"
+assert_fail "test -f calls"
+
+mkdir parent
+touch parent/Cargo.toml
+assert_fail_contains "WORKSPACE=$PWD/parent mise deps upgrade uv" "workspace root"
+assert_fail_contains "WORKSPACE=$PWD/parent mise deps upgrade cargo" "workspace root"
+assert_fail "test -f calls"
+UV_FROZEN=1 UV_LOCKED=1 UV_PROJECT=parent UV_WORKING_DIR=parent mise deps upgrade uv
+assert "cat calls" "uv lock --upgrade"
+assert "cat uv.lock" "uv"
+: >calls
+mise deps upgrade
+assert "cat calls" "$expected"
+assert "cat Cargo.lock" "cargo"
+assert "cat aube-lock.yaml" "aube"
+
+echo '{"workspaces":["child"]}' >package.json
+mkdir child
+touch child/package.json child/aube-lock.yaml
+assert_fail_contains "mise --cd child deps upgrade aube" "workspace root"
+
+# Never follow a lockfile symlink outside the checkout.
+mv Cargo.lock other
+ln -s other Cargo.lock
+assert_fail_contains "mise deps upgrade" "symlink"

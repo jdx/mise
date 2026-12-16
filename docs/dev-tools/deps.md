@@ -375,6 +375,37 @@ a `[deps]` entry, but they use the provider's `dir` when one is configured. For
 the other providers, run the package manager directly, for example
 `mise exec -- uv add httpx`.
 
+## Upgrade project dependencies {#upgrade}
+
+Run `mise deps upgrade` in the directory that owns the lockfiles. It finds
+each pair below, even without a `[deps]` entry, and runs the package manager
+in the mise environment. Install the package managers first. Each manager
+chooses versions within the existing manifest ranges using its own release
+age policy.
+
+| Files                               | Command                                                      |
+| ----------------------------------- | ------------------------------------------------------------ |
+| `Cargo.toml` and `Cargo.lock`       | `cargo update`                                               |
+| `package.json` and `aube-lock.yaml` | `aube update --lockfile-only --no-save --no-frozen-lockfile` |
+| `pyproject.toml` and `uv.lock`      | `uv lock --upgrade`                                          |
+
+```sh
+mise deps upgrade --dry-run  # list the commands without running them
+mise deps upgrade uv         # update only uv.lock
+mise deps upgrade            # update all three when present
+```
+
+Run this at the workspace root. A member's old lockfile can still exist
+even when the package manager would update the parent's lockfile. mise
+checks the workspace before each update and refuses that case. For uv,
+this requires `uv workspace dir`. An explicit upgrade overrides `UV_FROZEN`,
+`UV_LOCKED`, `UV_PROJECT` and `UV_WORKING_DIR` for the uv commands.
+
+The command skips missing pairs unless you name that manager. It runs the
+commands in order and stops on the first failure. Earlier changes stay in
+the working tree. Run `mise deps` afterwards to install the updated packages
+with your configured providers.
+
 ## Full-stack example {#example-full-stack-project}
 
 This example assumes a repository with npm and uv projects at its root, both

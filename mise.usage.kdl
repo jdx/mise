@@ -6671,6 +6671,22 @@ such as `npm:lodash`.
         arg <PACKAGES>… help="Packages to remove, such as `npm:lodash`" var=#true
         example "mise deps remove npm:lodash" help="Remove lodash from package.json"
     }
+    cmd upgrade help="Refresh existing Cargo, aube and uv lockfiles within the project's version ranges" effect=write {
+        long_help #"""
+Refresh existing Cargo, aube and uv lockfiles within the project's version ranges
+
+Looks for each manifest and lockfile together in the current directory.
+Runs the native package managers in the mise environment. This does not
+require [deps] entries, run install providers, or update mise tools.
+"""#
+        flag "-n --dry-run" help="List the commands without running them"
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg "[PROVIDER]" help="Update only this package manager's lockfile" required=#false {
+            choices cargo aube uv
+        }
+        example "mise deps upgrade" help="Update all supported lockfiles here"
+        example "mise deps upgrade uv" help="Update only uv.lock"
+    }
     example "mise deps" help="Run every provider that is out of date"
     example "mise deps install npm --explain" help="Show why the npm provider would or would not run"
     example "mise deps --monorepo" help="Include providers from every monorepo config root"

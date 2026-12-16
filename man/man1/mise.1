@@ -860,6 +860,9 @@ Install project dependencies
 \fBdeps remove\fR
 Remove packages from the project's dependencies
 .TP
+\fBdeps upgrade\fR
+Refresh existing Cargo, aube and uv lockfiles within the project's version ranges
+.TP
 \fBprune\fR
 Delete tool versions that nothing uses
 .TP
@@ -9828,6 +9831,41 @@ Remove lodash from package.json
 .PP
 .RS 4
 mise deps remove npm:lodash
+.RE
+.SH "MISE DEPS UPGRADE"
+Refresh existing Cargo, aube and uv lockfiles within the project's version ranges
+
+Looks for each manifest and lockfile together in the current directory.
+Runs the native package managers in the mise environment. This does not
+require [deps] entries, run install providers, or update mise tools.
+.PP
+\fBUsage:\fR mise deps upgrade [OPTIONS] [<PROVIDER>]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-n, \-\-dry\-run\fR
+List the commands without running them
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBArguments:\fR
+.PP
+.TP
+\fB<PROVIDER>\fR
+Update only this package manager's lockfile
+\fBExamples:\fR
+.PP
+Update all supported lockfiles here
+.PP
+.RS 4
+mise deps upgrade
+.RE
+.PP
+Update only uv.lock
+.PP
+.RS 4
+mise deps upgrade uv
 .RE
 .SH "MISE PRUNE"
 Delete tool versions that nothing uses
