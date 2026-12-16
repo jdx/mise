@@ -16,6 +16,7 @@ class Publication(unittest.TestCase):
             ("benchmark-large", "benchmarks/large-fixture/mise.lock"),
             ("actions", ".github/workflows/actions.lock"),
             ("docker", "packaging/rpm/Dockerfile"),
+            ("docker-perf-runner", ".github/workflows/perf-pr.yml"),
         ]:
             self.assertTrue(publish.allowed(group, Path(path)))
         for group, path in [
@@ -28,6 +29,7 @@ class Publication(unittest.TestCase):
             ("benchmark-sub", "mise.toml"),
             ("actions", ".github/renovate.json"),
             ("docker", "test/fixtures/Dockerfile"),
+            ("docker-perf-runner", ".github/workflows/release.yml"),
         ]:
             self.assertFalse(publish.allowed(group, Path(path)))
 
@@ -49,6 +51,9 @@ class Publication(unittest.TestCase):
                 + b"\n"
             )
             publish.publish("cargo-regular", file, True)
+            publish.publish("cargo-breaking-serde_json", file, True)
+            with self.assertRaisesRegex(ValueError, "invalid group"):
+                publish.publish("cargo-../serde_json", file, True)
             self.assertEqual(before, Path("Cargo.toml").read_bytes())
             with self.assertRaises(ValueError):
                 publish.publish("npm-regular", file, True)
@@ -70,7 +75,7 @@ class Publication(unittest.TestCase):
 
         path = ".github/workflows/perf.yml"
         with patch.object(publish, "git", side_effect=[workflow("a"), workflow("b")]):
-            publish.check_workflow("docker", path)
+            publish.check_workflow("docker-perf-runner", path)
         with patch.object(
             publish,
             "git",
@@ -80,4 +85,4 @@ class Publication(unittest.TestCase):
             ],
         ):
             with self.assertRaises(ValueError):
-                publish.check_workflow("docker", path)
+                publish.check_workflow("docker-perf-runner", path)
