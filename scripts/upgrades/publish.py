@@ -317,7 +317,7 @@ def open_groups(scope):
         branch = pr["headRefName"]
         if (
             pr["isCrossRepository"]
-            or MARKER not in pr["body"]
+            or MARKER not in (pr["body"] or "")
             or not branch.startswith("mise/deps/")
         ):
             continue

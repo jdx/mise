@@ -189,8 +189,6 @@ class Publication(unittest.TestCase):
             self.assertIsNone(apply.call_args_list[1].args[1])
 
     def test_reconcile_only_completed_scopes(self):
-        import json
-
         prs = [
             {
                 "headRefName": "mise/deps/" + name,
@@ -199,6 +197,13 @@ class Publication(unittest.TestCase):
             }
             for name in ("cargo-jdx", "cargo-breaking-test", "docker")
         ]
+        prs.append(
+            {
+                "headRefName": "mise/deps/unmanaged",
+                "body": None,
+                "isCrossRepository": False,
+            }
+        )
         with patch.object(
             publish.subprocess, "check_output", return_value=json.dumps(prs)
         ):
