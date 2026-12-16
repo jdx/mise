@@ -118,13 +118,18 @@ def resolve(name, tag, pinned, cutoff):
     return select(name, tag, entries, cutoff)
 
 
-def changes(text, cutoff):
+def changes(text, cutoff, deferred=None):
     for match in REFERENCE.finditer(text):
         name, tag, digest = match.group("name", "tag", "digest")
         if (name, tag) == ("ghcr.io/jdx/mise", "copr"):
             continue
+        key = "docker-perf-runner" if name == "ghcr.io/jdx/perf-runner" else "docker"
         updated = resolve(name, tag or "latest", digest, cutoff)
         if not updated:
+            # An unknown publication date is not evidence that a previously
+            # reported update is obsolete. Preserve its open PR.
+            if deferred is not None:
+                deferred.add(key)
             continue
         new, pin = updated
         if not re.fullmatch(DIGEST, pin or ""):
@@ -132,7 +137,6 @@ def changes(text, cutoff):
         ref = name + (":" + new if tag else "") + "@" + pin
         if ref == match["ref"]:
             continue
-        key = "docker"
         if (
             tag
             and tag != new
@@ -156,7 +160,7 @@ def changes(text, cutoff):
                 yield key, note.span(1), pin
 
 
-def updates(cutoff):
+def updates(cutoff, deferred=None):
     paths = (
         subprocess.check_output(
             ["git", "ls-files", "-z", "*Dockerfile", ".github/workflows/*.yml"],
@@ -174,5 +178,5 @@ def updates(cutoff):
         }:
             continue
         path = ROOT / filename
-        for key, span, ref in changes(path.read_text(), cutoff):
+        for key, span, ref in changes(path.read_text(), cutoff, deferred):
             yield key, path, span, ref
